@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Stage and verify publisher checkpoints at their locked revisions."""
+import argparse
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+
+
+LOCK = Path(__file__).with_name("checkpoint-lock.json")
+RECEIPT = ".halo-source-receipt.json"
+GIB = 1024 ** 3
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def save_receipt(path, receipt):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as stream:
+        temporary = Path(stream.name)
+        json.dump(receipt, stream, indent=2)
+        stream.write("\n")
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def stat_identity(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def verify_file(path, item, previous):
+    before = path.stat()
+    require(path.is_file() and before.st_size == item["bytes"], f"wrong size: {item['path']}")
+    identity = stat_identity(before)
+    record = {"sha256": item["sha256"], "stat": identity}
+    if previous != record:
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(digest == item["sha256"] and stat_identity(path.stat()) == identity,
+                f"SHA-256 mismatch or file changed during verification: {item['path']}")
+    return record
+
+
+def checkpoint_files(model):
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", model["repo"]) and
+            re.fullmatch(r"[a-f0-9]{40}", model["revision"]), "invalid checkpoint repository or revision")
+    names = set()
+    for item in model["files"]:
+        name = item["path"]
+        path = PurePosixPath(name)
+        require(not path.is_absolute() and ".." not in path.parts and str(path) == name and name not in names and
+                re.fullmatch(r"[A-Za-z0-9._/-]+", name) and type(item["bytes"]) is int and item["bytes"] > 0 and
+                re.fullmatch(r"[a-f0-9]{64}", item["sha256"]), f"invalid file lock: {name}")
+        names.add(name)
+    require("config.json" in names and "model.safetensors.index.json" in names and
+            any(name.endswith(".safetensors") for name in names), "incomplete publisher checkpoint lock")
+    return model["files"]
+
+
+def download_aria2(model, item, root, rate_limit):
+    partial = root / ".halo-downloads" / item["path"]
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://huggingface.co/{model['repo']}/resolve/{model['revision']}/{quote(item['path'])}"
+    command = ["aria2c", "--continue=true", "--file-allocation=none", "--auto-file-renaming=false",
+               "--allow-overwrite=false", "--max-tries=4", "--retry-wait=3", "--timeout=60",
+               "--max-connection-per-server=4", "--split=4", "--min-split-size=64M",
+               "--summary-interval=0", "--console-log-level=warn",
+               f"--dir={partial.parent}", f"--out={partial.name}", f"--max-download-limit={rate_limit}", url]
+    # Keep worker progress out of stdout so the caller can redirect the final receipt there.
+    subprocess.run(command, check=True, stdout=sys.stderr)
+    verify_file(partial, item, None)
+    target = root / item["path"]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial.replace(target)
+    return {"sha256": item["sha256"], "stat": stat_identity(target.stat())}
+
+
+def run(action, key, lock, root, use_aria2=False, rate_limit="0"):
+    require(lock.get("schema") == 1 and re.fullmatch(r"[a-f0-9]{40}", lock.get("converter_revision", "")),
+            "unknown checkpoint lock schema or converter revision")
+    model = lock["models"][key]
+    files = checkpoint_files(model)
+    source = {"model": key, "repo": model["repo"], "revision": model["revision"], "license": model["license"],
+              "converter_revision": lock["converter_revision"]}
+    receipt_path = root / RECEIPT
+    checkpoint = {"source": source, "files": {}}
+    if action == "stage" and receipt_path.exists():
+        cached = json.loads(receipt_path.read_text(encoding="utf-8"))
+        require(cached.get("source") == source, "workspace already belongs to another checkpoint revision")
+        checkpoint["files"] = cached.get("files", {})
+    if action == "stage":
+        if not use_aria2:
+            from huggingface_hub import hf_hub_download
+
+        root.mkdir(parents=True, exist_ok=True)
+    for item in files:
+        name = item["path"]
+        path = root / name
+        verified = None
+        if action == "stage" and not path.exists():
+            require(shutil.disk_usage(root).free >= item["bytes"] + 20 * GIB,
+                    f"source staging requires room for {name} plus 20 GiB")
+            if use_aria2:
+                verified = download_aria2(model, item, root, rate_limit)
+            else:
+                hf_hub_download(model["repo"], name, revision=model["revision"], local_dir=root)
+        checkpoint["files"][name] = verified or verify_file(path, item, checkpoint["files"].get(name))
+        if action == "stage":
+            save_receipt(receipt_path, checkpoint)
+    index = json.loads((root / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    referenced = set(index["weight_map"].values())
+    locked = {item["path"] for item in files if item["path"].endswith(".safetensors")}
+    actual = {path.name for path in root.glob("*.safetensors")}
+    require(referenced and referenced <= locked and actual == locked, "checkpoint contains unlocked tensor files")
+    return {**source, "files": files, "bytes": sum(item["bytes"] for item in files)}
+
+
+def main():
+    lock = json.loads(LOCK.read_text(encoding="utf-8"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("stage", "verify"),
+                        help="resume an immutable download or rehash all checkpoint files")
+    parser.add_argument("model", choices=lock["models"])
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--aria2", action="store_true", help="stage public sources with resumable aria2c transfers")
+    parser.add_argument("--rate-limit", default="0", metavar="SPEED", help="aria2c download cap, e.g. 20M")
+    args = parser.parse_args()
+    if (args.aria2 and args.action != "stage") or (args.rate_limit != "0" and not args.aria2):
+        parser.error("--aria2 applies to stage and --rate-limit requires --aria2")
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,8}[KM]?)", args.rate_limit):
+        parser.error("--rate-limit must be 0 or an integer with optional K or M suffix")
+    try:
+        result = run(args.action, args.model, lock, args.directory.resolve(), args.aria2, args.rate_limit)
+        print(json.dumps(result, indent=2))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"checkpoint: {exc}")
+
+
+if __name__ == "__main__":
+    main()

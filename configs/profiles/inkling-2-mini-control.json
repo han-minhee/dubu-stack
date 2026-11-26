@@ -1,0 +1,43 @@
+{
+  "id": "inkling-2-mini",
+  "kind": "generation",
+  "context": 4096,
+  "slots": 4,
+  "cache": "q8_0",
+  "placement": "head",
+  "reasoning": "off",
+  "kv_bytes": 730857472,
+  "files": [
+    {
+      "path": "weights/controls/inkling/Inkling-2-Mini-UD-Q4_K_M.gguf",
+      "bytes": 16610544608,
+      "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+    }
+  ],
+  "kv_layout": [
+    {"layer": 0, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 1, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 2, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 3, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 4, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 5, "cells": 16384, "k": 1024, "v": 1024},
+    {"layer": 6, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 7, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 8, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 9, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 10, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 11, "cells": 49152, "k": 1024, "v": 1024},
+    {"layer": 12, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 13, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 14, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 15, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 16, "cells": 15360, "k": 1024, "v": 1024},
+    {"layer": 17, "cells": 49152, "k": 1024, "v": 1024},
+    {"layer": 18, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 19, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 20, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 21, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 22, "cells": 5120, "k": 1024, "v": 1024},
+    {"layer": 23, "cells": 16384, "k": 1024, "v": 1024}
+  ]
+}

@@ -1,0 +1,287 @@
+[
+  {
+    "model": "gemma4-e4b",
+    "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+    "transport": "local",
+    "power": "120 W verified",
+    "joules_per_token": 1.86771332734375,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          45
+        ],
+        "ttft_seconds": 0.10899822600185871,
+        "decode_tokens_s": 18.489250719422813,
+        "throughput_tokens_s": 18.34081534572107,
+        "completion_seconds": 6.9781409580027685,
+        "p95_completion_seconds": 6.979573235003045
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          45
+        ],
+        "ttft_seconds": 0.1996275044984941,
+        "decode_tokens_s": 18.937685932649654,
+        "throughput_tokens_s": 74.09126553088741,
+        "completion_seconds": 6.908219940498384,
+        "p95_completion_seconds": 6.91138988599414
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          730
+        ],
+        "ttft_seconds": 0.2992331449931953,
+        "decode_tokens_s": 18.34352421037473,
+        "throughput_tokens_s": 17.717235187303014,
+        "completion_seconds": 7.2237576479965355,
+        "p95_completion_seconds": 7.228154664997419
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          730
+        ],
+        "ttft_seconds": 1.1317706084992096,
+        "decode_tokens_s": 18.44373334028935,
+        "throughput_tokens_s": 63.553919535217034,
+        "completion_seconds": 8.054099402495922,
+        "p95_completion_seconds": 8.055483254000137
+      }
+    }
+  },
+  {
+    "model": "gemma4-31b",
+    "revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+    "transport": "local",
+    "power": "120 W verified",
+    "joules_per_token": null,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          49
+        ],
+        "ttft_seconds": 0.3764782530051889,
+        "decode_tokens_s": 2.6545000032044883,
+        "throughput_tokens_s": 2.654430746511835,
+        "completion_seconds": 48.22061317200132,
+        "p95_completion_seconds": 48.49231627900008
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          49
+        ],
+        "ttft_seconds": 0.9411872614982713,
+        "decode_tokens_s": 2.5806483342891573,
+        "throughput_tokens_s": 10.208101278011299,
+        "completion_seconds": 50.15452484350317,
+        "p95_completion_seconds": 50.42000835399813
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          734
+        ],
+        "ttft_seconds": 1.5450473390010302,
+        "decode_tokens_s": 2.681366254848966,
+        "throughput_tokens_s": 2.617048487413208,
+        "completion_seconds": 48.909267848001036,
+        "p95_completion_seconds": 49.40502867300529
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          734
+        ],
+        "ttft_seconds": 6.116816384503181,
+        "decode_tokens_s": 2.45747764039233,
+        "throughput_tokens_s": 8.956281015790873,
+        "completion_seconds": 57.16462566000337,
+        "p95_completion_seconds": 57.81571701900248
+      }
+    }
+  },
+  {
+    "model": "gemma4-31b",
+    "revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+    "transport": "10gbe",
+    "power": "Power cap unverified",
+    "joules_per_token": null,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          49
+        ],
+        "ttft_seconds": 0.3625003109991667,
+        "decode_tokens_s": 5.681857229589006,
+        "throughput_tokens_s": 5.636105657980782,
+        "completion_seconds": 22.710051187001227,
+        "p95_completion_seconds": 24.62583620100486
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          49
+        ],
+        "ttft_seconds": 0.8384501310029009,
+        "decode_tokens_s": 3.775450623548797,
+        "throughput_tokens_s": 13.506840511864155,
+        "completion_seconds": 37.904810244002874,
+        "p95_completion_seconds": 39.1164743219997
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          734
+        ],
+        "ttft_seconds": 1.7894994240050437,
+        "decode_tokens_s": 3.1548945290802,
+        "throughput_tokens_s": 3.0443297085161456,
+        "completion_seconds": 42.04474611400656,
+        "p95_completion_seconds": 45.29644930700306
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          734
+        ],
+        "ttft_seconds": 7.091320093997638,
+        "decode_tokens_s": 2.5805120819816727,
+        "throughput_tokens_s": 9.089655161036596,
+        "completion_seconds": 56.32543169950077,
+        "p95_completion_seconds": 63.38777082799788
+      }
+    }
+  },
+  {
+    "model": "gemma4-31b",
+    "revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+    "transport": "usb4-1",
+    "power": "Power cap unverified",
+    "joules_per_token": null,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          49
+        ],
+        "ttft_seconds": 0.3852684059966123,
+        "decode_tokens_s": 5.5280396569104475,
+        "throughput_tokens_s": 5.479573374330165,
+        "completion_seconds": 23.358744436998677,
+        "p95_completion_seconds": 26.170953319000546
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          49
+        ],
+        "ttft_seconds": 0.8553631145005056,
+        "decode_tokens_s": 3.601663672276744,
+        "throughput_tokens_s": 14.252630181794824,
+        "completion_seconds": 35.920889547000115,
+        "p95_completion_seconds": 55.74879732000409
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          734
+        ],
+        "ttft_seconds": 1.7550266739999643,
+        "decode_tokens_s": 2.58483967408289,
+        "throughput_tokens_s": 2.51529373810845,
+        "completion_seconds": 50.88819988499745,
+        "p95_completion_seconds": 64.8375156990005
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          734
+        ],
+        "ttft_seconds": 6.946357134500431,
+        "decode_tokens_s": 1.9776607128686159,
+        "throughput_tokens_s": 7.176263506064741,
+        "completion_seconds": 71.34400103949883,
+        "p95_completion_seconds": 74.10661905600136
+      }
+    }
+  },
+  {
+    "model": "gemma4-31b",
+    "revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+    "transport": "usb4-2",
+    "power": "Power cap unverified",
+    "joules_per_token": null,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          49
+        ],
+        "ttft_seconds": 0.35198951799975475,
+        "decode_tokens_s": 4.937805170848031,
+        "throughput_tokens_s": 4.908154041650754,
+        "completion_seconds": 26.077780198000255,
+        "p95_completion_seconds": 30.643789642002957
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          49
+        ],
+        "ttft_seconds": 0.8250892969990673,
+        "decode_tokens_s": 2.4477854801310652,
+        "throughput_tokens_s": 9.708586985169207,
+        "completion_seconds": 52.73424461199829,
+        "p95_completion_seconds": 63.62471079899842
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          734
+        ],
+        "ttft_seconds": 1.5123424070043257,
+        "decode_tokens_s": 2.0134779780973124,
+        "throughput_tokens_s": 1.981789676797334,
+        "completion_seconds": 64.58765874399978,
+        "p95_completion_seconds": 65.11863418100256
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          734
+        ],
+        "ttft_seconds": 6.45864766700106,
+        "decode_tokens_s": 1.9023496012263563,
+        "throughput_tokens_s": 6.963513084506106,
+        "completion_seconds": 73.52466489600192,
+        "p95_completion_seconds": 73.60972329399374
+      }
+    }
+  }
+]

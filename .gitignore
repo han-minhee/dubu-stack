@@ -1,0 +1,9 @@
+.env
+*.gguf
+*.imatrix
+*.state
+*.pem
+*.key
+__pycache__/
+build/
+receipts/

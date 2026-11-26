@@ -1,0 +1,140 @@
+# Development
+
+Build on Linux amd64 with Docker BuildKit. Allow workspace growth for the
+ROCm compiler and runtime image. Keep the artifact commit and
+image digest in the qualification receipt.
+
+~~~sh
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+shellcheck bin/*.sh appliance/*.sh
+actionlint
+HALO_IMAGE=halo-llm:check KFD_GID=109 RENDER_GID=109 \
+  docker compose --profile head --profile worker config --quiet
+docker buildx build --platform linux/amd64 --load --tag halo-llm:check .
+~~~
+
+The hosted runner uses AMD's signed ROCm 10.1.0 gfx1151 packages. The
+multi-architecture full SDK image exceeded the hosted runner's disk budget.
+To build against that image on a larger Linux builder, set `ROCM_BUILDER` to
+`rocm/dev-ubuntu-24.04:10.1.0-full@sha256:5ed1362ea542a928651e4c710b44024ebe98870f74159cb70f0265aec8ef0abe`.
+
+The runtime uses Lemonade v2026.47.1, llama.cpp v1.1.0, and the pinned
+usb4-rdma C API. Dockerfile pins the source SHA and OCI bases. The backend
+uses HIP Flash Attention with the pinned upstream RDNA WMMA dispatch. It
+does not use a standalone rocWMMA CMake flag. Inspect the code objects and
+a native trace before attributing throughput to a kernel.
+
+The GGML socket adapter uses bounded 256 KiB host-staging buffers and per
+operation completions. Direct-mode TCP exchanges a version marker and
+opaque endpoint handle and closes before the first GGML command. Keep the
+transport's C ABI version and daemon revision synchronized. Qualify Linux
+emulation separately from physical cabling and native inference.
+
+## Private releases
+
+The workflow tests changes on PRs and builds from main. Its explicit candidate
+dispatch publishes a private OCI index with a BuildKit SBOM and provenance,
+and signs it with the private release key from the protected
+`private-candidate` environment. Configure `HALO_COSIGN_PRIVATE_KEY`,
+`HALO_COSIGN_PASSWORD` before the dispatch. Keep the signing material in the
+environment secret store. The workflow verifies the signature using the
+[release verification key](../keys/cosign.pub).
+
+Use the published OCI index digest and pinned catalog revision for physical
+qualification. Save raw receipts in private task state. Keep the source
+commit, even for an operator-run qualification.
+
+When GitHub Actions is disabled, run the source, transport, and restricted
+image checks on Linux under the host build reservation. Build an OCI archive
+from the committed sources with the same image labels and attestations.
+
+~~~sh
+docker buildx build --platform linux/amd64 --provenance=mode=max --sbom=true \
+  --label org.opencontainers.image.source=https://github.com/han-minhee/halo-llm \
+  --label "org.opencontainers.image.revision=$SOURCE_COMMIT" \
+  --output "type=oci,dest=$CANDIDATE_ARCHIVE" .
+~~~
+
+Verify the SPDX and SLSA subjects against the archive's runtime digest.
+Load that runtime and run `tests/image_smoke.sh` against it. Where the
+private GHCR package and matching release key are available, copy the index
+with all attestations and preserved digests, sign the uploaded index, and
+check it with the existing promotion tool. Record operator-run, registry,
+and physical qualification evidence independently.
+
+The collection descriptor provides `image_digest`, `source_commit`, and
+`catalog_revision`. Give each evidence file as a path relative to the
+descriptor directory.
+
+| Descriptor key | Inputs |
+| --- | --- |
+| `runs` | `single`, `tcp`, `direct_one`, and `bond` each have `c1` and `c4` benchmark JSON paths and `vmstat` before/after pairs. Single uses the `head` role. The other runs use `head` and `worker`. Each direct USB4 run also has `links` before/after pairs for both roles from the daemon's link monitor. |
+| `soak` | `benchmark` points to the uninterrupted concurrency-four bonded soak JSON. `vmstat` has before/after pairs for both hosts. |
+| `ethernet` | `head` and `worker` point to Linux `LC_ALL=C ping` output from each direction. |
+| `sdk` | For bundles with embeddings, provide an object with `evidence` pointing to `bin/check_sdk.py` output from the single-host deployment and `embeddings` listing its exact active IDs. For generation-only catalogs, provide the SDK evidence path directly. |
+| `worker_interruption` | `failure` is output of `bin/check_worker_recovery.py`. `recovery` points to benchmark JSON from a separate request after restart. |
+
+Use `bin/bench_api.py` to record elapsed time, observed concurrency, and
+requests that completed a visible stream. Use at least four requests for
+concurrency four. Capture `/proc/vmstat` for the whole host and use
+`usb4-rdma-daemon monitor --links` before and after each direct run within
+the same fabric session.
+Use `--prompt-file` for matched fixtures and `--warmup 1` for warm runs.
+Use `--activation-timeout` to include model switching in cold first-token
+latency. Report the prompt hash, token counts, median and p95 first-token
+latency, decode rate, and failed requests with each sample set.
+
+Run the SDK check against the actual selection. Its default tests the
+bundled `qwen3-embedding-0.6b` in addition to the generation and streaming
+routes. Pass `--embedding qwen3-embedding-4b` or
+`--embedding qwen3-embedding-8b` for each optional profile enabled on the
+deployment. The SDK check requires native vector dimensions, finite
+L2-normalized responses, matching single and batch responses in input order,
+and rejection of unselected model IDs. For a generation-only manifest,
+run the checker with `--generation-only`. Its evidence continues to record
+the generation routes and JSON 404 for embeddings.
+Repeat `--generation` to check each admitted generation ID and the switch
+back to the first profile within one SDK receipt.
+Use `--max-output-tokens` when a profile needs a longer budget to emit
+visible content after reasoning.
+
+For a bundled default release the descriptor contains
+`"sdk": {"evidence": "sdk.json", "embeddings": ["qwen3-embedding-0.6b"]}`.
+Include the optional IDs only when enabled in the deployment under test.
+
+For the interruption, pass an explicit stop command for the task-owned
+worker. Restart the worker and head before recording the recovery benchmark.
+
+~~~sh
+python3 bin/check_worker_recovery.py "$BASE_URL" "$KEY_FILE" -- docker stop "$TEST_WORKER"
+~~~
+
+~~~sh
+python3 bin/collect_qualification.py INPUT.json > RECEIPT.json
+python3 bin/verify_release.py RECEIPT.json --image-digest "$IMAGE_DIGEST" \
+  --source-commit "$SOURCE_COMMIT" --catalog-revision "$CATALOG_REVISION"
+~~~
+
+The receipt contains the three identities, successful request counts for
+each topology and concurrency, summed host swap/OOM deltas, link RTT and
+packet counts, interruption and recovery results, soak results, and matched
+USB4 payload counters. Verification requires zero host-wide swap and OOM
+deltas, zero Ethernet loss, mean RTT below 0.6 ms in both directions, a
+stream fault in less than 45 seconds followed by recovery, and at least
+3,600 seconds of successful concurrency-four load. Each tested USB4 cable
+must carry positive, peer-matched payload in both directions.
+
+An operator authenticated to GitHub and GHCR can promote an eligible private
+candidate with Bash, Python 3, GitHub CLI, Crane, Cosign, and jq. Serialize
+operators who can write version tags across hosts.
+
+~~~sh
+bin/promote_candidate.sh v0.1.0 RECEIPT.json "$IMAGE_DIGEST" \
+  "$SOURCE_COMMIT" "$CATALOG_REVISION"
+~~~
+
+The command checks the receipt, package visibility, candidate tag digest,
+Cosign signature, runtime source labels, and SPDX/SLSA subjects before
+tagging the existing OCI index. A version tag pointing to a different
+digest is refused. The command verifies the digest and private visibility
+again after promotion.
