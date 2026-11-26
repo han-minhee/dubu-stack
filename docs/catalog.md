@@ -1,0 +1,95 @@
+# Model catalog and calibration
+
+The head selects `configs/<N>-node.json` by peer count plus one. `HF_REVISION`
+pins the catalog commit. Each file entry pins a byte count and SHA-256, plus
+a repo and commit for upstream weights. A catalog-owned file starts with
+`weights/`. A schema 1 tier with multiple generation profiles supplies
+`default_generation`. The head checks each alternative against the tier's
+budget after reserving memory for active embeddings. Set `placement` to
+`head` for a generation profile that runs locally on a tier with workers.
+Set `reasoning` to `on`, `off`, or `auto` to qualify the profile's token
+budget and output mode explicitly.
+Use `lazy_table` and an exact `lazy_table_bytes` lock only with a backend
+trace that verifies lazy placement of the supported lookup tensor.
+
+The checked-in candidate profiles use Gemma 4 31B Q4_K_M for generation.
+All three tier manifests are published in the [private Qwen3 catalog revision](https://huggingface.co/han-minhee/halo-models/tree/e03d75c7aa88821c73772f1fb52651e4ed8e143f/configs).
+Use that immutable commit as `HF_REVISION`. Candidate entries need explicit
+activation. Promotion requires matching runtime and benchmark receipts.
+The [publisher checkpoint locks and quantization recipes](../catalog/README.md)
+cover Inkling 2 Mini, Qwen3.8 27B, Gemma 4 31B, Qwen3.8 Flash Next, and DeepSeek
+V4.1 Flash 1017. Source acquisition and recipe availability are tracked
+independently from serving qualification.
+
+The [Inkling 2 Mini control profile](../configs/profiles/inkling-2-mini-control.json)
+can be appended to the local candidate manifest's `models` list. Set
+`default_generation` to `gemma-4-31b`, and stage the Inkling file under its
+SHA-256 in the offline model cache. The control is the `Mainline_Support`
+UD-Q4_K_M artifact from the pinned upstream revision. Its four-slot profile
+reserves 697 MiB for Q8_0 attention KV. [Upstream control files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support)
+
+## Qwen3 embeddings
+
+| API model ID | Output dimensions | Activation |
+| --- | ---: | --- |
+| `qwen3-embedding-0.6b` | 1,024 | Default |
+| `qwen3-embedding-4b` | 2,560 | Opt in |
+| `qwen3-embedding-8b` | 4,096 | Opt in |
+
+The head serves embeddings locally with a 4,096-token context per profile.
+To enable the larger variants, set
+`HALO_OPTIONAL_EMBEDDINGS` to a comma-separated list of their IDs, then
+restart the head. The list can contain either or both. The configured
+variants appear in `GET /v1/models` and can be selected with the
+`model` field of `POST /v1/embeddings`. Requests accept a string or an
+array of strings.
+
+~~~sh
+export HALO_OPTIONAL_EMBEDDINGS=qwen3-embedding-4b,qwen3-embedding-8b
+~~~
+
+The head verifies the enabled model files before loading them. It reserves
+head GTT for their weights and KV allocation before distributing generation
+layers. An offline cache needs the SHA-256-named blobs for every enabled
+profile.
+
+## Calibrate and compare
+
+1. Convert the license-appropriate BF16 or F16 source with the pinned
+   llama.cpp converter. Checksum all input shards. Stage them on the verified
+   model volume with enough room for conversion, calibration and quantization.
+2. Prepare a reproducible calibration corpus with equal coverage of code,
+   math, JSON tool calls, prose, and multilingual text. Keep a held-out
+   evaluation set disjoint from it. Record source revisions, usage terms,
+   sample selection, and corpus SHA-256. The starter corpus generator is
+   `python3 catalog/generate_calibration.py CORPUS.txt`. The generation
+   weights and converter pins are in `catalog/calibration-lock.json`.
+3. Run `bin/calibrate.sh INPUT.gguf CORPUS.txt TARGET_GIB WORK_DIR` with the
+   image's tool binaries on PATH in a task-owned job. Use
+   `HALO_CALIBRATION_MODE=usb4` and the verified RPC endpoints and split for
+   pooled calibration. The default uses 25 GPU layers and NVMe mmap. The
+   script preserves the imatrix, solver state, and checksums.
+4. Compare the candidate and locked reference on the same host, context,
+   concurrency, and prompts. Reuse the [held-out evaluator](../benchmarks/strix-history/scripts/quality-gate.py)
+   and the [methodology](../benchmarks/strix-history/docs/methodology.md).
+   Record task pass counts, perplexity if available, TTFT, decode throughput,
+   peak memory, and observed KV allocations. Promote only after the
+   intended memory or performance improvement and a passing quality gate.
+
+## Validate and publish
+
+Stage weights using their locked basenames under `<model-root>/<model-id>/`.
+Run the local check before publication.
+
+~~~sh
+bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG"
+bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
+  --repo han-minhee/halo-models --token-file "$HF_WRITE_TOKEN_FILE"
+~~~
+
+The publisher checks GGUF structure and bounds, filenames and split metadata,
+hashes, exact cache tensor geometry, and 110/220/440 GiB tier budgets. For MLA
+and other complex architectures supply the allocated cache cells and K/V widths
+per layer from the pinned backend receipt. Confirm model licenses before
+copying any weights into the catalog and preserve the model notices. A private
+HF commit can contain pinned upstream references without copying their files.

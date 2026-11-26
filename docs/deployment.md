@@ -1,0 +1,146 @@
+# Deploy halo-llm
+
+## Host preflight
+
+Use the Linux inbox amdgpu driver and current firmware. The candidate targets
+Ubuntu 26.04+ with kernel 7.0+ and Ubuntu 24.04 LTS HWE. Check the exact distro
+and kernel against the ROCm 10.1 APU matrix. Other kernels, including mainline
+6.18.4+, need separate validation. Use the distro's inbox module on Halo.
+
+Run `bin/host-setup.sh` to read the driver path, KFD topology and CWSR, device
+groups, GTT bytes, and USB4STREAM nodes. A small UMA carve-out leaves memory
+available for the OS and shared GTT. Start with a TTM target near 88% of
+OS-visible RAM, allowing headroom for host processes. `--write-ttm` is an
+explicit provisioning step for a host whose settings you own. It records
+the setting without attempting to reload drivers or reboot. Confirm
+`mem_info_gtt_total` after the scheduled host maintenance.
+
+## Single node
+
+Set these variables in the operator environment. Use an immutable digest for
+`HALO_IMAGE`. The cache and secrets directories go outside the checkout.
+
+~~~sh
+export HALO_IMAGE=ghcr.io/han-minhee/halo-llm@sha256:REPLACE
+export KFD_GID="$(stat -c %g /dev/kfd)"
+export RENDER_GID="$(stat -c %g /dev/dri/renderD128)"
+export HEAD_CACHE_DIR="$HOME/.local/share/halo-llm/head-cache"
+export HALO_SECRETS_DIR="$HOME/.config/halo-llm/secrets"
+export HF_REVISION=e03d75c7aa88821c73772f1fb52651e4ed8e143f
+sudo install -d -o 10001 -g 10001 -m 0700 "$HEAD_CACHE_DIR" "$HALO_SECRETS_DIR"
+~~~
+
+Store a 32–256 character URL-safe random key in `api_key`, the server certificate
+in `tls.crt`, and the private key in `tls.key`. For a private Hugging Face catalog,
+put a read token in `hf_token` and set
+`HF_TOKEN_FILE_IN_CONTAINER=/run/secrets/hf_token`. Set ownership to the
+container runtime UID, mode 0600 for secret files and 0700 for the directory.
+Use `API_BIND_IP` to select the existing private host address where clients
+connect. The default is loopback. For loopback testing set `HALO_TLS=0` and
+use `http://127.0.0.1:8000`.
+
+~~~sh
+bin/halo-compose.sh -p halo-llm --profile head up -d
+bin/halo-compose.sh -p halo-llm logs --tail 100 head
+~~~
+
+For an isolated candidate run, set `HALO_ALLOW_CANDIDATE=1` and mount a candidate
+manifest into the secrets directory. Set `HALO_MANIFEST_FILE` to that in-container
+path. `HALO_OFFLINE=1` requires a populated cache with blobs named by SHA-256
+under `HEAD_CACHE_DIR/models`. The head checks the files before serving.
+Keep at least 20 GiB free beyond expected writes on the model and Docker filesystems.
+
+Use the manifest from the matching checkout or its published catalog
+revision. For larger local embedding models, enable their IDs with
+`HALO_OPTIONAL_EMBEDDINGS` before starting the head.
+
+Set `HALO_GENERATION_MODELS` to the comma-separated IDs of the generation
+profiles to advertise. Every ID must exist in the active manifest. The first
+ID is the startup default unless `HALO_GENERATION_MODEL` names another ID in
+the list. Set only `HALO_GENERATION_MODEL` to advertise a single profile.
+The default without either variable is the catalog's default generation ID.
+
+Send the chosen ID in the request body. `/v1/models` lists the admitted IDs
+while generation uses one resident profile. A request for a different ID
+initiates a switch and returns HTTP 503 with `Retry-After`. The head drains
+existing streams before freeing the current model and restores it after a
+failed activation where the backend can recover. Retry using the header's
+delay. Head-local embeddings use their own resident slots.
+
+## Cluster
+
+| Layout | Network configuration |
+| --- | --- |
+| Two direct cables or one direct cable | One topology with one or two endpoints as documented by usb4-rdma. TCP bootstrap can use an existing private Ethernet link or an isolated USB4 networking link. |
+| Two nodes with USB4 IP networking | Use an isolated `10.200.0.0/30`, one endpoint per host, MTU 65520 where supported, and no default route. |
+| Three switchless nodes | Head connects directly to each worker. Use isolated `10.201.0.0/30` and `10.202.0.0/30` networks. |
+| Three or more nodes with a switch | Use a dedicated compute VLAN, for example `10.10.0.0/24`. Set MTU 9000 only where every hop supports it. |
+
+Qualify the link actually used. Verify MTU, zero packet loss, and target
+round-trip time below 0.6 ms for bootstrap and explicit TCP runs. Direct mode
+also needs matching daemon versions and topology, fabric readiness on all
+nodes, and evidence of physical USB4STREAM transfers. Use the pinned
+[usb4-rdma setup guide](https://github.com/han-minhee/usb4-rdma/blob/94fff361cc01b1535b94f5c47c1caa4a7ffe8d2e/docs/QUICKSTART.md).
+Use provisioned endpoints dedicated to the task or an operator-approved
+existing fabric session. Configure the endpoints on the host.
+
+1. Select the highest-GTT host as head. Configure `HALO_RPC_TRANSPORT=usb4`
+   and set `USB4_SOCKET_DIR` to the host daemon directory containing
+   `node.sock`. Set `HALO_UID` and `HALO_GID` to the daemon identity on each
+   host and make the task directories accessible to that identity.
+2. On each worker set `RPC_LISTEN_IP` to its private address and
+   `HALO_RPC_ALLOWED_PEER` to the head's source IPv4 address. Restrict the
+   worker port to the head in the compute-network firewall. Set
+   `WORKER_CACHE_DIR` to a dedicated writable directory. Start the worker
+   with `bin/halo-compose.sh -p halo-llm --profile worker up -d`.
+3. On the head set `RPC_PEERS` to the ordered comma-separated
+   `address:port` list and `NODE_GIB_LIST` to measured GTT GiB in head-first
+   order. Start the head with the same Compose overlays and the `head` profile.
+   Check model and GPU placement logs before admitting clients.
+
+For the Ethernet control use `HALO_RPC_TRANSPORT=tcp` on each host and omit
+`compose.usb4.yaml`. Pin the compute-network route and verify it with
+`ip route get`. Run only with known peers. A failed direct session requires
+restoring its fabric and restarting the affected inference process.
+
+### Rootless engines and SELinux
+
+The Compose launcher reads the host device GIDs and adds the render-group overlay when the groups differ. Resolve GPU access at the container engine boundary. On rootless Podman,
+run with the caller's devices and supplementary permissions using
+`--userns=keep-id --group-add=keep-groups` with crun and matching mode-0700
+mounts. Recheck effective UID, device group permissions, socket identity
+and the inherited hard memlock limit. On rootless Docker, device GIDs
+must be mapped into the user namespace and exposed by the engine. If the
+engine or host policy cannot grant them, the preflight fails with the missing
+permission.
+
+With SELinux enforcing, a container can be denied access to the Unix socket of
+a host process even when the bind mount has the correct file label. Run the
+pinned daemon in a confined sidecar on that host. Use a dedicated directory
+for the daemon binary, its private config, and the socket. In the config,
+replace the local endpoint prefix `/sys/kernel/config/thunderbolt/stream`
+with `/run/config-stream`. Apply the same fabric epoch on all nodes and
+use a fresh epoch for each session. Set `USB4_SOCKET_DIR` to that directory,
+owned by `HALO_UID:HALO_GID` with mode 0700. The example enables two cables.
+For a single cable pass only the device corresponding to the chosen endpoint.
+
+~~~sh
+export HALO_RPC_TRANSPORT=usb4
+docker run -d --name halo-usb4-fabric --read-only --cap-drop ALL \
+  --security-opt no-new-privileges=true --network none \
+  --user "$HALO_UID:$HALO_GID" --device /dev/tbstream0 --device /dev/tbstream1 \
+  -v "$USB4_SOCKET_DIR:/run/fabric:rw,z" \
+  --mount type=bind,src=/sys/kernel/config/thunderbolt/stream,dst=/run/config-stream,readonly \
+  --entrypoint /run/fabric/usb4-rdma-daemon "$HALO_IMAGE" \
+  serve --config /run/fabric/fabric.toml --node "$FABRIC_NODE_ID" \
+  --socket /run/fabric/node.sock --backend usb4
+HALO_USB4_SELINUX_LEVEL=$(docker inspect --format '{{.ProcessLabel}}' halo-usb4-fabric | cut -d: -f4-)
+export HALO_USB4_SELINUX_LEVEL
+docker exec halo-usb4-fabric /run/fabric/usb4-rdma-daemon monitor \
+  --socket /run/fabric/node.sock --links
+~~~
+
+Start the appliance once `fabric_ready` is true on all nodes. The launcher
+applies the local sidecar's MCS category to the appliance, which gets the
+socket directory read-only. SELinux enforcement and the daemon's device scope
+remain in place.

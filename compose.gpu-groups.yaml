@@ -1,0 +1,7 @@
+services:
+  head:
+    group_add:
+      - "${RENDER_GID:?Set the numeric host render-node group}"
+  worker:
+    group_add:
+      - "${RENDER_GID:?Set the numeric host render-node group}"

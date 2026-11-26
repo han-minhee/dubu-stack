@@ -1,0 +1,11 @@
+.git
+benchmarks
+tests
+docs
+receipts
+build
+.env
+**/*.key
+**/*.pem
+**/*.gguf
+**/__pycache__

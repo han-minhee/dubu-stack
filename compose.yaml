@@ -1,0 +1,66 @@
+x-runtime: &runtime
+  image: ${HALO_IMAGE:?Set HALO_IMAGE to the deployment digest or a local test image}
+  user: "${HALO_UID:-10001}:${HALO_GID:-10001}"
+  group_add:
+    - "${KFD_GID:?Set the numeric host KFD group}"
+  devices:
+    - /dev/kfd:/dev/kfd
+    - ${RENDER_DEVICE:-/dev/dri/renderD128}:${RENDER_DEVICE:-/dev/dri/renderD128}
+  ulimits:
+    memlock:
+      soft: -1
+      hard: -1
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  tmpfs:
+    - /run/halo:rw,nosuid,nodev,noexec,uid=${HALO_UID:-10001},gid=${HALO_GID:-10001},mode=0700
+    - /tmp:rw,nosuid,nodev,noexec,uid=${HALO_UID:-10001},gid=${HALO_GID:-10001},mode=0700
+  init: true
+  stop_grace_period: 20s
+  logging:
+    options:
+      max-size: 20m
+      max-file: "2"
+
+services:
+  head:
+    <<: *runtime
+    profiles: [head]
+    environment:
+      NODE_ROLE: head
+      HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-local}
+      RPC_PEERS: ${RPC_PEERS:-}
+      NODE_GIB_LIST: ${NODE_GIB_LIST:-}
+      HF_REPO: ${HF_REPO:-han-minhee/halo-models}
+      HF_REVISION: ${HF_REVISION:-}
+      HF_TOKEN_FILE: ${HF_TOKEN_FILE_IN_CONTAINER:-}
+      HALO_MANIFEST_FILE: ${HALO_MANIFEST_FILE:-}
+      HALO_ALLOW_CANDIDATE: ${HALO_ALLOW_CANDIDATE:-0}
+      HALO_GENERATION_MODEL: ${HALO_GENERATION_MODEL:-}
+      HALO_GENERATION_MODELS: ${HALO_GENERATION_MODELS:-}
+      HALO_OPTIONAL_EMBEDDINGS: ${HALO_OPTIONAL_EMBEDDINGS:-}
+      HALO_OFFLINE: ${HALO_OFFLINE:-0}
+      HALO_TLS: ${HALO_TLS:-1}
+      HALO_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
+      USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
+    ports:
+      - "${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
+    volumes:
+      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/halo:Z
+      - ${HALO_SECRETS_DIR:-./secrets}:/run/secrets:ro,Z
+
+  worker:
+    <<: *runtime
+    profiles: [worker]
+    network_mode: host
+    environment:
+      NODE_ROLE: worker
+      HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-usb4}
+      RPC_LISTEN_IP: ${RPC_LISTEN_IP:-127.0.0.1}
+      HALO_RPC_ALLOWED_PEER: ${HALO_RPC_ALLOWED_PEER:-127.0.0.1}
+      RPC_PORT: ${RPC_PORT:-50052}
+      HALO_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
+      USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
+    volumes:
+      - ${WORKER_CACHE_DIR:-./worker-cache}:/var/cache/halo:Z

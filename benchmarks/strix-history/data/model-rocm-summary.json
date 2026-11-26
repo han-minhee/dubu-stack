@@ -1,0 +1,436 @@
+[
+  {
+    "model": "qwen3.8-27b",
+    "revision": "8aa5f05d26b7205477066e1449e0af13f762a299",
+    "transport": "local",
+    "power": "Power cap unverified",
+    "joules_per_token": null,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          62
+        ],
+        "ttft_seconds": 0.6234417630039388,
+        "decode_tokens_s": 9.484919170866956,
+        "throughput_tokens_s": 9.13363492146253,
+        "completion_seconds": 14.01346120800008,
+        "p95_completion_seconds": 17.387886722994153,
+        "range": {
+          "ttft_seconds": [
+            0.6169920890024514,
+            0.7880544639992877
+          ],
+          "throughput_tokens_s": [
+            7.361230363328114,
+            9.142068068108923
+          ]
+        }
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          62
+        ],
+        "ttft_seconds": 1.409151733503677,
+        "decode_tokens_s": 7.254626026178692,
+        "throughput_tokens_s": 27.527509908570863,
+        "completion_seconds": 18.59652467900014,
+        "p95_completion_seconds": 19.727224345995637,
+        "range": {
+          "ttft_seconds": [
+            0.7468293829952017,
+            1.6513568640002632
+          ],
+          "throughput_tokens_s": [
+            25.951780382249677,
+            27.54160213817242
+          ]
+        }
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          733
+        ],
+        "ttft_seconds": 1.8266022729949327,
+        "decode_tokens_s": 9.460587209777797,
+        "throughput_tokens_s": 8.387164946036702,
+        "completion_seconds": 15.260151329006476,
+        "p95_completion_seconds": 16.200744960995507,
+        "range": {
+          "ttft_seconds": [
+            1.8069148329959717,
+            1.8356854260055115
+          ],
+          "throughput_tokens_s": [
+            7.90046724574941,
+            8.393827424618978
+          ]
+        }
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          733
+        ],
+        "ttft_seconds": 7.200328900500608,
+        "decode_tokens_s": 7.3268999620996675,
+        "throughput_tokens_s": 20.887205184426655,
+        "completion_seconds": 24.510773862497444,
+        "p95_completion_seconds": 24.557321874999616,
+        "range": {
+          "ttft_seconds": [
+            1.9543277330012643,
+            7.213034562002576
+          ],
+          "throughput_tokens_s": [
+            20.847865272672006,
+            20.898742404559986
+          ]
+        }
+      }
+    },
+    "run_spec": {
+      "profile": "sglang",
+      "id": "sglang-nf4",
+      "engine": "SGLang ROCm image sha256:bfd8e09e5b15b83a7a0c902539d9d47c2f29f13667a5aec7ab59874eae85d6e0",
+      "quantization": "NF4",
+      "settings": "8192 context, 4 slots, graphs and radix cache disabled, 0.42 static fraction, bitsandbytes loader, Triton attention"
+    }
+  },
+  {
+    "model": "qwen3.8-27b",
+    "revision": "4ca720788d1e01f1bff70c033e0d0028fd02e502",
+    "transport": "local",
+    "power": "120 W verified",
+    "joules_per_token": null,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          62
+        ],
+        "ttft_seconds": 0.34176438100257656,
+        "decode_tokens_s": 7.82286100404254,
+        "throughput_tokens_s": 7.7203804832181016,
+        "completion_seconds": 16.57831994699518,
+        "p95_completion_seconds": 17.439336596005887,
+        "range": {
+          "ttft_seconds": [
+            0.33852054700400913,
+            0.34369470000092406
+          ],
+          "throughput_tokens_s": [
+            7.339543262283005,
+            12.565333521591269
+          ]
+        }
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          62
+        ],
+        "ttft_seconds": 1.0236415859981207,
+        "decode_tokens_s": 7.731408875603448,
+        "throughput_tokens_s": 29.14301901948229,
+        "completion_seconds": 17.460562936001224,
+        "p95_completion_seconds": 19.86753869400127,
+        "range": {
+          "ttft_seconds": [
+            0.9111270860012155,
+            1.2342978140004561
+          ],
+          "throughput_tokens_s": [
+            25.7675454544851,
+            39.82222672302511
+          ]
+        }
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          733
+        ],
+        "ttft_seconds": 2.054453526994621,
+        "decode_tokens_s": 8.32606040265429,
+        "throughput_tokens_s": 7.395048674531619,
+        "completion_seconds": 17.307974818999355,
+        "p95_completion_seconds": 17.313832186999207,
+        "range": {
+          "ttft_seconds": [
+            2.0036368400033098,
+            2.05581808599527
+          ],
+          "throughput_tokens_s": [
+            7.392561073313399,
+            10.519610035504723
+          ]
+        }
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          733
+        ],
+        "ttft_seconds": 7.676574657998572,
+        "decode_tokens_s": 6.7456170183733075,
+        "throughput_tokens_s": 19.114860226289217,
+        "completion_seconds": 26.438886047999404,
+        "p95_completion_seconds": 29.419619690001127,
+        "range": {
+          "ttft_seconds": [
+            4.138793022997561,
+            8.978622927999822
+          ],
+          "throughput_tokens_s": [
+            17.402366715507206,
+            22.007888981839194
+          ]
+        }
+      }
+    },
+    "run_spec": {
+      "profile": "llama.cpp",
+      "id": "llama-hip",
+      "engine": "llama.cpp b12728 ea722948146befb23c9529c1ec7f59fb2f34911f, ROCm release 10.0, runtime image sha256:b402f922af80ffb2fa146f292521a076b1ce8263367521efa9ff4a4137b0b689",
+      "quantization": "UD-Q4_K_M",
+      "settings": "8192 total context, 2048 per slot, 4 slots, batch 512/256, F16 KV, no prompt cache, reasoning off"
+    }
+  },
+  {
+    "model": "inkling-2-mini",
+    "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "transport": "local",
+    "power": "120 W verified",
+    "joules_per_token": 4.090191163541666,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          62
+        ],
+        "ttft_seconds": 0.5462306770059513,
+        "decode_tokens_s": 28.311547589624247,
+        "throughput_tokens_s": 25.431609516084958,
+        "completion_seconds": 5.032452840008773,
+        "p95_completion_seconds": 5.03281731599418,
+        "range": {
+          "ttft_seconds": [
+            0.5435831350041553,
+            0.5468595839920454
+          ],
+          "throughput_tokens_s": [
+            25.42949609838932,
+            25.48898089830034
+          ]
+        },
+        "requests_with_answer": 0,
+        "answer_ttft_seconds": null
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          62
+        ],
+        "ttft_seconds": 1.3419150539994007,
+        "decode_tokens_s": 16.91119779462396,
+        "throughput_tokens_s": 57.51397823204584,
+        "completion_seconds": 8.89938677799364,
+        "p95_completion_seconds": 8.992854157011607,
+        "range": {
+          "ttft_seconds": [
+            1.2798292840016074,
+            1.3904425759974401
+          ],
+          "throughput_tokens_s": [
+            56.922886449652275,
+            58.230145662651665
+          ]
+        },
+        "requests_with_answer": 0,
+        "answer_ttft_seconds": null
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          880
+        ],
+        "ttft_seconds": 2.5452313590067206,
+        "decode_tokens_s": 27.445833063303922,
+        "throughput_tokens_s": 17.855529646900887,
+        "completion_seconds": 7.167753656001878,
+        "p95_completion_seconds": 7.210837377002463,
+        "range": {
+          "ttft_seconds": [
+            2.525081541010877,
+            2.583005017004325
+          ],
+          "throughput_tokens_s": [
+            17.74893292685145,
+            17.893504177575622
+          ]
+        },
+        "requests_with_answer": 0,
+        "answer_ttft_seconds": null
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          880
+        ],
+        "ttft_seconds": 9.870694527504384,
+        "decode_tokens_s": 14.26596639745828,
+        "throughput_tokens_s": 26.839699922295193,
+        "completion_seconds": 18.92036323850334,
+        "p95_completion_seconds": 19.293264683990856,
+        "range": {
+          "ttft_seconds": [
+            8.515269420997356,
+            10.731053552997764
+          ],
+          "throughput_tokens_s": [
+            26.534999921030717,
+            27.529669482823405
+          ]
+        },
+        "requests_with_answer": 0,
+        "answer_ttft_seconds": null
+      }
+    },
+    "run_spec": {
+      "profile": "llama.cpp-inkling",
+      "id": "inkling-uncapped",
+      "engine": "llama.cpp b12728 ea722948146befb23c9529c1ec7f59fb2f34911f, ROCm release 10.0, runtime image sha256:b402f922af80ffb2fa146f292521a076b1ce8263367521efa9ff4a4137b0b689",
+      "quantization": "UD-Q4_K_M",
+      "settings": "8192 total context, 4 slots, batch 512/256, F16 KV, no prompt cache, reasoning effort none, default reasoning budget",
+      "label": "Default reasoning budget"
+    }
+  },
+  {
+    "model": "inkling-2-mini",
+    "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "transport": "local",
+    "power": "120 W verified",
+    "joules_per_token": 4.188316855729167,
+    "cases": {
+      "short-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          62
+        ],
+        "ttft_seconds": 0.5505750680022174,
+        "decode_tokens_s": 28.383886679351242,
+        "throughput_tokens_s": 25.471863262077083,
+        "completion_seconds": 5.023914776989841,
+        "p95_completion_seconds": 5.028595031995792,
+        "range": {
+          "ttft_seconds": [
+            0.5458852459996706,
+            0.5517714779998641
+          ],
+          "throughput_tokens_s": [
+            25.450396213540245,
+            25.49139645450297
+          ]
+        },
+        "requests_with_answer": 3,
+        "answer_ttft_seconds": 1.8021437540010083
+      },
+      "short-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          62
+        ],
+        "ttft_seconds": 1.3092630134997307,
+        "decode_tokens_s": 17.38829540190681,
+        "throughput_tokens_s": 59.19113561268964,
+        "completion_seconds": 8.637106494497857,
+        "p95_completion_seconds": 8.758848319994286,
+        "range": {
+          "ttft_seconds": [
+            1.286780591995921,
+            1.3702787329966668
+          ],
+          "throughput_tokens_s": [
+            58.44631329317162,
+            59.33730841623548
+          ]
+        },
+        "requests_with_answer": 12,
+        "answer_ttft_seconds": 3.3137444494932424
+      },
+      "long-c1": {
+        "batches": 3,
+        "requests": 3,
+        "prompt_tokens": [
+          880
+        ],
+        "ttft_seconds": 2.5984808529901784,
+        "decode_tokens_s": 27.48102776433155,
+        "throughput_tokens_s": 17.726715110740063,
+        "completion_seconds": 7.219869706997997,
+        "p95_completion_seconds": 7.225182814989239,
+        "range": {
+          "ttft_seconds": [
+            2.5795345879887464,
+            2.6025374599994393
+          ],
+          "throughput_tokens_s": [
+            17.713649267350856,
+            17.773037854249463
+          ]
+        },
+        "requests_with_answer": 3,
+        "answer_ttft_seconds": 3.8911368970002513
+      },
+      "long-c4": {
+        "batches": 3,
+        "requests": 12,
+        "prompt_tokens": [
+          880
+        ],
+        "ttft_seconds": 10.191740156493324,
+        "decode_tokens_s": 14.174420622505014,
+        "throughput_tokens_s": 26.357096322887156,
+        "completion_seconds": 19.177099615997577,
+        "p95_completion_seconds": 19.42591384399566,
+        "range": {
+          "ttft_seconds": [
+            7.808050560997799,
+            10.863673298008507
+          ],
+          "throughput_tokens_s": [
+            26.353459947238733,
+            26.85511287792516
+          ]
+        },
+        "requests_with_answer": 12,
+        "answer_ttft_seconds": 12.996465658994566
+      }
+    },
+    "run_spec": {
+      "profile": "llama.cpp-inkling",
+      "id": "inkling-budget32",
+      "engine": "llama.cpp b12728 ea722948146befb23c9529c1ec7f59fb2f34911f, ROCm release 10.0, runtime image sha256:b402f922af80ffb2fa146f292521a076b1ce8263367521efa9ff4a4137b0b689",
+      "quantization": "UD-Q4_K_M",
+      "settings": "8192 total context, 4 slots, batch 512/256, F16 KV, no prompt cache, reasoning effort none, 32-token reasoning budget",
+      "label": "32-token reasoning budget"
+    }
+  }
+]

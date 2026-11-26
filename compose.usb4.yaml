@@ -1,0 +1,7 @@
+services:
+  head:
+    volumes:
+      - ${USB4_SOCKET_DIR:?Set the verified host daemon directory}:/run/usb4-rdma:ro,z
+  worker:
+    volumes:
+      - ${USB4_SOCKET_DIR:?Set the verified host daemon directory}:/run/usb4-rdma:ro,z
