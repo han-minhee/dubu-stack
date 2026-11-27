@@ -143,8 +143,12 @@ bash bin/optimize_model.sh "$REFERENCE" "$JOB/pipeline" "$MODEL" \
 ```
 
 The optimizer checks the publisher identity and shard lengths while planning.
-At execution it also matches exact shard hashes before starting native
-calibration, using the existing input checksum pass.
+For the locked MiniMax M3.1 Flash and Qwen3.8 Flash Next conversions, it
+also checks GGUF header geometry. This covers the MiniMax NVFP4 expert
+roster and present F32 scale vectors, and the Flash Next BF16 lookup
+table and PLE bucket bounds. The header checks do not read weight values.
+At execution the optimizer also matches exact shard hashes before
+starting native calibration, using the existing input checksum pass.
 
 ## Automated tier quantization
 
