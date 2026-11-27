@@ -251,6 +251,20 @@ class CatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             validate(manifest, 1, allow_candidate=True)
 
+    def test_upstream_source_path_requires_an_immutable_lock(self):
+        manifest = candidate()
+        item = manifest["models"][0]["files"][0]
+        item.clear()
+        item.update(path="weights/example.gguf", bytes=1, sha256="a" * 64, source_path="upstream/blob.gguf_file")
+        with self.assertRaisesRegex(ValueError, "source_path requires"):
+            validate(manifest, 1, allow_candidate=True)
+        item.update(repo="organization/weights", revision="d" * 40)
+        validate(manifest, 1, allow_candidate=True)
+        for path in ("../blob.gguf_file", "/blob.gguf_file", "upstream/blob.bin"):
+            item["source_path"] = path
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "artifact path"):
+                validate(manifest, 1, allow_candidate=True)
+
     def test_header_bounds_and_alignment(self):
         raw = tensor_file()
         parsed = GGUF(io.BytesIO(raw), len(raw))
@@ -418,6 +432,16 @@ class CatalogDownloadTest(unittest.TestCase):
             self.check_complete(self.fetch())
         self.assertEqual([call.kwargs["offset"] for call in remote.call_args_list], [0, self.offset])
         self.assertEqual(remote.call_args.args, (self.repo, self.revision, self.path, self.token))
+
+    def test_upstream_source_path_keeps_local_gguf_name(self):
+        source_path = "upstream/blob.gguf_file"
+        item = self.manifest["models"][0]["files"][0]
+        item.update(repo="publisher/weights", revision="e" * 40, source_path=source_path)
+        self.partial.write_bytes(self.data[:self.offset])
+        response = self.response(206, self.data[self.offset:], **{"Content-Range": self.content_range()})
+        with patch("catalog.remote_file", return_value=response) as remote:
+            self.check_complete(self.fetch())
+        remote.assert_called_once_with(item["repo"], item["revision"], source_path, self.token, offset=self.offset)
 
     def test_full_response_restarts_without_appending_to_partial(self):
         self.partial.write_bytes(b"x" * self.offset)
