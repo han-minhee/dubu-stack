@@ -1087,5 +1087,23 @@ payload counting are still required. The physical duplex numbers
 above include the responder's CRC time. The new CLI passed 12 cells
 each in one-link and bonded Linux emulation, plus 12 each with an older
 client and an older responder. The rebuilt RPC library has the same
-SHA-256 as the previous build. Physical goodput with the new timer is
-still pending.
+SHA-256 as the previous build.
+
+The physical `bcb6478` CLI completed all 12 cells on one cable and on
+the bond. Both peers used the same verified binary. The profile used
+one stream per cable and 64 MiB per size and direction. Every duplex
+cell reported `transfer_completion`, passed CRC verification and
+matched the peer payload counts.
+
+| Physical topology | 16 MiB write (Gbit/s) | 16 MiB read (Gbit/s) | 16 MiB full duplex, aggregate (Gbit/s) |
+| --- | ---: | ---: | ---: |
+| Cable 0 | 9.64 | 8.14 | 8.60 |
+| Two-cable bond | 20.64 | 16.32 | 11.77 |
+
+Both single-cable daemons exited zero. The bonded worker exited 1
+during cleanup with a closed-link report while local stop was
+requested. The strict zero-exit check failed for that run. Both runs
+verified that the scoped owners and listeners were gone and the
+incumbent API returned authenticated HTTP 200. The 12-cell bonded
+bandwidth report SHA-256 is
+`90473026047637505ad60783af4368e93252017abfeb301f014b1947b031d4a4`.
