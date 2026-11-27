@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate a materialized catalog and optionally publish it in one HF commit."""
+"""Validate model tiers and publish weights to dedicated Hugging Face repositories."""
 import argparse
 import json
 from pathlib import Path, PurePosixPath
@@ -8,13 +8,15 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "appliance"), str(ROOT / "catalog")]
-from catalog import GIB, MODEL_ID, inspect_model, require, resident_model_bytes, validate  # noqa: E402
+from catalog import GIB, MODEL_ID, REVISION, SHARD, inspect_model, require, resident_model_bytes, validate  # noqa: E402
 from checkpoint import stat_identity, verify_file  # noqa: E402
 
 
 TIER_GIB = {1: 110, 2: 220, 4: 440}
 MODEL_DOCUMENTS = ("LICENSE", "README.md", "NOTICE")
 MAX_DOCUMENT_BYTES = 1024 * 1024
+HUB_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
+MODEL_MARKER = "halo-model.json"
 
 
 def load_variants(arguments):
@@ -72,9 +74,118 @@ def load_model_docs(arguments):
                 raw = stream.read(MAX_DOCUMENT_BYTES + 1)
             require(len(raw) <= MAX_DOCUMENT_BYTES and raw.strip(), f"{model}: invalid {name} size")
             require("\x00" not in raw.decode("utf-8"), f"{model}: {name} must be UTF-8 text")
-            files[f"notices/{model}/{name}"] = raw
+            files[name] = raw
         documents[model] = files
     return documents
+
+
+def model_destinations(arguments, catalog_repo, local_models, documents):
+    destinations = {}
+    reserved = {catalog_repo.casefold(), "han-minhee/halo-models", "han-minhee/halo-catalog"}
+    for argument in arguments:
+        model, separator, repo = argument.partition("=")
+        require(separator and MODEL_ID.fullmatch(model) and HUB_REPO.fullmatch(repo) and repo.endswith("-halo")
+                and "--" not in repo and ".." not in repo,
+                "use --model-repo MODEL=OWNER/Model-Name-halo")
+        require(model not in destinations and repo.casefold() not in reserved,
+                "each model needs a distinct repository separate from the catalog")
+        destinations[model] = repo
+        reserved.add(repo.casefold())
+    require(destinations.keys() == local_models,
+            "supply --model-repo for each model with local weights")
+    require(local_models <= documents.keys(), "supply --model-docs for each uploaded model")
+    return destinations
+
+
+def matches_weight(entry, file, sha):
+    return entry is not None and entry.size == file.stat().st_size and entry.lfs and entry.lfs.sha256 == sha
+
+
+def release_filename(repo, model, nodes, filename):
+    title = repo.split("/", 1)[1]
+    shard = SHARD.fullmatch(filename)
+    stem = shard[1] if shard else filename.removesuffix(".gguf")
+    prefixes = sorted({title, title.removesuffix("-halo"), model}, key=len, reverse=True)
+    for prefix in prefixes:
+        lower = stem.casefold()
+        if lower == prefix.casefold() or lower.startswith(prefix.casefold() + "-"):
+            stem = stem[len(prefix):].lstrip("-")
+            break
+    tier = f"{nodes}node"
+    if stem.casefold() == tier or stem.casefold().startswith(tier + "-"):
+        stem = stem[len(tier):].lstrip("-")
+    detail = f"-{stem}" if stem else ""
+    index = f"-{shard[2]}-of-{shard[3]}" if shard else ""
+    return f"{title}-{tier}{detail}{index}.gguf"
+
+
+def commit_files(api, repo, before, documents, weights, snapshots, token, *, kind, target=None):
+    from huggingface_hub import CommitOperationAdd, hf_hub_download
+
+    operations = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=raw)
+                  for name, raw in documents.items()]
+    operations.extend(CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(file))
+                      for name, (file, _) in weights.items())
+    verify_snapshots(snapshots)
+    result = api.create_commit(repo, operations=operations, parent_commit=before.sha,
+                               commit_message=f"Publish verified Halo {kind}", repo_type="model", **(target or {}))
+    try:
+        require(REVISION.fullmatch(result.oid), f"{kind} commit is missing an immutable revision")
+        info = api.model_info(repo, revision=result.oid, files_metadata=True)
+        require(info.private and info.sha == result.oid, f"{kind} privacy or revision readback failed")
+        for name, raw in documents.items():
+            path = hf_hub_download(repo, name, revision=result.oid, token=token)
+            label = "manifest" if kind == "catalog" else "model document"
+            require(Path(path).read_bytes() == raw, f"{label} readback mismatch for {name}")
+        entries = {entry.rfilename: entry for entry in info.siblings}
+        for name, (file, sha) in weights.items():
+            require(matches_weight(entries.get(name), file, sha), f"weight hash readback mismatch for {name}")
+        verify_snapshots(snapshots)
+    except Exception as exc:
+        raise ValueError(f"Hub created {kind} commit {result.oid} in {repo} before readback failed: {exc}") from exc
+    return result.oid
+
+
+def model_parent(api, model, repo, token):
+    from huggingface_hub import hf_hub_download
+
+    api.create_repo(repo, repo_type="model", private=True, exist_ok=True)
+    before = api.model_info(repo, files_metadata=True)
+    require(before.private and REVISION.fullmatch(before.sha), f"{repo}: expected a pinned private model repository")
+    entries = {entry.rfilename: entry for entry in before.siblings}
+    marker = (json.dumps({"schema": 1, "model": model}, indent=2) + "\n").encode()
+    if MODEL_MARKER in entries:
+        file = hf_hub_download(repo, MODEL_MARKER, revision=before.sha, token=token)
+        require(Path(file).read_bytes() == marker, f"{repo}: repository belongs to a different model")
+    else:
+        require(entries.keys() <= {".gitattributes"},
+                f"{repo}: use an empty model repository or reference its existing weights by commit")
+    return before, entries, marker
+
+
+def publish_model(api, repo, parent, documents, weights, snapshots, token):
+    from huggingface_hub import hf_hub_download
+
+    before, entries, marker = parent
+    checksums = "".join(f"{sha}  {name}\n" for name, (_, sha) in sorted(weights.items()))
+    documents = {**documents, MODEL_MARKER: marker, "SHA256SUMS": checksums.encode()}
+    if all(matches_weight(entries.get(name), file, sha) for name, (file, sha) in weights.items()) and all(
+            name in entries and Path(hf_hub_download(repo, name, revision=before.sha, token=token)).read_bytes() == raw
+            for name, raw in documents.items()):
+        verify_snapshots(snapshots)
+        return before.sha
+    return commit_files(api, repo, before, documents, weights, snapshots, token, kind="model")
+
+
+def manifest_bytes(manifests):
+    return {name: (json.dumps(manifest, indent=2) + "\n").encode() for name, manifest in manifests.items()}
+
+
+def write_output(root, files):
+    for relative, raw in files.items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
 
 
 def main():
@@ -86,8 +197,10 @@ def main():
     parser.add_argument("--variant", action="append", default=[], metavar="MODEL=MANIFEST",
                         help="add or replace a tier profile using a pipeline manifest beside its weights")
     parser.add_argument("--model-docs", action="append", default=[], metavar="MODEL=DIRECTORY",
-                        help="include a local weight's LICENSE, README.md, and optional NOTICE")
-    parser.add_argument("--repo", help="optional private Hugging Face model catalog")
+                        help="supply the model card, LICENSE, and optional NOTICE for a local model")
+    parser.add_argument("--model-repo", action="append", default=[], metavar="MODEL=OWNER/NAME-halo",
+                        help="publish a local model's GGUF variants in its own private repository")
+    parser.add_argument("--repo", help="private Hugging Face catalog repository for the tier manifests")
     parser.add_argument("--revision", help="existing branch to publish to, defaulting to the Hub default branch")
     parser.add_argument("--expected-parent", metavar="SHA", help="require this exact parent before uploading")
     parser.add_argument("--token-file", type=Path)
@@ -95,15 +208,17 @@ def main():
                         help="explicitly confirm permission for any locally uploaded weights")
     options = parser.parse_args()
 
-    require(options.repo or (options.revision is None and options.expected_parent is None),
-            "--revision and --expected-parent require --repo")
-    require(options.expected_parent is None or re.fullmatch(r"[0-9a-f]{40}", options.expected_parent),
+    require(options.repo or (options.revision is None and options.expected_parent is None and not options.model_repo),
+            "--revision, --expected-parent, and --model-repo require --repo")
+    require(options.expected_parent is None or REVISION.fullmatch(options.expected_parent),
             "--expected-parent requires a full commit SHA")
+    require(not options.repo or options.repo.casefold() != "han-minhee/halo-models",
+            "halo-models is retired; use a manifest-only catalog such as han-minhee/halo-catalog")
     variants = load_variants(options.variant)
     documents = load_model_docs(options.model_docs)
-    output = {}
-    weights = {}
+    manifests = {}
     local_models = set()
+    references = []
     verified = {}
     snapshots = {}
     for nodes, budget in TIER_GIB.items():
@@ -124,8 +239,7 @@ def main():
                 require(previous == record["stat"], f"{filename.name}: file changed during catalog validation")
                 if "repo" not in item:
                     local_models.add(model["id"])
-                    pinned = weights.setdefault(item["path"], (filename, item["sha256"]))
-                    require(pinned[1] == item["sha256"], f"catalog path collision for {item['path']}")
+                    references.append((model["id"], nodes, item, filename))
             calculated = inspect_model(model, root, verify_hash=False)
             require(model.get("kv_bytes") in (None, calculated), f"{model['id']}: locked KV size mismatch")
             model["kv_bytes"] = calculated
@@ -144,22 +258,30 @@ def main():
             reserve = head_reserve if head_local else sum(manifest["reserve_gib"]) * GIB
             require(allocated + default_embedding_bytes + reserve <= limit * GIB,
                     f"{model['id']}: model and node reserves exceed {limit} GiB")
-        output[relative] = (json.dumps(manifest, indent=2) + "\n").encode()
+        manifests[relative] = manifest
 
-    for model, files in documents.items():
-        require(model in local_models, f"{model}: model documents require a catalog-owned weight in the tiers")
-        output.update(files)
+    for model in documents:
+        require(model in local_models, f"{model}: model documents require a local weight in the tiers")
     verify_snapshots(snapshots)
-    for relative, raw in output.items():
-        target = options.output / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(raw)
     if not options.repo:
+        local_documents = {f"notices/{model}/{name}": raw for model, files in documents.items()
+                           for name, raw in files.items()}
+        write_output(options.output, manifest_bytes(manifests) | local_documents)
         return
     require(options.token_file is not None, "private catalog publishing requires --token-file")
-    require(not weights or options.redistribution_approved,
+    require(not local_models or options.redistribution_approved,
             "confirm redistribution terms before uploading weights")
-    from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
+    destinations = model_destinations(options.model_repo, options.repo, local_models, documents)
+    weights = {model: {} for model in destinations}
+    for model, nodes, item, file in references:
+        name = release_filename(destinations[model], model, nodes, file.name)
+        pinned = weights[model].setdefault(name.casefold(), (name, file, item["sha256"]))
+        require(pinned[0] == name and pinned[2] == item["sha256"],
+                f"{model}: colliding GGUF filenames in the release: {name}")
+        item.update(path=name, repo=destinations[model], revision="0" * 40)
+    for manifest in manifests.values():
+        validate(manifest, manifest["nodes"], allow_candidate=True)
+    from huggingface_hub import HfApi
 
     token = options.token_file.read_text().strip()
     require(token, "Hugging Face token file is empty")
@@ -168,31 +290,19 @@ def main():
     if not target and options.expected_parent is None:
         api.create_repo(options.repo, repo_type="model", private=True, exist_ok=True)
     before = api.model_info(options.repo, **target)
-    require(before.private, "Hugging Face catalog must be private")
+    require(before.private and REVISION.fullmatch(before.sha), "expected a pinned private Hugging Face catalog")
     require(options.expected_parent is None or before.sha == options.expected_parent,
             f"catalog parent changed to {before.sha}")
-    operations = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=raw)
-                  for name, raw in output.items()]
-    operations.extend(CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(local))
-                      for name, (local, _) in weights.items())
-    verify_snapshots(snapshots)
-    result = api.create_commit(options.repo, operations=operations, parent_commit=before.sha,
-                               commit_message="Publish verified Halo model tiers", repo_type="model", **target)
-    try:
-        info = api.model_info(options.repo, revision=result.oid, files_metadata=True)
-        require(info.private and info.sha == result.oid, "catalog privacy or revision readback failed")
-        for name, raw in output.items():
-            path = hf_hub_download(options.repo, name, revision=result.oid, token=token)
-            kind = "manifest" if name.startswith("configs/") else "model document"
-            require(Path(path).read_bytes() == raw, f"{kind} readback mismatch for {name}")
-        entries = {entry.rfilename: entry for entry in info.siblings}
-        for name, (local, sha) in weights.items():
-            entry = entries.get(name)
-            require(entry and entry.size == local.stat().st_size and entry.lfs and entry.lfs.sha256 == sha,
-                    f"weight hash readback mismatch for {name}")
-    except Exception as exc:
-        raise ValueError(f"Hub created catalog commit {result.oid} before readback failed: {exc}") from exc
-    print(result.oid)
+    parents = {model: model_parent(api, model, repo, token) for model, repo in destinations.items()}
+    revisions = {model: publish_model(api, repo, parents[model], documents[model],
+                                     {name: (file, sha) for name, file, sha in weights[model].values()}, snapshots, token)
+                 for model, repo in destinations.items()}
+    for model, _, item, _ in references:
+        item["revision"] = revisions[model]
+    output = manifest_bytes(manifests)
+    revision = commit_files(api, options.repo, before, output, {}, snapshots, token, kind="catalog", target=target)
+    write_output(options.output, output)
+    print(revision)
 
 
 if __name__ == "__main__":

@@ -356,7 +356,8 @@ def main():
                     continue
                 directory = root / variant["id"]
                 try:
-                    files = quantize(first, directory, variant["id"], selection["recipe"],
+                    basename = f"{variant['id']}-{selection['recipe']}"
+                    files = quantize(first, directory, basename, selection["recipe"],
                                      variant["available_weight_bytes"], corpus, args.lazy_table,
                                      args.allow_requantize, target_gib=args.target_gib, rules=rules,
                                      shared_matrix_dir=shared_matrix_dir, conversion=conversion)
