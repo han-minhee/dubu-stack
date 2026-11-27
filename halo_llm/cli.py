@@ -63,6 +63,8 @@ def catalog_commands(parser):
     group = parser.add_subparsers(required=True)
     assemble = command(group, "assemble", "Assemble catalog profiles from staged model publication receipts.", hub.assemble)
     assemble.add_argument("--publication", type=Path, action="append", required=True)
+    assemble.add_argument("--embedding-catalog", type=Path, required=True,
+                          help="catalog directory with owned embedding pins under configs/")
     assemble.add_argument("--default", default="gemma-4-31b", help="default generation recipe ID")
     assemble.add_argument("--output", type=Path, required=True)
     assemble.add_argument("--token-file", type=Path, required=True)

@@ -385,6 +385,19 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(four["repo"], "example/Other-halo")
         self.assertEqual(four["path"], "Other-halo-4node-tiny.gguf")
 
+    def test_foreign_weight_lock_allowed_locally_but_rejected_before_hub(self):
+        reference = {**self.lock, "repo": "upstream/Tiny", "revision": "c" * 40}
+        self.write_tier(4, {**self.profile, "files": [reference]})
+        self.publish(online=False)
+        with self.assertRaisesRegex(ValueError, "repository owned by example"):
+            self.publish()
+        self.hub.HfApi.assert_not_called()
+
+    def test_rejects_foreign_model_upload_destination_before_hub(self):
+        with self.assertRaisesRegex(ValueError, "repository owned by example"):
+            self.publish(options=("--model-repo", "tiny=upstream/Tiny-halo"))
+        self.hub.HfApi.assert_not_called()
+
     def test_checks_ownership_of_every_model_before_uploading_weights(self):
         variant, _ = self.variant("zeta", 4)
         existing = "example/Zeta-halo"

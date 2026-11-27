@@ -116,8 +116,11 @@ The Hub staging commands are safe to retry with identical files. A new
 public release requires privately staged destinations for its final
 revisions.
 
-Assemble the catalog from approved model publication receipts. Pass one
-`--publication` argument per model, using the receipts produced above.
+Assemble the catalog from approved model publication receipts and the
+embedding profiles from a pinned catalog. Pass one `--publication` argument
+per generation model. Set `EMBEDDING_CATALOG` to the local directory
+containing the three tier manifests under `configs/`. The embedding GGUF
+locks must point to dedicated `han-minhee` Hub repositories.
 The files in `$WORK/catalog/configs` are the exact private draft to deploy
 for final qualification. Their serving status permits the normal startup
 path. The release verifier is the promotion gate.
@@ -125,6 +128,7 @@ path. The release verifier is the promotion gate.
 ~~~sh
 halo-llm catalog assemble --publication "$WORK/gemma-hub.json" \
   --publication "$WORK/inkling-hub.json" --publication "$WORK/qwen27b-hub.json" \
+  --embedding-catalog "$EMBEDDING_CATALOG" \
   --output "$WORK/catalog" --token-file "$HF_TOKEN_FILE"
 halo-llm catalog materialize "$WORK/catalog" --models "$WORK/materialized" \
   --token-file "$HF_TOKEN_FILE"

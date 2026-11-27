@@ -17,6 +17,14 @@ MODEL_DOCUMENTS = ("LICENSE", "README.md", "NOTICE")
 MAX_DOCUMENT_BYTES = 1024 * 1024
 HUB_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 MODEL_MARKER = "halo-model.json"
+RETIRED_REPO = "han-minhee/halo-models"
+
+
+def require_owned_weight_repo(repo, catalog_repo):
+    owner = catalog_repo.partition("/")[0].casefold()
+    require(repo.partition("/")[0].casefold() == owner
+            and repo.casefold() not in {catalog_repo.casefold(), "han-minhee/halo-catalog", RETIRED_REPO},
+            f"{repo}: weights must use a dedicated repository owned by {owner}")
 
 
 def load_variants(arguments):
@@ -81,12 +89,13 @@ def load_model_docs(arguments):
 
 def model_destinations(arguments, catalog_repo, local_models, documents):
     destinations = {}
-    reserved = {catalog_repo.casefold(), "han-minhee/halo-models", "han-minhee/halo-catalog"}
+    reserved = set()
     for argument in arguments:
         model, separator, repo = argument.partition("=")
         require(separator and MODEL_ID.fullmatch(model) and HUB_REPO.fullmatch(repo) and repo.endswith("-halo")
                 and "--" not in repo and ".." not in repo,
                 "use --model-repo MODEL=OWNER/Model-Name-halo")
+        require_owned_weight_repo(repo, catalog_repo)
         require(model not in destinations and repo.casefold() not in reserved,
                 "each model needs a distinct repository separate from the catalog")
         destinations[model] = repo
@@ -239,7 +248,7 @@ def main():
             "--revision, --expected-parent, and --model-repo require --repo")
     require(options.expected_parent is None or REVISION.fullmatch(options.expected_parent),
             "--expected-parent requires a full commit SHA")
-    require(not options.repo or options.repo.casefold() != "han-minhee/halo-models",
+    require(not options.repo or options.repo.casefold() != RETIRED_REPO,
             "halo-models is retired; use a manifest-only catalog such as han-minhee/halo-catalog")
     variants = load_variants(options.variant)
     documents = load_model_docs(options.model_docs)
@@ -258,6 +267,8 @@ def main():
             variant = variants[nodes].get(model["id"])
             root = variant[1] if variant else options.models / model["id"]
             for item in model["files"]:
+                if options.repo and "repo" in item:
+                    require_owned_weight_repo(item["repo"], options.repo)
                 filename = root / PurePosixPath(item["path"]).name
                 identity = stat_identity(filename.stat())
                 record = verify_file(filename, item, verified.get(tuple(identity)))
