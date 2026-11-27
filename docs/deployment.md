@@ -86,7 +86,7 @@ Qualify the link actually used. Verify MTU, zero packet loss, and target
 round-trip time below 0.6 ms for bootstrap and explicit TCP runs. Direct mode
 also needs matching daemon versions and topology, fabric readiness on all
 nodes, and evidence of physical USB4STREAM transfers. Use the pinned
-[usb4-rdma setup guide](https://github.com/han-minhee/usb4-rdma/blob/436acdb19c67600585b74ef963fef4b035a00f85/docs/QUICKSTART.md).
+[usb4-rdma setup guide](https://github.com/han-minhee/usb4-rdma/blob/bcb647823123b18133c509c7099b0e9bf1846679/docs/QUICKSTART.md).
 Use provisioned endpoints dedicated to the task or an operator-approved
 existing fabric session. Configure the endpoints on the host.
 Use the pinned `usb4-rdma-ctl` and the same Halo appliance revision on
