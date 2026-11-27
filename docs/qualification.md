@@ -1284,6 +1284,14 @@ The 304,810,496-byte archive SHA-256 is
 It passed all four gateway smoke modes and verified the same 29 native
 binary and library paths as the sealed headless backend. The build
 recorded 24 host swap-ins, zero swap-outs, and zero OOM kills.
+Both GPU hosts verified the image by OCI index. test host 6 retained its
+incumbent appliance and authenticated API health throughout the import.
+
+On test host 6, the packaged verifier checked the 18,962,884,032-byte Gemma
+and embedding cache in 11.24 s. Both files retained their original
+resident page counts, and the container's file-cache charge stayed at
+176,128 bytes. The host recorded zero swap-ins, swap-outs, and OOM
+kills during the device-free check.
 
 The private Hugging Face catalog added Inkling as a head-local choice
 for 1, 2, and 4 nodes. All three published manifest checksums matched the
