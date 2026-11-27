@@ -23,7 +23,7 @@ fail() {
 [[ $version =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
     fail 'the destination must be a semantic version tag'
 python3 "$root/bin/verify_release.py" "$receipt" --image-digest "$image_digest" \
-    --source-commit "$source_commit" --catalog-revision "$catalog_revision"
+    --source-commit "$source_commit" --catalog-revision "$catalog_revision" --require-native-placement
 
 private_package() {
     [[ $(gh api --hostname github.com users/han-minhee/packages/container/halo-llm --jq .visibility) == private ]] ||

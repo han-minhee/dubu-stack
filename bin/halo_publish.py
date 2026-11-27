@@ -5,8 +5,10 @@ import json
 from pathlib import Path, PurePosixPath
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "appliance"), str(ROOT / "catalog")]
 from catalog import GIB, MODEL_ID, inspect_model, require, resident_model_bytes, validate  # noqa: E402
+from checkpoint import stat_identity, verify_file  # noqa: E402
 
 
 TIER_GIB = {1: 110, 2: 220, 4: 440}
@@ -44,6 +46,11 @@ def assemble(manifest, variants):
                      "models": list(models.values())}, manifest["nodes"], allow_candidate=True)
 
 
+def verify_snapshots(snapshots):
+    for file, identity in snapshots.items():
+        require(stat_identity(file.stat()) == identity, f"{file.name}: file changed during catalog validation")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--configs", type=Path, default=Path("configs"))
@@ -61,6 +68,8 @@ def main():
     variants = load_variants(options.variant)
     output = {}
     weights = {}
+    verified = {}
+    snapshots = {}
     for nodes, budget in TIER_GIB.items():
         relative = f"configs/{nodes}-node.json"
         manifest = validate(json.loads((options.configs / f"{nodes}-node.json").read_text()), nodes, allow_candidate=True)
@@ -70,7 +79,17 @@ def main():
         for model in manifest["models"]:
             variant = variants[nodes].get(model["id"])
             root = variant[1] if variant else options.models / model["id"]
-            calculated = inspect_model(model, root)
+            for item in model["files"]:
+                filename = root / PurePosixPath(item["path"]).name
+                identity = stat_identity(filename.stat())
+                record = verify_file(filename, item, verified.get(tuple(identity)))
+                verified[tuple(record["stat"])] = record
+                previous = snapshots.setdefault(filename, record["stat"])
+                require(previous == record["stat"], f"{filename.name}: file changed during catalog validation")
+                if "repo" not in item:
+                    pinned = weights.setdefault(item["path"], (filename, item["sha256"]))
+                    require(pinned[1] == item["sha256"], f"catalog path collision for {item['path']}")
+            calculated = inspect_model(model, root, verify_hash=False)
             require(model.get("kv_bytes") in (None, calculated), f"{model['id']}: locked KV size mismatch")
             model["kv_bytes"] = calculated
             allocated = calculated + resident_model_bytes(model)
@@ -78,12 +97,6 @@ def main():
                 generation_sizes.append((model, allocated))
             elif not model.get("optional"):
                 default_embedding_bytes += allocated
-            for item in model["files"]:
-                if "repo" in item:
-                    continue
-                filename = root / PurePosixPath(item["path"]).name
-                old = weights.setdefault(item["path"], (filename, item["sha256"]))
-                require(old[1] == item["sha256"], f"catalog path collision for {item['path']}")
         head_budget = budget // nodes
         head_reserve = manifest["reserve_gib"][0] * GIB
         require(default_embedding_bytes + head_reserve <= head_budget * GIB,
@@ -96,6 +109,7 @@ def main():
                     f"{model['id']}: model and node reserves exceed {limit} GiB")
         output[relative] = (json.dumps(manifest, indent=2) + "\n").encode()
 
+    verify_snapshots(snapshots)
     for relative, raw in output.items():
         target = options.output / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -116,6 +130,7 @@ def main():
                   for name, raw in output.items()]
     operations.extend(CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(local))
                       for name, (local, _) in weights.items())
+    verify_snapshots(snapshots)
     result = api.create_commit(options.repo, operations=operations, parent_commit=before.sha,
                                commit_message="Publish verified Halo model tiers", repo_type="model")
     info = api.model_info(options.repo, revision=result.oid, files_metadata=True)

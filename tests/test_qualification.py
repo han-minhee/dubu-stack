@@ -229,6 +229,63 @@ class QualificationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate node snapshot"):
             self.collect()
 
+    def add_placement_logs(self):
+        scoped = self.data["catalog_manifest"]["generation_models"]
+        logs = {}
+        for model in scoped:
+            artifact = f"/run/halo/models/chat/{model}/{model}.gguf"
+            path = self.root / f"{model}.log"
+            path.write_text(
+                f"[Info] (Process) 0.00.022.512 I srv load_model: loading model '{artifact}'\n"
+                "llama_prepare_model_devices: using device ROCm0 (AMD Radeon 8060S) - 97842 MiB free\n"
+                "llama_prepare_model_devices: using device RPC0 (127.0.0.1:50062) - 99240 MiB free\n"
+                "load_tensors: offloaded 61/61 layers to GPU\n"
+                "load_tensors: ROCm0 model buffer size = 8741.85 MiB\n"
+                "load_tensors: ROCm_Host model buffer size = 756.00 MiB\n"
+                "load_tensors: RPC0[127.0.0.1:50062] model buffer size = 8718.00 MiB\n"
+                "srv load_model: loading model '/run/halo/models/embeddings/qwen/embedding.gguf'\n"
+                "load_tensors: offloaded 3/29 layers to GPU\n"
+            )
+            logs[model] = path.name
+        self.data["catalog_matrix"]["placement_logs"] = logs
+
+    def test_catalog_matrix_pins_full_native_placement_for_each_profile(self):
+        _, _, expected = self.bind_matrix()
+        with self.assertRaisesRegex(ValueError, "native placement evidence is required"):
+            verify(self.collect(), expected, require_native_placement=True)
+        self.add_placement_logs()
+        receipt = self.collect()
+        placements = receipt["catalog_matrix"]["native_placement"]
+        raw = (self.root / "gemma-4-31b.log").read_bytes()
+        self.assertEqual(placements["gemma-4-31b"], {
+            "sha256": hashlib.sha256(raw).hexdigest(), "placement": "pooled", "offloaded_layers": 61,
+            "weight_mib": {"ROCm0": 8741.85, "RPC0": 8718.0},
+        })
+        verify(receipt, expected, require_native_placement=True)
+        placements["gemma-4-31b"]["weight_mib"].pop("RPC0")
+        with self.assertRaisesRegex(ValueError, "invalid native placement evidence"):
+            verify(receipt, expected, require_native_placement=True)
+
+    def test_native_placement_rejects_wrong_weight_missing_gpu_or_cpu_fallback(self):
+        self.bind_matrix()
+        self.add_placement_logs()
+        path = self.root / "gemma-4-31b.log"
+        valid = path.read_text()
+        for old, new, message in (
+            ("gemma-4-31b.gguf", "another.gguf", "must load the catalog artifact"),
+            ("offloaded 61/61", "offloaded 35/61", "must offload every eligible layer"),
+            ("offloaded 61/61", "assigned to device CPU\nload_tensors: offloaded 61/61", "CPU fallback"),
+            ("offloaded 61/61", "fallback to CPU\nload_tensors: offloaded 61/61", "CPU fallback"),
+            ("RPC0[127.0.0.1:50062] model buffer", "CPU model buffer", "every selected device"),
+        ):
+            with self.subTest(old=old, new=new):
+                path.write_text(valid.replace(old, new))
+                with self.assertRaisesRegex(ValueError, message):
+                    self.collect()
+        del self.data["catalog_matrix"]["placement_logs"]["gemma-4-31b"]
+        with self.assertRaisesRegex(ValueError, "must cover every selected generation model"):
+            self.collect()
+
     def test_binds_selected_models_and_completions_to_exact_manifest_bytes(self):
         _, sdk = self.bind_catalog()
         receipt = self.collect()

@@ -109,3 +109,6 @@ and other complex architectures supply the allocated cache cells and K/V widths
 per layer from the pinned backend receipt. Confirm model licenses before
 copying any weights into the catalog and preserve the model notices. A private
 HF commit can contain pinned upstream references without copying their files.
+During one invocation, tiers sharing the same file identity reuse its verified
+SHA-256. Each tier still validates the GGUF layout and KV budget. The publisher
+checks the file identities again before creating the Hub commit.

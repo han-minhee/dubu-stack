@@ -81,7 +81,7 @@ descriptor directory.
 | `ethernet` | `head` and `worker` point to Linux `LC_ALL=C ping` output from each direction. |
 | `sdk` | For bundles with embeddings, provide an object with `evidence` pointing to `bin/check_sdk.py` output from the single-host deployment and `embeddings` listing its exact active IDs. For generation-only catalogs, provide the SDK evidence path directly. |
 | `catalog_manifest` | Optional object with `evidence` pointing to the relative tier JSON, its lowercase `sha256`, and the selected `generation_models` array. The collector checks the exact manifest and model list and retains the Completions SSE proof for every selected generation ID. |
-| `catalog_matrix` | Optional object with `evidence` pointing to one completed standard matrix for the exact `catalog_manifest` and its selected generation IDs. Provide `vmstat` as an array of `before` and `after` path pairs in deployment order, starting with the head. |
+| `catalog_matrix` | Object with `evidence` pointing to one completed standard matrix for the exact `catalog_manifest` and its selected generation IDs. Provide `vmstat` as an array of `before` and `after` path pairs in deployment order, starting with the head. For promotion, provide `placement_logs` mapping every selected generation ID to a relative loader log path. |
 | `worker_interruption` | `failure` is output of `bin/check_worker_recovery.py`. `recovery` points to benchmark JSON from a separate request after restart. |
 
 Use `bin/bench_api.py` to record elapsed time, observed concurrency, and
@@ -173,6 +173,14 @@ and checks all 105 standard streams per selected generation model.
 The verifier requires zero swap and OOM deltas on every node during that
 matrix.
 
+To capture placement from the same isolated run, set `LEMONADE_CI_MODE=1`
+on its head. Retain the lines from model loading through the end of weight
+placement for each activation. The collector checks the catalog artifact
+path, full layer offload, and a positive model buffer on each expected
+device. Head-only profiles use ROCm0. Pooled profiles also use each RPC
+rank in order. The receipt records the log hash and observed MiB per device.
+Use `--require-native-placement` to check this promotion evidence locally.
+
 The receipt contains the three identities, successful request counts for
 each topology and concurrency, summed host swap/OOM deltas, link RTT and
 packet counts, interruption and recovery results, soak results, and matched
@@ -191,8 +199,9 @@ bin/promote_candidate.sh v0.1.0 RECEIPT.json "$IMAGE_DIGEST" \
   "$SOURCE_COMMIT" "$CATALOG_REVISION"
 ~~~
 
-The command checks the receipt, package visibility, candidate tag digest,
-Cosign signature, runtime source labels, and SPDX/SLSA subjects before
-tagging the existing OCI index. A version tag pointing to a different
+The command requires a clean standard matrix and native placement for every
+selected generation model. It checks package visibility, candidate tag
+digest, Cosign signature, runtime source labels, and SPDX/SLSA subjects
+before tagging the existing OCI index. A version tag pointing to a different
 digest is refused. The command verifies the digest and private visibility
 again after promotion.
