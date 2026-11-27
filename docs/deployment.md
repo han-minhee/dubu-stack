@@ -107,6 +107,11 @@ reasoning budget across API routes. For adaptive models such as MiniMax
 M3.1 Flash, qualify the reasoning budget together with the client's total
 output cap. Both reasoning and visible answer tokens count toward that cap.
 
+A generation profile can set `"prompt_cache_ram_mib": 0` to disable llama.cpp's
+host prompt cache. Integer `0` is the only supported value. Omit the field to
+use the native default. KV tensor precision and per-request `cache_prompt`
+use separate settings. Pair this field with an appliance image that supports it.
+
 ## Cluster
 
 | Layout | Network configuration |

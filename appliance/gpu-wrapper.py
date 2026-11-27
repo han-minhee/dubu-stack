@@ -27,6 +27,15 @@ profile = profiles.get(path)
 if profile is None:
     fail("model is outside the active catalog")
 
+if "prompt_cache_ram_mib" in profile:
+    budget = profile["prompt_cache_ram_mib"]
+    if profile["kind"] != "generation" or type(budget) is not int or budget != 0:
+        fail("prompt_cache_ram_mib must be the integer 0 on a generation profile")
+    # The native parser normalizes underscores in long options.
+    if any(arg.replace("_", "-").startswith(("-cram", "--cache-ram")) for arg in args):
+        fail("upstream prompt cache RAM option conflicts with the locked profile")
+    args.extend(["--cache-ram", "0"])
+
 if args.count("--ctx-size") != 1:
     fail("expected one Lemonade context option")
 args[args.index("--ctx-size") + 1] = str(profile["context"] * profile["slots"])
