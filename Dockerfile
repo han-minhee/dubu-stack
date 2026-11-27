@@ -37,18 +37,19 @@ RUN git -C /src/lemonade apply /tmp/lemonade-startup.patch && \
     cp /src/lemonade/LICENSE /staging/usr/share/doc/halo-llm/lemonade.LICENSE
 
 FROM ${ROCM_BUILDER} AS build-backend
-ARG BUILD_JOBS=4
 ENV DEBIAN_FRONTEND=noninteractive
 COPY appliance/apt-update.sh /usr/local/bin/
 RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl git cmake ninja-build build-essential python3 binutils gpg libnuma1 libdrm-dev && rm -rf /var/lib/apt/lists/*
 COPY appliance/fetch-source.sh appliance/install-rocm.sh /usr/local/bin/
 RUN install-rocm.sh
+RUN fetch-source.sh https://github.com/ggml-org/llama.cpp.git 171527522610996f5f0acf12334e185156ca8f44 /src/llama
+RUN curl -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.0
+# USB4 pin changes reuse the ROCm, llama.cpp and Rust layers above.
 COPY appliance/backend-pins.env /src/
 RUN . /src/backend-pins.env && \
-    fetch-source.sh https://github.com/ggml-org/llama.cpp.git 171527522610996f5f0acf12334e185156ca8f44 /src/llama && \
     fetch-source.sh https://github.com/han-minhee/usb4-rdma.git "$USB4_REVISION" /src/usb4
-RUN curl -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.0 && \
-    cd /src/usb4 && /root/.cargo/bin/cargo build --locked --release -j "${BUILD_JOBS}" -p usb4-llama-rpc && \
+ARG BUILD_JOBS=4
+RUN cd /src/usb4 && /root/.cargo/bin/cargo build --locked --release -j "${BUILD_JOBS}" -p usb4-llama-rpc && \
     install -D target/release/libusb4_rpc.so /opt/usb4/lib/libusb4_rpc.so && \
     install -D include/usb4_rpc.h /opt/usb4/include/usb4_rpc.h && \
     install -D adapters/llama-rpc/usb4_socket.hpp /opt/usb4/include/usb4_socket.hpp
