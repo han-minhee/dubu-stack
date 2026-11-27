@@ -23,8 +23,8 @@ generation process kept the same identities during the check.
 | Model | Serving and optimization evidence | Remaining qualification |
 | --- | --- | --- |
 | Gemma 4 31B IT | The matched stock and publisher rebuild runs completed 105 authenticated streams each. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
-| Inkling 2 Mini | The UD-Q4_K_M control passed 114/164 held-out coding tasks. The publisher and fixed recipes passed 103/164 and 100/164. All three passed 6/9 canaries. Both calibrated recipes loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Keep the control. Its schema-constrained Chat Completions passed 3/3. The plain-prompt JSON and clean-run gates remain open. |
-| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB. The solver passed 157/164 coding tasks and the fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. The solver completed separate strict 105-stream matrices through the native server and packaged gateway on test host 5, with all 66 layers on ROCm and zero host swap or OOM. The isolated ROCm NF4 backend passed all four generation routes. | Integrate the alternate backend. |
+| Inkling 2 Mini | The UD-Q4_K_M control passed 114/164 held-out coding tasks. The publisher and fixed recipes passed 103/164 and 100/164. All three passed 6/9 canaries. Both calibrated recipes loaded 49/49 layers on ROCm and completed 105/105 streams each. The stock profile passed the strict packaged gateway smoke and 3/3 schema-constrained checks. | Full stock matrix and plain-prompt JSON qualification. |
+| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB. The solver passed 157/164 coding tasks and the fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. The solver completed separate strict 105-stream matrices through the native server and packaged gateway on Strix Halo, with all 66 layers on ROCm and zero host swap or OOM. The isolated ROCm NF4 backend passed all four generation routes. | Integrate the alternate backend. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
 | MiniMax M3.1 Flash | The two-host IQ1_S control streamed a visible assistant answer and offloaded all 61 eligible layers. Publisher vocabulary conversion and a real 128-expert split conversion passed. | Clean full-matrix serving and publisher-derived calibration. |
 
@@ -1481,7 +1481,8 @@ measurements above used `7812c9b`.
 
 The standalone Linux CLI built from `464c6cf` passed linkage and all
 12 C ABI symbol checks. Both GPU hosts verified the same CLI before
-testing cable 0 with test host 6 as head and test host 5 as worker.
+testing cable 0 with the production-side host as head and the second
+Strix host as worker.
 
 | Physical topology | 16 MiB write (Gbit/s) | 16 MiB read (Gbit/s) | 16 MiB full duplex, aggregate (Gbit/s) |
 | --- | ---: | ---: | ---: |
@@ -1491,7 +1492,7 @@ All three transfer-completion cells passed CRC and the peer counters
 matched 134,217,728 bytes in each direction. Both daemons acknowledged
 the coordinated stop before either received release. The daemons and
 supervisors exited zero, the worker reservation was released, and
-Linux and Windows listener cleanup passed. The test host 6 API returned
+Linux and Windows listener cleanup passed. The production API returned
 authenticated HTTP 200 with the original model roster. The bandwidth
 report SHA-256 is
 `8cc5cfd860d2040b6fcb86aa70ce0ee4f19ea20764551c7059e2d5020c2e87cb`.
@@ -1506,7 +1507,7 @@ to the one in `e846ad3`. The Linux source suite passed 148 tests and
 skipped four optional SDK tests.
 
 The Qwen solver loaded all 66 layers on ROCm in the latest packaged
-gateway. test host 5 recorded two host swap-outs during startup and one
+gateway. The test host recorded two swap-outs during startup and one
 swap-in during cleanup, with zero OOM kills and zero candidate cgroup
 swap in the captured samples. The strict probe stopped before the first
 benchmark stream. GTT returned to its original value and the production
@@ -1544,16 +1545,17 @@ and the host prompt cache disabled.
 | Korean | 0.430 | 8.05 | 1.221 | 21.68 |
 | Long-context retrieval | 3.248 | 20.23 | 13.179 | 5.35 |
 
-test host 5 recorded zero host swap or OOM events through cleanup and
-restored its original GTT availability. test host 6 returned authenticated
-HTTP 200 with the same production roster. The matrix report SHA-256 is
+The test host recorded zero swap or OOM events through cleanup and
+restored its original GTT availability. The production API returned
+authenticated HTTP 200 with the same roster. The matrix report SHA-256 is
 `a3a89d9c110d1c46faad36370c44f9dfd72f10368dbe781975c9ff2d06668857`.
 The earlier native matrix used a 192-token cap.
 
 ### Paired Gemma inference on the current image
 
 The `dc556ea` appliance with USB4 `464c6cf` completed five authenticated
-Gemma streams over cable 0 with test host 6 as head and test host 5 as worker.
+Gemma streams over cable 0 with the production-side host as test head
+and the other Strix host as worker.
 The 81:87 split used native GTT on both roles. At concurrency one
 the first visible token arrived in 0.554 seconds and decoding reached
 10.68 tok/s. At concurrency four the median first visible token arrived
@@ -1562,11 +1564,11 @@ in 1.276 seconds and aggregate output reached 32.13 tok/s.
 Peer byte counts matched in both directions. The head promoted the
 639,150,592-byte embedding partial to its final name with the same inode.
 Both daemons acknowledged the stop before release and exited zero.
-Linux and Windows cleanup passed, and the test host 6 API returned
+Linux and Windows cleanup passed, and the production API returned
 authenticated HTTP 200 with the same roster.
 
-The run missed the zero-swap gate after nine test host 6 swap-ins. Both
-hosts recorded zero swap-outs and zero OOM kills, and test host 5 recorded
+The run missed the zero-swap gate after nine swap-ins on the test head. Both
+hosts recorded zero swap-outs and zero OOM kills, and the worker recorded
 zero swap-ins. The terminal report SHA-256 is
 `22963087d1ff6a1dd0f826f1146d43ca2a88075e6f759ace7dc9d349015268bc`.
 Strict paired qualification and the signed GHCR release remain open.
@@ -1574,11 +1576,13 @@ Strict paired qualification and the signed GHCR release remain open.
 ### Stock Inkling gateway smoke
 
 The `dc556ea` appliance completed an activation probe and five warm
-authenticated prose streams on test host 5 with the stock Inkling 2 Mini
+authenticated prose streams on Strix Halo with the stock Inkling 2 Mini
 UD-Q4_K_M weights. All 49 layers ran on ROCm with Flash Attention,
 four 4,096-token slots, Q8_0 K and V, and the stock prompt-cache setting.
 The native reasoning flag was `off` and the client requested a 96-token
 reasoning budget. All five measured requests reached the 192-token cap.
+The native server recorded exhaustion of the requested reasoning budget
+on all five streams.
 
 | Concurrency | Streams | Median visible TTFT (s) | Aggregate output (tok/s) |
 | --- | ---: | ---: | ---: |
@@ -1588,7 +1592,12 @@ reasoning budget. All five measured requests reached the 192-token cap.
 The packaged cache used the verified reflink for its release alias.
 Anonymous model listing returned 401 and the management probe returned
 404. The host and candidate recorded zero swap or OOM events through
-cleanup. test host 5 restored its original GTT availability, and the test host 6
-production roster returned authenticated HTTP 200. The five-stream
+cleanup. The test host restored its original GTT availability, and the
+production API returned authenticated HTTP 200. The five-stream
 matrix report SHA-256 is
 `9b8773a0c0b96285bd6ed1b770a8f49db41cff8e23de3869be597df3caee44db`.
+
+The following standard-matrix attempt verified the same weights and stopped
+at cold admission. Free memory fell below 40 GiB and the host did not sustain
+the 90-second quiet window. The attempt started no model container and
+recorded zero swap and OOM events. The production API and GTT checks passed.
