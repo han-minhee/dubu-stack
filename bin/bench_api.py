@@ -13,15 +13,25 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-def measure(base, key, model, request_id, prompt=None, max_tokens=128, activation_timeout=0):
+class IncompleteStream(RuntimeError):
+    def __init__(self, message, usage, finish_reason):
+        super().__init__(message)
+        self.completion_tokens = usage.get("completion_tokens")
+        self.finish_reason = finish_reason
+
+
+def measure(base, key, model, request_id, prompt=None, max_tokens=128, activation_timeout=0,
+            reasoning_budget=None):
     if prompt is None:
         prompt = (f"Write a short factual description of landmark number {request_id % 17 + 1} "
                   "from a numbered list of notable bridges. Include a title and the city.")
+    body = {"model": model, "stream": True, "stream_options": {"include_usage": True},
+            "temperature": 0, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]}
+    if reasoning_budget is not None:
+        body["reasoning_budget_tokens"] = reasoning_budget
     request = Request(base + "/v1/chat/completions", headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json",
-    }, data=json.dumps({"model": model, "stream": True, "stream_options": {"include_usage": True},
-                       "temperature": 0, "max_tokens": max_tokens,
-                       "messages": [{"role": "user", "content": prompt}]}).encode())
+    }, data=json.dumps(body).encode())
     start = time.monotonic()
     attempts = 0
     while True:
@@ -42,6 +52,7 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
     first_content = first_generated = last_generated = None
     complete = False
     usage = {}
+    finish_reason = None
     with response:
         for line in response:
             if not line.startswith(b"data:"):
@@ -53,7 +64,11 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
             event = json.loads(payload)
             if event.get("error") is not None:
                 raise RuntimeError("stream reported an error")
-            deltas = [choice.get("delta", {}) for choice in event.get("choices", [])]
+            choices = event.get("choices", [])
+            deltas = [choice.get("delta", {}) for choice in choices]
+            for choice in choices:
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
             content = any(delta.get("content") for delta in deltas)
             reasoning = any(delta.get("reasoning_content") or delta.get("reasoning") for delta in deltas)
             if content or reasoning:
@@ -64,8 +79,10 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
                     first_content = last_generated
             if event.get("usage"):
                 usage = event["usage"]
-    if first_content is None or not complete:
-        raise RuntimeError("stream ended without visible output and [DONE]")
+    if not complete:
+        raise IncompleteStream("stream ended without [DONE]", usage, finish_reason)
+    if first_content is None:
+        raise IncompleteStream("completed stream had no visible output", usage, finish_reason)
     tokens = usage.get("completion_tokens")
     decode = last_generated - first_generated
     return {"ttft_seconds": first_content, "elapsed_seconds": time.monotonic() - start,

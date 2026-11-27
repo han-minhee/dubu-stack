@@ -27,7 +27,36 @@ def object_at(parent, key):
     return value if isinstance(value, dict) else {}
 
 
-def verify_sdk(sdk, profiles, generation=None):
+def verify_catalog_manifest(binding):
+    if not isinstance(binding, dict):
+        raise ValueError("catalog_manifest must be a JSON object")
+    digest, nodes, models = (binding.get(key) for key in ("sha256", "nodes", "generation_models"))
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("catalog_manifest requires an exact SHA-256")
+    if type(nodes) is not int or nodes not in (1, 2, 3, 4):
+        raise ValueError("catalog_manifest requires a supported node tier")
+    if (not isinstance(models, list) or not 1 <= len(models) <= 32
+            or any(not isinstance(model, str) or not model or "," in model or model in EMBEDDING_DIMENSIONS
+                   for model in models)
+            or len(models) != len(set(models))):
+        raise ValueError("catalog_manifest requires unique selected generation IDs")
+    return models
+
+
+def verify_legacy_completions(sdk, models):
+    proof = sdk.get("legacy_completions_sse")
+    if not isinstance(proof, dict) or set(proof) != set(models):
+        raise ValueError("legacy Completions SSE evidence must cover exactly the selected generation IDs")
+    for model, result in proof.items():
+        usage = object_at(result, "usage") if isinstance(result, dict) else {}
+        tokens = [usage.get(name) for name in ("prompt_tokens", "completion_tokens")]
+        if (not isinstance(result, dict) or result.get("done") is not True
+                or result.get("finish_reason") not in ("stop", "length", "content_filter")
+                or any(type(value) is not int or value <= 0 for value in tokens)):
+            raise ValueError(f"{model}: legacy Completions SSE requires [DONE], a finish reason and positive usage")
+
+
+def verify_sdk(sdk, profiles, generation=None, *, expected_generations=None):
     if not isinstance(sdk, dict):
         raise ValueError("SDK evidence must be a JSON object")
     if (not isinstance(profiles, list)
@@ -51,17 +80,27 @@ def verify_sdk(sdk, profiles, generation=None):
         or generation is not None and generation not in generation_models
     ):
         raise ValueError("SDK evidence needs distinct generation models including the benchmarked model")
-    if generation is not None or profiles or generation_models is not None:
+    if generation is not None or profiles or generation_models is not None or expected_generations is not None:
         models = sdk.get("models")
         if not isinstance(models, list) or any(not isinstance(value, str) or not value for value in models):
             raise ValueError("SDK evidence has no valid model list")
         expected = set(profiles)
-        observed_generation = set(models) - expected
-        expected_generation = set(generation_models) if generation_models is not None else {generation}
-        if generation_models is None and generation is None and len(observed_generation) == 1:
-            expected_generation = observed_generation
+        if expected_generations is None:
+            observed_generation = set(models) - expected
+            expected_generation = set(generation_models) if generation_models is not None else {generation}
+            if generation_models is None and generation is None and len(observed_generation) == 1:
+                expected_generation = observed_generation
+        else:
+            expected_generation = set(expected_generations)
+            if generation is not None and generation not in expected_generation:
+                raise ValueError("the benchmarked model is outside the catalog_manifest generation selection")
+            if ((generation_models is None and len(expected_generation) > 1)
+                    or (generation_models is not None and set(generation_models) != expected_generation)):
+                raise ValueError("SDK generation IDs must match the catalog_manifest selection")
         if len(models) != len(set(models)) or set(models) != expected_generation | expected:
             raise ValueError("SDK evidence must list exactly the generation models and declared embeddings")
+    if expected_generations is not None:
+        verify_legacy_completions(sdk, expected_generations)
 
     evidence = sdk.get("embeddings", {})
     if not isinstance(evidence, dict) or set(evidence) != set(profiles):
@@ -77,7 +116,28 @@ def verify_sdk(sdk, profiles, generation=None):
             raise ValueError("SDK evidence must show that unselected embedding IDs were rejected")
 
 
-def verify(receipt, expected):
+def verify_catalog_matrix(matrix, binding, models):
+    if not isinstance(matrix, dict) or models is None:
+        raise ValueError("catalog_matrix requires a catalog_manifest binding")
+    digest = matrix.get("sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("catalog_matrix requires an exact SHA-256")
+    if matrix.get("manifest_sha256") != binding["sha256"]:
+        raise ValueError("catalog_matrix must match the catalog_manifest SHA-256")
+    results = object_at(matrix, "models")
+    if set(results) != set(models) or any(object_at(results, model) != {"cells": 15, "requests": 105}
+                                          for model in models):
+        raise ValueError("catalog_matrix requires 15 standard cells and 105 streams for every selected model")
+    deltas = matrix.get("host_deltas")
+    if not isinstance(deltas, list) or len(deltas) != binding["nodes"]:
+        raise ValueError("catalog_matrix host deltas must cover each deployed node")
+    for node, row in enumerate(deltas, 1):
+        if (not isinstance(row, dict) or set(row) != {"pswpin", "pswpout", "oom_kill"}
+                or any(type(value) is not int or value != 0 for value in row.values())):
+            raise ValueError(f"catalog_matrix node {node} host-wide swap and OOM deltas must be zero")
+
+
+def verify(receipt, expected, *, require_catalog_matrix=False):
     if not isinstance(receipt, dict):
         raise ValueError("expected a JSON object")
     issues = []
@@ -118,7 +178,12 @@ def verify(receipt, expected):
 
     sdk = object_at(receipt, "sdk")
     try:
-        verify_sdk(sdk, sdk.get("expected_embeddings", []))
+        generation_ids = verify_catalog_manifest(receipt["catalog_manifest"]) if "catalog_manifest" in receipt else None
+        verify_sdk(sdk, sdk.get("expected_embeddings", []), expected_generations=generation_ids)
+        if "catalog_matrix" in receipt:
+            verify_catalog_matrix(receipt["catalog_matrix"], receipt.get("catalog_manifest"), generation_ids)
+        elif require_catalog_matrix:
+            raise ValueError("catalog_matrix evidence is required")
     except ValueError as exc:
         issues.append(str(exc))
 
@@ -151,12 +216,15 @@ def verify(receipt, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
+    parser.add_argument("--require-catalog-matrix", action="store_true",
+                        help="require a clean standard benchmark for every selected generation model")
     for key in IDENTITIES:
         parser.add_argument("--" + key.replace("_", "-"), required=True)
     args = parser.parse_args()
     try:
         receipt = json.loads(args.receipt.read_bytes())
-        verify(receipt, {key: getattr(args, key) for key in IDENTITIES})
+        verify(receipt, {key: getattr(args, key) for key in IDENTITIES},
+               require_catalog_matrix=args.require_catalog_matrix)
     except (OSError, ValueError) as exc:
         print(f"verify_release: {exc}", file=sys.stderr)
         return 1

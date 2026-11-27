@@ -10,12 +10,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
-from catalog import (GGUF, LAZY_TABLE, aligned, digest_file, inspect_model, kv_bytes, resident_model_bytes,
+from catalog import (GGUF, LAZY_TABLE, aligned, digest_file, inspect_model, kv_bytes, resident_model_bytes, row_size,
                      select_models, stage, validate)
 import entrypoint
 
 
-def tensor_file(tensor="weight", offset=0, architecture="llama", **metadata):
+def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=8, **metadata):
     def string(text):
         return struct.pack("<Q", len(text)) + text.encode()
 
@@ -31,8 +31,8 @@ def tensor_file(tensor="weight", offset=0, architecture="llama", **metadata):
     fields += b"".join(string(key) + struct.pack("<II", 4, value) for key, value in scalars.items())
     header = b"GGUF" + struct.pack("<IQQ", 3, int(tensor is not None), len(scalars) + 1) + fields
     if tensor is not None:
-        header += string(tensor) + struct.pack("<IQIQ", 1, 32, 8, offset)
-    return header.ljust(aligned(len(header), 32), b"\0") + bytes(34 if tensor is not None else 0)
+        header += string(tensor) + struct.pack("<IQIQ", 1, 32, tensor_type, offset)
+    return header.ljust(aligned(len(header), 32), b"\0") + bytes(row_size(32, tensor_type) if tensor is not None else 0)
 
 
 def candidate():
@@ -252,6 +252,23 @@ class CatalogTest(unittest.TestCase):
                   "gemma4.attention.key_length": 512, "gemma4.attention.value_length": 512,
                   "gemma4.attention.key_length_swa": 256, "gemma4.attention.value_length_swa": 256}
         self.assertEqual(kv_bytes(model, fields), 4 * 2 * (1280 + 4096) * 32 * 34)
+
+    def test_inkling_loop_counts_independent_kv_slots(self):
+        model = {"kind": "generation", "context": 4096, "slots": 4, "cache": "q8_0"}
+        prefix = "inkling2_loop."
+        params = {
+            "block_count": 24, "context_length": 1048576, "attn_res.block_size": 6,
+            "loop.start": 6, "loop.end": 18, "loop.count": 3, "loop.gate_rank": 64,
+            "attention.sliding_window": 1024, "attention.sliding_window_pattern": ([True] * 5 + [False]) * 4,
+            "attention.head_count_kv": [8] * 24, "attention.key_length": 128, "attention.value_length": 128,
+        }
+        fields = {"general.architecture": "inkling2_loop", **{prefix + key: value for key, value in params.items()}}
+        self.assertEqual(kv_bytes(model, fields), 697 * 2**20)
+        self.assertEqual(kv_bytes({**model, "context": 1024, "slots": 1, "cache": "f16"}, fields),
+                         48 * 1024 * 1024 * 4)
+        fields[prefix + "loop.end"] = 17
+        with self.assertRaisesRegex(ValueError, "invalid Inkling loop geometry"):
+            kv_bytes(model, fields)
 
     def test_offline_cache_refuses_bad_blob(self):
         manifest = candidate()

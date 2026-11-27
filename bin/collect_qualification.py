@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
-"""Collect a private release receipt from completed native-run evidence."""
+"""Collect a private release receipt from completed native-run evidence.
+
+An optional catalog_manifest binds the relative tier JSON evidence, its raw
+SHA-256 and the intended generation_models to the SDK model and stream checks.
+"""
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
 import re
+import sys
 
-from verify_release import verify_sdk
+import bench_matrix
+from check_sdk import DEFAULT_EMBEDDING
+from compare_matrix import cell_values
+from verify_release import IDENTITIES, verify_catalog_manifest, verify_sdk
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
 
 
 COUNTERS = ("pswpin", "pswpout", "oom_kill")
@@ -77,17 +88,63 @@ def usb4_links(snapshots, expected):
     ]
 
 
+def catalog_matrix(raw, manifest, binding, release):
+    evidence = json.loads(raw)
+    models = binding["generation_models"]
+    check(evidence["schema"] == 1 and evidence["status"] == "completed"
+          and evidence["in_progress"] is None, "catalog_matrix must be complete")
+    check(evidence["identities"] == {key: release[key] for key in IDENTITIES},
+          "catalog_matrix identities must match the release")
+    check(evidence["manifest"] == bench_matrix.manifest_summary(manifest, models, binding["sha256"]),
+          "catalog_matrix profiles and weights must match the catalog manifest")
+
+    preset = bench_matrix.PROFILES["standard"]
+    cases, clients, batches = preset["cases"], preset["concurrency"], preset["batches"]
+    settings = evidence["settings"]
+    check(settings["profile"] == "standard" and settings["cases"] == list(cases)
+          and settings["concurrency"] == list(clients) and settings["batches_per_cell"] == batches
+          and settings["stream"] is True and settings["model_order"] == models,
+          "catalog_matrix must cover the standard stream workload in the selected model order")
+    check([row["id"] for row in evidence["models"]] == models,
+          "catalog_matrix evidence must cover every selected model in order")
+    dimensions = [(case, concurrency) for case in cases for concurrency in clients]
+    probe = bench_matrix.sha256(bench_matrix.PROBE_PROMPT)
+    result = {}
+    for model in evidence["models"]:
+        rows, activation = model["cells"], model["activation_probe"]
+        check(activation and "failure" not in activation and activation["prompt_sha256"] == probe,
+              f"{model['id']}: catalog_matrix activation is missing or incomplete")
+        check([(cell["case"], cell["concurrency"]) for cell in rows] == dimensions,
+              f"{model['id']}: catalog_matrix has missing or reordered cells")
+        requests = 0
+        for cell, (case, concurrency) in zip(rows, dimensions, strict=True):
+            count = batches * concurrency
+            prompts, _ = cell_values(cell, count)
+            expected = [bench_matrix.sha256(bench_matrix.PROMPT_LABEL.format(
+                        case=case, concurrency=concurrency, request_number=index + 1) + bench_matrix.PROMPTS[case])
+                        for index in range(count)]
+            check(prompts == expected, f"{model['id']}: catalog_matrix prompt hashes differ")
+            requests += count
+        result[model["id"]] = {"cells": len(rows), "requests": requests}
+    return {"sha256": hashlib.sha256(raw).hexdigest(),
+            "manifest_sha256": binding["sha256"], "models": result}
+
+
 def collect(descriptor):
     root = descriptor.resolve().parent
     source = json.loads(descriptor.read_text())
     seen_benchmarks = set()
     model = None
 
-    def load(path, *, text=False, benchmark=False):
+    def evidence_path(path):
         if not isinstance(path, str) or not path or Path(path).is_absolute():
             raise ValueError("evidence paths must be relative to the descriptor")
         resolved = (root / path).resolve()
         check(resolved.is_relative_to(root), "evidence path is outside the descriptor directory")
+        return resolved
+
+    def load(path, *, text=False, benchmark=False):
+        resolved = evidence_path(path)
         if benchmark:
             check(resolved not in seen_benchmarks, "benchmark evidence is reused")
             seen_benchmarks.add(resolved)
@@ -164,8 +221,53 @@ def collect(descriptor):
         sdk, profiles = load(sdk_spec), []
     else:
         sdk, profiles = load(sdk_spec["evidence"]), sdk_spec["embeddings"]
-    verify_sdk(sdk, profiles, model)
+    generation_ids = None
+    if "catalog_manifest" in source:
+        from catalog import select_models, validate
+
+        spec = source["catalog_manifest"]
+        check(isinstance(spec, dict) and set(spec) == {"evidence", "sha256", "generation_models"},
+              "catalog_manifest requires evidence, sha256 and generation_models")
+        with evidence_path(spec["evidence"]).open("rb") as manifest_file:
+            raw = manifest_file.read(1_048_577)
+        check(len(raw) <= 1_048_576, "catalog_manifest exceeds 1 MiB")
+        check(hashlib.sha256(raw).hexdigest() == spec["sha256"], "catalog_manifest SHA-256 mismatch")
+        manifest = json.loads(raw)
+        check(isinstance(manifest, dict), "catalog_manifest evidence must be a tier JSON object")
+        binding = {"sha256": spec["sha256"], "nodes": manifest.get("nodes"),
+                   "generation_models": spec["generation_models"]}
+        generation_ids = verify_catalog_manifest(binding)
+        validate(manifest, binding["nodes"], allow_candidate=True)
+        receipt["catalog_manifest"] = binding
+
+    if "catalog_matrix" in source:
+        check(generation_ids is not None, "catalog_matrix requires a catalog_manifest binding")
+        matrix = source["catalog_matrix"]
+        check(isinstance(matrix, dict) and set(matrix) == {"evidence", "vmstat"},
+              "catalog_matrix requires evidence and ordered vmstat snapshots")
+        with evidence_path(matrix["evidence"]).open("rb") as stream:
+            raw = stream.read(8 * 1024 * 1024 + 1)
+        check(len(raw) <= 8 * 1024 * 1024, "catalog_matrix exceeds 8 MiB")
+        observed = catalog_matrix(raw, manifest, binding, receipt)
+        snapshots = matrix["vmstat"]
+        check(isinstance(snapshots, list) and len(snapshots) == binding["nodes"],
+              "catalog_matrix vmstat snapshots must cover each deployed node")
+        paths = {evidence_path(files[side]) for files in snapshots for side in ("before", "after")}
+        check(len(paths) == 2 * len(snapshots), "catalog_matrix requires separate node snapshot files")
+        observed["host_deltas"] = []
+        for files in snapshots:
+            before, after = map(vmstat, pair(files, text=True))
+            observed["host_deltas"].append({key: difference(before, after, key) for key in COUNTERS})
+        receipt["catalog_matrix"] = observed
+
+    verify_sdk(sdk, profiles, model, expected_generations=generation_ids)
     sdk_receipt = {key: sdk[key] for key in ("routes_checked", "embeddings_status", "sse")}
+    if generation_ids is not None:
+        selected = select_models(manifest, ",".join(profile for profile in profiles if profile != DEFAULT_EMBEDDING),
+                                 generation_ids=",".join(generation_ids))
+        check(set(generation_ids) | set(profiles) == {entry["id"] for entry in selected["models"]},
+              "SDK generation and embedding selections must match the catalog_manifest")
+        sdk_receipt.update(models=sdk["models"], legacy_completions_sse=sdk["legacy_completions_sse"])
     if profiles:
         sdk_receipt.update({key: sdk[key] for key in ("models", "embeddings", "rejected_embedding_ids")})
         sdk_receipt["expected_embeddings"] = sorted(profiles)

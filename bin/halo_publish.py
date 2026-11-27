@@ -6,7 +6,42 @@ from pathlib import Path, PurePosixPath
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
-from catalog import GIB, inspect_model, require, resident_model_bytes, validate  # noqa: E402
+from catalog import GIB, MODEL_ID, inspect_model, require, resident_model_bytes, validate  # noqa: E402
+
+
+TIER_GIB = {1: 110, 2: 220, 4: 440}
+
+
+def load_variants(arguments):
+    tiers = {size: {} for size in TIER_GIB}
+    for argument in arguments:
+        alias, separator, filename = argument.partition("=")
+        require(separator and MODEL_ID.fullmatch(alias) and filename, "use --variant MODEL=MANIFEST")
+        path = Path(filename).resolve(strict=True)
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        nodes = manifest.get("nodes") if isinstance(manifest, dict) else None
+        require(type(nodes) is int and nodes in TIER_GIB, "variant must use a 1-, 2-, or 4-node tier")
+        validate(manifest, nodes, allow_candidate=True)
+        generation = [model for model in manifest["models"] if model["kind"] == "generation"]
+        require(len(generation) == 1 and generation[0]["id"] == f"{alias}-{nodes}node",
+                f"variant must contain the single generated profile {alias}-{nodes}node")
+        require(alias not in tiers[nodes], f"duplicate variant for {alias} in the {nodes}-node tier")
+        tiers[nodes][alias] = ({**generation[0], "id": alias}, path.parent)
+    return tiers
+
+
+def assemble(manifest, variants):
+    if not variants:
+        return manifest
+    models = {model["id"]: model for model in manifest["models"]}
+    generations = [model["id"] for model in models.values() if model["kind"] == "generation"]
+    default = manifest.get("default_generation", generations[0])
+    for alias, (profile, _) in sorted(variants.items()):
+        require(alias not in models or models[alias]["kind"] == "generation",
+                f"variant {alias} would replace an embedding profile")
+        models[alias] = profile
+    return validate({**manifest, "status": "candidate", "default_generation": default,
+                     "models": list(models.values())}, manifest["nodes"], allow_candidate=True)
 
 
 def main():
@@ -15,21 +50,26 @@ def main():
     parser.add_argument("--models", type=Path, required=True,
                         help="directory with verified filenames under a subdirectory per model ID")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--variant", action="append", default=[], metavar="MODEL=MANIFEST",
+                        help="add or replace a tier profile using a pipeline manifest beside its weights")
     parser.add_argument("--repo", help="optional private Hugging Face model catalog")
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--redistribution-approved", action="store_true",
                         help="explicitly confirm permission for any locally uploaded weights")
     options = parser.parse_args()
 
+    variants = load_variants(options.variant)
     output = {}
     weights = {}
-    for nodes, budget in ((1, 110), (2, 220), (4, 440)):
+    for nodes, budget in TIER_GIB.items():
         relative = f"configs/{nodes}-node.json"
         manifest = validate(json.loads((options.configs / f"{nodes}-node.json").read_text()), nodes, allow_candidate=True)
+        manifest = assemble(manifest, variants[nodes])
         default_embedding_bytes = 0
         generation_sizes = []
         for model in manifest["models"]:
-            root = options.models / model["id"]
+            variant = variants[nodes].get(model["id"])
+            root = variant[1] if variant else options.models / model["id"]
             calculated = inspect_model(model, root)
             require(model.get("kv_bytes") in (None, calculated), f"{model['id']}: locked KV size mismatch")
             model["kv_bytes"] = calculated

@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Plan and validate native GGUF quantization for Halo catalog tiers."""
+
+import argparse
+from contextlib import nullcontext
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "appliance"))
+from catalog import (  # noqa: E402
+    BLOCKS, GGUF, GIB, LAZY_ARCHITECTURES, LAZY_TABLE, MODEL_ID,
+    aligned, digest_file, inspect_model, kv_bytes, require, resident_model_bytes, row_size, validate,
+)
+from generate_calibration import records  # noqa: E402
+from reference_receipt import LOCK, load_receipt, reference_shards  # noqa: E402
+
+
+@dataclass(frozen=True)
+class Recipe:
+    name: str
+    base_type: int
+
+
+RECIPES = (
+    Recipe("Q8_0", 8),
+    Recipe("Q6_K", 14),
+    Recipe("Q5_K_M", 13),
+    Recipe("Q4_K_M", 12),
+    Recipe("Q4_K_S", 12),
+    Recipe("IQ4_NL", 20),
+    Recipe("Q3_K_M", 11),
+    Recipe("Q2_K_S", 10),
+)
+TIER_GIB = {1: 110, 2: 220, 4: 440}
+F8_E4M3 = 43
+
+
+def inventory(first):
+    paths = reference_shards(first)
+    split = len(paths) > 1
+    fields = None
+    tensors = {}
+    bytes_on_disk = 0
+    for index, path in enumerate(paths):
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            gguf = GGUF(stream, size, include_shapes=True)
+        if fields is None:
+            fields = gguf.fields
+        if split:
+            require(gguf.fields.get("split.no") == index and gguf.fields.get("split.count") == len(paths),
+                    f"{path.name}: GGUF split metadata mismatch")
+        else:
+            require(gguf.fields.get("split.count", 1) == 1, "split GGUF requires canonical shard names")
+        require(not tensors.keys() & gguf.tensor_shapes.keys(), f"{path.name}: duplicate tensor across shards")
+        tensors.update(gguf.tensor_shapes)
+        bytes_on_disk += size
+    if split:
+        require(fields.get("split.tensors.count") == len(tensors), "GGUF shard tensor count mismatch")
+    return fields, tensors, bytes_on_disk
+
+
+def profile_for(model_id, fields, context, slots, cache, layout):
+    arch = fields["general.architecture"]
+    maximum = fields[f"{arch}.context_length"]
+    selected = maximum if context is None else context
+    require(type(selected) is int and 256 <= selected <= maximum and selected % 256 == 0,
+            "context must be a multiple of 256 within the model limit")
+    require(1 <= slots <= 32, "slots must be between 1 and 32")
+    profile = {"id": model_id, "kind": "generation", "context": selected, "slots": slots, "cache": cache}
+    if layout is not None:
+        if isinstance(layout, dict):
+            require((selected, slots, cache) == (layout["context"], layout["slots"], layout["cache"]),
+                    "KV receipt context, slots and cache must match this run")
+            layout = layout["kv_layout"]
+        profile["kv_layout"] = layout
+    profile["kv_bytes"] = kv_bytes(profile, fields)
+    return profile
+
+
+def estimate(tensors, recipe, lazy):
+    total = elements = lazy_bytes = 0
+    for name, (shape, _) in tensors.items():
+        columns, *outer = shape
+        rows = 1
+        for dimension in outer:
+            rows *= dimension
+        kind = recipe.base_type
+        if len(shape) == 1 or name.endswith((".bias", ".ffn_gate_inp.weight")):
+            kind = 0
+        elif name in {"token_embd.weight", "output.weight"}:
+            kind = 8
+        if columns % BLOCKS[kind][0]:
+            kind = 8 if columns % 32 == 0 else 1
+        size = row_size(columns, kind) * rows
+        total += aligned(size, 32)
+        elements += columns * rows
+        if lazy and name == LAZY_TABLE:
+            lazy_bytes = size
+    return {"estimated_resident_bytes": total - lazy_bytes, "estimated_bpw": total * 8 / max(1, elements)}
+
+
+def tier_settings(nodes, generation_only):
+    template = json.loads((ROOT / "configs" / f"{nodes}-node.json").read_text(encoding="utf-8"))
+    reserves = template["reserve_gib"]
+    embeddings = [m for m in template["models"] if m["kind"] == "embedding"]
+    if generation_only:
+        embeddings = []
+    default_bytes = sum(resident_model_bytes(m) + m["kv_bytes"] for m in embeddings if not m.get("optional"))
+    available = (TIER_GIB[nodes] - sum(reserves)) * GIB - aligned(default_bytes, GIB)
+    return reserves, embeddings, available
+
+
+def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation_only, lazy,
+            recipe_name=None, target_gib=None):
+    require(MODEL_ID.fullmatch(f"{model_id}-2node"), "invalid model ID")
+    if target_gib is not None:
+        require(recipe_name is None and type(target_gib) is int and 1 <= target_gib <= max(TIER_GIB.values()),
+                "invalid solver target or conflicting recipe")
+    recipes = [recipe for recipe in RECIPES if recipe_name in (None, recipe.name)]
+    require(recipes, "unknown quantization recipe")
+    fields, tensors, input_bytes = inventory(first)
+    arch = fields["general.architecture"]
+    require(not lazy or arch in LAZY_ARCHITECTURES and LAZY_TABLE in tensors,
+            "lazy lookup requires a supported architecture and a lookup tensor")
+    maximum = fields.get(f"{arch}.context_length")
+    layers = fields.get(f"{arch}.block_count")
+    output = {"model_id": model_id, "architecture": arch, "input_bytes": input_bytes,
+              "native_max_context": maximum,
+              # Some converters retain the source file type after expanding its weights.
+              "requires_requantize": any(BLOCKS[kind][0] > 1 or kind == F8_E4M3
+                                         for _, kind in tensors.values())}
+    if type(maximum) is not int or maximum < 256 or type(layers) is not int or layers < 1:
+        return {**output, "status": "incompatible-reference", "variants": [],
+                "reason": "GGUF is missing the native context or layer count metadata"}, fields, None
+    try:
+        profile = profile_for(model_id, fields, context, slots, cache, layout)
+    except ValueError as exc:
+        if layout is not None or "require explicit KV geometry" not in str(exc):
+            raise
+        return {**output, "status": "requires-kv-layout", "reason": str(exc), "variants": []}, fields, None
+    estimates = []
+    if target_gib is None:
+        estimates = [{"recipe": recipe.name, **estimate(tensors, recipe, lazy)} for recipe in recipes]
+    variants = []
+    for tier in nodes:
+        _, _, available = tier_settings(tier, generation_only)
+        limit = max(0, available - profile["kv_bytes"])
+        variant = {"id": f"{model_id}-{tier}node", "nodes": tier, "available_weight_bytes": limit}
+        if target_gib is None:
+            selection = next((item for item in estimates if item["estimated_resident_bytes"] <= limit), None)
+        else:
+            target_bytes = target_gib * GIB
+            variant["target_artifact_bytes"] = target_bytes
+            selection = {"recipe": "solver"} if target_bytes <= limit else None
+        variants.append({**variant, "estimate": selection, "status": "planned" if selection else "infeasible"})
+    return {**output, "status": "planned", "variants": variants, "context": profile["context"],
+            "kv_bytes": profile["kv_bytes"]}, fields, profile
+
+
+def quantize(first, output_dir, name, recipe, limit, corpus, lazy, allow_requantize, *,
+             target_gib=None, rules=None, shared_matrix_dir=None, conversion=None):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if not corpus.exists():
+        with corpus.open("x", encoding="utf-8", newline="\n") as handle:
+            for index in range(64):
+                handle.write("\n".join(records(index)) + "\n")
+    env = {**os.environ, "HALO_QUANT_BASENAME": name, "HALO_QUANT_TYPE": recipe,
+           "HALO_CALIBRATION_LAZY_TABLE": str(int(lazy)),
+           "HALO_ALLOW_REQUANTIZE": str(int(allow_requantize))}
+    env.pop("HALO_QUANT_RULES_FILE", None)
+    env.pop("HALO_SHARED_IMATRIX_DIR", None)
+    env.pop("HALO_CALIBRATION_ONLY", None)
+    env.pop("HALO_CONVERSION_RECEIPT", None)
+    env.pop("HALO_CONVERSION_RECEIPT_SHA256", None)
+    env.pop("HALO_CONVERSION_SHARDS_SHA256", None)
+    if rules is not None:
+        env["HALO_QUANT_RULES_FILE"] = str(rules)
+    if shared_matrix_dir is not None:
+        env["HALO_SHARED_IMATRIX_DIR"] = str(shared_matrix_dir)
+    if conversion is not None:
+        env.update(HALO_CONVERSION_RECEIPT=str(conversion.path), HALO_CONVERSION_RECEIPT_SHA256=conversion.sha256,
+                   HALO_CONVERSION_SHARDS_SHA256=" ".join(conversion.reference_hashes))
+    # Resident capacity can exclude the lazy tensor, so reserve at least the
+    # full source size on disk for a lazy job.
+    if target_gib is None:
+        disk_bytes = max(limit, inventory(first)[2]) if lazy else limit
+        budget_gib = max(1, aligned(disk_bytes, GIB) // GIB)
+    else:
+        budget_gib = target_gib
+    subprocess.run(["bash", str(ROOT / "bin" / "calibrate.sh"), str(first), str(corpus),
+                    str(budget_gib), str(output_dir)], env=env, check=True, stdout=sys.stderr)
+    shards = sorted(output_dir.glob(f"{name}-*-of-*.gguf"))
+    files = shards or [output_dir / f"{name}.gguf"]
+    inventory(files[0])
+    return files
+
+
+def finalize(variant, profile, files, *, generation_only, lazy):
+    target = variant.get("target_artifact_bytes")
+    if target is not None:
+        require(sum(path.stat().st_size for path in files) <= target, "actual output exceeds the solver target")
+    entry = dict(profile, id=variant["id"], files=[
+        {"path": f"weights/{variant['id']}/{path.name}", "bytes": path.stat().st_size, "sha256": digest_file(path)}
+        for path in files
+    ])
+    if lazy:
+        for path in files:
+            with path.open("rb") as stream:
+                size = GGUF(stream, path.stat().st_size).tensor_sizes.get(LAZY_TABLE)
+            if size is not None:
+                entry.update(lazy_table=True, lazy_table_bytes=size)
+                break
+        require(entry.get("lazy_table"), "quantized output is missing the lazy lookup tensor")
+    entry["kv_bytes"] = inspect_model(entry, files[0].parent, verify_hash=False)
+    reserves, embeddings, available = tier_settings(variant["nodes"], generation_only)
+    require(entry["kv_bytes"] + resident_model_bytes(entry) <= available, "actual output exceeds the tier memory budget")
+    manifest = validate({
+        "schema": 1, "nodes": variant["nodes"], "status": "candidate",
+        "reserve_gib": reserves, "models": [entry, *embeddings],
+    }, variant["nodes"], allow_candidate=True)
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("work_dir", type=Path)
+    parser.add_argument("--model-id", required=True)
+    parser.add_argument("--nodes", default="1,2", help="comma-separated tier sizes from 1, 2, and 4")
+    parser.add_argument("--context", type=int)
+    parser.add_argument("--slots", type=int, default=4)
+    parser.add_argument("--cache", choices=("q8_0", "f16"), default="q8_0")
+    parser.add_argument("--kv-layout", type=Path, help="backend-verified KV layout or profile at the requested settings")
+    parser.add_argument("--corpus", type=Path)
+    parser.add_argument("--conversion-receipt", type=Path, help="bind the reference shards to a locked publisher conversion")
+    parser.add_argument("--generation-only", action="store_true")
+    parser.add_argument("--lazy-table", action="store_true", help="use only after native lazy placement is verified")
+    parser.add_argument("--allow-requantize", action="store_true")
+    quantization = parser.add_mutually_exclusive_group()
+    quantization.add_argument("--recipe", choices=[recipe.name for recipe in RECIPES],
+                              help="select a specific recipe for a matched comparison")
+    quantization.add_argument("--target-gib", type=int, help="solve for a maximum total artifact size in GiB")
+    parser.add_argument("--rules-file", type=Path, help="native tensor rules for an explicit recipe or solver target")
+    parser.add_argument("--plan-only", action="store_true")
+    args = parser.parse_args()
+    try:
+        nodes = tuple(dict.fromkeys(int(value) for value in args.nodes.split(",")))
+        require(nodes and all(node in TIER_GIB for node in nodes), "supported tier sizes are 1, 2, and 4")
+        rules = args.rules_file.resolve(strict=True) if args.rules_file else None
+        require(rules is None or args.recipe is not None or args.target_gib is not None,
+                "tensor rules require an explicit recipe or solver target")
+        rules_sha256 = digest_file(rules) if rules else None
+        layout = json.loads(args.kv_layout.read_text(encoding="utf-8")) if args.kv_layout else None
+        first, root = args.reference.resolve(), args.work_dir.resolve()
+        conversion = None
+        if args.conversion_receipt is not None:
+            lock = json.loads(LOCK.read_text(encoding="utf-8"))
+            conversion = load_receipt(args.conversion_receipt.resolve(strict=True), first, args.model_id, lock)
+        plan, _, profile = prepare(first, args.model_id, nodes=nodes, context=args.context, slots=args.slots,
+                                   cache=args.cache, layout=layout, generation_only=args.generation_only,
+                                   lazy=args.lazy_table, recipe_name=args.recipe, target_gib=args.target_gib)
+        if rules_sha256 is not None:
+            plan["rules_sha256"] = rules_sha256
+        if conversion is not None:
+            plan["conversion_receipt_sha256"] = conversion.sha256
+        if args.plan_only:
+            print(json.dumps(plan, indent=2))
+            return
+        require(profile is not None, plan.get("reason", "KV layout unavailable"))
+        require(args.allow_requantize or not plan["requires_requantize"],
+                "use an F32, F16 or BF16 reference or explicitly permit requantization")
+        root.mkdir(parents=True, exist_ok=True)
+        corpus = args.corpus.resolve() if args.corpus else root / "corpus.txt"
+        failed = False
+        shared_matrix = tempfile.TemporaryDirectory(prefix=".imatrix-", dir=root) if len(nodes) > 1 else nullcontext()
+        with shared_matrix as shared_matrix_dir:
+            for variant in plan["variants"]:
+                selection = variant["estimate"]
+                if selection is None:
+                    failed = True
+                    continue
+                directory = root / variant["id"]
+                try:
+                    files = quantize(first, directory, variant["id"], selection["recipe"],
+                                     variant["available_weight_bytes"], corpus, args.lazy_table,
+                                     args.allow_requantize, target_gib=args.target_gib, rules=rules,
+                                     shared_matrix_dir=shared_matrix_dir, conversion=conversion)
+                    require(rules is None or digest_file(rules) == rules_sha256, "tensor rules changed during quantization")
+                    require(conversion is None or digest_file(conversion.path) == conversion.sha256,
+                            "conversion receipt changed during quantization")
+                    manifest = finalize(variant, profile, files, generation_only=args.generation_only, lazy=args.lazy_table)
+                    path = directory / "manifest.json"
+                    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                    variant.update(status="candidate", manifest=str(path))
+                except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                    variant.update(status="failed", reason=str(exc))
+                    failed = True
+        receipt = json.dumps({**plan, "status": "failed" if failed else "candidate"}, indent=2) + "\n"
+        (root / "pipeline-receipt.json").write_text(receipt, encoding="utf-8")
+        print(receipt, end="")
+        return int(failed)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        parser.exit(1, f"optimize-model: {exc}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

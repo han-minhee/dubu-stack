@@ -10,12 +10,20 @@ import time
 DEFAULT_EMBEDDING = "qwen3-embedding-0.6b"
 EMBEDDING_DIMENSIONS = {DEFAULT_EMBEDDING: 1024, "qwen3-embedding-4b": 2560, "qwen3-embedding-8b": 4096}
 UNKNOWN_EMBEDDING = "unlisted-halo-embedding"
+# Keep the release collector's existing SSE field stable.
 SSE_ROUTES = ["chat/completions", "responses", "messages"]
 
 
-def embeddings(client, model, inputs):
+def check_model(observed, expected, route):
+    if observed != expected:
+        raise AssertionError(f"/v1/{route}: expected model {expected!r}, received {observed!r}")
+
+
+def embeddings(client, model, inputs, *, exact_model=False):
     expected_width = EMBEDDING_DIMENSIONS[model]
     result = client.embeddings.create(model=model, input=inputs, encoding_format="float")
+    if exact_model:
+        check_model(result.model, model, "embeddings")
     count = 1 if isinstance(inputs, str) else len(inputs)
     if [row.index for row in result.data] != list(range(count)):
         raise AssertionError(f"{model}: unexpected embedding response indices")
@@ -28,12 +36,12 @@ def embeddings(client, model, inputs):
     return vectors
 
 
-def check_embedding(client, model):
+def check_embedding(client, model, *, exact_model=False):
     first = "A penguin swims below the ice."
     second = "A compiler checks the syntax of a program."
-    one, = embeddings(client, model, first)
-    two, = embeddings(client, model, second)
-    batch = embeddings(client, model, [second, first])
+    one, = embeddings(client, model, first, exact_model=exact_model)
+    two, = embeddings(client, model, second, exact_model=exact_model)
+    batch = embeddings(client, model, [second, first], exact_model=exact_model)
     tolerance = 0.05
     if math.dist(one, two) <= tolerance or any(
         math.dist(expected, observed) > tolerance for expected, observed in zip((two, one), batch)
@@ -42,7 +50,56 @@ def check_embedding(client, model):
     return {"dimensions": EMBEDDING_DIMENSIONS[model], "unit_norm": True, "batch_order": True}
 
 
-def generation_probe(openai, anthropic, model, activation_timeout, status_error, *, exact_model, max_tokens):
+def completions_stream(client, model, prompt, max_tokens):
+    from openai.types import Completion
+
+    visible = done = False
+    finish_reason = None
+    usage = None
+    data_lines = []
+    # The SDK's normal Stream iterator consumes [DONE] internally. Its raw
+    # response wrapper lets us verify framing and parse each Completion once.
+    with client.completions.with_streaming_response.create(
+        model=model, prompt=prompt, max_tokens=max_tokens, stream=True,
+        stream_options={"include_usage": True},
+    ) as response:
+        content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if content_type != "text/event-stream":
+            raise AssertionError("/v1/completions: expected an SSE content type")
+        for line in response.iter_lines():
+            if line.startswith("data:"):
+                data_lines.append(line[5:].removeprefix(" "))
+            if line or not data_lines:
+                continue
+            data = "\n".join(data_lines)
+            data_lines.clear()
+            if data == "[DONE]":
+                done = True
+                break
+            payload = json.loads(data)
+            if not isinstance(payload, dict) or payload.get("error") is not None:
+                raise AssertionError("/v1/completions: stream reported an error")
+            # Legacy delta choices have a null finish_reason until the terminal
+            # chunk. Match the SDK stream's permissive model construction.
+            event = Completion.construct(**payload)
+            check_model(event.model, model, "completions")
+            for choice in event.choices:
+                visible |= isinstance(choice.text, str) and bool(choice.text.strip())
+                if choice.finish_reason is not None:
+                    if choice.finish_reason not in ("stop", "length", "content_filter"):
+                        raise AssertionError("/v1/completions: invalid stream finish reason")
+                    finish_reason = choice.finish_reason
+            if event.usage is not None:
+                usage = event.usage
+    if not done or not visible or not finish_reason:
+        raise AssertionError("/v1/completions: stream requires visible text, finish reason, and [DONE]")
+    counters = {name: getattr(usage, name, None) for name in ("prompt_tokens", "completion_tokens")}
+    if any(type(value) is not int or value <= 0 for value in counters.values()):
+        raise AssertionError("/v1/completions: stream requires positive prompt and completion token counts")
+    return {"done": True, "finish_reason": finish_reason, "usage": counters}
+
+
+def generation_probe(openai, anthropic, model, activation_timeout, status_error, *, max_tokens):
     text = "Answer in one word: what is the capital of France?"
     messages = [{"role": "user", "content": text}]
     deadline = time.monotonic() + activation_timeout
@@ -56,21 +113,49 @@ def generation_probe(openai, anthropic, model, activation_timeout, status_error,
                     or time.monotonic() + max(1, int(retry_after)) >= deadline):
                 raise
             time.sleep(max(1, int(retry_after)))
+    check_model(response.model, model, "chat/completions")
     assert response.choices[0].message.content
-    if exact_model:
-        assert response.model == model, (model, response.model)
     with openai.chat.completions.create(model=model, messages=messages, max_tokens=max_tokens, stream=True) as stream:
-        assert any(choice.delta.content for event in stream for choice in event.choices)
+        visible = False
+        for event in stream:
+            check_model(event.model, model, "chat/completions")
+            visible |= any(choice.delta.content for choice in event.choices)
+        assert visible
+
     response = openai.responses.create(model=model, input=text, max_output_tokens=max_tokens)
+    check_model(response.model, model, "responses")
     assert response.output_text
     with openai.responses.stream(model=model, input=text, max_output_tokens=max_tokens) as stream:
-        assert any(event.type == "response.output_text.delta" and event.delta for event in stream)
-    response = openai.completions.create(model=model, prompt="The capital of France is", max_tokens=max_tokens)
+        visible = False
+        for event in stream:
+            nested = getattr(event, "response", None)
+            if nested is not None:
+                # Native startup frames carry only an ID and status.
+                if nested.model is not None or event.type not in ("response.created", "response.in_progress"):
+                    check_model(nested.model, model, "responses")
+            visible |= event.type == "response.output_text.delta" and bool(event.delta)
+        check_model(stream.get_final_response().model, model, "responses")
+        assert visible
+
+    prompt = "The capital of France is"
+    response = openai.completions.create(model=model, prompt=prompt, max_tokens=max_tokens)
+    check_model(response.model, model, "completions")
     assert response.choices[0].text
+    legacy_sse = completions_stream(openai, model, prompt, max_tokens)
+
     response = anthropic.messages.create(model=model, messages=messages, max_tokens=max_tokens)
+    check_model(response.model, model, "messages")
     assert any(block.type == "text" and block.text for block in response.content)
     with anthropic.messages.stream(model=model, messages=messages, max_tokens=max_tokens) as stream:
-        assert any(stream.text_stream)
+        visible = False
+        for event in stream:
+            if event.type == "message_start":
+                check_model(event.message.model, model, "messages")
+            if event.type == "content_block_delta" and event.delta.type == "text_delta":
+                visible |= bool(event.delta.text)
+        check_model(stream.get_final_message().model, model, "messages")
+        assert visible
+    return legacy_sse
 
 
 def main():
@@ -97,7 +182,7 @@ def main():
     key = args.key_file.read_text().strip()
     base_url = args.base_url.rstrip("/")
     openai = OpenAI(base_url=base_url + "/v1", api_key=key, timeout=120, max_retries=0)
-    anthropic = Anthropic(base_url=base_url, api_key=key, timeout=120, max_retries=0)
+    anthropic = Anthropic(base_url=base_url, auth_token=key, timeout=120, max_retries=0)
     models = sorted(item.id for item in openai.models.list())
     if models != sorted((*generation, *selected)):
         raise AssertionError(f"unexpected model list: {models}")
@@ -105,15 +190,17 @@ def main():
     report = {"models": models, "routes_checked": 5, "sse": SSE_ROUTES, "embeddings_status": 404}
     multiple_models = len(generation) > 1
     probe_order = [*generation, generation[0]] if multiple_models else generation
+    report["legacy_completions_sse"] = {}
     for model in probe_order:
-        generation_probe(openai, anthropic, model, args.activation_timeout, APIStatusError,
-                         exact_model=multiple_models, max_tokens=args.max_output_tokens)
+        report["legacy_completions_sse"][model] = generation_probe(
+            openai, anthropic, model, args.activation_timeout, APIStatusError, max_tokens=args.max_output_tokens,
+        )
     if multiple_models:
         report["generation_models"] = sorted(generation)
     if selected:
         report["routes_checked"] = 6
         report["embeddings_status"] = 200
-        report["embeddings"] = {model: check_embedding(openai, model) for model in selected}
+        report["embeddings"] = {model: check_embedding(openai, model, exact_model=True) for model in selected}
         rejected = sorted((set(EMBEDDING_DIMENSIONS) - set(selected)) | {UNKNOWN_EMBEDDING})
         for model in rejected:
             try:

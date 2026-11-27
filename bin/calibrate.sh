@@ -35,7 +35,9 @@ provenance=()
 type=${HALO_QUANT_TYPE:-solver}
 name=${HALO_QUANT_BASENAME:-candidate}
 buffer=${HALO_QUANT_BUFFER_MIB:-1024}
+calibration_only=${HALO_CALIBRATION_ONLY:-0}
 [[ $name =~ ^[a-zA-Z0-9][A-Za-z0-9_.-]{0,99}$ && $buffer =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid candidate name or buffer size'
+[[ $calibration_only == 0 || $calibration_only == 1 ]] || fail 'HALO_CALIBRATION_ONLY must be 0 or 1'
 quant_flags+=(--max-buffer-size "$buffer")
 if [[ $type == solver ]]; then
     quant_flags+=(--target-size "${budget}GiB" --state-file quant.state)
@@ -50,6 +52,41 @@ if [[ -n ${HALO_QUANT_RULES_FILE:-} ]]; then
 fi
 if [[ -n ${HALO_SOURCE_RECEIPT:-} ]]; then
     provenance+=("$(realpath "$HALO_SOURCE_RECEIPT")")
+fi
+reference_hashes=()
+if [[ -n ${HALO_CONVERSION_RECEIPT:-}${HALO_CONVERSION_RECEIPT_SHA256:-}${HALO_CONVERSION_SHARDS_SHA256:-} ]]; then
+    [[ -n ${HALO_CONVERSION_RECEIPT:-} && ${HALO_CONVERSION_RECEIPT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
+        fail 'missing or invalid conversion receipt lock'
+    receipt=$(realpath -e "$HALO_CONVERSION_RECEIPT")
+    sha=$(sha256sum -- "$receipt")
+    sha=${sha%% *}
+    [[ ${sha#\\} == "$HALO_CONVERSION_RECEIPT_SHA256" ]] || fail 'conversion receipt SHA-256 mismatch'
+    read -r -a reference_hashes <<< "${HALO_CONVERSION_SHARDS_SHA256:-}"
+    [[ ${#reference_hashes[@]} == "$shard_count" ]] || fail 'conversion receipt is missing shard digests'
+    provenance+=("$receipt")
+fi
+check_reference_hashes() {
+    (( ${#reference_hashes[@]} )) || return 0
+    local expected entry actual
+    for expected in "${reference_hashes[@]}"; do
+        IFS= read -r entry || fail 'missing calibration input checksum'
+        actual=${entry%% *}
+        [[ $expected =~ ^[a-f0-9]{64}$ && ${actual#\\} == "$expected" ]] ||
+            fail 'reference shard SHA-256 differs from the conversion receipt'
+    done < "$1"
+}
+matrix_input_hashes() {
+    LC_ALL=C head -n "$((shard_count + 2))" -- "$1" | sed 's/^\\//; s/ .*//'
+}
+matrix_source=
+if [[ -n ${HALO_IMATRIX_SOURCE_JOB:-} ]]; then
+    matrix_source=$(realpath -e "$HALO_IMATRIX_SOURCE_JOB")
+    [[ $matrix_source != "$build_dir" &&
+       -s $matrix_source/calibration-inputs.sha256 &&
+       -s $matrix_source/calibration-imatrix.sha256 &&
+       -s $matrix_source/calibration.imatrix ]] || fail 'the source job must contain a completed importance matrix'
+    provenance+=("$matrix_source/calibration-inputs.sha256" "$matrix_source/calibration-imatrix.sha256"
+                 "$matrix_source/calibration.imatrix")
 fi
 case ${HALO_ALLOW_REQUANTIZE:-0} in
     0) ;;
@@ -68,8 +105,13 @@ fi
 case ${HALO_CALIBRATION_MODE:-partial} in
     partial)
         layers=${HALO_CALIBRATION_GPU_LAYERS:-25}
+        load_mode=${HALO_CALIBRATION_LOAD_MODE:-mmap}
         [[ $layers =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'invalid partial GPU layer count'
-        offload=(-ngl "$layers" -lm mmap --device ROCm0)
+        case $load_mode in
+            mmap|none) ;;
+            *) fail 'HALO_CALIBRATION_LOAD_MODE must be mmap or none' ;;
+        esac
+        offload=(-ngl "$layers" -lm "$load_mode" --device ROCm0)
         ;;
     usb4|tcp)
         : "${RPC_PEERS:?Set the pinned worker endpoint list}"
@@ -90,6 +132,9 @@ flock -n 9 || fail 'another calibration process holds this work directory'
 
 printf '%q ' "$input" "$corpus" "$imatrix" "$quantize" "$name" "$type" "$budget" "${provenance[@]}" \
     "${offload[@]}" "${matrix_flags[@]}" "${quant_flags[@]}" > calibration-options.part
+if (( calibration_only )); then
+    printf '%q ' calibration-only >> calibration-options.part
+fi
 printf '\n' >> calibration-options.part
 if [[ -e calibration-options.txt ]]; then
     cmp -s calibration-options.part calibration-options.txt || fail 'options changed; use a fresh work directory'
@@ -97,29 +142,78 @@ if [[ -e calibration-options.txt ]]; then
 else
     mv calibration-options.part calibration-options.txt
 fi
+completed=0
 if [[ -e calibration-inputs.sha256 && -e calibration-results.sha256 ]]; then
+    check_reference_hashes calibration-inputs.sha256
     sha256sum --check --quiet calibration-inputs.sha256 calibration-results.sha256
-    exit 0
-fi
-sha256sum -- "${shards[@]}" "$corpus" "$imatrix" "$quantize" "${provenance[@]}" calibration-options.txt > calibration-inputs.part
-if [[ -e calibration-inputs.sha256 ]]; then
-    cmp -s calibration-inputs.part calibration-inputs.sha256 || fail 'inputs changed; use a fresh work directory'
-    rm -f calibration-inputs.part
+    if [[ -z ${HALO_SHARED_IMATRIX_DIR:-} || ! -f calibration-imatrix.sha256 ]]; then
+        exit 0
+    fi
+    completed=1
 else
-    [[ ! -e quant.state && ! -e calibration.imatrix && ! -e "$name.gguf" ]] || fail 'found outputs without locked inputs'
-    mv calibration-inputs.part calibration-inputs.sha256
+    sha256sum -- "${shards[@]}" "$corpus" "$imatrix" "$quantize" "${provenance[@]}" calibration-options.txt > calibration-inputs.part
+    check_reference_hashes calibration-inputs.part
+    if [[ -e calibration-inputs.sha256 ]]; then
+        cmp -s calibration-inputs.part calibration-inputs.sha256 || fail 'inputs changed; use a fresh work directory'
+        rm -f calibration-inputs.part
+    else
+        [[ ! -e quant.state && ! -e calibration.imatrix && ! -e "$name.gguf" ]] || fail 'found outputs without locked inputs'
+        mv calibration-inputs.part calibration-inputs.sha256
+    fi
+    available_kib=$(df -Pk . | awk 'NR == 2 {print $4}')
+    if (( calibration_only )); then
+        (( available_kib >= 20 * 1024 * 1024 )) || fail 'reserve 20 GiB for the calibration work volume'
+    else
+        (( available_kib >= (budget + 20) * 1024 * 1024 )) || fail "reserve ${budget} GiB for the candidate plus 20 GiB"
+    fi
 fi
 
-available_kib=$(df -Pk . | awk 'NR == 2 {print $4}')
-(( available_kib >= (budget + 20) * 1024 * 1024 )) || fail "reserve ${budget} GiB for the candidate plus 20 GiB"
+shared_matrix=
+if [[ -n ${HALO_SHARED_IMATRIX_DIR:-} ]]; then
+    shared_dir=$(realpath -e "$HALO_SHARED_IMATRIX_DIR")
+    [[ -d $shared_dir ]] || fail 'the shared importance matrix directory is missing'
+    # The optimizer shares this private directory within a single invocation.
+    key=$({
+        # Preserve the ordered source, corpus, and imatrix executable checksums.
+        head -n "$((shard_count + 2))" calibration-inputs.sha256
+        printf '%q ' "${HALO_CALIBRATION_MODE:-partial}" "${offload[@]}" "${matrix_flags[@]}"
+        printf '\n'
+    } | sha256sum)
+    shared_matrix=$shared_dir/${key%% *}
+fi
 
 if [[ -e calibration-imatrix.sha256 ]]; then
     sha256sum --check --quiet calibration-imatrix.sha256
 else
-    "$imatrix" -m "$input" -f "$corpus" -o calibration-part.imatrix "${offload[@]}" "${matrix_flags[@]}"
+    if [[ -n $matrix_source ]]; then
+        cmp -s <(matrix_input_hashes calibration-inputs.sha256) \
+               <(matrix_input_hashes "$matrix_source/calibration-inputs.sha256") ||
+            fail 'the source importance matrix used different input shards, corpus, or executable'
+        (cd "$matrix_source" && sha256sum --check --strict --quiet calibration-imatrix.sha256)
+        cp --reflink=auto -- "$matrix_source/calibration.imatrix" calibration-part.imatrix
+    elif [[ -n $shared_matrix && -f $shared_matrix/calibration-imatrix.sha256 ]]; then
+        (cd "$shared_matrix" && sha256sum --check --quiet calibration-imatrix.sha256)
+        cp --reflink=auto -- "$shared_matrix/calibration.imatrix" calibration-part.imatrix
+    else
+        "$imatrix" -m "$input" -f "$corpus" -o calibration-part.imatrix "${offload[@]}" "${matrix_flags[@]}"
+    fi
+    [[ -s calibration-part.imatrix ]] || fail 'imatrix did not write data'
     mv -f calibration-part.imatrix calibration.imatrix
     sha256sum calibration.imatrix > calibration-imatrix.part
     mv calibration-imatrix.part calibration-imatrix.sha256
+    if [[ -n $shared_matrix ]]; then
+        printf '%s\n' "${key%% *}" > calibration-imatrix.reuse-key.part
+        mv calibration-imatrix.reuse-key.part calibration-imatrix.reuse-key
+    fi
+fi
+if [[ -n $shared_matrix && ! -e $shared_matrix && -f calibration-imatrix.reuse-key &&
+      $(< calibration-imatrix.reuse-key) == "${key%% *}" ]]; then
+    mkdir -- "$shared_matrix"
+    cp --reflink=auto -- calibration.imatrix "$shared_matrix/calibration.imatrix"
+    cp -- calibration-imatrix.sha256 "$shared_matrix/calibration-imatrix.sha256"
+fi
+if (( completed || calibration_only )); then
+    exit 0
 fi
 
 mkdir -p .quantize

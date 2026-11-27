@@ -72,6 +72,8 @@ descriptor directory.
 | `soak` | `benchmark` points to the uninterrupted concurrency-four bonded soak JSON. `vmstat` has before/after pairs for both hosts. |
 | `ethernet` | `head` and `worker` point to Linux `LC_ALL=C ping` output from each direction. |
 | `sdk` | For bundles with embeddings, provide an object with `evidence` pointing to `bin/check_sdk.py` output from the single-host deployment and `embeddings` listing its exact active IDs. For generation-only catalogs, provide the SDK evidence path directly. |
+| `catalog_manifest` | Optional object with `evidence` pointing to the relative tier JSON, its lowercase `sha256`, and the selected `generation_models` array. The collector checks the exact manifest and model list and retains the Completions SSE proof for every selected generation ID. |
+| `catalog_matrix` | Optional object with `evidence` pointing to one completed standard matrix for the exact `catalog_manifest` and its selected generation IDs. Provide `vmstat` as an array of `before` and `after` path pairs in deployment order, starting with the head. |
 | `worker_interruption` | `failure` is output of `bin/check_worker_recovery.py`. `recovery` points to benchmark JSON from a separate request after restart. |
 
 Use `bin/bench_api.py` to record elapsed time, observed concurrency, and
@@ -83,6 +85,38 @@ Use `--prompt-file` for matched fixtures and `--warmup 1` for warm runs.
 Use `--activation-timeout` to include model switching in cold first-token
 latency. Report the prompt hash, token counts, median and p95 first-token
 latency, decode rate, and failed requests with each sample set.
+
+Use `bin/bench_matrix.py` to run the same labeled prompts across active
+generation profiles. It records the initial activation request separately
+from the warm cells and checkpoints the receipt after each cell. The
+`quick` profile runs prose at concurrency one and four. The `standard`
+profile runs three batches each at concurrency one, two, and four, across
+prose, code, structured output, Korean and context retrieval. A failed
+activation or warm stream sets a failing exit status.
+
+~~~sh
+python3 bin/bench_matrix.py "$BASE_URL" "$KEY_FILE" "$JOB/matrix.json" \
+  --profile standard --max-tokens 384 \
+  --model gemma-4-31b --model inkling-2-mini --reasoning-budget inkling-2-mini=96 \
+  --manifest "$MANIFEST" --image-digest "$IMAGE_DIGEST" \
+  --source-commit "$SOURCE_COMMIT" --catalog-revision "$CATALOG_REVISION"
+~~~
+
+The reasoning budget is a per-request native backend option. The receipt
+records it alongside the visible first-token latency and the completion
+rate, which includes reasoning tokens. Run held-out correctness checks
+separately before promoting a weight.
+
+Compare two saved matrices for quantization variants using the same runtime
+image, node count, model order and serving settings. The comparator checks
+for complete cells and identical request prompts. Its report includes both
+receipt hashes, weight identities, and the latency and throughput observed
+for each arm.
+
+~~~sh
+python3 bin/compare_matrix.py "$BASELINE/matrix.json" "$CANDIDATE/matrix.json" \
+  > "$JOB/comparison.json"
+~~~
 
 Run the SDK check against the actual selection. Its default tests the
 bundled `qwen3-embedding-0.6b` in addition to the generation and streaming
@@ -97,6 +131,10 @@ Repeat `--generation` to check each admitted generation ID and the switch
 back to the first profile within one SDK receipt.
 Use `--max-output-tokens` when a profile needs a longer budget to emit
 visible content after reasoning.
+
+The SDK checker verifies the served model IDs. Its raw `legacy_completions_sse`
+entry records the finish reason, positive usage, and `[DONE]` for every tested
+generation ID. Retain the raw SDK receipt with the other qualification inputs.
 
 For a bundled default release the descriptor contains
 `"sdk": {"evidence": "sdk.json", "embeddings": ["qwen3-embedding-0.6b"]}`.
@@ -114,6 +152,13 @@ python3 bin/collect_qualification.py INPUT.json > RECEIPT.json
 python3 bin/verify_release.py RECEIPT.json --image-digest "$IMAGE_DIGEST" \
   --source-commit "$SOURCE_COMMIT" --catalog-revision "$CATALOG_REVISION"
 ~~~
+
+For complete catalog qualification, pass `--require-catalog-matrix` to the
+verifier. The collector binds the matrix to the same image, source, and
+catalog identities, verifies the exact serving profiles and weight hashes,
+and checks all 105 standard streams per selected generation model.
+The verifier requires zero swap and OOM deltas on every node during that
+matrix.
 
 The receipt contains the three identities, successful request counts for
 each topology and concurrency, summed host swap/OOM deltas, link RTT and
