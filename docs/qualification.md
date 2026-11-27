@@ -1057,8 +1057,29 @@ goodput over the faster cable. Full-duplex goodput at that size rose from
 cleared, and the authenticated live API returned 200 after each run.
 The bonded bandwidth report SHA-256 is
 `5dbd3a1697ec07b0850f2020121e2430a615b8ee39268441c9b2825e2b3d7735`.
-The end-to-end inference replay with this transport revision remains
-pending.
+One-cable and two-cable bonded inference used appliance source
+`9ee5c5efca57`, usb4-rdma `436acdb`, the stock Gemma 4 31B profile,
+Q8_0 KV, four 4,096-token slots and an 81:87 split. Each topology
+completed five authenticated streams with the same prompt and 192
+completion tokens per stream. Both GPU hosts showed native placement.
+
+| Topology | C1 first visible token (s) | C1 decode (tok/s) | C4 median first visible token (s) | C4 aggregate (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| One cable | 0.553 | 10.71 | 1.252 | 32.34 |
+| Two-cable bond | 0.536 | 10.74 | 1.215 | 32.35 |
+
+The peers matched 9,639,219,784 head-to-worker bytes and 1,114,779,213
+worker-to-head bytes in each topology. The bond split head-to-worker
+payload across the two cables at 4,822,526,485 and 4,816,693,299 bytes,
+with reverse traffic of 562,582,384 and 552,196,829 bytes. On the one-cable
+run the head recorded 681 swap-ins and 3,249 swap-outs and the worker
+recorded one swap-out. On the bonded run the head recorded 131 swap-ins
+and 942 swap-outs and the worker recorded no swap. One-second host
+samples placed 537 of the bonded head's swap-outs during loading and the
+remaining 405 at the start of the first request. Both topologies
+recorded zero OOM kills and verified scope cleanup plus incumbent API
+health. These runs establish inference over both physical topologies.
+Both failed the zero-swap qualification gate.
 
 Halo now pins usb4-rdma `bcb6478`. Its benchmark CLI stops the duplex
 timer after both write loops complete. CRC verification and exact
