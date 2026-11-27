@@ -43,8 +43,10 @@ COPY appliance/apt-update.sh /usr/local/bin/
 RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl git cmake ninja-build build-essential python3 binutils gpg libnuma1 libdrm-dev && rm -rf /var/lib/apt/lists/*
 COPY appliance/fetch-source.sh appliance/install-rocm.sh /usr/local/bin/
 RUN install-rocm.sh
-RUN fetch-source.sh https://github.com/ggml-org/llama.cpp.git 171527522610996f5f0acf12334e185156ca8f44 /src/llama && \
-    fetch-source.sh https://github.com/han-minhee/usb4-rdma.git 9ff81f6cd0cbd0d3580e2c2784565b7d3d296db0 /src/usb4
+COPY appliance/backend-pins.env /src/
+RUN . /src/backend-pins.env && \
+    fetch-source.sh https://github.com/ggml-org/llama.cpp.git 171527522610996f5f0acf12334e185156ca8f44 /src/llama && \
+    fetch-source.sh https://github.com/han-minhee/usb4-rdma.git "$USB4_REVISION" /src/usb4
 RUN curl -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.0 && \
     cd /src/usb4 && /root/.cargo/bin/cargo build --locked --release -j "${BUILD_JOBS}" -p usb4-llama-rpc && \
     install -D target/release/libusb4_rpc.so /opt/usb4/lib/libusb4_rpc.so && \
