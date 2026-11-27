@@ -93,7 +93,7 @@ calibration handoff. Full-size writeback remains pending.
 | Linux OCI build and gateway perimeter | The Qwen ROCm image passed linkage and restricted HTTP and HTTPS gateway checks with and without embeddings. Its local OCI archive has verified SPDX and SLSA attestations. GitHub Actions is disabled by owner decision. The signed GHCR candidate remains pending. |
 | Private Hugging Face publication | [Qwen3 candidate revision](https://huggingface.co/han-minhee/halo-models/commit/e03d75c7aa88821c73772f1fb52651e4ed8e143f) contains the 1-, 2-, and 4-node manifests in one commit. Private visibility and all three files were verified. |
 | Single Strix end-to-end | On test host 6, all six HTTPS routes passed with the Qwen default and each larger opt-in. All three active variants also passed together. A generation-only manifest on the same image returned JSON 404 for embeddings. |
-| Direct USB4 on two Strix hosts | Default Qwen profile generation passed on one direct cable and the two-cable bond. Per-cable counters matched at both peers. |
+| Direct USB4 on two Strix hosts | Default Qwen profile generation passed on one direct cable and the two-cable bond with the prior transport. The current revision passed physical transport checks for each direct cable and the bond. |
 | Local release guardrails | The Qwen bonded soak completed. The receipt verifier rejected release promotion for one worker host-wide swap-in page in the short runs and 10 GbE mean RTT above 0.6 ms in both directions. |
 | Three- and four-node, mixed Gorgon Halo | Candidate coverage. Physical devices and topology still required. |
 
@@ -928,5 +928,25 @@ receive payload counts across the peers. The RDMA-only daemon bandwidth
 suite passed 12 cases in each emulated topology. It covered one-sided
 reads, one-sided writes, and full-duplex transfers from 64 KiB to 16 MiB
 with CRC checks and matching per-link payload counts across the peers.
-Physical one-cable and bonded performance measurements are pending for
-this revision.
+
+On test host 6 and test host 5 the same revision passed a fragmented echo after 35
+seconds idle on each physical cable and on the bond. The matched RDMA-only
+bandwidth profile passed all 12 CRC-verified cases in each of those
+three configurations. It used one stream per cable and a 64 MiB target
+per direction per test point.
+
+| Physical topology | 16 MiB write (Gbit/s) | 16 MiB read (Gbit/s) | 16 MiB full duplex, aggregate (Gbit/s) |
+| --- | ---: | ---: | ---: |
+| Cable 0 | 9.59 | 8.30 | 10.04 |
+| Cable 1 | 9.64 | 8.44 | 11.69 |
+| Two-cable bond | 19.33 | 17.13 | 11.86 |
+
+The bond carried 256 MiB per direction on each cable, with exact peer
+counter matches. At 16 MiB it roughly doubled one-sided write and read
+goodput over the faster cable. Full-duplex goodput at that size rose from
+11.69 to 11.86 Gbit/s. All six scoped test processes and listener sets
+cleared, and the authenticated live API returned 200 after each run.
+The bonded bandwidth report SHA-256 is
+`5dbd3a1697ec07b0850f2020121e2430a615b8ee39268441c9b2825e2b3d7735`.
+The end-to-end inference replay with this transport revision remains
+pending.
