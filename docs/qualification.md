@@ -888,10 +888,12 @@ The run failed the host-wide zero-swap gate. The result SHA-256 is
 
 A third cache-off run passed weight verification and 91 seconds of quiet
 admission. Its final cold check recorded 27.08 GB of free memory and no
-memory or I/O pressure. One host swap-in stopped the run during streaming
-before it recorded a completed measurement. The candidate was removed,
-GTT returned to its starting value, and the incumbent returned authenticated
-HTTP 200. The result SHA-256 is
+memory or I/O pressure. One host swap-in stopped the run during container
+startup, before the model reported ready. The cgroup samples attribute the
+4 KiB page-in to `containerd.service`. Candidate and Docker daemon swap
+counters stayed fixed. The candidate was removed, GTT returned to its
+starting value, and the incumbent returned authenticated HTTP 200. The
+result SHA-256 is
 `01ba22682aabd692e0f4ae1041581cfe5ff950c0bcf4a1933b756d1fff2d1abc`.
 
 The stock Qwen 27B UD-Q4_K_M control passed 155 of 164 HumanEval tasks
