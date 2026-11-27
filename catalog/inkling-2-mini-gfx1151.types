@@ -1,0 +1,2 @@
+^blk\.([0-9]|1[0-9])\.ffn_(gate_up|gate|up)_exps\.weight$=q4_k
+^blk\.([0-9]|1[0-9])\.ffn_down_exps\.weight$=iq4_nl

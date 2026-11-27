@@ -60,7 +60,7 @@ def row_size(columns, kind):
 
 
 class GGUF:
-    def __init__(self, stream, size):
+    def __init__(self, stream, size, *, include_shapes=False):
         self.stream = stream
         self.limit = min(size, 128 * 1024 * 1024)
         require(self.read(4) == b"GGUF" and self.number("I") == 3, "expected little-endian GGUF v3")
@@ -78,8 +78,9 @@ class GGUF:
         require(tensor_count or (self.fields.get("split.no") == 0 and
                                 self.fields.get("split.count", 0) > 1), "GGUF has no tensors")
         alignment = self.fields.get("general.alignment", 32)
-        require(positive(alignment) and alignment <= 4096 and not alignment & (alignment - 1), "invalid GGUF alignment")
+        require(positive(alignment) and alignment <= 16384 and not alignment & (alignment - 1), "invalid GGUF alignment")
         tensors = {}
+        self.tensor_shapes = {}
         ranges = []
         for _ in range(tensor_count):
             name = self.string()
@@ -90,6 +91,8 @@ class GGUF:
             require(all(shape) and kind in BLOCKS and offset % alignment == 0, f"invalid GGUF tensor {name}")
             length = row_size(shape[0], kind) * math.prod(shape[1:])
             tensors[name] = length
+            if include_shapes:
+                self.tensor_shapes[name] = shape, kind
             ranges.append((offset, offset + length))
         data_start = aligned(stream.tell(), alignment)
         end = 0
@@ -380,6 +383,103 @@ def kv_bytes(model, fields):
             cells = aligned(min(model["context"], window + 256), 256) if suffix else model["context"]
             total += cells * (row_size(k * heads[layer], kind) + row_size(v * heads[layer], kind))
         return total * model["slots"]
+    if arch == "inkling2_loop":
+        attention = prefix + "attention."
+        loop = prefix + "loop."
+        start, end, passes = (fields.get(loop + key) for key in ("start", "end", "count"))
+        varying = fields.get(loop + "varying", False)
+        block = fields.get(prefix + "attn_res.block_size")
+        require(type(varying) is bool and all(map(positive, (start, end, passes, block, fields.get(loop + "gate_rank"))))
+                and (varying or passes >= 2) and start < end <= layers and start % block == end % block == 0
+                and layers + (passes - 1) * (end - start) <= 512 and not fields.get(prefix + "nextn_predict_layers"),
+                "invalid Inkling loop geometry")
+        window = fields.get(attention + "sliding_window")
+        pattern = fields.get(attention + "sliding_window_pattern")
+        heads = fields.get(attention + "head_count_kv")
+        if positive(heads):
+            heads = [heads] * layers
+        require(positive(window) and isinstance(pattern, list) and len(pattern) == layers
+                and all(type(value) is bool for value in pattern) and isinstance(heads, list)
+                and len(heads) == layers and all(map(positive, heads)), "invalid Inkling KV geometry")
+        k, v = (fields.get(attention + key) for key in ("key_length", "value_length"))
+        k_swa, v_swa = (fields.get(attention + key, fallback)
+                        for key, fallback in (("key_length_swa", k), ("value_length_swa", v)))
+        require(all(map(positive, (k, v, k_swa, v_swa))), "invalid Inkling head dimensions")
+        full = aligned(model["context"], 256)
+        sliding = aligned(min(full, window + 256), 256)
+        per_layer = [
+            (sliding * (row_size(k_swa * count, kind) + row_size(v_swa * count, kind)) if use_swa
+             else full * (row_size(k * count, kind) + row_size(v * count, kind)))
+            for use_swa, count in zip(pattern, heads, strict=True)
+        ]
+        # Each loop visit shares weights and allocates its own KV slots. The
+        # short-convolution state is covered by the separate runtime reserve.
+        return model["slots"] * (sum(per_layer) + (passes - 1) * sum(per_layer[start:end]))
+    if arch == "minimax-m3":
+        attention = prefix + "attention."
+        require(not fields.get(attention + "sliding_window") and
+                not fields.get(attention + "kv_lora_rank"),
+                "MiniMax M3 cache variants require explicit KV geometry")
+        heads = fields.get(attention + "head_count_kv")
+        if positive(heads):
+            heads = [heads] * layers
+        k = fields.get(attention + "key_length")
+        v = fields.get(attention + "value_length")
+        width = fields.get(attention + "indexer.key_length")
+        require(all(map(positive, (k, v, width))) and isinstance(heads, list) and
+                len(heads) == layers and all(map(positive, heads)),
+                "invalid MiniMax M3 head dimensions")
+        sparse = fields.get(attention + "indexer.types")
+        if sparse is None:
+            dense = fields.get(prefix + "leading_dense_block_count", 0)
+            require(type(dense) is int and 0 <= dense <= layers, "invalid MiniMax M3 leading layer count")
+            sparse = [index >= dense for index in range(layers)]
+        if type(sparse) is bool:
+            sparse = [sparse] * layers
+        require(isinstance(sparse, list) and len(sparse) == layers and all(type(value) is bool for value in sparse),
+                "invalid MiniMax M3 indexer mask")
+        main = sum(row_size(k * count, kind) + row_size(v * count, kind) for count in heads)
+        # The pinned MSA allocator uses one key head and still allocates a value
+        # tensor for each indexed layer, even though the sparse graph reads only K.
+        index = sum(sparse) * (row_size(width, kind) + row_size(v, kind))
+        return aligned(model["context"], 256) * model["slots"] * (main + index)
+    if arch in {"qwen35", "qwen4exp"}:
+        nextn = fields.get(prefix + "nextn_predict_layers", 0)
+        require(type(nextn) is int and 0 <= nextn < layers, "invalid Qwen draft layer count")
+        trunk = layers - nextn
+        recurrent = fields.get(prefix + "attention.recurrent_layers")
+        if type(recurrent) is bool:
+            recurrent = [recurrent] * layers
+        if recurrent is None:
+            interval = fields.get(prefix + "full_attention_interval", 4)
+            require(positive(interval), "invalid Qwen full-attention interval")
+            recurrent = [(index + 1) % interval != 0 for index in range(layers)]
+        require(isinstance(recurrent, list) and len(recurrent) == layers and all(type(x) is bool for x in recurrent),
+                "invalid Qwen recurrent-layer mask")
+        heads = fields.get(prefix + "attention.head_count_kv")
+        if positive(heads):
+            heads = [heads] * layers
+        k = fields.get(prefix + "attention.key_length")
+        v = fields.get(prefix + "attention.value_length")
+        require(positive(k) and positive(v) and isinstance(heads, list) and len(heads) == layers and
+                all(positive(heads[index]) for index in range(trunk) if not recurrent[index]),
+                "invalid Qwen KV head dimensions")
+        # The generation context holds attention KV for the trunk's dense layers.
+        # Recurrent buffers and an optional MTP context have separate reservations.
+        dense = [index for index in range(trunk) if not recurrent[index]]
+        per_cell = sum(row_size(k * heads[index], kind) + row_size(v * heads[index], kind) for index in dense)
+        if arch == "qwen4exp":
+            require(not fields.get(prefix + "attention.sliding_window") and
+                    not fields.get(prefix + "attention.kv_lora_rank"),
+                    "Qwen Flash Next cache variants require explicit KV geometry")
+            width = fields.get(prefix + "attention.indexer.key_length")
+            ratios = fields.get(prefix + "attention.compress_ratios", [0] * layers)
+            require(positive(width) and isinstance(ratios, list) and len(ratios) == layers and
+                    all(type(ratio) is int and ratio >= 0 for ratio in ratios), "invalid Qwen QSA cache geometry")
+            # Native QSA allocates its own K-only rows at the same cell count
+            # as the dense trunk KV, including two index rows with compression.
+            per_cell += len(dense) * row_size(width * (2 if any(ratios) else 1), kind)
+        return aligned(model["context"], 256) * model["slots"] * per_cell
     require(not fields.get(prefix + "attention.sliding_window") and
             not fields.get(prefix + "attention.kv_lora_rank") and arch in {"llama", "qwen2", "qwen3", "qwen3moe"},
             "shared, hybrid, sliding-window and MLA layouts require explicit KV geometry")

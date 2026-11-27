@@ -1,5 +1,67 @@
 # Qualification
 
+## Active five-model matrix
+
+On November 27, 2026, the test host 6 appliance served Gemma and Inkling over
+authenticated HTTPS on port 8000. Its read-only runtime returned 401 for
+anonymous model listing and 404 for the two management routes, with no
+`Server` header.
+
+The live Gemma profile passed streaming and non-streaming Chat Completions,
+Responses, Completions, and Messages through OpenAI SDK 3.60.0 and Anthropic
+SDK 2.14.0. Each completed response returned the requested model ID. Legacy
+Completions SSE contained visible text, usage of 6 prompt and 11 completion
+tokens, a `stop` finish reason, and `[DONE]`. The default Qwen3 embedding
+profile returned unit-normalized vectors in the requested batch order.
+
+| Model | Serving and optimization evidence | Remaining qualification |
+| --- | --- | --- |
+| Gemma 4 31B IT | 105 authenticated streams on the live Q4_K_M control. The publisher rebuild matched all 833 tensor formats and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
+| Inkling 2 Mini | 105 authenticated streams on the UD-Q4_K_M control. Both calibrated candidates loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Held-out correctness and clean-run qualification for the expert formats. |
+| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The isolated ROCm NF4 backend passed all four generation routes. | Held-out correctness and clean-run qualification. Integration of the alternate backend with the appliance. |
+| Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
+| MiniMax M3.1 Flash | Publisher vocabulary conversion and a real 128-expert split conversion passed. The planner accounts for the sparse main and index caches. | Stock control staging and two-host inference, then publisher-derived calibration. |
+
+Planning against the five real GGUF inventories used four 4,096-token slots
+and Q8_0 K and V. The 1-, 2-, and 4-node budgets reserve memory for embeddings
+and the appliance runtime.
+
+| Recipe screened | Total attention KV | Tiers that passed memory planning |
+| --- | ---: | --- |
+| Gemma 4 31B IT, incumbent-format rebuild | 2,805 MiB | 1, 2, 4 |
+| Inkling 2 Mini, Q8_0 with IQ4_NL expert rules | 697 MiB | 1, 2, 4 |
+| Qwen3.8 27B, 18 GiB solver | 544 MiB | 1, 2, 4 |
+| Qwen3.8 Flash Next, IQ4_NL with a lazy lookup table | 255 MiB | 1, 2, 4 |
+| MiniMax M3.1 Flash, Q3_K_M | 1,262.25 MiB | 2, 4 |
+
+The Flash Next and MiniMax estimates use the stock control inventories.
+Flash Next's one-node estimate assumes the lookup table stays outside
+the GPU-resident weight budget. The MiniMax Q3_K_M estimate from that
+inventory is about 172 GiB of weights. Both models still need physical
+qualification of the publisher-derived weights.
+
+The release evidence below includes earlier images and catalog revisions.
+
+### Local OCI package for the active matrix
+
+test host 5 built the gfx1151 appliance from `f6e9130b2792`, the source of the
+current runtime files. The verified Linux amd64 runtime has 304,644,065
+bytes of compressed layers. The 307,589,120-byte OCI archive was copied
+to test host 29 and rehashed after transfer. Both GPU hosts imported the same
+OCI index.
+
+- OCI index `sha256:01f86880dc1a3b7a92f8cc4b43fcfd3065ad87ace6755c7365bb5f489b747ff3`
+- Linux amd64 runtime manifest `sha256:e7830be9942d95944de88201ea56ce26ca25eed652b91e70f2868d256de3ed78`
+- Archive SHA-256 `f5d1562e90b01fbb7acaf61820f0b82bba99c33131a5b4337a1fb421bb67fe68`
+
+The SPDX and SLSA attestations both name the runtime manifest. The local
+package passed build-time linkage, binary startup, and read-only HTTP
+and HTTPS smoke tests with embeddings enabled and disabled. The signed
+GHCR release and the physical qualification of this exact image remain
+pending.
+
+## Prior release gates
+
 | Gate | Status |
 | --- | --- |
 | Source and catalog structure | Linux source checks passed. Gemma and all three pinned Qwen GGUFs passed hash, GGUF, and KV budget verification for each tier. |
@@ -320,14 +382,374 @@ The comparison recorded 98 swap-ins, 1,182 swap-outs and zero OOMs. The
 incumbent remains the serving profile. The new weight is staged as a
 candidate pending quality and performance qualification.
 
-Publisher checkpoint acquisition is in progress for Qwen3.8 27B and Inkling.
-Flash Next and DeepSeek are queued behind the capped NAS staging job. The
-DeepSeek installation has matching two-rank binaries and model files, and
-its current configuration lacks the verification markers and current
-transport mounts required by the runbook. Those three larger profiles are
-pending model admission. The local appliance archive was copied to test host 29
-and verified by SHA-256. GHCR signing and optimized weight publication are
-pending.
+The local appliance archive was copied to test host 29 and verified by SHA-256.
+GHCR signing and optimized weight publication are pending.
 
 See the [publisher recipes](../catalog/README.md) for the remaining model
 generation and qualification work.
+
+## Initial quantization integration
+
+The standard pipeline passed 45 Linux tests. Real-input planning used the
+available files at 4,096 context tokens and four slots. The Gemma test used
+the BF16 reference. The other entries used the staged controls. The later
+matched screen covers MiniMax M3.1 Flash and updates the placement results.
+
+| Model | Pipeline result |
+| --- | --- |
+| Gemma 4 31B | Both tiers planned. The one-slot native run generated its imatrix, quantized to Q8_0 and wrote a validated candidate manifest. The CPU generation canary passed. Both ROCm load trials returned allocation errors. |
+| Inkling 2 Mini | Both tiers planned with the measured control KV layout. |
+| Qwen3.8 27B | Both tiers planned with the hybrid attention KV calculation. Earlier ROCm control loads failed on both hosts. |
+| Qwen3.8 Flash Next | The six-shard control passed header and inventory checks. Native quantization admission requires a verified KV layout. |
+
+The new Gemma Q8_0 artifact is 32,635,677,120 bytes with SHA-256
+`af1cb699af1a7fa6285373bac8b860c6a486320ef6486024e71b65ee9f85795d`.
+The structural and CPU checks establish the artifact's basic validity.
+GPU serving and held-out quality qualification are pending for this variant.
+
+## Matched model screen
+
+The benchmark and planner changes passed 53 Linux tests. On test host 6, the
+authenticated quick API matrix reused the same prose prompts and a
+384-token output cap on the deployed four-slot, 4,096-token Q8_0 cache
+profiles. Inkling's unconstrained arm exhausted its output cap without
+visible answers on all five warm requests. The arm with a 96-token
+reasoning budget completed all five. The benchmark restored Gemma afterward.
+
+| Deployed control | c1 visible first token | c1 decode | c4 median visible first token | c4 wall completion rate | Completed warm streams |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma 4 31B Q4_K_M | 0.408 s | 11.27 tok/s | 0.967 s | 36.27 tok/s | 5/5 |
+| Inkling 2 Mini UD-Q4_K_M, reasoning budget 96 | 3.953 s | 27.96 tok/s | 6.552 s | 62.09 tok/s | 5/5 |
+
+The token rates include reasoning where the model emits it. During the
+budgeted screen, host counters advanced by 50 swap-ins, zero swap-outs
+and zero OOM kills. These are short serving measurements.
+
+The planner read the real model inputs at the same context, slots and
+cache settings.
+
+| Input | Native attention and index KV | Outcome |
+| --- | ---: | --- |
+| Gemma 4 31B BF16 reference | 2,941,255,680 bytes | Both tiers planned. Three additional ROCm load trials of the Q8_0 derivative failed. |
+| Inkling 2 Mini UD-Q4_K_M control | 730,857,472 bytes | Both tiers planned with the measured explicit KV layout. |
+| Qwen3.8 27B UD-Q4_K_M control | 570,425,344 bytes | Both tiers planned. Three additional ROCm load trials failed. |
+| Qwen3.8 Flash Next Q8_0 control | 267,386,880 bytes | The planner read all six shards from nas02. The current Q8_0 control needs both nodes, including with lazy lookup. The one-node IQ4_NL and optional lazy Q5_K_M are recipe estimates. |
+| MiniMax M3.1 Flash publisher metadata | 1,336,934,400 bytes | The official 48-shard base checkpoint is pinned and staging on nas02. Native conversion, device placement and physical generation are pending. |
+
+Flash Next has a further 472,154,112 bytes of recurrent state at these
+settings. Its resident Q8_0 weights are estimated at 133,792,284,160
+bytes with the lookup table lazy.
+
+The four-node planner accepted the verified Flash Next shard set and
+selected Q8_0 under the 440 GiB tier policy. The four-node tier has
+planning and manifest-validation coverage. The physical test hosts
+provide two GPU nodes.
+
+The Flash Next Q8_0 control completed three authenticated single-stream
+requests at 4,096 context tokens and one slot. The median visible first
+token arrived in 2.373 s and the three responses generated 90 tokens.
+The loopback RPC path used two authenticated SSH forwards. With tensor
+split 68:80, test host 6 held 23 repeating layers and test host 5 held 25 plus the
+output layer. The loader reported all 49 eligible layers offloaded and
+demand-paged the separate 51,880 MiB lookup table.
+
+The canary's first placement check included a trailing comma in device
+names and incorrectly rejected the logged split. The corrected parser
+verified placement from the archived log. Host samples during loading
+already showed 14,121 swap-ins and 19,691 swap-outs on test host 6, and 163
+swap-ins and 12,461 swap-outs on test host 5, with zero OOM kills. The source
+receipt remains failed. This screen establishes two-host inference
+coverage, and the clean-run gate remains open.
+
+### Candidate weights and alternate backends
+
+The Gemma publisher conversion and its checksum-verified importance matrix
+produced two smaller variants. Both passed native GGUF inspection and
+one-node candidate manifest validation at the 4,096-token, four-slot
+settings.
+
+| Gemma candidate | File size | Reduction from the live Q4_K_M |
+| --- | ---: | ---: |
+| Q4_K_S | 17,763,166,656 bytes | 3.06% |
+| IQ4_NL | 17,651,001,792 bytes | 3.67% |
+
+The paired ROCm comparison completed two trials per arm in opposite
+order, with three repetitions per workload. All trials offloaded all
+61 layers. Rates are medians across six repetitions, in tokens per second.
+
+| Gemma quantization | Prefill 64 | Prefill 512 | Decode 16 | Decode 64 |
+| --- | ---: | ---: | ---: | ---: |
+| Live Q4_K_M | 196.57 | 290.42 | 3.92 | 3.77 |
+| Calibrated Q4_K_S | 214.49 | 297.42 | 3.91 | 3.90 |
+| Calibrated IQ4_NL | 178.86 | 259.95 | 3.94 | 3.93 |
+
+The paired window recorded 155 swap-ins, 239 swap-outs and zero OOM kills.
+The subsequent held-out run passed 158 of 164 HumanEval tasks, against
+162 for the control. The 2.44 percentage-point loss exceeded the
+two-point gate. Both models passed all nine JSON and retrieval
+checks. The held-out run recorded 1,006 swap-ins, no swap-outs and no OOM
+kills. Q4_K_M remains the serving control.
+
+The Q4_K_S candidate changed the stored formats of 56 tensors relative to
+the incumbent. It lowered the format of 25 attention value projections
+and 30 feed-forward down projections, and raised the token embeddings to
+Q6_K. Dry quantization from the publisher BF16 reference with
+`catalog/gemma-4-31b-control.types` and the pinned importance matrix
+matched all 833 incumbent tensor formats. Its predicted tensor payload was
+17,459.77 MiB. This is the format-matched control for testing the effect
+of rebuilding from the verified publisher reference.
+
+The rebuild produced a validated 18,323,732,928-byte candidate with
+SHA-256 `48e5ac96f9e153ed4462ed7954439d462dc253e2fcb921107a3e0522260e94ff`.
+The completed GGUF matched all 833 incumbent tensor shapes and
+formats. It remains a candidate until held-out and serving checks finish.
+
+The isolated rebuild completed five authenticated ROCm streams with all
+61 layers offloaded. At concurrency one the first visible token arrived
+in 0.403 s and decode measured 11.24 tok/s. At concurrency four the
+median first visible token arrived in 0.972 s and aggregate output
+measured 33.75 tok/s. This quick screen used four 4,096-token slots,
+Q8_0 KV and a 192-token output cap. It recorded 70 swap-ins, four
+swap-outs and no OOM kills. The live Q4_K_M service remained online.
+
+On test host 6 the publisher rebuild passed 160 of 164 HumanEval tasks while
+the incumbent passed 162. The 1.22 percentage-point loss was within the
+two-point gate. Both passed all nine JSON and retrieval canaries. The
+rebuild used all 61 ROCm layers and recorded 541 swap-ins, zero swap-outs
+and zero OOM kills. The service still returned its three authenticated
+profiles after cleanup.
+
+The separate matched perplexity comparison used 32 chunks of 512 tokens
+per language and per arm, Q8_0 KV and all 61 layers on ROCm. The rebuild
+scored 12,123.23 versus 13,171.02 in English and 483.08 versus 509.08 in
+Korean. These are relative reductions of 7.96% and 5.11%, respectively.
+The English corpus still produced unusually high absolute values.
+Together with the coding and canary results, these comparisons passed
+the held-out quality gate. This measurement window recorded 2,512
+swap-ins, 3,505 swap-outs and zero OOM kills. Clean-run qualification
+remains open.
+
+The incumbent Q4_K_M reproduced unusually high absolute perplexity in
+two 512-token chunks per language. These diagnostics used the same
+checksum-verified corpora and llama.cpp revision `1715275`.
+
+| Diagnostic backend and KV precision | English perplexity | Korean perplexity |
+| --- | ---: | ---: |
+| CPU, F16 | 17,146.50 | 865.32 |
+| ROCm, F16 | 15,104.50 | 768.17 |
+| ROCm, Q8_0 | 14,648.96 | 725.22 |
+
+A separate measurement used the ROCm F16 path and scored the first
+English chunk's 255 held-out positions directly from the model logits.
+It obtained 9,330.465085 against the tool's 9,330.4650, with all 61 layers
+offloaded. A CPU-only tokenizer comparison against the locked publisher
+matched all 512 input IDs, including the 255 scored labels, after applying
+the evaluator's explicit BOS token. The same 255 labels produced
+perplexity 8,984.69 for publisher BF16 and 9,330.47 for Q4_K_M, with F16 KV
+and all 61 layers on ROCm in both lanes. The two lanes agreed on the
+highest-scoring token at 217 positions. The high absolute perplexity is
+present in both weight formats under this GGUF runtime. The diagnostic
+recorded 27,230 swap-ins, 90,231 swap-outs and no OOM kills. Perplexity
+qualification remains open.
+
+The rebuilt Q4 control scored 5,241.74 on the same 255 fixed labels and
+offloaded all 61 layers. That result improves on the incumbent in this
+fixture. The abbreviated run recorded 10,040 swap-ins, 16,107 swap-outs
+and no OOM kills. A CPU forward on the original publisher safetensors
+using native Transformers scored 8,933.65 on the same labels. The
+publisher CPU and GGUF BF16 runs agreed on the highest-scoring token at
+240 of 255 positions. This independent execution also reproduced the
+high raw-fixture perplexity. It recorded 659 swap-ins, 766 swap-outs,
+and no OOM kills. These are bounded comparisons, and a broader held-out
+check remains necessary.
+
+test host 5 completed the native Qwen 27B control with zero ROCm weight layers
+and with its output layer on ROCm. The latter log confirmed 1 of 66 GPU
+layers and 994.65 MiB of ROCm weight buffers. Full GPU loading remains
+unqualified. The small diagnostic runs recorded swap traffic.
+
+The pinned Qwen 27B publisher checkpoint converted to a 54,657,728,704-byte
+BF16 GGUF with SHA-256
+`ef0a31617483c41be447d5f4040db04db54d2aab4a9489f064daff2b4aa7d93c`.
+The optimizer dry plan accepted an 18 GiB output target with the catalog's
+Qwen tensor rules and 570,425,344 bytes of KV at four 4,096-token slots.
+The exact gfx1151 runtime completed 253 calibration chunks of 512 tokens
+on the publisher-derived model with 25 of 66 layers offloaded during
+calibration. The resulting solver candidate has 19,326,943,616 bytes and
+SHA-256 `e70fe83d4f1a1af659543e42e774199c34c5cc6924b0419201ccd9378628e1ee`.
+It passed the GGUF and one-node manifest checks with 409,216 bytes below
+the 18 GiB file limit. The fixed Q4_K_S profile reused the identical
+importance matrix and passed the same checks at 19,275,764,096 bytes and
+SHA-256 `cb07e709a1c215eaaa55c8d4ec8c0982fb185d2413fd6b5ffd163f277b6bbeb3`.
+The matched ROCm inference runs are pending.
+
+The Inkling publisher conversion produced a 52,226,509,568-byte GGUF with
+SHA-256 `5b93a91df892051e878cd84e6bf8f13a528f4db04a5a20b534ca239cc1702cff`.
+Its 704 tensors comprise 478 F32 and 226 BF16 tensors. The optimizer uses
+these payload types for the requantization check because the converter
+retains the source file type in the header. Its Q8_0 dry plan accepted
+730,857,472 bytes of KV at four 4,096-token slots.
+Calibration completed 289 chunks of 512 tokens, with 25 of 49 layers
+offloaded during calibration. The Q8_0 candidate with IQ4_NL experts
+has 17,627,940,832 bytes and SHA-256
+`019157a5bbbe74746d03a1b49d916934901114b8c0d66ee44b25048c20c6db21`.
+The fixed-profile candidate uses Q4_K gate/up experts and IQ4_NL down
+experts. It reused the identical importance matrix, has the same number
+of bytes and has SHA-256
+`aeec64d681b34d11d5676cde1f6ad42dc803ddf39dfa8a7d578187528b5f9cc7`.
+Both candidates passed GGUF and manifest checks.
+
+The two Qwen 27B and two Inkling artifacts each reached native server
+readiness on test host 5 on the exact gfx1151 image. All trials used Flash
+Attention, four 4,096-token slots and Q8_0 K and V. The strict harness
+stopped each run on host-wide swap activity before recording completed
+benchmark cells.
+
+| Candidate | ROCm layers | Swap-ins | Swap-outs | OOM kills |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen 27B solver | 66/66 | 27 | 0 | 0 |
+| Qwen 27B fixed Q4_K_S | 66/66 | 174 | 3 | 0 |
+| Inkling Q8_0 with IQ4_NL experts | 49/49 | 8 | 0 | 0 |
+| Inkling Q8_0 with Q4_K gate/up and IQ4_NL down experts | 49/49 | 10 | 0 | 0 |
+
+The separate swap diagnostics kept measuring after the swap counter
+changed and maintained native placement and memory admission checks.
+Both initial Inkling trials spent the entire 192-token cap on reasoning.
+The matched Inkling reruns set a 96-token reasoning budget inside that cap.
+Each arm below completed one concurrency-one and four concurrency-four
+requests using the same prose prompts within each model.
+
+| Candidate | C1 first visible token (s) | C1 decode (tok/s) | C4 median first visible token (s) | C4 aggregate output (tok/s) | Swap-ins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen 27B solver | 0.315 | 11.22 | 0.658 | 35.92 | 146 |
+| Qwen 27B fixed Q4_K_S | 0.324 | 11.29 | 0.667 | 34.85 | 15 |
+| Inkling Q8_0 with IQ4_NL experts | 4.157 | 26.20 | 6.520 | 62.82 | 4 |
+| Inkling Q8_0 with Q4_K gate/up and IQ4_NL down experts | 4.183 | 26.12 | 6.685 | 61.75 | 326 |
+
+No measured arm recorded swap-outs or OOM kills. The decode and aggregate
+output rates include reasoning tokens for Inkling. These single-repeat
+diagnostics establish visible native streaming. Clean-run qualification
+remains open.
+
+Each Qwen recipe completed all 105 requests across 15 cells on gpu01.
+The comparison checked the exact prompt hashes, request order, four
+4,096-token slots, and Q8_0 KV. The first fixed-recipe attempt stopped
+when a separate CPU test container triggered the host exclusivity check.
+The completed replay supplied the fixed-recipe results below.
+
+| Concurrency-four workload | Solver median first visible token (s) | Fixed median first visible token (s) | Solver aggregate (tok/s) | Fixed aggregate (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Prose | 0.791 | 0.832 | 22.37 | 17.60 |
+| Code | 0.921 | 0.908 | 16.22 | 13.96 |
+| Structured output | 1.094 | 1.099 | 15.03 | 12.84 |
+| Korean | 0.884 | 0.960 | 14.01 | 14.04 |
+| Context retrieval | 12.535 | 12.914 | 4.00 | 3.84 |
+
+The host recorded 3,901 swap-ins for the solver and 92 for the fixed
+recipe. Both measurements recorded zero swap-outs and OOM kills. Both
+failed the zero-swap gate. The solver led in aggregate throughput on four
+workloads in this pair. The fixed recipe used 51,179,520 fewer bytes on
+disk. Held-out correctness and clean-run checks remain open.
+
+A strict Qwen solver replay stopped at cold start after one host-wide
+swap-in. The candidate and Docker service swap counters stayed fixed
+during that interval. The replay ended before completing a measured
+stream. It retained the host-wide zero-swap requirement.
+
+Both Inkling expert recipes also completed 105 authenticated streams
+across 15 matched cells on gpu01. The comparison checked the prompt
+hashes and request order. Both arms offloaded 49/49 layers to ROCm using
+four 4,096-token slots, Q8_0 KV, Flash Attention, a 384-token output cap
+and a 96-token reasoning budget.
+
+| Concurrency-four workload | IQ4_NL median first visible token (s) | Mixed Q4_K and IQ4_NL median first visible token (s) | IQ4_NL aggregate (tok/s) | Mixed Q4_K and IQ4_NL aggregate (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Prose | 5.968 | 6.238 | 65.42 | 63.15 |
+| Code | 5.860 | 6.055 | 66.97 | 65.29 |
+| Structured output | 4.860 | 5.032 | 68.16 | 65.22 |
+| Korean | 6.092 | 6.172 | 68.32 | 66.16 |
+| Context retrieval | 17.257 | 19.134 | 22.06 | 20.28 |
+
+The IQ4_NL expert recipe had lower visible first-token latency and
+higher aggregate throughput in all five concurrency-four workloads.
+Aggregate output includes reasoning tokens. The IQ4_NL run recorded
+151 host swap-ins and the mixed recipe recorded 223. Both recorded zero
+swap-outs and zero OOM kills. Both failed the zero-swap gate.
+Held-out correctness remains open.
+
+Native quantizer dry runs in the exact gfx1151 appliance measured these
+tensor payload sizes. The Flash Next runs used the control's tensor
+inventory. The Qwen 27B and Inkling runs used publisher-derived GGUFs.
+
+| Model and trial | Planned tensor payload | Planned GPU-resident weight payload |
+| --- | ---: | ---: |
+| Qwen 27B Q4_K_S, Q8_0 Q/K/V and SSM, Q5_K attention output | 18,372.32 MiB | 18,372.32 MiB |
+| Qwen 27B Q4_K_S, original Q8_0 attention and SSM rules | 18,563.57 MiB | 18,563.57 MiB |
+| Inkling Q8_0 with Q4_K gate/up and IQ4_NL down experts, layers 0–19 | 16,799.89 MiB | 16,799.89 MiB |
+| Inkling Q8_0 with IQ4_NL experts for layers 0–19 | 16,799.89 MiB | 16,799.89 MiB |
+| Flash Next Q4_K_S with Q4_0 lookup table | 102,300.22 MiB | 74,834.27 MiB |
+| Flash Next IQ4_NL with Q4_0 lookup table | 98,062.33 MiB | 70,596.38 MiB |
+
+The first Qwen trial fits the 18 GiB target on tensor payload size.
+Verify serialized size and hardware behavior on the actual candidate.
+Pure Q4_K experts in Inkling caused 20 shape-driven substitutions to
+Q5_0 at the 1,152-wide down projections and raised size to 17,609.89 MiB.
+The mixed recipe explicitly keeps those projections at IQ4_NL.
+Flash Next estimates assume native lazy placement of the 27,465.95 MiB
+Q4_0 lookup table. Its Q4_K_S estimate required 146 tensor format
+substitutions for shapes, compared with seven for IQ4_NL. Both variants
+still need publisher-derived weights and a physical run.
+
+The alternate ROCm NF4 canary on test host 5 completed an authenticated chat
+request and a 22-token stream in an isolated container. First visible
+output arrived in 0.689 s and decode measured 10.27 tok/s on that stream.
+The initial backend reached readiness in 126.51 s. Anonymous requests
+returned 401. Host counters recorded one swap-in, 36 swap-outs and zero
+OOM kills. The fixture kept its generated libraries in a private
+executable tmpfs.
+
+The image's bundled OpenAI SDK returned 500 on Responses. A hash-pinned
+OpenAI 2.38.0 overlay then passed Chat Completions, Completions, Responses
+and Messages, each with a non-streaming response and a stream through
+its terminal event. The OpenAI and Anthropic SDK checks used single-turn
+stateless text. Anonymous model listing returned 401 and the backend
+became ready in 123.20 s. The isolated container had a read-only root
+and only a loopback interface. GTT returned to its starting level after
+cleanup. Host counters recorded 85 swap-ins, zero swap-outs and zero
+OOM kills. The alternate backend remains outside the appliance.
+
+The standard matrix on test host 6 completed 105 authenticated streams per
+model across prose, code, JSON, Korean and context retrieval at
+concurrency one, two and four. It used a 384-token output cap and
+Inkling's 96-token reasoning budget.
+
+| Standard prose control | c1 visible first token | c1 median decode | c4 median visible first token | c4 wall completion rate |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 31B Q4_K_M | 0.449 s | 3.88 tok/s | 1.565 s | 13.03 tok/s |
+| Inkling 2 Mini UD-Q4_K_M | 7.706 s | 14.12 tok/s | 10.658 s | 32.46 tok/s |
+
+Context retrieval at concurrency four completed at 2.74 tok/s for Gemma
+and 14.57 tok/s for Inkling. The full window recorded 22,868 swap-ins,
+17,207 swap-outs and zero OOM kills. Gemma was restored afterward.
+The earlier quick screen used a shorter measurement window. The
+standard matrix measures serving and streaming. Held-out correctness
+and the zero-swap release gate use separate evidence.
+
+MiniMax M3.1 Flash is the fifth candidate. Its sparse-attention planner
+includes the main GQA cache and both allocated MSA index tensors. The
+table reports tensor payload from the SHA-verified publisher configuration.
+HIP buffer padding and rotation matrices consume additional runtime memory.
+The current text campaign uses the base model without the separate DSpark
+draft. On test host 29, a CPU fixture from the first SHA-verified publisher
+shard exercised the pinned converter's NVFP4 and MXFP8 paths. One packed
+expert block preserved all 64 weight codes and four scale bytes. One
+dense block matched the expected 32 F32 values after E8M0 scaling. The
+fixture covers those conversion primitives. The locked MiniMax index
+contains 171 complete groups of 128 experts. Each group and its three
+scale inputs are in the same source shard. The disk-backed converter
+produced five byte-identical files in a split writer fixture. A real
+128-expert group from a verified publisher shard produced three valid
+GGUF files and checked 256 reciprocal weight and input scales. The
+isolated CPU process peaked at 6.66 GiB under its enforced 14 GiB
+memory cap with swap disabled. Full checkpoint conversion and inference
+remain pending.

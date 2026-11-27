@@ -1,0 +1,291 @@
+from pathlib import Path
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from test_catalog import tensor_file
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
+import pipeline
+from checkpoint import LOCK, publisher_source
+from reference_receipt import load_receipt, make_receipt
+
+
+class PipelineTest(unittest.TestCase):
+    def plan(self, path, **overrides):
+        options = dict(nodes=(1, 2), context=4096, slots=1, cache="q8_0", layout=None,
+                       generation_only=False, lazy=False)
+        return pipeline.prepare(path, "test-model", **(options | overrides))
+
+    def test_quantization_candidates_keep_tier_embeddings_and_lock_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file())
+            plan, _, profile = self.plan(path, nodes=(1, 2, 4))
+            self.assertEqual([item["nodes"] for item in plan["variants"]], [1, 2, 4])
+            self.assertEqual(plan["variants"][0]["estimate"]["recipe"], "Q8_0")
+            manifest = pipeline.finalize(plan["variants"][0], profile, [path], generation_only=False, lazy=False)
+            self.assertEqual(manifest["status"], "candidate")
+            self.assertEqual(manifest["models"][0]["files"][0]["sha256"], pipeline.digest_file(path))
+            self.assertEqual(manifest["models"][1]["id"], "qwen3-embedding-0.6b")
+            four_node = pipeline.finalize(plan["variants"][2], profile, [path], generation_only=False, lazy=False)
+            self.assertEqual(four_node["nodes"], 4)
+            self.assertEqual(four_node["reserve_gib"], [12, 8, 8, 8])
+            self.assertEqual(four_node["models"][0]["id"], "test-model-4node")
+
+    def test_complex_layout_requires_explicit_geometry_and_accepts_16_kib_alignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            data = tensor_file(architecture="deepseek41", **{"general.alignment": 16384})
+            path.write_bytes(data[:-34].ljust(16384, b"\0") + data[-34:])
+            plan, _, _ = self.plan(path)
+            self.assertEqual(plan["status"], "requires-kv-layout")
+            layout = {"context": 4096, "slots": 1, "cache": "q8_0",
+                      "kv_layout": [{"layer": 0, "cells": 64, "k": 32, "v": 0}]}
+            plan, _, _ = self.plan(path, layout=layout)
+            self.assertEqual(plan["kv_bytes"], 64 * 34)
+            with self.assertRaisesRegex(ValueError, "must match"):
+                self.plan(path, layout=layout, slots=2)
+
+    def test_qwen_hybrid_kv_uses_dense_trunk_layers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file(architecture="qwen35", **{
+                "qwen35.block_count": 9, "qwen35.nextn_predict_layers": 1,
+                "qwen35.attention.key_length": 256, "qwen35.attention.value_length": 256,
+            }))
+            plan, _, _ = self.plan(path, slots=4)
+            self.assertEqual(plan["kv_bytes"], 2 * 4 * 4096 * 2 * (1024 // 32) * 34)
+
+    def test_rejects_legacy_pack_without_context_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file(architecture="deepseek41", **{"deepseek41.context_length": 0}))
+            plan, _, _ = self.plan(path)
+            self.assertEqual(plan["status"], "incompatible-reference")
+
+    def test_qwen_flash_counts_main_and_qsa_rows_at_full_cell_count(self):
+        fields = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 48,
+                  "qwen4exp.context_length": 262144, "qwen4exp.attention.head_count_kv": 2,
+                  "qwen4exp.attention.key_length": 256, "qwen4exp.attention.value_length": 256,
+                  "qwen4exp.attention.indexer.key_length": 128,
+                  "qwen4exp.attention.compress_ratios": [0, 0, 0, 4] * 12}
+        profile = pipeline.profile_for("qwen-flash", fields, 4096, 4, "q8_0", None)
+        self.assertEqual(profile["kv_bytes"], 267386880)
+
+    def test_minimax_msa_counts_index_values_and_legacy_dense_layers(self):
+        fields = {"general.architecture": "minimax-m3", "minimax-m3.block_count": 60,
+                  "minimax-m3.context_length": 1048576, "minimax-m3.leading_dense_block_count": 3,
+                  "minimax-m3.attention.head_count_kv": 4, "minimax-m3.attention.key_length": 128,
+                  "minimax-m3.attention.value_length": 128, "minimax-m3.attention.indexer.key_length": 128}
+        key = "minimax-m3.attention.indexer.types"
+        profile = pipeline.profile_for("minimax", fields | {key: [True] * 60}, 4096, 4, "q8_0", None)
+        self.assertEqual(profile["kv_bytes"], 1336934400)
+        legacy = pipeline.profile_for("minimax", fields, 4096, 4, "q8_0", None)
+        self.assertEqual(legacy["kv_bytes"], 1323565056)
+        with self.assertRaisesRegex(ValueError, "indexer mask"):
+            pipeline.profile_for("minimax", fields | {key: [True]}, 4096, 4, "q8_0", None)
+
+    def test_recipe_selection_honors_explicit_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file())
+            plan, _, _ = self.plan(path, recipe_name="Q4_K_S")
+            self.assertEqual([v["estimate"]["recipe"] for v in plan["variants"]], ["Q4_K_S", "Q4_K_S"])
+
+    def test_requantization_follows_tensor_types_when_file_metadata_disagrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            for tensor_type, file_type, requires_requantize in ((30, 39, False), (8, 32, True), (43, 32, True)):
+                with self.subTest(tensor_type=tensor_type, file_type=file_type):
+                    path.write_bytes(tensor_file(tensor_type=tensor_type, **{"general.file_type": file_type}))
+                    plan, _, _ = self.plan(path)
+                    self.assertEqual(plan["requires_requantize"], requires_requantize)
+
+    def test_solver_target_is_planned_only_within_the_tier_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file())
+            plan, _, _ = self.plan(path, target_gib=100)
+            one, two = plan["variants"]
+            self.assertEqual(one["status"], "infeasible")
+            self.assertIsNone(one["estimate"])
+            self.assertEqual(two["target_artifact_bytes"], 100 * pipeline.GIB)
+            self.assertEqual(two["estimate"], {"recipe": "solver"})
+
+    def test_solver_passes_target_and_rules_to_calibration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            reference = directory / "reference.gguf"
+            reference.write_bytes(tensor_file())
+            corpus = directory / "corpus.txt"
+            corpus.write_text("test corpus", encoding="utf-8")
+            rules = directory / "test.types"
+            rules.write_text("attn=q8_0\n", encoding="utf-8")
+            candidate = directory / "candidate.gguf"
+            candidate.write_bytes(tensor_file())
+            with patch.object(pipeline.subprocess, "run") as run:
+                files = pipeline.quantize(reference, directory, "candidate", "solver", 90 * pipeline.GIB,
+                                          corpus, False, False, target_gib=18, rules=rules)
+            self.assertEqual(files, [candidate])
+            self.assertEqual(run.call_args.args[0][-2], "18")
+            self.assertEqual(run.call_args.kwargs["env"]["HALO_QUANT_TYPE"], "solver")
+            self.assertEqual(run.call_args.kwargs["env"]["HALO_QUANT_RULES_FILE"], str(rules))
+
+    def test_conversion_receipt_keeps_locked_publisher_and_complete_shard_set(self):
+        lock = json.loads(LOCK.read_text(encoding="utf-8"))
+        model = "qwen3-8-27b"
+        source, files = publisher_source(model, lock)
+        publisher = {**source, "files": files, "bytes": sum(item["bytes"] for item in files)}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            files = [root / f"reference-{part:05d}-of-00002.gguf" for part in (1, 2)]
+            for part, path in enumerate(files):
+                path.write_bytes(bytes([part]))
+            checksums = root / "reference.sha256"
+            lines = [f"{pipeline.digest_file(path)}  {path.name}\n" for path in files]
+            checksums.write_text("".join(lines), encoding="ascii")
+            result = make_receipt(publisher, checksums, lock)
+            recorded = root / "conversion-receipt.json"
+            recorded.write_text(json.dumps(result), encoding="utf-8")
+            binding = load_receipt(recorded, files[0], model, lock)
+            self.assertEqual(binding.reference_hashes, tuple(line.split()[0] for line in lines))
+            with self.assertRaisesRegex(ValueError, "locked checkpoint"):
+                load_receipt(recorded, files[0], "inkling-2-mini", lock)
+            checksums.write_text(lines[0], encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "complete canonical shard set"):
+                make_receipt(publisher, checksums, lock)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "calibration runs on Linux")
+    def test_conversion_digest_is_checked_before_native_calibration(self):
+        lock = json.loads(LOCK.read_text(encoding="utf-8"))
+        model = "qwen3-8-27b"
+        source, files = publisher_source(model, lock)
+        publisher = {**source, "files": files, "bytes": sum(item["bytes"] for item in files)}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            reference = root / "reference.gguf"
+            raw = tensor_file(tensor_type=0)
+            reference.write_bytes(raw)
+            checksums = root / "reference.sha256"
+            checksums.write_text(f"{pipeline.digest_file(reference)}  {reference.name}\n", encoding="ascii")
+            receipt = root / "conversion-receipt.json"
+            receipt.write_text(json.dumps(make_receipt(publisher, checksums, lock)), encoding="utf-8")
+            tools = root / "tools"
+            tools.mkdir()
+            native_log = root / "native-runs"
+            binaries = {"df": 'printf "\nname 1 1 1000000000 1 mount\n"',
+                        "llama-imatrix.bin": 'echo run >> "$HALO_TEST_RUNS"\n'
+                                             'while [[ $1 != -o ]]; do shift; done\nprintf matrix > "$2"',
+                        "llama-quantize.bin": 'cp -- "${@: -3:1}" "${@: -2:1}"'}
+            for name, body in binaries.items():
+                executable = tools / name
+                executable.write_text(f"#!/bin/bash\nset -eu\n{body}\n", encoding="utf-8")
+                executable.chmod(0o700)
+            env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "HALO_TEST_RUNS": str(native_log)}
+            args = [sys.executable, str(pipeline.ROOT / "catalog/pipeline.py"), str(reference), str(root / "candidate"),
+                    "--model-id", model, "--nodes", "1", "--target-gib", "1", "--conversion-receipt", str(receipt)]
+            reference.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+            rejected = subprocess.run(args, env=env, capture_output=True, text=True)
+            self.assertEqual(rejected.returncode, 1)
+            self.assertIn("reference shard SHA-256 differs", rejected.stderr)
+            self.assertFalse(native_log.exists())
+            reference.write_bytes(raw)
+            successful = subprocess.run(args, env=env, capture_output=True, text=True, check=True)
+            plan = json.loads(successful.stdout)
+            self.assertEqual(plan["conversion_receipt_sha256"], pipeline.digest_file(receipt))
+            self.assertEqual(plan["variants"][0]["status"], "candidate")
+            self.assertEqual(native_log.read_text(), "run\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "calibration runs on Linux")
+    def test_tiers_share_an_imatrix_and_keep_separate_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "tools"
+            tools.mkdir()
+            binaries = {
+                "df": 'printf "\\nname 1 1 1000000000 1 mount\\n"',
+                "llama-imatrix.bin": (
+                    'printf "run\\n" >> "$HALO_TEST_IMATRIX_COUNT"\n'
+                    'while [[ $1 != -o ]]; do shift; done\n'
+                    'printf "test imatrix\\n" > "$2"'
+                ),
+                "llama-quantize.bin": 'cp -- "${@: -3:1}" "${@: -2:1}"',
+            }
+            for name, script in binaries.items():
+                executable = tools / name
+                executable.write_text("#!/bin/bash\nset -eu\n" + script + "\n", encoding="utf-8")
+                executable.chmod(0o700)
+            reference = root / "reference.gguf"
+            reference.write_bytes(tensor_file(tensor_type=0))
+            work, count = root / "jobs", root / "imatrix-count"
+            env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}',
+                   "HALO_TEST_IMATRIX_COUNT": str(count), "LC_ALL": "C"}
+            command = [sys.executable, str(pipeline.ROOT / "catalog" / "pipeline.py"), str(reference), str(work),
+                       "--model-id", "test-model", "--nodes", "1,2,4", "--target-gib", "1"]
+            first = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+            variants = json.loads(first.stdout)["variants"]
+            self.assertEqual([variant["status"] for variant in variants], ["candidate"] * 3)
+            receipts = [Path(variant["manifest"]).parent / "calibration-results.sha256" for variant in variants]
+            self.assertTrue(all(receipt.is_file() for receipt in receipts))
+            self.assertEqual(len({receipt.read_text().splitlines()[0] for receipt in receipts}), 1)
+            receipts[1].parent.rename(root / "previous-2node")
+            subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(count.read_text(), "run\n")
+            self.assertTrue(receipts[1].is_file())
+            self.assertEqual(receipts[1].read_bytes(), (root / "previous-2node" / receipts[1].name).read_bytes())
+            self.assertEqual(list(work.glob(".imatrix-*")), [])
+
+            origin = receipts[0].parent
+            matched_env = env | {"HALO_IMATRIX_SOURCE_JOB": str(origin)}
+            recipe_command = [*command[:3], str(root / "alternate"), "--model-id", "test-model",
+                              "--nodes", "1", "--recipe", "Q4_K_S", "--corpus", str(work / "corpus.txt")]
+            alternate = subprocess.run(recipe_command, env=matched_env, capture_output=True, text=True, check=True)
+            revised = Path(json.loads(alternate.stdout)["variants"][0]["manifest"]).parent
+            self.assertEqual((revised / "calibration-imatrix.sha256").read_bytes(),
+                             (origin / "calibration-imatrix.sha256").read_bytes())
+            self.assertEqual(count.read_text(), "run\n")
+
+            (origin / "calibration.imatrix").write_bytes(b"damaged")
+            recipe_command[3] = str(root / "damaged-origin")
+            rejected = subprocess.run(recipe_command, env=matched_env, capture_output=True, text=True)
+            self.assertEqual(rejected.returncode, 1)
+            self.assertIn("did NOT match", rejected.stderr)
+            self.assertEqual(count.read_text(), "run\n")
+
+            matrix_job = root / "matrix-only"
+            matrix_job.mkdir()
+            subprocess.run(["bash", str(pipeline.ROOT / "bin/calibrate.sh"), str(reference),
+                            str(work / "corpus.txt"), "999", str(matrix_job)],
+                           env=env | {"HALO_CALIBRATION_ONLY": "1"}, capture_output=True, text=True, check=True)
+            self.assertTrue((matrix_job / "calibration-imatrix.sha256").is_file())
+            self.assertFalse((matrix_job / "calibration-results.sha256").exists())
+            self.assertFalse((matrix_job / "candidate.gguf").exists())
+            self.assertEqual(count.read_text(), "run\nrun\n")
+
+            mirror = root / "mirror"
+            mirror.mkdir()
+            mirrored_reference = mirror / reference.name
+            mirrored_reference.write_bytes(reference.read_bytes())
+            mirrored_corpus = mirror / "corpus.txt"
+            mirrored_corpus.write_bytes((work / "corpus.txt").read_bytes())
+            portable = [*command[:2], str(mirrored_reference), str(root / "portable"),
+                        "--model-id", "test-model", "--nodes", "1", "--target-gib", "1",
+                        "--corpus", str(mirrored_corpus)]
+            result = subprocess.run(portable, env=env | {"HALO_IMATRIX_SOURCE_JOB": str(matrix_job)},
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(result.stdout)["status"], "candidate")
+            self.assertEqual(count.read_text(), "run\nrun\n")
+
+    def test_output_over_solver_target_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file())
+            plan, _, profile = self.plan(path, target_gib=18)
+            variant = {**plan["variants"][0], "target_artifact_bytes": path.stat().st_size - 1}
+            with self.assertRaisesRegex(ValueError, "exceeds the solver target"):
+                pipeline.finalize(variant, profile, [path], generation_only=False, lazy=False)

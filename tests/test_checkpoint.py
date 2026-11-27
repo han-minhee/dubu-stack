@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,7 +15,7 @@ class CheckpointTest(unittest.TestCase):
     def test_public_checkpoint_inventory(self):
         lock = json.loads(checkpoint.LOCK.read_text())
         expected = {"inkling-2-mini": 2, "qwen3-8-flash-next": 131, "qwen3-8-27b": 18,
-                    "gemma-4-31b": 2, "deepseek-v4-1-flash-1017": 48}
+                    "gemma-4-31b": 2, "minimax-m3-1-flash": 48}
         self.assertEqual(set(lock["models"]), set(expected))
         for model, shards in expected.items():
             files = checkpoint.checkpoint_files(lock["models"][model])
@@ -28,8 +29,9 @@ class CheckpointTest(unittest.TestCase):
         model = {"repo": "publisher/checkpoint", "revision": "a" * 40, "license": "MIT", "files": files}
         lock = {"schema": 1, "converter_revision": "b" * 40, "models": {"demo": model}}
 
-        def download(_, item, root, rate):
+        def download(_, item, root, rate, scratch):
             self.assertEqual(rate, "12M")
+            self.assertIsNone(scratch)
             (root / item["path"]).write_bytes(assets[item["path"]])
 
         with tempfile.TemporaryDirectory() as directory:
@@ -47,6 +49,49 @@ class CheckpointTest(unittest.TestCase):
             (root / "model.safetensors").write_bytes(b"modified")
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 checkpoint.run("verify", "demo", lock, root)
+
+    def test_scratch_keeps_completed_download_until_it_can_be_promoted(self):
+        raw = b"verified weights"
+        item = {"path": "model.safetensors", "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        model = {"repo": "publisher/checkpoint", "revision": "a" * 40}
+
+        def finish_transfer_then_fail(command, **_kwargs):
+            directory = Path(next(arg.removeprefix("--dir=") for arg in command if arg.startswith("--dir=")))
+            self.assertTrue(directory.is_relative_to(scratch))
+            (directory / item["path"]).write_bytes(raw)
+            raise subprocess.CalledProcessError(1, command)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "checkpoint"
+            scratch = Path(directory) / "scratch"
+            root.mkdir()
+            with patch.object(checkpoint.subprocess, "run", side_effect=finish_transfer_then_fail) as fetch:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    checkpoint.download_aria2(model, item, root, "1M", scratch)
+                self.assertFalse((root / item["path"]).exists())
+                receipt = checkpoint.download_aria2(model, item, root, "1M", scratch)
+                fetch.assert_called_once()
+            self.assertEqual(receipt["sha256"], item["sha256"])
+            self.assertEqual((root / item["path"]).read_bytes(), raw)
+            self.assertFalse(list(scratch.rglob(item["path"])))
+
+    def test_verified_copy_never_overwrites_a_conflicting_destination(self):
+        raw = b"verified weights"
+        item = {"path": "model.safetensors", "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            partial, target = root / "scratch", root / item["path"]
+            partial.write_bytes(raw)
+            target.write_bytes(b"other checkpoint")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                checkpoint.copy_verified(partial, target, item)
+            self.assertEqual(target.read_bytes(), b"other checkpoint")
+            self.assertEqual(partial.read_bytes(), raw)
+            self.assertEqual(set(root.iterdir()), {partial, target})
+            target.unlink()
+            checkpoint.copy_verified(partial, target, item)
+            self.assertEqual(target.read_bytes(), raw)
+            self.assertEqual(list(root.iterdir()), [target])
 
 
 if __name__ == "__main__":

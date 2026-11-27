@@ -40,6 +40,44 @@ class VerifyReleaseTest(unittest.TestCase):
     def test_accepts_receipt_for_matching_identities(self):
         verify(passing_receipt(), EXPECTED)
 
+    def bound_receipt(self):
+        receipt = passing_receipt()
+        models = ["gemma-4-31b", "inkling-2-mini"]
+        receipt["catalog_manifest"] = {"sha256": "d" * 64, "nodes": 2, "generation_models": list(reversed(models))}
+        receipt["sdk"].update(models=models, generation_models=models[:], legacy_completions_sse={
+            model: {"done": True, "finish_reason": "stop", "usage": {"prompt_tokens": 8, "completion_tokens": 2}}
+            for model in models
+        })
+        return receipt
+
+    def test_bound_receipt_requires_exact_generation_selection_and_legacy_proof(self):
+        receipt = self.bound_receipt()
+        verify(receipt, EXPECTED)
+        for field, value in (("done", False), ("finish_reason", "unknown"),
+                             ("usage", {"prompt_tokens": 8, "completion_tokens": True})):
+            with self.subTest(field=field):
+                receipt = self.bound_receipt()
+                receipt["sdk"]["legacy_completions_sse"]["inkling-2-mini"][field] = value
+                with self.assertRaisesRegex(ValueError, r"requires \[DONE\], a finish reason and positive usage"):
+                    verify(receipt, EXPECTED)
+        receipt = self.bound_receipt()
+        receipt["catalog_manifest"]["generation_models"] = ["gemma-4-31b", "another-model"]
+        with self.assertRaisesRegex(ValueError, "generation IDs must match"):
+            verify(receipt, EXPECTED)
+
+    def test_bound_receipt_rejects_malformed_manifest_identity(self):
+        for field, value, message in (
+            ("sha256", "abcd", "exact SHA-256"),
+            ("nodes", True, "supported node tier"),
+            ("generation_models", ["gemma-4-31b", "gemma-4-31b"], "unique selected generation IDs"),
+            ("generation_models", ["gemma-4-31b,inkling-2-mini"], "unique selected generation IDs"),
+        ):
+            with self.subTest(field=field, value=value):
+                receipt = self.bound_receipt()
+                receipt["catalog_manifest"][field] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    verify(receipt, EXPECTED)
+
     def test_accepts_base_embedding_without_optional_models(self):
         receipt = passing_receipt()
         receipt["sdk"].update(

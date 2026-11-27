@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 import bench_api
+import bench_matrix
 from check_sdk import DEFAULT_EMBEDDING, EMBEDDING_DIMENSIONS, UNKNOWN_EMBEDDING, check_embedding
 from collect_qualification import collect
 from verify_release import IDENTITIES, verify
@@ -111,6 +113,181 @@ class QualificationTest(unittest.TestCase):
         record["models"].append("unchecked-model")
         path.write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError, "declared embeddings"):
+            self.collect()
+
+    def bind_catalog(self, chosen=("inkling-2-mini", "gemma-4-31b"), *, embedding=False):
+        models = [
+            {"id": name, "kind": "generation", "context": 4096, "slots": 1, "cache": "q8_0",
+             "files": [{"path": f"weights/{name}.gguf", "bytes": 123, "sha256": "a" * 64}]}
+            for name in ("gemma-4-31b", "inkling-2-mini", "optional-generation")
+        ]
+        if embedding:
+            models.append({"id": DEFAULT_EMBEDDING, "kind": "embedding", "context": 4096, "slots": 1,
+                           "cache": "q8_0", "dimensions": 1024, "files": [
+                               {"path": "weights/embedding.gguf", "bytes": 123, "sha256": "a" * 64},
+                           ]})
+        manifest = {"schema": 1, "status": "candidate", "nodes": 2, "reserve_gib": [12, 8],
+                    "default_generation": "gemma-4-31b", "models": models}
+        path = self.root / "tier.json"
+        raw = json.dumps(manifest).encode() + b"\r\n"
+        path.write_bytes(raw)
+        self.data["catalog_manifest"] = {
+            "evidence": path.name, "sha256": hashlib.sha256(raw).hexdigest(), "generation_models": list(chosen),
+        }
+        sdk_file = self.root / self.data["sdk"]
+        sdk = json.loads(sdk_file.read_text())
+        sdk["models"] = sorted(chosen)
+        if len(chosen) > 1:
+            sdk["generation_models"] = sorted(chosen)
+        sdk["legacy_completions_sse"] = {
+            name: {"done": True, "finish_reason": "stop", "usage": {"prompt_tokens": 6, "completion_tokens": 4}}
+            for name in chosen
+        }
+        sdk_file.write_text(json.dumps(sdk))
+        return sdk_file, sdk
+
+    def bind_matrix(self):
+        self.bind_catalog()
+        binding = self.data["catalog_manifest"]
+        models = binding["generation_models"]
+        expected = {key: self.data[key] for key in IDENTITIES}
+        preset = bench_matrix.PROFILES["standard"]
+        fields = {"profile": "standard", "cases": preset["cases"], "concurrency": preset["concurrency"],
+                  "batches_per_cell": preset["batches"], "model_order": models, "stream": True}
+        matrix = {"schema": 1, "status": "completed", "in_progress": None, "settings": fields,
+                  "identities": expected,
+                  "manifest": bench_matrix.load_manifest(self.root / binding["evidence"], models), "models": []}
+        for model in models:
+            cells = []
+            for case in preset["cases"]:
+                for clients in preset["concurrency"]:
+                    count = preset["batches"] * clients
+                    prompts = [
+                        {"request_id": n, "completion_tokens": 8,
+                         "prompt_sha256": bench_matrix.sha256(bench_matrix.PROMPT_LABEL.format(
+                             case=case, concurrency=clients, request_number=n + 1) + bench_matrix.PROMPTS[case])}
+                        for n in range(count)
+                    ]
+                    cells.append({"case": case, "concurrency": clients, "observed_concurrency": clients,
+                                  "requests": count, "successful_requests": count, "failed_requests": 0,
+                                  "failures": [], "samples": prompts, "median_ttft_seconds": 0.4,
+                                  "p95_ttft_seconds": 0.6, "median_decode_tokens_per_second": 12.0,
+                                  "wall_completion_tokens_per_second": 24.0})
+            matrix["models"].append({"id": model, "cells": cells, "activation_probe":
+                                     {"prompt_sha256": bench_matrix.sha256(bench_matrix.PROBE_PROMPT)}})
+        path = self.root / "matrix.json"
+        path.write_text(json.dumps(matrix))
+        self.data["catalog_matrix"] = {"evidence": path.name, "vmstat": [
+            self.data["runs"]["tcp"]["vmstat"][role] for role in ("head", "worker")]}
+
+        for run in [*self.data["runs"].values(), self.data["soak"]]:
+            for snapshots in run["vmstat"].values():
+                (self.root / snapshots["after"]).write_bytes((self.root / snapshots["before"]).read_bytes())
+        return path, matrix, expected
+
+    def test_complete_catalog_matrix_is_bound_to_release(self):
+        path, matrix, expected = self.bind_matrix()
+        receipt = self.collect()
+        self.assertEqual(receipt["catalog_matrix"]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(receipt["catalog_matrix"]["models"], {
+            model: {"cells": 15, "requests": 105} for model in matrix["settings"]["model_order"]})
+        verify(receipt, expected, require_catalog_matrix=True)
+        receipt["catalog_matrix"]["manifest_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "must match the catalog_manifest SHA-256"):
+            verify(receipt, expected, require_catalog_matrix=True)
+        del receipt["catalog_matrix"]
+        with self.assertRaisesRegex(ValueError, "catalog_matrix evidence is required"):
+            verify(receipt, expected, require_catalog_matrix=True)
+
+    def test_catalog_matrix_rejects_missing_models_and_different_prompt(self):
+        path, evidence, _ = self.bind_matrix()
+        removed = evidence["models"].pop()
+        path.write_text(json.dumps(evidence))
+        with self.assertRaisesRegex(ValueError, "cover every selected model"):
+            self.collect()
+        evidence["models"].append(removed)
+        removed["cells"][0]["samples"][0]["prompt_sha256"] = "f" * 64
+        path.write_text(json.dumps(evidence))
+        with self.assertRaisesRegex(ValueError, "prompt hashes differ"):
+            self.collect()
+
+    def test_catalog_matrix_rejects_wrong_weights_and_requires_clean_hosts(self):
+        path, evidence, expected = self.bind_matrix()
+        profile = evidence["manifest"]["profiles"]["gemma-4-31b"]
+        profile["weights"][0]["sha256"] = "d" * 64
+        path.write_text(json.dumps(evidence))
+        with self.assertRaisesRegex(ValueError, "profiles and weights"):
+            self.collect()
+        profile["weights"][0]["sha256"] = "a" * 64
+        path.write_text(json.dumps(evidence))
+        receipt = self.collect()
+        receipt["catalog_matrix"]["host_deltas"][1]["pswpin"] = 1
+        with self.assertRaisesRegex(ValueError, "catalog_matrix node 2"):
+            verify(receipt, expected)
+        proof = self.data["catalog_matrix"]["vmstat"]
+        proof[1]["after"] = "./" + proof[0]["before"]
+        with self.assertRaisesRegex(ValueError, "separate node snapshot"):
+            self.collect()
+
+    def test_binds_selected_models_and_completions_to_exact_manifest_bytes(self):
+        _, sdk = self.bind_catalog()
+        receipt = self.collect()
+        self.assertEqual(receipt["catalog_manifest"], {
+            "sha256": self.data["catalog_manifest"]["sha256"], "nodes": 2,
+            "generation_models": ["inkling-2-mini", "gemma-4-31b"],
+        })
+        self.assertEqual(receipt["sdk"]["legacy_completions_sse"], sdk["legacy_completions_sse"])
+        self.assertEqual(receipt["sdk"]["models"], sdk["models"])
+
+    def test_single_selected_generation_preserves_model_list_without_multi_model_field(self):
+        self.bind_catalog(("gemma-4-31b",))
+        receipt = self.collect()
+        self.assertEqual(receipt["sdk"]["models"], ["gemma-4-31b"])
+        self.assertNotIn("generation_models", receipt["sdk"])
+
+    def test_bound_catalog_requires_byte_hash_and_relative_evidence(self):
+        self.bind_catalog()
+        lock = self.data["catalog_manifest"]
+        path = self.root / lock["evidence"]
+        path.write_bytes(path.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "catalog_manifest SHA-256 mismatch"):
+            self.collect()
+        lock["evidence"] = "../tier.json"
+        with self.assertRaisesRegex(ValueError, "outside the descriptor"):
+            self.collect()
+
+    def test_catalog_binding_rejects_unselected_sdk_ids_even_with_self_consistent_evidence(self):
+        sdk_path, sdk = self.bind_catalog()
+        sdk["models"].append("optional-generation")
+        sdk["generation_models"].append("optional-generation")
+        sdk["legacy_completions_sse"]["optional-generation"] = sdk["legacy_completions_sse"]["gemma-4-31b"]
+        sdk_path.write_text(json.dumps(sdk))
+        with self.assertRaisesRegex(ValueError, "generation IDs must match"):
+            self.collect()
+
+    def test_catalog_binding_rejects_intended_id_absent_from_locked_manifest(self):
+        self.bind_catalog(("gemma-4-31b", "missing-generation"))
+        with self.assertRaisesRegex(ValueError, "outside the active catalog"):
+            self.collect()
+
+    def test_catalog_binding_requires_listed_default_embedding(self):
+        sdk_file, sdk = self.bind_catalog(embedding=True)
+        with self.assertRaisesRegex(ValueError, "embedding selections must match"):
+            self.collect()
+        self.data["sdk"] = {"evidence": sdk_file.name, "embeddings": [DEFAULT_EMBEDDING]}
+        sdk.update(
+            models=[*sdk["models"], DEFAULT_EMBEDDING], routes_checked=6, embeddings_status=200,
+            embeddings={DEFAULT_EMBEDDING: {"dimensions": 1024, "unit_norm": True, "batch_order": True}},
+            rejected_embedding_ids=sorted((set(EMBEDDING_DIMENSIONS) - {DEFAULT_EMBEDDING}) | {UNKNOWN_EMBEDDING}),
+        )
+        sdk_file.write_text(json.dumps(sdk))
+        self.assertEqual(self.collect()["sdk"]["expected_embeddings"], [DEFAULT_EMBEDDING])
+
+    def test_bound_catalog_requires_per_model_legacy_completions_sse_proof(self):
+        sdk_path, sdk = self.bind_catalog()
+        sdk["legacy_completions_sse"].pop("inkling-2-mini")
+        sdk_path.write_text(json.dumps(sdk))
+        with self.assertRaisesRegex(ValueError, "legacy Completions SSE evidence must cover exactly"):
             self.collect()
 
     def test_requires_a_separate_recovery_benchmark(self):
@@ -243,6 +420,18 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(sample["first_generated_token_seconds"], 1)
         self.assertEqual(sample["ttft_seconds"], 3)
         self.assertEqual(sample["decode_tokens_per_second"], 1)
+
+    def test_reasoning_budget_and_length_exhaustion_go_into_receipt(self):
+        stream = io.BytesIO(b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n'
+                            b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n'
+                            b'data: {"usage":{"completion_tokens":96}}\n'
+                            b'data: [DONE]\n')
+        with patch.object(bench_api, "urlopen", return_value=stream) as open_request:
+            with self.assertRaises(bench_api.IncompleteStream) as captured:
+                bench_api.measure("https://example.invalid", "fixture", "inkling-2-mini", 0, reasoning_budget=32)
+        self.assertEqual(json.loads(open_request.call_args.args[0].data)["reasoning_budget_tokens"], 32)
+        self.assertEqual(captured.exception.finish_reason, "length")
+        self.assertEqual(captured.exception.completion_tokens, 96)
 
 
 if __name__ == "__main__":

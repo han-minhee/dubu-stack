@@ -17,8 +17,8 @@ All three tier manifests are published in the [private Qwen3 catalog revision](h
 Use that immutable commit as `HF_REVISION`. Candidate entries need explicit
 activation. Promotion requires matching runtime and benchmark receipts.
 The [publisher checkpoint locks and quantization recipes](../catalog/README.md)
-cover Inkling 2 Mini, Qwen3.8 27B, Gemma 4 31B, Qwen3.8 Flash Next, and DeepSeek
-V4.1 Flash 1017. Source acquisition and recipe availability are tracked
+cover Inkling 2 Mini, Qwen3.8 27B, Gemma 4 31B, Qwen3.8 Flash Next, and MiniMax
+M3.1 Flash. Source acquisition and recipe availability are tracked
 independently from serving qualification.
 
 The [Inkling 2 Mini control profile](../configs/profiles/inkling-2-mini-control.json)
@@ -75,6 +75,10 @@ profile.
    Record task pass counts, perplexity if available, TTFT, decode throughput,
    peak memory, and observed KV allocations. Promote only after the
    intended memory or performance improvement and a passing quality gate.
+5. Use `bash bin/optimize_model.sh REFERENCE.gguf WORK_DIR MODEL_ID` to plan
+   or run the native quantizer. Pass `--nodes 1,2,4` to cover all tiers. See the
+   [automated tier recipe](../catalog/README.md#automated-tier-quantization)
+   for required KV receipts, candidate manifests and execution flags.
 
 ## Validate and publish
 
@@ -85,6 +89,18 @@ Run the local check before publication.
 bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG"
 bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
   --repo han-minhee/halo-models --token-file "$HF_WRITE_TOKEN_FILE"
+~~~
+
+Pass `--variant MODEL=MANIFEST` for each selected optimizer output. The
+publisher reads the tier from the manifest and finds the GGUFs alongside it.
+It uses `MODEL` as the API ID and keeps the artifact paths from the variant.
+Each affected tier retains its existing embeddings, reserves, and default
+generation model. The resulting tier is a candidate.
+
+~~~sh
+bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
+  --variant "qwen3-8-27b=$JOB/pipeline/qwen3-8-27b-1node/manifest.json" \
+  --variant "inkling-2-mini=$JOB/pipeline/inkling-2-mini-1node/manifest.json"
 ~~~
 
 The publisher checks GGUF structure and bounds, filenames and split metadata,
