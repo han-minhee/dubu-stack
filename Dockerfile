@@ -119,11 +119,17 @@ WORKDIR /work
 USER 10001:10001
 ENTRYPOINT ["halo-llm"]
 
-FROM runtime-base AS runtime
-COPY appliance/entrypoint.py appliance/catalog.py appliance/router.py appliance/nginx.conf /opt/halo/
+FROM runtime-base AS runtime-head
+COPY appliance/entrypoint.py appliance/catalog.py appliance/router.py appliance/direct_server.py appliance/nginx.conf /opt/halo/
 COPY appliance/gpu-wrapper.py /opt/halo/bin/llama-server
-RUN chmod 0444 /opt/halo/entrypoint.py /opt/halo/catalog.py /opt/halo/router.py /opt/halo/nginx.conf && \
+RUN chmod 0444 /opt/halo/entrypoint.py /opt/halo/catalog.py /opt/halo/router.py /opt/halo/direct_server.py /opt/halo/nginx.conf && \
     chmod 0555 /opt/halo/bin/llama-server
 USER 10001:10001
 EXPOSE 8000
 ENTRYPOINT ["python3", "/opt/halo/entrypoint.py"]
+
+# Experimental: the pinned llama-server is the head's model router instead of Lemonade.
+FROM runtime-head AS direct
+ENV HALO_SERVER=direct
+
+FROM runtime-head AS runtime
