@@ -241,6 +241,20 @@ class CatalogTest(unittest.TestCase):
                 configuration = json.loads((root / "lemonade/config.json").read_text())
                 self.assertEqual(configuration["max_loaded_models"], max(1, count - 1))
 
+    def test_head_rejects_oversized_manifest_before_staging_weights(self):
+        manifest = json.loads(Path("configs/2-node.json").read_text())
+        generation = manifest["models"][0]
+        generation["files"][0]["bytes"] = 82 * (1024 ** 3)
+        generation["placement"] = "head"
+        generation["kv_bytes"] = None
+        stage_mock = Mock()
+        with patch.dict(os.environ, {"NODE_GIB_LIST": "95,95"}, clear=True), \
+             patch.multiple(entrypoint, stage=stage_mock, read_peers=Mock(return_value=["10.0.0.2:50052"]),
+                            load_manifest=Mock(return_value=(manifest, "", "", ""))), \
+             self.assertRaisesRegex(ValueError, "gemma-4-31b: profile exceeds its GTT budget"):
+            entrypoint.head(95, "usb4")
+        stage_mock.assert_not_called()
+
     def test_unsafe_paths_and_shard_gaps(self):
         manifest = candidate()
         file = manifest["models"][0]["files"][0]

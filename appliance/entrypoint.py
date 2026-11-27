@@ -12,7 +12,7 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from catalog import GIB, load_manifest, require, resident_model_bytes, select_models, stage
+from catalog import GIB, generation_split_gib, load_manifest, require, resident_model_bytes, select_models, stage
 from router import LEMONADE_PORT, MODEL_LOAD_TIMEOUT_SECONDS
 
 RUN = Path("/run/halo")
@@ -126,12 +126,10 @@ def terminate(children):
             task.wait()
 
 
-def generation_budget(models, required_bytes, usable_gib):
+def generation_budget(models, required_bytes, nodes, reserves):
     local_bytes = sum(required_bytes[model["id"]] for model in models
                       if model["kind"] == "embedding")
-    budgets = usable_gib.copy()
-    budgets[0] -= (local_bytes + GIB - 1) // GIB
-    require(budgets[0] > 0, "insufficient head GTT after reserving selected embedding weights and KV")
+    budgets = generation_split_gib(nodes, reserves, local_bytes)
     for model in models:
         if model["kind"] == "generation":
             available = budgets[0] if model.get("placement") == "head" else sum(budgets)
@@ -154,14 +152,16 @@ def head(capacity, transport):
     generation = [model for model in models if model["kind"] == "generation"]
     embeddings = [model for model in models if model["kind"] == "embedding"]
     default_generation = manifest.get("default_generation", generation[0]["id"])
-    usable_gib = [actual - reserve for actual, reserve in zip(nodes, manifest["reserve_gib"])]
-    require(min(usable_gib) > 0, "no usable GTT after runtime reserves")
+    reserves = manifest["reserve_gib"]
+    # Locked bytes are a lower bound when a candidate leaves KV unspecified.
+    locked_bytes = {model["id"]: resident_model_bytes(model) + (model.get("kv_bytes") or 0) for model in models}
+    generation_budget(models, locked_bytes, nodes, reserves)
     catalog_root = CACHE / "models"
     layout = stage(manifest, catalog_root, repo, revision, token, setting("HALO_OFFLINE") == "1",
                    verify_mode=setting("HALO_CACHE_VERIFY_MODE", "buffered"))
     required_bytes = {model["id"]: resident_model_bytes(model) + layout[model["id"]][1]
                       for model in models}
-    budgets = generation_budget(models, required_bytes, usable_gib)
+    budgets = generation_budget(models, required_bytes, nodes, reserves)
     imported = RUN / "models"
     profiles = {}
     routes = {}
