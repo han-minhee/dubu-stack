@@ -1253,5 +1253,24 @@ Gemma and embedding cache in 11.35 s with zero growth in its cgroup
 file-cache charge.
 test host 6 recorded two host swap-ins during image import and two during
 the packaged verifier run. These windows recorded zero host swap-outs
-and zero OOM kills. Native inference with direct verification still
-requires a dedicated physical replay.
+and zero OOM kills.
+
+A physical replay of the same image stopped during fabric setup. The
+private bridge still required the older diagnostic scope prefix and
+exited before starting the USB4 daemon on both hosts. The head recorded
+five swap-ins during setup. The worker recorded zero. Neither host
+recorded swap-outs or OOM kills. The replay produced no new inference
+measurements. The isolated containers and listeners were removed, and
+the incumbent returned authenticated HTTP 200 with the same three
+resident model IDs.
+
+## Pinned Inkling control
+
+The stock Inkling 2 Mini UD-Q4_K_M profile references the immutable
+publisher artifact. Its upstream file ends in `.gguf_file` and the
+catalog stages it under the canonical local `.gguf` filename. On
+test host 5, the verifier rehashed all 16,610,544,608 bytes and the GGUF
+planner measured 730,857,472 bytes of Q8_0 KV for four 4,096-token
+slots. The 16.22 s check recorded zero host swap and OOMs. The
+consumer tests also verified that an interrupted download can resume
+under the canonical filename.
