@@ -42,9 +42,17 @@ and the appliance runtime.
 
 The Flash Next and MiniMax estimates use the stock control inventories.
 Flash Next's one-node estimate assumes the lookup table stays outside
-the GPU-resident weight budget. The MiniMax Q3_K_M estimate from that
-inventory is about 172 GiB of weights. Both models still need physical
-qualification of the publisher-derived weights.
+the GPU-resident weight budget. The pinned native MiniMax dry run sized
+Q3_K_M at 188.89 GiB. The planner now includes native Q4_K down-projection
+promotion and Q5_K in the first three layers. The six native dry runs
+wrote no GGUFs.
+
+Q3_K_M with Q8_0 attention, embeddings, and output sized at 193.28 GiB.
+Adding IQ3_XXS gate and up expert overrides sized at 181.26 GiB and
+requires a complete importance matrix. Both recipes fit the nominal
+two-node tier. The occupied pair had 166.70 GiB available for weights
+after reserves, embedding, and KV in the sampled window. Both models
+still need physical qualification of the publisher-derived weights.
 
 The release evidence below includes earlier images and catalog revisions.
 
