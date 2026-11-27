@@ -24,13 +24,16 @@ cover Inkling 2 Mini, Qwen3.8 27B, Gemma 4 31B, Qwen3.8 Flash Next, and MiniMax
 M3.1 Flash. Source acquisition and recipe availability are tracked
 independently from serving qualification.
 
-The [Inkling 2 Mini control profile](../configs/profiles/inkling-2-mini-control.json)
-can be appended to the local candidate manifest's `models` list. Set
-`default_generation` to `gemma-4-31b`. For online staging, a runtime
-with `source_path` support fetches the pinned `Mainline_Support`
-UD-Q4_K_M artifact. For offline staging, put the file under its SHA-256
-in the model cache. Its four-slot profile
-reserves 697 MiB for Q8_0 attention KV. [Upstream control files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support)
+Catalog revision `8e8afc300cc791adaf63c3a738f945797e4c430a` includes the
+[Inkling 2 Mini control profile](../configs/profiles/inkling-2-mini-control.json)
+on all three tiers. It runs head-local and reserves 697 MiB for Q8_0
+attention KV across four slots. On a separate test head, set that
+revision as `HF_REVISION`, enable `HALO_ALLOW_CANDIDATE=1`, and select
+`HALO_GENERATION_MODEL=inkling-2-mini`. Use a runtime built from
+`ff58739` or later for the upstream filename alias. For offline staging,
+put the verified artifact under its SHA-256 in the model cache.
+[Published tier manifests](https://huggingface.co/han-minhee/halo-models/tree/8e8afc300cc791adaf63c3a738f945797e4c430a/configs)
+[Upstream control files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support)
 
 ## Qwen3 embeddings
 
