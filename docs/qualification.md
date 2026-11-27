@@ -1203,5 +1203,29 @@ unbuffered SSE tests with embeddings enabled and disabled. It embedded
 zero UI assets. The build host recorded 13 swap-ins, zero swap-outs,
 and zero OOM kills.
 
-The exact-image control mount fixture, pooled native inference, and
-signed GHCR publication remain pending.
+The exact-image fixture passed on both hosts. The application saw its
+fabric mount read-only and had no access to the sidecar control path.
+Both emulated daemons acknowledged before a delayed release and exited
+zero on one and two links. Both exited nonzero on unexpected control
+EOF. Both isolated container sets were removed, and the test host 6
+incumbent kept the same process identity.
+
+A physical one-cable replay on that image completed five authenticated
+Gemma 4 31B IT streams at 192 completion tokens each. It used the stock
+Q4_K_M profile, Q8_0 KV, four 4,096-token slots, and an 81:87 GPU
+split. The runtime reported per-process GTT residency on both hosts.
+The direct transport reported matching peer totals of 9,639,219,784
+bytes from head to worker and 1,114,779,213 in reverse.
+
+| C1 first visible token (s) | C1 decode (tok/s) | C4 median first visible token (s) | C4 aggregate (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 0.547 | 10.70 | 1.238 | 32.51 |
+
+The replay failed strict qualification. Host swap-in and swap-out
+deltas were 16 and 60 on the head and 1 and 1 on the worker. Both
+recorded zero OOM kills. After the streams finished, the benchmark
+controller failed inside the placement check and invoked its fallback
+cleanup. Both fabric daemons exited 1. A later audit confirmed the
+scoped containers and listeners were gone and the incumbent API returned
+authenticated HTTP 200. Strict one-cable and bonded inference on this
+image and signed GHCR publication remain pending.
