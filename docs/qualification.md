@@ -1469,7 +1469,7 @@ Its nonroot device-free check verified that a locked generation profile
 produced one native `--cache-ram 0` option. It rejected invalid catalog
 values and conflicting launch options. It also verified the default
 generation and embedding settings and repeated the direct partial-file
-tests. The Qwen solver's live Lemonade gateway qualification remains open.
+tests.
 
 Halo tracks USB4 `464c6cf` for ConfigFS endpoint and character-device
 paths in startup errors. The change covers readiness, busy polling,
@@ -1570,3 +1570,25 @@ hosts recorded zero swap-outs and zero OOM kills, and test host 5 recorded
 zero swap-ins. The terminal report SHA-256 is
 `22963087d1ff6a1dd0f826f1146d43ca2a88075e6f759ace7dc9d349015268bc`.
 Strict paired qualification and the signed GHCR release remain open.
+
+### Stock Inkling gateway smoke
+
+The `dc556ea` appliance completed an activation probe and five warm
+authenticated prose streams on test host 5 with the stock Inkling 2 Mini
+UD-Q4_K_M weights. All 49 layers ran on ROCm with Flash Attention,
+four 4,096-token slots, Q8_0 K and V, and the stock prompt-cache setting.
+The native reasoning flag was `off` and the client requested a 96-token
+reasoning budget. All five measured requests reached the 192-token cap.
+
+| Concurrency | Streams | Median visible TTFT (s) | Aggregate output (tok/s) |
+| --- | ---: | ---: | ---: |
+| 1 | 1 | 4.188 | 25.12 |
+| 4 | 4 | 7.242 | 58.20 |
+
+The packaged cache used the verified reflink for its release alias.
+Anonymous model listing returned 401 and the management probe returned
+404. The host and candidate recorded zero swap or OOM events through
+cleanup. test host 5 restored its original GTT availability, and the test host 6
+production roster returned authenticated HTTP 200. The five-stream
+matrix report SHA-256 is
+`9b8773a0c0b96285bd6ed1b770a8f49db41cff8e23de3869be597df3caee44db`.
