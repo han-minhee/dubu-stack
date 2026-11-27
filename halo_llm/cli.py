@@ -36,6 +36,8 @@ def model_commands(parser):
                             help="select a tier, repeat for multiple tiers (default: all tiers in the recipe)")
         action.add_argument("--kv-layout", type=Path, help="backend-measured KV profile for the recipe settings")
     plan.add_argument("--reference", type=Path, help="first shard of a converted reference GGUF")
+    plan.add_argument("--native-dry-run", action="store_true",
+                      help="size fixed tiers with llama-quantize.bin using the reference and tensor rules")
     build.add_argument("work_dir", type=Path, help="dedicated writable job directory outside Git")
     build.add_argument("--converter", type=Path, default=os.environ.get("HALO_CONVERTER"),
                        required=not os.environ.get("HALO_CONVERTER"), help="clean pinned llama.cpp source checkout")

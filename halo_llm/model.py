@@ -51,6 +51,9 @@ def recipe_for(name):
             require(type(variant["target_gib"]) is int and 1 <= variant["target_gib"] <= variant["output_gib"],
                     f"invalid solver target for tier {tier}")
         require(variant.get("calibration", "partial") in ("partial", "pooled"), "invalid calibration policy")
+        native_dry_run = variant.get("native_dry_run", False)
+        require(type(native_dry_run) is bool and (not native_dry_run or "quant" in variant),
+                f"native dry-run sizing requires a fixed quantizer for tier {tier}")
         if "rules" in variant:
             require(re.fullmatch(r"[A-Za-z0-9_-]+\.types", variant["rules"]) and rules_for(variant).is_file(),
                     f"invalid or missing rules for tier {tier}")
@@ -80,7 +83,7 @@ def estimate(recipe, source, tiers):
             "fresh_job_free_bytes": source_bytes + reference_bytes + output_bytes + 20 * GIB}
 
 
-def native_args(recipe, tier, layout):
+def native_args(recipe, tier, layout, *, native_dry_run=False):
     variant = recipe["variants"][str(tier)]
     args = ["--model-id", recipe["model"], "--nodes", str(tier), "--context", str(recipe["context"]),
             "--slots", str(recipe["slots"]), "--cache", recipe["cache"], "--reasoning", recipe["reasoning"],
@@ -90,6 +93,8 @@ def native_args(recipe, tier, layout):
         args += ["--kv-layout", str(layout)]
     if "rules" in variant:
         args += ["--rules-file", str(rules_for(variant))]
+    if native_dry_run:
+        args.append("--native-dry-run")
     if variant.get("lazy_table"):
         args.append("--lazy-table")
     if variant.get("allow_requantize"):
@@ -97,9 +102,9 @@ def native_args(recipe, tier, layout):
     return args
 
 
-def native_plan(recipe, tier, layout, reference):
-    result = run_script("catalog/pipeline.py", reference, ".", *native_args(recipe, tier, layout),
-                        "--plan-only", capture=True)
+def native_plan(recipe, tier, layout, reference, *, native_dry_run=False):
+    result = run_script("catalog/pipeline.py", reference, ".",
+                        *native_args(recipe, tier, layout, native_dry_run=native_dry_run), "--plan-only", capture=True)
     return read_output(result)
 
 
@@ -111,14 +116,19 @@ def plan(args):
     recipe, lock, source = recipe_for(args.recipe)
     tiers = selected_tiers(recipe, args.tier)
     layout = args.kv_layout.resolve(strict=True) if args.kv_layout else None
+    native_dry_run = getattr(args, "native_dry_run", False)
+    if native_dry_run:
+        require(args.reference is not None and all("quant" in recipe["variants"][str(tier)] for tier in tiers),
+                "--native-dry-run requires --reference and fixed quantizers for every selected tier")
+    reference = args.reference.resolve(strict=True) if args.reference else None
     return {"schema": 1, "model": recipe["model"], "checkpoint": source["repo"],
             "checkpoint_revision": source["revision"], "converter_revision": lock["converter_revision"],
             "license": source["license"], "redistribution": recipe["redistribution"],
             "context": recipe["context"], "slots": recipe["slots"], "cache": recipe["cache"],
             "disk": estimate(recipe, source, tiers),
             "requires_kv_layout": bool(recipe.get("requires_kv_layout") and layout is None),
-            "tiers": {str(tier): native_plan(recipe, tier, layout, args.reference.resolve(strict=True))
-                      if args.reference else recipe["variants"][str(tier)] for tier in tiers}}
+            "tiers": {str(tier): native_plan(recipe, tier, layout, reference, native_dry_run=native_dry_run)
+                      if reference else recipe["variants"][str(tier)] for tier in tiers}}
 
 
 def converter_identity(converter, revision):
@@ -303,11 +313,12 @@ def build(args):
             require(identity(corpus) == inputs["corpus"], "calibration corpus changed")
         candidates = {}
         for tier in tiers:
-            planned = native_plan(recipe, tier, layout, reference)
+            native_dry_run = recipe["variants"][str(tier)].get("native_dry_run", False)
+            planned = native_plan(recipe, tier, layout, reference, native_dry_run=native_dry_run)
             require(planned["status"] == "planned" and planned["variants"][0]["status"] == "planned",
                     planned.get("reason", f"recipe does not fit tier {tier}"))
             result = run_script("catalog/pipeline.py", reference, root / "quantization" / str(tier),
-                                *native_args(recipe, tier, layout), "--corpus", corpus,
+                                *native_args(recipe, tier, layout, native_dry_run=native_dry_run), "--corpus", corpus,
                                 "--shared-matrix-dir", root / "imatrix", env=env, capture=True)
             model = f"{recipe['model']}-{tier}node"
             require(read_output(result)["status"] == "candidate", f"tier {tier}: quantization did not finish")

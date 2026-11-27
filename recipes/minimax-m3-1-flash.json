@@ -10,5 +10,22 @@
   "cache": "q8_0",
   "reasoning": "off",
   "requires_kv_layout": true,
-  "variants": {"2": {"quant": "Q3_K_M", "output_gib": 190, "allow_requantize": true, "calibration": "pooled"}, "4": {"quant": "Q3_K_M", "output_gib": 190, "allow_requantize": true, "calibration": "pooled"}}
+  "variants": {
+    "2": {
+      "quant": "Q3_K_M",
+      "output_gib": 190,
+      "rules": "minimax-m3-1-flash-gfx1151.types",
+      "native_dry_run": true,
+      "allow_requantize": true,
+      "calibration": "pooled"
+    },
+    "4": {
+      "quant": "Q3_K_M",
+      "output_gib": 190,
+      "rules": "minimax-m3-1-flash-gfx1151.types",
+      "native_dry_run": true,
+      "allow_requantize": true,
+      "calibration": "pooled"
+    }
+  }
 }

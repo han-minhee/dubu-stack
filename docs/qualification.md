@@ -11,8 +11,8 @@ Halo LLM targets AMD Strix Halo and Gorgon Halo (`gfx1151`, 128 GiB unified RAM 
 | Inkling 2 Mini | UD-Q4_K_M / Q8_0 + IQ4_NL experts (`17.6 GB`) | 697 MiB | 1, 2, 4 | Control & calibrated variants offloaded (49/49 layers); stock matrix open |
 | Qwen3-Embedding-0.6B | Q8_0 (`639 MB`, 1,024-dim) | Local slot | 1, 2, 4 | Default enabled; L2-normalized SDK checks passed |
 | Qwen3-Embedding-4B / 8B | Q8_0 (`4.28 GB` / `8.5 GB`, 2,560 / 4,096-dim) | Local slot | 1, 2, 4 | Opt-in via `HALO_OPTIONAL_EMBEDDINGS` |
-| Qwen3.8 Flash Next | IQ4_NL + lazy table (`70.6 GiB` resident) | 255 MiB | 1, 2, 4 | Candidate; 2-node 49-layer smoke passed |
-| MiniMax M3.1 Flash | Q3_K_M / IQ3_XXS experts (`158.2 GiB`) | 1,262 MiB | 2, 4 | Candidate; kernel checks passed, full calibration pending |
+| Qwen3.8 Flash Next | IQ4_NL + lazy table (`70.6 GiB` resident estimate) | 255 MiB | 2, 4 | Stock 2-node 49-layer smoke passed. Single-node placement remains unverified. |
+| MiniMax M3.1 Flash | Q3_K_M with IQ3_XXS experts and Q8_0 attention projections, embeddings and output (`158.2 GiB` stock-shape dry run) | 1,262 MiB | 2, 4 | Full publisher calibration and mixed-quant serving measurement are pending. |
 
 ## Measured performance and quality
 
