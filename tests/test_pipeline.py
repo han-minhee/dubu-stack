@@ -211,6 +211,7 @@ class PipelineTest(unittest.TestCase):
                 "df": 'printf "\\nname 1 1 1000000000 1 mount\\n"',
                 "llama-imatrix.bin": (
                     'printf "run\\n" >> "$HALO_TEST_IMATRIX_COUNT"\n'
+                    'printf "%s\\n" "$*" >> "$HALO_TEST_IMATRIX_ARGS"\n'
                     'while [[ $1 != -o ]]; do shift; done\n'
                     'printf "test imatrix\\n" > "$2"'
                 ),
@@ -222,9 +223,9 @@ class PipelineTest(unittest.TestCase):
                 executable.chmod(0o700)
             reference = root / "reference.gguf"
             reference.write_bytes(tensor_file(tensor_type=0))
-            work, count = root / "jobs", root / "imatrix-count"
+            work, count, native_args = root / "jobs", root / "imatrix-count", root / "imatrix-args"
             env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}',
-                   "HALO_TEST_IMATRIX_COUNT": str(count), "LC_ALL": "C"}
+                   "HALO_TEST_IMATRIX_COUNT": str(count), "HALO_TEST_IMATRIX_ARGS": str(native_args), "LC_ALL": "C"}
             command = [sys.executable, str(pipeline.ROOT / "catalog" / "pipeline.py"), str(reference), str(work),
                        "--model-id", "test-model", "--nodes", "1,2,4", "--target-gib", "1"]
             first = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
@@ -259,9 +260,26 @@ class PipelineTest(unittest.TestCase):
 
             matrix_job = root / "matrix-only"
             matrix_job.mkdir()
-            subprocess.run(["bash", str(pipeline.ROOT / "bin/calibrate.sh"), str(reference),
-                            str(work / "corpus.txt"), "999", str(matrix_job)],
-                           env=env | {"HALO_CALIBRATION_ONLY": "1"}, capture_output=True, text=True, check=True)
+            calibration = ["bash", str(pipeline.ROOT / "bin/calibrate.sh"), str(reference),
+                           str(work / "corpus.txt"), "999", str(matrix_job)]
+            matrix_env = env | {"HALO_CALIBRATION_ONLY": "1", "HALO_CALIBRATION_CTX_SIZE": "512",
+                                "HALO_CALIBRATION_BATCH_SIZE": "512", "HALO_CALIBRATION_UBATCH_SIZE": "128",
+                                "HALO_CALIBRATION_CHUNKS": "24", "HALO_CALIBRATION_THREADS": "8",
+                                "HALO_CALIBRATION_FIT": "off"}
+            subprocess.run(calibration, env=matrix_env, capture_output=True, text=True, check=True)
+            expected = "--ctx-size 512 --batch-size 512 --ubatch-size 128 --chunks 24 --threads 8 --fit off"
+            default_args, explicit_args = native_args.read_text().splitlines()
+            self.assertNotIn("--ctx-size", default_args)
+            self.assertTrue(explicit_args.endswith(expected))
+            self.assertIn(expected, (matrix_job / "calibration-options.txt").read_text())
+            different = subprocess.run(calibration, env=matrix_env | {"HALO_CALIBRATION_CHUNKS": "1"},
+                                       capture_output=True, text=True)
+            self.assertEqual(different.returncode, 1)
+            self.assertIn("options changed", different.stderr)
+            invalid = subprocess.run(calibration, env=matrix_env | {"HALO_CALIBRATION_BATCH_SIZE": "2147483648"},
+                                     capture_output=True, text=True)
+            self.assertEqual(invalid.returncode, 1)
+            self.assertIn("invalid HALO_CALIBRATION_BATCH_SIZE", invalid.stderr)
             self.assertTrue((matrix_job / "calibration-imatrix.sha256").is_file())
             self.assertFalse((matrix_job / "calibration-results.sha256").exists())
             self.assertFalse((matrix_job / "candidate.gguf").exists())

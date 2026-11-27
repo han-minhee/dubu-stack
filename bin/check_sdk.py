@@ -166,7 +166,8 @@ def main():
     parser.add_argument("base_url")
     parser.add_argument("key_file", type=Path)
     parser.add_argument("--generation", action="append", help="expected generation ID, repeat for each admitted model")
-    parser.add_argument("--activation-timeout", type=int, default=600)
+    parser.add_argument("--activation-timeout", type=int, default=1100,
+                        help="503 retry budget in seconds per model (default: 1100)")
     parser.add_argument("--max-output-tokens", type=int, default=32)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--generation-only", action="store_true", help="require the embeddings route to return 404")

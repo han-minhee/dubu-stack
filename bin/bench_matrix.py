@@ -222,7 +222,8 @@ def main(argv=None):
     parser.add_argument("--max-tokens", type=int, help="output cap override (16 to 1024)")
     parser.add_argument("--reasoning-budget", action="append", default=[], metavar="MODEL=TOKENS",
                         help="override the native reasoning budget for a selected model")
-    parser.add_argument("--activation-timeout", type=int, default=600, help="503 retry budget for the first request only")
+    parser.add_argument("--activation-timeout", type=int, default=1100,
+                        help="503 retry budget in seconds for the first request only (default: 1100)")
     parser.add_argument("--manifest", type=Path, help="deployed tier manifest for recording profile settings")
     parser.add_argument("--image-digest")
     parser.add_argument("--source-commit")
@@ -233,8 +234,8 @@ def main(argv=None):
     models = args.model
     if len(models) > 12 or len(set(models)) != len(models) or not all(MODEL_ID.fullmatch(model) for model in models):
         parser.error("provide up to twelve unique generation IDs")
-    if not 16 <= max_tokens <= 1024 or not 0 <= args.activation_timeout <= 900:
-        parser.error("max tokens must be 16 to 1024 and activation timeout 0 to 900 seconds")
+    if not 16 <= max_tokens <= 1024 or not 0 <= args.activation_timeout <= 1200:
+        parser.error("max tokens must be 16 to 1024 and activation timeout 0 to 1200 seconds")
     budgets = {}
     for item in args.reasoning_budget:
         model, _, value = item.partition("=")

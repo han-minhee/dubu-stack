@@ -67,6 +67,12 @@ existing streams before freeing the current model and restores it after a
 failed activation where the backend can recover. Retry using the header's
 delay. Head-local embeddings use their own resident slots.
 
+A generation profile can set `reasoning_budget_tokens` to a nonnegative
+integer below its per-slot context. This sets the native backend's default
+reasoning budget across API routes. For adaptive models such as MiniMax
+M3.1 Flash, qualify the reasoning budget together with the client's total
+output cap. Both reasoning and visible answer tokens count toward that cap.
+
 ## Cluster
 
 | Layout | Network configuration |
@@ -80,9 +86,12 @@ Qualify the link actually used. Verify MTU, zero packet loss, and target
 round-trip time below 0.6 ms for bootstrap and explicit TCP runs. Direct mode
 also needs matching daemon versions and topology, fabric readiness on all
 nodes, and evidence of physical USB4STREAM transfers. Use the pinned
-[usb4-rdma setup guide](https://github.com/han-minhee/usb4-rdma/blob/94fff361cc01b1535b94f5c47c1caa4a7ffe8d2e/docs/QUICKSTART.md).
+[usb4-rdma setup guide](https://github.com/han-minhee/usb4-rdma/blob/9ff81f6cd0cbd0d3580e2c2784565b7d3d296db0/docs/QUICKSTART.md).
 Use provisioned endpoints dedicated to the task or an operator-approved
 existing fabric session. Configure the endpoints on the host.
+Use the pinned `usb4-rdma-ctl` and the same Halo appliance revision on
+each node. Start a fresh fabric epoch when upgrading from the legacy
+`libusb4_rdma` integration.
 
 1. Select the highest-GTT host as head. Configure `HALO_RPC_TRANSPORT=usb4`
    and set `USB4_SOCKET_DIR` to the host daemon directory containing
@@ -116,8 +125,11 @@ permission.
 
 With SELinux enforcing, a container can be denied access to the Unix socket of
 a host process even when the bind mount has the correct file label. Run the
-pinned daemon in a confined sidecar on that host. Use a dedicated directory
-for the daemon binary, its private config, and the socket. In the config,
+pinned `usb4-rdma-ctl` in a confined sidecar on that host. Use a dedicated
+directory for the binary, its private config, and the socket. Provision the
+chosen endpoints with `busy_poll=0` for this sidecar profile, or use a kernel
+without that attribute. The readiness backend keeps their configured
+moderation. In the config,
 replace the local endpoint prefix `/sys/kernel/config/thunderbolt/stream`
 with `/run/config-stream`. Apply the same fabric epoch on all nodes and
 use a fresh epoch for each session. Set `USB4_SOCKET_DIR` to that directory,
@@ -131,12 +143,12 @@ docker run -d --name halo-usb4-fabric --read-only --cap-drop ALL \
   --user "$HALO_UID:$HALO_GID" --device /dev/tbstream0 --device /dev/tbstream1 \
   -v "$USB4_SOCKET_DIR:/run/fabric:rw,z" \
   --mount type=bind,src=/sys/kernel/config/thunderbolt/stream,dst=/run/config-stream,readonly \
-  --entrypoint /run/fabric/usb4-rdma-daemon "$HALO_IMAGE" \
+  --entrypoint /run/fabric/usb4-rdma-ctl "$HALO_IMAGE" \
   serve --config /run/fabric/fabric.toml --node "$FABRIC_NODE_ID" \
   --socket /run/fabric/node.sock --backend usb4
 HALO_USB4_SELINUX_LEVEL=$(docker inspect --format '{{.ProcessLabel}}' halo-usb4-fabric | cut -d: -f4-)
 export HALO_USB4_SELINUX_LEVEL
-docker exec halo-usb4-fabric /run/fabric/usb4-rdma-daemon monitor \
+docker exec halo-usb4-fabric /run/fabric/usb4-rdma-ctl monitor \
   --socket /run/fabric/node.sock --links
 ~~~
 

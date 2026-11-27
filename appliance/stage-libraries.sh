@@ -10,7 +10,7 @@ install -d "$base/opt/halo/bin" "$base/opt/halo/lib" "$base/opt/rocm/lib" "$base
 for binary in llama-server ggml-rpc-server llama-bench llama-imatrix llama-quantize; do
     install "/build/bin/$binary" "$base/opt/halo/bin/$binary.bin"
 done
-cp -L /opt/usb4/lib/libusb4_rdma.so "$base/opt/halo/lib/"
+cp -L /opt/usb4/lib/libusb4_rpc.so "$base/opt/halo/lib/"
 mapfile -t llama_libraries < <(find /build/bin -maxdepth 1 -regextype posix-extended \
     -regex '.*/lib[^/]+\.so(\.[0-9]+)*')
 for library in "${llama_libraries[@]}"; do

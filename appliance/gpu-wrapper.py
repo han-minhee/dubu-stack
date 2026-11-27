@@ -45,6 +45,8 @@ else:
     # The starter serving recipe reserves the request budget for answer tokens.
     gemma_default = "off" if profile["id"] == "gemma-4-31b" else "auto"
     args.extend(["--ubatch-size", "256", "--reasoning", profile.get("reasoning", gemma_default)])
+    if "reasoning_budget_tokens" in profile:
+        args.extend(["--reasoning-budget", str(profile["reasoning_budget_tokens"])])
 devices = ["ROCm0"]
 if profile["peers"]:
     devices.extend(f"RPC{i}" for i in range(len(profile["peers"])))

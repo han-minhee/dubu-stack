@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: MIT
 #include "halo-stream.hpp"
 #include <cassert>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 int main(int argc, char **argv) {
     assert(argc >= 2);
-    const bool server = std::string(argv[1]) == "server";
-    const bool incompatible = std::string(argv[1]) == "incompatible";
+    const std::string mode = argv[1];
+    const bool server = mode == "server" || mode == "rogue-server";
+    assert(server || mode == "client" || mode == "client-reject" || mode == "incompatible");
+    const char previous[8] = {'H', 'A', 'L', 'O', 'L', 'L', 'M', 1};
     const auto port = argc >= 3 ? std::stoi(argv[2]) : 0;
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
@@ -28,11 +34,24 @@ int main(int argc, char **argv) {
         connection = accept(fd, nullptr, nullptr);
         assert(connection >= 0);
         close(fd);
+        if (!halo::peer_allowed(connection)) {
+            close(connection);
+            return 2;
+        }
+        if (mode == "rogue-server") {
+            const char current[8] = {'H', 'A', 'L', 'O', 'L', 'L', 'M', 2};
+            char request[8]{};
+            assert(recv(connection, request, sizeof(request), MSG_WAITALL) == sizeof(request));
+            assert(std::memcmp(request, current, sizeof(request)) == 0);
+            assert(send(connection, previous, sizeof(previous), MSG_NOSIGNAL) == sizeof(previous));
+            assert(recv(connection, request, sizeof(request), 0) == 0);
+            close(connection);
+            return 0;
+        }
     } else {
         assert(connect(fd, reinterpret_cast<sockaddr *>(&local), sizeof(local)) == 0);
-        if (incompatible) {
-            const char unrecognized[8] = "BADPEER";
-            assert(send(fd, unrecognized, sizeof(unrecognized), 0) == sizeof(unrecognized));
+        if (mode == "incompatible") {
+            assert(send(fd, previous, sizeof(previous), MSG_NOSIGNAL) == sizeof(previous));
             char response{};
             assert(recv(fd, &response, 1, 0) == 0);
             close(fd);
@@ -41,31 +60,40 @@ int main(int argc, char **argv) {
     }
     try {
         halo::Stream stream(connection, server);
+        assert(mode != "client-reject");
         close(connection);
-        std::vector<unsigned char> data(768 * 1024 + 17);
+        connection = -1;
+        std::vector<unsigned char> data(2 * 1024 * 1024 + 17);
+        uint8_t marker = 7;
         if (server) {
-            unsigned char first{};
-            assert(stream.recv(&first, 1));
-            assert(first == 42);
+            assert(stream.recv(&marker, sizeof(marker)) && marker == 7);
+            assert(stream.send(&marker, sizeof(marker)) && stream.flush());
+            assert(stream.recv_command(marker) && marker == 42);
             assert(stream.recv(data.data(), 11));
             assert(stream.recv(data.data() + 11, data.size() - 11));
             assert(stream.send(data.data(), data.size()));
+            assert(stream.flush());
+            assert(!stream.recv_command(marker));
         } else {
-            // An idle RPC session must survive the per-transfer deadline.
-            std::this_thread::sleep_for(std::chrono::seconds(11));
-            unsigned char first = 42;
+            assert(stream.send(&marker, sizeof(marker)) && stream.flush());
+            marker = 0;
+            assert(stream.recv(&marker, sizeof(marker)) && marker == 7);
+            // An established RPC session must survive the 30-second transfer deadline.
+            std::this_thread::sleep_for(std::chrono::seconds(35));
+            marker = 42;
             auto original = data;
             for (size_t i = 0; i < data.size(); ++i) {
                 original[i] = static_cast<unsigned char>(i % 251);
             }
-            assert(stream.send(&first, 1));
+            assert(stream.send(&marker, sizeof(marker)));
             assert(stream.send(original.data(), original.size()));
+            assert(stream.flush());
             assert(stream.recv(data.data(), data.size()));
             assert(data == original);
         }
         return 0;
     } catch (const std::exception &error) {
-        close(connection);
+        if (connection >= 0) close(connection);
         std::fprintf(stderr, "%s\n", error.what());
         return 2;
     }

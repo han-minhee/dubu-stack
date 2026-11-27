@@ -31,7 +31,9 @@ for path in /sys/class/kfd/kfd/topology/nodes/*/properties; do
     fi
 done
 find /dev -maxdepth 1 -name 'tbstream*' -printf 'USB4STREAM device %f\n'
-if command -v usb4-rdma-daemon >/dev/null; then
+if command -v usb4-rdma-ctl >/dev/null; then
+    usb4-rdma-ctl doctor
+elif command -v usb4-rdma-daemon >/dev/null; then
     usb4-rdma-daemon doctor
 fi
 if (( $# == 0 )); then exit 0; fi

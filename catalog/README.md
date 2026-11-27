@@ -98,6 +98,20 @@ The partial profile defaults to mmap. Set
 with sufficient RAM to hold the reference. Use a fresh calibration work
 directory when changing the load mode or GPU layer count.
 
+Pin the importance-matrix shape for memory-constrained runs. Context and
+batch sizes of 512 tokens give the pinned backend one sequence per batch.
+Set `HALO_CALIBRATION_CHUNKS=1` in a fresh work directory for a one-chunk
+screen, and leave it unset when processing the full corpus.
+
+```sh
+export HALO_CALIBRATION_CTX_SIZE=512 HALO_CALIBRATION_BATCH_SIZE=512
+export HALO_CALIBRATION_UBATCH_SIZE=128 HALO_CALIBRATION_THREADS=8
+export HALO_CALIBRATION_FIT=off
+```
+
+Explicit settings appear in the job's option lock and the shared matrix
+cache key. Leaving these settings unset keeps the backend defaults.
+
 When a converted reference fits on GPU-host NVMe but the quantized output
 would exceed the work volume, run `bin/calibrate.sh` there with
 `HALO_CALIBRATION_ONLY=1`. This writes the importance matrix and input
