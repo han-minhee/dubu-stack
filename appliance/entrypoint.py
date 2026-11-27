@@ -11,6 +11,8 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+import direct_server
+
 from catalog import GIB, generation_split_gib, load_manifest, require, resident_model_bytes, select_models, stage
 from router import LEMONADE_PORT, MODEL_LOAD_TIMEOUT_SECONDS
 
@@ -180,44 +182,62 @@ def head(capacity, transport):
         routes[model["id"]] = {"kind": model["kind"], "context": model["context"]}
     print(f"Halo capacity in GiB, head first: {nodes}. Generation split: {budgets}.", flush=True)
 
+    backend = setting("HALO_SERVER", "lemonade")
+    require(backend in ("lemonade", "direct"), "HALO_SERVER must be lemonade or direct")
     (RUN / "profiles.json").write_text(json.dumps(profiles))
     route_path = RUN / "routes.json"
-    route_path.write_text(json.dumps({"models": routes, "default_generation": default_generation}))
+    route_path.write_text(json.dumps({"models": routes, "default_generation": default_generation,
+                                     "backend": backend}))
     configure_gateway(allow_embeddings=bool(embeddings))
-    lemond_dir = RUN / "lemonade"
-    lemond_dir.mkdir(mode=0o700, exist_ok=True)
-    (lemond_dir / "config.json").write_text(json.dumps({
-        "offline": True,
-        "broadcast": False,
-        "no_fetch_executables": True,
-        "auto_check_model_updates": False,
-        "auto_update_models": False,
-        "inhibit_suspend": False,
-        # Lemonade applies this limit separately to each model type.
-        "max_loaded_models": max(1, len(embeddings)),
-        "extra_models_dir": str(imported),
-        "llamacpp": {"backend": "rocm", "rocm_bin": "/opt/halo/bin", "prefer_system": False},
-    }))
     children = []
     try:
-        daemon = subprocess.Popen(["/opt/lemonade/lemond", str(lemond_dir), str(lemond_dir),
-                                   "--host", "127.0.0.1", "--port", str(LEMONADE_PORT),
-                                   "--log-file", "disabled", "--no-broadcast"], start_new_session=True)
-        children.append(daemon)
-        deadline = time.monotonic() + 45
-        while True:
-            try:
-                lemond_request("/live")
-                break
-            except (URLError, TimeoutError):
-                require(daemon.poll() is None and time.monotonic() < deadline, "Lemonade did not start")
-                time.sleep(0.25)
-        for model in (next(model for model in generation if model["id"] == default_generation), *embeddings):
-            loaded = json.loads(lemond_request(
-                "/v1/load", {"model_name": model["id"], "ctx_size": model["context"]},
-                timeout=MODEL_LOAD_TIMEOUT_SECONDS))
-            require(isinstance(loaded, dict) and loaded.get("status") == "success",
-                    f"Lemonade did not load {model['id']}")
+        if backend == "direct":
+            daemon = direct_server.start(RUN, profiles, len(embeddings), LEMONADE_PORT)
+            children.append(daemon)
+            control = direct_server.DirectControl(routes, LEMONADE_PORT)
+            deadline = time.monotonic() + 45
+            while True:
+                try:
+                    control.inventory()
+                    break
+                except OSError:
+                    require(daemon.poll() is None and time.monotonic() < deadline, "llama-server router did not start")
+                    time.sleep(0.25)
+            for model in (default_generation, *(entry["id"] for entry in embeddings)):
+                control.load(model)
+        else:
+            lemond_dir = RUN / "lemonade"
+            lemond_dir.mkdir(mode=0o700, exist_ok=True)
+            (lemond_dir / "config.json").write_text(json.dumps({
+                "offline": True,
+                "broadcast": False,
+                "no_fetch_executables": True,
+                "auto_check_model_updates": False,
+                "auto_update_models": False,
+                "inhibit_suspend": False,
+                # Lemonade applies this limit separately to each model type.
+                "max_loaded_models": max(1, len(embeddings)),
+                "extra_models_dir": str(imported),
+                "llamacpp": {"backend": "rocm", "rocm_bin": "/opt/halo/bin", "prefer_system": False},
+            }))
+            daemon = subprocess.Popen(["/opt/lemonade/lemond", str(lemond_dir), str(lemond_dir),
+                                       "--host", "127.0.0.1", "--port", str(LEMONADE_PORT),
+                                       "--log-file", "disabled", "--no-broadcast"], start_new_session=True)
+            children.append(daemon)
+            deadline = time.monotonic() + 45
+            while True:
+                try:
+                    lemond_request("/live")
+                    break
+                except (URLError, TimeoutError):
+                    require(daemon.poll() is None and time.monotonic() < deadline, "Lemonade did not start")
+                    time.sleep(0.25)
+            for model in (next(model for model in generation if model["id"] == default_generation), *embeddings):
+                loaded = json.loads(lemond_request(
+                    "/v1/load", {"model_name": model["id"], "ctx_size": model["context"]},
+                    timeout=MODEL_LOAD_TIMEOUT_SECONDS))
+                require(isinstance(loaded, dict) and loaded.get("status") == "success",
+                        f"Lemonade did not load {model['id']}")
         children.append(subprocess.Popen([sys.executable, str(Path(__file__).with_name("router.py")), str(route_path)],
                                          start_new_session=True))
         children.append(subprocess.Popen(["nginx", "-c", "/opt/halo/nginx.conf", "-g", "daemon off;"],
@@ -241,6 +261,7 @@ def main():
     if transport == "usb4":
         socket = Path(setting("USB4_RDMA_SOCKET"))
         require(socket.is_socket() and os.access(socket, os.R_OK | os.W_OK), "matching usb4-rdma socket is required")
+    os.environ["GGML_RPC_USB4"] = "1" if transport == "usb4" else "0"
     role = setting("NODE_ROLE", "head")
     require(role in ("head", "worker"), "NODE_ROLE must be head or worker")
     capacity = device_capacity()

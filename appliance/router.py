@@ -9,6 +9,8 @@ import sys
 from threading import BoundedSemaphore, Condition, Thread
 import time
 
+from direct_server import DirectControl
+
 LEMONADE_PORT = 13305
 ROUTER_PORT = 13306
 MAX_BODY = 8 * 1024 * 1024
@@ -34,12 +36,13 @@ def json_object(pairs):
 
 
 class Router(ThreadingHTTPServer):
-    def __init__(self, address, models, default_generation, switch=None, *, nf4_session=None):
+    def __init__(self, address, models, default_generation, switch=None, *, nf4_session=None,
+                 direct=False):
         self.mixed_generation = None
         if nf4_session is not None:
             from nf4 import CONTEXT, MODEL, MixedGeneration
 
-            if switch is not None or MODEL in models:
+            if switch is not None or direct or MODEL in models:
                 raise ValueError("The NF4 profile must use the shared native generation controller")
             self.mixed_generation = MixedGeneration(LemonadeControl(models), nf4_session, default_generation)
             switch = self.mixed_generation.switch
@@ -48,7 +51,11 @@ class Router(ThreadingHTTPServer):
         self.models = models
         self.default_generation = default_generation
         self.in_flight = BoundedSemaphore(MAX_ACTIVE_REQUESTS)
-        self.generation = GenerationSlot(default_generation, switch or LemonadeControl(models).switch)
+        self.direct = direct
+        if switch is None:
+            control = DirectControl(models, LEMONADE_PORT) if direct else LemonadeControl(models)
+            switch = control.switch
+        self.generation = GenerationSlot(default_generation, switch)
 
 
 class GenerationSlot:
@@ -288,7 +295,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             if value := self.headers.get(name):
                 headers[name] = value
         try:
-            connection.request("POST", self.path, body, headers)
+            # Native router query options must stay under Halo control.
+            target = self.path.partition("?")[0] if self.server.direct else self.path
+            connection.request("POST", target, body, headers)
             result = connection.getresponse()
         except (OSError, http.client.HTTPException):
             connection.close()
@@ -324,7 +333,8 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 def main(path):
     configuration = json.loads(Path(path).read_bytes())
-    with Router(("127.0.0.1", ROUTER_PORT), configuration["models"], configuration["default_generation"]) as server:
+    with Router(("127.0.0.1", ROUTER_PORT), configuration["models"], configuration["default_generation"],
+                direct=configuration.get("backend") == "direct") as server:
         server.serve_forever()
 
 

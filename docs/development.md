@@ -17,6 +17,10 @@ Pinned runtime stack: signed ROCm 10.1.0 `gfx1151` packages, Lemonade `v2026.47.
 
 ## Attested OCI archives
 
+The [direct-server experiment](direct-server.md) uses the transactional
+USB4 RPC plugin from the pinned transport workspace. Qualify Linux emulation
+separately from physical cabling and native inference.
+
 Build an attested OCI archive and verify its source labels, SPDX SBOM, SLSA provenance, and restricted smoke behavior:
 
 ```sh
