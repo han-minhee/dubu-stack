@@ -1229,3 +1229,29 @@ cleanup. Both fabric daemons exited 1. A later audit confirmed the
 scoped containers and listeners were gone and the incumbent API returned
 authenticated HTTP 200. Strict one-cable and bonded inference on this
 image and signed GHCR publication remain pending.
+
+## Direct cache verification
+
+On test host 6, buffered and direct reads produced the same SHA-256 for a
+cold 1 GiB slice of the private Gemma cache. Buffered verification
+took 0.900 s and left 1 GiB resident in page cache. Direct verification
+took 0.633 s and left zero bytes resident. On test host 5's XFS volume, the
+same direct verifier checked the entire 19,326,943,616-byte Qwen3.8 27B
+solver artifact in 18.129 s with zero growth in its cgroup file-cache
+charge and zero host swap.
+
+The exact appliance from `17fd081acec0` supports the opt-in
+`HALO_CACHE_VERIFY_MODE=direct`. It verified as OCI index
+`sha256:bdf93b6e743ec73022469234ecb25575167b31c456595ca7f382513e504a9ed2`
+with SPDX and SLSA attestations. Both nodes imported that index and
+passed the device-free fabric and control-mount fixture. The test host 5 build
+passed all four gateway modes and verified the sealed headless native
+payload. Its build window recorded seven host swap-ins.
+
+The packaged verifier on test host 6 checked all 18,962,884,032 bytes of the
+Gemma and embedding cache in 11.35 s with zero growth in its cgroup
+file-cache charge.
+test host 6 recorded two host swap-ins during image import and two during
+the packaged verifier run. These windows recorded zero host swap-outs
+and zero OOM kills. Native inference with direct verification still
+requires a dedicated physical replay.
