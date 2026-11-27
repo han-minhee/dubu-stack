@@ -167,14 +167,41 @@ def publish_model(api, repo, parent, documents, weights, snapshots, token):
     from huggingface_hub import hf_hub_download
 
     before, entries, marker = parent
-    checksums = "".join(f"{sha}  {name}\n" for name, (_, sha) in sorted(weights.items()))
-    documents = {**documents, MODEL_MARKER: marker, "SHA256SUMS": checksums.encode()}
+    checksums = {}
+    for name, entry in entries.items():
+        if re.fullmatch(r"[A-Za-z0-9_.-]+\.gguf", name) and name not in weights:
+            sha = getattr(entry.lfs, "sha256", "")
+            require(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{64}", sha),
+                    f"{repo}: existing GGUF needs a SHA-256 lock: {name}")
+            checksums[name] = sha
+    checksums.update({name: sha for name, (_, sha) in weights.items()})
+    checksum_text = "".join(f"{sha}  {name}\n" for name, sha in sorted(checksums.items()))
+    documents = {**documents, MODEL_MARKER: marker, "SHA256SUMS": checksum_text.encode()}
     if all(matches_weight(entries.get(name), file, sha) for name, (file, sha) in weights.items()) and all(
             name in entries and Path(hf_hub_download(repo, name, revision=before.sha, token=token)).read_bytes() == raw
             for name, raw in documents.items()):
         verify_snapshots(snapshots)
         return before.sha
     return commit_files(api, repo, before, documents, weights, snapshots, token, kind="model")
+
+
+def verify_catalog_parent(repo, before, manifests, token):
+    """A tier update must preserve the published model roster at its exact parent."""
+    from huggingface_hub import hf_hub_download
+
+    existing = {entry.rfilename for entry in before.siblings}
+    for name, proposed in manifests.items():
+        if name not in existing:
+            continue
+        path = hf_hub_download(repo, name, revision=before.sha, token=token)
+        with Path(path).open("rb") as stream:
+            raw = stream.read(1_048_577)
+        require(0 < len(raw) <= 1_048_576, f"{name}: invalid published tier size")
+        current = validate(json.loads(raw), proposed["nodes"], allow_candidate=True)
+        selected = {model["id"] for model in proposed["models"]}
+        removed = {model["id"] for model in current["models"]} - selected
+        require(not removed, f"{name}: update would remove published models: {', '.join(sorted(removed))}; "
+                "use --configs with the manifests from the pinned catalog parent")
 
 
 def manifest_bytes(manifests):
@@ -289,10 +316,11 @@ def main():
     target = {"revision": options.revision} if options.revision is not None else {}
     if not target and options.expected_parent is None:
         api.create_repo(options.repo, repo_type="model", private=True, exist_ok=True)
-    before = api.model_info(options.repo, **target)
+    before = api.model_info(options.repo, files_metadata=True, **target)
     require(before.private and REVISION.fullmatch(before.sha), "expected a pinned private Hugging Face catalog")
     require(options.expected_parent is None or before.sha == options.expected_parent,
             f"catalog parent changed to {before.sha}")
+    verify_catalog_parent(options.repo, before, manifests, token)
     parents = {model: model_parent(api, model, repo, token) for model, repo in destinations.items()}
     revisions = {model: publish_model(api, repo, parents[model], documents[model],
                                      {name: (file, sha) for name, file, sha in weights[model].values()}, snapshots, token)

@@ -108,6 +108,8 @@ license, checksums, and root-level GGUFs such as
 `-00001-of-00002` suffixes. The optimizer records the quantizer in new
 filenames. For older artifacts, the publisher keeps the details present
 in the source filename.
+Existing optimizer jobs keep the basename recorded in their calibration
+options lock. Use the same recipe and work directory to resume those jobs.
 
 For files approved for redistribution, prepare a model card in `README.md`
 with the pinned upstream checkpoint, changes, and tested settings. Include
@@ -118,20 +120,28 @@ continue to resolve from their original repositories.
 
 ~~~sh
 CATALOG_COMMIT=$(
-  bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
+  bin/halo_publish.py --configs "$PINNED_CONFIG_DIR" \
+    --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
     --variant "inkling-2-mini=$INKLING_1NODE_MANIFEST" \
     --variant "inkling-2-mini=$INKLING_2NODE_MANIFEST" \
     --model-repo "inkling-2-mini=han-minhee/Inkling-2-Mini-halo" \
     --model-docs "inkling-2-mini=$INKLING_DOCS" \
-    --repo han-minhee/halo-catalog --token-file "$HF_WRITE_TOKEN_FILE" \
+    --repo han-minhee/halo-catalog --expected-parent "$CATALOG_PARENT" \
+    --token-file "$HF_WRITE_TOKEN_FILE" \
     --redistribution-approved
 )
 ~~~
 
+When extending a published catalog, set `CATALOG_PARENT` to its exact
+commit and put its three tier manifests in `PINNED_CONFIG_DIR`. Keep the
+published IDs in each tier and pass the variants you want to add or
+replace. A fresh catalog can start from the checkout's `configs`.
+
 The publisher verifies size, SHA-256, GGUF structure and shard order, KV
 geometry, and tier memory budgets. It stages the model repositories
 privately and verifies each commit before uploading the tier manifests to
-`halo-catalog`. Use `HF_REPO=han-minhee/halo-catalog` and
+`halo-catalog`. Existing root-level GGUFs remain covered by `SHA256SUMS`
+when publishing another tier. Use `HF_REPO=han-minhee/halo-catalog` and
 `HF_REVISION="$CATALOG_COMMIT"` to deploy the result. Keep the read
 token scoped to the catalog and any private model repositories it uses.
 

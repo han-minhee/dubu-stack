@@ -23,6 +23,24 @@ class PipelineTest(unittest.TestCase):
                        generation_only=False, lazy=False)
         return pipeline.prepare(path, "test-model", **(options | overrides))
 
+    def test_quantizer_names_resume_the_existing_tier_option_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            variant, recipe = "my-model-2node", "Q4_K_M"
+            current = f"{variant}-{recipe}"
+            self.assertEqual(pipeline.quant_basename(work, variant, recipe), current)
+            lock = work / "calibration-options.txt"
+            # Bash printf %q escapes spaces in any of the preceding paths.
+            prefix = r"/reference\ model.gguf /calibration\ corpus.txt /tools/llama-imatrix /tools/llama-quantize "
+            for stored in (variant, current):
+                with self.subTest(stored=stored):
+                    raw = f"{prefix}{stored} {recipe} 32\n"
+                    lock.write_text(raw, encoding="utf-8")
+                    self.assertEqual(pipeline.quant_basename(work, variant, recipe), stored)
+                    self.assertEqual(lock.read_text(encoding="utf-8"), raw)
+            with self.assertRaisesRegex(ValueError, "unexpected locked artifact name"):
+                pipeline.quant_basename(work, variant, "Q5_K_M")
+
     def test_quantization_candidates_keep_tier_embeddings_and_lock_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "reference.gguf"
@@ -460,6 +478,26 @@ class PipelineTest(unittest.TestCase):
                                     capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(result.stdout)["status"], "candidate")
             self.assertEqual(count.read_text(), "run\nrun\n")
+
+            legacy = root / "legacy"
+            legacy_tier = legacy / "test-model-1node"
+            legacy_tier.mkdir(parents=True)
+            corpus = work / "corpus.txt"
+            legacy_env = env | {"HALO_QUANT_BASENAME": legacy_tier.name, "HALO_QUANT_TYPE": "solver",
+                                "HALO_IMATRIX_SOURCE_JOB": str(matrix_job)}
+            subprocess.run(["bash", str(pipeline.ROOT / "bin/calibrate.sh"), str(reference), str(corpus),
+                            "1", str(legacy_tier)], env=legacy_env, capture_output=True, text=True, check=True)
+            lock = legacy_tier / "calibration-options.txt"
+            original_lock = lock.read_bytes()
+            previous_quant_calls = quant_args.read_bytes()
+            resumed = subprocess.run([*command[:3], str(legacy), "--model-id", "test-model", "--nodes", "1",
+                                      "--target-gib", "1", "--corpus", str(corpus)], env=legacy_env,
+                                     capture_output=True, text=True, check=True)
+            manifest = Path(json.loads(resumed.stdout)["variants"][0]["manifest"])
+            staged = json.loads(manifest.read_bytes())["models"][0]["files"][0]
+            self.assertTrue(staged["path"].endswith(f"/{legacy_tier.name}.gguf"))
+            self.assertEqual(lock.read_bytes(), original_lock)
+            self.assertEqual(quant_args.read_bytes(), previous_quant_calls)
 
     def test_output_over_solver_target_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
