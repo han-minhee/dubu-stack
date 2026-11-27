@@ -902,5 +902,9 @@ still completes its next transfer. The Linux Rust workspace passed 49 tests
 and the native io_uring checks passed both cases. The upstream and Halo
 GGML RPC fixtures each passed concurrent tensor loading and graph execution
 after 35 seconds idle in Linux emulation, with matching transmit and
-receive payload counts across the peers. Physical one-cable and bonded
-performance measurements are pending for this revision.
+receive payload counts across the peers. The RDMA-only daemon bandwidth
+suite passed 12 cases in each emulated topology. It covered one-sided
+reads, one-sided writes, and full-duplex transfers from 64 KiB to 16 MiB
+with CRC checks and matching per-link payload counts across the peers.
+Physical one-cable and bonded performance measurements are pending for
+this revision.
