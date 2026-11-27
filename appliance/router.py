@@ -34,7 +34,16 @@ def json_object(pairs):
 
 
 class Router(ThreadingHTTPServer):
-    def __init__(self, address, models, default_generation, switch=None):
+    def __init__(self, address, models, default_generation, switch=None, *, nf4_session=None):
+        self.mixed_generation = None
+        if nf4_session is not None:
+            from nf4 import CONTEXT, MODEL, MixedGeneration
+
+            if switch is not None or MODEL in models:
+                raise ValueError("The NF4 profile must use the shared native generation controller")
+            self.mixed_generation = MixedGeneration(LemonadeControl(models), nf4_session, default_generation)
+            switch = self.mixed_generation.switch
+            models = {**models, MODEL: {"kind": "generation", "context": CONTEXT}}
         super().__init__(address, RequestHandler)
         self.models = models
         self.default_generation = default_generation
@@ -72,6 +81,11 @@ class GenerationSlot:
             self.readers -= 1
             if not self.readers:
                 self.condition.notify()
+
+    def invalidate(self, model):
+        with self.condition:
+            if self.active == model and self.pending is None:
+                self.active = None
 
     def activate(self, model):
         with self.condition:
@@ -232,7 +246,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         if config is None or config["kind"] != kind:
             self.error(404, "model_not_found", "Model is unavailable on this route")
             return
-        if "model" not in document:
+        mixed = self.server.mixed_generation
+        if mixed is not None and model == mixed.model:
+            try:
+                body = mixed.request_body(self.path, document)
+            except ValueError as error:
+                self.error(400, "invalid_request", str(error))
+                return
+        elif "model" not in document:
             document["model"] = model
             body = json.dumps(document).encode()
         if kind == "embedding":
@@ -243,14 +264,27 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.error(503, "model_activating", "Generation model is temporarily unavailable", retry_after)
             return
         try:
-            self.proxy(body)
+            if mixed is None:
+                self.proxy(body)
+                return
+            try:
+                connection, private_headers = mixed.upstream(model)
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                self.server.generation.invalidate(model)
+                self.error(502, "upstream_unavailable", "Model backend is unavailable")
+                return
+            self.proxy(body, connection, private_headers)
         finally:
             self.server.generation.release()
 
-    def proxy(self, body):
-        connection = http.client.HTTPConnection("127.0.0.1", LEMONADE_PORT, timeout=115)
-        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
-        for name in ("Accept", "Anthropic-Version", "Anthropic-Beta", "OpenAI-Beta"):
+    def proxy(self, body, connection=None, private_headers=None):
+        if connection is None:
+            connection = http.client.HTTPConnection("127.0.0.1", LEMONADE_PORT, timeout=115)
+        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity", **(private_headers or {})}
+        forwarded = ("Accept", "Anthropic-Version")
+        if not private_headers:
+            forwarded += ("Anthropic-Beta", "OpenAI-Beta")
+        for name in forwarded:
             if value := self.headers.get(name):
                 headers[name] = value
         try:
