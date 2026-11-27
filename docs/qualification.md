@@ -24,7 +24,7 @@ generation process kept the same identities during the check.
 | --- | --- | --- |
 | Gemma 4 31B IT | The matched stock and publisher rebuild runs completed 105 authenticated streams each. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
 | Inkling 2 Mini | The UD-Q4_K_M control passed 114/164 held-out coding tasks. The publisher and fixed recipes passed 103/164 and 100/164. All three passed 6/9 canaries. Both calibrated recipes loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Keep the control. Its schema-constrained Chat Completions passed 3/3. The plain-prompt JSON and clean-run gates remain open. |
-| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB. The solver passed 157/164 coding tasks and the fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. The solver completed a strict 105-stream native matrix and a strict five-stream packaged gateway check on test host 5 with all 66 layers on ROCm and zero host swap or OOM. The isolated ROCm NF4 backend passed all four generation routes. | Complete the standard matrix through the packaged gateway and integrate the alternate backend. |
+| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB. The solver passed 157/164 coding tasks and the fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. The solver completed separate strict 105-stream matrices through the native server and packaged gateway on test host 5, with all 66 layers on ROCm and zero host swap or OOM. The isolated ROCm NF4 backend passed all four generation routes. | Integrate the alternate backend. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
 | MiniMax M3.1 Flash | The two-host IQ1_S control streamed a visible assistant answer and offloaded all 61 eligible layers. Publisher vocabulary conversion and a real 128-expert split conversion passed. | Clean full-matrix serving and publisher-derived calibration. |
 
@@ -1526,5 +1526,27 @@ Anonymous model listing returned 401 and the management probe returned
 404. The host and candidate recorded zero swap and OOM through cleanup,
 and GTT returned to its original value. The five-stream report SHA-256 is
 `00a80d465907301970ee14aabba3d2499e5cab4c9d595fa185bdb0187296c720`.
-The standard gateway matrix, physical paired inference on the current
-image, and signed GHCR release remain open.
+
+### Standard Qwen gateway matrix
+
+The same image and solver passed the separate activation stream and
+all 105 measured streams across 15 workload and concurrency cells.
+The 384-token cap applied uniformly. Eleven requests reached it.
+The run produced 15,750 output tokens at concurrency 1, 2, and 4,
+with all 66 layers on ROCm, four 4,096-token slots, Q8_0 K and V,
+and the host prompt cache disabled.
+
+| Workload | C1 median visible TTFT (s) | C1 median decode (tok/s) | C4 median visible TTFT (s) | C4 aggregate output (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Prose | 0.316 | 21.16 | 1.017 | 60.13 |
+| Code | 0.406 | 20.94 | 1.148 | 45.86 |
+| Structured output | 0.452 | 14.16 | 1.327 | 25.84 |
+| Korean | 0.430 | 8.05 | 1.221 | 21.68 |
+| Long-context retrieval | 3.248 | 20.23 | 13.179 | 5.35 |
+
+test host 5 recorded zero host swap or OOM events through cleanup and
+restored its original GTT availability. test host 6 returned authenticated
+HTTP 200 with the same production roster. The matrix report SHA-256 is
+`a3a89d9c110d1c46faad36370c44f9dfd72f10368dbe781975c9ff2d06668857`.
+The earlier native matrix used a 192-token cap. Physical paired
+inference on the current image and signed GHCR release remain open.
