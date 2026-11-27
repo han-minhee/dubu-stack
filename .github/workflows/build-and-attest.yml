@@ -28,7 +28,7 @@ jobs:
       - name: Validate source and examples
         run: |
           python3 -m unittest discover -s tests -p 'test_*.py' -v
-          python3 -m compileall -q appliance bin catalog tests
+          python3 -m compileall -q appliance bin catalog halo_llm tests
           shellcheck bin/*.sh appliance/*.sh tests/*.sh
           HALO_IMAGE=halo-llm:check KFD_GID=109 docker compose --profile head --profile worker config --quiet
           HALO_IMAGE=halo-llm:check KFD_GID=109 RENDER_GID=110 USB4_SOCKET_DIR=/tmp/halo-example HALO_USB4_SELINUX_LEVEL=s0:c100,c200 docker compose \
@@ -49,9 +49,17 @@ jobs:
       - name: Check workspace capacity
         run: df -h / /var/lib/docker
       - name: Build Linux amd64 candidate
-        run: docker buildx build --platform linux/amd64 --load --tag halo-llm:check .
+        run: |
+          docker buildx build --target runtime --platform linux/amd64 --load \
+            --label io.halo-llm.image.target=runtime --tag halo-llm:check .
+          docker buildx build --target tools --platform linux/amd64 --load \
+            --label io.halo-llm.image.target=tools --tag halo-llm-tools:check .
       - name: Run linked binaries and gateway under the restricted identity
-        run: bash tests/image_smoke.sh halo-llm:check
+        run: |
+          bash tests/image_smoke.sh halo-llm:check
+          docker run --rm --network none halo-llm-tools:check model plan gemma-4-31b --tier 1
+          docker run --rm --network none --entrypoint sh halo-llm:check -ec \
+            'for tool in llama-bench llama-imatrix llama-quantize; do test ! -e "/opt/halo/bin/$tool.bin"; done'
 
   transport:
     needs: source
@@ -94,12 +102,14 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
+          target: runtime
           platforms: linux/amd64
           push: true
           tags: ghcr.io/han-minhee/halo-llm:candidate-${{ github.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            io.halo-llm.image.target=runtime
           provenance: mode=max
           sbom: true
       - name: Test the exact published image

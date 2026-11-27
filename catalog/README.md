@@ -10,7 +10,7 @@ python3 catalog/checkpoint.py stage "$MODEL" "$JOB/source" > "$JOB/source-receip
 python3 catalog/checkpoint.py verify "$MODEL" "$JOB/source"
 ```
 
-For a capped NAS relay, add `--aria2 --rate-limit 12M` to `stage` and set the
+For a capped staging transfer, add `--aria2 --rate-limit 12M` to `stage` and set the
 limit for the available link and volume. `stage` verifies one file at a time and
 reuses the recorded identity of intact files on retry. `verify` rereads and
 hashes every byte. Keep the source revision and notices with derivative weights.

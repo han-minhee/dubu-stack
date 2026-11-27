@@ -7,3 +7,9 @@
 __pycache__/
 build/
 receipts/
+
+*.safetensors
+*.oci.tar
+*.egg-info/
+dist/
+.venv/

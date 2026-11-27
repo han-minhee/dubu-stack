@@ -2,7 +2,7 @@
 
 ## Active five-model matrix
 
-On November 27, 2026, the test host 6 appliance served Gemma and Inkling over
+On November 27, 2026, the host A appliance served Gemma and Inkling over
 authenticated HTTPS on port 8000. Its read-only runtime returned 401 for
 anonymous model listing and 404 for the two management routes, with no
 `Server` header.
@@ -63,7 +63,7 @@ A fresh occupied-pair sample left 8.34 GiB of aggregate headroom after
 reserves and KV. The publisher conversion, full importance matrix,
 per-device placement, and quality checks are pending.
 
-On test host 6, the pinned HIP backend passed two routed IQ3_XXS `MUL_MAT_ID`
+On host A, the pinned HIP backend passed two routed IQ3_XXS `MUL_MAT_ID`
 correctness cases on the Radeon 8060S (`gfx1151`). Both matched the
 upstream CPU reference at width 512, inner dimension 256, four expert
 matrices, and two selected experts, with one and 32 token rows.
@@ -78,9 +78,9 @@ planning count. Native calibration requires a fresh count from the sealed
 converted GGUF and the complete publisher checkpoint.
 
 Flash Next's read-only staging fixture packed a 32 MiB sample of publisher
-BF16 bytes into a 26,099,712-byte SquashFS image. test host 5 separately verified
+BF16 bytes into a 26,099,712-byte SquashFS image. Host B separately verified
 both shards of a synthetic image, 128 random mmap reads, write rejection,
-and that the mount was removed. On test host 29, the pinned native tools produced
+and that the mount was removed. On the staging host, the pinned native tools produced
 identical importance matrices and matching Q8_0 tensor hashes from a
 synthetic GGUF and its mounted copy. Full-checkpoint capacity, calibration
 performance, and ROCm placement remain pending.
@@ -89,10 +89,10 @@ The release evidence below includes earlier images and catalog revisions.
 
 ### Local OCI package for the active matrix
 
-test host 5 built the first gfx1151 matrix appliance from `f6e9130b2792`.
+Host B built the first gfx1151 matrix appliance from `f6e9130b2792`.
 The verified Linux amd64 runtime has 304,644,065
 bytes of compressed layers. The 307,589,120-byte OCI archive was copied
-to test host 29 and rehashed after transfer. Both GPU hosts imported the same
+to the staging host and rehashed after transfer. Both GPU hosts imported the same
 OCI index.
 
 - OCI index `sha256:01f86880dc1a3b7a92f8cc4b43fcfd3065ad87ace6755c7365bb5f489b747ff3`
@@ -105,7 +105,7 @@ and HTTPS smoke tests with embeddings enabled and disabled. The signed
 GHCR release and the physical qualification of this exact image remain
 pending.
 
-test host 5 subsequently built and imported the 307,590,144-byte archive from
+Host B subsequently built and imported the 307,590,144-byte archive from
 `50e32822c482`, which includes the Inkling loop KV planner. It passed
 restricted HTTP and HTTPS smoke tests with embeddings enabled and
 disabled. Both attestations bind to the Linux amd64 runtime manifest.
@@ -114,7 +114,7 @@ disabled. Both attestations bind to the Linux amd64 runtime manifest.
 - Linux amd64 runtime manifest `sha256:fd63bbf1356b4ac3fcaa08288063f5b144aba483ed9a151b197deb24bb8d482e`
 - Archive SHA-256 `593a8c008e2e7b85c58f1b28d396a0f42b3c0dd2c53dabe9d9e47748aad908c7`
 
-test host 29 built the patched Lemonade daemon from `1dfd113e61aa` and verified
+The staging host built the patched Lemonade daemon from `1dfd113e61aa` and verified
 its dynamic linkage under the restricted runtime identity. The exact
 binary loaded a synthetic native backend through its private HTTP
 interface in 625.10 s, returning HTTP 200 and listing that backend as
@@ -122,7 +122,7 @@ the sole resident model. The test used a read-only container with a
 loopback-only network namespace. Physical pooled Flash Next activation
 and the complete appliance build at that source revision remain pending.
 
-test host 29 also imported the exact runtime config and layers from the
+The staging host also imported the exact runtime config and layers from the
 `50e32822c482` archive and exercised the packaged `llama-quantize`
 binary in a read-only, CPU-only container. With a 14 GiB memory limit
 and zero swap, a 557,792-byte synthetic F32 GGUF produced a 148,736-byte
@@ -130,7 +130,7 @@ Q8_0 and a 98,112-byte Q4_K_M file. Both passed GGUF header and tensor
 inspection. This verifies the constrained CPU writer used for the
 calibration handoff. Full-size writeback remains pending.
 
-test host 29 built and sealed a USB4 appliance from `9ee5c5efca57`.
+The staging host built and sealed a USB4 appliance from `9ee5c5efca57`.
 The 307,614,720-byte Linux amd64 OCI archive pins usb4-rdma `436acdb`
 and uses the digest-pinned Rust 1.100 toolchain. A second verifier
 checked the archive and both attestations against the runtime manifest.
@@ -141,19 +141,19 @@ checked the archive and both attestations against the runtime manifest.
 
 The local runtime passed linkage and restricted HTTP and HTTPS smoke
 tests in both embedding modes. The smoke tests exercised authentication,
-route isolation, headers, and unbuffered SSE. test host 6 imported the original
+route isolation, headers, and unbuffered SSE. Host A imported the original
 OCI archive and verified the index, runtime manifest, config, and ordered
 filesystem layers while the existing API container stayed online. The
 signed GHCR release and the two-node inference replay remain open.
 
-test host 5 exported the 307,617,280-byte Linux amd64 archive from `ff0ee5717419`.
+Host B exported the 307,617,280-byte Linux amd64 archive from `ff0ee5717419`.
 The image pins `usb4-rdma` at `bcb6478` and passed dynamic linkage checks.
 Its device-free smoke passed HTTP and HTTPS authentication, route isolation,
 headers, and unbuffered SSE with embeddings enabled and disabled. The
 original build wrapper exited 1 after recording 50 host swap-ins, zero
 swap-outs, and zero OOM kills. That run failed its zero-swap gate.
 
-Windows and test host 29 independently verified the archive. test host 29 retained a
+Windows and the staging host independently verified the archive. The staging host retained a
 checksum-verified copy with the original smoke and host-counter evidence.
 Both attestations bind to the Linux amd64 runtime manifest.
 
@@ -168,14 +168,14 @@ Both attestations bind to the Linux amd64 runtime manifest.
 | Source and catalog structure | Linux source checks passed. Gemma and all three pinned Qwen GGUFs passed hash, GGUF, and KV budget verification for each tier. |
 | Linux OCI build and gateway perimeter | The Qwen ROCm image passed linkage and restricted HTTP and HTTPS gateway checks with and without embeddings. Its local OCI archive has verified SPDX and SLSA attestations. GitHub Actions is disabled by owner decision. The signed GHCR candidate remains pending. |
 | Private Hugging Face publication | [Qwen3 candidate revision](https://huggingface.co/han-minhee/halo-models/commit/e03d75c7aa88821c73772f1fb52651e4ed8e143f) contains the 1-, 2-, and 4-node manifests in one commit. Private visibility and all three files were verified. |
-| Single Strix end-to-end | On test host 6, all six HTTPS routes passed with the Qwen default and each larger opt-in. All three active variants also passed together. A generation-only manifest on the same image returned JSON 404 for embeddings. |
+| Single Strix end-to-end | On host A, all six HTTPS routes passed with the Qwen default and each larger opt-in. All three active variants also passed together. A generation-only manifest on the same image returned JSON 404 for embeddings. |
 | Direct USB4 on two Strix hosts | Default Qwen profile generation passed on one direct cable and the two-cable bond with the prior transport. The current revision passed physical transport checks for each direct cable and the bond. |
 | Local release guardrails | The Qwen bonded soak completed. The receipt verifier rejected release promotion for one worker host-wide swap-in page in the short runs and 10 GbE mean RTT above 0.6 ms in both directions. |
 | Three- and four-node, mixed Gorgon Halo | Candidate coverage. Physical devices and topology still required. |
 
 ## Transport evidence
 
-The C ABI stream built by GitHub Actions ran on the physical test host 6 and test host 5
+The C ABI stream built by GitHub Actions ran on the physical host A and host B
 pair with the same binaries on both nodes. The payload was echoed byte for
 byte after 11 seconds idle. The private 10 GbE path carried bootstrap
 metadata. Daemon counters show payload on each selected USB4 cable.
@@ -193,7 +193,7 @@ not model placement or inference latency.
 
 A fresh wired sample after the MiniMax copy used 40 probes in each direction
 at MTU 1500. It recorded zero packet loss with mean RTT of 0.833 ms from
-test host 5 and 0.789 ms from gpu02. Both directions exceeded the 0.6 ms target.
+Host B and 0.789 ms from host A. Both directions exceeded the 0.6 ms target.
 
 The current USB4 fabric passed a fresh byte-for-byte echo after 11 seconds
 idle in each mode. The one-cable run repeated the counts above. The bond
@@ -203,14 +203,14 @@ The first bond attempt hit the test echo socket's `TIME_WAIT` state.
 The retry used fresh loopback ports and completed the payload. The head
 daemon reported peer loss during teardown after the counters were
 captured. Both hosts released the test listeners and stream devices.
-test host 5 ran the local fixed-recipe Qwen evaluation concurrently, and
-test host 6's authenticated API stayed available. This test measured the
+Host B ran the local fixed-recipe Qwen evaluation concurrently, and
+Host A's authenticated API stayed available. This test measured the
 transport payload.
 
 ## Native inference evidence
 
 The pinned HIP backend discovered ROCm0 as Radeon 8060S (`gfx1151`) with
-120,000 MiB reported memory on gpu02. Gemma 4 31B Q4_K_M with Flash
+120,000 MiB reported memory on host A. Gemma 4 31B Q4_K_M with Flash
 Attention measured 262.01 ± 5.24 tokens/s for a 64-token prompt and
 11.08 ± 0.08 tokens/s for 16-token generation over two repeats.
 This was a native `llama-bench` run on the compiled backend. The API check
@@ -218,13 +218,13 @@ used that backend and the pinned catalog against a locally packaged image
 (`sha256:03867b35b19c27a64034ce1b8e088b1f76b5a4575d43b429f0b019f8448ba977`).
 
 The clean build from `f880b48c678624f5aff957b9e32c95be333a9026` also passed
-all six native SDK routes over HTTPS on test host 6 and streaming at concurrency
+all six native SDK routes over HTTPS on host A and streaming at concurrency
 one and four over both bonded USB4 cables. Its local OCI index is
 `sha256:b2f7eef9f82fdc0fe6561848e4985d342c6ca5ffc9248c1bae78059e95437b1e`.
 The SPDX SBOM and SLSA provenance statements both name its Linux amd64
 runtime manifest.
 
-The two-node profile ran Gemma 4 31B Q4_K_M on test host 6 and gpu01. The head
+The two-node profile ran Gemma 4 31B Q4_K_M on host A and host B. The head
 logged GTT inputs of 117 and 112 GiB and effective layer weights of 104:104
 after applying the manifest reserves. The worker registered a gfx1151
 device, received about 9.3 GB during model loading over USB4, and reported
@@ -234,7 +234,7 @@ concurrency one or four requests at concurrency four.
 
 | Native API path | Median time to first token, concurrency 1 | Median time to first token, concurrency 4 |
 | --- | ---: | ---: |
-| test host 6 only | 0.379 s | 0.617 s |
+| Host A only | 0.379 s | 0.617 s |
 | Two nodes, private 10 GbE TCP | 0.475 s | |
 | Two nodes, direct USB4, one cable | 0.574 s | 1.218 s |
 | Two nodes, direct USB4, two-cable bond | 0.571 s | 1.213 s |
@@ -254,14 +254,14 @@ SSE error 2.13 seconds after the kill. Restarting the worker and the head
 restored inference on the same bonded fabric.
 
 The two original Gemma BF16 source shards passed SHA-256 verification. The
-pinned converter completed the BF16 GGUF for calibration on gpu02. The
+pinned converter completed the BF16 GGUF for calibration on host A. The
 calibration corpus covers code, math, JSON tool schemas, prose, and multilingual
 text.
 
 The resulting mixed-precision GGUF is 19,327,238,592 bytes and passed SHA-256,
 tensor-offset, and KV geometry validation. Its Q8_0 KV budget is 2,941,255,680
 bytes for four 4,096-token slots. These initial short runs used the clean
-ROCm build on test host 6, Flash Attention,
+ROCm build on host A, Flash Attention,
 and two repeats of each benchmark.
 
 | Gemma 4 31B quantization | Prompt, 64 tokens | Generation, 16 tokens |
@@ -272,28 +272,28 @@ and two repeats of each benchmark.
 ## Earlier two-model rehearsal
 
 The three corrected candidate manifests passed model hash, GGUF, and tier
-budget checks. On two test host 6 starts, Nomic loaded a 2,048-token slot. All six
+budget checks. On two host A starts, Nomic loaded a 2,048-token slot. All six
 SDK routes passed over HTTPS, including 768-dimensional embeddings. These
 measurements belong to the retired two-model runtime.
 
 The retained OCI index above contains 304,637,190 compressed runtime layer
-bytes. The running images on test host 6 and test host 5 matched its layer contents and
+bytes. The running images on host A and host B matched its layer contents and
 runtime configuration. The packaged HIP backend has 200 `gfx1151` offload
 bundles. Linux Compose, restricted HTTP and HTTPS smoke, and emulated
 USB4 C ABI checks passed.
 
 The current Strix fleet has two verified nodes. The packaged backend detected
-the `gfx1151` Radeon 8060S on test host 5 independently of the paired run. Both
+the `gfx1151` Radeon 8060S on host B independently of the paired run. Both
 hosts exposed two USB4STREAM devices.
 
-A native HIP trace on test host 6 recorded Flash Attention dispatches including
+A native HIP trace on host A recorded Flash Attention dispatches including
 `flash_attn_ext_f16`, `flash_attn_ext_vec`, and `flash_attn_tile`.
 The traced `flash_attn_ext_f16` specialization contained
 `v_wmma_f32_16x16x16_f16` instructions in its `gfx1151` code object.
 
-| HTTPS path | Median TTFT at concurrency one | Median TTFT at concurrency four | Swap-in pages on test host 6 |
+| HTTPS path | Median TTFT at concurrency one | Median TTFT at concurrency four | Swap-in pages on host A |
 | --- | ---: | ---: | ---: |
-| test host 6 only | 0.328 s | 0.333 s | 8 |
+| Host A only | 0.328 s | 0.333 s | 8 |
 | Private 10 GbE TCP | 0.409 s | 0.559 s | 3 |
 | One direct USB4 cable | 0.575 s | 1.207 s | 9 |
 | Two bonded USB4 cables | 0.568 s | 1.101 s | 5 |
@@ -304,11 +304,11 @@ the paired generation tests. The worker returned 748,243,280 bytes on one
 cable and 379,641,328 and 368,601,744 bytes on the bonded cables. All
 per-cable counts matched at the head. The worker remained under SELinux
 enforcement. Host counters recorded zero OOM kills, zero swap-outs, and no
-swap-ins on gpu01. The test host 6 swap-ins leave the zero-swap-I/O gate open.
+swap-ins on host B. The host A swap-ins leave the zero-swap-I/O gate open.
 
 The private Ethernet interface negotiated 10 Gb/s with MTU 1500. All 20
-probes arrived in each direction. Mean RTT was 0.973 ms from test host 6 and
-0.975 ms from test host 5, above the 0.6 ms target. The bonded worker interruption
+probes arrived in each direction. Mean RTT was 0.973 ms from host A and
+0.975 ms from host B, above the 0.6 ms target. The bonded worker interruption
 produced an SSE error in 2.23 seconds and authenticated inference recovered
 after restarting the worker and head.
 
@@ -319,15 +319,15 @@ override. The Gemma loader offloaded all 61 offloadable layers, assigning
 The recovered two-cable bond completed 612 HTTPS streams at concurrency four
 over 60 minutes and 11 seconds. Median TTFT was 1.599 s. The worker returned
 40,954,308,240 and 40,016,625,952 bytes on the two cables, matching the head
-receive counters. Both hosts recorded zero OOM kills and swap-outs. test host 6
-recorded 49 swap-in pages and test host 5 recorded 12, so the soak missed the
+receive counters. Both hosts recorded zero OOM kills and swap-outs. Host A
+recorded 49 swap-in pages and host B recorded 12, so the soak missed the
 zero-swap-I/O gate. The counters cover each whole host. The CPU-only
 perplexity tool build overlapped the short paired runs and the opening
 minutes of the soak.
 
 ## Held-out Gemma comparison
 
-Both models used the pinned ROCm backend on test host 6 with Q8_0 KV. HumanEval and
+Both models used the pinned ROCm backend on host A with Q8_0 KV. HumanEval and
 the structured-output and retrieval checks used four 4,096-token slots.
 The held-out evaluator used checksum-verified English and Korean Wikipedia
 corpora and all 164 HumanEval tasks. The calibrated model passed the
@@ -357,7 +357,7 @@ Both hosts imported that exact index. Its verified SPDX and SLSA subjects
 name the Linux amd64 runtime manifest. Compressed runtime layers total
 304,631,950 bytes.
 
-Two test host 6 starts used a mounted manifest that matched the published
+Two host A starts used a mounted manifest that matched the published
 generation-only catalog revision. The running appliance listed only
 `gemma-4-31b`, and the SDK authentication and route checks passed over HTTPS.
 The generation-only manifests remain candidates until the signed release
@@ -367,7 +367,7 @@ The same image served four concurrent streams over private Ethernet, one
 direct USB4 cable, and a two-cable bond. The bonded worker interruption
 produced an SSE error in 2.19 seconds, and the restarted head and worker
 served the recovery request. Twenty Ethernet probes passed in each
-direction. Mean RTT was 1.061 ms from test host 6 and 0.882 ms from test host 5, above
+direction. Mean RTT was 1.061 ms from host A and 0.882 ms from host B, above
 the 0.6 ms release target.
 
 ## Qwen3 Embedding rehearsal
@@ -378,7 +378,7 @@ identically on both Strix hosts. Its SPDX and SLSA subjects match the
 Linux amd64 runtime. The pinned Qwen manifests passed full GGUF inspection
 and were read back from private catalog revision `e03d75c7aa88821c73772f1fb52651e4ed8e143f`.
 
-On test host 6 the 0.6B model appeared by default and both larger model IDs were
+On host A the 0.6B model appeared by default and both larger model IDs were
 rejected until selected. The 4B and 8B opt-ins passed individually and when
 enabled together with the default. The OpenAI SDK verified finite,
 L2-normalized embeddings and single and batch order at 1,024, 2,560, and
@@ -401,7 +401,7 @@ page, and 20 Ethernet probes in each direction averaged 1.087 ms and
 0.829 ms with zero losses. Those measurements failed the release gate.
 
 In a separate bonded diagnostic with a read-only logging override, the
-Gemma loader offloaded all 61 eligible layers, 31 on test host 6 and 30 on gpu01.
+Gemma loader offloaded all 61 eligible layers, 31 on host A and 30 on host B.
 The head-local 0.6B model had zero RPC peers. Short and 3,002-token inputs
 returned normalized 1,024-dimensional embeddings. The embedding requests
 left both USB4 payload counters unchanged.
@@ -422,7 +422,7 @@ once the worker and head have restarted. Compare single-node, private TCP,
 single-cable direct, and bonded direct runs with matched prompts and settings.
 ## Five-model campaign
 
-The initial test host 6 control used the pinned ROCm image and private catalog
+The initial host A control used the pinned ROCm image and private catalog
 revision `e03d75c7aa88821c73772f1fb52651e4ed8e143f`. Gemma 4 31B Q4_K_M ran
 with four 4,096-token slots, Q8_0 KV and Flash Attention. The default Qwen3
 0.6B embedding had its own 4,096-token slot. Native SDK checks passed all six
@@ -437,14 +437,14 @@ management checks returned the expected 401 and JSON 404, respectively.
 Host swap and OOM counters were unchanged in the timed window. Startup
 separately recorded seven host swap-ins. These short samples are a baseline
 screen. The Qwen3.8 27B UD-Q4_K_M control verified by checksum on both hosts.
-It failed ROCm loading on test host 5 and test host 6 with the default load mode and
-with mmap, including a one-slot test host 6 test with automatic fitting disabled.
+It failed ROCm loading on host B and host A with the default load mode and
+with mmap, including a one-slot host A test with automatic fitting disabled.
 
 The updated head from `5157283d50c1bb37819969fb0739a4cb0da23a92` passed
 40 Linux unit tests and the confined HTTP and HTTPS gateway checks. A
 physical ROCm test switched between two different Gemma weight hashes under
 separate model IDs and back, passing native SDK checks across all six routes.
-test host 6 then switched port 8000 to this runtime with the original Gemma control
+Host A then switched port 8000 to this runtime with the original Gemma control
 and Qwen3 Embedding 0.6B. A later cutover added the checksum-verified Inkling
 UD-Q4_K_M control. Both generation IDs and embeddings passed the six SDK
 routes through the same endpoint, including a switch back to Gemma.
@@ -479,7 +479,7 @@ prompt before emitting answer content, so allow headroom when testing larger
 requests.
 
 Fresh 20-probe wired runs passed in both directions with zero packet loss.
-Mean RTT was 0.167 ms from test host 6 and 0.542 ms from gpu01. A fresh two-cable
+Mean RTT was 0.167 ms from host A and 0.542 ms from host B. A fresh two-cable
 USB4 test on the pinned ROCm baseline completed four concurrent authenticated
 streams at 1.263 s median first token. Matched head-to-worker and
 worker-to-head payloads were 11,549,042 and 159,901,760 bytes on cable 0,
@@ -499,7 +499,7 @@ The comparison recorded 98 swap-ins, 1,182 swap-outs and zero OOMs. The
 incumbent remains the serving profile. The new weight is staged as a
 candidate pending quality and performance qualification.
 
-The local appliance archive was copied to test host 29 and verified by SHA-256.
+The local appliance archive was copied to the staging host and verified by SHA-256.
 GHCR signing and optimized weight publication are pending.
 
 See the [publisher recipes](../catalog/README.md) for the remaining model
@@ -526,7 +526,7 @@ GPU serving and held-out quality qualification are pending for this variant.
 
 ## Matched model screen
 
-The benchmark and planner changes passed 53 Linux tests. On test host 6, the
+The benchmark and planner changes passed 53 Linux tests. On host A, the
 authenticated quick API matrix reused the same prose prompts and a
 384-token output cap on the deployed four-slot, 4,096-token Q8_0 cache
 profiles. Inkling's unconstrained arm exhausted its output cap without
@@ -550,8 +550,8 @@ cache settings.
 | Gemma 4 31B BF16 reference | 2,941,255,680 bytes | Both tiers planned. Three additional ROCm load trials of the Q8_0 derivative failed. |
 | Inkling 2 Mini UD-Q4_K_M control | 730,857,472 bytes | Both tiers planned with the measured explicit KV layout. |
 | Qwen3.8 27B UD-Q4_K_M control | 570,425,344 bytes | Both tiers planned. Three additional ROCm load trials failed. |
-| Qwen3.8 Flash Next Q8_0 control | 267,386,880 bytes | The planner read all six shards from nas02. The current Q8_0 control needs both nodes, including with lazy lookup. The one-node IQ4_NL and optional lazy Q5_K_M are recipe estimates. |
-| MiniMax M3.1 Flash publisher metadata | 1,336,934,400 bytes | The official 48-shard base checkpoint is pinned and staging on nas02. Full publisher conversion and device testing are pending. |
+| Qwen3.8 Flash Next Q8_0 control | 267,386,880 bytes | The planner read all six shards from the staging host. The current Q8_0 control needs both nodes, including with lazy lookup. The one-node IQ4_NL and optional lazy Q5_K_M are recipe estimates. |
+| MiniMax M3.1 Flash publisher metadata | 1,336,934,400 bytes | The official 48-shard base checkpoint is pinned and staging on the staging host. Full publisher conversion and device testing are pending. |
 
 Flash Next has a further 472,154,112 bytes of recurrent state at these
 settings. Its resident Q8_0 weights are estimated at 133,792,284,160
@@ -566,7 +566,7 @@ The Flash Next Q8_0 control completed three authenticated single-stream
 requests at 4,096 context tokens and one slot. The median visible first
 token arrived in 2.373 s and the three responses generated 90 tokens.
 The loopback RPC path used two authenticated SSH forwards. With tensor
-split 68:80, test host 6 held 23 repeating layers and test host 5 held 25 plus the
+split 68:80, host A held 23 repeating layers and host B held 25 plus the
 output layer. The loader reported all 49 eligible layers offloaded and
 demand-paged the separate 51,880 MiB lookup table.
 Native cold loading took 611.7 s in this run.
@@ -574,34 +574,34 @@ Native cold loading took 611.7 s in this run.
 The canary's first placement check included a trailing comma in device
 names and incorrectly rejected the logged split. The corrected parser
 verified placement from the archived log. Host samples during loading
-already showed 14,121 swap-ins and 19,691 swap-outs on test host 6, and 163
-swap-ins and 12,461 swap-outs on test host 5, with zero OOM kills. The source
+already showed 14,121 swap-ins and 19,691 swap-outs on host A, and 163
+swap-ins and 12,461 swap-outs on host B, with zero OOM kills. The source
 receipt remains failed. This screen establishes two-host inference
 coverage, and the clean-run gate remains open.
 
 The checksum-verified MiniMax M3.1 Flash Maya XS IQ1_S control loaded in
 299.7 s at 1,024 context tokens with one slot and Q8_0 KV. The 61:61 tensor
-split put repeating layers 0–30 on test host 6 and 31–59 plus the output layer on
-gpu01. The backend reported all 61 eligible layers offloaded. The main
+split put repeating layers 0–30 on host A and 31–59 plus the output layer on
+Host B. The backend reported all 61 eligible layers offloaded. The main
 and index cache buffers together occupied approximately 79 MiB.
 
 The native request completed its 48-token decode at 10.59 tok/s and sent
 the SSE usage and terminal marker. It spent the entire output cap on
 reasoning and produced an empty visible answer, so the canary failed.
-Through cleanup, test host 6 recorded 33 swap-ins and 187 swap-outs, and test host 5
+Through cleanup, host A recorded 33 swap-ins and 187 swap-outs, and host B
 recorded 9 swap-ins and 143 swap-outs. Both recorded zero OOM kills. The
-existing test host 6 service passed its authenticated check after cleanup. The
+existing host A service passed its authenticated check after cleanup. The
 original receipt SHA-256 is
 `9c9724d6d6afca93bcec8532d40940c2ead5b01ca0e297bd73712e5ab7fa64de`.
 
 The two-host stock control replay used the same 1,024-token context,
 one slot and 61:61 split, with a 256-token output cap and a 96-token
-reasoning budget. All 61 eligible layers offloaded, with 31 on test host 6 and
-30 on test host 5 including the output layer. An authenticated stream returned
+reasoning budget. All 61 eligible layers offloaded, with 31 on host A and
+30 on host B including the output layer. An authenticated stream returned
 visible text at 7.385 s and completed in 10.815 s with 85 reported
 completion tokens, a `stop` finish and `[DONE]`. The anonymous model
-list request returned 401. Through cleanup, test host 6 recorded 12,217
-swap-ins and 15,824 swap-outs. test host 5 recorded 16 swap-ins and no
+list request returned 401. Through cleanup, host A recorded 12,217
+swap-ins and 15,824 swap-outs. Host B recorded 16 swap-ins and no
 swap-outs. Neither host recorded an OOM kill. The incumbent API passed
 its authenticated check after cleanup. This is a single stock correctness
 canary. The clean full-matrix gate remains open. The receipt SHA-256 is
@@ -665,7 +665,7 @@ measured 33.75 tok/s. This quick screen used four 4,096-token slots,
 Q8_0 KV and a 192-token output cap. It recorded 70 swap-ins, four
 swap-outs and no OOM kills. The live Q4_K_M service remained online.
 
-On test host 6 the publisher rebuild passed 160 of 164 HumanEval tasks while
+On host A the publisher rebuild passed 160 of 164 HumanEval tasks while
 the incumbent passed 162. The 1.22 percentage-point loss was within the
 two-point gate. Both passed all nine JSON and retrieval canaries. The
 rebuild used all 61 ROCm layers and recorded 541 swap-ins, zero swap-outs
@@ -683,7 +683,7 @@ swap-ins, 3,505 swap-outs and zero OOM kills. Clean-run qualification
 remains open.
 
 The isolated publisher rebuild completed all 105 authenticated streams
-across 15 standard cells on gpu02. It used four 4,096-token slots, Q8_0
+across 15 standard cells on host A. It used four 4,096-token slots, Q8_0
 KV, a 384-token output cap, and the exact local `f6e9130` runtime.
 The loader offloaded 61/61 layers and allocated a 17,459.85 MiB ROCm0
 weight buffer.
@@ -776,7 +776,7 @@ high raw-fixture perplexity. It recorded 659 swap-ins, 766 swap-outs,
 and no OOM kills. These are bounded comparisons, and a broader held-out
 check remains necessary.
 
-test host 5 completed the native Qwen 27B control with zero ROCm weight layers
+Host B completed the native Qwen 27B control with zero ROCm weight layers
 and with its output layer on ROCm. The latter log confirmed 1 of 66 GPU
 layers and 994.65 MiB of ROCm weight buffers. Full GPU loading remains
 unqualified. The small diagnostic runs recorded swap traffic.
@@ -813,7 +813,7 @@ of bytes and has SHA-256
 Both candidates passed GGUF and manifest checks.
 
 The two Qwen 27B and two Inkling artifacts each reached native server
-readiness on test host 5 on the exact gfx1151 image. All trials used Flash
+readiness on host B on the exact gfx1151 image. All trials used Flash
 Attention, four 4,096-token slots and Q8_0 K and V. The strict harness
 stopped each run on host-wide swap activity before recording completed
 benchmark cells.
@@ -844,7 +844,7 @@ output rates include reasoning tokens for Inkling. These single-repeat
 diagnostics establish visible native streaming. Clean-run qualification
 remains open.
 
-Each Qwen recipe completed all 105 requests across 15 cells on gpu01.
+Each Qwen recipe completed all 105 requests across 15 cells on host B.
 The comparison checked the exact prompt hashes, request order, four
 4,096-token slots, and Q8_0 KV. The first fixed-recipe attempt stopped
 when a separate CPU test container triggered the host exclusivity check.
@@ -879,7 +879,7 @@ Host swap-in, swap-out, and OOM counters stayed fixed through cleanup.
 The observer recorded startup and cleanup independently of the timed
 requests.
 
-A cache-off solver run on test host 5 disabled the 8,192 MiB host prompt
+A cache-off solver run on host B disabled the 8,192 MiB host prompt
 cache with `--cache-ram 0`. It used four 4,096-token slots, Q8_0 KV and
 the 192-token cap. The runner waited for 90 consecutive seconds of
 quiet admission after verifying the weight. All 66 layers loaded on
@@ -903,7 +903,7 @@ result SHA-256 is
 `01ba22682aabd692e0f4ae1041581cfe5ff950c0bcf4a1933b756d1fff2d1abc`.
 
 The next strict run used the pinned `7212e0efeb355` appliance's native
-llama.cpp server on gpu01. The runner verified the 19,326,943,616-byte
+llama.cpp server on host B. The runner verified the 19,326,943,616-byte
 solver with direct I/O in 18.11 seconds inside the measured window.
 All 66 layers loaded on ROCm0 with Flash Attention, four 4,096-token
 slots, Q8_0 K and V, and the host prompt cache disabled. All 105
@@ -918,16 +918,16 @@ two, and four with a 192-token output cap.
 | Korean | 0.49 | 4.80 | 0.94 | 14.38 |
 | Context retrieval | 3.15 | 2.90 | 12.14 | 3.93 |
 
-test host 5 recorded zero host swap-ins, swap-outs, and OOM kills from before
+Host B recorded zero host swap-ins, swap-outs, and OOM kills from before
 weight verification through candidate removal. GTT returned to its
-starting value and the test host 6 incumbent returned authenticated HTTP 200
+starting value and the host A incumbent returned authenticated HTTP 200
 after cleanup with the same container and model roster. The run used an
 isolated native server and its own authentication. The catalog solver's
 Lemonade gateway path remains a separate acceptance item. The result
 SHA-256 is `5bee669466784c7b75ffd9dd7ff9aeab883c82ad59c04964d5ef62fd602650c1`.
 
 The stock Qwen 27B UD-Q4_K_M control passed 155 of 164 HumanEval tasks
-and all nine functional canaries on test host 5, with all 66 layers on ROCm.
+and all nine functional canaries on host B, with all 66 layers on ROCm.
 The run retained 137 results from a checksum-verified prefix and
 generated the remaining 27. Two resumed streams had buffered UTF-8
 with fewer emitted token IDs than generated tokens. The evaluator used
@@ -955,7 +955,7 @@ swap-outs, and no OOM kills. The result receipt SHA-256 is
 `5f0dfc6864b33f70ed192bb24faeb392e51f95ebd46663b443ac311481035224`.
 
 Both Inkling expert recipes also completed 105 authenticated streams
-across 15 matched cells on gpu01. The comparison checked the prompt
+across 15 matched cells on host B. The comparison checked the prompt
 hashes and request order. Both arms offloaded 49/49 layers to ROCm using
 four 4,096-token slots, Q8_0 KV, Flash Attention, a 384-token output cap
 and a 96-token reasoning budget.
@@ -973,7 +973,7 @@ higher aggregate throughput in all five concurrency-four workloads.
 Aggregate output includes reasoning tokens. The IQ4_NL run recorded
 151 host swap-ins and the mixed recipe recorded 223. Both recorded zero
 swap-outs and zero OOM kills. Both failed the zero-swap gate.
-The matched held-out HumanEval comparison on test host 5 used the same 164
+The matched held-out HumanEval comparison on host B used the same 164
 prompts, evaluator, model-serving arguments and ROCm appliance image. All
 49 layers offloaded on every arm. The control used the complete coding
 checkpoint from its earlier run with the same configuration. It reran the
@@ -1001,7 +1001,7 @@ zero swap and OOM deltas during this replay. The fixed arm recorded
 SHA-256 is
 `fc0269218e630796e2cd09ea4c8f7b23a93401b7c3792d0ecbd5c65f12ebc158`.
 
-A separate isolated test host 5 check requested `response_format.type=json_schema`
+A separate isolated host B check requested `response_format.type=json_schema`
 on authenticated `/v1/chat/completions` with the stock weights. It kept
 the same prompt, seed 1234, temperature zero and 128-token cap.
 It explicitly requested `reasoning_effort=none`. The
@@ -1040,7 +1040,7 @@ Q4_0 lookup table. Its Q4_K_S estimate required 146 tensor format
 substitutions for shapes, compared with seven for IQ4_NL. Both variants
 still need publisher-derived weights and a physical run.
 
-The alternate ROCm NF4 canary on test host 5 completed an authenticated chat
+The alternate ROCm NF4 canary on host B completed an authenticated chat
 request and a 22-token stream in an isolated container. First visible
 output arrived in 0.689 s and decode measured 10.27 tok/s on that stream.
 The initial backend reached readiness in 126.51 s. Anonymous requests
@@ -1058,7 +1058,7 @@ and only a loopback interface. GTT returned to its starting level after
 cleanup. Host counters recorded 85 swap-ins, zero swap-outs and zero
 OOM kills. The alternate backend remains outside the appliance.
 
-The standard matrix on test host 6 completed 105 authenticated streams per
+The standard matrix on host A completed 105 authenticated streams per
 model across prose, code, JSON, Korean and context retrieval at
 concurrency one, two and four. It used a 384-token output cap and
 Inkling's 96-token reasoning budget.
@@ -1080,7 +1080,7 @@ includes the main GQA cache and both allocated MSA index tensors. The
 table reports tensor payload from the SHA-verified publisher configuration.
 HIP buffer padding and rotation matrices consume additional runtime memory.
 The current text campaign uses the base model without the separate DSpark
-draft. On test host 29, a CPU fixture from the first SHA-verified publisher
+draft. On the staging host, a CPU fixture from the first SHA-verified publisher
 shard exercised the pinned converter's NVFP4 and MXFP8 paths. One packed
 expert block preserved all 64 weight codes and four scale bytes. One
 dense block matched the expected 32 F32 values after E8M0 scaling. The
@@ -1130,7 +1130,7 @@ suite passed 12 cases in each emulated topology. It covered one-sided
 reads, one-sided writes, and full-duplex transfers from 64 KiB to 16 MiB
 with CRC checks and matching per-link payload counts across the peers.
 
-On test host 6 and test host 5 the same revision passed a fragmented echo after 35
+On host A and host B the same revision passed a fragmented echo after 35
 seconds idle on each physical cable and on the bond. The matched RDMA-only
 bandwidth profile passed all 12 CRC-verified cases in each of those
 three configurations. It used one stream per cable and a 64 MiB target
@@ -1222,7 +1222,7 @@ The local ROCm appliance built from `0d169594c136` produced OCI index
 The archive SHA-256 is
 `d11915535521834f33ad96803a299a17c7604fe4672d4f95f71aa1980bd7140a`.
 It verified with SPDX and SLSA attestations and was imported by exact
-index on test host 5 and gpu02. The device-free build passed the linkage
+index on host B and host A. The device-free build passed the linkage
 check and the non-root HTTP and HTTPS authentication, API routing, and
 unbuffered SSE tests with embeddings enabled and disabled. It embedded
 zero UI assets. The build host recorded 13 swap-ins, zero swap-outs,
@@ -1232,7 +1232,7 @@ The exact-image fixture passed on both hosts. The application saw its
 fabric mount read-only and had no access to the sidecar control path.
 Both emulated daemons acknowledged before a delayed release and exited
 zero on one and two links. Both exited nonzero on unexpected control
-EOF. Both isolated container sets were removed, and the test host 6
+EOF. Both isolated container sets were removed, and the host A
 incumbent kept the same process identity.
 
 A physical one-cable replay on that image completed five authenticated
@@ -1257,10 +1257,10 @@ image and signed GHCR publication remain pending.
 
 ## Direct cache verification
 
-On test host 6, buffered and direct reads produced the same SHA-256 for a
+On host A, buffered and direct reads produced the same SHA-256 for a
 cold 1 GiB slice of the private Gemma cache. Buffered verification
 took 0.900 s and left 1 GiB resident in page cache. Direct verification
-took 0.633 s and left zero bytes resident. On test host 5's XFS volume, the
+took 0.633 s and left zero bytes resident. On host B's XFS volume, the
 same direct verifier checked the entire 19,326,943,616-byte Qwen3.8 27B
 solver artifact in 18.129 s with zero growth in its cgroup file-cache
 charge and zero host swap.
@@ -1269,14 +1269,14 @@ The exact appliance from `17fd081acec0` supports the opt-in
 `HALO_CACHE_VERIFY_MODE=direct`. It verified as OCI index
 `sha256:bdf93b6e743ec73022469234ecb25575167b31c456595ca7f382513e504a9ed2`
 with SPDX and SLSA attestations. Both nodes imported that index and
-passed the device-free fabric and control-mount fixture. The test host 5 build
+passed the device-free fabric and control-mount fixture. The host B build
 passed all four gateway modes and verified the sealed headless native
 payload. Its build window recorded seven host swap-ins.
 
-The packaged verifier on test host 6 checked all 18,962,884,032 bytes of the
+The packaged verifier on host A checked all 18,962,884,032 bytes of the
 Gemma and embedding cache in 11.35 s with zero growth in its cgroup
 file-cache charge.
-test host 6 recorded two host swap-ins during image import and two during
+Host A recorded two host swap-ins during image import and two during
 the packaged verifier run. These windows recorded zero host swap-outs
 and zero OOM kills.
 
@@ -1294,7 +1294,7 @@ resident model IDs.
 The stock Inkling 2 Mini UD-Q4_K_M profile references the immutable
 publisher artifact. Its upstream file ends in `.gguf_file` and the
 catalog stages it under the canonical local `.gguf` filename. On
-test host 5, the verifier rehashed all 16,610,544,608 bytes and the GGUF
+Host B, the verifier rehashed all 16,610,544,608 bytes and the GGUF
 planner measured 730,857,472 bytes of Q8_0 KV for four 4,096-token
 slots. The 16.22 s check recorded zero host swap and OOMs. The
 consumer tests also verified that an interrupted download can resume
@@ -1309,10 +1309,10 @@ The 304,810,496-byte archive SHA-256 is
 It passed all four gateway smoke modes and verified the same 29 native
 binary and library paths as the sealed headless backend. The build
 recorded 24 host swap-ins, zero swap-outs, and zero OOM kills.
-Both GPU hosts verified the image by OCI index. test host 6 retained its
+Both GPU hosts verified the image by OCI index. Host A retained its
 incumbent appliance and authenticated API health throughout the import.
 
-On test host 6, the packaged verifier checked the 18,962,884,032-byte Gemma
+On host A, the packaged verifier checked the 18,962,884,032-byte Gemma
 and embedding cache in 11.24 s. Both files retained their original
 resident page counts, and the container's file-cache charge stayed at
 176,128 bytes. The host recorded zero swap-ins, swap-outs, and OOM
@@ -1390,13 +1390,13 @@ zero swap-outs, and zero OOM kills. A device-free fixture on each
 host exercised the repaired bridge entry point in one- and two-link
 emulation, including coordinated release and lost control connections.
 
-On test host 6, the packaged direct verifier checked the 18,962,884,032-byte
+On host A, the packaged direct verifier checked the 18,962,884,032-byte
 Gemma and embedding cache in 11.56 s. It kept both model page counts
 and the container file-cache charge flat, with zero host swap and
 OOM events during the check.
 
 The exact extracted Flash calibration toolchain resolved the imatrix
-and HIP plugin libraries inside its own ROCm closure on GPU01. Its
+and HIP plugin libraries inside its own ROCm closure on host B. Its
 imatrix executable enumerated the Radeon 8060S as ROCm0, and KFD
 reported gfx1151 for the selected render node. No model was loaded.
 
@@ -1414,8 +1414,8 @@ output was 32.44 tok/s. Both hosts reported native GTT residency.
 Peer byte counts matched and both daemons acknowledged the stop
 before release and exited zero.
 
-The replay failed qualification. test host 6 recorded eight swap-ins and
-test host 5 recorded three swap-outs, with zero OOM kills. Both Linux
+The replay failed qualification. Host A recorded eight swap-ins and
+Host B recorded three swap-outs, with zero OOM kills. Both Linux
 owners verified cleanup. The initial Windows listener snapshot
 failed the cleanup check. A later check confirmed that the exact
 forwarding port, owning SSH processes, and Linux scopes had cleared.
@@ -1432,11 +1432,11 @@ the verified cache. A replaced partial failed verification. The fixture
 recorded three direct checks and zero buffered hash calls. The build
 host recorded 12 swap-ins, zero swap-outs, and zero OOM kills.
 
-A separate test host 6 Linux check used a 639,150,592-byte copy of the pinned
+A separate host A Linux check used a 639,150,592-byte copy of the pinned
 Qwen embedding file and the same catalog implementation. Direct
 verification took 0.50 seconds and left zero file pages resident before
 and after the hash. The copy kept its inode when promoted. An isolated
-test host 6 loopback check also verified the owned SSH forward's removal, the
+Host A loopback check also verified the owned SSH forward's removal, the
 incumbent's authenticated response, and zero host swap or OOM through
 cleanup.
 
@@ -1455,8 +1455,8 @@ Both USB4 daemons acknowledged coordinated shutdown and exited zero.
 Linux role teardown and the Windows forward both verified closure. The
 incumbent returned authenticated HTTP 200 after cleanup.
 
-The replay failed the zero-swap gate. test host 6 recorded 18 swap-ins and
-88 swap-outs. test host 5 recorded no swap activity. Both hosts recorded zero
+The replay failed the zero-swap gate. Host A recorded 18 swap-ins and
+88 swap-outs. Host B recorded no swap activity. Both hosts recorded zero
 OOM kills. The complete host timeline captured the page-outs during
 model load, with the largest bursts coinciding with activity in the
 shared Docker service. The measurement remains a physical diagnostic.

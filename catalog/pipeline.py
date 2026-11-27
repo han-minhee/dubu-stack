@@ -237,7 +237,7 @@ def quant_basename(directory, variant, recipe):
 
 
 def quantize(first, output_dir, name, recipe, limit, corpus, lazy, allow_requantize, *,
-             target_gib=None, rules=None, shared_matrix_dir=None, conversion=None):
+             target_gib=None, rules=None, shared_matrix_dir=None, conversion=None, disk_gib=None):
     output_dir.mkdir(parents=True, exist_ok=True)
     if not corpus.exists():
         with corpus.open("x", encoding="utf-8", newline="\n") as handle:
@@ -264,6 +264,8 @@ def quantize(first, output_dir, name, recipe, limit, corpus, lazy, allow_requant
     if target_gib is None:
         disk_bytes = max(limit, inventory(first)[2]) if lazy else limit
         budget_gib = max(1, aligned(disk_bytes, GIB) // GIB)
+        if disk_gib is not None:
+            budget_gib = disk_gib
     else:
         budget_gib = target_gib
     subprocess.run(["bash", str(ROOT / "bin" / "calibrate.sh"), str(first), str(corpus),
@@ -315,6 +317,9 @@ def main():
     parser.add_argument("--corpus", type=Path)
     parser.add_argument("--conversion-receipt", type=Path, help="bind the reference shards to a locked publisher conversion")
     parser.add_argument("--generation-only", action="store_true")
+    parser.add_argument("--reasoning", choices=("off", "on", "auto"))
+    parser.add_argument("--disk-gib", type=int, help="disk admission target for fixed recipes")
+    parser.add_argument("--shared-matrix-dir", type=Path, help="private verified importance matrix cache")
     parser.add_argument("--lazy-table", action="store_true", help="use only after native lazy placement is verified")
     parser.add_argument("--allow-requantize", action="store_true")
     quantization = parser.add_mutually_exclusive_group()
@@ -356,12 +361,18 @@ def main():
             print(json.dumps(plan, indent=2))
             return
         require(profile is not None, plan.get("reason", "KV layout unavailable"))
+        require(args.disk_gib is None or 1 <= args.disk_gib <= 440, "invalid disk admission target")
+        if args.reasoning is not None:
+            profile["reasoning"] = args.reasoning
         require(args.allow_requantize or not plan["requires_requantize"],
                 "use an F32, F16 or BF16 reference or explicitly permit requantization")
         root.mkdir(parents=True, exist_ok=True)
         corpus = args.corpus.resolve() if args.corpus else root / "corpus.txt"
         failed = False
         shared_matrix = tempfile.TemporaryDirectory(prefix=".imatrix-", dir=root) if len(nodes) > 1 else nullcontext()
+        if args.shared_matrix_dir is not None:
+            args.shared_matrix_dir.mkdir(parents=True, exist_ok=True)
+            shared_matrix = nullcontext(str(args.shared_matrix_dir.resolve()))
         with shared_matrix as shared_matrix_dir:
             for variant in plan["variants"]:
                 selection = variant["estimate"]
@@ -374,7 +385,8 @@ def main():
                     files = quantize(first, directory, basename, selection["recipe"],
                                      variant["available_weight_bytes"], corpus, args.lazy_table,
                                      args.allow_requantize, target_gib=args.target_gib, rules=rules,
-                                     shared_matrix_dir=shared_matrix_dir, conversion=conversion)
+                                     shared_matrix_dir=shared_matrix_dir, conversion=conversion,
+                                     disk_gib=args.disk_gib)
                     require(rules is None or digest_file(rules) == rules_sha256, "tensor rules changed during quantization")
                     require(conversion is None or digest_file(conversion.path) == conversion.sha256,
                             "conversion receipt changed during quantization")
