@@ -1200,7 +1200,7 @@ incumbent API returned authenticated HTTP 200. The 12-cell bonded
 bandwidth report SHA-256 is
 `90473026047637505ad60783af4368e93252017abfeb301f014b1947b031d4a4`.
 
-Halo pins usb4-rdma `7812c9b`, which adds an opt-in shutdown handshake
+USB4 revision `7812c9b` added an opt-in shutdown handshake
 over a private supervisor descriptor. In the physical bond replay, both
 daemons acknowledged the stop before either was released. Both daemons
 and both supervisors exited zero. All 12 cells passed CRC and exact
@@ -1475,4 +1475,40 @@ Halo tracks USB4 `464c6cf` for ConfigFS endpoint and character-device
 paths in startup errors. The change covers readiness, busy polling,
 and io_uring startup. Twelve Linux CLI tests and a build check with the
 default features disabled passed on Rust 1.100. The coordinated-stop
-and physical measurements above used `7812c9b`.
+measurements above used `7812c9b`.
+
+### Current USB4 one-cable measurement
+
+The standalone Linux CLI built from `464c6cf` passed linkage and all
+12 C ABI symbol checks. Both GPU hosts verified the same CLI before
+testing cable 0 with test host 6 as head and test host 5 as worker.
+
+| Physical topology | 16 MiB write (Gbit/s) | 16 MiB read (Gbit/s) | 16 MiB full duplex, aggregate (Gbit/s) |
+| --- | ---: | ---: | ---: |
+| Cable 0, `464c6cf` | 9.43 | 8.06 | 7.65 |
+
+All three transfer-completion cells passed CRC and the peer counters
+matched 134,217,728 bytes in each direction. Both daemons acknowledged
+the coordinated stop before either received release. The daemons and
+supervisors exited zero, the worker reservation was released, and
+Linux and Windows listener cleanup passed. The test host 6 API returned
+authenticated HTTP 200 with the original model roster. The bandwidth
+report SHA-256 is
+`8cc5cfd860d2040b6fcb86aa70ce0ee4f19ea20764551c7059e2d5020c2e87cb`.
+
+### Appliance at the current USB4 pin
+
+The image from `dc556ea` built and imported on both GPU hosts at OCI index
+`sha256:6bf32657ac99870fea3668ebe78699386e262751003c4f357c5cf3803f21f9d0`.
+It passed the restricted device-free gateway, direct partial-file, and
+prompt-cache checks. The packaged USB4 shared library was byte-identical
+to the one in `e846ad3`. The Linux source suite passed 148 tests and
+skipped four optional SDK tests.
+
+The Qwen solver loaded all 66 layers on ROCm in the latest packaged
+gateway. test host 5 recorded two host swap-outs during startup and one
+swap-in during cleanup, with zero OOM kills and zero candidate cgroup
+swap in the captured samples. The strict probe stopped before the first
+benchmark stream. GTT returned to its original value and the production
+API remained available. Physical inference through the latest image and
+the signed GHCR release remain open.
