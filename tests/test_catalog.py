@@ -430,6 +430,37 @@ class CatalogDownloadTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "failed integrity"):
             self.fetch(offline=True, verify_mode="direct")
 
+    @unittest.skipUnless(hasattr(os, "O_DIRECT") and hasattr(os, "preadv"), "requires Linux direct I/O")
+    def test_direct_verification_finishes_a_resumed_download(self):
+        self.partial.write_bytes(self.data[:self.offset])
+        try:
+            os.close(os.open(self.partial, os.O_RDONLY | os.O_DIRECT))
+        except OSError as exc:
+            if exc.errno in {errno.EINVAL, errno.EOPNOTSUPP}:
+                self.skipTest("temporary filesystem does not support direct I/O")
+            raise
+        self.disk_usage.return_value.free = 20 * GIB + self.size - self.offset
+        response = self.response(206, self.data[self.offset:], **{"Content-Range": self.content_range()})
+        with patch("catalog.remote_file", return_value=response) as remote, \
+             patch("catalog.hashlib.file_digest", side_effect=AssertionError("unexpected buffered hash")):
+            self.check_complete(self.fetch(verify_mode="direct"))
+        remote.assert_called_once_with(self.repo, self.revision, self.path, self.token, offset=self.offset)
+
+    def test_direct_verification_keeps_replaced_partial_out_of_blob_cache(self):
+        self.partial.write_bytes(self.data)
+
+        def replace(path, *, expected):
+            replacement = self.root / "replacement"
+            replacement.write_bytes(b"x" * expected.st_size)
+            replacement.replace(path)
+            return self.digest
+
+        with patch("catalog._digest_file_direct", side_effect=replace), patch("catalog.remote_file") as remote:
+            with self.assertRaisesRegex(ValueError, "changed during verification"):
+                self.fetch(offline=True, verify_mode="direct")
+        remote.assert_not_called()
+        self.assertFalse(self.blob.exists())
+
     def content_range(self):
         return f"bytes {self.offset}-{self.size - 1}/{self.size}"
 

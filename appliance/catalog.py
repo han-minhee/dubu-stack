@@ -323,12 +323,18 @@ def digest_file(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _digest_file_direct(path):
+def _digest_file_direct(path, *, expected=None):
     require(hasattr(os, "O_DIRECT") and hasattr(os, "preadv"), "direct cache verification requires Linux direct I/O")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        flags = os.O_RDONLY | os.O_DIRECT
+        if expected is not None:
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags)
         try:
             before = os.fstat(fd)
+            if expected is not None:
+                require(os.path.samestat(before, expected) and before.st_size == expected.st_size and
+                        before.st_ctime_ns == expected.st_ctime_ns, f"{path.name}: partial changed before verification")
             size = before.st_size
             digest = hashlib.sha256()
             block = 4 * 1024**2
@@ -391,7 +397,7 @@ def _download_tail(response, stream, offset, size, filename):
         os.fsync(stream.fileno())
 
 
-def _stage_blob(blob, item, repo, revision, token, offline):
+def _stage_blob(blob, item, repo, revision, token, offline, *, verify_mode):
     temp = blob.with_suffix(".part")
     filename = PurePosixPath(item["path"]).name
     size = item["bytes"]
@@ -426,11 +432,19 @@ def _stage_blob(blob, item, repo, revision, token, offline):
             with remote_file(item.get("repo", repo), item.get("revision", revision),
                              item.get("source_path", item["path"]), token, offset=offset) as response:
                 _download_tail(response, stream, offset, size, filename)
-        require(os.fstat(stream.fileno()).st_size == size, f"download size mismatch {filename}")
-        stream.seek(0)
-        valid = hashlib.file_digest(stream, "sha256").hexdigest() == item["sha256"]
+        finished = os.fstat(stream.fileno())
+        require(finished.st_size == size, f"download size mismatch {filename}")
+        if verify_mode == "direct":
+            digest = _digest_file_direct(temp, expected=finished)
+        else:
+            stream.seek(0)
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        valid = digest == item["sha256"]
         if valid and offset == size:
             os.fsync(stream.fileno())
+        observed = temp.lstat()
+        require(os.path.samestat(observed, finished) and observed.st_size == size and
+                observed.st_ctime_ns == finished.st_ctime_ns, f"partial artifact {filename} changed during verification")
     if not valid:
         temp.unlink()
         raise ValueError(f"download hash mismatch {filename}")
@@ -660,7 +674,7 @@ def stage(manifest, root, repo, revision, token, offline=False, *, verify_mode="
                     require(blob.stat().st_size == item["bytes"] and verify_digest(blob) == item["sha256"],
                             f"cached artifact {filename} failed integrity")
                 else:
-                    _stage_blob(blob, item, repo, revision, token, offline)
+                    _stage_blob(blob, item, repo, revision, token, offline, verify_mode=verify_mode)
                 dest = model_root / filename
                 if dest.exists():
                     require(dest.samefile(blob), f"stale staged artifact {dest.name}; use a new cache revision")

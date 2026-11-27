@@ -52,8 +52,8 @@ For an existing cache on a Linux filesystem with direct read support, set
 `HALO_CACHE_VERIFY_MODE=direct` to check each cached blob's full SHA-256 with
 direct I/O at startup. The default is `buffered`. Use the direct mode when
 qualifying cache pressure on the target filesystem. A direct read error
-aborts startup and identifies the affected blob. Downloads use their existing
-streaming verification.
+aborts startup and identifies the affected file. The same mode rehashes a
+complete or resumed download before publishing its blob in the cache.
 For an interrupted online download, reuse the same private cache and
 pinned catalog revision on restart. The cache keeps the partial file
 under the artifact SHA-256 and resumes from the saved byte offset when
