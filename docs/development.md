@@ -63,8 +63,15 @@ docker buildx build --platform linux/amd64 --provenance=mode=max --sbom=true \
   --output "type=oci,dest=$CANDIDATE_ARCHIVE" .
 ~~~
 
-Verify the SPDX and SLSA subjects against the archive's runtime digest.
-Load that runtime and run `tests/image_smoke.sh` against it. Where the
+Verify the archive, runtime blobs, and SPDX and SLSA subjects before loading it.
+When checking a retained archive, pass both recorded digests.
+
+~~~sh
+python3 bin/verify_oci_archive.py "$CANDIDATE_ARCHIVE" --source-commit "$SOURCE_COMMIT" \
+  --archive-sha256 "$ARCHIVE_SHA256" --index-digest "$INDEX_DIGEST" > "$JOB/oci-verification.json"
+~~~
+
+Load the verified runtime and run `tests/image_smoke.sh` against it. Where the
 private GHCR package and matching release key are available, copy the index
 with all attestations and preserved digests, sign the uploaded index, and
 check it with the existing promotion tool. Record operator-run, registry,
