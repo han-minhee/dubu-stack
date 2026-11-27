@@ -23,7 +23,7 @@ generation process kept the same identities during the check.
 | Model | Serving and optimization evidence | Remaining qualification |
 | --- | --- | --- |
 | Gemma 4 31B IT | The matched stock and publisher rebuild runs completed 105 authenticated streams each. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
-| Inkling 2 Mini | 105 authenticated streams on the UD-Q4_K_M control. Both calibrated candidates loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. The publisher recipe passed 103/164 held-out coding tasks and 6/9 canaries. | The fixed-recipe held-out run, the reasoning-template canary replay, and clean-run qualification. |
+| Inkling 2 Mini | The UD-Q4_K_M control passed 114/164 held-out coding tasks. The publisher and fixed recipes passed 103/164 and 100/164. All three passed 6/9 canaries. Both calibrated recipes loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Keep the control. The reasoning-template canary replay and clean-run qualification remain open. |
 | Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The solver passed 157/164 coding tasks. The fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. A strict five-stream solver replay passed without swap. The isolated ROCm NF4 backend passed all four generation routes. | A full clean standard matrix and integration of the alternate backend with the appliance. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
 | MiniMax M3.1 Flash | The two-host IQ1_S control loaded all 61 eligible layers on ROCm. Publisher vocabulary conversion and a real 128-expert split conversion passed. | A visible assistant answer from the control and full publisher-derived calibration. |
@@ -877,7 +877,25 @@ higher aggregate throughput in all five concurrency-four workloads.
 Aggregate output includes reasoning tokens. The IQ4_NL run recorded
 151 host swap-ins and the mixed recipe recorded 223. Both recorded zero
 swap-outs and zero OOM kills. Both failed the zero-swap gate.
-Held-out correctness remains open.
+The matched held-out HumanEval comparison on test host 5 used the same 164
+prompts, evaluator, model-serving arguments and ROCm appliance image. All
+49 layers offloaded on every arm. The control used the complete coding
+checkpoint from its earlier run with the same configuration. It reran the
+canaries for this comparison.
+
+| Inkling weights | HumanEval passes | Functional canaries | Host swap-ins | Host swap-outs |
+| --- | ---: | ---: | ---: | ---: |
+| UD-Q4_K_M control | 114/164 | 6/9 | 0 | 21 |
+| Q8_0 with IQ4_NL experts | 103/164 | 6/9 | 9 | 67 |
+| Q8_0 with Q4_K gate/up and IQ4_NL down experts | 100/164 | 6/9 | 3 | 33 |
+
+Every arm passed all six context-retrieval canaries and failed all three
+strict JSON canaries. The calibrated recipes trailed the control by
+6.71 and 8.54 percentage points on HumanEval, outside the allowed
+two-point loss. Keep the stock control. The explicit reasoning-disabled
+canary replay remains open. All three arms recorded host swap activity
+and zero OOM kills. The fixed recipe result receipt SHA-256 is
+`96cc0ac38bd3aa76f23a7053fdf232aac178e0f3e47d058ae74efbd507bca584`.
 
 Native quantizer dry runs in the exact gfx1151 appliance measured these
 tensor payload sizes. The Flash Next runs used the control's tensor
