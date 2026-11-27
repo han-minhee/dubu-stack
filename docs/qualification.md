@@ -850,6 +850,19 @@ Host swap-in, swap-out, and OOM counters stayed fixed through cleanup.
 The observer recorded startup and cleanup independently of the timed
 requests. The full 105-stream matrix still requires a zero-swap replay.
 
+A cache-off solver run on test host 5 disabled the 8,192 MiB host prompt
+cache with `--cache-ram 0`. It used four 4,096-token slots, Q8_0 KV and
+the 192-token cap. The runner waited for 90 consecutive seconds of
+quiet admission after verifying the weight. All 66 layers loaded on
+ROCm. Nine prose streams finished across the concurrency-one and
+concurrency-two cells before one host swap-in stopped the run in the
+concurrency-four cell. At that point the candidate and Docker service
+swap counters were unchanged. The two completed cells reached aggregate
+rates of 11.09 and 20.12 tok/s. The candidate was removed, GTT returned
+to its starting value and the incumbent passed its authenticated check.
+The run failed the host-wide zero-swap gate. The result SHA-256 is
+`7680555d65276efad4d5053fbe53c6049e8842c9063bcd4a023ce763c29614c8`.
+
 The stock Qwen 27B UD-Q4_K_M control passed 155 of 164 HumanEval tasks
 and all nine functional canaries on test host 5, with all 66 layers on ROCm.
 The run retained 137 results from a checksum-verified prefix and
