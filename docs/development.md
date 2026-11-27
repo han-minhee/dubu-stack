@@ -24,6 +24,10 @@ uses HIP Flash Attention with the pinned upstream RDNA WMMA dispatch. It
 does not use a standalone rocWMMA CMake flag. Inspect the code objects and
 a native trace before attributing throughput to a kernel.
 
+The backend build disables llama.cpp's embedded chat assets with
+`LLAMA_BUILD_UI=OFF` and `LLAMA_USE_PREBUILT_UI=OFF`. The pinned asset target
+generates an empty asset table without fetching a mutable UI release.
+
 The daemon stage fetches Lemonade's dependency commits separately so BuildKit
 can reuse each source layer. CMake configures against those local sources.
 When updating the Lemonade pin, check the dependency commits against the
