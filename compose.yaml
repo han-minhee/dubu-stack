@@ -32,7 +32,7 @@ services:
       HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-local}
       RPC_PEERS: ${RPC_PEERS:-}
       NODE_GIB_LIST: ${NODE_GIB_LIST:-}
-      HF_REPO: ${HF_REPO:-han-minhee/halo-models}
+      HF_REPO: ${HF_REPO:-han-minhee/halo-catalog}
       HF_REVISION: ${HF_REVISION:-}
       HF_TOKEN_FILE: ${HF_TOKEN_FILE_IN_CONTAINER:-}
       HALO_MANIFEST_FILE: ${HALO_MANIFEST_FILE:-}
