@@ -987,3 +987,12 @@ The bonded bandwidth report SHA-256 is
 `5dbd3a1697ec07b0850f2020121e2430a615b8ee39268441c9b2825e2b3d7735`.
 The end-to-end inference replay with this transport revision remains
 pending.
+
+Halo now pins usb4-rdma `bcb6478`. Its benchmark CLI stops the duplex
+timer after both write loops complete. CRC verification and exact
+payload counting are still required. The physical duplex numbers
+above include the responder's CRC time. The new CLI passed 12 cells
+each in one-link and bonded Linux emulation, plus 12 each with an older
+client and an older responder. The rebuilt RPC library has the same
+SHA-256 as the previous build. Physical goodput with the new timer is
+still pending.
