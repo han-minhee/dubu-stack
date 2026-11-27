@@ -898,5 +898,9 @@ The appliance and relay fixture share the usb4-rdma pin in
 `appliance/backend-pins.env`. The registered-receive update at
 `436acdb19c67600585b74ef963fef4b035a00f85` adds a relay check that a competing
 call times out during the 35-second idle period and that the connection
-still completes its next transfer. Physical one-cable and bonded
+still completes its next transfer. The Linux Rust workspace passed 49 tests
+and the native io_uring checks passed both cases. The upstream and Halo
+GGML RPC fixtures each passed concurrent tensor loading and graph execution
+after 35 seconds idle in Linux emulation, with matching transmit and
+receive payload counts across the peers. Physical one-cable and bonded
 performance measurements are pending for this revision.
