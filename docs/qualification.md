@@ -24,7 +24,7 @@ generation process kept the same identities during the check.
 | --- | --- | --- |
 | Gemma 4 31B IT | The matched stock and publisher rebuild runs completed 105 authenticated streams each. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
 | Inkling 2 Mini | The UD-Q4_K_M control passed 114/164 held-out coding tasks. The publisher and fixed recipes passed 103/164 and 100/164. All three passed 6/9 canaries. Both calibrated recipes loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Keep the control. Its schema-constrained Chat Completions passed 3/3. The plain-prompt JSON and clean-run gates remain open. |
-| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The solver passed 157/164 coding tasks. The fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. A strict five-stream solver replay passed without swap. The isolated ROCm NF4 backend passed all four generation routes. | A full clean standard matrix and integration of the alternate backend with the appliance. |
+| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB. The solver passed 157/164 coding tasks and the fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. The solver completed a strict 105-stream native matrix on test host 5 with all 66 layers on ROCm and zero host swap or OOM. The isolated ROCm NF4 backend passed all four generation routes. | Qualify the solver through the packaged Lemonade gateway and integrate the alternate backend. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
 | MiniMax M3.1 Flash | The two-host IQ1_S control streamed a visible assistant answer and offloaded all 61 eligible layers. Publisher vocabulary conversion and a real 128-expert split conversion passed. | Clean full-matrix serving and publisher-derived calibration. |
 
@@ -862,7 +862,8 @@ The host recorded 3,901 swap-ins for the solver and 92 for the fixed
 recipe. Both measurements recorded zero swap-outs and OOM kills. Both
 failed the zero-swap gate. The solver led in aggregate throughput on four
 workloads in this pair. The fixed recipe used 51,179,520 fewer bytes on
-disk. Held-out correctness and clean-run checks remain open.
+disk. The held-out comparison and strict solver replay below report the
+later correctness and pressure results.
 
 A strict Qwen solver replay stopped at cold start after one host-wide
 swap-in. The candidate and Docker service swap counters stayed fixed
@@ -876,7 +877,7 @@ first-token latency was 0.317 s at concurrency one and 0.700 s at
 concurrency four. Aggregate output at concurrency four was 17.23 tok/s.
 Host swap-in, swap-out, and OOM counters stayed fixed through cleanup.
 The observer recorded startup and cleanup independently of the timed
-requests. The full 105-stream matrix still requires a zero-swap replay.
+requests.
 
 A cache-off solver run on test host 5 disabled the 8,192 MiB host prompt
 cache with `--cache-ram 0`. It used four 4,096-token slots, Q8_0 KV and
@@ -900,6 +901,30 @@ counters stayed fixed. The candidate was removed, GTT returned to its
 starting value, and the incumbent returned authenticated HTTP 200. The
 result SHA-256 is
 `01ba22682aabd692e0f4ae1041581cfe5ff950c0bcf4a1933b756d1fff2d1abc`.
+
+The next strict run used the pinned `7212e0efeb355` appliance's native
+llama.cpp server on gpu01. The runner verified the 19,326,943,616-byte
+solver with direct I/O in 18.11 seconds inside the measured window.
+All 66 layers loaded on ROCm0 with Flash Attention, four 4,096-token
+slots, Q8_0 K and V, and the host prompt cache disabled. All 105
+authenticated streams completed across 15 cells at concurrency one,
+two, and four with a 192-token output cap.
+
+| Workload | C1 median first visible token (s) | C1 aggregate (tok/s) | C4 median first visible token (s) | C4 aggregate (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Prose | 0.29 | 11.10 | 0.70 | 29.65 |
+| Code | 0.39 | 6.92 | 0.98 | 17.63 |
+| Structured output | 0.46 | 4.49 | 0.88 | 16.24 |
+| Korean | 0.49 | 4.80 | 0.94 | 14.38 |
+| Context retrieval | 3.15 | 2.90 | 12.14 | 3.93 |
+
+test host 5 recorded zero host swap-ins, swap-outs, and OOM kills from before
+weight verification through candidate removal. GTT returned to its
+starting value and the test host 6 incumbent returned authenticated HTTP 200
+after cleanup with the same container and model roster. The run used an
+isolated native server and its own authentication. The catalog solver's
+Lemonade gateway path remains a separate acceptance item. The result
+SHA-256 is `5bee669466784c7b75ffd9dd7ff9aeab883c82ad59c04964d5ef62fd602650c1`.
 
 The stock Qwen 27B UD-Q4_K_M control passed 155 of 164 HumanEval tasks
 and all nine functional canaries on test host 5, with all 66 layers on ROCm.
@@ -1396,3 +1421,21 @@ failed the cleanup check. A later check confirmed that the exact
 forwarding port, owning SSH processes, and Linux scopes had cleared.
 The incumbent returned authenticated HTTP 200 with its three
 original model IDs.
+
+### Resumed downloads and direct verification
+
+The device-free appliance built from `d3b66a1` used OCI index
+`sha256:f53428fb2c62f04dcc97e707da252e5f18c8b56af409127dfb147d6f1f161f9b`.
+Its nonroot, read-only runtime verified completed and resumed partial
+files with direct I/O and retained their inodes when promoting them to
+the verified cache. A replaced partial failed verification. The fixture
+recorded three direct checks and zero buffered hash calls. The build
+host recorded 12 swap-ins, zero swap-outs, and zero OOM kills.
+
+A separate test host 6 Linux check used a 639,150,592-byte copy of the pinned
+Qwen embedding file and the same catalog implementation. Direct
+verification took 0.50 seconds and left zero file pages resident before
+and after the hash. The copy kept its inode when promoted. An isolated
+test host 6 loopback check also verified the owned SSH forward's removal, the
+incumbent's authenticated response, and zero host swap or OOM through
+cleanup.
