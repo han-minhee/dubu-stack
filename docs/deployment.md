@@ -48,6 +48,11 @@ For an isolated candidate run, set `HALO_ALLOW_CANDIDATE=1` and mount a candidat
 manifest into the secrets directory. Set `HALO_MANIFEST_FILE` to that in-container
 path. `HALO_OFFLINE=1` requires a populated cache with blobs named by SHA-256
 under `HEAD_CACHE_DIR/models`. The head checks the files before serving.
+For an interrupted online download, reuse the same private cache and
+pinned catalog revision on restart. The cache keeps the partial file
+under the artifact SHA-256 and resumes from the saved byte offset when
+the host supports range requests. A complete file enters the cache
+after its size and digest match the manifest.
 Keep at least 20 GiB free beyond expected writes on the model and Docker filesystems.
 
 Use the manifest from the matching checkout or its published catalog
