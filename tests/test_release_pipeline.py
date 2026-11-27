@@ -3,12 +3,14 @@ import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
+from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from halo_llm import hub, images, model, qualification
+from halo_llm import hub, images, model, qualification, release
 from halo_llm.common import identity, save_json
 from test_catalog import tensor_file
 
@@ -185,8 +187,126 @@ class QualificationTest(unittest.TestCase):
 
 
 class HubTest(unittest.TestCase):
+    def tier(self, nodes, weight, *models):
+        return {"schema": 1, "status": "qualified", "nodes": nodes,
+                "reserve_gib": [12] + [8] * (nodes - 1), "default_generation": models[0],
+                "models": [{"id": name, "kind": "generation", "context": 4096, "slots": 4,
+                            "cache": "q8_0", "kv_bytes": 1, "files": [weight]} for name in models]}
+
+    def test_catalog_append_is_parent_pinned_and_preserves_all_existing_tier_ids(self):
+        api = Mock()
+        api.token = "fixture-token"
+        api.list_repo_refs.return_value = Namespace(tags=[])
+        next_commit = "d" * 40
+        version = "v0.2.0"
+        weight = {"path": "model.gguf", "repo": "han-minhee/release-fixture-halo", "revision": CATALOG,
+                  "bytes": 1, "sha256": "9" * 64}
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            stage, previous = root / "stage", root / "parent"
+            old_paths, new_paths = {}, {}
+            for nodes in model.TIERS:
+                name = hub.TEMPLATE.format(tier=nodes)
+                old, new = previous / name, stage / name
+                for path in (old, new):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                save_json(old, self.tier(nodes, weight, "stock"))
+                save_json(new, self.tier(nodes, weight, "stock", "added"))
+                old_paths[name], new_paths[name] = old, new
+
+            def info(_repo, *, revision=None, files_metadata=False):
+                paths = new_paths if revision in (next_commit, version) else old_paths
+                entries = [Namespace(rfilename=name, size=path.stat().st_size, lfs=None) for name, path in paths.items()]
+                return Namespace(private=True, sha=next_commit if paths is new_paths else COMMIT, siblings=entries)
+
+            def download(_api, _repo, revision, names):
+                paths = old_paths if revision == COMMIT else new_paths
+                return {name: paths[name] for name in names}
+
+            api.model_info.side_effect = info
+            api.upload_folder.return_value = Namespace(oid=next_commit)
+            args = Namespace(catalog=stage, version=version, expected_parent="f" * 40, token_file=root / "token")
+            with patch.object(hub, "api_for", return_value=api), patch.object(hub, "downloads", side_effect=download) as fetch:
+                with self.assertRaisesRegex(ValueError, "catalog parent changed"):
+                    hub.publish_catalog(args)
+                fetch.assert_not_called()
+                args.expected_parent = COMMIT
+                four = new_paths["configs/4-node.json"]
+                save_json(four, self.tier(4, weight, "added"))
+                with self.assertRaisesRegex(ValueError, "4-node.json: update would remove published models: stock"):
+                    hub.publish_catalog(args)
+                api.upload_folder.assert_not_called()
+                api.create_tag.assert_not_called()
+                save_json(four, self.tier(4, weight, "stock", "added"))
+                result = hub.publish_catalog(args)
+                self.assertEqual(result["revision"], next_commit)
+                self.assertEqual(result["files"], {name: identity(path) for name, path in new_paths.items()})
+                api.upload_folder.assert_called_once()
+                self.assertEqual(api.upload_folder.call_args.kwargs["parent_commit"], COMMIT)
+                self.assertEqual(api.upload_folder.call_args.kwargs["allow_patterns"], list(new_paths))
+                api.create_tag.assert_called_once_with(hub.CATALOG_REPO, repo_type="model", tag=version,
+                                                      revision=next_commit, exist_ok=True)
+                api.create_repo.assert_not_called()
+                api.list_repo_refs.return_value = Namespace(tags=[Namespace(name=version, target_commit=next_commit)])
+                self.assertEqual(hub.publish_catalog(args), result)
+                api.upload_folder.assert_called_once()
+                api.create_tag.assert_called_once()
+
+    def test_new_model_version_cannot_overwrite_existing_file(self):
+        api = Mock()
+        api.model_info.return_value = Namespace(sha=COMMIT, private=True,
+                                                siblings=[Namespace(rfilename="model.gguf", size=2, lfs=None)])
+        api.list_repo_refs.return_value = Namespace(tags=[])
+        with tempfile.TemporaryDirectory() as workspace:
+            stage = Path(workspace)
+            (stage / "model.gguf").write_bytes(b"new")
+            with self.assertRaisesRegex(ValueError, "missing or changed Hub file: model.gguf"):
+                hub.resumable_upload(api, "example/model-halo", stage, ["model.gguf"], "v0.2.0")
+        api.upload_folder.assert_not_called()
+        api.create_tag.assert_not_called()
+
+    def test_materialize_and_release_readback_use_locked_upstream_alias(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            remote = root / "remote.gguf_file"
+            remote.write_bytes(b"tiny fixture")
+            catalog = root / "catalog"
+            repository = "example/inkling"
+            alias = "Mainline_Support/inkling.gguf_file"
+            filename = "inkling.gguf"
+            weight = {"path": f"weights/controls/{filename}", "source_path": alias,
+                      "repo": repository, "revision": COMMIT, **identity(remote)}
+            for nodes in model.TIERS:
+                target = catalog / hub.TEMPLATE.format(tier=nodes)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                save_json(target, self.tier(nodes, weight, "inkling-2-mini"))
+
+            hf = ModuleType("huggingface_hub")
+            hf.hf_hub_download = Mock(return_value=str(remote))
+            materialized = root / "models"
+            args = Namespace(catalog=catalog, models=materialized, cache=None, token_file=None)
+            with patch.dict(sys.modules, {"huggingface_hub": hf}):
+                self.assertEqual(hub.materialize(args)["verified_files"], 1)
+            hf.hf_hub_download.assert_called_once_with(repository, alias, revision=COMMIT, token=False,
+                                                       cache_dir=materialized / ".downloads")
+            self.assertTrue((materialized / "inkling-2-mini" / filename).samefile(remote))
+
+            report = {"identities": {"catalog_revision": CATALOG}, "catalog": {
+                hub.TEMPLATE.format(tier=nodes): identity(catalog / hub.TEMPLATE.format(tier=nodes))
+                for nodes in model.TIERS}}
+            api = Mock()
+            api.model_info.return_value = Namespace(private=True)
+            with patch.object(hub, "confirm") as confirm:
+                self.assertEqual(release.verify_hub_artifacts(api, report, root / "release.json"),
+                                 [{"repo": repository, "revision": COMMIT}])
+                confirm.assert_called_with(api, repository, COMMIT, {alias: identity(remote)}, private=True)
+            locked = Namespace(rfilename=alias, size=remote.stat().st_size, lfs=Namespace(sha256=weight["sha256"]))
+            with patch.object(hub, "file_map", return_value={alias: locked}), patch.object(hub, "downloads", return_value={}) as fetch:
+                hub.confirm(api, repository, COMMIT, {alias: identity(remote)}, private=True)
+                fetch.assert_called_once_with(api, repository, COMMIT, [])
+
     def test_existing_public_version_retries_against_its_pinned_commit(self):
-        api = unittest.mock.Mock()
+        api = Mock()
         api.model_info.return_value = Namespace(sha=COMMIT, private=False)
         api.list_repo_refs.return_value = Namespace(tags=[Namespace(name="v0.1.0", target_commit=CATALOG)])
         with tempfile.TemporaryDirectory() as workspace:

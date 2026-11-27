@@ -116,6 +116,7 @@ def publisher_commands(parser):
     catalog = command(group, "catalog", "Stage the final pinned catalog in its private Hugging Face repository.", hub.publish_catalog)
     catalog.add_argument("catalog", type=Path)
     catalog.add_argument("--version", required=True)
+    catalog.add_argument("--expected-parent", help="exact current catalog commit when updating existing tiers")
     catalog.add_argument("--token-file", type=Path, required=True)
     candidates = command(group, "candidates", "Sign and stage the exact OCI archives in private GHCR.", release.candidates)
     archive_args(candidates)

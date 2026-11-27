@@ -201,6 +201,16 @@ def validate(manifest, nodes, allow_candidate=False):
     return manifest
 
 
+def verify_tier_roster(path, proposed, name):
+    with path.open("rb") as stream:
+        raw = stream.read(1_048_577)
+    require(0 < len(raw) <= 1_048_576, f"{name}: invalid published tier size")
+    current = validate(json.loads(raw), proposed["nodes"], allow_candidate=True)
+    removed = {model["id"] for model in current["models"]} - {model["id"] for model in proposed["models"]}
+    require(not removed, f"{name}: update would remove published models: {', '.join(sorted(removed))}; "
+            "start from the manifests at the pinned catalog parent")
+
+
 def validate_model_lock(model):
     require(positive(model.get("context")) and model["context"] % 256 == 0 and
             positive(model.get("slots")) and model["slots"] <= 32, "invalid context or slot count")
