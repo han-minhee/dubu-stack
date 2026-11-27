@@ -23,7 +23,7 @@ generation process kept the same identities during the check.
 | Model | Serving and optimization evidence | Remaining qualification |
 | --- | --- | --- |
 | Gemma 4 31B IT | The matched stock and publisher rebuild runs completed 105 authenticated streams each. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
-| Inkling 2 Mini | The UD-Q4_K_M control passed 114/164 held-out coding tasks. The publisher and fixed recipes passed 103/164 and 100/164. All three passed 6/9 canaries. Both calibrated recipes loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Keep the control. All three plain-prompt JSON canaries also failed with explicit reasoning disabled. Clean-run qualification remains open. |
+| Inkling 2 Mini | The UD-Q4_K_M control passed 114/164 held-out coding tasks. The publisher and fixed recipes passed 103/164 and 100/164. All three passed 6/9 canaries. Both calibrated recipes loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Keep the control. Its schema-constrained Chat Completions passed 3/3. The plain-prompt JSON and clean-run gates remain open. |
 | Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The solver passed 157/164 coding tasks. The fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. A strict five-stream solver replay passed without swap. The isolated ROCm NF4 backend passed all four generation routes. | A full clean standard matrix and integration of the alternate backend with the appliance. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
 | MiniMax M3.1 Flash | The two-host IQ1_S control streamed a visible assistant answer and offloaded all 61 eligible layers. Publisher vocabulary conversion and a real 128-expert split conversion passed. | Clean full-matrix serving and publisher-derived calibration. |
@@ -924,6 +924,22 @@ zero swap and OOM deltas during this replay. The fixed arm recorded
 22 swap-outs and zero swap-ins or OOM kills. The stock canary report
 SHA-256 is
 `fc0269218e630796e2cd09ea4c8f7b23a93401b7c3792d0ecbd5c65f12ebc158`.
+
+A separate isolated test host 5 check requested `response_format.type=json_schema`
+on authenticated `/v1/chat/completions` with the stock weights. It kept
+the same prompt, seed 1234, temperature zero and 128-token cap.
+It explicitly requested `reasoning_effort=none`. The
+schema required a string name, a Boolean enabled flag and an array of
+exactly two integer ports. One buffered reply and two SSE replies
+returned the expected JSON values as the entire visible content. All
+three finished with `stop` and reported 118 completion tokens. The
+streaming replies included usage and `[DONE]`. Tagged reasoning
+appeared in a separate field. The schema probe verifies compatibility
+for this request. The plain-prompt score remains 6/9. The isolated
+run recorded 57 swap-ins, 21 swap-outs and zero OOM kills, and verified
+removal of its container, listener and cache clone. The probe receipt
+SHA-256 is
+`c24dec0774cef5154dd6bd925a9d9196dbba5ce4b22c13fa7711864f2c498ee7`.
 
 Native quantizer dry runs in the exact gfx1151 appliance measured these
 tensor payload sizes. The Flash Next runs used the control's tensor
