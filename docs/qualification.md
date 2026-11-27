@@ -16,7 +16,7 @@ profile returned unit-normalized vectors in the requested batch order.
 
 | Model | Serving and optimization evidence | Remaining qualification |
 | --- | --- | --- |
-| Gemma 4 31B IT | Both the live Q4_K_M control and the publisher rebuild completed 105 authenticated streams. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | A matched stock replay and clean-run qualification for the rebuild. |
+| Gemma 4 31B IT | The matched stock and publisher rebuild runs completed 105 authenticated streams each. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
 | Inkling 2 Mini | 105 authenticated streams on the UD-Q4_K_M control. Both calibrated candidates loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Held-out correctness and clean-run qualification for the expert formats. |
 | Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The solver passed 157/164 coding tasks. The fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. A strict five-stream solver replay passed without swap. The isolated ROCm NF4 backend passed all four generation routes. | A full clean standard matrix and integration of the alternate backend with the appliance. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
@@ -607,7 +607,29 @@ Independent verification checked all streams, the removal of the test
 container, and the authenticated health of the same live appliance.
 The matrix SHA-256 is
 `6501b73cad7b5e06d953782a0b1c760d6f0d985c8ed832c7aeb65293d7efab65`.
-The zero-swap gate remains open.
+
+A stock Q4_K_M replay on the same host and runtime completed all 105
+streams. The comparator matched all 15 cells by prompt hash, concurrency,
+and serving profile. The publisher rebuild reduced median time to first
+visible token in 13 of 15 cells and increased aggregate output rate in
+13 of 15. The median cell changes were 1.39% lower first-token latency
+and 0.89% higher output rate. At concurrency two, context retrieval fell
+from 2.48 to 2.06 tok/s. Some prose and Korean responses emitted different
+numbers of tokens between arms.
+
+| Workload at concurrency four | Stock first visible token (s) | Rebuild first visible token (s) | Stock aggregate output (tok/s) | Rebuild aggregate output (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Prose | 1.393 | 1.138 | 12.88 | 13.33 |
+| Code | 1.193 | 1.185 | 14.04 | 14.06 |
+| Structured output | 1.509 | 1.315 | 12.16 | 12.28 |
+| Korean | 1.448 | 1.422 | 13.43 | 13.82 |
+| Context retrieval | 19.914 | 19.637 | 2.79 | 2.82 |
+
+The stock run recorded 2,598 swap-ins, 3,902 swap-outs, and zero
+OOM kills. By service readiness it had already recorded 2,574 of those
+swap-ins and all of the swap-outs. The paired run qualifies streaming
+performance and leaves the zero-swap gate open. The matched comparison
+SHA-256 is `a9671ecb30e63070e47f3a7ce9568f7b61ce262df70da4d82d2ddf4f4613ac87`.
 
 The incumbent Q4_K_M reproduced unusually high absolute perplexity in
 two 512-token chunks per language. These diagnostics used the same
