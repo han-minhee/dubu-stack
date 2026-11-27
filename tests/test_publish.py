@@ -165,6 +165,39 @@ class PublishTests(unittest.TestCase):
                 self.assertEqual(result["models"][0]["kv_bytes"], KV_BYTES)
                 self.assertEqual(result["models"][0]["files"], [self.lock])
 
+    def test_reuses_the_hash_but_inspects_every_tier(self):
+        inspect = halo_publish.inspect_model
+        with patch("checkpoint.hashlib.file_digest", wraps=hashlib.file_digest) as digest, \
+                patch.object(halo_publish, "inspect_model", wraps=inspect) as placement:
+            self.publish(online=False)
+        self.assertEqual(digest.call_count, 1)
+        self.assertEqual(placement.call_count, len(TIERS))
+
+    def test_changed_weight_cannot_reuse_a_previous_tier_hash(self):
+        inspect = halo_publish.inspect_model
+        raw = self.artifact.read_bytes()
+        modified = raw[:-1] + bytes([raw[-1] ^ 1])
+
+        def inspect_and_change(*args, **kwargs):
+            result = inspect(*args, **kwargs)
+            self.artifact.write_bytes(modified)
+            return result
+
+        with patch.object(halo_publish, "inspect_model", side_effect=inspect_and_change):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                self.publish()
+        self.assertFalse(self.output.exists())
+        self.hub.HfApi.assert_not_called()
+
+    def test_refuses_a_weight_changed_after_validation_before_creating_commit(self):
+        raw = self.artifact.read_bytes()
+        self.api.create_repo.side_effect = lambda *args, **kwargs: self.artifact.write_bytes(
+            raw[:-1] + bytes([raw[-1] ^ 1])
+        )
+        with self.assertRaisesRegex(ValueError, "file changed during catalog validation"):
+            self.publish()
+        self.api.create_commit.assert_not_called()
+
     def test_publishes_one_parent_guarded_commit_and_reads_back_every_manifest(self):
         self.assertEqual(self.publish(), REVISION)
         self.hub.HfApi.assert_called_once_with(token=TOKEN)

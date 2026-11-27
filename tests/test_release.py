@@ -225,7 +225,7 @@ else:
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "requires jq and Bash")
 class PromotionTest(unittest.TestCase):
-    def promote(self, scenario):
+    def promote(self, scenario, *, qualified=True):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for tool in ("gh", "cosign", "crane"):
@@ -233,7 +233,23 @@ class PromotionTest(unittest.TestCase):
                 path.write_text(MOCK)
                 path.chmod(0o700)
             receipt = root / "receipt.json"
-            receipt.write_text(json.dumps(passing_receipt()))
+            evidence = passing_receipt()
+            if qualified:
+                model = "gemma-4-31b"
+                digest = "d" * 64
+                evidence["catalog_manifest"] = {"sha256": digest, "nodes": 1, "generation_models": [model]}
+                evidence["sdk"].update(models=[model], legacy_completions_sse={
+                    model: {"done": True, "finish_reason": "stop",
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 2}},
+                })
+                evidence["catalog_matrix"] = {
+                    "sha256": "e" * 64, "manifest_sha256": digest,
+                    "models": {model: {"cells": 15, "requests": 105}},
+                    "host_deltas": [dict(pswpin=0, pswpout=0, oom_kill=0)],
+                    "native_placement": {model: {"sha256": "f" * 64, "placement": "pooled",
+                                                  "offloaded_layers": 61, "weight_mib": {"ROCm0": 17459.85}}},
+                }
+            receipt.write_text(json.dumps(evidence))
             state = root / "tag-created"
             env = {
                 **os.environ, "PATH": os.pathsep.join([str(root), os.environ["PATH"]]),
@@ -252,6 +268,12 @@ class PromotionTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(IMAGE, result.stdout)
                 self.assertEqual(wrote, created)
+
+    def test_never_promotes_without_a_full_native_catalog_matrix(self):
+        result, wrote = self.promote("missing", qualified=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("catalog_matrix evidence is required", result.stderr)
+        self.assertFalse(wrote)
 
     def test_never_updates_tag_on_mismatch_or_unverified_absence(self):
         for scenario, reason in (

@@ -8,14 +8,14 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 
 import bench_matrix
 from check_sdk import DEFAULT_EMBEDDING
 from compare_matrix import cell_values
-from verify_release import IDENTITIES, verify_catalog_manifest, verify_sdk
+from verify_release import IDENTITIES, native_devices, verify_catalog_manifest, verify_sdk
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
 
@@ -23,6 +23,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
 COUNTERS = ("pswpin", "pswpout", "oom_kill")
 ROLES = ("head", "worker")
 MODES = ("single", "tcp", "direct_one", "bond")
+MODEL_LOAD = re.compile(r"\bsrv\s+load_model: loading model '([^'\r\n]+)'")
+OFFLOAD = re.compile(r"\bload_tensors: offloaded (\d+)/(\d+) layers to GPU\b")
+DEVICE = re.compile(r"\bllama_prepare_model_devices: using device (\w+) ")
+WEIGHT_BUFFER = re.compile(
+    r"\bload_tensors:\s+(ROCm\d+|RPC\d+)(?:\[[^\r\n]+?\])? model buffer size\s*=\s*([\d.]+) MiB"
+)
+CPU_FALLBACK = re.compile(r"assigned to device CPU\b|fall(?:ing)?[ -]?back to (?:the )?CPU\b", re.IGNORECASE)
 
 
 def check(condition, message):
@@ -128,6 +135,38 @@ def catalog_matrix(raw, manifest, binding, release):
         result[model["id"]] = {"cells": len(rows), "requests": requests}
     return {"sha256": hashlib.sha256(raw).hexdigest(),
             "manifest_sha256": binding["sha256"], "models": result}
+
+
+def native_placement(raw, profile, nodes):
+    text = raw.decode(errors="replace")
+    model = profile["id"]
+    placement = profile.get("placement", "pooled")
+    devices = native_devices(nodes, placement)
+    basename = PurePosixPath(profile["files"][0]["path"]).name
+    artifact = f"/run/halo/models/chat/{model}/{basename}"
+    paths_and_output = MODEL_LOAD.split(text)[1:]
+    output = [body for path, body in zip(paths_and_output[::2], paths_and_output[1::2], strict=True)
+              if path == artifact]
+    check(output, f"{model}: native placement log must load the catalog artifact")
+    reports = []
+    for body in output:
+        layers = OFFLOAD.findall(body)
+        check(len(layers) == 1 and layers[0][0] == layers[0][1] and int(layers[0][0]) > 0,
+              f"{model}: native placement must offload every eligible layer")
+        check(not CPU_FALLBACK.search(body), f"{model}: native placement reports CPU fallback")
+        check(DEVICE.findall(body) == devices,
+              f"{model}: native placement must select {', '.join(devices)} in rank order")
+        buffers = WEIGHT_BUFFER.findall(body)
+        check(sorted(device for device, _ in buffers) == sorted(devices),
+              f"{model}: native placement needs a weight buffer on every selected device")
+        weight_mib = {device: float(size) for device, size in buffers}
+        check(all(math.isfinite(size) and size > 0 for size in weight_mib.values()),
+              f"{model}: native placement weight buffers must be positive")
+        reports.append((int(layers[0][0]), weight_mib))
+    layers, weights = reports[0]
+    check(all(report == reports[0] for report in reports), f"{model}: native placement changed between loads")
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "placement": placement,
+            "offloaded_layers": layers, "weight_mib": weights}
 
 
 def collect(descriptor):
@@ -243,8 +282,8 @@ def collect(descriptor):
     if "catalog_matrix" in source:
         check(generation_ids is not None, "catalog_matrix requires a catalog_manifest binding")
         matrix = source["catalog_matrix"]
-        check(isinstance(matrix, dict) and set(matrix) == {"evidence", "vmstat"},
-              "catalog_matrix requires evidence and ordered vmstat snapshots")
+        check(isinstance(matrix, dict) and set(matrix) - {"placement_logs"} == {"evidence", "vmstat"},
+              "catalog_matrix requires evidence and ordered vmstat snapshots, with optional placement_logs")
         with evidence_path(matrix["evidence"]).open("rb") as stream:
             raw = stream.read(8 * 1024 * 1024 + 1)
         check(len(raw) <= 8 * 1024 * 1024, "catalog_matrix exceeds 8 MiB")
@@ -258,6 +297,17 @@ def collect(descriptor):
         for files in snapshots:
             before, after = map(vmstat, pair(files, text=True))
             observed["host_deltas"].append({key: difference(before, after, key) for key in COUNTERS})
+        if "placement_logs" in matrix:
+            logs = matrix["placement_logs"]
+            check(isinstance(logs, dict) and set(logs) == set(generation_ids),
+                  "placement_logs must cover every selected generation model")
+            generation_profiles = {row["id"]: row for row in manifest["models"] if row["kind"] == "generation"}
+            observed["native_placement"] = {}
+            for model in generation_ids:
+                with evidence_path(logs[model]).open("rb") as stream:
+                    raw = stream.read(32 * 1024 * 1024 + 1)
+                check(len(raw) <= 32 * 1024 * 1024, "native placement log exceeds 32 MiB")
+                observed["native_placement"][model] = native_placement(raw, generation_profiles[model], binding["nodes"])
         receipt["catalog_matrix"] = observed
 
     verify_sdk(sdk, profiles, model, expected_generations=generation_ids)

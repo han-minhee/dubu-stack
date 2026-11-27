@@ -27,6 +27,13 @@ def object_at(parent, key):
     return value if isinstance(value, dict) else {}
 
 
+def native_devices(nodes, placement):
+    if placement not in ("head", "pooled"):
+        raise ValueError("native placement must be head or pooled")
+    peers = 0 if placement == "head" else nodes - 1
+    return ["ROCm0", *(f"RPC{rank}" for rank in range(peers))]
+
+
 def verify_catalog_manifest(binding):
     if not isinstance(binding, dict):
         raise ValueError("catalog_manifest must be a JSON object")
@@ -116,7 +123,7 @@ def verify_sdk(sdk, profiles, generation=None, *, expected_generations=None):
             raise ValueError("SDK evidence must show that unselected embedding IDs were rejected")
 
 
-def verify_catalog_matrix(matrix, binding, models):
+def verify_catalog_matrix(matrix, binding, models, *, require_native_placement=False):
     if not isinstance(matrix, dict) or models is None:
         raise ValueError("catalog_matrix requires a catalog_manifest binding")
     digest = matrix.get("sha256")
@@ -136,8 +143,24 @@ def verify_catalog_matrix(matrix, binding, models):
                 or any(type(value) is not int or value != 0 for value in row.values())):
             raise ValueError(f"catalog_matrix node {node} host-wide swap and OOM deltas must be zero")
 
+    if "native_placement" in matrix or require_native_placement:
+        placement = object_at(matrix, "native_placement")
+        if set(placement) != set(models):
+            raise ValueError("catalog_matrix native placement evidence is required for every selected model")
+        for model, row in placement.items():
+            if not isinstance(row, dict):
+                raise ValueError(f"{model}: invalid native placement evidence")
+            digest = row.get("sha256")
+            layers = row.get("offloaded_layers")
+            weights = object_at(row, "weight_mib")
+            devices = native_devices(binding["nodes"], row.get("placement"))
+            if (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                    or type(layers) is not int or layers <= 0 or set(weights) != set(devices)
+                    or any(not number(size) or size <= 0 for size in weights.values())):
+                raise ValueError(f"{model}: invalid native placement evidence")
 
-def verify(receipt, expected, *, require_catalog_matrix=False):
+
+def verify(receipt, expected, *, require_catalog_matrix=False, require_native_placement=False):
     if not isinstance(receipt, dict):
         raise ValueError("expected a JSON object")
     issues = []
@@ -181,8 +204,9 @@ def verify(receipt, expected, *, require_catalog_matrix=False):
         generation_ids = verify_catalog_manifest(receipt["catalog_manifest"]) if "catalog_manifest" in receipt else None
         verify_sdk(sdk, sdk.get("expected_embeddings", []), expected_generations=generation_ids)
         if "catalog_matrix" in receipt:
-            verify_catalog_matrix(receipt["catalog_matrix"], receipt.get("catalog_manifest"), generation_ids)
-        elif require_catalog_matrix:
+            verify_catalog_matrix(receipt["catalog_matrix"], receipt.get("catalog_manifest"), generation_ids,
+                                  require_native_placement=require_native_placement)
+        elif require_catalog_matrix or require_native_placement:
             raise ValueError("catalog_matrix evidence is required")
     except ValueError as exc:
         issues.append(str(exc))
@@ -218,13 +242,16 @@ def main():
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--require-catalog-matrix", action="store_true",
                         help="require a clean standard benchmark for every selected generation model")
+    parser.add_argument("--require-native-placement", action="store_true",
+                        help="require native placement logs for every model in the standard matrix")
     for key in IDENTITIES:
         parser.add_argument("--" + key.replace("_", "-"), required=True)
     args = parser.parse_args()
     try:
         receipt = json.loads(args.receipt.read_bytes())
         verify(receipt, {key: getattr(args, key) for key in IDENTITIES},
-               require_catalog_matrix=args.require_catalog_matrix)
+               require_catalog_matrix=args.require_catalog_matrix,
+               require_native_placement=args.require_native_placement)
     except (OSError, ValueError) as exc:
         print(f"verify_release: {exc}", file=sys.stderr)
         return 1
