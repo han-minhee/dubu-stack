@@ -54,6 +54,15 @@ two-node tier. The occupied pair had 166.70 GiB available for weights
 after reserves, embedding, and KV in the sampled window. Both models
 still need physical qualification of the publisher-derived weights.
 
+The native dry run of
+`catalog/minimax-m3-1-flash-gfx1151.types` assigned IQ3_XXS to all 171
+routed gate, up, and down tensors and Q8_0 to the main attention,
+embedding, and output tensors. It sized the stock inventory at
+169,879,365,120 bytes (158.21 GiB) without a tensor-format fallback.
+A fresh occupied-pair sample left 8.34 GiB of aggregate headroom after
+reserves and KV. The publisher conversion, full importance matrix,
+per-device placement, and quality checks are pending.
+
 The release evidence below includes earlier images and catalog revisions.
 
 ### Local OCI package for the active matrix

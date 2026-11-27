@@ -84,7 +84,8 @@ export HALO_QUANT_RULES_FILE="$PWD/catalog/$MODEL.types"
 bin/calibrate.sh "$REFERENCE" "$JOB/corpus.txt" "$TARGET_GIB" "$JOB/quant"
 ```
 
-Use the table's type, unset `HALO_QUANT_RULES_FILE` for Gemma and MiniMax, and set
+Use the table's type and unset `HALO_QUANT_RULES_FILE` for the default Gemma
+and MiniMax comparisons. Set
 `HALO_CALIBRATION_MODE=usb4` or `tcp` with the verified `RPC_PEERS` and
 `NODE_TENSOR_SPLIT` for a pooled run. Enable selective lookup-table loading
 with `HALO_CALIBRATION_LAZY_TABLE=1` when testing Flash Next and keep
@@ -226,6 +227,15 @@ expert rules in `catalog/inkling-2-mini-gfx1151.types`. It uses Q4_K for
 the gate and up projections and IQ4_NL for the 1,152-wide down
 projections. Use the same source, importance matrix, slots, and context
 in both trials.
+
+For MiniMax M3.1 Flash, the two-node comparison uses `--recipe Q3_K_M
+--rules-file catalog/minimax-m3-1-flash-gfx1151.types`. It keeps the
+main attention, token embeddings, and output in Q8_0 and assigns IQ3_XXS
+to the routed gate, up, and down weights. The quantizer preserves the input
+types of the routers and indexers. The pinned native dry run sized the
+stock tensor inventory at 158.21 GiB. Run a full importance matrix on
+the verified publisher reference before quantizing and test placement
+and quality before serving.
 
 Set `HALO_IMATRIX_SOURCE_JOB` to a previous tier job to run a different
 recipe with that job's completed importance matrix. Calibration verifies
