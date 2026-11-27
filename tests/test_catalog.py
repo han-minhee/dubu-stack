@@ -142,6 +142,62 @@ class CatalogTest(unittest.TestCase):
                     else:
                         self.assertEqual(args[args.index("--reasoning-budget") + 1], expected)
 
+    def test_prompt_cache_ram_is_generation_only_and_disable_only(self):
+        manifest = candidate()
+        generation, embedding = manifest["models"][:2]
+        self.assertNotIn("prompt_cache_ram_mib", validate(manifest, 1, allow_candidate=True)["models"][0])
+        for budget in (-1, 1, True, False, None, 0.0, "0"):
+            with self.subTest(budget=budget), self.assertRaisesRegex(ValueError, "prompt_cache_ram_mib"):
+                generation["prompt_cache_ram_mib"] = budget
+                validate(manifest, 1, allow_candidate=True)
+        generation["prompt_cache_ram_mib"] = 0
+        self.assertEqual(validate(manifest, 1, allow_candidate=True)["models"][0]["prompt_cache_ram_mib"], 0)
+        embedding["prompt_cache_ram_mib"] = 0
+        with self.assertRaisesRegex(ValueError, "prompt_cache_ram_mib"):
+            validate(manifest, 1, allow_candidate=True)
+
+    def test_gpu_wrapper_applies_prompt_cache_ram_only_to_locked_model(self):
+        wrapper = Path(entrypoint.__file__).with_name("gpu-wrapper.py")
+        profile = {**candidate()["models"][0], "peers": [], "split": [80]}
+        with tempfile.TemporaryDirectory() as directory:
+            locked = str((Path(directory) / "locked.gguf").resolve())
+            legacy = str((Path(directory) / "legacy.gguf").resolve())
+            profiles = {
+                locked: {**profile, "prompt_cache_ram_mib": 0},
+                legacy: {**profile, "id": "inkling-2-mini"},
+            }
+
+            def invoke(weight, *upstream):
+                argv = [str(wrapper), "-m", weight, "--ctx-size", "1024", *upstream]
+                with patch.object(sys, "argv", argv), patch.object(
+                    Path, "read_text", return_value=json.dumps(profiles),
+                ), patch("os.execv") as launch, patch.dict(os.environ, {"LLAMA_ARG_CACHE_RAM": "8192"}):
+                    runpy.run_path(str(wrapper))
+                    launch.assert_called_once()
+                    self.assertNotIn("LLAMA_ARG_CACHE_RAM", os.environ)
+                    return launch.call_args.args[1]
+
+            for weight in (locked, legacy, locked):
+                with self.subTest(weight=weight):
+                    args = invoke(weight)
+                    self.assertEqual(args.count("--cache-ram"), int(weight == locked))
+                    if weight == locked:
+                        index = args.index("--cache-ram")
+                        self.assertEqual(args[index + 1], "0")
+            args = invoke(legacy, "--cache-ram", "8192")
+            index = args.index("--cache-ram")
+            self.assertEqual(args[index + 1], "8192")
+            self.assertEqual(args.count("--cache-ram"), 1)
+
+            for flag in ("-cram", "-cram8192", "-cram=8192", "--cache-ram", "--cache-ram=8192",
+                         "--cache-ram8192", "--cache_ram", "--cache_ram=8192"):
+                with self.subTest(flag=flag), self.assertRaisesRegex(SystemExit, "upstream prompt cache RAM"):
+                    invoke(locked, flag)
+
+            profiles[locked]["prompt_cache_ram_mib"] = False
+            with self.assertRaisesRegex(SystemExit, "prompt_cache_ram_mib"):
+                invoke(locked)
+
     def test_selects_default_and_optional_embeddings(self):
         manifest = validate(candidate(), 1, allow_candidate=True)
         generation = manifest["models"][0]["id"]

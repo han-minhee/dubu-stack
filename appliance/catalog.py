@@ -208,6 +208,10 @@ def validate_model_lock(model):
         budget = model["reasoning_budget_tokens"]
         require(model.get("kind") == "generation" and type(budget) is int and 0 <= budget < model["context"],
                 "reasoning token budget must be a nonnegative integer below the generation context")
+    if "prompt_cache_ram_mib" in model:
+        budget = model["prompt_cache_ram_mib"]
+        require(model.get("kind") == "generation" and type(budget) is int and budget == 0,
+                "prompt_cache_ram_mib must be the integer 0 on a generation profile")
     require(model.get("cache") in ("f16", "q8_0"), "unsupported KV cache type")
     kv = model.get("kv_bytes")
     require(kv is None or positive(kv), "invalid model KV budget")
