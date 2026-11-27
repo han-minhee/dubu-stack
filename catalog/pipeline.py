@@ -4,6 +4,7 @@
 import argparse
 from contextlib import nullcontext
 from dataclasses import dataclass
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,13 @@ RECIPES = (
 TIER_GIB = {1: 110, 2: 220, 4: 440}
 F8_E4M3 = 43
 MINIMAX_DOWN_PROJECTION = re.compile(r"blk\.(\d+)\.ffn_down(?:_exps|_shexp)?\.weight")
+NATIVE_QUANT_SIZE = re.compile(
+    r"^llama_model_quantize_impl: quant size\s*=\s*(\d+\.\d{2}) MiB\s*\(\s*(\d+\.\d+) BPW\)", re.M,
+)
+NATIVE_LOOKUP_SIZE = re.compile(
+    rf"^\[\s*\d+/\d+\]\s+{re.escape(LAZY_TABLE)}\s+- .*?, size = (\d+\.\d{{2}}) MiB"
+    r"(?: -> (\d+\.\d{2}) MiB \([^)]+\))?[ \t]*$", re.M,
+)
 
 
 def inventory(first):
@@ -115,6 +123,36 @@ def estimate(tensors, recipe, lazy, *, fields=None):
     return {"estimated_resident_bytes": total - lazy_bytes, "estimated_bpw": total * 8 / max(1, elements)}
 
 
+def estimate_native(first, recipe, lazy, rules, allow_requantize):
+    command = ["llama-quantize.bin", "--dry-run"]
+    if len(reference_shards(first)) > 1:
+        command.append("--keep-split")
+    if allow_requantize:
+        command.append("--allow-requantize")
+    if rules is not None:
+        command += ["--tensor-type-file", str(rules)]
+    result = subprocess.run([*command, str(first), recipe.name], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", timeout=120, check=True)
+    sizes = NATIVE_QUANT_SIZE.findall(result.stdout)
+    require(len(sizes) == 1, "native quantizer did not report one payload size")
+    size, bpw = sizes[0]
+    # The pinned tool prints two decimal places. Round the total up and the
+    # lookup deduction down. Finalization still verifies the complete GGUFs.
+    mib = 1024 ** 2
+    precision = Decimal("0.01")
+    total = int((Decimal(size) + precision) * mib) + 1
+    lookup = 0
+    if lazy:
+        rows = NATIVE_LOOKUP_SIZE.findall(result.stdout)
+        require(len(rows) == 1, "native quantizer did not report one lazy lookup size")
+        original_size, output_size = rows[0]
+        lookup = int(max(0, Decimal(output_size or original_size) - precision) * mib)
+        require(0 < lookup < total, "invalid native lazy lookup size")
+    return {"estimated_resident_bytes": total - lookup, "estimated_bpw": float(bpw),
+            "size_source": "native-dry-run"}
+
+
 def tier_settings(nodes, generation_only, node_gib_list=None):
     template = json.loads((ROOT / "configs" / f"{nodes}-node.json").read_text(encoding="utf-8"))
     reserves = template["reserve_gib"]
@@ -127,8 +165,10 @@ def tier_settings(nodes, generation_only, node_gib_list=None):
 
 
 def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation_only, lazy,
-            recipe_name=None, target_gib=None, conversion_lock=None, node_gib_list=None):
+            recipe_name=None, target_gib=None, conversion_lock=None, node_gib_list=None,
+            native_dry_run=False, rules=None, allow_requantize=False):
     require(MODEL_ID.fullmatch(f"{model_id}-2node"), "invalid model ID")
+    require(not native_dry_run or recipe_name is not None, "native dry-run sizing requires a fixed recipe")
     require(node_gib_list is None or len(nodes) == 1, "a measured GTT list requires a single node tier")
     splits = {tier: tier_settings(tier, generation_only, node_gib_list)[2] for tier in nodes}
     if target_gib is not None:
@@ -159,7 +199,11 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
             raise
         return {**output, "status": "requires-kv-layout", "reason": str(exc), "variants": []}, fields, None
     estimates = []
-    if target_gib is None:
+    if native_dry_run:
+        require(allow_requantize or not output["requires_requantize"],
+                "native dry-run sizing of a quantized reference requires --allow-requantize")
+        estimates = [{"recipe": recipes[0].name, **estimate_native(first, recipes[0], lazy, rules, allow_requantize)}]
+    elif target_gib is None:
         estimates = [{"recipe": recipe.name, **estimate(tensors, recipe, lazy, fields=fields)} for recipe in recipes]
     variants = []
     for tier, split in splits.items():
@@ -264,6 +308,8 @@ def main():
                               help="select a specific recipe for a matched comparison")
     quantization.add_argument("--target-gib", type=int, help="solve for a maximum total artifact size in GiB")
     parser.add_argument("--rules-file", type=Path, help="native tensor rules for an explicit recipe or solver target")
+    parser.add_argument("--native-dry-run", action="store_true",
+                        help="size a fixed recipe with the native quantizer, including its tensor rules")
     parser.add_argument("--plan-only", action="store_true")
     args = parser.parse_args()
     try:
@@ -284,8 +330,11 @@ def main():
         plan, _, profile = prepare(first, args.model_id, nodes=nodes, context=args.context, slots=args.slots,
                                    cache=args.cache, layout=layout, generation_only=args.generation_only,
                                    lazy=args.lazy_table, recipe_name=args.recipe, target_gib=args.target_gib,
-                                   conversion_lock=lock, node_gib_list=node_gib_list)
+                                   conversion_lock=lock, node_gib_list=node_gib_list,
+                                   native_dry_run=args.native_dry_run, rules=rules,
+                                   allow_requantize=args.allow_requantize)
         if rules_sha256 is not None:
+            require(digest_file(rules) == rules_sha256, "tensor rules changed during planning")
             plan["rules_sha256"] = rules_sha256
         if conversion is not None:
             plan["conversion_receipt_sha256"] = conversion.sha256
@@ -325,7 +374,7 @@ def main():
         (root / "pipeline-receipt.json").write_text(receipt, encoding="utf-8")
         print(receipt, end="")
         return int(failed)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"optimize-model: {exc}\n")
 
 

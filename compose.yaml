@@ -58,7 +58,7 @@ services:
     network_mode: host
     environment:
       NODE_ROLE: worker
-      HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-usb4}
+      HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-local}
       RPC_LISTEN_IP: ${RPC_LISTEN_IP:-127.0.0.1}
       HALO_RPC_ALLOWED_PEER: ${HALO_RPC_ALLOWED_PEER:-127.0.0.1}
       RPC_PORT: ${RPC_PORT:-50052}
