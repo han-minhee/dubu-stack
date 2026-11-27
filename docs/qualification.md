@@ -886,6 +886,14 @@ to its starting value and the incumbent passed its authenticated check.
 The run failed the host-wide zero-swap gate. The result SHA-256 is
 `7680555d65276efad4d5053fbe53c6049e8842c9063bcd4a023ce763c29614c8`.
 
+A third cache-off run passed weight verification and 91 seconds of quiet
+admission. Its final cold check recorded 27.08 GB of free memory and no
+memory or I/O pressure. One host swap-in stopped the run during streaming
+before it recorded a completed measurement. The candidate was removed,
+GTT returned to its starting value, and the incumbent returned authenticated
+HTTP 200. The result SHA-256 is
+`01ba22682aabd692e0f4ae1041581cfe5ff950c0bcf4a1933b756d1fff2d1abc`.
+
 The stock Qwen 27B UD-Q4_K_M control passed 155 of 164 HumanEval tasks
 and all nine functional canaries on test host 5, with all 66 layers on ROCm.
 The run retained 137 results from a checksum-verified prefix and
@@ -1133,7 +1141,7 @@ recorded zero OOM kills and verified scope cleanup plus incumbent API
 health. These runs establish inference over both physical topologies.
 Both failed the zero-swap qualification gate.
 
-Halo now pins usb4-rdma `bcb6478`. Its benchmark CLI stops the duplex
+The usb4-rdma update `bcb6478` stops the benchmark CLI's duplex
 timer after both write loops complete. CRC verification and exact
 payload counting are still required. The physical duplex numbers
 above include the responder's CRC time. The new CLI passed 12 cells
@@ -1159,3 +1167,15 @@ verified that the scoped owners and listeners were gone and the
 incumbent API returned authenticated HTTP 200. The 12-cell bonded
 bandwidth report SHA-256 is
 `90473026047637505ad60783af4368e93252017abfeb301f014b1947b031d4a4`.
+
+Halo pins usb4-rdma `7812c9b`, which adds an opt-in shutdown handshake
+over a private supervisor descriptor. In the physical bond replay, both
+daemons acknowledged the stop before either was released. Both daemons
+and both supervisors exited zero. All 12 cells passed CRC and exact
+per-cable peer counter checks. At 16 MiB the bond measured 19.11 Gbit/s
+write, 16.85 Gbit/s read, and 11.49 Gbit/s aggregate duplex. The scope's
+processes and listeners cleared, the worker reservation was released,
+and the incumbent API returned authenticated HTTP 200. The bandwidth
+report SHA-256 is
+`e3c973d41853dfc9a023c7577719f7b7b2d851e55a629784ac32f87410a00350`.
+Pooled native inference with this transport revision remains pending.
