@@ -1,0 +1,183 @@
+"""The halo-llm command line interface."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+
+from . import hub, images, model, qualification
+from .common import ASSETS, object_digest, require, save_json
+
+
+def bounded(minimum, maximum):
+    def parse(value):
+        value = int(value)
+        if not minimum <= value <= maximum:
+            raise argparse.ArgumentTypeError(f"expected {minimum} through {maximum}")
+        return value
+    return parse
+
+
+def command(group, name, help_text, action):
+    parser = group.add_parser(name, help=help_text, description=help_text)
+    parser.set_defaults(action=action)
+    return parser
+
+
+def model_commands(parser):
+    group = parser.add_subparsers(required=True)
+    plan = command(group, "plan", "Estimate disk use and, with a reference, native tier fit.", model.plan)
+    build = command(group, "build", "Stage, convert, calibrate and validate a publisher checkpoint.", model.build)
+    for action in (plan, build):
+        action.add_argument("recipe", help="shipped recipe ID or recipe JSON file")
+        action.add_argument("--tier", type=int, choices=model.TIERS, action="append",
+                            help="select a tier, repeat for multiple tiers (default: all tiers in the recipe)")
+        action.add_argument("--kv-layout", type=Path, help="backend-measured KV profile for the recipe settings")
+    plan.add_argument("--reference", type=Path, help="first shard of a converted reference GGUF")
+    build.add_argument("work_dir", type=Path, help="dedicated writable job directory outside Git")
+    build.add_argument("--converter", type=Path, default=os.environ.get("HALO_CONVERTER"),
+                       required=not os.environ.get("HALO_CONVERTER"), help="clean pinned llama.cpp source checkout")
+    build.add_argument("--offline", action="store_true", help="verify already staged source without network downloads")
+    build.add_argument("--aria2", action="store_true", help="resume public checkpoint downloads with aria2c")
+    build.add_argument("--rate-limit", default="0", help="aria2 transfer cap, for example 12M")
+    build.add_argument("--scratch", type=Path, help="separate staging volume for aria2 partials")
+    build.add_argument("--corpus", type=Path, help="optional calibration corpus instead of the deterministic starter corpus")
+    build.add_argument("--calibration", choices=("partial", "tcp", "usb4"), default="partial")
+    build.add_argument("--gpu-layers", type=bounded(0, 999), default=25)
+    build.add_argument("--load-mode", choices=("mmap", "none"), default="mmap")
+    build.add_argument("--buffer-mib", type=bounded(1, 9999), default=1024)
+    build.add_argument("--rpc-peers")
+    build.add_argument("--tensor-split")
+    verify = command(group, "verify", "Rehash and validate completed candidate GGUFs.", verify_model)
+    verify.add_argument("work_dir", type=Path)
+
+
+def verify_model(args):
+    report = model.verify(args.work_dir.resolve())
+    return {**report, "build_sha256": object_digest(report)}
+
+
+def catalog_commands(parser):
+    group = parser.add_subparsers(required=True)
+    assemble = command(group, "assemble", "Assemble catalog profiles from staged model publication receipts.", hub.assemble)
+    assemble.add_argument("--publication", type=Path, action="append", required=True)
+    assemble.add_argument("--default", default="gemma-4-31b", help="default generation recipe ID")
+    assemble.add_argument("--output", type=Path, required=True)
+    assemble.add_argument("--token-file", type=Path, required=True)
+    download = command(group, "materialize", "Stage and verify a catalog's pinned files on one filesystem.", hub.materialize)
+    download.add_argument("catalog", type=Path, help="catalog directory containing configs/")
+    download.add_argument("--models", type=Path, required=True)
+    download.add_argument("--cache", type=Path, help="Hub cache on the same filesystem as --models")
+    download.add_argument("--token-file", type=Path, help="optional Hub token for private candidate repositories")
+    validate = command(group, "validate", "Check materialized catalogs and every model file.", hub.validate_catalog)
+    validate.add_argument("--configs", type=Path, default=ASSETS / "configs")
+    validate.add_argument("--models", type=Path, required=True)
+    validate.add_argument("--output", type=Path, required=True)
+
+
+def archive_args(parser):
+    parser.add_argument("--runtime", type=Path, required=True, help="serving OCI archive")
+    parser.add_argument("--tools", type=Path, required=True, help="toolbox OCI archive")
+
+
+def archives(args):
+    return {"runtime": args.runtime.resolve(strict=True), "tools": args.tools.resolve(strict=True)}
+
+
+def verified_report(args):
+    return qualification.qualify(args.descriptor, archives(args))
+
+
+def release_commands(parser):
+    group = parser.add_subparsers(required=True)
+    command(group, "matrix", "List every required release evidence cell.", lambda _: qualification.cells())
+    verify = command(group, "verify", "Check a complete physical release descriptor and both OCI archives.", verified_report)
+    verify.add_argument("descriptor", type=Path)
+    archive_args(verify)
+
+
+def publisher_commands(parser):
+    from . import release
+
+    group = parser.add_subparsers(required=True)
+    stage = command(group, "model", "Stage reviewed GGUF weights on Hugging Face and verify the revision.", hub.publish_model)
+    stage.add_argument("work_dir", type=Path)
+    stage.add_argument("--repo", required=True)
+    stage.add_argument("--version", required=True)
+    stage.add_argument("--source-commit", required=True)
+    stage.add_argument("--review", type=Path, required=True)
+    stage.add_argument("--license-file", type=Path, required=True)
+    stage.add_argument("--measurements", type=Path, required=True, help="reviewed model-card measurements in Markdown")
+    stage.add_argument("--token-file", type=Path, required=True)
+    catalog = command(group, "catalog", "Stage the final pinned catalog in its private Hugging Face repository.", hub.publish_catalog)
+    catalog.add_argument("catalog", type=Path)
+    catalog.add_argument("--version", required=True)
+    catalog.add_argument("--token-file", type=Path, required=True)
+    candidates = command(group, "candidates", "Sign and stage the exact OCI archives in private GHCR.", release.candidates)
+    archive_args(candidates)
+    candidates.add_argument("--source-commit", required=True)
+    candidates.add_argument("--key", type=Path, required=True)
+    images_parser = command(group, "images", "Promote verified image digests to the release GHCR packages.", release.images_release)
+    images_parser.add_argument("descriptor", type=Path)
+    archive_args(images_parser)
+    images_parser.add_argument("--key", type=Path, required=True)
+    images_parser.add_argument("--token-file", type=Path, required=True)
+    github = command(group, "github", "Publish a signed-tag GitHub release after anonymous readback checks.", release.github)
+    github.add_argument("descriptor", type=Path)
+    archive_args(github)
+    github.add_argument("--wheel", type=Path, required=True)
+    github.add_argument("--checkout", type=Path, default=Path.cwd())
+
+
+def image_commands(parser):
+    group = parser.add_subparsers(required=True)
+    build = command(group, "build", "Build, attest, and verify a Linux amd64 OCI archive.", images.build)
+    build.add_argument("--checkout", type=Path, default=Path.cwd())
+    build.add_argument("--target", choices=images.PACKAGES, default="runtime")
+    build.add_argument("--output", type=Path, required=True)
+    inspect = command(group, "verify", "Inspect archive digests, labels, SBOM, and provenance.",
+                      lambda args: images.inspect_archive(args.archive, args.source_commit, args.target))
+    inspect.add_argument("archive", type=Path)
+    inspect.add_argument("--source-commit", required=True)
+    inspect.add_argument("--target", choices=images.PACKAGES, default="runtime")
+
+
+def evidence_commands(parser):
+    group = parser.add_subparsers(required=True)
+    # Delegate all arguments through main so the legacy CLI stays the source of truth.
+    for name in ("bench_matrix", "bench_api", "check_sdk", "check_worker_recovery", "collect_qualification",
+                 "compare_matrix"):
+        sub = group.add_parser(name.replace("_", "-"), add_help=False)
+        sub.set_defaults(script=f"bin/{name}.py")
+
+
+def main(argv=None):
+    import sys
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(prog="halo-llm", description=__doc__)
+    parser.add_argument("--receipt-file", type=Path, help="save the JSON result atomically instead of printing it")
+    group = parser.add_subparsers(required=True)
+    model_commands(group.add_parser("model", help="plan, build, and verify model variants"))
+    catalog_commands(group.add_parser("catalog", help="assemble and validate serving catalogs"))
+    image_commands(group.add_parser("image", help="build and inspect separate OCI images"))
+    release_commands(group.add_parser("release", help="enumerate and qualify the hardware matrix"))
+    publisher_commands(group.add_parser("publish", help="stage and publish verified artifacts"))
+    evidence_commands(group.add_parser("evidence", help="run authenticated API, benchmark, and transport evidence tools"))
+    if len(argv) >= 2 and argv[0] == "evidence" and not argv[1].startswith("-"):
+        args = parser.parse_args(argv[:2])
+        return subprocess.run([sys.executable, str(ASSETS / args.script), *argv[2:]]).returncode
+    args = parser.parse_args(argv)
+    try:
+        if args.receipt_file:
+            require(args.receipt_file.parent.is_dir(), "create the receipt directory first")
+        result = args.action(args)
+        if args.receipt_file:
+            save_json(args.receipt_file, result)
+        else:
+            print(json.dumps(result, indent=2, allow_nan=False))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"halo-llm: {exc}\n")
+    return 0

@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "model": "qwen3-8-27b",
+  "baseline": "publisher-reference",
+  "redistribution": "review-required",
+  "reference_gib": 64,
+  "context": 4096,
+  "slots": 4,
+  "cache": "q8_0",
+  "reasoning": "off",
+  "requires_kv_layout": true,
+  "variants": {"1": {"target_gib": 18, "output_gib": 18, "rules": "qwen3-8-27b.types"}, "2": {"target_gib": 18, "output_gib": 18, "rules": "qwen3-8-27b.types"}, "4": {"target_gib": 18, "output_gib": 18, "rules": "qwen3-8-27b.types"}}
+}

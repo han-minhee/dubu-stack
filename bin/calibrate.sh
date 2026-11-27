@@ -226,9 +226,12 @@ else
 fi
 if [[ -n $shared_matrix && ! -e $shared_matrix && -f calibration-imatrix.reuse-key &&
       $(< calibration-imatrix.reuse-key) == "${key%% *}" ]]; then
-    mkdir -- "$shared_matrix"
-    cp --reflink=auto -- calibration.imatrix "$shared_matrix/calibration.imatrix"
-    cp -- calibration-imatrix.sha256 "$shared_matrix/calibration-imatrix.sha256"
+    cache_part=$(mktemp -d -- "$shared_dir/.matrix.XXXXXXXX")
+    trap 'rm -f -- "$cache_part/calibration.imatrix" "$cache_part/calibration-imatrix.sha256"; rmdir -- "$cache_part"' EXIT
+    cp --reflink=auto -- calibration.imatrix "$cache_part/calibration.imatrix"
+    cp -- calibration-imatrix.sha256 "$cache_part/calibration-imatrix.sha256"
+    mv -T -- "$cache_part" "$shared_matrix"
+    trap - EXIT
 fi
 if (( completed || calibration_only )); then
     exit 0

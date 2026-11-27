@@ -37,13 +37,14 @@ RUN git -C /src/lemonade apply /tmp/lemonade-startup.patch && \
     cp -a /build/resources /staging/opt/lemonade/ && \
     cp /src/lemonade/LICENSE /staging/usr/share/doc/halo-llm/lemonade.LICENSE
 
-FROM ${ROCM_BUILDER} AS build-backend
+FROM ${ROCM_BUILDER} AS backend-source
 ENV DEBIAN_FRONTEND=noninteractive
 COPY appliance/apt-update.sh /usr/local/bin/
 RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl git cmake ninja-build build-essential python3 binutils gpg libnuma1 libdrm-dev && rm -rf /var/lib/apt/lists/*
 COPY appliance/fetch-source.sh appliance/install-rocm.sh /usr/local/bin/
 RUN install-rocm.sh
 RUN fetch-source.sh https://github.com/ggml-org/llama.cpp.git 171527522610996f5f0acf12334e185156ca8f44 /src/llama
+FROM backend-source AS build-backend
 # Use the pinned compiler's bin and lib directories without its Debian tools.
 COPY --from=build-rust /usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin/ /opt/halo-rust/bin/
 COPY --from=build-rust /usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/lib/ /opt/halo-rust/lib/
@@ -70,7 +71,7 @@ RUN python3 /src/halo/patch-rpc.py /src/llama && \
 COPY appliance/stage-libraries.sh /src/halo/
 RUN /src/halo/stage-libraries.sh
 
-FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS runtime
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS runtime-base
 ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/run/halo/home XDG_RUNTIME_DIR=/run/halo/xdg \
     LLAMA_CACHE=/var/cache/halo/rpc PATH=/opt/halo/bin:$PATH
@@ -81,16 +82,43 @@ RUN apt-update.sh && apt-get install -y --no-install-recommends nginx-light libn
     install -d -o 10001 -g 10001 -m 0700 /run/halo /var/cache/halo
 COPY --from=build-daemon /staging/ /
 COPY --from=build-backend /staging/ /
-COPY appliance/entrypoint.py appliance/catalog.py appliance/router.py appliance/nginx.conf /opt/halo/
-COPY appliance/gpu-wrapper.py /opt/halo/bin/llama-server
-RUN chmod 0444 /opt/halo/entrypoint.py /opt/halo/catalog.py /opt/halo/router.py /opt/halo/nginx.conf && \
-    chmod 0555 /opt/halo/bin/llama-server && \
-    printf '/opt/halo/lib\n/opt/rocm/lib\n' > /etc/ld.so.conf.d/halo.conf && ldconfig && \
+RUN printf '/opt/halo/lib\n/opt/rocm/lib\n' > /etc/ld.so.conf.d/halo.conf && ldconfig && \
     for binary in /opt/lemonade/lemond /opt/halo/bin/*.bin /opt/halo/lib/*.so* /opt/rocm/lib/*.so*; do \
       if ! ldd "$binary" >/tmp/linkage 2>&1 || grep -qF 'not found' /tmp/linkage; then \
         printf 'Dynamic linkage failed for %s\n' "$binary"; cat /tmp/linkage; exit 1; \
       fi; \
     done && rm /tmp/linkage
+
+FROM runtime-base AS tools
+COPY --from=build-backend /staging-tools/ /
+COPY --from=backend-source --chown=10001:10001 /src/llama /opt/llama.cpp
+COPY pyproject.toml README.md LICENSE /src/halo/
+COPY halo_llm /src/halo/halo_llm
+COPY appliance/catalog.py /src/halo/appliance/catalog.py
+COPY benchmarks/strix-history/scripts/quality-gate.py /src/halo/benchmarks/strix-history/scripts/quality-gate.py
+COPY catalog /src/halo/catalog
+COPY recipes /src/halo/recipes
+COPY configs /src/halo/configs
+COPY bin /src/halo/bin
+ENV HALO_CONVERTER=/opt/llama.cpp PATH=/opt/halo/venv/bin:/opt/halo/bin:$PATH PYTHONDONTWRITEBYTECODE=1
+RUN apt-update.sh && apt-get install -y --no-install-recommends aria2 git python3-venv && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m venv /opt/halo/venv && \
+    pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0' && \
+    pip install --no-cache-dir '/src/halo[hub,qualification]' -r /opt/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt && \
+    rm -rf /src/halo && \
+    for binary in /opt/halo/bin/llama-bench.bin /opt/halo/bin/llama-imatrix.bin /opt/halo/bin/llama-quantize.bin; do \
+      if ! ldd "$binary" >/tmp/linkage || grep -qF 'not found' /tmp/linkage; then cat /tmp/linkage; exit 1; fi; \
+    done && rm /tmp/linkage
+WORKDIR /work
+USER 10001:10001
+ENTRYPOINT ["halo-llm"]
+
+FROM runtime-base AS runtime
+COPY appliance/entrypoint.py appliance/catalog.py appliance/router.py appliance/nginx.conf /opt/halo/
+COPY appliance/gpu-wrapper.py /opt/halo/bin/llama-server
+RUN chmod 0444 /opt/halo/entrypoint.py /opt/halo/catalog.py /opt/halo/router.py /opt/halo/nginx.conf && \
+    chmod 0555 /opt/halo/bin/llama-server
 USER 10001:10001
 EXPOSE 8000
 ENTRYPOINT ["python3", "/opt/halo/entrypoint.py"]
