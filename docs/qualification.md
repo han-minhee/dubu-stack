@@ -1439,3 +1439,40 @@ and after the hash. The copy kept its inode when promoted. An isolated
 test host 6 loopback check also verified the owned SSH forward's removal, the
 incumbent's authenticated response, and zero host swap or OOM through
 cleanup.
+
+### Direct verification on a physical USB4 link
+
+The `d3b66a1` replay used one direct USB4 cable and an independent
+head cache. The packaged appliance promoted the exact 639,150,592-byte
+embedding partial to its final name with the same inode. The role
+observer recorded the paired rename event during platform startup.
+
+All five Gemma streams finished with native GPU residency and the 81:87
+split. At concurrency one the first visible token arrived in 0.642 s
+and decoding reached 10.46 tok/s. At concurrency four the median first
+visible token arrived in 1.248 s and aggregate output reached 32.31 tok/s.
+Both USB4 daemons acknowledged coordinated shutdown and exited zero.
+Linux role teardown and the Windows forward both verified closure. The
+incumbent returned authenticated HTTP 200 after cleanup.
+
+The replay failed the zero-swap gate. test host 6 recorded 18 swap-ins and
+88 swap-outs. test host 5 recorded no swap activity. Both hosts recorded zero
+OOM kills. The complete host timeline captured the page-outs during
+model load, with the largest bursts coinciding with activity in the
+shared Docker service. The measurement remains a physical diagnostic.
+
+### Prompt-cache configuration and current USB4 pin
+
+The `e846ad3` appliance built and verified on both GPU hosts at OCI index
+`sha256:d91c32597070032750d23ca5f277aa1c890bb61a3a5a886c6ce91bcf6d5b9cf6`.
+Its nonroot device-free check verified that a locked generation profile
+produced one native `--cache-ram 0` option. It rejected invalid catalog
+values and conflicting launch options. It also verified the default
+generation and embedding settings and repeated the direct partial-file
+tests. The Qwen solver's live Lemonade gateway qualification remains open.
+
+Halo tracks USB4 `464c6cf` for ConfigFS endpoint and character-device
+paths in startup errors. The change covers readiness, busy polling,
+and io_uring startup. Twelve Linux CLI tests and a build check with the
+default features disabled passed on Rust 1.100. The coordinated-stop
+and physical measurements above used `7812c9b`.
