@@ -1548,5 +1548,25 @@ test host 5 recorded zero host swap or OOM events through cleanup and
 restored its original GTT availability. test host 6 returned authenticated
 HTTP 200 with the same production roster. The matrix report SHA-256 is
 `a3a89d9c110d1c46faad36370c44f9dfd72f10368dbe781975c9ff2d06668857`.
-The earlier native matrix used a 192-token cap. Physical paired
-inference on the current image and signed GHCR release remain open.
+The earlier native matrix used a 192-token cap.
+
+### Paired Gemma inference on the current image
+
+The `dc556ea` appliance with USB4 `464c6cf` completed five authenticated
+Gemma streams over cable 0 with test host 6 as head and test host 5 as worker.
+The 81:87 split used native GTT on both roles. At concurrency one
+the first visible token arrived in 0.554 seconds and decoding reached
+10.68 tok/s. At concurrency four the median first visible token arrived
+in 1.276 seconds and aggregate output reached 32.13 tok/s.
+
+Peer byte counts matched in both directions. The head promoted the
+639,150,592-byte embedding partial to its final name with the same inode.
+Both daemons acknowledged the stop before release and exited zero.
+Linux and Windows cleanup passed, and the test host 6 API returned
+authenticated HTTP 200 with the same roster.
+
+The run missed the zero-swap gate after nine test host 6 swap-ins. Both
+hosts recorded zero swap-outs and zero OOM kills, and test host 5 recorded
+zero swap-ins. The terminal report SHA-256 is
+`22963087d1ff6a1dd0f826f1146d43ca2a88075e6f759ace7dc9d349015268bc`.
+Strict paired qualification and the signed GHCR release remain open.
