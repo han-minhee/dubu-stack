@@ -10,11 +10,18 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
-from catalog import SHA256, SHARD, require  # noqa: E402
+from catalog import LAZY_TABLE, SHA256, SHARD, require  # noqa: E402
 from checkpoint import LOCK, publisher_source  # noqa: E402
 
 
 GGUF_CHECKSUM = re.compile(r"([a-f0-9]{64})  ([A-Za-z0-9_.-]+\.gguf)")
+GEOMETRY_CONVERTER = "171527522610996f5f0acf12334e185156ca8f44"
+GEOMETRY_PUBLISHERS = {
+    "minimax-m3-1-flash": ("MiniMaxAI/MiniMax-M3.1-Flash", "ce7f4df87d2e05262f5775f373dac4772f134041"),
+    "qwen3-8-flash-next": ("Qwen/Qwen3.8-Flash-Next", "812d96e10a0dd82b69d749e68693698cf6c36daa"),
+}
+MINIMAX_EXPERT = re.compile(r"blk\.\d+\.ffn_(?:gate|down|up)_exps\.(?:weight|scale|input_scale)")
+F32, BF16, NVFP4 = 0, 30, 40
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,67 @@ def verify_publisher(publisher, model, lock):
     source, files = publisher_source(model, lock)
     expected = {**source, "files": files, "bytes": sum(item["bytes"] for item in files)}
     require(publisher == expected, "conversion publisher receipt differs from the locked checkpoint")
+
+
+def _validate_minimax_geometry(fields, tensors):
+    expected = {
+        f"blk.{layer}.ffn_{projection}_exps": dimensions
+        for layer in range(3, 60)
+        for projection, dimensions in (
+            ("gate", [6144, 3072, 128]), ("down", [3072, 6144, 128]), ("up", [6144, 3072, 128]),
+        )
+    }
+    weights = set()
+    require(fields.get("general.architecture") == "minimax-m3", "publisher MiniMax reference must be minimax-m3")
+    for name, (shape, kind) in tensors.items():
+        if MINIMAX_EXPERT.fullmatch(name) is None:
+            continue
+        stem, suffix = name.rsplit(".", 1)
+        require(stem in expected, f"unexpected MiniMax expert tensor {name}")
+        if suffix == "weight":
+            require((shape, kind) == (expected[stem], NVFP4), f"invalid MiniMax NVFP4 expert geometry for {name}")
+            weights.add(stem)
+        else:
+            require((shape, kind) == ([128], F32), f"invalid MiniMax F32 expert scale geometry for {name}")
+    require(weights == expected.keys(), f"missing MiniMax expert weights: {', '.join(sorted(expected.keys() - weights))}")
+    # The pinned writer omits all-identity scale vectors. Header inspection
+    # can validate their geometry when present, but cannot prove omission.
+
+
+def _validate_flash_geometry(fields, tensors):
+    rows = 320_001_536
+    width = 160
+    require(fields.get("general.architecture") == "qwen4exp", "publisher Flash Next reference must be qwen4exp")
+    require(tensors.get(LAZY_TABLE) == ([width, rows], BF16) and "per_layer_token_embd.scale" not in tensors,
+            "invalid Flash Next BF16 lookup geometry")
+    layer_ids = fields.get("qwen4exp.ple.layers")
+    require(layer_ids == [1] and type(layer_ids[0]) is int, "invalid Flash Next PLE layers")
+    for key, expected in (
+        ("embedding_length_per_layer_input", width), ("ple.ngram_size", 3),
+        ("ple.heads_per_ngram", 8), ("ple.conv_kernel", 4),
+    ):
+        value = fields.get(f"qwen4exp.{key}")
+        require(type(value) is int and value == expected, f"invalid Flash Next PLE metadata {key}")
+    arrays = {}
+    for key, size in (("layer_multipliers", 3), ("head_offsets", 16), ("head_vocab_sizes", 16)):
+        value = fields.get(f"qwen4exp.ple.{key}")
+        require(isinstance(value, list) and len(value) == size and all(type(n) is int and n >= 0 for n in value),
+                f"invalid Flash Next PLE metadata {key}")
+        arrays[key] = value
+    require(all(size > 0 and offset + size <= rows
+                for offset, size in zip(arrays["head_offsets"], arrays["head_vocab_sizes"])),
+            "Flash Next PLE bucket extends beyond the lookup table")
+
+
+def validate_reference_geometry(model, lock, fields, tensors):
+    """Check an inventoried publisher reference for the exact supported conversion pins."""
+    if model not in GEOMETRY_PUBLISHERS or lock["converter_revision"] != GEOMETRY_CONVERTER:
+        return
+    source = lock["models"][model]
+    if (source["repo"], source["revision"]) != GEOMETRY_PUBLISHERS[model]:
+        return
+    validator = _validate_minimax_geometry if model == "minimax-m3-1-flash" else _validate_flash_geometry
+    validator(fields, tensors)
 
 
 def make_receipt(publisher, checksums, lock):

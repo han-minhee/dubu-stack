@@ -1,4 +1,6 @@
 from pathlib import Path
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 import subprocess
@@ -12,7 +14,7 @@ from test_catalog import tensor_file
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
 import pipeline
 from checkpoint import LOCK, publisher_source
-from reference_receipt import load_receipt, make_receipt
+from reference_receipt import load_receipt, make_receipt, validate_reference_geometry
 
 
 class PipelineTest(unittest.TestCase):
@@ -174,6 +176,80 @@ class PipelineTest(unittest.TestCase):
             checksums.write_text(lines[0], encoding="ascii")
             with self.assertRaisesRegex(ValueError, "complete canonical shard set"):
                 make_receipt(publisher, checksums, lock)
+
+    def test_locked_minimax_reference_requires_exact_packed_expert_geometry(self):
+        lock = json.loads(LOCK.read_text(encoding="utf-8"))
+        model = "minimax-m3-1-flash"
+        fields = {"general.architecture": "minimax-m3"}
+        tensors = {
+            f"blk.{layer}.ffn_{projection}_exps.weight": (shape, 40)
+            for layer in range(3, 60)
+            for projection, shape in (
+                ("gate", [6144, 3072, 128]), ("down", [3072, 6144, 128]), ("up", [6144, 3072, 128]),
+            )
+        }
+        tensors["blk.3.ffn_gate_exps.scale"] = ([128], 0)
+        validate_reference_geometry(model, lock, fields, tensors)
+        wrong_block = dict(tensors)
+        wrong_block["blk.60.ffn_gate_exps.weight"] = wrong_block.pop("blk.59.ffn_gate_exps.weight")
+        with self.assertRaisesRegex(ValueError, "unexpected MiniMax expert tensor"):
+            validate_reference_geometry(model, lock, fields, wrong_block)
+        with self.assertRaisesRegex(ValueError, "invalid MiniMax NVFP4 expert geometry"):
+            validate_reference_geometry(model, lock, fields, {
+                **tensors, "blk.3.ffn_down_exps.weight": ([6144, 3072, 128], 40),
+            })
+        with self.assertRaisesRegex(ValueError, "invalid MiniMax F32 expert scale geometry"):
+            validate_reference_geometry(model, lock, fields, {
+                **tensors, "blk.3.ffn_gate_exps.input_scale": ([127], 0),
+            })
+
+    def test_locked_flash_reference_requires_bf16_lookup_and_reachable_buckets(self):
+        lock = json.loads(LOCK.read_text(encoding="utf-8"))
+        model = "qwen3-8-flash-next"
+        lookup = {"per_layer_token_embd.weight": ([160, 320_001_536], 30)}
+        bucket_size = 20_000_096
+        fields = {
+            "general.architecture": "qwen4exp", "qwen4exp.embedding_length_per_layer_input": 160,
+            "qwen4exp.ple.layers": [1], "qwen4exp.ple.ngram_size": 3, "qwen4exp.ple.heads_per_ngram": 8,
+            "qwen4exp.ple.conv_kernel": 4, "qwen4exp.ple.layer_multipliers": [32, 64, 128],
+            "qwen4exp.ple.head_offsets": [i * bucket_size for i in range(16)],
+            "qwen4exp.ple.head_vocab_sizes": [bucket_size] * 16,
+        }
+        validate_reference_geometry(model, lock, fields, lookup)
+        with self.assertRaisesRegex(ValueError, "invalid Flash Next BF16 lookup geometry"):
+            validate_reference_geometry(model, lock, fields, {"per_layer_token_embd.weight": ([160, 320_001_536], 1)})
+        with self.assertRaisesRegex(ValueError, "invalid Flash Next PLE layers"):
+            validate_reference_geometry(model, lock, {**fields, "qwen4exp.ple.layers": [2]}, lookup)
+        with self.assertRaisesRegex(ValueError, "PLE metadata head_offsets"):
+            validate_reference_geometry(model, lock, {**fields, "qwen4exp.ple.head_offsets": [0] * 15}, lookup)
+        with self.assertRaisesRegex(ValueError, "bucket extends beyond"):
+            validate_reference_geometry(model, lock, {
+                **fields, "qwen4exp.ple.head_vocab_sizes": [bucket_size + 1] * 16,
+            }, lookup)
+
+    def test_pipeline_checks_exact_geometry_only_for_receipt_bound_references(self):
+        lock = json.loads(LOCK.read_text(encoding="utf-8"))
+        model = "minimax-m3-1-flash"
+        source, files = publisher_source(model, lock)
+        publisher = {**source, "files": files, "bytes": sum(item["bytes"] for item in files)}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            reference = root / "reference.gguf"
+            reference.write_bytes(tensor_file())
+            checksums = root / "reference.sha256"
+            checksums.write_text(f"{pipeline.digest_file(reference)}  {reference.name}\n", encoding="ascii")
+            receipt = root / "conversion-receipt.json"
+            receipt.write_text(json.dumps(make_receipt(publisher, checksums, lock)), encoding="utf-8")
+            command = ["pipeline.py", str(reference), str(root / "candidate"),
+                       "--model-id", model, "--nodes", "1", "--plan-only"]
+            with patch.object(sys, "argv", command), redirect_stdout(io.StringIO()) as output:
+                self.assertIsNone(pipeline.main())
+                self.assertEqual(json.loads(output.getvalue())["model_id"], model)
+            with patch.object(sys, "argv", command + ["--conversion-receipt", str(receipt)]):
+                with self.assertRaises(SystemExit) as failed, redirect_stderr(io.StringIO()) as error:
+                    pipeline.main()
+            self.assertEqual(failed.exception.code, 1)
+            self.assertIn("publisher MiniMax reference must be minimax-m3", error.getvalue())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "calibration runs on Linux")
     def test_conversion_digest_is_checked_before_native_calibration(self):

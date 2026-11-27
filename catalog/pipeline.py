@@ -19,7 +19,7 @@ from catalog import (  # noqa: E402
     aligned, digest_file, inspect_model, kv_bytes, require, resident_model_bytes, row_size, validate,
 )
 from generate_calibration import records  # noqa: E402
-from reference_receipt import LOCK, load_receipt, reference_shards  # noqa: E402
+from reference_receipt import LOCK, load_receipt, reference_shards, validate_reference_geometry  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -127,7 +127,7 @@ def tier_settings(nodes, generation_only):
 
 
 def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation_only, lazy,
-            recipe_name=None, target_gib=None):
+            recipe_name=None, target_gib=None, conversion_lock=None):
     require(MODEL_ID.fullmatch(f"{model_id}-2node"), "invalid model ID")
     if target_gib is not None:
         require(recipe_name is None and type(target_gib) is int and 1 <= target_gib <= max(TIER_GIB.values()),
@@ -135,6 +135,8 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
     recipes = [recipe for recipe in RECIPES if recipe_name in (None, recipe.name)]
     require(recipes, "unknown quantization recipe")
     fields, tensors, input_bytes = inventory(first)
+    if conversion_lock is not None:
+        validate_reference_geometry(model_id, conversion_lock, fields, tensors)
     arch = fields["general.architecture"]
     require(not lazy or arch in LAZY_ARCHITECTURES and LAZY_TABLE in tensors,
             "lazy lookup requires a supported architecture and a lookup tensor")
@@ -268,13 +270,14 @@ def main():
         rules_sha256 = digest_file(rules) if rules else None
         layout = json.loads(args.kv_layout.read_text(encoding="utf-8")) if args.kv_layout else None
         first, root = args.reference.resolve(), args.work_dir.resolve()
-        conversion = None
+        conversion = lock = None
         if args.conversion_receipt is not None:
             lock = json.loads(LOCK.read_text(encoding="utf-8"))
             conversion = load_receipt(args.conversion_receipt.resolve(strict=True), first, args.model_id, lock)
         plan, _, profile = prepare(first, args.model_id, nodes=nodes, context=args.context, slots=args.slots,
                                    cache=args.cache, layout=layout, generation_only=args.generation_only,
-                                   lazy=args.lazy_table, recipe_name=args.recipe, target_gib=args.target_gib)
+                                   lazy=args.lazy_table, recipe_name=args.recipe, target_gib=args.target_gib,
+                                   conversion_lock=lock)
         if rules_sha256 is not None:
             plan["rules_sha256"] = rules_sha256
         if conversion is not None:
