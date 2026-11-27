@@ -93,6 +93,34 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(target.read_bytes(), raw)
             self.assertEqual(list(root.iterdir()), [target])
 
+    def test_same_volume_download_preserves_a_shard_published_during_transfer(self):
+        raw = b"verified weights"
+        item = {"path": "model.safetensors", "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        model = {"repo": "publisher/checkpoint", "revision": "a" * 40}
+        for published in (raw, b"other checkpoint"):
+            with self.subTest(published=published), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = root / item["path"]
+                partial = root / ".halo-downloads" / item["path"]
+                installed = {}
+
+                def finish_transfer(_command, **_kwargs):
+                    partial.write_bytes(raw)
+                    target.write_bytes(published)
+                    installed["identity"] = checkpoint.stat_identity(target.stat())
+
+                with patch.object(checkpoint.subprocess, "run", side_effect=finish_transfer):
+                    if published == raw:
+                        receipt = checkpoint.download_aria2(model, item, root, "1M")
+                        self.assertEqual(receipt["stat"], installed["identity"])
+                        self.assertFalse(partial.exists())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                            checkpoint.download_aria2(model, item, root, "1M")
+                        self.assertEqual(partial.read_bytes(), raw)
+                self.assertEqual(checkpoint.stat_identity(target.stat()), installed["identity"])
+                self.assertEqual(target.read_bytes(), published)
+
 
 if __name__ == "__main__":
     unittest.main()
