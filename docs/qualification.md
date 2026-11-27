@@ -63,6 +63,15 @@ A fresh occupied-pair sample left 8.34 GiB of aggregate headroom after
 reserves and KV. The publisher conversion, full importance matrix,
 per-device placement, and quality checks are pending.
 
+On test host 6, the pinned HIP backend passed two routed IQ3_XXS `MUL_MAT_ID`
+correctness cases on the Radeon 8060S (`gfx1151`). Both matched the
+upstream CPU reference at width 512, inner dimension 256, four expert
+matrices, and two selected experts, with one and 32 token rows.
+The test container recorded zero swap and OOM, and the host recorded
+one swap-in page and zero swap-outs or OOMs. GTT returned to its prior
+value and the production API stayed healthy. This verifies the two
+kernel cases before the publisher-derived MiniMax model is available.
+
 The release evidence below includes earlier images and catalog revisions.
 
 ### Local OCI package for the active matrix
