@@ -1374,3 +1374,25 @@ The exact extracted Flash calibration toolchain resolved the imatrix
 and HIP plugin libraries inside its own ROCm closure on GPU01. Its
 imatrix executable enumerated the Radeon 8060S as ROCm0, and KFD
 reported gfx1151 for the selected render node. No model was loaded.
+
+### Physical replay after quiet admission
+
+Both hosts recorded zero swap and OOM events during a 35.14-second
+overlapping observation before the `7212e0e` replay. Their counters
+were still unchanged when the owned fabric started.
+
+The replay completed five authenticated Gemma streams at 192 tokens
+each with Q8_0 KV and the 81:87 split. Concurrency one reached the
+first visible token in 0.540 s and decoded at 10.69 tok/s. At
+concurrency four the median first token was 1.252 s and aggregate
+output was 32.44 tok/s. Both hosts reported native GTT residency.
+Peer byte counts matched and both daemons acknowledged the stop
+before release and exited zero.
+
+The replay failed qualification. test host 6 recorded eight swap-ins and
+test host 5 recorded three swap-outs, with zero OOM kills. Both Linux
+owners verified cleanup. The initial Windows listener snapshot
+failed the cleanup check. A later check confirmed that the exact
+forwarding port, owning SSH processes, and Linux scopes had cleared.
+The incumbent returned authenticated HTTP 200 with its three
+original model IDs.
