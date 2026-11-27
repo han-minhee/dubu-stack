@@ -12,9 +12,9 @@ from .common import ASSETS, IN_WHEEL, identity, object_digest, read_json, requir
 from .images import COMMIT, version
 
 if IN_WHEEL:
-    from ._assets.appliance.catalog import validate
+    from ._assets.appliance.catalog import validate, verify_tier_roster
 else:
-    from appliance.catalog import validate
+    from appliance.catalog import validate, verify_tier_roster
 
 MODEL_REPO = re.compile(r"han-minhee/(?:halo-[a-z0-9][a-z0-9-]*-gguf|[A-Za-z0-9][A-Za-z0-9_.-]*-halo)")
 CATALOG_REPO = "han-minhee/halo-catalog"
@@ -55,7 +55,7 @@ def confirm(api, repo, revision, files, *, private):
     for name, expected in files.items():
         item = entries.get(name)
         require(item is not None and item.size == expected["bytes"], f"missing or changed Hub file: {name}")
-        if name.endswith(".gguf"):
+        if name.endswith((".gguf", ".gguf_file")):
             if item.lfs is not None:
                 require(item.lfs.sha256 == expected["sha256"], f"Hub GGUF checksum mismatch: {name}")
             else:
@@ -68,8 +68,13 @@ def confirm(api, repo, revision, files, *, private):
         require(actual == files[name], f"Hub file readback mismatch: {name}")
 
 
-def resumable_upload(api, repo, stage, paths, release_version):
-    api.create_repo(repo, repo_type="model", private=True, exist_ok=True)
+def resumable_upload(api, repo, stage, paths, release_version, *, expected_catalog_parent=None):
+    if expected_catalog_parent is None:
+        api.create_repo(repo, repo_type="model", private=True, exist_ok=True)
+    else:
+        require(repo == CATALOG_REPO and COMMIT.fullmatch(expected_catalog_parent) and
+                set(paths) == {TEMPLATE.format(tier=tier) for tier in model.TIERS},
+                "an expected catalog parent applies only to the three tier manifests")
     before = api.model_info(repo, files_metadata=True)
     payload = {name: identity(stage / name) for name in paths}
     tags = api.list_repo_refs(repo, repo_type="model").tags
@@ -77,11 +82,19 @@ def resumable_upload(api, repo, stage, paths, release_version):
     if pinned is not None:
         confirm(api, repo, pinned, payload, private=before.private)
         return pinned
+    require(before.private, "stage new Hub files in a private repository before the launch")
     entries = {entry.rfilename: entry for entry in before.siblings}
     existing = {name: facts for name, facts in payload.items() if name in entries}
-    if existing:
+    if expected_catalog_parent is not None:
+        require(before.sha == expected_catalog_parent, f"catalog parent changed to {before.sha}")
+        unchanged = {}
+        for name, path in downloads(api, repo, before.sha, existing).items():
+            verify_tier_roster(path, read_json(stage / name), name)
+            if identity(path.resolve()) == existing[name]:
+                unchanged[name] = existing[name]
+        existing = unchanged
+    elif existing:
         confirm(api, repo, before.sha, existing, private=before.private)
-    require(before.private, "stage new Hub files in a private repository before the launch")
     if len(existing) == len(payload):
         revision = before.sha
     else:
@@ -259,7 +272,8 @@ def materialize(args):
         if target.exists():
             require(identity(target) == expected, f"materialized file differs from its lock: {target}")
             continue
-        downloaded = Path(hf_hub_download(item["repo"], item["path"], revision=item["revision"],
+        remote_path = item.get("source_path", item["path"])
+        downloaded = Path(hf_hub_download(item["repo"], remote_path, revision=item["revision"],
                                           token=api.token if api else False, cache_dir=cache)).resolve()
         require(identity(downloaded) == expected, f"downloaded file differs from its lock: {item['path']}")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -276,6 +290,7 @@ def validate_catalog(args):
 
 def publish_catalog(args):
     release_version = version(args.version)
+    expected_parent = getattr(args, "expected_parent", None)
     with tempfile.TemporaryDirectory(prefix="halo-catalog-") as directory:
         stage = Path(directory)
         paths = []
@@ -288,11 +303,13 @@ def publish_catalog(args):
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
             paths.append(relative)
-        (stage / "README.md").write_text("# Halo LLM catalog\n\n"
-                                        "Pinned model and embedding manifests for the Halo LLM serving image.\n",
-                                        encoding="utf-8", newline="\n")
-        paths.append("README.md")
+        if expected_parent is None:
+            (stage / "README.md").write_text("# Halo LLM catalog\n\n"
+                                            "Pinned model and embedding manifests for the Halo LLM serving image.\n",
+                                            encoding="utf-8", newline="\n")
+            paths.append("README.md")
         api = api_for(args.token_file)
-        revision = resumable_upload(api, CATALOG_REPO, stage, paths, release_version)
+        revision = resumable_upload(api, CATALOG_REPO, stage, paths, release_version,
+                                    expected_catalog_parent=expected_parent)
         return {"schema": 1, "version": release_version, "repo": CATALOG_REPO, "revision": revision,
                 "files": {name: identity(stage / name) for name in paths}}

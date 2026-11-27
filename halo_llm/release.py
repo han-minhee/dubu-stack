@@ -50,7 +50,8 @@ def verify_hub_artifacts(api, report, descriptor, *, public=False):
                 key = item["repo"], item["revision"]
                 weights = weight_sets.setdefault(key, {})
                 locks = {field: item[field] for field in ("bytes", "sha256")}
-                require(weights.setdefault(item["path"], locks) == locks, "catalog has conflicting weight locks")
+                remote_path = item.get("source_path", item["path"])
+                require(weights.setdefault(remote_path, locks) == locks, "catalog has conflicting weight locks")
     for (repo, rev), weights in weight_sets.items():
         confirm(repo, rev, weights)
     return [{"repo": repo, "revision": commit} for repo, commit in sorted(weight_sets)]

@@ -124,6 +124,11 @@ locks must point to dedicated `han-minhee` Hub repositories.
 The files in `$WORK/catalog/configs` are the exact private draft to deploy
 for final qualification. Their serving status permits the normal startup
 path. The release verifier is the promotion gate.
+When updating an existing catalog, start with all three tier manifests at its
+exact current commit. Incorporate the assembled profiles while retaining the
+existing model IDs in each tier. Use `--expected-parent "$CATALOG_PARENT"` when
+publishing that draft. This pins the new commit to the catalog parent and keeps
+the catalog README. For an initial catalog, omit `--expected-parent`.
 
 ~~~sh
 halo-llm catalog assemble --publication "$WORK/gemma-hub.json" \
@@ -135,7 +140,7 @@ halo-llm catalog materialize "$WORK/catalog" --models "$WORK/materialized" \
 halo-llm catalog validate --configs "$WORK/catalog/configs" --models "$WORK/materialized" \
   --output "$WORK/validated-configs"
 halo-llm --receipt-file "$WORK/catalog-receipt.json" publish catalog "$WORK/catalog" \
-  --version "$VERSION" --token-file "$HF_TOKEN_FILE"
+  --version "$VERSION" --expected-parent "$CATALOG_PARENT" --token-file "$HF_TOKEN_FILE"
 CATALOG_REVISION=$(jq -r .revision "$WORK/catalog-receipt.json")
 ~~~
 

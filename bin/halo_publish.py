@@ -8,7 +8,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "appliance"), str(ROOT / "catalog")]
-from catalog import GIB, MODEL_ID, REVISION, SHARD, inspect_model, require, resident_model_bytes, validate  # noqa: E402
+from catalog import (GIB, MODEL_ID, REVISION, SHARD, inspect_model, require, resident_model_bytes, validate,
+                     verify_tier_roster)  # noqa: E402
 from checkpoint import stat_identity, verify_file  # noqa: E402
 
 
@@ -203,14 +204,7 @@ def verify_catalog_parent(repo, before, manifests, token):
         if name not in existing:
             continue
         path = hf_hub_download(repo, name, revision=before.sha, token=token)
-        with Path(path).open("rb") as stream:
-            raw = stream.read(1_048_577)
-        require(0 < len(raw) <= 1_048_576, f"{name}: invalid published tier size")
-        current = validate(json.loads(raw), proposed["nodes"], allow_candidate=True)
-        selected = {model["id"] for model in proposed["models"]}
-        removed = {model["id"] for model in current["models"]} - selected
-        require(not removed, f"{name}: update would remove published models: {', '.join(sorted(removed))}; "
-                "use --configs with the manifests from the pinned catalog parent")
+        verify_tier_roster(Path(path), proposed, name)
 
 
 def manifest_bytes(manifests):
