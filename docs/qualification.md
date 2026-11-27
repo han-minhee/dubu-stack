@@ -85,6 +85,22 @@ Q8_0 and a 98,112-byte Q4_K_M file. Both passed GGUF header and tensor
 inspection. This verifies the constrained CPU writer used for the
 calibration handoff. Full-size writeback remains pending.
 
+test host 29 built and sealed the current USB4 appliance from `9ee5c5efca57`.
+The 307,614,720-byte Linux amd64 OCI archive pins usb4-rdma `436acdb`
+and uses the digest-pinned Rust 1.100 toolchain. A second verifier
+checked the archive and both attestations against the runtime manifest.
+
+- OCI index `sha256:5bd3beba2b77126b6659fdddb9195ebe16073e54f4457b9f1ee0e60151452217`
+- Linux amd64 runtime manifest `sha256:c4c9e6142dfa8198e40818f4ec9eb66e0f6737bb78843b39051cb9a062a5c106`
+- Archive SHA-256 `5cf6463c934ab44a7b3004fed92f067cd8357b25bd97f187864ec0afd758af15`
+
+The local runtime passed linkage and restricted HTTP and HTTPS smoke
+tests in both embedding modes. The smoke tests exercised authentication,
+route isolation, headers, and unbuffered SSE. test host 6 imported the original
+OCI archive and verified the index, runtime manifest, config, and ordered
+filesystem layers while the existing API container stayed online. The
+signed GHCR release and the two-node inference replay remain open.
+
 ## Prior release gates
 
 | Gate | Status |
