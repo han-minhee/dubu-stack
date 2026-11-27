@@ -275,6 +275,7 @@ class CatalogTest(unittest.TestCase):
                 request_mock = Mock(return_value=b'{"status":"success"}')
                 gateway_mock = Mock()
                 verify = "direct" if count == 2 else "buffered"
+                from contextlib import nullcontext
                 with patch.dict(os.environ, {"NODE_GIB_LIST": "117,112", "HALO_OPTIONAL_EMBEDDINGS": opt_in,
                                              "HALO_CACHE_VERIFY_MODE": verify}), \
                      patch.multiple(entrypoint, RUN=root, CACHE=root, stage=stage_mock,
@@ -282,6 +283,7 @@ class CatalogTest(unittest.TestCase):
                                     read_peers=Mock(return_value=[peer]), lemond_request=request_mock,
                                     configure_gateway=gateway_mock, terminate=Mock()), \
                      patch.object(entrypoint.subprocess, "Popen", return_value=Mock(poll=lambda: 0)), \
+                     (patch.object(Path, "symlink_to", Mock()) if os.name == "nt" else nullcontext()), \
                      patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "supervised head process exited"):
                     entrypoint.head(117, "usb4")
                 self.assertEqual([model["id"] for model in stage_mock.call_args.args[0]["models"]], selected)
@@ -502,6 +504,7 @@ class CatalogDownloadTest(unittest.TestCase):
             self.check_complete(self.fetch(verify_mode="direct"))
         remote.assert_called_once_with(self.repo, self.revision, self.path, self.token, offset=self.offset)
 
+    @unittest.skipIf(os.name == "nt", "requires POSIX replacement of an open file")
     def test_direct_verification_keeps_replaced_partial_out_of_blob_cache(self):
         self.partial.write_bytes(self.data)
 
@@ -552,7 +555,10 @@ class CatalogDownloadTest(unittest.TestCase):
         self.assertEqual(remote.call_args.kwargs["offset"], self.offset)
 
     def test_download_keeps_the_cache_lock_held(self):
-        import fcntl
+        try:
+            import fcntl
+        except ImportError:
+            self.skipTest("requires POSIX nonblocking flock")
 
         if not hasattr(fcntl, "LOCK_NB"):
             self.skipTest("requires POSIX nonblocking flock")

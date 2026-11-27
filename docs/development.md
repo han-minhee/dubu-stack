@@ -44,7 +44,10 @@ physical cabling and native inference.
 
 ## Private releases
 
-The workflow tests changes on PRs and builds from main. Its explicit candidate
+With GitHub Actions disabled, run the exact-image checks in the
+[operator release runbook](release.md).
+
+If enabled, the workflow tests changes on PRs and builds from main. Its explicit candidate
 dispatch publishes a private OCI index with a BuildKit SBOM and provenance,
 and signs it with the private release key from the protected
 `private-candidate` environment. Configure `HALO_COSIGN_PRIVATE_KEY`,

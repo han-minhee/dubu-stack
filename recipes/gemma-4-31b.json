@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "model": "gemma-4-31b",
+  "baseline": "locked-control",
+  "redistribution": "review-required",
+  "reference_gib": 64,
+  "context": 4096,
+  "slots": 4,
+  "cache": "q8_0",
+  "reasoning": "off",
+  "variants": {"1": {"quant": "Q4_K_S", "output_gib": 22}, "2": {"quant": "Q4_K_S", "output_gib": 22}, "4": {"quant": "Q4_K_S", "output_gib": 22}}
+}

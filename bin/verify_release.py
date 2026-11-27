@@ -8,7 +8,10 @@ from pathlib import Path
 import re
 import sys
 
-from check_sdk import DEFAULT_EMBEDDING, EMBEDDING_DIMENSIONS, SSE_ROUTES, UNKNOWN_EMBEDDING
+if __package__:
+    from .check_sdk import DEFAULT_EMBEDDING, EMBEDDING_DIMENSIONS, SSE_ROUTES, UNKNOWN_EMBEDDING
+else:
+    from check_sdk import DEFAULT_EMBEDDING, EMBEDDING_DIMENSIONS, SSE_ROUTES, UNKNOWN_EMBEDDING
 
 
 IDENTITIES = {

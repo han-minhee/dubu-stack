@@ -72,7 +72,7 @@ profile.
    `python3 catalog/generate_calibration.py CORPUS.txt`. The generation
    weights and converter pins are in `catalog/calibration-lock.json`.
 3. Run `bin/calibrate.sh INPUT.gguf CORPUS.txt TARGET_GIB WORK_DIR` with the
-   image's tool binaries on PATH in a task-owned job. Use
+   tools image's binaries on PATH in a task-owned job. Use
    `HALO_CALIBRATION_MODE=usb4` and the verified RPC endpoints and split for
    pooled calibration. The default uses 25 GPU layers and NVMe mmap. The
    script preserves the imatrix, solver state, and checksums.

@@ -7,8 +7,12 @@ cp -L /build/bin/libggml-hip.so "$inspection/hip.so"
 /opt/rocm/llvm/bin/llvm-objdump --offloading "$inspection/hip.so" > "$inspection/architecture.txt"
 grep -qm1 -F gfx1151 "$inspection/architecture.txt"
 install -d "$base/opt/halo/bin" "$base/opt/halo/lib" "$base/opt/rocm/lib" "$base/usr/share/doc/halo-llm"
-for binary in llama-server ggml-rpc-server llama-bench llama-imatrix llama-quantize; do
+for binary in llama-server ggml-rpc-server; do
     install "/build/bin/$binary" "$base/opt/halo/bin/$binary.bin"
+done
+install -d /staging-tools/opt/halo/bin
+for binary in llama-bench llama-imatrix llama-quantize; do
+    install "/build/bin/$binary" "/staging-tools/opt/halo/bin/$binary.bin"
 done
 cp -L /opt/usb4/lib/libusb4_rpc.so "$base/opt/halo/lib/"
 mapfile -t llama_libraries < <(find /build/bin -maxdepth 1 -regextype posix-extended \

@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "halo-llm"
+version = "0.1.0"
+description = "Build, qualify, and release GGUF profiles for the Halo ROCm appliance"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+
+[project.optional-dependencies]
+hub = ["huggingface-hub==0.36.2"]
+qualification = ["anthropic", "openai"]
+
+[project.scripts]
+halo-llm = "halo_llm.cli:main"
+
+[project.urls]
+Repository = "https://github.com/han-minhee/halo-llm"
+
+[tool.setuptools]
+packages = ["halo_llm", "halo_llm._assets"]
+package-dir = {"halo_llm._assets" = "."}
+include-package-data = false
+
+[tool.setuptools.package-data]
+"halo_llm._assets" = [
+    "appliance/catalog.py",
+    "benchmarks/strix-history/scripts/quality-gate.py",
+    "bin/calibrate.sh",
+    "bin/bench_api.py",
+    "bin/bench_matrix.py",
+    "bin/check_sdk.py",
+    "bin/check_worker_recovery.py",
+    "bin/collect_qualification.py",
+    "bin/compare_matrix.py",
+    "bin/halo_publish.py",
+    "bin/verify_oci_archive.py",
+    "bin/verify_release.py",
+    "catalog/checkpoint.py",
+    "catalog/convert_spooled.py",
+    "catalog/generate_calibration.py",
+    "catalog/pipeline.py",
+    "catalog/reference_receipt.py",
+    "catalog/*-lock.json",
+    "catalog/*.types",
+    "configs/*-node.json",
+    "recipes/*.json",
+]

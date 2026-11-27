@@ -18,7 +18,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener, install_opener
 
-import bench_api
+if __package__:
+    from . import bench_api
+else:
+    import bench_api
 
 PROBE_PROMPT = "In one short sentence, explain what a thermometer measures."
 PROMPTS = {

@@ -12,10 +12,16 @@ from pathlib import Path, PurePosixPath
 import re
 import sys
 
-import bench_matrix
-from check_sdk import DEFAULT_EMBEDDING
-from compare_matrix import cell_values
-from verify_release import IDENTITIES, native_devices, verify_catalog_manifest, verify_sdk
+if __package__:
+    from . import bench_matrix
+    from .check_sdk import DEFAULT_EMBEDDING
+    from .compare_matrix import cell_values
+    from .verify_release import IDENTITIES, native_devices, verify_catalog_manifest, verify_sdk
+else:
+    import bench_matrix
+    from check_sdk import DEFAULT_EMBEDDING
+    from compare_matrix import cell_values
+    from verify_release import IDENTITIES, native_devices, verify_catalog_manifest, verify_sdk
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
 
