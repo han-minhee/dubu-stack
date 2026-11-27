@@ -26,13 +26,24 @@ export KFD_GID="$(stat -c %g /dev/kfd)"
 export RENDER_GID="$(stat -c %g /dev/dri/renderD128)"
 export HEAD_CACHE_DIR="$HOME/.local/share/halo-llm/head-cache"
 export HALO_SECRETS_DIR="$HOME/.config/halo-llm/secrets"
-export HF_REVISION=e03d75c7aa88821c73772f1fb52651e4ed8e143f
+export HF_REPO=han-minhee/halo-catalog
+export HF_REVISION="$CATALOG_COMMIT"
 sudo install -d -o 10001 -g 10001 -m 0700 "$HEAD_CACHE_DIR" "$HALO_SECRETS_DIR"
 ~~~
 
+Set `CATALOG_COMMIT` to the full commit printed by the
+[catalog publisher](catalog.md#validate-and-publish). For an earlier deployment,
+reuse its exact repository and commit together.
+
+For the current private candidate, set
+`CATALOG_COMMIT=69170ea9c8abb0f5f08019c83f240b67cadf7102` before running the
+commands above and export `HALO_ALLOW_CANDIDATE=1`. The pinned manifests are
+available for [1, 2, and 4 nodes](https://huggingface.co/han-minhee/halo-catalog/tree/69170ea9c8abb0f5f08019c83f240b67cadf7102/configs).
+
 Store a 32–256 character URL-safe random key in `api_key`, the server certificate
-in `tls.crt`, and the private key in `tls.key`. For a private Hugging Face catalog,
-put a read token in `hf_token` and set
+in `tls.crt`, and the private key in `tls.key`. For private Hub artifacts,
+put a token with read access to the catalog and each private model repo in
+`hf_token` and set
 `HF_TOKEN_FILE_IN_CONTAINER=/run/secrets/hf_token`. Set ownership to the
 container runtime UID, mode 0600 for secret files and 0700 for the directory.
 Use `API_BIND_IP` to select the existing private host address where clients
@@ -46,7 +57,8 @@ bin/halo-compose.sh -p halo-llm logs --tail 100 head
 
 For an isolated candidate run, set `HALO_ALLOW_CANDIDATE=1` and mount a candidate
 manifest into the secrets directory. Set `HALO_MANIFEST_FILE` to that in-container
-path. `HALO_OFFLINE=1` requires a populated cache with blobs named by SHA-256
+path. Download the manifest from the selected `HF_REPO` and `HF_REVISION` before
+starting an offline head. `HALO_OFFLINE=1` requires a populated cache with blobs named by SHA-256
 under `HEAD_CACHE_DIR/models`. The head checks the files before serving.
 For an existing cache on a Linux filesystem with direct read support, set
 `HALO_CACHE_VERIFY_MODE=direct` to check each cached blob's full SHA-256 with
@@ -73,12 +85,14 @@ The default without either variable is the catalog's default generation ID.
 
 To compare the published Gemma rebuild and Qwen solver on a separate test
 head, apply the single-node setup above with dedicated candidate cache
-and secrets directories and a private catalog read token. Fetch the
+and secrets directories and a token that can read the catalog and both
+[Gemma](https://huggingface.co/han-minhee/Gemma-4-31B-IT-halo) and
+[Qwen](https://huggingface.co/han-minhee/Qwen3.8-27B-halo) model repos. Fetch the
 immutable candidate catalog by leaving the local manifest path empty.
 
 ~~~sh
-export HF_REPO=han-minhee/halo-models
-export HF_REVISION=6a448524dc9ee5c90e917194be069652cfe958c8
+export HF_REPO=han-minhee/halo-catalog
+export HF_REVISION=69170ea9c8abb0f5f08019c83f240b67cadf7102
 export HALO_MANIFEST_FILE= HALO_OFFLINE=0 HALO_ALLOW_CANDIDATE=1
 export HALO_OPTIONAL_EMBEDDINGS=
 export HALO_GENERATION_MODEL=gemma-4-31b
