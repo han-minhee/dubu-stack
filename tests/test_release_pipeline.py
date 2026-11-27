@@ -122,6 +122,24 @@ class BuildTest(unittest.TestCase):
                 model.verify(root)
 
 
+class CatalogOwnershipTest(unittest.TestCase):
+    def test_release_refuses_stock_weight_locks_before_hub_access(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            configs = root / "configs"
+            configs.mkdir()
+            for tier in model.TIERS:
+                relative = hub.TEMPLATE.format(tier=tier)
+                manifest = json.loads((hub.ASSETS / relative).read_text(encoding="utf-8"))
+                manifest["status"] = "qualified"
+                save_json(root / relative, manifest)
+            args = Namespace(catalog=root, version="v0.1.0", token_file=None)
+            with patch("halo_llm.hub.api_for") as api:
+                with self.assertRaisesRegex(ValueError, "dedicated han-minhee model repository"):
+                    hub.publish_catalog(args)
+                api.assert_not_called()
+
+
 class QualificationTest(unittest.TestCase):
     def test_oci_requires_source_labels_and_matching_attestations(self):
         with tempfile.TemporaryDirectory() as workspace:

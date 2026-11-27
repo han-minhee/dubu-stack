@@ -21,6 +21,13 @@ CATALOG_REPO = "han-minhee/halo-catalog"
 TEMPLATE = "configs/{tier}-node.json"
 
 
+def require_owned_weights(profiles):
+    for profile in profiles:
+        for item in profile["files"]:
+            require(MODEL_REPO.fullmatch(item.get("repo", "")),
+                    f"{profile['id']}: use a pinned weight in a dedicated han-minhee model repository")
+
+
 def api_for(token_file):
     from huggingface_hub import HfApi
 
@@ -188,6 +195,14 @@ def assemble(args):
             "supply each model publication once")
     require(len({(record["version"], record["source_commit"]) for record in records}) == 1,
             "model receipts must share the release version and source commit")
+    embeddings_by_tier = {}
+    for tier in model.TIERS:
+        relative = TEMPLATE.format(tier=tier)
+        source = validate(read_json(args.embedding_catalog / relative), tier, allow_candidate=True)
+        embeddings = [profile for profile in source["models"] if profile["kind"] == "embedding"]
+        require(embeddings, f"{tier}-node: embedding catalog contains no embedding profiles")
+        require_owned_weights(embeddings)
+        embeddings_by_tier[tier] = embeddings
     api = api_for(args.token_file)
     for record in records:
         require(record["schema"] == 1 and MODEL_REPO.fullmatch(record["repo"]) and
@@ -211,9 +226,9 @@ def assemble(args):
     for tier in model.TIERS:
         relative = TEMPLATE.format(tier=tier)
         manifest = read_json(ASSETS / relative)
-        embeddings = [entry for entry in manifest["models"] if entry["kind"] == "embedding"]
         profiles = [record["profiles"][str(tier)] for record in records if str(tier) in record["profiles"]]
-        manifest.update(status="qualified", models=[*profiles, *embeddings], default_generation=f"{args.default}-{tier}node")
+        manifest.update(status="qualified", models=[*profiles, *embeddings_by_tier[tier]],
+                        default_generation=f"{args.default}-{tier}node")
         manifests[relative] = validate(manifest, tier)
     for relative, manifest in manifests.items():
         target = output / relative
@@ -268,8 +283,7 @@ def publish_catalog(args):
             relative = TEMPLATE.format(tier=tier)
             source = args.catalog / relative
             manifest = validate(read_json(source), tier)
-            require(all("repo" in item for profile in manifest["models"] for item in profile["files"]),
-                    "public catalog commits can reference pinned upstream files only")
+            require_owned_weights(manifest["models"])
             destination = stage / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)

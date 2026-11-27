@@ -115,8 +115,10 @@ For files approved for redistribution, prepare a model card in `README.md`
 with the pinned upstream checkpoint, changes, and tested settings. Include
 the publisher's `LICENSE` and any required `NOTICE`. Pass one
 `--model-repo` and one `--model-docs` for every model with local weights in
-the selected manifests. Upstream models already pinned in the manifests
-continue to resolve from their original repositories.
+the selected manifests. A published catalog accepts pinned weight repositories
+and upload destinations under the catalog owner's account. Record third-party
+checkpoints and licenses in the model cards for provenance. Local validation
+can still use upstream weights for comparisons.
 
 ~~~sh
 CATALOG_COMMIT=$(
@@ -135,7 +137,8 @@ CATALOG_COMMIT=$(
 When extending a published catalog, set `CATALOG_PARENT` to its exact
 commit and put its three tier manifests in `PINNED_CONFIG_DIR`. Keep the
 published IDs in each tier and pass the variants you want to add or
-replace. A fresh catalog can start from the checkout's `configs`.
+replace. Use the checkout's `configs` as starting templates and replace any
+third-party weight locks before publishing.
 
 The publisher verifies size, SHA-256, GGUF structure and shard order, KV
 geometry, and tier memory budgets. It stages the model repositories
