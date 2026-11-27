@@ -72,6 +72,11 @@ one swap-in page and zero swap-outs or OOMs. GTT returned to its prior
 value and the production API stayed healthy. This verifies the two
 kernel cases before the publisher-derived MiniMax model is available.
 
+The pinned MiniMax publisher tokenizer counted 115,704 tokens in the
+calibration corpus, enough for 225 complete 512-token chunks. This is the
+planning count. Native calibration requires a fresh count from the sealed
+converted GGUF and the complete publisher checkpoint.
+
 Flash Next's read-only staging fixture packed a 32 MiB sample of publisher
 BF16 bytes into a 26,099,712-byte SquashFS image. test host 5 separately verified
 both shards of a synthetic image, 128 random mmap reads, write rejection,
@@ -1180,4 +1185,23 @@ processes and listeners cleared, the worker reservation was released,
 and the incumbent API returned authenticated HTTP 200. The bandwidth
 report SHA-256 is
 `e3c973d41853dfc9a023c7577719f7b7b2d851e55a629784ac32f87410a00350`.
-Pooled native inference with this transport revision remains pending.
+
+The appliance-side control bridge also exercised the exact `7812c9b`
+daemon in Linux software emulation. Both daemons acknowledged before
+release and exited zero with one or two links. Closing the supervisor's
+control descriptors after both acknowledgments caused both daemons to
+exit 1 with a control-closed error.
+
+The local ROCm appliance built from `0d169594c136` produced OCI index
+`sha256:7e01ce4d534f89fd1b8e37b649656850a5ce4ee50e40d68c86472620ba2f64bc`.
+The archive SHA-256 is
+`d11915535521834f33ad96803a299a17c7604fe4672d4f95f71aa1980bd7140a`.
+It verified with SPDX and SLSA attestations and was imported by exact
+index on test host 5 and gpu02. The device-free build passed the linkage
+check and the non-root HTTP and HTTPS authentication, API routing, and
+unbuffered SSE tests with embeddings enabled and disabled. It embedded
+zero UI assets. The build host recorded 13 swap-ins, zero swap-outs,
+and zero OOM kills.
+
+The exact-image control mount fixture, pooled native inference, and
+signed GHCR publication remain pending.
