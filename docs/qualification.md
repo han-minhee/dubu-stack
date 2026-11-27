@@ -72,6 +72,14 @@ one swap-in page and zero swap-outs or OOMs. GTT returned to its prior
 value and the production API stayed healthy. This verifies the two
 kernel cases before the publisher-derived MiniMax model is available.
 
+Flash Next's read-only staging fixture packed a 32 MiB sample of publisher
+BF16 bytes into a 26,099,712-byte SquashFS image. test host 5 separately verified
+both shards of a synthetic image, 128 random mmap reads, write rejection,
+and that the mount was removed. On test host 29, the pinned native tools produced
+identical importance matrices and matching Q8_0 tensor hashes from a
+synthetic GGUF and its mounted copy. Full-checkpoint capacity, calibration
+performance, and ROCm placement remain pending.
+
 The release evidence below includes earlier images and catalog revisions.
 
 ### Local OCI package for the active matrix
@@ -117,7 +125,7 @@ Q8_0 and a 98,112-byte Q4_K_M file. Both passed GGUF header and tensor
 inspection. This verifies the constrained CPU writer used for the
 calibration handoff. Full-size writeback remains pending.
 
-test host 29 built and sealed the current USB4 appliance from `9ee5c5efca57`.
+test host 29 built and sealed a USB4 appliance from `9ee5c5efca57`.
 The 307,614,720-byte Linux amd64 OCI archive pins usb4-rdma `436acdb`
 and uses the digest-pinned Rust 1.100 toolchain. A second verifier
 checked the archive and both attestations against the runtime manifest.
@@ -132,6 +140,21 @@ route isolation, headers, and unbuffered SSE. test host 6 imported the original
 OCI archive and verified the index, runtime manifest, config, and ordered
 filesystem layers while the existing API container stayed online. The
 signed GHCR release and the two-node inference replay remain open.
+
+test host 5 exported the 307,617,280-byte Linux amd64 archive from `ff0ee5717419`.
+The image pins `usb4-rdma` at `bcb6478` and passed dynamic linkage checks.
+Its device-free smoke passed HTTP and HTTPS authentication, route isolation,
+headers, and unbuffered SSE with embeddings enabled and disabled. The
+original build wrapper exited 1 after recording 50 host swap-ins, zero
+swap-outs, and zero OOM kills. That run failed its zero-swap gate.
+
+Windows and test host 29 independently verified the archive. test host 29 retained a
+checksum-verified copy with the original smoke and host-counter evidence.
+Both attestations bind to the Linux amd64 runtime manifest.
+
+- OCI index `sha256:88c058b5e5a4fb8547f3e30e84b2156db242c8ec4221dfd5edd6282415cc9aaf`
+- Linux amd64 runtime manifest `sha256:faefa858b0bb1a390838da5d1ddd2aed2003b4184cdc59d48943e8cd53f17052`
+- Archive SHA-256 `b02d9c0a84d3e28a2494a216dc3ded57a4af3778574132f48f7850555039cee0`
 
 ## Prior release gates
 
