@@ -69,26 +69,33 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
             for choice in choices:
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
-            content = any(delta.get("content") for delta in deltas)
+            content = [text for delta in deltas if isinstance(text := delta.get("content"), str)]
+            visible = any(text.strip() for text in content)
             reasoning = any(delta.get("reasoning_content") or delta.get("reasoning") for delta in deltas)
-            if content or reasoning:
+            if any(content) or reasoning:
                 last_generated = time.monotonic() - start
                 if first_generated is None:
                     first_generated = last_generated
-                if content and first_content is None:
+                if visible and first_content is None:
                     first_content = last_generated
-            if event.get("usage"):
-                usage = event["usage"]
+            event_usage = event.get("usage")
+            if isinstance(event_usage, dict) and event_usage:
+                usage = event_usage
     if not complete:
         raise IncompleteStream("stream ended without [DONE]", usage, finish_reason)
     if first_content is None:
         raise IncompleteStream("completed stream had no visible output", usage, finish_reason)
+    if not isinstance(finish_reason, str) or not finish_reason.strip():
+        raise IncompleteStream("completed stream had no finish reason", usage, finish_reason)
+    prompt_tokens = usage.get("prompt_tokens")
     tokens = usage.get("completion_tokens")
+    if type(prompt_tokens) is not int or prompt_tokens <= 0 or type(tokens) is not int or tokens <= 0:
+        raise IncompleteStream("completed stream had no positive token usage", usage, finish_reason)
     decode = last_generated - first_generated
     return {"ttft_seconds": first_content, "elapsed_seconds": time.monotonic() - start,
             "first_generated_token_seconds": first_generated,
-            "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": tokens,
-            "decode_tokens_per_second": (tokens - 1) / decode if type(tokens) is int and tokens > 1 and decode else None,
+            "prompt_tokens": prompt_tokens, "completion_tokens": tokens, "finish_reason": finish_reason,
+            "decode_tokens_per_second": (tokens - 1) / decode if tokens > 1 and decode else None,
             "activation_retries": attempts}
 
 
@@ -142,6 +149,9 @@ def main():
             return measure(base, key, args.model, request_id, *options)
         except HTTPError as error:
             return {"request_id": request_id, "failure": f"HTTP {error.code}"}
+        except IncompleteStream as error:
+            return {"request_id": request_id, "failure": str(error),
+                    "completion_tokens": error.completion_tokens, "finish_reason": error.finish_reason}
         except (URLError, OSError, RuntimeError, ValueError) as error:
             return {"request_id": request_id, "failure": type(error).__name__}
         finally:

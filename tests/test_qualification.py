@@ -468,15 +468,37 @@ class BenchmarkTest(unittest.TestCase):
 
     def test_visible_ttft_excludes_reasoning_and_decode_includes_it(self):
         stream = io.BytesIO(b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n'
+                            b'data: {"choices":[{"delta":{"content":"  "}}]}\n'
                             b'data: {"choices":[{"delta":{"content":"visible"}}]}\n'
-                            b'data: {"usage":{"completion_tokens":3}}\n'
+                            b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n'
+                            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":4}}\n'
                             b'data: [DONE]\n')
         with patch.object(bench_api, "urlopen", return_value=stream):
-            with patch.object(bench_api.time, "monotonic", side_effect=(0, 1, 3, 4)):
+            with patch.object(bench_api.time, "monotonic", side_effect=(0, 1, 2, 3, 4)):
                 sample = bench_api.measure("https://example.invalid", "fixture", "inkling-2-mini", 0)
         self.assertEqual(sample["first_generated_token_seconds"], 1)
         self.assertEqual(sample["ttft_seconds"], 3)
-        self.assertEqual(sample["decode_tokens_per_second"], 1)
+        self.assertEqual(sample["decode_tokens_per_second"], 1.5)
+        self.assertEqual(sample["finish_reason"], "length")
+
+    def test_done_requires_visible_text_finish_reason_and_positive_usage(self):
+        for content, finish, usage, message in (
+            ("  ", "stop", {"prompt_tokens": 12, "completion_tokens": 1}, "no visible output"),
+            ("visible", None, {"prompt_tokens": 12, "completion_tokens": 1}, "no finish reason"),
+            ("visible", "stop", None, "no positive token usage"),
+            ("visible", "stop", {"prompt_tokens": 0, "completion_tokens": 1}, "no positive token usage"),
+        ):
+            with self.subTest(message=message, usage=usage):
+                events = (
+                    {"choices": [{"delta": {"content": content}}]},
+                    {"choices": [{"delta": {}, "finish_reason": finish}]},
+                    {"usage": usage},
+                )
+                stream = io.BytesIO(b"".join(f"data: {json.dumps(event)}\n".encode() for event in events)
+                                    + b"data: [DONE]\n")
+                with patch.object(bench_api, "urlopen", return_value=stream):
+                    with self.assertRaisesRegex(bench_api.IncompleteStream, message):
+                        bench_api.measure("https://example.invalid", "fixture", "inkling-2-mini", 0)
 
     def test_reasoning_budget_and_length_exhaustion_go_into_receipt(self):
         stream = io.BytesIO(b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n'
