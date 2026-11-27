@@ -1297,3 +1297,34 @@ The private Hugging Face catalog added Inkling as a head-local choice
 for 1, 2, and 4 nodes. All three published manifest checksums matched the
 validated local files. Gemma 4 31B remains the default generation
 profile. [Published tier manifests](https://huggingface.co/han-minhee/halo-models/tree/8e8afc300cc791adaf63c3a738f945797e4c430a/configs)
+
+## Repaired one-cable startup
+
+The exact `ff58739` image and repaired private bridge passed on both
+hosts in a device-free run that exercised the bridge entry point.
+The pinned USB4 daemon acknowledged before release and exited zero
+in one- and two-link emulation. Closing both control descriptors
+caused both daemons to exit nonzero. The appliance had a read-only
+fabric mount and could not access the bridge's private control path.
+
+A physical one-cable replay on the same image completed all five
+authenticated stock Gemma 4 31B IT streams with 192 completion tokens
+each. The head used direct cache verification, Q8_0 KV, and an 81:87
+GPU split. Both hosts reported native GTT residency. Their fabric
+counters matched at 9,639,219,784 bytes from head to worker and
+1,114,779,213 bytes in reverse.
+
+| C1 first visible token (s) | C1 decode (tok/s) | C4 median first visible token (s) | C4 aggregate (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 0.541 | 10.71 | 1.244 | 32.54 |
+
+Both physical daemons acknowledged before release and exited zero.
+The replay failed the zero-swap gate with 10 swap-ins and one swap-out
+on the head, and one swap-in and one swap-out on the worker. Neither
+host recorded an OOM kill, and both streaming phases had zero swap
+deltas. The head recorded six of its swap-ins during fabric setup and
+two during loading. The observer had insufficient evidence to assign
+the swap to an individual cgroup. Scoped cleanup passed on both hosts,
+and the incumbent returned authenticated HTTP 200 with the same
+three model IDs. The strict one-cable gate remains open before a
+new bonded inference replay.
