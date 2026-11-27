@@ -858,8 +858,8 @@ The receipt SHA-256 is
 
 ### Transactional USB4 RPC
 
-Halo pins usb4-rdma revision `9ff81f6cd0cbd0d3580e2c2784565b7d3d296db0`.
-The Linux relay test passed a fragmented 2 MiB echo, a 35-second idle
+At usb4-rdma revision `9ff81f6cd0cbd0d3580e2c2784565b7d3d296db0`,
+the Linux relay test passed a fragmented 2 MiB echo, a 35-second idle
 period, peer closure, incompatible bootstrap rejection from both sides,
 and the private peer allowlist. Both upstream and Halo GGML fixtures
 loaded tensors concurrently and executed a real graph after 35 seconds
@@ -868,7 +868,12 @@ peers. The Linux Rust workspace and native io_uring tests passed. The
 readiness backend also passed a ConfigFS profile test covering
 `busy_poll=0` and moderation `8192`, as configured on the two Strix hosts.
 
-These results cover the new transport in Linux emulation and the native
-io_uring completion path. The physical runs above used an earlier
-transport. The new revision still needs one-cable and bonded hardware
-replays.
+Those results cover Linux emulation and the native io_uring completion
+path. The physical runs above used an earlier revision.
+
+The appliance and relay fixture share the usb4-rdma pin in
+`appliance/backend-pins.env`. The registered-receive update at
+`436acdb19c67600585b74ef963fef4b035a00f85` adds a relay check that a competing
+call times out during the 35-second idle period and that the connection
+still completes its next transfer. Physical one-cable and bonded
+performance measurements are pending for this revision.

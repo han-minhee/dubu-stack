@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=appliance/backend-pins.env
+source "$root/appliance/backend-pins.env"
 tmp=$(mktemp -d)
 pids=()
 cleanup() {
@@ -12,7 +14,7 @@ cleanup() {
 }
 trap cleanup EXIT
 usb4=$tmp/usb4
-"$root/appliance/fetch-source.sh" https://github.com/han-minhee/usb4-rdma.git 9ff81f6cd0cbd0d3580e2c2784565b7d3d296db0 "$usb4"
+"$root/appliance/fetch-source.sh" https://github.com/han-minhee/usb4-rdma.git "$USB4_REVISION" "$usb4"
 (
     cd "$usb4"
     cargo +1.100.0 build --locked --release -p usb4-rdma-ctl -p usb4-llama-rpc
@@ -77,7 +79,7 @@ payload = 2 * 1024 * 1024 + 17
 assert server["submitted_payload_bytes"] == client["received_payload_bytes"] == payload + 1
 assert client["submitted_payload_bytes"] == server["received_payload_bytes"] == payload + 2
 PY
-echo 'USB4 RPC passed fragmentation, 35 seconds idle, peer closure, version checks, and peer admission (Linux emulation)'
+echo 'USB4 RPC passed fragmentation, 35 seconds idle, a contended idle receive, peer closure, version checks, and peer admission (Linux emulation)'
 
 if [[ -n ${HALO_TEST_ARTIFACT_DIR:-} ]]; then
     install -d "$HALO_TEST_ARTIFACT_DIR"

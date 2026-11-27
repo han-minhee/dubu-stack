@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -68,7 +69,12 @@ int main(int argc, char **argv) {
         if (server) {
             assert(stream.recv(&marker, sizeof(marker)) && marker == 7);
             assert(stream.send(&marker, sizeof(marker)) && stream.flush());
+            auto contender = std::async(std::launch::async, [&stream] {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                return stream.flush();
+            });
             assert(stream.recv_command(marker) && marker == 42);
+            assert(!contender.get());
             assert(stream.recv(data.data(), 11));
             assert(stream.recv(data.data() + 11, data.size() - 11));
             assert(stream.send(data.data(), data.size()));
