@@ -312,6 +312,39 @@ class PublishTests(unittest.TestCase):
         self.api.create_commit.assert_not_called()
         self.hub.hf_hub_download.assert_not_called()
 
+    def test_catalog_append_cannot_drop_profiles_from_any_pinned_parent_tier(self):
+        reference = {**self.lock, "repo": "example/upstream", "revision": "c" * 40}
+        prior_profile = {**self.profile, "id": "retained", "files": [reference]}
+        for nodes in TIERS:
+            with self.subTest(nodes=nodes):
+                self.reset_hub()
+                filename = f"configs/{nodes}-node.json"
+                proposed = json.loads((self.configs / f"{nodes}-node.json").read_bytes())
+                proposed["default_generation"] = "tiny"
+                proposed["models"].append(prior_profile)
+                self.contents[REPO, PARENT] = {filename: json.dumps(proposed).encode()}
+                with self.assertRaisesRegex(ValueError, "would remove published models: retained"):
+                    self.publish(options=("--expected-parent", PARENT))
+                self.hub.hf_hub_download.assert_called_once_with(REPO, filename, revision=PARENT, token=TOKEN)
+                self.api.create_repo.assert_not_called()
+                self.api.create_commit.assert_not_called()
+
+    def test_partial_model_publish_retains_existing_tier_checksums(self):
+        old_path = self.root / "retained.gguf"
+        old_weight = tensor_file(tensor="retained")
+        old_path.write_bytes(old_weight)
+        old_name = "Tiny-halo-1node-Q8_0.gguf"
+        self.contents[TINY_REPO, PARENT] = {
+            "halo-model.json": b'{\n  "schema": 1,\n  "model": "tiny"\n}\n',
+            old_name: str(old_path),
+        }
+        self.assertEqual(self.publish(), REVISION)
+        operations = {item.path_in_repo: item.path_or_fileobj for item in self.operations(TINY_REPO)}
+        self.assertNotIn(old_name, operations)
+        checksums = dict(line.split("  ")[::-1] for line in operations["SHA256SUMS"].decode().splitlines())
+        self.assertEqual(checksums, {old_name: hashlib.sha256(old_weight).hexdigest(),
+                                     **{f"Tiny-halo-{n}node.gguf": self.lock["sha256"] for n in TIERS}})
+
     def test_reports_the_written_revision_when_model_document_readback_fails(self):
         self.bad_manifest = "LICENSE"
         with self.assertRaisesRegex(ValueError, f"Hub created model commit {TINYPIN}.*model document readback"):

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -222,6 +223,19 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
             "kv_bytes": profile["kv_bytes"]}, fields, profile
 
 
+def quant_basename(directory, variant, recipe):
+    name = f"{variant}-{recipe}"
+    options = directory / "calibration-options.txt"
+    if not options.exists():
+        return name
+    # calibrate.sh writes input, corpus, and the two tools before the basename.
+    # It still verifies the complete option lock before reusing any output.
+    locked = shlex.split(options.read_text(encoding="utf-8"))
+    require(len(locked) >= 7 and locked[4] in (variant, name),
+            "unexpected locked artifact name; use a fresh work directory")
+    return locked[4]
+
+
 def quantize(first, output_dir, name, recipe, limit, corpus, lazy, allow_requantize, *,
              target_gib=None, rules=None, shared_matrix_dir=None, conversion=None):
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -356,7 +370,7 @@ def main():
                     continue
                 directory = root / variant["id"]
                 try:
-                    basename = f"{variant['id']}-{selection['recipe']}"
+                    basename = quant_basename(directory, variant["id"], selection["recipe"])
                     files = quantize(first, directory, basename, selection["recipe"],
                                      variant["available_weight_bytes"], corpus, args.lazy_table,
                                      args.allow_requantize, target_gib=args.target_gib, rules=rules,
