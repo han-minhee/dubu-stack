@@ -1,5 +1,6 @@
 *.sh text eol=lf
 *.py text eol=lf
 *.types text eol=lf
+appliance/backend-pins.env text eol=lf
 appliance/*.patch text eol=lf
 Dockerfile text eol=lf
