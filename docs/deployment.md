@@ -45,7 +45,7 @@ bin/halo-compose.sh -p halo-llm logs --tail 100 head
 | 2–3 nodes (Ethernet) | Dedicated private links (`10.201.0.0/30`, `10.202.0.0/30`) |
 | 3+ nodes (Switched) | Dedicated compute VLAN (e.g., `10.10.0.0/24`, `MTU 9000` across all hops) |
 
-Configure `usb4-rdma` endpoints first using the [usb4-rdma setup guide](https://github.com/han-minhee/usb4-rdma/blob/464c6cf3c55b691db68269a6db52e202ad62b333/docs/QUICKSTART.md) with a fresh shared fabric epoch:
+Configure `usb4-rdma` endpoints first using a fresh shared fabric epoch. [Pinned USB4 setup guide](https://github.com/han-minhee/usb4-rdma/blob/f4acbd35640262aec4c4fac0d5cf3a6dc69c8bd7/docs/QUICKSTART.md)
 
 1. **All nodes (USB4 direct mode)**: Export `HALO_RPC_TRANSPORT=usb4`, `USB4_SOCKET_DIR` (containing `node.sock`), and matching `HALO_UID` / `HALO_GID`. (For Ethernet TCP RPC, set `HALO_RPC_TRANSPORT=tcp` and omit `compose.usb4.yaml`.)
 2. **Workers**: Set `RPC_LISTEN_IP`, `HALO_RPC_ALLOWED_PEER` (head IP), and `WORKER_CACHE_DIR`, then run:

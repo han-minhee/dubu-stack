@@ -4,7 +4,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <future>
 #include <string>
 #include <thread>
@@ -14,6 +16,7 @@
 int main(int argc, char **argv) {
     assert(argc >= 2);
     const std::string mode = argv[1];
+    const char *flush_complete = std::getenv("HALO_TEST_FLUSH_COMPLETE");
     const bool server = mode == "server" || mode == "rogue-server";
     assert(server || mode == "client" || mode == "client-reject" || mode == "incompatible");
     const char previous[8] = {'H', 'A', 'L', 'O', 'L', 'L', 'M', 1};
@@ -79,6 +82,10 @@ int main(int argc, char **argv) {
             assert(stream.recv(data.data() + 11, data.size() - 11));
             assert(stream.send(data.data(), data.size()));
             assert(stream.flush());
+            if (flush_complete) {
+                const int marker_fd = open(flush_complete, O_CREAT | O_EXCL | O_WRONLY, 0600);
+                assert(marker_fd >= 0 && close(marker_fd) == 0);
+            }
             assert(!stream.recv_command(marker));
         } else {
             assert(stream.send(&marker, sizeof(marker)) && stream.flush());
@@ -96,6 +103,14 @@ int main(int argc, char **argv) {
             assert(stream.flush());
             assert(stream.recv(data.data(), data.size()));
             assert(data == original);
+            if (flush_complete) {
+                // Keep the receive queue alive until the server observes its last send completion.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (access(flush_complete, F_OK) != 0) {
+                    assert(std::chrono::steady_clock::now() < deadline);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
         }
         return 0;
     } catch (const std::exception &error) {

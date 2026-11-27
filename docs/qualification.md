@@ -28,7 +28,7 @@ Single-node and two-node Strix Halo (`gfx1151`) measurements across API routes (
 | Inkling 2 Mini UD-Q4_K_M (1-node) | 4.19 s | 25.12 tok/s | 7.24 s | 58.20 tok/s | 114/164 HumanEval, 6/9 canaries |
 | Inkling 2 Mini IQ4_NL experts (1-node) | — | — | 5.97 s | 65.42 tok/s | 103/164 HumanEval, 105/105 streams |
 
-- Raw USB4 with 16 MiB messages measured 9.43 Gbit/s write, 8.06 Gbit/s read, and 7.65 Gbit/s aggregate duplex on one cable. The two-cable bond measured 19.18, 16.72, and 10.84 Gbit/s respectively. The bonded run passed CRC and peer byte-count checks across all 12 cells, with 512 MiB per direction and clean coordinated shutdown. [Pinned `usb4-rdma` source](https://github.com/han-minhee/usb4-rdma/commit/464c6cf3c55b691db68269a6db52e202ad62b333)
+- Raw USB4 with 16 MiB messages measured 9.43 Gbit/s write, 8.06 Gbit/s read, and 7.65 Gbit/s aggregate duplex on one cable. The two-cable bond measured 19.18, 16.72, and 10.84 Gbit/s respectively. The bonded run passed CRC and peer byte-count checks across all 12 cells, with 512 MiB per direction and clean coordinated shutdown. [`usb4-rdma` revision used for these measurements](https://github.com/han-minhee/usb4-rdma/commit/464c6cf3c55b691db68269a6db52e202ad62b333)
 - **Worker fault recovery**: Worker termination triggers an SSE stream error in 2.1–2.2 s and recovers cleanly upon worker/head restart.
 
 ## Release qualification gates and commands

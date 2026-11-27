@@ -42,8 +42,9 @@ done
 run_case() {
     local server_mode=$1 client_mode=$2 server_expected=$3 client_expected=$4 allowed_peer=$5
     local worker i port server_rc=0 client_rc=0
+    local flush_complete=$tmp/flushed-$server_mode-$client_mode
     : > "$tmp/port"
-    USB4_RDMA_SOCKET="$tmp/0.sock" HALO_RPC_ALLOWED_PEER="$allowed_peer" \
+    USB4_RDMA_SOCKET="$tmp/0.sock" HALO_RPC_ALLOWED_PEER="$allowed_peer" HALO_TEST_FLUSH_COMPLETE="$flush_complete" \
         timeout 75 "$tmp/stream" "$server_mode" > "$tmp/port" &
     worker=$!
     pids+=("$worker")
@@ -52,7 +53,8 @@ run_case() {
         sleep 0.1
     done
     read -r port < "$tmp/port"
-    USB4_RDMA_SOCKET="$tmp/1.sock" timeout 65 "$tmp/stream" "$client_mode" "$port" || client_rc=$?
+    USB4_RDMA_SOCKET="$tmp/1.sock" HALO_TEST_FLUSH_COMPLETE="$flush_complete" \
+        timeout 65 "$tmp/stream" "$client_mode" "$port" || client_rc=$?
     wait "$worker" || server_rc=$?
     unset 'pids[${#pids[@]}-1]'
     if (( server_rc != server_expected || client_rc != client_expected )); then
