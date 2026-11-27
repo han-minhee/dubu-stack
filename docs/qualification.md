@@ -26,7 +26,7 @@ generation process kept the same identities during the check.
 | Inkling 2 Mini | The UD-Q4_K_M control passed 114/164 held-out coding tasks. The publisher and fixed recipes passed 103/164 and 100/164. All three passed 6/9 canaries. Both calibrated recipes loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Keep the control. The reasoning-template canary replay and clean-run qualification remain open. |
 | Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The solver passed 157/164 coding tasks. The fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. A strict five-stream solver replay passed without swap. The isolated ROCm NF4 backend passed all four generation routes. | A full clean standard matrix and integration of the alternate backend with the appliance. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
-| MiniMax M3.1 Flash | The two-host IQ1_S control loaded all 61 eligible layers on ROCm. Publisher vocabulary conversion and a real 128-expert split conversion passed. | A visible assistant answer from the control and full publisher-derived calibration. |
+| MiniMax M3.1 Flash | The two-host IQ1_S control streamed a visible assistant answer and offloaded all 61 eligible layers. Publisher vocabulary conversion and a real 128-expert split conversion passed. | Clean full-matrix serving and publisher-derived calibration. |
 
 Planning against the five real GGUF inventories used four 4,096-token slots
 and Q8_0 K and V. The 1-, 2-, and 4-node budgets reserve memory for embeddings
@@ -566,7 +566,27 @@ existing test host 6 service passed its authenticated check after cleanup. The
 original receipt SHA-256 is
 `9c9724d6d6afca93bcec8532d40940c2ead5b01ca0e297bd73712e5ab7fa64de`.
 
+The two-host stock control replay used the same 1,024-token context,
+one slot and 61:61 split, with a 256-token output cap and a 96-token
+reasoning budget. All 61 eligible layers offloaded, with 31 on test host 6 and
+30 on test host 5 including the output layer. An authenticated stream returned
+visible text at 7.385 s and completed in 10.815 s with 85 reported
+completion tokens, a `stop` finish and `[DONE]`. The anonymous model
+list request returned 401. Through cleanup, test host 6 recorded 12,217
+swap-ins and 15,824 swap-outs. test host 5 recorded 16 swap-ins and no
+swap-outs. Neither host recorded an OOM kill. The incumbent API passed
+its authenticated check after cleanup. This is a single stock correctness
+canary. The clean full-matrix gate remains open. The receipt SHA-256 is
+`ac891a76f9a095d36845af3b663a88072fa8c5c704b6685f32c7b4ba29361d3f`.
+
 ### Candidate weights and alternate backends
+
+The private model catalog published the Gemma 4 31B publisher rebuild and
+Qwen3.8 27B solver at revision `6a448524dc9ee5c90e917194be069652cfe958c8`.
+Both published weight SHA-256 digests matched the local artifacts. All
+three manifests matched the verified local bytes. The one-node manifest
+lists both profiles as candidates and retains `gemma-4-31b` as its default.
+[Private catalog revision](https://huggingface.co/han-minhee/halo-models/tree/6a448524dc9ee5c90e917194be069652cfe958c8)
 
 The Gemma publisher conversion and its checksum-verified importance matrix
 produced two smaller variants. Both passed native GGUF inspection and
