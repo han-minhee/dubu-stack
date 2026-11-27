@@ -1353,3 +1353,24 @@ Docker Compose 5.7.1 rendered the USB4 socket read-only for both roles
 and selected the matching SELinux level from the project environment.
 A later environment file selected TCP and omitted the USB4 mount and
 SELinux overlay. A shell export selected single-node local mode.
+
+The device-free appliance built from `7212e0e` verified all three
+published Inkling catalog tiers and tested the installed GTT check.
+The 95 GiB pair reached staging at an 81:87 split. An oversized
+head-local profile and invalid capacity declarations failed before
+staging. Four gateway smoke modes passed. Both hosts verified OCI
+index `sha256:6448699830fcad44bde1998398074cac5eeab2ada77eb8245c8e807e6b34b2f2`
+with SPDX and SLSA attestations. The build host recorded 45 swap-ins,
+zero swap-outs, and zero OOM kills. A device-free fixture on each
+host exercised the repaired bridge entry point in one- and two-link
+emulation, including coordinated release and lost control connections.
+
+On test host 6, the packaged direct verifier checked the 18,962,884,032-byte
+Gemma and embedding cache in 11.56 s. It kept both model page counts
+and the container file-cache charge flat, with zero host swap and
+OOM events during the check.
+
+The exact extracted Flash calibration toolchain resolved the imatrix
+and HIP plugin libraries inside its own ROCm closure on GPU01. Its
+imatrix executable enumerated the Radeon 8060S as ROCm0, and KFD
+reported gfx1151 for the selected render node. No model was loaded.
