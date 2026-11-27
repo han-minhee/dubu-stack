@@ -7,10 +7,26 @@ COPY appliance/apt-update.sh /usr/local/bin/
 RUN apt-update.sh && apt-get install -y --no-install-recommends build-essential ca-certificates cmake git ninja-build python3 pkg-config libssl-dev libdrm-dev libcurl4-openssl-dev libzstd-dev && rm -rf /var/lib/apt/lists/*
 COPY appliance/fetch-source.sh /usr/local/bin/
 RUN fetch-source.sh https://github.com/lemonade-sdk/lemonade.git c6b00068010763bbc75e45f9b3e82d9b15538af3 /src/lemonade
-RUN printf '2026.47.1\n' > /src/lemonade/.version && \
+# Match Lemonade's FetchContent pins with one exact-commit fetch per layer.
+RUN fetch-source.sh https://github.com/nlohmann/json.git 9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03 /src/lemonade-deps/json
+RUN fetch-source.sh https://github.com/CLIUtils/CLI11.git 6c7b07a878ad834957b98d0f9ce1dbe0cb204fc9 /src/lemonade-deps/cli11
+RUN fetch-source.sh https://github.com/yhirose/cpp-httplib.git d66d9a95997d51a8ba9822a611d1267757741535 /src/lemonade-deps/httplib
+RUN fetch-source.sh https://github.com/warmcat/libwebsockets.git 4415e84c095857629863804e941b9e1c2e9347ef /src/lemonade-deps/libwebsockets
+RUN fetch-source.sh https://github.com/Mbed-TLS/mbedtls.git 107ea89daaefb9867ea9121002fbbdf926780e98 /src/lemonade-deps/mbedtls
+RUN fetch-source.sh https://github.com/Mbed-TLS/mbedtls-framework.git \
+    "$(git -C /src/lemonade-deps/mbedtls rev-parse HEAD:framework)" /src/lemonade-deps/mbedtls/framework
+COPY appliance/lemonade-startup.patch /tmp/lemonade-startup.patch
+RUN git -C /src/lemonade apply /tmp/lemonade-startup.patch && \
+    printf '2026.47.1\n' > /src/lemonade/.version && \
     printf '{}\n' > /src/lemonade/src/cpp/resources/server_models.json && \
     cmake -S /src/lemonade -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_TESTING=OFF -DBUILD_WEB_APP=OFF -DBUILD_TAURI_APP=OFF \
+      -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+      -DFETCHCONTENT_SOURCE_DIR_JSON=/src/lemonade-deps/json \
+      -DFETCHCONTENT_SOURCE_DIR_CLI11=/src/lemonade-deps/cli11 \
+      -DFETCHCONTENT_SOURCE_DIR_HTTPLIB=/src/lemonade-deps/httplib \
+      -DFETCHCONTENT_SOURCE_DIR_LIBWEBSOCKETS=/src/lemonade-deps/libwebsockets \
+      -DFETCHCONTENT_SOURCE_DIR_MBEDTLS=/src/lemonade-deps/mbedtls \
       -DCMAKE_C_FLAGS='-fstack-protector-strong -D_FORTIFY_SOURCE=2' \
       -DCMAKE_CXX_FLAGS='-fstack-protector-strong -D_FORTIFY_SOURCE=2' \
       -DCMAKE_EXE_LINKER_FLAGS='-Wl,-z,relro,-z,now' && \
@@ -28,11 +44,12 @@ RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates 
 COPY appliance/fetch-source.sh appliance/install-rocm.sh /usr/local/bin/
 RUN install-rocm.sh
 RUN fetch-source.sh https://github.com/ggml-org/llama.cpp.git 171527522610996f5f0acf12334e185156ca8f44 /src/llama && \
-    fetch-source.sh https://github.com/han-minhee/usb4-rdma.git 94fff361cc01b1535b94f5c47c1caa4a7ffe8d2e /src/usb4
-RUN curl -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 && \
-    cd /src/usb4 && /root/.cargo/bin/cargo build --locked --release -j "${BUILD_JOBS}" -p usb4-rdma && \
-    install -D target/release/libusb4_rdma.so /opt/usb4/lib/libusb4_rdma.so && \
-    install -D include/usb4_rdma.h /opt/usb4/include/usb4_rdma.h
+    fetch-source.sh https://github.com/han-minhee/usb4-rdma.git 9ff81f6cd0cbd0d3580e2c2784565b7d3d296db0 /src/usb4
+RUN curl -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.0 && \
+    cd /src/usb4 && /root/.cargo/bin/cargo build --locked --release -j "${BUILD_JOBS}" -p usb4-llama-rpc && \
+    install -D target/release/libusb4_rpc.so /opt/usb4/lib/libusb4_rpc.so && \
+    install -D include/usb4_rpc.h /opt/usb4/include/usb4_rpc.h && \
+    install -D adapters/llama-rpc/usb4_socket.hpp /opt/usb4/include/usb4_socket.hpp
 COPY appliance/halo-stream.hpp appliance/patch-rpc.py /src/halo/
 RUN python3 /src/halo/patch-rpc.py /src/llama && \
     cmake -S /src/llama -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \

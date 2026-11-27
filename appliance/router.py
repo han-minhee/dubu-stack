@@ -16,6 +16,8 @@ MAX_ACTIVE_REQUESTS = 128
 SWITCH_RETRY_SECONDS = 3
 FAILED_SWITCH_RETRY_SECONDS = 30
 SWITCH_DRAIN_SECONDS = 120
+# Allow the native 900-second startup deadline and time for child cleanup.
+MODEL_LOAD_TIMEOUT_SECONDS = 960
 EMBEDDINGS = "/v1/embeddings"
 MESSAGES = "/v1/messages"
 GENERATION_ROUTES = frozenset({"/v1/chat/completions", "/v1/responses", "/v1/completions", MESSAGES})
@@ -114,7 +116,8 @@ class LemonadeControl:
         return {item.get("model_name") for item in models if item.get("type") == "llm"}
 
     def load(self, model):
-        result = self.request("/v1/load", 600, {"model_name": model, "ctx_size": self.models[model]})
+        result = self.request("/v1/load", MODEL_LOAD_TIMEOUT_SECONDS,
+                              {"model_name": model, "ctx_size": self.models[model]})
         if not isinstance(result, dict) or result.get("status") != "success" or self.loaded() != {model}:
             raise RuntimeError("Lemonade did not make the requested model the only resident generation model")
 

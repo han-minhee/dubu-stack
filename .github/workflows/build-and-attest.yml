@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
       - name: Exercise the actual C ABI stream against two Linux daemons
         run: |
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
           HALO_TEST_ARTIFACT_DIR="$RUNNER_TEMP/halo-transport" tests/transport_smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

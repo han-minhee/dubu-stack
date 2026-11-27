@@ -5,10 +5,10 @@ from pathlib import Path
 import sys
 from threading import Event, Thread
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
-from router import EMBEDDINGS, LemonadeControl, Router
+from router import EMBEDDINGS, MODEL_LOAD_TIMEOUT_SECONDS, LemonadeControl, Router
 
 
 class Backend(BaseHTTPRequestHandler):
@@ -129,6 +129,18 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(retry.status, 503)
         self.assertGreater(int(retry.headers["Retry-After"]), 3)
         self.assertEqual(self.backend.loaded, {"first": "llm", "embedding": "embedding"})
+
+    def test_load_deadline_allows_backend_timeout_and_child_cleanup(self):
+        self.assertGreater(MODEL_LOAD_TIMEOUT_SECONDS, 900)
+        control = LemonadeControl({"first": {"context": 4096, "kind": "generation"}})
+        with patch.object(control, "request", side_effect=[{"status": "success"}, {
+            "all_models_loaded": [{"model_name": "first", "type": "llm"}],
+        }]) as request:
+            control.load("first")
+        self.assertEqual(request.call_args_list, [
+            call("/v1/load", MODEL_LOAD_TIMEOUT_SECONDS, {"model_name": "first", "ctx_size": 4096}),
+            call("/v1/health", 15),
+        ])
 
     def test_only_admitted_models_are_routed(self):
         response = self.request("/v1/models?unused=1", method="GET")

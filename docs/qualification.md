@@ -18,9 +18,9 @@ profile returned unit-normalized vectors in the requested batch order.
 | --- | --- | --- |
 | Gemma 4 31B IT | 105 authenticated streams on the live Q4_K_M control. The publisher rebuild matched all 833 tensor formats and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
 | Inkling 2 Mini | 105 authenticated streams on the UD-Q4_K_M control. Both calibrated candidates loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Held-out correctness and clean-run qualification for the expert formats. |
-| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The isolated ROCm NF4 backend passed all four generation routes. | Held-out correctness and clean-run qualification. Integration of the alternate backend with the appliance. |
+| Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The solver passed 157/164 coding tasks. The fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. A strict five-stream solver replay passed without swap. The isolated ROCm NF4 backend passed all four generation routes. | A full clean standard matrix and integration of the alternate backend with the appliance. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
-| MiniMax M3.1 Flash | Publisher vocabulary conversion and a real 128-expert split conversion passed. The planner accounts for the sparse main and index caches. | Stock control staging and two-host inference, then publisher-derived calibration. |
+| MiniMax M3.1 Flash | The two-host IQ1_S control loaded all 61 eligible layers on ROCm. Publisher vocabulary conversion and a real 128-expert split conversion passed. | A visible assistant answer from the control and full publisher-derived calibration. |
 
 Planning against the five real GGUF inventories used four 4,096-token slots
 and Q8_0 K and V. The 1-, 2-, and 4-node budgets reserve memory for embeddings
@@ -44,8 +44,8 @@ The release evidence below includes earlier images and catalog revisions.
 
 ### Local OCI package for the active matrix
 
-test host 5 built the gfx1151 appliance from `f6e9130b2792`, the source of the
-current runtime files. The verified Linux amd64 runtime has 304,644,065
+test host 5 built the first gfx1151 matrix appliance from `f6e9130b2792`.
+The verified Linux amd64 runtime has 304,644,065
 bytes of compressed layers. The 307,589,120-byte OCI archive was copied
 to test host 29 and rehashed after transfer. Both GPU hosts imported the same
 OCI index.
@@ -59,6 +59,31 @@ package passed build-time linkage, binary startup, and read-only HTTP
 and HTTPS smoke tests with embeddings enabled and disabled. The signed
 GHCR release and the physical qualification of this exact image remain
 pending.
+
+test host 5 subsequently built and imported the 307,590,144-byte archive from
+`50e32822c482`, which includes the Inkling loop KV planner. It passed
+restricted HTTP and HTTPS smoke tests with embeddings enabled and
+disabled. Both attestations bind to the Linux amd64 runtime manifest.
+
+- OCI index `sha256:fe75b4606b8c4ceb1f8abfa41c12ff24cb4b4648ba327b2b4ad26bcee0be8f20`
+- Linux amd64 runtime manifest `sha256:fd63bbf1356b4ac3fcaa08288063f5b144aba483ed9a151b197deb24bb8d482e`
+- Archive SHA-256 `593a8c008e2e7b85c58f1b28d396a0f42b3c0dd2c53dabe9d9e47748aad908c7`
+
+test host 29 built the patched Lemonade daemon from `1dfd113e61aa` and verified
+its dynamic linkage under the restricted runtime identity. The exact
+binary loaded a synthetic native backend through its private HTTP
+interface in 625.10 s, returning HTTP 200 and listing that backend as
+the sole resident model. The test used a read-only container with a
+loopback-only network namespace. Physical pooled Flash Next activation
+and the complete appliance build at that source revision remain pending.
+
+test host 29 also imported the exact runtime config and layers from the
+`50e32822c482` archive and exercised the packaged `llama-quantize`
+binary in a read-only, CPU-only container. With a 14 GiB memory limit
+and zero swap, a 557,792-byte synthetic F32 GGUF produced a 148,736-byte
+Q8_0 and a 98,112-byte Q4_K_M file. Both passed GGUF header and tensor
+inspection. This verifies the constrained CPU writer used for the
+calibration handoff. Full-size writeback remains pending.
 
 ## Prior release gates
 
@@ -89,6 +114,22 @@ Ten 10 GbE ICMP probes in each direction had zero packet loss. Mean RTT was
 0.632 ms from the head and 0.537 ms from the worker. The head-to-worker
 sample exceeded the 0.6 ms target. The adapter run measured payload integrity,
 not model placement or inference latency.
+
+A fresh wired sample after the MiniMax copy used 40 probes in each direction
+at MTU 1500. It recorded zero packet loss with mean RTT of 0.833 ms from
+test host 5 and 0.789 ms from gpu02. Both directions exceeded the 0.6 ms target.
+
+The current USB4 fabric passed a fresh byte-for-byte echo after 11 seconds
+idle in each mode. The one-cable run repeated the counts above. The bond
+recorded head TX/RX of 393,233/393,233 bytes on cable 0 and 393,217/393,216
+bytes on cable 1. The worker counters matched those values in reverse.
+The first bond attempt hit the test echo socket's `TIME_WAIT` state.
+The retry used fresh loopback ports and completed the payload. The head
+daemon reported peer loss during teardown after the counters were
+captured. Both hosts released the test listeners and stream devices.
+test host 5 ran the local fixed-recipe Qwen evaluation concurrently, and
+test host 6's authenticated API stayed available. This test measured the
+transport payload.
 
 ## Native inference evidence
 
@@ -434,7 +475,7 @@ cache settings.
 | Inkling 2 Mini UD-Q4_K_M control | 730,857,472 bytes | Both tiers planned with the measured explicit KV layout. |
 | Qwen3.8 27B UD-Q4_K_M control | 570,425,344 bytes | Both tiers planned. Three additional ROCm load trials failed. |
 | Qwen3.8 Flash Next Q8_0 control | 267,386,880 bytes | The planner read all six shards from nas02. The current Q8_0 control needs both nodes, including with lazy lookup. The one-node IQ4_NL and optional lazy Q5_K_M are recipe estimates. |
-| MiniMax M3.1 Flash publisher metadata | 1,336,934,400 bytes | The official 48-shard base checkpoint is pinned and staging on nas02. Native conversion, device placement and physical generation are pending. |
+| MiniMax M3.1 Flash publisher metadata | 1,336,934,400 bytes | The official 48-shard base checkpoint is pinned and staging on nas02. Full publisher conversion and device testing are pending. |
 
 Flash Next has a further 472,154,112 bytes of recurrent state at these
 settings. Its resident Q8_0 weights are estimated at 133,792,284,160
@@ -452,6 +493,7 @@ The loopback RPC path used two authenticated SSH forwards. With tensor
 split 68:80, test host 6 held 23 repeating layers and test host 5 held 25 plus the
 output layer. The loader reported all 49 eligible layers offloaded and
 demand-paged the separate 51,880 MiB lookup table.
+Native cold loading took 611.7 s in this run.
 
 The canary's first placement check included a trailing comma in device
 names and incorrectly rejected the logged split. The corrected parser
@@ -460,6 +502,21 @@ already showed 14,121 swap-ins and 19,691 swap-outs on test host 6, and 163
 swap-ins and 12,461 swap-outs on test host 5, with zero OOM kills. The source
 receipt remains failed. This screen establishes two-host inference
 coverage, and the clean-run gate remains open.
+
+The checksum-verified MiniMax M3.1 Flash Maya XS IQ1_S control loaded in
+299.7 s at 1,024 context tokens with one slot and Q8_0 KV. The 61:61 tensor
+split put repeating layers 0–30 on test host 6 and 31–59 plus the output layer on
+gpu01. The backend reported all 61 eligible layers offloaded. The main
+and index cache buffers together occupied approximately 79 MiB.
+
+The native request completed its 48-token decode at 10.59 tok/s and sent
+the SSE usage and terminal marker. It spent the entire output cap on
+reasoning and produced an empty visible answer, so the canary failed.
+Through cleanup, test host 6 recorded 33 swap-ins and 187 swap-outs, and test host 5
+recorded 9 swap-ins and 143 swap-outs. Both recorded zero OOM kills. The
+existing test host 6 service passed its authenticated check after cleanup. The
+original receipt SHA-256 is
+`9c9724d6d6afca93bcec8532d40940c2ead5b01ca0e297bd73712e5ab7fa64de`.
 
 ### Candidate weights and alternate backends
 
@@ -656,6 +713,43 @@ swap-in. The candidate and Docker service swap counters stayed fixed
 during that interval. The replay ended before completing a measured
 stream. It retained the host-wide zero-swap requirement.
 
+A subsequent observed strict replay completed one concurrency-one and
+four concurrency-four prose streams. All 66 layers ran on ROCm with four
+4,096-token slots, Q8_0 KV, and a 192-token output cap. The median visible
+first-token latency was 0.317 s at concurrency one and 0.700 s at
+concurrency four. Aggregate output at concurrency four was 17.23 tok/s.
+Host swap-in, swap-out, and OOM counters stayed fixed through cleanup.
+The observer recorded startup and cleanup independently of the timed
+requests. The full 105-stream matrix still requires a zero-swap replay.
+
+The stock Qwen 27B UD-Q4_K_M control passed 155 of 164 HumanEval tasks
+and all nine functional canaries on test host 5, with all 66 layers on ROCm.
+The run retained 137 results from a checksum-verified prefix and
+generated the remaining 27. Two resumed streams had buffered UTF-8
+with fewer emitted token IDs than generated tokens. The evaluator used
+the complete visible text. The resumed window recorded four swap-ins,
+zero swap-outs and no OOM kills. This provides the coding baseline for
+the two calibrated recipes. The result receipt SHA-256 is
+`9a81f082c7ce5f8acc34696d6b4ef3bcad56992d6e96ee7bdc6b0323f8396601`.
+
+The publisher-calibrated solver passed 157 of the same 164 tasks and all
+nine canaries. It passed every task the control passed and two additional
+tasks. Both used the same evaluator image and offloaded all 66 layers.
+The solver's 19,326,943,616-byte GGUF has SHA-256
+`e70fe83d4f1a1af659543e42e774199c34c5cc6924b0419201ccd9378628e1ee`.
+The held-out window recorded 3,841 swap-ins, zero swap-outs, and no OOM
+kills. The result receipt SHA-256 is
+`1021ab63b0bbf5b791cc15e1ce61fed182a190d760f466b6cce719ce0b0a6eb2`.
+
+The calibrated fixed recipe passed 155 of the same 164 tasks and all nine
+canaries. The fixed recipe and stock control each solved one task that
+the other missed. The solver passed every task the fixed recipe passed
+and two additional tasks. The 19,275,764,096-byte fixed GGUF has SHA-256
+`cb07e709a1c215eaaa55c8d4ec8c0982fb185d2413fd6b5ffd163f277b6bbeb3`.
+All 66 layers ran on ROCm. The held-out window recorded 82 swap-ins, zero
+swap-outs, and no OOM kills. The result receipt SHA-256 is
+`5f0dfc6864b33f70ed192bb24faeb392e51f95ebd46663b443ac311481035224`.
+
 Both Inkling expert recipes also completed 105 authenticated streams
 across 15 matched cells on gpu01. The comparison checked the prompt
 hashes and request order. Both arms offloaded 49/49 layers to ROCm using
@@ -753,3 +847,28 @@ GGUF files and checked 256 reciprocal weight and input scales. The
 isolated CPU process peaked at 6.66 GiB under its enforced 14 GiB
 memory cap with swap disabled. Full checkpoint conversion and inference
 remain pending.
+
+A separate CPU fixture quantized synthetic MiniMax NVFP4 expert weights
+to Q3_K_M and verified byte-for-byte preservation of the external weight
+and input scales. Its output had 16.3% normalized root-mean-square error
+with the scales applied once, 60.7% with the scales omitted, and 114.1%
+with the scales applied twice. This measured scale handling on the fixture.
+The receipt SHA-256 is
+`6bd3dd0ddac059f6ca6a53eadb3b6ef448cdc327cb3f93ed191024363c6b247b`.
+
+### Transactional USB4 RPC
+
+Halo pins usb4-rdma revision `9ff81f6cd0cbd0d3580e2c2784565b7d3d296db0`.
+The Linux relay test passed a fragmented 2 MiB echo, a 35-second idle
+period, peer closure, incompatible bootstrap rejection from both sides,
+and the private peer allowlist. Both upstream and Halo GGML fixtures
+loaded tensors concurrently and executed a real graph after 35 seconds
+idle. Each fixture compared payload counters across the two emulated
+peers. The Linux Rust workspace and native io_uring tests passed. The
+readiness backend also passed a ConfigFS profile test covering
+`busy_poll=0` and moderation `8192`, as configured on the two Strix hosts.
+
+These results cover the new transport in Linux emulation and the native
+io_uring completion path. The physical runs above used an earlier
+transport. The new revision still needs one-cable and bonded hardware
+replays.

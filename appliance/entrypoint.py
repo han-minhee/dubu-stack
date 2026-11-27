@@ -13,7 +13,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from catalog import GIB, load_manifest, require, resident_model_bytes, select_models, stage
-from router import LEMONADE_PORT
+from router import LEMONADE_PORT, MODEL_LOAD_TIMEOUT_SECONDS
 
 RUN = Path("/run/halo")
 CACHE = Path("/var/cache/halo")
@@ -212,7 +212,8 @@ def head(capacity, transport):
                 time.sleep(0.25)
         for model in (next(model for model in generation if model["id"] == default_generation), *embeddings):
             loaded = json.loads(lemond_request(
-                "/v1/load", {"model_name": model["id"], "ctx_size": model["context"]}, timeout=600))
+                "/v1/load", {"model_name": model["id"], "ctx_size": model["context"]},
+                timeout=MODEL_LOAD_TIMEOUT_SECONDS))
             require(isinstance(loaded, dict) and loaded.get("status") == "success",
                     f"Lemonade did not load {model['id']}")
         children.append(subprocess.Popen([sys.executable, str(Path(__file__).with_name("router.py")), str(route_path)],

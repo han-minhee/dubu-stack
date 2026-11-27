@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import struct
 import sys
 import tempfile
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
 from catalog import (GGUF, LAZY_TABLE, aligned, digest_file, inspect_model, kv_bytes, resident_model_bytes, row_size,
                      select_models, stage, validate)
 import entrypoint
+from router import MODEL_LOAD_TIMEOUT_SECONDS
 
 
 def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=8, **metadata):
@@ -100,6 +102,42 @@ class CatalogTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     validate(manifest, 1, allow_candidate=True)
 
+    def test_generation_reasoning_budget_validation_and_wrapper_arguments(self):
+        manifest = candidate()
+        generation, embedding = manifest["models"][:2]
+        for budget in (-1, True, None, "96", generation["context"]):
+            with self.subTest(budget=budget), self.assertRaisesRegex(ValueError, "reasoning token budget"):
+                generation["reasoning_budget_tokens"] = budget
+                validate(manifest, 1, allow_candidate=True)
+        generation["reasoning_budget_tokens"] = 0
+        validate(manifest, 1, allow_candidate=True)
+        embedding["reasoning_budget_tokens"] = 96
+        with self.assertRaisesRegex(ValueError, "reasoning token budget"):
+            validate(manifest, 1, allow_candidate=True)
+        del embedding["reasoning_budget_tokens"]
+
+        wrapper = Path(entrypoint.__file__).with_name("gpu-wrapper.py")
+        with tempfile.TemporaryDirectory() as directory:
+            weight = Path(directory) / "control.gguf"
+            for budget, expected in ((None, None), (0, "0"), (96, "96")):
+                with self.subTest(budget=budget):
+                    if budget is None:
+                        generation.pop("reasoning_budget_tokens", None)
+                    else:
+                        generation["reasoning_budget_tokens"] = budget
+                    validate(manifest, 1, allow_candidate=True)
+                    profile = {**generation, "peers": [], "split": [80]}
+                    argv = [str(wrapper), "-m", str(weight), "--ctx-size", "1024"]
+                    with patch.object(sys, "argv", argv), patch.object(
+                        Path, "read_text", return_value=json.dumps({str(weight.resolve()): profile}),
+                    ), patch("os.execv") as launch, patch.dict(os.environ):
+                        runpy.run_path(str(wrapper))
+                    args = launch.call_args.args[1]
+                    if expected is None:
+                        self.assertNotIn("--reasoning-budget", args)
+                    else:
+                        self.assertEqual(args[args.index("--reasoning-budget") + 1], expected)
+
     def test_selects_default_and_optional_embeddings(self):
         manifest = validate(candidate(), 1, allow_candidate=True)
         generation = manifest["models"][0]["id"]
@@ -186,6 +224,8 @@ class CatalogTest(unittest.TestCase):
                     entrypoint.head(117, "usb4")
                 self.assertEqual([model["id"] for model in stage_mock.call_args.args[0]["models"]], selected)
                 self.assertEqual([args[1]["model_name"] for args, _ in request_mock.call_args_list[1:]], selected)
+                self.assertEqual([kwargs["timeout"] for _, kwargs in request_mock.call_args_list[1:]],
+                                 [MODEL_LOAD_TIMEOUT_SECONDS] * count)
                 gateway_mock.assert_called_once_with(allow_embeddings=count > 1)
                 profiles = {model["id"]: model for model in json.loads((root / "profiles.json").read_text()).values()}
                 self.assertEqual(profiles[selected[0]]["split"], [head_gib, 104])

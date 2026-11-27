@@ -1,0 +1,85 @@
+--- a/src/cpp/include/lemon/wrapped_server.h
++++ b/src/cpp/include/lemon/wrapped_server.h
+@@ -594,9 +594,10 @@
+
+     // Starts `command` in `process` and blocks until its ready endpoint answers,
+     // then starts the watchdog. Throws, with the server stopped, when it exits,
+-    // the load is cancelled or `timeout_seconds` passes first.
++    // the load is cancelled or the timeout passes first. Callers may opt into
++    // a wall-clock deadline instead of the default readiness poll budget.
+     void start_server(std::unique_ptr<ServerProcess> process, const ServerCommand& command,
+-                      long timeout_seconds = 600);
++                      long timeout_seconds = 600, bool wall_clock_timeout = false);
+     // Stops the watchdog and the server. Safe to call when nothing is running.
+     void stop_server();
+
+@@ -692,7 +693,7 @@
+     bool has_backend_process_exited() const;
+     bool process_running() const;
+     std::unique_ptr<ServerProcess> take_process();
+-    bool wait_for_ready(const std::string& endpoint, long timeout_seconds);
++    bool wait_for_ready(const std::string& endpoint, long timeout_seconds, bool wall_clock_timeout);
+
+     mutable std::mutex watchdog_mutex_;
+     std::condition_variable watchdog_cv_;
+--- a/src/cpp/server/wrapped_server.cpp
++++ b/src/cpp/server/wrapped_server.cpp
+@@ -406,7 +406,8 @@
+ }
+
+ void WrappedServer::start_server(std::unique_ptr<ServerProcess> process,
+-                                 const ServerCommand& command, long timeout_seconds) {
++                                 const ServerCommand& command, long timeout_seconds,
++                                 bool wall_clock_timeout) {
+     const std::string host = process->start(command);
+     std::unique_ptr<ServerProcess> previous;
+     {
+@@ -420,7 +421,7 @@
+         previous->stop();
+     }
+
+-    if (!wait_for_ready(command.ready_endpoint, timeout_seconds)) {
++    if (!wait_for_ready(command.ready_endpoint, timeout_seconds, wall_clock_timeout)) {
+         stop_server();
+         throw std::runtime_error(server_name_ + " failed to start");
+     }
+@@ -568,7 +569,8 @@
+     return chosen_port;
+ }
+
+-bool WrappedServer::wait_for_ready(const std::string& endpoint, long timeout_seconds) {
++bool WrappedServer::wait_for_ready(const std::string& endpoint, long timeout_seconds,
++                                   bool wall_clock_timeout) {
+     constexpr long poll_interval_ms = 100;
+     const std::string normalized_endpoint = normalize_endpoint(endpoint);
+     std::string health_url = get_base_url() + normalized_endpoint;
+@@ -582,8 +584,12 @@
+     LOG(DEBUG, "WrappedServer") << "Waiting for " + server_name_ + " to be ready..." << std::endl;
+
+     const long max_attempts = (timeout_seconds * 1000) / poll_interval_ms;
+-
+-    for (long i = 0; i < max_attempts; i++) {
++    using Clock = std::chrono::steady_clock;
++    const auto deadline = wall_clock_timeout
++        ? Clock::now() + std::chrono::seconds(timeout_seconds)
++        : Clock::time_point::max();
++
++    for (long i = 0; i < max_attempts && (!wall_clock_timeout || Clock::now() < deadline); i++) {
+         if (load_cancel_ && load_cancel_->load()) {
+             LOG(WARNING, "WrappedServer") << server_name_ << " load cancelled" << std::endl;
+             return false;
+--- a/src/cpp/server/backends/llamacpp/llamacpp_server.cpp
++++ b/src/cpp/server/backends/llamacpp/llamacpp_server.cpp
+@@ -726,9 +726,11 @@
+     command.port = port_;
+
+     bool inherit_llama_output = (log_level_ == "info") || is_debug();
++    // Pooled Halo weights can take longer than ten minutes to load.
++    constexpr long startup_timeout_seconds = 900;
+     start_server(
+         std::make_unique<NativeProcess>(ProcessOutput{inherit_llama_output, true}, working_dir),
+-        command);
++        command, startup_timeout_seconds, /*wall_clock_timeout=*/true);
+ }
+
+ json LlamaCppServer::normalize_response_model(json response, const json& request) const {

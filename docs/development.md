@@ -24,11 +24,19 @@ uses HIP Flash Attention with the pinned upstream RDNA WMMA dispatch. It
 does not use a standalone rocWMMA CMake flag. Inspect the code objects and
 a native trace before attributing throughput to a kernel.
 
-The GGML socket adapter uses bounded 256 KiB host-staging buffers and per
-operation completions. Direct-mode TCP exchanges a version marker and
-opaque endpoint handle and closes before the first GGML command. Keep the
-transport's C ABI version and daemon revision synchronized. Qualify Linux
-emulation separately from physical cabling and native inference.
+The daemon stage fetches Lemonade's dependency commits separately so BuildKit
+can reuse each source layer. CMake configures against those local sources.
+When updating the Lemonade pin, check the dependency commits against the
+pinned upstream CMake declarations. The MbedTLS framework commit comes
+from the pinned MbedTLS repository's gitlink.
+
+The GGML socket adapter uses the pinned transactional USB4 RPC library
+with bounded 1 MiB staging windows. Direct-mode TCP exchanges a version
+marker and opaque endpoint handle and closes before the first GGML command.
+Established workers wait for new commands while the peer remains connected.
+HELLO and payload transfers retain their deadlines. Keep the RPC library
+and daemon revision synchronized. Qualify Linux emulation separately from
+physical cabling and native inference.
 
 ## Private releases
 
@@ -79,12 +87,17 @@ descriptor directory.
 Use `bin/bench_api.py` to record elapsed time, observed concurrency, and
 requests that completed a visible stream. Use at least four requests for
 concurrency four. Capture `/proc/vmstat` for the whole host and use
-`usb4-rdma-daemon monitor --links` before and after each direct run within
+`usb4-rdma-ctl monitor --links` before and after each direct run within
 the same fabric session.
 Use `--prompt-file` for matched fixtures and `--warmup 1` for warm runs.
 Use `--activation-timeout` to include model switching in cold first-token
 latency. Report the prompt hash, token counts, median and p95 first-token
 latency, decode rate, and failed requests with each sample set.
+
+The matrix and SDK checks allow 1,100 seconds for activation retries by
+default. This covers the 120-second drain window and the 960-second
+private load request. Native llama.cpp has up to 900 seconds to report
+ready. The public streaming inactivity timeout stays at 120 seconds.
 
 Use `bin/bench_matrix.py` to run the same labeled prompts across active
 generation profiles. It records the initial activation request separately

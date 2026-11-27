@@ -202,6 +202,10 @@ def validate(manifest, nodes, allow_candidate=False):
 def validate_model_lock(model):
     require(positive(model.get("context")) and model["context"] % 256 == 0 and
             positive(model.get("slots")) and model["slots"] <= 32, "invalid context or slot count")
+    if "reasoning_budget_tokens" in model:
+        budget = model["reasoning_budget_tokens"]
+        require(model.get("kind") == "generation" and type(budget) is int and 0 <= budget < model["context"],
+                "reasoning token budget must be a nonnegative integer below the generation context")
     require(model.get("cache") in ("f16", "q8_0"), "unsupported KV cache type")
     kv = model.get("kv_bytes")
     require(kv is None or positive(kv), "invalid model KV budget")
