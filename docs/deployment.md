@@ -60,6 +60,29 @@ ID is the startup default unless `HALO_GENERATION_MODEL` names another ID in
 the list. Set only `HALO_GENERATION_MODEL` to advertise a single profile.
 The default without either variable is the catalog's default generation ID.
 
+To compare the published Gemma rebuild and Qwen solver on a separate test
+head, apply the single-node setup above with dedicated candidate cache
+and secrets directories and a private catalog read token. Fetch the
+immutable candidate catalog by leaving the local manifest path empty.
+
+~~~sh
+export HF_REPO=han-minhee/halo-models
+export HF_REVISION=6a448524dc9ee5c90e917194be069652cfe958c8
+export HALO_MANIFEST_FILE= HALO_OFFLINE=0 HALO_ALLOW_CANDIDATE=1
+export HALO_OPTIONAL_EMBEDDINGS=
+export HALO_GENERATION_MODEL=gemma-4-31b
+export HALO_GENERATION_MODELS=gemma-4-31b,gemma-4-31b-publisher-control,qwen3-8-27b
+export API_BIND_IP=127.0.0.1 API_PORT=18000 HALO_TLS=0
+bin/halo-compose.sh -p halo-candidate --profile head config --quiet
+bin/halo-compose.sh -p halo-candidate --profile head up -d
+~~~
+
+The test head starts with the Gemma control and also advertises both
+candidate IDs and the default Qwen3 Embedding 0.6B profile. The weights
+total 52.73 GiB. Leave room for them and the 20 GiB startup reserve.
+The [qualification record](qualification.md) gives the scope of the
+verified candidate runs.
+
 Send the chosen ID in the request body. `/v1/models` lists the admitted IDs
 while generation uses one resident profile. A request for a different ID
 initiates a switch and returns HTTP 503 with `Retry-After`. The head drains
