@@ -306,7 +306,11 @@ class PipelineTest(unittest.TestCase):
                     'while [[ $1 != -o ]]; do shift; done\n'
                     'printf "test imatrix\\n" > "$2"'
                 ),
-                "llama-quantize.bin": 'cp -- "${@: -3:1}" "${@: -2:1}"',
+                "llama-quantize.bin": (
+                    'printf "%s\\n" "$*" >> "$HALO_TEST_QUANT_ARGS"\n'
+                    'if [[ ${!#} =~ ^[1-9][0-9]*$ ]]; then set -- "${@:1:$#-1}"; fi\n'
+                    'cp -- "${@: -3:1}" "${@: -2:1}"'
+                ),
             }
             for name, script in binaries.items():
                 executable = tools / name
@@ -315,8 +319,11 @@ class PipelineTest(unittest.TestCase):
             reference = root / "reference.gguf"
             reference.write_bytes(tensor_file(tensor_type=0))
             work, count, native_args = root / "jobs", root / "imatrix-count", root / "imatrix-args"
+            quant_args = root / "quant-args"
             env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}',
-                   "HALO_TEST_IMATRIX_COUNT": str(count), "HALO_TEST_IMATRIX_ARGS": str(native_args), "LC_ALL": "C"}
+                   "HALO_TEST_IMATRIX_COUNT": str(count), "HALO_TEST_IMATRIX_ARGS": str(native_args),
+                   "HALO_TEST_QUANT_ARGS": str(quant_args), "LC_ALL": "C"}
+            env.pop("HALO_QUANT_THREADS", None)
             command = [sys.executable, str(pipeline.ROOT / "catalog" / "pipeline.py"), str(reference), str(work),
                        "--model-id", "test-model", "--nodes", "1,2,4", "--target-gib", "1"]
             first = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
@@ -333,11 +340,21 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(list(work.glob(".imatrix-*")), [])
 
             origin = receipts[0].parent
-            matched_env = env | {"HALO_IMATRIX_SOURCE_JOB": str(origin)}
+            matched_env = env | {"HALO_IMATRIX_SOURCE_JOB": str(origin), "HALO_QUANT_THREADS": "4"}
             recipe_command = [*command[:3], str(root / "alternate"), "--model-id", "test-model",
                               "--nodes", "1", "--recipe", "Q4_K_S", "--corpus", str(work / "corpus.txt")]
             alternate = subprocess.run(recipe_command, env=matched_env, capture_output=True, text=True, check=True)
             revised = Path(json.loads(alternate.stdout)["variants"][0]["manifest"]).parent
+            quant_calls = quant_args.read_text().splitlines()
+            self.assertTrue(quant_calls[0].endswith(" F16"))
+            self.assertTrue(quant_calls[-1].endswith(" Q4_K_S 4"))
+            self.assertEqual((revised / "calibration-options.txt").read_text().split()[-1], "4")
+            for threads, error in (("2", "options changed"), ("0", "invalid HALO_QUANT_THREADS")):
+                rejected = subprocess.run(recipe_command, env=matched_env | {"HALO_QUANT_THREADS": threads},
+                                          capture_output=True, text=True)
+                self.assertEqual(rejected.returncode, 1)
+                self.assertIn(error, rejected.stderr)
+            self.assertEqual(quant_args.read_text().splitlines(), quant_calls)
             self.assertEqual((revised / "calibration-imatrix.sha256").read_bytes(),
                              (origin / "calibration-imatrix.sha256").read_bytes())
             self.assertEqual(count.read_text(), "run\n")

@@ -30,6 +30,7 @@ if [[ $input =~ ^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf$ ]]; then
 fi
 
 quant_flags=()
+quant_threads=()
 matrix_flags=()
 provenance=()
 type=${HALO_QUANT_TYPE:-solver}
@@ -38,6 +39,10 @@ buffer=${HALO_QUANT_BUFFER_MIB:-1024}
 calibration_only=${HALO_CALIBRATION_ONLY:-0}
 [[ $name =~ ^[a-zA-Z0-9][A-Za-z0-9_.-]{0,99}$ && $buffer =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid candidate name or buffer size'
 [[ $calibration_only == 0 || $calibration_only == 1 ]] || fail 'HALO_CALIBRATION_ONLY must be 0 or 1'
+if [[ -n ${HALO_QUANT_THREADS:-} ]]; then
+    [[ $HALO_QUANT_THREADS =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid HALO_QUANT_THREADS'
+    quant_threads=("$HALO_QUANT_THREADS")
+fi
 quant_flags+=(--max-buffer-size "$buffer")
 if [[ $type == solver ]]; then
     quant_flags+=(--target-size "${budget}GiB" --state-file quant.state)
@@ -144,7 +149,7 @@ exec 9>.calibration.lock
 flock -n 9 || fail 'another calibration process holds this work directory'
 
 printf '%q ' "$input" "$corpus" "$imatrix" "$quantize" "$name" "$type" "$budget" "${provenance[@]}" \
-    "${offload[@]}" "${matrix_flags[@]}" "${quant_flags[@]}" > calibration-options.part
+    "${offload[@]}" "${matrix_flags[@]}" "${quant_flags[@]}" "${quant_threads[@]}" > calibration-options.part
 if (( calibration_only )); then
     printf '%q ' calibration-only >> calibration-options.part
 fi
@@ -232,13 +237,13 @@ fi
 mkdir -p .quantize
 outputs=()
 if (( shard_count > 1 )); then
-    "$quantize" --imatrix calibration.imatrix "${quant_flags[@]}" "$input" ".quantize/$name" "$type"
+    "$quantize" --imatrix calibration.imatrix "${quant_flags[@]}" "$input" ".quantize/$name" "$type" "${quant_threads[@]}"
     for ((i=1; i<=shard_count; i++)); do
         printf -v shard '%s-%05d-of-%05d.gguf' "$name" "$i" "$shard_count"
         outputs+=("$shard")
     done
 else
-    "$quantize" --imatrix calibration.imatrix "${quant_flags[@]}" "$input" ".quantize/$name.gguf" "$type"
+    "$quantize" --imatrix calibration.imatrix "${quant_flags[@]}" "$input" ".quantize/$name.gguf" "$type" "${quant_threads[@]}"
     outputs=("$name.gguf")
 fi
 
