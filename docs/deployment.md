@@ -48,6 +48,12 @@ For an isolated candidate run, set `HALO_ALLOW_CANDIDATE=1` and mount a candidat
 manifest into the secrets directory. Set `HALO_MANIFEST_FILE` to that in-container
 path. `HALO_OFFLINE=1` requires a populated cache with blobs named by SHA-256
 under `HEAD_CACHE_DIR/models`. The head checks the files before serving.
+For an existing cache on a Linux filesystem with direct read support, set
+`HALO_CACHE_VERIFY_MODE=direct` to check each cached blob's full SHA-256 with
+direct I/O at startup. The default is `buffered`. Use the direct mode when
+qualifying cache pressure on the target filesystem. A direct read error
+aborts startup and identifies the affected blob. Downloads use their existing
+streaming verification.
 For an interrupted online download, reuse the same private cache and
 pinned catalog revision on restart. The cache keeps the partial file
 under the artifact SHA-256 and resumes from the saved byte offset when

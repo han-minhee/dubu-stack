@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -308,6 +309,31 @@ def digest_file(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _digest_file_direct(path):
+    require(hasattr(os, "O_DIRECT") and hasattr(os, "preadv"), "direct cache verification requires Linux direct I/O")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        try:
+            before = os.fstat(fd)
+            size = before.st_size
+            digest = hashlib.sha256()
+            block = 4 * 1024**2
+            # A shared mmap gives preadv a page-aligned buffer, including at EOF.
+            with mmap.mmap(-1, block, flags=mmap.MAP_SHARED) as buffer, memoryview(buffer) as view:
+                for offset in range(0, size, block):
+                    count = os.preadv(fd, [view], offset)
+                    require(count == min(block, size - offset), f"{path.name}: short read during direct verification")
+                    digest.update(view[:count])
+            after = os.fstat(fd)
+            require((after.st_size, after.st_ctime_ns) == (size, before.st_ctime_ns),
+                    f"{path.name}: cached blob changed during direct verification")
+            return digest.hexdigest()
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ValueError(f"{path.name}: direct cache verification failed: {exc.strerror or exc}") from exc
+
+
 def _download_header(response, name):
     values = response.headers.get_all(name, [])
     require(len(values) <= 1, f"duplicate artifact {name} header")
@@ -598,9 +624,11 @@ def kv_bytes(model, fields):
         row_size(k * kv_heads, kind) + row_size(v * kv_heads, kind))
 
 
-def stage(manifest, root, repo, revision, token, offline=False):
+def stage(manifest, root, repo, revision, token, offline=False, *, verify_mode="buffered"):
     import fcntl
 
+    require(verify_mode in {"buffered", "direct"}, "HALO_CACHE_VERIFY_MODE must be buffered or direct")
+    verify_digest = _digest_file_direct if verify_mode == "direct" else digest_file
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     paths = {}
     manifest_digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
@@ -615,7 +643,7 @@ def stage(manifest, root, repo, revision, token, offline=False):
                 model_root.mkdir(mode=0o700, exist_ok=True)
                 blob = root / item["sha256"]
                 if blob.exists():
-                    require(blob.stat().st_size == item["bytes"] and digest_file(blob) == item["sha256"],
+                    require(blob.stat().st_size == item["bytes"] and verify_digest(blob) == item["sha256"],
                             f"cached artifact {filename} failed integrity")
                 else:
                     _stage_blob(blob, item, repo, revision, token, offline)

@@ -157,7 +157,8 @@ def head(capacity, transport):
     usable_gib = [actual - reserve for actual, reserve in zip(nodes, manifest["reserve_gib"])]
     require(min(usable_gib) > 0, "no usable GTT after runtime reserves")
     catalog_root = CACHE / "models"
-    layout = stage(manifest, catalog_root, repo, revision, token, setting("HALO_OFFLINE") == "1")
+    layout = stage(manifest, catalog_root, repo, revision, token, setting("HALO_OFFLINE") == "1",
+                   verify_mode=setting("HALO_CACHE_VERIFY_MODE", "buffered"))
     required_bytes = {model["id"]: resident_model_bytes(model) + layout[model["id"]][1]
                       for model in models}
     budgets = generation_budget(models, required_bytes, usable_gib)

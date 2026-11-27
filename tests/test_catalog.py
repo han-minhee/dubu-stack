@@ -1,5 +1,6 @@
 import copy
 from email.message import Message
+import errno
 import hashlib
 import io
 import json
@@ -217,7 +218,9 @@ class CatalogTest(unittest.TestCase):
                                                for model in declaration["models"] if model["id"] in selected})
                 request_mock = Mock(return_value=b'{"status":"success"}')
                 gateway_mock = Mock()
-                with patch.dict(os.environ, {"NODE_GIB_LIST": "117,112", "HALO_OPTIONAL_EMBEDDINGS": opt_in}), \
+                verify = "direct" if count == 2 else "buffered"
+                with patch.dict(os.environ, {"NODE_GIB_LIST": "117,112", "HALO_OPTIONAL_EMBEDDINGS": opt_in,
+                                             "HALO_CACHE_VERIFY_MODE": verify}), \
                      patch.multiple(entrypoint, RUN=root, CACHE=root, stage=stage_mock,
                                     load_manifest=Mock(return_value=(declaration, "", "", "")),
                                     read_peers=Mock(return_value=[peer]), lemond_request=request_mock,
@@ -226,6 +229,7 @@ class CatalogTest(unittest.TestCase):
                      patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "supervised head process exited"):
                     entrypoint.head(117, "usb4")
                 self.assertEqual([model["id"] for model in stage_mock.call_args.args[0]["models"]], selected)
+                self.assertEqual(stage_mock.call_args.kwargs["verify_mode"], verify)
                 self.assertEqual([args[1]["model_name"] for args, _ in request_mock.call_args_list[1:]], selected)
                 self.assertEqual([kwargs["timeout"] for _, kwargs in request_mock.call_args_list[1:]],
                                  [MODEL_LOAD_TIMEOUT_SECONDS] * count)
@@ -364,8 +368,9 @@ class CatalogDownloadTest(unittest.TestCase):
         self.disk_usage = disk.start()
         self.addCleanup(disk.stop)
 
-    def fetch(self, *, offline=False):
-        return stage(self.manifest, self.root, self.repo, self.revision, self.token, offline=offline)
+    def fetch(self, *, offline=False, verify_mode="buffered"):
+        return stage(self.manifest, self.root, self.repo, self.revision, self.token, offline=offline,
+                     verify_mode=verify_mode)
 
     def check_complete(self, result):
         self.assertFalse(self.partial.exists())
@@ -381,6 +386,21 @@ class CatalogDownloadTest(unittest.TestCase):
         for name, value in headers.items():
             response.headers.add_header(name, str(value))
         return response
+
+    @unittest.skipUnless(hasattr(os, "O_DIRECT") and hasattr(os, "preadv"), "requires Linux direct I/O")
+    def test_direct_cache_verifies_unaligned_blob_content(self):
+        self.blob.write_bytes(self.data)
+        self.assertNotEqual(self.size % 4096, 0)
+        try:
+            os.close(os.open(self.blob, os.O_RDONLY | os.O_DIRECT))
+        except OSError as exc:
+            if exc.errno in {errno.EINVAL, errno.EOPNOTSUPP}:
+                self.skipTest("temporary filesystem does not support direct I/O")
+            raise
+        self.check_complete(self.fetch(offline=True, verify_mode="direct"))
+        self.blob.write_bytes(b"x" + self.data[1:])
+        with self.assertRaisesRegex(ValueError, "failed integrity"):
+            self.fetch(offline=True, verify_mode="direct")
 
     def content_range(self):
         return f"bytes {self.offset}-{self.size - 1}/{self.size}"
