@@ -26,13 +26,19 @@ export KFD_GID="$(stat -c %g /dev/kfd)"
 export RENDER_GID="$(stat -c %g /dev/dri/renderD128)"
 export HEAD_CACHE_DIR="$HOME/.local/share/halo-llm/head-cache"
 export HALO_SECRETS_DIR="$HOME/.config/halo-llm/secrets"
-export HF_REVISION=e03d75c7aa88821c73772f1fb52651e4ed8e143f
+export HF_REPO=han-minhee/halo-catalog
+export HF_REVISION="$CATALOG_COMMIT"
 sudo install -d -o 10001 -g 10001 -m 0700 "$HEAD_CACHE_DIR" "$HALO_SECRETS_DIR"
 ~~~
 
+Set `CATALOG_COMMIT` to the full commit printed by the
+[catalog publisher](catalog.md#validate-and-publish). For an earlier deployment,
+reuse its exact repository and commit together.
+
 Store a 32–256 character URL-safe random key in `api_key`, the server certificate
-in `tls.crt`, and the private key in `tls.key`. For a private Hugging Face catalog,
-put a read token in `hf_token` and set
+in `tls.crt`, and the private key in `tls.key`. For private Hub artifacts,
+put a token with read access to the catalog and each private model repo in
+`hf_token` and set
 `HF_TOKEN_FILE_IN_CONTAINER=/run/secrets/hf_token`. Set ownership to the
 container runtime UID, mode 0600 for secret files and 0700 for the directory.
 Use `API_BIND_IP` to select the existing private host address where clients

@@ -8,7 +8,7 @@ import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from test_catalog import tensor_file
 
@@ -20,6 +20,8 @@ REPO = "example/halo-test"
 TOKEN = "fixture-token"
 PARENT = "a" * 40
 REVISION = "b" * 40
+TINY_REPO = "example/Tiny-halo"
+TINYPIN = "d" * 40
 TIERS = (1, 2, 4)
 MANIFESTS = [f"configs/{nodes}-node.json" for nodes in TIERS]
 WEIGHT = "weights/tiny.gguf"
@@ -57,26 +59,52 @@ class PublishTests(unittest.TestCase):
 
     def reset_hub(self, *, before_private=True, after_private=True, after_sha=REVISION, **weight_updates):
         self.api = Mock(spec_set=["create_repo", "create_commit", "model_info"])
-        self.api.create_commit.return_value = SimpleNamespace(oid=REVISION)
-        metadata = {"rfilename": WEIGHT, "size": self.lock["bytes"], "lfs": SimpleNamespace(sha256=self.lock["sha256"])}
-        self.api.model_info.side_effect = [
-            SimpleNamespace(private=before_private, sha=PARENT),
-            SimpleNamespace(private=after_private, sha=after_sha,
-                            siblings=[SimpleNamespace(**(metadata | weight_updates))]),
-        ]
+        self.api.create_commit.side_effect = self.record_commit
+        self.api.model_info.side_effect = self.model_info
+        self.contents = {}
+        self.current = {}
+        self.before_private = before_private
+        self.after_private = after_private
+        self.after_sha = after_sha
+        self.weight_updates = weight_updates
         self.hub = ModuleType("huggingface_hub")
         self.hub.HfApi = Mock(return_value=self.api)
         self.hub.CommitOperationAdd = SimpleNamespace
         self.hub.hf_hub_download = Mock(side_effect=self.manifest_readback)
         self.bad_manifest = None
 
+    def record_commit(self, repo, *, operations, **kwargs):
+        oid = REVISION if repo == REPO else TINYPIN if repo == TINY_REPO else "e" * 40
+        self.contents[repo, oid] = {item.path_in_repo: item.path_or_fileobj for item in operations}
+        self.current[repo] = oid
+        return SimpleNamespace(oid=oid)
+
+    def model_info(self, repo, *, revision=None, files_metadata=False):
+        if revision is None or revision == "candidate":
+            oid = self.current.get(repo, PARENT)
+            private = self.before_private if repo == REPO else True
+        else:
+            oid = self.after_sha if repo == REPO else revision
+            private = self.after_private if repo == REPO else True
+        siblings = []
+        for name, raw in self.contents.get((repo, oid), {}).items():
+            fields = {"rfilename": name, "size": len(raw), "lfs": None}
+            if isinstance(raw, str):
+                data = Path(raw).read_bytes()
+                fields.update(size=len(data), lfs=SimpleNamespace(sha256=hashlib.sha256(data).hexdigest()))
+                fields.update(self.weight_updates)
+            siblings.append(SimpleNamespace(**fields))
+        return SimpleNamespace(private=private, sha=oid, siblings=siblings)
+
+    def operations(self, repo):
+        return next(call.kwargs["operations"] for call in self.api.create_commit.call_args_list if call.args == (repo,))
+
     def manifest_readback(self, repo, name, *, revision, token):
-        self.assertEqual((repo, revision, token), (REPO, REVISION, TOKEN))
-        operations = self.api.create_commit.call_args.kwargs["operations"]
-        upload = next(operation for operation in operations if operation.path_in_repo == name)
-        target = self.root / "readback" / name
+        self.assertEqual(token, TOKEN)
+        raw = self.contents[repo, revision][name]
+        target = self.root / "readback" / repo / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"changed" if name == self.bad_manifest else upload.path_or_fileobj)
+        target.write_bytes(b"changed" if name == self.bad_manifest else raw)
         return str(target)
 
     def variant(self, alias, nodes, *, tensor="test", folder=None):
@@ -95,18 +123,31 @@ class PublishTests(unittest.TestCase):
         path.write_text(json.dumps(manifest))
         return path, artifact
 
-    def publish(self, *, online=True, approved=True, variants=(), options=()):
+    def publish(self, *, online=True, approved=True, variants=(), options=(), defaults=True):
         args = ["halo_publish", "--configs", str(self.configs), "--models", str(self.models),
                 "--output", str(self.output)]
+        aliases = set()
+        for nodes in TIERS:
+            tier = json.loads((self.configs / f"{nodes}-node.json").read_text())
+            aliases.update(model["id"] for model in tier["models"] if any("repo" not in file for file in model["files"]))
         for alias, manifest in variants:
             args.extend(("--variant", f"{alias}={manifest}"))
+            aliases.add(alias)
         if online:
             args.extend(("--repo", REPO, "--token-file", str(self.token_file)))
+            for alias in sorted(aliases):
+                if defaults and "--model-repo" not in options:
+                    args.extend(("--model-repo", f"{alias}=example/{alias.title()}-halo"))
+                if defaults and "--model-docs" not in options:
+                    directory = self.root / "default-documents" / alias
+                    directory.mkdir(parents=True, exist_ok=True)
+                    (directory / "LICENSE").write_text("License")
+                    (directory / "README.md").write_text("Card")
+                    args.extend(("--model-docs", f"{alias}={directory}"))
         if approved:
             args.append("--redistribution-approved")
         args.extend(options)
-        with patch.object(sys, "argv", args), patch.dict(sys.modules, {"huggingface_hub": self.hub}), \
-                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with patch.object(sys, "argv", args), patch.dict(sys.modules, {"huggingface_hub": self.hub}),                 patch("sys.stdout", new_callable=io.StringIO) as stdout:
             halo_publish.main()
         return stdout.getvalue().strip()
 
@@ -153,17 +194,16 @@ class PublishTests(unittest.TestCase):
             self.publish(variants=[("extra", first), ("extra", second)])
         self.hub.HfApi.assert_not_called()
 
-    def test_publishes_variant_weight_from_optimizer_directory_in_the_same_commit(self):
+    def test_publishes_variant_from_optimizer_directory_to_its_own_repo(self):
         manifest, lock = self.variant("extra", 4)
-        entries = [SimpleNamespace(rfilename=item["path"], size=item["bytes"],
-                                   lfs=SimpleNamespace(sha256=item["sha256"]))
-                   for item in (self.lock, lock)]
-        self.api.model_info.side_effect = [SimpleNamespace(private=True, sha=PARENT),
-                                           SimpleNamespace(private=True, sha=REVISION, siblings=entries)]
         self.assertEqual(self.publish(variants=[("extra", manifest)]), REVISION)
-        operations = self.api.create_commit.call_args.kwargs["operations"]
-        self.assertEqual([item.path_in_repo for item in operations], MANIFESTS + [WEIGHT, lock["path"]])
+        operations = self.operations("example/Extra-halo")
+        self.assertEqual(operations[-1].path_in_repo, "Extra-halo-4node.gguf")
         self.assertEqual(operations[-1].path_or_fileobj, str(manifest.parent / Path(lock["path"]).name))
+        tier = json.loads(self.operations(REPO)[-1].path_or_fileobj)
+        self.assertEqual(tier["models"][1]["files"][0], {
+            **lock, "path": "Extra-halo-4node.gguf", "repo": "example/Extra-halo", "revision": "e" * 40,
+        })
 
     def test_offline_validation_writes_all_tiers_without_hub_access(self):
         self.assertEqual(self.publish(online=False, approved=False), "")
@@ -187,7 +227,7 @@ class PublishTests(unittest.TestCase):
         directory, _ = self.model_docs()
         with self.assertRaisesRegex(ValueError, "duplicate model documents"):
             self.publish(options=("--model-docs", f"tiny={directory}", "--model-docs", f"tiny={directory}"))
-        with self.assertRaisesRegex(ValueError, "require a catalog-owned weight"):
+        with self.assertRaisesRegex(ValueError, "require a local weight"):
             self.publish(options=("--model-docs", f"unknown={directory}"))
         (directory / "LICENSE").unlink()
         with self.assertRaisesRegex(ValueError, "missing regular LICENSE file"):
@@ -235,42 +275,35 @@ class PublishTests(unittest.TestCase):
             self.publish()
         self.api.create_commit.assert_not_called()
 
-    def test_publishes_one_parent_guarded_commit_and_reads_back_every_manifest(self):
+    def test_publishes_model_before_parent_guarded_manifest_only_commit(self):
         self.assertEqual(self.publish(), REVISION)
         self.hub.HfApi.assert_called_once_with(token=TOKEN)
-        self.api.create_repo.assert_called_once_with(REPO, repo_type="model", private=True, exist_ok=True)
-        self.api.create_commit.assert_called_once()
+        self.assertEqual([item.args for item in self.api.create_commit.call_args_list], [(TINY_REPO,), (REPO,)])
         transaction = self.api.create_commit.call_args
-        self.assertEqual(transaction.args, (REPO,))
         self.assertEqual(transaction.kwargs["parent_commit"], PARENT)
         self.assertEqual(transaction.kwargs["repo_type"], "model")
-        operations = transaction.kwargs["operations"]
-        self.assertEqual([item.path_in_repo for item in operations], MANIFESTS + [WEIGHT])
-        self.assertEqual(operations[-1].path_or_fileobj, str(self.artifact))
-        for operation in operations[:-1]:
+        files = [item.path_in_repo for item in self.operations(TINY_REPO)]
+        self.assertEqual(files, ["LICENSE", "README.md", "halo-model.json", "SHA256SUMS"] +
+                         [f"Tiny-halo-{nodes}node.gguf" for nodes in TIERS])
+        operations = self.operations(REPO)
+        self.assertEqual([item.path_in_repo for item in operations], MANIFESTS)
+        for nodes, operation in zip(TIERS, operations):
             self.assertEqual(operation.path_or_fileobj, (self.output / operation.path_in_repo).read_bytes())
-        self.assertEqual(
-            self.api.model_info.call_args_list,
-            [call(REPO), call(REPO, revision=REVISION, files_metadata=True)],
-        )
-        self.assertEqual([call.args[1] for call in self.hub.hf_hub_download.call_args_list], MANIFESTS)
+            self.assertEqual(json.loads(operation.path_or_fileobj)["models"][0]["files"][0], {
+                **self.lock, "path": f"Tiny-halo-{nodes}node.gguf", "repo": TINY_REPO, "revision": TINYPIN,
+            })
 
-    def test_publishes_model_documents_to_the_pinned_candidate_branch(self):
+    def test_publishes_model_documents_to_root_and_pins_candidate_branch(self):
         directory, files = self.model_docs(notice=True)
         self.assertEqual(self.publish(options=(
             "--model-docs", f"tiny={directory}", "--revision", "candidate", "--expected-parent", PARENT,
         )), REVISION)
-        self.api.create_repo.assert_not_called()
-        self.assertEqual(self.api.model_info.call_args_list, [
-            call(REPO, revision="candidate"), call(REPO, revision=REVISION, files_metadata=True),
-        ])
+        self.api.create_repo.assert_called_once_with(TINY_REPO, repo_type="model", private=True, exist_ok=True)
         commit = self.api.create_commit.call_args.kwargs
         self.assertEqual((commit["revision"], commit["parent_commit"]), ("candidate", PARENT))
-        names = {f"notices/tiny/{name}": raw for name, raw in files.items()}
-        self.assertEqual([item.path_in_repo for item in commit["operations"]], MANIFESTS + list(names) + [WEIGHT])
-        self.assertEqual({item.path_in_repo: item.path_or_fileobj for item in commit["operations"]
-                          if item.path_in_repo in names}, names)
-        self.assertEqual([item.args[1] for item in self.hub.hf_hub_download.call_args_list], MANIFESTS + list(names))
+        self.assertEqual([item.path_in_repo for item in commit["operations"]], MANIFESTS)
+        self.assertEqual({item.path_in_repo: item.path_or_fileobj for item in self.operations(TINY_REPO)
+                          if item.path_in_repo in files}, files)
 
     def test_refuses_unexpected_branch_parent_before_upload(self):
         with self.assertRaisesRegex(ValueError, "catalog parent changed"):
@@ -280,11 +313,11 @@ class PublishTests(unittest.TestCase):
         self.hub.hf_hub_download.assert_not_called()
 
     def test_reports_the_written_revision_when_model_document_readback_fails(self):
-        directory, _ = self.model_docs()
-        self.bad_manifest = "notices/tiny/LICENSE"
-        with self.assertRaisesRegex(ValueError, f"Hub created catalog commit {REVISION}.*model document readback"):
-            self.publish(options=("--model-docs", f"tiny={directory}"))
+        self.bad_manifest = "LICENSE"
+        with self.assertRaisesRegex(ValueError, f"Hub created model commit {TINYPIN}.*model document readback"):
+            self.publish()
         self.api.create_commit.assert_called_once()
+        self.assertEqual(self.api.create_commit.call_args.args, (TINY_REPO,))
 
     def test_upstream_weight_references_do_not_upload_local_bytes(self):
         reference = {**self.lock, "repo": "example/upstream", "revision": "c" * 40}
@@ -311,12 +344,37 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.hub.HfApi.assert_not_called()
 
-    def test_catalog_path_collision_is_rejected_across_tiers(self):
+    def test_different_models_can_have_the_same_local_basename(self):
         _, different = self.weight("other", tensor_file(tensor="different"))
         self.write_tier(4, {**self.profile, "id": "other", "files": [different]})
-        with self.assertRaisesRegex(ValueError, "catalog path collision"):
-            self.publish()
+        self.assertEqual(self.publish(), REVISION)
+        four = json.loads(self.operations(REPO)[-1].path_or_fileobj)["models"][0]["files"][0]
+        self.assertEqual(four["repo"], "example/Other-halo")
+        self.assertEqual(four["path"], "Other-halo-4node-tiny.gguf")
+
+    def test_checks_ownership_of_every_model_before_uploading_weights(self):
+        variant, _ = self.variant("zeta", 4)
+        existing = "example/Zeta-halo"
+        self.contents[existing, PARENT] = {"model.safetensors": b"unrelated weight"}
+        with self.assertRaisesRegex(ValueError, "use an empty model repository"):
+            self.publish(variants=[("zeta", variant)])
+        self.api.create_commit.assert_not_called()
+
+    def test_requires_separate_model_repo_and_documents_before_accessing_hub(self):
+        with self.assertRaisesRegex(ValueError, "supply --model-repo"):
+            self.publish(defaults=False)
+        with self.assertRaisesRegex(ValueError, "supply --model-docs"):
+            self.publish(defaults=False, options=("--model-repo", f"tiny={TINY_REPO}"))
+        with self.assertRaisesRegex(ValueError, "halo-models is retired"):
+            self.publish(options=("--repo", "han-minhee/halo-models"))
         self.hub.HfApi.assert_not_called()
+
+    def test_published_filename_preserves_quantization_and_shard_sequence(self):
+        self.assertEqual(
+            halo_publish.release_filename("han-minhee/Inkling-2-Mini-halo", "inkling-2-mini", 2,
+                                          "inkling-2-mini-2node-UD-Q4_K_M-00001-of-00002.gguf"),
+            "Inkling-2-Mini-halo-2node-UD-Q4_K_M-00001-of-00002.gguf",
+        )
 
     def test_requires_redistribution_approval_before_contacting_hub(self):
         with self.assertRaisesRegex(ValueError, "confirm redistribution terms"):
@@ -325,17 +383,22 @@ class PublishTests(unittest.TestCase):
 
     def test_public_catalog_refuses_commit(self):
         self.reset_hub(before_private=False)
-        with self.assertRaisesRegex(ValueError, "catalog must be private"):
+        with self.assertRaisesRegex(ValueError, "pinned private Hugging Face catalog"):
             self.publish()
         self.api.create_commit.assert_not_called()
 
-    def test_stale_parent_stops_before_readback(self):
-        self.api.create_commit.side_effect = ValueError("stale parent")
+    def test_stale_catalog_parent_keeps_model_commit_reusable(self):
+        def commit(repo, **kwargs):
+            if repo == REPO:
+                raise ValueError("stale parent")
+            return self.record_commit(repo, **kwargs)
+        self.api.create_commit.side_effect = commit
         with self.assertRaisesRegex(ValueError, "stale parent"):
             self.publish()
-        self.assertEqual(self.api.create_commit.call_args.kwargs["parent_commit"], PARENT)
-        self.api.model_info.assert_called_once_with(REPO)
-        self.hub.hf_hub_download.assert_not_called()
+        self.api.create_commit.side_effect = self.record_commit
+        self.assertEqual(self.publish(), REVISION)
+        self.assertEqual([item.args for item in self.api.create_commit.call_args_list],
+                         [(TINY_REPO,), (REPO,), (REPO,)])
 
     def test_rejects_wrong_revision_or_visibility_at_readback(self):
         for changes in ({"after_sha": "c" * 40}, {"after_private": False}):
@@ -343,13 +406,13 @@ class PublishTests(unittest.TestCase):
                 self.reset_hub(**changes)
                 with self.assertRaisesRegex(ValueError, "privacy or revision readback"):
                     self.publish()
-                self.hub.hf_hub_download.assert_not_called()
+                self.assertFalse(any(item.args[0] == REPO for item in self.hub.hf_hub_download.call_args_list))
 
     def test_rejects_mismatched_manifest_bytes_on_the_last_tier(self):
         self.bad_manifest = MANIFESTS[-1]
         with self.assertRaisesRegex(ValueError, "manifest readback mismatch for configs/4-node.json"):
             self.publish()
-        self.assertEqual(self.hub.hf_hub_download.call_count, len(TIERS))
+        self.assertEqual(sum(item.args[0] == REPO for item in self.hub.hf_hub_download.call_args_list), len(TIERS))
 
     def test_rejects_wrong_weight_metadata(self):
         for changes in ({"size": 1}, {"lfs": None}, {"lfs": SimpleNamespace(sha256="c" * 64)},

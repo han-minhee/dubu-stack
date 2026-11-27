@@ -16,8 +16,8 @@ Use `lazy_table` and an exact `lazy_table_bytes` lock only with a backend
 trace that verifies lazy placement of the supported lookup tensor.
 
 The checked-in candidate profiles use Gemma 4 31B Q4_K_M for generation.
-All three tier manifests are published in the [private Qwen3 catalog revision](https://huggingface.co/han-minhee/halo-models/tree/e03d75c7aa88821c73772f1fb52651e4ed8e143f/configs).
-Use that immutable commit as `HF_REVISION`. Candidate entries need explicit
+The historical Qwen3 candidate recorded all three tiers in the [legacy catalog revision](https://huggingface.co/han-minhee/halo-models/tree/e03d75c7aa88821c73772f1fb52651e4ed8e143f/configs).
+Candidate entries need explicit
 activation. Promotion requires matching runtime and benchmark receipts.
 The [publisher checkpoint locks and quantization recipes](../catalog/README.md)
 cover Inkling 2 Mini, Qwen3.8 27B, Gemma 4 31B, Qwen3.8 Flash Next, and MiniMax
@@ -89,56 +89,53 @@ profile.
 
 ## Validate and publish
 
-Stage weights using their locked basenames under `<model-root>/<model-id>/`.
-Run the local check before publication.
-
-~~~sh
-bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG"
-bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
-  --repo han-minhee/halo-models --token-file "$HF_WRITE_TOKEN_FILE"
-~~~
-
-Pass `--variant MODEL=MANIFEST` for each selected optimizer output. The
-publisher reads the tier from the manifest and finds the GGUFs alongside it.
-It uses `MODEL` as the API ID and keeps the artifact paths from the variant.
-Each affected tier retains its existing embeddings, reserves, and default
-generation model. The resulting tier is a candidate.
+Run a local validation before the Hub write. Place each model's locked GGUF
+basenames under `<model-root>/<model-id>/`. For optimizer runs, pass
+`--variant MODEL=MANIFEST` for each tier you want to include. The publisher
+uses the files beside the manifest and keeps the stable API model ID.
 
 ~~~sh
 bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
-  --variant "qwen3-8-27b=$JOB/pipeline/qwen3-8-27b-1node/manifest.json" \
-  --variant "inkling-2-mini=$JOB/pipeline/inkling-2-mini-1node/manifest.json"
+  --variant "inkling-2-mini=$INKLING_1NODE_MANIFEST" \
+  --variant "inkling-2-mini=$INKLING_2NODE_MANIFEST"
 ~~~
 
-For weights you built locally, put the publisher's license in `LICENSE`
-and record the pinned publisher revision, source, and quantization changes
-in `README.md`. Preserve any applicable `NOTICE`. Pass
-`--model-docs MODEL=DIRECTORY` using the published model ID. The local
-output and the Hub commit include the same files under `notices/MODEL/`.
+Use one Hugging Face repository per model, with all its variants together.
+For example, `han-minhee/Inkling-2-Mini-halo` contains the model card,
+license, checksums, and root-level GGUFs such as
+`Inkling-2-Mini-halo-2node-Q4_K_M.gguf`. Split GGUFs keep their
+`-00001-of-00002` suffixes. The optimizer records the quantizer in new
+filenames. For older artifacts, the publisher keeps the details present
+in the source filename.
 
-Publish a candidate to an existing branch based on the intended catalog
-commit. Use `--expected-parent` to refuse an unexpected catalog revision
-before uploading. Leave the appliance pinned to its serving revision
-until the candidate meets the release gates.
+For files approved for redistribution, prepare a model card in `README.md`
+with the pinned upstream checkpoint, changes, and tested settings. Include
+the publisher's `LICENSE` and any required `NOTICE`. Pass one
+`--model-repo` and one `--model-docs` for every model with local weights in
+the selected manifests. Upstream models already pinned in the manifests
+continue to resolve from their original repositories.
 
 ~~~sh
-bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
-  --variant "gemma-4-31b-publisher-control=$GEMMA_VARIANT_MANIFEST" \
-  --model-docs "gemma-4-31b-publisher-control=$GEMMA_PUBLISHER_DOCS" \
-  --repo han-minhee/halo-models --revision "$CANDIDATE_BRANCH" \
-  --expected-parent "$EXPECTED_CATALOG_SHA" --token-file "$HF_WRITE_TOKEN_FILE" \
-  --redistribution-approved
+CATALOG_COMMIT=$(
+  bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
+    --variant "inkling-2-mini=$INKLING_1NODE_MANIFEST" \
+    --variant "inkling-2-mini=$INKLING_2NODE_MANIFEST" \
+    --model-repo "inkling-2-mini=han-minhee/Inkling-2-Mini-halo" \
+    --model-docs "inkling-2-mini=$INKLING_DOCS" \
+    --repo han-minhee/halo-catalog --token-file "$HF_WRITE_TOKEN_FILE" \
+    --redistribution-approved
+)
 ~~~
 
-The publisher checks GGUF structure and bounds, filenames and split metadata,
-hashes, exact cache tensor geometry, and 110/220/440 GiB tier budgets. For MLA
-and other complex architectures supply the allocated cache cells and K/V widths
-per layer from the pinned backend receipt. Confirm model licenses before
-copying any weights into the catalog and preserve the model notices. A private
-HF commit can contain pinned upstream references without copying their files.
-During one invocation, tiers sharing the same file identity reuse its verified
-SHA-256. Each tier still validates the GGUF layout and KV budget. The publisher
-checks the file identities again before creating the Hub commit and reads
-back the manifests, model documents, and weight metadata at that exact
-revision. If readback fails after a commit is created, the error reports the
-revision so it can be inspected before retrying.
+The publisher verifies size, SHA-256, GGUF structure and shard order, KV
+geometry, and tier memory budgets. It stages the model repositories
+privately and verifies each commit before uploading the tier manifests to
+`halo-catalog`. Use `HF_REPO=han-minhee/halo-catalog` and
+`HF_REVISION="$CATALOG_COMMIT"` to deploy the result. Keep the read
+token scoped to the catalog and any private model repositories it uses.
+
+To stage on an existing catalog branch, supply `--revision` with the
+branch and `--expected-parent` with its full commit. If the catalog upload
+reports a successful commit followed by a readback failure, inspect that
+commit and its manifest locks before retrying with the branch's new parent.
+Identical model payloads reuse their verified model commits on retry.
