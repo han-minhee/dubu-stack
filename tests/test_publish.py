@@ -95,7 +95,7 @@ class PublishTests(unittest.TestCase):
         path.write_text(json.dumps(manifest))
         return path, artifact
 
-    def publish(self, *, online=True, approved=True, variants=()):
+    def publish(self, *, online=True, approved=True, variants=(), options=()):
         args = ["halo_publish", "--configs", str(self.configs), "--models", str(self.models),
                 "--output", str(self.output)]
         for alias, manifest in variants:
@@ -104,10 +104,21 @@ class PublishTests(unittest.TestCase):
             args.extend(("--repo", REPO, "--token-file", str(self.token_file)))
         if approved:
             args.append("--redistribution-approved")
+        args.extend(options)
         with patch.object(sys, "argv", args), patch.dict(sys.modules, {"huggingface_hub": self.hub}), \
                 patch("sys.stdout", new_callable=io.StringIO) as stdout:
             halo_publish.main()
         return stdout.getvalue().strip()
+
+    def model_docs(self, *, notice=False):
+        directory = self.root / "documents"
+        directory.mkdir()
+        files = {"LICENSE": b"Example license terms\n", "README.md": b"Example publisher and changes\n"}
+        if notice:
+            files["NOTICE"] = b"Example publisher copyright\n"
+        for name, raw in files.items():
+            (directory / name).write_bytes(raw)
+        return directory, files
 
     def test_assembles_stable_aliases_and_checks_weights_beside_each_variant(self):
         added, added_lock = self.variant("extra", 1, tensor="new")
@@ -165,6 +176,32 @@ class PublishTests(unittest.TestCase):
                 self.assertEqual(result["models"][0]["kv_bytes"], KV_BYTES)
                 self.assertEqual(result["models"][0]["files"], [self.lock])
 
+    def test_stages_model_documents_offline(self):
+        directory, files = self.model_docs()
+        self.publish(online=False, options=("--model-docs", f"tiny={directory}"))
+        self.hub.HfApi.assert_not_called()
+        published = self.output / "notices" / "tiny"
+        self.assertEqual({path.name: path.read_bytes() for path in published.iterdir()}, files)
+
+    def test_rejects_missing_duplicate_or_unassociated_model_documents(self):
+        directory, _ = self.model_docs()
+        with self.assertRaisesRegex(ValueError, "duplicate model documents"):
+            self.publish(options=("--model-docs", f"tiny={directory}", "--model-docs", f"tiny={directory}"))
+        with self.assertRaisesRegex(ValueError, "require a catalog-owned weight"):
+            self.publish(options=("--model-docs", f"unknown={directory}"))
+        (directory / "LICENSE").unlink()
+        with self.assertRaisesRegex(ValueError, "missing regular LICENSE file"):
+            self.publish(options=("--model-docs", f"tiny={directory}"))
+        self.hub.HfApi.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_nontext_model_documents(self):
+        directory, _ = self.model_docs()
+        (directory / "README.md").write_bytes(b"\x00")
+        with self.assertRaisesRegex(ValueError, "README.md must be UTF-8 text"):
+            self.publish(options=("--model-docs", f"tiny={directory}"))
+        self.hub.HfApi.assert_not_called()
+
     def test_reuses_the_hash_but_inspects_every_tier(self):
         inspect = halo_publish.inspect_model
         with patch("checkpoint.hashlib.file_digest", wraps=hashlib.file_digest) as digest, \
@@ -217,6 +254,37 @@ class PublishTests(unittest.TestCase):
             [call(REPO), call(REPO, revision=REVISION, files_metadata=True)],
         )
         self.assertEqual([call.args[1] for call in self.hub.hf_hub_download.call_args_list], MANIFESTS)
+
+    def test_publishes_model_documents_to_the_pinned_candidate_branch(self):
+        directory, files = self.model_docs(notice=True)
+        self.assertEqual(self.publish(options=(
+            "--model-docs", f"tiny={directory}", "--revision", "candidate", "--expected-parent", PARENT,
+        )), REVISION)
+        self.api.create_repo.assert_not_called()
+        self.assertEqual(self.api.model_info.call_args_list, [
+            call(REPO, revision="candidate"), call(REPO, revision=REVISION, files_metadata=True),
+        ])
+        commit = self.api.create_commit.call_args.kwargs
+        self.assertEqual((commit["revision"], commit["parent_commit"]), ("candidate", PARENT))
+        names = {f"notices/tiny/{name}": raw for name, raw in files.items()}
+        self.assertEqual([item.path_in_repo for item in commit["operations"]], MANIFESTS + list(names) + [WEIGHT])
+        self.assertEqual({item.path_in_repo: item.path_or_fileobj for item in commit["operations"]
+                          if item.path_in_repo in names}, names)
+        self.assertEqual([item.args[1] for item in self.hub.hf_hub_download.call_args_list], MANIFESTS + list(names))
+
+    def test_refuses_unexpected_branch_parent_before_upload(self):
+        with self.assertRaisesRegex(ValueError, "catalog parent changed"):
+            self.publish(options=("--revision", "candidate", "--expected-parent", "c" * 40))
+        self.api.create_repo.assert_not_called()
+        self.api.create_commit.assert_not_called()
+        self.hub.hf_hub_download.assert_not_called()
+
+    def test_reports_the_written_revision_when_model_document_readback_fails(self):
+        directory, _ = self.model_docs()
+        self.bad_manifest = "notices/tiny/LICENSE"
+        with self.assertRaisesRegex(ValueError, f"Hub created catalog commit {REVISION}.*model document readback"):
+            self.publish(options=("--model-docs", f"tiny={directory}"))
+        self.api.create_commit.assert_called_once()
 
     def test_upstream_weight_references_do_not_upload_local_bytes(self):
         reference = {**self.lock, "repo": "example/upstream", "revision": "c" * 40}

@@ -103,6 +103,26 @@ bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
   --variant "inkling-2-mini=$JOB/pipeline/inkling-2-mini-1node/manifest.json"
 ~~~
 
+For weights you built locally, put the publisher's license in `LICENSE`
+and record the pinned publisher revision, source, and quantization changes
+in `README.md`. Preserve any applicable `NOTICE`. Pass
+`--model-docs MODEL=DIRECTORY` using the published model ID. The local
+output and the Hub commit include the same files under `notices/MODEL/`.
+
+Publish a candidate to an existing branch based on the intended catalog
+commit. Use `--expected-parent` to refuse an unexpected catalog revision
+before uploading. Leave the appliance pinned to its serving revision
+until the candidate meets the release gates.
+
+~~~sh
+bin/halo_publish.py --models "$MODEL_ROOT" --output "$VERIFIED_CATALOG" \
+  --variant "gemma-4-31b-publisher-control=$GEMMA_VARIANT_MANIFEST" \
+  --model-docs "gemma-4-31b-publisher-control=$GEMMA_PUBLISHER_DOCS" \
+  --repo han-minhee/halo-models --revision "$CANDIDATE_BRANCH" \
+  --expected-parent "$EXPECTED_CATALOG_SHA" --token-file "$HF_WRITE_TOKEN_FILE" \
+  --redistribution-approved
+~~~
+
 The publisher checks GGUF structure and bounds, filenames and split metadata,
 hashes, exact cache tensor geometry, and 110/220/440 GiB tier budgets. For MLA
 and other complex architectures supply the allocated cache cells and K/V widths
@@ -111,4 +131,7 @@ copying any weights into the catalog and preserve the model notices. A private
 HF commit can contain pinned upstream references without copying their files.
 During one invocation, tiers sharing the same file identity reuse its verified
 SHA-256. Each tier still validates the GGUF layout and KV budget. The publisher
-checks the file identities again before creating the Hub commit.
+checks the file identities again before creating the Hub commit and reads
+back the manifests, model documents, and weight metadata at that exact
+revision. If readback fails after a commit is created, the error reports the
+revision so it can be inspected before retrying.
