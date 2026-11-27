@@ -1274,3 +1274,18 @@ planner measured 730,857,472 bytes of Q8_0 KV for four 4,096-token
 slots. The 16.22 s check recorded zero host swap and OOMs. The
 consumer tests also verified that an interrupted download can resume
 under the canonical filename.
+
+The device-free appliance built from `ff5873976aa1` verified the
+installed catalog parser, the pinned filename, and rejection of
+unlocked or unsafe paths. Its OCI index is
+`sha256:e40f2c234e0a24e0c5f4217a5f19152a4ebb4b00d8fa43ff85c7b6edfe0b4661`.
+The 304,810,496-byte archive SHA-256 is
+`804c28fe13be712d95de5ba4e01fd4673ca0f2607bf02e0a16705b8dac803eb1`.
+It passed all four gateway smoke modes and verified the same 29 native
+binary and library paths as the sealed headless backend. The build
+recorded 24 host swap-ins, zero swap-outs, and zero OOM kills.
+
+The private Hugging Face catalog added Inkling as a head-local choice
+for 1, 2, and 4 nodes. All three published manifest checksums matched the
+validated local files. Gemma 4 31B remains the default generation
+profile. [Published tier manifests](https://huggingface.co/han-minhee/halo-models/tree/8e8afc300cc791adaf63c3a738f945797e4c430a/configs)
