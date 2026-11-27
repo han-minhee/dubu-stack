@@ -14,10 +14,16 @@ Completions SSE contained visible text, usage of 6 prompt and 11 completion
 tokens, a `stop` finish reason, and `[DONE]`. The default Qwen3 embedding
 profile returned unit-normalized vectors in the requested batch order.
 
+The strict benchmark client completed one authenticated Chat Completions
+stream against the resident Gemma profile. At the 32-token cap, it measured
+0.346 s to the first visible token and recorded 24 prompt tokens,
+22 completion tokens, a `stop` finish, and `[DONE]`. The live container and
+generation process kept the same identities during the check.
+
 | Model | Serving and optimization evidence | Remaining qualification |
 | --- | --- | --- |
 | Gemma 4 31B IT | The matched stock and publisher rebuild runs completed 105 authenticated streams each. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
-| Inkling 2 Mini | 105 authenticated streams on the UD-Q4_K_M control. Both calibrated candidates loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Held-out correctness and clean-run qualification for the expert formats. |
+| Inkling 2 Mini | 105 authenticated streams on the UD-Q4_K_M control. Both calibrated candidates loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. The publisher recipe passed 103/164 held-out coding tasks and 6/9 canaries. | The fixed-recipe held-out run, the reasoning-template canary replay, and clean-run qualification. |
 | Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The solver passed 157/164 coding tasks. The fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. A strict five-stream solver replay passed without swap. The isolated ROCm NF4 backend passed all four generation routes. | A full clean standard matrix and integration of the alternate backend with the appliance. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
 | MiniMax M3.1 Flash | The two-host IQ1_S control loaded all 61 eligible layers on ROCm. Publisher vocabulary conversion and a real 128-expert split conversion passed. | A visible assistant answer from the control and full publisher-derived calibration. |
