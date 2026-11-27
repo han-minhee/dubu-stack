@@ -16,7 +16,7 @@ profile returned unit-normalized vectors in the requested batch order.
 
 | Model | Serving and optimization evidence | Remaining qualification |
 | --- | --- | --- |
-| Gemma 4 31B IT | 105 authenticated streams on the live Q4_K_M control. The publisher rebuild matched all 833 tensor formats and passed the coding, canary, and perplexity gates. | Clean-run qualification for the rebuild. |
+| Gemma 4 31B IT | Both the live Q4_K_M control and the publisher rebuild completed 105 authenticated streams. The rebuild matched all 833 tensor formats, offloaded all 61 layers, and passed the coding, canary, and perplexity gates. | A matched stock replay and clean-run qualification for the rebuild. |
 | Inkling 2 Mini | 105 authenticated streams on the UD-Q4_K_M control. Both calibrated candidates loaded 49/49 layers on ROCm and completed 105/105 streams each on gpu01. | Held-out correctness and clean-run qualification for the expert formats. |
 | Qwen3.8 27B | Both calibrated candidates fit below 18 GiB, loaded 66/66 layers on ROCm, and completed 105/105 streams each. The solver passed 157/164 coding tasks. The fixed recipe and stock control each passed 155/164. All three passed 9/9 canaries. A strict five-stream solver replay passed without swap. The isolated ROCm NF4 backend passed all four generation routes. | A full clean standard matrix and integration of the alternate backend with the appliance. |
 | Qwen3.8 Flash Next | All six Q8_0 shards verified. Three authenticated streams completed across two hosts, with all 49 eligible layers offloaded. | Clean two-host runs at higher concurrency and publisher-derived calibration. |
@@ -585,6 +585,29 @@ Together with the coding and canary results, these comparisons passed
 the held-out quality gate. This measurement window recorded 2,512
 swap-ins, 3,505 swap-outs and zero OOM kills. Clean-run qualification
 remains open.
+
+The isolated publisher rebuild completed all 105 authenticated streams
+across 15 standard cells on gpu02. It used four 4,096-token slots, Q8_0
+KV, a 384-token output cap, and the exact local `f6e9130` runtime.
+The loader offloaded 61/61 layers and allocated a 17,459.85 MiB ROCm0
+weight buffer.
+
+| Workload | C1 median first visible token (s) | C4 median first visible token (s) | C4 aggregate output (tok/s) |
+| --- | ---: | ---: | ---: |
+| Prose | 0.340 | 1.138 | 13.33 |
+| Code | 0.669 | 1.185 | 14.06 |
+| Structured output | 0.753 | 1.315 | 12.28 |
+| Korean | 0.729 | 1.422 | 13.82 |
+| Context retrieval | 4.770 | 19.637 | 2.82 |
+
+Host counters recorded 845 swap-ins, eight swap-outs, and zero OOM
+kills through cleanup. GTT returned to its starting level. The cleanup
+wrapper rejected the presence of a separate transport sidecar.
+Independent verification checked all streams, the removal of the test
+container, and the authenticated health of the same live appliance.
+The matrix SHA-256 is
+`6501b73cad7b5e06d953782a0b1c760d6f0d985c8ed832c7aeb65293d7efab65`.
+The zero-swap gate remains open.
 
 The incumbent Q4_K_M reproduced unusually high absolute perplexity in
 two 512-token chunks per language. These diagnostics used the same
