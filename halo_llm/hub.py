@@ -131,21 +131,17 @@ def card(receipt, commit, release_version, results):
     lines = ["---", "library_name: llama.cpp", "tags:", "- gguf", "- rocm",
              f"base_model: {source['repo']}", "base_model_relation: quantized",
              f"license: {source['license'].lower()}", "---", "",
-             f"# {source['repo'].split('/')[-1]} for Halo LLM", "",
-             f"Publisher checkpoint [{source['revision']}](https://huggingface.co/{source['repo']}/tree/{source['revision']}).",
-             f"[Exact recipe](recipe.json) and [Source recipe](https://github.com/han-minhee/halo-llm/blob/{commit}/recipes/{recipe['model']}.json)",
-             f"and [the Halo LLM {release_version} release](https://github.com/han-minhee/halo-llm/releases/tag/{release_version}).",
-             "", "These are text-generation GGUFs for the pinned llama.cpp ROCm runtime.",
-             f"Serving settings use {recipe['context']} tokens per slot, {recipe['slots']} slots, and {recipe['cache']} KV.",
+             f"# {source['repo'].split('/')[-1]} (Halo LLM)", "",
+             f"Quantized GGUF weights for [Halo LLM {release_version}](https://github.com/han-minhee/halo-llm/releases/tag/{release_version}) on AMD ROCm (`gfx1151`), built from [{source['repo']}](https://huggingface.co/{source['repo']}/tree/{source['revision']}).",
+             f"Serving profile: {recipe['context']} tokens/slot, {recipe['slots']} slots, {recipe['cache']} KV ([recipe](recipe.json), [source](https://github.com/han-minhee/halo-llm/blob/{commit}/recipes/{recipe['model']}.json)).",
              "", "| Tier | Quantizer | GGUF bytes |", "| --- | --- | ---: |"]
     for tier, variant in sorted(receipt["variants"].items()):
         spec = recipe["variants"][tier]
         quant = spec.get("quant", "size solver")
         size = sum(item["bytes"] for item in variant["entry"]["files"])
         lines.append(f"| {tier} | {quant} | {size:,} |")
-    lines += ["", "See the release qualification report for hardware, transport, and serving limits.", "",
-              "## Candidate measurements", "", results.strip(), "",
-              "The license and publisher attribution accompany the files. Verify downloads against SHA256SUMS."]
+    lines += ["", "## Summary", "", results.strip(), "",
+              "Verify files with `SHA256SUMS`. License and attribution files are included in this release."]
     return "\n".join(lines) + "\n"
 
 
