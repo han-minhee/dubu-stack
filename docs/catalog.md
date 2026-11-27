@@ -2,7 +2,10 @@
 
 The head selects `configs/<N>-node.json` by peer count plus one. `HF_REVISION`
 pins the catalog commit. Each file entry pins a byte count and SHA-256, plus
-a repo and commit for upstream weights. A catalog-owned file starts with
+a repo and commit for upstream weights. When the upstream filename differs
+from the local GGUF name, set `source_path` alongside the immutable repo
+and revision. The head fetches that path and stages the locked bytes using
+the `.gguf` name from `path`. A catalog-owned file starts with
 `weights/`. A schema 1 tier with multiple generation profiles supplies
 `default_generation`. The head checks each alternative against the tier's
 budget after reserving memory for active embeddings. Set `placement` to
@@ -23,9 +26,10 @@ independently from serving qualification.
 
 The [Inkling 2 Mini control profile](../configs/profiles/inkling-2-mini-control.json)
 can be appended to the local candidate manifest's `models` list. Set
-`default_generation` to `gemma-4-31b`, and stage the Inkling file under its
-SHA-256 in the offline model cache. The control is the `Mainline_Support`
-UD-Q4_K_M artifact from the pinned upstream revision. Its four-slot profile
+`default_generation` to `gemma-4-31b`. For online staging, a runtime
+with `source_path` support fetches the pinned `Mainline_Support`
+UD-Q4_K_M artifact. For offline staging, put the file under its SHA-256
+in the model cache. Its four-slot profile
 reserves 697 MiB for Q8_0 attention KV. [Upstream control files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support)
 
 ## Qwen3 embeddings

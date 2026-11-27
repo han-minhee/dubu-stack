@@ -144,11 +144,11 @@ class GGUF:
         return [self.value(kind) for _ in range(count)]
 
 
-def normalize_path(value):
+def normalize_path(value, *, suffixes=(".gguf",)):
     require(isinstance(value, str) and value and not any(ord(c) < 32 for c in value), "invalid artifact path")
     path = PurePosixPath(value)
     require(not path.is_absolute() and ".." not in path.parts and str(path) == value and
-            path.suffix == ".gguf" and "\\" not in value, "invalid GGUF artifact path")
+            path.suffix in suffixes and "\\" not in value, "invalid GGUF artifact path")
     return path
 
 
@@ -224,7 +224,10 @@ def validate_model_lock(model):
             require(isinstance(repo, str) and REPO.fullmatch(repo) and
                     isinstance(revision, str) and REVISION.fullmatch(revision),
                     "upstream weights need an immutable lock")
+            if "source_path" in item:
+                normalize_path(item["source_path"], suffixes=(".gguf", ".gguf_file"))
         else:
+            require("source_path" not in item, "source_path requires an immutable upstream repo and revision")
             require(item["path"].startswith("weights/"), "catalog weights must be under weights/")
     names = [PurePosixPath(item["path"]).name for item in files]
     if len(names) > 1 or SHARD.fullmatch(names[0]):
@@ -410,7 +413,7 @@ def _stage_blob(blob, item, repo, revision, token, offline):
                 f"partial artifact {filename} changed during staging")
         if offset < size:
             with remote_file(item.get("repo", repo), item.get("revision", revision),
-                             item["path"], token, offset=offset) as response:
+                             item.get("source_path", item["path"]), token, offset=offset) as response:
                 _download_tail(response, stream, offset, size, filename)
         require(os.fstat(stream.fileno()).st_size == size, f"download size mismatch {filename}")
         stream.seek(0)

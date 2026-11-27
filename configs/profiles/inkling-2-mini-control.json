@@ -10,6 +10,9 @@
   "files": [
     {
       "path": "weights/controls/inkling/Inkling-2-Mini-UD-Q4_K_M.gguf",
+      "repo": "unsloth/Inkling-2-Mini-GGUF",
+      "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+      "source_path": "Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
       "bytes": 16610544608,
       "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
     }
