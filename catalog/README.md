@@ -10,9 +10,13 @@
 | `qwen3-8-27b` | 18 GiB | `solver` / `Q4_K_S` | `catalog/qwen3-8-27b.types` (or `-gfx1151.types` fixed comparison) |
 | `inkling-2-mini` | 20 GiB | `Q8_0` | `catalog/inkling-2-mini.types` (or `-gfx1151.types` mixed expert rules) |
 | `qwen3-8-flash-next` | 105 GiB | `IQ4_NL` | Two-node pooled calibration with `--lazy-table` |
-| `minimax-m3-1-flash` | Pool-sized | `Q3_K_M` / `IQ3_XXS` | Two-node pooled (`catalog/minimax-m3-1-flash-gfx1151.types`) |
+| `minimax-m3-1-flash` | Pool-sized | `Q3_K_M` with `IQ3_XXS` routed experts | Pooled calibration and native sizing with `catalog/minimax-m3-1-flash-gfx1151.types` |
 
 Check upstream licenses before redistributing derivatives (notably Qwen Flash Next and MiniMax M3.1 Flash community licenses).
+
+MiniMax builds use the pinned quantizer to size the protected tensor mix. To run
+the same sizing check before starting a build, use the tools image with
+`halo-llm model plan minimax-m3-1-flash --tier 2 --reference "$REFERENCE" --kv-layout "$KV_LAYOUT" --native-dry-run`.
 
 ## 1. Stage and convert a source checkpoint
 

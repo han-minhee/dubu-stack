@@ -72,6 +72,33 @@ class BuildTest(unittest.TestCase):
                 self.assertRegex(data["checkpoint_revision"], r"^[a-f0-9]{40}$")
                 self.assertGreater(data["disk"]["fresh_job_free_bytes"], data["disk"]["source_bytes"])
 
+    def test_minimax_native_plans_size_the_shipped_mixed_quantization(self):
+        recipe, _, _ = model.recipe_for("minimax-m3-1-flash")
+        reference, layout = Path("reference.gguf"), Path("kv-layout.json")
+        rules = model.ASSETS / "catalog" / "minimax-m3-1-flash-gfx1151.types"
+        for tier in (2, 4):
+            with self.subTest(tier=tier), patch.object(model, "run_script",
+                                                       return_value=Namespace(stdout="{}")) as run:
+                native_dry_run = recipe["variants"][str(tier)]["native_dry_run"]
+                model.native_plan(recipe, tier, layout, reference, native_dry_run=native_dry_run)
+                self.assertEqual(run.call_args.args, (
+                    "catalog/pipeline.py", reference, ".", "--model-id", "minimax-m3-1-flash",
+                    "--nodes", str(tier), "--context", "4096", "--slots", "4", "--cache", "q8_0",
+                    "--reasoning", "off", "--disk-gib", "190", "--recipe", "Q3_K_M",
+                    "--kv-layout", str(layout), "--rules-file", str(rules), "--native-dry-run",
+                    "--allow-requantize", "--plan-only",
+                ))
+                model.native_plan(recipe, tier, layout, reference)
+                self.assertNotIn("--native-dry-run", run.call_args.args)
+
+    def test_native_model_sizing_needs_reference_and_fixed_quantizer(self):
+        with patch.object(model, "run_script") as run:
+            for name, reference in (("minimax-m3-1-flash", None), ("qwen3-8-27b", Path("reference.gguf"))):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "requires --reference and fixed"):
+                    model.plan(Namespace(recipe=name, tier=None, reference=reference,
+                                         kv_layout=None, native_dry_run=True))
+            run.assert_not_called()
+
     def test_interrupted_conversion_is_retried_and_completed_reference_is_verified(self):
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace)
