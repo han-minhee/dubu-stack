@@ -120,7 +120,7 @@ Qualify the link actually used. Verify MTU, zero packet loss, and target
 round-trip time below 0.6 ms for bootstrap and explicit TCP runs. Direct mode
 also needs matching daemon versions and topology, fabric readiness on all
 nodes, and evidence of physical USB4STREAM transfers. Use the pinned
-[usb4-rdma setup guide](https://github.com/han-minhee/usb4-rdma/blob/bcb647823123b18133c509c7099b0e9bf1846679/docs/QUICKSTART.md).
+[usb4-rdma setup guide](https://github.com/han-minhee/usb4-rdma/blob/7812c9b37c6eaca7d4aba8c0120056707f0ece5e/docs/QUICKSTART.md).
 Use provisioned endpoints dedicated to the task or an operator-approved
 existing fabric session. Configure the endpoints on the host.
 Use the pinned `usb4-rdma-ctl` and the same Halo appliance revision on
@@ -145,6 +145,11 @@ For the Ethernet control use `HALO_RPC_TRANSPORT=tcp` on each host and omit
 `compose.usb4.yaml`. Pin the compute-network route and verify it with
 `ip route get`. Run only with known peers. A failed direct session requires
 restoring its fabric and restarting the affected inference process.
+
+The launcher resolves `HALO_RPC_TRANSPORT` and `HALO_USB4_SELINUX_LEVEL`
+with Compose interpolation, including the project `.env` or leading
+`--env-file` options. Shell exports take precedence. A single-node head
+defaults to `local`. Workers require an explicit `usb4` or `tcp` selection.
 
 ### Rootless engines and SELinux
 

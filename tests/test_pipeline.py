@@ -157,6 +157,37 @@ class PipelineTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "actual output exceeds the tier memory budget"):
                     pipeline.finalize(small["variants"][0], profile, [path], generation_only=True, lazy=False)
 
+    def test_native_fixed_recipe_sizing_uses_the_deployed_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file(tensor_type=0))
+            rules = Path(tmp) / "protected.types"
+            rule_log = "llama_model_quantize_impl: quant size  = 162009.59 MiB ( 3.1889 BPW)\n"
+            with patch.object(pipeline.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=rule_log)) as run:
+                plan, _, _ = self.plan(path, nodes=(2,), node_gib_list=(95, 95), native_dry_run=True,
+                                       rules=rules, recipe_name="Q3_K_M")
+            self.assertEqual(run.call_args.args[0], ["llama-quantize.bin", "--dry-run", "--tensor-type-file",
+                                                     str(rules), str(path), "Q3_K_M"])
+            selection = plan["variants"][0]["estimate"]
+            self.assertEqual(selection["size_source"], "native-dry-run")
+            self.assertGreater(selection["estimated_resident_bytes"], 162009.59 * 1024 ** 2)
+
+    def test_native_lazy_estimate_deducts_output_lookup_and_checks_log(self):
+        recipe = next(recipe for recipe in pipeline.RECIPES if recipe.name == "IQ4_NL")
+        first = Path("reference-00001-of-00002.gguf")
+        output = "llama_model_quantize_impl: quant size  = 98062.33 MiB ( 4.0310 BPW)\n"
+        lookup = ("[ 72/1176] per_layer_token_embd.weight - [160, 320001536, 1, 1], "
+                  "type = bf16, size = 97656.72 MiB -> 27465.95 MiB (q4_0)\n")
+        with patch.object(pipeline.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout=lookup + output)) as run:
+            estimate = pipeline.estimate_native(first, recipe, True, None, True)
+        self.assertEqual(run.call_args.args[0][1:4], ["--dry-run", "--keep-split", "--allow-requantize"])
+        self.assertAlmostEqual(estimate["estimated_resident_bytes"] / 1024 ** 2, 70596.40, places=2)
+        with patch.object(pipeline.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)):
+            with self.assertRaisesRegex(ValueError, "did not report one lazy lookup size"):
+                pipeline.estimate_native(first, recipe, True, None, True)
+
     def test_solver_passes_target_and_rules_to_calibration(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
