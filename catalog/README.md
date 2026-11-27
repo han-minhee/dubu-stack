@@ -113,6 +113,12 @@ export HALO_CALIBRATION_FIT=off
 Explicit settings appear in the job's option lock and the shared matrix
 cache key. Leaving these settings unset keeps the backend defaults.
 
+Set `HALO_QUANT_THREADS` when writing weights in a CPU-limited job. For a
+job allotted four CPUs, use `HALO_QUANT_THREADS=4`. This value controls the
+quantizer separately from `HALO_CALIBRATION_THREADS` and is recorded in the
+output job's option lock. A different quantizer thread count requires a new
+output directory. The same verified importance matrix can be reused.
+
 When a converted reference fits on GPU-host NVMe but the quantized output
 would exceed the work volume, run `bin/calibrate.sh` there with
 `HALO_CALIBRATION_ONLY=1`. This writes the importance matrix and input
