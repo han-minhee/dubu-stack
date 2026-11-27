@@ -1,5 +1,8 @@
 .git
-benchmarks
+benchmarks/**
+!benchmarks/strix-history/
+!benchmarks/strix-history/scripts/
+!benchmarks/strix-history/scripts/quality-gate.py
 tests
 docs
 receipts
@@ -9,3 +12,9 @@ build
 **/*.pem
 **/*.gguf
 **/__pycache__
+**/*.safetensors
+**/*.imatrix
+**/*.oci.tar
+**/*.egg-info
+**/.venv
+dist

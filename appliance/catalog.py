@@ -448,7 +448,8 @@ def _stage_blob(blob, item, repo, revision, token, offline, *, verify_mode):
             os.fsync(stream.fileno())
         observed = temp.lstat()
         require(os.path.samestat(observed, finished) and observed.st_size == size and
-                observed.st_ctime_ns == finished.st_ctime_ns, f"partial artifact {filename} changed during verification")
+                (os.name == "nt" or observed.st_ctime_ns == finished.st_ctime_ns),
+                f"partial artifact {filename} changed during verification")
     if not valid:
         temp.unlink()
         raise ValueError(f"download hash mismatch {filename}")
@@ -657,7 +658,10 @@ def kv_bytes(model, fields):
 
 
 def stage(manifest, root, repo, revision, token, offline=False, *, verify_mode="buffered"):
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
 
     require(verify_mode in {"buffered", "direct"}, "HALO_CACHE_VERIFY_MODE must be buffered or direct")
     verify_digest = _digest_file_direct if verify_mode == "direct" else digest_file
@@ -667,7 +671,8 @@ def stage(manifest, root, repo, revision, token, offline=False, *, verify_mode="
     release = root / "releases" / manifest_digest
     release.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         for model in manifest["models"]:
             for item in model["files"]:
                 filename = PurePosixPath(item["path"]).name

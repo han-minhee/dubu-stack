@@ -101,7 +101,7 @@ class MatrixTest(unittest.TestCase):
     def test_plain_http_is_limited_to_loopback(self):
         self.assertEqual(bench_matrix.endpoint("https://halo.example:8000/"), "https://halo.example:8000")
         self.assertEqual(bench_matrix.endpoint("http://[::1]:8000/"), "http://[::1]:8000")
-        for url in ("http://192.168.1.2:8000", "https://user@halo.example", "https://halo.example?token=secret"):
+        for url in ("http://192.0.2.2:8000", "https://user@halo.example", "https://halo.example?token=secret"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 bench_matrix.endpoint(url)
 

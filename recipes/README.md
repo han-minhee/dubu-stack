@@ -1,0 +1,24 @@
+# Model recipes
+
+These version 1 recipes drive `halo-llm model plan` and `model build`.
+Checkpoint licenses, hashes, and converter revisions come from the existing
+[checkpoint lock](../catalog/checkpoint-lock.json).
+
+| Recipe ID | Initial candidate | Default tiers |
+| --- | --- | --- |
+| `gemma-4-31b` | Q4_K_S | 1, 2, 4 |
+| `inkling-2-mini` | Q4_K_M with gfx1151 tensor rules | 1, 2, 4 |
+| `qwen3-8-27b` | 18 GiB solver with tensor rules | 1, 2, 4 |
+| `qwen3-8-flash-next` | IQ4_NL with measured lazy lookup and pooled calibration | 2, 4 |
+| `minimax-m3-1-flash` | Q3_K_M pooled reference screen | 2, 4 |
+
+`output_gib` is the per-tier disk ceiling. `target_gib` selects the
+native size solver, while `quant` selects a fixed quantization.
+Optional `rules` files are relative to `catalog/`. Pooled recipes need
+`--calibration tcp` or `usb4` with measured peer and tensor placement.
+Give complex architectures a backend-derived KV profile using
+`--kv-layout`. The planner checks the estimated fit and the builder
+rechecks actual shard sizes and KV before admitting a candidate.
+
+A recipe file enables a build attempt. Physical qualification determines
+the published support matrix. See the [release runbook](../docs/release.md).

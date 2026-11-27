@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import resource
 import signal
 import subprocess
 import sys
@@ -29,6 +28,8 @@ def device_capacity():
     for path in [Path("/dev/kfd"), render]:
         require(path.is_char_device() and os.access(path, os.R_OK | os.W_OK),
                 f"{path}: grant the container access to the host device and its numeric group")
+    import resource
+
     require(resource.getrlimit(resource.RLIMIT_MEMLOCK)[0] == resource.RLIM_INFINITY,
             "memlock must be unlimited for the effective container user")
     name = render.name.removeprefix("renderD")
