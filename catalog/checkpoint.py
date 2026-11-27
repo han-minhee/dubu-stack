@@ -67,6 +67,13 @@ def checkpoint_files(model):
     return model["files"]
 
 
+def publish_verified(staged, target, item):
+    try:
+        os.link(staged, target)
+    except FileExistsError:
+        verify_file(target, item, None)
+
+
 def copy_verified(partial, target, item):
     temporary = None
     try:
@@ -78,10 +85,7 @@ def copy_verified(partial, target, item):
             stream.flush()
             os.fsync(stream.fileno())
         verify_file(temporary, item, None)
-        try:
-            os.link(temporary, target)
-        except FileExistsError:
-            verify_file(target, item, None)
+        publish_verified(temporary, target, item)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -114,7 +118,8 @@ def download_aria2(model, item, root, rate_limit, scratch=None):
     target = root / item["path"]
     target.parent.mkdir(parents=True, exist_ok=True)
     if partial.parent.stat().st_dev == target.parent.stat().st_dev:
-        partial.replace(target)
+        publish_verified(partial, target, item)
+        partial.unlink()
     else:
         copy_verified(partial, target, item)
     return {"sha256": item["sha256"], "stat": stat_identity(target.stat())}
