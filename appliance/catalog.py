@@ -274,6 +274,17 @@ def resident_model_bytes(model):
     return sum(item["bytes"] for item in model["files"]) - model.get("lazy_table_bytes", 0)
 
 
+def generation_split_gib(node_gib, reserve_gib, embedding_bytes):
+    """Return the weight and KV budget per node, in deployment order."""
+    require(node_gib and len(node_gib) == len(reserve_gib) and all(positive(size) for size in node_gib)
+            and node_gib[0] == max(node_gib), "GTT capacity must be head-first and match the node tier")
+    budgets = [capacity - reserve for capacity, reserve in zip(node_gib, reserve_gib)]
+    require(min(budgets) > 0, "no usable GTT after runtime reserves")
+    budgets[0] -= aligned(embedding_bytes, GIB) // GIB
+    require(budgets[0] > 0, "insufficient head GTT after reserving selected embedding weights and KV")
+    return budgets
+
+
 class HFRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urlsplit(newurl).scheme != "https":

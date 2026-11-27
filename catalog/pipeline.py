@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "appliance"))
 from catalog import (  # noqa: E402
     BLOCKS, GGUF, GIB, LAZY_ARCHITECTURES, LAZY_TABLE, MODEL_ID,
-    aligned, digest_file, inspect_model, kv_bytes, require, resident_model_bytes, row_size, validate,
+    aligned, digest_file, generation_split_gib, inspect_model, kv_bytes, require, resident_model_bytes, row_size, validate,
 )
 from generate_calibration import records  # noqa: E402
 from reference_receipt import LOCK, load_receipt, reference_shards, validate_reference_geometry  # noqa: E402
@@ -115,20 +115,22 @@ def estimate(tensors, recipe, lazy, *, fields=None):
     return {"estimated_resident_bytes": total - lazy_bytes, "estimated_bpw": total * 8 / max(1, elements)}
 
 
-def tier_settings(nodes, generation_only):
+def tier_settings(nodes, generation_only, node_gib_list=None):
     template = json.loads((ROOT / "configs" / f"{nodes}-node.json").read_text(encoding="utf-8"))
     reserves = template["reserve_gib"]
     embeddings = [m for m in template["models"] if m["kind"] == "embedding"]
     if generation_only:
         embeddings = []
     default_bytes = sum(resident_model_bytes(m) + m["kv_bytes"] for m in embeddings if not m.get("optional"))
-    available = (TIER_GIB[nodes] - sum(reserves)) * GIB - aligned(default_bytes, GIB)
-    return reserves, embeddings, available
+    capacities = [TIER_GIB[nodes] // nodes] * nodes if node_gib_list is None else node_gib_list
+    return reserves, embeddings, generation_split_gib(capacities, reserves, default_bytes)
 
 
 def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation_only, lazy,
-            recipe_name=None, target_gib=None, conversion_lock=None):
+            recipe_name=None, target_gib=None, conversion_lock=None, node_gib_list=None):
     require(MODEL_ID.fullmatch(f"{model_id}-2node"), "invalid model ID")
+    require(node_gib_list is None or len(nodes) == 1, "a measured GTT list requires a single node tier")
+    splits = {tier: tier_settings(tier, generation_only, node_gib_list)[2] for tier in nodes}
     if target_gib is not None:
         require(recipe_name is None and type(target_gib) is int and 1 <= target_gib <= max(TIER_GIB.values()),
                 "invalid solver target or conflicting recipe")
@@ -160,10 +162,11 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
     if target_gib is None:
         estimates = [{"recipe": recipe.name, **estimate(tensors, recipe, lazy, fields=fields)} for recipe in recipes]
     variants = []
-    for tier in nodes:
-        _, _, available = tier_settings(tier, generation_only)
-        limit = max(0, available - profile["kv_bytes"])
+    for tier, split in splits.items():
+        limit = max(0, sum(split) * GIB - profile["kv_bytes"])
         variant = {"id": f"{model_id}-{tier}node", "nodes": tier, "available_weight_bytes": limit}
+        if node_gib_list is not None:
+            variant.update(node_gib_list=list(node_gib_list), generation_split_gib=split)
         if target_gib is None:
             selection = next((item for item in estimates if item["estimated_resident_bytes"] <= limit), None)
         else:
@@ -230,8 +233,9 @@ def finalize(variant, profile, files, *, generation_only, lazy):
                 break
         require(entry.get("lazy_table"), "quantized output is missing the lazy lookup tensor")
     entry["kv_bytes"] = inspect_model(entry, files[0].parent, verify_hash=False)
-    reserves, embeddings, available = tier_settings(variant["nodes"], generation_only)
-    require(entry["kv_bytes"] + resident_model_bytes(entry) <= available, "actual output exceeds the tier memory budget")
+    reserves, embeddings, split = tier_settings(variant["nodes"], generation_only, variant.get("node_gib_list"))
+    require(entry["kv_bytes"] + resident_model_bytes(entry) <= sum(split) * GIB,
+            "actual output exceeds the tier memory budget")
     manifest = validate({
         "schema": 1, "nodes": variant["nodes"], "status": "candidate",
         "reserve_gib": reserves, "models": [entry, *embeddings],
@@ -245,6 +249,7 @@ def main():
     parser.add_argument("work_dir", type=Path)
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--nodes", default="1,2", help="comma-separated tier sizes from 1, 2, and 4")
+    parser.add_argument("--node-gib-list", help="head-first measured GTT GiB for a single selected tier")
     parser.add_argument("--context", type=int)
     parser.add_argument("--slots", type=int, default=4)
     parser.add_argument("--cache", choices=("q8_0", "f16"), default="q8_0")
@@ -264,6 +269,8 @@ def main():
     try:
         nodes = tuple(dict.fromkeys(int(value) for value in args.nodes.split(",")))
         require(nodes and all(node in TIER_GIB for node in nodes), "supported tier sizes are 1, 2, and 4")
+        node_gib_list = (tuple(int(value) for value in args.node_gib_list.split(","))
+                         if args.node_gib_list is not None else None)
         rules = args.rules_file.resolve(strict=True) if args.rules_file else None
         require(rules is None or args.recipe is not None or args.target_gib is not None,
                 "tensor rules require an explicit recipe or solver target")
@@ -277,7 +284,7 @@ def main():
         plan, _, profile = prepare(first, args.model_id, nodes=nodes, context=args.context, slots=args.slots,
                                    cache=args.cache, layout=layout, generation_only=args.generation_only,
                                    lazy=args.lazy_table, recipe_name=args.recipe, target_gib=args.target_gib,
-                                   conversion_lock=lock)
+                                   conversion_lock=lock, node_gib_list=node_gib_list)
         if rules_sha256 is not None:
             plan["rules_sha256"] = rules_sha256
         if conversion is not None:

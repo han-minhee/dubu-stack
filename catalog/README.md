@@ -165,8 +165,16 @@ attention KV, the tier reserves and the default embedding allocation. It
 tries higher-bit native recipes first, with Q3 and Q2 available for tight
 budgets.
 
+For a measured deployment, select one tier and pass `--node-gib-list`
+with the same head-first whole GiB values used in `NODE_GIB_LIST`.
+The plan records the capacity and the per-node split after runtime reserves
+and the default head-local embedding allocation. Final output must fit the
+same budget with its actual GGUF-derived KV requirement.
+
 ```sh
 bash bin/optimize_model.sh "$REFERENCE" "$JOB/pipeline" "$MODEL" --plan-only
+bash bin/optimize_model.sh "$REFERENCE" "$JOB/pipeline" "$MODEL" \
+  --nodes 2 --node-gib-list 95,95 --context 4096 --plan-only
 bash bin/optimize_model.sh "$REFERENCE" "$JOB/pipeline" "$MODEL" \
   --nodes 1 --context 4096 --slots 4 --corpus "$JOB/corpus.txt"
 ```

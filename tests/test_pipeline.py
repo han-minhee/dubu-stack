@@ -134,6 +134,29 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(two["target_artifact_bytes"], 100 * pipeline.GIB)
             self.assertEqual(two["estimate"], {"recipe": "solver"})
 
+    def test_measured_gtt_uses_head_first_runtime_reserves_and_limits_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file())
+            nominal, _, _ = self.plan(path, nodes=(2,), target_gib=180)
+            measured, _, _ = self.plan(path, nodes=(2,), node_gib_list=(95, 95), target_gib=180)
+            variant = measured["variants"][0]
+            self.assertEqual(nominal["variants"][0]["status"], "planned")
+            self.assertEqual(variant["status"], "infeasible")
+            self.assertEqual(variant["node_gib_list"], [95, 95])
+            self.assertEqual(variant["generation_split_gib"], [81, 87])
+            self.assertEqual(variant["available_weight_bytes"], 168 * pipeline.GIB - measured["kv_bytes"])
+            with self.assertRaisesRegex(ValueError, "single node tier"):
+                self.plan(path, node_gib_list=(95, 95))
+            for capacities in ((95,), (95, 110), (95, 8)):
+                with self.subTest(capacities=capacities), self.assertRaisesRegex(ValueError, "GTT"):
+                    self.plan(path, nodes=(2,), node_gib_list=capacities)
+
+            small, _, profile = self.plan(path, nodes=(2,), generation_only=True, node_gib_list=(13, 9))
+            with patch.object(pipeline, "resident_model_bytes", return_value=2 * pipeline.GIB):
+                with self.assertRaisesRegex(ValueError, "actual output exceeds the tier memory budget"):
+                    pipeline.finalize(small["variants"][0], profile, [path], generation_only=True, lazy=False)
+
     def test_solver_passes_target_and_rules_to_calibration(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
