@@ -1328,3 +1328,28 @@ the swap to an individual cgroup. Scoped cleanup passed on both hosts,
 and the incumbent returned authenticated HTTP 200 with the same
 three model IDs. The strict one-cable gate remains open before a
 new bonded inference replay.
+
+## Measured GTT admission and native sizing
+
+The optimizer now shares the appliance's GTT reserve calculation. On the
+real MiniMax control inventory, the nominal two-node plan accepted a
+180 GiB solver target. Using the 95 GiB per-node deployment envelope
+produced an 81:87 split after reserves and embeddings. The model's KV
+left 166.77 GiB for weights, so the planner rejected that target.
+
+With the same measured limits, the base Q3_K_M estimate was too large.
+The installed native quantizer sized the fixed MiniMax recipe with
+IQ3_XXS routed experts and Q8_0 attention and boundary tensors at
+158.21 GiB. The six-shard Flash Next control also passed a native
+inventory sizing check. Its IQ4_NL format with a Q4_0 lazy lookup
+required an estimated 68.94 GiB resident against 80.75 GiB for
+one-node weights. The fully resident version exceeded that budget.
+These device-free checks used the installed pinned quantizer, wrote
+no model weights, and used the control inventories. The Flash Next
+lazy placement and both publisher-derived calibrations still need
+physical verification.
+
+Docker Compose 5.7.1 rendered the USB4 socket read-only for both roles
+and selected the matching SELinux level from the project environment.
+A later environment file selected TCP and omitted the USB4 mount and
+SELinux overlay. A shell export selected single-node local mode.
