@@ -1,4 +1,6 @@
 import copy
+from email.message import Message
+import hashlib
 import io
 import json
 import os
@@ -9,10 +11,11 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
-from catalog import (GGUF, LAZY_TABLE, aligned, digest_file, inspect_model, kv_bytes, resident_model_bytes, row_size,
-                     select_models, stage, validate)
+from catalog import (GIB, GGUF, HFRedirect, LAZY_TABLE, aligned, digest_file, inspect_model, kv_bytes, remote_file,
+                     resident_model_bytes, row_size, select_models, stage, validate)
 import entrypoint
 from router import MODEL_LOAD_TIMEOUT_SECONDS
 
@@ -334,6 +337,201 @@ class CatalogTest(unittest.TestCase):
             next_manifest["reserve_gib"] = [14]
             next_path, _ = stage(next_manifest, root, "", "", "", offline=True)[model["id"]]
             self.assertNotEqual(path, next_path)
+
+
+class CatalogDownloadTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.data = tensor_file()
+        self.size = len(self.data)
+        self.digest = hashlib.sha256(self.data).hexdigest()
+        self.path = "weights/example.gguf"
+        self.blob = self.root / self.digest
+        self.partial = self.blob.with_suffix(".part")
+        self.repo = "organization/weights"
+        self.revision = "d" * 40
+        self.token = "test-token"
+        self.offset = 17
+        self.manifest = {
+            "status": "qualified",
+            "models": [{"id": "example", "kind": "generation", "context": 1024, "slots": 2, "cache": "q8_0",
+                        "kv_bytes": 2 * 2 * 1024 * 2 * 16 * 34, "files": [
+                            {"path": self.path, "bytes": self.size, "sha256": self.digest}]}],
+        }
+        disk = patch("catalog.shutil.disk_usage", return_value=Mock(free=20 * GIB + self.size))
+        self.disk_usage = disk.start()
+        self.addCleanup(disk.stop)
+
+    def fetch(self, *, offline=False):
+        return stage(self.manifest, self.root, self.repo, self.revision, self.token, offline=offline)
+
+    def check_complete(self, result):
+        self.assertFalse(self.partial.exists())
+        model_dir, calculated = result["example"]
+        self.assertEqual(calculated, self.manifest["models"][0]["kv_bytes"])
+        self.assertEqual(self.blob.read_bytes(), self.data)
+        self.assertTrue((model_dir / "example.gguf").samefile(self.blob))
+
+    def response(self, status, data, **headers):
+        response = io.BytesIO(data)
+        response.status = status
+        response.headers = Message()
+        for name, value in headers.items():
+            response.headers.add_header(name, str(value))
+        return response
+
+    def content_range(self):
+        return f"bytes {self.offset}-{self.size - 1}/{self.size}"
+
+    def test_interrupted_download_resumes_at_saved_offset(self):
+        first = self.response(200, self.data[:self.offset], **{"Content-Length": self.size})
+        second = self.response(206, self.data[self.offset:], **{
+            "Content-Range": self.content_range(), "Content-Length": self.size - self.offset})
+        with patch("catalog.remote_file", side_effect=(first, second)) as remote:
+            with self.assertRaisesRegex(ValueError, "truncated download"):
+                self.fetch()
+            self.assertFalse(self.blob.exists())
+            self.assertEqual(self.partial.read_bytes(), self.data[:self.offset])
+            self.disk_usage.return_value.free = 20 * GIB + self.size - self.offset
+            self.check_complete(self.fetch())
+        self.assertEqual([call.kwargs["offset"] for call in remote.call_args_list], [0, self.offset])
+        self.assertEqual(remote.call_args.args, (self.repo, self.revision, self.path, self.token))
+
+    def test_full_response_restarts_without_appending_to_partial(self):
+        self.partial.write_bytes(b"x" * self.offset)
+        full = self.response(200, self.data, **{"Content-Length": self.size})
+        with patch("catalog.remote_file", return_value=full) as remote:
+            self.check_complete(self.fetch())
+        self.assertEqual(remote.call_args.kwargs["offset"], self.offset)
+
+    def test_download_keeps_the_cache_lock_held(self):
+        import fcntl
+
+        if not hasattr(fcntl, "LOCK_NB"):
+            self.skipTest("requires POSIX nonblocking flock")
+
+        def respond(*_args, **_kwargs):
+            with (self.root / ".lock").open("a") as peer:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.response(200, self.data)
+
+        with patch("catalog.remote_file", side_effect=respond):
+            self.check_complete(self.fetch())
+
+    def test_invalid_resume_headers_do_not_modify_partial(self):
+        original = self.data[:self.offset]
+        expected = self.content_range()
+        cases = (
+            (206, {"Content-Range": f"bytes 0-{self.size - 1}/{self.size}"}),
+            (206, {"Content-Range": f"bytes {self.offset}-{self.size - 1}/*"}),
+            (206, {"Content-Range": f"bytes {self.offset}-{self.size - 2}/{self.size}"}),
+            (206, {"Content-Range": expected, "Content-Length": self.size}),
+            (206, {"Content-Range": expected, "Content-Encoding": "gzip"}),
+            (200, {"Content-Range": expected}),
+            (200, {"Content-Length": self.size - 1}),
+            (204, {}),
+        )
+        self.partial.write_bytes(original)
+        for status, headers in cases:
+            with self.subTest(status=status, headers=headers):
+                response = self.response(status, self.data[self.offset:], **headers)
+                with patch("catalog.remote_file", return_value=response):
+                    with self.assertRaisesRegex(ValueError, "artifact"):
+                        self.fetch()
+                self.assertEqual(self.partial.read_bytes(), original)
+                self.assertFalse(self.blob.exists())
+        duplicate = self.response(206, self.data[self.offset:], **{"Content-Range": expected})
+        duplicate.headers.add_header("Content-Range", expected)
+        with patch("catalog.remote_file", return_value=duplicate):
+            with self.assertRaisesRegex(ValueError, "duplicate artifact Content-Range"):
+                self.fetch()
+        self.assertEqual(self.partial.read_bytes(), original)
+
+    def test_overlong_range_rolls_back_to_original_offset(self):
+        original = self.data[:self.offset]
+        self.partial.write_bytes(original)
+        response = self.response(206, self.data[self.offset:] + b"excess", **{"Content-Range": self.content_range()})
+        with patch("catalog.remote_file", return_value=response):
+            with self.assertRaisesRegex(ValueError, "exceeded locked size"):
+                self.fetch()
+        self.assertEqual(self.partial.read_bytes(), original)
+        self.assertFalse(self.blob.exists())
+
+    def test_complete_partial_offline_recovery_rechecks_sha256(self):
+        with patch("catalog.remote_file") as remote:
+            self.partial.write_bytes(self.data[:self.offset])
+            with self.assertRaisesRegex(ValueError, "missing offline artifact"):
+                self.fetch(offline=True)
+            self.assertEqual(self.partial.read_bytes(), self.data[:self.offset])
+            self.partial.write_bytes(b"x" * self.size)
+            with self.assertRaisesRegex(ValueError, "download hash mismatch"):
+                self.fetch(offline=True)
+            self.assertFalse(self.partial.exists())
+            self.assertFalse(self.blob.exists())
+            self.partial.write_bytes(self.data)
+            self.check_complete(self.fetch(offline=True))
+            remote.assert_not_called()
+
+    def test_symlink_partial_is_refused(self):
+        target = self.root / "unrelated"
+        target.write_bytes(self.data)
+        try:
+            self.partial.symlink_to(target)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        with patch("catalog.remote_file") as remote:
+            with self.assertRaisesRegex(ValueError, "invalid partial artifact"):
+                self.fetch()
+            remote.assert_not_called()
+        self.assertEqual(target.read_bytes(), self.data)
+        self.assertTrue(self.partial.is_symlink())
+
+    def test_hardlinked_partial_is_refused(self):
+        target = self.root / "unrelated"
+        original = self.data[:self.offset]
+        target.write_bytes(original)
+        os.link(target, self.partial)
+        with patch("catalog.remote_file") as remote:
+            with self.assertRaisesRegex(ValueError, "invalid partial artifact"):
+                self.fetch()
+            remote.assert_not_called()
+        self.assertEqual(target.read_bytes(), original)
+        self.assertTrue(self.partial.samefile(target))
+
+    def test_remote_file_keeps_legacy_full_fetch_and_adds_range_only_for_resume(self):
+        with patch("catalog.build_opener") as make_opener:
+            opener = make_opener.return_value
+            self.assertIs(remote_file(self.repo, self.revision, self.path, self.token), opener.open.return_value)
+            full = opener.open.call_args.args[0]
+            self.assertIsNone(full.get_header("Range"))
+            remote_file(self.repo, self.revision, self.path, self.token, offset=self.offset)
+            resume = opener.open.call_args.args[0]
+            self.assertEqual(resume.get_header("Range"), f"bytes={self.offset}-")
+            self.assertEqual(resume.get_header("Accept-encoding"), "identity")
+            self.assertEqual(resume.get_header("Authorization"), f"Bearer {self.token}")
+            self.assertNotIn("Authorization", resume.headers)
+            self.assertEqual(resume.full_url, f"https://huggingface.co/{self.repo}/resolve/{self.revision}/{self.path}")
+
+    def test_private_authorization_stays_with_exact_https_origin(self):
+        handler = HFRedirect()
+        req = Request("https://huggingface.co/organization/weights", headers={"Range": "bytes=17-"})
+        req.add_unredirected_header("Authorization", "Bearer test-token")
+        same = handler.redirect_request(req, None, 302, "", {}, "https://huggingface.co:443/normalized")
+        self.assertEqual(same.get_header("Authorization"), "Bearer test-token")
+        self.assertEqual(same.get_header("Range"), "bytes=17-")
+        for target in ("https://cdn.example.test/blob", "https://huggingface.co:444/normalized",
+                       "https://huggingface.co@cdn.example.test/blob", "https://alias@huggingface.co/blob"):
+            with self.subTest(target=target):
+                cross = handler.redirect_request(same, None, 302, "", {}, target)
+                self.assertIsNone(cross.get_header("Authorization"))
+                self.assertEqual(cross.get_header("Range"), "bytes=17-")
+                back = handler.redirect_request(cross, None, 302, "", {}, "https://huggingface.co/next")
+                self.assertIsNone(back.get_header("Authorization"))
+        with self.assertRaisesRegex(ValueError, "must use HTTPS"):
+            handler.redirect_request(req, None, 302, "", {}, "http://huggingface.co/next")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import struct
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
@@ -274,15 +275,26 @@ class HFRedirect(HTTPRedirectHandler):
         if urlsplit(newurl).scheme != "https":
             raise ValueError("artifact redirect must use HTTPS")
         next_request = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if next_request and urlsplit(newurl).netloc != urlsplit(req.full_url).netloc:
+        if next_request:
             next_request.remove_header("Authorization")
+            authorization = req.get_header("Authorization")
+            if authorization and _hf_origin(req.full_url) and _hf_origin(next_request.full_url):
+                next_request.add_unredirected_header("Authorization", authorization)
         return next_request
 
 
-def remote_file(repo, revision, name, token=""):
+def _hf_origin(url):
+    parts = urlsplit(url)
+    return (parts.scheme == "https" and parts.hostname == "huggingface.co" and
+            parts.port in (None, 443) and parts.username is None and parts.password is None)
+
+
+def remote_file(repo, revision, name, token="", *, offset=0):
     require(REPO.fullmatch(repo) and REVISION.fullmatch(revision), "invalid Hugging Face repo or immutable revision")
     url = f"https://huggingface.co/{repo}/resolve/{revision}/{quote(name)}"
-    request = Request(url)
+    request = Request(url, headers={"Accept-Encoding": "identity"})
+    if offset:
+        request.add_header("Range", f"bytes={offset}-")
     if token:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
@@ -294,6 +306,95 @@ def remote_file(repo, revision, name, token=""):
 def digest_file(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _download_header(response, name):
+    values = response.headers.get_all(name, [])
+    require(len(values) <= 1, f"duplicate artifact {name} header")
+    return values[0].strip() if values else None
+
+
+def _download_tail(response, stream, offset, size, filename):
+    encoding = _download_header(response, "Content-Encoding")
+    require(encoding is None or encoding.lower() == "identity", "encoded artifact response")
+    content_range = _download_header(response, "Content-Range")
+    if response.status == 200:
+        require(content_range is None, "unexpected Content-Range for full artifact")
+        start = 0
+    else:
+        require(response.status == 206 and offset > 0 and
+                content_range == f"bytes {offset}-{size - 1}/{size}", "invalid artifact Content-Range")
+        start = offset
+    remaining = size - start
+    content_length = _download_header(response, "Content-Length")
+    require(content_length is None or
+            (re.fullmatch(r"[0-9]+", content_length) and int(content_length) == remaining),
+            "artifact Content-Length does not match locked range")
+
+    stream.seek(start)
+    if start == 0:
+        stream.truncate()
+    try:
+        while remaining:
+            chunk = response.read(min(8 * 1024 * 1024, remaining))
+            require(chunk, f"truncated download {filename}")
+            if len(chunk) > remaining:
+                stream.truncate(start)
+                raise ValueError(f"download exceeded locked size {filename}")
+            stream.write(chunk)
+            remaining -= len(chunk)
+        if response.read(1):
+            stream.truncate(start)
+            raise ValueError(f"download exceeded locked size {filename}")
+    finally:
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _stage_blob(blob, item, repo, revision, token, offline):
+    temp = blob.with_suffix(".part")
+    filename = PurePosixPath(item["path"]).name
+    size = item["bytes"]
+    try:
+        partial = temp.lstat()
+    except FileNotFoundError:
+        partial = None
+        offset = 0
+    else:
+        require(stat.S_ISREG(partial.st_mode) and partial.st_nlink == 1,
+                f"invalid partial artifact {filename}")
+        offset = partial.st_size
+        if offset > size:
+            require(not offline, f"missing offline artifact {filename}")
+            temp.unlink()
+            partial = None
+            offset = 0
+    if offset < size:
+        require(not offline, f"missing offline artifact {filename}")
+        require(shutil.disk_usage(blob.parent).free >= size - offset + 20 * GIB,
+                "insufficient model cache disk space")
+
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    if partial is None:
+        flags |= os.O_CREAT | os.O_EXCL
+    with os.fdopen(os.open(temp, flags, 0o600), "r+b") as stream:
+        current = os.fstat(stream.fileno())
+        require(stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and current.st_size == offset and
+                (partial is None or os.path.samestat(current, partial)),
+                f"partial artifact {filename} changed during staging")
+        if offset < size:
+            with remote_file(item.get("repo", repo), item.get("revision", revision),
+                             item["path"], token, offset=offset) as response:
+                _download_tail(response, stream, offset, size, filename)
+        require(os.fstat(stream.fileno()).st_size == size, f"download size mismatch {filename}")
+        stream.seek(0)
+        valid = hashlib.file_digest(stream, "sha256").hexdigest() == item["sha256"]
+        if valid and offset == size:
+            os.fsync(stream.fileno())
+    if not valid:
+        temp.unlink()
+        raise ValueError(f"download hash mismatch {filename}")
+    temp.replace(blob)
 
 
 def inspect_model(model, root, verify_hash=True):
@@ -517,24 +618,7 @@ def stage(manifest, root, repo, revision, token, offline=False):
                     require(blob.stat().st_size == item["bytes"] and digest_file(blob) == item["sha256"],
                             f"cached artifact {filename} failed integrity")
                 else:
-                    require(not offline, f"missing offline artifact {filename}")
-                    require(shutil.disk_usage(root).free >= item["bytes"] + 20 * GIB, "insufficient model cache disk space")
-                    temp = blob.with_suffix(".part")
-                    try:
-                        with remote_file(item.get("repo", repo), item.get("revision", revision), item["path"], token) as src, temp.open("wb") as dst:
-                            remaining = item["bytes"]
-                            while remaining:
-                                chunk = src.read(min(8 * 1024 * 1024, remaining))
-                                require(chunk, f"truncated download {filename}")
-                                dst.write(chunk)
-                                remaining -= len(chunk)
-                            require(not src.read(1), f"download exceeded locked size {filename}")
-                            dst.flush()
-                            os.fsync(dst.fileno())
-                        require(digest_file(temp) == item["sha256"], f"download hash mismatch {filename}")
-                        temp.replace(blob)
-                    finally:
-                        temp.unlink(missing_ok=True)
+                    _stage_blob(blob, item, repo, revision, token, offline)
                 dest = model_root / filename
                 if dest.exists():
                     require(dest.samefile(blob), f"stale staged artifact {dest.name}; use a new cache revision")
