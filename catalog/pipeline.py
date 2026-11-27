@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,7 @@ RECIPES = (
 )
 TIER_GIB = {1: 110, 2: 220, 4: 440}
 F8_E4M3 = 43
+MINIMAX_DOWN_PROJECTION = re.compile(r"blk\.(\d+)\.ffn_down(?:_exps|_shexp)?\.weight")
 
 
 def inventory(first):
@@ -84,8 +86,11 @@ def profile_for(model_id, fields, context, slots, cache, layout):
     return profile
 
 
-def estimate(tensors, recipe, lazy):
+def estimate(tensors, recipe, lazy, *, fields=None):
     total = elements = lazy_bytes = 0
+    minimax_q3_layers = 0
+    if fields and fields.get("general.architecture") == "minimax-m3" and recipe.name == "Q3_K_M":
+        minimax_q3_layers = fields["minimax-m3.block_count"]
     for name, (shape, _) in tensors.items():
         columns, *outer = shape
         rows = 1
@@ -96,6 +101,10 @@ def estimate(tensors, recipe, lazy):
             kind = 0
         elif name in {"token_embd.weight", "output.weight"}:
             kind = 8
+        elif minimax_q3_layers and (down := MINIMAX_DOWN_PROJECTION.fullmatch(name)):
+            # The pinned native Q3_K_M selector gives FFN down projections
+            # Q5_K in the first sixteenth of layers and Q4_K thereafter.
+            kind = 13 if int(down[1]) < minimax_q3_layers // 16 else 12
         if columns % BLOCKS[kind][0]:
             kind = 8 if columns % 32 == 0 else 1
         size = row_size(columns, kind) * rows
@@ -147,7 +156,7 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
         return {**output, "status": "requires-kv-layout", "reason": str(exc), "variants": []}, fields, None
     estimates = []
     if target_gib is None:
-        estimates = [{"recipe": recipe.name, **estimate(tensors, recipe, lazy)} for recipe in recipes]
+        estimates = [{"recipe": recipe.name, **estimate(tensors, recipe, lazy, fields=fields)} for recipe in recipes]
     variants = []
     for tier in nodes:
         _, _, available = tier_settings(tier, generation_only)

@@ -37,6 +37,21 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(four_node["reserve_gib"], [12, 8, 8, 8])
             self.assertEqual(four_node["models"][0]["id"], "test-model-4node")
 
+    def test_minimax_q3_estimate_accounts_for_native_down_types(self):
+        shape = (256, 32, 128)
+        tensors = {
+            "blk.2.ffn_down.weight": (shape, 0),
+            "blk.3.ffn_down_exps.weight": (shape, 0),
+            "blk.3.ffn_down_shexp.weight": (shape, 0),
+            "blk.3.ffn_up_exps.weight": (shape, 0),
+        }
+        fields = {"general.architecture": "minimax-m3", "minimax-m3.block_count": 60}
+        q3 = next(recipe for recipe in pipeline.RECIPES if recipe.name == "Q3_K_M")
+        types = (13, 12, 12, 11)
+        expected_bytes = sum(pipeline.row_size(256, kind) * 32 * 128 for kind in types)
+        self.assertEqual(pipeline.estimate(tensors, q3, False, fields=fields)["estimated_resident_bytes"],
+                         expected_bytes)
+
     def test_complex_layout_requires_explicit_geometry_and_accepts_16_kib_alignment(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "reference.gguf"
