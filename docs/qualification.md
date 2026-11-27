@@ -631,6 +631,21 @@ swap-ins and all of the swap-outs. The paired run qualifies streaming
 performance and leaves the zero-swap gate open. The matched comparison
 SHA-256 is `a9671ecb30e63070e47f3a7ce9568f7b61ce262df70da4d82d2ddf4f4613ac87`.
 
+A repeat of the publisher rebuild used a 56 GiB container memory limit
+and disabled container swap. All 105 streams completed with 61/61
+layers on ROCm. The cgroup peaked at 17.00 GiB of accounted memory and
+recorded zero container swap and zero OOM events. GPU GTT returned to
+its starting level, and the live appliance still returned HTTP 200.
+
+Across the same 15 cells, relative to the unrestricted rebuild, the
+median cell change was 0.89% higher first-token latency and 0.30% lower
+aggregate output rate. The host recorded 295 swap-ins, 746 swap-outs,
+and zero OOM kills through cleanup. Of these, 266 swap-ins and 735
+swap-outs occurred before readiness. The container cap passed its own
+resource checks. The zero-host-swap gate remains open.
+The capped comparison SHA-256 is
+`6634cdd403c6295e67c8a054c3588b72eba44e3b84d2298eaa7220844cfd36eb`.
+
 The incumbent Q4_K_M reproduced unusually high absolute perplexity in
 two 512-token chunks per language. These diagnostics used the same
 checksum-verified corpora and llama.cpp revision `1715275`.
