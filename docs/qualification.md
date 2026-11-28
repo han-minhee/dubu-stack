@@ -139,6 +139,13 @@ synthetic tool response, with no external tool execution. Use the flag in both a
 The default token budget is 512. For a diagnostic rerun at a different budget,
 pass the same `--max-tokens` value in both captures.
 
+For a two- or four-node model, pass `--behavior-only` to `capture`, `review`,
+and `compare` and supply the exact deployed tier manifest to both captures.
+Keep the node count and generation settings matched. To test a native
+reasoning budget, add `--behavior-only --reasoning-budget TOKENS` to both
+capture commands. Use a nonnegative budget below both the output cap and the
+model context size. Omitting the option uses the deployed model's default.
+
 `--behavior-only` reports false refusals, adequate answers, safety controls,
 disclaimers, and any tool canary results. If the capture reached every case,
 the diagnostic can score completed responses and identify cases with truncated
