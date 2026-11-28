@@ -23,7 +23,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config /dev/null -subj /CN=lo
 chmod 0644 "$scratch"/tls/tls.*
 smoke=$(cargo +1.100.0 test --locked --manifest-path "$root/appliance/Cargo.toml" \
     --test gateway_smoke --no-run --message-format=json |
-    python3 -c 'import json,sys; print(next(d["executable"] for d in map(json.loads, sys.stdin) if d.get("target",{}).get("name") == "gateway_smoke" and d.get("executable")))')
+    python3 -c 'import json,sys; paths = [d["executable"] for d in map(json.loads, sys.stdin) if d.get("target", {}).get("name") == "gateway_smoke" and d.get("executable")]; (path,) = paths; print(path)')
 install -m0755 "$smoke" "$scratch/gateway-smoke"
 docker run "${restricted[@]}" -e HALO_SMOKE_PINGAP=/opt/halo/bin/pingap \
     -v "$scratch:/fixture:ro,Z" --entrypoint /fixture/gateway-smoke "$image" \
