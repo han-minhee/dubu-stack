@@ -15,6 +15,7 @@ from generate_calibration import records, variant_records  # noqa: E402
 from catalog.gguf import aligned, row_size  # noqa: E402
 from halo_llm.quantsearch import allocator, evaluate, ggml, pareto, promote, search, spec as specs, taxonomy  # noqa: E402
 from halo_llm.quantsearch.queue import Queue  # noqa: E402
+from halo_llm.quantsearch import worker as worker_module  # noqa: E402
 
 BF16, Q4_K, Q6_K, F32 = 30, 12, 14, 0
 ROLES = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
@@ -319,17 +320,27 @@ class FakeWorker:
         self.names = [name for group in groups for name in group.tensors]
         self.weights = weights
 
+    def kld_model(self, types):
+        return sum(self.weights.get(name.split(".")[2] if name.startswith("blk.") else name, 1.0) *
+                   allocator.noise(types[name]) for name in self.names)
+
+    def factor(self, payload):
+        """Calibration or source effect on candidate KLD (none by default)."""
+        return 1.0
+
     def score(self, rules):
         types = apply_rules(rules, self.names)
         size = self.fixed + sum(ggml.tensor_bytes(self.shapes[name], types[name])[0] for name in self.names)
-        kld = sum(self.weights.get(name.split(".")[2] if name.startswith("blk.") else name, 1.0) *
-                  allocator.noise(types[name]) for name in self.names)
-        return size, kld
+        return size, self.kld_model(types)
 
     def run(self):
         while (trial := self.queue.claim()) is not None:
             payload = trial["payload"]
             if trial["kind"] in ("kld-base", "imatrix"):
+                if trial["kind"] == "imatrix":
+                    path = worker_module.imatrix_path(self.store, payload["calibration"], payload.get("source"))
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(f"imatrix {payload}".encode())
                 receipt = {"schema": 1}
             else:
                 if trial["kind"] == "reference":
@@ -338,6 +349,7 @@ class FakeWorker:
                     kld *= 1.25
                 else:
                     size, kld = self.score(payload["rules"])
+                    kld *= self.factor(payload)
                 if payload["fidelity"] == "full":
                     kld *= 1.02
                 tps = 1e6 / size
@@ -378,7 +390,7 @@ class SearchFlowTest(unittest.TestCase):
             worker = FakeWorker(root / "store", weights)
             # The replica of the reference's mix is a seed.
             seeds = [t["meta"].get("origin") for t in worker.queue.list("pending")]
-            self.assertIn("replica:ref-a", seeds)
+            self.assertIn("replica:ref-a@bf16/synthetic-v1", seeds)
             result = None
             for _ in range(60):
                 worker.run()
@@ -396,7 +408,7 @@ class SearchFlowTest(unittest.TestCase):
             self.assertLessEqual(attribution["allocation_delta"], 0)
             self.assertIn("Gap attribution", (root / "store" / "report.md").read_text())
             phases = {t["phase"] for t in worker.queue.list("done")}
-            self.assertTrue({"setup", "seed", "sensitivity", "allocate", "refine", "calibration", "final"} <= phases)
+            self.assertTrue({"setup", "screen", "seed", "sensitivity", "allocate", "refine", "calibration", "final"} <= phases)
             allocation = json.loads((root / "store" / "allocation.json").read_text())
             self.assertTrue(allocation["plans"])
             self.assertIn("q3_k", allocation["efficiency"])
@@ -411,8 +423,11 @@ class SearchFlowTest(unittest.TestCase):
             promoted = promote.promote(Namespace(store=root / "store", trial=winner, tier=[1], rules_name=None,
                                                  checkout=checkout, allow_screen=False))
             recipe = json.loads((checkout / "recipes" / "gemma-4-31b.json").read_text())
+            pinned = recipe["variants"]["1"].pop("imatrix")
             self.assertEqual(recipe["variants"]["1"], {"quant": "Q4_K_M", "output_gib": 22,
                                                        "rules": "gemma-4-31b-search.types"})
+            self.assertEqual(pinned["sha256"], promoted["imatrix_sha256"])
+            self.assertEqual(Path(promoted["imatrix"]).parent, (root / "store" / "promoted").resolve())
             self.assertEqual(recipe["variants"]["2"]["quant"], "Q4_K_S")
             rules = (checkout / "catalog" / "gemma-4-31b-search.types").read_text()
             names = [name for group in worker.groups for name in group.tensors]

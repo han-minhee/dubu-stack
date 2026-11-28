@@ -47,6 +47,9 @@ def model_commands(parser):
     build.add_argument("--rate-limit", default="0", help="aria2 transfer cap, for example 12M")
     build.add_argument("--scratch", type=Path, help="separate staging volume for aria2 partials")
     build.add_argument("--corpus", type=Path, help="optional calibration corpus instead of the deterministic starter corpus")
+    build.add_argument("--imatrix", type=Path, help="importance matrix a search-promoted recipe pins by SHA-256")
+    build.add_argument("--source-gguf", type=Path,
+                       help="first shard of the converted alternative source a search-promoted recipe pins")
     build.add_argument("--calibration", choices=("partial", "tcp", "usb4"), default="partial")
     build.add_argument("--gpu-layers", type=bounded(0, 999), default=25)
     build.add_argument("--load-mode", choices=("mmap", "none"), default="mmap")
@@ -89,6 +92,8 @@ def quant_commands(parser):
     init.add_argument("--corpus", action="append", metavar="ID=PATH|generated:VARIANT",
                       help="local evaluation text for a spec corpus outside catalog/corpora-lock.json")
     init.add_argument("--corpora", type=Path, help="fetch-corpora output directory (default: STORE/corpora-src)")
+    init.add_argument("--source", action="append", metavar="ID=GGUF",
+                      help="first shard of a spec source (for example QAT weights) converted to BF16 GGUF")
     init.add_argument("--imatrix", action="append", metavar="CALIBRATION=PATH",
                       help="reuse a verified importance matrix instead of computing one")
     init.add_argument("--threads", type=bounded(1, 256), default=16)
@@ -119,6 +124,8 @@ def quant_commands(parser):
     promote_parser.add_argument("--rules-name", help="catalog rules file name (default: <model>-search.types)")
     promote_parser.add_argument("--checkout", type=Path, default=ASSETS, help="halo-llm checkout to update")
     promote_parser.add_argument("--allow-screen", action="store_true")
+    promote_parser.add_argument("--imatrix-output", type=Path,
+                                help="directory outside Git for the pinned importance matrix (default: STORE/promoted)")
 
 
 def catalog_commands(parser):

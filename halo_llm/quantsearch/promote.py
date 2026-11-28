@@ -3,8 +3,9 @@
 import json
 from pathlib import Path
 import re
+import shutil
 
-from ..common import IN_WHEEL, read_json, require
+from ..common import IN_WHEEL, identity, read_json, require
 from . import spec as specs
 from .queue import Queue
 from .search import RECIPE_FTYPE, GIB, load_groups
@@ -79,19 +80,42 @@ def promote(args):
     recipe_path = Path(args.checkout) / "recipes" / f"{state['spec']['recipe']}.json"
     recipe = read_json(recipe_path)
     tiers = [str(tier) for tier in (args.tier or map(int, recipe["variants"]))]
+    # Builds must reproduce what was measured: pin the exact imatrix and source checkpoint.
+    from .worker import imatrix_path
+    source = payload.get("source", specs.PRIMARY_SOURCE)
+    corpus = state["calibration_corpora"][payload["calibration"]]
+    matrix = imatrix_path(store, payload["calibration"], payload.get("source"))
+    matrix_identity = identity(matrix)
+    matrix_pin = {"calibration": payload["calibration"], "ctx": corpus["ctx"], "chunks": corpus["chunks"],
+                  "sha256": matrix_identity["sha256"]}
+    source_pin = None
+    if source != specs.PRIMARY_SOURCE:
+        item = state["sources"][source]
+        source_pin = {"id": source, "repo": item["spec"]["repo"], "revision": item["spec"]["revision"],
+                      "gguf_sha256": [entry["sha256"] for entry in item["identity"]]}
+    output_dir = (getattr(args, "imatrix_output", None) or store / "promoted").resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pinned_matrix = output_dir / f"{state['spec']['model']}-{matrix.stem}.imatrix"
+    shutil.copyfile(matrix, pinned_matrix)
+    require(identity(pinned_matrix)["sha256"] == matrix_identity["sha256"], "imatrix changed while copying")
     for tier in tiers:
         require(tier in recipe["variants"], f"recipe has no tier {tier}")
         variant = recipe["variants"][tier]
         require(receipt["bytes"] <= variant["output_gib"] * GIB, f"tier {tier}: trial exceeds output_gib")
         variant.pop("target_gib", None)
         variant.pop("native_dry_run", None)
-        variant.update(quant=payload["base"], rules=name)
+        variant.update(quant=payload["base"], rules=name, imatrix=matrix_pin)
+        if source_pin is None:
+            variant.pop("source", None)
+        else:
+            variant["source"] = source_pin
     # The rules format is one pattern=type per line, so provenance lives in the returned receipt.
     (catalog / name).write_text(rules, encoding="utf-8", newline="\n")
     recipe_path.write_text(json.dumps(recipe, indent=2) + "\n", encoding="utf-8", newline="\n")
-    corpus = state["calibration_corpora"][payload["calibration"]]
     return {"rules": str(catalog / name), "recipe": str(recipe_path), "tiers": tiers, "trial": args.trial,
             "calibration": payload["calibration"], "search_spec_sha256": state["spec_sha256"],
             "build_corpus": corpus["path"], "calibration_ctx": corpus.get("ctx"),
             "calibration_chunks": corpus.get("chunks"),
+            "imatrix": str(pinned_matrix), "imatrix_sha256": matrix_identity["sha256"], "source": source,
+            "source_gguf": None if source_pin is None else state["sources"][source]["path"],
             "bytes": receipt["bytes"], "kld": receipt["quality"]["kld"]}

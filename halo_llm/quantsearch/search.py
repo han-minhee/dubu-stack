@@ -3,6 +3,8 @@
 Phases (each enqueues trials; workers on any node run them):
 
 1. setup        BF16 KLD base logits per eval corpus, imatrices, reference evaluation
+1b. screen      every (source checkpoint x calibration) pair quantizes the anchor and the
+                reference replicas; the best pair becomes primary for the later phases
 2. seed         uniform palette types, exact replicas of each reference's type mix,
                 and the model's existing catalog rules
 3. sensitivity  one group at a time raised or lowered from an all-anchor recipe
@@ -119,7 +121,18 @@ def init(args):
     eval_corpora, calibration_corpora = prepare_corpora(args, spec, store, registry,
                                                         fields.get("tokenizer.chat_template"))
 
-    # 2. References must already be fetched (quant fetch-refs) and match their locks.
+    # 2. Alternative source checkpoints (for example QAT weights), converted to BF16 GGUF beforehand.
+    sources = {specs.PRIMARY_SOURCE: {"path": str(reference)}}
+    supplied_sources = parse_pairs(getattr(args, "source", None), "--source")
+    wanted = {item["id"]: item for item in spec["sources"]}
+    require(set(supplied_sources) == set(wanted),
+            f"pass --source ID=GGUF for exactly the spec sources: {', '.join(sorted(wanted)) or 'none'}")
+    for source_id, item in sorted(wanted.items()):
+        path = Path(supplied_sources[source_id]).resolve(strict=True)
+        sources[source_id] = {"path": str(path), "spec": item,
+                              "identity": [identity(shard) for shard in taxonomy.shards(path)]}
+
+    # 3. References must already be fetched (quant fetch-refs) and match their locks.
     refs = {}
     for item in spec["references"]:
         root = (args.references or store / "references") / item["id"]
@@ -128,10 +141,16 @@ def init(args):
             require(path.is_file() and path.stat().st_size == entry["bytes"], f"{item['id']}: missing {entry['path']}")
         refs[item["id"]] = {"path": str(files[0]), "kind": item["kind"], "bytes": sum(e["bytes"] for e in item["files"])}
 
-    # 3. Probe the pinned quantizer for exactly which tensors it converts.
+    # 4. Probe the pinned quantizer for exactly which tensors it converts.
     probe = runner.dry_run(reference, "Q8_0", None, store / "probe" / "pure-dry-run.log", pure=True,
                            keep_split=len(taxonomy.shards(reference)) > 1)
     quantizable = taxonomy.quantizable_from_dry_run(probe)
+    for source_id, item in sources.items():
+        if source_id != specs.PRIMARY_SOURCE:
+            _, source_tensors = taxonomy.read_inventory(Path(item["path"]))
+            mismatched = sorted(name for name in quantizable if name not in source_tensors or
+                                list(source_tensors[name][0]) != list(tensors[name][0]))
+            require(not mismatched, f"source {source_id} tensors differ from the BF16 reference: {mismatched[:3]}")
     groups = taxonomy.classify(tensors, quantizable, spec)
     shapes = taxonomy.shapes_of(tensors)
     fixed_bytes = sum(ggml.tensor_bytes(shape, ggml.name_of(kind))[0] if ggml.name_of(kind) in ggml.TYPES else 0
@@ -141,7 +160,7 @@ def init(args):
         "shapes": shapes, "groups": [{"id": g.id, "role": g.role, "layers": list(g.layers), "tensors": g.tensors,
                                       "types": list(g.types), "elements": g.elements} for g in groups]})
 
-    # 4. Reference type mixes for replica seeds (only when tensor names line up).
+    # 5. Reference type mixes for replica seeds (only when tensor names line up).
     replicas = {}
     for ref_id, ref in refs.items():
         _, ref_tensors = taxonomy.read_inventory(Path(ref["path"]))
@@ -159,6 +178,7 @@ def init(args):
              "tools": tools, "cache": recipe["cache"], "threads": args.threads,
              "eval_corpora": eval_corpora, "calibration_corpora": calibration_corpora,
              "references": refs, "replicas": replicas, "anchor": anchor_type(spec["type_palette"]),
+             "sources": sources,
              "phases": {}, "created": time.time()}
     save_json(store / "state.json", state)
 
@@ -169,22 +189,29 @@ def init(args):
         bases += [queue.add("kld-base", "setup", {"corpus": corpus, "ctx": long_ctx["ctx"]}, nodes=nodes)
                   for corpus in eval_corpora]
     matrices = {}
-    for variant in (item["id"] for item in spec["calibration"]):
-        target = store / "artifacts" / "imatrix" / f"{variant}.imatrix"
-        if variant in imported:
+    for source_id, variant in pairs(state):
+        key = pair_key(source_id, variant)
+        target = store / "artifacts" / "imatrix" / f"{key}.imatrix"
+        if variant in imported and source_id == specs.PRIMARY_SOURCE:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path(imported[variant]).resolve(strict=True), target)
-            matrices[variant] = []
+            matrices[key] = []
         else:
-            matrices[variant] = [queue.add("imatrix", "setup", {"calibration": variant}, nodes=nodes)]
+            payload = {"calibration": variant}
+            if source_id != specs.PRIMARY_SOURCE:
+                payload["source"] = source_id
+            matrices[key] = [queue.add("imatrix", "setup", payload, nodes=nodes)]
     for ref_id in refs:
         for fidelity in ("screen", "full"):
             queue.add("reference", "setup", {"reference": ref_id, "fidelity": fidelity, "speed": True},
                       requires=bases, nodes=nodes)
     state["setup"] = {"kld_base": bases, "imatrix": matrices}
+    if len(pairs(state)) == 1:
+        start_search(store, queue, state, groups, {"source": specs.PRIMARY_SOURCE,
+                                                   "calibration": calibration_ids(state)[0]})
+    else:
+        enqueue_screen(store, queue, state, groups)
     save_json(store / "state.json", state)
-    enqueue_seeds(store, queue, state, groups)
-    enqueue_sensitivity(store, queue, state, groups)
     return {"store": str(store), "groups": len(groups), "quantizable": len(quantizable),
             "fixed_bytes": fixed_bytes, "queue": queue.summary()}
 
@@ -197,24 +224,84 @@ def primary_calibration(state):
     return state.get("primary", {}).get("calibration") or calibration_ids(state)[0]
 
 
-def requirements(state, calibration):
-    return [*state["setup"]["kld_base"], *state["setup"]["imatrix"][calibration]]
+def primary_source(state):
+    return state.get("primary", {}).get("source") or specs.PRIMARY_SOURCE
+
+
+def pairs(state):
+    """Every (source, calibration) combination the search can quantize with."""
+    sources = state.get("sources") or {specs.PRIMARY_SOURCE: {}}
+    return [(source, calibration) for source in sources for calibration in calibration_ids(state)]
+
+
+def pair_key(source, calibration):
+    return calibration if source == specs.PRIMARY_SOURCE else f"{source}--{calibration}"
+
+
+def requirements(state, calibration, source=specs.PRIMARY_SOURCE):
+    return [*state["setup"]["kld_base"], *state["setup"]["imatrix"][pair_key(source, calibration)]]
 
 
 def add_candidate(queue, state, groups, phase, assignment=None, *, rules=None, base=None, calibration=None,
-                  fidelity="screen", speed=True, origin=None, keep=False):
+                  source=None, fidelity="screen", speed=True, origin=None, keep=False):
     calibration = calibration or primary_calibration(state)
+    source = source or primary_source(state)
     if assignment is not None:
         rules = taxonomy.compact_lines(groups, assignment)
         base = base or base_ftype(state["anchor"])
     payload = {"rules": rules, "base": base, "assignment": assignment, "calibration": calibration,
                "fidelity": fidelity, "speed": speed, "keep": keep}
-    return queue.add("candidate", phase, payload, requires=requirements(state, calibration),
+    if source != specs.PRIMARY_SOURCE:
+        payload["source"] = source
+    return queue.add("candidate", phase, payload, requires=requirements(state, calibration, source),
                      nodes=state["spec"]["budget"]["nodes_per_trial"], meta={"origin": origin})
 
 
 def uniform(groups, kind):
     return {group.id: nearest(group.types, kind) for group in groups}
+
+
+def enqueue_screen(store, queue, state, groups):
+    """Probe every (source, calibration) pair with the anchor recipe and each reference replica."""
+    anchor = uniform(groups, state["anchor"])
+    for source, calibration in pairs(state):
+        label = f"{source}/{calibration}"
+        add_candidate(queue, state, groups, "screen", anchor, calibration=calibration, source=source, speed=False,
+                      origin=f"screen:{label}:anchor")
+        for ref_id, rules in state["replicas"].items():
+            if isinstance(rules, str):
+                add_candidate(queue, state, groups, "screen", rules=rules, base=base_ftype(state["anchor"]),
+                              calibration=calibration, source=source, origin=f"replica:{ref_id}@{label}")
+
+
+def screen_scores(queue):
+    """Mean KLD ratio to the best pair, per probe recipe; lower is better."""
+    table = {}
+    for trial in queue.list("done"):
+        if trial["kind"] != "candidate" or trial["phase"] != "screen":
+            continue
+        receipt = queue.receipt(trial["id"])
+        origin = trial.get("meta", {}).get("origin") or ""
+        if receipt is None:
+            continue
+        if origin.startswith("screen:"):
+            label, probe = origin.split(":", 1)[1].rsplit(":", 1)
+        else:
+            probe, label = origin.split("@", 1)
+        table.setdefault(probe, {})[label] = receipt["quality"]["kld"]
+    scores = {}
+    for probe, by_pair in table.items():
+        best = min(by_pair.values())
+        for label, kld in by_pair.items():
+            scores.setdefault(label, []).append(kld / best if best > 0 else 1.0)
+    return {label: sum(values) / len(values) for label, values in scores.items()}
+
+
+def start_search(store, queue, state, groups, primary):
+    state["primary"] = primary
+    state["phases"]["primary"] = True
+    enqueue_seeds(store, queue, state, groups)
+    enqueue_sensitivity(store, queue, state, groups)
 
 
 def enqueue_seeds(store, queue, state, groups):
@@ -372,15 +459,16 @@ def top_per_budget(queue, state, fidelity="screen"):
 
 
 def enqueue_calibration(store, queue, state, groups):
-    alternates = [item for item in calibration_ids(state) if item != primary_calibration(state)]
+    primary = (primary_source(state), primary_calibration(state))
+    alternates = [pair for pair in pairs(state) if pair != primary]
     by_id = {trial["id"]: receipt for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
     count = 0
     for tid in sorted(top_per_budget(queue, state)):
         trial = queue.get(tid)
-        for calibration in alternates:
+        for source, calibration in alternates:
             add_candidate(queue, state, groups, "calibration", by_id[tid].get("assignment"),
                           rules=trial["payload"]["rules"], base=trial["payload"]["base"], calibration=calibration,
-                          origin=f"calibration:{calibration}:{tid}")
+                          source=source, origin=f"calibration:{source}/{calibration}:{tid}")
             count += 1
     return count
 
@@ -397,7 +485,8 @@ def enqueue_final(store, queue, state, groups):
         trial, receipt = by_id[tid]
         payload = trial["payload"]
         queue.add("candidate", "final", {**payload, "fidelity": "full", "speed": True},
-                  requires=requirements(state, payload["calibration"]), nodes=trial["nodes"],
+                  requires=requirements(state, payload["calibration"], payload.get("source", specs.PRIMARY_SOURCE)),
+                  nodes=trial["nodes"],
                   meta={"origin": f"final:{tid}", "screen": tid})
         count += 1
     return count
@@ -419,7 +508,14 @@ def step(store, queue):
     requeued = queue.requeue_expired()
     phases = state["phases"]
     actions = {}
-    early = all(queue.phase_done(phase) for phase in ("setup", "seed", "sensitivity"))
+    if not phases.get("primary") and queue.phase_done("setup") and queue.phase_done("screen"):
+        scores = screen_scores(queue)
+        require(scores, "no screen receipts to choose a source and calibration")
+        label = min(scores, key=lambda key: (scores[key], key))
+        source, calibration = label.split("/", 1)
+        start_search(store, queue, state, groups, {"source": source, "calibration": calibration, "scores": scores})
+        actions["primary"] = label
+    early = phases.get("primary") and all(queue.phase_done(phase) for phase in ("setup", "seed", "sensitivity"))
     if early and not phases.get("allocate"):
         actions["allocate"] = enqueue_allocation(store, queue, state, groups, shapes, fixed_bytes)
         phases["allocate"] = True
