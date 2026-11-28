@@ -9,7 +9,9 @@ use reqwest::blocking::{Client, Response};
 use reqwest::{StatusCode, Url, header, redirect};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{Artifact, GIB, MAX_MANIFEST, Manifest, inspect_model, valid_repo};
+use crate::catalog::{
+    Artifact, GIB, Kind, MAX_MANIFEST, Manifest, Model, inspect_model, valid_repo,
+};
 
 pub struct Hub<'a> {
     pub repo: &'a str,
@@ -115,6 +117,37 @@ pub enum VerifyMode {
 pub struct StagedModel {
     pub first: PathBuf,
     pub kv_bytes: u64,
+}
+
+impl StagedModel {
+    pub fn runtime_model(&self, root: &Path, model: &Model) -> Result<PathBuf> {
+        let category = match model.kind {
+            Kind::Generation => "chat",
+            Kind::Embedding => "embeddings",
+        };
+        let source = self
+            .first
+            .parent()
+            .context("missing staged model directory")?;
+        let model_dir = root.join("models").join(category).join(&model.id);
+        fs::create_dir_all(&model_dir)?;
+        for artifact in &model.files {
+            let link = model_dir.join(artifact.name());
+            let target = source.join(artifact.name());
+            match fs::read_link(&link) {
+                Ok(existing) => ensure!(
+                    existing == target,
+                    "stale runtime model link {}",
+                    link.display()
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    std::os::unix::fs::symlink(target, &link)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(model_dir.join(model.files[0].name()))
+    }
 }
 
 fn open_read(path: &Path, direct: bool) -> io::Result<File> {
