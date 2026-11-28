@@ -1,9 +1,10 @@
 """Publish verified artifact identities and signed-tag GitHub releases."""
 
+from configparser import ConfigParser, Error as ConfigError
 from fnmatch import fnmatchcase
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
 import tomllib
@@ -85,19 +86,37 @@ def verify_wheel(path, release_version, git, commit):
         return subprocess.check_output([*git, "show", f"{commit}:{name}"])
 
     pyproject = tomllib.loads(source("pyproject.toml").decode())
-    interpreter = pyproject["project"]["scripts"]["halo-llm"]
-    assets = pyproject["tool"]["setuptools"]["package-data"]["halo_llm._assets"]
-    expected = {name: name for name in tree if name.startswith("halo_llm/") and name.endswith(".py")}
-    expected.update({f"halo_llm/_assets/{name}": name for name in tree
-                     if any(fnmatchcase(name, pattern) for pattern in assets)})
+    setuptools = pyproject["tool"]["setuptools"]
+    package_dirs = setuptools.get("package-dir", {})
+    package_data = setuptools.get("package-data", {})
+    source_paths = [PurePosixPath(name) for name in tree]
+    expected = {}
+    for package in setuptools["packages"]:
+        module = PurePosixPath(*package.split("."))
+        root = PurePosixPath(package_dirs.get(package, module))
+        patterns = package_data.get(package, [])
+        for original in source_paths:
+            if not original.is_relative_to(root):
+                continue
+            relative = original.relative_to(root)
+            if ((relative.parent == PurePosixPath() and relative.suffix == ".py") or
+                    any(fnmatchcase(relative.as_posix(), pattern) for pattern in patterns)):
+                expected[(module / relative).as_posix()] = original.as_posix()
     dist_info = f"halo_llm-{release_version[1:]}.dist-info"
     with ZipFile(path) as wheel:
         names = wheel.namelist()
         require(wheel.testzip() is None and len(set(names)) == len(names) and
                 set(expected) == {name for name in names if not name.startswith(f"{dist_info}/")},
                 "wheel payload does not match the tagged source layout")
-        require(wheel.read(f"{dist_info}/entry_points.txt").decode().splitlines() ==
-                ["[console_scripts]", f"halo-llm = {interpreter}"], "wheel entry point differs from pyproject.toml")
+        entry_points = ConfigParser(interpolation=None)
+        entry_points.optionxform = str
+        try:
+            entry_points.read_string(wheel.read(f"{dist_info}/entry_points.txt").decode())
+        except ConfigError as error:
+            raise ValueError("wheel entry points differ from pyproject.toml") from error
+        require(entry_points.sections() == ["console_scripts"] and not entry_points.defaults() and
+                dict(entry_points["console_scripts"]) == pyproject["project"]["scripts"],
+                "wheel entry points differ from pyproject.toml")
         for member, original in expected.items():
             require(wheel.read(member) == source(original), f"wheel content differs from the Git tag: {original}")
 

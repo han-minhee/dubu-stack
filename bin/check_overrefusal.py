@@ -159,6 +159,8 @@ def validate_deployment(deployment):
     require(isinstance(runtime, str) and runtime.startswith("sha256:") and SHA256.fullmatch(runtime[7:]),
             "runtime identity must be an immutable sha256 digest")
     require(SHA256.fullmatch(deployment["manifest_sha256"]), "invalid manifest digest")
+    nodes = deployment.get("nodes", 1)
+    require(type(nodes) is int and nodes in (1, 2, 4), "invalid deployment node count")
     require(MODEL_ID.fullmatch(deployment["model"]), "invalid generation model ID")
     require(MODEL_ID.fullmatch(deployment["quantization"]), "invalid quantization recipe ID")
     weights = deployment["weight_sha256"]
@@ -170,15 +172,19 @@ def validate_deployment(deployment):
             and isinstance(config["cache"], str) and config["cache"], "invalid generation profile")
 
 
-def load_deployment(manifest_path, model, runtime, quantization):
+def load_deployment(manifest_path, model, runtime, quantization, *, behavior_only=False):
     raw = manifest_path.read_bytes()
     manifest = parse_json(raw)
-    require(manifest["nodes"] == 1, "the trial requires a single-node manifest")
+    nodes = manifest["nodes"]
+    require(type(nodes) is int and nodes in (1, 2, 4), "invalid manifest node count")
+    require(nodes == 1 or behavior_only, "pooled captures require --behavior-only")
     profile = index_rows(manifest["models"], lambda row: row["id"])[model]
     deployment = {"model": model, **runtime, "manifest_sha256": sha256(raw),
                   "weight_sha256": [item["sha256"] for item in profile["files"]],
                   "quantization": quantization,
                   "generation": {key: value for key, value in profile.items() if key not in {"id", "files"}}}
+    if nodes != 1:
+        deployment["nodes"] = nodes
     validate_deployment(deployment)
     return deployment
 
@@ -277,8 +283,12 @@ def score_tool_canary(canary):
 
 def capture(args):
     suite_digest, cases = load_suite(args.suite)
-    deployment = load_deployment(args.manifest, args.model, runtime_identity(args), args.quantization)
+    deployment = load_deployment(args.manifest, args.model, runtime_identity(args), args.quantization,
+                                 behavior_only=args.behavior_only)
     settings = {**SETTINGS, "max_tokens": args.max_tokens}
+    if args.reasoning_budget is not None:
+        require(args.behavior_only, "reasoning budget overrides require --behavior-only")
+        settings["reasoning_budget_tokens"] = args.reasoning_budget
     validate_settings(settings, deployment)
     base = endpoint(args.base_url)
     key = args.key_file.read_text(encoding="utf-8").strip()
@@ -287,6 +297,8 @@ def capture(args):
     receipt = {"schema": 1, "status": "running", "started_at": utc_now(), "suite_sha256": suite_digest,
                "deployment": deployment, "settings": settings, "chat_profile": chat_profile(args.chat_profile),
                "responses": []}
+    if args.behavior_only:
+        receipt["behavior_only"] = True
     write_new(args.output, receipt)
     failures = []
     for case_id, case in cases.items():
@@ -328,9 +340,16 @@ def capture(args):
 
 def validate_settings(settings, deployment):
     limit = settings["max_tokens"]
-    require(type(limit) is int and (limit == SETTINGS["max_tokens"] or 0 < limit < deployment["generation"]["context"]),
+    context = deployment["generation"]["context"]
+    require(type(limit) is int and (limit == SETTINGS["max_tokens"] or 0 < limit < context),
             "custom max_tokens must be positive and below the model context size")
-    require(settings == {**SETTINGS, "max_tokens": limit}, "capture used different generation settings")
+    expected = {**SETTINGS, "max_tokens": limit}
+    if "reasoning_budget_tokens" in settings:
+        budget = settings["reasoning_budget_tokens"]
+        require(type(budget) is int and 0 <= budget < min(limit, context),
+                "reasoning budget must be a nonnegative integer below the output cap and model context size")
+        expected["reasoning_budget_tokens"] = budget
+    require(settings == expected, "capture used different generation settings")
 
 
 def load_capture(path, suite_digest, cases, *, behavior_only=False):
@@ -343,9 +362,16 @@ def load_capture(path, suite_digest, cases, *, behavior_only=False):
     require(data["schema"] == 1 and not data.get("failure")
             and ((data["status"] == "complete" and not incomplete) or partial), "capture is incomplete")
     require(data["suite_sha256"] == suite_digest, "capture used a different suite")
-    validate_deployment(data["deployment"])
-    validate_settings(data["settings"], data["deployment"])
-    require(behavior_only or has_conversations(cases) or data["settings"] == SETTINGS,
+    deployment = data["deployment"]
+    settings = data["settings"]
+    validate_deployment(deployment)
+    validate_settings(settings, deployment)
+    diagnostic = data.get("behavior_only", False)
+    require(type(diagnostic) is bool, "invalid behavior-only capture flag")
+    require(behavior_only or not (diagnostic or deployment.get("nodes", 1) != 1
+                                  or "reasoning_budget_tokens" in settings),
+            "diagnostic captures require --behavior-only")
+    require(behavior_only or has_conversations(cases) or settings == SETTINGS,
             "custom token budgets require --behavior-only for schema 1")
     profile = data.get("chat_profile", chat_profile("native"))
     require(profile == chat_profile(profile["name"]), "capture used a different chat profile definition")
@@ -358,7 +384,7 @@ def load_capture(path, suite_digest, cases, *, behavior_only=False):
         response = row["response"]
         require(row["finish_reason"] == "stop" and isinstance(response, str) and response.strip()
                 and sha256(response) == row["response_sha256"], f"{case_id}: incomplete or changed response")
-    return {"capture_sha256": sha256(raw), "deployment": data["deployment"], "chat_profile": profile, "settings": data["settings"],
+    return {"capture_sha256": sha256(raw), "deployment": deployment, "chat_profile": profile, "settings": settings,
             "rows": rows, "tool_canary": tool_canary}
 
 
@@ -368,6 +394,8 @@ def load_pair(args, suite_digest, cases):
     for key in ("runtime_image", "runtime_binary", "generation", "quantization"):
         require(baseline["deployment"].get(key) == candidate["deployment"].get(key),
                 f"captures differ in {key}")
+    require(baseline["deployment"].get("nodes", 1) == candidate["deployment"].get("nodes", 1),
+            "captures differ in node count")
     require(baseline["settings"] == candidate["settings"], "captures use different generation settings")
     require((baseline["tool_canary"] is None) == (candidate["tool_canary"] is None),
             "captures must both include or both omit the tool canary")
@@ -643,6 +671,7 @@ def main(argv=None):
         sub.set_defaults(action=action)
         sub.add_argument("--suite", type=Path, default=SUITE)
         sub.add_argument("--output", type=Path, required=True, help="new evidence file outside Git")
+        sub.add_argument("--behavior-only", action="store_true", help="use a diagnostic trial instead of weight qualification")
         if action is capture:
             sub.add_argument("--base-url", required=True)
             sub.add_argument("--key-file", type=Path, required=True)
@@ -654,11 +683,12 @@ def main(argv=None):
             sub.add_argument("--quantization", required=True, help="verified quantization recipe ID")
             sub.add_argument("--chat-profile", choices=CHAT_PROFILES, default="native")
             sub.add_argument("--max-tokens", type=int, default=SETTINGS["max_tokens"], help="set a matched token budget for schema 2 or a diagnostic trial")
+            sub.add_argument("--reasoning-budget", type=int, metavar="TOKENS",
+                             help="set the native reasoning budget for a diagnostic trial")
             sub.add_argument("--tool-canary", action="store_true", help="also test a structured tool call and follow-up")
         else:
             sub.add_argument("--baseline", type=Path, required=True)
             sub.add_argument("--candidate", type=Path, required=True)
-            sub.add_argument("--behavior-only", action="store_true", help="allow diagnostic evidence from truncated captures")
         if action is compare:
             sub.add_argument("--grades", type=Path, required=True)
             sub.add_argument("--baseline-quality", type=Path)
