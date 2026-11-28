@@ -270,7 +270,7 @@ def build(args):
               "corpus": identity(args.corpus.resolve(strict=True)) if args.corpus else {"rounds": rounds},
               "scripts": {name: identity(ASSETS / name) for name in
                           ("bin/calibrate.sh", "catalog/pipeline.py", "catalog/generate_calibration.py",
-                           "catalog/checkpoint.py", "appliance/catalog.py")},
+                            "catalog/checkpoint.py", "catalog/reference_receipt.py", "appliance/catalog.py")},
               "tier_inputs": {str(tier): {"template": identity(ASSETS / "configs" / f"{tier}-node.json"),
                                          "rules": identity(rules_for(recipe["variants"][str(tier)]))
                                          if "rules" in recipe["variants"][str(tier)] else None} for tier in tiers}}
