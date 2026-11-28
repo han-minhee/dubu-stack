@@ -10,6 +10,7 @@ input=$(realpath "$1")
 corpus=$(realpath "$2")
 budget=$3
 build_dir=$(realpath "$4")
+script=$(realpath -- "${BASH_SOURCE[0]}")
 [[ -f $input && -f $corpus && $budget =~ ^[1-9][0-9]{0,3}$ && -d $build_dir ]] || fail 'invalid input, corpus, budget or work directory'
 imatrix=$(realpath "$(command -v llama-imatrix.bin)")
 quantize=$(realpath "$(command -v llama-quantize.bin)")
@@ -235,6 +236,13 @@ if [[ -n $shared_matrix && ! -e $shared_matrix && -f calibration-imatrix.reuse-k
 fi
 if (( completed || calibration_only )); then
     exit 0
+fi
+
+if [[ $type == Q3_K_M && -n ${HALO_QUANT_RULES_FILE:-} ]]; then
+    rules_sha=$(sha256sum < "$rules")
+    if [[ ${rules_sha%% *} == 80f7e56bd0e50e892bb2a54b7a7324e75635573944353077eea9afebdb62dd0c ]]; then
+        python3 "${script%/*}/../catalog/reference_receipt.py" --check-minimax-matrix "$input" calibration.imatrix
+    fi
 fi
 
 mkdir -p .quantize

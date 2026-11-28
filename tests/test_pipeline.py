@@ -3,9 +3,11 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +16,33 @@ from test_catalog import tensor_file
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
 import pipeline
 from checkpoint import LOCK, publisher_source
-from reference_receipt import load_receipt, make_receipt, validate_reference_geometry
+from reference_receipt import check_minimax_matrix, load_receipt, make_receipt, validate_reference_geometry
+
+
+def minimax_expert_tensors():
+    return {
+        f"blk.{layer}.ffn_{projection}_exps.weight": (shape, 40)
+        for layer in range(3, 60)
+        for projection, shape in (
+            ("gate", [6144, 3072, 128]), ("down", [3072, 6144, 128]), ("up", [6144, 3072, 128]),
+        )
+    }
+
+
+def write_matrix_header(path, tensors):
+    def string(value):
+        return struct.pack("<Q", len(value)) + value.encode("ascii")
+
+    header = (b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 1)
+              + string("general.type") + struct.pack("<I", 8) + string("imatrix"))
+    offset = 0
+    for name, (shape, kind) in tensors.items():
+        offset = pipeline.aligned(offset, 32)
+        header += (string(name) + struct.pack("<I", len(shape)) + struct.pack(f"<{len(shape)}Q", *shape)
+                   + struct.pack("<IQ", kind, offset))
+        offset += pipeline.row_size(shape[0], kind) * shape[1]
+    path.write_bytes(header)
+    return pipeline.aligned(len(header), 32) + offset
 
 
 class PipelineTest(unittest.TestCase):
@@ -253,13 +281,7 @@ class PipelineTest(unittest.TestCase):
         lock = json.loads(LOCK.read_text(encoding="utf-8"))
         model = "minimax-m3-1-flash"
         fields = {"general.architecture": "minimax-m3"}
-        tensors = {
-            f"blk.{layer}.ffn_{projection}_exps.weight": (shape, 40)
-            for layer in range(3, 60)
-            for projection, shape in (
-                ("gate", [6144, 3072, 128]), ("down", [3072, 6144, 128]), ("up", [6144, 3072, 128]),
-            )
-        }
+        tensors = minimax_expert_tensors()
         tensors["blk.3.ffn_gate_exps.scale"] = ([128], 0)
         validate_reference_geometry(model, lock, fields, tensors)
         wrong_block = dict(tensors)
@@ -274,6 +296,109 @@ class PipelineTest(unittest.TestCase):
             validate_reference_geometry(model, lock, fields, {
                 **tensors, "blk.3.ffn_gate_exps.input_scale": ([127], 0),
             })
+
+    def test_minimax_iq3_xxs_preflight_checks_header_geometry_without_payload(self):
+        reference_tensors = minimax_expert_tensors()
+        matrix_tensors = {
+            f"{name}.{suffix}": (dimensions, 0)
+            for name, ([width, _, experts], _) in reference_tensors.items()
+            for suffix, dimensions in (("counts", [1, experts]), ("in_sum2", [width, experts]))
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            reference, matrix = Path(tmp) / "reference.gguf", Path(tmp) / "calibration.imatrix"
+            with patch("reference_receipt.inventory", return_value=(
+                {"general.architecture": "minimax-m3"}, reference_tensors, 0,
+            )):
+                def check(tensors):
+                    size = write_matrix_header(matrix, tensors)
+                    # Represent large payload ranges without writing or reading any of them.
+                    with patch.object(Path, "stat", return_value=SimpleNamespace(st_size=size)):
+                        check_minimax_matrix(reference, matrix)
+
+                check(matrix_tensors)
+                gate = "blk.3.ffn_gate_exps.weight"
+                down = "blk.59.ffn_down_exps.weight"
+                without_counts = dict(matrix_tensors)
+                del without_counts[f"{gate}.counts"]
+                with self.assertRaisesRegex(ValueError, rf"missing or malformed.*{gate}"):
+                    check(without_counts)
+                with self.assertRaisesRegex(ValueError, rf"missing or malformed.*{down}"):
+                    check({**matrix_tensors, f"{down}.in_sum2": ([6144, 128], 0)})
+                with self.assertRaisesRegex(ValueError, rf"missing or malformed.*{down}"):
+                    check({**matrix_tensors, f"{down}.in_sum2": ([3072, 128], 1)})
+                matrix.write_bytes(b"GGUF\x03\x00\x00\x00")
+                with self.assertRaisesRegex(ValueError, "GGUF header exceeds bounds"):
+                    check_minimax_matrix(reference, matrix)
+
+    def test_minimax_iq3_xxs_preflight_preserves_legacy_and_other_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reference = Path(tmp) / "reference.gguf"
+            matrix = Path(tmp) / "calibration.imatrix"
+            with patch("reference_receipt.inventory", side_effect=AssertionError("must not inspect weights")):
+                matrix.write_bytes(b"legacy format")
+                check_minimax_matrix(reference, matrix)
+            matrix.write_bytes(b"GGUF")
+            reference.write_bytes(tensor_file())
+            check_minimax_matrix(reference, matrix)
+            reference.write_bytes(tensor_file(architecture="minimax-m3"))
+            check_minimax_matrix(reference, matrix)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "calibration runs on Linux")
+    def test_calibration_checks_minimax_before_candidate_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "tools"
+            tools.mkdir()
+            binaries = {
+                "df": 'printf "\nname 1 1 1000000000 1 mount\n"',
+                "llama-imatrix.bin": 'while [[ $1 != -o ]]; do shift; done\nprintf "test matrix\n" > "$2"',
+                "python3": ('[[ $# == 4 && -f $1 && $2 == --check-minimax-matrix && $4 == calibration.imatrix && -s $4 ]]\n'
+                            '[[ ! -e .quantize ]]\nprintf "preflight\n" >&2\nexit "${HALO_TEST_PREFLIGHT_EXIT:-0}"'),
+                "llama-quantize.bin": 'printf "quantizer\n" >&2\ncp -- "${@: -3:1}" "${@: -2:1}"',
+            }
+            for name, body in binaries.items():
+                executable = tools / name
+                executable.write_text("#!/bin/bash\nset -eu\n" + body + "\n", encoding="utf-8")
+                executable.chmod(0o700)
+            reference, corpus = root / "reference.gguf", root / "corpus.txt"
+            reference.write_bytes(tensor_file())
+            corpus.write_text("test corpus\n", encoding="utf-8")
+            env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "HALO_QUANT_TYPE": "Q3_K_M",
+                   "HALO_QUANT_RULES_FILE": str(pipeline.ROOT / "catalog/minimax-m3-1-flash-gfx1151.types")}
+            command = ["bash", "bin/calibrate.sh", str(reference), str(corpus), "1"]
+            job = root / "quantization"
+            job.mkdir()
+            failed = subprocess.run([*command, str(job)], env=env | {"HALO_TEST_PREFLIGHT_EXIT": "1"},
+                                    capture_output=True, text=True, cwd=pipeline.ROOT)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("preflight\n", failed.stderr)
+            self.assertNotIn("quantizer\n", failed.stderr)
+            self.assertFalse((job / ".quantize").exists())
+            subprocess.run([*command, str(job)], env=env, check=True, cwd=pipeline.ROOT, capture_output=True)
+            completed = subprocess.run([*command, str(job)], env=env | {"HALO_TEST_PREFLIGHT_EXIT": "1"},
+                                       check=True, cwd=pipeline.ROOT, capture_output=True, text=True)
+            self.assertNotIn("preflight\n", completed.stderr)
+            matrix_only = root / "matrix-only"
+            matrix_only.mkdir()
+            calibrated = subprocess.run([*command, str(matrix_only)], cwd=pipeline.ROOT, check=True,
+                                        env=env | {"HALO_CALIBRATION_ONLY": "1", "HALO_TEST_PREFLIGHT_EXIT": "1"},
+                                        capture_output=True, text=True)
+            self.assertNotIn("preflight\n", calibrated.stderr)
+            self.assertTrue((matrix_only / "calibration.imatrix").is_file())
+            self.assertFalse((matrix_only / ".quantize").exists())
+
+            alternative_rules = root / "custom.types"
+            alternative_rules.write_bytes(Path(env["HALO_QUANT_RULES_FILE"]).read_bytes() + b"\n")
+            for variant, rules in (("custom", str(alternative_rules)), ("generic", "")):
+                with self.subTest(rules=variant):
+                    output = root / variant
+                    output.mkdir()
+                    generated = subprocess.run(
+                        [*command, str(output)], check=True, cwd=pipeline.ROOT, capture_output=True, text=True,
+                        env=env | {"HALO_QUANT_RULES_FILE": rules, "HALO_TEST_PREFLIGHT_EXIT": "1"},
+                    )
+                    self.assertNotIn("preflight\n", generated.stderr)
+                    self.assertIn("quantizer\n", generated.stderr)
 
     def test_locked_flash_reference_requires_bf16_lookup_and_reachable_buckets(self):
         lock = json.loads(LOCK.read_text(encoding="utf-8"))

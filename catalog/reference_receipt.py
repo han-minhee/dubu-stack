@@ -10,7 +10,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
-from catalog import LAZY_TABLE, SHA256, SHARD, require  # noqa: E402
+from catalog import GGUF, LAZY_TABLE, SHA256, SHARD, require  # noqa: E402
 from checkpoint import LOCK, publisher_source  # noqa: E402
 
 
@@ -39,6 +39,31 @@ def reference_shards(first):
     count = int(total)
     require(index == "00001" and 2 <= count <= 100, "use the first GGUF shard")
     return [first.with_name(f"{stem}-{part:05d}-of-{count:05d}.gguf") for part in range(1, count + 1)]
+
+
+def inventory(first):
+    paths = reference_shards(first)
+    split = len(paths) > 1
+    fields = None
+    tensors = {}
+    bytes_on_disk = 0
+    for index, path in enumerate(paths):
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            gguf = GGUF(stream, size, include_shapes=True)
+        if fields is None:
+            fields = gguf.fields
+        if split:
+            require(gguf.fields.get("split.no") == index and gguf.fields.get("split.count") == len(paths),
+                    f"{path.name}: GGUF split metadata mismatch")
+        else:
+            require(gguf.fields.get("split.count", 1) == 1, "split GGUF requires canonical shard names")
+        require(not tensors.keys() & gguf.tensor_shapes.keys(), f"{path.name}: duplicate tensor across shards")
+        tensors.update(gguf.tensor_shapes)
+        bytes_on_disk += size
+    if split:
+        require(fields.get("split.tensors.count") == len(tensors), "GGUF shard tensor count mismatch")
+    return fields, tensors, bytes_on_disk
 
 
 def verify_publisher(publisher, model, lock):
@@ -70,6 +95,30 @@ def _validate_minimax_geometry(fields, tensors):
     require(weights == expected.keys(), f"missing MiniMax expert weights: {', '.join(sorted(expected.keys() - weights))}")
     # The pinned writer omits all-identity scale vectors. Header inspection
     # can validate their geometry when present, but cannot prove omission.
+    return expected
+
+
+def check_minimax_matrix(first, matrix):
+    """Check header coverage for the shipped MiniMax IQ3_XXS recipe."""
+    with matrix.open("rb") as stream:
+        if stream.read(4) != b"GGUF":
+            return  # Legacy matrices retain the quantizer's existing checks.
+        try:
+            fields, tensors, _ = inventory(first)
+            experts = _validate_minimax_geometry(fields, tensors)
+        except ValueError:
+            return  # A different reference or tensor layout retains native behavior.
+        stream.seek(0)
+        imatrix = GGUF(stream, matrix.stat().st_size, include_shapes=True)
+
+    require(imatrix.fields.get("general.type") == "imatrix", "expected an importance matrix GGUF")
+    invalid = []
+    for stem, (width, _, count) in experts.items():
+        name = f"{stem}.weight"
+        if (imatrix.tensor_shapes.get(f"{name}.counts") != ([1, count], F32) or
+                imatrix.tensor_shapes.get(f"{name}.in_sum2") != ([width, count], F32)):
+            invalid.append(name)
+    require(not invalid, f"MiniMax IQ3_XXS importance matrix is missing or malformed for {', '.join(invalid)}")
 
 
 def _validate_flash_geometry(fields, tensors):
@@ -145,10 +194,19 @@ def load_receipt(path, first, model, lock):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("publisher_receipt", type=Path)
-    parser.add_argument("reference_checksums", type=Path, help="sha256sum basename output beside the converted shard set")
+    parser.add_argument("--check-minimax-matrix", nargs=2, type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("publisher_receipt", type=Path, nargs="?")
+    parser.add_argument("reference_checksums", type=Path, nargs="?",
+                        help="sha256sum basename output beside the converted shard set")
     args = parser.parse_args()
     try:
+        if args.check_minimax_matrix is not None:
+            if args.publisher_receipt is not None:
+                parser.error("matrix checking uses only the reference and matrix paths")
+            check_minimax_matrix(*args.check_minimax_matrix)
+            return
+        if args.publisher_receipt is None or args.reference_checksums is None:
+            parser.error("publisher_receipt and reference_checksums are required")
         publisher = json.loads(args.publisher_receipt.read_text(encoding="utf-8"))
         lock = json.loads(LOCK.read_text(encoding="utf-8"))
         print(json.dumps(make_receipt(publisher, args.reference_checksums, lock), indent=2))

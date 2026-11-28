@@ -21,7 +21,7 @@ from catalog import (  # noqa: E402
     aligned, digest_file, generation_split_gib, inspect_model, kv_bytes, require, resident_model_bytes, row_size, validate,
 )
 from generate_calibration import records  # noqa: E402
-from reference_receipt import LOCK, load_receipt, reference_shards, validate_reference_geometry  # noqa: E402
+from reference_receipt import LOCK, inventory, load_receipt, reference_shards, validate_reference_geometry  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -50,31 +50,6 @@ NATIVE_LOOKUP_SIZE = re.compile(
     rf"^\[\s*\d+/\d+\]\s+{re.escape(LAZY_TABLE)}\s+- .*?, size = (\d+\.\d{{2}}) MiB"
     r"(?: -> (\d+\.\d{2}) MiB \([^)]+\))?[ \t]*$", re.M,
 )
-
-
-def inventory(first):
-    paths = reference_shards(first)
-    split = len(paths) > 1
-    fields = None
-    tensors = {}
-    bytes_on_disk = 0
-    for index, path in enumerate(paths):
-        size = path.stat().st_size
-        with path.open("rb") as stream:
-            gguf = GGUF(stream, size, include_shapes=True)
-        if fields is None:
-            fields = gguf.fields
-        if split:
-            require(gguf.fields.get("split.no") == index and gguf.fields.get("split.count") == len(paths),
-                    f"{path.name}: GGUF split metadata mismatch")
-        else:
-            require(gguf.fields.get("split.count", 1) == 1, "split GGUF requires canonical shard names")
-        require(not tensors.keys() & gguf.tensor_shapes.keys(), f"{path.name}: duplicate tensor across shards")
-        tensors.update(gguf.tensor_shapes)
-        bytes_on_disk += size
-    if split:
-        require(fields.get("split.tensors.count") == len(tensors), "GGUF shard tensor count mismatch")
-    return fields, tensors, bytes_on_disk
 
 
 def profile_for(model_id, fields, context, slots, cache, layout):
