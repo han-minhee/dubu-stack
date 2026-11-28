@@ -33,6 +33,31 @@ class Gfx1151BenchmarkTest(unittest.TestCase):
             self.assertEqual(cells, {(0, 512, 0): 20.0})
             self.assertEqual(identity["commit"], "abcdef")
 
+    def test_local_memory_budget_uses_gtt_and_physical_ram(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            used = root / "mem_info_gtt_used"
+            total = root / "mem_info_gtt_total"
+            meminfo = root / "meminfo"
+            mib = 1024**2
+            total.write_text(str(160 * 1024 * mib))
+            used.write_text(str(10 * 1024 * mib))
+            meminfo.write_text("MemAvailable: 188743680 kB\n")
+            budget = bench_gfx1151.local_memory_budget({used}, meminfo)
+            self.assertEqual(budget["reserve_bytes"], 16 * 1024 * mib)
+            self.assertEqual(budget["admissible_bytes"], 134 * 1024 * mib)
+            meminfo.write_text("MemAvailable: 1048576 kB\nSwapFree: 999999999 kB\n")
+            self.assertEqual(bench_gfx1151.local_memory_budget({used}, meminfo)["admissible_bytes"], 0)
+            total.unlink()
+            self.assertIsNone(bench_gfx1151.local_memory_budget({used}, meminfo))
+
+    def test_tuning_keeps_historical_and_new_arms_selectable(self):
+        self.assertEqual(bench_gfx1151.tuning_env(["GGML_HIP_HALO_MMQ_FEW_MIN=4",
+                                                   "GGML_HIP_HALO_Q4_K_KSPLIT=2"]),
+                         {"GGML_HIP_HALO_MMQ_FEW_MIN": "4", "GGML_HIP_HALO_Q4_K_KSPLIT": "2"})
+        with self.assertRaisesRegex(ValueError, "GGML_HIP_HALO_DENSE_MMVQ_MAX"):
+            bench_gfx1151.tuning_env(["GGML_HIP_HALO_DENSE_MMVQ_MAX=13"])
+
     def test_requires_ordered_shard_hashes(self):
         with tempfile.TemporaryDirectory() as temporary:
             first = Path(temporary) / "weights-00001-of-00002.gguf"

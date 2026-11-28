@@ -128,3 +128,29 @@ the previous-pin comparison. The second Strix GPU was occupied, leaving
 physical TCP and USB4 qualification and the pooled Flash Next and MiniMax
 measurements open. The local screens used zero prefix depth. Deep-context
 and two-node release qualification remain pending.
+
+## Thin HIP candidate on current upstream
+
+The candidate `d3431272f1684fd1569b039eac7fe831bdb2fcad` is three commits
+over `918fe468dbaae80bcdaf975c1b368023f2578ead`. Replaying the exported
+series with `git am` produced tree `ac48ab2489074322060ac286f9202074b8496122`.
+The appliance's RPC patch passed `git apply --check` against the replay.
+The slim build is the first patch. The other two carry the opt-in Q4_K
+dispatch and K-split, Q8_0 attention, and KV stride experiments.
+
+The Linux x86_64 ROCm `10.1.0-3` validation build linked the HIP backend,
+server, bench, perplexity, and backend test binary on Strix Halo. Dynamic
+linkage passed `ldd -r`. Device enumeration showed ROCm0, gfx1151, Wave32,
+and 114,688 MiB of device-visible memory. With the study option left at
+its default, the generated HIP build excluded the MMVQ study variants.
+
+The Linux CPU build passed the generated-model context tests and all four
+padded F16/BF16 attention cases. The appliance Python suite ran 189 tests
+with 16 skips and zero failures.
+
+Two idle-window checks on the available Strix host ended while its GPU
+was busy. The other Strix host was also occupied. These runs establish
+native build and device discovery. GPU operator checks, paired model
+throughput, logit and greedy parity, and physical transport qualification
+remain open. No Gorgon Halo host was available for the >128 GiB case.
+The appliance backend pin remains on its previous qualified revision.
