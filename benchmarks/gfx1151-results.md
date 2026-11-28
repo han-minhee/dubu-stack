@@ -434,3 +434,112 @@ The appliance Python check passed on Linux with 189 tests and 11 skips.
 A Windows publication-test failure reproduced on the preceding commit.
 The Windows CMake suite passed 71 of 73 tests. The two converter checks
 could not launch the configured Python executable.
+
+## RDNA 3.5 execution and serving study
+
+The 64-row MMQ tiles from the Strix Halo prefill work are already in
+the upstream base used here. AMD's UMA guidance favors dynamic GTT
+and a small firmware reservation. Increasing the carve-out would use
+the same LPDDR5X. Model weights and KV fit the existing GTT budgets in
+the shallow HIP tests. [Upstream MMQ change](https://github.com/ggml-org/llama.cpp/pull/28195) · [AMD Strix Halo guide](https://rocm.docs.amd.com/en/docs-7.2.0/how-to/system-optimization/strixhalo.html)
+
+RDNA Boosts measured dispatch gaps after fusing quantized projections.
+Hipfire uses shape-specific wave32 WMMA and custom quantization. Those
+results motivate testing the dispatch path on the existing GGUFs before
+changing their weight format. Nathan Wilson's RADV attention work motivates
+a separate Vulkan arm at the same upstream revision. [RDNA Boosts profiling](https://github.com/stew675/llama-cpp-rdna-boosts/blob/main/benchmarks/v2-results.md) · [Hipfire kernel notes](https://hipfire.dev/learn/rdna-wmma/) · [Strix Halo Vulkan experiments](https://github.com/Nathanw1014/strix-halo-llamacpp/blob/master/EXPLORING.md)
+
+Clean upstream is `918fe468d`. The Halo arms used the preceding
+selected matvec settings and the same 80 W and 90 °C envelope. Every HIP
+arm used full GPU allocation, Flash Attention, Q8_0 KV, and microbatch
+256. The shallow `tg96` screen reports the median of the last two of
+three repetitions. The server checks used 48 greedy tokens, one slot,
+4,096 context, no prompt cache reuse, and shared prose, code, context,
+and repetitive NDJSON fixtures. The hottest GPU reading was 85 °C and
+there were zero thermal aborts. Instrumented package samples peaked at
+80.66 W. The firmware acknowledged the same limits after the runs.
+
+### HIP graph scheduling
+
+Stock and control both use the default chunk size of 512 ggml nodes.
+Set `GGML_CUDA_GRAPH_CHUNK_SIZE=0` to capture each graph as one unit, or
+`128` to split it into smaller chunks. `GGML_CUDA_DISABLE_GRAPHS=1`
+tests direct dispatch. These are per-process settings in the stock source.
+
+| Model | Stock | Halo control | One capture | 128-node capture | Direct dispatch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inkling 2 Mini | 31.48 | 31.75 | 29.51 | 31.44 | 31.83 |
+| Gemma 4 31B | 11.23 | 11.27 | 11.27 | 11.25 | |
+| Flash Next | 25.94 | 25.18 | 25.49 | 26.12 | 26.46 |
+| MiniMax M3.1 Flash | 15.01 | 15.11 | 15.12 | 15.03 | |
+
+Rates are `tg96` tokens/s. Gemma's separate Q/K/V stream scheduling
+trial with `GGML_CUDA_GRAPH_OPT=1` reached 11.20 tokens/s.
+At an 8,192-token prefix, Flash Next reached 25.29 tokens/s with direct
+dispatch and 25.21 with the default chunk size, a 0.3% difference in the
+second `tg96` repetition. A counterbalanced shallow retest with two
+loads per setting gave 26.39 tokens/s for the default and 26.48 for
+direct dispatch, also about 0.3%. Direct dispatch matched all four
+serving fixtures against both the graph control and stock HIP.
+
+In the Inkling decode trace, the same 119,703 GPU kernels ran in the
+measured window for the default graph chunks, single capture, and
+direct dispatch. The corresponding HIP graph launch counts were 660,
+30, and zero. Reducing host graph calls left GPU kernel work near the
+same level. The unprofiled single-capture screen was still 7.1% slower.
+
+The 16, 4, 1, 16 CPU-thread sweep used one load per model and compared
+the second `tg64` repetition for each setting. The spread stayed below
+0.5% for all four models at this single-stream GPU workload.
+
+### Stock Vulkan RADV
+
+The isolated Mesa 25.2.8 runtime enumerated Radeon 8060S as Vulkan0 with
+about 112 GiB of accessible memory and KHR cooperative matrices.
+The stock Vulkan build of `918fe468d` offloaded every model layer. With
+the same Q8_0 KV and decode shape, Vulkan measured 15.34 tokens/s on
+Inkling and 11.15 on Gemma. The paired stock HIP screens reached 31.48
+and 11.23 tokens/s, respectively.
+
+Reusing the exact Vulkan binaries with Mesa 26.2.7 gave 14.84 tokens/s
+on Inkling and 11.19 on Gemma. Both RADV runs reported KHR cooperative
+matrices and no accelerated integer dot path in llama.cpp's device log.
+With Mesa 26.2.7, raising `GGML_VK_MAX_NODES_PER_SUBMIT` from 100 to 512
+and 1024 gave Inkling 15.80, 16.05, and 17.30 tokens/s in the second
+`tg64` repetition. The same settings gave Gemma 11.21, 11.15, and 11.13
+tokens/s. Both models' HIP rates were higher in the matched screens.
+
+### Speculation and sampler placement
+
+The `ngram-simple` trial used a 6-token match and 12 draft tokens. The
+72-token repeat used four NDJSON requests with caches disabled. The
+table reports decode rate medians across those requests. Both models
+matched all generated tokens and produced zero drafts on the additional
+prose request.
+
+| Model | Plain NDJSON decode | N-gram decode | Change | Accepted per request |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 31B | 11.14 | 24.80 | +123% | 42/51 |
+| Inkling 2 Mini | 31.15 | 41.69 | +34% | 47/68 |
+
+Rates are in tokens/s. The speedups above are for repetitive output on
+the same GGUF and apply to the [opt-in server profile](../docs/gfx1151.md#repetitive-structured-output-on-strix-halo).
+Median server time spent on prefill plus decode fell from 6.95 s to
+3.43 s on Gemma and from 2.70 s to 2.13 s on Inkling.
+On the 48-token Flash Next screen, n-gram speculation moved the code
+request from 26.31 to 32.82 tokens/s with exact tokens. The NDJSON output
+diverged with the 12-token draft, so that Flash Next setting failed the
+four-request greedy gate. At a six-token match, the four-token draft
+setting matched eight requests and emitted zero drafts. The matcher
+requires a draft at least as long as the match. [Matcher implementation](https://github.com/ggml-org/llama.cpp/blob/918fe468dbaae80bcdaf975c1b368023f2578ead/common/ngram-map.cpp)
+Six-token drafts matched both NDJSON requests at 28.84 and 29.10
+tokens/s versus 26.30 for the graph-matched control. The code output
+diverged at generated token 22 in both repeats, leaving six exact
+matches out of eight requests. The result supports the structured
+fixture and falls short of mixed-request parity.
+
+MiniMax reached 18.07 versus 14.95 tokens/s on the 48-token NDJSON
+screen, with 15 of 16 draft tokens accepted. Its code, context, and
+NDJSON outputs diverged. Backend sampling preserved all 16 greedy
+outputs across the four models. Against matched graph settings its
+decode change varied by request, with most changes under 2%.
