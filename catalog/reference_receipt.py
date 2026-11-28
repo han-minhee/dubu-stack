@@ -9,8 +9,7 @@ from pathlib import Path
 import re
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
-from catalog import GGUF, LAZY_TABLE, SHA256, SHARD, require  # noqa: E402
+from gguf import GGUF, LAZY_TABLE, SHA256, SHARD, require  # noqa: E402
 from checkpoint import LOCK, publisher_source  # noqa: E402
 
 

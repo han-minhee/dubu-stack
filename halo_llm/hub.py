@@ -12,9 +12,9 @@ from .common import ASSETS, IN_WHEEL, identity, object_digest, read_json, requir
 from .images import COMMIT, version
 
 if IN_WHEEL:
-    from ._assets.appliance.catalog import validate, verify_tier_roster
+    from ._assets.catalog.gguf import validate, verify_tier_roster
 else:
-    from appliance.catalog import validate, verify_tier_roster
+    from catalog.gguf import validate, verify_tier_roster
 
 MODEL_REPO = re.compile(r"han-minhee/(?:halo-[a-z0-9][a-z0-9-]*-gguf|[A-Za-z0-9][A-Za-z0-9_.-]*-halo)")
 CATALOG_REPO = "han-minhee/halo-catalog"

@@ -1,0 +1,125 @@
+use std::fmt::Write;
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+
+use crate::catalog::{Kind, Model};
+
+pub fn write_preset(
+    output: &mut String,
+    file: &Path,
+    model: &Model,
+    peers: &[String],
+    split: &[u64],
+) -> Result<()> {
+    let path = file.to_str().context("model path must be UTF-8")?;
+    ensure!(
+        !path
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, ';' | '#'))
+            && path.trim() == path,
+        "model path cannot be represented safely in a llama.cpp preset"
+    );
+    let context = model
+        .context
+        .checked_mul(model.slots)
+        .context("context exceeds range")?;
+    let cache = model.cache.name();
+    writeln!(
+        output,
+        "[{}]\nmodel = {path}\nctx-size = {context}\nparallel = {}",
+        model.id, model.slots
+    )?;
+    writeln!(
+        output,
+        "fit = off\ngpu-layers = all\nload-mode = none\nflash-attn = on\ncache-type-k = {cache}\ncache-type-v = {cache}\nkv-unified = false"
+    )?;
+
+    let mut devices = vec!["ROCm0".to_owned()];
+    if !peers.is_empty() {
+        devices.extend((0..peers.len()).map(|rank| format!("RPC{rank}")));
+        let split = split
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(
+            output,
+            "rpc = {}\nsplit-mode = layer\ntensor-split = {split}",
+            peers.join(",")
+        )?;
+    }
+    writeln!(output, "device = {}", devices.join(","))?;
+
+    if model.lazy_table {
+        writeln!(output, "lazy-mode = on")?;
+    }
+    if let Some(cache) = model.prompt_cache_ram_mib {
+        ensure!(
+            model.kind == Kind::Generation && cache == 0,
+            "invalid prompt cache setting"
+        );
+        writeln!(output, "cache-ram = 0")?;
+    }
+    if model.kind == Kind::Embedding {
+        let context = model.context;
+        writeln!(
+            output,
+            "embeddings = true\npooling = last\nbatch-size = {context}\nubatch-size = {context}\nembd-normalize = 2"
+        )?;
+    } else {
+        let default = if model.id == "gemma-4-31b" {
+            "off"
+        } else {
+            "auto"
+        };
+        writeln!(
+            output,
+            "ubatch-size = 256\nreasoning = {}",
+            model.reasoning.as_deref().unwrap_or(default)
+        )?;
+        if let Some(tokens) = model.reasoning_budget_tokens {
+            writeln!(output, "reasoning-budget = {tokens}")?;
+        }
+    }
+    writeln!(output)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Manifest;
+
+    #[test]
+    fn pins_generation_and_embedding_placement() -> Result<()> {
+        let manifest = Manifest::parse(include_bytes!("../../configs/2-node.json"), 2, true)?;
+        let mut model = manifest.models[0].clone();
+        model.prompt_cache_ram_mib = Some(0);
+        model.reasoning_budget_tokens = Some(96);
+        let mut preset = String::new();
+        write_preset(
+            &mut preset,
+            Path::new("/weights/generation.gguf"),
+            &model,
+            &["10.0.0.2:50052".into()],
+            &[64, 67],
+        )?;
+        assert!(preset.contains("device = ROCm0,RPC0\n"));
+        assert!(preset.contains("tensor-split = 64,67\n"));
+        assert!(preset.contains("cache-ram = 0\n"));
+        assert!(preset.contains("reasoning-budget = 96\n"));
+        let mut preset = String::new();
+        write_preset(
+            &mut preset,
+            Path::new("/weights/embed.gguf"),
+            &manifest.models[1],
+            &[],
+            &[],
+        )?;
+        assert!(preset.contains("device = ROCm0\n"));
+        assert!(preset.contains("pooling = last\n"));
+        assert!(write_preset(&mut preset, Path::new("bad\npath"), &model, &[], &[]).is_err());
+        Ok(())
+    }
+}

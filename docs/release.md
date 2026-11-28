@@ -4,7 +4,7 @@ Stable releases attach the `halo-llm` Python wheel, `release-manifest.json`, and
 
 ## 1. Build wheel and candidate images
 
-Prerequisites: Linux amd64, Python 3.12+, Docker Buildx/Compose, `shellcheck`, `actionlint`, `jq`, Rust toolchain, `gh`, `crane`, `skopeo`, and `cosign` (with `HALO_COSIGN_PUBLIC_KEY` and a 0600 HF token file).
+Prerequisites: Linux amd64, Python 3.12+, Docker Buildx/Compose, `shellcheck`, `actionlint`, `jq`, Rust 1.100.0 with Clippy and rustfmt, `gh`, `crane`, `skopeo`, and `cosign` (with `HALO_COSIGN_PUBLIC_KEY` and a 0600 HF token file).
 
 ```sh
 VERSION=v0.1.0
