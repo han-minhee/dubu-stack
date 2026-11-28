@@ -10,7 +10,16 @@ restricted=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges=tru
 docker run "${restricted[@]}" --entrypoint /opt/halo/bin/llama-server.bin "$image" --version
 docker run "${restricted[@]}" --entrypoint /opt/halo/bin/ggml-rpc-server.bin "$image" --help
 docker run "${restricted[@]}" --entrypoint /opt/halo/bin/pingap "$image" --version
-docker run "${restricted[@]}" --entrypoint sh "$image" -ec '! command -v python3 && ! command -v nginx'
+docker run "${restricted[@]}" --entrypoint sh "$image" -ec '
+    if command -v python3 || command -v nginx; then exit 1; fi
+    for binary in llama-bench llama-imatrix llama-quantize llama-perplexity; do
+        test ! -e "/opt/halo/bin/$binary"
+        test ! -e "/opt/halo/bin/$binary.bin"
+    done
+    test ! -e /opt/halo/bin/test-backend-ops
+    set -- /opt/halo/lib/libggml-cuda.so* /opt/halo/lib/libggml-vulkan.so*
+    for library do test ! -e "$library"; done
+'
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT

@@ -149,15 +149,6 @@
      // here. No-op on TCP.
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
-@@ -2607,7 +2607,7 @@
-     }
- 
-     if (hello_input_size != sizeof(rpc_msg_hello_req)) {
--        LOG_ERROR("HELLO request size mismatch (%zu vs %zu) — client needs upgrade to protocol v%d.x\n",
-+        LOG_ERROR("HELLO request size mismatch (%zu vs %zu) â€” client needs upgrade to protocol v%d.x\n",
-                        (size_t)hello_input_size, sizeof(rpc_msg_hello_req), RPC_PROTO_MAJOR_VERSION);
-         return;
-     }
 @@ -2630,7 +2630,7 @@
      LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
      std::vector<uint8_t> input;
