@@ -45,18 +45,32 @@ def run_kld_base(runner, store, st, trial):
     return {"schema": 1, "corpus": corpus, "logits": str(output), "bytes": output.stat().st_size}
 
 
+def source_path(st, source):
+    """The BF16 GGUF a trial quantizes from (the primary reference unless a source is named)."""
+    if source is None or source == "bf16":
+        return Path(st["reference"])
+    return Path(st["sources"][source]["path"])
+
+
+def imatrix_path(store, calibration, source=None):
+    key = calibration if source in (None, "bf16") else f"{source}--{calibration}"
+    return Path(store) / "artifacts" / "imatrix" / f"{key}.imatrix"
+
+
 def run_imatrix(runner, store, st, trial):
     calibration = trial["payload"]["calibration"]
-    output = Path(store) / "artifacts" / "imatrix" / f"{calibration}.imatrix"
+    source = trial["payload"].get("source")
+    output = imatrix_path(store, calibration, source)
     output.parent.mkdir(parents=True, exist_ok=True)
     corpus = st["calibration_corpora"][calibration]
     partial = output.with_suffix(".partial")
     # Fully offloaded, at the calibration's own context and exact token budget.
-    command = ["llama-imatrix.bin", "-m", st["reference"], "-f", corpus["path"], "-o", partial,
+    command = ["llama-imatrix.bin", "-m", source_path(st, source), "-f", corpus["path"], "-o", partial,
                "-c", str(corpus["ctx"]), "--chunks", str(corpus["chunks"]), *runner.gpu_args]
     runner.execute(command, Path(store) / "trials" / trial["id"] / "imatrix.log")
     os.replace(partial, output)
-    return {"schema": 1, "calibration": calibration, "imatrix": str(output), **identity(output)}
+    return {"schema": 1, "calibration": calibration, "source": source or "bf16", "imatrix": str(output),
+            **identity(output)}
 
 
 def evaluate_trial(runner, store, st, trial, model, label):
@@ -82,8 +96,9 @@ def run_candidate(runner, store, st, trial):
     directory.mkdir(parents=True, exist_ok=True)
     rules = directory / "rules.types"
     rules.write_text(payload["rules"], encoding="utf-8", newline="\n")
-    imatrix = Path(store) / "artifacts" / "imatrix" / f"{payload['calibration']}.imatrix"
-    count = len(shards(Path(st["reference"])))
+    imatrix = imatrix_path(store, payload["calibration"], payload.get("source"))
+    model_in = source_path(st, payload.get("source"))
+    count = len(shards(model_in))
     command = ["llama-quantize.bin", "--imatrix", imatrix, "--tensor-type-file", rules]
     if count > 1:
         # Split outputs take a stem and are named <stem>-0000N-of-0000M.gguf, as in calibrate.sh.
@@ -91,7 +106,7 @@ def run_candidate(runner, store, st, trial):
         output, first = directory / "model", directory / f"model-00001-of-{count:05d}.gguf"
     else:
         output = first = directory / "model.gguf"
-    command += [st["reference"], output, payload["base"].upper(), str(st.get("threads", os.cpu_count() or 8))]
+    command += [model_in, output, payload["base"].upper(), str(st.get("threads", os.cpu_count() or 8))]
     runner.execute(command, directory / "quantize.log")
     try:
         receipt = evaluate_trial(runner, store, st, trial, first, trial["id"])
@@ -100,7 +115,8 @@ def run_candidate(runner, store, st, trial):
             for path in shards(first):
                 path.unlink(missing_ok=True)
     return {**receipt, "assignment": payload.get("assignment"), "base": payload["base"],
-            "calibration": payload["calibration"], "origin": trial.get("meta", {}).get("origin"),
+            "calibration": payload["calibration"], "source": payload.get("source", "bf16"),
+            "origin": trial.get("meta", {}).get("origin"),
             "fidelity": payload["fidelity"], "rules_sha256": identity(rules)["sha256"]}
 
 

@@ -57,6 +57,20 @@ def recipe_for(name):
         if "rules" in variant:
             require(re.fullmatch(r"[A-Za-z0-9_-]+\.types", variant["rules"]) and rules_for(variant).is_file(),
                     f"invalid or missing rules for tier {tier}")
+        if "imatrix" in variant:
+            matrix = variant["imatrix"]
+            require(isinstance(matrix, dict) and set(matrix) == {"calibration", "ctx", "chunks", "sha256"} and
+                    MODEL_ID.fullmatch(str(matrix["calibration"])) and type(matrix["ctx"]) is int and
+                    matrix["ctx"] >= 128 and type(matrix["chunks"]) is int and matrix["chunks"] >= 1 and
+                    re.fullmatch(r"[0-9a-f]{64}", str(matrix["sha256"])), f"invalid pinned imatrix for tier {tier}")
+        if "source" in variant:
+            source_lock = variant["source"]
+            require(isinstance(source_lock, dict) and set(source_lock) == {"id", "repo", "revision", "gguf_sha256"} and
+                    re.fullmatch(r"[a-z0-9][a-z0-9-]{1,31}", str(source_lock["id"])) and
+                    re.fullmatch(r"[0-9a-f]{40}", str(source_lock["revision"])) and
+                    isinstance(source_lock["gguf_sha256"], list) and source_lock["gguf_sha256"] and
+                    all(re.fullmatch(r"[0-9a-f]{64}", str(item)) for item in source_lock["gguf_sha256"]),
+                    f"invalid source checkpoint lock for tier {tier}")
     lock = read_json(LOCK_PATH)
     require(lock["schema"] == 1, "unsupported checkpoint lock")
     source = lock["models"][recipe["model"]]
@@ -145,6 +159,7 @@ def converter_identity(converter, revision):
 def controlled_env(args):
     env = dict(os.environ)
     for name in ("HALO_SOURCE_RECEIPT", "HALO_IMATRIX_SOURCE_JOB", "HALO_SHARED_IMATRIX_DIR",
+                 "HALO_IMATRIX_FILE", "HALO_IMATRIX_SHA256",
                  "HALO_QUANT_BUFFER_MIB", "HALO_CALIBRATION_GPU_LAYERS", "HALO_CALIBRATION_LOAD_MODE",
                  "HALO_CALIBRATION_MODE", "HALO_RPC_TRANSPORT", "RPC_PEERS", "NODE_TENSOR_SPLIT"):
         env.pop(name, None)
@@ -239,6 +254,33 @@ def verify(root, tiers=None):
     return receipt
 
 
+def search_pins(args, recipe, tiers):
+    """Resolve the imatrix and source GGUF that tiers promoted from the quantization search pin."""
+    variants = {str(tier): recipe["variants"][str(tier)] for tier in tiers}
+    matrices = {tier: variant["imatrix"] for tier, variant in variants.items() if "imatrix" in variant}
+    sources = {tier: variant["source"] for tier, variant in variants.items() if "source" in variant}
+    pins = {}
+    if matrices:
+        require(getattr(args, "imatrix", None) is not None,
+                "selected tiers pin the search's importance matrix; pass --imatrix (printed by quant promote)")
+        matrix = identity(args.imatrix.resolve(strict=True))
+        require(all(item["sha256"] == matrix["sha256"] for item in matrices.values()),
+                "--imatrix differs from the SHA-256 pinned in the recipe")
+        pins["imatrix"] = {"path": str(args.imatrix.resolve()), **matrix, "tiers": sorted(matrices)}
+    if sources:
+        require(getattr(args, "source_gguf", None) is not None,
+                "selected tiers quantize from an alternative source; pass --source-gguf with its converted GGUF")
+        first = args.source_gguf.resolve(strict=True)
+        match = SHARD.fullmatch(first.name)
+        files = [first] if not match else [first.with_name(f"{match[1]}-{part:05d}-of-{match[3]}.gguf")
+                                           for part in range(1, int(match[3]) + 1)]
+        digests = [identity(path)["sha256"] for path in files]
+        require(all(item["gguf_sha256"] == digests for item in sources.values()),
+                "--source-gguf differs from the source checkpoint pinned in the recipe")
+        pins["source_gguf"] = {"path": str(first), "sha256": digests, "tiers": sorted(sources)}
+    return pins
+
+
 def build(args):
     require(sys.platform == "linux", "model builds require Linux and the pinned ROCm tools")
     recipe, lock, source = recipe_for(args.recipe)
@@ -274,6 +316,9 @@ def build(args):
               "tier_inputs": {str(tier): {"template": identity(ASSETS / "configs" / f"{tier}-node.json"),
                                          "rules": identity(rules_for(recipe["variants"][str(tier)]))
                                          if "rules" in recipe["variants"][str(tier)] else None} for tier in tiers}}
+    pins = search_pins(args, recipe, tiers)
+    if pins:
+        inputs["search_pins"] = pins
     with job_lock(root):
         lock_file = root / "inputs.json"
         if lock_file.exists():
@@ -314,12 +359,17 @@ def build(args):
         candidates = {}
         for tier in tiers:
             native_dry_run = recipe["variants"][str(tier)].get("native_dry_run", False)
-            planned = native_plan(recipe, tier, layout, reference, native_dry_run=native_dry_run)
+            tier_env, tier_reference = dict(env), reference
+            if str(tier) in pins.get("imatrix", {}).get("tiers", ()):
+                tier_env.update(HALO_IMATRIX_FILE=pins["imatrix"]["path"], HALO_IMATRIX_SHA256=pins["imatrix"]["sha256"])
+            if str(tier) in pins.get("source_gguf", {}).get("tiers", ()):
+                tier_reference = Path(pins["source_gguf"]["path"])
+            planned = native_plan(recipe, tier, layout, tier_reference, native_dry_run=native_dry_run)
             require(planned["status"] == "planned" and planned["variants"][0]["status"] == "planned",
                     planned.get("reason", f"recipe does not fit tier {tier}"))
-            result = run_script("catalog/pipeline.py", reference, root / "quantization" / str(tier),
+            result = run_script("catalog/pipeline.py", tier_reference, root / "quantization" / str(tier),
                                 *native_args(recipe, tier, layout, native_dry_run=native_dry_run), "--corpus", corpus,
-                                "--shared-matrix-dir", root / "imatrix", env=env, capture=True)
+                                "--shared-matrix-dir", root / "imatrix", env=tier_env, capture=True)
             model = f"{recipe['model']}-{tier}node"
             require(read_output(result)["status"] == "candidate", f"tier {tier}: quantization did not finish")
             candidates[str(tier)] = inspect_candidate(root, tier, model)

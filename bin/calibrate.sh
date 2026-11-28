@@ -94,6 +94,17 @@ if [[ -n ${HALO_IMATRIX_SOURCE_JOB:-} ]]; then
     provenance+=("$matrix_source/calibration-inputs.sha256" "$matrix_source/calibration-imatrix.sha256"
                  "$matrix_source/calibration.imatrix")
 fi
+# A recipe promoted from the quantization search pins the exact matrix it measured.
+pinned_matrix=
+if [[ -n ${HALO_IMATRIX_FILE:-}${HALO_IMATRIX_SHA256:-} ]]; then
+    [[ -n ${HALO_IMATRIX_FILE:-} && ${HALO_IMATRIX_SHA256:-} =~ ^[a-f0-9]{64}$ && -z $matrix_source ]] ||
+        fail 'a pinned importance matrix needs HALO_IMATRIX_FILE, HALO_IMATRIX_SHA256 and no source job'
+    pinned_matrix=$(realpath -e "$HALO_IMATRIX_FILE")
+    sha=$(sha256sum -- "$pinned_matrix")
+    sha=${sha%% *}
+    [[ ${sha#\\} == "$HALO_IMATRIX_SHA256" ]] || fail 'pinned importance matrix SHA-256 mismatch'
+    provenance+=("$pinned_matrix")
+fi
 case ${HALO_ALLOW_REQUANTIZE:-0} in
     0) ;;
     1) quant_flags+=(--allow-requantize) ;;
@@ -190,7 +201,7 @@ else
 fi
 
 shared_matrix=
-if [[ -n ${HALO_SHARED_IMATRIX_DIR:-} ]]; then
+if [[ -n ${HALO_SHARED_IMATRIX_DIR:-} && -z $pinned_matrix ]]; then
     shared_dir=$(realpath -e "$HALO_SHARED_IMATRIX_DIR")
     [[ -d $shared_dir ]] || fail 'the shared importance matrix directory is missing'
     # The optimizer shares this private directory within a single invocation.
@@ -206,7 +217,9 @@ fi
 if [[ -e calibration-imatrix.sha256 ]]; then
     sha256sum --check --quiet calibration-imatrix.sha256
 else
-    if [[ -n $matrix_source ]]; then
+    if [[ -n $pinned_matrix ]]; then
+        cp --reflink=auto -- "$pinned_matrix" calibration-part.imatrix
+    elif [[ -n $matrix_source ]]; then
         cmp -s <(matrix_input_hashes calibration-inputs.sha256) \
                <(matrix_input_hashes "$matrix_source/calibration-inputs.sha256") ||
             fail 'the source importance matrix used different input shards, corpus, or executable'

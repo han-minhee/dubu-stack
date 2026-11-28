@@ -1,13 +1,21 @@
 """Quant search v2: held-out corpora, the win rule, calibration and source screening,
 the surrogate, adaptive bands, presets, priors, capability-aware queues and spec generation."""
 
+from argparse import Namespace
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from halo_llm.quantsearch import corpora, pareto, spec as specs
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_quantsearch as base  # noqa: E402
+
+from halo_llm import model  # noqa: E402
+from halo_llm.common import identity  # noqa: E402
+from halo_llm.quantsearch import corpora, evaluate, pareto, promote, search, spec as specs  # noqa: E402
 
 HAS_JINJA = importlib.util.find_spec("jinja2") is not None
 
@@ -154,6 +162,140 @@ class WinRuleTest(unittest.TestCase):
         summary = pareto.report([cases["decode"]], [ref])
         self.assertEqual(summary["references"][0]["nearest_miss"]["failed"], ["decode"])
         self.assertIn("closest `slow` failed decode", pareto.markdown(summary, [ref, cases["decode"]]))
+
+
+WEIGHTS = {"ffn_down": 40.0, "attn_v": 20.0}
+
+
+class Harness:
+    """Build a tiny BF16 model, references and a search store, then drive it with a fake worker."""
+
+    def __init__(self, root, worker_class=base.FakeWorker, sources=(), **overrides):
+        self.root = root
+        tensors = base.dense_tensors()
+        self.reference = base.write_gguf(root / "reference.gguf", tensors)
+        ref_dir = root / "refs" / "ref-a"
+        ref_dir.mkdir(parents=True)
+        ref_file = base.write_gguf(ref_dir / "ref.gguf", base.dense_tensors(kind=base.Q4_K))
+        source_args, source_specs = [], []
+        for name in sources:
+            path = base.write_gguf(root / f"{name}.gguf", tensors)
+            source_args.append(f"{name}={path}")
+            source_specs.append({"id": name, "kind": "qat", "repo": "owner/qat", "revision": "d" * 40})
+        spec = base.spec_dict(
+            references=[{"id": "ref-a", "kind": "unsloth", "repo": "owner/repo", "revision": "a" * 40,
+                         "files": [{"path": "ref.gguf", "bytes": ref_file.stat().st_size, "sha256": "b" * 64}]}],
+            type_palette=["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"], calibration=["synthetic-v1"],
+            layer_bands={"edge": 2, "split": 2}, eval={"corpora": ["chat"]}, sources=source_specs,
+            budget={"refine_trials": 16, "sensitivity_types": ["q8_0", "q3_k"]})
+        spec.update(overrides)
+        spec_path = root / "spec.json"
+        spec_path.write_text(json.dumps(spec))
+        held_out = root / "held-out.txt"
+        held_out.write_text("\n\n".join(f"Held-out paragraph {i} about tides and ferries." for i in range(40)))
+        self.args = Namespace(spec=str(spec_path), store=root / "store", reference=self.reference,
+                              references=root / "refs", corpus=[f"chat={held_out}"], corpora=None, imatrix=None,
+                              threads=4, hash_reference=False, source=source_args)
+        self.tensors = tensors
+        self.worker_class = worker_class
+
+    def init(self):
+        with patch.object(evaluate, "tool_identity", return_value={"llama-quantize.bin": "0" * 64}), \
+                patch.object(evaluate.Runner, "dry_run", return_value=base.dry_run_log(self.tensors)):
+            created = search.init(self.args)
+        self.store = self.root / "store"
+        self.worker = self.worker_class(self.store, WEIGHTS)
+        return created
+
+    def run(self, rounds=80):
+        result = None
+        for _ in range(rounds):
+            self.worker.run()
+            result = search.step(self.store, self.worker.queue)
+            if result["status"] == "complete":
+                break
+        return result
+
+    def state(self):
+        return json.loads((self.store / "state.json").read_text())
+
+    def report(self):
+        return json.loads((self.store / "report.json").read_text())
+
+
+class QatWorker(base.FakeWorker):
+    """The QAT source with the chat calibration quantizes best."""
+
+    def factor(self, payload):
+        source = 0.8 if payload.get("source") == "qat" else 1.0
+        calibration = 0.9 if payload["calibration"] == "chat-v1" else 1.0
+        return source * calibration
+
+
+class ScreenTest(unittest.TestCase):
+    def test_screen_picks_the_best_source_and_calibration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Harness(Path(tmp), QatWorker, sources=("qat",), calibration=["synthetic-v1", "chat-v1"])
+            harness.init()
+            pending = {t["meta"].get("origin") for t in harness.worker.queue.list("pending")}
+            self.assertIn("screen:qat/chat-v1:anchor", pending)
+            self.assertIn("replica:ref-a@qat/synthetic-v1", pending)
+            self.assertFalse(any(origin and origin.startswith("uniform:") for origin in pending))
+            result = harness.run()
+            self.assertEqual(result["status"], "complete", result)
+            state = harness.state()
+            self.assertEqual((state["primary"]["source"], state["primary"]["calibration"]), ("qat", "chat-v1"))
+            sensitivity = [t for t in harness.worker.queue.list("done") if t["phase"] == "sensitivity"]
+            self.assertTrue(sensitivity and all(t["payload"]["source"] == "qat" for t in sensitivity))
+            self.assertTrue((harness.store / "artifacts" / "imatrix" / "qat--chat-v1.imatrix").is_file())
+            report = harness.report()
+            self.assertTrue(report["all_references_beaten"])
+            self.assertEqual(report["primary"]["calibration"], "chat-v1")
+
+            winner = report["references"][0]["best"]["id"]
+            checkout = Path(tmp) / "checkout"
+            (checkout / "catalog").mkdir(parents=True)
+            (checkout / "recipes").mkdir()
+            (checkout / "recipes" / "gemma-4-31b.json").write_text(
+                Path("recipes/gemma-4-31b.json").read_text(encoding="utf-8"), encoding="utf-8")
+            promoted = promote.promote(Namespace(store=harness.store, trial=winner, tier=[1], rules_name=None,
+                                                 checkout=checkout, allow_screen=False, imatrix_output=None))
+            variant = json.loads((checkout / "recipes" / "gemma-4-31b.json").read_text())["variants"]["1"]
+            self.assertEqual(variant["source"]["id"], "qat")
+            self.assertEqual(variant["source"]["gguf_sha256"], [identity(Path(tmp) / "qat.gguf")["sha256"]])
+            self.assertEqual(variant["imatrix"]["calibration"], "chat-v1")
+            self.assertEqual(promoted["source_gguf"], str((Path(tmp) / "qat.gguf").resolve()))
+
+    def test_init_requires_every_spec_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Harness(Path(tmp), sources=("qat",))
+            harness.args.source = []
+            with self.assertRaisesRegex(ValueError, "exactly the spec sources"):
+                harness.init()
+
+
+class BuildPinTest(unittest.TestCase):
+    def test_build_requires_the_pinned_imatrix_and_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            matrix = root / "m.imatrix"
+            matrix.write_bytes(b"matrix")
+            source = root / "qat.gguf"
+            source.write_bytes(b"source")
+            recipe = {"variants": {"1": {"quant": "Q4_K_M", "output_gib": 22, "imatrix": {
+                "calibration": "public-v1", "ctx": 512, "chunks": 100, "sha256": identity(matrix)["sha256"]},
+                "source": {"id": "qat", "repo": "o/r", "revision": "d" * 40,
+                           "gguf_sha256": [identity(source)["sha256"]]}},
+                "2": {"quant": "Q4_K_S", "output_gib": 22}}}
+            pins = model.search_pins(Namespace(imatrix=matrix, source_gguf=source), recipe, [1, 2])
+            self.assertEqual(pins["imatrix"]["tiers"], ["1"])
+            self.assertEqual(pins["source_gguf"]["tiers"], ["1"])
+            self.assertEqual(model.search_pins(Namespace(imatrix=None, source_gguf=None), recipe, [2]), {})
+            with self.assertRaisesRegex(ValueError, "pass --imatrix"):
+                model.search_pins(Namespace(imatrix=None, source_gguf=source), recipe, [1])
+            matrix.write_bytes(b"other")
+            with self.assertRaisesRegex(ValueError, "differs from the SHA-256"):
+                model.search_pins(Namespace(imatrix=matrix, source_gguf=source), recipe, [1])
 
 
 if __name__ == "__main__":
