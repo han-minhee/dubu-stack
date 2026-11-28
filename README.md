@@ -54,4 +54,5 @@ halo-llm release matrix
 - [Catalog](docs/catalog.md) — Manifest schema, embedding variants, and Hub publishing
 - [Recipes & calibration](catalog/README.md) — Source checkpoints, imatrix calibration, and tier quantization
 - [Qualification](docs/qualification.md) — Supported models, measured performance, and verification gates
+- [Behavior research](docs/behavior-pipeline.md) — Local style interventions, full-parameter post-training, and calibration
 - [Development](docs/development.md) & [Release](docs/release.md) — Building images, running tests, and cutting releases

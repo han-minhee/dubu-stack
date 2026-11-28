@@ -13,25 +13,37 @@ license = "MIT"
 [project.optional-dependencies]
 hub = ["huggingface-hub==0.36.2"]
 qualification = ["anthropic", "openai"]
+training = ["transformers==4.52.4", "jinja2>=3.1.6,<4"]
+behavior = [
+    "torch>=2.6",
+    "transformers==4.52.4",
+    "datasets>=3.6,<4",
+    "accelerate>=1.7,<2",
+    "optuna>=4,<5",
+    "trl==0.19.1",
+]
 
 [project.scripts]
 halo-llm = "halo_llm.cli:main"
+behavior-pipeline = "behavior_pipeline.cli:main"
 
 [project.urls]
 Repository = "https://github.com/han-minhee/halo-llm"
 
 [tool.setuptools]
-packages = ["halo_llm", "halo_llm._assets"]
-package-dir = {"halo_llm._assets" = "."}
+packages = ["halo_llm", "halo_llm._assets", "behavior_pipeline"]
+package-dir = {"halo_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
 include-package-data = false
 
 [tool.setuptools.package-data]
 "halo_llm._assets" = [
     "appliance/catalog.py",
+    "benchmarks/overrefusal-v1.json",
     "benchmarks/strix-history/scripts/quality-gate.py",
     "bin/calibrate.sh",
     "bin/bench_api.py",
     "bin/bench_matrix.py",
+    "bin/check_overrefusal.py",
     "bin/check_sdk.py",
     "bin/check_worker_recovery.py",
     "bin/collect_qualification.py",

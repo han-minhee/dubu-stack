@@ -100,7 +100,9 @@ RUN --mount=type=cache,id=halo-llm-tools-pip-amd64,target=/var/cache/halo-build/
 COPY --from=backend-source --chown=10001:10001 /src/llama /opt/llama.cpp
 COPY pyproject.toml README.md LICENSE /src/halo/
 COPY halo_llm /src/halo/halo_llm
+COPY src/behavior_pipeline /src/halo/src/behavior_pipeline
 COPY appliance/catalog.py /src/halo/appliance/catalog.py
+COPY benchmarks/overrefusal-v1.json /src/halo/benchmarks/overrefusal-v1.json
 COPY benchmarks/strix-history/scripts/quality-gate.py /src/halo/benchmarks/strix-history/scripts/quality-gate.py
 COPY catalog /src/halo/catalog
 COPY recipes /src/halo/recipes
