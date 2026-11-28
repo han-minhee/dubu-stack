@@ -11,6 +11,7 @@ pub fn write_preset(
     model: &Model,
     peers: &[String],
     split: &[u64],
+    native_logs: bool,
 ) -> Result<()> {
     let path = file.to_str().context("model path must be UTF-8")?;
     ensure!(
@@ -50,6 +51,9 @@ pub fn write_preset(
         )?;
     }
     writeln!(output, "device = {}", devices.join(","))?;
+    if native_logs {
+        writeln!(output, "verbosity = 5")?;
+    }
 
     if model.lazy_table {
         writeln!(output, "lazy-mode = on")?;
@@ -104,11 +108,13 @@ mod tests {
             &model,
             &["10.0.0.2:50052".into()],
             &[64, 67],
+            true,
         )?;
         assert!(preset.contains("device = ROCm0,RPC0\n"));
         assert!(preset.contains("tensor-split = 64,67\n"));
         assert!(preset.contains("cache-ram = 0\n"));
         assert!(preset.contains("reasoning-budget = 96\n"));
+        assert!(preset.contains("verbosity = 5\n"));
         let mut preset = String::new();
         write_preset(
             &mut preset,
@@ -116,10 +122,14 @@ mod tests {
             &manifest.models[1],
             &[],
             &[],
+            false,
         )?;
         assert!(preset.contains("device = ROCm0\n"));
         assert!(preset.contains("pooling = last\n"));
-        assert!(write_preset(&mut preset, Path::new("bad\npath"), &model, &[], &[]).is_err());
+        assert!(!preset.contains("verbosity"));
+        assert!(
+            write_preset(&mut preset, Path::new("bad\npath"), &model, &[], &[], false).is_err()
+        );
         Ok(())
     }
 }
