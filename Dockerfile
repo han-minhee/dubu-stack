@@ -1,4 +1,5 @@
 ARG ROCM_BUILDER=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+ARG LLAMA_REVISION=171527522610996f5f0acf12334e185156ca8f44
 FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build-rust
 
 FROM build-rust AS build-control
@@ -18,7 +19,8 @@ COPY appliance/apt-update.sh /usr/local/bin/
 RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl git cmake ninja-build build-essential python3 binutils gpg libnuma1 libdrm-dev && rm -rf /var/lib/apt/lists/*
 COPY appliance/fetch-source.sh appliance/install-rocm.sh /usr/local/bin/
 RUN install-rocm.sh
-RUN fetch-source.sh https://github.com/han-minhee/llama.cpp-halo.git 171527522610996f5f0acf12334e185156ca8f44 /src/llama
+ARG LLAMA_REVISION
+RUN fetch-source.sh https://github.com/han-minhee/llama.cpp-halo.git "$LLAMA_REVISION" /src/llama
 FROM backend-source AS build-backend
 # Use the pinned compiler's bin and lib directories without its Debian tools.
 COPY --from=build-rust /usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin/ /opt/halo-rust/bin/
@@ -34,14 +36,27 @@ RUN cd /src/usb4 && cargo build --locked --release -j "${BUILD_JOBS}" -p usb4-ll
     install -D include/usb4_rpc.h /opt/usb4/include/usb4_rpc.h && \
     install -D adapters/llama-rpc/usb4_socket.hpp /opt/usb4/include/usb4_socket.hpp
 COPY appliance/halo-stream.hpp appliance/llama-rpc.patch /src/halo/
+ARG LLAMA_HALO_ONLY=OFF
+ARG LLAMA_VALIDATION=OFF
+ARG GGML_HIP_HALO_MMVQ=upstream
 RUN git -C /src/llama apply /src/halo/llama-rpc.patch && \
+    { [ "$LLAMA_HALO_ONLY" = OFF ] || grep -q 'option(LLAMA_HALO_ONLY' /src/llama/CMakeLists.txt; } && \
+    { [ "$GGML_HIP_HALO_MMVQ" = upstream ] || grep -q GGML_HIP_HALO_MMVQ /src/llama/ggml/src/ggml-hip/CMakeLists.txt; } && \
     cmake -S /src/llama -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DGGML_NATIVE=OFF -DGGML_HIP=ON -DGPU_TARGETS=gfx1151 -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF \
-      -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+      -DGGML_NATIVE=OFF -DGGML_HIP=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGPU_TARGETS=gfx1151 \
+      -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF -DGGML_CUDA_FA_ALL_QUANTS=ON \
+      -DLLAMA_BUILD_TESTS="$LLAMA_VALIDATION" -DLLAMA_BUILD_EXAMPLES=OFF \
       -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF \
-      -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+      -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_HTML=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+      -DLLAMA_HALO_ONLY="$LLAMA_HALO_ONLY" -DGGML_HIP_HALO_MMVQ="$GGML_HIP_HALO_MMVQ" \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm && \
-    cmake --build /build --parallel "${BUILD_JOBS}" --target llama-server ggml-rpc-server llama-bench llama-imatrix llama-quantize
+    cmake --build /build --parallel "${BUILD_JOBS}" --target llama-server ggml-rpc-server llama-bench llama-imatrix llama-quantize && \
+    if [ "$LLAMA_VALIDATION" = ON ]; then \
+      cmake --build /build --parallel "${BUILD_JOBS}" --target test-backend-ops llama-perplexity && \
+      install -D /build/bin/test-backend-ops /staging-validation/opt/halo/bin/test-backend-ops && \
+      install -D /build/bin/llama-perplexity /staging-validation/opt/halo/bin/llama-perplexity && \
+      install -D /build/bin/llama-bench /staging-validation/opt/halo/bin/llama-bench; \
+    fi
 
 COPY appliance/stage-libraries.sh /src/halo/
 RUN /src/halo/stage-libraries.sh
@@ -57,10 +72,14 @@ RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates 
 COPY --from=build-backend /staging/ /
 RUN printf '/opt/halo/lib\n/opt/rocm/lib\n' > /etc/ld.so.conf.d/halo.conf && ldconfig && \
     for binary in /opt/halo/bin/*.bin /opt/halo/lib/*.so* /opt/rocm/lib/*.so*; do \
-      if ! ldd "$binary" >/tmp/linkage 2>&1 || grep -qF 'not found' /tmp/linkage; then \
+      if ! ldd -r "$binary" >/tmp/linkage 2>&1 || grep -Eq 'not found|undefined symbol' /tmp/linkage; then \
         printf 'Dynamic linkage failed for %s\n' "$binary"; cat /tmp/linkage; exit 1; \
       fi; \
     done && rm /tmp/linkage
+
+FROM runtime-base AS validation
+COPY --from=build-backend /staging-validation/ /
+USER 10001:10001
 
 FROM runtime-base AS tools
 COPY --from=build-backend /staging-tools/ /
@@ -70,7 +89,12 @@ RUN apt-update.sh && apt-get install -y --no-install-recommends aria2 git python
 RUN --mount=type=cache,id=halo-llm-tools-pip-amd64,target=/var/cache/halo-build/pip,sharing=locked \
     pip install --cache-dir /var/cache/halo-build/pip --timeout 120 \
         --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0'
-COPY --from=backend-source --chown=10001:10001 /src/llama /opt/llama.cpp
+COPY --from=backend-source /src/llama/LICENSE /src/llama/convert_hf_to_gguf.py /opt/llama.cpp/
+COPY --from=backend-source /src/llama/conversion/ /opt/llama.cpp/conversion/
+COPY --from=backend-source /src/llama/gguf-py/gguf/ /opt/llama.cpp/gguf-py/gguf/
+COPY --from=backend-source /src/llama/requirements/ /opt/llama.cpp/requirements/
+COPY --from=backend-source /src/llama/models/ggml-vocab-*.gguf /opt/llama.cpp/models/
+COPY --from=backend-source /src/llama/models/templates/ /opt/llama.cpp/models/templates/
 COPY pyproject.toml README.md LICENSE /src/halo/
 COPY halo_llm /src/halo/halo_llm
 COPY src/behavior_pipeline /src/halo/src/behavior_pipeline
@@ -83,6 +107,7 @@ COPY bin /src/halo/bin
 RUN --mount=type=cache,id=halo-llm-tools-pip-amd64,target=/var/cache/halo-build/pip,sharing=locked \
     pip install --cache-dir /var/cache/halo-build/pip --timeout 120 \
         '/src/halo[hub,qualification]' -r /opt/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt && \
+    python /opt/llama.cpp/convert_hf_to_gguf.py --help >/dev/null && \
     rm -rf /src/halo && \
     for binary in /opt/halo/bin/llama-bench.bin /opt/halo/bin/llama-imatrix.bin /opt/halo/bin/llama-quantize.bin; do \
       if ! ldd "$binary" >/tmp/linkage || grep -qF 'not found' /tmp/linkage; then cat /tmp/linkage; exit 1; fi; \
