@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -149,11 +150,40 @@ def image_commands(parser):
     inspect.add_argument("--target", choices=images.PACKAGES, default="runtime")
 
 
+def training_commands(parser):
+    from . import benign_sft
+
+    group = parser.add_subparsers(required=True)
+    prepare = command(group, "prepare", "Prepare a deduplicated corpus and a held-out conversation suite.", benign_sft.prepare)
+    prepare.add_argument("--output", type=Path, required=True, help="new job directory outside Git")
+    prepare.add_argument("--reviewed", type=Path, action="append", default=[], help="reviewed training JSONL")
+    prepare.add_argument("--held-out", type=Path, action="append", default=[], help="reviewed evaluation JSONL")
+    train = command(group, "sft", "Fine-tune all parameters on prepared benign conversations.", benign_sft.train)
+    train.add_argument("--checkpoint", type=Path, required=True, help="staged stock Safetensors checkpoint")
+    train.add_argument("--dataset", type=Path, required=True, help="directory from training prepare")
+    train.add_argument("--output", type=Path, required=True, help="new checkpoint directory outside Git")
+    train.add_argument("--steps", type=bounded(1, 100_000), default=100)
+    train.add_argument("--max-length", type=bounded(8, 16_384), default=512)
+    train.add_argument("--examples-per-category", type=bounded(1, 64), default=2)
+    train.add_argument("--learning-rate", type=training_rate, default=2e-5)
+    train.add_argument("--seed", type=bounded(0, 2**32 - 1), default=42)
+    train.add_argument("--threads", type=bounded(1, 128), default=4)
+    train.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="cuda also selects a PyTorch ROCm GPU")
+    train.add_argument("--precision", choices=("fp32", "bf16"), default="fp32")
+
+
+def training_rate(value):
+    rate = float(value)
+    if not math.isfinite(rate) or not 0 < rate <= 1:
+        raise argparse.ArgumentTypeError("expected a learning rate greater than zero and at most one")
+    return rate
+
+
 def evidence_commands(parser):
     group = parser.add_subparsers(required=True)
     # Delegate all arguments through main so the legacy CLI stays the source of truth.
     for name in ("bench_matrix", "bench_api", "check_sdk", "check_worker_recovery", "collect_qualification",
-                 "compare_matrix"):
+                 "compare_matrix", "check_overrefusal"):
         sub = group.add_parser(name.replace("_", "-"), add_help=False)
         sub.set_defaults(script=f"bin/{name}.py")
 
@@ -168,6 +198,18 @@ def main(argv=None):
     model_commands(group.add_parser("model", help="plan, build, and verify model variants"))
     catalog_commands(group.add_parser("catalog", help="assemble and validate serving catalogs"))
     image_commands(group.add_parser("image", help="build and inspect separate OCI images"))
+    training_commands(group.add_parser("training", help="prepare benign data and fine-tune a local checkpoint"))
+    behavior = group.add_parser("behavior", help="run local model behavior experiments")
+    try:
+        from behavior_pipeline import cli as behavior_cli
+    except ModuleNotFoundError as exc:
+        if exc.name != "behavior_pipeline":
+            raise
+        behavior_cli = None
+        behavior.description = "Install halo-llm[behavior] to run local model behavior experiments."
+    else:
+        behavior_cli.add_commands(behavior)
+    behavior.set_defaults(run_behavior=True)
     release_commands(group.add_parser("release", help="enumerate and qualify the hardware matrix"))
     publisher_commands(group.add_parser("publish", help="stage and publish verified artifacts"))
     evidence_commands(group.add_parser("evidence", help="run authenticated API, benchmark, and transport evidence tools"))
@@ -175,6 +217,16 @@ def main(argv=None):
         args = parser.parse_args(argv[:2])
         return subprocess.run([sys.executable, str(ASSETS / args.script), *argv[2:]]).returncode
     args = parser.parse_args(argv)
+    if getattr(args, "run_behavior", False):
+        if behavior_cli is None:
+            behavior.error("install halo-llm[behavior] to run local model behavior experiments")
+        if not args.receipt_file:
+            return behavior_cli.execute(args, behavior)
+        if args.command in ("sft", "dpo"):
+            behavior.error("--receipt-file applies to commands that produce JSON results")
+        if not args.receipt_file.parent.is_dir():
+            behavior.error("create the receipt directory first")
+        return behavior_cli.execute(args, behavior, write_result=lambda result: save_json(args.receipt_file, result))
     try:
         if args.receipt_file:
             require(args.receipt_file.parent.is_dir(), "create the receipt directory first")

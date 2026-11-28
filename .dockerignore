@@ -1,5 +1,6 @@
 .git
 benchmarks/**
+!benchmarks/overrefusal-v1.json
 !benchmarks/strix-history/
 !benchmarks/strix-history/scripts/
 !benchmarks/strix-history/scripts/quality-gate.py
