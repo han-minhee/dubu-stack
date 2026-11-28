@@ -9,14 +9,18 @@ Phases (each enqueues trials; workers on any node run them):
                 and the model's existing catalog rules
 3. sensitivity  one group at a time raised or lowered from an all-anchor recipe
 4. allocate     knapsack over the fitted sensitivity table at every size-grid point
-5. refine       mutations of the current screen Pareto front
+5. refine       surrogate-guided generations: refit a group-additive KLD model on every
+                receipt, split the most sensitive bands, then try knapsack plans on the
+                refit costs, byte-neutral swaps around the front and a few mutations
 6. calibration  the best recipes rebuilt with each alternate calibration corpus
-7. final        full-fidelity KLD and speed for the front and all references
+6b. mid         optional middle-fidelity re-score of the best candidates
+7. final        full-fidelity KLD and speed for the front, the replicas and all references
 
 ``advance`` is idempotent: run it repeatedly (or with ``--watch``) until it
 reports ``complete``.
 """
 
+import math
 from pathlib import Path
 import random
 import re
@@ -24,7 +28,7 @@ import shutil
 import time
 
 from ..common import ASSETS, identity, object_digest, read_json, require, run_script, save_json
-from . import allocator, corpora, evaluate, ggml, pareto, spec as specs, taxonomy
+from . import allocator, corpora, evaluate, ggml, pareto, spec as specs, surrogate, taxonomy
 from .queue import Queue
 from .worker import state as load_state
 
@@ -35,6 +39,7 @@ RECIPE_FTYPE = {"q8_0": "Q8_0", "q6_k": "Q6_K", "q5_k": "Q5_K_M", "q4_k": "Q4_K_
                 "iq4_nl": "IQ4_NL", "q3_k": "Q3_K_M", "q2_k": "Q2_K_S"}
 FRONT_SIZE = 6
 GENERATION = 8
+STALL_GENERATIONS = 2
 
 
 def anchor_type(palette):
@@ -68,6 +73,21 @@ def load_groups(store, spec):
                              tuple(item["types"]), item["elements"]) for item in data["groups"]]
     shapes = {name: shape for name, shape in data["shapes"].items()}
     return groups, shapes, data["fixed_bytes"]
+
+
+def load_lineage(store):
+    """Adaptive-split history: ``(parents {child: parent}, retired {parent: elements})``."""
+    data = read_json(Path(store) / "groups.json")
+    return data.get("parents", {}), data.get("retired", {})
+
+
+def save_groups(store, groups, *, shapes, fixed_bytes, architecture, parents=None, retired=None, version=1,
+                split_prior=None):
+    save_json(Path(store) / "groups.json", {
+        "architecture": architecture, "fixed_bytes": fixed_bytes, "shapes": shapes, "version": version,
+        "parents": parents or {}, "retired": retired or {}, "split_prior": split_prior or {},
+        "groups": [{"id": g.id, "role": g.role, "layers": list(g.layers), "tensors": g.tensors,
+                    "types": list(g.types), "elements": g.elements} for g in groups]})
 
 
 def prepare_corpora(args, spec, store, registry, template):
@@ -155,10 +175,7 @@ def init(args):
     shapes = taxonomy.shapes_of(tensors)
     fixed_bytes = sum(ggml.tensor_bytes(shape, ggml.name_of(kind))[0] if ggml.name_of(kind) in ggml.TYPES else 0
                       for name, (shape, kind) in tensors.items() if name not in quantizable)
-    save_json(store / "groups.json", {
-        "architecture": fields.get("general.architecture"), "fixed_bytes": fixed_bytes,
-        "shapes": shapes, "groups": [{"id": g.id, "role": g.role, "layers": list(g.layers), "tensors": g.tensors,
-                                      "types": list(g.types), "elements": g.elements} for g in groups]})
+    save_groups(store, groups, shapes=shapes, fixed_bytes=fixed_bytes, architecture=fields.get("general.architecture"))
 
     # 5. Reference type mixes for replica seeds (only when tensor names line up).
     replicas = {}
@@ -173,7 +190,9 @@ def init(args):
             replicas[ref_id] = {"skipped": "reference tensor names differ from the BF16 conversion"}
 
     imported = parse_pairs(args.imatrix, "--imatrix")
-    state = {"schema": 1, "spec": spec, "spec_sha256": object_digest(spec), "reference": str(reference),
+    # The digest (and the refinement seed) must not depend on where the spec file lives.
+    state = {"schema": 1, "spec": spec, "spec_sha256": object_digest({k: v for k, v in spec.items() if k != "path"}),
+             "reference": str(reference),
              "reference_identity": [identity(path) for path in taxonomy.shards(reference)] if args.hash_reference else None,
              "tools": tools, "cache": recipe["cache"], "threads": args.threads,
              "eval_corpora": eval_corpora, "calibration_corpora": calibration_corpora,
@@ -247,6 +266,9 @@ def add_candidate(queue, state, groups, phase, assignment=None, *, rules=None, b
     calibration = calibration or primary_calibration(state)
     source = source or primary_source(state)
     if assignment is not None:
+        parents, _ = load_lineage(queue.root)
+        # Assignments recorded before an adaptive split map onto the current groups.
+        assignment = taxonomy.expand(assignment, parents) if parents else assignment
         rules = taxonomy.compact_lines(groups, assignment)
         base = base or base_ftype(state["anchor"])
     payload = {"rules": rules, "base": base, "assignment": assignment, "calibration": calibration,
@@ -423,27 +445,148 @@ def mutate(groups, assignment, rng, palette_order):
     return child
 
 
+def surrogate_rows(queue, state, groups, parents):
+    """(assignment over the current groups, KLD) for every primary-pair screen receipt."""
+    primary = (primary_source(state), primary_calibration(state))
+    ids = {group.id for group in groups}
+    rows = []
+    for trial, receipt in done_candidates(queue, "screen"):
+        payload = trial["payload"]
+        if not receipt.get("assignment") or \
+                (payload.get("source", specs.PRIMARY_SOURCE), payload["calibration"]) != primary:
+            continue
+        expanded = taxonomy.expand(receipt["assignment"], parents)
+        if set(expanded) == ids:
+            rows.append((expanded, receipt["quality"]["kld"]))
+    return rows
+
+
+def fit_surrogate(store, queue, state, groups):
+    allocation = read_json(Path(store) / "allocation.json")
+    parents, retired = load_lineage(store)
+    prior = surrogate.prior_sensitivity(groups, state["anchor"], allocation["measured"], parents, retired)
+    # A split band starts from its share of the parent's fitted sensitivity.
+    prior.update({gid: value for gid, value in read_json(Path(store) / "groups.json").get("split_prior", {}).items()
+                  if gid in prior})
+    rows = surrogate_rows(queue, state, groups, parents)
+    strength = {gid: 1000.0 for gid in surrogate.unresolved(groups, rows, parents)}
+    return surrogate.fit(groups, rows, state["anchor"], prior, strength=strength), parents
+
+
+def split_groups(store, state, groups, shapes, fixed_bytes, model):
+    """Halve the bands with the highest fitted KLD cost per byte (adaptive layer bands)."""
+    adaptive = state["spec"]["layer_bands"].get("adaptive", {})
+    room = min(adaptive.get("split_top", 0), adaptive.get("max_groups", 0) - len(groups))
+    if room <= 0:
+        return groups, []
+    anchor = state["anchor"]
+
+    def density(group):
+        size = max(group.bytes_for(nearest(group.types, anchor), shapes), 1)
+        return model.sensitivity[group.id] * model.effective[anchor] / size
+
+    ranked = sorted((g for g in groups if len(g.layers) >= 2 and model.sensitivity[g.id] > 0),
+                    key=lambda g: (-density(g), g.id))
+    chosen = [g for g in ranked[:room] if taxonomy.split(g, shapes)]
+    if not chosen:
+        return groups, []
+    data = read_json(Path(store) / "groups.json")
+    parents, retired = data.get("parents", {}), data.get("retired", {})
+    split_prior = data.get("split_prior", {})
+    result = []
+    for group in groups:
+        if group in chosen:
+            for child in taxonomy.split(group, shapes):
+                parents[child.id] = group.id
+                split_prior[child.id] = model.sensitivity[group.id] * child.elements / max(group.elements, 1)
+                result.append(child)
+            retired[group.id] = group.elements
+        else:
+            result.append(group)
+    save_groups(store, result, shapes=shapes, fixed_bytes=fixed_bytes, architecture=data.get("architecture"),
+                parents=parents, retired=retired, version=data.get("version", 1) + 1, split_prior=split_prior)
+    return result, [g.id for g in chosen]
+
+
+def best_per_budget(candidates, budgets):
+    best = {}
+    for budget in budgets:
+        fitting = [p for p in candidates if p.bytes <= budget]
+        if fitting:
+            point = min(fitting, key=lambda p: p.kld)
+            best[str(budget)] = [point.kld, point.kld_se]
+    return best
+
+
+def improved(previous, current, z):
+    for budget, (kld, se) in current.items():
+        if budget not in previous or kld < previous[budget][0] - z * math.hypot(se, previous[budget][1]):
+            return True
+    return False
+
+
 def enqueue_refinement(store, queue, state, groups):
+    """One surrogate-guided generation; returns how many new trials it enqueued (0 ends refinement)."""
     spec = state["spec"]
-    enqueued = state["phases"].setdefault("refine_enqueued", 0)
+    phases = state["phases"]
+    enqueued = phases.setdefault("refine_enqueued", 0)
     if enqueued >= spec["budget"]["refine_trials"]:
         return 0
     candidates, _ = points(queue, state, "screen")
-    by_id = {trial["id"]: receipt for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
-    parents = [by_id[p.id]["assignment"] for p in pareto.front(candidates) if by_id[p.id].get("assignment")]
-    if not parents:
+    current = best_per_budget(candidates, size_budgets(state))
+    if "refine_best" in phases:
+        phases["refine_stall"] = 0 if improved(phases["refine_best"], current, spec["win"]["z"]) else \
+            phases.get("refine_stall", 0) + 1
+    phases["refine_best"] = current
+    if phases.get("refine_stall", 0) >= STALL_GENERATIONS:
         return 0
-    palette_order = sorted(ggml.TYPES, key=ggml.bits_per_weight)
+    _, shapes, fixed_bytes = load_groups(store, spec)
+    model, parents = fit_surrogate(store, queue, state, groups)
+    groups, split = split_groups(store, state, groups, shapes, fixed_bytes, model)
+    if split:
+        model, parents = fit_surrogate(store, queue, state, groups)
+    generation = phases.get("refine_generation", 0) + 1
+    phases["refine_generation"] = generation
+    save_json(Path(store) / "surrogate.json", {**model.to_json(), "generation": generation, "split": split})
+
+    allocation = read_json(Path(store) / "allocation.json")
+    scale = max(model.k0, 1e-6)
+    plans = allocator.frontier(groups, shapes, model.costs(), size_budgets(state), fixed_bytes=fixed_bytes,
+                               efficiency=allocation["efficiency"], lambdas=[0.0, 0.05 * scale, 0.2 * scale])
+    by_id = {trial["id"]: receipt for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
+    front = []
+    for budget in size_budgets(state):
+        fitting = sorted((p for p in candidates if p.bytes <= budget and by_id[p.id].get("assignment")),
+                         key=lambda p: p.kld)
+        for point in fitting[:2]:
+            assignment = taxonomy.expand(by_id[point.id]["assignment"], parents)
+            if assignment not in front:
+                front.append(assignment)
+    moves = []
+    for parent in front[:FRONT_SIZE]:
+        moves.extend(surrogate.swaps(model, groups, shapes, parent, limit=4))
+    moves.sort(key=lambda move: move["score"])
+    proposals = [("model", plan["assignment"]) for plan in plans] + [("swap", m["assignment"]) for m in moves]
+
     rng = random.Random(f"{state['spec_sha256']}:{enqueued}")
+    palette_order = sorted(ggml.TYPES, key=ggml.bits_per_weight)
+    explore = max(1, GENERATION // 4) if front else 0
+    room = min(GENERATION, spec["budget"]["refine_trials"] - enqueued)
     added = 0
-    for _ in range(GENERATION * 4):
-        if added >= GENERATION or enqueued + added >= spec["budget"]["refine_trials"]:
+    for origin, assignment in proposals:
+        if added >= room - explore:
             break
-        child = mutate(groups, rng.choice(parents), rng, palette_order)
-        tid = add_candidate(queue, state, groups, "refine", child, origin="refine")
+        tid = add_candidate(queue, state, groups, "refine", assignment, origin=f"refine:{origin}:g{generation}")
         if queue.state_of(tid) == "pending":
             added += 1
-    state["phases"]["refine_enqueued"] = enqueued + added
+    for _ in range(GENERATION * 4):
+        if added >= room or not front:
+            break
+        tid = add_candidate(queue, state, groups, "refine", mutate(groups, rng.choice(front), rng, palette_order),
+                            origin=f"refine:mutate:g{generation}")
+        if queue.state_of(tid) == "pending":
+            added += 1
+    phases["refine_enqueued"] = enqueued + added
     return added
 
 
@@ -478,10 +621,27 @@ def replica_ids(queue):
             if (trial.get("meta", {}).get("origin") or "").startswith("replica:")}
 
 
-def enqueue_final(store, queue, state, groups):
-    by_id = {trial["id"]: (trial, receipt) for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
+def enqueue_mid(store, queue, state, groups):
+    """Re-score the best screen candidates at middle fidelity before the expensive final pass."""
+    by_id = {trial["id"]: trial for trial, _ in done_candidates(queue, "screen", with_speed=True)}
     count = 0
-    for tid in sorted(top_per_budget(queue, state) | replica_ids(queue)):
+    for tid in sorted(top_per_budget(queue, state)):
+        trial = by_id[tid]
+        payload = trial["payload"]
+        queue.add("candidate", "mid", {**payload, "fidelity": "mid", "speed": True},
+                  requires=requirements(state, payload["calibration"], payload.get("source", specs.PRIMARY_SOURCE)),
+                  nodes=trial["nodes"], meta={"origin": f"mid:{tid}", "screen": tid})
+        count += 1
+    return count
+
+
+def enqueue_final(store, queue, state, groups):
+    mid = state["spec"]["eval"].get("mid_chunks", 0) > 0
+    by_id = {trial["id"]: (trial, receipt) for trial, receipt in [*done_candidates(queue, "screen", with_speed=True),
+                                                                   *done_candidates(queue, "mid", with_speed=True)]}
+    chosen = top_per_budget(queue, state, "mid") if mid else top_per_budget(queue, state)
+    count = 0
+    for tid in sorted(chosen | replica_ids(queue)):
         trial, receipt = by_id[tid]
         payload = trial["payload"]
         queue.add("candidate", "final", {**payload, "fidelity": "full", "speed": True},
@@ -528,7 +688,11 @@ def step(store, queue):
     elif phases.get("refine_complete") and not phases.get("calibration"):
         actions["calibration"] = enqueue_calibration(store, queue, state, groups)
         phases["calibration"] = True
-    elif phases.get("calibration") and queue.phase_done("calibration") and not phases.get("final"):
+    elif phases.get("calibration") and queue.phase_done("calibration") and not phases.get("mid"):
+        if state["spec"]["eval"].get("mid_chunks", 0) > 0:
+            actions["mid"] = enqueue_mid(store, queue, state, groups)
+        phases["mid"] = True
+    elif phases.get("mid") and queue.phase_done("mid") and not phases.get("final"):
         actions["final"] = enqueue_final(store, queue, state, groups)
         phases["final"] = True
     save_json(store / "state.json", state)
@@ -563,7 +727,7 @@ def attribution(queue, state, fidelity, candidates, references, rule):
 def replica_origin(origin_of, queue, tid):
     """The reference whose exact mix a trial reproduces (following final re-scores to their screen trial)."""
     origin = origin_of.get(tid, "")
-    if origin.startswith("final:"):
+    while origin.startswith(("final:", "mid:")):
         origin = origin_of.get(origin.split(":", 1)[1], "")
     if origin.startswith("replica:"):
         return origin.split(":", 1)[1].split("@")[0]

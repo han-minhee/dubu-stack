@@ -15,7 +15,7 @@ import time
 from ..common import object_digest, read_json, require, save_json
 
 STATES = ("pending", "claimed", "done", "failed")
-PHASES = ("setup", "screen", "seed", "sensitivity", "allocate", "refine", "calibration", "final")
+PHASES = ("setup", "screen", "seed", "sensitivity", "allocate", "refine", "calibration", "mid", "final")
 LEASE_SECONDS = 15 * 60
 
 

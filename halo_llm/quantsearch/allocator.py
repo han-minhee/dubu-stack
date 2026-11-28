@@ -16,6 +16,17 @@ def noise(name):
     return 2.0 ** (-2.0 * ggml.bits_per_weight(name))
 
 
+def slope(base, points):
+    """Least-squares slope through the origin of KLD delta vs (noise(t) - noise(base))."""
+    pairs = [(noise(t) - noise(base), d) for t, d in points.items() if noise(t) != noise(base)]
+    denominator = sum(x * x for x, _ in pairs)
+    return max(0.0, sum(x * d for x, d in pairs) / denominator) if denominator else 0.0
+
+
+def slopes(groups, base, measured):
+    return {group.id: slope(base, measured.get(group.id, {})) for group in groups}
+
+
 def fit_costs(groups, base, measured):
     """Per-group predicted KLD delta (vs all-base) for every allowed type.
 
@@ -24,13 +35,10 @@ def fit_costs(groups, base, measured):
     table = {}
     for group in groups:
         points = measured.get(group.id, {})
-        # Least-squares slope through the origin of delta vs (noise(t) - noise(base)).
-        pairs = [(noise(t) - noise(base), d) for t, d in points.items() if noise(t) != noise(base)]
-        denominator = sum(x * x for x, _ in pairs)
-        slope = max(0.0, sum(x * d for x, d in pairs) / denominator) if denominator else 0.0
+        fitted = slope(base, points)
         costs = {}
         for kind in group.types:
-            costs[kind] = points.get(kind, slope * (noise(kind) - noise(base)))
+            costs[kind] = points.get(kind, fitted * (noise(kind) - noise(base)))
         costs[base] = 0.0 if base in group.types else costs.get(base, 0.0)
         table[group.id] = costs
     return table
