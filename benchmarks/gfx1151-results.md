@@ -543,3 +543,93 @@ screen, with 15 of 16 draft tokens accepted. Its code, context, and
 NDJSON outputs diverged. Backend sampling preserved all 16 greedy
 outputs across the four models. Against matched graph settings its
 decode change varied by request, with most changes under 2%.
+
+## Flash Next and MiniMax HIP follow-up
+
+The matched GPU runs used a Ryzen AI Max+ 395 with ROCm 10.1 and the
+same split GGUF files under clean upstream `918fe468d` and Halo study
+`c8a9dfe8b`. All 49 Flash Next layers and 61 MiniMax layers ran on
+gfx1151. Both hosts were set to 80 W for STAPM and the fast and slow
+power limits, and 90 °C for Tctl. Flash Next used lazy token table
+loading. Both builds used Q8_0 KV, Flash Attention, and microbatch 256.
+The rates are means from two repeats per cell at zero starting depth.
+
+| Model | HIP build | pp512 | pp2048 | tg96 | Change in tg96 vs stock |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.8 Flash Next IQ4_NL | Stock | 517.35 | 589.99 | 26.06 | |
+| Qwen3.8 Flash Next IQ4_NL | Halo, one wave per block | 519.37 | 583.36 | 26.40 | +1.29% |
+| MiniMax M3.1 Flash Maya-XS-IQ1_S | Stock | 156.82 | 175.19 | 14.96 | |
+| MiniMax M3.1 Flash Maya-XS-IQ1_S | Halo, two independent waves per block | 153.47 | 170.27 | 15.07 | +0.72% |
+
+The Halo rates equal 64.6% and 69.4% of the earlier weights-only
+bandwidth estimates of 40.9 and 21.7 tokens/s. These are estimates from
+active weight bytes and a streaming read benchmark. The application
+also spends time on KV traffic, intermediate tensors and dispatches.
+The pp512 standard deviations ranged from 22.58 to 59.42 tokens/s.
+
+Separate ROCProfiler runs traced pp512 and tg32. The shares use summed
+kernel time within the quantized matrix-multiply or matrix-vector
+window. The copy totals within the decode window exclude model loading.
+
+| Model | Leading decode formats, share of kernel time | Quantized matmul share in prefill | Decode copies | `hipMemcpyWithStream` |
+| --- | --- | ---: | ---: | ---: |
+| Flash Next | Q8_0 57.4%, IQ4_NL 23.2% | 71.5% | 0.44 ms | 0 |
+| MiniMax | Q5_K 51.0%, IQ1_S 20.6%, Q6_K 9.8% | 92.2% | 0.55 ms | 0 |
+
+The most expensive prefill kernel was the indexed 16-column IQ4_NL
+tile on Flash Next (350 ms) and the indexed 16-column IQ1_S tile on
+MiniMax (2,010 ms). Dense 128-column Q8_0 and Q5_K kernels also used up
+to 248 vector registers per thread in the baseline traces.
+
+The first candidate, `3c1b846ff`, unrolls two K-loop iterations for
+single-token Q8_0 and Q5_K matvec while preserving the wave layout and
+accumulation order. It builds under the existing gfx1151 study option.
+`GGML_HIP_HALO_MMVQ_UNROLL=1` enables it for the one- or two-wave layout.
+The model retest alternated control and candidate loads in both orders
+and used the second repetition of tg96 from each load. Greedy checks
+compare all 48 tokens from four requests against stock and the same-build
+control. The native operator check passed 37 cases at each wave setting.
+
+| Model | Warm control tg96 | Warm unrolled tg96 | Paired changes | Dominant kernel with unroll |
+| --- | ---: | ---: | --- | --- |
+| Flash Next | 26.330 | 26.435 | −0.30%, +1.10% | Q8_0: 605.80 to 604.44 ms. VGPRs rose from 16–24 to 24–32. |
+| MiniMax | 15.026 | 15.007 | −0.04%, −0.20% | Q5_K: 1,013.15 to 1,011.28 ms. VGPRs rose from 32–48 to 56. |
+
+All four greedy requests matched both references on each model. The
+candidate stayed below the promotion threshold on both models. Both
+kernel measurements cover 32 profiled decode steps, with zero scratch
+spills for the target matvec kernels.
+
+The server concurrency trial issued four pairs of requests and measured
+512 generated tokens over the summed wall time of the pairs, including
+prefill. Each request generated 64 greedy tokens. Both configurations
+kept 4,096 context tokens per slot, with prompt caching disabled.
+
+| Model | One slot, aggregate tok/s | Two slots, aggregate tok/s | Change | Median request latency | Exact greedy parity |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Flash Next | 20.51 | 28.00 | +36.5% | 4.06 s to 4.55 s | 2/8 |
+| MiniMax | 10.26 | 13.76 | +34.1% | 7.44 s to 9.33 s | 0/8 |
+
+The serving profiles require exact greedy parity and retain one slot.
+
+The second candidate, `dee997e77`, limits the dense Q8_0 and Q5_K
+prefill tiles to 64 columns with `GGML_HIP_HALO_MMQ_DENSE_J_MAX=64`.
+It uses the existing RDNA 3.5 tile configurations. Four alternating
+loads per model used the second pp2048 repetition from each load.
+
+| Model | Warm control pp2048 | Warm 64-column pp2048 | Change |
+| --- | ---: | ---: | ---: |
+| Flash Next | 587.30 | 586.80 | −0.08% |
+| MiniMax | 183.31 | 176.66 | −3.63% |
+
+Both models fell below the screening threshold for logit replay. The
+physical dense matmul oracle matched in five of six synthetic shapes.
+One Q5_K shape produced NaN on both the CPU reference and ROCm with the
+tile cap enabled and disabled, leaving that shape inconclusive.
+
+The ROCm build passed dynamic linkage for all four GGML libraries.
+The patch series replayed on upstream `918fe468d` and reproduced the
+study branch tree. The model runs peaked at 86.0 °C on the GPU and
+86.125 °C on Tctl with zero thermal aborts. The 0.5-second package
+samples during tuning peaked at 80.36 W. Both experiments remain on
+the study branch.
