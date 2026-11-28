@@ -137,9 +137,11 @@ class Runner:
                    "--kl-divergence-base", output, *self.gpu_args, *extra]
         return self.execute(command, log)
 
-    def kld(self, model, base_logits, chunks, log, extra=()):
+    def kld(self, model, base_logits, chunks, log, extra=(), ctx=None):
         command = ["llama-perplexity.bin", "-m", model, "--kl-divergence-base", base_logits,
                    "--kl-divergence", *self.gpu_args, *extra]
+        if ctx:
+            command += ["-c", str(ctx)]
         if chunks:
             command += ["--chunks", str(chunks)]
         text = self.execute(command, log)
@@ -159,14 +161,23 @@ def model_bytes(first):
     return sum(path.stat().st_size for path in shards(first))
 
 
-def evaluate(runner, model, bases, *, chunks, speed, cache, directory, with_speed=True, label=None):
-    """Write and return a receipt for one GGUF at one fidelity."""
+def evaluate(runner, model, bases, *, chunks, speed, cache, directory, with_speed=True, label=None,
+             ctx=None, long=None):
+    """Write and return a receipt for one GGUF at one fidelity.
+
+    ``long`` optionally adds a long-context pass: ``{"bases": {corpus: path}, "ctx": n, "chunks": n}``.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     corpora = {}
     for corpus, base in sorted(bases.items()):
-        corpora[corpus] = runner.kld(model, base, chunks, directory / f"kld-{corpus}.log")
+        corpora[corpus] = runner.kld(model, base, chunks, directory / f"kld-{corpus}.log", ctx=ctx)
     receipt = {"schema": 1, "label": label, "model": str(model), "bytes": model_bytes(model),
                "chunks": chunks, "corpora": corpora, "quality": combine(corpora)}
+    if long:
+        results = {corpus: runner.kld(model, base, long["chunks"], directory / f"kld-long-{corpus}.log",
+                                      ctx=long["ctx"]) for corpus, base in sorted(long["bases"].items())}
+        receipt["long"] = {"ctx": long["ctx"], "chunks": long["chunks"], "corpora": results,
+                           "quality": combine(results)}
     if with_speed:
         receipt["speed"] = runner.bench(model, speed, cache, directory / "bench.log")
     receipt["receipt_sha256"] = object_digest(receipt)
@@ -181,4 +192,14 @@ def speed_of(receipt, cell=None):
         generation = sorted((key for key in cells if not key.endswith("-g0")), key=lambda key: int(key.split("-")[0][1:]))
         require(generation, "no decode cell in bench receipt")
         cell = generation[0]
+    return cells[cell]["median_tps"], cells[cell]["samples_tps"]
+
+
+def prefill_of(receipt):
+    """Prompt-processing throughput at depth 0 and the largest prompt, or (0, ()) when not measured."""
+    cells = receipt["speed"]["cells"]
+    prompts = [key for key in cells if key.endswith("-g0") and key.startswith("d0-")]
+    if not prompts:
+        return 0.0, ()
+    cell = max(prompts, key=lambda key: int(key.split("-")[1][1:]))
     return cells[cell]["median_tps"], cells[cell]["samples_tps"]

@@ -73,6 +73,13 @@ def quant_commands(parser):
     fetch.add_argument("--aria2", action="store_true")
     fetch.add_argument("--rate-limit", default="12M")
     fetch.add_argument("--scratch", type=Path)
+    corpora_parser = command(group, "fetch-corpora", "Download and verify the pinned datasets a search spec uses.",
+                             promote.fetch_corpora)
+    corpora_parser.add_argument("spec", help="shipped search ID or search spec JSON")
+    corpora_parser.add_argument("--output", type=Path, required=True, help="dataset directory, one subdirectory per corpus")
+    corpora_parser.add_argument("--aria2", action="store_true")
+    corpora_parser.add_argument("--rate-limit", default="12M")
+    corpora_parser.add_argument("--scratch", type=Path)
     init = command(group, "init", "Probe a BF16 reference, group its tensors and enqueue setup and seed trials.",
                    search.init)
     init.add_argument("spec")
@@ -80,7 +87,8 @@ def quant_commands(parser):
     init.add_argument("--reference", type=Path, required=True, help="first shard of the converted BF16 reference")
     init.add_argument("--references", type=Path, help="fetch-refs output directory (default: STORE/references)")
     init.add_argument("--corpus", action="append", metavar="ID=PATH|generated:VARIANT",
-                      help="evaluation corpus held out from calibration (default: generated chat-v1)")
+                      help="local evaluation text for a spec corpus outside catalog/corpora-lock.json")
+    init.add_argument("--corpora", type=Path, help="fetch-corpora output directory (default: STORE/corpora-src)")
     init.add_argument("--imatrix", action="append", metavar="CALIBRATION=PATH",
                       help="reuse a verified importance matrix instead of computing one")
     init.add_argument("--threads", type=bounded(1, 256), default=16)

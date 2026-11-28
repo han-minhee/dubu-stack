@@ -68,7 +68,8 @@ class GGUF:
             require(key not in keys, f"duplicate GGUF field {key}")
             keys.add(key)
             value_type = self.number("I")
-            self.fields[key] = self.value(value_type, keep=not (
+            # Keep the chat template (one string) so calibration text can use the model's own format.
+            self.fields[key] = self.value(value_type, keep=key == "tokenizer.chat_template" or not (
                 key.startswith("tokenizer.") or key == "deepseek41.engram.token_map"))
         require(tensor_count or (self.fields.get("split.no") == 0 and
                                 self.fields.get("split.count", 0) > 1), "GGUF has no tensors")

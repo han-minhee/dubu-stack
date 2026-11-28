@@ -44,6 +44,17 @@ def fetch_refs(args):
     return {"references": fetched}
 
 
+def fetch_corpora(args):
+    """Download every pinned dataset a spec's calibration mixes and evaluation corpora name."""
+    from . import corpora
+    registry = corpora.registry()
+    spec = specs.load(args.spec, registry)
+    names = sorted({name for item in spec["calibration"] for name in item["corpora"]} |
+                   {name for name in spec["eval"]["corpora"] if name in registry})
+    return {"corpora": corpora.fetch(names, args.output.resolve(), aria2=args.aria2, rate_limit=args.rate_limit,
+                                     scratch=args.scratch, reg=registry)}
+
+
 def promote(args):
     """Write catalog/<model>-search.types and point recipe tiers at it."""
     store = args.store.resolve(strict=True)
@@ -81,5 +92,6 @@ def promote(args):
     corpus = state["calibration_corpora"][payload["calibration"]]
     return {"rules": str(catalog / name), "recipe": str(recipe_path), "tiers": tiers, "trial": args.trial,
             "calibration": payload["calibration"], "search_spec_sha256": state["spec_sha256"],
-            "build_corpus": None if payload["calibration"] == "synthetic-v1" else corpus["path"],
+            "build_corpus": corpus["path"], "calibration_ctx": corpus.get("ctx"),
+            "calibration_chunks": corpus.get("chunks"),
             "bytes": receipt["bytes"], "kld": receipt["quality"]["kld"]}

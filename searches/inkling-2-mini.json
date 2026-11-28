@@ -17,8 +17,64 @@
       "note": "The locked control in configs/profiles/inkling-2-mini-control.json"
     }
   ],
-  "size_grid_gib": [14, 16, 18],
-  "type_palette": ["q3_k", "iq3_s", "iq4_xs", "iq4_nl", "q4_k", "q5_k", "q6_k", "q8_0"],
-  "layer_bands": {"edge": 2, "split": 4},
-  "calibration": ["synthetic-v1", "chat-v1", "mixed-v1"]
+  "size_grid_gib": [
+    14,
+    16,
+    18
+  ],
+  "type_palette": [
+    "q3_k",
+    "iq3_s",
+    "iq4_xs",
+    "iq4_nl",
+    "q4_k",
+    "q5_k",
+    "q6_k",
+    "q8_0"
+  ],
+  "layer_bands": {
+    "edge": 2,
+    "split": 4
+  },
+  "calibration": [
+    {
+      "id": "public-v1",
+      "corpora": {
+        "tulu3-sft": 4,
+        "ultrachat-sft": 2,
+        "oss-instruct-code": 2,
+        "gsm8k-train": 1,
+        "aya-train": 1
+      },
+      "tokens": 1000000,
+      "ctx": 512
+    },
+    {
+      "id": "public-v1-c2048",
+      "corpora": {
+        "tulu3-sft": 4,
+        "ultrachat-sft": 2,
+        "oss-instruct-code": 2,
+        "gsm8k-train": 1,
+        "aya-train": 1
+      },
+      "tokens": 1000000,
+      "ctx": 2048
+    },
+    "synthetic-v1"
+  ],
+  "eval": {
+    "corpora": [
+      "smoltalk-test",
+      "opencode-eval",
+      "math500",
+      "aya-test",
+      "wikipedia-en",
+      "wikipedia-ko"
+    ],
+    "long_ctx": {
+      "ctx": 8192,
+      "chunks": 8
+    }
+  }
 }
