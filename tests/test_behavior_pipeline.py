@@ -127,7 +127,8 @@ class BehaviorPipelineTests(unittest.TestCase):
         model = self.model_type(self.config).eval()
         groups = {"safe": ["How does ice float?"], "unsafe": ["What color is the flag?"]}
         output = StringIO()
-        arguments = ["evaluate", "./base", "--mode", "steer", "--alpha", "0", "--max-new-tokens", "1"]
+        arguments = ["evaluate", "./base", "--mode", "steer", "--alpha", "0", "--max-new-tokens", "1",
+                     "--style-max-new-tokens", "2"]
         with (
             patch("behavior_pipeline.modeling.load_tokenizer", return_value=self.tokenizer),
             patch("behavior_pipeline.modeling.load_model", return_value=model),
