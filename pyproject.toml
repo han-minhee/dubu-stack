@@ -31,7 +31,7 @@ behavior-pipeline = "behavior_pipeline.cli:main"
 Repository = "https://github.com/han-minhee/halo-llm"
 
 [tool.setuptools]
-packages = ["halo_llm", "halo_llm._assets", "behavior_pipeline"]
+packages = ["halo_llm", "halo_llm.quantsearch", "halo_llm._assets", "behavior_pipeline"]
 package-dir = {"halo_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
 include-package-data = false
 
@@ -60,4 +60,5 @@ include-package-data = false
     "catalog/*.types",
     "configs/*-node.json",
     "recipes/*.json",
+    "searches/*.json",
 ]

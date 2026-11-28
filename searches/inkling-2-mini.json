@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "model": "inkling-2-mini",
+  "references": [
+    {
+      "id": "unsloth-ud-q4_k_m",
+      "kind": "unsloth",
+      "repo": "unsloth/Inkling-2-Mini-GGUF",
+      "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+      "files": [
+        {
+          "path": "Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
+          "bytes": 16610544608,
+          "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+        }
+      ],
+      "note": "The locked control in configs/profiles/inkling-2-mini-control.json"
+    }
+  ],
+  "size_grid_gib": [14, 16, 18],
+  "type_palette": ["q3_k", "iq3_s", "iq4_xs", "iq4_nl", "q4_k", "q5_k", "q6_k", "q8_0"],
+  "layer_bands": {"edge": 2, "split": 4},
+  "calibration": ["synthetic-v1", "chat-v1", "mixed-v1"]
+}

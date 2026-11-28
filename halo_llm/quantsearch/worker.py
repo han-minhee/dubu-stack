@@ -1,0 +1,129 @@
+"""Execute queued trials on one node (or one pooled node group)."""
+
+import os
+from pathlib import Path
+import shlex
+import socket
+import sys
+import threading
+import time
+
+from ..common import identity, read_json, require
+from . import evaluate
+from .queue import LEASE_SECONDS, Queue
+from .taxonomy import shards
+
+
+def state(store):
+    return read_json(Path(store) / "state.json")
+
+
+def chunks_for(spec, fidelity):
+    return spec["eval"]["screen_chunks"] if fidelity == "screen" else spec["eval"]["full_chunks"]
+
+
+def kld_bases(store, st):
+    return {corpus: Path(store) / "artifacts" / "kld-base" / f"{corpus}.kld" for corpus in st["eval_corpora"]}
+
+
+def run_kld_base(runner, store, st, trial):
+    corpus = trial["payload"]["corpus"]
+    output = Path(store) / "artifacts" / "kld-base" / f"{corpus}.kld"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_suffix(".partial")
+    runner.kld_base(st["reference"], st["eval_corpora"][corpus]["path"], st["spec"]["eval"]["ctx"], partial,
+                    Path(store) / "trials" / trial["id"] / "kld-base.log")
+    os.replace(partial, output)
+    return {"schema": 1, "corpus": corpus, "logits": str(output), "bytes": output.stat().st_size}
+
+
+def run_imatrix(runner, store, st, trial):
+    calibration = trial["payload"]["calibration"]
+    output = Path(store) / "artifacts" / "imatrix" / f"{calibration}.imatrix"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    corpus = st["calibration_corpora"][calibration]
+    partial = output.with_suffix(".partial")
+    command = ["llama-imatrix.bin", "-m", st["reference"], "-f", corpus["path"], "-o", partial,
+               "-c", str(st["spec"]["eval"]["ctx"]), *runner.gpu_args]
+    runner.execute(command, Path(store) / "trials" / trial["id"] / "imatrix.log")
+    os.replace(partial, output)
+    return {"schema": 1, "calibration": calibration, "imatrix": str(output), **identity(output)}
+
+
+def evaluate_trial(runner, store, st, trial, model, label):
+    payload = trial["payload"]
+    return evaluate.evaluate(runner, model, kld_bases(store, st), chunks=chunks_for(st["spec"], payload["fidelity"]),
+                             speed=st["spec"]["eval"]["speed"], cache=st["cache"],
+                             directory=Path(store) / "trials" / trial["id"], with_speed=payload["speed"], label=label)
+
+
+def run_reference(runner, store, st, trial):
+    ref = st["references"][trial["payload"]["reference"]]
+    receipt = evaluate_trial(runner, store, st, trial, Path(ref["path"]), trial["payload"]["reference"])
+    return {**receipt, "reference": trial["payload"]["reference"], "kind": ref["kind"]}
+
+
+def run_candidate(runner, store, st, trial):
+    payload = trial["payload"]
+    directory = Path(store) / "trials" / trial["id"]
+    directory.mkdir(parents=True, exist_ok=True)
+    rules = directory / "rules.types"
+    rules.write_text(payload["rules"], encoding="utf-8", newline="\n")
+    imatrix = Path(store) / "artifacts" / "imatrix" / f"{payload['calibration']}.imatrix"
+    count = len(shards(Path(st["reference"])))
+    command = ["llama-quantize.bin", "--imatrix", imatrix, "--tensor-type-file", rules]
+    if count > 1:
+        # Split outputs take a stem and are named <stem>-0000N-of-0000M.gguf, as in calibrate.sh.
+        command.append("--keep-split")
+        output, first = directory / "model", directory / f"model-00001-of-{count:05d}.gguf"
+    else:
+        output = first = directory / "model.gguf"
+    command += [st["reference"], output, payload["base"].upper(), str(st.get("threads", os.cpu_count() or 8))]
+    runner.execute(command, directory / "quantize.log")
+    try:
+        receipt = evaluate_trial(runner, store, st, trial, first, trial["id"])
+    finally:
+        if not payload.get("keep"):
+            for path in shards(first):
+                path.unlink(missing_ok=True)
+    return {**receipt, "assignment": payload.get("assignment"), "base": payload["base"],
+            "calibration": payload["calibration"], "origin": trial.get("meta", {}).get("origin"),
+            "fidelity": payload["fidelity"], "rules_sha256": identity(rules)["sha256"]}
+
+
+HANDLERS = {"kld-base": run_kld_base, "imatrix": run_imatrix, "reference": run_reference, "candidate": run_candidate}
+
+
+def heartbeat(queue, tid, owner, stop):
+    while not stop.wait(LEASE_SECONDS / 5):
+        queue.touch(tid, owner)
+
+
+def work(args):
+    require(sys.platform == "linux", "trials run on Linux nodes with the pinned ROCm tools")
+    store = args.store.resolve(strict=True)
+    queue = Queue(store)
+    runner = evaluate.Runner(gpu_args=shlex.split(args.gpu_args), timeout=args.timeout)
+    owner = f"{socket.gethostname()}:{os.getpid()}"
+    st = state(store)
+    require(evaluate.tool_identity() == st["tools"], "this node's native tools differ from the search's pinned tools")
+    completed, idle_since = [], time.monotonic()
+    while True:
+        trial = queue.claim(nodes=args.nodes, owner=owner)
+        if trial is None:
+            if args.once or time.monotonic() - idle_since > args.idle_exit:
+                return {"owner": owner, "completed": completed}
+            time.sleep(30)
+            continue
+        stop = threading.Event()
+        beat = threading.Thread(target=heartbeat, args=(queue, trial["id"], owner, stop), daemon=True)
+        beat.start()
+        try:
+            receipt = HANDLERS[trial["kind"]](runner, store, st, trial)
+            queue.finish(trial, {**receipt, "trial": trial["id"], "owner": owner})
+            completed.append(trial["id"])
+        except (OSError, ValueError, KeyError) as error:
+            queue.fail(trial, error)
+        finally:
+            stop.set()
+        idle_since = time.monotonic()

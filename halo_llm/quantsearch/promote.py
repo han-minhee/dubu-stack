@@ -1,0 +1,85 @@
+"""Fetch reference GGUFs and promote a winning trial into the shipped recipe format."""
+
+import json
+from pathlib import Path
+import re
+
+from ..common import IN_WHEEL, read_json, require
+from . import spec as specs
+from .queue import Queue
+from .search import RECIPE_FTYPE, GIB, load_groups
+from .worker import state as load_state
+from . import taxonomy
+
+if IN_WHEEL:
+    from .._assets.catalog import checkpoint
+else:
+    from catalog import checkpoint
+
+RECIPE_QUANTS = set(RECIPE_FTYPE.values())
+
+
+def fetch_refs(args):
+    """Download every reference GGUF in a spec at its locked revision and verify it."""
+    spec = specs.load(args.spec)
+    root = args.output.resolve()
+    selected = set(args.only or [])
+    fetched = {}
+    for item in spec["references"]:
+        if selected and item["id"] not in selected:
+            continue
+        target = root / item["id"]
+        target.mkdir(parents=True, exist_ok=True)
+        model = {"repo": item["repo"], "revision": item["revision"]}
+        for entry in item["files"]:
+            path = target / entry["path"]
+            if not path.exists():
+                if args.aria2:
+                    checkpoint.download_aria2(model, entry, target, args.rate_limit, args.scratch)
+                else:
+                    from huggingface_hub import hf_hub_download
+                    hf_hub_download(item["repo"], entry["path"], revision=item["revision"], local_dir=target)
+            checkpoint.verify_file(path, entry, None)
+        fetched[item["id"]] = str(target / item["files"][0]["path"])
+    return {"references": fetched}
+
+
+def promote(args):
+    """Write catalog/<model>-search.types and point recipe tiers at it."""
+    store = args.store.resolve(strict=True)
+    queue = Queue(store)
+    state = load_state(store)
+    trial = queue.get(args.trial)
+    receipt = queue.receipt(args.trial)
+    require(trial is not None and receipt is not None and trial["kind"] == "candidate",
+            "promote a completed candidate trial")
+    require(receipt["fidelity"] == "full" or args.allow_screen, "promote a full-fidelity trial (or pass --allow-screen)")
+    payload = trial["payload"]
+    if payload.get("assignment"):
+        groups, _, _ = load_groups(store, state["spec"])
+        rules = taxonomy.compact_lines(groups, payload["assignment"])
+    else:
+        rules = payload["rules"]
+    require(payload["base"] in RECIPE_QUANTS, f"base {payload['base']} is not a shipped recipe quantizer")
+    model = state["spec"]["model"]
+    name = args.rules_name or f"{model}-search.types"
+    require(re.fullmatch(r"[A-Za-z0-9_-]+\.types", name), "invalid rules file name")
+    catalog = Path(args.checkout) / "catalog"
+    recipe_path = Path(args.checkout) / "recipes" / f"{state['spec']['recipe']}.json"
+    recipe = read_json(recipe_path)
+    tiers = [str(tier) for tier in (args.tier or map(int, recipe["variants"]))]
+    for tier in tiers:
+        require(tier in recipe["variants"], f"recipe has no tier {tier}")
+        variant = recipe["variants"][tier]
+        require(receipt["bytes"] <= variant["output_gib"] * GIB, f"tier {tier}: trial exceeds output_gib")
+        variant.pop("target_gib", None)
+        variant.pop("native_dry_run", None)
+        variant.update(quant=payload["base"], rules=name)
+    # The rules format is one pattern=type per line, so provenance lives in the returned receipt.
+    (catalog / name).write_text(rules, encoding="utf-8", newline="\n")
+    recipe_path.write_text(json.dumps(recipe, indent=2) + "\n", encoding="utf-8", newline="\n")
+    corpus = state["calibration_corpora"][payload["calibration"]]
+    return {"rules": str(catalog / name), "recipe": str(recipe_path), "tiers": tiers, "trial": args.trial,
+            "calibration": payload["calibration"], "search_spec_sha256": state["spec_sha256"],
+            "build_corpus": None if payload["calibration"] == "synthetic-v1" else corpus["path"],
+            "bytes": receipt["bytes"], "kld": receipt["quality"]["kld"]}

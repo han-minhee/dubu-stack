@@ -63,7 +63,11 @@ bash bin/optimize_model.sh "$REFERENCE" "$JOB/pipeline" "$MODEL" \
 - `--lazy-table` / `--kv-layout`: Configure lazy lookup-table placement and explicit hybrid KV geometry.
 - `--allow-requantize`: Required when re-quantizing prequantized tensors.
 
-## 3. Manual calibration and imatrix reuse
+## 3. Search for better recipes
+
+To find per-tensor rules that beat unsloth and publisher GGUFs on size, KLD and gfx1151 speed, see [quantization search](../docs/quant-search.md). The search promotes its winner into `catalog/<model>-search.types` and the recipe.
+
+## 4. Manual calibration and imatrix reuse
 
 For custom `bin/calibrate.sh` jobs or splitting calibration from CPU quantization:
 

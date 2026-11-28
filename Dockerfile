@@ -77,6 +77,8 @@ RUN printf '/opt/halo/lib\n/opt/rocm/lib\n' > /etc/ld.so.conf.d/halo.conf && ldc
 
 FROM runtime-base AS tools
 COPY --from=build-backend /staging-tools/ /
+# Quantization search workers score candidates by KL divergence.
+COPY --from=build-perplexity /out/ /
 ENV HALO_CONVERTER=/opt/llama.cpp PATH=/opt/halo/venv/bin:/opt/halo/bin:$PATH PYTHONDONTWRITEBYTECODE=1
 RUN apt-update.sh && apt-get install -y --no-install-recommends aria2 git python3 python3-venv util-linux && \
     rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/halo/venv
@@ -91,13 +93,14 @@ COPY benchmarks/overrefusal-v1.json /src/halo/benchmarks/overrefusal-v1.json
 COPY benchmarks/quality-gate.py /src/halo/benchmarks/quality-gate.py
 COPY catalog /src/halo/catalog
 COPY recipes /src/halo/recipes
+COPY searches /src/halo/searches
 COPY configs /src/halo/configs
 COPY bin /src/halo/bin
 RUN --mount=type=cache,id=halo-llm-tools-pip-amd64,target=/var/cache/halo-build/pip,sharing=locked \
     pip install --cache-dir /var/cache/halo-build/pip --timeout 120 \
         '/src/halo[hub,qualification]' -r /opt/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt && \
     rm -rf /src/halo && \
-    for binary in /opt/halo/bin/llama-bench.bin /opt/halo/bin/llama-imatrix.bin /opt/halo/bin/llama-quantize.bin; do \
+    for binary in /opt/halo/bin/llama-bench.bin /opt/halo/bin/llama-imatrix.bin /opt/halo/bin/llama-quantize.bin /opt/halo/bin/llama-perplexity.bin; do \
       if ! ldd "$binary" >/tmp/linkage || grep -qF 'not found' /tmp/linkage; then cat /tmp/linkage; exit 1; fi; \
     done && rm /tmp/linkage
 WORKDIR /work
