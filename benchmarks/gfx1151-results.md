@@ -345,3 +345,92 @@ transactions.
 | Flash Next | 5.94 GB | 40.9 tokens/s | 64% |
 | MiniMax | 11.19 GB | 21.7 tokens/s | 69% |
 | Gemma 4 | 18.31 GB | 13.2 tokens/s | 85% |
+
+## Single-wave and grouped-wave matvec
+
+The matched comparison uses clean upstream `918fe468d`, the base of
+the Halo HIP series. Candidate `c8a9dfe8b` adds single-token Q8_0, Q4_K,
+Q5_K, Q6_K, IQ1_S, IQ4_NL, and IQ4_XS layouts for gfx1151. Each wave
+computes an independent row using the original reduction order. The
+one-wave layout skips the workgroup barrier. The two- and four-wave
+layouts group complete sets of rows for dense and indexed matvec. The
+study flag selects the layout, with the existing path as the control.
+
+Both hosts retained 80 W STAPM and fast and slow power limits and a
+90 °C Tctl target. The highest GPU sensor reading was 84 °C. The
+instrumented windows peaked at 80.31 W in 0.5-second package samples.
+Decode used 64 generated tokens from zero starting
+prefix depth, Q8_0 KV, Flash Attention, microbatch 256, and full layer
+offload. Flash Next used lazy token table loading in all arms. Each
+screen cell used three repeats. Reported screen rates use the median
+because cold first repeats were slower in several cells.
+
+| Model | Stock HIP | Halo control | One wave | Two waves | Four waves |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 Flash Next IQ4_NL | 26.247 | 26.258 | 26.346 | 26.295 | 26.336 |
+| MiniMax M3.1 Flash Maya-XS-IQ1_S | 15.010 | 14.992 | 15.051 | 15.132 | 15.084 |
+| Gemma 4 31B IT Q4_K_M | 11.230 | 11.234 | 11.277 | 11.263 | 11.233 |
+| Inkling 2 Mini UD-Q4_K_M | 31.270 | 31.181 | 31.448 | 31.334 | 31.249 |
+
+Rates are decode tokens/s. The Halo control uses the same study build
+with the layout switch off to isolate the kernel change. On Gemma and
+Inkling, the standalone `d3431272f` Halo build measured 11.239 and
+31.294 tokens/s, respectively. The matched `MUL_MAT` and `MUL_MAT_ID`
+operator checks passed 93 cases for each wave layout.
+
+The independent retest alternated the control and selected layout over
+two loads each, with two timed `tg64` repetitions per load. It uses the
+median of the second repetition across loads. Greedy checks used the
+same single-slot 4,096-token context, disabled prompt caching, and
+compared all 32 generated token IDs for four requests, including a
+repeated context prompt.
+
+| Model | Selected layout | Warm control | Warm candidate | Change | Exact greedy vs stock and control |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Flash Next | One wave | 26.165 | 26.341 | +0.67% | 4/4 on each |
+| MiniMax | Two waves | 15.020 | 15.112 | +0.61% | 4/4 on each |
+| Gemma 4 | One wave | 11.230 | 11.276 | +0.40% | 4/4 on each |
+| Inkling 2 Mini | Four waves, with NVFP4 | 31.312 | 31.626 | +1.00% | 4/4 on each |
+
+The Inkling trace attributed 65% of GPU kernel time to quantized matvec,
+of which 44% was NVFP4. Candidate `4e4e4519a` routes NVFP4 through the
+independent wave layouts. Four waves measured 31.626 tokens/s in the
+warm retest, versus 31.312 with the switch off, for a 1.0% gain. All four
+greedy requests matched stock and the Halo control. The NVFP4 operator
+checks passed 34 cases at each of the one- and four-wave settings.
+Summed NVFP4 kernel time in a 16-token trace fell from 121.37 ms on the
+original control to 118.20 ms with the four-wave candidate.
+
+The six-patch series applies to `918fe468d` and reproduces candidate
+tree `546a91794aa8ef1fe45d250dd53ab6d67035a650`. Stock and the initial
+candidate passed dynamic linkage checks on Linux ROCm.
+
+The activation-sharing experiment (`62f9c179a`) uses two rows per wave.
+It passed 93 operator cases and had the following screening medians.
+The gains from the independent layouts were larger on all four models.
+
+| Model | Row-pair control | Row pair | Change |
+| --- | ---: | ---: | ---: |
+| Flash Next | 26.233 | 26.120 | −0.43% |
+| MiniMax | 15.013 | 14.585 | −2.85% |
+| Gemma 4 | 11.237 | 10.934 | −2.70% |
+| Inkling 2 Mini | 31.300 | 31.314 | +0.04% |
+
+The study builds with `-DGGML_HIP_HALO_MMVQ_STUDY=ON`. Use
+`GGML_HIP_HALO_MMVQ_ROW_WAVES=1`, `2`, or `4` for the independent layouts
+and `GGML_HIP_HALO_MMVQ_ROW_PAIR=1` for the activation-sharing row pair.
+The benchmark control leaves both switches off.
+
+The weights-only roofline estimates for Flash Next, MiniMax and Gemma
+use the preceding capped streaming measurement. Inkling 2 Mini's
+estimate includes 8 of 128 experts and three executions of layers 6
+through 17 per token. Its estimated active weights are 3.95 GB and its
+weights-only ceiling is 61.4 tokens/s on the 242.54 GB/s host.
+The selected layouts reached about 64% of the weights-only ceiling on
+Flash Next, 70% on MiniMax, 85% on Gemma, and 51% on Inkling. The layouts
+remain opt-in studies under the repository's promotion gate.
+
+The appliance Python check passed on Linux with 189 tests and 11 skips.
+A Windows publication-test failure reproduced on the preceding commit.
+The Windows CMake suite passed 71 of 73 tests. The two converter checks
+could not launch the configured Python executable.
