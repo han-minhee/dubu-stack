@@ -230,3 +230,118 @@ exceed the plain-decode weights-only ceiling while using the same LPDDR5X
 interface. In the profiled context prompt and generation window, copy events
 accounted for 11.38 ms across 4.44 seconds, with zero `hipMemcpyWithStream`
 calls. [Opt-in serving command](../docs/gfx1151.md#qwen38-27b-single-stream-mtp)
+
+## Three-model screen at 80 W and 90 °C
+
+Two Ryzen AI Max+ 395 hosts ran ROCm `10.1.0-3` with HIP candidate
+`d3431272f1684fd1569b039eac7fe831bdb2fcad`. The firmware acknowledged
+80 W for STAPM and both package power limits, and 90 °C for Tctl. The
+firmware power table was unavailable for readback. Package energy
+sampled at 0.5-second intervals reached 80.37 W on the Gemma host and
+80.29 W on the other host. Each thermal guard waited for the CPU and
+GPU sensors to reach 65 °C or less and interrupted its benchmark when
+either sensor reached 90 °C. [RyzenAdj v0.19.0](https://github.com/FlyGoat/RyzenAdj/releases/tag/v0.19.0)
+
+All model layers ran on one GPU. The tests used `-ngl 999 -lm none -fa on
+-ctk q8_0 -ctv q8_0 -b 2048`, zero starting prefix depth, and three
+repeats per cell unless specified. Flash Next used `-lzm on` for its
+token table. The rates are mean tokens/s. `pp` measures prompt processing
+and `tg` measures single-stream generation.
+
+| Model | GPU layers | Microbatch | pp512 | pp2048 | tg64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next IQ4_NL | 49/49 | 256 | 481.79 | 589.71 | 26.25 |
+| Qwen3.8-Flash-Next IQ4_NL | 49/49 | 512 | 625.84 | 653.08 | 26.26 |
+| MiniMax M3.1 Flash Maya-XS-IQ1_S | 61/61 | 256 | 159.12 | 170.52 | 14.93 |
+| MiniMax M3.1 Flash Maya-XS-IQ1_S | 61/61 | 512 | 220.99 | 211.08 | 14.00 |
+| Gemma 4 31B IT Q4_K_M | 61/61 | 256 | 292.51 | 284.10 | 11.23 |
+| Gemma 4 31B IT Q4_K_M | 61/61 | 512 | 305.40 | 296.27 | 11.21 |
+
+Flash Next gained 10.7% at pp2048 with similar variability in both arms.
+Its 29.9% pp512 increase came from a cold screen where the 256 arm had
+a standard deviation of 148.52 tokens/s. The Flash Next and Gemma
+initial sweeps peaked at 84 °C and 83 °C on the GPU sensor. MiniMax
+reached 90 °C after its 512-token prefill cell. The remaining pp2048
+and tg64 cells used two repeats in separate cooled runs. They peaked at
+84 °C and 81 °C, respectively.
+
+At pp8192, Flash Next averaged 542.69 tokens/s at microbatch 256,
+615.34 at 512, and 588.25 at 1024. Each cell used two repeats and a
+separate cooled start. The gain at 512 was 13.4%. The fastest cell
+peaked at 86 °C. This test processes 8,192 prompt tokens from zero
+prefix depth.
+
+### Numerical checks
+
+Each row compares a frozen single-chunk logit replay with a microbatch
+256 reference using the same cache and attention setting. The study
+limits are mean KLD at most `1e-5` and p99 KLD at most `1e-4`.
+
+| Model | Context | KV | Flash Attention | Replay microbatch | Mean KLD | p99 KLD | Top-1 agreement |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| Flash Next | 1024 | Q8_0 | On | 512 | 0.000000 | 0.000008 | 100.000% |
+| Flash Next | 4096 | Q8_0 | On | 512 | 0.000000 | 0.000029 | 100.000% |
+| MiniMax | 1024 | Q8_0 | On | 256 | 0.000001 | 0.000037 | 100.000% |
+| MiniMax | 1024 | Q8_0 | On | 512 | 3.264506 | 14.968967 | 37.965% |
+| Gemma 4 | 2048 | Q8_0 | On | 256 | 0.000000 | 0.000023 | 100.000% |
+| Gemma 4 | 2048 | Q8_0 | On | 512 | 0.758174 | 11.033297 | 86.315% |
+| Gemma 4 | 2048 | Q8_0 | On | 1024 | 0.759744 | 10.909025 | 86.706% |
+| Gemma 4 | 2048 | F16 | On | 512 | 0.838648 | 13.389649 | 85.728% |
+| Gemma 4 | 2048 | F16 | Off | 512 | 0.907983 | 12.629513 | 86.022% |
+
+In Flash Next single-slot serving at context 8192, the two short greedy
+prompts matched at 256 and 512. The 2,885-token prompt took 5.83 s at 256
+and 4.93 s at 512. Its generated token IDs changed when repeated at
+either setting with prompt caching disabled, so the longer serving
+comparison failed exact parity despite passing the logit gate. A follow-up
+at context 2048 matched one of four requests across settings, and the
+1,417-token request failed repeat parity at both settings. The appliance
+retains microbatch 256 for Flash Next as well.
+
+MiniMax and Gemma retain microbatch 256. Gemma's drift persisted with
+F16 KV and with Flash Attention disabled. A separate Gemma pp2048 sweep
+reached 301.28 tokens/s at microbatch 1024 and 301.83 at 2048. The tested
+512 and 1024 speedups failed the logit gate. In greedy serving on the
+same GGUF, 256 and 512 returned identical token IDs on two short prompts.
+Both requests with a 2,828-token prompt diverged at generated token 4.
+Using `--swa-full` at microbatch 512 with Q8_0 KV also failed the gate
+against the original 256 reference.
+
+### Decode trace
+
+These 32-token HIP traces cover the window from the first quantized
+matrix-vector kernel to the end of the last one. Shares use summed
+GPU kernel time. The traced rates include profiler overhead.
+
+| Model | Quantized matvec time | Share | Copy events | `hipMemcpyWithStream` calls |
+| --- | ---: | ---: | ---: | ---: |
+| Flash Next | 857 ms | 80.7% | 0.45 ms | 0 |
+| MiniMax | 1,825 ms | 87.8% | 0.55 ms | 0 |
+| Gemma 4 | 2,646 ms | 94.8% | 0.79 ms | 0 |
+
+Within quantized matvec time, Q8_0 accounted for 71% on Flash Next,
+Q5_K for 61% on MiniMax, and Q4_K for 82% on Gemma. These are the
+kernel types seen in the trace, including mixed-precision tensors.
+
+On Gemma, the two-way Q4_K K-split trial at microbatch 256 changed
+median tg64 from 11.06 to 11.16 tokens/s over four alternating pairs.
+The median paired gain was 0.89%. Exact greedy tokens matched in three
+of four requests, with a mismatch on the code prompt. The trial failed
+the default-promotion gate.
+
+### Weights-only roofline
+
+At the same power settings, the [streaming read benchmark](gfx1151-roofline.hip)
+reached 242.54 GB/s on the Gemma host and 243.14 GB/s on the other host.
+The payload estimate uses GGUF tensor offsets. It keeps Gemma's tied
+output projection, excludes row-lookup tables, and counts 10 of 512
+routed experts for Flash Next and 4 of 128 for MiniMax. The estimate
+assumes a full read of each active weight tensor per token. It excludes
+KV, activation, and dispatch costs, and does not measure actual DRAM
+transactions.
+
+| Model | Estimated active weights per token | Estimated weights-only ceiling | Baseline tg64 as share |
+| --- | ---: | ---: | ---: |
+| Flash Next | 5.94 GB | 40.9 tokens/s | 64% |
+| MiniMax | 11.19 GB | 21.7 tokens/s | 69% |
+| Gemma 4 | 18.31 GB | 13.2 tokens/s | 85% |
