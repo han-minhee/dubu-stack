@@ -171,6 +171,13 @@ def init(args):
             mismatched = sorted(name for name in quantizable if name not in source_tensors or
                                 list(source_tensors[name][0]) != list(tensors[name][0]))
             require(not mismatched, f"source {source_id} tensors differ from the BF16 reference: {mismatched[:3]}")
+    # Architecture preset (spec "preset"): its groups apply only where they match a quantizable tensor.
+    preset = specs.resolve_preset(spec, fields.get("general.architecture"), quantizable)
+    if preset:
+        own = {group["id"] for group in spec["groups"]}
+        spec = specs.apply_preset(spec, preset)
+        spec["groups"] = [group for group in spec["groups"] if group["id"] in own or
+                          any(re.search(group["pattern"], name) for name in quantizable)]
     groups = taxonomy.classify(tensors, quantizable, spec)
     shapes = taxonomy.shapes_of(tensors)
     fixed_bytes = sum(ggml.tensor_bytes(shape, ggml.name_of(kind))[0] if ggml.name_of(kind) in ggml.TYPES else 0
@@ -275,8 +282,17 @@ def add_candidate(queue, state, groups, phase, assignment=None, *, rules=None, b
                "fidelity": fidelity, "speed": speed, "keep": keep}
     if source != specs.PRIMARY_SOURCE:
         payload["source"] = source
-    return queue.add("candidate", phase, payload, requires=requirements(state, calibration, source),
-                     nodes=state["spec"]["budget"]["nodes_per_trial"], meta={"origin": origin})
+    requires, meta = requirements(state, calibration, source), {"origin": origin}
+    if state["spec"]["budget"].get("split_quantize"):
+        # A CPU node writes the GGUF; the GPU node only scores it.
+        recipe = {key: payload[key] for key in ("rules", "base", "calibration") if key in payload}
+        if "source" in payload:
+            recipe["source"] = payload["source"]
+        prepared = queue.add("quantize", phase, recipe, requires=state["setup"]["imatrix"][pair_key(source, calibration)],
+                             needs="cpu", meta={"origin": origin})
+        requires, meta = [*requires, prepared], {**meta, "quantize": prepared}
+    return queue.add("candidate", phase, payload, requires=requires,
+                     nodes=state["spec"]["budget"]["nodes_per_trial"], meta=meta)
 
 
 def uniform(groups, kind):

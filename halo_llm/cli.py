@@ -98,8 +98,13 @@ def quant_commands(parser):
                       help="reuse a verified importance matrix instead of computing one")
     init.add_argument("--threads", type=bounded(1, 256), default=16)
     init.add_argument("--hash-reference", action="store_true", help="record SHA-256 of every reference shard")
-    work = command(group, "worker", "Claim and run trials from a search store until it is idle.", worker.work)
-    work.add_argument("store", type=Path)
+    work = command(group, "worker", "Claim and run trials from search stores (in priority order) until idle.",
+                   worker.work)
+    work.add_argument("store", type=Path, nargs="+", help="one or more search stores, highest priority first")
+    work.add_argument("--capabilities", default="gpu,cpu",
+                      help="gpu (score, imatrix, speed) and/or cpu (quantize); a CPU-only node passes cpu")
+    work.add_argument("--node-lock", default="/tmp/halo-quant-node.lock",
+                      help="node-local lock file: speed runs hold it exclusively (empty to disable)")
     work.add_argument("--nodes", type=int, choices=(1, 2, 4), default=1, help="node count this worker controls")
     work.add_argument("--gpu-args", default="-ngl 999 -fa on -dev ROCm0",
                       help="device arguments for llama-perplexity and llama-imatrix (add --rpc for pooled workers)")

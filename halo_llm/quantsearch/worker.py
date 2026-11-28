@@ -1,5 +1,6 @@
 """Execute queued trials on one node (or one pooled node group)."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shlex
@@ -90,9 +91,8 @@ def run_reference(runner, store, st, trial):
     return {**receipt, "reference": trial["payload"]["reference"], "kind": ref["kind"]}
 
 
-def run_candidate(runner, store, st, trial):
-    payload = trial["payload"]
-    directory = Path(store) / "trials" / trial["id"]
+def quantize_to(runner, store, st, payload, directory):
+    """Quantize one recipe into ``directory``; returns (first shard, rules file)."""
     directory.mkdir(parents=True, exist_ok=True)
     rules = directory / "rules.types"
     rules.write_text(payload["rules"], encoding="utf-8", newline="\n")
@@ -108,6 +108,37 @@ def run_candidate(runner, store, st, trial):
         output = first = directory / "model.gguf"
     command += [model_in, output, payload["base"].upper(), str(st.get("threads", os.cpu_count() or 8))]
     runner.execute(command, directory / "quantize.log")
+    return first, rules
+
+
+def quantized_path(store, tid):
+    return Path(store) / "artifacts" / "gguf" / tid
+
+
+def run_quantize(runner, store, st, trial):
+    """CPU-only step: write a candidate GGUF to the store for a GPU node to score."""
+    directory = quantized_path(store, trial["id"])
+    first, rules = quantize_to(runner, store, st, trial["payload"], directory)
+    return {"schema": 1, "model": str(first), "bytes": evaluate.model_bytes(first),
+            "rules_sha256": identity(rules)["sha256"]}
+
+
+def run_candidate(runner, store, st, trial):
+    payload = trial["payload"]
+    directory = Path(store) / "trials" / trial["id"]
+    directory.mkdir(parents=True, exist_ok=True)
+    prepared = trial.get("meta", {}).get("quantize")
+    first = None
+    if prepared:
+        candidate = quantized_path(store, prepared)
+        found = sorted(candidate.glob("model*.gguf"))
+        if found and all(path.is_file() for path in shards(found[0])):
+            first = found[0]
+            rules = candidate / "rules.types"
+    if first is None:
+        # Quantize here when no CPU node prepared the file (or it was already scored and removed).
+        first, rules = quantize_to(runner, store, st, payload, directory)
+    rules_sha256 = identity(rules)["sha256"]
     try:
         receipt = evaluate_trial(runner, store, st, trial, first, trial["id"])
     finally:
@@ -117,10 +148,13 @@ def run_candidate(runner, store, st, trial):
     return {**receipt, "assignment": payload.get("assignment"), "base": payload["base"],
             "calibration": payload["calibration"], "source": payload.get("source", "bf16"),
             "origin": trial.get("meta", {}).get("origin"),
-            "fidelity": payload["fidelity"], "rules_sha256": identity(rules)["sha256"]}
+            "fidelity": payload["fidelity"], "rules_sha256": rules_sha256}
 
 
-HANDLERS = {"kld-base": run_kld_base, "imatrix": run_imatrix, "reference": run_reference, "candidate": run_candidate}
+HANDLERS = {"kld-base": run_kld_base, "imatrix": run_imatrix, "reference": run_reference, "candidate": run_candidate,
+            "quantize": run_quantize}
+# Native tools each capability uses; a CPU-only node needs only the quantizer.
+CAPABILITY_TOOLS = {"cpu": ("llama-quantize.bin",), "gpu": evaluate.TOOLS}
 
 
 def heartbeat(queue, tid, owner, stop):
@@ -128,27 +162,73 @@ def heartbeat(queue, tid, owner, stop):
         queue.touch(tid, owner)
 
 
+@contextmanager
+def node_lock(path, exclusive):
+    """Speed measurements hold the node exclusively; other trials share it."""
+    if path is None:
+        yield
+        return
+    import fcntl
+    with open(path, "a+b") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def parse_capabilities(value):
+    capabilities = tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
+    require(capabilities and set(capabilities) <= set(CAPABILITY_TOOLS),
+            f"capabilities must be drawn from {', '.join(CAPABILITY_TOOLS)}")
+    return capabilities
+
+
+def check_tools(st, capabilities):
+    names = sorted({name for capability in capabilities for name in CAPABILITY_TOOLS[capability]})
+    observed = evaluate.tool_identity(names)
+    require(all(st["tools"].get(name) == digest for name, digest in observed.items()),
+            "this node's native tools differ from the search's pinned tools")
+
+
+def claim_next(stores, nodes, owner, capabilities):
+    """Claim from stores in priority order (the order given on the command line)."""
+    for store, queue, st in stores:
+        trial = queue.claim(nodes=nodes, owner=owner, capabilities=capabilities)
+        if trial is not None:
+            return store, queue, st, trial
+    return None
+
+
 def work(args):
     require(sys.platform == "linux", "trials run on Linux nodes with the pinned ROCm tools")
-    store = args.store.resolve(strict=True)
-    queue = Queue(store)
+    capabilities = parse_capabilities(getattr(args, "capabilities", "gpu,cpu"))
+    store_args = args.store if isinstance(args.store, list) else [args.store]
+    stores = []
+    for path in store_args:
+        store = path.resolve(strict=True)
+        st = state(store)
+        check_tools(st, capabilities)
+        stores.append((store, Queue(store), st))
     runner = evaluate.Runner(gpu_args=shlex.split(args.gpu_args), timeout=args.timeout)
     owner = f"{socket.gethostname()}:{os.getpid()}"
-    st = state(store)
-    require(evaluate.tool_identity() == st["tools"], "this node's native tools differ from the search's pinned tools")
+    lock = getattr(args, "node_lock", None)
     completed, idle_since = [], time.monotonic()
     while True:
-        trial = queue.claim(nodes=args.nodes, owner=owner)
-        if trial is None:
+        claimed = claim_next(stores, args.nodes, owner, capabilities)
+        if claimed is None:
             if args.once or time.monotonic() - idle_since > args.idle_exit:
                 return {"owner": owner, "completed": completed}
             time.sleep(30)
             continue
+        store, queue, st, trial = claimed
         stop = threading.Event()
         beat = threading.Thread(target=heartbeat, args=(queue, trial["id"], owner, stop), daemon=True)
         beat.start()
         try:
-            receipt = HANDLERS[trial["kind"]](runner, store, st, trial)
+            exclusive = trial.get("needs", "gpu") == "gpu" and bool(trial["payload"].get("speed"))
+            with node_lock(lock, exclusive):
+                receipt = HANDLERS[trial["kind"]](runner, store, st, trial)
             queue.finish(trial, {**receipt, "trial": trial["id"], "owner": owner})
             completed.append(trial["id"])
         except (OSError, ValueError, KeyError) as error:
