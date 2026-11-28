@@ -170,7 +170,8 @@ mod appliance {
                 } else {
                     &[]
                 };
-            write_preset(&mut presets, &staged.first, model, model_peers, &budgets)?;
+            let runtime_model = staged.runtime_model(run, model)?;
+            write_preset(&mut presets, &runtime_model, model, model_peers, &budgets)?;
             routes.insert(model.id.clone(), model.kind);
         }
         let preset = run.join("llama-models.ini");

@@ -4,7 +4,8 @@ set -euo pipefail
 image=${1:?Pass the image tag or digest to test}
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 restricted=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges=true
-    --tmpfs "/run/halo:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700")
+    --tmpfs "/run/halo:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700"
+    --tmpfs "/tmp:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700")
 
 docker run "${restricted[@]}" --entrypoint /opt/halo/bin/llama-server.bin "$image" --version
 docker run "${restricted[@]}" --entrypoint /opt/halo/bin/ggml-rpc-server.bin "$image" --help

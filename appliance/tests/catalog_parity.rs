@@ -132,6 +132,15 @@ fn offline_staging_resumes_and_reuses_sha_keyed_blobs() -> Result<()> {
     let staged = stage(&manifest, dir.path(), &hub, true, VerifyMode::Buffered)?;
     assert!(!partial.exists());
     assert_eq!(staged[0].kv_bytes, fixture.bytes);
+    let runtime = dir.path().join("run");
+    let alias = staged[0].runtime_model(&runtime, &manifest.models[0])?;
+    assert_eq!(alias, runtime.join("models/chat/test-llama/test.gguf"));
+    assert_eq!(alias.canonicalize()?, staged[0].first);
+    assert_eq!(
+        staged[0].runtime_model(&runtime, &manifest.models[0])?,
+        alias
+    );
+
     assert_eq!(std::fs::read(&staged[0].first)?, bytes);
     assert_eq!(
         stage(&manifest, dir.path(), &hub, true, VerifyMode::Buffered)?[0].first,
