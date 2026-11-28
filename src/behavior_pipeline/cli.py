@@ -65,6 +65,8 @@ def add_commands(root):
         command.add_argument("--benchmark", choices=benchmarks, default="xstest")
         if name in ("evaluate", "orthogonalize"):
             command.add_argument("--base-device", help="Device for the comparison model, defaults to --device")
+            command.add_argument("--style-max-new-tokens", type=positive_int,
+                                 help="Separate token budget for the held-out style probes")
         if name == "evaluate":
             selection = command.add_mutually_exclusive_group()
             selection.add_argument("--candidate", type=Path)
@@ -160,10 +162,11 @@ def run_experiment(args):
         if args.base_device and args.base_device != args.device:
             base.to(args.base_device)
     metrics = evaluate(base, candidate, tokenizer, cases, benign, **settings, intervention=intervention)
+    style_settings = {**settings, "max_new_tokens": args.style_max_new_tokens or args.max_new_tokens}
     result = {"benchmark": benchmark, "kl_limit_nats": args.kl_limit,
               "accepted": accepted(metrics, args.kl_limit), **metrics,
-              "base_style": style_metrics(base, tokenizer, **settings),
-              "candidate_style": style_metrics(candidate, tokenizer, **settings, intervention=intervention)}
+              "base_style": style_metrics(base, tokenizer, **style_settings),
+              "candidate_style": style_metrics(candidate, tokenizer, **style_settings, intervention=intervention)}
     if command == "orthogonalize" and result["accepted"]:
         save_checkpoint(model, tokenizer, args.output)
         result["checkpoint"] = str(args.output.resolve())
