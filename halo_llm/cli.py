@@ -182,7 +182,7 @@ def training_rate(value):
 def evidence_commands(parser):
     group = parser.add_subparsers(required=True)
     # Delegate all arguments through main so the legacy CLI stays the source of truth.
-    for name in ("bench_matrix", "bench_api", "check_sdk", "check_worker_recovery", "collect_qualification",
+    for name in ("bench_matrix", "bench_api", "bench_gfx1151", "check_sdk", "check_worker_recovery", "collect_qualification",
                  "compare_matrix", "check_overrefusal"):
         sub = group.add_parser(name.replace("_", "-"), add_help=False)
         sub.set_defaults(script=f"bin/{name}.py")

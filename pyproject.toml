@@ -42,6 +42,7 @@ include-package-data = false
     "benchmarks/quality-gate.py",
     "bin/calibrate.sh",
     "bin/bench_api.py",
+    "bin/bench_gfx1151.py",
     "bin/bench_matrix.py",
     "bin/check_overrefusal.py",
     "bin/check_sdk.py",
