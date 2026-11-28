@@ -2,6 +2,7 @@
 """Evaluate the approved quantization gates from retained quality artifacts."""
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -11,10 +12,13 @@ def perplexity(directory, language):
     matches = []
     for path in directory.glob('*' + language + '*'):
         if path.is_file():
-            matches.extend(re.findall(r'Final estimate: PPL = ([0-9.]+)', path.read_text(errors='replace')))
+            matches.extend(re.findall(r'Final estimate: PPL = (\S+)', path.read_text(errors='replace')))
     if len(matches) != 1:
         raise ValueError(f'Expected one final {language} perplexity in {directory}, found {len(matches)}')
-    return float(matches[0])
+    value = float(matches[0])
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f'Invalid {language} perplexity in {directory}')
+    return value
 
 
 def ppl_provenance(directory, language, allow_kv_change=False):
@@ -40,7 +44,9 @@ def ppl_provenance(directory, language, allow_kv_change=False):
 
 def coding(path):
     data = json.loads(path.read_text())
-    tasks = {row['task_id']: bool(row['passed']) for row in data['rows']}
+    if any(type(row.get('passed')) is not bool for row in data['rows']):
+        raise ValueError('HumanEval scores must be booleans')
+    tasks = {row['task_id']: row['passed'] for row in data['rows']}
     if len(tasks) != 164 or len(data['rows']) != 164:
         raise ValueError('HumanEval must contain all 164 unique tasks')
     metadata = {key: data[key] for key in ('tasks_sha256', 'evaluator_image', 'harness_sha256')}
@@ -59,7 +65,7 @@ def canaries(path):
             continue
         for i, row in enumerate(batch['requests']):
             key = (json.dumps(batch['workload'], sort_keys=True), batch['repeat'], i)
-            if key in checks or 'correct' not in row:
+            if key in checks or type(row.get('correct')) is not bool:
                 raise ValueError('Duplicate or unscored canary')
             passed = row['correct']
             if batch['workload']['prompt'] == 'json':

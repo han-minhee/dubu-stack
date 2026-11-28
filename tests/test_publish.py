@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -254,10 +255,12 @@ class PublishTests(unittest.TestCase):
         inspect = halo_publish.inspect_model
         raw = self.artifact.read_bytes()
         modified = raw[:-1] + bytes([raw[-1] ^ 1])
+        original = self.artifact.stat()
 
         def inspect_and_change(*args, **kwargs):
             result = inspect(*args, **kwargs)
             self.artifact.write_bytes(modified)
+            os.utime(self.artifact, ns=(original.st_atime_ns, original.st_mtime_ns - 2_000_000_000))
             return result
 
         with patch.object(halo_publish, "inspect_model", side_effect=inspect_and_change):

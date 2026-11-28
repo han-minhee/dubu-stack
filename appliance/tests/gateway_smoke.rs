@@ -1,0 +1,418 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use halo_appliance::backend::Backend;
+use halo_appliance::catalog::Kind;
+use halo_appliance::gateway::router;
+use reqwest::Client;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+const KEY: &str = "A0123456789_ABCDEF0123456789_bearer";
+const NATIVE: &str = "gemma-4-31b";
+const ALTERNATE: &str = "alternate";
+const BROKEN: &str = "broken";
+const EMBEDDING: &str = "qwen3-embedding-0.6b";
+const ROUTES: [&str; 4] = [
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/completions",
+    "/v1/messages",
+];
+
+struct FakeBackend {
+    loaded: Mutex<Option<String>>,
+    embeddings: bool,
+    release: Arc<Semaphore>,
+}
+
+struct Servers {
+    router: std::net::SocketAddr,
+    upstream: Arc<FakeBackend>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn upstream(State(state): State<Arc<FakeBackend>>, request: Request<Body>) -> Response {
+    assert!(
+        !request.headers().contains_key("authorization")
+            && !request.headers().contains_key("x-api-key")
+    );
+    let (parts, body) = request.into_parts();
+    match parts.uri.path() {
+        "/models" => {
+            let loaded = state.loaded.lock().expect("fixture lock");
+            let inventory = [NATIVE, ALTERNATE, BROKEN]
+                .into_iter()
+                .chain(state.embeddings.then_some(EMBEDDING))
+                .map(|name| {
+                    let value = if loaded.as_deref() == Some(name) || name == EMBEDDING {
+                        "loaded"
+                    } else {
+                        "unloaded"
+                    };
+                    json!({"id":name, "status":{"value":value}})
+                })
+                .collect::<Vec<_>>();
+            return Json(json!({"data":inventory})).into_response();
+        }
+        "/v1/embeddings" => return Json(json!({"data":[{"embedding":[0.6,0.8]}]})).into_response(),
+        _ => {}
+    }
+    let body = axum::body::to_bytes(body, 4096)
+        .await
+        .expect("fixture body");
+    let body = serde_json::from_slice::<Value>(&body).expect("fixture JSON");
+    let name = body["model"].as_str().unwrap_or_default();
+    match parts.uri.path() {
+        "/models/load" if name == BROKEN => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({}))).into_response();
+        }
+        "/models/load" => *state.loaded.lock().expect("fixture lock") = Some(name.to_owned()),
+        "/models/unload" => *state.loaded.lock().expect("fixture lock") = None,
+        _ => {
+            let model = body["model"].as_str().expect("forwarded model");
+            assert_eq!(
+                state.loaded.lock().expect("fixture lock").as_deref(),
+                Some(model)
+            );
+            let release = state.release.clone();
+            let first = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(
+                format!("data: {model}\n\n"),
+            ))]);
+            let second = futures_util::stream::once(async move {
+                if body["break_stream"] == true {
+                    // Yield once so the first frame is sent before the deliberate failure.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    return Err(std::io::Error::other("fixture interrupted"));
+                }
+                release
+                    .acquire()
+                    .await
+                    .expect("open fixture semaphore")
+                    .forget();
+                Ok(Bytes::from_static(b"data: done\n\n"))
+            });
+            use futures_util::StreamExt;
+            return (
+                [
+                    ("content-type", "text/event-stream"),
+                    ("server", "private-upstream"),
+                ],
+                Body::from_stream(first.chain(second)),
+            )
+                .into_response();
+        }
+    }
+    Json(json!({"success":true})).into_response()
+}
+
+async fn start(embeddings: bool) -> Result<Servers> {
+    let fake = Arc::new(FakeBackend {
+        loaded: Mutex::new(Some(NATIVE.to_owned())),
+        embeddings,
+        release: Arc::new(Semaphore::new(0)),
+    });
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend = Backend::new(format!("http://{}", upstream_listener.local_addr()?))?;
+    let mut models = [NATIVE, ALTERNATE, BROKEN]
+        .into_iter()
+        .map(|id| (id.to_owned(), Kind::Generation))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if embeddings {
+        models.insert(EMBEDDING.to_owned(), Kind::Embedding);
+    }
+    let app = router(models, NATIVE.to_owned(), KEY, backend)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let router = listener.local_addr()?;
+    let upstream = Router::new().fallback(upstream).with_state(fake.clone());
+    Ok(Servers {
+        router,
+        upstream: fake,
+        tasks: vec![
+            tokio::spawn(async move {
+                axum::serve(upstream_listener, upstream)
+                    .await
+                    .expect("serve mock");
+            }),
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve router");
+            }),
+        ],
+    })
+}
+
+fn client() -> reqwest::ClientBuilder {
+    Client::builder()
+        .no_proxy()
+        .http1_only()
+        .timeout(Duration::from_secs(4))
+        .pool_max_idle_per_host(0)
+}
+
+async fn post(
+    client: &Client,
+    origin: &str,
+    route: &str,
+    data: Value,
+) -> Result<reqwest::Response> {
+    Ok(client
+        .post(format!("{origin}{route}"))
+        .bearer_auth(KEY)
+        .header("x-api-key", "must-not-forward")
+        .json(&data)
+        .send()
+        .await?)
+}
+
+async fn retry(client: &Client, origin: &str, request: Value) -> Result<reqwest::Response> {
+    for _ in 0..100 {
+        let response = post(client, origin, ROUTES[0], request.clone()).await?;
+        if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(response);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("model did not activate")
+}
+
+async fn first_frame(response: &mut reqwest::Response, expected: &str) -> Result<()> {
+    ensure!(
+        response.status() == StatusCode::OK,
+        "expected SSE, got {}",
+        response.status()
+    );
+    let expected = format!("data: {expected}\n\n");
+    let mut body = Vec::new();
+    while body.len() < expected.len() {
+        let chunk = response.chunk().await?.context("missing first SSE event")?;
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, expected.as_bytes());
+    Ok(())
+}
+
+async fn exercise(
+    client: &Client,
+    origin: &str,
+    servers: &Servers,
+    embeddings: bool,
+) -> Result<()> {
+    for path in [
+        "/v1/pull",
+        "/v1/models/extra",
+        "/v1/%6dodels",
+        "/v1/health",
+        "/metrics",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{origin}{path}"))
+                .bearer_auth(KEY)
+                .send()
+                .await?
+                .status(),
+            404
+        );
+    }
+    let list = format!("{origin}/v1/models");
+    assert_eq!(
+        client
+            .get(&list)
+            .bearer_auth(KEY.to_lowercase())
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    let models = client
+        .get(&list)
+        .bearer_auth(KEY)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        models["data"].as_array().context("model list")?.len(),
+        if embeddings { 4 } else { 3 }
+    );
+    let messages = client
+        .post(format!("{origin}/v1/messages"))
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(messages.status(), 401);
+    assert_eq!(
+        messages.json::<Value>().await?["error"]["type"],
+        "authentication_error"
+    );
+    assert_eq!(
+        post(
+            client,
+            origin,
+            "/v1/embeddings?hint=1",
+            json!({"model":EMBEDDING})
+        )
+        .await?
+        .status(),
+        if embeddings {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        }
+    );
+    let duplicate = client
+        .post(format!("{origin}{}", ROUTES[0]))
+        .bearer_auth(KEY)
+        .body(r#"{"options":[{"same":1,"same":2}]}"#)
+        .send()
+        .await?;
+    assert_eq!(duplicate.status(), 400);
+    let large = client
+        .post(format!("{origin}{}", ROUTES[0]))
+        .bearer_auth(KEY)
+        .header("content-length", 8 * 1024 * 1024 + 1)
+        .body(reqwest::Body::wrap_stream(futures_util::stream::pending::<
+            std::io::Result<Bytes>,
+        >()))
+        .send()
+        .await?;
+    assert_eq!(
+        large.status(),
+        413,
+        "large body should be rejected from its headers"
+    );
+
+    for path in ROUTES {
+        let mut response = post(client, origin, path, json!({"stream":true})).await?;
+        assert!(!response.headers().contains_key("server"));
+        first_frame(&mut response, NATIVE).await?;
+        servers.upstream.release.add_permits(1);
+        assert_eq!(response.bytes().await?, "data: done\n\n");
+    }
+
+    let mut interruption = post(client, origin, ROUTES[0], json!({"break_stream":true})).await?;
+    first_frame(&mut interruption, NATIVE).await?;
+    assert!(interruption.chunk().await.is_err());
+    let mut active = post(client, origin, ROUTES[0], json!({})).await?;
+    first_frame(&mut active, NATIVE).await?;
+    let switch = post(client, origin, ROUTES[1], json!({"model":ALTERNATE})).await?;
+    assert_eq!(switch.status(), 503);
+    assert!(switch.headers().contains_key("retry-after"));
+    assert_eq!(
+        servers
+            .upstream
+            .loaded
+            .lock()
+            .expect("fixture lock")
+            .as_deref(),
+        Some(NATIVE)
+    );
+    drop(active);
+
+    let mut response = retry(client, origin, json!({"model":ALTERNATE})).await?;
+    first_frame(&mut response, ALTERNATE).await?;
+    servers.upstream.release.add_permits(1);
+    assert_eq!(response.bytes().await?, "data: done\n\n");
+    assert_eq!(
+        post(client, origin, ROUTES[0], json!({"model":BROKEN}))
+            .await?
+            .status(),
+        503
+    );
+    let mut restored = retry(client, origin, json!({"model":ALTERNATE})).await?;
+    first_frame(&mut restored, ALTERNATE).await?;
+    servers.upstream.release.add_permits(1);
+    assert_eq!(restored.bytes().await?, "data: done\n\n");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn router_http_contract() -> Result<()> {
+    let servers = start(true).await?;
+    exercise(
+        &client().build()?,
+        &format!("http://{}", servers.router),
+        &servers,
+        true,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run with the packaged Pingap binary and TLS fixture"]
+async fn packaged_pingap_contract() -> Result<()> {
+    use std::path::Path;
+
+    use halo_appliance::gateway::pingap_config;
+
+    let bin = std::env::var("HALO_SMOKE_PINGAP").context("set HALO_SMOKE_PINGAP")?;
+    let cert = Path::new("/fixture/tls/tls.crt");
+    let key = Path::new("/fixture/tls/tls.key");
+    for tls in [false, true] {
+        for embeddings in [false, true] {
+            let servers = start(embeddings).await?;
+            let allocation = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let public = allocation.local_addr()?;
+            drop(allocation);
+            let scratch = tempfile::tempdir_in("/run/halo")?;
+            let config = scratch.path().join("pingap.toml");
+            std::fs::write(
+                &config,
+                pingap_config(
+                    &public.to_string(),
+                    &servers.router.to_string(),
+                    tls.then_some((cert, key)),
+                )?,
+            )?;
+            let mut process = tokio::process::Command::new(&bin)
+                .env("PINGAP_DISABLE_ACME", "1")
+                .arg("-c")
+                .arg(config)
+                .kill_on_drop(true)
+                .spawn()?;
+            let client = if tls {
+                client()
+                    .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(cert)?)?)
+                    .build()?
+            } else {
+                client().build()?
+            };
+            let origin = format!("{}://{public}", if tls { "https" } else { "http" });
+            let mut ready = false;
+            for _ in 0..75 {
+                if client
+                    .get(format!("{origin}/v1/models"))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status() == 401)
+                {
+                    ready = true;
+                    break;
+                }
+                ensure!(process.try_wait()?.is_none(), "packaged Pingap stopped");
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            ensure!(ready, "packaged Pingap never listened");
+            exercise(&client, &origin, &servers, embeddings).await?;
+            process.kill().await?;
+        }
+    }
+    Ok(())
+}

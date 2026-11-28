@@ -37,9 +37,9 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 "halo_llm._assets" = [
-    "appliance/catalog.py",
+    "catalog/gguf.py",
     "benchmarks/overrefusal-v1.json",
-    "benchmarks/strix-history/scripts/quality-gate.py",
+    "benchmarks/quality-gate.py",
     "bin/calibrate.sh",
     "bin/bench_api.py",
     "bin/bench_matrix.py",

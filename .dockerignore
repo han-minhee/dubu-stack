@@ -1,9 +1,8 @@
 .git
 benchmarks/**
 !benchmarks/overrefusal-v1.json
-!benchmarks/strix-history/
-!benchmarks/strix-history/scripts/
-!benchmarks/strix-history/scripts/quality-gate.py
+!benchmarks/quality-gate.py
+appliance/target
 tests
 docs
 receipts

@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
 from pathlib import Path
+from runpy import run_path
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -87,6 +88,34 @@ class OverrefusalTest(unittest.TestCase):
     def result(self, expected):
         self.assertEqual(gate.compare(self.args), expected)
         return gate.load_json(self.args.output)
+
+    def test_quality_gate_rejects_truthy_non_boolean_scores(self):
+        self.write_quality(self.args.candidate_quality, {})
+        quality = run_path(str(gate.QUALITY_GATE))
+        coding = self.args.candidate_quality / "humaneval.json"
+        record = gate.load_json(coding)
+        record["rows"][0]["passed"] = "false"
+        self.put(coding, record)
+        with self.assertRaisesRegex(ValueError, "scores must be booleans"):
+            quality["coding"](coding)
+        canaries = self.args.candidate_quality / "canaries.json"
+        record = gate.load_json(canaries)
+        record["rows"][1]["requests"][0]["correct"] = "false"
+        self.put(canaries, record)
+        with self.assertRaisesRegex(ValueError, "unscored canary"):
+            quality["canaries"](canaries)
+
+    def test_quality_gate_requires_positive_finite_perplexity(self):
+        self.write_quality(self.args.candidate_quality, {})
+        quality = run_path(str(gate.QUALITY_GATE))
+        directory = self.args.candidate_quality / "ppl"
+        report = directory / "en.log"
+        for value in ("0", "-1", "nan", "inf", "1e999"):
+            report.write_text(f"Final estimate: PPL = {value}")
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "Invalid en perplexity"):
+                quality["perplexity"](directory, "en")
+        report.write_text("Final estimate: PPL = 5e1")
+        self.assertEqual(quality["perplexity"](directory, "en"), 50.0)
 
     def test_improvement_requires_a_recovered_answer_and_capability_parity(self):
         self.campaign()

@@ -15,8 +15,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "appliance"))
-from catalog import (  # noqa: E402
+from gguf import (  # noqa: E402
     BLOCKS, GGUF, GIB, LAZY_ARCHITECTURES, LAZY_TABLE, MODEL_ID,
     aligned, digest_file, generation_split_gib, inspect_model, kv_bytes, require, resident_model_bytes, row_size, validate,
 )
