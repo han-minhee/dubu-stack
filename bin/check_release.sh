@@ -15,8 +15,11 @@ cd "$root"
 [[ $(crane digest "$runtime") = "${runtime##*@}" && $(crane digest "$tools") = "${tools##*@}" ]]
 
 {
+    cargo +1.100.0 fmt --manifest-path appliance/Cargo.toml --check
+    cargo +1.100.0 clippy --locked --manifest-path appliance/Cargo.toml --all-targets -- -D warnings
+    cargo +1.100.0 test --locked --manifest-path appliance/Cargo.toml
     python3 -m unittest discover -s tests -p 'test_*.py' -v
-    shellcheck bin/*.sh appliance/*.sh tests/*.sh
+    shellcheck -x bin/*.sh appliance/*.sh tests/*.sh
     actionlint
     HALO_IMAGE=halo-llm:check KFD_GID=109 docker compose --profile head --profile worker config --quiet
     HALO_IMAGE=halo-llm:check KFD_GID=109 RENDER_GID=110 USB4_SOCKET_DIR=/tmp/halo-check \
@@ -30,6 +33,7 @@ cd "$root"
     docker pull "$tools"
     bash tests/image_smoke.sh "$runtime"
     docker run --rm --network none "$tools" model plan gemma-4-31b --tier 1
+    docker run --rm --network none --entrypoint behavior-pipeline "$tools" --help
     docker run --rm --network none --entrypoint /opt/halo/venv/bin/python "$tools" \
         /opt/llama.cpp/convert_hf_to_gguf.py --help
     for tool in llama-imatrix llama-quantize; do

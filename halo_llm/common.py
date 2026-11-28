@@ -14,9 +14,9 @@ IN_WHEEL = WHEEL_ASSETS.is_dir()
 ASSETS = WHEEL_ASSETS if IN_WHEEL else Path(__file__).resolve().parent.parent
 
 if IN_WHEEL:
-    from ._assets.appliance.catalog import digest_file, require
+    from ._assets.catalog.gguf import digest_file, require
 else:
-    from appliance.catalog import digest_file, require
+    from catalog.gguf import digest_file, require
 
 
 def read_json(path):

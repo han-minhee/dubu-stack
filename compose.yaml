@@ -43,7 +43,6 @@ services:
       HALO_OFFLINE: ${HALO_OFFLINE:-0}
       HALO_CACHE_VERIFY_MODE: ${HALO_CACHE_VERIFY_MODE:-buffered}
       HALO_TLS: ${HALO_TLS:-1}
-      LEMONADE_CI_MODE: ${LEMONADE_CI_MODE:-0}
       HALO_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     ports:

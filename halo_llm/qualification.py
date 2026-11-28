@@ -12,11 +12,11 @@ from .common import ASSETS, IN_WHEEL, identity, read_json, require, run_script
 from .images import COMMIT, SHA, inspect_archive, version
 
 if IN_WHEEL:
-    from ._assets.appliance.catalog import GIB, resident_model_bytes, validate
+    from ._assets.catalog.gguf import GIB, resident_model_bytes, validate
     from ._assets.bin.collect_qualification import ping, usb4_links, vmstat
     from ._assets.bin.verify_release import verify_sdk
 else:
-    from appliance.catalog import GIB, resident_model_bytes, validate
+    from catalog.gguf import GIB, resident_model_bytes, validate
     from bin.collect_qualification import ping, usb4_links, vmstat
     from bin.verify_release import verify_sdk
 
@@ -319,7 +319,7 @@ def qualify_cell(root, evidence, cell, pins, catalog, load):
     require(comparison["baseline"] == recipe["baseline"] and
             comparison["candidate_weight_sha256"] == [item["sha256"] for item in profile["files"]],
             "quality and performance comparison is not bound to the candidate and pinned control")
-    quality_report = run_script("benchmarks/strix-history/scripts/quality-gate.py",
+    quality_report = run_script("benchmarks/quality-gate.py",
                                 "--baseline", file_at(root, quality["baseline"]),
                                 "--candidate", file_at(root, quality["candidate"]), capture=True)
     require(json.loads(quality_report.stdout)["passed"] is True, "held-out quality gate did not pass")

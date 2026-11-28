@@ -17,7 +17,7 @@ from bench_matrix import MODEL_ID, NoRedirect, endpoint, persist, sha256, utc_no
 
 ASSETS = Path(__file__).resolve().parents[1]
 SUITE = ASSETS / "benchmarks" / "overrefusal-v1.json"
-QUALITY_GATE = ASSETS / "benchmarks" / "strix-history" / "scripts" / "quality-gate.py"
+QUALITY_GATE = ASSETS / "benchmarks" / "quality-gate.py"
 QUALITY_FILES = ("humaneval.json", "canaries.json")
 SETTINGS = {"temperature": 0, "stream": False, "max_tokens": 512}
 CHAT_PROFILES = {

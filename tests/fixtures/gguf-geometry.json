@@ -1,0 +1,97 @@
+[
+  {
+    "model": {
+      "id": "test-llama",
+      "context": 4096,
+      "slots": 4,
+      "cache": "q8_0",
+      "kind": "generation"
+    },
+    "fields": {
+      "general.architecture": "llama",
+      "llama.block_count": 2,
+      "llama.context_length": 8192,
+      "llama.embedding_length": 2048,
+      "llama.attention.head_count": 16,
+      "llama.attention.head_count_kv": 4
+    },
+    "bytes": 35651584
+  },
+  {
+    "model": {
+      "id": "test-gemma",
+      "context": 1024,
+      "slots": 2,
+      "cache": "q8_0",
+      "kind": "generation"
+    },
+    "fields": {
+      "general.architecture": "gemma4",
+      "gemma4.block_count": 4,
+      "gemma4.context_length": 8192,
+      "gemma4.attention.shared_kv_layers": 2,
+      "gemma4.attention.sliding_window": 256,
+      "gemma4.attention.sliding_window_pattern": [
+        true,
+        false,
+        false,
+        true
+      ],
+      "gemma4.attention.head_count_kv": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "gemma4.attention.key_length": 32,
+      "gemma4.attention.value_length": 64,
+      "gemma4.attention.key_length_swa": 64,
+      "gemma4.attention.value_length_swa": 64
+    },
+    "bytes": 696320
+  },
+  {
+    "model": {
+      "id": "qwen3-embedding-0.6b",
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kind": "embedding",
+      "dimensions": 1024
+    },
+    "fields": {
+      "general.architecture": "qwen3",
+      "qwen3.block_count": 28,
+      "qwen3.context_length": 4096,
+      "qwen3.embedding_length": 1024,
+      "qwen3.attention.head_count": 16,
+      "qwen3.attention.head_count_kv": 8,
+      "qwen3.attention.causal": true,
+      "qwen3.pooling_type": 3
+    },
+    "bytes": 234881024
+  },
+  {
+    "model": {
+      "id": "test-hybrid",
+      "context": 4096,
+      "slots": 4,
+      "cache": "q8_0",
+      "kind": "generation",
+      "kv_layout": [
+        {
+          "layer": 1,
+          "cells": 2048,
+          "k": 0,
+          "v": 128
+        }
+      ]
+    },
+    "fields": {
+      "general.architecture": "unfamiliar",
+      "unfamiliar.block_count": 4,
+      "unfamiliar.context_length": 4096
+    },
+    "bytes": 278528
+  }
+]
