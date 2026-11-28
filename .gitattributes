@@ -18,3 +18,6 @@ Dockerfile text eol=lf
 .dockerignore text eol=lf
 .gitignore text eol=lf
 .public-ready.allow text eol=lf
+*.rs text eol=lf
+Cargo.lock text eol=lf
+appliance/llama-rpc.patch whitespace=-blank-at-eol

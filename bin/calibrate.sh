@@ -109,7 +109,9 @@ for setting in HALO_CALIBRATION_CTX_SIZE:--ctx-size HALO_CALIBRATION_BATCH_SIZE:
     parameter=${setting%%:*}
     value=${!parameter:-}
     [[ -n $value ]] || continue
-    [[ $value =~ ^[1-9][0-9]{0,9}$ ]] && (( value <= 2147483647 )) || fail "invalid $parameter"
+    if ! [[ $value =~ ^[1-9][0-9]{0,9}$ ]] || (( value > 2147483647 )); then
+        fail "invalid $parameter"
+    fi
     matrix_flags+=("${setting#*:}" "$value")
 done
 case ${HALO_CALIBRATION_FIT:-} in

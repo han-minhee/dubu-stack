@@ -27,9 +27,13 @@ jobs:
           persist-credentials: false
       - name: Validate source and examples
         run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          cargo +1.100.0 fmt --manifest-path appliance/Cargo.toml --check
+          cargo +1.100.0 clippy --locked --manifest-path appliance/Cargo.toml --all-targets -- -D warnings
+          cargo +1.100.0 test --locked --manifest-path appliance/Cargo.toml
           python3 -m unittest discover -s tests -p 'test_*.py' -v
           python3 -m compileall -q appliance bin catalog halo_llm src tests
-          shellcheck bin/*.sh appliance/*.sh tests/*.sh
+          shellcheck -x bin/*.sh appliance/*.sh tests/*.sh
           HALO_IMAGE=halo-llm:check KFD_GID=109 docker compose --profile head --profile worker config --quiet
           HALO_IMAGE=halo-llm:check KFD_GID=109 RENDER_GID=110 USB4_SOCKET_DIR=/tmp/halo-example HALO_USB4_SELINUX_LEVEL=s0:c100,c200 docker compose \
             -f compose.yaml -f compose.usb4.yaml -f compose.gpu-groups.yaml -f compose.usb4.selinux.yaml \
@@ -56,8 +60,10 @@ jobs:
             --label io.halo-llm.image.target=tools --tag halo-llm-tools:check .
       - name: Run linked binaries and gateway under the restricted identity
         run: |
+          rustup toolchain install 1.100.0 --profile minimal
           bash tests/image_smoke.sh halo-llm:check
           docker run --rm --network none halo-llm-tools:check model plan gemma-4-31b --tier 1
+          docker run --rm --network none --entrypoint behavior-pipeline halo-llm-tools:check --help
           docker run --rm --network none --entrypoint sh halo-llm:check -ec \
             'for tool in llama-bench llama-imatrix llama-quantize; do test ! -e "/opt/halo/bin/$tool.bin"; done'
 
@@ -118,6 +124,7 @@ jobs:
         run: |
           image="ghcr.io/han-minhee/halo-llm@$DIGEST"
           docker pull "$image"
+          rustup toolchain install 1.100.0 --profile minimal
           bash tests/image_smoke.sh "$image"
           docker buildx imagetools inspect "$image" --format '{{json .Provenance}}' |
             jq -e '.SLSA | type == "object" and length > 0' >/dev/null

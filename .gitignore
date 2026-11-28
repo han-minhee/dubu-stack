@@ -13,3 +13,5 @@ receipts/
 *.egg-info/
 dist/
 .venv/
+
+/appliance/target/

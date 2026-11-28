@@ -1,8 +1,4 @@
 # Reviewed exceptions for public-ready.
-# The worker preflight admits the RFC 1918 private IPv4 ranges.
-appliance/entrypoint.py 192[.]168[.]0[.]0/16
 # The multilingual benchmark and calibration generator include Korean prompts.
 bin/bench_matrix.py [^\t -~]
 catalog/generate_calibration.py [^\t -~]
-# Historical Strix Halo benchmark charts.
-benchmarks/strix-history/assets/*.png binary

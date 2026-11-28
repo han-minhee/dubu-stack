@@ -12,12 +12,12 @@ from .common import ASSETS, IN_WHEEL, identity, read_json, require, run_script
 from .images import COMMIT, SHA, inspect_archive, version
 
 if IN_WHEEL:
-    from ._assets.appliance.catalog import GIB, resident_model_bytes, validate
-    from ._assets.bin.collect_qualification import ping, usb4_links, vmstat
+    from ._assets.catalog.gguf import GIB, resident_model_bytes, validate
+    from ._assets.bin.collect_qualification import native_placement, ping, usb4_links, vmstat
     from ._assets.bin.verify_release import verify_sdk
 else:
-    from appliance.catalog import GIB, resident_model_bytes, validate
-    from bin.collect_qualification import ping, usb4_links, vmstat
+    from catalog.gguf import GIB, resident_model_bytes, validate
+    from bin.collect_qualification import native_placement, ping, usb4_links, vmstat
     from bin.verify_release import verify_sdk
 
 
@@ -284,9 +284,10 @@ def qualify_cell(root, evidence, cell, pins, catalog, load):
                 "unsupported topology needs a documented four-node USB4 capability limit")
         return {"status": evidence["status"], "evidence_sha256": identity(file_at(root, evidence["topology_limit"]))["sha256"]}
     require(evidence["status"] == "passed", "matrix cell has no passing outcome")
+    recipe = read_json(ASSETS / "recipes" / f"{cell['model']}.json")
     public = next((item for item in manifest["models"] if item["id"] == profile_id), None)
     if public is None:
-        require(read_json(ASSETS / "recipes" / f"{cell['model']}.json")["redistribution"] == "upstream-or-local",
+        require(recipe["redistribution"] == "upstream-or-local",
                 "redistributable trained variant missing from the catalog")
         manifest_file = file_at(root, evidence["local_manifest"])
         local = validate(read_json(manifest_file), tier)
@@ -297,7 +298,14 @@ def qualify_cell(root, evidence, cell, pins, catalog, load):
     else:
         profile, manifest_file = public, catalog_path
     require(profile is not None, "qualified manifest does not contain the tested model")
+    require(profile.get("reasoning") == recipe["reasoning"], "qualified model reasoning differs from the recipe")
     metrics = benchmark(load(evidence["benchmark"]), profile, pins, manifest_file, tier)
+    require("placement_log" in evidence, "native placement log is required")
+    limit = 32 * 1024 * 1024
+    with file_at(root, evidence["placement_log"]).open("rb") as log:
+        raw_placement = log.read(limit + 1)
+    require(len(raw_placement) <= limit, "native placement log exceeds 32 MiB")
+    placement = native_placement(raw_placement, profile, tier)
     sdk = evidence["sdk"]
     verify_sdk(load(sdk["default"]), [DEFAULT], profile_id)
     if tier == 1 and manifest["default_generation"] == profile_id:
@@ -314,17 +322,17 @@ def qualify_cell(root, evidence, cell, pins, catalog, load):
         zero_swap(pair, load)
     verify_network(evidence, cell, roles, load, profile_id)
     quality = evidence["quality"]
-    recipe = read_json(ASSETS / "recipes" / f"{cell['model']}.json")
     comparison = load(evidence["comparison"])
     require(comparison["baseline"] == recipe["baseline"] and
             comparison["candidate_weight_sha256"] == [item["sha256"] for item in profile["files"]],
             "quality and performance comparison is not bound to the candidate and pinned control")
-    quality_report = run_script("benchmarks/strix-history/scripts/quality-gate.py",
+    quality_report = run_script("benchmarks/quality-gate.py",
                                 "--baseline", file_at(root, quality["baseline"]),
                                 "--candidate", file_at(root, quality["candidate"]), capture=True)
     require(json.loads(quality_report.stdout)["passed"] is True, "held-out quality gate did not pass")
     optimized = improvement(comparison, resident_model_bytes(profile) + profile["kv_bytes"])
     return {"status": "passed", "profile": profile_id, "manifest_sha256": identity(manifest_file)["sha256"],
-            "weights": [item["sha256"] for item in profile["files"]], "metrics": metrics, "optimization": optimized,
+            "weights": [item["sha256"] for item in profile["files"]], "metrics": metrics,
+            "native_placement": placement, "optimization": optimized,
             "hosts": {role: {key: evidence["hosts"][role][key] for key in ("family", "gtt_bytes", "kernel", "rocm")}
                       for role in roles}}

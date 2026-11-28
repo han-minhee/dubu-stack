@@ -23,7 +23,7 @@ else:
     from compare_matrix import cell_values
     from verify_release import IDENTITIES, native_devices, verify_catalog_manifest, verify_sdk
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appliance"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
 
 
 COUNTERS = ("pswpin", "pswpout", "oom_kill")
@@ -268,7 +268,7 @@ def collect(descriptor):
         sdk, profiles = load(sdk_spec["evidence"]), sdk_spec["embeddings"]
     generation_ids = None
     if "catalog_manifest" in source:
-        from catalog import select_models, validate
+        from gguf import select_models, validate
 
         spec = source["catalog_manifest"]
         check(isinstance(spec, dict) and set(spec) == {"evidence", "sha256", "generation_models"},

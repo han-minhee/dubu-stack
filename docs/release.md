@@ -4,7 +4,7 @@ Stable releases attach the `halo-llm` Python wheel, `release-manifest.json`, and
 
 ## 1. Build wheel and candidate images
 
-Prerequisites: Linux amd64, Python 3.12+, Docker Buildx/Compose, `shellcheck`, `actionlint`, `jq`, Rust toolchain, `gh`, `crane`, `skopeo`, and `cosign` (with `HALO_COSIGN_PUBLIC_KEY` and a 0600 HF token file).
+Prerequisites: Linux amd64, Python 3.12+, Docker Buildx/Compose, `shellcheck`, `actionlint`, `jq`, Rust 1.100.0 with Clippy and rustfmt, `gh`, `crane`, `skopeo`, and `cosign` (with `HALO_COSIGN_PUBLIC_KEY` and a 0600 HF token file).
 
 ```sh
 VERSION=v0.1.0
@@ -62,7 +62,7 @@ halo-llm --receipt-file "$WORK/catalog-receipt.json" publish catalog "$WORK/cata
 
 Collect physical evidence for all rows returned by `halo-llm release matrix` into `$WORK/release.json` (`schema: 1`, `version`, `identities`, `linux_checks`, `catalog_receipt`, `rows`):
 
-- Passing rows include `hosts`, `benchmark` (`bin/bench_matrix.py --profile standard`), `sdk`, `vmstat` (before/after), `quality`, `comparison`, and (for pooled/bonded runs) `ping`, `recovery`, `links`/`head_links`, and `soak`.
+- Passing rows include `hosts`, `benchmark` (`bin/bench_matrix.py --profile standard`), `placement_log` (raw `llama-server` output), `sdk`, `vmstat` (before/after), `quality`, and `comparison`. The profile must set the recipe’s reasoning mode. Pooled runs also need `ping` and `recovery`. USB4 needs `links` and `head_links`. Bonded runs need `soak`.
 - Unsupported/insufficient rows supply `hosts` and an `admission` or `topology_limit` JSON report.
 
 ```sh

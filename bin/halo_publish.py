@@ -7,8 +7,8 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "appliance"), str(ROOT / "catalog")]
-from catalog import (GIB, MODEL_ID, REVISION, SHARD, inspect_model, require, resident_model_bytes, validate,
+sys.path.insert(0, str(ROOT / "catalog"))
+from gguf import (GIB, MODEL_ID, REVISION, SHARD, inspect_model, require, resident_model_bytes, validate,
                      verify_tier_roster)  # noqa: E402
 from checkpoint import stat_identity, verify_file  # noqa: E402
 

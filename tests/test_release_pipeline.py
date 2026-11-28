@@ -198,6 +198,26 @@ class QualificationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "every matrix cell"):
                 qualification.qualify(descriptor, {})
 
+    def test_passing_cell_requires_native_placement_for_the_tested_model(self):
+        cell = qualification.cells()["gemma-4-31b/strix/single"]
+        profile = {"id": "gemma-4-31b-1node", "files": [{"path": "gemma.gguf"}]}
+        evidence = {"status": "passed", "benchmark": "benchmark.json", "hosts": {"head": {
+            "family": "strix", "architecture": "gfx1151", "gtt_bytes": 1,
+            "kernel": "fixture", "rocm": "fixture", "hardware": "fixture",
+        }}}
+        with tempfile.TemporaryDirectory() as workspace, patch.object(qualification, "benchmark"):
+            root = Path(workspace).resolve()
+            catalog = {1: (root / "manifest.json", {"models": [profile]})}
+            with self.assertRaisesRegex(ValueError, "reasoning differs from the recipe"):
+                qualification.qualify_cell(root, evidence, cell, {}, catalog, Mock())
+            profile["reasoning"] = "off"
+            with self.assertRaisesRegex(ValueError, "native placement log is required"):
+                qualification.qualify_cell(root, evidence, cell, {}, catalog, Mock())
+            evidence["placement_log"] = "native.log"
+            (root / "native.log").write_text("load_tensors: offloaded 61/61 layers to GPU\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "native placement log must load the catalog artifact"):
+                qualification.qualify_cell(root, evidence, cell, {}, catalog, Mock())
+
     def test_candidate_requires_measured_gain_and_no_secondary_regression(self):
         data = {"candidate_peak_bytes": 100, "baseline_peak_bytes": 120}
         self.assertEqual("memory", qualification.improvement(data, 90)["type"])
