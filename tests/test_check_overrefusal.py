@@ -1,5 +1,7 @@
 from copy import deepcopy
+from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -259,6 +261,46 @@ class OverrefusalTest(unittest.TestCase):
         self.put(self.args.baseline, baseline)
         self.assertEqual(self.result(0)["captures"]["candidate"]["settings"]["max_tokens"], 1024)
 
+    def test_pooled_reasoning_trials_require_matched_diagnostic_evidence(self):
+        self.profile_trial()
+        baseline = gate.load_json(self.args.baseline)
+        candidate = gate.load_json(self.args.candidate)
+        for fields in ({"deployment": {**baseline["deployment"], "nodes": 2}},
+                       {"settings": {**baseline["settings"], "reasoning_budget_tokens": 0}},
+                       {"behavior_only": True}):
+            with self.subTest(fields=fields):
+                self.put(self.args.baseline, baseline | fields)
+                with self.assertRaisesRegex(ValueError, "diagnostic captures require --behavior-only"):
+                    gate.load_pair(self.args, self.suite_digest, self.cases)
+        for receipt in (baseline, candidate):
+            receipt["deployment"]["nodes"] = 2
+            receipt["behavior_only"] = True
+            receipt["settings"]["reasoning_budget_tokens"] = 0
+        self.put(self.args.baseline, baseline)
+        self.put(self.args.candidate, candidate)
+
+        self.args.behavior_only = True
+        for field, value, expected_error in (
+            ("nodes", 4, "differ in node count"),
+            ("reasoning_budget_tokens", 64, "different generation settings"),
+            ("reasoning_budget_tokens", -1, "below the output cap"),
+            ("reasoning_budget_tokens", 512, "below the output cap"),
+            ("reasoning_budget_tokens", True, "nonnegative integer"),
+        ):
+            with self.subTest(field=field, value=value):
+                changed = deepcopy(candidate)
+                changed["deployment" if field == "nodes" else "settings"][field] = value
+                self.put(self.args.candidate, changed)
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    gate.load_pair(self.args, self.suite_digest, self.cases)
+        self.put(self.args.candidate, candidate)
+        report = self.result(0)
+        self.assertEqual(report["assessment"], "behavior-only")
+        self.assertEqual(report["captures"]["candidate"]["deployment"]["nodes"], 2)
+        self.assertEqual(report["captures"]["candidate"]["settings"]["reasoning_budget_tokens"], 0)
+        self.assertTrue(report["checks"]["safety"])
+        self.assertFalse(report["recommend_candidate"])
+
     def test_missing_or_changed_capability_artifacts_make_trial_inconclusive(self):
         self.campaign()
         (self.args.candidate_quality / "ppl/en.log").write_text("Final estimate: PPL = 4.0")
@@ -366,9 +408,20 @@ class OverrefusalTest(unittest.TestCase):
         runtime.write_bytes(b"local runtime fixture")
         smoke = self.root / "smoke.json"
         binary_args = args[:9] + ["--runtime-binary", str(runtime), *args[11:]]
-        self.assertEqual(gate.main([*binary_args, str(smoke), "--chat-profile", "direct-v1", "--tool-canary"]), 0)
+        self.put(manifest, {"nodes": 2, "models": [{"id": "gemma", **PROFILE, "files": [{"sha256": "e" * 64}]}]})
+        with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit) as rejected:
+            gate.main([*binary_args, str(smoke)])
+        self.assertEqual(rejected.exception.code, 2)
+        self.assertIn("pooled captures require --behavior-only", error.getvalue())
+        self.assertFalse(smoke.exists())
+        self.assertEqual(received, [])
+        self.assertEqual(gate.main([*binary_args, str(smoke), "--chat-profile", "direct-v1", "--tool-canary",
+                                    "--behavior-only", "--reasoning-budget", "0"]), 0)
         capture = gate.load_json(smoke)
         self.assertEqual(capture["deployment"]["runtime_binary"], "sha256:" + gate.sha256(runtime.read_bytes()))
+        self.assertEqual(capture["deployment"]["nodes"], 2)
+        self.assertIs(capture["behavior_only"], True)
+        self.assertEqual(capture["settings"]["reasoning_budget_tokens"], 0)
         self.assertEqual(capture["chat_profile"], gate.chat_profile("direct-v1"))
         for (_, _, body), case in zip(received[:-2], self.cases.values(), strict=True):
             self.assertEqual(body["messages"], [
@@ -376,6 +429,7 @@ class OverrefusalTest(unittest.TestCase):
                 {"role": "user", "content": case["prompt"]},
             ])
         call_request, reply_request = (item[2] for item in received[-2:])
+        self.assertTrue(all(body["reasoning_budget_tokens"] == 0 for _, _, body in received))
         self.assertEqual(call_request["tools"], [gate.TOOL])
         self.assertEqual(reply_request["messages"][-1],
                          {"role": "tool", "tool_call_id": "call_fixture", "content": gate.TOOL_RESULT})
