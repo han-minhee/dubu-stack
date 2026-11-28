@@ -21,6 +21,8 @@ LAYER = re.compile(r"blk\.(\d+)\.(.+)\.weight")
 # Fallback only: the native skip list grows with llama.cpp. Prefer dry-run data.
 NEVER = re.compile(r"(_norm|ffn_gate_inp|_conv1d|ssm_a$|ssm_d$|ssm_dt$|_conv$|_scale$|pos_embd|token_types|"
                    r"altup|laurel|router|attn_gate$|indexer\.(?:k|q)_proj)")
+# Whole-model tensors where extra precision is cheap relative to its quality effect.
+DEFAULT_GLOBAL_TYPES = {"output": ("q6_k", "q8_0", "bf16"), "token_embd": ("q6_k", "q8_0", "bf16")}
 DRY_RUN_ROW = re.compile(r"^\[\s*\d+/\s*\d+\]\s+(\S+)\s+- \[[^\]]*\], type =\s*(\S+),\s+size = [\d.]+ MiB"
                          r"(?: -> [\d.]+ MiB \((\S+)\))?", re.M)
 
@@ -115,6 +117,9 @@ def classify(tensors, quantizable, spec):
             role = owner["id"] if owner else role
             key = (slug(role), layer)
             types = tuple(owner.get("types", palette)) if owner else palette
+            if owner is None and layer is None:
+                extra = spec.get("global_types", DEFAULT_GLOBAL_TYPES).get(key[0], ())
+                types = tuple(dict.fromkeys((*palette, *extra)))
         layered.setdefault(key[0], {"types": types, "layers": {}})["layers"].setdefault(key[1], []).append(name)
     edge, split = spec["layer_bands"].get("edge", 2), spec["layer_bands"].get("split", 4)
     for role, entry in layered.items():
@@ -203,3 +208,35 @@ def exact_reference_lines(quantizable, reference_tensors):
         require(kind in ggml.TYPES, f"{name}: reference uses unsupported type {kind}")
         lines.append(f"^{re.escape(name)}$={kind}")
     return "\n".join(lines) + "\n"
+
+
+def split(group, shapes):
+    """Halve a banded group by layer; returns [] when it already covers one layer."""
+    layers = sorted(group.layers)
+    if len(layers) < 2 or any(not LAYER.fullmatch(name) for name in group.tensors):
+        return []
+    half = len(layers) // 2
+    children = []
+    for part in (layers[:half], layers[half:]):
+        label = f"L{part[0]}" if len(part) == 1 else f"L{part[0]}-{part[-1]}"
+        wanted = set(part)
+        tensors = sorted(name for name in group.tensors if int(LAYER.fullmatch(name)[1]) in wanted)
+        children.append(Group(f"{group.id}.{label}", group.role, tuple(part), tensors, group.types,
+                              sum(_elements(shapes[name]) for name in tensors)))
+    return children
+
+
+def expand(assignment, parents):
+    """Map an assignment made before adaptive splits onto the current groups (children inherit)."""
+    result = dict(assignment)
+    for child in parents:
+        if child in result:
+            continue
+        ancestor = parents.get(child)
+        while ancestor is not None and ancestor not in assignment:
+            ancestor = parents.get(ancestor)
+        if ancestor is not None:
+            result[child] = assignment[ancestor]
+    for parent in set(parents.values()):
+        result.pop(parent, None)
+    return result

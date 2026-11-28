@@ -366,8 +366,10 @@ class SearchFlowTest(unittest.TestCase):
                 budget={"refine_trials": 16, "sensitivity_types": ["q8_0", "q3_k"]})
             spec_path = root / "spec.json"
             spec_path.write_text(json.dumps(spec))
+            held_out = root / "held-out.txt"
+            held_out.write_text("\n\n".join(f"Held-out paragraph {i} about tides and ferries." for i in range(40)))
             args = Namespace(spec=str(spec_path), store=root / "store", reference=reference, references=root / "refs",
-                             corpus=None, imatrix=None, threads=4, hash_reference=False)
+                             corpus=[f"chat={held_out}"], corpora=None, imatrix=None, threads=4, hash_reference=False)
             with patch.object(evaluate, "tool_identity", return_value={"llama-quantize.bin": "0" * 64}), \
                     patch.object(evaluate.Runner, "dry_run", return_value=dry_run_log(tensors)):
                 created = search.init(args)
@@ -388,6 +390,11 @@ class SearchFlowTest(unittest.TestCase):
             report = json.loads((root / "store" / "report.json").read_text())
             self.assertEqual(report["fidelity"], "full")
             self.assertTrue(report["all_references_beaten"])
+            attribution = report["attribution"][0]
+            self.assertIsNotNone(attribution["replica"])
+            self.assertLess(attribution["calibration_delta"], 0)
+            self.assertLessEqual(attribution["allocation_delta"], 0)
+            self.assertIn("Gap attribution", (root / "store" / "report.md").read_text())
             phases = {t["phase"] for t in worker.queue.list("done")}
             self.assertTrue({"setup", "seed", "sensitivity", "allocate", "refine", "calibration", "final"} <= phases)
             allocation = json.loads((root / "store" / "allocation.json").read_text())

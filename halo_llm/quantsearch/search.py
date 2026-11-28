@@ -22,7 +22,7 @@ import shutil
 import time
 
 from ..common import ASSETS, identity, object_digest, read_json, require, run_script, save_json
-from . import allocator, evaluate, ggml, pareto, spec as specs, taxonomy
+from . import allocator, corpora, evaluate, ggml, pareto, spec as specs, taxonomy
 from .queue import Queue
 from .worker import state as load_state
 
@@ -68,14 +68,37 @@ def load_groups(store, spec):
     return groups, shapes, data["fixed_bytes"]
 
 
-def generate_corpus(path, variant, offset, rounds):
-    if not path.exists():
-        temporary = path.with_suffix(".partial")
-        temporary.unlink(missing_ok=True)
-        run_script("catalog/generate_calibration.py", temporary, "--variant", variant,
-                   "--offset", offset, "--rounds", rounds)
-        temporary.rename(path)
-    return {"path": str(path), **identity(path)}
+def prepare_corpora(args, spec, store, registry, template):
+    """Materialize held-out evaluation and calibration text and prove they share no documents."""
+    corpora_dir = store / "corpora"
+    corpora_dir.mkdir(exist_ok=True)
+    source_root = (getattr(args, "corpora", None) or store / "corpora-src")
+    supplied = parse_pairs(args.corpus, "--corpus")
+    eval_corpora, eval_names = {}, []
+    tokens = spec["eval"]["tokens"]
+    for name in spec["eval"]["corpora"]:
+        source = supplied.get(name)
+        output = corpora_dir / f"eval-{name}.txt"
+        if source is not None and source.startswith("generated:"):
+            variant = source.split(":", 1)[1]
+            require(variant in registry and registry[variant]["kind"] == "generated", f"unknown generated corpus {variant}")
+            eval_corpora[name] = corpora.materialize_eval(variant, registry[variant], source_root, output, tokens)
+            eval_names.append(variant)
+        elif source is not None:
+            eval_corpora[name] = corpora.local_eval(source, corpora_dir / f"eval-{name}.keys")
+            eval_names.append(name)
+        else:
+            require(name in registry, f"pass --corpus {name}=PATH (it is not in catalog/corpora-lock.json)")
+            eval_corpora[name] = corpora.materialize_eval(name, registry[name], source_root, output, tokens, template)
+            eval_names.append(name)
+    corpora.require_unbiased(eval_names, [n for c in spec["calibration"] for n in c["corpora"]], registry)
+    calibration_corpora = {}
+    for calibration in spec["calibration"]:
+        manifest = corpora.materialize_calibration(calibration, registry, source_root,
+                                                   corpora_dir / f"calibration-{calibration['id']}.txt", template)
+        calibration_corpora[calibration["id"]] = {**manifest, "ctx": calibration["ctx"], "chunks": calibration["chunks"]}
+    corpora.require_disjoint(eval_corpora, calibration_corpora)
+    return eval_corpora, calibration_corpora
 
 
 def init(args):
@@ -90,28 +113,11 @@ def init(args):
     runner = evaluate.Runner()
     tools = evaluate.tool_identity()
 
-    # 1. Corpora. Evaluation text must not be calibration text.
-    corpora_dir = store / "corpora"
-    corpora_dir.mkdir(exist_ok=True)
-    supplied = parse_pairs(args.corpus, "--corpus")
-    eval_corpora = {}
-    generated_defaults = {"chat": "generated:chat-v1", "code": "generated:mixed-v1"}
-    for corpus in spec["eval"]["corpora"]:
-        source = supplied.get(corpus, generated_defaults.get(corpus))
-        require(source is not None, f"pass --corpus {corpus}=PATH (only chat and code have generated defaults)")
-        if source.startswith("generated:"):
-            variant = source.split(":", 1)[1]
-            require(variant in specs.CALIBRATIONS, f"unknown generated corpus {variant}")
-            # Held-out rounds start far beyond any calibration round.
-            eval_corpora[corpus] = generate_corpus(corpora_dir / f"eval-{corpus}.txt", variant, 1_000_000, 512)
-        else:
-            path = Path(source).resolve(strict=True)
-            eval_corpora[corpus] = {"path": str(path), **identity(path)}
-    calibration_corpora = {}
-    for variant in spec["calibration"]:
-        calibration_corpora[variant] = generate_corpus(corpora_dir / f"calibration-{variant}.txt", variant, 0, 256)
-    overlap = {item["sha256"] for item in eval_corpora.values()} & {item["sha256"] for item in calibration_corpora.values()}
-    require(not overlap, "an evaluation corpus is identical to a calibration corpus")
+    # 1. Corpora: held-out public text for scoring, pinned mixes for calibration, never overlapping.
+    fields, tensors = taxonomy.read_inventory(reference)
+    registry = corpora.registry()
+    eval_corpora, calibration_corpora = prepare_corpora(args, spec, store, registry,
+                                                        fields.get("tokenizer.chat_template"))
 
     # 2. References must already be fetched (quant fetch-refs) and match their locks.
     refs = {}
@@ -126,7 +132,6 @@ def init(args):
     probe = runner.dry_run(reference, "Q8_0", None, store / "probe" / "pure-dry-run.log", pure=True,
                            keep_split=len(taxonomy.shards(reference)) > 1)
     quantizable = taxonomy.quantizable_from_dry_run(probe)
-    fields, tensors = taxonomy.read_inventory(reference)
     groups = taxonomy.classify(tensors, quantizable, spec)
     shapes = taxonomy.shapes_of(tensors)
     fixed_bytes = sum(ggml.tensor_bytes(shape, ggml.name_of(kind))[0] if ggml.name_of(kind) in ggml.TYPES else 0
@@ -159,8 +164,12 @@ def init(args):
 
     nodes = spec["budget"]["nodes_per_trial"]
     bases = [queue.add("kld-base", "setup", {"corpus": corpus}, nodes=nodes) for corpus in eval_corpora]
+    long_ctx = spec["eval"]["long_ctx"]
+    if long_ctx:
+        bases += [queue.add("kld-base", "setup", {"corpus": corpus, "ctx": long_ctx["ctx"]}, nodes=nodes)
+                  for corpus in eval_corpora]
     matrices = {}
-    for variant in spec["calibration"]:
+    for variant in (item["id"] for item in spec["calibration"]):
         target = store / "artifacts" / "imatrix" / f"{variant}.imatrix"
         if variant in imported:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -180,13 +189,21 @@ def init(args):
             "fixed_bytes": fixed_bytes, "queue": queue.summary()}
 
 
+def calibration_ids(state):
+    return [item["id"] for item in state["spec"]["calibration"]]
+
+
+def primary_calibration(state):
+    return state.get("primary", {}).get("calibration") or calibration_ids(state)[0]
+
+
 def requirements(state, calibration):
     return [*state["setup"]["kld_base"], *state["setup"]["imatrix"][calibration]]
 
 
 def add_candidate(queue, state, groups, phase, assignment=None, *, rules=None, base=None, calibration=None,
                   fidelity="screen", speed=True, origin=None, keep=False):
-    calibration = calibration or state["spec"]["calibration"][0]
+    calibration = calibration or primary_calibration(state)
     if assignment is not None:
         rules = taxonomy.compact_lines(groups, assignment)
         base = base or base_ftype(state["anchor"])
@@ -206,8 +223,11 @@ def enqueue_seeds(store, queue, state, groups):
         add_candidate(queue, state, groups, "seed", uniform(groups, kind), origin=f"uniform:{kind}")
     for ref_id, rules in state["replicas"].items():
         if isinstance(rules, str):
-            add_candidate(queue, state, groups, "seed", rules=rules, base=base_ftype(state["anchor"]),
-                          origin=f"replica:{ref_id}")
+            # Every calibration rebuilds each reference's exact mix: the gap-attribution baseline.
+            for calibration in calibration_ids(state):
+                suffix = "" if calibration == primary_calibration(state) else f"@{calibration}"
+                add_candidate(queue, state, groups, "seed", rules=rules, base=base_ftype(state["anchor"]),
+                              calibration=calibration, origin=f"replica:{ref_id}{suffix}")
     recipe = read_json(ASSETS / "recipes" / f"{spec['recipe']}.json")
     for tier, variant in recipe["variants"].items():
         if "rules" in variant and "quant" in variant:
@@ -352,7 +372,7 @@ def top_per_budget(queue, state, fidelity="screen"):
 
 
 def enqueue_calibration(store, queue, state, groups):
-    alternates = state["spec"]["calibration"][1:]
+    alternates = [item for item in calibration_ids(state) if item != primary_calibration(state)]
     by_id = {trial["id"]: receipt for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
     count = 0
     for tid in sorted(top_per_budget(queue, state)):
@@ -365,10 +385,15 @@ def enqueue_calibration(store, queue, state, groups):
     return count
 
 
+def replica_ids(queue):
+    return {trial["id"] for trial, _ in done_candidates(queue, "screen", with_speed=True)
+            if (trial.get("meta", {}).get("origin") or "").startswith("replica:")}
+
+
 def enqueue_final(store, queue, state, groups):
     by_id = {trial["id"]: (trial, receipt) for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
     count = 0
-    for tid in sorted(top_per_budget(queue, state)):
+    for tid in sorted(top_per_budget(queue, state) | replica_ids(queue)):
         trial, receipt = by_id[tid]
         payload = trial["payload"]
         queue.add("candidate", "final", {**payload, "fidelity": "full", "speed": True},
@@ -420,14 +445,53 @@ def step(store, queue):
     return result
 
 
+def attribution(queue, state, fidelity, candidates, references, rule):
+    """Split each reference gap into a calibration/source part and an allocation part."""
+    origin_of = {trial["id"]: trial.get("meta", {}).get("origin") or "" for trial, _ in done_candidates(queue)}
+    rows = []
+    for ref in references:
+        replicas = [p for p in candidates if replica_origin(origin_of, queue, p.id) == ref.id]
+        replica = min(replicas, key=lambda p: p.kld, default=None)
+        fitting = [p for p in candidates if pareto.beats(p, ref, rule)[1]["size"] and
+                   replica_origin(origin_of, queue, p.id) is None]
+        best = min(fitting, key=lambda p: p.kld, default=None)
+        rows.append({"reference": ref.id, "reference_kld": ref.kld,
+                     "replica": None if replica is None else replica.id,
+                     "replica_kld": None if replica is None else replica.kld,
+                     "best": None if best is None else best.id, "best_kld": None if best is None else best.kld,
+                     "calibration_delta": None if replica is None else replica.kld - ref.kld,
+                     "allocation_delta": None if replica is None or best is None else best.kld - replica.kld})
+    return rows
+
+
+def replica_origin(origin_of, queue, tid):
+    """The reference whose exact mix a trial reproduces (following final re-scores to their screen trial)."""
+    origin = origin_of.get(tid, "")
+    if origin.startswith("final:"):
+        origin = origin_of.get(origin.split(":", 1)[1], "")
+    if origin.startswith("replica:"):
+        return origin.split(":", 1)[1].split("@")[0]
+    return None
+
+
 def write_report(store, queue, state, fidelity=None):
     fidelity = fidelity or ("full" if state["phases"].get("final") else "screen")
     candidates, references = points(queue, state, fidelity)
     require(references, f"no {fidelity}-fidelity reference receipts yet")
-    summary = pareto.report(candidates, references)
+    rule = state["spec"].get("win")
+    summary = pareto.report(candidates, references, rule)
     origins = {trial["id"]: trial.get("meta", {}).get("origin") for trial, _ in done_candidates(queue)}
+    shown = {row["best"]["id"] for row in summary["references"] if row["best"]} | set(summary["front"])
+    by_id = {p.id: p for p in [*candidates, *references]}
     summary.update(fidelity=fidelity, model=state["spec"]["model"], origins=origins,
-                   calibration_corpora=state["calibration_corpora"], tools=state["tools"])
+                   attribution=attribution(queue, state, fidelity, candidates, references, rule),
+                   corpora={pid: {name: kld for name, kld, _ in by_id[pid].corpora}
+                            for pid in sorted(shown | {ref.id for ref in references}) if by_id[pid].corpora},
+                   calibration_corpora={key: {k: v for k, v in item.items() if k != "keys"}
+                                        for key, item in state["calibration_corpora"].items()},
+                   eval_corpora={key: {k: v for k, v in item.items() if k != "keys"}
+                                 for key, item in state["eval_corpora"].items()},
+                   primary=state.get("primary"), tools=state["tools"])
     save_json(store / "report.json", summary)
     (store / "report.md").write_text(pareto.markdown(summary, [*candidates, *references]), encoding="utf-8")
     return {"json": str(store / "report.json"), "markdown": str(store / "report.md"),

@@ -19,19 +19,27 @@ def state(store):
 
 
 def chunks_for(spec, fidelity):
-    return spec["eval"]["screen_chunks"] if fidelity == "screen" else spec["eval"]["full_chunks"]
+    evaluation = spec["eval"]
+    return {"screen": evaluation["screen_chunks"], "mid": evaluation.get("mid_chunks", 0),
+            "full": evaluation["full_chunks"]}[fidelity]
 
 
-def kld_bases(store, st):
-    return {corpus: Path(store) / "artifacts" / "kld-base" / f"{corpus}.kld" for corpus in st["eval_corpora"]}
+def kld_base_path(store, corpus, ctx=None):
+    name = f"{corpus}.kld" if ctx is None else f"{corpus}-c{ctx}.kld"
+    return Path(store) / "artifacts" / "kld-base" / name
+
+
+def kld_bases(store, st, ctx=None):
+    return {corpus: kld_base_path(store, corpus, ctx) for corpus in st["eval_corpora"]}
 
 
 def run_kld_base(runner, store, st, trial):
     corpus = trial["payload"]["corpus"]
-    output = Path(store) / "artifacts" / "kld-base" / f"{corpus}.kld"
+    ctx = trial["payload"].get("ctx")
+    output = kld_base_path(store, corpus, ctx)
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_suffix(".partial")
-    runner.kld_base(st["reference"], st["eval_corpora"][corpus]["path"], st["spec"]["eval"]["ctx"], partial,
+    runner.kld_base(st["reference"], st["eval_corpora"][corpus]["path"], ctx or st["spec"]["eval"]["ctx"], partial,
                     Path(store) / "trials" / trial["id"] / "kld-base.log")
     os.replace(partial, output)
     return {"schema": 1, "corpus": corpus, "logits": str(output), "bytes": output.stat().st_size}
@@ -43,8 +51,9 @@ def run_imatrix(runner, store, st, trial):
     output.parent.mkdir(parents=True, exist_ok=True)
     corpus = st["calibration_corpora"][calibration]
     partial = output.with_suffix(".partial")
+    # Fully offloaded, at the calibration's own context and exact token budget.
     command = ["llama-imatrix.bin", "-m", st["reference"], "-f", corpus["path"], "-o", partial,
-               "-c", str(st["spec"]["eval"]["ctx"]), *runner.gpu_args]
+               "-c", str(corpus["ctx"]), "--chunks", str(corpus["chunks"]), *runner.gpu_args]
     runner.execute(command, Path(store) / "trials" / trial["id"] / "imatrix.log")
     os.replace(partial, output)
     return {"schema": 1, "calibration": calibration, "imatrix": str(output), **identity(output)}
@@ -52,8 +61,12 @@ def run_imatrix(runner, store, st, trial):
 
 def evaluate_trial(runner, store, st, trial, model, label):
     payload = trial["payload"]
+    evaluation = st["spec"]["eval"]
+    long = None
+    if payload["fidelity"] == "full" and evaluation.get("long_ctx"):
+        long = {**evaluation["long_ctx"], "bases": kld_bases(store, st, evaluation["long_ctx"]["ctx"])}
     return evaluate.evaluate(runner, model, kld_bases(store, st), chunks=chunks_for(st["spec"], payload["fidelity"]),
-                             speed=st["spec"]["eval"]["speed"], cache=st["cache"],
+                             speed=evaluation["speed"], cache=st["cache"], ctx=evaluation["ctx"], long=long,
                              directory=Path(store) / "trials" / trial["id"], with_speed=payload["speed"], label=label)
 
 
