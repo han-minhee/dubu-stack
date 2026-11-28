@@ -17,6 +17,8 @@ from ..common import object_digest, read_json, require, save_json
 STATES = ("pending", "claimed", "done", "failed")
 PHASES = ("setup", "screen", "seed", "sensitivity", "allocate", "refine", "calibration", "mid", "final")
 LEASE_SECONDS = 15 * 60
+# What a trial needs from a worker: a gfx1151 GPU (scoring, imatrix, speed) or only CPU (quantization).
+CAPABILITIES = ("gpu", "cpu")
 
 
 def trial_id(kind, payload):
@@ -39,15 +41,16 @@ class Queue:
     def trial_dir(self, tid):
         return self.root / "trials" / tid
 
-    def add(self, kind, phase, payload, *, requires=(), nodes=1, priority=None, meta=None):
+    def add(self, kind, phase, payload, *, requires=(), nodes=1, priority=None, meta=None, needs="gpu"):
         """Enqueue once; an identical payload maps to the same trial, whatever its phase or meta."""
         require(phase in PHASES, f"unknown phase {phase}")
+        require(needs in CAPABILITIES, f"unknown capability {needs}")
         tid = trial_id(kind, payload)
         if self.state_of(tid) is None:
             save_json(self.path("pending", tid), {
                 "id": tid, "kind": kind, "phase": phase, "payload": payload, "requires": list(requires),
                 "nodes": nodes, "priority": PHASES.index(phase) if priority is None else priority,
-                "meta": meta or {}, "created": time.time()})
+                "meta": meta or {}, "needs": needs, "created": time.time()})
         return tid
 
     def get(self, tid):
@@ -67,11 +70,14 @@ class Queue:
     def blocked(self, trial):
         return any(self.state_of(dep) == "failed" for dep in trial["requires"])
 
-    def claim(self, nodes=1, owner=None):
+    def claim(self, nodes=1, owner=None, capabilities=CAPABILITIES):
         owner = owner or f"{socket.gethostname()}:{os.getpid()}"
         pending = sorted(self.list("pending"), key=lambda t: (t["priority"], t["created"], t["id"]))
         for trial in pending:
-            if trial["nodes"] != nodes or not self.ready(trial):
+            if trial.get("needs", "gpu") not in capabilities:
+                continue
+            # CPU-only work (quantization) is never pooled across nodes.
+            if (trial["nodes"] != nodes and trial.get("needs", "gpu") == "gpu") or not self.ready(trial):
                 continue
             try:
                 os.rename(self.path("pending", trial["id"]), self.path("claimed", trial["id"]))
