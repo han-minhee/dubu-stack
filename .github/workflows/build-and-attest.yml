@@ -64,8 +64,10 @@ jobs:
           bash tests/image_smoke.sh halo-llm:check
           docker run --rm --network none halo-llm-tools:check model plan gemma-4-31b --tier 1
           docker run --rm --network none --entrypoint behavior-pipeline halo-llm-tools:check --help
+          docker run --rm --network none halo-llm-tools:check quant fetch-refs gemma-4-31b --output /tmp/refs --only none
+          docker run --rm --network none --entrypoint sh halo-llm-tools:check -ec 'test -x /opt/halo/bin/llama-perplexity.bin && ldd /opt/halo/bin/llama-perplexity.bin >/dev/null'
           docker run --rm --network none --entrypoint sh halo-llm:check -ec \
-            'for tool in llama-bench llama-imatrix llama-quantize; do test ! -e "/opt/halo/bin/$tool.bin"; done'
+            'for tool in llama-bench llama-imatrix llama-quantize llama-perplexity; do test ! -e "/opt/halo/bin/$tool.bin"; done'
 
   transport:
     needs: source
