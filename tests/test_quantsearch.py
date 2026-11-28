@@ -1,0 +1,421 @@
+from argparse import Namespace
+import json
+import math
+from pathlib import Path
+import re
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
+from generate_calibration import records, variant_records  # noqa: E402
+
+from catalog.gguf import aligned, row_size  # noqa: E402
+from halo_llm.quantsearch import allocator, evaluate, ggml, pareto, promote, search, spec as specs, taxonomy  # noqa: E402
+from halo_llm.quantsearch.queue import Queue  # noqa: E402
+
+BF16, Q4_K, Q6_K, F32 = 30, 12, 14, 0
+ROLES = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
+
+
+def string(text):
+    return struct.pack("<Q", len(text)) + text.encode()
+
+
+def write_gguf(path, tensors, architecture="llama"):
+    """A minimal valid GGUF v3 with the given {name: (shape, kind)} tensors."""
+    header = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 1)
+    header += string("general.architecture") + struct.pack("<I", 8) + string(architecture)
+    offset = 0
+    for name, (shape, kind) in tensors.items():
+        offset = aligned(offset, 32)
+        header += string(name) + struct.pack("<I", len(shape)) + struct.pack(f"<{len(shape)}Q", *shape)
+        header += struct.pack("<IQ", kind, offset)
+        offset += row_size(shape[0], kind) * math.prod(shape[1:])
+    header = header.ljust(aligned(len(header), 32), b"\0")
+    path.write_bytes(header + bytes(aligned(offset, 32)))
+    return path
+
+
+def dense_tensors(layers=8, kind=BF16, width=256):
+    tensors = {"token_embd.weight": ([width, 64], kind), "output_norm.weight": ([width], F32),
+               "output.weight": ([width, 64], kind)}
+    for layer in range(layers):
+        tensors[f"blk.{layer}.attn_norm.weight"] = ([width], F32)
+        for role in ROLES:
+            rows = 128 if role in ("ffn_gate", "ffn_up") else 64
+            columns = 512 if role == "ffn_down" else width
+            tensors[f"blk.{layer}.{role}.weight"] = ([columns, rows], kind)
+    return tensors
+
+
+def dry_run_log(tensors, target="q8_0"):
+    lines = []
+    for index, (name, (shape, kind)) in enumerate(tensors.items(), 1):
+        prefix = f"[{index:4d}/{len(tensors):4d}] {name:<36s} - [{', '.join(map(str, shape))}], type = {ggml.name_of(kind):>6s}, "
+        if len(shape) > 1:
+            lines.append(prefix + f"size = 1.00 MiB -> 0.50 MiB ({target})")
+        else:
+            lines.append(prefix + "size = 0.01 MiB")
+    return "\n".join(lines) + "\nllama_model_quantize_impl: quant size =  9.25 MiB (4.85 BPW)\n"
+
+
+def apply_rules(rules, names):
+    """Emulate llama-quantize: the first matching pattern wins."""
+    patterns = [(re.compile(line.rsplit("=", 1)[0]), line.rsplit("=", 1)[1]) for line in rules.splitlines() if line]
+    result = {}
+    for name in names:
+        result[name] = next((kind for pattern, kind in patterns if pattern.search(name)), None)
+    return result
+
+
+def spec_dict(**overrides):
+    value = {"schema": 1, "model": "gemma-4-31b",
+             "references": [{"id": "ref-a", "kind": "unsloth", "repo": "owner/repo", "revision": "a" * 40,
+                             "files": [{"path": "ref.gguf", "bytes": 10, "sha256": "b" * 64}]}]}
+    value.update(overrides)
+    return value
+
+
+class SpecTest(unittest.TestCase):
+    def test_shipped_specs_validate(self):
+        for name in ("gemma-4-31b", "inkling-2-mini"):
+            spec = specs.load(name)
+            self.assertTrue(spec["references"])
+            self.assertEqual(spec["eval"]["speed"]["repetitions"], 5)
+
+    def test_rejects_unknown_keys_and_missing_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            path.write_text(json.dumps(spec_dict(surprise=1)))
+            with self.assertRaisesRegex(ValueError, "unknown search spec keys"):
+                specs.load(str(path))
+            path.write_text(json.dumps(spec_dict(references=[])))
+            with self.assertRaisesRegex(ValueError, "at least one reference"):
+                specs.load(str(path))
+            path.write_text(json.dumps(spec_dict(type_palette=["q4_k", "bf16"])))
+            with self.assertRaisesRegex(ValueError, "type_palette"):
+                specs.load(str(path))
+
+
+class TaxonomyTest(unittest.TestCase):
+    def spec(self, **overrides):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            path.write_text(json.dumps(spec_dict(**overrides)))
+            return specs.load(str(path))
+
+    def test_groups_cover_every_quantizable_tensor_once(self):
+        tensors = dense_tensors()
+        quantizable = taxonomy.quantizable_from_dry_run(dry_run_log(tensors))
+        self.assertNotIn("output_norm.weight", quantizable)
+        groups = taxonomy.classify(tensors, quantizable, self.spec())
+        covered = [name for group in groups for name in group.tensors]
+        self.assertEqual(sorted(covered), sorted(quantizable))
+        ids = {group.id for group in groups}
+        self.assertTrue({"attn_q.head", "attn_q.mid0", "attn_q.tail", "token_embd", "output"} <= ids)
+        head = next(group for group in groups if group.id == "ffn_down.head")
+        self.assertEqual(head.layers, (0, 1))
+
+    def test_custom_groups_merge_and_fail_closed(self):
+        tensors = dense_tensors()
+        quantizable = taxonomy.heuristic_quantizable(tensors)
+        merged = self.spec(groups=[{"id": "ffn_all", "pattern": r"\.ffn_(gate|up)\.", "types": ["q4_k", "q6_k"]}])
+        groups = taxonomy.classify(tensors, quantizable, merged)
+        ffn = next(group for group in groups if group.id == "ffn_all")
+        self.assertEqual(len(ffn.tensors), 16)
+        self.assertEqual(ffn.types, ("q4_k", "q6_k"))
+        stale = self.spec(groups=[{"id": "mtp", "pattern": r"nextn"}])
+        with self.assertRaisesRegex(ValueError, "match no quantizable tensor"):
+            taxonomy.classify(tensors, quantizable, stale)
+
+    def test_compact_rules_match_exact_rules(self):
+        tensors = dense_tensors()
+        quantizable = taxonomy.heuristic_quantizable(tensors)
+        groups = taxonomy.classify(tensors, quantizable, self.spec())
+        assignment = {group.id: ("q6_k" if index % 3 == 0 else "q4_k") for index, group in enumerate(groups)}
+        exact = apply_rules(taxonomy.types_lines(groups, assignment), tensors)
+        compact = apply_rules(taxonomy.compact_lines(groups, assignment), tensors)
+        self.assertEqual(exact, compact)
+        self.assertTrue(all(compact[name] for name in quantizable))
+        self.assertIsNone(compact["output_norm.weight"])
+        self.assertLess(len(taxonomy.compact_lines(groups, assignment)), len(taxonomy.types_lines(groups, assignment)))
+
+    def test_reference_mix_extraction(self):
+        tensors = dense_tensors()
+        reference = dense_tensors(kind=Q4_K)
+        reference["blk.0.ffn_down.weight"] = (reference["blk.0.ffn_down.weight"][0], Q6_K)
+        quantizable = taxonomy.heuristic_quantizable(tensors)
+        groups = taxonomy.classify(tensors, quantizable, self.spec())
+        assignment, mixed = taxonomy.reference_assignment(groups, reference)
+        self.assertEqual(assignment["attn_q.mid0"], "q4_k")
+        self.assertIn("ffn_down.head", mixed)
+        rules = apply_rules(taxonomy.exact_reference_lines(quantizable, reference), tensors)
+        self.assertEqual(rules["blk.0.ffn_down.weight"], "q6_k")
+        self.assertEqual(rules["blk.1.ffn_down.weight"], "q4_k")
+
+    def test_reads_sharded_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tensors = dense_tensors(layers=2)
+            names = list(tensors)
+            first = write_gguf(Path(tmp) / "m-00001-of-00002.gguf", {n: tensors[n] for n in names[:5]})
+            write_gguf(Path(tmp) / "m-00002-of-00002.gguf", {n: tensors[n] for n in names[5:]})
+            _, inventory = taxonomy.read_inventory(first)
+            self.assertEqual(set(inventory), set(tensors))
+
+
+KLD_LOG = """
+====== Perplexity statistics ======
+Mean PPL(Q)                   :   8.123456 ±   0.051234
+Mean PPL(base)                :   8.000000 ±   0.050000
+Cor(ln(PPL(Q)), ln(PPL(base))):  99.12%
+Mean ln(PPL(Q)/PPL(base))     :   0.015315 ±   0.000812
+
+====== KL divergence statistics ======
+Mean    KLD:   0.021234 ±   0.000310
+Maximum KLD:   4.512300
+99.9%   KLD:   1.234500
+99.0%   KLD:   0.301200
+Median  KLD:   0.008100
+
+====== Token probability statistics ======
+Mean    Δp: -0.412 ± 0.021 %
+RMS Δp    :  3.912 ± 0.040 %
+Same top p: 95.123 ± 0.071 %
+"""
+
+
+class EvaluateTest(unittest.TestCase):
+    def test_parse_kld(self):
+        result = evaluate.parse_kld(KLD_LOG)
+        self.assertAlmostEqual(result["kld"], 0.021234)
+        self.assertAlmostEqual(result["kld_se"], 0.000310)
+        self.assertAlmostEqual(result["same_top_p"], 95.123)
+        self.assertAlmostEqual(result["kld_p99"], 0.3012)
+        with self.assertRaisesRegex(ValueError, "no KL divergence"):
+            evaluate.parse_kld("Final estimate: PPL = 8.1")
+
+    def test_combine_adds_errors_in_quadrature(self):
+        combined = evaluate.combine({"en": {"kld": 0.02, "kld_se": 0.003}, "ko": {"kld": 0.04, "kld_se": 0.004}})
+        self.assertAlmostEqual(combined["kld"], 0.03)
+        self.assertAlmostEqual(combined["kld_se"], 0.0025)
+
+    def test_parse_bench_and_speed_cell(self):
+        rows = [{"n_depth": 0, "n_prompt": 512, "n_gen": 0, "avg_ts": 600.0, "samples_ts": [598.0, 602.0, 600.0],
+                 "build_commit": "abc", "gpu_info": "gfx1151"},
+                {"n_depth": 0, "n_prompt": 0, "n_gen": 128, "avg_ts": 12.0, "samples_ts": [11.9, 12.1, 12.0],
+                 "build_commit": "abc", "gpu_info": "gfx1151"},
+                {"n_depth": 4096, "n_prompt": 0, "n_gen": 128, "avg_ts": 10.0, "samples_ts": [10.0, 10.1, 9.9],
+                 "build_commit": "abc", "gpu_info": "gfx1151"}]
+        bench = evaluate.parse_bench("\n".join(json.dumps(row) for row in rows))
+        self.assertEqual(set(bench["cells"]), {"d0-p512-g0", "d0-p0-g128", "d4096-p0-g128"})
+        tps, samples = evaluate.speed_of({"speed": bench})
+        self.assertEqual(tps, 12.0)
+        self.assertEqual(len(samples), 3)
+
+    def test_parse_dry_run_size(self):
+        self.assertEqual(evaluate.parse_dry_run_size(dry_run_log(dense_tensors()))["bpw"], 4.85)
+
+    def test_kld_requires_full_offload(self):
+        runner = evaluate.Runner()
+        with patch.object(runner, "execute", return_value=KLD_LOG + "\noffloaded 30/31 layers to GPU\n"):
+            with self.assertRaisesRegex(ValueError, "fully offloaded"):
+                runner.kld("m.gguf", "base.kld", 32, Path("x.log"))
+        with patch.object(runner, "execute", return_value=KLD_LOG + "\noffloaded 31/31 layers to GPU\n") as run:
+            self.assertAlmostEqual(runner.kld("m.gguf", "base.kld", 32, Path("x.log"))["kld"], 0.021234)
+            self.assertIn("--chunks", run.call_args[0][0])
+
+
+class AllocatorTest(unittest.TestCase):
+    def groups(self):
+        tensors = dense_tensors()
+        quantizable = taxonomy.heuristic_quantizable(tensors)
+        spec = {"type_palette": ["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"], "groups": [],
+                "layer_bands": {"edge": 2, "split": 2}}
+        return taxonomy.classify(tensors, quantizable, spec), taxonomy.shapes_of(tensors)
+
+    def test_budget_is_respected_and_sensitive_groups_get_bits(self):
+        groups, shapes = self.groups()
+        measured = {group.id: {"q8_0": -0.001, "q3_k": 0.002} for group in groups}
+        measured["ffn_down.head"] = {"q8_0": -0.05, "q3_k": 0.2}
+        costs = allocator.fit_costs(groups, "q4_k", measured)
+        uniform = {group.id: "q4_k" for group in groups}
+        budget = taxonomy.assignment_bytes(groups, uniform, shapes)
+        chosen = allocator.allocate(groups, shapes, costs, budget)
+        self.assertLessEqual(taxonomy.assignment_bytes(groups, chosen, shapes), budget)
+        self.assertIn(chosen["ffn_down.head"], ("q6_k", "q8_0"))
+        self.assertLessEqual(allocator.predicted(groups, costs, chosen), allocator.predicted(groups, costs, uniform))
+
+    def test_more_budget_never_predicts_worse(self):
+        groups, shapes = self.groups()
+        measured = {group.id: {"q8_0": -0.001 * (i + 1), "q3_k": 0.003 * (i + 1)} for i, group in enumerate(groups)}
+        costs = allocator.fit_costs(groups, "q4_k", measured)
+        small = taxonomy.assignment_bytes(groups, {g.id: "q3_k" for g in groups}, shapes)
+        large = taxonomy.assignment_bytes(groups, {g.id: "q8_0" for g in groups}, shapes)
+        predictions = [allocator.predicted(groups, costs, allocator.allocate(groups, shapes, costs, budget))
+                       for budget in (small, (small + large) // 2, large)]
+        self.assertEqual(predictions, sorted(predictions, reverse=True))
+        with self.assertRaisesRegex(ValueError, "cannot fit"):
+            allocator.allocate(groups, shapes, costs, small // 2)
+
+
+class ParetoTest(unittest.TestCase):
+    def test_noise_aware_dominance(self):
+        ref = pareto.Point("ref", 1000, 0.030, 0.001, 10.0, (9.9, 10.0, 10.1), "reference")
+        better = pareto.Point("a", 990, 0.020, 0.001, 10.0, (9.9, 10.0, 10.1))
+        noisy = pareto.Point("b", 1000, 0.029, 0.001, 10.0, (9.9, 10.0, 10.1))
+        slower = pareto.Point("c", 900, 0.020, 0.001, 8.0, (7.9, 8.0, 8.1))
+        self.assertTrue(pareto.dominates(better, ref))
+        self.assertFalse(pareto.dominates(noisy, ref))
+        self.assertFalse(pareto.dominates(slower, ref))
+        self.assertEqual({p.id for p in pareto.front([ref, better, noisy, slower])}, {"a", "c"})
+        summary = pareto.report([better, noisy, slower], [ref])
+        self.assertTrue(summary["all_references_beaten"])
+        self.assertEqual(summary["references"][0]["best"]["id"], "a")
+        self.assertIn("| `ref` |", pareto.markdown(summary, [ref, better, noisy, slower]))
+
+
+class QueueTest(unittest.TestCase):
+    def test_claims_respect_dependencies_nodes_and_leases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Queue(Path(tmp))
+            first = queue.add("kld-base", "setup", {"corpus": "en"})
+            self.assertEqual(queue.add("kld-base", "seed", {"corpus": "en"}), first)
+            second = queue.add("candidate", "seed", {"rules": "x"}, requires=[first])
+            pooled = queue.add("candidate", "seed", {"rules": "y"}, nodes=2)
+            self.assertEqual(queue.claim()["id"], first)
+            self.assertIsNone(queue.claim())
+            self.assertEqual(queue.requeue_expired(lease_seconds=3600), [])
+            self.assertEqual(queue.requeue_expired(now=10**12), [first])
+            claimed = queue.claim()
+            queue.finish(claimed, {"ok": True})
+            self.assertEqual(queue.receipt(first), {"ok": True})
+            self.assertEqual(queue.claim()["id"], second)
+            self.assertEqual(queue.claim(nodes=2)["id"], pooled)
+            queue.fail(queue.get(pooled), "boom")
+            self.assertEqual(queue.retry_failed(), [pooled])
+            self.assertFalse(queue.phase_done("seed"))
+
+
+class CalibrationTest(unittest.TestCase):
+    def test_default_corpus_is_unchanged_and_variants_differ(self):
+        for index in (0, 7, 255):
+            self.assertEqual(variant_records("synthetic-v1", index), "\n".join(records(index)) + "\n")
+        chat = variant_records("chat-v1", 3)
+        self.assertIn("<|user|>", chat)
+        self.assertIn("<|assistant|>", chat)
+        self.assertNotEqual(variant_records("mixed-v1", 2), variant_records("mixed-v1", 3))
+
+
+class FakeWorker:
+    """Score trials from a hidden per-group sensitivity, like a GPU worker would measure them."""
+
+    def __init__(self, store, weights):
+        self.store, self.queue = store, Queue(store)
+        groups, shapes, fixed = search.load_groups(store, None)
+        self.groups, self.shapes, self.fixed = groups, shapes, fixed
+        self.names = [name for group in groups for name in group.tensors]
+        self.weights = weights
+
+    def score(self, rules):
+        types = apply_rules(rules, self.names)
+        size = self.fixed + sum(ggml.tensor_bytes(self.shapes[name], types[name])[0] for name in self.names)
+        kld = sum(self.weights.get(name.split(".")[2] if name.startswith("blk.") else name, 1.0) *
+                  allocator.noise(types[name]) for name in self.names)
+        return size, kld
+
+    def run(self):
+        while (trial := self.queue.claim()) is not None:
+            payload = trial["payload"]
+            if trial["kind"] in ("kld-base", "imatrix"):
+                receipt = {"schema": 1}
+            else:
+                if trial["kind"] == "reference":
+                    # A uniform Q4_K file with a worse calibration than ours.
+                    size, kld = self.score(taxonomy.types_lines(self.groups, {g.id: "q4_k" for g in self.groups}))
+                    kld *= 1.25
+                else:
+                    size, kld = self.score(payload["rules"])
+                if payload["fidelity"] == "full":
+                    kld *= 1.02
+                tps = 1e6 / size
+                receipt = {"bytes": size, "quality": {"kld": kld, "kld_se": kld * 0.002},
+                           "fidelity": payload["fidelity"], "assignment": payload.get("assignment")}
+                if payload.get("speed"):
+                    receipt["speed"] = {"cells": {"d0-p0-g128": {"median_tps": tps,
+                                                                  "samples_tps": [tps * 0.999, tps, tps * 1.001]}}}
+            self.queue.finish(trial, receipt)
+
+
+class SearchFlowTest(unittest.TestCase):
+    def test_full_search_beats_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tensors = dense_tensors()
+            reference = write_gguf(root / "reference.gguf", tensors)
+            ref_dir = root / "refs" / "ref-a"
+            ref_dir.mkdir(parents=True)
+            ref_file = write_gguf(ref_dir / "ref.gguf", dense_tensors(kind=Q4_K))
+            spec = spec_dict(
+                references=[{"id": "ref-a", "kind": "unsloth", "repo": "owner/repo", "revision": "a" * 40,
+                             "files": [{"path": "ref.gguf", "bytes": ref_file.stat().st_size, "sha256": "b" * 64}]}],
+                type_palette=["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"], calibration=["synthetic-v1", "chat-v1"],
+                layer_bands={"edge": 2, "split": 2}, eval={"corpora": ["chat"]},
+                budget={"refine_trials": 16, "sensitivity_types": ["q8_0", "q3_k"]})
+            spec_path = root / "spec.json"
+            spec_path.write_text(json.dumps(spec))
+            args = Namespace(spec=str(spec_path), store=root / "store", reference=reference, references=root / "refs",
+                             corpus=None, imatrix=None, threads=4, hash_reference=False)
+            with patch.object(evaluate, "tool_identity", return_value={"llama-quantize.bin": "0" * 64}), \
+                    patch.object(evaluate.Runner, "dry_run", return_value=dry_run_log(tensors)):
+                created = search.init(args)
+            self.assertGreater(created["groups"], 10)
+            weights = {"ffn_down": 40.0, "attn_v": 20.0}
+            worker = FakeWorker(root / "store", weights)
+            # The replica of the reference's mix is a seed.
+            seeds = [t["meta"].get("origin") for t in worker.queue.list("pending")]
+            self.assertIn("replica:ref-a", seeds)
+            result = None
+            for _ in range(60):
+                worker.run()
+                result = search.step(root / "store", worker.queue)
+                if result["status"] == "complete":
+                    break
+            self.assertEqual(result["status"], "complete", result)
+            self.assertFalse(result["failed"])
+            report = json.loads((root / "store" / "report.json").read_text())
+            self.assertEqual(report["fidelity"], "full")
+            self.assertTrue(report["all_references_beaten"])
+            phases = {t["phase"] for t in worker.queue.list("done")}
+            self.assertTrue({"setup", "seed", "sensitivity", "allocate", "refine", "calibration", "final"} <= phases)
+            allocation = json.loads((root / "store" / "allocation.json").read_text())
+            self.assertTrue(allocation["plans"])
+            self.assertIn("q3_k", allocation["efficiency"])
+
+            # Promotion writes the shipped recipe format, which model build already validates.
+            winner = report["references"][0]["best"]["id"]
+            checkout = root / "checkout"
+            (checkout / "catalog").mkdir(parents=True)
+            (checkout / "recipes").mkdir()
+            (checkout / "recipes" / "gemma-4-31b.json").write_text(
+                Path("recipes/gemma-4-31b.json").read_text(encoding="utf-8"), encoding="utf-8")
+            promoted = promote.promote(Namespace(store=root / "store", trial=winner, tier=[1], rules_name=None,
+                                                 checkout=checkout, allow_screen=False))
+            recipe = json.loads((checkout / "recipes" / "gemma-4-31b.json").read_text())
+            self.assertEqual(recipe["variants"]["1"], {"quant": "Q4_K_M", "output_gib": 22,
+                                                       "rules": "gemma-4-31b-search.types"})
+            self.assertEqual(recipe["variants"]["2"]["quant"], "Q4_K_S")
+            rules = (checkout / "catalog" / "gemma-4-31b-search.types").read_text()
+            names = [name for group in worker.groups for name in group.tensors]
+            self.assertTrue(all(apply_rules(rules, names).values()))
+            self.assertEqual(promoted["tiers"], ["1"])
+            screen = next(t["id"] for t in worker.queue.list("done") if t["phase"] == "refine")
+            with self.assertRaisesRegex(ValueError, "full-fidelity"):
+                promote.promote(Namespace(store=root / "store", trial=screen, tier=[1], rules_name=None,
+                                          checkout=checkout, allow_screen=False))
+
+
+if __name__ == "__main__":
+    unittest.main()

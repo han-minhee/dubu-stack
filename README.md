@@ -20,4 +20,4 @@ HALO_TLS=0 bin/halo-compose.sh --profile head up -d
 The loopback API serves OpenAI chat, responses, completions, models, and embeddings, plus Anthropic messages. Send `Authorization: Bearer <key>` with each request.
 
 - [Deployment](docs/deployment.md) · [Development](docs/development.md) · [Release](docs/release.md)
-- [Catalog](docs/catalog.md) · [Model recipes](catalog/README.md) · [Qualification](docs/qualification.md) · [Behavior](docs/behavior-pipeline.md)
+- [Catalog](docs/catalog.md) · [Model recipes](catalog/README.md) · [Quantization search](docs/quant-search.md) · [Qualification](docs/qualification.md) · [Behavior](docs/behavior-pipeline.md)

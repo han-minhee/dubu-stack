@@ -48,17 +48,71 @@ El equipo revisó la hora de medición antes de programar la siguiente visita.
 """
 
 
+QUESTIONS = (
+    "Summarize the {site} station log in two sentences.",
+    "Write a Python function that returns the median {unit} reading.",
+    "How many crates remain after {b} are shipped from {a}?",
+    "Call the {unit} tool for the {site} site with {b} samples.",
+    "{site} 관측소의 {unit} 기록을 한국어로 요약해 주세요.",
+)
+
+
+def conversation(index):
+    """One multi-turn chat in role-tagged form, built from the same original examples."""
+    a, b = (index * 13 + 19) % 181 + 7, (index * 17 + 23) % 67 + 2
+    site = SITES[index % len(SITES)]
+    unit = UNITS[(index // len(SITES)) % len(UNITS)]
+    body = list(records(index))
+    turns = [("system", "You are a careful field-station assistant. Think step by step before answering.")]
+    for turn in range(3):
+        slot = (index + turn) % len(QUESTIONS)
+        question = QUESTIONS[slot].format(site=site, unit=unit, a=a, b=b)
+        answer = body[slot % len(body)].strip()
+        if slot == 2:
+            answer = f"Reasoning: {a} - {b} = {a - b}.\nAnswer: {a - b} crates remain."
+        turns += [("user", question), ("assistant", answer)]
+    return turns
+
+
+def render(turns, template=None):
+    if template is None:
+        return "".join(f"<|{role}|>\n{text}\n" for role, text in turns) + "<|end|>\n"
+    return template.render(messages=[{"role": role, "content": text} for role, text in turns],
+                           add_generation_prompt=False, bos_token="", eos_token="")
+
+
+def variant_records(variant, index, template=None):
+    """Calibration and held-out evaluation text for one round of a corpus variant."""
+    if variant == "synthetic-v1":
+        return "\n".join(records(index)) + "\n"
+    if variant == "chat-v1":
+        return render(conversation(index), template)
+    if variant == "mixed-v1":
+        return variant_records("synthetic-v1" if index % 2 else "chat-v1", index, template)
+    raise ValueError(f"unknown corpus variant {variant}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, default=256)
+    parser.add_argument("--variant", choices=("synthetic-v1", "chat-v1", "mixed-v1"), default="synthetic-v1")
+    parser.add_argument("--offset", type=int, default=0,
+                        help="first round index; use a disjoint range for held-out evaluation text")
+    parser.add_argument("--chat-template", type=Path,
+                        help="render chat rounds with the model's Jinja chat template (requires jinja2)")
     args = parser.parse_args()
-    if not 1 <= args.rounds <= 4096:
-        parser.error("--rounds must be between 1 and 4096")
+    if not 1 <= args.rounds <= 4096 or not 0 <= args.offset <= 10_000_000:
+        parser.error("--rounds must be between 1 and 4096 and --offset between 0 and 10000000")
+    template = None
+    if args.chat_template is not None:
+        import jinja2
+
+        environment = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True, lstrip_blocks=True)
+        template = environment.from_string(args.chat_template.read_text(encoding="utf-8"))
     with args.output.open("x", encoding="utf-8", newline="\n") as target:
-        for index in range(args.rounds):
-            target.write("\n".join(records(index)))
-            target.write("\n")
+        for index in range(args.offset, args.offset + args.rounds):
+            target.write(variant_records(args.variant, index, template))
 
 
 if __name__ == "__main__":

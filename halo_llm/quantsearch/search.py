@@ -1,0 +1,449 @@
+"""Coordinate a multi-fidelity recipe search in a shared store.
+
+Phases (each enqueues trials; workers on any node run them):
+
+1. setup        BF16 KLD base logits per eval corpus, imatrices, reference evaluation
+2. seed         uniform palette types, exact replicas of each reference's type mix,
+                and the model's existing catalog rules
+3. sensitivity  one group at a time raised or lowered from an all-anchor recipe
+4. allocate     knapsack over the fitted sensitivity table at every size-grid point
+5. refine       mutations of the current screen Pareto front
+6. calibration  the best recipes rebuilt with each alternate calibration corpus
+7. final        full-fidelity KLD and speed for the front and all references
+
+``advance`` is idempotent: run it repeatedly (or with ``--watch``) until it
+reports ``complete``.
+"""
+
+from pathlib import Path
+import random
+import re
+import shutil
+import time
+
+from ..common import ASSETS, identity, object_digest, read_json, require, run_script, save_json
+from . import allocator, evaluate, ggml, pareto, spec as specs, taxonomy
+from .queue import Queue
+from .worker import state as load_state
+
+GIB = 1024 ** 3
+# Full-coverage rules make the ftype irrelevant for quantizable tensors; pick
+# a recipe-compatible ftype so promotion maps onto the shipped recipe schema.
+RECIPE_FTYPE = {"q8_0": "Q8_0", "q6_k": "Q6_K", "q5_k": "Q5_K_M", "q4_k": "Q4_K_M",
+                "iq4_nl": "IQ4_NL", "q3_k": "Q3_K_M", "q2_k": "Q2_K_S"}
+FRONT_SIZE = 6
+GENERATION = 8
+
+
+def anchor_type(palette):
+    if "q4_k" in palette:
+        return "q4_k"
+    return min(palette, key=lambda name: abs(ggml.bits_per_weight(name) - 4.5))
+
+
+def base_ftype(anchor):
+    return RECIPE_FTYPE.get(anchor, "Q4_K_M")
+
+
+def nearest(types, wanted):
+    if wanted in types:
+        return wanted
+    return min(types, key=lambda name: abs(ggml.bits_per_weight(name) - ggml.bits_per_weight(wanted)))
+
+
+def parse_pairs(values, what):
+    result = {}
+    for value in values or []:
+        key, sep, path = value.partition("=")
+        require(sep and re.fullmatch(r"[a-z0-9-]+", key) and key not in result, f"invalid {what} {value!r}")
+        result[key] = path
+    return result
+
+
+def load_groups(store, spec):
+    data = read_json(Path(store) / "groups.json")
+    groups = [taxonomy.Group(item["id"], item["role"], tuple(item["layers"]), item["tensors"],
+                             tuple(item["types"]), item["elements"]) for item in data["groups"]]
+    shapes = {name: shape for name, shape in data["shapes"].items()}
+    return groups, shapes, data["fixed_bytes"]
+
+
+def generate_corpus(path, variant, offset, rounds):
+    if not path.exists():
+        temporary = path.with_suffix(".partial")
+        temporary.unlink(missing_ok=True)
+        run_script("catalog/generate_calibration.py", temporary, "--variant", variant,
+                   "--offset", offset, "--rounds", rounds)
+        temporary.rename(path)
+    return {"path": str(path), **identity(path)}
+
+
+def init(args):
+    """Create a search store: probe the reference, build groups, enqueue setup and seeds."""
+    spec = specs.load(args.spec)
+    store = args.store.resolve()
+    require(not (store / "state.json").exists(), "store already initialized; run quant advance")
+    store.mkdir(parents=True, exist_ok=True)
+    queue = Queue(store)
+    reference = args.reference.resolve(strict=True)
+    recipe = read_json(ASSETS / "recipes" / f"{spec['recipe']}.json")
+    runner = evaluate.Runner()
+    tools = evaluate.tool_identity()
+
+    # 1. Corpora. Evaluation text must not be calibration text.
+    corpora_dir = store / "corpora"
+    corpora_dir.mkdir(exist_ok=True)
+    supplied = parse_pairs(args.corpus, "--corpus")
+    eval_corpora = {}
+    generated_defaults = {"chat": "generated:chat-v1", "code": "generated:mixed-v1"}
+    for corpus in spec["eval"]["corpora"]:
+        source = supplied.get(corpus, generated_defaults.get(corpus))
+        require(source is not None, f"pass --corpus {corpus}=PATH (only chat and code have generated defaults)")
+        if source.startswith("generated:"):
+            variant = source.split(":", 1)[1]
+            require(variant in specs.CALIBRATIONS, f"unknown generated corpus {variant}")
+            # Held-out rounds start far beyond any calibration round.
+            eval_corpora[corpus] = generate_corpus(corpora_dir / f"eval-{corpus}.txt", variant, 1_000_000, 512)
+        else:
+            path = Path(source).resolve(strict=True)
+            eval_corpora[corpus] = {"path": str(path), **identity(path)}
+    calibration_corpora = {}
+    for variant in spec["calibration"]:
+        calibration_corpora[variant] = generate_corpus(corpora_dir / f"calibration-{variant}.txt", variant, 0, 256)
+    overlap = {item["sha256"] for item in eval_corpora.values()} & {item["sha256"] for item in calibration_corpora.values()}
+    require(not overlap, "an evaluation corpus is identical to a calibration corpus")
+
+    # 2. References must already be fetched (quant fetch-refs) and match their locks.
+    refs = {}
+    for item in spec["references"]:
+        root = (args.references or store / "references") / item["id"]
+        files = [root / entry["path"] for entry in item["files"]]
+        for path, entry in zip(files, item["files"]):
+            require(path.is_file() and path.stat().st_size == entry["bytes"], f"{item['id']}: missing {entry['path']}")
+        refs[item["id"]] = {"path": str(files[0]), "kind": item["kind"], "bytes": sum(e["bytes"] for e in item["files"])}
+
+    # 3. Probe the pinned quantizer for exactly which tensors it converts.
+    probe = runner.dry_run(reference, "Q8_0", None, store / "probe" / "pure-dry-run.log", pure=True,
+                           keep_split=len(taxonomy.shards(reference)) > 1)
+    quantizable = taxonomy.quantizable_from_dry_run(probe)
+    fields, tensors = taxonomy.read_inventory(reference)
+    groups = taxonomy.classify(tensors, quantizable, spec)
+    shapes = taxonomy.shapes_of(tensors)
+    fixed_bytes = sum(ggml.tensor_bytes(shape, ggml.name_of(kind))[0] if ggml.name_of(kind) in ggml.TYPES else 0
+                      for name, (shape, kind) in tensors.items() if name not in quantizable)
+    save_json(store / "groups.json", {
+        "architecture": fields.get("general.architecture"), "fixed_bytes": fixed_bytes,
+        "shapes": shapes, "groups": [{"id": g.id, "role": g.role, "layers": list(g.layers), "tensors": g.tensors,
+                                      "types": list(g.types), "elements": g.elements} for g in groups]})
+
+    # 4. Reference type mixes for replica seeds (only when tensor names line up).
+    replicas = {}
+    for ref_id, ref in refs.items():
+        _, ref_tensors = taxonomy.read_inventory(Path(ref["path"]))
+        if quantizable <= set(ref_tensors):
+            try:
+                replicas[ref_id] = taxonomy.exact_reference_lines(quantizable, ref_tensors)
+            except ValueError as error:
+                replicas[ref_id] = {"skipped": str(error)}
+        else:
+            replicas[ref_id] = {"skipped": "reference tensor names differ from the BF16 conversion"}
+
+    imported = parse_pairs(args.imatrix, "--imatrix")
+    state = {"schema": 1, "spec": spec, "spec_sha256": object_digest(spec), "reference": str(reference),
+             "reference_identity": [identity(path) for path in taxonomy.shards(reference)] if args.hash_reference else None,
+             "tools": tools, "cache": recipe["cache"], "threads": args.threads,
+             "eval_corpora": eval_corpora, "calibration_corpora": calibration_corpora,
+             "references": refs, "replicas": replicas, "anchor": anchor_type(spec["type_palette"]),
+             "phases": {}, "created": time.time()}
+    save_json(store / "state.json", state)
+
+    nodes = spec["budget"]["nodes_per_trial"]
+    bases = [queue.add("kld-base", "setup", {"corpus": corpus}, nodes=nodes) for corpus in eval_corpora]
+    matrices = {}
+    for variant in spec["calibration"]:
+        target = store / "artifacts" / "imatrix" / f"{variant}.imatrix"
+        if variant in imported:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(imported[variant]).resolve(strict=True), target)
+            matrices[variant] = []
+        else:
+            matrices[variant] = [queue.add("imatrix", "setup", {"calibration": variant}, nodes=nodes)]
+    for ref_id in refs:
+        for fidelity in ("screen", "full"):
+            queue.add("reference", "setup", {"reference": ref_id, "fidelity": fidelity, "speed": True},
+                      requires=bases, nodes=nodes)
+    state["setup"] = {"kld_base": bases, "imatrix": matrices}
+    save_json(store / "state.json", state)
+    enqueue_seeds(store, queue, state, groups)
+    enqueue_sensitivity(store, queue, state, groups)
+    return {"store": str(store), "groups": len(groups), "quantizable": len(quantizable),
+            "fixed_bytes": fixed_bytes, "queue": queue.summary()}
+
+
+def requirements(state, calibration):
+    return [*state["setup"]["kld_base"], *state["setup"]["imatrix"][calibration]]
+
+
+def add_candidate(queue, state, groups, phase, assignment=None, *, rules=None, base=None, calibration=None,
+                  fidelity="screen", speed=True, origin=None, keep=False):
+    calibration = calibration or state["spec"]["calibration"][0]
+    if assignment is not None:
+        rules = taxonomy.compact_lines(groups, assignment)
+        base = base or base_ftype(state["anchor"])
+    payload = {"rules": rules, "base": base, "assignment": assignment, "calibration": calibration,
+               "fidelity": fidelity, "speed": speed, "keep": keep}
+    return queue.add("candidate", phase, payload, requires=requirements(state, calibration),
+                     nodes=state["spec"]["budget"]["nodes_per_trial"], meta={"origin": origin})
+
+
+def uniform(groups, kind):
+    return {group.id: nearest(group.types, kind) for group in groups}
+
+
+def enqueue_seeds(store, queue, state, groups):
+    spec = state["spec"]
+    for kind in spec["type_palette"]:
+        add_candidate(queue, state, groups, "seed", uniform(groups, kind), origin=f"uniform:{kind}")
+    for ref_id, rules in state["replicas"].items():
+        if isinstance(rules, str):
+            add_candidate(queue, state, groups, "seed", rules=rules, base=base_ftype(state["anchor"]),
+                          origin=f"replica:{ref_id}")
+    recipe = read_json(ASSETS / "recipes" / f"{spec['recipe']}.json")
+    for tier, variant in recipe["variants"].items():
+        if "rules" in variant and "quant" in variant:
+            rules = (ASSETS / "catalog" / variant["rules"]).read_text(encoding="utf-8")
+            add_candidate(queue, state, groups, "seed", rules=rules, base=variant["quant"],
+                          origin=f"recipe:{spec['recipe']}:{tier}")
+
+
+def enqueue_sensitivity(store, queue, state, groups):
+    anchor = state["anchor"]
+    base = uniform(groups, anchor)
+    add_candidate(queue, state, groups, "sensitivity", base, speed=False, origin=f"anchor:{anchor}")
+    for group in groups:
+        for kind in state["spec"]["budget"]["sensitivity_types"]:
+            if kind == base[group.id]:
+                continue
+            probe = {**base, group.id: kind}
+            add_candidate(queue, state, groups, "sensitivity", probe, speed=False,
+                          origin=f"sensitivity:{group.id}:{kind}")
+
+
+def done_candidates(queue, fidelity=None, with_speed=None):
+    result = []
+    for trial in queue.list("done"):
+        if trial["kind"] != "candidate":
+            continue
+        receipt = queue.receipt(trial["id"])
+        if receipt is None or (fidelity and receipt["fidelity"] != fidelity):
+            continue
+        if with_speed is not None and ("speed" in receipt) != with_speed:
+            continue
+        result.append((trial, receipt))
+    return result
+
+
+def sensitivity_table(queue, state, groups):
+    by_assignment = {object_digest(r["assignment"]): r for _, r in done_candidates(queue, "screen")
+                     if r.get("assignment")}
+    base = uniform(groups, state["anchor"])
+    anchor = by_assignment.get(object_digest(base))
+    require(anchor is not None, "the all-anchor sensitivity baseline has no receipt")
+    measured = {}
+    for group in groups:
+        for kind in state["spec"]["budget"]["sensitivity_types"]:
+            receipt = by_assignment.get(object_digest({**base, group.id: kind}))
+            if receipt is not None:
+                measured.setdefault(group.id, {})[kind] = receipt["quality"]["kld"] - anchor["quality"]["kld"]
+    return anchor, measured
+
+
+def efficiency_table(queue, state, groups):
+    """Relative bytes-per-second per type from the uniform seeds: tps * bytes."""
+    rates = {}
+    for trial, receipt in done_candidates(queue, "screen", with_speed=True):
+        origin = trial.get("meta", {}).get("origin") or ""
+        if origin.startswith("uniform:"):
+            tps, _ = evaluate.speed_of(receipt)
+            rates[origin.split(":", 1)[1]] = tps * receipt["bytes"]
+    anchor = rates.get(state["anchor"])
+    if not anchor:
+        return {}
+    return {kind: rate / anchor for kind, rate in rates.items()}
+
+
+def size_budgets(state):
+    budgets = {int(size * GIB) for size in state["spec"]["size_grid_gib"]}
+    for ref in state["references"].values():
+        budgets.update({ref["bytes"], int(ref["bytes"] * 0.97)})
+    return sorted(budgets)
+
+
+def enqueue_allocation(store, queue, state, groups, shapes, fixed_bytes):
+    anchor, measured = sensitivity_table(queue, state, groups)
+    costs = allocator.fit_costs(groups, state["anchor"], measured)
+    efficiency = efficiency_table(queue, state, groups)
+    scale = max(anchor["quality"]["kld"], 1e-6)
+    lambdas = [0.0, 0.05 * scale, 0.2 * scale]
+    plans = allocator.frontier(groups, shapes, costs, size_budgets(state), fixed_bytes=fixed_bytes,
+                               efficiency=efficiency, lambdas=lambdas)
+    save_json(Path(store) / "allocation.json", {"measured": measured, "costs": costs, "efficiency": efficiency,
+                                                 "plans": plans})
+    for plan in plans:
+        add_candidate(queue, state, groups, "allocate", plan["assignment"],
+                      origin=f"allocate:{plan['budget_bytes']}:{plan['lambda']:.3g}")
+    return len(plans)
+
+
+def points(queue, state, fidelity):
+    candidates = [pareto.Point.from_receipt(trial["id"], receipt) for trial, receipt in
+                  done_candidates(queue, fidelity, with_speed=True)]
+    references = []
+    for trial in queue.list("done"):
+        if trial["kind"] == "reference" and trial["payload"]["fidelity"] == fidelity:
+            receipt = queue.receipt(trial["id"])
+            references.append(pareto.Point.from_receipt(trial["payload"]["reference"], receipt, kind="reference"))
+    return candidates, references
+
+
+def mutate(groups, assignment, rng, palette_order):
+    child = dict(assignment)
+    for group in rng.sample(groups, k=min(len(groups), rng.randint(1, 3))):
+        order = [kind for kind in palette_order if kind in group.types]
+        index = order.index(child[group.id]) if child[group.id] in order else 0
+        step = rng.choice((-1, 1))
+        child[group.id] = order[max(0, min(len(order) - 1, index + step))]
+    return child
+
+
+def enqueue_refinement(store, queue, state, groups):
+    spec = state["spec"]
+    enqueued = state["phases"].setdefault("refine_enqueued", 0)
+    if enqueued >= spec["budget"]["refine_trials"]:
+        return 0
+    candidates, _ = points(queue, state, "screen")
+    by_id = {trial["id"]: receipt for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
+    parents = [by_id[p.id]["assignment"] for p in pareto.front(candidates) if by_id[p.id].get("assignment")]
+    if not parents:
+        return 0
+    palette_order = sorted(ggml.TYPES, key=ggml.bits_per_weight)
+    rng = random.Random(f"{state['spec_sha256']}:{enqueued}")
+    added = 0
+    for _ in range(GENERATION * 4):
+        if added >= GENERATION or enqueued + added >= spec["budget"]["refine_trials"]:
+            break
+        child = mutate(groups, rng.choice(parents), rng, palette_order)
+        tid = add_candidate(queue, state, groups, "refine", child, origin="refine")
+        if queue.state_of(tid) == "pending":
+            added += 1
+    state["phases"]["refine_enqueued"] = enqueued + added
+    return added
+
+
+def top_per_budget(queue, state, fidelity="screen"):
+    """Best screen candidates near each size budget, plus the global front."""
+    candidates, _ = points(queue, state, fidelity)
+    chosen = {p.id for p in pareto.front(candidates)[:FRONT_SIZE * 2]}
+    for budget in size_budgets(state):
+        fitting = [p for p in candidates if p.bytes <= budget]
+        if fitting:
+            chosen.add(min(fitting, key=lambda p: p.kld).id)
+    return chosen
+
+
+def enqueue_calibration(store, queue, state, groups):
+    alternates = state["spec"]["calibration"][1:]
+    by_id = {trial["id"]: receipt for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
+    count = 0
+    for tid in sorted(top_per_budget(queue, state)):
+        trial = queue.get(tid)
+        for calibration in alternates:
+            add_candidate(queue, state, groups, "calibration", by_id[tid].get("assignment"),
+                          rules=trial["payload"]["rules"], base=trial["payload"]["base"], calibration=calibration,
+                          origin=f"calibration:{calibration}:{tid}")
+            count += 1
+    return count
+
+
+def enqueue_final(store, queue, state, groups):
+    by_id = {trial["id"]: (trial, receipt) for trial, receipt in done_candidates(queue, "screen", with_speed=True)}
+    count = 0
+    for tid in sorted(top_per_budget(queue, state)):
+        trial, receipt = by_id[tid]
+        payload = trial["payload"]
+        queue.add("candidate", "final", {**payload, "fidelity": "full", "speed": True},
+                  requires=requirements(state, payload["calibration"]), nodes=trial["nodes"],
+                  meta={"origin": f"final:{tid}", "screen": tid})
+        count += 1
+    return count
+
+
+def advance(args):
+    store = args.store.resolve(strict=True)
+    queue = Queue(store)
+    while True:
+        result = step(store, queue)
+        if not getattr(args, "watch", False) or result["status"] == "complete":
+            return result
+        time.sleep(args.interval)
+
+
+def step(store, queue):
+    state = load_state(store)
+    groups, shapes, fixed_bytes = load_groups(store, state["spec"])
+    requeued = queue.requeue_expired()
+    phases = state["phases"]
+    actions = {}
+    early = all(queue.phase_done(phase) for phase in ("setup", "seed", "sensitivity"))
+    if early and not phases.get("allocate"):
+        actions["allocate"] = enqueue_allocation(store, queue, state, groups, shapes, fixed_bytes)
+        phases["allocate"] = True
+    elif phases.get("allocate") and queue.phase_done("allocate") and queue.phase_done("refine") and \
+            not phases.get("refine_complete"):
+        added = enqueue_refinement(store, queue, state, groups)
+        actions["refine"] = added
+        if not added:
+            phases["refine_complete"] = True
+    elif phases.get("refine_complete") and not phases.get("calibration"):
+        actions["calibration"] = enqueue_calibration(store, queue, state, groups)
+        phases["calibration"] = True
+    elif phases.get("calibration") and queue.phase_done("calibration") and not phases.get("final"):
+        actions["final"] = enqueue_final(store, queue, state, groups)
+        phases["final"] = True
+    save_json(store / "state.json", state)
+    complete = phases.get("final") and queue.phase_done("final")
+    failed = [t["id"] for t in queue.list("failed")]
+    result = {"status": "complete" if complete else "running", "actions": actions, "requeued": requeued,
+              "failed": failed, "queue": queue.summary()}
+    if complete:
+        result["report"] = write_report(store, queue, state)
+    return result
+
+
+def write_report(store, queue, state, fidelity=None):
+    fidelity = fidelity or ("full" if state["phases"].get("final") else "screen")
+    candidates, references = points(queue, state, fidelity)
+    require(references, f"no {fidelity}-fidelity reference receipts yet")
+    summary = pareto.report(candidates, references)
+    origins = {trial["id"]: trial.get("meta", {}).get("origin") for trial, _ in done_candidates(queue)}
+    summary.update(fidelity=fidelity, model=state["spec"]["model"], origins=origins,
+                   calibration_corpora=state["calibration_corpora"], tools=state["tools"])
+    save_json(store / "report.json", summary)
+    (store / "report.md").write_text(pareto.markdown(summary, [*candidates, *references]), encoding="utf-8")
+    return {"json": str(store / "report.json"), "markdown": str(store / "report.md"),
+            "all_references_beaten": summary["all_references_beaten"]}
+
+
+def report(args):
+    store = args.store.resolve(strict=True)
+    return write_report(store, Queue(store), load_state(store), args.fidelity)
+
+
+def status(args):
+    store = args.store.resolve(strict=True)
+    queue = Queue(store)
+    if args.retry_failed:
+        queue.retry_failed()
+    return {"phases": load_state(store)["phases"], "queue": queue.summary(),
+            "failed": {t["id"]: (queue.trial_dir(t["id"]) / "error.txt").read_text(encoding="utf-8").strip()
+                       for t in queue.list("failed") if (queue.trial_dir(t["id"]) / "error.txt").is_file()}}

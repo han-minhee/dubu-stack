@@ -62,6 +62,57 @@ def verify_model(args):
     return {**report, "build_sha256": object_digest(report)}
 
 
+def quant_commands(parser):
+    from .quantsearch import promote, search, worker
+
+    group = parser.add_subparsers(required=True)
+    fetch = command(group, "fetch-refs", "Download and verify a search spec's reference GGUFs.", promote.fetch_refs)
+    fetch.add_argument("spec", help="shipped search ID or search spec JSON")
+    fetch.add_argument("--output", type=Path, required=True, help="reference directory, one subdirectory per reference")
+    fetch.add_argument("--only", action="append", help="fetch only this reference ID (repeatable)")
+    fetch.add_argument("--aria2", action="store_true")
+    fetch.add_argument("--rate-limit", default="12M")
+    fetch.add_argument("--scratch", type=Path)
+    init = command(group, "init", "Probe a BF16 reference, group its tensors and enqueue setup and seed trials.",
+                   search.init)
+    init.add_argument("spec")
+    init.add_argument("store", type=Path, help="shared search store outside Git, visible to every worker node")
+    init.add_argument("--reference", type=Path, required=True, help="first shard of the converted BF16 reference")
+    init.add_argument("--references", type=Path, help="fetch-refs output directory (default: STORE/references)")
+    init.add_argument("--corpus", action="append", metavar="ID=PATH|generated:VARIANT",
+                      help="evaluation corpus held out from calibration (default: generated chat-v1)")
+    init.add_argument("--imatrix", action="append", metavar="CALIBRATION=PATH",
+                      help="reuse a verified importance matrix instead of computing one")
+    init.add_argument("--threads", type=bounded(1, 256), default=16)
+    init.add_argument("--hash-reference", action="store_true", help="record SHA-256 of every reference shard")
+    work = command(group, "worker", "Claim and run trials from a search store until it is idle.", worker.work)
+    work.add_argument("store", type=Path)
+    work.add_argument("--nodes", type=int, choices=(1, 2, 4), default=1, help="node count this worker controls")
+    work.add_argument("--gpu-args", default="-ngl 999 -fa on -dev ROCm0",
+                      help="device arguments for llama-perplexity and llama-imatrix (add --rpc for pooled workers)")
+    work.add_argument("--timeout", type=bounded(60, 7 * 86400), default=6 * 3600)
+    work.add_argument("--once", action="store_true", help="exit when no trial is claimable")
+    work.add_argument("--idle-exit", type=bounded(60, 7 * 86400), default=3600)
+    step = command(group, "advance", "Requeue expired trials and enqueue the next search phase.", search.advance)
+    step.add_argument("store", type=Path)
+    step.add_argument("--watch", action="store_true", help="keep advancing until the search completes")
+    step.add_argument("--interval", type=bounded(10, 3600), default=120)
+    status = command(group, "status", "Summarize phases, queue states and failures.", search.status)
+    status.add_argument("store", type=Path)
+    status.add_argument("--retry-failed", action="store_true")
+    report = command(group, "report", "Write the Pareto report against every reference.", search.report)
+    report.add_argument("store", type=Path)
+    report.add_argument("--fidelity", choices=("screen", "full"))
+    promote_parser = command(group, "promote", "Write a trial's rules into catalog/ and point recipe tiers at it.",
+                             promote.promote)
+    promote_parser.add_argument("store", type=Path)
+    promote_parser.add_argument("trial")
+    promote_parser.add_argument("--tier", type=int, choices=model.TIERS, action="append")
+    promote_parser.add_argument("--rules-name", help="catalog rules file name (default: <model>-search.types)")
+    promote_parser.add_argument("--checkout", type=Path, default=ASSETS, help="halo-llm checkout to update")
+    promote_parser.add_argument("--allow-screen", action="store_true")
+
+
 def catalog_commands(parser):
     group = parser.add_subparsers(required=True)
     assemble = command(group, "assemble", "Assemble catalog profiles from staged model publication receipts.", hub.assemble)
@@ -196,6 +247,7 @@ def main(argv=None):
     parser.add_argument("--receipt-file", type=Path, help="save the JSON result atomically instead of printing it")
     group = parser.add_subparsers(required=True)
     model_commands(group.add_parser("model", help="plan, build, and verify model variants"))
+    quant_commands(group.add_parser("quant", help="search quantization recipes against reference GGUFs"))
     catalog_commands(group.add_parser("catalog", help="assemble and validate serving catalogs"))
     image_commands(group.add_parser("image", help="build and inspect separate OCI images"))
     training_commands(group.add_parser("training", help="prepare benign data and fine-tune a local checkpoint"))

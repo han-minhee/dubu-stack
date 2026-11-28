@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "model": "gemma-4-31b",
+  "references": [
+    {
+      "id": "unsloth-q4_k_m",
+      "kind": "unsloth",
+      "repo": "unsloth/gemma-4-31B-it-GGUF",
+      "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+      "files": [
+        {
+          "path": "gemma-4-31B-it-Q4_K_M.gguf",
+          "bytes": 18323733440,
+          "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"
+        }
+      ],
+      "note": "The locked 1-node control in configs/1-node.json"
+    }
+  ],
+  "size_grid_gib": [16, 18, 20],
+  "layer_bands": {"edge": 2, "split": 4},
+  "calibration": ["synthetic-v1", "chat-v1", "mixed-v1"]
+}
