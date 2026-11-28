@@ -8,7 +8,7 @@ import shutil
 from ..common import IN_WHEEL, identity, read_json, require
 from . import spec as specs
 from .queue import Queue
-from .search import RECIPE_FTYPE, GIB, load_groups
+from .search import RECIPE_FTYPE, GIB, load_groups, load_lineage
 from .worker import state as load_state
 from . import taxonomy
 
@@ -69,7 +69,8 @@ def promote(args):
     payload = trial["payload"]
     if payload.get("assignment"):
         groups, _, _ = load_groups(store, state["spec"])
-        rules = taxonomy.compact_lines(groups, payload["assignment"])
+        parents, _ = load_lineage(store)
+        rules = taxonomy.compact_lines(groups, taxonomy.expand(payload["assignment"], parents))
     else:
         rules = payload["rules"]
     require(payload["base"] in RECIPE_QUANTS, f"base {payload['base']} is not a shipped recipe quantizer")

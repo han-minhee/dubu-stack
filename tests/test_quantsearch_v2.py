@@ -11,11 +11,13 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import quant_sim  # noqa: E402
 import test_quantsearch as base  # noqa: E402
 
 from halo_llm import model  # noqa: E402
 from halo_llm.common import identity  # noqa: E402
-from halo_llm.quantsearch import corpora, evaluate, pareto, promote, search, spec as specs  # noqa: E402
+from halo_llm.quantsearch import allocator, corpora, evaluate, pareto, promote, search, spec as specs  # noqa: E402
+from halo_llm.quantsearch import surrogate, taxonomy  # noqa: E402
 
 HAS_JINJA = importlib.util.find_spec("jinja2") is not None
 
@@ -172,6 +174,7 @@ class Harness:
 
     def __init__(self, root, worker_class=base.FakeWorker, sources=(), **overrides):
         self.root = root
+        root.mkdir(parents=True, exist_ok=True)
         tensors = base.dense_tensors()
         self.reference = base.write_gguf(root / "reference.gguf", tensors)
         ref_dir = root / "refs" / "ref-a"
@@ -296,6 +299,108 @@ class BuildPinTest(unittest.TestCase):
             matrix.write_bytes(b"other")
             with self.assertRaisesRegex(ValueError, "differs from the SHA-256"):
                 model.search_pins(Namespace(imatrix=matrix, source_gguf=source), recipe, [1])
+
+
+class SurrogateTest(unittest.TestCase):
+    def groups(self):
+        tensors = base.dense_tensors()
+        spec = {"type_palette": ["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"], "groups": [],
+                "layer_bands": {"edge": 2, "split": 2}}
+        groups = taxonomy.classify(tensors, taxonomy.heuristic_quantizable(tensors), spec)
+        return groups, taxonomy.shapes_of(tensors)
+
+    def test_fit_recovers_an_additive_model(self):
+        groups, shapes = self.groups()
+        truth = {g.id: (5.0 if g.role == "ffn_down" else 0.5) * (1 + i % 3) for i, g in enumerate(groups)}
+        rng = __import__("random").Random(7)
+        palette = ["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"]
+
+        def kld(assignment):
+            return 0.01 + sum(truth[g] * (allocator.noise(t) - allocator.noise("q4_k")) for g, t in assignment.items())
+
+        rows = []
+        for _ in range(120):
+            assignment = {g.id: rng.choice([t for t in palette if t in g.types]) for g in groups}
+            rows.append((assignment, kld(assignment)))
+        model = surrogate.fit(groups, rows, "q4_k", {g.id: 0.0 for g in groups})
+        held_out = [{g.id: rng.choice([t for t in palette if t in g.types]) for g in groups} for _ in range(20)]
+        errors = [abs(model.predict(a) - kld(a)) / kld(a) for a in held_out]
+        self.assertLess(max(errors), 0.05)
+        down = [g.id for g in groups if g.role == "ffn_down"]
+        self.assertGreater(min(model.sensitivity[g] for g in down),
+                           max(model.sensitivity[g.id] for g in groups if g.role == "attn_q"))
+        effective = [model.effective[t] for t in palette]
+        self.assertEqual(effective, sorted(effective, reverse=True))
+        # Swaps never grow the recipe and are ranked by predicted gain.
+        parent = {g.id: "q4_k" for g in groups}
+        moves = surrogate.swaps(model, groups, shapes, parent, limit=5, explore=0.0)
+        self.assertTrue(moves)
+        for move in moves:
+            self.assertLessEqual(taxonomy.assignment_bytes(groups, move["assignment"], shapes),
+                                 taxonomy.assignment_bytes(groups, parent, shapes))
+            self.assertLess(move["predicted_delta"], 0)
+
+    def test_split_and_expand(self):
+        groups, shapes = self.groups()
+        mid = next(g for g in groups if g.id == "ffn_down.mid0")
+        children = taxonomy.split(mid, shapes)
+        self.assertEqual(sorted(n for c in children for n in c.tensors), sorted(mid.tensors))
+        parents = {child.id: mid.id for child in children}
+        expanded = taxonomy.expand({"ffn_down.mid0": "q6_k", "attn_q.head": "q4_k"}, parents)
+        self.assertEqual({k: v for k, v in expanded.items() if k.startswith("ffn_down")},
+                         {c.id: "q6_k" for c in children})
+        self.assertNotIn("ffn_down.mid0", expanded)
+        single = taxonomy.Group("x", "x", (3,), ["blk.3.x.weight"], ("q4_k",), 1)
+        self.assertEqual(taxonomy.split(single, {"blk.3.x.weight": [32, 32]}), [])
+
+
+class FidelityTest(unittest.TestCase):
+    def test_mid_fidelity_rescores_before_final(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Harness(Path(tmp), eval={"corpora": ["chat"], "mid_chunks": 64})
+            harness.init()
+            result = harness.run()
+            self.assertEqual(result["status"], "complete", result)
+            done = harness.worker.queue.list("done")
+            mids = {t["id"] for t in done if t["phase"] == "mid"}
+            self.assertTrue(mids)
+            finals = [t for t in done if t["phase"] == "final"]
+            from_mid = [t for t in finals if t["meta"]["origin"].split(":", 1)[1] in mids]
+            self.assertTrue(from_mid)
+            self.assertTrue(harness.report()["all_references_beaten"])
+
+
+SIM_SPEC = {"type_palette": ["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"],
+            "layer_bands": {"edge": 1, "split": 2, "adaptive": {"split_top": 4, "max_groups": 60}},
+            "budget": {"refine_trials": 32, "sensitivity_types": ["q8_0", "q3_k"]}}
+
+
+class SimulatorTest(unittest.TestCase):
+    def run_strategy(self, root, legacy):
+        harness = Harness(root, quant_sim.SimWorker, **SIM_SPEC)
+        harness.init()
+        if legacy:
+            with patch.object(search, "enqueue_refinement", quant_sim.legacy_refinement):
+                result = harness.run(120)
+        else:
+            result = harness.run(120)
+        self.assertEqual(result["status"], "complete", result)
+        worker = harness.worker
+        refined = [t for t in worker.queue.list("done") if t["phase"] == "refine"]
+        budget = quant_sim.reference_bytes(worker, harness.state())
+        return quant_sim.best_true_kld(worker, budget), len(refined), harness
+
+    def test_surrogate_search_beats_random_refinement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy, legacy_trials, _ = self.run_strategy(Path(tmp) / "v1", legacy=True)
+            guided, guided_trials, harness = self.run_strategy(Path(tmp) / "v2", legacy=False)
+            self.assertLessEqual(guided_trials, legacy_trials)
+            self.assertLess(guided, legacy, (guided, legacy))
+            model = json.loads((harness.store / "surrogate.json").read_text())
+            self.assertGreater(model["observations"], 10)
+            groups = json.loads((harness.store / "groups.json").read_text())
+            self.assertGreater(groups["version"], 1)
+            self.assertTrue(harness.report()["all_references_beaten"])
 
 
 if __name__ == "__main__":
