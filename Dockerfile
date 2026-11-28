@@ -39,9 +39,11 @@ COPY appliance/halo-stream.hpp appliance/llama-rpc.patch /src/halo/
 ARG LLAMA_HALO_ONLY=OFF
 ARG LLAMA_VALIDATION=OFF
 ARG GGML_HIP_HALO_MMVQ=upstream
+ARG GGML_HIP_HALO_MMVQ_STUDY=OFF
 RUN git -C /src/llama apply /src/halo/llama-rpc.patch && \
     { [ "$LLAMA_HALO_ONLY" = OFF ] || grep -q 'option(LLAMA_HALO_ONLY' /src/llama/CMakeLists.txt; } && \
-    { [ "$GGML_HIP_HALO_MMVQ" = upstream ] || grep -q GGML_HIP_HALO_MMVQ /src/llama/ggml/src/ggml-hip/CMakeLists.txt; } && \
+    { [ "$GGML_HIP_HALO_MMVQ" = upstream ] || grep -q 'set(GGML_HIP_HALO_MMVQ "' /src/llama/ggml/src/ggml-hip/CMakeLists.txt; } && \
+    { [ "$GGML_HIP_HALO_MMVQ_STUDY" = OFF ] || grep -q 'option(GGML_HIP_HALO_MMVQ_STUDY ' /src/llama/ggml/src/ggml-hip/CMakeLists.txt; } && \
     cmake -S /src/llama -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DGGML_NATIVE=OFF -DGGML_HIP=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGPU_TARGETS=gfx1151 \
       -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF -DGGML_CUDA_FA_ALL_QUANTS=ON \
@@ -49,6 +51,7 @@ RUN git -C /src/llama apply /src/halo/llama-rpc.patch && \
       -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF \
       -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_HTML=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
       -DLLAMA_HALO_ONLY="$LLAMA_HALO_ONLY" -DGGML_HIP_HALO_MMVQ="$GGML_HIP_HALO_MMVQ" \
+      -DGGML_HIP_HALO_MMVQ_STUDY="$GGML_HIP_HALO_MMVQ_STUDY" \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm && \
     cmake --build /build --parallel "${BUILD_JOBS}" --target llama-server ggml-rpc-server llama-bench llama-imatrix llama-quantize && \
     if [ "$LLAMA_VALIDATION" = ON ]; then \

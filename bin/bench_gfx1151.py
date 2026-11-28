@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare paired llama-bench runs on a Linux Strix Halo host."""
+"""Compare paired llama-bench runs on a Linux gfx1151 host."""
 
 import argparse
 import hashlib
@@ -24,6 +24,10 @@ else:
 VM_COUNTERS = ("pswpin", "pswpout", "oom_kill")
 TUNING = {
     "GGML_CUDA_DISABLE_GRAPHS": {"1"},
+    "GGML_HIP_HALO_Q4_K_KSPLIT": {"2", "4"},
+    "GGML_HIP_HALO_DENSE_MMVQ_MAX": {"8", "9", "10", "11", "12"},
+    "GGML_HIP_HALO_Q8_FA_TILE": {"1"},
+    "LLAMA_KV_ROW_PAD": {"128"},
     "GGML_HIP_HALO_MMQ_FEW_MIN": {"off", "2", "4", "8", "16"},
     "GGML_HIP_HALO_GDN_MIN_TOKENS": {"256", "512", "1024", "2048"},
     "ROCBLAS_USE_HIPBLASLT": {"0", "1"},
@@ -100,6 +104,26 @@ def gtt_used(paths):
     return sum(int(path.read_text()) for path in paths) if paths else None
 
 
+def local_memory_budget(gtt_paths, meminfo=Path("/proc/meminfo")):
+    if len(gtt_paths) != 1:
+        return None
+    (used_path,) = gtt_paths
+    try:
+        total = int(used_path.with_name("mem_info_gtt_total").read_text())
+        used = int(used_path.read_text())
+        available_kib = next(
+            int(line.split()[1]) for line in meminfo.read_text().splitlines() if line.startswith("MemAvailable:")
+        )
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+    if total <= 0 or used < 0 or available_kib < 0:
+        return None
+
+    reserve = (total + 9) // 10
+    return {"gtt_total_bytes": total, "gtt_used_bytes": used, "host_available_bytes": available_kib * 1024,
+            "reserve_bytes": reserve, "admissible_bytes": max(0, min(total - used, available_kib * 1024) - reserve)}
+
+
 def run_once(command, env, log, timeout, gtt_paths):
     before = vmstat()
     initial_gtt = gtt_peak = gtt_used(gtt_paths)
@@ -168,6 +192,8 @@ def run(args):
         raise ValueError("requested depth exceeds the supplied admission limit")
     if bool(args.rpc) != bool(args.tensor_split) or bool(args.rpc) != (args.transport != "local"):
         raise ValueError("pooled runs require --rpc, --tensor-split, and a pooled --transport")
+    if args.rpc and args.estimated_local_mib is not None:
+        raise ValueError("--estimated-local-mib is for single-GPU runs")
     if args.rpc and len(args.tensor_split.split("/")) != len(args.rpc.split(",")) + 1:
         raise ValueError("supply one tensor-split weight per head and worker")
 
@@ -215,13 +241,25 @@ def run(args):
             (args.output / f"{label}-devices.log").write_text(probe.stdout)
             if probe.returncode or "ROCm0" not in probe.stdout or "gfx1151" not in probe.stdout:
                 raise ValueError(f"{label} did not enumerate a gfx1151 ROCm0 device")
+            hip_memory = re.search(r"^\s*ROCm0: .*\((\d+) MiB, (\d+) MiB free\)$", probe.stdout, re.MULTILINE)
             command = [str(binary), *shared, "-ub", str(ubatch), *topology]
             commands.append(command)
             receipt["arms"].append({"name": label, "sha256": file_hash(binary), "command": command,
                                     "hip_sha256": file_hash(Path(hip[1])),
+                                    "hip_total_mib": int(hip_memory[1]) if hip_memory else None,
+                                    "hip_free_mib": int(hip_memory[2]) if hip_memory else None,
                                     "tuning": {key: env[key] for key in TUNING if key in env}})
 
         gtt_paths = {path.resolve() for path in Path("/sys/class/drm").glob("card*/device/mem_info_gtt_used")}
+        budget = None if args.rpc else local_memory_budget(gtt_paths)
+        receipt["local_memory_budget"] = budget
+        if args.estimated_local_mib is not None:
+            estimate = args.estimated_local_mib * 1024 * 1024
+            receipt["estimated_local_bytes"] = estimate
+            if budget is None:
+                raise ValueError("memory admission needs one readable local GPU GTT counter and MemAvailable")
+            if estimate > budget["admissible_bytes"]:
+                raise ValueError("estimated local footprint exceeds GTT or host memory after the 10% reserve")
         expected = {(depth, prompt, 0) for depth in args.depths for prompt in args.prompts}
         if tokens:
             expected.update((depth, 0, tokens) for depth in args.depths)
@@ -272,6 +310,8 @@ def main():
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--weight-sha256", action="append", required=True)
     parser.add_argument("--admitted-depth", type=int, required=True, help="largest prefix depth cleared for this topology")
+    parser.add_argument("--estimated-local-mib", type=positive,
+                        help="peak local model, KV and scratch estimate across both arms, including measured tokens")
     parser.add_argument("--depths", type=int, nargs="+", default=[0])
     parser.add_argument("--prompts", type=positive, nargs="+", default=[512, 2048])
     parser.add_argument("--tokens", type=positive, default=128)
