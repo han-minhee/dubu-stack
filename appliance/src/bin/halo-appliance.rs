@@ -161,6 +161,7 @@ mod appliance {
         let budgets = generation_budget(&manifest, &nodes, &measured)?;
         println!("Halo capacity (GiB): {nodes:?}. Generation split: {budgets:?}.");
 
+        let native_logs = env_flag("HALO_NATIVE_LOGS", "0")?;
         let mut presets = String::new();
         let mut routes = Models::new();
         for (model, staged) in manifest.models.iter().zip(staged) {
@@ -171,7 +172,14 @@ mod appliance {
                     &[]
                 };
             let runtime_model = staged.runtime_model(run, model)?;
-            write_preset(&mut presets, &runtime_model, model, model_peers, &budgets)?;
+            write_preset(
+                &mut presets,
+                &runtime_model,
+                model,
+                model_peers,
+                &budgets,
+                native_logs,
+            )?;
             routes.insert(model.id.clone(), model.kind);
         }
         let preset = run.join("llama-models.ini");

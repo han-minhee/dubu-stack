@@ -24,7 +24,7 @@ Single-cable USB4 measured 9.43 Gbit/s write, 8.06 read, and 7.65 duplex at 16 M
 - Account for all 150 `halo-llm release matrix` cells. Passing cells need SDK, native placement, benchmark, and quality evidence, zero swap/OOM deltas, and bootstrap RTT below 0.6 ms when pooled. Include the physical transport counters, soak, and worker recovery where required.
 - Run the [held-out quality gate](../benchmarks/quality-gate.py) on matched English and Korean perplexity, coding, and canary results.
 
-Use `halo-llm evidence check-sdk`, `bench-matrix --profile standard`, `check-worker-recovery`, and `collect-qualification`. Preserve raw `llama-server` output for placement checks.
+Use `halo-llm evidence check-sdk`, `bench-matrix --profile standard`, `check-worker-recovery`, and `collect-qualification`. Set `HALO_NATIVE_LOGS=1` and preserve raw `llama-server` output for placement checks.
 
 ## Behavior comparisons
 
