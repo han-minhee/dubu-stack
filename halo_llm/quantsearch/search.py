@@ -29,7 +29,7 @@ import time
 
 from ..common import ASSETS, identity, object_digest, read_json, require, run_script, save_json
 from . import allocator, corpora, evaluate, ggml, pareto, spec as specs, surrogate, taxonomy
-from .queue import Queue
+from .queue import Queue, trial_id
 from .worker import state as load_state
 
 GIB = 1024 ** 3
@@ -158,7 +158,10 @@ def init(args):
         root = (args.references or store / "references") / item["id"]
         files = [root / entry["path"] for entry in item["files"]]
         for path, entry in zip(files, item["files"]):
-            require(path.is_file() and path.stat().st_size == entry["bytes"], f"{item['id']}: missing {entry['path']}")
+            require(path.is_file(), f"{item['id']}: missing {entry['path']}")
+            observed = identity(path.resolve(strict=True))
+            require(observed == {key: entry[key] for key in ("bytes", "sha256")},
+                    f"{item['id']}: {entry['path']} differs from its size or SHA-256 lock")
         refs[item["id"]] = {"path": str(files[0]), "kind": item["kind"], "bytes": sum(e["bytes"] for e in item["files"])}
 
     # 4. Probe the pinned quantizer for exactly which tensors it converts.
@@ -201,7 +204,7 @@ def init(args):
     state = {"schema": 1, "spec": spec, "spec_sha256": object_digest({k: v for k, v in spec.items() if k != "path"}),
              "reference": str(reference),
              "reference_identity": [identity(path) for path in taxonomy.shards(reference)] if args.hash_reference else None,
-             "tools": tools, "cache": recipe["cache"], "threads": args.threads,
+             "tools": tools, "cache": recipe["cache"], "quality_cache": recipe["cache"], "threads": args.threads,
              "eval_corpora": eval_corpora, "calibration_corpora": calibration_corpora,
              "references": refs, "replicas": replicas, "anchor": anchor_type(spec["type_palette"]),
              "sources": sources,
@@ -282,15 +285,22 @@ def add_candidate(queue, state, groups, phase, assignment=None, *, rules=None, b
                "fidelity": fidelity, "speed": speed, "keep": keep}
     if source != specs.PRIMARY_SOURCE:
         payload["source"] = source
-    requires, meta = requirements(state, calibration, source), {"origin": origin}
+    return enqueue_candidate(queue, state, phase, payload, {"origin": origin})
+
+
+def enqueue_candidate(queue, state, phase, payload, meta):
+    calibration = payload["calibration"]
+    source = payload.get("source", specs.PRIMARY_SOURCE)
+    requires = requirements(state, calibration, source)
     if state["spec"]["budget"].get("split_quantize"):
-        # A CPU node writes the GGUF; the GPU node only scores it.
-        recipe = {key: payload[key] for key in ("rules", "base", "calibration") if key in payload}
+        # Each scorer owns one CPU artifact and can delete it after committing its receipt.
+        recipe = {key: payload[key] for key in ("rules", "base", "calibration")}
+        recipe["consumer"] = trial_id("candidate", payload)
         if "source" in payload:
             recipe["source"] = payload["source"]
         prepared = queue.add("quantize", phase, recipe, requires=state["setup"]["imatrix"][pair_key(source, calibration)],
-                             needs="cpu", meta={"origin": origin})
-        requires, meta = [*requires, prepared], {**meta, "quantize": prepared}
+                             needs="cpu", meta={"origin": meta.get("origin")})
+        requires, meta = [*requires, prepared], {**meta, "quantize": prepared, "split_quantize": True}
     return queue.add("candidate", phase, payload, requires=requires,
                      nodes=state["spec"]["budget"]["nodes_per_trial"], meta=meta)
 
@@ -644,9 +654,8 @@ def enqueue_mid(store, queue, state, groups):
     for tid in sorted(top_per_budget(queue, state)):
         trial = by_id[tid]
         payload = trial["payload"]
-        queue.add("candidate", "mid", {**payload, "fidelity": "mid", "speed": True},
-                  requires=requirements(state, payload["calibration"], payload.get("source", specs.PRIMARY_SOURCE)),
-                  nodes=trial["nodes"], meta={"origin": f"mid:{tid}", "screen": tid})
+        enqueue_candidate(queue, state, "mid", {**payload, "fidelity": "mid", "speed": True},
+                          {"origin": f"mid:{tid}", "screen": tid})
         count += 1
     return count
 
@@ -660,10 +669,8 @@ def enqueue_final(store, queue, state, groups):
     for tid in sorted(chosen | replica_ids(queue)):
         trial, receipt = by_id[tid]
         payload = trial["payload"]
-        queue.add("candidate", "final", {**payload, "fidelity": "full", "speed": True},
-                  requires=requirements(state, payload["calibration"], payload.get("source", specs.PRIMARY_SOURCE)),
-                  nodes=trial["nodes"],
-                  meta={"origin": f"final:{tid}", "screen": tid})
+        enqueue_candidate(queue, state, "final", {**payload, "fidelity": "full", "speed": True},
+                          {"origin": f"final:{tid}", "screen": tid})
         count += 1
     return count
 
@@ -673,7 +680,7 @@ def advance(args):
     queue = Queue(store)
     while True:
         result = step(store, queue)
-        if not getattr(args, "watch", False) or result["status"] == "complete":
+        if not getattr(args, "watch", False) or result["status"] != "running":
             return result
         time.sleep(args.interval)
 
@@ -684,6 +691,10 @@ def step(store, queue):
     requeued = queue.requeue_expired()
     phases = state["phases"]
     actions = {}
+    failed = [trial["id"] for trial in queue.list("failed")]
+    if failed:
+        return {"status": "blocked", "actions": actions, "requeued": requeued,
+                "failed": failed, "queue": queue.summary()}
     if not phases.get("primary") and queue.phase_done("setup") and queue.phase_done("screen"):
         scores = screen_scores(queue)
         require(scores, "no screen receipts to choose a source and calibration")
@@ -713,10 +724,11 @@ def step(store, queue):
         phases["final"] = True
     save_json(store / "state.json", state)
     complete = phases.get("final") and queue.phase_done("final")
-    failed = [t["id"] for t in queue.list("failed")]
-    result = {"status": "complete" if complete else "running", "actions": actions, "requeued": requeued,
+    failed = [trial["id"] for trial in queue.list("failed")]
+    status = "blocked" if failed else "complete" if complete else "running"
+    result = {"status": status, "actions": actions, "requeued": requeued,
               "failed": failed, "queue": queue.summary()}
-    if complete:
+    if status == "complete":
         result["report"] = write_report(store, queue, state)
     return result
 
@@ -756,6 +768,9 @@ def write_report(store, queue, state, fidelity=None):
     require(references, f"no {fidelity}-fidelity reference receipts yet")
     rule = state["spec"].get("win")
     summary = pareto.report(candidates, references, rule)
+    missing_references = sorted(set(state["references"]) - {ref.id for ref in references})
+    if missing_references:
+        summary.update(missing_references=missing_references, all_references_beaten=False)
     origins = {trial["id"]: trial.get("meta", {}).get("origin") for trial, _ in done_candidates(queue)}
     shown = {row["best"]["id"] for row in summary["references"] if row["best"]} | set(summary["front"])
     by_id = {p.id: p for p in [*candidates, *references]}

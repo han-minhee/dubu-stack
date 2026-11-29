@@ -6,11 +6,10 @@ import re
 import shutil
 
 from ..common import IN_WHEEL, identity, read_json, require
-from . import spec as specs
+from . import pareto, spec as specs
 from .queue import Queue
-from .search import RECIPE_FTYPE, GIB, load_groups, load_lineage
+from .search import RECIPE_FTYPE, GIB, points
 from .worker import state as load_state
-from . import taxonomy
 
 if IN_WHEEL:
     from .._assets.catalog import checkpoint
@@ -66,13 +65,14 @@ def promote(args):
     require(trial is not None and receipt is not None and trial["kind"] == "candidate",
             "promote a completed candidate trial")
     require(receipt["fidelity"] == "full" or args.allow_screen, "promote a full-fidelity trial (or pass --allow-screen)")
+    candidates, references = points(queue, state, receipt["fidelity"])
+    require({ref.id for ref in references} == set(state["references"]) and references,
+            "promotion requires measured receipts for every reference at the candidate fidelity")
+    candidate = next((point for point in candidates if point.id == args.trial), None)
+    require(candidate is not None and all(pareto.beats(candidate, ref, state["spec"].get("win"))[0] for ref in references),
+            "promotion requires a measured win against every reference")
     payload = trial["payload"]
-    if payload.get("assignment"):
-        groups, _, _ = load_groups(store, state["spec"])
-        parents, _ = load_lineage(store)
-        rules = taxonomy.compact_lines(groups, taxonomy.expand(payload["assignment"], parents))
-    else:
-        rules = payload["rules"]
+    rules = payload["rules"]
     require(payload["base"] in RECIPE_QUANTS, f"base {payload['base']} is not a shipped recipe quantizer")
     model = state["spec"]["model"]
     name = args.rules_name or f"{model}-search.types"

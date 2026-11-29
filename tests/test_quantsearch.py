@@ -1,4 +1,5 @@
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 import struct
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
 from generate_calibration import records, variant_records  # noqa: E402
 
 from catalog.gguf import aligned, row_size  # noqa: E402
+from halo_llm.common import identity  # noqa: E402
 from halo_llm.quantsearch import allocator, evaluate, ggml, pareto, promote, search, spec as specs, taxonomy  # noqa: E402
+from halo_llm.quantsearch import queue as queue_module  # noqa: E402
 from halo_llm.quantsearch.queue import Queue  # noqa: E402
 from halo_llm.quantsearch import worker as worker_module  # noqa: E402
 
@@ -157,6 +161,14 @@ class TaxonomyTest(unittest.TestCase):
         self.assertEqual(rules["blk.0.ffn_down.weight"], "q6_k")
         self.assertEqual(rules["blk.1.ffn_down.weight"], "q4_k")
 
+    def test_reference_allocation_reports_unsupported_nvfp4_weights(self):
+        name = "blk.0.ffn_down_exps.weight"
+        tensors = {name: ([1152, 2304, 128], 40)}
+        self.assertEqual(ggml.name_of(40), "nvfp4")
+        self.assertNotIn("nvfp4", ggml.TYPES)
+        with self.assertRaisesRegex(ValueError, "NVFP4 requires weight scales"):
+            taxonomy.exact_reference_lines({name}, tensors)
+
     def test_reads_sharded_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
             tensors = dense_tensors(layers=2)
@@ -165,6 +177,11 @@ class TaxonomyTest(unittest.TestCase):
             write_gguf(Path(tmp) / "m-00002-of-00002.gguf", {n: tensors[n] for n in names[5:]})
             _, inventory = taxonomy.read_inventory(first)
             self.assertEqual(set(inventory), set(tensors))
+
+    def test_quantizer_fallback_sizes_for_unaligned_expert_rows(self):
+        for source, target in (("q4_k", "q5_0"), ("q5_k", "q5_1"), ("iq4_xs", "iq4_nl"), ("q3_k", "q4_0")):
+            self.assertEqual(ggml.tensor_bytes([1152, 128], source), ggml.tensor_bytes([1152, 128], target))
+        self.assertEqual(ggml.fallback(1153, "q4_k"), "f16")
 
 
 KLD_LOG = """
@@ -227,6 +244,36 @@ class EvaluateTest(unittest.TestCase):
         with patch.object(runner, "execute", return_value=KLD_LOG + "\noffloaded 31/31 layers to GPU\n") as run:
             self.assertAlmostEqual(runner.kld("m.gguf", "base.kld", 32, Path("x.log"))["kld"], 0.021234)
             self.assertIn("--chunks", run.call_args[0][0])
+            self.assertIn("--verbose", run.call_args[0][0])
+
+    def test_bench_keeps_native_diagnostics_out_of_json_and_checks_placement(self):
+        runner = evaluate.Runner(gpu_args=["-dev", "ROCm0", "--rpc", "rpc.local:50052", "-ub", "256"])
+        row = {"n_depth": 0, "n_prompt": 0, "n_gen": 64, "avg_ts": 30, "gpu_info": "gfx1151"}
+        result = Namespace(stdout=json.dumps(row), stderr="ggml_cuda_init: found 1 ROCm devices\noffloaded 31/31 layers to GPU\n",
+                           returncode=0)
+        config = {"prompts": [512], "tokens": 64, "depths": [0], "repetitions": 3}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(evaluate.subprocess, "run", return_value=result) as run:
+            log = Path(tmp) / "bench.log"
+            self.assertEqual(runner.bench("m.gguf", config, "q8_0", log)["cells"]["d0-p0-g64"]["median_tps"], 30)
+            command = run.call_args.args[0]
+            self.assertLess(command.index("--rpc"), command.index("--device"))
+            self.assertEqual(command[command.index("--ubatch-size") + 1], "256")
+            self.assertEqual(run.call_args.kwargs["stderr"], evaluate.subprocess.PIPE)
+            self.assertIn("offloaded 31/31", log.with_suffix(".stderr.log").read_text())
+            result.stderr = result.stderr.replace("31/31", "30/31")
+            with self.assertRaisesRegex(ValueError, "fully offloaded"):
+                runner.bench("m.gguf", config, "q8_0", log)
+
+    def test_quality_cache_is_explicit_for_new_stores_and_preserves_legacy_worker_options(self):
+        runner = evaluate.Runner(gpu_args=["-ctk", "f16", "-ctv", "f16"])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "kld", return_value={"kld": 0.005}) as kld:
+            root = Path(tmp)
+            model = root / "model.gguf"
+            model.write_bytes(b"mock GGUF")
+            for quality_cache, expected in ((None, ()), ("q8_0", ("-ctk", "q8_0", "-ctv", "q8_0"))):
+                evaluate.evaluate(runner, model, {"en": root / "en.kld"}, chunks=4, speed={}, cache="q8_0",
+                                  directory=root, with_speed=False, quality_cache=quality_cache)
+                self.assertEqual(kld.call_args.kwargs["extra"], expected)
 
 
 class AllocatorTest(unittest.TestCase):
@@ -279,6 +326,44 @@ class ParetoTest(unittest.TestCase):
 
 
 class QueueTest(unittest.TestCase):
+    def test_worker_tolerates_another_worker_moving_a_listed_trial(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(thread_name_prefix="starting") as pool:
+            queue = Queue(Path(tmp))
+            first = queue.add("kld-base", "setup", {"corpus": "en"})
+            listed, moved = Event(), Event()
+            original = queue_module.read_json
+
+            def delayed_read(path):
+                from threading import current_thread
+
+                if path == queue.path("pending", first) and current_thread().name.startswith("starting"):
+                    listed.set()
+                    if not moved.wait(5):
+                        raise AssertionError("competing worker did not finish")
+                return original(path)
+
+            with patch.object(queue_module, "read_json", side_effect=delayed_read):
+                slow = pool.submit(queue.claim, owner="first")
+                self.assertTrue(listed.wait(5))
+                try:
+                    self.assertEqual(queue.claim(owner="second")["id"], first)
+                finally:
+                    moved.set()
+                self.assertIsNone(slow.result(timeout=5))
+
+    def test_reclaimed_trial_rejects_old_receipts_and_heartbeats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Queue(Path(tmp))
+            tid = queue.add("kld-base", "setup", {"corpus": "en"})
+            old = queue.claim(owner="old")
+            self.assertEqual(queue.requeue_expired(now=10**12), [tid])
+            new = queue.claim(owner="new")
+            queue.touch(tid, "old", old["claim_token"])
+            self.assertNotEqual(queue.get(tid)["claim_token"], old["claim_token"])
+            self.assertFalse(queue.finish(old, {"owner": "old"}))
+            self.assertTrue(queue.finish(new, {"owner": "new"}))
+            self.assertEqual(queue.receipt(tid), {"owner": "new"})
+
     def test_claims_respect_dependencies_nodes_and_leases(self):
         with tempfile.TemporaryDirectory() as tmp:
             queue = Queue(Path(tmp))
@@ -372,7 +457,7 @@ class SearchFlowTest(unittest.TestCase):
             ref_file = write_gguf(ref_dir / "ref.gguf", dense_tensors(kind=Q4_K))
             spec = spec_dict(
                 references=[{"id": "ref-a", "kind": "unsloth", "repo": "owner/repo", "revision": "a" * 40,
-                             "files": [{"path": "ref.gguf", "bytes": ref_file.stat().st_size, "sha256": "b" * 64}]}],
+                             "files": [{"path": "ref.gguf", **identity(ref_file)}]}],
                 type_palette=["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"], calibration=["synthetic-v1", "chat-v1"],
                 layer_bands={"edge": 2, "split": 2}, eval={"corpora": ["chat"]},
                 budget={"refine_trials": 16, "sensitivity_types": ["q8_0", "q3_k"]})
@@ -420,6 +505,16 @@ class SearchFlowTest(unittest.TestCase):
             (checkout / "recipes").mkdir()
             (checkout / "recipes" / "gemma-4-31b.json").write_text(
                 Path("recipes/gemma-4-31b.json").read_text(encoding="utf-8"), encoding="utf-8")
+            receipt_path = worker.queue.trial_dir(winner) / "receipt.json"
+            saved_receipt = receipt_path.read_text(encoding="utf-8")
+            receipt = json.loads(saved_receipt)
+            receipt["quality"]["kld"] *= 100
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "measured win"):
+                promote.promote(Namespace(store=root / "store", trial=winner, tier=[1], rules_name=None,
+                                          checkout=checkout, allow_screen=False))
+            self.assertFalse((checkout / "catalog" / "gemma-4-31b-search.types").exists())
+            receipt_path.write_text(saved_receipt, encoding="utf-8")
             promoted = promote.promote(Namespace(store=root / "store", trial=winner, tier=[1], rules_name=None,
                                                  checkout=checkout, allow_screen=False))
             recipe = json.loads((checkout / "recipes" / "gemma-4-31b.json").read_text())

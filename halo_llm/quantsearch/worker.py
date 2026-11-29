@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shlex
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -40,8 +41,17 @@ def run_kld_base(runner, store, st, trial):
     output = kld_base_path(store, corpus, ctx)
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_suffix(".partial")
-    runner.kld_base(st["reference"], st["eval_corpora"][corpus]["path"], ctx or st["spec"]["eval"]["ctx"], partial,
-                    Path(store) / "trials" / trial["id"] / "kld-base.log")
+    evaluation = st["spec"]["eval"]
+    chunks = evaluation["full_chunks"]
+    if ctx is not None:
+        chunks = evaluation["long_ctx"]["chunks"]
+    elif chunks:
+        chunks = max(chunks, evaluation["screen_chunks"], evaluation.get("mid_chunks", 0))
+    # Previous stores could have built their reference logits with explicit worker KV options.
+    cache_args = evaluate.cache_options(st.get("quality_cache"))
+    runner.kld_base(st["reference"], st["eval_corpora"][corpus]["path"], ctx or evaluation["ctx"], partial,
+                    Path(store) / "trials" / trial["id"] / "kld-base.log",
+                    extra=cache_args, chunks=chunks)
     os.replace(partial, output)
     return {"schema": 1, "corpus": corpus, "logits": str(output), "bytes": output.stat().st_size}
 
@@ -82,6 +92,7 @@ def evaluate_trial(runner, store, st, trial, model, label):
         long = {**evaluation["long_ctx"], "bases": kld_bases(store, st, evaluation["long_ctx"]["ctx"])}
     return evaluate.evaluate(runner, model, kld_bases(store, st), chunks=chunks_for(st["spec"], payload["fidelity"]),
                              speed=evaluation["speed"], cache=st["cache"], ctx=evaluation["ctx"], long=long,
+                             quality_cache=st.get("quality_cache"),
                              directory=Path(store) / "trials" / trial["id"], with_speed=payload["speed"], label=label)
 
 
@@ -135,16 +146,13 @@ def run_candidate(runner, store, st, trial):
         if found and all(path.is_file() for path in shards(found[0])):
             first = found[0]
             rules = candidate / "rules.types"
+        elif trial["meta"].get("split_quantize"):
+            raise ValueError(f"CPU trial {prepared} has no complete GGUF")
     if first is None:
-        # Quantize here when no CPU node prepared the file (or it was already scored and removed).
+        # Older stores could share a CPU artifact across multiple scoring trials.
         first, rules = quantize_to(runner, store, st, payload, directory)
     rules_sha256 = identity(rules)["sha256"]
-    try:
-        receipt = evaluate_trial(runner, store, st, trial, first, trial["id"])
-    finally:
-        if not payload.get("keep"):
-            for path in shards(first):
-                path.unlink(missing_ok=True)
+    receipt = evaluate_trial(runner, store, st, trial, first, trial["id"])
     return {**receipt, "assignment": payload.get("assignment"), "base": payload["base"],
             "calibration": payload["calibration"], "source": payload.get("source", "bf16"),
             "origin": trial.get("meta", {}).get("origin"),
@@ -157,15 +165,15 @@ HANDLERS = {"kld-base": run_kld_base, "imatrix": run_imatrix, "reference": run_r
 CAPABILITY_TOOLS = {"cpu": ("llama-quantize.bin",), "gpu": evaluate.TOOLS}
 
 
-def heartbeat(queue, tid, owner, stop):
+def heartbeat(queue, trial, owner, stop):
     while not stop.wait(LEASE_SECONDS / 5):
-        queue.touch(tid, owner)
+        queue.touch(trial["id"], owner, trial["claim_token"])
 
 
 @contextmanager
 def node_lock(path, exclusive):
     """Speed measurements hold the node exclusively; other trials share it."""
-    if path is None:
+    if not path:
         yield
         return
     import fcntl
@@ -223,16 +231,23 @@ def work(args):
             continue
         store, queue, st, trial = claimed
         stop = threading.Event()
-        beat = threading.Thread(target=heartbeat, args=(queue, trial["id"], owner, stop), daemon=True)
+        beat = threading.Thread(target=heartbeat, args=(queue, trial, owner, stop), daemon=True)
         beat.start()
         try:
             exclusive = trial.get("needs", "gpu") == "gpu" and bool(trial["payload"].get("speed"))
             with node_lock(lock, exclusive):
                 receipt = HANDLERS[trial["kind"]](runner, store, st, trial)
-            queue.finish(trial, {**receipt, "trial": trial["id"], "owner": owner})
-            completed.append(trial["id"])
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             queue.fail(trial, error)
+        else:
+            if queue.finish(trial, {**receipt, "trial": trial["id"], "owner": owner}):
+                completed.append(trial["id"])
+                if trial["kind"] == "candidate" and not trial["payload"].get("keep"):
+                    try:
+                        for path in shards(Path(receipt["model"])):
+                            path.unlink(missing_ok=True)
+                    except OSError as error:
+                        print(f"{trial['id']}: could not remove the scored GGUF: {error}", file=sys.stderr)
         finally:
             stop.set()
         idle_since = time.monotonic()

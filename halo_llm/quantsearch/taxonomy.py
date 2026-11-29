@@ -205,6 +205,7 @@ def exact_reference_lines(quantizable, reference_tensors):
     lines = []
     for name in sorted(quantizable):
         kind = ggml.name_of(reference_tensors[name][1])
+        require(kind != "nvfp4", f"{name}: NVFP4 requires weight scales that llama-quantize does not compute")
         require(kind in ggml.TYPES, f"{name}: reference uses unsupported type {kind}")
         lines.append(f"^{re.escape(name)}$={kind}")
     return "\n".join(lines) + "\n"

@@ -51,7 +51,9 @@ quantizable tensor, the search stops.
 7. **Final:** a full-fidelity evaluation of the front, followed by the report.
 
 Candidates and references use the same binaries, corpora, chunk counts and KV
-cache type. Dominance is noise-aware:
+cache type. New stores pin the recipe's KV cache for quality scoring. When
+resuming an older store, use the worker options that produced its reference
+logits. Dominance is noise-aware:
 - KLD uses the standard errors from llama-perplexity.
 - Speed uses the spread of the llama-bench samples.
 - A size difference counts only beyond 0.5%.
@@ -63,9 +65,9 @@ outside Git.
 
 ```sh
 halo-llm quant fetch-refs gemma-4-31b --output "$STORE/references" --aria2
+halo-llm quant fetch-corpora gemma-4-31b --output "$STORE/corpora-src" --aria2
 halo-llm quant init gemma-4-31b "$STORE" --reference "$JOB/reference/reference.gguf" \
-  --corpus wikipedia-en=/data/wikipedia-en.txt --corpus wikipedia-ko=/data/wikipedia-ko.txt \
-  --corpus code=generated:mixed-v1 --corpus chat=generated:chat-v1
+  --corpus wikipedia-en=/data/wikipedia-en.txt --corpus wikipedia-ko=/data/wikipedia-ko.txt
 halo-llm quant worker "$STORE"            # on every node
 halo-llm quant advance "$STORE" --watch   # on one node
 halo-llm quant report "$STORE"
@@ -77,10 +79,17 @@ halo-llm quant promote "$STORE" <trial> --tier 1
 Start pooled workers with `--nodes 2` (or `4`) and pass RPC devices in
 `--gpu-args`. Set `budget.nodes_per_trial` in the spec to the same value.
 
+With `budget.split_quantize`, run a worker with `--capabilities cpu` and a
+scoring worker with `--capabilities gpu`. The store filesystem must support
+shared `flock` locks and atomic renames. Size the store for the CPU workers'
+pending GGUFs. A failed scoring attempt retains its GGUF for retry.
+
 ### Results
 
 Every trial keeps its logs and a `receipt.json` under `trials/`. A worker
 refuses to run if its native tool hashes differ from those recorded by
-`init`. `quant status --retry-failed` requeues failed trials. If a promoted
-trial used another calibration corpus, `promote` prints its path; pass that
-path to `model build --corpus`.
+`init`. `bench.log` holds JSONL and `bench.stderr.log` records GPU placement.
+`quant advance --watch` returns `blocked` when failed trials stop progress.
+`quant status --retry-failed` requeues failed trials. Promotion requires a
+measured win against every locked reference. Pass the pinned importance
+matrix printed by `promote` to `model build --imatrix`.

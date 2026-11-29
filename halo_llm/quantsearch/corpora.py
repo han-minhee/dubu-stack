@@ -227,6 +227,8 @@ class Renderer:
         self.rendered = 0
         if template_text:
             try:
+                from jinja2 import nodes
+                from jinja2.ext import Extension
                 from jinja2.sandbox import ImmutableSandboxedEnvironment
             except ImportError as error:
                 raise ValueError("chat-template rendering needs jinja2 (pip install 'halo-llm[quant]')") from error
@@ -234,7 +236,17 @@ class Renderer:
             def raise_exception(message):
                 raise ValueError(message)
 
-            environment = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+            class GenerationBlock(Extension):
+                # Model templates mark assistant spans for token masks. Corpus rendering only needs their text.
+                tags = {"generation"}
+
+                def parse(self, parser):
+                    line = next(parser.stream).lineno
+                    body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+                    return nodes.Scope(body).set_lineno(line)
+
+            environment = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                                        extensions=[GenerationBlock])
             environment.globals.update(raise_exception=raise_exception, strftime_now=lambda _: "2026-01-01")
             self.template = environment.from_string(template_text)
 

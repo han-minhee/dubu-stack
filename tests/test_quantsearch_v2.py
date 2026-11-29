@@ -132,6 +132,15 @@ class RegistryTest(unittest.TestCase):
         renderer({"messages": [{"role": "system", "content": "s"}, {"role": "assistant", "content": "a"}]})
         self.assertEqual(renderer.summary()["fallbacks"], 1)
 
+    @unittest.skipUnless(HAS_JINJA, "jinja2 is not installed")
+    def test_chat_template_generation_block_keeps_assistant_text(self):
+        renderer = corpora.Renderer("{% for m in messages %}{% if m.role == 'assistant' %}"
+                                    "{% generation %}{{ m.content }}{% endgeneration %}{% endif %}{% endfor %}")
+        document = {"messages": [{"role": "user", "content": "question"},
+                                 {"role": "assistant", "content": "answer"}]}
+        self.assertEqual(renderer(document), "answer")
+        self.assertEqual(renderer.summary()["fallbacks"], 0)
+
 
 def point(id, size, kld, **extra):
     values = {"kld_se": 0.0005, "tps": 10.0, "tps_samples": (9.98, 10.0, 10.02), "top_p": 95.0, "top_p_se": 0.1,
@@ -187,7 +196,7 @@ class Harness:
             source_specs.append({"id": name, "kind": "qat", "repo": "owner/qat", "revision": "d" * 40})
         spec = base.spec_dict(
             references=[{"id": "ref-a", "kind": "unsloth", "repo": "owner/repo", "revision": "a" * 40,
-                         "files": [{"path": "ref.gguf", "bytes": ref_file.stat().st_size, "sha256": "b" * 64}]}],
+                         "files": [{"path": "ref.gguf", **identity(ref_file)}]}],
             type_palette=["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"], calibration=["synthetic-v1"],
             layer_bands={"edge": 2, "split": 2}, eval={"corpora": ["chat"]}, sources=source_specs,
             budget={"refine_trials": 16, "sensitivity_types": ["q8_0", "q3_k"]})
@@ -355,6 +364,51 @@ class SurrogateTest(unittest.TestCase):
 
 
 class FidelityTest(unittest.TestCase):
+    def test_advance_reports_failed_trials_until_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Harness(Path(tmp))
+            harness.init()
+            queue = harness.worker.queue
+            failed = queue.claim()
+            queue.fail(failed, "native scoring failed")
+            args = Namespace(store=harness.store, watch=True, interval=0)
+            result = search.advance(args)
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(result["failed"], [failed["id"]])
+            queue.retry_failed()
+            self.assertEqual(search.step(harness.store, queue)["status"], "running")
+
+    def test_init_rejects_same_size_reference_with_invalid_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Harness(Path(tmp))
+            reference = harness.args.references / "ref-a" / "ref.gguf"
+            damaged = bytearray(reference.read_bytes())
+            damaged[-1] ^= 1
+            reference.write_bytes(damaged)
+            with self.assertRaisesRegex(ValueError, "differs from its size or SHA-256 lock"):
+                harness.init()
+
+    def test_split_quantization_is_scheduled_for_each_fidelity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Harness(Path(tmp))
+            harness.init()
+            harness.worker.run()
+            state = harness.state()
+            state["spec"]["budget"]["split_quantize"] = True
+            queue = harness.worker.queue
+            groups, _, _ = search.load_groups(harness.store, state["spec"])
+            self.assertGreater(search.enqueue_mid(harness.store, queue, state, groups), 0)
+            self.assertGreater(search.enqueue_final(harness.store, queue, state, groups), 0)
+            scorers = [trial for trial in queue.list("pending") if trial["kind"] == "candidate"]
+            self.assertEqual({trial["phase"] for trial in scorers}, {"mid", "final"})
+            prepared = {trial["meta"]["quantize"] for trial in scorers}
+            self.assertEqual(len(prepared), len(scorers))
+            for trial in scorers:
+                cpu = queue.get(trial["meta"]["quantize"])
+                self.assertEqual(cpu["needs"], "cpu")
+                self.assertEqual(cpu["payload"]["consumer"], trial["id"])
+                self.assertIn(cpu["id"], trial["requires"])
+
     def test_mid_fidelity_rescores_before_final(self):
         with tempfile.TemporaryDirectory() as tmp:
             harness = Harness(Path(tmp), eval={"corpora": ["chat"], "mid_chunks": 64})

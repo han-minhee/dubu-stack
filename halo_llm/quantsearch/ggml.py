@@ -14,11 +14,18 @@ TYPES = {
     "iq2_xxs": 16, "iq2_xs": 17, "iq3_xxs": 18, "iq1_s": 19, "iq4_nl": 20,
     "iq3_s": 21, "iq2_s": 22, "iq4_xs": 23, "iq1_m": 29, "bf16": 30, "mxfp4": 39,
 }
-NAMES = {kind: name for name, kind in TYPES.items()}
+# NVFP4 is readable, but llama-quantize cannot generate its required weight scales.
+NAMES = {**{kind: name for name, kind in TYPES.items()}, 40: "nvfp4"}
 # Types whose low-bit quantization is unusable without an importance matrix.
 NEEDS_IMATRIX = {"iq2_xxs", "iq2_xs", "iq2_s", "iq1_s", "iq1_m", "iq3_xxs"}
 # Fast single-token and few-row kernels on gfx1151 (llama.cpp-halo mmvq/mmq-few).
 GFX1151_FAST = ("q4_k", "q5_k", "q6_k", "iq4_nl", "iq4_xs", "q8_0")
+# Keep in sync with fallback_type_for in the pinned llama.cpp quantizer.
+UNALIGNED_TYPES = {
+    "q2_k": "q4_0", "q3_k": "q4_0", "q4_k": "q5_0", "q5_k": "q5_1", "q6_k": "q8_0",
+    "iq1_s": "iq4_nl", "iq1_m": "iq4_nl", "iq2_xxs": "iq4_nl", "iq2_xs": "iq4_nl", "iq2_s": "iq4_nl",
+    "iq3_xxs": "iq4_nl", "iq3_s": "iq4_nl", "iq4_xs": "iq4_nl",
+}
 
 
 def kind(name):
@@ -54,5 +61,4 @@ def fallback(columns, name):
     elements, _ = block(name)
     if columns % elements == 0:
         return name
-    # The native quantizer substitutes a compatible legacy type; size it as q8_0 or f16.
-    return "q8_0" if columns % 32 == 0 else "f16"
+    return UNALIGNED_TYPES.get(name, "f16") if columns % 32 == 0 else "f16"
