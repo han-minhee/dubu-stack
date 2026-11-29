@@ -50,6 +50,7 @@ def model_commands(parser):
     build.add_argument("--scratch", type=Path, help="separate staging volume for aria2 partials")
     build.add_argument("--corpus", type=Path, help="optional calibration corpus instead of the deterministic starter corpus")
     build.add_argument("--imatrix", type=Path, help="importance matrix a search-promoted recipe pins by SHA-256")
+    build.add_argument("--calibration-reference", type=Path, help="first shard of the recipe's pinned calibration GGUF")
     build.add_argument("--source-gguf", type=Path,
                        help="first shard of the converted alternative source a search-promoted recipe pins")
     build.add_argument("--calibration", choices=("partial", "tcp", "usb4"), default="partial")
