@@ -151,6 +151,17 @@ Run independent counterbalanced process repeats. Score matched token
 positions per domain, including mean and tail KLD and long-context KLD. Record
 code, tool calls, math, and long-context generation separately.
 
+The primary Strix profile uses one 32,768-token slot. Run four 32,768-token
+slots as a separate concurrency check. Use a dedicated loopback port and the
+embedding and runtime reserve for the profile.
+
+```sh
+PYTHONPATH=. python3 bin/strix_frontier_fit.py "$MODEL" "$RECEIPTS/fit-1" \
+  --context 32768 --slots 1 --decode 64 --port 41911 --reserve-bytes "$RESERVE"
+PYTHONPATH=. python3 bin/strix_frontier_fit.py "$MODEL" "$RECEIPTS/fit-4" \
+  --context 32768 --slots 4 --decode 64 --port 41914 --reserve-bytes "$RESERVE"
+```
+
 `bin/strix_frontier_fit.py MODEL OUTPUT --reserve-bytes BYTES` runs the
 4096-token, four-slot serving geometry on a dedicated loopback port and
 records full offload, memory, thermals, concurrent outputs, and paging.
@@ -174,3 +185,39 @@ names an output file. Keep its source and binary identity in the quality
 receipt. Read the export with `confirmation.load_kld_blocks` and bind its
 block IDs to the actual tokenized documents. Keep that instrumented build
 separate from throughput timing.
+
+## Run the 32K campaign
+
+Run `bin/strix_calibration.py CONFIG OUTPUT` with the site's existing native
+lock, device paths, pinned tools image, BF16 file and task-owned Podman storage.
+The config supplies `lease`, `devices`, `image`, `reference`, `podman` (the
+command prefix), `corpora` (the public and prose paths), `tokens` and
+`segment_tokens`. The runner proves the pinned tool's merge on disjoint
+segments before processing the full range. It checks each dense tensor's
+observation count and keeps failed attempts. Record the input fingerprints
+and preserve completed matrices in durable task storage.
+
+```sh
+bash benchmarks/build_strix_instruments.sh "$PINNED_SOURCE" "$NATIVE_HALO" "$INSTRUMENTS"
+export LD_LIBRARY_PATH="$INSTRUMENTS:$NATIVE_HALO/lib:$ROCM_LIB"
+export STRIX_BENCH_LIBRARY="$INSTRUMENTS/libllama-bench-impl.so"
+export STRIX_KLD_LIBRARY="$INSTRUMENTS/libllama-perplexity-impl.so"
+PYTHONPATH=. python3 bin/strix_frontier_blocks.py "$TIMING_PROTOCOL" "$RECEIPTS/timing"
+PYTHONPATH=. python3 bin/strix_frontier_quality.py "$QUALITY_PROTOCOL" "$RECEIPTS/quality" "$SCRATCH"
+PYTHONPATH=. python3 bin/strix_frontier_confirm.py "$FROZEN_PROTOCOL" "$RECEIPT_INDEX" "$VERDICTS"
+```
+
+The timing protocol maps `models` to staged GGUF paths and sets
+`context_capacity` to 32768, `blocks` to 16 and `max_attempts` to 32.
+Measure settings or backend changes in separate pairs using per-arm
+`runtime`, `cache` or `env` overrides. The quality protocol pins `reference`
+and `artifacts` by path, bytes and SHA-256. Each domain names ordered packs
+with `label`, `context`, `text`, `input` identity and `block_ids`. Use one
+independent window per 32K pack. The standalone quality runner keeps one
+BF16 log-probability file at a time and records the exact token-ID digests.
+
+The verdict protocol supplies `controls`, `candidates`, `artifacts`, `metrics`,
+`profiles`, `required_profiles` and the locked `generation_cases` identity.
+The receipt index binds quality and fit to artifact hashes and timing to
+specific pairs. Run `bin/strix_frontier_profile.py` separately with the same
+lease and a config that names the pinned ROCprof SDK image as `profile_image`.

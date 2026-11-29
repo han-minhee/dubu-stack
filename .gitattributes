@@ -8,6 +8,7 @@
 LICENSE text eol=lf
 appliance/backend-pins.env text eol=lf
 appliance/*.patch text eol=lf
+benchmarks/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
 Dockerfile text eol=lf
 *.json text eol=lf
 *.toml text eol=lf

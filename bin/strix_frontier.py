@@ -27,7 +27,7 @@ def host_counters():
     if vmstat.is_file():
         for line in vmstat.read_text().splitlines():
             key, value = line.split()
-            if key in ("pswpin", "pswpout"):
+            if key in ("pswpin", "pswpout", "oom_kill"):
                 counters[key] = int(value)
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
@@ -41,6 +41,13 @@ def host_counters():
             attribute = device / name
             if attribute.is_file():
                 counters[f"{card.name}/{name}"] = int(attribute.read_text())
+        for name in ("pp_dpm_sclk", "pp_dpm_mclk"):
+            try:
+                active = re.search(r"(\d+)\s*[Mm][Hh][Zz]\s*\*", (device / name).read_text())
+            except OSError:
+                continue
+            if active:
+                counters[f"{card.name}/{name}_mhz"] = int(active[1])
     for sensor in Path("/sys/class/hwmon").glob("hwmon*"):
         try:
             name = (sensor / "name").read_text().strip()
@@ -102,6 +109,10 @@ def native_identity():
     if impl:
         identities["perplexity-implementation"] = identity(Path(impl))["sha256"]
         identities["parse-special"] = "LLAMA_KLD_PARSE_SPECIAL" in os.environ
+        identities["stream-rows"] = "LLAMA_KLD_STREAM_ROWS" in os.environ
+    impl = os.environ.get("STRIX_BENCH_LIBRARY")
+    if impl:
+        identities["bench-implementation"] = identity(Path(impl))["sha256"]
     return identities
 
 
@@ -177,8 +188,8 @@ def quantize(runner, reference, scratch, directory, recipe):
     return output
 
 
-def run(manifest, directory, scratch):
-    runner = MeasuredRunner(RUNTIME)
+def run(manifest, directory, scratch, runner=None):
+    runner = runner if runner is not None else MeasuredRunner(RUNTIME)
     reference = Path(manifest["reference"])
     chunks = manifest["chunks"]
     context = manifest["ctx"]

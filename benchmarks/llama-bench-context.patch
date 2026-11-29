@@ -1,0 +1,49 @@
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -2310,6 +2310,16 @@
+         p_err->print_header(params);
+     }
+ 
++    uint32_t context_capacity = 0;
++    if (const char * value = std::getenv("LLAMA_BENCH_CONTEXT_CAPACITY")) {
++        if (!std::regex_match(value, std::regex("[1-9][0-9]{0,8}"))) {
++            fprintf(stderr, "llama-bench: invalid LLAMA_BENCH_CONTEXT_CAPACITY\n");
++            return 1;
++        }
++        context_capacity = static_cast<uint32_t>(std::stoul(value));
++        fprintf(stderr, "llama-bench: fixed context capacity = %" PRIu32 "\n", context_capacity);
++    }
++
+     std::vector<cmd_params_instance> params_instances = get_cmd_params_instances(params);
+ 
+     llama_model *               lmodel    = nullptr;
+@@ -2331,6 +2341,15 @@
+ 
+         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
+                       inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];
++
++        if (context_capacity != 0) {
++            if (do_fit || cparams.n_ctx > context_capacity) {
++                fprintf(stderr, "llama-bench: fixed capacity requires fitting off and room for the workload\n");
++                llama_model_free(lmodel);
++                return 1;
++            }
++            cparams.n_ctx = context_capacity;
++        }
+ 
+         std::vector<float> fit_tensor_split(llama_max_devices(), 0.0f);
+         std::vector<llama_model_tensor_buft_override> fit_overrides(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+@@ -2393,6 +2412,13 @@
+ 
+         if (ctx == NULL) {
+             fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model.c_str());
++            llama_model_free(lmodel);
++            return 1;
++        }
++
++        if (context_capacity != 0 && llama_n_ctx(ctx) != context_capacity) {
++            fprintf(stderr, "llama-bench: actual context differs from the fixed capacity\n");
++            llama_free(ctx);
+             llama_model_free(lmodel);
+             return 1;
+         }
