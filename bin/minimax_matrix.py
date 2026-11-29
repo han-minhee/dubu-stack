@@ -50,7 +50,22 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def plan(local=None):
+def plan(local=None, *, microbatch=256, tensor_split=(31, 30)):
+    check(microbatch in (128, 256, 512) and tuple(tensor_split) in ((31, 30), (30, 31)),
+          "unsupported MiniMax microbatch or tensor split")
+    split = tuple(tensor_split)
+    tuning = {}
+    suffix = ""
+    if microbatch != SETTINGS["microbatch"]:
+        tuning["microbatch"] = microbatch
+        suffix += f"-ub{microbatch}"
+    if split != (31, 30):
+        tuning["tensor_split"] = list(split)
+        suffix += f"-s{split[0]}-{split[1]}"
+
+    def name(weights, cache, transport):
+        return f"{weights}-{cache}-{transport}{suffix}"
+
     locked = read(ROOT / "searches" / f"{MODEL}.json")
     template = read(ROOT / "configs" / "2-node.json")
     weights = {}
@@ -75,23 +90,24 @@ def plan(local=None):
     for label, cache, transport in product(weights, CACHES, TRANSPORTS):
         profile = {"id": MODEL, "kind": "generation", "context": CONTEXT, "slots": 1,
                    "cache": cache, "placement": "pooled", "reasoning": "off", "prompt_cache_ram_mib": 0,
-                   "kv_bytes": KV_BYTES[cache], "files": weights[label]}
+                   "kv_bytes": KV_BYTES[cache], "files": weights[label], **tuning}
         manifest = validate({**template, "models": [profile, *embeddings], "default_generation": MODEL},
                             2, allow_candidate=True)
-        cells[f"{label}-{cache}-{transport}"] = {
+        cells[name(label, cache, transport)] = {
             "weights": label, "cache": cache, "transport": transport, "manifest": manifest,
         }
     pairs = []
     for label, transport in product(weights, TRANSPORTS):
-        pairs.append({"axis": "kv", "baseline": f"{label}-q8_0-{transport}",
-                      "candidate": f"{label}-q4_0-{transport}"})
+        pairs.append({"axis": "kv", "baseline": name(label, "q8_0", transport),
+                      "candidate": name(label, "q4_0", transport)})
     for label, cache, transport in product(weights, CACHES, TRANSPORTS):
-        candidate = f"{label}-{cache}-{transport}"
+        candidate = name(label, cache, transport)
         if label != "q3-k-xl":
-            pairs.append({"axis": "weights", "baseline": f"q3-k-xl-{cache}-{transport}", "candidate": candidate})
+            pairs.append({"axis": "weights", "baseline": name("q3-k-xl", cache, transport), "candidate": candidate})
         if transport != "tcp":
-            pairs.append({"axis": "transport", "baseline": f"{label}-{cache}-tcp", "candidate": candidate})
-    return {"schema": 1, "model": MODEL, "settings": SETTINGS, "phases": PHASES,
+            pairs.append({"axis": "transport", "baseline": name(label, cache, "tcp"), "candidate": candidate})
+    settings = {**SETTINGS, "microbatch": microbatch, "tensor_split": f"{split[0]},{split[1]}"}
+    return {"schema": 1, "model": MODEL, "settings": settings, "phases": PHASES,
             "confirmation_blocks": {"count": len(CONFIRM_BLOCKS), "repeats": 2},
             "canaries": list(CANARY_PROMPTS), "cells": cells, "quality_pairs": pairs}
 
@@ -238,12 +254,19 @@ def physical(receipt, cell, index, directory):
     path = (directory / index["native_log"]).resolve(strict=True)
     check(path.is_relative_to(directory.resolve()), "native log escapes the evidence directory")
     raw = path.read_bytes()
-    placement = native_placement(raw, cell["manifest"]["models"][0], 2,
+    profile = cell["manifest"]["models"][0]
+    placement = native_placement(raw, profile, 2,
                                  artifact_path=receipt["native_model_path"])
     check(placement["offloaded_layers"] == 61, "expected 60 transformer layers and output on the GPUs")
     caches = re.findall(rb"\bK \(([^)]+)\):[^\r\n]+ V \(([^)]+)\):", raw)
     expected = cell["cache"].encode()
     check(caches and all(k == v == expected for k, v in caches), "native log does not confirm the requested KV types")
+    if "microbatch" in profile:
+        batches = re.findall(rb"\bn_ubatch\s*=\s*(\d+)", raw)
+        check(batches and all(int(batch) == profile["microbatch"] for batch in batches),
+              "native log does not confirm the requested microbatch")
+    if "tensor_split" in profile:
+        check(index.get("tensor_split") == profile["tensor_split"], "physical evidence has the wrong tensor split")
     roles = ("head", "worker")
     for role in roles:
         before, after = index["vmstat"][role]
@@ -431,6 +454,8 @@ def main(argv=None):
     for name in ("plan", "manifest", "verify-weights", "run", "report", "batch", "quality"):
         action = sub.add_parser(name)
         action.add_argument("--local-manifest", type=Path)
+        action.add_argument("--microbatch", type=int, choices=(128, 256, 512), default=256)
+        action.add_argument("--tensor-split", choices=("31,30", "30,31"), default="31,30")
         if name in ("plan", "manifest", "verify-weights", "run"):
             action.add_argument("output", type=Path)
         if name in ("manifest", "verify-weights", "run"):
@@ -456,7 +481,8 @@ def main(argv=None):
             action.add_argument("--session-id")
     args = parser.parse_args(argv)
     try:
-        protocol = plan(read(args.local_manifest) if args.local_manifest else None)
+        protocol = plan(read(args.local_manifest) if args.local_manifest else None, microbatch=args.microbatch,
+                        tensor_split=tuple(int(n) for n in args.tensor_split.split(",")))
         if args.command in ("report", "batch", "quality"):
             if args.command == "batch":
                 cells = args.cell or list(protocol["cells"])
@@ -474,7 +500,9 @@ def main(argv=None):
         else:
             cell = protocol["cells"][args.cell]
             if args.command == "manifest":
-                persist(args.output, cell["manifest"], new=True)
+                manifest = cell["manifest"]
+                manifest["models"][0].setdefault("tensor_split", [31, 30])
+                persist(args.output, manifest, new=True)
             elif args.command == "verify-weights":
                 persist(args.output, weights_receipt(cell, args.weights_root), new=True)
             else:

@@ -35,6 +35,22 @@ def candidate():
 
 
 class CatalogTest(unittest.TestCase):
+    def test_manifest_binds_generation_tuning_to_valid_placement(self):
+        manifest = json.loads(Path("configs/2-node.json").read_text())
+        profile = manifest["models"][0]
+        profile.update(microbatch=128, tensor_split=[30, 31], placement="pooled")
+        self.assertEqual(validate(manifest, 2, allow_candidate=True), manifest)
+        profile["tensor_split"] = [0, 31]
+        with self.assertRaisesRegex(ValueError, "pooled shares"):
+            validate(manifest, 2, allow_candidate=True)
+        profile.update(tensor_split=[31, 30], placement="head")
+        with self.assertRaisesRegex(ValueError, "pooled shares"):
+            validate(manifest, 2, allow_candidate=True)
+        del profile["tensor_split"]
+        profile["microbatch"] = 512.0
+        with self.assertRaisesRegex(ValueError, "microbatch"):
+            validate(manifest, 2, allow_candidate=True)
+
     def test_minimax_rejects_sub_q3_tensor_in_a_later_shard(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

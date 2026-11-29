@@ -180,6 +180,12 @@ def validate(manifest, nodes, allow_candidate=False):
             require(model.get("optional", False) is False, "generation profile must load by default")
             require(model.get("placement", "pooled") in ("head", "pooled"), "invalid generation placement")
             require(model.get("reasoning", "auto") in ("auto", "on", "off"), "invalid generation reasoning mode")
+            if "tensor_split" in model:
+                split = model["tensor_split"]
+                require(nodes == 2 and model.get("placement", "pooled") == "pooled" and
+                        isinstance(split, list) and len(split) == 2 and
+                        all(type(n) is int and 1 <= n <= 256 for n in split),
+                        f"{name}: tensor split requires two positive pooled shares")
             generation.add(name)
         else:
             require(model.get("kind") == "embedding" and name in QWEN3_EMBEDDING_DIMENSIONS,
@@ -192,6 +198,7 @@ def validate(manifest, nodes, allow_candidate=False):
             require(model.get("optional", False) is optional,
                     f"{name}: only the 0.6B embedding profile loads by default")
             require("kv_layout" not in model, f"{name}: Qwen3 embedding KV must use GGUF geometry")
+            require("tensor_split" not in model, f"{name}: embeddings use head-local resident weights")
             require(not any(key in model for key in ("placement", "lazy_table", "lazy_table_bytes", "reasoning")),
                     f"{name}: embeddings use head-local resident weights")
     if len(generation) > 1 or "default_generation" in manifest:
@@ -228,6 +235,10 @@ def validate_model_lock(model):
         budget = model["prompt_cache_ram_mib"]
         require(model.get("kind") == "generation" and type(budget) is int and budget == 0,
                 "prompt_cache_ram_mib must be the integer 0 on a generation profile")
+    if "microbatch" in model:
+        microbatch = model["microbatch"]
+        require(model.get("kind") == "generation" and type(microbatch) is int and microbatch in (128, 256, 512),
+                "invalid generation microbatch")
     require(model.get("cache") in tuple(KV_CACHE_TYPES), "unsupported KV cache type")
     kv = model.get("kv_bytes")
     require(kv is None or positive(kv), "invalid model KV budget")

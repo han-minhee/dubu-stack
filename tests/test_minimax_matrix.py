@@ -22,6 +22,14 @@ class MiniMaxMatrixTest(unittest.TestCase):
             self.assertEqual(profile["kv_bytes"], matrix.KV_BYTES[case["cache"]])
             self.assertEqual(len(profile["files"]), 5)
 
+    def test_tuning_creates_distinct_bound_cells(self):
+        protocol = matrix.plan(microbatch=128, tensor_split=(30, 31))
+        cell = protocol["cells"]["iq3-s-q4_0-tcp-ub128-s30-31"]
+        profile = cell["manifest"]["models"][0]
+        self.assertEqual((profile["microbatch"], profile["tensor_split"]), (128, [30, 31]))
+        self.assertTrue(all(pair["baseline"] in protocol["cells"] and pair["candidate"] in protocol["cells"]
+                            for pair in protocol["quality_pairs"]))
+
     def test_screen_uses_exact_uncached_tokens_and_keeps_unmeasured_cells(self):
         protocol = matrix.plan()
         name = "iq3-s-q4_0-tcp"
