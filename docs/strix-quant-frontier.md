@@ -259,6 +259,14 @@ leaves about 37 GiB after weights and Q4_0 KV. Physical admission still
 depends on layer placement, host memory, and compute buffers.
 The historical Maya-XS IQ1_S timing is outside the Q3 campaign.
 
+For the first physical comparison, use a `31,30` layer split on TCP and
+one 32K slot. The split covers 60 transformer layers plus output placement.
+The header inventory assigns about 80.5 and 82.9 GiB to the head and
+worker for UD-IQ3_S. The same split assigns 89.0 and 91.6 GiB for
+UD-Q3_K_XL. These estimates exclude KV and compute allocations. Repeat
+with Q8_0 and Q4_0 KV at the same placement. Require observed per-node
+residency and quality evidence before selecting a serving default.
+
 ### Large-model build inputs
 
 The one-node Flash Next recipe uses IQ3_XXS for the routed gate and up

@@ -1,5 +1,50 @@
 # Strix Halo ablation results
 
+## K and IQ format comparison
+
+On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the
+same 4,096 × 14,336 weight shape and F32 activations for each type. Values
+are microseconds per dispatch. The activation width separates single-token
+matvec from prefill-shaped matmul.
+
+| Weight type | One activation column | 512 activation columns |
+| --- | ---: | ---: |
+| Q3_K | 70.01 | 3,900.64 |
+| IQ3_XXS | 95.22 | 3,525.37 |
+| IQ3_S | 104.70 | 3,538.58 |
+| Q4_K | 93.62 | 2,991.04 |
+| IQ4_XS | 64.64 | 3,361.63 |
+| IQ4_NL | 74.91 | 3,350.09 |
+| Q5_K | 186.20 | 3,643.15 |
+| Q6_K | 218.82 | 5,665.35 |
+
+Q3_K took less time at width one and more at width 512 than either IQ3
+type. IQ4_XS took less time at width one and more at width 512 than Q4_K.
+These timings isolate one shape. A published K-XL GGUF can mix IQ and K
+types, and the whole-model rate depends on that mix and its storage cost.
+
+The whole-model comparison used the pinned Unsloth Qwen3.8 27B GGUFs on
+one Strix Halo node. Every cell used the same HIP build, full GPU layer
+offload, Flash Attention, microbatch 256, and three repeats. Prefill
+columns use 2,048 prompt tokens. Decode columns use 64 generated
+tokens. All rates are tokens/s.
+
+| Weight mix | KV | Prefill | Decode | Prefill at depth 8,192 | Decode at depth 8,192 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| UD-Q4_K_XL | Q8_0 | 351.99 | 12.24 | 309.23 | 11.94 |
+| UD-IQ4_XS | Q8_0 | 363.38 | 14.55 | 319.90 | 14.09 |
+| UD-Q4_K_XL | Q4_0 | 346.67 | 12.21 | 307.29 | 11.94 |
+| UD-IQ4_XS | Q4_0 | 361.77 | 14.53 | 319.57 | 14.17 |
+
+The 17.66 GB UD-Q4_K_XL contains 8.42 GB of Q5_K and 3.89 GB of IQ4_XS.
+The 14.35 GB UD-IQ4_XS contains 8.06 GB of IQ4_XS. Its measured decode
+lead was 18–19% at both depths. The host recorded 2–9 swap-ins per
+configuration, zero swap-outs and zero OOM kills. The highest temperature
+was 89.125 °C. The results provide a speed screen for these specific
+artifacts. [Pinned weight locks](../searches/qwen3-8-27b.json)
+The later legacy UD-Q4_K_M control reached the 90 °C guard during the
+depth sweep. It has no complete row in this comparison.
+
 ## One-node screen at the November 30 fork tip
 
 The native study used `65bf2b3af` plus the indexed MMQ destination-ID change
