@@ -135,6 +135,28 @@ class MiniMaxMatrixTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requested KV"):
                 matrix.physical(receipt, cell, index, root)
 
+    def test_selection_rejects_faster_cell_without_matched_quality(self):
+        protocol = matrix.plan()
+        control = "iq3-s-q8_0-tcp"
+        faster = "iq3-s-q4_0-tcp"
+        rows = {f"{cell}.{phase}": {"status": "missing"}
+                for cell in protocol["cells"] for phase in matrix.PHASES}
+        for cell, rate in ((control, 12), (faster, 15)):
+            rows[f"{cell}.screen"] = {"status": "screened"}
+            rows[f"{cell}.confirm"] = {
+                "status": "confirmed", "blocks": list(matrix.CONFIRM_BLOCKS),
+                "timings": dict.fromkeys(("512", "30720"), {"decode_tps": rate, "ttft_seconds": 3}),
+            }
+
+        def gate(_protocol, _directory, baseline, candidate):
+            return {"status": "passed" if candidate == baseline else "failed"}
+
+        with patch.object(matrix, "report", return_value={"rows": rows}), \
+             patch.object(matrix, "quality_pair", side_effect=gate):
+            result = matrix.select(protocol, Path("measurements"), Path("quality"), control)
+        self.assertEqual(result["winner"]["cell"], control)
+        self.assertEqual(result["rejected"][faster], {"quality": {"status": "failed"}})
+
     def test_batch_releases_resources_after_a_failed_measurement(self):
         protocol = matrix.plan()
         cell_id = "iq3-s-q4_0-tcp"

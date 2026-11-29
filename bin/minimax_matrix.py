@@ -9,7 +9,7 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import re
-from statistics import median
+from statistics import geometric_mean, median
 import subprocess
 import sys
 import time
@@ -382,30 +382,65 @@ def report(protocol, directory):
             "rows": rows, "comparisons": comparisons}
 
 
+def quality_pair(protocol, directory, baseline_id, candidate_id):
+    baseline, candidate = directory / baseline_id, directory / candidate_id
+    try:
+        if not all((root / "binding.json").is_file() for root in (baseline, candidate)):
+            return {"status": "missing"}
+        for root in (baseline, candidate):
+            check(read(root / "binding.json") == {"cell": root.name,
+                  "deployment_sha256": digest(protocol["cells"][root.name])}, "quality binding differs from the cell")
+        command = [sys.executable, str(ROOT / "benchmarks" / "quality-gate.py"),
+                   "--baseline", str(baseline), "--candidate", str(candidate)]
+        if protocol["cells"][baseline_id]["cache"] != protocol["cells"][candidate_id]["cache"]:
+            command.append("--allow-kv-change")
+        run = subprocess.run(command, capture_output=True, text=True)
+        check(run.stdout.strip(), run.stderr.strip().splitlines()[-1] if run.stderr.strip()
+              else "quality gate produced no result")
+        result = json.loads(run.stdout)
+        return {"status": "passed" if run.returncode == 0 and result["passed"] is True else "failed", "result": result}
+    except (ValueError, KeyError, OSError) as error:
+        return {"status": "failed", "failure": str(error)}
+
+
 def quality(protocol, directory):
-    rows = []
-    for pair in protocol["quality_pairs"]:
-        row = {**pair, "status": "missing"}
-        rows.append(row)
-        baseline, candidate = (directory / pair[role] for role in ("baseline", "candidate"))
-        try:
-            if not all((root / "binding.json").is_file() for root in (baseline, candidate)):
-                continue
-            for root in (baseline, candidate):
-                check(read(root / "binding.json") == {"cell": root.name,
-                      "deployment_sha256": digest(protocol["cells"][root.name])}, "quality binding differs from the cell")
-            command = [sys.executable, str(ROOT / "benchmarks" / "quality-gate.py"),
-                       "--baseline", str(baseline), "--candidate", str(candidate)]
-            if pair["axis"] == "kv":
-                command.append("--allow-kv-change")
-            run = subprocess.run(command, capture_output=True, text=True)
-            check(run.stdout.strip(), run.stderr.strip().splitlines()[-1] if run.stderr.strip()
-                  else "quality gate produced no result")
-            result = json.loads(run.stdout)
-            row.update(status="passed" if run.returncode == 0 and result["passed"] is True else "failed", result=result)
-        except (ValueError, KeyError, OSError) as error:
-            row.update(status="failed", failure=str(error))
+    rows = [{**pair, **quality_pair(protocol, directory, pair["baseline"], pair["candidate"])}
+            for pair in protocol["quality_pairs"]]
     return {"schema": 1, "complete": all(row["status"] == "passed" for row in rows), "rows": rows}
+
+
+def candidate_manifest(cell):
+    manifest = cell["manifest"]
+    generation, *embeddings = manifest["models"]
+    return {**manifest, "models": [{"tensor_split": [31, 30], **generation}, *embeddings]}
+
+
+def select(protocol, directory, quality_directory, control_id):
+    report_rows = report(protocol, directory)["rows"]
+    control = report_rows[f"{control_id}.confirm"]
+    qualified, rejected = [], {}
+    if control["status"] != "confirmed" or control.get("blocks") != list(CONFIRM_BLOCKS):
+        return {"winner": None, "qualified": [], "rejected": {control_id: "control confirmation is incomplete"}}
+    for cell_id, cell in protocol["cells"].items():
+        screen, confirmation = (report_rows[f"{cell_id}.{phase}"] for phase in PHASES)
+        if (screen["status"] != "screened" or confirmation["status"] != "confirmed" or
+                confirmation.get("blocks") != list(CONFIRM_BLOCKS)):
+            rejected[cell_id] = "screen or independent confirmation is incomplete"
+            continue
+        gate = quality_pair(protocol, quality_directory, control_id, cell_id)
+        if gate["status"] != "passed":
+            rejected[cell_id] = {"quality": gate}
+            continue
+        ratios = []
+        for length, baseline in control["timings"].items():
+            current = confirmation["timings"][length]
+            ratios.extend((current["decode_tps"] / baseline["decode_tps"], baseline["ttft_seconds"] / current["ttft_seconds"]))
+        weight_bytes = sum(f["bytes"] for f in cell["manifest"]["models"][0]["files"])
+        qualified.append({"cell": cell_id, "score": geometric_mean(ratios), "weight_bytes": weight_bytes})
+    best = max((row["score"] for row in qualified), default=0.0)
+    winner = min((row for row in qualified if row["score"] >= best * 0.98),
+                 key=lambda row: (row["weight_bytes"], -row["score"], row["cell"]), default=None)
+    return {"winner": winner, "qualified": qualified, "rejected": rejected}
 
 
 def batch(protocol, directory, driver, phases, cells, *, block=None):
@@ -451,7 +486,7 @@ def batch(protocol, directory, driver, phases, cells, *, block=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "manifest", "verify-weights", "run", "report", "batch", "quality"):
+    for name in ("plan", "manifest", "verify-weights", "run", "report", "batch", "quality", "select"):
         action = sub.add_parser(name)
         action.add_argument("--local-manifest", type=Path)
         action.add_argument("--microbatch", type=int, choices=(128, 256, 512), default=256)
@@ -460,8 +495,12 @@ def main(argv=None):
             action.add_argument("output", type=Path)
         if name in ("manifest", "verify-weights", "run"):
             action.add_argument("--cell", required=True)
-        if name in ("report", "batch", "quality"):
+        if name in ("report", "batch", "quality", "select"):
             action.add_argument("directory", type=Path)
+        if name == "select":
+            action.add_argument("--quality-dir", type=Path, required=True)
+            action.add_argument("--control")
+            action.add_argument("--manifest-out", type=Path)
         if name == "batch":
             action.add_argument("--driver", type=Path, required=True)
             action.add_argument("--cell", action="append")
@@ -483,6 +522,14 @@ def main(argv=None):
     try:
         protocol = plan(read(args.local_manifest) if args.local_manifest else None, microbatch=args.microbatch,
                         tensor_split=tuple(int(n) for n in args.tensor_split.split(",")))
+        if args.command == "select":
+            control = args.control or next(name for name in protocol["cells"] if name.startswith("iq3-s-q8_0-tcp"))
+            check(control in protocol["cells"], "unknown control cell")
+            result = select(protocol, args.directory, args.quality_dir, control)
+            if result["winner"] and args.manifest_out:
+                persist(args.manifest_out, candidate_manifest(protocol["cells"][result["winner"]["cell"]]), new=True)
+            print(json.dumps(result, indent=2))
+            return 0 if result["winner"] else 1
         if args.command in ("report", "batch", "quality"):
             if args.command == "batch":
                 cells = args.cell or list(protocol["cells"])
@@ -500,9 +547,7 @@ def main(argv=None):
         else:
             cell = protocol["cells"][args.cell]
             if args.command == "manifest":
-                manifest = cell["manifest"]
-                manifest["models"][0].setdefault("tensor_split", [31, 30])
-                persist(args.output, manifest, new=True)
+                persist(args.output, candidate_manifest(cell), new=True)
             elif args.command == "verify-weights":
                 persist(args.output, weights_receipt(cell, args.weights_root), new=True)
             else:
