@@ -55,28 +55,35 @@ def row_size(columns, kind):
 
 
 class GGUF:
-    def __init__(self, stream, size, *, include_shapes=False):
+    def __init__(self, stream, size, *, include_shapes=False, fingerprint_tokenizer=False):
         self.stream = stream
         self.limit = min(size, 128 * 1024 * 1024)
         require(self.read(4) == b"GGUF" and self.number("I") == 3, "expected little-endian GGUF v3")
         tensor_count, field_count = self.number("Q"), self.number("Q")
         require(tensor_count <= 200_000 and field_count <= 100_000, "GGUF header counts out of range")
         self.fields = {}
+        self.tokenizer_sha256 = {}
         keys = set()
         for _ in range(field_count):
             key = self.string()
             require(key not in keys, f"duplicate GGUF field {key}")
             keys.add(key)
+            start = stream.tell()
             value_type = self.number("I")
             # Keep the chat template (one string) so calibration text can use the model's own format.
             self.fields[key] = self.value(value_type, keep=key == "tokenizer.chat_template" or not (
                 key.startswith("tokenizer.") or key == "deepseek41.engram.token_map"))
+            if fingerprint_tokenizer and key.startswith("tokenizer."):
+                end = stream.tell()
+                stream.seek(start)
+                self.tokenizer_sha256[key] = hashlib.sha256(self.read(end - start)).hexdigest()
         require(tensor_count or (self.fields.get("split.no") == 0 and
                                 self.fields.get("split.count", 0) > 1), "GGUF has no tensors")
         alignment = self.fields.get("general.alignment", 32)
         require(positive(alignment) and alignment <= 16384 and not alignment & (alignment - 1), "invalid GGUF alignment")
         tensors = {}
         self.tensor_shapes = {}
+        self.tensor_offsets = {}
         ranges = []
         for _ in range(tensor_count):
             name = self.string()
@@ -89,8 +96,10 @@ class GGUF:
             tensors[name] = length
             if include_shapes:
                 self.tensor_shapes[name] = shape, kind
+                self.tensor_offsets[name] = offset
             ranges.append((offset, offset + length))
         data_start = aligned(stream.tell(), alignment)
+        self.data_start = data_start
         end = 0
         for start, stop in sorted(ranges):
             require(start >= end and data_start + stop <= size, "overlapping or truncated GGUF tensor payload")

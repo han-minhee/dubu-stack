@@ -321,7 +321,8 @@ def materialize_calibration(calibration, reg, root, output, template_text=None):
             docs = list(generated_documents(entry["variant"], 0, 256))
         else:
             budget = calibration["tokens"] * CHARS_PER_TOKEN * weight / total
-            docs = select(name, entry, root, "calibration", budget, calibration["id"])
+            docs = select(name, entry, root, "calibration", budget,
+                          calibration.get("selection_seed", calibration["id"]))
         streams[name] = (weight, docs)
         sources[name] = source_identity(entry)
     return write(output, interleave(streams), renderer, sources)

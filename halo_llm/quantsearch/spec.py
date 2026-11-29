@@ -99,9 +99,12 @@ def calibration_entry(item, registry):
     if isinstance(item, str):
         require(item in registry, f"unknown calibration corpus {item}")
         item = {"id": item, "corpora": {item: 1}, "chat_template": registry[item]["kind"] != "generated"}
-    known(item, {"id", "corpora", "tokens", "ctx", "chat_template"}, "calibration")
+    known(item, {"id", "corpora", "tokens", "ctx", "chat_template", "selection_seed"}, "calibration")
     result = {**DEFAULT_CALIBRATION, **item}
     require(SEARCH_ID.fullmatch(result["id"]), "invalid calibration id")
+    if "selection_seed" in result:
+        require(isinstance(result["selection_seed"], str) and SEARCH_ID.fullmatch(result["selection_seed"]),
+                "invalid calibration selection seed")
     mix = result["corpora"]
     require(isinstance(mix, dict) and mix and all(number(w) and w > 0 for w in mix.values()),
             f"{result['id']}: corpora maps registry names to positive weights")
@@ -191,7 +194,8 @@ def load(name, registry=None):
     spec["budget"] = budget
     win = {**DEFAULT_WIN, **spec.get("win", {})}
     known(win, WIN, "win")
-    require(number(win["size_slack_pct"]) and 0 <= win["size_slack_pct"] <= 5 and number(win["z"]) and
+    slack = win["size_slack_pct"]
+    require((slack is None or (number(slack) and 0 <= slack <= 5)) and number(win["z"]) and
             0 < win["z"] <= 5 and all(type(win[k]) is bool for k in
                                        ("top_p_no_worse", "worst_corpus_no_worse", "long_ctx_no_worse",
                                         "all_speed_cells_no_worse")) and
