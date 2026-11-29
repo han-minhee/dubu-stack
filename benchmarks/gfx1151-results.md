@@ -76,6 +76,11 @@ for Gemma, 11.46 for Qwen Q5_K_M, and 27.17 for Inkling. Qwen and Inkling
 each required two activation retries. This verifies model switching and
 authenticated serving on the appliance's pinned backend.
 
+A second OCI build used fork tip `b425fb9ac` with the HIP synchronization
+fix. It also returned HTTP 401 without a key and finished authenticated
+streams on all three profiles. The output cap for this smoke was 128
+tokens.
+
 ### 1M allocation probes
 
 Inkling allocated 1,048,576 context tokens and Qwen3.8 27B Q5_K_M allocated
