@@ -69,15 +69,16 @@ quantizable tensor, the search stops.
 3. **Sensitivity** changes one group at a time from the anchor recipe. The
    table uses measured KLD changes and estimates unmeasured points with
    `c * 2^(-2 * bpw)`.
-4. **Allocation:** a multiple-choice knapsack at each size budget, with a
-   decode-time penalty. The penalty is derived from the uniform seeds' measured
-   bytes per second.
+4. **Allocation** uses a multiple-choice knapsack at each size budget. The
+   mean-KLD objective can include a decode-time penalty derived from the
+   uniform seeds' measured bytes per second. Additional plans optimize
+   individual corpora and the mean relative KLD change across corpora.
 5. **Refinement** refits the sensitivity model, splits sensitive bands and
    tests proposed assignments and swaps.
 6. **Calibration** rebuilds shortlisted recipes with each alternate corpus.
 7. **Final** evaluates the shortlist and references at full fidelity. The
-   shortlist keeps the front and the leaders in quality, prefill and decode
-   under each byte cap. With `holdout_corpora`, the final phase generates
+   shortlist keeps the front and the leaders in aggregate KLD, each corpus,
+   prefill and decode under each byte cap. With `holdout_corpora`, the final phase generates
    separate logits and uses those corpora for all final quality scores.
 
 Candidates and references use the same binaries, corpora, chunk counts and KV

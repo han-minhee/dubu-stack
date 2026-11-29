@@ -7,6 +7,7 @@ A multiple-choice knapsack minimizes KLD + lambda * time under the byte budget.
 """
 
 import math
+from statistics import fmean
 
 from ..common import require
 from . import ggml
@@ -42,6 +43,17 @@ def fit_costs(groups, base, measured):
         costs[base] = 0.0 if base in group.types else costs.get(base, 0.0)
         table[group.id] = costs
     return table
+
+
+def balanced_costs(corpus_costs, anchor_kld):
+    """Give each corpus equal weight in relative KLD change from its anchor."""
+    scales = {name: max(anchor_kld[name], 1e-6) for name in corpus_costs}
+    template = next(iter(corpus_costs.values()))
+    balanced = {}
+    for group, row in template.items():
+        balanced[group] = {kind: fmean(costs[group][kind] / scales[name] for name, costs in corpus_costs.items())
+                           for kind in row}
+    return balanced
 
 
 def allocate(groups, shapes, costs, budget_bytes, *, fixed_bytes=0, efficiency=None, lam=0.0, buckets=2048):
