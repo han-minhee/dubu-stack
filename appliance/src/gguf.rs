@@ -184,7 +184,11 @@ impl Gguf {
         for _ in 0..field_count {
             let key = header.string(true)?;
             let kind = header.u32()?;
-            let retain = !key.starts_with("tokenizer.") && key != "deepseek41.engram.token_map";
+            let retain = !key.starts_with("tokenizer.")
+                && !matches!(
+                    key.as_str(),
+                    "deepseek41.engram.token_map" | "hy_v4_flash.engram.token_map"
+                );
             ensure!(!fields.contains_key(&key), "duplicate GGUF field {key}");
             fields.insert(key, header.field(kind, retain)?);
         }
@@ -307,7 +311,7 @@ pub(crate) fn inspect(model: &Model, directory: &Path) -> Result<u64> {
         ensure!(
             matches!(
                 fields.get("general.architecture").and_then(Value::as_str),
-                Some("qwen4exp" | "deepseek41")
+                Some("qwen4exp" | "deepseek41" | "hy_v4_flash")
             ) && lazy_bytes == model.lazy_table_bytes,
             "lazy lookup table size or architecture mismatch"
         );
@@ -363,6 +367,7 @@ struct Geometry<'a> {
     layers: usize,
     context: u128,
     slots: u128,
+    microbatch: u128,
     kind: u32,
 }
 
@@ -414,7 +419,7 @@ impl Geometry<'_> {
         )?;
         let heads = heads(self.get("attention.head_count_kv"), self.layers)?;
         let window = u128::from(self.pos("attention.sliding_window")?);
-        let sliding_cells = self.context.min(window + 256).div_ceil(256) * 256;
+        let sliding_cells = self.context.min(window + self.microbatch).div_ceil(256) * 256;
         if gemma {
             let shared = self.as_usize("attention.shared_kv_layers", 0)?;
             ensure!(
@@ -506,6 +511,54 @@ impl Geometry<'_> {
             "cache variant requires explicit KV geometry"
         );
         Ok(())
+    }
+
+    fn hy4_flash(&self) -> Result<u128> {
+        let nextn = self.as_usize("nextn_predict_layers", 0)?;
+        ensure!(nextn < self.layers, "invalid Hy4 Flash draft layer count");
+        let trunk = self.layers - nextn;
+        let sliding = mask(
+            self.get("attention.sliding_window_pattern"),
+            self.layers,
+            false,
+        )?;
+        let indexed = mask(self.get("attention.indexer.types"), trunk, true)?;
+        let heads = heads(self.get("attention.head_count_kv"), self.layers)?;
+        let windows = sliding[..trunk].iter().filter(|&&flag| flag).count();
+        let indexes = indexed.iter().filter(|&&flag| flag).count();
+        ensure!(
+            windows > 0
+                && indexes > 0
+                && sliding[..trunk]
+                    .iter()
+                    .zip(&indexed)
+                    .all(|(&swa, &index)| !(swa && index)),
+            "invalid Hy4 Flash cache masks"
+        );
+        ensure!(
+            heads[..trunk].iter().all(|head| head.as_u64() == Some(1))
+                && self.number("attention.indexer.kpool", 0)? >= 2,
+            "invalid Hy4 Flash MLA geometry"
+        );
+        let key = self.pos("attention.key_length")?;
+        let key_swa = self.number("attention.key_length_swa", key)?;
+        ensure!(key_swa > 0, "invalid Hy4 Flash sliding key width");
+        let index = u128::from(self.pos("attention.indexer.key_length")?) * 2;
+        let full = self.repeated(self.context, self.slots, 1)?;
+        let window = u128::from(self.pos("attention.sliding_window")?);
+        let swa = full
+            .min(self.repeated(window, self.slots, 1)? + self.microbatch)
+            .div_ceil(256)
+            * 256;
+        self.sum_layers([
+            self.repeated(row(u128::from(key_swa), self.kind)?, swa, windows as u128),
+            self.repeated(
+                row(u128::from(key), self.kind)?,
+                full,
+                (trunk - windows) as u128,
+            ),
+            self.repeated(row(index, self.kind)?, full, indexes as u128),
+        ])
     }
 
     fn minimax(&self) -> Result<u128> {
@@ -624,6 +677,7 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
         layers,
         context: model.context.into(),
         slots: model.slots.into(),
+        microbatch: model.microbatch.unwrap_or(256).into(),
         kind: match model.cache {
             Cache::F16 => 1,
             Cache::Q4_0 => 2,
@@ -658,6 +712,7 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
                 1,
             )?,
             "inkling2_loop" => geometry.repeated(geometry.inkling()?, geometry.slots, 1)?,
+            "hy_v4_flash" => geometry.hy4_flash()?,
             "minimax-m3" => {
                 geometry.repeated(geometry.minimax()?, geometry.context, geometry.slots)?
             }

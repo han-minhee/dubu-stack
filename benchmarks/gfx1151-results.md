@@ -41,6 +41,16 @@ An idle lease verified that the driver accepted `low` DPM and restored
 `auto` at exit. This GPU exposes PPT telemetry. The 65 W setting is a
 feedback target on this host.
 
+The later Gemma 4 31B Q4_K_M one-node run completed 11 of 12 requests with
+all 61 layers offloaded to ROCm. It reached 84°C and 72.89 W sampled PPT
+with the 65 W feedback target. Both the GPU clock limit and container CPU
+quota were active for 1,142 samples. At 512 prompt tokens the three
+requests had medians of 108.46 prefill tok/s and 3.45 decode tok/s. At
+30,720 tokens the two completed requests had medians of 74.72 and 2.67
+tok/s. The 1,400-second reservation expired during the third long
+request, and the node recorded 37 swap-ins. These timings describe the
+partial, power-governed run.
+
 ## K and IQ format comparison
 
 On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the

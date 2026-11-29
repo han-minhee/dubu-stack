@@ -81,6 +81,12 @@ fn shared_python_gguf_geometry() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let name = "fixture.gguf";
     for mut case in cases {
+        if case.model["id"] == "hy4-flash" {
+            case.fields.insert(
+                "hy_v4_flash.engram.token_map".into(),
+                json!(vec![0; 33_000]),
+            );
+        }
         let bytes = gguf(&case.fields, 32, 8, 34);
         case.model["files"] = json!([{"path":name,"bytes":bytes.len(),"sha256":"unused"}]);
         let model: Model = serde_json::from_value(case.model)?;

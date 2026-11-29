@@ -72,6 +72,18 @@ class BuildTest(unittest.TestCase):
                 self.assertRegex(data["checkpoint_revision"], r"^[a-f0-9]{40}$")
                 self.assertGreater(data["disk"]["fresh_job_free_bytes"], data["disk"]["source_bytes"])
 
+    def test_hy4_build_plan_keeps_one_node_lazy_and_two_nodes_pooled(self):
+        data = model.plan(Namespace(recipe="hy4-flash", tier=None, reference=None, kv_layout=None))
+        self.assertEqual(data["checkpoint"], "tencent/Hy4-flash")
+        self.assertEqual((data["context"], data["slots"], data["cache"]), (32768, 1, "q8_0"))
+        self.assertEqual(set(data["tiers"]), {"1", "2"})
+        self.assertTrue(data["tiers"]["1"]["lazy_table"])
+        self.assertFalse(data["tiers"]["2"].get("lazy_table", False))
+        for tier in data["tiers"].values():
+            self.assertEqual(tier["calibration"], "pooled")
+            self.assertTrue(tier["native_dry_run"])
+            self.assertTrue((model.ASSETS / "catalog" / tier["rules"]).is_file())
+
     def test_minimax_native_plans_size_the_shipped_mixed_quantization(self):
         recipe, _, _ = model.recipe_for("minimax-m3-1-flash")
         reference, layout = Path("reference.gguf"), Path("kv-layout.json")

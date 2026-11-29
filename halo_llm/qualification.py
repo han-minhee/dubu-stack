@@ -13,10 +13,12 @@ from .images import COMMIT, SHA, inspect_archive, version
 
 if IN_WHEEL:
     from ._assets.catalog.gguf import GIB, resident_model_bytes, validate
+    from ._assets.bin.bench_matrix import manifest_summary
     from ._assets.bin.collect_qualification import native_placement, ping, usb4_links, vmstat
     from ._assets.bin.verify_release import verify_sdk
 else:
     from catalog.gguf import GIB, resident_model_bytes, validate
+    from bin.bench_matrix import manifest_summary
     from bin.collect_qualification import native_placement, ping, usb4_links, vmstat
     from bin.verify_release import verify_sdk
 
@@ -28,7 +30,6 @@ TIERS = (1, 2, 4)
 DEFAULT = "qwen3-embedding-0.6b"
 EMBEDDINGS = [DEFAULT, "qwen3-embedding-4b", "qwen3-embedding-8b"]
 CASES = ("prose", "code", "structured", "korean", "context")
-PIN_FIELDS = ("bytes", "sha256", "revision")
 
 
 def cells():
@@ -85,10 +86,8 @@ def benchmark(report, profile, pins, manifest, nodes):
             report["in_progress"] is None and len(report["models"]) == 1 and
             report["models"][0]["id"] == profile["id"], "benchmark does not identify the qualified model and release")
     deployed = report["manifest"]
-    expected = {name: profile.get(name) for name in ("context", "slots", "cache", "placement", "lazy_table")}
-    expected["weights"] = [{name: item.get(name) for name in PIN_FIELDS} for item in profile["files"]]
-    require(deployed["sha256"] == identity(manifest)["sha256"] and deployed["nodes"] == nodes and
-            deployed["profiles"] == {profile["id"]: expected}, "benchmark manifest or weight locks differ")
+    expected = manifest_summary({"nodes": nodes, "models": [profile]}, [profile["id"]], identity(manifest)["sha256"])
+    require(deployed == expected, "benchmark manifest or weight locks differ")
     settings = report["settings"]
     require(settings["profile"] == "standard" and tuple(settings["cases"]) == CASES and
             settings["concurrency"] == [1, 2, 4] and settings["batches_per_cell"] == 3,

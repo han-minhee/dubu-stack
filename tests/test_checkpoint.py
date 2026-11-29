@@ -15,7 +15,7 @@ class CheckpointTest(unittest.TestCase):
     def test_public_checkpoint_inventory(self):
         lock = json.loads(checkpoint.LOCK.read_text())
         expected = {"inkling-2-mini": 2, "qwen3-8-flash-next": 131, "qwen3-8-27b": 18,
-                    "gemma-4-31b": 2, "minimax-m3-1-flash": 48}
+                    "gemma-4-31b": 2, "minimax-m3-1-flash": 48, "hy4-flash": 148}
         self.assertEqual(set(lock["models"]), set(expected))
         for model, shards in expected.items():
             files = checkpoint.checkpoint_files(lock["models"][model])
