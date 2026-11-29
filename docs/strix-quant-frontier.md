@@ -349,6 +349,14 @@ Include the English and Korean perplexity runs under `ppl/`, the complete
 and scoring options across each pair. Quality receipts and physical timing
 receipts are required to choose defaults.
 
+Use `select <evidence-dir> --quality-dir <quality-dir> --manifest-out <file>`
+to rank screened and independently confirmed cells. Each cell must pass
+the held-out gate directly against the confirmed control, UD-IQ3_S with
+Q8_0 KV on TCP by default. The score equally weights median decode and
+first-token latency at both depths. The smallest weights win within 2%
+of the top score. The command writes a candidate manifest only when a
+cell passes.
+
 ### Large-model build inputs
 
 The one-node Flash Next recipe uses IQ3_XXS for the routed gate and up
