@@ -83,7 +83,7 @@ class BuildTest(unittest.TestCase):
                 model.native_plan(recipe, tier, layout, reference, native_dry_run=native_dry_run)
                 self.assertEqual(run.call_args.args, (
                     "catalog/pipeline.py", reference, ".", "--model-id", "minimax-m3-1-flash",
-                    "--nodes", str(tier), "--context", "4096", "--slots", "4", "--cache", "q8_0",
+                    "--nodes", str(tier), "--context", "32768", "--slots", "1", "--cache", "q4_0",
                     "--reasoning", "off", "--disk-gib", "190", "--recipe", "Q3_K_M",
                     "--kv-layout", str(layout), "--rules-file", str(rules), "--native-dry-run",
                     "--allow-requantize", "--plan-only",

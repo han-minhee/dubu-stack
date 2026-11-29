@@ -24,6 +24,7 @@ pub enum Kind {
 #[serde(rename_all = "lowercase")]
 pub enum Cache {
     F16,
+    Q4_0,
     Q8_0,
 }
 
@@ -31,6 +32,7 @@ impl Cache {
     pub fn name(self) -> &'static str {
         match self {
             Self::F16 => "f16",
+            Self::Q4_0 => "q4_0",
             Self::Q8_0 => "q8_0",
         }
     }

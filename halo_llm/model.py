@@ -11,9 +11,9 @@ import sys
 from .common import ASSETS, IN_WHEEL, identity, job_lock, read_json, require, run_script, save_json
 
 if IN_WHEEL:
-    from ._assets.catalog.gguf import GIB, SHARD, inspect_model, validate
+    from ._assets.catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, validate
 else:
-    from catalog.gguf import GIB, SHARD, inspect_model, validate
+    from catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, validate
 
 TIERS = (1, 2, 4)
 LOCK_PATH = ASSETS / "catalog" / "checkpoint-lock.json"
@@ -35,7 +35,7 @@ def recipe_for(name):
     require(type(recipe["reference_gib"]) is int and recipe["reference_gib"] > 0 and
             type(recipe["context"]) is int and recipe["context"] >= 256 and recipe["context"] % 256 == 0 and
             type(recipe["slots"]) is int and 1 <= recipe["slots"] <= 32 and
-            recipe["cache"] in ("q8_0", "f16") and recipe["reasoning"] in ("on", "off", "auto"),
+            recipe["cache"] in tuple(KV_CACHE_TYPES) and recipe["reasoning"] in ("on", "off", "auto"),
             "invalid recipe resource settings")
     require(recipe.get("split_max_size") in (None, "40G"), "unsupported conversion shard size")
     variants = recipe["variants"]

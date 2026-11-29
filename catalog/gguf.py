@@ -31,6 +31,9 @@ BLOCKS = {
     35: (256, 66), 39: (32, 17), 40: (64, 36), 41: (128, 18),
     42: (64, 18), 43: (1, 1),
 }
+KV_CACHE_TYPES = {"f16": 1, "q4_0": 2, "q8_0": 8}
+# MiniMax M3 profiles require at least three-bit weights in every shard.
+SUB_Q3_TYPES = {10, 16, 17, 19, 22, 29, 34, 35, 42}
 FORMATS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f",
            7: "?", 10: "Q", 11: "q", 12: "d"}
 
@@ -225,7 +228,7 @@ def validate_model_lock(model):
         budget = model["prompt_cache_ram_mib"]
         require(model.get("kind") == "generation" and type(budget) is int and budget == 0,
                 "prompt_cache_ram_mib must be the integer 0 on a generation profile")
-    require(model.get("cache") in ("f16", "q8_0"), "unsupported KV cache type")
+    require(model.get("cache") in tuple(KV_CACHE_TYPES), "unsupported KV cache type")
     kv = model.get("kv_bytes")
     require(kv is None or positive(kv), "invalid model KV budget")
     files = model.get("files")
@@ -318,10 +321,13 @@ def inspect_model(model, root, verify_hash=True):
         if verify_hash:
             require(digest_file(file) == item["sha256"], f"{file.name}: SHA-256 mismatch")
         with file.open("rb") as stream:
-            gguf = GGUF(stream, item["bytes"])
+            gguf = GGUF(stream, item["bytes"], include_shapes=True)
         if fields is None:
             fields = gguf.fields
             expected_total = fields.get("split.tensors.count")
+        if fields.get("general.architecture") == "minimax-m3":
+            require(all(kind not in SUB_Q3_TYPES for _, kind in gguf.tensor_shapes.values()),
+                    f"{file.name}: MiniMax weights must use Q3 or higher")
         count = len(model["files"])
         if count > 1:
             require(gguf.fields.get("split.no") == index and gguf.fields.get("split.count") == count,
@@ -358,7 +364,7 @@ def kv_bytes(model, fields):
     layers = fields.get(prefix + "block_count")
     limit = fields.get(prefix + "context_length")
     require(positive(layers) and positive(limit) and model["context"] <= limit, "invalid GGUF layer or context geometry")
-    kind = 8 if model["cache"] == "q8_0" else 1
+    kind = KV_CACHE_TYPES[model["cache"]]
     # Complex architectures use per-layer widths and allocated cell counts from
     # the pinned backend receipt. Entries cover only layers owning KV tensors.
     if model["kind"] == "generation" and "kv_layout" in model:

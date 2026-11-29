@@ -10,7 +10,7 @@ from catalog.gguf import (GGUF, LAZY_TABLE, aligned, digest_file, inspect_model,
                           kv_bytes, resident_model_bytes, row_size, select_models, validate)
 
 
-def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=8, **metadata):
+def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=8, columns=32, **metadata):
     def string(text):
         return struct.pack("<Q", len(text)) + text.encode()
 
@@ -26,8 +26,8 @@ def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=
     fields += b"".join(string(key) + struct.pack("<II", 4, value) for key, value in scalars.items())
     header = b"GGUF" + struct.pack("<IQQ", 3, int(tensor is not None), len(scalars) + 1) + fields
     if tensor is not None:
-        header += string(tensor) + struct.pack("<IQIQ", 1, 32, tensor_type, offset)
-    return header.ljust(aligned(len(header), 32), b"\0") + bytes(row_size(32, tensor_type) if tensor is not None else 0)
+        header += string(tensor) + struct.pack("<IQIQ", 1, columns, tensor_type, offset)
+    return header.ljust(aligned(len(header), 32), b"\0") + bytes(row_size(columns, tensor_type) if tensor is not None else 0)
 
 
 def candidate():
@@ -35,6 +35,20 @@ def candidate():
 
 
 class CatalogTest(unittest.TestCase):
+    def test_minimax_rejects_sub_q3_tensor_in_a_later_shard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = {"kind": "generation", "files": []}
+            for index, kind in enumerate((18, 19)):
+                name = f"test-{index + 1:05d}-of-00002.gguf"
+                raw = tensor_file(f"weight{index}", architecture="minimax-m3" if index == 0 else "llama",
+                                  tensor_type=kind, columns=256,
+                                  **{"split.no": index, "split.count": 2, "split.tensors.count": 2})
+                (root / name).write_bytes(raw)
+                profile["files"].append({"path": name, "bytes": len(raw)})
+            with self.assertRaisesRegex(ValueError, "MiniMax weights must use Q3 or higher"):
+                inspect_model(profile, root, verify_hash=False)
+
     def test_tier_requires_qualification(self):
         for count in (1, 2, 4):
             manifest = json.loads(Path(f"configs/{count}-node.json").read_text())

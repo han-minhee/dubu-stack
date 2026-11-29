@@ -151,6 +151,8 @@ def load(name, registry=None):
     require(isinstance(palette, list) and len(palette) >= 2 and len(set(palette)) == len(palette) and
             all(name in ggml.TYPES and name not in ("f32", "f16", "bf16") for name in palette),
             "type_palette needs at least two distinct quantized GGML types")
+    if spec["model"] == "minimax-m3-1-flash":
+        require(ggml.SUB_Q3.isdisjoint(palette), "MiniMax weights must use Q3 or higher")
     validate_groups(spec.setdefault("groups", []), palette)
     bands = spec.setdefault("layer_bands", {"edge": 2, "split": 4})
     known(bands, {"edge", "split", "adaptive"}, "layer_bands")
@@ -202,6 +204,8 @@ def load(name, registry=None):
             type(budget["split_quantize"]) is bool and
             set(budget["sensitivity_types"]) <= set(ggml.TYPES), "invalid budget")
     spec["budget"] = budget
+    if spec["model"] == "minimax-m3-1-flash":
+        require(ggml.SUB_Q3.isdisjoint(budget["sensitivity_types"]), "MiniMax weights must use Q3 or higher")
     win = {**DEFAULT_WIN, **spec.get("win", {})}
     known(win, WIN, "win")
     slack = win["size_slack_pct"]

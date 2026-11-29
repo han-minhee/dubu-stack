@@ -19,6 +19,26 @@
   },
   {
     "model": {
+      "id": "minimax-m3-1-flash",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q4_0",
+      "kind": "generation"
+    },
+    "fields": {
+      "general.architecture": "minimax-m3",
+      "minimax-m3.block_count": 60,
+      "minimax-m3.context_length": 1048576,
+      "minimax-m3.leading_dense_block_count": 3,
+      "minimax-m3.attention.head_count_kv": 4,
+      "minimax-m3.attention.key_length": 128,
+      "minimax-m3.attention.value_length": 128,
+      "minimax-m3.attention.indexer.key_length": 128
+    },
+    "bytes": 1401421824
+  },
+  {
+    "model": {
       "id": "test-gemma",
       "context": 1024,
       "slots": 2,

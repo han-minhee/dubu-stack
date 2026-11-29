@@ -160,7 +160,7 @@ impl Header {
 
 struct Gguf {
     fields: Fields,
-    tensors: HashMap<String, u64>,
+    tensors: HashMap<String, (u64, u32)>,
 }
 
 impl Gguf {
@@ -226,7 +226,7 @@ impl Gguf {
                     })?;
             let length = u64::try_from(length)?;
             ensure!(
-                tensors.insert(name, length).is_none(),
+                tensors.insert(name, (length, kind)).is_none(),
                 "duplicate GGUF tensor"
             );
             ranges.push((
@@ -275,7 +275,18 @@ pub(crate) fn inspect(model: &Model, directory: &Path) -> Result<u64> {
                 "GGUF split metadata mismatch"
             );
         }
-        for (name, bytes) in gguf.tensors {
+        let arch = first
+            .as_ref()
+            .unwrap_or(&gguf.fields)
+            .get("general.architecture")
+            .and_then(Value::as_str);
+        for (name, (bytes, kind)) in gguf.tensors {
+            ensure!(
+                arch != Some("minimax-m3")
+                    || !matches!(kind, 10 | 16 | 17 | 19 | 22 | 29 | 34 | 35 | 42),
+                "{}: MiniMax weights must use Q3 or higher",
+                artifact.name()
+            );
             if name == LAZY_TABLE {
                 lazy_bytes = Some(bytes);
             }
@@ -613,7 +624,11 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
         layers,
         context: model.context.into(),
         slots: model.slots.into(),
-        kind: if model.cache == Cache::Q8_0 { 8 } else { 1 },
+        kind: match model.cache {
+            Cache::F16 => 1,
+            Cache::Q4_0 => 2,
+            Cache::Q8_0 => 8,
+        },
     };
     let bytes = if let Some(layout) = &model.kv_layout {
         ensure!(
