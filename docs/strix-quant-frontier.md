@@ -1,0 +1,176 @@
+# Strix Halo quantization frontier
+
+The first campaign uses Qwen3.8 27B from the BF16 snapshot in
+`catalog/checkpoint-lock.json`. The transfer check uses the pinned Google
+Gemma 4 31B IT BF16 snapshot. Results apply to these checkpoints, the pinned
+HIP runtime, and the recorded workload.
+
+## Qwen physical screen
+
+The first screen uses twelve 512-token windows each from the archived
+WikiText and MATH-500 inputs and the appliance's source pin `1715275`.
+Throughput is the median of three native samples per cell. These
+measurements describe the tradeoffs on the diagnostic inputs. The screen
+recorded paging and lacks sealed-holdout and process-level repeat evidence.
+
+| Artifact | GGUF bytes | Prose KLD | Reasoning KLD | Prefill 2048 tok/s | Decode 64 tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Legacy Unsloth UD-Q4_K_M | 16,464,440,224 | 0.007192 | 0.090112 | 360.31 | 12.841 |
+| Current Unsloth UD-Q4_K_M | 16,564,259,744 | 0.006615 | 0.074547 | 358.04 | 12.762 |
+| Retained Halo gfx1151 fixed recipe | 19,275,764,096 | 0.011776 | 0.053302 | 353.45 | 11.269 |
+| Stock Q4_K_M | 17,005,351,104 | 0.020098 | 0.155525 | 331.84 | 12.612 |
+| Pure Q4_K, retained imatrix | 15,388,066,176 | 0.020035 | 0.101510 | 358.02 | 13.831 |
+| Protected FFN down | 16,367,604,096 | 0.012273 | 0.082371 | 362.22 | 12.990 |
+| Gate edges raised to Q4_K | 16,401,027,456 | 0.011735 | 0.071944 | 361.44 | 12.914 |
+| Up edges raised to Q4_K | 16,401,027,456 | 0.012369 | 0.080343 | 361.47 | 12.949 |
+| Gate and up raised to Q4_K | 16,729,690,496 | 0.010733 | 0.077261 | 359.41 | 12.759 |
+| Q5_K_M, retained imatrix | 19,635,966,336 | 0.004233 | 0.041184 | 322.09 | 11.115 |
+
+Raising gate and up precision across all affected layers lowered prose KLD
+by 12.5% from the protected-down seed. At identical bytes, the gate-edge
+change gave lower mean and p99 KLD in both corpora than the up-edge change.
+The larger gate/up build stayed within 1.2% of legacy Unsloth across the six
+throughput medians. Its prose KLD and prose p99 were still 49.2% and 51.1%
+higher. Calibrated Q5_K_M improved both mean KLDs and lost 10.6% of 2048-token
+prefill and 13.4% of decode at depth zero. Pure Q4_K gained 7.7% in decode
+at depth zero and increased both mean KLDs.
+
+The current Unsloth control reduced the legacy point estimates for mean KLD
+by 8.0% on prose and 17.3% on reasoning. The paired 95% intervals from twelve
+windows included zero for both. It remains the stronger Q4_K_M reference by
+observed KLD in this screen.
+
+The BF16 input SHA-256 is
+`ef0a31617483c41be447d5f4040db04db54d2aab4a9489f064daff2b4aa7d93c`.
+The retained imatrix is
+`a6b6e5a7c61dd848018829f76a89cbffdce382ac9206eeecdd07c0bb5ae92348`.
+The matrix metadata records 253 chunks of 512 tokens. The run records
+preserve the matrix, exact rules, model hashes, build commands, and all
+six throughput cells per artifact.
+
+## Inputs and baseline
+
+Use the release-pinned `llama.cpp-halo` converter and inference tools. Save
+the conversion receipt, image and binary identities, ROCm and kernel version,
+device architecture, and the source and GGUF hashes. A converted reference
+needs verified source precision even if the GGUF reports BF16. Record
+tokenizer differences, fused tensor dimensions, and embedded or external MTP
+before comparing capabilities. Primary measurements use text-only inference,
+a shared template, and disabled speculation.
+
+`bin/verify_qwen_fusion.py SOURCE REFERENCE RECEIPT` checks sampled BF16
+rows across both fused projection families, including the tiled value-head
+permutation, against the originating Safetensors shards. It also verifies
+the vocabulary IDs and BPE merges against the publisher tokenizer.
+
+`searches/qwen3-8-27b.json` pins legacy and current Unsloth artifacts and
+BaseQuant Medium. Use the current Halo catalog build and pinned stock
+`Q4_K_S`, `Q4_K_M`, and `Q5_K_M` as local controls. Preserve their original
+bytes and type layouts. Download one published control at a time when the
+execution filesystem holds only one working GGUF.
+
+Unsloth describes selective per-layer precision, curated chat calibration,
+and separate Wikipedia KLD and MMLU evaluation. Its Qwen release exposes
+an imatrix, and the GGUF headers expose the realized tensor layout. The
+exact model-specific calibration text and allocation procedure need a
+public artifact before they can be considered reproduced.
+[Unsloth Dynamic GGUF method](https://www.unsloth.ai/blog/dynamic-v2)
+
+Bartowski publishes rendered Qwen calibration text and an imatrix, and
+compares 512 and 2048 contexts. Its Qwen card states that the imatrix does
+not exercise MTP. BaseQuant publishes same-size KLD comparisons using
+matched full-precision continuations and resampling by prompt.
+[Bartowski calibration](https://huggingface.co/blog/bartowski/imatrix-dataset),
+[Bartowski Qwen model card](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF),
+[BaseQuant evaluation](https://huggingface.co/blog/basecompute/base-quant-v1)
+
+## Run a matched screen
+
+Reserve the physical GPU through the site's native-run lock. Use a
+dedicated worktree and scratch outside Git. Ensure the scratch filesystem
+can accommodate the largest transient model and logits plus the site's
+reserve. Use a recorded thermal guard and collect paging and placement
+evidence separately.
+
+```sh
+halo-llm quant fetch-refs qwen3-8-27b --only unsloth-ud-q4_k_m \
+  --output "$STORE/references" --aria2
+halo-llm quant fetch-corpora qwen3-8-27b --output "$STORE/corpora-src" --aria2
+hf download --repo-type dataset Salesforce/wikitext \
+  wikitext-103-raw-v1/train-00000-of-00002.parquet \
+  --revision b08601e04326c79dfdd32d625aee71d232d685c3 \
+  --local-dir "$STORE/corpora-src/wikitext-train"
+PYTHONPATH=. python3 bin/strix_frontier_corpora.py \
+  "$REFERENCE" "$STORE/corpora-src" "$STORE/corpora"
+PYTHONPATH=. python3 bin/strix_frontier.py "$MANIFEST" "$RECEIPTS" "$SCRATCH"
+```
+
+The screen manifest names `reference`, `ctx`, `chunks`, `corpora` (label to
+rendered text path), `speed` (prompt lengths, decode tokens, context depths,
+and repetitions), and ordered `trials`. Each trial takes either a `model`
+path with an optional `sha256` or a `recipe` with `base`, `imatrix`,
+`rules`, optional `pure`, and optional `ceiling_bytes`. Mark only stock
+baselines with `stock_control`. Set `speed` to false for quality-only probes.
+Use exact-match substitutions with a checked match count to vary one group
+while preserving the rest of a seed rules file.
+Continue an interrupted stage with identical inputs and native binaries.
+Keep the command logs, input fingerprints, exact rules, output tensor types,
+weight hashes, and individual measurements.
+
+Compare calibration contexts on the same rendered file and exact token
+budget. The Qwen spec uses a shared `selection_seed` across its two context
+variants. Keep a fixed layout for that experiment. A no-imatrix build and a
+prose-enriched imatrix supply separate comparisons. Preserve a distinct
+confirmation split and record document and prompt overlap checks before
+the search. The archived WikiText and math inputs are diagnostic screens.
+
+Use the native dry-run to learn quantizable tensor families and actual
+fallback types. Start from uniform Q4_K and a measured mixed seed. Rank
+individual group changes by KLD delta and actual byte cost, and use the
+allocator to propose mixes at the locked control sizes and larger sizes
+that fit the deployment. Check any
+activation-weighted ranking against matched end-to-end probes before using
+it to remove candidates. Trace real kernel dispatch separately from timing
+and compare kernel or runtime changes with identical GGUFs.
+
+`bin/strix_reconstruction.py REFERENCE CANDIDATE IMATRIX RECEIPT` samples
+the dense weights with the pinned backend's Python GGUF dequantizer. It
+uses input activation second moments per observation and records unmatched
+tensors. Compare the same tensor set when layouts differ. Both the quality
+and throughput objectives exclude size in a
+search spec with `win.size_slack_pct` set to null.
+
+## Confirm gains
+
+Freeze candidate hashes before confirmation. Verify deployment fit with full
+offload and the configured context, slots, cache, embedding placement, and
+memory reserve. Record peak memory and paging under concurrency.
+Use separate prefill and decode
+cells with matched offload, cache, batch, microbatch, and context settings.
+Run independent counterbalanced process repeats. Score matched token
+positions per domain, including mean and tail KLD and long-context KLD. Record
+code, tool calls, math, and long-context generation separately.
+
+`bin/strix_frontier_fit.py MODEL OUTPUT --reserve-bytes BYTES` runs the
+4096-token, four-slot serving geometry on a dedicated loopback port and
+records full offload, memory, thermals, concurrent outputs, and paging.
+Include the deployment's embedding and runtime reserves in `BYTES`.
+
+`halo_llm.quantsearch.confirmation.compare` takes exact `bytes` and a
+`samples` mapping for each artifact. The protocol maps each metric to
+`speed`, `mean-kld`, `p99-kld`, or `task`. Use shared document IDs with
+arrays of per-token KLD, run-block IDs with throughput, and task IDs with
+pass/fail scores. Use a paired block bootstrap with simultaneous intervals
+and exact discordance bounds for binary tasks. Report missing evidence as
+inconclusive. Bind the candidate's `fits` entries to physical deployment
+receipts by profile. A win requires verified fit, no meaningful regression
+within the 2% KLD and throughput margins and the 3-point task margin, and a
+credible quality or throughput improvement. GGUF bytes are reported for
+capacity planning and recipe reproduction.
+
+The optional [KLD export patch](../benchmarks/llama-perplexity-blocks.patch)
+writes native per-token KLD in input-block order when `LLAMA_KLD_BLOCKS`
+names an output file. Keep its source and binary identity in the quality
+receipt. Read the export with `confirmation.load_kld_blocks` and bind its
+block IDs to the actual tokenized documents. Keep that instrumented build
+separate from throughput timing.

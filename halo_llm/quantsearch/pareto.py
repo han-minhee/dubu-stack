@@ -91,10 +91,16 @@ def beats(a, b, rule=None):
     """Return ``(verdict, checks)`` for candidate ``a`` against reference ``b`` under the win rule."""
     rule = {**DEFAULT_RULE, **(rule or {})}
     z = rule["z"]
+    slack = rule["size_slack_pct"]
+    noise = z * math.hypot(a.kld_se, b.kld_se)
     checks = {
-        "size": a.bytes <= b.bytes * (1 + rule["size_slack_pct"] / 100),
-        "kld": a.kld < b.kld - z * math.hypot(a.kld_se, b.kld_se),
+        "kld": a.kld <= b.kld * 1.02 + noise if slack is None else a.kld < b.kld - noise,
     }
+    if slack is not None:
+        checks["size"] = a.bytes <= b.bytes * (1 + slack / 100)
+    else:
+        objectives = compare(a, b, z)
+        checks["improvement"] = any(gain == 1 for name, gain in objectives.items() if name != "size")
     if rule["top_p_no_worse"] and a.top_p is not None and b.top_p is not None:
         checks["top_p"] = a.top_p >= b.top_p - z * math.hypot(a.top_p_se, b.top_p_se)
     if rule["kld_p99_tolerance_pct"] is not None and a.kld_p99 is not None and b.kld_p99 is not None:
@@ -119,21 +125,24 @@ def beats(a, b, rule=None):
     return verdict, checks
 
 
-def front(points):
-    """Exact (noise-free) non-dominated set, sorted by size."""
+def front(points, *, size_objective=True):
+    """Exact (noise-free) non-dominated set."""
     points = list(points)
     use_prefill = all(point.prefill > 0 for point in points)
 
     def objectives(point):
-        return (point.bytes, point.kld, -point.tps, -point.prefill if use_prefill else 0.0)
+        return (point.bytes if size_objective else 0, point.kld, -point.tps,
+                -point.prefill if use_prefill else 0.0)
 
     measured = [(point, objectives(point)) for point in points]
 
     def better(a, b):
         return a != b and all(x <= y for x, y in zip(a, b))
 
-    return sorted((point for point, values in measured if not any(better(other, values) for _, other in measured)),
-                  key=lambda point: (point.bytes, point.kld, point.id))
+    survivors = (point for point, values in measured if not any(better(other, values) for _, other in measured))
+    if size_objective:
+        return sorted(survivors, key=lambda point: (point.bytes, point.kld, point.id))
+    return sorted(survivors, key=lambda point: (objectives(point), point.id))
 
 
 def wins(candidates, references, rule=None):
@@ -142,8 +151,8 @@ def wins(candidates, references, rule=None):
 
 
 def nearest_miss(candidates, ref, rule):
-    """The same-size candidate with the lowest KLD and the checks it failed, for the report."""
-    fitting = [c for c in candidates if beats(c, ref, rule)[1]["size"]]
+    """The lowest-KLD admitted candidate and the checks it failed."""
+    fitting = [c for c in candidates if beats(c, ref, rule)[1].get("size", True)]
     if not fitting:
         return None
     best = min(fitting, key=lambda c: c.kld)
@@ -154,7 +163,7 @@ def nearest_miss(candidates, ref, rule):
 
 def report(candidates, references, rule=None):
     points = [*candidates, *references]
-    pareto = front(points)
+    pareto = front(points, size_objective={**DEFAULT_RULE, **(rule or {})}["size_slack_pct"] is not None)
     beaten = wins(candidates, references, rule)
     rows = []
     for ref in references:
