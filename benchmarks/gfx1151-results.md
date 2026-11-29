@@ -1,5 +1,91 @@
 # Strix Halo ablation results
 
+## One-node screen at the November 30 fork tip
+
+The native study used `65bf2b3af` plus the indexed MMQ destination-ID change
+in `01a5e3a1c`. The Radeon 8060S reported gfx1151, Wave32, and 112 GiB
+GPU-visible memory. Its 40 RDNA 3.5 CUs share LPDDR5X with the CPU. The
+streaming kernel reached 242.19 GB/s, or 94.6% of the 256 GB/s nominal
+LPDDR5X-8000 link rate. The register-resident WMMA test peaked at 52.82
+TFLOP/s FP16, 47.90 TFLOP/s BF16, and 50.41 TOP/s UINT8. These are
+microbenchmarks with two operations counted per multiply-add.
+[AMD hardware specifications](https://www.amd.com/en/products/processors/desktops/ryzen/ryzen-ai-halo/ryzen-ai-max-plus-395.html),
+[RDNA 3.5 WMMA intrinsics](https://rocm-handbook.amd.com/projects/amd-rocm-optimization-guide/en/develop/compiler-builtins/rdna/rdna3-dense-wmma-builtins.html)
+
+| Model | pp512 tok/s | pp2048 tok/s | Decode tok/s | Decode at 30,720 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 31B IT Q4_K_M | 296.33 | 282.67 | 11.21 | — |
+| Qwen3.8 27B Unsloth UD-Q4_K_M control | 364.13 | 365.04 | 13.06 | — |
+| Qwen3.8 27B calibrated Q5_K_M | 328.87 | 327.96 | 11.29 | 10.05 |
+| Inkling 2 Mini Halo mixed quant | 653.39 | 629.00 | 30.96 | 26.88 |
+| Inkling 2 Mini with direct indexed IDs | 648.82 | 627.82 | 30.99 | — |
+
+Rows use full HIP layer offload, Q8_0 KV, a 256-token microbatch, and
+three short or two deep repeats. The Qwen Q5_K_M rebuild produced
+19,635,966,336 bytes and matched the SHA-256 of the earlier
+[diagnostic quality screen](../docs/strix-quant-frontier.md#qwen-physical-screen).
+The sealed quality and interactive serving gates still need separate runs.
+
+The indexed MMQ path replaces a shared-memory setup pass and barrier with
+the existing expert-specific destination-ID load. The kernel builds on the
+RDNA 3.5 MMQ tiles already in upstream llama.cpp. Both arms passed all 108
+selected indexed ROCm operator cases. The short Inkling screen found no
+promotion-sized gain. ROCProfiler crashed for both arms in this environment,
+including the kernel-only run with HIP graphs disabled.
+[Upstream RDNA 3.5 MMQ tile tuning](https://github.com/ggml-org/llama.cpp/pull/28195)
+
+### 32K serving screen
+
+The native server ran a single 32,768-token slot with Q8_0 KV, microbatch
+256, prompt caching disabled, and 64 generated tokens per request. There
+was one request per depth. The paired runs explicitly required a local
+and remote GPU. TCP worker Ethernet RX increased by 39.85 GB for Flash
+Next and 166.40 GB for MiniMax across loading and inference. The worker
+held 33.5 GiB of GTT while Flash Next was loaded.
+
+| Model | Placement | Prompt tokens | Prefill tok/s | Decode tok/s | First visible token, s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Flash Next IQ4_NL control | One node | 512 | 510.32 | 25.46 | 1.005 |
+| Flash Next IQ4_NL control | One node | 30,720 | 450.57 | 21.97 | 68.19 |
+| Flash Next IQ4_NL control | Two nodes, TCP | 512 | 431.42 | 20.76 | 1.189 |
+| Flash Next IQ4_NL control | Two nodes, TCP | 30,720 | 771.60 | 18.09 | 39.82 |
+| Flash Next IQ4_NL control | Two nodes, bonded USB4 | 512 | 405.88 | 21.12 | 1.263 |
+| Flash Next IQ4_NL control | Two nodes, bonded USB4 | 30,720 | 699.96 | 18.30 | 43.89 |
+| MiniMax M3.1 Flash Maya-XS IQ1_S control | Two nodes, TCP | 512 | 221.93 | 12.42 | 2.309 |
+| MiniMax M3.1 Flash Maya-XS IQ1_S control | Two nodes, TCP | 30,720 | 95.03 | 8.87 | 323.28 |
+
+Flash Next recorded five host swap-ins during one-node timing. The TCP
+head recorded two swap-ins for Flash Next and 28 for MiniMax during timing.
+Those runs fail the required zero-paging gate. The measurements are single
+samples and do not establish latency percentiles. MiniMax prefill slowed
+as context filled, reaching an average of 95.03 tok/s at 30,720 tokens.
+Flash Next over bonded USB4 sent 38.11 GB to the worker, split across both
+cables, with zero head paging during timing. Worker counters cover loading
+and inference together and recorded four swap-ins across the run.
+MiniMax reached both USB4 links, but the head hit the 90 °C CPU thermal
+guard during loading. The cold retry with six head CPU threads reached
+the same guard. The USB4 screen yielded no MiniMax timing sample.
+
+### Offline appliance smoke
+
+The candidate appliance selected the one-node manifest from its offline
+catalog directory. An unauthenticated request returned HTTP 401.
+Authenticated chat streams reached visible output and finished on all
+three generation profiles. The short requests decoded at 11.15 tok/s
+for Gemma, 11.46 for Qwen Q5_K_M, and 27.17 for Inkling. Qwen and Inkling
+each required two activation retries. This verifies model switching and
+authenticated serving on the appliance's pinned backend.
+
+### 1M allocation probes
+
+Inkling allocated 1,048,576 context tokens and Qwen3.8 27B Q5_K_M allocated
+1,000,000 with YaRN. Each generated eight tokens from a short prompt.
+Inkling recorded about 1.64 GiB of host swap-outs on allocation and generation.
+Qwen recorded zero swap or OOM deltas in the same probe. In the subsequent
+131,072-context retrieval test, Qwen reached 83,968 of 122,880 prompt tokens
+before the 90 °C guard stopped it. The host recorded 26 swap-ins and no
+swap-outs or OOM kills. The run produced no retrieval answer.
+
 The 2026-11-29 native screen used a Ryzen AI Max+ 395 with Radeon 8060S
 (`gfx1151`), 112 GiB of GPU-visible memory, Linux x86_64, and ROCm
 `10.1.0-3`. The fork tip was `2c5ee61b5fb898c1d7e62db13d57d5ad405aa851`
