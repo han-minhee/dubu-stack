@@ -244,6 +244,33 @@ class QualificationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "every matrix cell"):
                 qualification.qualify(descriptor, {})
 
+    def test_advertised_hy4_profile_requires_the_matching_strix_rows(self):
+        extras = set(qualification.cells((1, 2))) - set(qualification.cells())
+        self.assertEqual(extras, {"hy4-flash/strix/single", "hy4-flash/strix-strix/tcp",
+                                  "hy4-flash/strix-strix/direct_one", "hy4-flash/strix-strix/bond"})
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            descriptor = root / "release.json"
+            configs = root / "catalog/configs"
+            configs.mkdir(parents=True)
+            for tier in qualification.TIERS:
+                path = model.ASSETS / "configs" / f"{tier}-node.json"
+                manifest = json.loads(path.read_bytes())
+                manifest["status"] = "qualified"
+                if tier == 1:
+                    profile = json.loads((model.ASSETS / "configs/profiles/hy4-flash-nace-iq3-xxs.json").read_bytes())
+                    profile["id"] = "hy4-flash-1node"
+                    manifest["models"].append(profile)
+                    manifest["default_generation"] = "gemma-4-31b"
+                save_json(configs / path.name, manifest)
+            save_json(descriptor, {"schema": 1, "version": "v0.1.0", "rows": qualification.cells(),
+                                   "identities": {"image_digest": "sha256:" + "c" * 64, "source_commit": COMMIT,
+                                                  "catalog_revision": CATALOG}})
+            with patch.object(qualification, "inspect_archive") as inspect:
+                with self.assertRaisesRegex(ValueError, "every matrix cell advertised by its catalog"):
+                    qualification.qualify(descriptor, {"runtime": root / "runtime.oci.tar"})
+                inspect.assert_not_called()
+
     def test_passing_cell_requires_native_placement_for_the_tested_model(self):
         cell = qualification.cells()["gemma-4-31b/strix/single"]
         profile = {"id": "gemma-4-31b-1node", "files": [{"path": "gemma.gguf"}]}

@@ -24,6 +24,8 @@ else:
 
 
 MODELS = ("gemma-4-31b", "inkling-2-mini", "qwen3-8-27b", "qwen3-8-flash-next", "minimax-m3-1-flash")
+HY4 = "hy4-flash"
+HY4_TIERS = (1, 2)
 FAMILIES = ("gorgon", "strix")
 COUNTS = {1: ("single",), 2: ("tcp", "direct_one", "bond"), 4: ("tcp", "direct_one")}
 TIERS = (1, 2, 4)
@@ -32,7 +34,8 @@ EMBEDDINGS = [DEFAULT, "qwen3-embedding-4b", "qwen3-embedding-8b"]
 CASES = ("prose", "code", "structured", "korean", "context")
 
 
-def cells():
+def cells(hy4_tiers=()):
+    require(set(hy4_tiers) <= set(HY4_TIERS), "HY4 Flash supports Strix Halo tiers 1 and 2")
     result = {}
     for model in MODELS:
         for nodes, transports in COUNTS.items():
@@ -41,6 +44,10 @@ def cells():
                     for transport in transports:
                         cell_id = "/".join((model, "-".join((head, *workers)), transport))
                         result[cell_id] = {"model": model, "hosts": [head, *workers], "transport": transport}
+    for nodes in sorted(set(hy4_tiers)):
+        hosts = ["strix"] * nodes
+        for transport in COUNTS[nodes]:
+            result[f"{HY4}/{'-'.join(hosts)}/{transport}"] = {"model": HY4, "hosts": hosts, "transport": transport}
     return result
 
 
@@ -203,8 +210,21 @@ def qualify(descriptor, archives):
     require(data["schema"] == 1 and set(pins) == {"source_commit", "catalog_revision", "image_digest"} and
             COMMIT.fullmatch(pins["source_commit"]) and COMMIT.fullmatch(pins["catalog_revision"]) and
             SHA.fullmatch(pins["image_digest"]), "invalid release descriptor identities")
-    matrix = cells()
-    require(set(data["rows"]) == set(matrix), "release evidence must name every matrix cell exactly once")
+    require(set(cells()) <= set(data["rows"]) <= set(cells(HY4_TIERS)),
+            "release evidence must name every matrix cell exactly once")
+    catalog = {}
+    hy4_tiers = []
+    for tier in TIERS:
+        path = file_at(root, f"catalog/configs/{tier}-node.json")
+        manifest = validate(read_json(path), tier)
+        catalog[tier] = path, manifest
+        for profile in manifest["models"]:
+            if profile["kind"] == "generation" and re.fullmatch(r"hy4-flash(?:-[124]node)?", profile["id"]):
+                require(tier in HY4_TIERS and profile["id"] == f"{HY4}-{tier}node",
+                        "HY4 Flash needs a canonical one- or two-node profile")
+                hy4_tiers.append(tier)
+    matrix = cells(hy4_tiers)
+    require(set(data["rows"]) == set(matrix), "release evidence must name every matrix cell advertised by its catalog")
     images = {target: inspect_archive(archive, pins["source_commit"], target) for target, archive in archives.items()}
     require(images["runtime"]["digest"] == pins["image_digest"] and
             images["runtime"]["compressed_bytes"] < images["tools"]["compressed_bytes"],
@@ -223,12 +243,6 @@ def qualify(descriptor, archives):
     require(len(records) == len({identity(file_at(root, path))["sha256"] for path in records}),
             "physical benchmark evidence cannot be reused across cells")
 
-    catalog = {}
-    for tier in TIERS:
-        path = file_at(root, f"catalog/configs/{tier}-node.json")
-        manifest = validate(read_json(path), tier)
-        catalog[tier] = path, manifest
-
     catalog_facts = {f"configs/{tier}-node.json": identity(path) for tier, (path, _) in catalog.items()}
     publication = load(data["catalog_receipt"])
     require(publication["schema"] == 1 and publication["version"] == data["version"] and
@@ -244,6 +258,8 @@ def qualify(descriptor, archives):
             raise ValueError(f"{cell_id}: {exc}") from exc
     require(all(any(row["status"] == "passed" and matrix[key]["model"] == model for key, row in checked.items())
                 for model in MODELS), "each model requires a supported passing tier")
+    require(all(checked[key]["status"] == "passed" for key, cell in matrix.items() if cell["model"] == HY4),
+            "each advertised HY4 Flash tier needs passing Strix Halo evidence")
     for key, row in checked.items():
         if row["status"] == "insufficient-memory":
             cell = matrix[key]
