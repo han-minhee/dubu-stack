@@ -69,7 +69,10 @@ COPY appliance/stage-libraries.sh /src/halo/
 RUN /src/halo/stage-libraries.sh
 
 FROM build-backend AS build-perplexity
-RUN cmake --build /build --parallel "${BUILD_JOBS}" --target llama-perplexity && \
+RUN if [ "$LLAMA_HALO_ONLY" = ON ] && [ "$LLAMA_VALIDATION" = OFF ]; then \
+      cmake -S /src/llama -B /build -DLLAMA_BUILD_TESTS=ON || exit 1; \
+    fi && \
+    cmake --build /build --parallel "${BUILD_JOBS}" --target llama-perplexity && \
     install -D /build/bin/llama-perplexity /out/opt/halo/bin/llama-perplexity.bin && \
     install -d /out/opt/halo/lib && \
     cp -a /build/bin/libllama-perplexity-impl.so* /out/opt/halo/lib/
@@ -107,12 +110,7 @@ RUN apt-update.sh && apt-get install -y --no-install-recommends aria2 git python
 RUN --mount=type=cache,id=halo-llm-tools-pip-amd64,target=/var/cache/halo-build/pip,sharing=locked \
     pip install --cache-dir /var/cache/halo-build/pip --timeout 120 \
         --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0'
-COPY --from=backend-source /src/llama/LICENSE /src/llama/convert_hf_to_gguf.py /opt/llama.cpp/
-COPY --from=backend-source /src/llama/conversion/ /opt/llama.cpp/conversion/
-COPY --from=backend-source /src/llama/gguf-py/gguf/ /opt/llama.cpp/gguf-py/gguf/
-COPY --from=backend-source /src/llama/requirements/ /opt/llama.cpp/requirements/
-COPY --from=backend-source /src/llama/models/ggml-vocab-*.gguf /opt/llama.cpp/models/
-COPY --from=backend-source /src/llama/models/templates/ /opt/llama.cpp/models/templates/
+COPY --from=backend-source --chown=10001:10001 /src/llama /opt/llama.cpp
 COPY pyproject.toml README.md LICENSE /src/halo/
 COPY halo_llm /src/halo/halo_llm
 COPY src/behavior_pipeline /src/halo/src/behavior_pipeline
