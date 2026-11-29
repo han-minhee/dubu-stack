@@ -15,6 +15,20 @@ decode trace completed with HIP graphs off. MMVQ accounted for 95.09% of
 and activation quantization for 0.72%. The trace prioritizes MMVQ for this
 decode workload.
 
+The Q3 Wave32 study passed 11 selected ROCm operator cases under each of
+the default, one-, two-, and four-wave layouts. The fastest single-token
+dense result for each type on the 4,096 × 14,336 shape was:
+
+| Format | Default µs | Best µs | Waves |
+| --- | ---: | ---: | ---: |
+| Q3_K | 70.53 | 68.64 | 1 |
+| IQ3_XXS | 90.41 | 87.30 | 4 |
+| IQ3_S | 103.32 | 97.26 | 4 |
+
+Four waves increased the single-token indexed Q3_K result from 18.56 to
+19.67 µs. The host recorded five swap-ins during the sweep. Keep the layout
+opt-in pending clean, matched model runs.
+
 ## K and IQ format comparison
 
 On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the

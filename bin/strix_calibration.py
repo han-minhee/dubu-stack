@@ -3,7 +3,8 @@
 
 import argparse
 from array import array
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import json
 from math import isclose, isfinite
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from catalog.gguf import GGUF
 from halo_llm.common import identity, read_json, require, save_json
 from strix_frontier import check_space, host_monitor
 from strix_frontier_blocks import cool
+from strix_thermal import Governor
 
 
 def matrix(path, ctx, chunks, stats=False):
@@ -150,11 +152,20 @@ class Collector:
         save_json(prefix.with_suffix(".command.json"), {"argv": command, "container": name})
         thermal_abort = False
         started = time.monotonic()
-        with host_monitor(prefix.with_suffix(".host.json")), prefix.with_suffix(".log").open("wb") as log:
+        thermal = nullcontext()
+        if gpu and "power_target_watts" in config:
+            render, = [Path(device).name for device in config["devices"] if Path(device).name.startswith("renderD")]
+            thermal = Governor(Path("/sys/class/drm") / render / "device", watts=config["power_target_watts"])
+        with (host_monitor(prefix.with_suffix(".host.json")), prefix.with_suffix(".log").open("wb") as log,
+              thermal as governor):
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 while process.poll() is None:
-                    if gpu and max(temperatures().values()) >= 90000:
+                    sample = governor.sample() if governor else None
+                    if sample:
+                        with prefix.with_suffix(".thermal.jsonl").open("a", encoding="utf-8") as out:
+                            print(json.dumps({"timestamp": time.time(), **sample}), file=out)
+                    if gpu and (sample["emergency"] if sample else max(temperatures().values()) >= 90000):
                         thermal_abort = True
                         break
                     time.sleep(0.25)

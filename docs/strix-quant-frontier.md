@@ -228,6 +228,16 @@ The receipt index binds quality and fit to artifact hashes and timing to
 specific pairs. Run `bin/strix_frontier_profile.py` separately with the same
 lease and a config that names the pinned ROCprof SDK image as `profile_image`.
 
+Set `power_target_watts` on leased Strix calibration and profiling runs to
+apply a supported hardware power cap. On nodes that only expose PPT
+telemetry, the governor reduces GPU clocks at the power target or at 82°C
+and restores the prior mode after cooling. A serving driver can also
+lower its container CPU quota and pause at 87°C, keeping the loaded model
+and resuming at 79°C once power is within target. Treat time spent
+paused as part of serving latency. The 90°C limit remains the emergency
+threshold. Retain the thermal log alongside the timing receipt.
+[Linux amdgpu controls](https://docs.kernel.org/gpu/amdgpu/thermal.html)
+
 ### Interactive tier selection
 
 Build candidate manifests with `halo-llm model build --context 32768 --slots 1`
