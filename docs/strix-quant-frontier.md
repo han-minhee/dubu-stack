@@ -246,3 +246,24 @@ after warmup and use `control_tier: 2` if the control requires pooling. Admissio
 requires zero post-warmup storage reads, 15 and 10 median decode tok/s, and
 p95 first-visible-token latency within 5 and 180 seconds at 512 and 30,720
 tokens respectively. MiniMax uses pooled profiles.
+
+### Large-model build inputs
+
+The one-node Flash Next recipe uses IQ3_XXS for the routed gate and up
+weights. Its routed down weights have 640 columns and use IQ4_NL, whose
+32-column block fits that shape. The embedding table remains Q4_0 for lazy
+loading, and attention, shared experts, and the output projection retain
+Q8_0 where their shapes allow it. On the pinned publisher conversion the
+native dry run estimated 84,503.86 MiB of tensor payloads. One four-column
+convolution tensor falls back to F16. The stock IQ3_XXS recipe attempted to
+compress an output hyperconnection tensor absent from the calibration matrix.
+
+The fallback calibration inputs below have public file identities. Keep
+them separate from Halo-generated calibration and evaluate their outputs on
+the same holdout as the local recipes. MiniMax's publisher expert tensors
+are NVFP4, so compressing them further is a requantization trial.
+
+| Model | Calibration | Revision | SHA-256 |
+| --- | --- | --- | --- |
+| Flash Next | [Guile matrix](https://huggingface.co/Guile/Qwen3.8-Flash-Next-GGUF/blob/75862fae26e8e9bffc198ca8e0d187004cbceccb/Qwen3.8-Flash-Next-imatrix.gguf) | `75862fae26e8e9bffc198ca8e0d187004cbceccb` | `fed6813d84fa71f2a7b87051e2ff5595a22166809f67e233e81e68296c59f2cb` |
+| MiniMax | [Unsloth matrix](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/blob/b17b7f5459c0b8f127ea12ee774409b282521d6a/imatrix_unsloth.gguf) | `b17b7f5459c0b8f127ea12ee774409b282521d6a` | `35f9b2015be270d0deea2a777394d94fcb0bb91f7da32e8745def1c63d0153a8` |
