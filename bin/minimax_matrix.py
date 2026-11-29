@@ -131,10 +131,11 @@ def weight_identity(cell):
     return {"schema": 1, "weights_sha256": digest(model["files"]), "minimum_quantization": "Q3"}
 
 
-def require_local_weights(cell, path):
-    if cell["weights"] == "halo-q3":
-        check(path is not None and read(path) == weight_identity(cell),
-              "generate the local Q3 weights receipt with verify-weights on the model host")
+def require_weights(cell, path):
+    check(path is not None, "generate the Q3 weights receipt with verify-weights on the model host")
+    proof = read(path)
+    check(proof == weight_identity(cell), "Q3 weights receipt differs from the selected artifacts")
+    return proof
 
 
 def client(base, key):
@@ -210,7 +211,8 @@ def phase_name(phase, block=None):
     return phase if block is None else f"{phase}-{block:02}"
 
 
-def measure(cell_id, cell, phase, request, output, image, source, timeout, *, block=None, session_id=None):
+def measure(cell_id, cell, phase, request, output, image, source, timeout, *, block=None, session_id=None,
+            weights_proof=None):
     check(re.fullmatch(r"sha256:[a-f0-9]{64}", image) and re.fullmatch(r"[a-f0-9]{40}", source),
           "supply immutable image and source pins")
     profile = cell["manifest"]["models"][0]
@@ -218,6 +220,9 @@ def measure(cell_id, cell, phase, request, output, image, source, timeout, *, bl
     receipt = {"schema": 1, "cell": cell_id, "deployment_sha256": digest(cell), "phase": phase,
                "image_digest": image, "source_commit": source,
                "status": "running", "samples": [], "canaries": {}}
+    if weights_proof is not None:
+        check(weights_proof == weight_identity(cell), "Q3 weights receipt differs from the selected artifacts")
+        receipt["weights_sha256"] = weights_proof["weights_sha256"]
     if block is not None:
         check(isinstance(session_id, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{8,200}", session_id),
               "confirmation blocks require a native process identity")
@@ -249,11 +254,20 @@ def measure(cell_id, cell, phase, request, output, image, source, timeout, *, bl
     return receipt
 
 
+def native_log(directory, name):
+    path = Path(name)
+    check(not path.is_absolute(), "native log path must be relative to the evidence directory")
+    path = (directory / path).resolve(strict=True)
+    check(path.is_relative_to(directory.resolve()), "native log escapes the evidence directory")
+    return path.read_bytes()
+
+
 def physical(receipt, cell, index, directory):
     check(index["receipt_sha256"] == digest(receipt), "physical evidence belongs to a different run")
-    path = (directory / index["native_log"]).resolve(strict=True)
-    check(path.is_relative_to(directory.resolve()), "native log escapes the evidence directory")
-    raw = path.read_bytes()
+    check(receipt.get("weights_sha256") == weight_identity(cell)["weights_sha256"],
+          "timing receipt lacks the verified Q3 weights identity")
+    raw = native_log(directory, index["native_log"])
+    check(index.get("native_log_sha256") == sha256(raw).hexdigest(), "native log changed after physical evidence was recorded")
     profile = cell["manifest"]["models"][0]
     placement = native_placement(raw, profile, 2,
                                  artifact_path=receipt["native_model_path"])
@@ -308,6 +322,19 @@ def read_window(path, cell_id, cell, phase, block, identities, prompt_hashes):
         check(set(receipt["canaries"]) == set(CANARY_PROMPTS) and
               all(v["passed"] is True for v in receipt["canaries"].values()), "serving canaries failed")
     return receipt, pins, placement
+
+
+def record_physical(directory, cell_id, cell, phase, block, snapshot):
+    timing = directory / f"{cell_id}.{phase_name(phase, block)}.json"
+    proof = timing.with_suffix(".physical.json")
+    check(not proof.exists(), "physical evidence already exists for this phase")
+    receipt, _, _ = read_window(timing, cell_id, cell, phase, block, None, {})
+    check(receipt.get("weights_sha256") == weight_identity(cell)["weights_sha256"],
+          "timing receipt lacks the verified Q3 weights identity")
+    raw = native_log(directory, snapshot["native_log"])
+    index = {**snapshot, "receipt_sha256": digest(receipt), "native_log_sha256": sha256(raw).hexdigest()}
+    persist(proof, index, new=True)
+    return physical(receipt, cell, index, directory)
 
 
 def report(protocol, directory):
@@ -443,7 +470,7 @@ def select(protocol, directory, quality_directory, control_id):
     return {"winner": winner, "qualified": qualified, "rejected": rejected}
 
 
-def batch(protocol, directory, driver, phases, cells, *, block=None):
+def batch(protocol, directory, driver, phases, cells, *, block=None, timeout=900):
     directory.mkdir(parents=True, exist_ok=True)
     for cell_id in cells:
         cell = protocol["cells"][cell_id]
@@ -465,7 +492,7 @@ def batch(protocol, directory, driver, phases, cells, *, block=None):
         try:
             drive("start")
             session = read(work / "session.json")
-            require_local_weights(cell, Path(session["weights_receipt"]) if "weights_receipt" in session else None)
+            weights_proof = require_weights(cell, Path(session["weights_receipt"]) if "weights_receipt" in session else None)
             request = client(session["base_url"], Path(session["key_file"]).read_text().strip())
             for phase in pending:
                 window = phase_name(phase, block)
@@ -473,9 +500,13 @@ def batch(protocol, directory, driver, phases, cells, *, block=None):
                 output = directory / f"{cell_id}.{window}.json"
                 try:
                     measure(cell_id, cell, phase, request, output, session["image_digest"],
-                            session["source_commit"], 900, block=block, session_id=session.get("session_id"))
+                            session["source_commit"], timeout, block=block, session_id=session.get("session_id"),
+                            weights_proof=weights_proof)
                 finally:
                     drive("after", window)
+                snapshot = work / f"{window}.physical-input.json"
+                if snapshot.is_file():
+                    record_physical(directory, cell_id, cell, phase, block, read(snapshot))
         except (ValueError, KeyError, OSError, HTTPException, subprocess.CalledProcessError) as error:
             print(f"{cell_id}: {type(error).__name__}", file=sys.stderr)
         finally:
@@ -486,16 +517,16 @@ def batch(protocol, directory, driver, phases, cells, *, block=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "manifest", "verify-weights", "run", "report", "batch", "quality", "select"):
+    for name in ("plan", "manifest", "verify-weights", "run", "record-physical", "report", "batch", "quality", "select"):
         action = sub.add_parser(name)
         action.add_argument("--local-manifest", type=Path)
         action.add_argument("--microbatch", type=int, choices=(128, 256, 512), default=256)
         action.add_argument("--tensor-split", choices=("31,30", "30,31"), default="31,30")
         if name in ("plan", "manifest", "verify-weights", "run"):
             action.add_argument("output", type=Path)
-        if name in ("manifest", "verify-weights", "run"):
+        if name in ("manifest", "verify-weights", "run", "record-physical"):
             action.add_argument("--cell", required=True)
-        if name in ("report", "batch", "quality", "select"):
+        if name in ("report", "batch", "quality", "select", "record-physical"):
             action.add_argument("directory", type=Path)
         if name == "select":
             action.add_argument("--quality-dir", type=Path, required=True)
@@ -508,20 +539,26 @@ def main(argv=None):
             action.add_argument("--confirm-block", type=int, choices=CONFIRM_BLOCKS)
         if name == "verify-weights":
             action.add_argument("--weights-root", type=Path, required=True)
-        if name == "run":
+        if name in ("batch", "run"):
+            action.add_argument("--timeout", type=int, default=900)
+        if name in ("run", "record-physical"):
             action.add_argument("--phase", choices=PHASES, required=True)
+            action.add_argument("--confirm-block", type=int, choices=CONFIRM_BLOCKS)
+        if name == "record-physical":
+            action.add_argument("--snapshot", type=Path, required=True)
+        if name == "run":
             action.add_argument("--base-url", required=True)
             action.add_argument("--key-file", type=Path, required=True)
             action.add_argument("--image-digest", required=True)
             action.add_argument("--source-commit", required=True)
-            action.add_argument("--weights-receipt", type=Path)
-            action.add_argument("--timeout", type=int, default=900)
-            action.add_argument("--confirm-block", type=int, choices=CONFIRM_BLOCKS)
+            action.add_argument("--weights-receipt", type=Path, required=True)
             action.add_argument("--session-id")
     args = parser.parse_args(argv)
     try:
         protocol = plan(read(args.local_manifest) if args.local_manifest else None, microbatch=args.microbatch,
                         tensor_split=tuple(int(n) for n in args.tensor_split.split(",")))
+        if args.command in ("batch", "run"):
+            check(1 <= args.timeout <= 1800, "request timeout must be 1–1800 seconds")
         if args.command == "select":
             control = args.control or next(name for name in protocol["cells"] if name.startswith("iq3-s-q8_0-tcp"))
             check(control in protocol["cells"], "unknown control cell")
@@ -537,7 +574,7 @@ def main(argv=None):
                 phases = list(dict.fromkeys(args.phase or (["confirm"] if args.confirm_block else PHASES)))
                 check(args.confirm_block is None or phases == ["confirm"], "confirmation blocks only run the confirm phase")
                 result = batch(protocol, args.directory.resolve(), args.driver.resolve(strict=True),
-                               phases, cells, block=args.confirm_block)
+                               phases, cells, block=args.confirm_block, timeout=args.timeout)
             else:
                 result = (report if args.command == "report" else quality)(protocol, args.directory)
             print(json.dumps(result, indent=2))
@@ -550,12 +587,14 @@ def main(argv=None):
                 persist(args.output, candidate_manifest(cell), new=True)
             elif args.command == "verify-weights":
                 persist(args.output, weights_receipt(cell, args.weights_root), new=True)
+            elif args.command == "record-physical":
+                print(json.dumps(record_physical(args.directory, args.cell, cell, args.phase, args.confirm_block,
+                                                 read(args.snapshot)), indent=2))
             else:
-                check(1 <= args.timeout <= 1800, "request timeout must be 1–1800 seconds")
-                require_local_weights(cell, args.weights_receipt)
+                weights_proof = require_weights(cell, args.weights_receipt)
                 request = client(args.base_url, args.key_file.read_text().strip())
                 measure(args.cell, cell, args.phase, request, args.output, args.image_digest, args.source_commit, args.timeout,
-                        block=args.confirm_block, session_id=args.session_id)
+                        block=args.confirm_block, session_id=args.session_id, weights_proof=weights_proof)
     except (ValueError, KeyError, OSError, HTTPException, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     return 0
