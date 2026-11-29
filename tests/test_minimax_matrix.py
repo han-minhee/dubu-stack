@@ -1,0 +1,122 @@
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from bin import minimax_matrix as matrix
+
+
+class MiniMaxMatrixTest(unittest.TestCase):
+    def test_plan_covers_each_weight_cache_and_transport(self):
+        protocol = matrix.plan()
+        self.assertEqual(len(protocol["cells"]), 12)
+        self.assertEqual({axis: sum(p["axis"] == axis for p in protocol["quality_pairs"])
+                          for axis in ("kv", "weights", "transport")},
+                         {"kv": 6, "weights": 6, "transport": 8})
+        self.assertEqual({c["transport"] for c in protocol["cells"].values()}, {"tcp", "direct_one", "bond"})
+        for case in protocol["cells"].values():
+            profile = case["manifest"]["models"][0]
+            self.assertEqual((profile["context"], profile["slots"]), (32768, 1))
+            self.assertEqual(profile["kv_bytes"], matrix.KV_BYTES[case["cache"]])
+            self.assertEqual(len(profile["files"]), 5)
+
+    def test_screen_uses_exact_uncached_tokens_and_keeps_unmeasured_cells(self):
+        protocol = matrix.plan()
+        name = "iq3-s-q4_0-tcp"
+        cell = protocol["cells"][name]
+        artifact = cell["manifest"]["models"][0]["files"][0]["path"]
+        lengths = []
+        canary_results = iter(("46", '{"count":4}', "ORCHID-7316"))
+
+        def request(path, body=None, timeout=15):
+            if path == "/props":
+                value = {"model_path": "/" + artifact, "total_slots": 1,
+                         "default_generation_settings": {"n_ctx": 32768}}
+            elif path == "/tokenize":
+                value = {"tokens": list(range(30720))}
+            elif path == "/v1/chat/completions":
+                value = {"choices": [{"message": {"content": next(canary_results)}}]}
+            else:
+                self.assertEqual(path, "/completion")
+                self.assertIs(body["cache_prompt"], False)
+                self.assertEqual(body["n_predict"], 64)
+                lengths.append(len(body["prompt"]))
+                value = {"content": "ok", "timings": {
+                    "prompt_n": lengths[-1], "predicted_n": 64, "cache_n": 0,
+                    "prompt_per_second": 200, "predicted_per_second": 15}}
+                return io.BytesIO(b"data: " + json.dumps(value).encode() + b"\n\ndata: [DONE]\n\n")
+            return io.BytesIO(json.dumps(value).encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / f"{name}.screen.json"
+            receipt = matrix.measure(name, cell, "screen", request, target, "sha256:" + "a" * 64, "b" * 40, 900)
+            self.assertEqual(lengths, [64, 512, 512, 512, 2048, 2048, 2048, 8192, 8192, 8192, 30720, 30720, 30720])
+            self.assertTrue(all(entry["passed"] for entry in receipt["canaries"].values()))
+            report = matrix.report(protocol, root)
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["rows"][f"{name}.screen"]["status"], "measured")
+            self.assertEqual(report["rows"][f"{name}.confirm"]["status"], "missing")
+            alternative = "iq3-s-q8_0-tcp"
+            other = {**receipt, "cell": alternative, "deployment_sha256": matrix.digest(protocol["cells"][alternative]),
+                     "samples": [{**sample, "decode_tps": 30} for sample in receipt["samples"]]}
+            matrix.persist(root / f"{alternative}.screen.json", other, new=True)
+            comparison, = matrix.report(protocol, root)["comparisons"]
+            self.assertEqual((comparison["axis"], comparison["candidate_change_percent"]["512"]["decode_tps"]), ("kv", -50))
+            target.write_text("truncated")
+            self.assertEqual(matrix.report(protocol, root)["rows"][f"{name}.screen"]["status"], "failed")
+
+    def test_completion_rejects_cached_or_incorrect_tokens(self):
+        frame = {"content": "ok", "timings": {"prompt_n": 512, "predicted_n": 64, "cache_n": 200}}
+        raw = b"data: " + json.dumps(frame).encode() + b"\n"
+        with self.assertRaisesRegex(ValueError, "incomplete or cached"):
+            matrix.completion(lambda *args: io.BytesIO(raw), list(range(512)), 5)
+
+    def test_physical_evidence_requires_requested_cache_and_both_devices(self):
+        cell = matrix.plan()["cells"]["iq3-s-q4_0-tcp"]
+        path = "/models/" + Path(cell["manifest"]["models"][0]["files"][0]["path"]).name
+        receipt = {"native_model_path": path}
+        unchanged = dict.fromkeys(matrix.COUNTERS, 0)
+        index = {"receipt_sha256": matrix.digest(receipt), "native_log": "server.log",
+                 "vmstat": dict.fromkeys(("head", "worker"), [unchanged, unchanged]),
+                 "peak_millidegrees": {"head": 70000, "worker": 72000},
+                 "worker_tcp_rx_bytes": 100, "worker_tcp_tx_bytes": 200}
+        raw = (f"srv load_model: loading model '{path}'\n"
+               "llama_prepare_model_devices: using device ROCm0 (AMD)\n"
+               "llama_prepare_model_devices: using device RPC0 (remote)\n"
+               "load_tensors: ROCm0 model buffer size = 80000.0 MiB\n"
+               "load_tensors: RPC0 model buffer size = 81000.0 MiB\n"
+               "load_tensors: offloaded 61/61 layers to GPU\n"
+               "llama_kv_cache: K (q4_0): 100.0 MiB, V (q4_0): 100.0 MiB\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / index["native_log"]
+            log.write_text(raw)
+            self.assertEqual(matrix.physical(receipt, cell, index, root)["offloaded_layers"], 61)
+            log.write_text(raw.replace("V (q4_0)", "V (q8_0)"))
+            with self.assertRaisesRegex(ValueError, "requested KV"):
+                matrix.physical(receipt, cell, index, root)
+
+    def test_batch_releases_resources_after_a_failed_measurement(self):
+        protocol = matrix.plan()
+        cell_id = "iq3-s-q4_0-tcp"
+        operations = []
+
+        def driver(command, check):
+            op, work = command[1:3]
+            operations.append(op)
+            if op == "start":
+                root = Path(work)
+                key = root / "key"
+                key.write_text("a" * 32)
+                matrix.persist(root / "session.json", {"base_url": "http://127.0.0.1:9001", "key_file": str(key),
+                               "image_digest": "sha256:" + "b" * 64, "source_commit": "c" * 40}, new=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(matrix.subprocess, "run", side_effect=driver), \
+                 patch.object(matrix, "measure", side_effect=ValueError("test failure")):
+                result = matrix.batch(protocol, Path(tmp), Path("driver"), ["screen"], [cell_id])
+            self.assertFalse(result["complete"])
+        self.assertEqual(operations, ["start", "before", "after", "stop"])

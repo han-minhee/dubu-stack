@@ -267,6 +267,67 @@ UD-Q3_K_XL. These estimates exclude KV and compute allocations. Repeat
 with Q8_0 and Q4_0 KV at the same placement. Require observed per-node
 residency and quality evidence before selecting a serving default.
 
+#### MiniMax test matrices
+
+Use `halo-llm evidence minimax-matrix plan plan.json` to generate the 12
+deployment cells. Each published GGUF runs with Q4_0 and Q8_0 K/V over TCP,
+one USB4 cable (`direct_one`), and two bonded USB4 cables (`bond`). Add
+`--local-manifest <path>` to each matrix command to include a local Q3 recipe
+in six more cells. Run `verify-weights --cell <cell> --weights-root <dir>
+<receipt>` on the model host to check the shard hashes, all tensor headers
+and the expected KV allocation. A local recipe needs that receipt to run.
+
+Export a cell with `manifest --cell <cell> <file>`. Start the matched native
+build with one 32,768-token slot, batch 2,048, microbatch 256,
+`--device ROCm0,RPC0 --split-mode layer --tensor-split 31,30`, flash attention
+on, and prompt caching and context shifting disabled. Use the cell's K and V
+type and select its physical transport. Run the collector against the
+authenticated loopback endpoint:
+
+```sh
+halo-llm evidence minimax-matrix run --cell "$cell" --phase screen \
+  --base-url http://127.0.0.1:41994 --key-file "$key_file" \
+  --image-digest "$image_digest" --source-commit "$source_commit" \
+  "$evidence/$cell.screen.json"
+halo-llm evidence minimax-matrix report "$evidence"
+```
+
+Screening runs three uncached requests at each of 512, 2,048, 8,192 and 30,720
+prompt tokens. Confirmation (`--phase confirm`) runs 20 at each of 512 and
+30,720. Every request generates 64 tokens. The report compares median
+prefill and decode throughput, median and p95 first-visible-token latency,
+and holds the token IDs and backend identity constant. Interpret screening
+p95 as the maximum of three samples. Arithmetic, structured JSON, and
+retrieval canaries run after each phase.
+
+For sequential runs, use `batch <evidence-dir> --driver <executable>` with
+optional repeatable `--cell` and `--phase` filters. The driver receives
+`start|before|after|stop <cell-dir> [phase]` and reads the cell directory's
+`deployment.json`. Its `start` operation waits for the native service and
+writes `session.json` with `base_url`, `key_file`, `image_digest`,
+`source_commit` and, for local weights, `weights_receipt`. Its `stop`
+operation must release resources and restore any paused services, including
+after partial startup. Rerun a failed receipt in a new evidence directory.
+
+For each phase place `<cell>.<phase>.physical.json` alongside the timing
+receipt. Provide its canonical JSON SHA-256 (`receipt_sha256`), the relative
+head `native_log`, per-role `vmstat` before/after samples, and per-role
+`peak_millidegrees`. Include workload TCP RX/TX deltas
+(`worker_tcp_rx_bytes`, `worker_tcp_tx_bytes`) or per-role before/after USB4
+monitor snapshots (`links`). The report checks all 61 eligible layers,
+device buffers, K/V types, zero paging and OOM kills, temperatures below
+90°C, and bidirectional traffic. USB4 payload deltas must match across
+peers on each cable.
+
+Run `quality <quality-dir>` for the 20 matched comparisons across cache,
+weights and transport. Use one directory per cell with `binding.json`
+containing its `cell` and `deployment_sha256` from the timing receipt.
+Include the English and Korean perplexity runs under `ppl/`, the complete
+`humaneval.json` and serving `canaries.json` required by the
+[quality gate](../benchmarks/quality-gate.py). Match the corpus, evaluator,
+and scoring options across each pair. Quality receipts and physical timing
+receipts are required to choose defaults.
+
 ### Large-model build inputs
 
 The one-node Flash Next recipe uses IQ3_XXS for the routed gate and up
