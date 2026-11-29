@@ -1,6 +1,6 @@
-"""Pareto fronts over size, KLD and decode speed, plus the noise-aware win rule.
+"""Pareto fronts over size, KLD, decode and prefill, plus the noise-aware win rule.
 
-Exploration uses the exact (size, mean KLD, decode tok/s) front. The verdict
+Exploration uses the exact measured front. The verdict
 "candidate beats reference" uses the spec's ``win`` rule (``beats``): no larger
 than the reference, mean KLD significantly lower, top-token agreement, tail KLD,
 every corpus and long context no worse, and decode and prefill within a floor.
@@ -13,7 +13,7 @@ import statistics
 SIZE_MARGIN = 0.005  # half a percent of bytes counts as a real size win in dominance
 DEFAULT_RULE = {"size_slack_pct": 0.0, "z": 1.96, "top_p_no_worse": True, "kld_p99_tolerance_pct": 2.0,
                 "worst_corpus_no_worse": True, "long_ctx_no_worse": True, "decode_floor_pct": -2.0,
-                "prefill_floor_pct": -5.0}
+                "prefill_floor_pct": -5.0, "all_speed_cells_no_worse": False}
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,7 @@ class Point:
     long_kld_se: float = 0.0
     prefill: float = 0.0
     prefill_samples: tuple = ()
+    speed_cells: tuple = field(default=(), compare=False)
 
     @classmethod
     def from_receipt(cls, id, receipt, kind="candidate"):
@@ -43,9 +44,11 @@ class Point:
         per_corpus = tuple(sorted((name, item["kld"], item.get("kld_se", 0.0))
                                   for name, item in receipt.get("corpora", {}).items() if "kld" in item))
         long = receipt.get("long", {}).get("quality", {})
+        speed_cells = tuple(sorted((cell, data["median_tps"])
+                                   for cell, data in receipt.get("speed", {}).get("cells", {}).items()))
         return cls(id, receipt["bytes"], quality["kld"], quality.get("kld_se", 0.0), tps, tuple(samples), kind,
                    quality.get("same_top_p"), quality.get("same_top_p_se", 0.0), quality.get("kld_p99"),
-                   per_corpus, long.get("kld"), long.get("kld_se", 0.0), prefill, tuple(prefill_samples))
+                   per_corpus, long.get("kld"), long.get("kld_se", 0.0), prefill, tuple(prefill_samples), speed_cells)
 
 
 def _se(samples):
@@ -64,7 +67,12 @@ def compare(a, b, z=1.96):
         speed = 1 if a.tps > b.tps + noise else -1 if a.tps < b.tps - noise else 0
     else:
         speed = 0
-    return {"size": size, "kld": kld, "speed": speed}
+    verdict = {"size": size, "kld": kld, "speed": speed}
+    if a.prefill and b.prefill:
+        noise = z * math.hypot(_se(a.prefill_samples), _se(b.prefill_samples))
+        difference = a.prefill - b.prefill
+        verdict["prefill"] = 1 if difference > noise else -1 if difference < -noise else 0
+    return verdict
 
 
 def dominates(a, b, z=1.96):
@@ -103,17 +111,29 @@ def beats(a, b, rule=None):
     checks["decode"] = _within_floor(a.tps, a.tps_samples, b.tps, b.tps_samples, rule["decode_floor_pct"], z)
     checks["prefill"] = _within_floor(a.prefill, a.prefill_samples, b.prefill, b.prefill_samples,
                                       rule["prefill_floor_pct"], z)
+    if rule["all_speed_cells_no_worse"]:
+        observed, reference = dict(a.speed_cells), dict(b.speed_cells)
+        checks["all_speed_cells"] = bool(reference) and observed.keys() == reference.keys() and all(
+            observed[cell] >= speed for cell, speed in reference.items())
     verdict = all(value for key, value in checks.items() if key != "worse_corpora")
     return verdict, checks
 
 
 def front(points):
     """Exact (noise-free) non-dominated set, sorted by size."""
+    points = list(points)
+    use_prefill = all(point.prefill > 0 for point in points)
+
+    def objectives(point):
+        return (point.bytes, point.kld, -point.tps, -point.prefill if use_prefill else 0.0)
+
+    measured = [(point, objectives(point)) for point in points]
+
     def better(a, b):
-        no_worse = a.bytes <= b.bytes and a.kld <= b.kld and a.tps >= b.tps
-        return no_worse and (a.bytes < b.bytes or a.kld < b.kld or a.tps > b.tps)
-    return sorted((p for p in points if not any(better(q, p) for q in points if q is not p)),
-                  key=lambda p: (p.bytes, p.kld))
+        return a != b and all(x <= y for x, y in zip(a, b))
+
+    return sorted((point for point, values in measured if not any(better(other, values) for _, other in measured)),
+                  key=lambda point: (point.bytes, point.kld, point.id))
 
 
 def wins(candidates, references, rule=None):
@@ -188,7 +208,9 @@ def markdown(summary, points):
                   "| --- |" + " ---: |" * len(names)]
         for pid, item in corpora.items():
             lines.append(f"| `{pid}` | " + " | ".join(f"{item[n]:.4f}" if n in item else "" for n in names) + " |")
-    lines += ["", "Pareto front (size, KLD, decode tok/s):", ""]
+    lines += ["", "Pareto front by size, KLD and throughput", ""]
     lines += [f"- `{pid}` ({by_id[pid].kind}): {by_id[pid].bytes / gib:.2f} GiB, KLD {by_id[pid].kld:.4f}, "
-              f"{by_id[pid].tps:.1f} tok/s" for pid in summary["front"]]
+              f"{by_id[pid].tps:.1f} decode tok/s"
+              + (f", {by_id[pid].prefill:.1f} prefill tok/s" if by_id[pid].prefill else "")
+              for pid in summary["front"]]
     return "\n".join(lines) + "\n"

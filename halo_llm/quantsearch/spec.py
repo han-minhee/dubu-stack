@@ -5,6 +5,7 @@ import re
 
 from ..common import ASSETS, read_json, require
 from . import corpora, ggml
+from .pareto import DEFAULT_RULE as DEFAULT_WIN
 
 SEARCH_ID = re.compile(r"[a-z0-9][a-z0-9-]{1,48}")
 REF_ID = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
@@ -18,14 +19,15 @@ REFERENCE_KINDS = ("publisher", "unsloth", "community", "halo")
 SOURCE_KINDS = ("qat", "checkpoint")
 TOP = {"schema", "model", "recipe", "references", "size_grid_gib", "type_palette", "groups", "layer_bands",
        "calibration", "eval", "budget", "win", "sources", "preset", "priors"}
-EVAL = {"corpora", "ctx", "screen_chunks", "mid_chunks", "full_chunks", "tokens", "long_ctx", "speed"}
+EVAL = {"corpora", "holdout_corpora", "ctx", "screen_chunks", "mid_chunks", "full_chunks", "tokens", "long_ctx",
+        "speed"}
 SPEED = {"prompts", "tokens", "depths", "repetitions"}
 BUDGET = {"max_trials", "nodes_per_trial", "keep_gguf", "sensitivity_types", "refine_trials", "split_quantize"}
-WIN = {"size_slack_pct", "z", "top_p_no_worse", "kld_p99_tolerance_pct", "worst_corpus_no_worse",
-       "long_ctx_no_worse", "decode_floor_pct", "prefill_floor_pct"}
+WIN = set(DEFAULT_WIN)
 DEFAULT_PALETTE = (*ggml.GFX1151_FAST, "q4_0")
 # Held-out public text from datasets that never feed calibration (catalog/corpora-lock.json).
-DEFAULT_EVAL = {"corpora": ["smoltalk-test", "opencode-eval", "math500", "aya-test"], "ctx": 512,
+DEFAULT_EVAL = {"corpora": ["smoltalk-test", "opencode-eval", "math500", "aya-test"], "holdout_corpora": [],
+                "ctx": 512,
                 "screen_chunks": 32, "mid_chunks": 0, "full_chunks": 0, "tokens": 262144, "long_ctx": None,
                 "speed": {"prompts": [512], "tokens": 128, "depths": [0, 4096], "repetitions": 5}}
 DEFAULT_BUDGET = {"max_trials": 400, "nodes_per_trial": 1, "keep_gguf": 16,
@@ -33,10 +35,6 @@ DEFAULT_BUDGET = {"max_trials": 400, "nodes_per_trial": 1, "keep_gguf": 16,
 DEFAULT_CALIBRATION = {"id": "public-v1", "corpora": {"tulu3-sft": 4, "ultrachat-sft": 2, "oss-instruct-code": 2,
                                                       "gsm8k-train": 1, "aya-train": 1},
                        "tokens": 1_000_000, "ctx": 512, "chat_template": True}
-# Size ≤ reference, KLD significantly lower, agreement and tails no worse, speed within a floor.
-DEFAULT_WIN = {"size_slack_pct": 0.0, "z": 1.96, "top_p_no_worse": True, "kld_p99_tolerance_pct": 2.0,
-               "worst_corpus_no_worse": True, "long_ctx_no_worse": True, "decode_floor_pct": -2.0,
-               "prefill_floor_pct": -5.0}
 DEFAULT_ADAPTIVE = {"split_top": 4, "max_groups": 160}
 
 
@@ -158,9 +156,11 @@ def load(name, registry=None):
     evaluation["speed"] = {**DEFAULT_EVAL["speed"], **evaluation["speed"]}
     known(evaluation["speed"], SPEED, "eval.speed")
     require(isinstance(evaluation["corpora"], list) and evaluation["corpora"] and
-            len(set(evaluation["corpora"])) == len(evaluation["corpora"]) and
-            all(re.fullmatch(r"[a-z0-9-]+", c) for c in evaluation["corpora"]), "invalid eval corpora")
-    for name in evaluation["corpora"]:
+            isinstance(evaluation["holdout_corpora"], list), "invalid eval corpora")
+    eval_names = evaluation["corpora"] + evaluation["holdout_corpora"]
+    require(all(isinstance(c, str) and re.fullmatch(r"[a-z0-9-]+", c) for c in eval_names) and
+            len(set(eval_names)) == len(eval_names), "eval corpora must have unique IDs across screen and holdout")
+    for name in eval_names:
         require(name not in registry or corpora.usable(registry[name], "eval"),
                 f"{name} is a calibration-only corpus and cannot score candidates")
     require(type(evaluation["ctx"]) is int and 128 <= evaluation["ctx"] <= 32768 and
@@ -180,7 +180,7 @@ def load(name, registry=None):
     require(type(speed["tokens"]) is int and speed["tokens"] >= 16 and
             type(speed["repetitions"]) is int and 3 <= speed["repetitions"] <= 30, "invalid speed settings")
     spec["eval"] = evaluation
-    corpora.require_unbiased(evaluation["corpora"], [n for c in spec["calibration"] for n in c["corpora"]], registry)
+    corpora.require_unbiased(eval_names, [n for c in spec["calibration"] for n in c["corpora"]], registry)
     budget = {**DEFAULT_BUDGET, **spec.get("budget", {})}
     known(budget, BUDGET, "budget")
     require(type(budget["max_trials"]) is int and 1 <= budget["max_trials"] <= 10000 and
@@ -193,7 +193,8 @@ def load(name, registry=None):
     known(win, WIN, "win")
     require(number(win["size_slack_pct"]) and 0 <= win["size_slack_pct"] <= 5 and number(win["z"]) and
             0 < win["z"] <= 5 and all(type(win[k]) is bool for k in
-                                       ("top_p_no_worse", "worst_corpus_no_worse", "long_ctx_no_worse")) and
+                                       ("top_p_no_worse", "worst_corpus_no_worse", "long_ctx_no_worse",
+                                        "all_speed_cells_no_worse")) and
             all(win[k] is None or (number(win[k]) and -50 <= win[k] <= 0)
                 for k in ("decode_floor_pct", "prefill_floor_pct")) and
             (win["kld_p99_tolerance_pct"] is None or

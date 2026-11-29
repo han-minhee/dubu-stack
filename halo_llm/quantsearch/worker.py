@@ -31,8 +31,14 @@ def kld_base_path(store, corpus, ctx=None):
     return Path(store) / "artifacts" / "kld-base" / name
 
 
-def kld_bases(store, st, ctx=None):
-    return {corpus: kld_base_path(store, corpus, ctx) for corpus in st["eval_corpora"]}
+def evaluation_corpora(st, fidelity):
+    if fidelity == "full" and st.get("holdout_corpora"):
+        return st["holdout_corpora"]
+    return st["eval_corpora"]
+
+
+def kld_bases(store, st, ctx=None, *, fidelity="screen"):
+    return {corpus: kld_base_path(store, corpus, ctx) for corpus in evaluation_corpora(st, fidelity)}
 
 
 def run_kld_base(runner, store, st, trial):
@@ -42,14 +48,21 @@ def run_kld_base(runner, store, st, trial):
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_suffix(".partial")
     evaluation = st["spec"]["eval"]
+    holdout_corpora = st.get("holdout_corpora", {})
     chunks = evaluation["full_chunks"]
+    manifest = holdout_corpora[corpus] if corpus in holdout_corpora else st["eval_corpora"][corpus]
+    if corpus in holdout_corpora:
+        require(identity(Path(manifest["path"])) == {key: manifest[key] for key in ("bytes", "sha256")},
+                f"holdout corpus {corpus} changed after initialization")
     if ctx is not None:
         chunks = evaluation["long_ctx"]["chunks"]
-    elif chunks:
+    elif holdout_corpora and corpus not in holdout_corpora:
+        chunks = max(evaluation["screen_chunks"], evaluation.get("mid_chunks", 0))
+    elif chunks and not holdout_corpora:
         chunks = max(chunks, evaluation["screen_chunks"], evaluation.get("mid_chunks", 0))
     # Previous stores could have built their reference logits with explicit worker KV options.
     cache_args = evaluate.cache_options(st.get("quality_cache"))
-    runner.kld_base(st["reference"], st["eval_corpora"][corpus]["path"], ctx or evaluation["ctx"], partial,
+    runner.kld_base(st["reference"], manifest["path"], ctx or evaluation["ctx"], partial,
                     Path(store) / "trials" / trial["id"] / "kld-base.log",
                     extra=cache_args, chunks=chunks)
     os.replace(partial, output)
@@ -87,10 +100,12 @@ def run_imatrix(runner, store, st, trial):
 def evaluate_trial(runner, store, st, trial, model, label):
     payload = trial["payload"]
     evaluation = st["spec"]["eval"]
+    fidelity = payload["fidelity"]
     long = None
-    if payload["fidelity"] == "full" and evaluation.get("long_ctx"):
-        long = {**evaluation["long_ctx"], "bases": kld_bases(store, st, evaluation["long_ctx"]["ctx"])}
-    return evaluate.evaluate(runner, model, kld_bases(store, st), chunks=chunks_for(st["spec"], payload["fidelity"]),
+    if fidelity == "full" and evaluation.get("long_ctx"):
+        long = {**evaluation["long_ctx"], "bases": kld_bases(store, st, evaluation["long_ctx"]["ctx"], fidelity=fidelity)}
+    return evaluate.evaluate(runner, model, kld_bases(store, st, fidelity=fidelity),
+                             chunks=chunks_for(st["spec"], fidelity),
                              speed=evaluation["speed"], cache=st["cache"], ctx=evaluation["ctx"], long=long,
                              quality_cache=st.get("quality_cache"),
                              directory=Path(store) / "trials" / trial["id"], with_speed=payload["speed"], label=label)

@@ -26,6 +26,9 @@
     "edge": 2,
     "split": 4
   },
+  "win": {
+    "all_speed_cells_no_worse": true
+  },
   "calibration": [
     {
       "id": "public-v1",
@@ -57,8 +60,10 @@
     "corpora": [
       "smoltalk-test",
       "opencode-eval",
+      "aya-test"
+    ],
+    "holdout_corpora": [
       "math500",
-      "aya-test",
       "wikipedia-en",
       "wikipedia-ko"
     ],

@@ -310,6 +310,26 @@ class AllocatorTest(unittest.TestCase):
 
 
 class ParetoTest(unittest.TestCase):
+    def test_strict_throughput_requires_every_matching_cell(self):
+        def point(name, kld, cells):
+            measured = {cell: {"median_tps": tps, "samples_tps": [tps]} for cell, tps in cells.items()}
+            receipt = {"bytes": 900, "quality": {"kld": kld}, "speed": {"cells": measured}}
+            return pareto.Point.from_receipt(name, receipt)
+
+        rates = {"d0-p0-g128": 10.0, "d0-p512-g0": 200.0, "d4096-p0-g128": 9.0}
+        ref = point("ref", 0.030, rates)
+        rule = {"all_speed_cells_no_worse": True}
+        self.assertTrue(pareto.beats(point("match", 0.020, rates), ref, rule)[0])
+        self.assertFalse(pareto.beats(point("slow", 0.020, {**rates, "d4096-p0-g128": 8.9}), ref, rule)[0])
+        del rates["d4096-p0-g128"]
+        self.assertFalse(pareto.beats(point("missing", 0.020, rates), ref, rule)[0])
+
+    def test_front_keeps_the_prefill_tradeoff(self):
+        small = pareto.Point("small", 900, 0.015, tps=11.0, prefill=400.0)
+        fast = pareto.Point("fast", 950, 0.016, tps=10.0, prefill=520.0)
+        slower = pareto.Point("slower", 960, 0.016, tps=10.0, prefill=510.0)
+        self.assertEqual([p.id for p in pareto.front([small, fast, slower])], ["small", "fast"])
+
     def test_noise_aware_dominance(self):
         ref = pareto.Point("ref", 1000, 0.030, 0.001, 10.0, (9.9, 10.0, 10.1), "reference")
         better = pareto.Point("a", 990, 0.020, 0.001, 10.0, (9.9, 10.0, 10.1))
