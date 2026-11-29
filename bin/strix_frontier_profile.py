@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from halo_llm.common import identity, read_json, require, save_json
+from halo_llm.quantsearch.evaluate import artifact_identity
 from strix_calibration import Collector, native_lease
 from strix_frontier import check_space
 
@@ -35,7 +36,7 @@ def profile(config, model, pack, output):
     recorder = Collector(config, output)
     tools = {"bench": identity(pack / "halo/bin/llama-bench.bin"),
              "hip": identity((pack / "halo/lib/libggml-hip.so").resolve())}
-    manifest = {"model": identity(model), "tools": tools, "image": config["profile_image"]}
+    manifest = {"model": artifact_identity(model), "tools": tools, "image": config["profile_image"]}
     lock = output / "input.json"
     require(not lock.exists() or read_json(lock) == manifest, "profiling inputs changed")
     save_json(lock, manifest)

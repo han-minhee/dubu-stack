@@ -73,6 +73,17 @@ class MatrixTest(unittest.TestCase):
         self.assertTrue(next_model["activation_probe"]["activation_observed"])
         self.assertEqual(next_model["cells"][0]["successful_requests"], 1)
 
+    def test_interactive_cell_disables_cache_and_requires_the_reported_token_count(self):
+        with patch.object(bench_matrix.bench_api, "measure", side_effect=(
+                {**sample(), "prompt_tokens": 512}, {**sample(), "prompt_tokens": 511})) as measure:
+            cell = bench_matrix.run_cell("http://localhost:8000", "key", "model", "512", 1, 2, 128,
+                                         interactive_prompt="frozen prompt")
+        self.assertEqual(cell["successful_requests"], 1)
+        self.assertEqual(cell["failed_requests"], 1)
+        for call in measure.call_args_list:
+            self.assertEqual(call.args[4], "frozen prompt")
+            self.assertEqual(call.kwargs, {"uncached": True, "timeout": 240})
+
     def test_campaign_never_replaces_an_existing_receipt(self):
         self.receipt.write_bytes(b"prior receipt")
         with self.assertRaises(FileExistsError), patch.object(bench_matrix.bench_api, "measure") as measure:

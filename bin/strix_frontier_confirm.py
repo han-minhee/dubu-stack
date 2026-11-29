@@ -2,9 +2,11 @@
 """Combine physical and quality receipts for a frozen Strix comparison."""
 
 import argparse
+from math import isfinite
 from pathlib import Path
+from statistics import geometric_mean, median
 
-from halo_llm.common import identity, read_json, require, save_json
+from halo_llm.common import identity, object_digest, read_json, require, save_json
 from halo_llm.quantsearch.confirmation import compare
 
 
@@ -81,13 +83,86 @@ def adjudicate(protocol, receipts):
     return results
 
 
+def interactive_measurements(report, model, tier, expected):
+    manifest = report["manifest"]
+    profile = manifest["profiles"][model]
+    weights = [artifact(file) for file in profile["weights"]]
+    locked = weights[0] if len(weights) == 1 else {
+        "bytes": sum(item["bytes"] for item in weights), "sha256": object_digest(weights)}
+    require(report["status"] == "completed" and report["settings"]["profile"] == "interactive" and
+            manifest["nodes"] == tier and (profile["context"], profile["slots"]) == (32768, 1) and
+            locked == expected and [row["id"] for row in report["models"]] == [model],
+            "interactive benchmark does not match the frozen model and tier")
+    cells = {cell["case"]: cell for cell in report["models"][0]["cells"]}
+    require(cells.keys() == {"512", "30720"}, "interactive benchmark lacks a required prompt length")
+    result = {}
+    for length, cell in cells.items():
+        samples = cell["samples"]
+        require(cell["concurrency"] == 1 and not cell["failed_requests"] and len(samples) >= 20 and all(
+            row["prompt_tokens"] == int(length) and
+            all(type(row[key]) in (float, int) and isfinite(row[key]) and row[key] > 0 for key in (
+                "decode_tokens_per_second", "ttft_seconds")) for row in samples), f"incomplete interactive cell {length}")
+        latency = sorted(row["ttft_seconds"] for row in samples)
+        result[length] = {"ttft": median(latency), "p95": latency[(95 * len(latency) + 99) // 100 - 1],
+                          "decode": median(row["decode_tokens_per_second"] for row in samples)}
+    return result
+
+
+def select_interactive(protocol, receipts, comparisons):
+    settings = protocol["interactive"]
+    model, tier, control = (settings[key] for key in ("model", "tier", "control"))
+    flash_single = model == "qwen3-8-flash-next" and tier == 1
+    control_tier = settings.get("control_tier", tier)
+    benchmarks = receipts.get("interactive", {})
+    require(tier in (1, 2) and (control_tier == tier or (flash_single and control_tier == 2)) and
+            control in protocol["controls"] and control in benchmarks,
+            "interactive selection needs a measured control")
+    require(not flash_single or settings["fit_profile"] in protocol["required_profiles"],
+            "one-node Flash Next requires its residency fit profile")
+    control_report = read_json(Path(benchmarks[control]))
+    baseline = interactive_measurements(control_report, model, control_tier, artifact(protocol["artifacts"][control]))
+    rows, rejected = [], {}
+    for label, verdicts in comparisons.items():
+        if not verdicts or any(row["verdict"] not in ("win", "no-credible-gain") for row in verdicts.values()):
+            rejected[label] = "confirmation did not establish fit and quality"
+            continue
+        if label not in benchmarks:
+            rejected[label] = "interactive serving evidence is missing"
+            continue
+        expected = artifact(protocol["artifacts"][label])
+        report = read_json(Path(benchmarks[label]))
+        require(all(report["settings"][key] == control_report["settings"][key] for key in (
+            "case_prompt_sha256", "max_tokens", "reasoning_budgets")), f"{label}: interactive workloads differ")
+        metrics = interactive_measurements(report, model, tier, expected)
+        if flash_single:
+            fit_path = receipts.get("fit", {}).get(label, {}).get(settings["fit_profile"])
+            fit = read_json(Path(fit_path)) if fit_path else {}
+            if (fit.get("steady_storage_read_bytes") != 0 or fit.get("artifact") != expected or
+                    metrics["512"]["decode"] < 15 or metrics["30720"]["decode"] < 10 or
+                    metrics["512"]["p95"] > 5 or metrics["30720"]["p95"] > 180):
+                rejected[label] = "one-node Flash Next did not pass the residency and serving floors"
+                continue
+        ratios = [value for length, row in metrics.items() for value in (
+            row["decode"] / baseline[length]["decode"], baseline[length]["ttft"] / row["ttft"])]
+        rows.append({"label": label, "bytes": expected["bytes"], "score": geometric_mean(ratios), "metrics": metrics})
+    best = max((row["score"] for row in rows), default=0.0)
+    winner = min((row for row in rows if row["score"] >= best * 0.98),
+                 key=lambda row: (row["bytes"], -row["score"], row["label"]), default=None)
+    return {"winner": winner, "qualified": rows, "rejected": rejected}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("protocol", type=Path)
     parser.add_argument("receipts", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    save_json(args.output, {"schema": 1, "comparisons": adjudicate(read_json(args.protocol), read_json(args.receipts))})
+    protocol, receipts = read_json(args.protocol), read_json(args.receipts)
+    comparisons = adjudicate(protocol, receipts)
+    result = {"schema": 1, "comparisons": comparisons}
+    if "interactive" in protocol:
+        result["interactive"] = select_interactive(protocol, receipts, comparisons)
+    save_json(args.output, result)
 
 
 if __name__ == "__main__":

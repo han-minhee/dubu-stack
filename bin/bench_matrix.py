@@ -37,6 +37,7 @@ PROMPTS = {
 PROFILES = {
     "quick": {"cases": ("prose",), "concurrency": (1, 4), "batches": 1, "max_tokens": 128},
     "standard": {"cases": tuple(PROMPTS), "concurrency": (1, 2, 4), "batches": 3, "max_tokens": 256},
+    "interactive": {"cases": ("512", "30720"), "concurrency": (1,), "batches": 20, "max_tokens": 256},
 }
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 PROMPT_LABEL = "Exercise {case}-{concurrency}-{request_number}.\n"
@@ -94,12 +95,12 @@ def endpoint(value):
     return value.rstrip("/")
 
 
-def measure(base, key, model, request_id, prompt, max_tokens, activation_timeout, reasoning_budget=None):
+def measure(base, key, model, request_id, prompt, max_tokens, activation_timeout, reasoning_budget=None, **request_options):
     result = {"request_id": request_id, "prompt_sha256": sha256(prompt)}
     started = time.monotonic()
     try:
         result.update(bench_api.measure(base, key, model, request_id, prompt, max_tokens, activation_timeout,
-                                        reasoning_budget))
+                                        reasoning_budget, **request_options))
     except HTTPError as error:
         error.close()
         result.update(failure=f"HTTP {error.code}", elapsed_seconds=time.monotonic() - started)
@@ -114,18 +115,23 @@ def measure(base, key, model, request_id, prompt, max_tokens, activation_timeout
     return result
 
 
-def run_cell(base, key, model, case, concurrency, batches, max_tokens, reasoning_budget=None):
+def run_cell(base, key, model, case, concurrency, batches, max_tokens, reasoning_budget=None, *, interactive_prompt=None):
     active = peak = 0
     lock = Lock()
 
     def run(request_id):
         nonlocal active, peak
-        prompt = PROMPT_LABEL.format(case=case, concurrency=concurrency, request_number=request_id + 1) + PROMPTS[case]
+        prompt = (PROMPT_LABEL.format(case=case, concurrency=concurrency, request_number=request_id + 1) + PROMPTS[case]
+                  if interactive_prompt is None else interactive_prompt)
         with lock:
             active += 1
             peak = max(peak, active)
         try:
-            return measure(base, key, model, request_id, prompt, max_tokens, 0, reasoning_budget)
+            options = {} if interactive_prompt is None else {"uncached": True, "timeout": 240}
+            measured = measure(base, key, model, request_id, prompt, max_tokens, 0, reasoning_budget, **options)
+            if interactive_prompt is not None and "failure" not in measured and measured["prompt_tokens"] != int(case):
+                measured["failure"] = "prompt token count differs from the interactive cell"
+            return measured
         finally:
             with lock:
                 active -= 1
@@ -168,7 +174,7 @@ def manifest_summary(manifest, models, digest):
         for model in models}}
 
 
-def campaign(base, key, output, models, settings, identities, manifest):
+def campaign(base, key, output, models, settings, identities, manifest, interactive_prompts=None):
     receipt = {"schema": 1, "started_at": utc_now(), "status": "running", "settings": settings,
                "identities": identities, "manifest": manifest, "models": [], "in_progress": None}
     persist(output, receipt, new=True)
@@ -196,7 +202,8 @@ def campaign(base, key, output, models, settings, identities, manifest):
                                               "concurrency": concurrency}
                     persist(output, receipt)
                     cell = run_cell(base, key, model, case, concurrency, settings["batches_per_cell"],
-                                    settings["max_tokens"], budget)
+                                    settings["max_tokens"], budget,
+                                    interactive_prompt=interactive_prompts[case] if interactive_prompts else None)
                     model_receipt["cells"].append(cell)
                     failed |= bool(cell["failures"]) or cell["observed_concurrency"] < concurrency
                     receipt["in_progress"] = None
@@ -222,6 +229,8 @@ def main(argv=None):
     parser.add_argument("output", type=Path, help="new JSON receipt in an existing directory")
     parser.add_argument("--model", action="append", required=True, help="generation ID, repeated in execution order")
     parser.add_argument("--profile", choices=tuple(PROFILES), default="quick")
+    parser.add_argument("--prompt-512", type=Path, help="interactive prompt that renders to 512 tokens")
+    parser.add_argument("--prompt-30720", type=Path, help="interactive prompt that renders to 30,720 tokens")
     parser.add_argument("--max-tokens", type=int, help="output cap override (16 to 1024)")
     parser.add_argument("--reasoning-budget", action="append", default=[], metavar="MODEL=TOKENS",
                         help="override the native reasoning budget for a selected model")
@@ -256,21 +265,35 @@ def main(argv=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", key):
             raise ValueError("key file must contain a Halo bearer key")
         manifest = load_manifest(args.manifest, models)
+        prompts = {}
+        if args.profile == "interactive":
+            if (len(models) != 1 or not manifest or not args.prompt_512 or not args.prompt_30720 or
+                    not args.image_digest or not args.source_commit):
+                raise ValueError("interactive requires one model, a manifest, both prompts, and image and source pins")
+            profile = manifest["profiles"][models[0]]
+            if (profile["context"], profile["slots"]) != (32768, 1):
+                raise ValueError("interactive requires one 32768-token slot")
+            prompts = {"512": args.prompt_512.read_text(encoding="utf-8"),
+                       "30720": args.prompt_30720.read_text(encoding="utf-8")}
+            if not all(prompt.strip() for prompt in prompts.values()):
+                raise ValueError("interactive prompts must contain text")
+        elif args.prompt_512 or args.prompt_30720:
+            raise ValueError("prompt files require the interactive profile")
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(str(error))
     settings = {"profile": args.profile, "model_order": models, "cases": preset["cases"],
                 "concurrency": preset["concurrency"], "batches_per_cell": preset["batches"],
                 "max_tokens": max_tokens, "temperature": 0, "stream": True,
                 "reasoning_budgets": budgets,
-                "activation_timeout_seconds": args.activation_timeout, "http_inactivity_timeout_seconds": 120,
-                "prompt_label_format": PROMPT_LABEL,
-                "case_prompt_sha256": {case: sha256(PROMPTS[case]) for case in preset["cases"]},
+                "activation_timeout_seconds": args.activation_timeout, "http_inactivity_timeout_seconds": 240 if prompts else 120,
+                "prompt_label_format": None if prompts else PROMPT_LABEL,
+                "case_prompt_sha256": {case: sha256((prompts or PROMPTS)[case]) for case in preset["cases"]},
                 "probe_prompt_sha256": sha256(PROBE_PROMPT),
                 "tool_sha256": {Path(path).name: sha256(Path(path).read_bytes())
                                 for path in (__file__, bench_api.__file__)}}
     install_opener(build_opener(ProxyHandler({}), NoRedirect()))
     try:
-        return campaign(base, key, args.output, models, settings, identities, manifest)
+        return campaign(base, key, args.output, models, settings, identities, manifest, interactive_prompts=prompts or None)
     except OSError as error:
         parser.error(str(error))
 

@@ -37,6 +37,7 @@ RECIPES = (
     Recipe("Q4_K_S", 12),
     Recipe("IQ4_NL", 20),
     Recipe("Q3_K_M", 11),
+    Recipe("IQ3_XXS", 18),
     Recipe("Q2_K_S", 10),
 )
 TIER_GIB = {1: 110, 2: 220, 4: 440}

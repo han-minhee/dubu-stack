@@ -21,7 +21,7 @@ class IncompleteStream(RuntimeError):
 
 
 def measure(base, key, model, request_id, prompt=None, max_tokens=128, activation_timeout=0,
-            reasoning_budget=None):
+            reasoning_budget=None, *, uncached=False, timeout=120):
     if prompt is None:
         prompt = (f"Write a short factual description of landmark number {request_id % 17 + 1} "
                   "from a numbered list of notable bridges. Include a title and the city.")
@@ -29,6 +29,8 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
             "temperature": 0, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]}
     if reasoning_budget is not None:
         body["reasoning_budget_tokens"] = reasoning_budget
+    if uncached:
+        body["cache_prompt"] = False
     request = Request(base + "/v1/chat/completions", headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json",
     }, data=json.dumps(body).encode())
@@ -36,7 +38,7 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
     attempts = 0
     while True:
         try:
-            response = urlopen(request, timeout=120)
+            response = urlopen(request, timeout=timeout)
             break
         except HTTPError as error:
             with error:
