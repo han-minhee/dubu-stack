@@ -29,6 +29,18 @@ Four waves increased the single-token indexed Q3_K result from 18.56 to
 19.67 µs. The host recorded five swap-ins during the sweep. Keep the layout
 opt-in pending clean, matched model runs.
 
+## Thermal pacing on a live request
+
+The Inkling mixed artifact completed its 12 native timing requests with
+11 pause-and-resume cycles. The hottest pacing sample was 88.125°C. At
+30,720 prompt tokens it reached a median 407.63 prefill tok/s and 26.67
+decode tok/s, including pauses. The log verified 49 layers on ROCm.
+Five swap-ins and failed serving canaries kept the profile unqualified.
+
+An idle lease verified that the driver accepted `low` DPM and restored
+`auto` at exit. This GPU exposes PPT telemetry. The 65 W setting is a
+feedback target on this host.
+
 ## K and IQ format comparison
 
 On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the
