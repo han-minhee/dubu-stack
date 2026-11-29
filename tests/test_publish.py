@@ -162,6 +162,22 @@ class PublishTests(unittest.TestCase):
             (directory / name).write_bytes(raw)
         return directory, files
 
+    def test_stages_selected_offline_tiers_by_hash(self):
+        variant, artifact = self.variant("extra", 2, tensor="pooled")
+        cache = self.root / "offline-cache"
+        options = ("--tier", "1", "--tier", "2", "--offline-cache", str(cache))
+        self.publish(online=False, variants=(("extra", variant),), options=options)
+        self.assertTrue((self.output / "configs/1-node.json").is_file())
+        self.assertTrue((self.output / "configs/2-node.json").is_file())
+        self.assertFalse((self.output / "configs/4-node.json").exists())
+        blob = cache / artifact["sha256"]
+        self.assertTrue(blob.samefile(variant.with_name("extra-2node.gguf")))
+        self.publish(online=False, variants=(("extra", variant),), options=options)
+        blob.unlink()
+        blob.write_bytes(b"!" * artifact["bytes"])
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            self.publish(online=False, variants=(("extra", variant),), options=options)
+
     def test_assembles_stable_aliases_and_checks_weights_beside_each_variant(self):
         added, added_lock = self.variant("extra", 1, tensor="new")
         replacement, replacement_lock = self.variant("tiny", 1, tensor="replacement")

@@ -36,6 +36,8 @@ def model_commands(parser):
         action.add_argument("--tier", type=int, choices=model.TIERS, action="append",
                             help="select a tier, repeat for multiple tiers (default: all tiers in the recipe)")
         action.add_argument("--kv-layout", type=Path, help="backend-measured KV profile for the recipe settings")
+        action.add_argument("--context", type=bounded(256, 1048576), help="context tokens per serving slot")
+        action.add_argument("--slots", type=bounded(1, 32), help="serving slots for the candidate config")
     plan.add_argument("--reference", type=Path, help="first shard of a converted reference GGUF")
     plan.add_argument("--native-dry-run", action="store_true",
                       help="size fixed tiers with llama-quantize.bin using the reference and tensor rules")
@@ -83,11 +85,11 @@ def quant_commands(parser):
     corpora_parser.add_argument("--aria2", action="store_true")
     corpora_parser.add_argument("--rate-limit", default="12M")
     corpora_parser.add_argument("--scratch", type=Path)
-    init = command(group, "init", "Probe a BF16 reference, group its tensors and enqueue setup and seed trials.",
+    init = command(group, "init", "Probe a quantization input, group its tensors and enqueue setup and seed trials.",
                    search.init)
     init.add_argument("spec")
     init.add_argument("store", type=Path, help="shared search store outside Git, visible to every worker node")
-    init.add_argument("--reference", type=Path, required=True, help="first shard of the converted BF16 reference")
+    init.add_argument("--reference", type=Path, required=True, help="first shard of the converted quantization input")
     init.add_argument("--references", type=Path, help="fetch-refs output directory (default: STORE/references)")
     init.add_argument("--corpus", action="append", metavar="ID=PATH|generated:VARIANT",
                       help="local evaluation text for a spec corpus outside catalog/corpora-lock.json")
@@ -151,6 +153,10 @@ def catalog_commands(parser):
     validate.add_argument("--configs", type=Path, default=ASSETS / "configs")
     validate.add_argument("--models", type=Path, required=True)
     validate.add_argument("--output", type=Path, required=True)
+    validate.add_argument("--tier", type=int, choices=model.TIERS, action="append")
+    validate.add_argument("--variant", action="append", metavar="MODEL=MANIFEST")
+    validate.add_argument("--offline-cache", type=Path,
+                          help="hard-link verified artifacts into a private appliance cache on the same filesystem")
 
 
 def archive_args(parser):
