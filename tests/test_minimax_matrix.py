@@ -111,14 +111,21 @@ class MiniMaxMatrixTest(unittest.TestCase):
             self.assertEqual(row()["timings"]["30720"]["decode_tps"], 12)
 
     def test_physical_evidence_requires_requested_cache_and_both_devices(self):
-        cell = matrix.plan()["cells"]["iq3-s-q4_0-tcp"]
+        name = "iq3-s-q4_0-tcp"
+        cell = matrix.plan()["cells"][name]
         path = "/models/" + Path(cell["manifest"]["models"][0]["files"][0]["path"]).name
-        receipt = {"native_model_path": path}
+        weights_proof = matrix.weight_identity(cell)
+        coverage = matrix.phase_coverage("screen")
+        receipt = {"schema": 1, "cell": name, "deployment_sha256": matrix.digest(cell), "phase": "screen",
+                   "image_digest": "sha256:" + "a" * 64, "source_commit": "b" * 40, "status": "completed",
+                   "native_model_path": path, "canaries": {name: {"passed": True} for name in matrix.CANARY_PROMPTS},
+                   "samples": [{"prompt_tokens": length, "prompt_sha256": matrix.digest(length), "ttft_seconds": 1,
+                                "decode_tps": 12, "prefill_tps": 100}
+                               for length in coverage["prompts"] for _ in range(coverage["repeats"])]}
         unchanged = dict.fromkeys(matrix.COUNTERS, 0)
-        index = {"receipt_sha256": matrix.digest(receipt), "native_log": "server.log",
-                 "vmstat": dict.fromkeys(("head", "worker"), [unchanged, unchanged]),
-                 "peak_millidegrees": {"head": 70000, "worker": 72000},
-                 "worker_tcp_rx_bytes": 100, "worker_tcp_tx_bytes": 200}
+        snapshot = {"native_log": "server.log", "vmstat": dict.fromkeys(("head", "worker"), [unchanged, unchanged]),
+                    "peak_millidegrees": {"head": 70000, "worker": 72000},
+                    "worker_tcp_rx_bytes": 100, "worker_tcp_tx_bytes": 200}
         raw = (f"srv load_model: loading model '{path}'\n"
                "llama_prepare_model_devices: using device ROCm0 (AMD)\n"
                "llama_prepare_model_devices: using device RPC0 (remote)\n"
@@ -128,10 +135,24 @@ class MiniMaxMatrixTest(unittest.TestCase):
                "llama_kv_cache: K (q4_0): 100.0 MiB, V (q4_0): 100.0 MiB\n")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            log = root / index["native_log"]
+            timing = root / f"{name}.screen.json"
+            log = root / snapshot["native_log"]
             log.write_text(raw)
-            self.assertEqual(matrix.physical(receipt, cell, index, root)["offloaded_layers"], 61)
+            matrix.persist(timing, receipt, new=True)
+            with self.assertRaisesRegex(ValueError, "verified Q3 weights identity"):
+                matrix.record_physical(root, name, cell, "screen", None, snapshot)
+            receipt["weights_sha256"] = weights_proof["weights_sha256"]
+            matrix.persist(timing, receipt)
+            placement = matrix.record_physical(root, name, cell, "screen", None, snapshot)
+            self.assertEqual(placement["offloaded_layers"], 61)
+            index = matrix.read(timing.with_suffix(".physical.json"))
+            self.assertEqual(matrix.report(matrix.plan(), root)["rows"][f"{name}.screen"]["status"], "screened")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                matrix.record_physical(root, name, cell, "screen", None, snapshot)
             log.write_text(raw.replace("V (q4_0)", "V (q8_0)"))
+            with self.assertRaisesRegex(ValueError, "log changed"):
+                matrix.physical(receipt, cell, index, root)
+            index["native_log_sha256"] = matrix.sha256(log.read_bytes()).hexdigest()
             with self.assertRaisesRegex(ValueError, "requested KV"):
                 matrix.physical(receipt, cell, index, root)
 
@@ -169,8 +190,11 @@ class MiniMaxMatrixTest(unittest.TestCase):
                 root = Path(work)
                 key = root / "key"
                 key.write_text("a" * 32)
+                proof = root / "weights.json"
+                matrix.persist(proof, matrix.weight_identity(protocol["cells"][cell_id]), new=True)
                 matrix.persist(root / "session.json", {"base_url": "http://127.0.0.1:9001", "key_file": str(key),
-                               "image_digest": "sha256:" + "b" * 64, "source_commit": "c" * 40}, new=True)
+                               "image_digest": "sha256:" + "b" * 64, "source_commit": "c" * 40,
+                               "weights_receipt": str(proof)}, new=True)
 
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(matrix.subprocess, "run", side_effect=driver), \

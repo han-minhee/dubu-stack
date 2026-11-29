@@ -306,9 +306,15 @@ authenticated loopback endpoint:
 halo-llm evidence minimax-matrix run --cell "$cell" --phase screen \
   --base-url http://127.0.0.1:41994 --key-file "$key_file" \
   --image-digest "$image_digest" --source-commit "$source_commit" \
+  --weights-receipt "$weights_receipt" \
   "$evidence/$cell.screen.json"
 halo-llm evidence minimax-matrix report "$evidence"
 ```
+
+Use `verify-weights --cell "$cell" --weights-root "$weights" "$weights_receipt"`
+on the model host to verify all shards for each published or local quant.
+The receipt can be reused across KV types and transports with the same
+weight files.
 
 Screening runs three uncached requests at each of 512, 2,048, 8,192 and 30,720
 prompt tokens. Confirmation (`--phase confirm`) runs 20 at each of 512 and
@@ -338,13 +344,16 @@ optional repeatable `--cell` and `--phase` filters. The driver receives
 `start|before|after|stop <cell-dir> [phase]` and reads the cell directory's
 `deployment.json`. Its `start` operation waits for the native service and
 writes `session.json` with `base_url`, `key_file`, `image_digest`,
-`source_commit` and, for local weights, `weights_receipt`. Its `stop`
+`source_commit` and `weights_receipt`. Its `stop`
 operation must release resources and restore any paused services, including
 after partial startup. Rerun a failed receipt in a new evidence directory.
 
-For each phase place `<cell>.<phase>.physical.json` alongside the timing
-receipt. Provide its canonical JSON SHA-256 (`receipt_sha256`), the relative
-head `native_log`, per-role `vmstat` before/after samples, and per-role
+After each phase, run `record-physical "$evidence" --cell "$cell" --phase
+screen --snapshot "$snapshot"`. Batch mode reads `<phase>.physical-input.json`
+in the cell directory after the driver's `after` step. The command writes
+`<cell>.<phase>.physical.json` with the timing receipt and native log digests.
+The snapshot needs the head `native_log` path relative to the evidence
+directory, per-role `vmstat` before/after samples, and per-role
 `peak_millidegrees`. Include workload TCP RX/TX deltas
 (`worker_tcp_rx_bytes`, `worker_tcp_tx_bytes`) or per-role before/after USB4
 monitor snapshots (`links`). The report checks all 61 eligible layers,
