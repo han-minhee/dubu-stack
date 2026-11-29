@@ -25,6 +25,8 @@ VM_COUNTERS = ("pswpin", "pswpout", "oom_kill")
 TUNING = {
     "GGML_CUDA_DISABLE_GRAPHS": {"1"},
     "GGML_HIP_HALO_Q4_K_KSPLIT": {"2", "4"},
+    "GGML_HIP_HALO_MMVQ_ROW_WAVES": {"1", "2", "4"},
+    "GGML_HIP_HALO_MMQ_DIRECT_MOE_IDS": {"1"},
     "GGML_HIP_HALO_DENSE_MMVQ_MAX": {"8", "9", "10", "11", "12"},
     "GGML_HIP_HALO_Q8_FA_TILE": {"1"},
     "LLAMA_KV_ROW_PAD": {"128"},
@@ -56,7 +58,10 @@ def weights(model, hashes):
         actual = file_hash(path)
         if actual != expected:
             raise ValueError(f"weight checksum mismatch for {path.name}")
-        files.append({"file": path.name, "bytes": path.stat().st_size, "sha256": actual})
+        size = path.stat().st_size
+        if size <= 0:
+            raise ValueError(f"empty GGUF shard {path.name}")
+        files.append({"file": path.name, "bytes": size, "sha256": actual})
     return files
 
 
@@ -196,6 +201,8 @@ def run(args):
         raise ValueError("--estimated-local-mib is for single-GPU runs")
     if args.rpc and len(args.tensor_split.split("/")) != len(args.rpc.split(",")) + 1:
         raise ValueError("supply one tensor-split weight per head and worker")
+    if bool(args.candidate_model) != bool(args.candidate_weight_sha256):
+        raise ValueError("provide --candidate-model and --candidate-weight-sha256 together")
 
     base_env = {key: value for key, value in os.environ.items()
                 if key not in TUNING and not key.startswith("HSA_OVERRIDE_GFX_VERSION")}
@@ -204,6 +211,7 @@ def run(args):
     environments = [base_env | tuning_env(args.baseline_env), base_env | tuning_env(args.candidate_env)]
     ubatches = [args.ubatch, args.candidate_ubatch or args.ubatch]
     model = args.model.absolute()
+    candidate_model = args.candidate_model.absolute() if args.candidate_model else model
     args.output.mkdir()
     out = args.output / "receipt.json"
     receipt = {"schema": 1, "status": "running", "created_at": utc_now(), "arms": [], "runs": [],
@@ -212,6 +220,11 @@ def run(args):
     persist(out, receipt, new=True)
     try:
         receipt["weights"] = weights(model, args.weight_sha256)
+        if args.candidate_model:
+            receipt["candidate_weights"] = weights(candidate_model, args.candidate_weight_sha256)
+            baseline_bytes = sum(file["bytes"] for file in receipt["weights"])
+            candidate_bytes = sum(file["bytes"] for file in receipt["candidate_weights"])
+            receipt["weight_bytes_change_pct"] = 100 * (candidate_bytes / baseline_bytes - 1)
         receipt["rocm_version"] = rocm_version()
         depths = ",".join(map(str, args.depths))
         prompts = ",".join(map(str, args.prompts))
@@ -221,13 +234,14 @@ def run(args):
             devices += "".join(f"/RPC{i}" for i, _ in enumerate(args.rpc.split(",")))
             topology = ["--rpc", args.rpc, "-sm", "layer", "-ts", args.tensor_split]
         tokens = 0 if args.embeddings else args.tokens
-        shared = ["-m", str(model), "-ngl", "999", "-lm", "none", "-fa", "on", "-dev", devices,
+        shared = ["-ngl", "999", "-lm", "none", "-fa", "on", "-dev", devices,
                   "-ctk", args.cache, "-ctv", args.cache, "-lzm", args.lazy, "-b", str(args.batch),
                   "-p", prompts, "-n", str(tokens), "-d", depths, "-r", "1", "--no-warmup", "-o", "jsonl", "-v"]
         if args.embeddings:
             shared += ["-embd", "1"]
         commands = []
-        for label, binary, env, ubatch in zip(("baseline", "candidate"), binaries, environments, ubatches, strict=True):
+        for label, binary, env, ubatch, artifact in zip(("baseline", "candidate"), binaries, environments,
+                                                        ubatches, (model, candidate_model), strict=True):
             search_path = env.get("LD_LIBRARY_PATH")
             env["LD_LIBRARY_PATH"] = str(binary.parent) + (os.pathsep + search_path if search_path else "")
             linkage = subprocess.run(["ldd", "-r", str(binary)], env=env, stdout=subprocess.PIPE,
@@ -242,7 +256,7 @@ def run(args):
             if probe.returncode or "ROCm0" not in probe.stdout or "gfx1151" not in probe.stdout:
                 raise ValueError(f"{label} did not enumerate a gfx1151 ROCm0 device")
             hip_memory = re.search(r"^\s*ROCm0: .*\((\d+) MiB, (\d+) MiB free\)$", probe.stdout, re.MULTILINE)
-            command = [str(binary), *shared, "-ub", str(ubatch), *topology]
+            command = [str(binary), "-m", str(artifact), *shared, "-ub", str(ubatch), *topology]
             commands.append(command)
             receipt["arms"].append({"name": label, "sha256": file_hash(binary), "command": command,
                                     "hip_sha256": file_hash(Path(hip[1])),
@@ -309,6 +323,8 @@ def main():
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--weight-sha256", action="append", required=True)
+    parser.add_argument("--candidate-model", type=Path, help="first GGUF shard of a different quantization")
+    parser.add_argument("--candidate-weight-sha256", action="append", help="candidate artifact digests in shard order")
     parser.add_argument("--admitted-depth", type=int, required=True, help="largest prefix depth cleared for this topology")
     parser.add_argument("--estimated-local-mib", type=positive,
                         help="peak local model, KV and scratch estimate across both arms, including measured tokens")
@@ -320,7 +336,7 @@ def main():
     parser.add_argument("--ubatch", type=positive, default=256)
     parser.add_argument("--candidate-ubatch", type=positive)
     parser.add_argument("--timeout", type=positive, default=1800)
-    parser.add_argument("--cache", default="q8_0", choices=("q8_0", "f16", "bf16"))
+    parser.add_argument("--cache", default="q8_0", choices=("q4_0", "q8_0", "f16", "bf16"))
     parser.add_argument("--lazy", default="auto", choices=("auto", "on", "off"))
     parser.add_argument("--transport", default="local", choices=("local", "tcp", "usb4"))
     parser.add_argument("--rpc")
