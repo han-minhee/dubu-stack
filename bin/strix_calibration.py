@@ -19,7 +19,7 @@ from catalog.gguf import GGUF
 from halo_llm.common import identity, read_json, require, save_json
 from strix_frontier import check_space, host_monitor
 from strix_frontier_blocks import cool
-from strix_thermal import Governor
+from strix_thermal import DEFAULT_WATTS, Governor
 
 
 def matrix(path, ctx, chunks, stats=False):
@@ -77,16 +77,6 @@ def native_lease(path):
     with path.open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
-
-
-def temperatures():
-    sensors = {}
-    for directory in Path("/sys/class/hwmon").glob("hwmon*"):
-        name = (directory / "name").read_text().strip()
-        if name in ("amdgpu", "k10temp", "zenpower"):
-            sensors[name] = int((directory / "temp1_input").read_text())
-    require("amdgpu" in sensors and {"k10temp", "zenpower"} & sensors.keys(), "missing thermal sensors")
-    return sensors
 
 
 class Collector:
@@ -153,22 +143,28 @@ class Collector:
         thermal_abort = False
         started = time.monotonic()
         thermal = nullcontext()
-        if gpu and "power_target_watts" in config:
+        if gpu:
             render, = [Path(device).name for device in config["devices"] if Path(device).name.startswith("renderD")]
-            thermal = Governor(Path("/sys/class/drm") / render / "device", watts=config["power_target_watts"])
-        with (host_monitor(prefix.with_suffix(".host.json")), prefix.with_suffix(".log").open("wb") as log,
-              thermal as governor):
+
+            def pause(paused):
+                subprocess.run([*self.podman, "pause" if paused else "unpause", name], check=True, timeout=10,
+                               stdout=subprocess.DEVNULL)
+
+            thermal = Governor(Path("/sys/class/drm") / render / "device",
+                               watts=config.get("power_target_watts", DEFAULT_WATTS), set_paused=pause)
+        with host_monitor(prefix.with_suffix(".host.json")), prefix.with_suffix(".log").open("wb") as log:
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                while process.poll() is None:
-                    sample = governor.sample() if governor else None
-                    if sample:
-                        with prefix.with_suffix(".thermal.jsonl").open("a", encoding="utf-8") as out:
-                            print(json.dumps({"timestamp": time.time(), **sample}), file=out)
-                    if gpu and (sample["emergency"] if sample else max(temperatures().values()) >= 90000):
-                        thermal_abort = True
-                        break
-                    time.sleep(0.25)
+                with thermal as governor:
+                    while process.poll() is None:
+                        if governor:
+                            sample = governor.sample()
+                            with prefix.with_suffix(".thermal.jsonl").open("a", encoding="utf-8") as out:
+                                print(json.dumps({"timestamp": time.time(), **sample}), file=out)
+                            if sample["emergency"]:
+                                thermal_abort = True
+                                break
+                        time.sleep(0.25)
             finally:
                 self.clean(name, process, prefix.with_suffix(".cleanup.log"))
         result = {"returncode": process.returncode, "thermal_abort": thermal_abort,

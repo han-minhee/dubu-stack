@@ -11,6 +11,7 @@ import time
 from halo_llm.common import read_json, require, save_json
 from halo_llm.quantsearch.evaluate import artifact_identity
 from strix_frontier import CACHE, MeasuredRunner, RUNTIME, host_counters, native_identity, trial_label
+from strix_thermal import DEFAULT_WATTS, govern_process
 
 
 STRIX_32K_SPEED = (
@@ -31,14 +32,13 @@ def orders(labels, blocks):
 
 def cool():
     deadline = time.monotonic() + 180
-    while True:
+    while time.monotonic() < deadline:
         temperatures = {key: temperature for key, temperature in host_counters().items()
                         if key.endswith("_millicelsius")}
         require("amdgpu_millicelsius" in temperatures and len(temperatures) > 1,
                 "GPU and package thermal telemetry required for timing")
         if max(temperatures.values()) <= 65000:
             return
-        require(time.monotonic() < deadline, "device did not cool before the next timing arm")
         time.sleep(4)
 
 
@@ -57,6 +57,10 @@ def arm_environment(settings):
 
 
 class TimedRunner(MeasuredRunner):
+    def __init__(self, runtime, watts=DEFAULT_WATTS):
+        super().__init__(runtime)
+        self.watts = watts
+
     def execute(self, command, log, *, separate_stderr=False):
         cool()
         command = list(map(str, command))
@@ -68,12 +72,12 @@ class TimedRunner(MeasuredRunner):
                                stderr=stderr if separate_stderr else subprocess.STDOUT) as process):
             deadline = time.monotonic() + self.timeout
             try:
-                while process.poll() is None:
-                    temperatures = [value for name, value in host_counters().items()
-                                    if name.endswith("_millicelsius")]
-                    require(len(temperatures) >= 2 and max(temperatures) < 90000, "timing thermal guard tripped")
-                    require(time.monotonic() < deadline, "native timing timed out")
-                    time.sleep(0.25)
+                with govern_process(process, log.with_suffix(".thermal.jsonl"), watts=self.watts) as thermal:
+                    while process.poll() is None:
+                        require(time.monotonic() < deadline, "native timing timed out")
+                        time.sleep(0.25)
+                save_json(log.with_suffix(".governor.json"), thermal)
+                require(not thermal["emergency"], "native timing reached the 90°C emergency limit")
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -88,10 +92,10 @@ class TimedRunner(MeasuredRunner):
 
 def bench_arm(model, manifest, arm, prefix):
     capacity = manifest.get("context_capacity")
-    runner = TimedRunner(arm.get("runtime", RUNTIME))
+    runner = TimedRunner(arm.get("runtime", RUNTIME), manifest.get("power_target_watts", DEFAULT_WATTS))
     options = (STRIX_32K_SPEED if capacity == 32768 and "speed" not in manifest
                else (manifest["speed"],))
-    cells, failures = {}, []
+    cells, failures, thermal = {}, [], {}
     for index, speed in enumerate(options):
         log = prefix.with_suffix(f".{index + 1}.log")
         row = runner.bench(model, {**speed, "repetitions": 1}, arm.get("cache", CACHE), log)
@@ -100,6 +104,7 @@ def bench_arm(model, manifest, arm, prefix):
             stderr = log.with_suffix(".stderr.log").read_text(encoding="utf-8", errors="replace")
             require(f"fixed context capacity = {capacity}" in stderr, "measurement bench lacks the context override")
         cells.update(row["cells"])
+        thermal[log.name] = read_json(log.with_suffix(".governor.json"))
         telemetry = read_json(log.with_suffix(".host.json"))
         for counter in ("pswpin", "pswpout", "oom_kill"):
             if counter not in telemetry["before"] or telemetry["before"][counter] != telemetry["after"].get(counter):
@@ -112,7 +117,7 @@ def bench_arm(model, manifest, arm, prefix):
                     for prompt, generated in ([(p, 0) for p in speed["prompts"] if p] +
                                               ([(0, speed["tokens"])] if speed["tokens"] else []))}
         require(cells.keys() == expected, "native timing cells differ from the 32K protocol")
-    return {"cells": cells, "failures": failures}
+    return {"cells": cells, "failures": failures, "thermal": thermal}
 
 
 def run(manifest, output):

@@ -228,14 +228,16 @@ The receipt index binds quality and fit to artifact hashes and timing to
 specific pairs. Run `bin/strix_frontier_profile.py` separately with the same
 lease and a config that names the pinned ROCprof SDK image as `profile_image`.
 
-Set `power_target_watts` on leased Strix calibration and profiling runs to
-apply a supported hardware power cap. On nodes that only expose PPT
-telemetry, the governor reduces GPU clocks at the power target or at 82°C
-and restores the prior mode after cooling. A serving driver can also
-lower its container CPU quota and pause at 87°C, keeping the loaded model
-and resuming at 79°C once power is within target. Treat time spent
-paused as part of serving latency. The 90°C limit remains the emergency
-threshold. Retain the thermal log alongside the timing receipt.
+Run calibration, profiling, timing and fit on reserved Strix hardware.
+The governor defaults to a 65 W target. Set `power_target_watts` in the
+calibration, profiling or timing config, or use `--power-target-watts` for
+fit runs. It sets the hardware power cap where available and reduces GPU
+clocks at the power target or at 82°C. On hardware with PPT telemetry
+only, four consecutive over-target readings trigger a cooldown. A run
+also pauses at 87°C and resumes at 79°C once power falls below 90% of
+target. The governor restores the prior device settings on exit. Pauses
+count toward wall-clock latency. The 90°C limit remains the emergency
+threshold. Keep the thermal trace with each receipt.
 [Linux amdgpu controls](https://docs.kernel.org/gpu/amdgpu/thermal.html)
 
 ### Interactive tier selection
@@ -390,3 +392,27 @@ are NVFP4, so compressing them further is a requantization trial.
 | --- | --- | --- | --- |
 | Flash Next | [Guile matrix](https://huggingface.co/Guile/Qwen3.8-Flash-Next-GGUF/blob/75862fae26e8e9bffc198ca8e0d187004cbceccb/Qwen3.8-Flash-Next-imatrix.gguf) | `75862fae26e8e9bffc198ca8e0d187004cbceccb` | `fed6813d84fa71f2a7b87051e2ff5595a22166809f67e233e81e68296c59f2cb` |
 | MiniMax | [Unsloth matrix](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/blob/b17b7f5459c0b8f127ea12ee774409b282521d6a/imatrix_unsloth.gguf) | `b17b7f5459c0b8f127ea12ee774409b282521d6a` | `35f9b2015be270d0deea2a777394d94fcb0bb91f7da32e8745def1c63d0153a8` |
+
+### Hy4 Flash candidate profiles
+
+The [Hy4 Flash recipe](../recipes/hy4-flash.json) uses a Q3_K_M base with
+a Q4_0 lazy Engram lookup on one node and a Q4_K_M base with a pooled Q8_0
+lookup on two nodes. Both target a single 32K slot with Q8_0 cache. The
+[search specification](../searches/hy4-flash.json) uses the publisher-linked
+Q4_K_M conversion for calibration and scoring during candidate selection.
+The locked Tencent checkpoint is the input for local weight conversion.
+Distribution requires review under the Tencent Hy License. [Tencent model card](https://huggingface.co/tencent/Hy4-flash)
+
+| Published control | Weights, GiB | Engram lookup, GiB | Screening target |
+| --- | ---: | ---: | --- |
+| Nace IQ3_XXS | 81.77 | 33.19 | One node, resident |
+| Nace Q3_K_M | 100.11 | 33.19 | One node, lazy |
+| AngelSlim Q4_K_M | 156.79 | 59.01 | Two nodes, pooled |
+
+The pinned GGUF headers have 30 sliding-window layers and 12 indexed
+layers in the trunk. At 32K with one slot and microbatch 256, the K-only
+key and indexer buffers account for 345 MiB with Q8_0 or 182.62 MiB with
+Q4_0. The embedded draft layer in the AngelSlim conversion is excluded
+from this calculation. Confirm cache allocation, Engram residency, and
+the absence of paging on the native backend before using these layouts
+for qualification. [Nace GGUFs](https://huggingface.co/nace-ai/Hy4-flash-GGUF/tree/4ae9e2a4510f5a0d102f658569924a104a2b4b5c) [AngelSlim GGUFs](https://huggingface.co/AngelSlim/Hy4-flash-GGUF/tree/c50d4dd30be42f2b91138e5731de0e2f32ad56b2)

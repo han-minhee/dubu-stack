@@ -39,9 +39,18 @@ class ThermalGovernorTest(unittest.TestCase):
                 temp.write_text("79000")
                 self.assertFalse(governor.sample()["paused"])
                 self.assertEqual(mode.read_text(), "low")
+                temp.write_text("76000")
+                power.write_text("67000000")
+                for _ in range(3):
+                    self.assertFalse(governor.sample()["paused"])
+                self.assertTrue(governor.sample()["paused"])
+                power.write_text("59000000")
+                self.assertTrue(governor.sample()["paused"])
+                power.write_text("58000000")
+                self.assertFalse(governor.sample()["paused"])
             self.assertEqual(mode.read_text(), "auto")
             self.assertEqual(cpu, [True, False, True, False])
-            self.assertEqual(pauses, [True, False])
+            self.assertEqual(pauses, [True, False, True, False])
 
     def test_hardware_cap_is_restored_on_error(self):
         with tempfile.TemporaryDirectory() as directory:

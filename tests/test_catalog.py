@@ -35,6 +35,18 @@ def candidate():
 
 
 class CatalogTest(unittest.TestCase):
+    def test_hy4_engram_token_map_is_not_loaded_by_the_header_reader(self):
+        key = b"hy_v4_flash.engram.token_map"
+        base = tensor_file(architecture="hy_v4_flash")
+        metadata = struct.pack("<Q", len(key)) + key + struct.pack("<IIQ", 9, 4, 33_000) + bytes(33_000 * 4)
+        # Add a field before the tensor table and preserve the tensor payload.
+        field_count = struct.unpack_from("<Q", base, 16)[0]
+        tensor_table = base.index(struct.pack("<Q", len("weight")) + b"weight")
+        header = base[:16] + struct.pack("<Q", field_count + 1) + base[24:tensor_table] + metadata + base[tensor_table:]
+        data = header[:len(header) - 34].ljust(aligned(len(header) - 34, 32), b"\0") + base[-34:]
+        parsed = GGUF(io.BytesIO(data), len(data))
+        self.assertIsNone(parsed.fields["hy_v4_flash.engram.token_map"])
+
     def test_manifest_binds_generation_tuning_to_valid_placement(self):
         manifest = json.loads(Path("configs/2-node.json").read_text())
         profile = manifest["models"][0]

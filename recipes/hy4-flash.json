@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "model": "hy4-flash",
+  "baseline": "publisher-reference",
+  "redistribution": "review-required",
+  "reference_gib": 425,
+  "split_max_size": "40G",
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8_0",
+  "reasoning": "off",
+  "variants": {
+    "1": {
+      "quant": "Q3_K_M",
+      "output_gib": 110,
+      "rules": "hy4-flash-1node.types",
+      "lazy_table": true,
+      "native_dry_run": true,
+      "calibration": "pooled"
+    },
+    "2": {
+      "quant": "Q4_K_M",
+      "output_gib": 170,
+      "rules": "hy4-flash-2node.types",
+      "native_dry_run": true,
+      "calibration": "pooled"
+    }
+  }
+}
