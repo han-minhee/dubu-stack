@@ -51,6 +51,21 @@ tok/s. The 1,400-second reservation expired during the third long
 request, and the node recorded 37 swap-ins. These timings describe the
 partial, power-governed run.
 
+The Qwen3.8 27B Q5_K_M candidate (`5b61e13d`, 19.64 GB) completed
+all 12 timing requests with 66 layers on ROCm. Each row reports the median
+of three uncached requests in the same 32K, single-slot Q8_0 profile.
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | First visible token, s |
+| ---: | ---: | ---: | ---: |
+| 512 | 93.84 | 3.60 | 5.46 |
+| 2,048 | 118.22 | 3.65 | 17.33 |
+| 8,192 | 122.46 | 3.49 | 66.90 |
+| 30,720 | 105.40 | 3.84 | 291.46 |
+
+The reservation expired during the canary step. The host recorded 39
+swap-ins from timing start through cleanup. This run supplies observed
+serving timings and leaves the Q5_K_M profile unqualified.
+
 ## K and IQ format comparison
 
 On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the
