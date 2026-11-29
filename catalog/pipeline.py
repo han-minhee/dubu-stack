@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 from gguf import (  # noqa: E402
-    BLOCKS, GGUF, GIB, LAZY_ARCHITECTURES, LAZY_TABLE, MODEL_ID,
+    BLOCKS, GGUF, GIB, KV_CACHE_TYPES, LAZY_ARCHITECTURES, LAZY_TABLE, MODEL_ID, SUB_Q3_TYPES,
     aligned, digest_file, generation_split_gib, inspect_model, kv_bytes, require, resident_model_bytes, row_size, validate,
 )
 from generate_calibration import records  # noqa: E402
@@ -153,9 +153,13 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
     recipes = [recipe for recipe in RECIPES if recipe_name in (None, recipe.name)]
     require(recipes, "unknown quantization recipe")
     fields, tensors, input_bytes = inventory(first)
+    arch = fields["general.architecture"]
+    if arch == "minimax-m3":
+        require(target_gib is None, "MiniMax size planning requires a Q3-or-higher recipe")
+        recipes = [recipe for recipe in recipes if recipe.base_type not in SUB_Q3_TYPES]
+        require(recipes, "MiniMax weights must use Q3 or higher")
     if conversion_lock is not None:
         validate_reference_geometry(model_id, conversion_lock, fields, tensors)
-    arch = fields["general.architecture"]
     require(not lazy or arch in LAZY_ARCHITECTURES and LAZY_TABLE in tensors,
             "lazy lookup requires a supported architecture and a lookup tensor")
     maximum = fields.get(f"{arch}.context_length")
@@ -287,7 +291,7 @@ def main():
     parser.add_argument("--node-gib-list", help="head-first measured GTT GiB for a single selected tier")
     parser.add_argument("--context", type=int)
     parser.add_argument("--slots", type=int, default=4)
-    parser.add_argument("--cache", choices=("q8_0", "f16"), default="q8_0")
+    parser.add_argument("--cache", choices=KV_CACHE_TYPES, default="q8_0")
     parser.add_argument("--kv-layout", type=Path, help="backend-verified KV layout or profile at the requested settings")
     parser.add_argument("--corpus", type=Path)
     parser.add_argument("--conversion-receipt", type=Path, help="bind the reference shards to a locked publisher conversion")

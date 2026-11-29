@@ -247,6 +247,18 @@ requires zero post-warmup storage reads, 15 and 10 median decode tok/s, and
 p95 first-visible-token latency within 5 and 180 seconds at 512 and 30,720
 tokens respectively. MiniMax uses pooled profiles.
 
+### MiniMax two-node control
+
+The [UD-IQ3_S profile](../configs/profiles/minimax-m3-1-flash-ud-iq3-s.json)
+pins 175,450,454,084 weight bytes across five shards. All five headers
+meet the Q3 floor. The profile uses one 32,768-token slot and Q4_0 for K
+and V. The model's main and indexer caches total 1.31 GiB at Q4_0 and
+2.47 GiB at Q8_0. With 112 GiB visible per GPU, 20 GiB of runtime reserves,
+and 2 GiB reserved for the head embedding model, the aggregate budget
+leaves about 37 GiB after weights and Q4_0 KV. Physical admission still
+depends on layer placement, host memory, and compute buffers.
+The historical Maya-XS IQ1_S timing is outside the Q3 campaign.
+
 ### Large-model build inputs
 
 The one-node Flash Next recipe uses IQ3_XXS for the routed gate and up

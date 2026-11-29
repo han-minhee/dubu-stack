@@ -3,80 +3,82 @@
   "model": "minimax-m3-1-flash",
   "references": [
     {
-      "id": "unsloth-ud-iq3_xxs",
+      "id": "unsloth-ud-q3_k_xl",
       "kind": "unsloth",
       "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
       "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
       "files": [
         {
-          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00001-of-00005.gguf",
+          "path": "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00001-of-00005.gguf",
           "bytes": 8243332,
-          "sha256": "4e88a947374fe02ed9e8d02105b690205733e051bd5eeda195c79673d75354d3"
+          "sha256": "e57b63c9ee901a1f4ed4a0b552da99361249142f9522806e5f7539193a525d92"
         },
         {
-          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00002-of-00005.gguf",
-          "bytes": 49851247168,
-          "sha256": "ee294a2d4398f9923de426764d698deccfd76b4aa2f4716b1c3765b36fa0c841"
+          "path": "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00002-of-00005.gguf",
+          "bytes": 49990172448,
+          "sha256": "335ff380d2b424e6306535c665ad81ad6dd4fda8e648ed4828c39a3495f8c185"
         },
         {
-          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00003-of-00005.gguf",
-          "bytes": 49493191616,
-          "sha256": "1b29c40274da83eb8ed1dc5ab55a8aee457c4af888432f95d753a3173f855ebe"
+          "path": "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00003-of-00005.gguf",
+          "bytes": 49998407168,
+          "sha256": "d0c1d0f037ff6125fd6d23eef2711616b8e3de66a431c06c0b2e94cad058bf34"
         },
         {
-          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00004-of-00005.gguf",
-          "bytes": 49256955744,
-          "sha256": "c3c6ec137039acd4003b7b93b24886fad2a9457dc8b104b2b6f0bbafaab9e39e"
+          "path": "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00004-of-00005.gguf",
+          "bytes": 49888108768,
+          "sha256": "5d95351a2d858ff6dfeee4c4bbe10b029060ce69b8719474837a34ef7a0e97e2"
         },
         {
-          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00005-of-00005.gguf",
-          "bytes": 11439330272,
-          "sha256": "45828fef751eca33f82307ce72c749a2251503b7466ea16144274ba6fd7f0638"
+          "path": "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00005-of-00005.gguf",
+          "bytes": 44066415072,
+          "sha256": "a9efe4231eaca97d87c5882cfe8e8685864be5f91613c066e730588bece3fb5b"
         }
       ]
     },
     {
-      "id": "unsloth-ud-iq2_xxs",
+      "id": "unsloth-ud-iq3_s",
       "kind": "unsloth",
       "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
       "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
       "files": [
         {
-          "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf",
+          "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00001-of-00005.gguf",
           "bytes": 8243332,
-          "sha256": "1a8b46c0e135e72dfc38771f2391fee00e6b5450c968ad7c4798950be9f7e65a"
+          "sha256": "42bafae90287a6c2647eb161d9d4d1805ebf02fb66cf4a5af8293168375368f7"
         },
         {
-          "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00002-of-00004.gguf",
-          "bytes": 49926404000,
-          "sha256": "c6d04777476984e6b616f3a62c21f63e350ff7883dbbb9630fc04e847e4f04d7"
+          "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00002-of-00005.gguf",
+          "bytes": 49433893696,
+          "sha256": "0964fde2a28a12ff12a147dbb67446a65d69c9d39ec23cfe816e848ac0625284"
         },
         {
-          "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00003-of-00004.gguf",
-          "bytes": 49118488576,
-          "sha256": "422869dd95af1dca6a91dc2a8d0f11da4e9b12a879cd3922dea241bf8c10b097"
+          "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00003-of-00005.gguf",
+          "bytes": 49769955008,
+          "sha256": "19787167d08f1aa94768b8a325fc50e5974a26f369b22c9149fbf344de9d3138"
         },
         {
-          "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00004-of-00004.gguf",
-          "bytes": 35894753536,
-          "sha256": "bdb64203901f69cb706867e1b8f299169bb95cda0db7970876e9fe7d76f8275a"
+          "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00004-of-00005.gguf",
+          "bytes": 49769955008,
+          "sha256": "02fb45e443e9ffbc273bdec1bf22abd0c469c710463a335558536e4e3b7c19ff"
+        },
+        {
+          "path": "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00005-of-00005.gguf",
+          "bytes": 26468407040,
+          "sha256": "48ea9501ceb00f1594dd12ce0ac4524c6ff5cee796d63411955f5053817fc998"
         }
       ]
     }
   ],
-  "scoring_reference": "unsloth-ud-iq3_xxs",
+  "scoring_reference": "unsloth-ud-iq3_s",
   "allow_requantize": true,
   "size_grid_gib": [
-    105,
-    125,
-    145,
-    165,
+    149,
+    159,
+    164,
+    175,
     185
   ],
   "type_palette": [
-    "iq1_s",
-    "iq2_xxs",
-    "iq2_xs",
     "iq3_xxs",
     "iq3_s",
     "q3_k",

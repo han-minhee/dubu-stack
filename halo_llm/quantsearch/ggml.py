@@ -3,9 +3,9 @@
 from ..common import IN_WHEEL, require
 
 if IN_WHEEL:
-    from .._assets.catalog.gguf import BLOCKS
+    from .._assets.catalog.gguf import BLOCKS, SUB_Q3_TYPES
 else:
-    from catalog.gguf import BLOCKS
+    from catalog.gguf import BLOCKS, SUB_Q3_TYPES
 
 # Names as llama-quantize accepts them in --tensor-type rules.
 TYPES = {
@@ -16,6 +16,7 @@ TYPES = {
 }
 # NVFP4 is readable, but llama-quantize cannot generate its required weight scales.
 NAMES = {**{kind: name for name, kind in TYPES.items()}, 40: "nvfp4"}
+SUB_Q3 = {name for name, kind in TYPES.items() if kind in SUB_Q3_TYPES}
 # Types whose low-bit quantization is unusable without an importance matrix.
 NEEDS_IMATRIX = {"iq2_xxs", "iq2_xs", "iq2_s", "iq1_s", "iq1_m", "iq3_xxs"}
 # Fast single-token and few-row kernels on gfx1151 (llama.cpp-halo mmvq/mmq-few).

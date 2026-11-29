@@ -41,7 +41,9 @@ to that GGUF and ranks candidates against separate locked controls. Import a
 verified imatrix with `--imatrix CALIBRATION=PATH`, or set
 `calibrate_on_scoring_reference` in a copy of the spec for identical tensor
 names and shapes. MiniMax explicitly allows requantization of its publisher-packed
-weights. [Flash Next control](https://huggingface.co/ggml-org/Qwen3.8-Flash-Next-GGUF) · [MiniMax controls](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF)
+weights. The MiniMax search uses UD-IQ3_S for scoring and UD-Q3_K_XL
+as its comparison, with a Q3 floor for every weight tensor.
+[Flash Next control](https://huggingface.co/ggml-org/Qwen3.8-Flash-Next-GGUF) · [MiniMax controls](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF)
 
 ## Search specs
 

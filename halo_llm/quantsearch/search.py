@@ -166,6 +166,10 @@ def init(args):
             observed = identity(path.resolve(strict=True))
             require(observed == {key: entry[key] for key in ("bytes", "sha256")},
                     f"{item['id']}: {entry['path']} differs from its size or SHA-256 lock")
+        if spec["model"] == "minimax-m3-1-flash":
+            _, weights = taxonomy.read_inventory(files[0])
+            require(all(kind not in ggml.SUB_Q3_TYPES for _, kind in weights.values()),
+                    f"{item['id']}: MiniMax weights must use Q3 or higher")
         refs[item["id"]] = {"path": str(files[0]), "kind": item["kind"], "bytes": sum(e["bytes"] for e in item["files"])}
     scoring_reference = spec.get("scoring_reference")
     scoring = refs.pop(scoring_reference) if scoring_reference is not None else None
