@@ -672,7 +672,8 @@ def enqueue_refinement(store, queue, state, groups):
 def top_per_budget(queue, state, fidelity="screen"):
     """Keep the quality, throughput and per-corpus leaders within each size budget."""
     candidates, _ = points(queue, state, fidelity)
-    chosen = {p.id for p in pareto.front(candidates)[:FRONT_SIZE * 2]}
+    size_objective = state["spec"]["win"].get("size_slack_pct", 0.0) is not None
+    chosen = {p.id for p in pareto.front(candidates, size_objective=size_objective)[:FRONT_SIZE * 2]}
     for budget in size_budgets(state):
         fitting = [p for p in candidates if p.bytes <= budget]
         chosen.update(point.id for point in objective_leaders(fitting))
