@@ -37,6 +37,13 @@ The Inkling mixed artifact completed its 12 native timing requests with
 decode tok/s, including pauses. The log verified 49 layers on ROCm.
 Five swap-ins and failed serving canaries kept the profile unqualified.
 
+The later screen of the same Inkling weights (`019157a5`) also completed
+all 12 timings with 49 layers on ROCm. At 30,720 prompt tokens the median
+was 182.44 prefill tok/s, 18.43 decode tok/s, and 168.40 s to the first
+visible token. It recorded 11 swap-ins and failed all three canaries with
+reasoning disabled. A separate held-out comparison scored these weights
+103/164 on HumanEval against 114/164 for the published UD-Q4_K_M control.
+
 An idle lease verified that the driver accepted `low` DPM and restored
 `auto` at exit. This GPU exposes PPT telemetry. The 65 W setting is a
 feedback target on this host.
