@@ -73,6 +73,33 @@ The reservation expired during the canary step. The host recorded 39
 swap-ins from timing start through cleanup. This run supplies observed
 serving timings and leaves the Q5_K_M profile unqualified.
 
+## Matched 32K Gemma quantization screen
+
+A second Strix Halo node ran Unsloth's Q4_K_M and both Halo builds using
+llama.cpp-halo `b425fb9ac`, Flash Attention, 256-token microbatches, and
+one 32,768-token slot with Q8_0 KV. All 61 layers offloaded to ROCm on
+every arm. Each entry gives the median of two uncached requests per
+prompt length. Each request generated 64 tokens.
+
+| Artifact | Size, GB | Prefill tok/s at 512 | Decode tok/s at 512 | First token at 512, s | Prefill tok/s at 30,720 | Decode tok/s at 30,720 | First token at 30,720, s | Host swap-ins during timings |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unsloth Q4_K_M (`38bd64c8`) | 18.32 | 133.16 | 3.57 | 4.52 | 77.59 | 2.69 | 395.94 | 59 |
+| Halo Q4_K_M (`48e5ac96`) | 18.32 | 113.23 | 3.66 | 5.13 | 77.50 | 2.70 | 396.42 | 61 |
+| Halo IQ4_NL (`dd6b43a9`) | 17.65 | 180.33 | 3.64 | 3.74 | 75.71 | 2.88 | 405.79 | 33 |
+
+IQ4_NL reduced the artifact size by 3.7%. At 30,720 tokens it decoded
+7.1% faster and took 2.5% longer to emit the first visible token. The
+512-token prefill rates varied substantially between repeats. All three
+arms passed the arithmetic and retrieval canaries and produced the same
+failing JSON-canary output hash. There were no swap-outs or OOM kills.
+The swap-ins and JSON results leave these timing screens unqualified.
+
+A separate run of the same Unsloth weights reproduced that JSON output
+hash. The model wrapped the correct object in a Markdown code fence. An
+explicit request for plain JSON, API JSON-object mode, and API JSON-schema
+mode each returned the expected parseable object. This probe tested the
+published control and matched the output hash from all three arms.
+
 ## K and IQ format comparison
 
 On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the
