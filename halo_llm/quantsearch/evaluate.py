@@ -32,6 +32,11 @@ KLD_SINGLE = {
 QUANT_SIZE = re.compile(r"^llama_model_quantize_impl: quant size\s*=\s*([\d.]+) MiB\s*\(\s*([\d.]+) BPW\)", re.M)
 FULL_PLACEMENT = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
 TOOLS = ("llama-perplexity.bin", "llama-bench.bin", "llama-quantize.bin", "llama-imatrix.bin")
+BENCH_OPTIONS = {
+    "-ngl": "--n-gpu-layers", "-fa": "--flash-attn", "-dev": "--device", "-rpc": "--rpc",
+    "-sm": "--split-mode", "-ts": "--tensor-split", "-mg": "--main-gpu", "-ncmoe": "--n-cpu-moe",
+    "-ub": "--ubatch-size", "-b": "--batch-size", "-t": "--threads",
+}
 
 
 def parse_kld(text):
@@ -112,13 +117,16 @@ class Runner:
         self.gpu_args = list(gpu_args)
         self.timeout = timeout
 
-    def execute(self, command, log):
+    def execute(self, command, log, *, separate_stderr=False):
         log.parent.mkdir(parents=True, exist_ok=True)
         (log.with_suffix(".command")).write_text(" ".join(map(str, command)) + "\n", encoding="utf-8")
         result = subprocess.run(list(map(str, command)), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace",
                                 timeout=self.timeout, check=False)
         log.write_text(result.stdout, encoding="utf-8")
+        if separate_stderr:
+            log.with_suffix(".stderr.log").write_text(result.stderr, encoding="utf-8")
         require(result.returncode == 0, f"{command[0]} failed; see {log}")
         return result.stdout
 
@@ -132,14 +140,18 @@ class Runner:
             command += ["--tensor-type-file", rules]
         return self.execute([*command, reference, base], log)
 
-    def kld_base(self, reference, corpus, ctx, output, log, extra=()):
+    def kld_base(self, reference, corpus, ctx, output, log, extra=(), chunks=0):
         command = ["llama-perplexity.bin", "-m", reference, "-f", corpus, "-c", str(ctx),
-                   "--kl-divergence-base", output, *self.gpu_args, *extra]
-        return self.execute(command, log)
+                   "--kl-divergence-base", output, *self.gpu_args, *extra, "--verbose"]
+        if chunks:
+            command += ["--chunks", str(chunks)]
+        text = self.execute(command, log)
+        require_full_offload(text)
+        return text
 
     def kld(self, model, base_logits, chunks, log, extra=(), ctx=None):
         command = ["llama-perplexity.bin", "-m", model, "--kl-divergence-base", base_logits,
-                   "--kl-divergence", *self.gpu_args, *extra]
+                   "--kl-divergence", *self.gpu_args, *extra, "--verbose"]
         if ctx:
             command += ["-c", str(ctx)]
         if chunks:
@@ -149,11 +161,22 @@ class Runner:
         return parse_kld(text)
 
     def bench(self, model, speed, cache, log, extra=()):
-        command = ["llama-bench.bin", "-m", model, "-ngl", "999", "-fa", "on", "-ctk", cache, "-ctv", cache,
+        options = {"--n-gpu-layers": "999", "--flash-attn": "on"}
+        for key, value in zip(self.gpu_args, self.gpu_args[1:]):
+            if key in BENCH_OPTIONS or key in BENCH_OPTIONS.values():
+                options[BENCH_OPTIONS.get(key, key)] = value
+        args = []
+        if "--rpc" in options:
+            args += ["--rpc", options.pop("--rpc")]
+        for key, value in options.items():
+            args += [key, value]
+        command = ["llama-bench.bin", "-m", model, *args, "-ctk", cache, "-ctv", cache,
                    "-p", ",".join(map(str, speed["prompts"])), "-n", str(speed["tokens"]),
                    "-d", ",".join(map(str, speed["depths"])), "-r", str(speed["repetitions"]),
-                   "-o", "jsonl", *extra]
-        return parse_bench(self.execute(command, log))
+                   "-o", "jsonl", "-v", *extra]
+        output = self.execute(command, log, separate_stderr=True)
+        require_full_offload(log.with_suffix(".stderr.log").read_text(encoding="utf-8"))
+        return parse_bench(output)
 
 
 def model_bytes(first):
@@ -161,21 +184,26 @@ def model_bytes(first):
     return sum(path.stat().st_size for path in shards(first))
 
 
+def cache_options(cache):
+    return ("-ctk", cache, "-ctv", cache) if cache else ()
+
+
 def evaluate(runner, model, bases, *, chunks, speed, cache, directory, with_speed=True, label=None,
-             ctx=None, long=None):
+             ctx=None, long=None, quality_cache=None):
     """Write and return a receipt for one GGUF at one fidelity.
 
     ``long`` optionally adds a long-context pass: ``{"bases": {corpus: path}, "ctx": n, "chunks": n}``.
     """
     directory.mkdir(parents=True, exist_ok=True)
+    cache_args = cache_options(quality_cache)
     corpora = {}
     for corpus, base in sorted(bases.items()):
-        corpora[corpus] = runner.kld(model, base, chunks, directory / f"kld-{corpus}.log", ctx=ctx)
+        corpora[corpus] = runner.kld(model, base, chunks, directory / f"kld-{corpus}.log", extra=cache_args, ctx=ctx)
     receipt = {"schema": 1, "label": label, "model": str(model), "bytes": model_bytes(model),
                "chunks": chunks, "corpora": corpora, "quality": combine(corpora)}
     if long:
         results = {corpus: runner.kld(model, base, long["chunks"], directory / f"kld-long-{corpus}.log",
-                                      ctx=long["ctx"]) for corpus, base in sorted(long["bases"].items())}
+                                      extra=cache_args, ctx=long["ctx"]) for corpus, base in sorted(long["bases"].items())}
         receipt["long"] = {"ctx": long["ctx"], "chunks": long["chunks"], "corpora": results,
                            "quality": combine(results)}
     if with_speed:

@@ -6,11 +6,12 @@ coordinator returns trials with expired leases to ``pending``. Every state is
 a file, so a restarted coordinator or worker resumes from the volume.
 """
 
-import json
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import socket
 import time
+import uuid
 
 from ..common import object_digest, read_json, require, save_json
 
@@ -41,24 +42,52 @@ class Queue:
     def trial_dir(self, tid):
         return self.root / "trials" / tid
 
+    @contextmanager
+    def lock(self):
+        with (self.root / "queue" / ".lock").open("a+b") as stream:
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX)
+            yield
+
+    def lease(self, tid):
+        return self.path("claimed", tid).with_suffix(".lease")
+
     def add(self, kind, phase, payload, *, requires=(), nodes=1, priority=None, meta=None, needs="gpu"):
         """Enqueue once; an identical payload maps to the same trial, whatever its phase or meta."""
         require(phase in PHASES, f"unknown phase {phase}")
         require(needs in CAPABILITIES, f"unknown capability {needs}")
         tid = trial_id(kind, payload)
-        if self.state_of(tid) is None:
-            save_json(self.path("pending", tid), {
-                "id": tid, "kind": kind, "phase": phase, "payload": payload, "requires": list(requires),
-                "nodes": nodes, "priority": PHASES.index(phase) if priority is None else priority,
-                "meta": meta or {}, "needs": needs, "created": time.time()})
+        with self.lock():
+            if self.state_of(tid) is None:
+                save_json(self.path("pending", tid), {
+                    "id": tid, "kind": kind, "phase": phase, "payload": payload, "requires": list(requires),
+                    "nodes": nodes, "priority": PHASES.index(phase) if priority is None else priority,
+                    "meta": meta or {}, "needs": needs, "created": time.time()})
         return tid
 
     def get(self, tid):
-        state = self.state_of(tid)
-        return None if state is None else read_json(self.path(state, tid))
+        with self.lock():
+            state = self.state_of(tid)
+            if state is None:
+                return None
+            trial = read_json(self.path(state, tid))
+            if state == "claimed" and self.lease(tid).is_file():
+                trial["claim_token"] = read_json(self.lease(tid)).get("token")
+            return trial
 
     def list(self, state):
-        return [read_json(path) for path in sorted((self.root / "queue" / state).glob("*.json"))]
+        trials = []
+        for path in sorted((self.root / "queue" / state).glob("*.json")):
+            try:
+                trials.append(read_json(path))
+            except FileNotFoundError:
+                continue  # a worker moved the state entry after it was enumerated
+        return trials
 
     def receipt(self, tid):
         path = self.trial_dir(tid) / "receipt.json"
@@ -77,51 +106,70 @@ class Queue:
             if trial.get("needs", "gpu") not in capabilities:
                 continue
             # CPU-only work (quantization) is never pooled across nodes.
-            if (trial["nodes"] != nodes and trial.get("needs", "gpu") == "gpu") or not self.ready(trial):
+            if trial["nodes"] != nodes and trial.get("needs", "gpu") == "gpu":
                 continue
-            try:
-                os.rename(self.path("pending", trial["id"]), self.path("claimed", trial["id"]))
-            except (FileNotFoundError, FileExistsError, PermissionError):
-                continue  # another worker won the race
-            self.touch(trial["id"], owner)
-            return trial
+            tid = trial["id"]
+            with self.lock():
+                pending = self.path("pending", tid)
+                if not pending.is_file() or not self.ready(trial):
+                    continue
+                token = uuid.uuid4().hex
+                # Write the lease first so a newly claimed, old pending entry cannot immediately expire.
+                save_json(self.lease(tid), {"owner": owner, "time": time.time(), "token": token})
+                os.rename(pending, self.path("claimed", tid))
+                return {**trial, "claim_token": token}
         return None
 
-    def touch(self, tid, owner):
-        lease = self.root / "queue" / "claimed" / f"{tid}.lease"
-        lease.write_text(json.dumps({"owner": owner, "time": time.time()}), encoding="utf-8")
+    def owns_claim(self, tid, token):
+        lease = self.lease(tid)
+        return self.path("claimed", tid).is_file() and lease.is_file() and read_json(lease).get("token") == token
+
+    def touch(self, tid, owner, token):
+        with self.lock():
+            if self.owns_claim(tid, token):
+                save_json(self.lease(tid), {"owner": owner, "time": time.time(), "token": token})
 
     def finish(self, trial, receipt):
-        directory = self.trial_dir(trial["id"])
-        directory.mkdir(parents=True, exist_ok=True)
-        save_json(directory / "receipt.json", receipt)
-        os.rename(self.path("claimed", trial["id"]), self.path("done", trial["id"]))
-        (self.root / "queue" / "claimed" / f"{trial['id']}.lease").unlink(missing_ok=True)
+        return self.complete(trial, "done", receipt)
 
     def fail(self, trial, error):
-        directory = self.trial_dir(trial["id"])
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "error.txt").write_text(str(error) + "\n", encoding="utf-8")
-        os.rename(self.path("claimed", trial["id"]), self.path("failed", trial["id"]))
-        (self.root / "queue" / "claimed" / f"{trial['id']}.lease").unlink(missing_ok=True)
+        return self.complete(trial, "failed", error)
+
+    def complete(self, trial, state, result):
+        tid = trial["id"]
+        with self.lock():
+            if not self.owns_claim(tid, trial.get("claim_token")):
+                return False
+            directory = self.trial_dir(tid)
+            directory.mkdir(parents=True, exist_ok=True)
+            if state == "done":
+                save_json(directory / "receipt.json", result)
+                (directory / "error.txt").unlink(missing_ok=True)
+            else:
+                (directory / "error.txt").write_text(str(result) + "\n", encoding="utf-8")
+            os.rename(self.path("claimed", tid), self.path(state, tid))
+            self.lease(tid).unlink(missing_ok=True)
+            return True
 
     def requeue_expired(self, now=None, lease_seconds=LEASE_SECONDS):
         now = time.time() if now is None else now
         moved = []
-        for path in (self.root / "queue" / "claimed").glob("*.json"):
-            lease = path.with_suffix(".lease")
-            stamp = json.loads(lease.read_text(encoding="utf-8"))["time"] if lease.is_file() else path.stat().st_mtime
-            if now - stamp > lease_seconds:
-                os.rename(path, self.path("pending", path.stem))
-                lease.unlink(missing_ok=True)
-                moved.append(path.stem)
+        with self.lock():
+            for path in (self.root / "queue" / "claimed").glob("*.json"):
+                lease = path.with_suffix(".lease")
+                stamp = read_json(lease)["time"] if lease.is_file() else path.stat().st_mtime
+                if now - stamp > lease_seconds:
+                    os.rename(path, self.path("pending", path.stem))
+                    lease.unlink(missing_ok=True)
+                    moved.append(path.stem)
         return moved
 
     def retry_failed(self):
         moved = []
-        for path in (self.root / "queue" / "failed").glob("*.json"):
-            os.rename(path, self.path("pending", path.stem))
-            moved.append(path.stem)
+        with self.lock():
+            for path in (self.root / "queue" / "failed").glob("*.json"):
+                os.rename(path, self.path("pending", path.stem))
+                moved.append(path.stem)
         return moved
 
     def phase_done(self, phase):
