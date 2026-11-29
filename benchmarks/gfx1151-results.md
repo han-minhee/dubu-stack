@@ -1,5 +1,20 @@
 # Strix Halo ablation results
 
+## Roofline and profiling rerun
+
+The Radeon 8060S reached 242.60 GB/s on the 512 MiB streaming workload,
+94.8% of the nominal 256 GB/s memory link. The register-resident WMMA
+microbenchmarks reached 53.43 TFLOP/s FP16, 48.91 TFLOP/s BF16, and 50.30
+TOP/s UINT8. These rates establish ceilings for the corresponding kernels.
+
+The pinned ROCprofiler 10.1 container needed a writable working directory
+and `HOME`, plus the native benchmark library directory in
+`LD_LIBRARY_PATH`. With those settings, the 16-token Qwen3.8 27B Q5_K_M
+decode trace completed with HIP graphs off. MMVQ accounted for 95.09% of
+1,412.47 ms of summed GPU kernel time. Gated DeltaNet accounted for 1.44%
+and activation quantization for 0.72%. The trace prioritizes MMVQ for this
+decode workload.
+
 ## K and IQ format comparison
 
 On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the

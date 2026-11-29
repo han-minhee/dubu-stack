@@ -260,6 +260,13 @@ if [[ $type == Q3_K_M && -n ${HALO_QUANT_RULES_FILE:-} ]]; then
     fi
 fi
 
+if [[ $type == IQ4_NL && -n ${rules:-} && ${rules##*/} == qwen3-8-flash-next-1node.types ]]; then
+    "$quantize" --dry-run --imatrix calibration.imatrix "${quant_flags[@]}" "$input" "$type" "${quant_threads[@]}" \
+        > calibration-native-sizing.log 2>&1
+    python3 "${script%/*}/../catalog/reference_receipt.py" --check-flash-quantization calibration-native-sizing.log \
+        --disk-gib "$budget"
+fi
+
 mkdir -p .quantize
 outputs=()
 if (( shard_count > 1 )); then

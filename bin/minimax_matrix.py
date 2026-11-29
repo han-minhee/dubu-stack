@@ -33,6 +33,7 @@ TRANSPORTS = ("tcp", "direct_one", "bond")
 CACHES = ("q4_0", "q8_0")
 PHASES = {"screen": {"prompts": [512, 2048, 8192, 30720], "repeats": 3},
           "confirm": {"prompts": [512, 30720], "repeats": 20}}
+CONFIRM_BLOCKS = range(1, 11)
 SETTINGS = {"context": CONTEXT, "slots": 1, "batch": 2048, "microbatch": 256,
             "tensor_split": "31,30", "decode_tokens": 64}
 KV_BYTES = {"q4_0": 1401421824, "q8_0": 2647130112}
@@ -91,6 +92,7 @@ def plan(local=None):
         if transport != "tcp":
             pairs.append({"axis": "transport", "baseline": f"{label}-{cache}-tcp", "candidate": candidate})
     return {"schema": 1, "model": MODEL, "settings": SETTINGS, "phases": PHASES,
+            "confirmation_blocks": {"count": len(CONFIRM_BLOCKS), "repeats": 2},
             "canaries": list(CANARY_PROMPTS), "cells": cells, "quality_pairs": pairs}
 
 
@@ -180,14 +182,30 @@ def canaries(request, timeout):
     return result
 
 
-def measure(cell_id, cell, phase, request, output, image, source, timeout):
+def phase_coverage(phase, block=None):
+    if block is None:
+        return PHASES[phase]
+    check(phase == "confirm" and type(block) is int and block in CONFIRM_BLOCKS, "invalid confirmation block")
+    prompts = PHASES["confirm"]["prompts"]
+    return {"prompts": prompts if block % 2 else list(reversed(prompts)), "repeats": 2}
+
+
+def phase_name(phase, block=None):
+    return phase if block is None else f"{phase}-{block:02}"
+
+
+def measure(cell_id, cell, phase, request, output, image, source, timeout, *, block=None, session_id=None):
     check(re.fullmatch(r"sha256:[a-f0-9]{64}", image) and re.fullmatch(r"[a-f0-9]{40}", source),
           "supply immutable image and source pins")
     profile = cell["manifest"]["models"][0]
-    coverage = PHASES[phase]
+    coverage = phase_coverage(phase, block)
     receipt = {"schema": 1, "cell": cell_id, "deployment_sha256": digest(cell), "phase": phase,
                "image_digest": image, "source_commit": source,
                "status": "running", "samples": [], "canaries": {}}
+    if block is not None:
+        check(isinstance(session_id, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{8,200}", session_id),
+              "confirmation blocks require a native process identity")
+        receipt.update(block=block, session_id=session_id)
     persist(output, receipt, new=True)
     try:
         with request("/props") as response:
@@ -240,6 +258,35 @@ def physical(receipt, cell, index, directory):
     return placement
 
 
+def read_window(path, cell_id, cell, phase, block, identities, prompt_hashes):
+    receipt = read(path)
+    check(receipt["schema"] == 1 and receipt["cell"] == cell_id and receipt["phase"] == phase and
+          receipt.get("block") == block and receipt["deployment_sha256"] == digest(cell),
+          "receipt does not match the matrix cell")
+    check(receipt["status"] == "completed", "run is incomplete")
+    pins = (receipt["image_digest"], receipt["source_commit"])
+    check(re.fullmatch(r"sha256:[a-f0-9]{64}", pins[0]) and re.fullmatch(r"[a-f0-9]{40}", pins[1]) and
+          (identities is None or identities == pins), "backend or image differs across comparison cells")
+    coverage = phase_coverage(phase, block)
+    expected = [length for length in coverage["prompts"] for _ in range(coverage["repeats"])]
+    samples = receipt["samples"]
+    check([s["prompt_tokens"] for s in samples] == expected, "sample coverage differs from the matrix")
+    for sample in samples:
+        length = sample["prompt_tokens"]
+        token_hash = sample["prompt_sha256"]
+        check(re.fullmatch(r"[a-f0-9]{64}", token_hash) and prompt_hashes.setdefault(length, token_hash) == token_hash,
+              "token IDs differ across comparison cells")
+        check(all(math.isfinite(sample[k]) and sample[k] > 0
+                  for k in ("ttft_seconds", "prefill_tps", "decode_tps")), "invalid timing sample")
+    proof = path.with_suffix(".physical.json")
+    placement = None
+    if proof.is_file():
+        placement = physical(receipt, cell, read(proof), path.parent)
+        check(set(receipt["canaries"]) == set(CANARY_PROMPTS) and
+              all(v["passed"] is True for v in receipt["canaries"].values()), "serving canaries failed")
+    return receipt, pins, placement
+
+
 def report(protocol, directory):
     rows = {}
     prompt_hashes = {}
@@ -248,27 +295,33 @@ def report(protocol, directory):
         for phase, coverage in PHASES.items():
             name = f"{cell_id}.{phase}"
             path = directory / f"{name}.json"
-            if not path.is_file():
+            windows = ([(directory / f"{cell_id}.{phase_name(phase, b)}.json", b) for b in CONFIRM_BLOCKS]
+                       if phase == "confirm" else [])
+            found = [(p, b) for p, b in windows if p.is_file()]
+            if not path.is_file() and not found:
                 rows[name] = {"status": "missing"}
                 continue
             try:
-                receipt = read(path)
-                check(receipt["schema"] == 1 and receipt["cell"] == cell_id and receipt["phase"] == phase and
-                      receipt["deployment_sha256"] == digest(cell), "receipt does not match the matrix cell")
-                check(receipt["status"] == "completed", "run is incomplete")
-                pins = (receipt["image_digest"], receipt["source_commit"])
-                check(re.fullmatch(r"sha256:[a-f0-9]{64}", pins[0]) and re.fullmatch(r"[a-f0-9]{40}", pins[1]) and
-                      (identities is None or identities == pins), "backend or image differs across comparison cells")
-                samples = receipt["samples"]
-                expected = [p for p in coverage["prompts"] for _ in range(coverage["repeats"])]
-                check([s["prompt_tokens"] for s in samples] == expected, "sample coverage differs from the matrix")
+                check(not found or not path.exists(), "legacy and block confirmation receipts overlap")
+                samples, placements, canary_results = [], [], []
+                sessions = set()
                 observed_hashes = prompt_hashes.copy()
-                for sample in samples:
-                    length = sample["prompt_tokens"]
-                    same = observed_hashes.setdefault(length, sample["prompt_sha256"])
-                    check(same == sample["prompt_sha256"], "token IDs differ across comparison cells")
-                    check(all(math.isfinite(sample[k]) and sample[k] > 0
-                              for k in ("ttft_seconds", "prefill_tps", "decode_tps")), "invalid timing sample")
+                pins = identities
+                for window, block in found or [(path, None)]:
+                    receipt, pins, placement = read_window(window, cell_id, cell, phase, block, pins, observed_hashes)
+                    if block is not None:
+                        session = receipt["session_id"]
+                        check(re.fullmatch(r"[a-zA-Z0-9_.:-]{8,200}", session) and session not in sessions,
+                              "confirmation blocks reuse a native process")
+                        sessions.add(session)
+                    samples.extend(receipt["samples"])
+                    placements.append(placement)
+                    canary_results.append(receipt["canaries"])
+                identities = pins
+                prompt_hashes = observed_hashes
+                if found and len(found) != len(windows):
+                    rows[name] = {"status": "partial", "blocks": [block for _, block in found]}
+                    continue
                 timings = {}
                 for length in coverage["prompts"]:
                     matched = [s for s in samples if s["prompt_tokens"] == length]
@@ -276,15 +329,13 @@ def report(protocol, directory):
                                              for metric in ("ttft_seconds", "prefill_tps", "decode_tps")}
                     latency = sorted(s["ttft_seconds"] for s in matched)
                     timings[str(length)]["p95_ttft_seconds"] = latency[math.ceil(.95 * len(latency)) - 1]
-                row = {"status": "measured", "timings": timings, "canaries": receipt["canaries"]}
-                identities = pins
-                prompt_hashes = observed_hashes
+                row = {"status": "measured", "timings": timings,
+                       "canaries": canary_results if found else canary_results[0]}
                 rows[name] = row
-                evidence = directory / f"{name}.physical.json"
-                if evidence.is_file():
-                    row["placement"] = physical(receipt, cell, read(evidence), directory)
-                    check(set(receipt["canaries"]) == set(CANARY_PROMPTS) and
-                          all(v["passed"] is True for v in receipt["canaries"].values()), "serving canaries failed")
+                if found:
+                    row["blocks"] = [block for _, block in found]
+                if all(placements):
+                    row["placement"] = placements if found else placements[0]
                     row["status"] = "screened" if phase == "screen" else "confirmed"
             except (ValueError, KeyError, TypeError, OSError) as error:
                 rows.setdefault(name, {}).update(status="failed", failure=str(error))
@@ -334,11 +385,12 @@ def quality(protocol, directory):
     return {"schema": 1, "complete": all(row["status"] == "passed" for row in rows), "rows": rows}
 
 
-def batch(protocol, directory, driver, phases, cells):
+def batch(protocol, directory, driver, phases, cells, *, block=None):
     directory.mkdir(parents=True, exist_ok=True)
     for cell_id in cells:
         cell = protocol["cells"][cell_id]
-        pending = [phase for phase in phases if not (directory / f"{cell_id}.{phase}.json").exists()]
+        pending = [phase for phase in phases if not
+                   (directory / f"{cell_id}.{phase_name(phase, block)}.json").exists()]
         if not pending:
             continue
         work = directory / cell_id
@@ -358,13 +410,14 @@ def batch(protocol, directory, driver, phases, cells):
             require_local_weights(cell, Path(session["weights_receipt"]) if "weights_receipt" in session else None)
             request = client(session["base_url"], Path(session["key_file"]).read_text().strip())
             for phase in pending:
-                drive("before", phase)
-                output = directory / f"{cell_id}.{phase}.json"
+                window = phase_name(phase, block)
+                drive("before", window)
+                output = directory / f"{cell_id}.{window}.json"
                 try:
-                    measure(cell_id, cell, phase, request, output,
-                            session["image_digest"], session["source_commit"], 900)
+                    measure(cell_id, cell, phase, request, output, session["image_digest"],
+                            session["source_commit"], 900, block=block, session_id=session.get("session_id"))
                 finally:
-                    drive("after", phase)
+                    drive("after", window)
         except (ValueError, KeyError, OSError, HTTPException, subprocess.CalledProcessError) as error:
             print(f"{cell_id}: {type(error).__name__}", file=sys.stderr)
         finally:
@@ -388,6 +441,7 @@ def main(argv=None):
             action.add_argument("--driver", type=Path, required=True)
             action.add_argument("--cell", action="append")
             action.add_argument("--phase", choices=PHASES, action="append")
+            action.add_argument("--confirm-block", type=int, choices=CONFIRM_BLOCKS)
         if name == "verify-weights":
             action.add_argument("--weights-root", type=Path, required=True)
         if name == "run":
@@ -398,6 +452,8 @@ def main(argv=None):
             action.add_argument("--source-commit", required=True)
             action.add_argument("--weights-receipt", type=Path)
             action.add_argument("--timeout", type=int, default=900)
+            action.add_argument("--confirm-block", type=int, choices=CONFIRM_BLOCKS)
+            action.add_argument("--session-id")
     args = parser.parse_args(argv)
     try:
         protocol = plan(read(args.local_manifest) if args.local_manifest else None)
@@ -405,8 +461,10 @@ def main(argv=None):
             if args.command == "batch":
                 cells = args.cell or list(protocol["cells"])
                 check(len(cells) == len(set(cells)) and set(cells) <= set(protocol["cells"]), "unknown or repeated cell")
+                phases = list(dict.fromkeys(args.phase or (["confirm"] if args.confirm_block else PHASES)))
+                check(args.confirm_block is None or phases == ["confirm"], "confirmation blocks only run the confirm phase")
                 result = batch(protocol, args.directory.resolve(), args.driver.resolve(strict=True),
-                               list(dict.fromkeys(args.phase or PHASES)), cells)
+                               phases, cells, block=args.confirm_block)
             else:
                 result = (report if args.command == "report" else quality)(protocol, args.directory)
             print(json.dumps(result, indent=2))
@@ -423,7 +481,8 @@ def main(argv=None):
                 check(1 <= args.timeout <= 1800, "request timeout must be 1–1800 seconds")
                 require_local_weights(cell, args.weights_receipt)
                 request = client(args.base_url, args.key_file.read_text().strip())
-                measure(args.cell, cell, args.phase, request, args.output, args.image_digest, args.source_commit, args.timeout)
+                measure(args.cell, cell, args.phase, request, args.output, args.image_digest, args.source_commit, args.timeout,
+                        block=args.confirm_block, session_id=args.session_id)
     except (ValueError, KeyError, OSError, HTTPException, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     return 0
