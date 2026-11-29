@@ -144,7 +144,10 @@ def fit(groups, rows, anchor, prior, *, iterations=3, ridge=RIDGE, strength=None
     """
     strength = strength or {}
     ids = [g.id for g in groups]
-    kinds = sorted({kind for g in groups for kind in g.types}, key=ggml.bits_per_weight)
+    # A sensitivity probe can use a type outside the deployable palette.
+    kinds = sorted({anchor} | {kind for g in groups for kind in g.types} |
+                   {kind for assignment, _ in rows for kind in assignment.values()},
+                   key=lambda kind: (ggml.bits_per_weight(kind), kind))
     effective = {kind: allocator.noise(kind) for kind in kinds}
     effective.setdefault(anchor, allocator.noise(anchor))
     counts = {}

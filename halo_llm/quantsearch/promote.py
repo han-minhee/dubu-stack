@@ -50,7 +50,7 @@ def fetch_corpora(args):
     registry = corpora.registry()
     spec = specs.load(args.spec, registry)
     names = sorted({name for item in spec["calibration"] for name in item["corpora"]} |
-                   {name for name in spec["eval"]["corpora"] if name in registry})
+                   {name for name in spec["eval"]["corpora"] + spec["eval"]["holdout_corpora"] if name in registry})
     return {"corpora": corpora.fetch(names, args.output.resolve(), aria2=args.aria2, rate_limit=args.rate_limit,
                                      scratch=args.scratch, reg=registry)}
 

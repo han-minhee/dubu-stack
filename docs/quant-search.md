@@ -1,11 +1,38 @@
 # Quantization search
 
-`halo-llm quant` searches per-tensor quantization recipes until each one is
-Pareto-better than every reference GGUF on size, KL divergence (KLD) against
-the BF16 reference, and decode tok/s on gfx1151. References include unsloth
-and publisher files. The output is a base quantizer plus a `catalog/*.types`
+`halo-llm quant` searches per-tensor quantization recipes and reports which
+measured points beat each locked reference on gfx1151. The search compares file
+size, KL divergence (KLD) against reference logits, and prefill and decode
+throughput. References include Unsloth and publisher files. A winning recipe
+can be promoted as a base quantizer plus a `catalog/*.types`
 rules file, so [model recipes](../catalog/README.md), the quality gate and
 [qualification](qualification.md) consume it unchanged.
+
+## Search method
+
+Unsloth reports sweeping bit widths by tensor family, ranking candidates by
+file size and KLD, and measuring sensitivity to the calibration set. Dynamic
+3.0 adds diverse chat, coding and multilingual calibration and measures
+32-token greedy agreement on unseen prompts. Its public results describe the
+experiments and benchmarks. [Qwen3.5 experiments](https://unsloth.ai/docs/models/qwen3.5/gguf-benchmarks)
+and [Dynamic 3.0 methodology](https://unsloth.ai/docs/basics/dynamic-3.0-ggufs).
+
+Apply those principles with a pinned source checkpoint and imatrix. Probe the
+types for each tensor family and layer band against the same anchor and
+calibration. The allocator uses directly measured KLD deltas when available.
+Include formats near the target bit width in `budget.sensitivity_types`
+because formats with similar storage can have different error and throughput.
+Use gfx1151 throughput measurements to estimate decode cost in the allocator
+and benchmark the complete recipes before selecting finalists. This follows
+the sensitivity and hardware-cost approach used in mixed-precision research.
+[HAWQ-V3](https://proceedings.mlr.press/v139/yao21a.html).
+
+Pin representative chat, code, multilingual and reasoning corpora before
+searching. Use independent documents for calibration, search and final KLD.
+For a release, also compare generated answers or task success, long-context
+quality and relevant runtime workloads. Compare the same checkpoint, chat
+template, decoding settings, KV cache and model capabilities. Record whether
+the source is a native high-precision checkpoint or an upcast.
 
 ## Search specs
 
@@ -20,8 +47,8 @@ file. The spec also sets these optional fields:
 | `groups` | none | Regex groups for new tensor families, optionally banded or type-limited |
 | `layer_bands` | `edge 2, split 4` | First/last layer bands and middle splits per role |
 | `calibration` | `synthetic-v1` | Imatrix corpora to compare: `synthetic-v1`, `chat-v1`, `mixed-v1` |
-| `eval` | 4 corpora, ctx 512 | KLD corpora, screen/full chunk counts and llama-bench cells |
-| `budget` | 400 trials | Sensitivity probe types, refinement trials, nodes per trial |
+| `eval` | 4 corpora, ctx 512 | Search corpora, optional final `holdout_corpora`, chunk counts and llama-bench cells |
+| `budget` | 120 refinement trials | Sensitivity probe types, refinement trials, nodes per trial |
 
 ### Supporting new models
 
@@ -33,30 +60,36 @@ quantizable tensor, the search stops.
 
 ## Phases
 
-1. **Setup:** BF16 base logits for each eval corpus, one imatrix for each
-   calibration corpus, and a screen-fidelity and full-fidelity evaluation of
-   every reference.
+1. **Setup** generates reference logits for search corpora, one imatrix per
+   calibration corpus, and screen-fidelity evaluations of the locked comparisons.
 2. **Seeds:**
    - every palette type applied uniformly;
    - each reference's exact tensor-type mix, re-quantized with our imatrix;
    - the recipe's current rules.
-3. **Sensitivity:** starting from an all-Q4_K recipe, raise or lower one group
-   at a time. The KLD changes give a per-group cost table, fitted as
+3. **Sensitivity** changes one group at a time from the anchor recipe. The
+   table uses measured KLD changes and estimates unmeasured points with
    `c * 2^(-2 * bpw)`.
 4. **Allocation:** a multiple-choice knapsack at each size budget, with a
    decode-time penalty. The penalty is derived from the uniform seeds' measured
    bytes per second.
-5. **Refinement:** mutations of the screen Pareto front.
-6. **Calibration:** the best recipes rebuilt with each alternate corpus.
-7. **Final:** a full-fidelity evaluation of the front, followed by the report.
+5. **Refinement** refits the sensitivity model, splits sensitive bands and
+   tests proposed assignments and swaps.
+6. **Calibration** rebuilds shortlisted recipes with each alternate corpus.
+7. **Final** evaluates the shortlist and references at full fidelity. The
+   shortlist keeps the front and the leaders in quality, prefill and decode
+   under each byte cap. With `holdout_corpora`, the final phase generates
+   separate logits and uses those corpora for all final quality scores.
 
 Candidates and references use the same binaries, corpora, chunk counts and KV
 cache type. New stores pin the recipe's KV cache for quality scoring. When
 resuming an older store, use the worker options that produced its reference
-logits. Dominance is noise-aware:
-- KLD uses the standard errors from llama-perplexity.
-- Speed uses the spread of the llama-bench samples.
-- A size difference counts only beyond 0.5%.
+logits. The front uses measured values and the promotion rule separately checks
+absolute bytes, KLD with standard errors, top-token agreement, tail KLD, and
+the throughput floors. A spec without `holdout_corpora` reuses its search
+corpora at full fidelity. The report records whether validation used an
+independent holdout. The shipped specs set `win.all_speed_cells_no_worse`,
+which requires matching benchmark cells and at least the reference median
+throughput in every cell.
 
 ## Running
 

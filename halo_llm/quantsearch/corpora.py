@@ -359,15 +359,15 @@ def read_keys(manifest):
     return set(Path(manifest["keys"]).read_text(encoding="utf-8").split())
 
 
-def require_disjoint(eval_manifests, calibration_manifests):
-    """Fail if any evaluation document or prompt also appears in a calibration corpus."""
-    calibration = {name: read_keys(item) for name, item in calibration_manifests.items()}
+def require_disjoint(eval_manifests, other_manifests, *, other_role="calibration"):
+    """Fail if an evaluation document or prompt also appears in the other partition."""
+    other = {name: read_keys(item) for name, item in other_manifests.items()}
     for eval_name, item in eval_manifests.items():
         observed = read_keys(item)
-        for cal_name, fingerprints in calibration.items():
+        for name, fingerprints in other.items():
             shared = observed & fingerprints
             require(not shared, f"evaluation corpus {eval_name} shares {len(shared)} documents or prompts "
-                                f"with calibration {cal_name}")
+                                  f"with {other_role} {name}")
 
 
 def generators(names, reg):

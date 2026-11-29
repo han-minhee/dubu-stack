@@ -30,7 +30,7 @@ import time
 from ..common import ASSETS, identity, object_digest, read_json, require, run_script, save_json
 from . import allocator, corpora, evaluate, ggml, pareto, spec as specs, surrogate, taxonomy
 from .queue import Queue, trial_id
-from .worker import state as load_state
+from .worker import evaluation_corpora, state as load_state
 
 GIB = 1024 ** 3
 # Full-coverage rules make the ftype irrelevant for quantizable tensors; pick
@@ -98,7 +98,8 @@ def prepare_corpora(args, spec, store, registry, template):
     supplied = parse_pairs(args.corpus, "--corpus")
     eval_corpora, eval_names = {}, []
     tokens = spec["eval"]["tokens"]
-    for name in spec["eval"]["corpora"]:
+    holdout_names = spec["eval"].get("holdout_corpora", [])
+    for name in [*spec["eval"]["corpora"], *holdout_names]:
         source = supplied.get(name)
         output = corpora_dir / f"eval-{name}.txt"
         if source is not None and source.startswith("generated:"):
@@ -120,7 +121,9 @@ def prepare_corpora(args, spec, store, registry, template):
                                                    corpora_dir / f"calibration-{calibration['id']}.txt", template)
         calibration_corpora[calibration["id"]] = {**manifest, "ctx": calibration["ctx"], "chunks": calibration["chunks"]}
     corpora.require_disjoint(eval_corpora, calibration_corpora)
-    return eval_corpora, calibration_corpora
+    holdout_corpora = {name: eval_corpora.pop(name) for name in holdout_names}
+    corpora.require_disjoint(holdout_corpora, eval_corpora, other_role="search evaluation")
+    return eval_corpora, holdout_corpora, calibration_corpora
 
 
 def init(args):
@@ -138,8 +141,8 @@ def init(args):
     # 1. Corpora: held-out public text for scoring, pinned mixes for calibration, never overlapping.
     fields, tensors = taxonomy.read_inventory(reference)
     registry = corpora.registry()
-    eval_corpora, calibration_corpora = prepare_corpora(args, spec, store, registry,
-                                                        fields.get("tokenizer.chat_template"))
+    eval_corpora, holdout_corpora, calibration_corpora = prepare_corpora(
+        args, spec, store, registry, fields.get("tokenizer.chat_template"))
 
     # 2. Alternative source checkpoints (for example QAT weights), converted to BF16 GGUF beforehand.
     sources = {specs.PRIMARY_SOURCE: {"path": str(reference)}}
@@ -209,14 +212,12 @@ def init(args):
              "references": refs, "replicas": replicas, "anchor": anchor_type(spec["type_palette"]),
              "sources": sources,
              "phases": {}, "created": time.time()}
+    if holdout_corpora:
+        state["holdout_corpora"] = holdout_corpora
     save_json(store / "state.json", state)
 
     nodes = spec["budget"]["nodes_per_trial"]
-    bases = [queue.add("kld-base", "setup", {"corpus": corpus}, nodes=nodes) for corpus in eval_corpora]
-    long_ctx = spec["eval"]["long_ctx"]
-    if long_ctx:
-        bases += [queue.add("kld-base", "setup", {"corpus": corpus, "ctx": long_ctx["ctx"]}, nodes=nodes)
-                  for corpus in eval_corpora]
+    bases = enqueue_bases(queue, state, "setup", "screen" if holdout_corpora else "full")
     matrices = {}
     for source_id, variant in pairs(state):
         key = pair_key(source_id, variant)
@@ -230,10 +231,9 @@ def init(args):
             if source_id != specs.PRIMARY_SOURCE:
                 payload["source"] = source_id
             matrices[key] = [queue.add("imatrix", "setup", payload, nodes=nodes)]
-    for ref_id in refs:
-        for fidelity in ("screen", "full"):
-            queue.add("reference", "setup", {"reference": ref_id, "fidelity": fidelity, "speed": True},
-                      requires=bases, nodes=nodes)
+    enqueue_references(queue, state, "setup", "screen", bases)
+    if not holdout_corpora:
+        enqueue_references(queue, state, "setup", "full", bases)
     state["setup"] = {"kld_base": bases, "imatrix": matrices}
     if len(pairs(state)) == 1:
         start_search(store, queue, state, groups, {"source": specs.PRIMARY_SOURCE,
@@ -267,8 +267,22 @@ def pair_key(source, calibration):
     return calibration if source == specs.PRIMARY_SOURCE else f"{source}--{calibration}"
 
 
-def requirements(state, calibration, source=specs.PRIMARY_SOURCE):
-    return [*state["setup"]["kld_base"], *state["setup"]["imatrix"][pair_key(source, calibration)]]
+def enqueue_bases(queue, state, phase, fidelity):
+    nodes = state["spec"]["budget"]["nodes_per_trial"]
+    names = evaluation_corpora(state, fidelity)
+    bases = [queue.add("kld-base", phase, {"corpus": corpus}, nodes=nodes) for corpus in names]
+    long_ctx = state["spec"]["eval"]["long_ctx"]
+    if fidelity == "full" and long_ctx:
+        bases += [queue.add("kld-base", phase, {"corpus": corpus, "ctx": long_ctx["ctx"]}, nodes=nodes)
+                  for corpus in names]
+    return bases
+
+
+def enqueue_references(queue, state, phase, fidelity, bases):
+    nodes = state["spec"]["budget"]["nodes_per_trial"]
+    for ref_id in state["references"]:
+        queue.add("reference", phase, {"reference": ref_id, "fidelity": fidelity, "speed": True},
+                  requires=bases, nodes=nodes)
 
 
 def add_candidate(queue, state, groups, phase, assignment=None, *, rules=None, base=None, calibration=None,
@@ -288,17 +302,18 @@ def add_candidate(queue, state, groups, phase, assignment=None, *, rules=None, b
     return enqueue_candidate(queue, state, phase, payload, {"origin": origin})
 
 
-def enqueue_candidate(queue, state, phase, payload, meta):
+def enqueue_candidate(queue, state, phase, payload, meta, *, bases=None):
     calibration = payload["calibration"]
     source = payload.get("source", specs.PRIMARY_SOURCE)
-    requires = requirements(state, calibration, source)
+    matrices = state["setup"]["imatrix"][pair_key(source, calibration)]
+    requires = [*(state["setup"]["kld_base"] if bases is None else bases), *matrices]
     if state["spec"]["budget"].get("split_quantize"):
         # Each scorer owns one CPU artifact and can delete it after committing its receipt.
         recipe = {key: payload[key] for key in ("rules", "base", "calibration")}
         recipe["consumer"] = trial_id("candidate", payload)
         if "source" in payload:
             recipe["source"] = payload["source"]
-        prepared = queue.add("quantize", phase, recipe, requires=state["setup"]["imatrix"][pair_key(source, calibration)],
+        prepared = queue.add("quantize", phase, recipe, requires=matrices,
                              needs="cpu", meta={"origin": meta.get("origin")})
         requires, meta = [*requires, prepared], {**meta, "quantize": prepared, "split_quantize": True}
     return queue.add("candidate", phase, payload, requires=requires,
@@ -399,8 +414,13 @@ def done_candidates(queue, fidelity=None, with_speed=None):
 
 
 def sensitivity_table(queue, state, groups):
-    by_assignment = {object_digest(r["assignment"]): r for _, r in done_candidates(queue, "screen")
-                     if r.get("assignment")}
+    primary = (primary_source(state), primary_calibration(state))
+    by_assignment = {}
+    for trial, receipt in done_candidates(queue, "screen", with_speed=False):
+        payload = trial["payload"]
+        pair = (payload.get("source", specs.PRIMARY_SOURCE), payload["calibration"])
+        if pair == primary and receipt.get("assignment"):
+            by_assignment[object_digest(receipt["assignment"])] = receipt
     base = uniform(groups, state["anchor"])
     anchor = by_assignment.get(object_digest(base))
     require(anchor is not None, "the all-anchor sensitivity baseline has no receipt")
@@ -551,6 +571,16 @@ def improved(previous, current, z):
     return False
 
 
+def objective_leaders(points):
+    """Return the quality, decode and prefill leaders for one feasible set."""
+    if not points:
+        return []
+    quality = min(points, key=lambda p: (p.kld, p.bytes, p.id))
+    decode = min(points, key=lambda p: (-p.tps, p.kld, p.bytes, p.id))
+    prefill = min(points, key=lambda p: (-p.prefill, p.kld, p.bytes, p.id))
+    return [quality, decode, prefill]
+
+
 def enqueue_refinement(store, queue, state, groups):
     """One surrogate-guided generation; returns how many new trials it enqueued (0 ends refinement)."""
     spec = state["spec"]
@@ -617,13 +647,12 @@ def enqueue_refinement(store, queue, state, groups):
 
 
 def top_per_budget(queue, state, fidelity="screen"):
-    """Best screen candidates near each size budget, plus the global front."""
+    """Keep the quality and throughput leaders within each size budget."""
     candidates, _ = points(queue, state, fidelity)
     chosen = {p.id for p in pareto.front(candidates)[:FRONT_SIZE * 2]}
     for budget in size_budgets(state):
         fitting = [p for p in candidates if p.bytes <= budget]
-        if fitting:
-            chosen.add(min(fitting, key=lambda p: p.kld).id)
+        chosen.update(point.id for point in objective_leaders(fitting))
     return chosen
 
 
@@ -665,12 +694,16 @@ def enqueue_final(store, queue, state, groups):
     by_id = {trial["id"]: (trial, receipt) for trial, receipt in [*done_candidates(queue, "screen", with_speed=True),
                                                                    *done_candidates(queue, "mid", with_speed=True)]}
     chosen = top_per_budget(queue, state, "mid") if mid else top_per_budget(queue, state)
+    bases = None
+    if state.get("holdout_corpora"):
+        bases = enqueue_bases(queue, state, "final", "full")
+        enqueue_references(queue, state, "final", "full", bases)
     count = 0
     for tid in sorted(chosen | replica_ids(queue)):
         trial, receipt = by_id[tid]
         payload = trial["payload"]
         enqueue_candidate(queue, state, "final", {**payload, "fidelity": "full", "speed": True},
-                          {"origin": f"final:{tid}", "screen": tid})
+                          {"origin": f"final:{tid}", "screen": tid}, bases=bases)
         count += 1
     return count
 
@@ -781,7 +814,8 @@ def write_report(store, queue, state, fidelity=None):
                    calibration_corpora={key: {k: v for k, v in item.items() if k != "keys"}
                                         for key, item in state["calibration_corpora"].items()},
                    eval_corpora={key: {k: v for k, v in item.items() if k != "keys"}
-                                 for key, item in state["eval_corpora"].items()},
+                                 for key, item in evaluation_corpora(state, fidelity).items()},
+                   independent_holdout=fidelity == "full" and bool(state.get("holdout_corpora")),
                    primary=state.get("primary"), tools=state["tools"])
     save_json(store / "report.json", summary)
     (store / "report.md").write_text(pareto.markdown(summary, [*candidates, *references]), encoding="utf-8")

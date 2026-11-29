@@ -18,6 +18,7 @@ from halo_llm import model  # noqa: E402
 from halo_llm.common import identity  # noqa: E402
 from halo_llm.quantsearch import allocator, corpora, evaluate, pareto, promote, search, spec as specs  # noqa: E402
 from halo_llm.quantsearch import surrogate, taxonomy  # noqa: E402
+from halo_llm.quantsearch import worker as worker_module  # noqa: E402
 
 HAS_JINJA = importlib.util.find_spec("jinja2") is not None
 
@@ -245,6 +246,46 @@ class QatWorker(base.FakeWorker):
 
 
 class ScreenTest(unittest.TestCase):
+    def test_standalone_holdout_only_runs_after_shortlisting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness = Harness(root, eval={"corpora": ["chat"], "holdout_corpora": ["validation"],
+                                          "screen_chunks": 4, "full_chunks": 6,
+                                          "long_ctx": {"ctx": 1024, "chunks": 2}})
+            validation = root / "validation.txt"
+            validation.write_text((root / "held-out.txt").read_text(encoding="utf-8"), encoding="utf-8")
+            harness.args.corpus.append(f"validation={validation}")
+            with self.assertRaisesRegex(ValueError, "with search evaluation chat"):
+                harness.init()
+            validation.write_text("A separate corpus on yellow stars and blue galaxies.", encoding="utf-8")
+            harness.init()
+            pending = harness.worker.queue.list("pending")
+            self.assertEqual([t["payload"] for t in pending if t["kind"] == "kld-base"], [{"corpus": "chat"}])
+            self.assertTrue(all(t["payload"]["fidelity"] == "screen" for t in pending if t["kind"] == "reference"))
+            self.assertEqual(harness.run()["status"], "complete")
+            report = harness.report()
+            self.assertTrue(report["independent_holdout"])
+            self.assertEqual(set(report["eval_corpora"]), {"validation"})
+            queue = harness.worker.queue
+            done = queue.list("done")
+            holdout_ids = {t["id"] for t in done if t["kind"] == "kld-base" and t["phase"] == "final"}
+            self.assertEqual(len(holdout_ids), 2)
+            for trial in (t for t in done if t["kind"] in {"reference", "candidate"}):
+                deps = set(trial["requires"])
+                if trial["payload"]["fidelity"] == "full":
+                    self.assertTrue(holdout_ids <= deps)
+                else:
+                    self.assertTrue(holdout_ids.isdisjoint(deps))
+            final = next(t for t in done if t["kind"] == "reference" and t["payload"]["fidelity"] == "full")
+            with patch.object(evaluate, "evaluate") as score:
+                worker_module.evaluate_trial(None, harness.store, harness.state(), final, None, "control")
+            self.assertEqual(set(score.call_args.args[2]), {"validation"})
+            self.assertEqual(set(score.call_args.kwargs["long"]["bases"]), {"validation"})
+            validation.write_text("Changed after shortlisting.", encoding="utf-8")
+            base_trial = next(t for t in done if t["id"] in holdout_ids)
+            with self.assertRaisesRegex(ValueError, "changed after initialization"):
+                worker_module.run_kld_base(None, harness.store, harness.state(), base_trial)
+
     def test_screen_picks_the_best_source_and_calibration(self):
         with tempfile.TemporaryDirectory() as tmp:
             harness = Harness(Path(tmp), QatWorker, sources=("qat",), calibration=["synthetic-v1", "chat-v1"])
@@ -259,6 +300,14 @@ class ScreenTest(unittest.TestCase):
             self.assertEqual((state["primary"]["source"], state["primary"]["calibration"]), ("qat", "chat-v1"))
             sensitivity = [t for t in harness.worker.queue.list("done") if t["phase"] == "sensitivity"]
             self.assertTrue(sensitivity and all(t["payload"]["source"] == "qat" for t in sensitivity))
+            groups = harness.worker.groups
+            probe = sensitivity[0]
+            _, group, kind = probe["meta"]["origin"].split(":")
+            uniform = taxonomy.compact_lines(groups, search.uniform(groups, state["anchor"]))
+            expected = harness.worker.score(uniform)[1] * harness.worker.factor(probe["payload"])
+            observed = harness.worker.queue.receipt(probe["id"])["quality"]["kld"]
+            measured = json.loads((harness.store / "allocation.json").read_text())["measured"]
+            self.assertAlmostEqual(measured[group][kind], observed - expected)
             self.assertTrue((harness.store / "artifacts" / "imatrix" / "qat--chat-v1.imatrix").is_file())
             report = harness.report()
             self.assertTrue(report["all_references_beaten"])
@@ -311,6 +360,14 @@ class BuildPinTest(unittest.TestCase):
 
 
 class SurrogateTest(unittest.TestCase):
+    def test_fit_accepts_an_out_of_palette_probe_without_deploying_that_type(self):
+        group = taxonomy.Group("weights", "weights", (0,), ["blk.0.weights.weight"], ("q4_k", "iq4_xs"), 256)
+        observations = [({"weights": "q4_k"}, 0.04), ({"weights": "q3_k"}, 0.12), ({"weights": "iq4_xs"}, 0.035)]
+        prior = surrogate.prior_sensitivity([group], "q4_k", {"weights": {"q3_k": 0.08}})
+        model = surrogate.fit([group], observations, "q4_k", prior)
+        self.assertGreater(model.predict({"weights": "q3_k"}), model.predict({"weights": "q4_k"}))
+        self.assertEqual(set(model.costs()["weights"]), {"q4_k", "iq4_xs"})
+
     def groups(self):
         tensors = base.dense_tensors()
         spec = {"type_palette": ["q3_k", "q4_k", "q5_k", "q6_k", "q8_0"], "groups": [],
