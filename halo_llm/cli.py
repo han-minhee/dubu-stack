@@ -175,7 +175,10 @@ def verified_report(args):
 
 def release_commands(parser):
     group = parser.add_subparsers(required=True)
-    command(group, "matrix", "List every required release evidence cell.", lambda _: qualification.cells())
+    matrix = command(group, "matrix", "List every required release evidence cell.",
+                     lambda args: qualification.cells(args.hy4_tier))
+    matrix.add_argument("--hy4-tier", type=int, choices=qualification.HY4_TIERS, action="append", default=[],
+                        help="include Strix Halo evidence for an advertised HY4 Flash tier")
     verify = command(group, "verify", "Check a complete physical release descriptor and both OCI archives.", verified_report)
     verify.add_argument("descriptor", type=Path)
     archive_args(verify)
