@@ -409,7 +409,11 @@ a Q4_0 lazy Engram lookup on one node and a Q4_K_M base with a pooled Q8_0
 lookup on two nodes. Both target a single 32K slot with Q8_0 cache. The
 [search specification](../searches/hy4-flash.json) uses the publisher-linked
 Q4_K_M conversion for calibration and scoring during candidate selection.
-The locked Tencent checkpoint is the input for local weight conversion.
+For `halo-llm model build hy4-flash`, pass the first local AngelSlim shard
+as `--calibration-reference` and use `--calibration tcp` or `usb4` with the
+measured split. The builder verifies the shards, collects one importance
+matrix for the selected tiers, and uses it to quantize the converted Tencent
+checkpoint.
 Distribution requires review under the Tencent Hy License. [Tencent model card](https://huggingface.co/tencent/Hy4-flash)
 
 | Published control | Weights, GiB | Engram lookup, GiB | Screening target |

@@ -3,6 +3,7 @@
   "model": "hy4-flash",
   "baseline": "publisher-reference",
   "redistribution": "review-required",
+  "calibration_reference": "angelslim-q4-k-m",
   "reference_gib": 425,
   "split_max_size": "40G",
   "context": 32768,
