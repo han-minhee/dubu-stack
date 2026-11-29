@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Plan and collect the two-node MiniMax weight, KV, and transport comparison."""
+
+import argparse
+from hashlib import sha256
+from http.client import HTTPException
+from itertools import product
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+from statistics import median
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
+
+if __package__:
+    from .bench_matrix import NoRedirect, endpoint, persist
+    from .collect_qualification import COUNTERS, check, difference, native_placement, usb4_links
+else:
+    from bench_matrix import NoRedirect, endpoint, persist
+    from collect_qualification import COUNTERS, check, difference, native_placement, usb4_links
+
+from gguf import GGUF, inspect_model, validate
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL = "minimax-m3-1-flash"
+CONTEXT = 32768
+TRANSPORTS = ("tcp", "direct_one", "bond")
+CACHES = ("q4_0", "q8_0")
+PHASES = {"screen": {"prompts": [512, 2048, 8192, 30720], "repeats": 3},
+          "confirm": {"prompts": [512, 30720], "repeats": 20}}
+SETTINGS = {"context": CONTEXT, "slots": 1, "batch": 2048, "microbatch": 256,
+            "tensor_split": "31,30", "decode_tokens": 64}
+KV_BYTES = {"q4_0": 1401421824, "q8_0": 2647130112}
+FILL = "The research team recorded each garden plot and checked its plant count. "
+CANARY_PROMPTS = {
+    "arithmetic": ("Calculate 17 + 29. Reply with just the integer.", "46"),
+    "json": ("Return only a JSON object with the key count set to the integer 4.", {"count": 4}),
+    "retrieval": ("The Orchid record has retrieval code ORCHID-7316.\n" + FILL * 512 +
+                  "\nWhat is the Orchid record's retrieval code? Reply with only the code.", "ORCHID-7316"),
+}
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def plan(local=None):
+    locked = read(ROOT / "searches" / f"{MODEL}.json")
+    template = read(ROOT / "configs" / "2-node.json")
+    weights = {}
+    ids = {"unsloth-ud-iq3_s": "iq3-s", "unsloth-ud-q3_k_xl": "q3-k-xl"}
+    for ref in locked["references"]:
+        label = ids[ref["id"]]
+        weights[label] = [{
+            **file, "path": f"weights/controls/minimax/{PurePosixPath(file['path']).name}",
+            "source_path": file["path"], "repo": ref["repo"], "revision": ref["revision"],
+        } for file in ref["files"]]
+    if local is not None:
+        local = validate(local, 2, allow_candidate=True)
+        variants = [m for m in local["models"] if m["kind"] == "generation"]
+        check(len(variants) == 1 and variants[0]["id"] in (MODEL, f"{MODEL}-2node"),
+              "local manifest must contain only the two-node MiniMax generation profile")
+        variant = variants[0]
+        check(not variant.get("lazy_table") and not variant.get("kv_layout"),
+              "local weights need the standard MiniMax cache geometry")
+        weights["halo-q3"] = variant["files"]
+    embeddings = [m for m in template["models"] if m["kind"] == "embedding" and not m.get("optional")]
+    cells = {}
+    for label, cache, transport in product(weights, CACHES, TRANSPORTS):
+        profile = {"id": MODEL, "kind": "generation", "context": CONTEXT, "slots": 1,
+                   "cache": cache, "placement": "pooled", "reasoning": "off", "prompt_cache_ram_mib": 0,
+                   "kv_bytes": KV_BYTES[cache], "files": weights[label]}
+        manifest = validate({**template, "models": [profile, *embeddings], "default_generation": MODEL},
+                            2, allow_candidate=True)
+        cells[f"{label}-{cache}-{transport}"] = {
+            "weights": label, "cache": cache, "transport": transport, "manifest": manifest,
+        }
+    pairs = []
+    for label, transport in product(weights, TRANSPORTS):
+        pairs.append({"axis": "kv", "baseline": f"{label}-q8_0-{transport}",
+                      "candidate": f"{label}-q4_0-{transport}"})
+    for label, cache, transport in product(weights, CACHES, TRANSPORTS):
+        candidate = f"{label}-{cache}-{transport}"
+        if label != "q3-k-xl":
+            pairs.append({"axis": "weights", "baseline": f"q3-k-xl-{cache}-{transport}", "candidate": candidate})
+        if transport != "tcp":
+            pairs.append({"axis": "transport", "baseline": f"{label}-{cache}-tcp", "candidate": candidate})
+    return {"schema": 1, "model": MODEL, "settings": SETTINGS, "phases": PHASES,
+            "canaries": list(CANARY_PROMPTS), "cells": cells, "quality_pairs": pairs}
+
+
+def digest(value):
+    return sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def weights_receipt(cell, root):
+    model = cell["manifest"]["models"][0]
+    first = model["files"][0]
+    with (root / PurePosixPath(first["path"]).name).open("rb") as stream:
+        check(GGUF(stream, first["bytes"]).fields.get("general.architecture") == "minimax-m3",
+              "expected MiniMax M3 GGUF weights")
+    check(inspect_model(model, root) == model["kv_bytes"], "GGUF does not have the expected MiniMax KV geometry")
+    return weight_identity(cell)
+
+
+def weight_identity(cell):
+    model = cell["manifest"]["models"][0]
+    return {"schema": 1, "weights_sha256": digest(model["files"]), "minimum_quantization": "Q3"}
+
+
+def require_local_weights(cell, path):
+    if cell["weights"] == "halo-q3":
+        check(path is not None and read(path) == weight_identity(cell),
+              "generate the local Q3 weights receipt with verify-weights on the model host")
+
+
+def client(base, key):
+    base = endpoint(base)
+    check(urlsplit(base).hostname in ("127.0.0.1", "::1", "localhost"), "use a private loopback native server")
+    check(re.fullmatch(r"[A-Za-z0-9_-]{32,256}", key), "invalid bearer key")
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+
+    def request(path, body=None, timeout=15):
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        data = None if body is None else json.dumps(body).encode()
+        return opener.open(Request(base + path, headers=headers, data=data), timeout=timeout)
+
+    return request
+
+
+def completion(request, tokens, timeout):
+    start = time.monotonic()
+    first = None
+    timing = None
+    chunks = []
+    with request("/completion", {"prompt": tokens, "n_predict": SETTINGS["decode_tokens"],
+                                 "ignore_eos": True, "temperature": 0, "seed": 1,
+                                 "cache_prompt": False, "stream": True}, timeout) as response:
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                break
+            frame = json.loads(payload)
+            check("error" not in frame, "backend reported an error in the stream")
+            content = frame.get("content", "")
+            if first is None and content.strip():
+                first = time.monotonic() - start
+            chunks.append(content)
+            if "timings" in frame:
+                timing = frame["timings"]
+    check(first is not None and timing and timing["prompt_n"] == len(tokens) and timing.get("cache_n") == 0
+          and timing["predicted_n"] == SETTINGS["decode_tokens"], "incomplete or cached MiniMax request")
+    check(all(math.isfinite(timing[k]) and timing[k] > 0 for k in ("prompt_per_second", "predicted_per_second")),
+          "missing finite positive timing")
+    return {"prompt_tokens": len(tokens), "prompt_sha256": digest(tokens), "output_sha256": digest("".join(chunks)),
+            "ttft_seconds": first, "prefill_tps": timing["prompt_per_second"], "decode_tps": timing["predicted_per_second"]}
+
+
+def canaries(request, timeout):
+    result = {}
+    for name, (prompt, expected) in CANARY_PROMPTS.items():
+        body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, "cache_prompt": False,
+                "reasoning_budget_tokens": 0, "max_tokens": 64}
+        with request("/v1/chat/completions", body, timeout) as response:
+            text = (json.load(response)["choices"][0]["message"].get("content") or "").strip()
+        observed = text
+        if isinstance(expected, dict):
+            try:
+                observed = json.loads(text)
+            except ValueError:
+                observed = None
+        result[name] = {"passed": observed == expected, "output_sha256": digest(text)}
+    return result
+
+
+def measure(cell_id, cell, phase, request, output, image, source, timeout):
+    check(re.fullmatch(r"sha256:[a-f0-9]{64}", image) and re.fullmatch(r"[a-f0-9]{40}", source),
+          "supply immutable image and source pins")
+    profile = cell["manifest"]["models"][0]
+    coverage = PHASES[phase]
+    receipt = {"schema": 1, "cell": cell_id, "deployment_sha256": digest(cell), "phase": phase,
+               "image_digest": image, "source_commit": source,
+               "status": "running", "samples": [], "canaries": {}}
+    persist(output, receipt, new=True)
+    try:
+        with request("/props") as response:
+            props = json.load(response)
+        model_path = props["model_path"]
+        check(PurePosixPath(model_path).name == PurePosixPath(profile["files"][0]["path"]).name and
+              props["total_slots"] == SETTINGS["slots"] and props["default_generation_settings"]["n_ctx"] == CONTEXT,
+              "native model or context differs from the cell")
+        receipt["native_model_path"] = model_path
+        with request("/tokenize", {"content": FILL * 3000}, 60) as response:
+            tokens = json.load(response)["tokens"]
+        check(len(tokens) >= max(coverage["prompts"]), "prompt fixture did not yield enough tokens")
+        completion(request, tokens[:64], timeout)
+        for length in coverage["prompts"]:
+            for _ in range(coverage["repeats"]):
+                receipt["samples"].append(completion(request, tokens[:length], timeout))
+                persist(output, receipt)
+        receipt["canaries"] = canaries(request, timeout)
+        receipt["status"] = "completed"
+    except (Exception, KeyboardInterrupt) as error:
+        receipt.update(status="failed", failure=type(error).__name__)
+        raise
+    finally:
+        persist(output, receipt)
+    return receipt
+
+
+def physical(receipt, cell, index, directory):
+    check(index["receipt_sha256"] == digest(receipt), "physical evidence belongs to a different run")
+    path = (directory / index["native_log"]).resolve(strict=True)
+    check(path.is_relative_to(directory.resolve()), "native log escapes the evidence directory")
+    raw = path.read_bytes()
+    placement = native_placement(raw, cell["manifest"]["models"][0], 2,
+                                 artifact_path=receipt["native_model_path"])
+    check(placement["offloaded_layers"] == 61, "expected 60 transformer layers and output on the GPUs")
+    caches = re.findall(rb"\bK \(([^)]+)\):[^\r\n]+ V \(([^)]+)\):", raw)
+    expected = cell["cache"].encode()
+    check(caches and all(k == v == expected for k, v in caches), "native log does not confirm the requested KV types")
+    roles = ("head", "worker")
+    for role in roles:
+        before, after = index["vmstat"][role]
+        check(all(difference(before, after, key) == 0 for key in COUNTERS), f"{role} paged or recorded an OOM kill")
+        check(0 < index["peak_millidegrees"][role] < 90000, f"{role} temperature exceeds the guard")
+    if cell["transport"] == "tcp":
+        check(index["worker_tcp_rx_bytes"] > 0 and index["worker_tcp_tx_bytes"] > 0, "missing bidirectional TCP traffic")
+    else:
+        for link in usb4_links(index["links"], 2 if cell["transport"] == "bond" else 1):
+            check(link["head_tx"] == link["worker_rx"] > 0 and link["head_rx"] == link["worker_tx"] > 0,
+                  "USB4 payload bytes must match in both directions on every cable")
+    return placement
+
+
+def report(protocol, directory):
+    rows = {}
+    prompt_hashes = {}
+    identities = None
+    for cell_id, cell in protocol["cells"].items():
+        for phase, coverage in PHASES.items():
+            name = f"{cell_id}.{phase}"
+            path = directory / f"{name}.json"
+            if not path.is_file():
+                rows[name] = {"status": "missing"}
+                continue
+            try:
+                receipt = read(path)
+                check(receipt["schema"] == 1 and receipt["cell"] == cell_id and receipt["phase"] == phase and
+                      receipt["deployment_sha256"] == digest(cell), "receipt does not match the matrix cell")
+                check(receipt["status"] == "completed", "run is incomplete")
+                pins = (receipt["image_digest"], receipt["source_commit"])
+                check(re.fullmatch(r"sha256:[a-f0-9]{64}", pins[0]) and re.fullmatch(r"[a-f0-9]{40}", pins[1]) and
+                      (identities is None or identities == pins), "backend or image differs across comparison cells")
+                samples = receipt["samples"]
+                expected = [p for p in coverage["prompts"] for _ in range(coverage["repeats"])]
+                check([s["prompt_tokens"] for s in samples] == expected, "sample coverage differs from the matrix")
+                observed_hashes = prompt_hashes.copy()
+                for sample in samples:
+                    length = sample["prompt_tokens"]
+                    same = observed_hashes.setdefault(length, sample["prompt_sha256"])
+                    check(same == sample["prompt_sha256"], "token IDs differ across comparison cells")
+                    check(all(math.isfinite(sample[k]) and sample[k] > 0
+                              for k in ("ttft_seconds", "prefill_tps", "decode_tps")), "invalid timing sample")
+                timings = {}
+                for length in coverage["prompts"]:
+                    matched = [s for s in samples if s["prompt_tokens"] == length]
+                    timings[str(length)] = {metric: median(s[metric] for s in matched)
+                                             for metric in ("ttft_seconds", "prefill_tps", "decode_tps")}
+                    latency = sorted(s["ttft_seconds"] for s in matched)
+                    timings[str(length)]["p95_ttft_seconds"] = latency[math.ceil(.95 * len(latency)) - 1]
+                row = {"status": "measured", "timings": timings, "canaries": receipt["canaries"]}
+                identities = pins
+                prompt_hashes = observed_hashes
+                rows[name] = row
+                evidence = directory / f"{name}.physical.json"
+                if evidence.is_file():
+                    row["placement"] = physical(receipt, cell, read(evidence), directory)
+                    check(set(receipt["canaries"]) == set(CANARY_PROMPTS) and
+                          all(v["passed"] is True for v in receipt["canaries"].values()), "serving canaries failed")
+                    row["status"] = "screened" if phase == "screen" else "confirmed"
+            except (ValueError, KeyError, TypeError, OSError) as error:
+                rows.setdefault(name, {}).update(status="failed", failure=str(error))
+    comparisons = []
+    for pair in protocol["quality_pairs"]:
+        for phase in PHASES:
+            baseline, candidate = (rows[f"{pair[role]}.{phase}"] for role in ("baseline", "candidate"))
+            accepted = {"measured", "screened", "confirmed"}
+            if baseline["status"] not in accepted or candidate["status"] not in accepted:
+                continue
+            changes = {}
+            for length, timings in baseline["timings"].items():
+                changes[length] = {metric: 100 * (candidate["timings"][length][metric] / value - 1)
+                                   for metric, value in timings.items()}
+            weight_bytes = {role: sum(f["bytes"] for f in protocol["cells"][pair[role]]["manifest"]["models"][0]["files"])
+                            for role in ("baseline", "candidate")}
+            comparisons.append({**pair, "phase": phase, "baseline_status": baseline["status"],
+                                "candidate_status": candidate["status"], "weight_bytes": weight_bytes,
+                                "candidate_change_percent": changes})
+    return {"schema": 1, "complete": all(row["status"] in ("screened", "confirmed") for row in rows.values()),
+            "rows": rows, "comparisons": comparisons}
+
+
+def quality(protocol, directory):
+    rows = []
+    for pair in protocol["quality_pairs"]:
+        row = {**pair, "status": "missing"}
+        rows.append(row)
+        baseline, candidate = (directory / pair[role] for role in ("baseline", "candidate"))
+        try:
+            if not all((root / "binding.json").is_file() for root in (baseline, candidate)):
+                continue
+            for root in (baseline, candidate):
+                check(read(root / "binding.json") == {"cell": root.name,
+                      "deployment_sha256": digest(protocol["cells"][root.name])}, "quality binding differs from the cell")
+            command = [sys.executable, str(ROOT / "benchmarks" / "quality-gate.py"),
+                       "--baseline", str(baseline), "--candidate", str(candidate)]
+            if pair["axis"] == "kv":
+                command.append("--allow-kv-change")
+            run = subprocess.run(command, capture_output=True, text=True)
+            check(run.stdout.strip(), run.stderr.strip().splitlines()[-1] if run.stderr.strip()
+                  else "quality gate produced no result")
+            result = json.loads(run.stdout)
+            row.update(status="passed" if run.returncode == 0 and result["passed"] is True else "failed", result=result)
+        except (ValueError, KeyError, OSError) as error:
+            row.update(status="failed", failure=str(error))
+    return {"schema": 1, "complete": all(row["status"] == "passed" for row in rows), "rows": rows}
+
+
+def batch(protocol, directory, driver, phases, cells):
+    directory.mkdir(parents=True, exist_ok=True)
+    for cell_id in cells:
+        cell = protocol["cells"][cell_id]
+        pending = [phase for phase in phases if not (directory / f"{cell_id}.{phase}.json").exists()]
+        if not pending:
+            continue
+        work = directory / cell_id
+        work.mkdir(exist_ok=True)
+        deployment = work / "deployment.json"
+        if deployment.exists():
+            check(read(deployment) == cell, f"{cell_id}: deployment changed in the existing directory")
+        else:
+            persist(deployment, cell, new=True)
+
+        def drive(operation, phase=None):
+            return subprocess.run([str(driver), operation, str(work), *([phase] if phase else [])], check=True)
+
+        try:
+            drive("start")
+            session = read(work / "session.json")
+            require_local_weights(cell, Path(session["weights_receipt"]) if "weights_receipt" in session else None)
+            request = client(session["base_url"], Path(session["key_file"]).read_text().strip())
+            for phase in pending:
+                drive("before", phase)
+                output = directory / f"{cell_id}.{phase}.json"
+                try:
+                    measure(cell_id, cell, phase, request, output,
+                            session["image_digest"], session["source_commit"], 900)
+                finally:
+                    drive("after", phase)
+        except (ValueError, KeyError, OSError, HTTPException, subprocess.CalledProcessError) as error:
+            print(f"{cell_id}: {type(error).__name__}", file=sys.stderr)
+        finally:
+            drive("stop")
+    return report(protocol, directory)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("plan", "manifest", "verify-weights", "run", "report", "batch", "quality"):
+        action = sub.add_parser(name)
+        action.add_argument("--local-manifest", type=Path)
+        if name in ("plan", "manifest", "verify-weights", "run"):
+            action.add_argument("output", type=Path)
+        if name in ("manifest", "verify-weights", "run"):
+            action.add_argument("--cell", required=True)
+        if name in ("report", "batch", "quality"):
+            action.add_argument("directory", type=Path)
+        if name == "batch":
+            action.add_argument("--driver", type=Path, required=True)
+            action.add_argument("--cell", action="append")
+            action.add_argument("--phase", choices=PHASES, action="append")
+        if name == "verify-weights":
+            action.add_argument("--weights-root", type=Path, required=True)
+        if name == "run":
+            action.add_argument("--phase", choices=PHASES, required=True)
+            action.add_argument("--base-url", required=True)
+            action.add_argument("--key-file", type=Path, required=True)
+            action.add_argument("--image-digest", required=True)
+            action.add_argument("--source-commit", required=True)
+            action.add_argument("--weights-receipt", type=Path)
+            action.add_argument("--timeout", type=int, default=900)
+    args = parser.parse_args(argv)
+    try:
+        protocol = plan(read(args.local_manifest) if args.local_manifest else None)
+        if args.command in ("report", "batch", "quality"):
+            if args.command == "batch":
+                cells = args.cell or list(protocol["cells"])
+                check(len(cells) == len(set(cells)) and set(cells) <= set(protocol["cells"]), "unknown or repeated cell")
+                result = batch(protocol, args.directory.resolve(), args.driver.resolve(strict=True),
+                               list(dict.fromkeys(args.phase or PHASES)), cells)
+            else:
+                result = (report if args.command == "report" else quality)(protocol, args.directory)
+            print(json.dumps(result, indent=2))
+            return 0 if result["complete"] else 1
+        if args.command == "plan":
+            persist(args.output, protocol, new=True)
+        else:
+            cell = protocol["cells"][args.cell]
+            if args.command == "manifest":
+                persist(args.output, cell["manifest"], new=True)
+            elif args.command == "verify-weights":
+                persist(args.output, weights_receipt(cell, args.weights_root), new=True)
+            else:
+                check(1 <= args.timeout <= 1800, "request timeout must be 1–1800 seconds")
+                require_local_weights(cell, args.weights_receipt)
+                request = client(args.base_url, args.key_file.read_text().strip())
+                measure(args.cell, cell, args.phase, request, args.output, args.image_digest, args.source_commit, args.timeout)
+    except (ValueError, KeyError, OSError, HTTPException, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
