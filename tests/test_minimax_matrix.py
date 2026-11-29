@@ -74,6 +74,34 @@ class MiniMaxMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete or cached"):
             matrix.completion(lambda *args: io.BytesIO(raw), list(range(512)), 5)
 
+    def test_confirmation_blocks_are_counterbalanced_and_require_distinct_processes(self):
+        protocol = matrix.plan()
+        name = "iq3-s-q4_0-tcp"
+        cell = protocol["cells"][name]
+
+        def receipt(block, session):
+            lengths = [length for length in matrix.phase_coverage("confirm", block)["prompts"] for _ in range(2)]
+            return {"schema": 1, "cell": name, "phase": "confirm", "block": block, "session_id": session,
+                    "image_digest": "sha256:" + "a" * 64, "source_commit": "b" * 40,
+                    "deployment_sha256": matrix.digest(cell), "status": "completed", "canaries": {},
+                    "samples": [{"prompt_tokens": length, "prompt_sha256": matrix.digest(length), "ttft_seconds": 1,
+                                 "decode_tps": 12, "prefill_tps": 100} for length in lengths]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            window = lambda n: root / f"{name}.confirm-{n:02}.json"
+            row = lambda: matrix.report(protocol, root)["rows"][f"{name}.confirm"]
+            self.assertEqual(matrix.phase_coverage("confirm", 2)["prompts"], [30720, 512])
+            matrix.persist(window(1), receipt(1, "native-001"), new=True)
+            self.assertEqual(row(), {"status": "partial", "blocks": [1]})
+            matrix.persist(window(2), receipt(2, "native-001"), new=True)
+            self.assertIn("reuse a native process", row()["failure"])
+            matrix.persist(window(2), receipt(2, "native-002"))
+            for n in range(3, 11):
+                matrix.persist(window(n), receipt(n, f"native-{n:03}"), new=True)
+            self.assertEqual(row()["status"], "measured")
+            self.assertEqual(row()["timings"]["30720"]["decode_tps"], 12)
+
     def test_physical_evidence_requires_requested_cache_and_both_devices(self):
         cell = matrix.plan()["cells"]["iq3-s-q4_0-tcp"]
         path = "/models/" + Path(cell["manifest"]["models"][0]["files"][0]["path"]).name

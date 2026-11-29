@@ -151,6 +151,12 @@ Run independent counterbalanced process repeats. Score matched token
 positions per domain, including mean and tail KLD and long-context KLD. Record
 code, tool calls, math, and long-context generation separately.
 
+The retained Inkling mixed artifact (`019157a5`) scored 103/164 on
+HumanEval against 114/164 for the pinned Unsloth control. It failed the
+coding gate despite similar perplexity. The earlier Qwen publisher
+comparison used different candidate weights from the staged Q5_K_M build
+and does not clear that build's holdout gate.
+
 The primary Strix profile uses one 32,768-token slot. Run four 32,768-token
 slots as a separate concurrency check. Use a dedicated loopback port and the
 embedding and runtime reserve for the profile.
@@ -300,6 +306,15 @@ and holds the token IDs and backend identity constant. Interpret screening
 p95 as the maximum of three samples. Arithmetic, structured JSON, and
 retrieval canaries run after each phase.
 
+Run long confirmations as ten independent reservations with
+`--confirm-block 1` through `--confirm-block 10`. Each block measures two
+requests per depth and alternates the depth order. For manual runs pass a
+unique native process identity with `--session-id` and write
+`<cell>.confirm-NN.json`. In batch mode the driver supplies `session_id` in
+`session.json` and receives `confirm-NN` as its phase argument. Keep the
+image, source, and deployment fixed across reservations. The report validates
+each block and requires every block's physical receipt before confirmation.
+
 For sequential runs, use `batch <evidence-dir> --driver <executable>` with
 optional repeatable `--cell` and `--phase` filters. The driver receives
 `start|before|after|stop <cell-dir> [phase]` and reads the cell directory's
@@ -331,11 +346,14 @@ receipts are required to choose defaults.
 ### Large-model build inputs
 
 The one-node Flash Next recipe uses IQ3_XXS for the routed gate and up
-weights. Its routed down weights have 640 columns and use IQ4_NL, whose
+weights with matrix coverage. Block 48's gate and up tensors use Q4_K
+because the staged imatrix did not cover them. The native preflight sizes
+the exact tensor layout and checks coverage before starting the write.
+Its routed down weights have 640 columns and use IQ4_NL, whose
 32-column block fits that shape. The embedding table remains Q4_0 for lazy
 loading, and attention, shared experts, and the output projection retain
 Q8_0 where their shapes allow it. On the pinned publisher conversion the
-native dry run estimated 84,503.86 MiB of tensor payloads. One four-column
+native dry run estimated 84,791.36 MiB of tensor payloads. One four-column
 convolution tensor falls back to F16. The stock IQ3_XXS recipe attempted to
 compress an output hyperconnection tensor absent from the calibration matrix.
 
