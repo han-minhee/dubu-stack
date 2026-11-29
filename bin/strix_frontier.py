@@ -100,7 +100,13 @@ def trial_label(label):
 
 def inspect_gguf(path):
     with path.open("rb") as stream:
-        return GGUF(stream, path.stat().st_size, include_shapes=True, fingerprint_tokenizer=True)
+        header = GGUF(stream, path.stat().st_size, include_shapes=True, fingerprint_tokenizer=True)
+    for shard in taxonomy.shards(path)[1:]:
+        with shard.open("rb") as stream:
+            part = GGUF(stream, shard.stat().st_size, include_shapes=True)
+        require(not header.tensor_shapes.keys() & part.tensor_shapes.keys(), f"duplicate tensor in {shard.name}")
+        header.tensor_shapes.update(part.tensor_shapes)
+    return header
 
 
 def native_identity():

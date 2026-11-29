@@ -8,7 +8,8 @@ from pathlib import Path
 import subprocess
 import time
 
-from halo_llm.common import identity, read_json, require, save_json
+from halo_llm.common import read_json, require, save_json
+from halo_llm.quantsearch.evaluate import artifact_identity
 from strix_frontier import CACHE, MeasuredRunner, RUNTIME, host_counters, native_identity, trial_label
 
 
@@ -131,7 +132,7 @@ def run(manifest, output):
     lock = {
         "schema": 1,
         "manifest": manifest,
-        "identities": {label: identity(Path(model)) for label, model in models.items()},
+        "identities": {label: artifact_identity(Path(model)) for label, model in models.items()},
         "tools": tools,
     }
     bound = output / "input.json"

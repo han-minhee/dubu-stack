@@ -13,8 +13,8 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from halo_llm.common import identity, require, save_json
-from halo_llm.quantsearch.evaluate import require_full_offload
+from halo_llm.common import require, save_json
+from halo_llm.quantsearch.evaluate import artifact_identity, require_full_offload
 from strix_frontier import CACHE, RUNTIME, host_counters, host_monitor
 from strix_frontier_blocks import cool
 
@@ -26,11 +26,11 @@ def request(url, route, body=None, timeout=240):
         return json.load(response)
 
 
-def run(model, context, slots, port, output, reserve_bytes, decode=1):
+def run(model, context, slots, port, output, reserve_bytes, decode=1, *, lazy=False, verify_resident=False):
     output.mkdir(parents=True, exist_ok=True)
     require(context >= 128 and slots >= 1 and 1024 <= port <= 65535 and 1 <= decode <= 64,
             "invalid fit geometry")
-    artifact = identity(Path(model)) if context >= 32768 else None
+    artifact = artifact_identity(Path(model)) if context >= 32768 else None
     if context >= 32768:
         cool()
     with socket.socket() as probe:
@@ -39,9 +39,12 @@ def run(model, context, slots, port, output, reserve_bytes, decode=1):
                "-c", str(context * slots), "-np", str(slots), "--host", "127.0.0.1", "--port", str(port),
                "--no-webui", "--no-context-shift", "--no-kv-unified", "--fit", "off", "--load-mode", "none",
                "--spec-type", "none", "--verbosity", "5"]
+    if lazy:
+        command.extend(("--lazy-mode", "on"))
     save_json(output / "command.json", command)
     base = f"http://127.0.0.1:{port}"
     log = output / "server.log"
+    steady_storage_read_bytes = None
     with host_monitor(output / "host.json") as telemetry:
         with log.open("w", encoding="utf-8") as stream:
             process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
@@ -74,12 +77,22 @@ def run(model, context, slots, port, output, reserve_bytes, decode=1):
                     time.sleep(0.5)
                 rng = Random(20261130)
                 prompt_tokens = context - (128 if context >= 32768 else 64)
-                prompts = [[rng.randrange(2000, 7000) for _ in range(prompt_tokens)] for _ in range(slots)]
-                with ThreadPoolExecutor(max_workers=slots) as pool:
-                    rows = list(pool.map(lambda prompt: request(
-                        base, "/completion", {"prompt": prompt, "n_predict": decode,
-                                              "temperature": 0, "ignore_eos": True, "cache_prompt": False},
-                        timeout=1200 if context >= 32768 else 240), prompts))
+                def exercise_slots():
+                    prompts = [[rng.randrange(2000, 7000) for _ in range(prompt_tokens)] for _ in range(slots)]
+                    with ThreadPoolExecutor(max_workers=slots) as pool:
+                        return list(pool.map(lambda prompt: request(
+                            base, "/completion", {"prompt": prompt, "n_predict": decode,
+                                                  "temperature": 0, "ignore_eos": True, "cache_prompt": False},
+                            timeout=1200 if context >= 32768 else 240), prompts))
+
+                if verify_resident:
+                    exercise_slots()
+                    io = Path(f"/proc/{process.pid}/io")
+                    before = int(dict(line.split(": ") for line in io.read_text().splitlines())["read_bytes"])
+                rows = exercise_slots()
+                if verify_resident:
+                    after = int(dict(line.split(": ") for line in io.read_text().splitlines())["read_bytes"])
+                    steady_storage_read_bytes = after - before
                 samples = [{key: row[key] for key in ("tokens_evaluated", "tokens_predicted", "timings")}
                            for row in rows]
                 save_json(output / "slots.json", samples)
@@ -114,6 +127,8 @@ def run(model, context, slots, port, output, reserve_bytes, decode=1):
               "minimum_available_bytes": available, "reserve_bytes": reserve_bytes}
     if artifact is not None:
         result["artifact"] = artifact
+    if steady_storage_read_bytes is not None:
+        result["steady_storage_read_bytes"] = steady_storage_read_bytes
     save_json(output / "fit.json", result)
 
 
@@ -126,8 +141,11 @@ def main():
     parser.add_argument("--decode", type=int, default=1)
     parser.add_argument("--port", type=int, default=41843)
     parser.add_argument("--reserve-bytes", type=int, required=True)
+    parser.add_argument("--lazy", action="store_true", help="enable the model's lazy lookup table")
+    parser.add_argument("--verify-resident", action="store_true", help="measure storage reads after a full warmup")
     args = parser.parse_args()
-    run(args.model, args.context, args.slots, args.port, args.output, args.reserve_bytes, args.decode)
+    run(args.model, args.context, args.slots, args.port, args.output, args.reserve_bytes, args.decode,
+        lazy=args.lazy, verify_resident=args.verify_resident)
 
 
 if __name__ == "__main__":

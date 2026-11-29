@@ -8,7 +8,7 @@ import struct
 
 from halo_llm.common import identity, read_json, require, save_json
 from halo_llm.quantsearch.confirmation import load_kld_blocks
-from halo_llm.quantsearch.evaluate import cache_options
+from halo_llm.quantsearch.evaluate import artifact_identity, cache_options
 from strix_frontier import CACHE, RUNTIME, check_space, compare_layout, host_monitor, inspect_gguf, native_identity, trial_label
 from strix_frontier_blocks import TimedRunner, arm_environment, cool
 
@@ -38,11 +38,11 @@ def score(protocol, output, scratch):
     save_json(lock, protocol)
     for label, model in (("reference", reference), *artifacts.items()):
         expected = protocol["reference"] if label == "reference" else protocol["artifacts"][label]
-        require(identity(model) == {key: expected[key] for key in ("bytes", "sha256")},
+        require(artifact_identity(model) == {key: expected[key] for key in ("bytes", "sha256")},
                 f"{label}: artifact differs from the sealed protocol")
         layout = compare_layout(ref_gguf, inspect_gguf(model))
         require(not {"tokenizer.ggml.tokens", "tokenizer.ggml.merges"} & set(layout["changed_tokenizer_metadata"]),
-                f"{label}: tokenizer differs from the BF16 basis")
+                f"{label}: tokenizer differs from the scoring reference")
     summaries = {name: {} for name in artifacts}
     with arm_environment({"LLAMA_KLD_PARSE_SPECIAL": "1", "LLAMA_KLD_STREAM_ROWS": "1"}):
         tools = native_identity()

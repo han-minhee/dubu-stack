@@ -61,6 +61,11 @@ def read_inventory(first):
     return fields, tensors
 
 
+def tokenizer_fingerprints(first):
+    with first.open("rb") as stream:
+        return GGUF(stream, first.stat().st_size, fingerprint_tokenizer=True).tokenizer_sha256
+
+
 def quantizable_from_dry_run(log):
     """Names the native quantizer converts in a ``--pure`` dry-run log."""
     names = {name for name, _, target in DRY_RUN_ROW.findall(log) if target}

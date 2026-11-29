@@ -1,0 +1,133 @@
+{
+  "schema": 1,
+  "model": "minimax-m3-1-flash",
+  "references": [
+    {
+      "id": "unsloth-ud-iq3_xxs",
+      "kind": "unsloth",
+      "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+      "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+      "files": [
+        {
+          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00001-of-00005.gguf",
+          "bytes": 8243332,
+          "sha256": "4e88a947374fe02ed9e8d02105b690205733e051bd5eeda195c79673d75354d3"
+        },
+        {
+          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00002-of-00005.gguf",
+          "bytes": 49851247168,
+          "sha256": "ee294a2d4398f9923de426764d698deccfd76b4aa2f4716b1c3765b36fa0c841"
+        },
+        {
+          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00003-of-00005.gguf",
+          "bytes": 49493191616,
+          "sha256": "1b29c40274da83eb8ed1dc5ab55a8aee457c4af888432f95d753a3173f855ebe"
+        },
+        {
+          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00004-of-00005.gguf",
+          "bytes": 49256955744,
+          "sha256": "c3c6ec137039acd4003b7b93b24886fad2a9457dc8b104b2b6f0bbafaab9e39e"
+        },
+        {
+          "path": "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00005-of-00005.gguf",
+          "bytes": 11439330272,
+          "sha256": "45828fef751eca33f82307ce72c749a2251503b7466ea16144274ba6fd7f0638"
+        }
+      ]
+    },
+    {
+      "id": "unsloth-ud-iq2_xxs",
+      "kind": "unsloth",
+      "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+      "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+      "files": [
+        {
+          "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf",
+          "bytes": 8243332,
+          "sha256": "1a8b46c0e135e72dfc38771f2391fee00e6b5450c968ad7c4798950be9f7e65a"
+        },
+        {
+          "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00002-of-00004.gguf",
+          "bytes": 49926404000,
+          "sha256": "c6d04777476984e6b616f3a62c21f63e350ff7883dbbb9630fc04e847e4f04d7"
+        },
+        {
+          "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00003-of-00004.gguf",
+          "bytes": 49118488576,
+          "sha256": "422869dd95af1dca6a91dc2a8d0f11da4e9b12a879cd3922dea241bf8c10b097"
+        },
+        {
+          "path": "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00004-of-00004.gguf",
+          "bytes": 35894753536,
+          "sha256": "bdb64203901f69cb706867e1b8f299169bb95cda0db7970876e9fe7d76f8275a"
+        }
+      ]
+    }
+  ],
+  "scoring_reference": "unsloth-ud-iq3_xxs",
+  "allow_requantize": true,
+  "size_grid_gib": [
+    105,
+    125,
+    145,
+    165,
+    185
+  ],
+  "type_palette": [
+    "iq1_s",
+    "iq2_xxs",
+    "iq2_xs",
+    "iq3_xxs",
+    "iq3_s",
+    "q3_k",
+    "q4_k",
+    "q5_k",
+    "q6_k",
+    "q8_0"
+  ],
+  "layer_bands": {
+    "edge": 1,
+    "split": 2
+  },
+  "budget": {
+    "nodes_per_trial": 2,
+    "keep_gguf": 2,
+    "sensitivity_types": [
+      "iq3_xxs",
+      "q4_k",
+      "q8_0"
+    ],
+    "refine_trials": 24,
+    "split_quantize": true
+  },
+  "eval": {
+    "corpora": [
+      "smoltalk-test",
+      "opencode-eval",
+      "aya-test"
+    ],
+    "holdout_corpora": [
+      "math500",
+      "wikipedia-en",
+      "wikipedia-ko"
+    ],
+    "screen_chunks": 8,
+    "full_chunks": 24,
+    "long_ctx": {
+      "ctx": 32768,
+      "chunks": 2
+    },
+    "speed": {
+      "prompts": [
+        512,
+        2048
+      ],
+      "tokens": 64,
+      "depths": [
+        0,
+        8192
+      ],
+      "repetitions": 5
+    }
+  }
+}

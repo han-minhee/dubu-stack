@@ -45,7 +45,7 @@ def recipe_for(name):
         require(type(variant["output_gib"]) is int and 1 <= variant["output_gib"] <= 440 and
                 ("quant" in variant) != ("target_gib" in variant), f"invalid variant for tier {tier}")
         if "quant" in variant:
-            require(re.fullmatch(r"(?:Q8_0|Q6_K|Q5_K_M|Q4_K_M|Q4_K_S|IQ4_NL|Q3_K_M|Q2_K_S)",
+            require(re.fullmatch(r"(?:Q8_0|Q6_K|Q5_K_M|Q4_K_M|Q4_K_S|IQ4_NL|Q3_K_M|IQ3_XXS|Q2_K_S)",
                                  variant["quant"]), f"unsupported quantizer for tier {tier}")
         else:
             require(type(variant["target_gib"]) is int and 1 <= variant["target_gib"] <= variant["output_gib"],
@@ -126,8 +126,16 @@ def read_output(result):
     return json.loads(result.stdout)
 
 
+def serving_geometry(recipe, args):
+    context = getattr(args, "context", None)
+    slots = getattr(args, "slots", None)
+    require(context is None or context % 256 == 0, "--context must be a multiple of 256")
+    return {**recipe, "context": context or recipe["context"], "slots": slots or recipe["slots"]}
+
+
 def plan(args):
     recipe, lock, source = recipe_for(args.recipe)
+    recipe = serving_geometry(recipe, args)
     tiers = selected_tiers(recipe, args.tier)
     layout = args.kv_layout.resolve(strict=True) if args.kv_layout else None
     native_dry_run = getattr(args, "native_dry_run", False)
@@ -284,6 +292,7 @@ def search_pins(args, recipe, tiers):
 def build(args):
     require(sys.platform == "linux", "model builds require Linux and the pinned ROCm tools")
     recipe, lock, source = recipe_for(args.recipe)
+    recipe = serving_geometry(recipe, args)
     tiers = selected_tiers(recipe, args.tier)
     root = args.work_dir.resolve()
     require(not any((path / ".git").exists() for path in (root, *root.parents)),
@@ -294,8 +303,10 @@ def build(args):
     layout = args.kv_layout.resolve(strict=True) if args.kv_layout else None
     require(layout is not None or not recipe.get("requires_kv_layout"), "provide measured KV geometry with --kv-layout")
     env, settings = controlled_env(args)
+    pins = search_pins(args, recipe, tiers)
     require(args.calibration != "partial" or
-            all(recipe["variants"][str(tier)].get("calibration") != "pooled" for tier in tiers),
+            all(recipe["variants"][str(tier)].get("calibration") != "pooled" or
+                str(tier) in pins.get("imatrix", {}).get("tiers", ()) for tier in tiers),
             "selected recipe requires physical pooled reference calibration")
     tool_hashes = {}
     for tool in TOOLS:
@@ -316,7 +327,6 @@ def build(args):
               "tier_inputs": {str(tier): {"template": identity(ASSETS / "configs" / f"{tier}-node.json"),
                                          "rules": identity(rules_for(recipe["variants"][str(tier)]))
                                          if "rules" in recipe["variants"][str(tier)] else None} for tier in tiers}}
-    pins = search_pins(args, recipe, tiers)
     if pins:
         inputs["search_pins"] = pins
     with job_lock(root):

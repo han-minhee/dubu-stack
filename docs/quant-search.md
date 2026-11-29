@@ -34,6 +34,15 @@ quality and relevant runtime workloads. Compare the same checkpoint, chat
 template, decoding settings, KV cache and model capabilities. Record whether
 the source is a native high-precision checkpoint or an upcast.
 
+Flash Next and MiniMax use a locked `scoring_reference` to produce logits when
+the publisher input exceeds the worker topology's memory budget. Its vocabulary
+and BPE merges must match the converted input. The search reports KLD relative
+to that GGUF and ranks candidates against separate locked controls. Import a
+verified imatrix with `--imatrix CALIBRATION=PATH`, or set
+`calibrate_on_scoring_reference` in a copy of the spec for identical tensor
+names and shapes. MiniMax explicitly allows requantization of its publisher-packed
+weights. [Flash Next control](https://huggingface.co/ggml-org/Qwen3.8-Flash-Next-GGUF) · [MiniMax controls](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF)
+
 ## Search specs
 
 `searches/<model>.json` names a recipe and its references. Each reference is

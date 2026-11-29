@@ -221,3 +221,28 @@ The verdict protocol supplies `controls`, `candidates`, `artifacts`, `metrics`,
 The receipt index binds quality and fit to artifact hashes and timing to
 specific pairs. Run `bin/strix_frontier_profile.py` separately with the same
 lease and a config that names the pinned ROCprof SDK image as `profile_image`.
+
+### Interactive tier selection
+
+Build candidate manifests with `halo-llm model build --context 32768 --slots 1`
+and the corresponding measured KV layout. Use `halo-llm evidence bench-matrix
+--profile interactive` with a deployed manifest, image and source pins, and
+`--prompt-512` and `--prompt-30720` files. Use the same text and reasoning budget
+across variants of each model. The runner verifies actual token counts after
+chat templating and asks the server to disable prompt caching for each timed
+request.
+
+To rank confirmed variants, add `interactive` to the frozen protocol with
+`model`, `tier`, and `control`. Map each label to its interactive benchmark
+receipt in the receipt index's `interactive` object. A split artifact's
+identity uses total bytes and the canonical JSON digest of its ordered list
+of per-shard byte counts and SHA-256 hashes. Candidates must pass confirmation.
+The score combines short and long decode and first-token latency equally.
+Within 2% of the highest score, the smaller artifact wins.
+
+For one-node Flash Next set `fit_profile` to the required residency profile.
+Use `strix_frontier_fit.py --lazy --verify-resident` to sample storage reads
+after warmup and use `control_tier: 2` if the control requires pooling. Admission
+requires zero post-warmup storage reads, 15 and 10 median decode tok/s, and
+p95 first-visible-token latency within 5 and 180 seconds at 512 and 30,720
+tokens respectively. MiniMax uses pooled profiles.

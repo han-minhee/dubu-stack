@@ -1,4 +1,4 @@
-"""Measure GGUFs identically: KLD against BF16 logits, perplexity, size and gfx1151 speed.
+"""Measure GGUFs identically: KLD against reference logits, perplexity, size and gfx1151 speed.
 
 Candidates and reference GGUFs go through the same commands, binaries, corpora
 and KV settings, so their receipts are directly comparable.
@@ -35,7 +35,7 @@ TOOLS = ("llama-perplexity.bin", "llama-bench.bin", "llama-quantize.bin", "llama
 BENCH_OPTIONS = {
     "-ngl": "--n-gpu-layers", "-fa": "--flash-attn", "-dev": "--device", "-rpc": "--rpc",
     "-sm": "--split-mode", "-ts": "--tensor-split", "-mg": "--main-gpu", "-ncmoe": "--n-cpu-moe",
-    "-ub": "--ubatch-size", "-b": "--batch-size", "-t": "--threads",
+    "-ub": "--ubatch-size", "-b": "--batch-size", "-t": "--threads", "-lzm": "--lazy-mode",
 }
 
 
@@ -130,12 +130,14 @@ class Runner:
         require(result.returncode == 0, f"{command[0]} failed; see {log}")
         return result.stdout
 
-    def dry_run(self, reference, base, rules, log, pure=False, keep_split=False):
+    def dry_run(self, reference, base, rules, log, pure=False, keep_split=False, allow_requantize=False):
         command = ["llama-quantize.bin", "--dry-run"]
         if pure:
             command.append("--pure")
         if keep_split:
             command.append("--keep-split")
+        if allow_requantize:
+            command.append("--allow-requantize")
         if rules is not None:
             command += ["--tensor-type-file", rules]
         return self.execute([*command, reference, base], log)
@@ -182,6 +184,15 @@ class Runner:
 def model_bytes(first):
     from .taxonomy import shards
     return sum(path.stat().st_size for path in shards(first))
+
+
+def artifact_identity(first):
+    from .taxonomy import shards
+
+    files = [identity(path) for path in shards(first)]
+    if len(files) == 1:
+        return files[0]
+    return {"bytes": sum(item["bytes"] for item in files), "sha256": object_digest(files)}
 
 
 def cache_options(cache):
