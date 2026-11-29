@@ -315,6 +315,12 @@ unique native process identity with `--session-id` and write
 image, source, and deployment fixed across reservations. The report validates
 each block and requires every block's physical receipt before confirmation.
 
+Use `--microbatch 128`, `--microbatch 512`, or
+`--tensor-split 30,31` for the MiniMax tuning comparisons. Pass the same
+settings to each matrix command. Tuning changes the cell IDs and binds
+the overrides in the candidate manifest. Reports for individual settings
+retain their own performance and physical receipts.
+
 For sequential runs, use `batch <evidence-dir> --driver <executable>` with
 optional repeatable `--cell` and `--phase` filters. The driver receives
 `start|before|after|stop <cell-dir> [phase]` and reads the cell directory's
