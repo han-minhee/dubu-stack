@@ -425,12 +425,19 @@ def sensitivity_table(queue, state, groups):
     anchor = by_assignment.get(object_digest(base))
     require(anchor is not None, "the all-anchor sensitivity baseline has no receipt")
     measured = {}
+    anchor_corpora = anchor.get("corpora", {})
+    by_corpus = {name: {} for name in anchor_corpora}
     for group in groups:
         for kind in state["spec"]["budget"]["sensitivity_types"]:
+            if kind == base[group.id]:
+                continue
             receipt = by_assignment.get(object_digest({**base, group.id: kind}))
             if receipt is not None:
                 measured.setdefault(group.id, {})[kind] = receipt["quality"]["kld"] - anchor["quality"]["kld"]
-    return anchor, measured
+                for name, quality in receipt.get("corpora", {}).items():
+                    if name in by_corpus:
+                        by_corpus[name].setdefault(group.id, {})[kind] = quality["kld"] - anchor_corpora[name]["kld"]
+    return anchor, measured, by_corpus
 
 
 def efficiency_table(queue, state, groups):
@@ -455,18 +462,34 @@ def size_budgets(state):
 
 
 def enqueue_allocation(store, queue, state, groups, shapes, fixed_bytes):
-    anchor, measured = sensitivity_table(queue, state, groups)
+    anchor, measured, by_corpus = sensitivity_table(queue, state, groups)
     costs = allocator.fit_costs(groups, state["anchor"], measured)
     efficiency = efficiency_table(queue, state, groups)
     scale = max(anchor["quality"]["kld"], 1e-6)
     lambdas = [0.0, 0.05 * scale, 0.2 * scale]
-    plans = allocator.frontier(groups, shapes, costs, size_budgets(state), fixed_bytes=fixed_bytes,
+    budgets = size_budgets(state)
+    plans = allocator.frontier(groups, shapes, costs, budgets, fixed_bytes=fixed_bytes,
                                efficiency=efficiency, lambdas=lambdas)
+    corpus_costs = {name: allocator.fit_costs(groups, state["anchor"], probes)
+                    for name, probes in by_corpus.items() if probes}
+    if len(corpus_costs) > 1:
+        anchor_kld = {name: quality["kld"] for name, quality in anchor["corpora"].items()}
+        targets = {"balanced-corpora": allocator.balanced_costs(corpus_costs, anchor_kld),
+                   **{f"corpus={name}": table for name, table in corpus_costs.items()}}
+        seen = {object_digest(plan["assignment"]) for plan in plans}
+        for objective, table in targets.items():
+            for plan in allocator.frontier(groups, shapes, table, budgets, fixed_bytes=fixed_bytes, lambdas=(0.0,)):
+                digest = object_digest(plan["assignment"])
+                if digest not in seen:
+                    plans.append({**plan, "objective": objective})
+                    seen.add(digest)
     save_json(Path(store) / "allocation.json", {"measured": measured, "costs": costs, "efficiency": efficiency,
+                                                 "corpus_costs": corpus_costs,
                                                  "plans": plans})
     for plan in plans:
+        objective = plan.get("objective") or format(plan["lambda"], ".3g")
         add_candidate(queue, state, groups, "allocate", plan["assignment"],
-                      origin=f"allocate:{plan['budget_bytes']}:{plan['lambda']:.3g}")
+                      origin=f"allocate:{plan['budget_bytes']}:{objective}")
     return len(plans)
 
 
@@ -647,12 +670,19 @@ def enqueue_refinement(store, queue, state, groups):
 
 
 def top_per_budget(queue, state, fidelity="screen"):
-    """Keep the quality and throughput leaders within each size budget."""
+    """Keep the quality, throughput and per-corpus leaders within each size budget."""
     candidates, _ = points(queue, state, fidelity)
     chosen = {p.id for p in pareto.front(candidates)[:FRONT_SIZE * 2]}
     for budget in size_budgets(state):
         fitting = [p for p in candidates if p.bytes <= budget]
         chosen.update(point.id for point in objective_leaders(fitting))
+        corpora_leaders = {}
+        for point in fitting:
+            for corpus, kld, _ in point.corpora:
+                rank = (kld, point.kld, point.bytes, point.id)
+                if corpus not in corpora_leaders or rank < corpora_leaders[corpus]:
+                    corpora_leaders[corpus] = rank
+        chosen.update(rank[-1] for rank in corpora_leaders.values())
     return chosen
 
 

@@ -277,6 +277,19 @@ class EvaluateTest(unittest.TestCase):
 
 
 class AllocatorTest(unittest.TestCase):
+    def test_balanced_corpora_change_the_allocation_when_kld_scales_differ(self):
+        groups = [taxonomy.Group(name, name, (0,), [name], ("q4_k", "q8_0"), 256)
+                  for name in ("attention", "ffn")]
+        shapes = {group.id: (256, 1) for group in groups}
+        budget = groups[0].bytes_for("q8_0", shapes) + groups[1].bytes_for("q4_k", shapes)
+        math_costs = {"attention": {"q4_k": 0.0, "q8_0": -0.004},
+                      "ffn": {"q4_k": 0.0, "q8_0": -0.020}}
+        wiki_costs = {"attention": {"q4_k": 0.0, "q8_0": -0.003},
+                      "ffn": {"q4_k": 0.0, "q8_0": 0.0005}}
+        balanced = allocator.balanced_costs({"math": math_costs, "wiki": wiki_costs}, {"math": 0.10, "wiki": 0.01})
+        self.assertEqual(allocator.allocate(groups, shapes, math_costs, budget)["ffn"], "q8_0")
+        self.assertEqual(allocator.allocate(groups, shapes, balanced, budget)["attention"], "q8_0")
+
     def groups(self):
         tensors = dense_tensors()
         quantizable = taxonomy.heuristic_quantizable(tensors)
