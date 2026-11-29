@@ -1,6 +1,6 @@
 # Model catalog
 
-The head loads `configs/<N>-node.json` from `HF_REPO` at immutable `HF_REVISION`, or from `HALO_MANIFEST_FILE`. A manifest locks artifact paths, byte counts, and SHA-256 hashes. Generation profiles can declare head-only placement, reasoning controls, zero RAM prompt cache, and verified lazy tables. A tier with multiple generation IDs declares `default_generation`.
+The head loads `configs/<N>-node.json` from `HF_REPO` at immutable `HF_REVISION`. `HALO_MANIFEST_FILE` accepts a local manifest or a directory of `<N>-node.json` manifests. A manifest locks artifact paths, byte counts, and SHA-256 hashes. Generation profiles can declare head-only placement, reasoning controls, zero RAM prompt cache, and verified lazy tables. A tier with multiple generation IDs declares `default_generation`.
 
 Qwen3 embeddings use a head-local 4,096-token slot and return L2-normalized vectors.
 

@@ -89,6 +89,10 @@ impl Hub<'_> {
         offline: bool,
     ) -> Result<Manifest> {
         let reader: Box<dyn Read> = match path {
+            Some(path) if path.is_dir() => Box::new(
+                File::open(path.join(format!("{nodes}-node.json")))
+                    .with_context(|| format!("open local manifest for {nodes} nodes"))?,
+            ),
             Some(path) => Box::new(File::open(path).context("open local manifest")?),
             None => {
                 ensure!(!offline, "offline mode requires HALO_MANIFEST_FILE");
@@ -438,6 +442,26 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    #[test]
+    fn offline_catalog_selects_the_configured_tier() -> Result<()> {
+        let configs = tempfile::tempdir()?;
+        let one = configs.path().join("1-node.json");
+        let two = configs.path().join("2-node.json");
+        fs::write(&one, include_bytes!("../../configs/1-node.json"))?;
+        fs::write(&two, include_bytes!("../../configs/2-node.json"))?;
+        let hub = Hub {
+            repo: "",
+            revision: "",
+            token: "",
+        };
+        assert_eq!(hub.manifest(1, Some(configs.path()), true, true)?.nodes, 1);
+        assert_eq!(hub.manifest(2, Some(configs.path()), true, true)?.nodes, 2);
+        assert_eq!(hub.manifest(1, Some(&one), true, true)?.nodes, 1);
+        assert!(hub.manifest(2, Some(&one), true, true).is_err());
+        assert!(hub.manifest(4, Some(configs.path()), true, true).is_err());
+        Ok(())
+    }
 
     fn fetch_fixture(status_and_body: &'static [u8]) -> Result<Response> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
