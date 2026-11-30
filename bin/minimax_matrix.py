@@ -50,7 +50,7 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def plan(local=None, *, microbatch=256, tensor_split=(31, 30)):
+def plan(local=None, *, local_k3=None, microbatch=256, tensor_split=(31, 30)):
     check(microbatch in (128, 256, 512) and tuple(tensor_split) in ((31, 30), (30, 31)),
           "unsupported MiniMax microbatch or tensor split")
     split = tuple(tensor_split)
@@ -76,15 +76,20 @@ def plan(local=None, *, microbatch=256, tensor_split=(31, 30)):
             **file, "path": f"weights/controls/minimax/{PurePosixPath(file['path']).name}",
             "source_path": file["path"], "repo": ref["repo"], "revision": ref["revision"],
         } for file in ref["files"]]
-    if local is not None:
-        local = validate(local, 2, allow_candidate=True)
-        variants = [m for m in local["models"] if m["kind"] == "generation"]
+    for label, supplied in (("halo-q3", local), ("halo-k3", local_k3)):
+        if supplied is None:
+            continue
+        candidate = validate(supplied, 2, allow_candidate=True)
+        variants = [m for m in candidate["models"] if m["kind"] == "generation"]
         check(len(variants) == 1 and variants[0]["id"] in (MODEL, f"{MODEL}-2node"),
               "local manifest must contain only the two-node MiniMax generation profile")
         variant = variants[0]
         check(not variant.get("lazy_table") and not variant.get("kv_layout"),
               "local weights need the standard MiniMax cache geometry")
-        weights["halo-q3"] = variant["files"]
+        weights[label] = variant["files"]
+    if local is not None and local_k3 is not None:
+        check([file["sha256"] for file in weights["halo-q3"]] != [file["sha256"] for file in weights["halo-k3"]],
+              "local MiniMax arms must use distinct weights")
     embeddings = [m for m in template["models"] if m["kind"] == "embedding" and not m.get("optional")]
     cells = {}
     for label, cache, transport in product(weights, CACHES, TRANSPORTS):
@@ -106,6 +111,10 @@ def plan(local=None, *, microbatch=256, tensor_split=(31, 30)):
             pairs.append({"axis": "weights", "baseline": name("q3-k-xl", cache, transport), "candidate": candidate})
         if transport != "tcp":
             pairs.append({"axis": "transport", "baseline": name(label, cache, "tcp"), "candidate": candidate})
+    if local is not None and local_k3 is not None:
+        for cache, transport in product(CACHES, TRANSPORTS):
+            pairs.append({"axis": "weights", "baseline": name("halo-q3", cache, transport),
+                          "candidate": name("halo-k3", cache, transport)})
     settings = {**SETTINGS, "microbatch": microbatch, "tensor_split": f"{split[0]},{split[1]}"}
     return {"schema": 1, "model": MODEL, "settings": settings, "phases": PHASES,
             "confirmation_blocks": {"count": len(CONFIRM_BLOCKS), "repeats": 2},
@@ -520,6 +529,7 @@ def main(argv=None):
     for name in ("plan", "manifest", "verify-weights", "run", "record-physical", "report", "batch", "quality", "select"):
         action = sub.add_parser(name)
         action.add_argument("--local-manifest", type=Path)
+        action.add_argument("--local-k3-manifest", type=Path)
         action.add_argument("--microbatch", type=int, choices=(128, 256, 512), default=256)
         action.add_argument("--tensor-split", choices=("31,30", "30,31"), default="31,30")
         if name in ("plan", "manifest", "verify-weights", "run"):
@@ -555,7 +565,9 @@ def main(argv=None):
             action.add_argument("--session-id")
     args = parser.parse_args(argv)
     try:
-        protocol = plan(read(args.local_manifest) if args.local_manifest else None, microbatch=args.microbatch,
+        protocol = plan(read(args.local_manifest) if args.local_manifest else None,
+                        local_k3=read(args.local_k3_manifest) if args.local_k3_manifest else None,
+                        microbatch=args.microbatch,
                         tensor_split=tuple(int(n) for n in args.tensor_split.split(",")))
         if args.command in ("batch", "run"):
             check(1 <= args.timeout <= 1800, "request timeout must be 1–1800 seconds")
