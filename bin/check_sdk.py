@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Verify the selected Halo profiles through the OpenAI and Anthropic SDKs."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
+import re
+from threading import Barrier
 import time
 
 
@@ -17,6 +20,33 @@ SSE_ROUTES = ["chat/completions", "responses", "messages"]
 def check_model(observed, expected, route):
     if observed != expected:
         raise AssertionError(f"/v1/{route}: expected model {expected!r}, received {observed!r}")
+
+
+def check_concurrent_retrieval(client, model, requests, max_tokens):
+    codes = [f"HALO-{721001 + index}" for index in range(requests)]
+    start = Barrier(requests, timeout=10)
+
+    def retrieve(index):
+        prompt = f"Read this record and return its verification code only. Verification code: {codes[index]}."
+        start.wait()
+        return client.chat.completions.create(
+            model=model, messages=[{"role": "user", "content": prompt}],
+            max_tokens=max_tokens, temperature=0,
+        )
+
+    with ThreadPoolExecutor(max_workers=requests) as pool:
+        for index, response in enumerate(pool.map(retrieve, range(requests))):
+            check_model(response.model, model, "chat/completions")
+            label = f"{model}: concurrent retrieval request {index + 1}"
+            if len(response.choices) != 1:
+                raise AssertionError(f"{label} did not return one completion")
+            content = response.choices[0].message.content or ""
+            returned = set(re.findall(r"\bHALO-[0-9]{6}\b", content))
+            code = codes[index]
+            if returned.intersection(codes) - {code}:
+                raise AssertionError(f"{label} returned another request's code")
+            if code not in returned:
+                raise AssertionError(f"{label} missed its code")
 
 
 def embeddings(client, model, inputs, *, exact_model=False):
@@ -169,6 +199,8 @@ def main():
     parser.add_argument("--activation-timeout", type=int, default=1100,
                         help="503 retry budget in seconds per model (default: 1100)")
     parser.add_argument("--max-output-tokens", type=int, default=32)
+    parser.add_argument("--concurrent-retrieval", type=int, choices=(2, 4),
+                        help="check that concurrent chat requests each return their own verification code")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--generation-only", action="store_true", help="require the embeddings route to return 404")
     modes.add_argument("--embedding", choices=EMBEDDING_DIMENSIONS, action="append", default=[],
@@ -192,10 +224,15 @@ def main():
     multiple_models = len(generation) > 1
     probe_order = [*generation, generation[0]] if multiple_models else generation
     report["legacy_completions_sse"] = {}
+    if args.concurrent_retrieval:
+        report["concurrent_retrieval"] = {}
     for model in probe_order:
         report["legacy_completions_sse"][model] = generation_probe(
             openai, anthropic, model, args.activation_timeout, APIStatusError, max_tokens=args.max_output_tokens,
         )
+        if args.concurrent_retrieval:
+            check_concurrent_retrieval(openai, model, args.concurrent_retrieval, args.max_output_tokens)
+            report["concurrent_retrieval"][model] = {"requests": args.concurrent_retrieval}
     if multiple_models:
         report["generation_models"] = sorted(generation)
     if selected:
