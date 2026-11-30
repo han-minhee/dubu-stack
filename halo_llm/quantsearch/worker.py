@@ -62,7 +62,8 @@ def run_kld_base(runner, store, st, trial):
         chunks = max(chunks, evaluation["screen_chunks"], evaluation.get("mid_chunks", 0))
     # Previous stores could have built their reference logits with explicit worker KV options.
     cache_args = evaluate.cache_options(st.get("quality_cache"))
-    runner.kld_base(st["reference"], manifest["path"], ctx or evaluation["ctx"], partial,
+    scoring = st.get("scoring_reference")
+    runner.kld_base(scoring["path"] if scoring else st["reference"], manifest["path"], ctx or evaluation["ctx"], partial,
                     Path(store) / "trials" / trial["id"] / "kld-base.log",
                     extra=cache_args, chunks=chunks)
     os.replace(partial, output)
@@ -70,7 +71,7 @@ def run_kld_base(runner, store, st, trial):
 
 
 def source_path(st, source):
-    """The BF16 GGUF a trial quantizes from (the primary reference unless a source is named)."""
+    """The GGUF a trial quantizes from (the primary input unless a source is named)."""
     if source is None or source == "bf16":
         return Path(st["reference"])
     return Path(st["sources"][source]["path"])
@@ -88,12 +89,16 @@ def run_imatrix(runner, store, st, trial):
     output.parent.mkdir(parents=True, exist_ok=True)
     corpus = st["calibration_corpora"][calibration]
     partial = output.with_suffix(".partial")
+    scoring = st.get("scoring_reference") if source in (None, "bf16") and st["spec"].get(
+        "calibrate_on_scoring_reference") else None
+    reference = scoring["path"] if scoring else source_path(st, source)
     # Fully offloaded, at the calibration's own context and exact token budget.
-    command = ["llama-imatrix.bin", "-m", source_path(st, source), "-f", corpus["path"], "-o", partial,
+    command = ["llama-imatrix.bin", "-m", reference, "-f", corpus["path"], "-o", partial,
                "-c", str(corpus["ctx"]), "--chunks", str(corpus["chunks"]), *runner.gpu_args]
     runner.execute(command, Path(store) / "trials" / trial["id"] / "imatrix.log")
     os.replace(partial, output)
     return {"schema": 1, "calibration": calibration, "source": source or "bf16", "imatrix": str(output),
+            **({"calibration_reference": scoring["id"]} if scoring else {}),
             **identity(output)}
 
 
@@ -126,6 +131,8 @@ def quantize_to(runner, store, st, payload, directory):
     model_in = source_path(st, payload.get("source"))
     count = len(shards(model_in))
     command = ["llama-quantize.bin", "--imatrix", imatrix, "--tensor-type-file", rules]
+    if st["spec"].get("allow_requantize"):
+        command.append("--allow-requantize")
     if count > 1:
         # Split outputs take a stem and are named <stem>-0000N-of-0000M.gguf, as in calibrate.sh.
         command.append("--keep-split")

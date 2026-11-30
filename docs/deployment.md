@@ -21,7 +21,9 @@ Compose publishes on loopback by default. For remote clients, set `API_BIND_IP` 
 
 - Set `HALO_GENERATION_MODEL` for the default and `HALO_GENERATION_MODELS` for the comma-separated allowlist. A switch returns `503` with `Retry-After`.
 - Set `HALO_OPTIONAL_EMBEDDINGS` for larger embedding IDs. Allow candidate manifests with `HALO_ALLOW_CANDIDATE=1`.
-- Leave 20 GiB of disk headroom for staging. Use `HALO_CACHE_VERIFY_MODE=direct` for O_DIRECT hashing. Offline startup requires `HALO_OFFLINE=1`, a mounted manifest referenced by `HALO_MANIFEST_FILE`, and verified blobs in the cache.
+- Leave 20 GiB of disk headroom for staging. Use `HALO_CACHE_VERIFY_MODE=direct` for O_DIRECT hashing. Offline startup requires `HALO_OFFLINE=1`, a manifest or directory referenced by `HALO_MANIFEST_FILE`, and verified blobs in the cache. A directory selects `<N>-node.json` using the configured head and worker count.
+
+To stage a local candidate, keep task-owned GGUFs and `HEAD_CACHE_DIR` on the same filesystem. On SELinux hosts, use a private copy or reflink for any GGUF also used by another deployment. Run `halo-llm catalog validate --configs "$CONFIGS" --models "$MODELS" --output "$HEAD_CACHE_DIR" --tier 1 --tier 2 --offline-cache "$HEAD_CACHE_DIR/models"`. Pass `--variant MODEL=MANIFEST` for each model-build profile that should replace or extend the tier roster. Start the head with `HALO_MANIFEST_FILE=/var/cache/halo/configs`, `HALO_OFFLINE=1`, and `HALO_ALLOW_CANDIDATE=1`.
 
 ## Workers
 

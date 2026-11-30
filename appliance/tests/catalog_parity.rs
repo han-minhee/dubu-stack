@@ -53,7 +53,7 @@ fn field(output: &mut Vec<u8>, value: &Value) -> u32 {
     }
 }
 
-fn gguf(fields: &Map<String, Value>) -> Vec<u8> {
+fn gguf(fields: &Map<String, Value>, columns: u64, kind: u32, payload_bytes: usize) -> Vec<u8> {
     let mut output = Vec::from(*b"GGUF");
     output.extend(3u32.to_le_bytes());
     output.extend(1u64.to_le_bytes());
@@ -67,10 +67,10 @@ fn gguf(fields: &Map<String, Value>) -> Vec<u8> {
     }
     string(&mut output, "test.weight");
     output.extend(1u32.to_le_bytes());
-    output.extend(32u64.to_le_bytes());
-    output.extend(8u32.to_le_bytes());
+    output.extend(columns.to_le_bytes());
+    output.extend(kind.to_le_bytes());
     output.extend(0u64.to_le_bytes());
-    output.resize(output.len().next_multiple_of(32) + 34, 0);
+    output.resize(output.len().next_multiple_of(32) + payload_bytes, 0);
     output
 }
 
@@ -81,7 +81,13 @@ fn shared_python_gguf_geometry() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let name = "fixture.gguf";
     for mut case in cases {
-        let bytes = gguf(&case.fields);
+        if case.model["id"] == "hy4-flash" {
+            case.fields.insert(
+                "hy_v4_flash.engram.token_map".into(),
+                json!(vec![0; 33_000]),
+            );
+        }
+        let bytes = gguf(&case.fields, 32, 8, 34);
         case.model["files"] = json!([{"path":name,"bytes":bytes.len(),"sha256":"unused"}]);
         let model: Model = serde_json::from_value(case.model)?;
         std::fs::write(scratch.path().join(name), bytes)?;
@@ -95,6 +101,44 @@ fn shared_python_gguf_geometry() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn minimax_rejects_iq1_in_a_later_shard() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let first_name = "test-00001-of-00002.gguf";
+    let second_name = "test-00002-of-00002.gguf";
+    let first = gguf(
+        json!({"general.architecture":"minimax-m3","split.no":0,"split.count":2})
+            .as_object()
+            .unwrap(),
+        256,
+        18,
+        98,
+    );
+    let second = gguf(
+        json!({"split.no":1,"split.count":2}).as_object().unwrap(),
+        256,
+        19,
+        50,
+    );
+    std::fs::write(scratch.path().join(first_name), &first)?;
+    std::fs::write(scratch.path().join(second_name), &second)?;
+    let model: Model = serde_json::from_value(json!({
+        "id":"minimax-m3-1-flash","kind":"generation","context":32768,"slots":1,"cache":"q4_0",
+        "files":[
+            {"path":first_name,"bytes":first.len(),"sha256":"unused"},
+            {"path":second_name,"bytes":second.len(),"sha256":"unused"}
+        ]
+    }))?;
+    let error = inspect_model(&model, scratch.path()).unwrap_err();
+    assert!(
+        error
+            .root_cause()
+            .to_string()
+            .contains("MiniMax weights must use Q3 or higher")
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn offline_staging_resumes_and_reuses_sha_keyed_blobs() -> Result<()> {
@@ -105,7 +149,7 @@ fn offline_staging_resumes_and_reuses_sha_keyed_blobs() -> Result<()> {
     let cases: Vec<Geometry> =
         serde_json::from_str(include_str!("../../tests/fixtures/gguf-geometry.json"))?;
     let mut fixture = cases.into_iter().next().expect("fixture");
-    let bytes = gguf(&fixture.fields);
+    let bytes = gguf(&fixture.fields, 32, 8, 34);
     let sha = hex::encode(Sha256::digest(&bytes));
     fixture.model["files"] = json!([{"path":"weights/test.gguf","bytes":bytes.len(),"sha256":sha}]);
     fixture.model["kv_bytes"] = json!(fixture.bytes);

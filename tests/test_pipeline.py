@@ -16,7 +16,7 @@ from test_catalog import tensor_file
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
 import pipeline
 from checkpoint import LOCK, publisher_source
-from reference_receipt import check_minimax_matrix, load_receipt, make_receipt, validate_reference_geometry
+from reference_receipt import check_flash_quantization, check_minimax_matrix, load_receipt, make_receipt, validate_reference_geometry
 
 
 def minimax_expert_tensors():
@@ -342,6 +342,22 @@ class PipelineTest(unittest.TestCase):
                 matrix.write_bytes(b"GGUF\x03\x00\x00\x00")
                 with self.assertRaisesRegex(ValueError, "GGUF header exceeds bounds"):
                     check_minimax_matrix(reference, matrix)
+
+    def test_flash_preflight_checks_native_layout_and_calibration(self):
+        complete = (
+            "llama_model_quantize_impl:     blk.48.ffn_gate_exps.weight\n"
+            "[   1/3] blk.48.ffn_gate_exps.weight - [2560, 640, 512, 1], type = bf16, size = 1600.00 MiB -> 450.00 MiB (q4_K)\n"
+            "[   2/3] blk.48.ffn_up_exps.weight - [2560, 640, 512, 1], type = bf16, size = 1600.00 MiB -> 450.00 MiB (q4_K)\n"
+            "[   3/3] blk.48.ffn_up_exps.scale - [512, 1, 1, 1], type = f32, size = 0.00 MiB\n"
+            "llama_model_quantize_impl: quant size  = 84791.36 MiB ( 3.9614 BPW)\n"
+        )
+        check_flash_quantization(complete, 105)
+        with self.assertRaisesRegex(ValueError, "requires calibration"):
+            check_flash_quantization(complete.replace("(q4_K)", "(iq3_xxs)", 1), 105)
+        with self.assertRaisesRegex(ValueError, "every tensor"):
+            check_flash_quantization(complete.replace("3/3", "4/4"), 105)
+        with self.assertRaisesRegex(ValueError, "output budget"):
+            check_flash_quantization(complete, 80)
 
     def test_minimax_iq3_xxs_preflight_preserves_legacy_and_other_references(self):
         with tempfile.TemporaryDirectory() as tmp:

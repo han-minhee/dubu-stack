@@ -10,7 +10,7 @@ from catalog.gguf import (GGUF, LAZY_TABLE, aligned, digest_file, inspect_model,
                           kv_bytes, resident_model_bytes, row_size, select_models, validate)
 
 
-def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=8, **metadata):
+def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=8, columns=32, **metadata):
     def string(text):
         return struct.pack("<Q", len(text)) + text.encode()
 
@@ -26,8 +26,8 @@ def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=
     fields += b"".join(string(key) + struct.pack("<II", 4, value) for key, value in scalars.items())
     header = b"GGUF" + struct.pack("<IQQ", 3, int(tensor is not None), len(scalars) + 1) + fields
     if tensor is not None:
-        header += string(tensor) + struct.pack("<IQIQ", 1, 32, tensor_type, offset)
-    return header.ljust(aligned(len(header), 32), b"\0") + bytes(row_size(32, tensor_type) if tensor is not None else 0)
+        header += string(tensor) + struct.pack("<IQIQ", 1, columns, tensor_type, offset)
+    return header.ljust(aligned(len(header), 32), b"\0") + bytes(row_size(columns, tensor_type) if tensor is not None else 0)
 
 
 def candidate():
@@ -35,6 +35,48 @@ def candidate():
 
 
 class CatalogTest(unittest.TestCase):
+    def test_hy4_engram_token_map_is_not_loaded_by_the_header_reader(self):
+        key = b"hy_v4_flash.engram.token_map"
+        base = tensor_file(architecture="hy_v4_flash")
+        metadata = struct.pack("<Q", len(key)) + key + struct.pack("<IIQ", 9, 4, 33_000) + bytes(33_000 * 4)
+        # Add a field before the tensor table and preserve the tensor payload.
+        field_count = struct.unpack_from("<Q", base, 16)[0]
+        tensor_table = base.index(struct.pack("<Q", len("weight")) + b"weight")
+        header = base[:16] + struct.pack("<Q", field_count + 1) + base[24:tensor_table] + metadata + base[tensor_table:]
+        data = header[:len(header) - 34].ljust(aligned(len(header) - 34, 32), b"\0") + base[-34:]
+        parsed = GGUF(io.BytesIO(data), len(data))
+        self.assertIsNone(parsed.fields["hy_v4_flash.engram.token_map"])
+
+    def test_manifest_binds_generation_tuning_to_valid_placement(self):
+        manifest = json.loads(Path("configs/2-node.json").read_text())
+        profile = manifest["models"][0]
+        profile.update(microbatch=128, tensor_split=[30, 31], placement="pooled")
+        self.assertEqual(validate(manifest, 2, allow_candidate=True), manifest)
+        profile["tensor_split"] = [0, 31]
+        with self.assertRaisesRegex(ValueError, "pooled shares"):
+            validate(manifest, 2, allow_candidate=True)
+        profile.update(tensor_split=[31, 30], placement="head")
+        with self.assertRaisesRegex(ValueError, "pooled shares"):
+            validate(manifest, 2, allow_candidate=True)
+        del profile["tensor_split"]
+        profile["microbatch"] = 512.0
+        with self.assertRaisesRegex(ValueError, "microbatch"):
+            validate(manifest, 2, allow_candidate=True)
+
+    def test_minimax_rejects_sub_q3_tensor_in_a_later_shard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = {"kind": "generation", "files": []}
+            for index, kind in enumerate((18, 19)):
+                name = f"test-{index + 1:05d}-of-00002.gguf"
+                raw = tensor_file(f"weight{index}", architecture="minimax-m3" if index == 0 else "llama",
+                                  tensor_type=kind, columns=256,
+                                  **{"split.no": index, "split.count": 2, "split.tensors.count": 2})
+                (root / name).write_bytes(raw)
+                profile["files"].append({"path": name, "bytes": len(raw)})
+            with self.assertRaisesRegex(ValueError, "MiniMax weights must use Q3 or higher"):
+                inspect_model(profile, root, verify_hash=False)
+
     def test_tier_requires_qualification(self):
         for count in (1, 2, 4):
             manifest = json.loads(Path(f"configs/{count}-node.json").read_text())

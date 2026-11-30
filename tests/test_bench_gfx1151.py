@@ -2,7 +2,9 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 import bench_gfx1151
@@ -53,8 +55,10 @@ class Gfx1151BenchmarkTest(unittest.TestCase):
 
     def test_tuning_keeps_historical_and_new_arms_selectable(self):
         self.assertEqual(bench_gfx1151.tuning_env(["GGML_HIP_HALO_MMQ_FEW_MIN=4",
-                                                   "GGML_HIP_HALO_Q4_K_KSPLIT=2"]),
-                         {"GGML_HIP_HALO_MMQ_FEW_MIN": "4", "GGML_HIP_HALO_Q4_K_KSPLIT": "2"})
+                                                   "GGML_HIP_HALO_Q4_K_KSPLIT=2",
+                                                   "GGML_HIP_HALO_MMVQ_ROW_WAVES=4"]),
+                         {"GGML_HIP_HALO_MMQ_FEW_MIN": "4", "GGML_HIP_HALO_Q4_K_KSPLIT": "2",
+                          "GGML_HIP_HALO_MMVQ_ROW_WAVES": "4"})
         with self.assertRaisesRegex(ValueError, "GGML_HIP_HALO_DENSE_MMVQ_MAX"):
             bench_gfx1151.tuning_env(["GGML_HIP_HALO_DENSE_MMVQ_MAX=13"])
 
@@ -71,3 +75,33 @@ class Gfx1151BenchmarkTest(unittest.TestCase):
                 bench_gfx1151.weights(first, hashes[::-1])
             with self.assertRaisesRegex(ValueError, "first GGUF shard"):
                 bench_gfx1151.weights(second, hashes)
+
+    def test_paired_quantizations_use_their_own_weights_and_record_the_size_change(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old, new, bench, hip = (root / name for name in ("old.gguf", "new.gguf", "llama-bench", "libggml-hip.so"))
+            for path, raw in zip((old, new, bench, hip), (b"old-weights", b"new-one", b"bench", b"hip"), strict=True):
+                path.write_bytes(raw)
+            args = SimpleNamespace(baseline=bench, candidate=bench, model=old, candidate_model=new, model_id="test",
+                                   weight_sha256=[bench_gfx1151.file_hash(old)],
+                                   candidate_weight_sha256=[bench_gfx1151.file_hash(new)], output=root / "result",
+                                   admitted_depth=0, depths=[0], prompts=[512], tokens=64, embeddings=False,
+                                   rpc=None, tensor_split=None, transport="local", estimated_local_mib=None,
+                                   baseline_env=[], candidate_env=[], ubatch=256, candidate_ubatch=None,
+                                   cache="q4_0", lazy="off", batch=2048, timeout=60)
+            linkage = SimpleNamespace(returncode=0, stdout=f"libggml-hip.so => {hip.as_posix()}")
+            probe = SimpleNamespace(returncode=0, stdout="gfx1151\nROCm0: Radeon (114688 MiB, 114688 MiB free)")
+            with (patch.object(bench_gfx1151.platform, "system", return_value="Linux"),
+                  patch.object(bench_gfx1151.platform, "machine", return_value="x86_64"),
+                  patch.object(bench_gfx1151, "rocm_version", return_value="10.1"),
+                  patch.object(bench_gfx1151.subprocess, "run", side_effect=[linkage, probe, linkage, probe]),
+                  patch.object(bench_gfx1151, "run_once", return_value={"returncode": 0, "vmstat_delta": {}}) as runs,
+                  patch.object(bench_gfx1151, "read_cells", return_value=({(0, 512, 0): 100, (0, 0, 64): 15}, {}))):
+                bench_gfx1151.run(args)
+            result = json.loads((args.output / "receipt.json").read_text())
+            self.assertEqual(result["weights"][0]["file"], "old.gguf")
+            self.assertEqual(result["candidate_weights"][0]["file"], "new.gguf")
+            self.assertAlmostEqual(result["weight_bytes_change_pct"], 100 * (7 / 11 - 1))
+            first_pair = [call.args[0] for call in runs.call_args_list[:2]]
+            self.assertEqual([cmd[cmd.index("-m") + 1] for cmd in first_pair], [str(old), str(new)])
+            self.assertTrue(all(cmd[cmd.index("-ctk") + 1] == "q4_0" for cmd in first_pair))

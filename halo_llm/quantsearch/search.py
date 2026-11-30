@@ -2,7 +2,7 @@
 
 Phases (each enqueues trials; workers on any node run them):
 
-1. setup        BF16 KLD base logits per eval corpus, imatrices, reference evaluation
+1. setup        KLD base logits per eval corpus, imatrices, reference evaluation
 1b. screen      every (source checkpoint x calibration) pair quantizes the anchor and the
                 reference replicas; the best pair becomes primary for the later phases
 2. seed         uniform palette types, exact replicas of each reference's type mix,
@@ -135,6 +135,7 @@ def init(args):
     queue = Queue(store)
     reference = args.reference.resolve(strict=True)
     recipe = read_json(ASSETS / "recipes" / f"{spec['recipe']}.json")
+    checkpoint = read_json(ASSETS / "catalog/checkpoint-lock.json")["models"].get(spec["recipe"], {})
     runner = evaluate.Runner()
     tools = evaluate.tool_identity()
 
@@ -165,12 +166,29 @@ def init(args):
             observed = identity(path.resolve(strict=True))
             require(observed == {key: entry[key] for key in ("bytes", "sha256")},
                     f"{item['id']}: {entry['path']} differs from its size or SHA-256 lock")
+        if spec["model"] == "minimax-m3-1-flash":
+            _, weights = taxonomy.read_inventory(files[0])
+            require(all(kind not in ggml.SUB_Q3_TYPES for _, kind in weights.values()),
+                    f"{item['id']}: MiniMax weights must use Q3 or higher")
         refs[item["id"]] = {"path": str(files[0]), "kind": item["kind"], "bytes": sum(e["bytes"] for e in item["files"])}
+    scoring_reference = spec.get("scoring_reference")
+    scoring = refs.pop(scoring_reference) if scoring_reference is not None else None
+    if scoring is not None:
+        expected = taxonomy.tokenizer_fingerprints(reference)
+        observed = taxonomy.tokenizer_fingerprints(Path(scoring["path"]))
+        require("tokenizer.ggml.tokens" in expected and all(expected.get(key) == observed.get(key) for key in (
+            "tokenizer.ggml.tokens", "tokenizer.ggml.merges")), "scoring reference tokenizer differs from the quantization input")
 
     # 4. Probe the pinned quantizer for exactly which tensors it converts.
     probe = runner.dry_run(reference, "Q8_0", None, store / "probe" / "pure-dry-run.log", pure=True,
-                           keep_split=len(taxonomy.shards(reference)) > 1)
+                           keep_split=len(taxonomy.shards(reference)) > 1,
+                           allow_requantize=spec.get("allow_requantize", False))
     quantizable = taxonomy.quantizable_from_dry_run(probe)
+    if spec.get("calibrate_on_scoring_reference"):
+        _, scoring_tensors = taxonomy.read_inventory(Path(scoring["path"]))
+        mismatched = sorted(name for name in quantizable if name not in scoring_tensors or
+                            list(scoring_tensors[name][0]) != list(tensors[name][0]))
+        require(not mismatched, f"scoring GGUF has incompatible calibration tensors: {mismatched[:3]}")
     for source_id, item in sources.items():
         if source_id != specs.PRIMARY_SOURCE:
             _, source_tensors = taxonomy.read_inventory(Path(item["path"]))
@@ -212,8 +230,12 @@ def init(args):
              "references": refs, "replicas": replicas, "anchor": anchor_type(spec["type_palette"]),
              "sources": sources,
              "phases": {}, "created": time.time()}
+    if "source_precision" in checkpoint:
+        state["publisher_source_precision"] = checkpoint["source_precision"]
     if holdout_corpora:
         state["holdout_corpora"] = holdout_corpora
+    if scoring is not None:
+        state["scoring_reference"] = {"id": scoring_reference, **scoring}
     save_json(store / "state.json", state)
 
     nodes = spec["budget"]["nodes_per_trial"]
@@ -848,8 +870,15 @@ def write_report(store, queue, state, fidelity=None):
                                  for key, item in evaluation_corpora(state, fidelity).items()},
                    independent_holdout=fidelity == "full" and bool(state.get("holdout_corpora")),
                    primary=state.get("primary"), tools=state["tools"])
+    if state.get("scoring_reference"):
+        summary["scoring_reference"] = state["scoring_reference"]["id"]
+    if state.get("publisher_source_precision"):
+        summary["publisher_source_precision"] = state["publisher_source_precision"]
     save_json(store / "report.json", summary)
-    (store / "report.md").write_text(pareto.markdown(summary, [*candidates, *references]), encoding="utf-8")
+    report_text = pareto.markdown(summary, [*candidates, *references])
+    if summary.get("scoring_reference"):
+        report_text += f"\nKLD scoring reference is the locked GGUF `{summary['scoring_reference']}`.\n"
+    (store / "report.md").write_text(report_text, encoding="utf-8")
     return {"json": str(store / "report.json"), "markdown": str(store / "report.md"),
             "all_references_beaten": summary["all_references_beaten"]}
 

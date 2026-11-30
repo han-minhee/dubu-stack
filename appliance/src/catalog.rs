@@ -24,6 +24,7 @@ pub enum Kind {
 #[serde(rename_all = "lowercase")]
 pub enum Cache {
     F16,
+    Q4_0,
     Q8_0,
 }
 
@@ -31,6 +32,7 @@ impl Cache {
     pub fn name(self) -> &'static str {
         match self {
             Self::F16 => "f16",
+            Self::Q4_0 => "q4_0",
             Self::Q8_0 => "q8_0",
         }
     }
@@ -88,6 +90,10 @@ pub struct Model {
     pub prompt_cache_ram_mib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microbatch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tensor_split: Option<Vec<u64>>,
     #[serde(default)]
     pub lazy_table: bool,
     pub lazy_table_bytes: Option<u64>,
@@ -130,6 +136,12 @@ impl Model {
             self.prompt_cache_ram_mib
                 .is_none_or(|n| self.kind == Kind::Generation && n == 0),
             "{}: invalid prompt cache setting",
+            self.id
+        );
+        ensure!(
+            self.microbatch
+                .is_none_or(|n| self.kind == Kind::Generation && matches!(n, 128 | 256 | 512)),
+            "{}: invalid generation microbatch",
             self.id
         );
         for item in &self.files {
@@ -303,12 +315,25 @@ impl Manifest {
                 "reasoning_budget_tokens",
                 "prompt_cache_ram_mib",
                 "request_timeout_seconds",
+                "microbatch",
+                "tensor_split",
                 "lazy_table_bytes",
                 "kv_layout",
             ] {
                 ensure!(
                     !original.get(key).is_some_and(serde_json::Value::is_null),
                     "{}: null {key}",
+                    model.id
+                );
+            }
+            if let Some(split) = &model.tensor_split {
+                ensure!(
+                    model.kind == Kind::Generation
+                        && model.placement == Placement::Pooled
+                        && nodes == 2
+                        && split.len() == 2
+                        && split.iter().all(|n| (1..=256).contains(n)),
+                    "{}: tensor split requires two positive pooled shares",
                     model.id
                 );
             }

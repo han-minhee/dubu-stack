@@ -279,15 +279,16 @@ def materialize(args):
 
 
 def validate_catalog(args):
-    options = []
     tiers = getattr(args, "tier", None) or model.TIERS
+    flags = ["--configs", args.configs, "--models", args.models, "--output", args.output]
     for tier in getattr(args, "tier", None) or ():
-        options.extend(("--tier", tier))
+        flags.extend(("--tier", str(tier)))
     for variant in getattr(args, "variant", None) or ():
-        options.extend(("--variant", variant))
-    run_script("bin/halo_publish.py", "--configs", args.configs, "--models", args.models,
-               "--output", args.output, *options)
-    return {"schema": 1, "config_dir": str(args.output.resolve()), "tiers": sorted(tiers)}
+        flags.extend(("--variant", variant))
+    if getattr(args, "offline_cache", None) is not None:
+        flags.extend(("--offline-cache", args.offline_cache))
+    run_script("bin/halo_publish.py", *flags)
+    return {"schema": 1, "config_dir": str(args.output.resolve()), "tiers": sorted(set(tiers))}
 
 
 def publish_catalog(args):

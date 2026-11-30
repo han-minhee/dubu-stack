@@ -2,6 +2,7 @@
 """Validate model tiers and publish weights to dedicated Hugging Face repositories."""
 import argparse
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
@@ -220,6 +221,26 @@ def write_output(root, files):
         target.write_bytes(raw)
 
 
+def stage_offline_cache(root, blobs):
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for digest, (source, item, snapshot) in blobs.items():
+        source = source.resolve(strict=True)
+        # Creating a hard link updates ctime. The other fields identify the verified contents.
+        expected = snapshot[:4]
+        require(stat_identity(source.stat())[:4] == expected,
+                f"{source.name}: file changed before cache staging")
+        target = root / digest
+        try:
+            os.link(source, target)
+        except FileExistsError:
+            require(not target.is_symlink() and target.is_file(), f"invalid offline cache entry: {digest}")
+            if stat_identity(target.stat())[:4] != expected:
+                verify_file(target, item, None)
+        else:
+            require(stat_identity(target.stat())[:4] == expected,
+                    f"{source.name}: file changed during cache staging")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--configs", type=Path, default=Path("configs"))
@@ -228,6 +249,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tier", type=int, choices=TIER_GIB, action="append",
                         help="validate a local subset of tiers (repeatable)")
+    parser.add_argument("--offline-cache", type=Path, help="stage verified blobs in an appliance cache")
     parser.add_argument("--variant", action="append", default=[], metavar="MODEL=MANIFEST",
                         help="add or replace a tier profile using a pipeline manifest beside its weights")
     parser.add_argument("--model-docs", action="append", default=[], metavar="MODEL=DIRECTORY",
@@ -241,6 +263,8 @@ def main():
     parser.add_argument("--redistribution-approved", action="store_true",
                         help="explicitly confirm permission for any locally uploaded weights")
     options = parser.parse_args()
+    require(not options.repo or (options.tier is None and options.offline_cache is None),
+            "publication requires all tiers and cannot stage an offline cache")
 
     require(options.repo or (options.revision is None and options.expected_parent is None and not options.model_repo),
             "--revision, --expected-parent, and --model-repo require --repo")
@@ -260,6 +284,7 @@ def main():
     references = []
     verified = {}
     snapshots = {}
+    blobs = {}
     for nodes in tiers:
         budget = TIER_GIB[nodes]
         relative = f"configs/{nodes}-node.json"
@@ -279,6 +304,8 @@ def main():
                 verified[tuple(record["stat"])] = record
                 previous = snapshots.setdefault(filename, record["stat"])
                 require(previous == record["stat"], f"{filename.name}: file changed during catalog validation")
+                if options.offline_cache is not None:
+                    blobs.setdefault(item["sha256"], (filename, item, record["stat"]))
                 if "repo" not in item:
                     local_models.add(model["id"])
                     references.append((model["id"], nodes, item, filename))
@@ -319,6 +346,8 @@ def main():
         require(model in local_models, f"{model}: model documents require a local weight in the tiers")
     verify_snapshots(snapshots)
     if not options.repo:
+        if options.offline_cache is not None:
+            stage_offline_cache(options.offline_cache, blobs)
         local_documents = {f"notices/{model}/{name}": raw for model, files in documents.items()
                            for name, raw in files.items()}
         write_output(options.output, manifest_bytes(manifests) | local_documents)

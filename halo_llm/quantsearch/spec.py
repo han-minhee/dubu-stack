@@ -18,7 +18,8 @@ PRIMARY_SOURCE = "bf16"
 REFERENCE_KINDS = ("publisher", "unsloth", "community", "halo")
 SOURCE_KINDS = ("qat", "checkpoint")
 TOP = {"schema", "model", "recipe", "references", "size_grid_gib", "type_palette", "groups", "layer_bands",
-       "calibration", "eval", "budget", "win", "sources", "preset", "priors"}
+       "calibration", "eval", "budget", "win", "sources", "preset", "priors", "scoring_reference", "allow_requantize",
+       "calibrate_on_scoring_reference"}
 EVAL = {"corpora", "holdout_corpora", "ctx", "screen_chunks", "mid_chunks", "full_chunks", "tokens", "long_ctx",
         "speed"}
 SPEED = {"prompts", "tokens", "depths", "repetitions"}
@@ -132,6 +133,15 @@ def load(name, registry=None):
     references = [reference(item) for item in spec.get("references", [])]
     require(references, "a search needs at least one reference GGUF to beat")
     require(len({item["id"] for item in references}) == len(references), "duplicate reference id")
+    if "scoring_reference" in spec:
+        require(isinstance(spec["scoring_reference"], str) and len(references) > 1 and
+                spec["scoring_reference"] in {item["id"] for item in references},
+                "scoring_reference must name a locked GGUF and leave at least one separate comparison")
+    for flag in ("allow_requantize", "calibrate_on_scoring_reference"):
+        if flag in spec:
+            require(type(spec[flag]) is bool, f"{flag} must be a boolean")
+    require(not spec.get("calibrate_on_scoring_reference") or "scoring_reference" in spec,
+            "calibrate_on_scoring_reference requires scoring_reference")
     sources = [source(item) for item in spec.setdefault("sources", [])]
     require(len({item["id"] for item in sources}) == len(sources), "duplicate source id")
     grid = spec.setdefault("size_grid_gib", [])
@@ -141,6 +151,8 @@ def load(name, registry=None):
     require(isinstance(palette, list) and len(palette) >= 2 and len(set(palette)) == len(palette) and
             all(name in ggml.TYPES and name not in ("f32", "f16", "bf16") for name in palette),
             "type_palette needs at least two distinct quantized GGML types")
+    if spec["model"] == "minimax-m3-1-flash":
+        require(ggml.SUB_Q3.isdisjoint(palette), "MiniMax weights must use Q3 or higher")
     validate_groups(spec.setdefault("groups", []), palette)
     bands = spec.setdefault("layer_bands", {"edge": 2, "split": 4})
     known(bands, {"edge", "split", "adaptive"}, "layer_bands")
@@ -192,6 +204,8 @@ def load(name, registry=None):
             type(budget["split_quantize"]) is bool and
             set(budget["sensitivity_types"]) <= set(ggml.TYPES), "invalid budget")
     spec["budget"] = budget
+    if spec["model"] == "minimax-m3-1-flash":
+        require(ggml.SUB_Q3.isdisjoint(budget["sensitivity_types"]), "MiniMax weights must use Q3 or higher")
     win = {**DEFAULT_WIN, **spec.get("win", {})}
     known(win, WIN, "win")
     slack = win["size_slack_pct"]

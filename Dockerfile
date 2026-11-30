@@ -1,5 +1,6 @@
 ARG ROCM_BUILDER=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
-ARG LLAMA_REVISION=171527522610996f5f0acf12334e185156ca8f44
+ARG LLAMA_REVISION=b425fb9ac08cd6266a2ef9278b92cca839d71df3
+ARG LLAMA_CONVERTER_REVISION=171527522610996f5f0acf12334e185156ca8f44
 FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build-rust
 
 FROM build-rust AS build-control
@@ -13,12 +14,18 @@ ADD --checksum=sha256:1a5051159e3dbd0ad9743aa4d8931f2ae6773ef1850d87636e3b144245
 RUN tar -xzf /tmp/pingap.tar.gz -C /tmp && install /tmp/pingap-linux-musl-x86-rustls-full /out/pingap && /out/pingap --version
 ADD https://raw.githubusercontent.com/vicanso/pingap/5c8c3130127020e48f37896c7d5c46e8ec3442fb/LICENSE /out/pingap.LICENSE
 
-FROM ${ROCM_BUILDER} AS backend-source
+FROM ${ROCM_BUILDER} AS backend-compiler
 ENV DEBIAN_FRONTEND=noninteractive
 COPY appliance/apt-update.sh /usr/local/bin/
 RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl git cmake ninja-build build-essential python3 binutils gpg libnuma1 libdrm-dev && rm -rf /var/lib/apt/lists/*
 COPY appliance/fetch-source.sh appliance/install-rocm.sh /usr/local/bin/
 RUN install-rocm.sh
+
+FROM backend-compiler AS converter-source
+ARG LLAMA_CONVERTER_REVISION
+RUN fetch-source.sh https://github.com/han-minhee/llama.cpp-halo.git "$LLAMA_CONVERTER_REVISION" /src/llama
+
+FROM backend-compiler AS backend-source
 ARG LLAMA_REVISION
 RUN fetch-source.sh https://github.com/han-minhee/llama.cpp-halo.git "$LLAMA_REVISION" /src/llama
 FROM backend-source AS build-backend
@@ -110,7 +117,7 @@ RUN apt-update.sh && apt-get install -y --no-install-recommends aria2 git python
 RUN --mount=type=cache,id=halo-llm-tools-pip-amd64,target=/var/cache/halo-build/pip,sharing=locked \
     pip install --cache-dir /var/cache/halo-build/pip --timeout 120 \
         --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0'
-COPY --from=backend-source --chown=10001:10001 /src/llama /opt/llama.cpp
+COPY --from=converter-source --chown=10001:10001 /src/llama /opt/llama.cpp
 COPY pyproject.toml README.md LICENSE /src/halo/
 COPY halo_llm /src/halo/halo_llm
 COPY src/behavior_pipeline /src/halo/src/behavior_pipeline
