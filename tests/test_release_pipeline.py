@@ -100,6 +100,52 @@ class BuildTest(unittest.TestCase):
                                   "--request-timeout-seconds": "300"}.items():
                 self.assertEqual(pooled[pooled.index(option) + 1], value)
 
+    def test_hy4_build_plan_keeps_one_node_lazy_and_two_nodes_pooled(self):
+        data = model.plan(Namespace(recipe="hy4-flash", tier=None, reference=None, kv_layout=None))
+        self.assertEqual(data["checkpoint"], "tencent/Hy4-flash")
+        self.assertEqual((data["context"], data["slots"], data["cache"]), (32768, 1, "q8_0"))
+        self.assertEqual(data["calibration_reference"]["id"], "angelslim-q4-k-m")
+        self.assertEqual(len(data["calibration_reference"]["files"]), 2)
+        self.assertEqual(set(data["tiers"]), {"1", "2"})
+        self.assertTrue(data["tiers"]["1"]["lazy_table"])
+        self.assertFalse(data["tiers"]["2"].get("lazy_table", False))
+        for tier in data["tiers"].values():
+            self.assertEqual(tier["calibration"], "pooled")
+            self.assertTrue(tier["native_dry_run"])
+            self.assertTrue((model.ASSETS / "catalog" / tier["rules"]).is_file())
+
+    def test_alternate_calibration_verifies_shard_contents_and_native_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "ref-00001-of-00002.gguf"
+            second = root / "ref-00002-of-00002.gguf"
+            first.write_bytes(b"first shard")
+            second.write_bytes(b"second shard")
+            files = [{"path": file.name, **identity(file)} for file in (first, second)]
+            control = model.lock_calibration_reference({"files": files}, first)
+            working = root / "build"
+            corpus = root / "corpus.txt"
+            env = {"HALO_CALIBRATION_MODE": "tcp", "HALO_QUANT_RULES_FILE": "tier.types"}
+
+            def native(command, **kwargs):
+                self.assertEqual(command[2:4], [str(first), str(corpus)])
+                self.assertEqual(kwargs["env"]["HALO_CALIBRATION_MODE"], "tcp")
+                self.assertEqual(kwargs["env"]["HALO_CALIBRATION_ONLY"], "1")
+                self.assertNotIn("HALO_QUANT_RULES_FILE", kwargs["env"])
+                (working / "calibration.imatrix").write_bytes(b"calibration")
+                (working / "calibration-inputs.sha256").write_text(
+                    "".join(f"{item['sha256']}  {item['path']}\n" for item in files), encoding="utf-8")
+
+            with patch.object(model.subprocess, "run", side_effect=native):
+                matrix = model.calibrate_reference(control, corpus, working, env)
+            self.assertEqual(matrix["sha256"], identity(working / "calibration.imatrix")["sha256"])
+            (working / "calibration-inputs.sha256").write_text("f" * 64 + "  wrong.gguf\n", encoding="utf-8")
+            with patch.object(model.subprocess, "run"), self.assertRaisesRegex(ValueError, "different reference shards"):
+                model.calibrate_reference(control, corpus, working, env)
+            second.write_bytes(b"change")
+            with self.assertRaisesRegex(ValueError, "differs from the pinned artifact"):
+                model.lock_calibration_reference({"files": files}, first)
+
     def test_minimax_native_plans_size_the_shipped_mixed_quantization(self):
         recipe, _, _ = model.recipe_for("minimax-m3-1-flash")
         reference, layout = Path("reference.gguf"), Path("kv-layout.json")
@@ -111,7 +157,7 @@ class BuildTest(unittest.TestCase):
                 model.native_plan(recipe, tier, layout, reference, native_dry_run=native_dry_run)
                 self.assertEqual(run.call_args.args, (
                     "catalog/pipeline.py", reference, ".", "--model-id", "minimax-m3-1-flash",
-                    "--nodes", str(tier), "--context", "4096", "--slots", "4", "--cache", "q8_0",
+                    "--nodes", str(tier), "--context", "32768", "--slots", "1", "--cache", "q4_0",
                     "--reasoning", "off", "--disk-gib", "190", "--recipe", "Q3_K_M",
                     "--kv-layout", str(layout), "--rules-file", str(rules), "--native-dry-run",
                     "--allow-requantize", "--plan-only",
@@ -225,6 +271,33 @@ class QualificationTest(unittest.TestCase):
                                    "rows": {key: {} for key in list(matrix)[:-1]}})
             with self.assertRaisesRegex(ValueError, "every matrix cell"):
                 qualification.qualify(descriptor, {})
+
+    def test_advertised_hy4_profile_requires_the_matching_strix_rows(self):
+        extras = set(qualification.cells((1, 2))) - set(qualification.cells())
+        self.assertEqual(extras, {"hy4-flash/strix/single", "hy4-flash/strix-strix/tcp",
+                                  "hy4-flash/strix-strix/direct_one", "hy4-flash/strix-strix/bond"})
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            descriptor = root / "release.json"
+            configs = root / "catalog/configs"
+            configs.mkdir(parents=True)
+            for tier in qualification.TIERS:
+                path = model.ASSETS / "configs" / f"{tier}-node.json"
+                manifest = json.loads(path.read_bytes())
+                manifest["status"] = "qualified"
+                if tier == 1:
+                    profile = json.loads((model.ASSETS / "configs/profiles/hy4-flash-nace-iq3-xxs.json").read_bytes())
+                    profile["id"] = "hy4-flash-1node"
+                    manifest["models"].append(profile)
+                    manifest["default_generation"] = "gemma-4-31b"
+                save_json(configs / path.name, manifest)
+            save_json(descriptor, {"schema": 1, "version": "v0.1.0", "rows": qualification.cells(),
+                                   "identities": {"image_digest": "sha256:" + "c" * 64, "source_commit": COMMIT,
+                                                  "catalog_revision": CATALOG}})
+            with patch.object(qualification, "inspect_archive") as inspect:
+                with self.assertRaisesRegex(ValueError, "every matrix cell advertised by its catalog"):
+                    qualification.qualify(descriptor, {"runtime": root / "runtime.oci.tar"})
+                inspect.assert_not_called()
 
     def test_passing_cell_requires_native_placement_for_the_tested_model(self):
         cell = qualification.cells()["gemma-4-31b/strix/single"]

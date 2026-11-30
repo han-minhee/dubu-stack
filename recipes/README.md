@@ -11,6 +11,7 @@ Checkpoint licenses, hashes, and converter revisions come from the existing
 | `qwen3-8-27b` | 18 GiB solver with tensor rules | 1, 2, 4 |
 | `qwen3-8-flash-next` | IQ4_NL with measured lazy lookup and pooled calibration | 2, 4 |
 | `minimax-m3-1-flash` | Q3_K_M pooled reference screen | 2, 4 |
+| `hy4-flash` | Q3_K_M with lazy Engram on one node, Q4_K_M on two nodes | 1, 2 |
 
 `output_gib` is the per-tier disk ceiling. `target_gib` selects the
 native size solver, while `quant` selects a fixed quantization.

@@ -20,6 +20,10 @@ GEOMETRY_PUBLISHERS = {
     "qwen3-8-flash-next": ("Qwen/Qwen3.8-Flash-Next", "812d96e10a0dd82b69d749e68693698cf6c36daa"),
 }
 MINIMAX_EXPERT = re.compile(r"blk\.\d+\.ffn_(?:gate|down|up)_exps\.(?:weight|scale|input_scale)")
+NATIVE_TENSOR = re.compile(
+    r"^\[\s*(\d+)/(\d+)\]\s+(\S+)\s+- \[[^\n]+?\], type =\s*(\w+), size = [\d.]+ MiB"
+    r"(?: -> [\d.]+ MiB \((\w+)\))?[ \t]*$", re.M,
+)
 F32, BF16, NVFP4 = 0, 30, 40
 
 
@@ -120,6 +124,24 @@ def check_minimax_matrix(first, matrix):
     require(not invalid, f"MiniMax IQ3_XXS importance matrix is missing or malformed for {', '.join(invalid)}")
 
 
+def check_flash_quantization(log, disk_gib):
+    rows = NATIVE_TENSOR.findall(log)
+    count = len(rows)
+    require(count > 0 and all(int(index) == i and int(total) == count
+                             for i, (index, total, _, _, _) in enumerate(rows, 1)),
+            "Flash Next native sizing did not enumerate every tensor")
+    destinations = {name: (before.lower(), after.lower()) for _, _, name, before, after in rows}
+    missing = set(re.findall(r"^llama_model_quantize_impl:     (\S+)[ \t]*$", log, re.M))
+    uncovered = sorted(name for name in missing if destinations.get(name, ("", ""))[1] == "iq3_xxs")
+    require(not uncovered, f"Flash Next IQ3_XXS requires calibration for {', '.join(uncovered)}")
+    for name in ("blk.48.ffn_gate_exps.weight", "blk.48.ffn_up_exps.weight"):
+        require(name in destinations and "q4_k" == (destinations[name][1] or destinations[name][0]),
+                f"Flash Next preflight expected {name} in Q4_K")
+    sizes = re.findall(r"^llama_model_quantize_impl: quant size\s*=\s*(\d+\.\d+) MiB", log, re.M)
+    require(len(sizes) == 1 and 0 < float(sizes[0]) < disk_gib * 1024,
+            "Flash Next native payload exceeds the output budget or is missing")
+
+
 def _validate_flash_geometry(fields, tensors):
     rows = 320_001_536
     width = 160
@@ -194,6 +216,8 @@ def load_receipt(path, first, model, lock):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-minimax-matrix", nargs=2, type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--check-flash-quantization", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--disk-gib", type=int, help=argparse.SUPPRESS)
     parser.add_argument("publisher_receipt", type=Path, nargs="?")
     parser.add_argument("reference_checksums", type=Path, nargs="?",
                         help="sha256sum basename output beside the converted shard set")
@@ -203,6 +227,10 @@ def main():
             if args.publisher_receipt is not None:
                 parser.error("matrix checking uses only the reference and matrix paths")
             check_minimax_matrix(*args.check_minimax_matrix)
+            return
+        if args.check_flash_quantization is not None:
+            require(args.disk_gib is not None and args.disk_gib > 0, "pass the Flash Next output budget")
+            check_flash_quantization(args.check_flash_quantization.read_text(encoding="utf-8"), args.disk_gib)
             return
         if args.publisher_receipt is None or args.reference_checksums is None:
             parser.error("publisher_receipt and reference_checksums are required")

@@ -38,6 +38,8 @@ def model_commands(parser):
         action.add_argument("--kv-layout", type=Path, help="backend-measured KV profile for the recipe settings")
         action.add_argument("--tier-kv-layout", action="append", metavar="TIER=FILE",
                             help="override the measured KV profile for one selected tier (repeatable)")
+        action.add_argument("--context", type=bounded(256, 1048576), help="context tokens per serving slot")
+        action.add_argument("--slots", type=bounded(1, 32), help="serving slots for the candidate config")
     plan.add_argument("--reference", type=Path, help="first shard of a converted reference GGUF")
     plan.add_argument("--native-dry-run", action="store_true",
                       help="size fixed tiers with llama-quantize.bin using the reference and tensor rules")
@@ -50,6 +52,7 @@ def model_commands(parser):
     build.add_argument("--scratch", type=Path, help="separate staging volume for aria2 partials")
     build.add_argument("--corpus", type=Path, help="optional calibration corpus instead of the deterministic starter corpus")
     build.add_argument("--imatrix", type=Path, help="importance matrix a search-promoted recipe pins by SHA-256")
+    build.add_argument("--calibration-reference", type=Path, help="first shard of the recipe's pinned calibration GGUF")
     build.add_argument("--source-gguf", type=Path,
                        help="first shard of the converted alternative source a search-promoted recipe pins")
     build.add_argument("--calibration", choices=("partial", "tcp", "usb4"), default="partial")
@@ -85,11 +88,11 @@ def quant_commands(parser):
     corpora_parser.add_argument("--aria2", action="store_true")
     corpora_parser.add_argument("--rate-limit", default="12M")
     corpora_parser.add_argument("--scratch", type=Path)
-    init = command(group, "init", "Probe a BF16 reference, group its tensors and enqueue setup and seed trials.",
+    init = command(group, "init", "Probe a quantization input, group its tensors and enqueue setup and seed trials.",
                    search.init)
     init.add_argument("spec")
     init.add_argument("store", type=Path, help="shared search store outside Git, visible to every worker node")
-    init.add_argument("--reference", type=Path, required=True, help="first shard of the converted BF16 reference")
+    init.add_argument("--reference", type=Path, required=True, help="first shard of the converted quantization input")
     init.add_argument("--references", type=Path, help="fetch-refs output directory (default: STORE/references)")
     init.add_argument("--corpus", action="append", metavar="ID=PATH|generated:VARIANT",
                       help="local evaluation text for a spec corpus outside catalog/corpora-lock.json")
@@ -157,6 +160,8 @@ def catalog_commands(parser):
                           help="build a local catalog for selected tiers (repeatable)")
     validate.add_argument("--variant", action="append", metavar="MODEL=MANIFEST",
                           help="replace or add a profile from a local pipeline output (repeatable)")
+    validate.add_argument("--offline-cache", type=Path,
+                          help="hard-link verified artifacts into a private appliance cache on the same filesystem")
 
 
 def archive_args(parser):
@@ -174,7 +179,10 @@ def verified_report(args):
 
 def release_commands(parser):
     group = parser.add_subparsers(required=True)
-    command(group, "matrix", "List every required release evidence cell.", lambda _: qualification.cells())
+    matrix = command(group, "matrix", "List every required release evidence cell.",
+                     lambda args: qualification.cells(args.hy4_tier))
+    matrix.add_argument("--hy4-tier", type=int, choices=qualification.HY4_TIERS, action="append", default=[],
+                        help="include Strix Halo evidence for an advertised HY4 Flash tier")
     verify = command(group, "verify", "Check a complete physical release descriptor and both OCI archives.", verified_report)
     verify.add_argument("descriptor", type=Path)
     archive_args(verify)
@@ -260,7 +268,7 @@ def evidence_commands(parser):
     group = parser.add_subparsers(required=True)
     # Delegate all arguments through main so the legacy CLI stays the source of truth.
     for name in ("bench_matrix", "bench_api", "bench_gfx1151", "check_sdk", "check_worker_recovery", "collect_qualification",
-                 "compare_matrix", "check_overrefusal"):
+                 "compare_matrix", "check_overrefusal", "minimax_matrix"):
         sub = group.add_parser(name.replace("_", "-"), add_help=False)
         sub.set_defaults(script=f"bin/{name}.py")
 

@@ -17,7 +17,7 @@ QWEN3_EMBEDDING_DIMENSIONS = {
     "qwen3-embedding-8b": 4096,
 }
 SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf")
-LAZY_ARCHITECTURES = {"qwen4exp", "deepseek41"}
+LAZY_ARCHITECTURES = {"qwen4exp", "deepseek41", "hy_v4_flash"}
 LAZY_TABLE = "per_layer_token_embd.weight"
 # GGML block geometry from the pinned llama.cpp GGUF constants.
 BLOCKS = {
@@ -31,6 +31,9 @@ BLOCKS = {
     35: (256, 66), 39: (32, 17), 40: (64, 36), 41: (128, 18),
     42: (64, 18), 43: (1, 1),
 }
+KV_CACHE_TYPES = {"f16": 1, "q4_0": 2, "q8_0": 8}
+# MiniMax M3 profiles require at least three-bit weights in every shard.
+SUB_Q3_TYPES = {10, 16, 17, 19, 22, 29, 34, 35, 42}
 FORMATS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f",
            7: "?", 10: "Q", 11: "q", 12: "d"}
 
@@ -78,7 +81,7 @@ class GGUF:
             value_type = self.number("I")
             # Keep the chat template (one string) so calibration text can use the model's own format.
             self.fields[key] = self.value(value_type, keep=key == "tokenizer.chat_template" or not (
-                key.startswith("tokenizer.") or key == "deepseek41.engram.token_map"))
+                key.startswith("tokenizer.") or key in ("deepseek41.engram.token_map", "hy_v4_flash.engram.token_map")))
             if fingerprint_tokenizer and key.startswith("tokenizer."):
                 end = stream.tell()
                 stream.seek(start)
@@ -183,6 +186,12 @@ def validate(manifest, nodes, allow_candidate=False):
             require(model.get("optional", False) is False, "generation profile must load by default")
             require(model.get("placement", "pooled") in ("head", "pooled"), "invalid generation placement")
             require(model.get("reasoning", "auto") in ("auto", "on", "off"), "invalid generation reasoning mode")
+            if "tensor_split" in model:
+                split = model["tensor_split"]
+                require(nodes == 2 and model.get("placement", "pooled") == "pooled" and
+                        isinstance(split, list) and len(split) == 2 and
+                        all(type(n) is int and 1 <= n <= 256 for n in split),
+                        f"{name}: tensor split requires two positive pooled shares")
             generation.add(name)
         else:
             require(model.get("kind") == "embedding" and name in QWEN3_EMBEDDING_DIMENSIONS,
@@ -195,6 +204,7 @@ def validate(manifest, nodes, allow_candidate=False):
             require(model.get("optional", False) is optional,
                     f"{name}: only the 0.6B embedding profile loads by default")
             require("kv_layout" not in model, f"{name}: Qwen3 embedding KV must use GGUF geometry")
+            require("tensor_split" not in model, f"{name}: embeddings use head-local resident weights")
             require(not any(key in model for key in ("placement", "lazy_table", "lazy_table_bytes", "reasoning")),
                     f"{name}: embeddings use head-local resident weights")
     if len(generation) > 1 or "default_generation" in manifest:
@@ -239,7 +249,11 @@ def validate_model_lock(model):
     if "request_timeout_seconds" in model:
         require(model.get("kind") == "generation", "a generation profile is required for request_timeout_seconds")
         require_request_timeout(model["request_timeout_seconds"])
-    require(model.get("cache") in ("f16", "q8_0"), "unsupported KV cache type")
+    if "microbatch" in model:
+        microbatch = model["microbatch"]
+        require(model.get("kind") == "generation" and type(microbatch) is int and microbatch in (128, 256, 512),
+                "invalid generation microbatch")
+    require(model.get("cache") in tuple(KV_CACHE_TYPES), "unsupported KV cache type")
     kv = model.get("kv_bytes")
     require(kv is None or positive(kv), "invalid model KV budget")
     files = model.get("files")
@@ -332,10 +346,13 @@ def inspect_model(model, root, verify_hash=True):
         if verify_hash:
             require(digest_file(file) == item["sha256"], f"{file.name}: SHA-256 mismatch")
         with file.open("rb") as stream:
-            gguf = GGUF(stream, item["bytes"])
+            gguf = GGUF(stream, item["bytes"], include_shapes=True)
         if fields is None:
             fields = gguf.fields
             expected_total = fields.get("split.tensors.count")
+        if fields.get("general.architecture") == "minimax-m3":
+            require(all(kind not in SUB_Q3_TYPES for _, kind in gguf.tensor_shapes.values()),
+                    f"{file.name}: MiniMax weights must use Q3 or higher")
         count = len(model["files"])
         if count > 1:
             require(gguf.fields.get("split.no") == index and gguf.fields.get("split.count") == count,
@@ -372,7 +389,8 @@ def kv_bytes(model, fields):
     layers = fields.get(prefix + "block_count")
     limit = fields.get(prefix + "context_length")
     require(positive(layers) and positive(limit) and model["context"] <= limit, "invalid GGUF layer or context geometry")
-    kind = 8 if model["cache"] == "q8_0" else 1
+    kind = KV_CACHE_TYPES[model["cache"]]
+    microbatch = model.get("microbatch", 256)
     # Complex architectures use per-layer widths and allocated cell counts from
     # the pinned backend receipt. Entries cover only layers owning KV tensors.
     if model["kind"] == "generation" and "kv_layout" in model:
@@ -407,9 +425,7 @@ def kv_bytes(model, fields):
             k = fields.get(attention + "key_length" + suffix)
             v = fields.get(attention + "value_length" + suffix)
             require(positive(k) and positive(v), "missing Gemma 4 head dimensions")
-            # Match the pinned non-unified sliding-window allocator and
-            # the wrapper's 256-token microbatch, for every active slot.
-            cells = aligned(min(model["context"], window + 256), 256) if suffix else model["context"]
+            cells = aligned(min(model["context"], window + microbatch), 256) if suffix else model["context"]
             total += cells * (row_size(k * heads[layer], kind) + row_size(v * heads[layer], kind))
         return total * model["slots"]
     if arch == "inkling2_loop":
@@ -435,7 +451,7 @@ def kv_bytes(model, fields):
                         for key, fallback in (("key_length_swa", k), ("value_length_swa", v)))
         require(all(map(positive, (k, v, k_swa, v_swa))), "invalid Inkling head dimensions")
         full = aligned(model["context"], 256)
-        sliding = aligned(min(full, window + 256), 256)
+        sliding = aligned(min(full, window + microbatch), 256)
         per_layer = [
             (sliding * (row_size(k_swa * count, kind) + row_size(v_swa * count, kind)) if use_swa
              else full * (row_size(k * count, kind) + row_size(v * count, kind)))
@@ -444,6 +460,37 @@ def kv_bytes(model, fields):
         # Each loop visit shares weights and allocates its own KV slots. The
         # short-convolution state is covered by the separate runtime reserve.
         return model["slots"] * (sum(per_layer) + (passes - 1) * sum(per_layer[start:end]))
+    if arch == "hy_v4_flash":
+        attention = prefix + "attention."
+        nextn = fields.get(prefix + "nextn_predict_layers", 0)
+        require(type(nextn) is int and 0 <= nextn < layers, "invalid Hy4 Flash draft layer count")
+        trunk = layers - nextn
+        window = fields.get(attention + "sliding_window")
+        sliding = fields.get(attention + "sliding_window_pattern")
+        indexed = fields.get(attention + "indexer.types")
+        if type(indexed) is bool:
+            indexed = [indexed] * trunk
+        require(all(isinstance(flags, list) and len(flags) == expected and all(type(v) is bool for v in flags)
+                    for flags, expected in ((sliding, layers), (indexed, trunk))) and
+                any(sliding[:trunk]) and any(indexed) and not any(s and i for s, i in zip(sliding[:trunk], indexed, strict=True)),
+                "invalid Hy4 Flash cache masks")
+        k = fields.get(attention + "key_length")
+        k_swa = fields.get(attention + "key_length_swa", k)
+        index_width = fields.get(attention + "indexer.key_length")
+        pool = fields.get(attention + "indexer.kpool")
+        heads = fields.get(attention + "head_count_kv")
+        if positive(heads):
+            heads = [heads] * layers
+        require(all(map(positive, (window, k, k_swa, index_width, pool))) and pool >= 2 and
+                isinstance(heads, list) and len(heads) == layers and all(type(n) is int and n == 1 for n in heads[:trunk]),
+                "invalid Hy4 Flash MLA geometry")
+        # The pinned runtime unifies KV for multiple slots. Its MLA and
+        # pooled indexer each allocate keys only. Draft cache is separate.
+        full = model["context"] * model["slots"]
+        swa = aligned(min(full, window * model["slots"] + microbatch), 256)
+        local_layers = sum(sliding[:trunk])
+        return (swa * local_layers * row_size(k_swa, kind) +
+                full * ((trunk - local_layers) * row_size(k, kind) + sum(indexed) * row_size(2 * index_width, kind)))
     if arch == "minimax-m3":
         attention = prefix + "attention."
         require(not fields.get(attention + "sliding_window") and

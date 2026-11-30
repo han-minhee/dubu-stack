@@ -5,9 +5,9 @@
   "redistribution": "upstream-or-local",
   "reference_gib": 650,
   "split_max_size": "40G",
-  "context": 4096,
-  "slots": 4,
-  "cache": "q8_0",
+  "context": 32768,
+  "slots": 1,
+  "cache": "q4_0",
   "reasoning": "off",
   "requires_kv_layout": true,
   "variants": {

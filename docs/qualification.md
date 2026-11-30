@@ -22,6 +22,7 @@ Single-cable USB4 measured 9.43 Gbit/s write, 8.06 read, and 7.65 duplex at 16 M
 
 - Verify both OCI archives, provenance, SBOMs, and the signed digests.
 - Account for all 150 `halo-llm release matrix` cells. Passing cells need SDK, native placement, benchmark, and quality evidence, zero swap/OOM deltas, and bootstrap RTT below 0.6 ms when pooled. Include the physical transport counters, soak, and worker recovery where required.
+- For each advertised HY4 Flash tier, add `--hy4-tier 1` or `--hy4-tier 2` to the matrix command. Release verification reads the catalog to require the matching Strix Halo rows. The one-node profile needs single-host evidence. The two-node profile needs passing TCP, direct USB4, and bonded USB4 evidence.
 - Run the [held-out quality gate](../benchmarks/quality-gate.py) on matched English and Korean perplexity, coding, and canary results.
 
 Export the pinned evaluator into a local directory. Mount its `opt/halo` tree at `/evaluation` in the matching runtime image, add `/evaluation/lib` to `LD_LIBRARY_PATH`, and run `/evaluation/bin/llama-perplexity.bin` on both arms with identical scoring options.

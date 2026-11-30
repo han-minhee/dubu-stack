@@ -1,5 +1,414 @@
 # Strix Halo ablation results
 
+## Roofline and profiling rerun
+
+The Radeon 8060S reached 242.60 GB/s on the 512 MiB streaming workload,
+94.8% of the nominal 256 GB/s memory link. The register-resident WMMA
+microbenchmarks reached 53.43 TFLOP/s FP16, 48.91 TFLOP/s BF16, and 50.30
+TOP/s UINT8. These rates establish ceilings for the corresponding kernels.
+
+The pinned ROCprofiler 10.1 container needed a writable working directory
+and `HOME`, plus the native benchmark library directory in
+`LD_LIBRARY_PATH`. With those settings, the 16-token Qwen3.8 27B Q5_K_M
+decode trace completed with HIP graphs off. MMVQ accounted for 95.09% of
+1,412.47 ms of summed GPU kernel time. Gated DeltaNet accounted for 1.44%
+and activation quantization for 0.72%. The trace prioritizes MMVQ for this
+decode workload.
+
+The Q3 Wave32 study passed 11 selected ROCm operator cases under each of
+the default, one-, two-, and four-wave layouts. The fastest single-token
+dense result for each type on the 4,096 × 14,336 shape was:
+
+| Format | Default µs | Best µs | Waves |
+| --- | ---: | ---: | ---: |
+| Q3_K | 70.53 | 68.64 | 1 |
+| IQ3_XXS | 90.41 | 87.30 | 4 |
+| IQ3_S | 103.32 | 97.26 | 4 |
+
+Four waves increased the single-token indexed Q3_K result from 18.56 to
+19.67 µs. The host recorded five swap-ins during the sweep. Keep the layout
+opt-in pending clean, matched model runs.
+
+## Thermal pacing on a live request
+
+The Inkling mixed artifact completed its 12 native timing requests with
+11 pause-and-resume cycles. The hottest pacing sample was 88.125°C. At
+30,720 prompt tokens it reached a median 407.63 prefill tok/s and 26.67
+decode tok/s, including pauses. The log verified 49 layers on ROCm.
+Five swap-ins and failed serving canaries kept the profile unqualified.
+
+The later screen of the same Inkling weights (`019157a5`) also completed
+all 12 timings with 49 layers on ROCm. At 30,720 prompt tokens the median
+was 182.44 prefill tok/s, 18.43 decode tok/s, and 168.40 s to the first
+visible token. It recorded 11 swap-ins and failed all three canaries with
+reasoning disabled. A separate held-out comparison scored these weights
+103/164 on HumanEval against 114/164 for the published UD-Q4_K_M control.
+
+An idle lease verified that the driver accepted `low` DPM and restored
+`auto` at exit. This GPU exposes PPT telemetry. The 65 W setting is a
+feedback target on this host.
+
+The later Gemma 4 31B Q4_K_M one-node run completed 11 of 12 requests with
+all 61 layers offloaded to ROCm. It reached 84°C and 72.89 W sampled PPT
+with the 65 W feedback target. Both the GPU clock limit and container CPU
+quota were active for 1,142 samples. At 512 prompt tokens the three
+requests had medians of 108.46 prefill tok/s and 3.45 decode tok/s. At
+30,720 tokens the two completed requests had medians of 74.72 and 2.67
+tok/s. The 1,400-second reservation expired during the third long
+request, and the node recorded 37 swap-ins. These timings describe the
+partial, power-governed run.
+
+The Qwen3.8 27B Q5_K_M candidate (`5b61e13d`, 19.64 GB) completed
+all 12 timing requests with 66 layers on ROCm. Each row reports the median
+of three uncached requests in the same 32K, single-slot Q8_0 profile.
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | First visible token, s |
+| ---: | ---: | ---: | ---: |
+| 512 | 93.84 | 3.60 | 5.46 |
+| 2,048 | 118.22 | 3.65 | 17.33 |
+| 8,192 | 122.46 | 3.49 | 66.90 |
+| 30,720 | 105.40 | 3.84 | 291.46 |
+
+The reservation expired during the canary step. The host recorded 39
+swap-ins from timing start through cleanup. This run supplies observed
+serving timings and leaves the Q5_K_M profile unqualified.
+
+## Paired Qwen 27B quantization and row-wave screens
+
+Two counterbalanced blocks on one Strix Halo node completed all ten
+model and kernel arms with 66/66 layers on ROCm. The pinned HIP study
+build used Flash Attention, Q8_0 KV, batch 2,048, and microbatch 256.
+Each entry is the median of the two block medians, with two samples per
+block. Prefill adds 512 prompt tokens, and decode generates 64 tokens.
+Rates are tokens/s.
+
+| Artifact and layout | Weights, GB | Prefill at 0 | Decode at 0 | Prefill at 8,192 | Decode at 8,192 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Legacy Unsloth UD-Q4_K_M (`322e194f`) | 16.46 | 213.59 | 4.99 | 139.97 | 5.32 |
+| Halo solver (`e70fe83d`), default waves | 19.33 | 193.35 | 4.40 | 147.28 | 4.32 |
+| Halo Q5_K_M (`5b61e13d`) | 19.64 | 184.64 | 4.31 | 117.98 | 4.44 |
+| Halo solver, one row wave | 19.33 | 211.70 | 4.31 | 144.62 | 4.34 |
+| Halo solver, two row waves | 19.33 | 204.75 | 4.36 | 156.11 | 4.42 |
+
+The published quant led decode at both depths. The Halo solver with two
+row waves improved its own 8,192-depth prefill by 6.4% and decode by
+2.4%, with a 0.9% decode slowdown at depth zero. All reverse-order arms
+recorded zero swap or OOM events. The first publisher, solver default,
+and solver one-wave arms recorded host paging. The paired screen leaves
+runtime selection pending clean paired evidence and matching quality.
+
+## Matched 32K Gemma quantization screen
+
+A second Strix Halo node ran Unsloth's Q4_K_M and both Halo builds using
+llama.cpp-halo `b425fb9ac`, Flash Attention, 256-token microbatches, and
+one 32,768-token slot with Q8_0 KV. All 61 layers offloaded to ROCm on
+every arm. Each entry gives the median of two uncached requests per
+prompt length. Each request generated 64 tokens.
+
+| Artifact | Size, GB | Prefill tok/s at 512 | Decode tok/s at 512 | First token at 512, s | Prefill tok/s at 30,720 | Decode tok/s at 30,720 | First token at 30,720, s | Host swap-ins during timings |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unsloth Q4_K_M (`38bd64c8`) | 18.32 | 133.16 | 3.57 | 4.52 | 77.59 | 2.69 | 395.94 | 59 |
+| Halo Q4_K_M (`48e5ac96`) | 18.32 | 113.23 | 3.66 | 5.13 | 77.50 | 2.70 | 396.42 | 61 |
+| Halo IQ4_NL (`dd6b43a9`) | 17.65 | 180.33 | 3.64 | 3.74 | 75.71 | 2.88 | 405.79 | 33 |
+
+IQ4_NL reduced the artifact size by 3.7%. At 30,720 tokens it decoded
+7.1% faster and took 2.5% longer to emit the first visible token. The
+512-token prefill rates varied substantially between repeats. All three
+arms passed the arithmetic and retrieval canaries and produced the same
+failing JSON-canary output hash. There were no swap-outs or OOM kills.
+The swap-ins and JSON results leave these timing screens unqualified.
+
+A separate run of the same Unsloth weights reproduced that JSON output
+hash. The model wrapped the correct object in a Markdown code fence. An
+explicit request for plain JSON, API JSON-object mode, and API JSON-schema
+mode each returned the expected parseable object. This probe tested the
+published control and matched the output hash from all three arms.
+
+The first node completed a separate depth sweep with the same Halo Q4_K_M
+weights (`48e5ac96`). Each row reports the median of three uncached
+requests with the same Q8_0 KV and full 61-layer ROCm placement.
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | First visible token, s |
+| ---: | ---: | ---: | ---: |
+| 512 | 156.64 | 3.82 | 3.27 |
+| 2,048 | 97.87 | 4.50 | 20.93 |
+| 8,192 | 100.07 | 3.37 | 81.86 |
+| 30,720 | 74.74 | 2.67 | 411.04 |
+
+The depth sweep recorded 48 timed swap-ins, zero swap-outs, and zero OOM
+kills. Its JSON output hash matched the second node's original probe.
+
+### Bilingual perplexity on the serving backend
+
+The `b425fb9ac` native evaluator ran fixed English and Korean held-out
+fixtures on the second Strix Halo node. Lower perplexity is better. These
+values apply to the fixed text and its scoring setup.
+
+| Artifact | English perplexity | Korean perplexity |
+| --- | ---: | ---: |
+| Unsloth Q4_K_M (`38bd64c8`) | 17,874.8782 | 593.1178 |
+| Halo Q4_K_M (`48e5ac96`) | 17,419.8233 | 560.8305 |
+| Halo IQ4_NL (`dd6b43a9`) | 8,608.5283 | 495.3134 |
+
+IQ4_NL lowered perplexity by 51.8% in English and 16.5% in Korean relative
+to the publisher control. This cleared the threshold to start the matched
+164-task HumanEval and nine-canary comparison on the same backend.
+
+A first-node cross-check used the same Halo Q4_K_M weight and the first four
+English chunks. The Q8_0, microbatch 256 arm reproduced the second node's
+four-chunk estimate exactly. CPU evaluation of the same text also
+returned high absolute perplexity.
+
+| Backend | KV | Flash Attention | Microbatch | English perplexity |
+| --- | --- | --- | ---: | ---: |
+| ROCm | Q8_0 | On | 256 | 9,861.0312 |
+| ROCm | Q8_0 | On | 128 | 9,872.9932 |
+| ROCm | F16 | On | 256 | 10,000.8748 |
+| ROCm | F16 | Off | 256 | 10,709.5800 |
+| CPU | F16 | Off | 256 | 9,745.9514 |
+
+All ROCm arms placed 61 layers on the GPU. The four-chunk comparison
+checks the score scale and sensitivity to runtime settings. The matched
+coding and canary evaluation supplies separate generated-output evidence.
+
+## Swap attribution during native evaluation
+
+A 180-second kernel trace covered part of the Gemma held-out perplexity
+run on the second Strix Halo node. It attributed all seven swap reads
+during that window to the container control plane. Five came from
+`dockerd` and two from `containerd`. The host swap-in counter rose by
+seven, with zero swap-outs and zero OOM kills. The attribution applies
+to this trace window.
+
+For the serving-backend replay, use a Linux process descriptor to watch
+the native evaluator during timing. Record host counters and the
+evaluator cgroup's memory counters alongside the timing output.
+
+## K and IQ format comparison
+
+On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the
+same 4,096 × 14,336 weight shape and F32 activations for each type. Values
+are microseconds per dispatch. The activation width separates single-token
+matvec from prefill-shaped matmul.
+
+| Weight type | One activation column | 512 activation columns |
+| --- | ---: | ---: |
+| Q3_K | 70.01 | 3,900.64 |
+| IQ3_XXS | 95.22 | 3,525.37 |
+| IQ3_S | 104.70 | 3,538.58 |
+| Q4_K | 93.62 | 2,991.04 |
+| IQ4_XS | 64.64 | 3,361.63 |
+| IQ4_NL | 74.91 | 3,350.09 |
+| Q5_K | 186.20 | 3,643.15 |
+| Q6_K | 218.82 | 5,665.35 |
+
+Q3_K took less time at width one and more at width 512 than either IQ3
+type. IQ4_XS took less time at width one and more at width 512 than Q4_K.
+These timings isolate one shape. A published K-XL GGUF can mix IQ and K
+types, and the whole-model rate depends on that mix and its storage cost.
+
+The whole-model comparison used the pinned Unsloth Qwen3.8 27B GGUFs on
+one Strix Halo node. Every cell used the same HIP build, full GPU layer
+offload, Flash Attention, microbatch 256, and three repeats. Prefill
+columns use 2,048 prompt tokens. Decode columns use 64 generated
+tokens. All rates are tokens/s.
+
+| Weight mix | KV | Prefill | Decode | Prefill at depth 8,192 | Decode at depth 8,192 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| UD-Q4_K_XL | Q8_0 | 351.99 | 12.24 | 309.23 | 11.94 |
+| UD-IQ4_XS | Q8_0 | 363.38 | 14.55 | 319.90 | 14.09 |
+| UD-Q4_K_XL | Q4_0 | 346.67 | 12.21 | 307.29 | 11.94 |
+| UD-IQ4_XS | Q4_0 | 361.77 | 14.53 | 319.57 | 14.17 |
+
+The 17.66 GB UD-Q4_K_XL contains 8.42 GB of Q5_K and 3.89 GB of IQ4_XS.
+The 14.35 GB UD-IQ4_XS contains 8.06 GB of IQ4_XS. Its measured decode
+lead was 18–19% at both depths. The host recorded 2–9 swap-ins per
+configuration, zero swap-outs and zero OOM kills. The highest temperature
+was 89.125 °C. The results provide a speed screen for these specific
+artifacts. [Pinned weight locks](../searches/qwen3-8-27b.json)
+The later legacy UD-Q4_K_M control reached the 90 °C guard during the
+depth sweep. It has no complete row in this comparison.
+
+### Routed MiniMax projection shapes
+
+The gfx1151 row-wave study `eca6d0473` measured single-token indexed
+matvec for both MiniMax expert projection shapes. Each dispatch uses
+four of 128 experts. The harness compares every output to a CPU dot
+product of the same dequantized weights and FP32 inputs. The worst
+normalized mean squared error was `2.28e-8`. Every process recorded zero
+host swap-ins, swap-outs, and OOM kills.
+
+Values are microseconds per dispatch. Each cell averages the medians
+from two process runs in opposite layout order. Each median uses seven
+groups of 128 dispatches.
+
+| Weight type | Output rows × input columns | Active weight MB | Default | One wave | Two waves | Four waves |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Q3_K | 3,072 × 6,144 | 32.44 | 105.65 | 101.54 | 104.75 | 104.30 |
+| Q3_K | 6,144 × 3,072 | 32.44 | 108.31 | 106.76 | 107.40 | 106.68 |
+| IQ3_XXS | 3,072 × 6,144 | 28.90 | 137.71 | 139.39 | 139.29 | 135.80 |
+| IQ3_XXS | 6,144 × 3,072 | 28.90 | 141.37 | 142.16 | 140.80 | 140.23 |
+| IQ3_S | 3,072 × 6,144 | 32.44 | 180.18 | 159.45 | 159.30 | 159.39 |
+| IQ3_S | 6,144 × 3,072 | 32.44 | 160.03 | 160.52 | 161.83 | 159.31 |
+| Q4_K | 3,072 × 6,144 | 42.47 | 196.96 | 194.50 | 194.54 | 195.03 |
+| Q4_K | 6,144 × 3,072 | 42.47 | 240.13 | 188.50 | 190.46 | 195.22 |
+
+Q3_K and IQ3_S use the same active bytes at both shapes. Under the
+one-wave layout, Q3_K took 36% and 33% less time at the two shapes.
+The default IQ3_S and Q4_K timings for one shape each differed
+substantially between the two processes. Use the full-model matrix to
+test the mixed publisher GGUFs. Repeated deterministic inputs also
+permit cache reuse, so use the streaming test for physical bandwidth.
+
+Separate ROCProfiler runs disabled HIP graphs to record kernel time.
+Indexed matvec accounted for 97.8% of summed GPU kernel time in both
+layouts. Q8_1 activation quantization accounted for about 2.2%. Q3_K's
+kernel median fell from 98.46 to 87.20 microseconds for 3,072 output rows
+and from 103.15 to 82.27 for 6,144 rows. The one-wave kernel used 56
+vector registers versus 48 for the default, with zero scratch spills.
+The graph-enabled dispatch results above show smaller changes.
+
+To build the [routed matvec harness](gfx1151-routed-matvec.cpp) against
+the exact native study build, set `GGML_LIB` to the directory holding
+its GGML shared libraries.
+
+### Q3_K signed-byte unpacking
+
+An `eca6d0473` study variant expanded each high bit into the signed byte
+before issuing one dot product. Both builds matched the CPU dot-product
+oracle at each projection shape, with maximum NMSE `1.95e-8`. The variant
+passed four selected ROCm operator cases at each wave setting. All eight
+timed processes recorded zero swap-ins, swap-outs, and OOM kills.
+
+Each cell averages the medians from two counterbalanced processes with
+HIP graphs enabled. The table gives microseconds per dispatch.
+
+| Output rows × input columns | Row layout | Baseline | Signed-byte variant | Time increase |
+| --- | --- | ---: | ---: | ---: |
+| 3,072 × 6,144 | Default | 96.44 | 101.18 | 4.9% |
+| 3,072 × 6,144 | One wave | 91.16 | 97.53 | 7.0% |
+| 6,144 × 3,072 | Default | 96.59 | 105.67 | 9.4% |
+| 6,144 × 3,072 | One wave | 94.83 | 102.16 | 7.7% |
+
+With graphs disabled, ROCProfiler one-wave kernel medians increased from
+85.48 to 96.60 and 88.96 to 93.01 microseconds. Both builds used 56 vector
+registers and zero scratch at these shapes. The increased dispatch time
+keeps this unpacking variant out of the runtime. The one-wave baseline
+remains a candidate for the full-model Q3_K comparison.
+
+The baseline and signed-byte HIP libraries had SHA-256 prefixes `d297627e`
+and `da5f3933`. The experimental diff was `048d4fb9` and the harness binary
+was `fc1f6b25`.
+
+A second variant replaced high-bit expansion with a packed add and XOR.
+The addition fits in each byte and the XOR produces the same signed value.
+Native parity and the CPU dot-product oracle passed again, with zero
+paging and OOM kills. The baseline and variant dispatch medians were
+97.12/97.09 and 94.11/95.53 microseconds at 3,072 × 6,144 for the default
+and one-wave layouts. At 6,144 × 3,072 they were 99.40/101.73 and
+96.15/97.19 microseconds. The one-wave baseline cut dispatch time by 3.1%
+and 3.3%. These measurements favor testing the existing
+one-wave layout in the full model. The packed add/XOR variant stays out of
+the runtime.
+
+```sh
+c++ -O2 -std=c++17 -I"$LLAMA_SRC/ggml/include" gfx1151-routed-matvec.cpp \
+  -L"$GGML_LIB" -lggml -lggml-base -o "$SCRATCH/routed-matvec"
+LD_LIBRARY_PATH="$GGML_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  GGML_HIP_HALO_MMVQ_ROW_WAVES=1 "$SCRATCH/routed-matvec" "$GGML_LIB"
+```
+
+## One-node screen at the November 30 fork tip
+
+The native study used `65bf2b3af` plus the indexed MMQ destination-ID change
+in `01a5e3a1c`. The Radeon 8060S reported gfx1151, Wave32, and 112 GiB
+GPU-visible memory. Its 40 RDNA 3.5 CUs share LPDDR5X with the CPU. The
+streaming kernel reached 242.19 GB/s, or 94.6% of the 256 GB/s nominal
+LPDDR5X-8000 link rate. The register-resident WMMA test peaked at 52.82
+TFLOP/s FP16, 47.90 TFLOP/s BF16, and 50.41 TOP/s UINT8. These are
+microbenchmarks with two operations counted per multiply-add.
+[AMD hardware specifications](https://www.amd.com/en/products/processors/desktops/ryzen/ryzen-ai-halo/ryzen-ai-max-plus-395.html),
+[RDNA 3.5 WMMA intrinsics](https://rocm-handbook.amd.com/projects/amd-rocm-optimization-guide/en/develop/compiler-builtins/rdna/rdna3-dense-wmma-builtins.html)
+
+| Model | pp512 tok/s | pp2048 tok/s | Decode tok/s | Decode at 30,720 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 31B IT Q4_K_M | 296.33 | 282.67 | 11.21 | — |
+| Qwen3.8 27B Unsloth UD-Q4_K_M control | 364.13 | 365.04 | 13.06 | — |
+| Qwen3.8 27B calibrated Q5_K_M | 328.87 | 327.96 | 11.29 | 10.05 |
+| Inkling 2 Mini Halo mixed quant | 653.39 | 629.00 | 30.96 | 26.88 |
+| Inkling 2 Mini with direct indexed IDs | 648.82 | 627.82 | 30.99 | — |
+
+Rows use full HIP layer offload, Q8_0 KV, a 256-token microbatch, and
+three short or two deep repeats. The Qwen Q5_K_M rebuild produced
+19,635,966,336 bytes and matched the SHA-256 of the earlier
+[diagnostic quality screen](../docs/strix-quant-frontier.md#qwen-physical-screen).
+The sealed quality and interactive serving gates still need separate runs.
+
+The indexed MMQ path replaces a shared-memory setup pass and barrier with
+the existing expert-specific destination-ID load. The kernel builds on the
+RDNA 3.5 MMQ tiles already in upstream llama.cpp. Both arms passed all 108
+selected indexed ROCm operator cases. The short Inkling screen found no
+promotion-sized gain. ROCProfiler crashed for both arms in this environment,
+including the kernel-only run with HIP graphs disabled.
+[Upstream RDNA 3.5 MMQ tile tuning](https://github.com/ggml-org/llama.cpp/pull/28195)
+
+### 32K serving screen
+
+The native server ran a single 32,768-token slot with Q8_0 KV, microbatch
+256, prompt caching disabled, and 64 generated tokens per request. There
+was one request per depth. The paired runs explicitly required a local
+and remote GPU. TCP worker Ethernet RX increased by 39.85 GB for Flash
+Next and 166.40 GB for MiniMax across loading and inference. The worker
+held 33.5 GiB of GTT while Flash Next was loaded.
+
+| Model | Placement | Prompt tokens | Prefill tok/s | Decode tok/s | First visible token, s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Flash Next IQ4_NL control | One node | 512 | 510.32 | 25.46 | 1.005 |
+| Flash Next IQ4_NL control | One node | 30,720 | 450.57 | 21.97 | 68.19 |
+| Flash Next IQ4_NL control | Two nodes, TCP | 512 | 431.42 | 20.76 | 1.189 |
+| Flash Next IQ4_NL control | Two nodes, TCP | 30,720 | 771.60 | 18.09 | 39.82 |
+| Flash Next IQ4_NL control | Two nodes, bonded USB4 | 512 | 405.88 | 21.12 | 1.263 |
+| Flash Next IQ4_NL control | Two nodes, bonded USB4 | 30,720 | 699.96 | 18.30 | 43.89 |
+| MiniMax M3.1 Flash Maya-XS IQ1_S control | Two nodes, TCP | 512 | 221.93 | 12.42 | 2.309 |
+| MiniMax M3.1 Flash Maya-XS IQ1_S control | Two nodes, TCP | 30,720 | 95.03 | 8.87 | 323.28 |
+
+Flash Next recorded five host swap-ins during one-node timing. The TCP
+head recorded two swap-ins for Flash Next and 28 for MiniMax during timing.
+Those runs fail the required zero-paging gate. The measurements are single
+samples and do not establish latency percentiles. MiniMax prefill slowed
+as context filled, reaching an average of 95.03 tok/s at 30,720 tokens.
+Flash Next over bonded USB4 sent 38.11 GB to the worker, split across both
+cables, with zero head paging during timing. Worker counters cover loading
+and inference together and recorded four swap-ins across the run.
+MiniMax reached both USB4 links, but the head hit the 90 °C CPU thermal
+guard during loading. The cold retry with six head CPU threads reached
+the same guard. The USB4 screen yielded no MiniMax timing sample.
+
+### Offline appliance smoke
+
+The candidate appliance selected the one-node manifest from its offline
+catalog directory. An unauthenticated request returned HTTP 401.
+Authenticated chat streams reached visible output and finished on all
+three generation profiles. The short requests decoded at 11.15 tok/s
+for Gemma, 11.46 for Qwen Q5_K_M, and 27.17 for Inkling. Qwen and Inkling
+each required two activation retries. This verifies model switching and
+authenticated serving on the appliance's pinned backend.
+
+A second OCI build used fork tip `b425fb9ac` with the HIP synchronization
+fix. It also returned HTTP 401 without a key and finished authenticated
+streams on all three profiles. The output cap for this smoke was 128
+tokens.
+
+### 1M allocation probes
+
+Inkling allocated 1,048,576 context tokens and Qwen3.8 27B Q5_K_M allocated
+1,000,000 with YaRN. Each generated eight tokens from a short prompt.
+Inkling recorded about 1.64 GiB of host swap-outs on allocation and generation.
+Qwen recorded zero swap or OOM deltas in the same probe. In the subsequent
+131,072-context retrieval test, Qwen reached 83,968 of 122,880 prompt tokens
+before the 90 °C guard stopped it. The host recorded 26 swap-ins and no
+swap-outs or OOM kills. The run produced no retrieval answer.
+
 The 2026-11-29 native screen used a Ryzen AI Max+ 395 with Radeon 8060S
 (`gfx1151`), 112 GiB of GPU-visible memory, Linux x86_64, and ROCm
 `10.1.0-3`. The fork tip was `2c5ee61b5fb898c1d7e62db13d57d5ad405aa851`

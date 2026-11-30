@@ -2,18 +2,19 @@
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
 import sys
 
 from .common import ASSETS, IN_WHEEL, identity, job_lock, read_json, require, run_script, save_json
+from .quantsearch import spec
 
 if IN_WHEEL:
-    from ._assets.catalog.gguf import GIB, SHARD, inspect_model, require_request_timeout, validate
+    from ._assets.catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, require_request_timeout, validate
 else:
-    from catalog.gguf import GIB, SHARD, inspect_model, require_request_timeout, validate
+    from catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, require_request_timeout, validate
 
 TIERS = (1, 2, 4)
 LOCK_PATH = ASSETS / "catalog" / "checkpoint-lock.json"
@@ -28,7 +29,7 @@ def serving_settings(recipe, variant):
     slots = variant.get("slots", recipe["slots"])
     cache = variant.get("cache", recipe["cache"])
     require(type(context) is int and context >= 256 and context % 256 == 0 and
-            type(slots) is int and 1 <= slots <= 32 and cache in ("q8_0", "f16"),
+            type(slots) is int and 1 <= slots <= 32 and cache in tuple(KV_CACHE_TYPES),
             "invalid recipe serving settings")
     settings = {"context": context, "slots": slots, "cache": cache}
     if "placement" in variant:
@@ -53,6 +54,9 @@ def recipe_for(name):
             recipe["reasoning"] in ("on", "off", "auto"),
             "invalid recipe resource settings")
     require(recipe.get("split_max_size") in (None, "40G"), "unsupported conversion shard size")
+    if "calibration_reference" in recipe:
+        require(isinstance(recipe["calibration_reference"], str) and spec.REF_ID.fullmatch(recipe["calibration_reference"]),
+                "invalid calibration reference ID")
     variants = recipe["variants"]
     require(isinstance(variants, dict) and variants and set(variants) <= set(map(str, TIERS)),
             "recipes must select one or more shipped tiers")
@@ -61,7 +65,7 @@ def recipe_for(name):
         require(type(variant["output_gib"]) is int and 1 <= variant["output_gib"] <= 440 and
                 ("quant" in variant) != ("target_gib" in variant), f"invalid variant for tier {tier}")
         if "quant" in variant:
-            require(re.fullmatch(r"(?:Q8_0|Q6_K|Q5_K_M|Q4_K_M|Q4_K_S|IQ4_NL|Q3_K_M|Q2_K_S)",
+            require(re.fullmatch(r"(?:Q8_0|Q6_K|Q5_K_M|Q4_K_M|Q4_K_S|IQ4_NL|Q3_K_M|IQ3_XXS|Q2_K_S)",
                                  variant["quant"]), f"unsupported quantizer for tier {tier}")
         else:
             require(type(variant["target_gib"]) is int and 1 <= variant["target_gib"] <= variant["output_gib"],
@@ -95,6 +99,51 @@ def recipe_for(name):
 
 def rules_for(variant):
     return ASSETS / "catalog" / variant["rules"]
+
+
+def calibration_reference(recipe, tiers):
+    name = recipe.get("calibration_reference")
+    if name is None or all("imatrix" in recipe["variants"][str(tier)] for tier in tiers):
+        return None
+    search = read_json(ASSETS / "searches" / f"{recipe['model']}.json")
+    require(search["schema"] == 1 and search["model"] == recipe["model"], "calibration search belongs to a different model")
+    entries = [item for item in search["references"] if item["id"] == name]
+    require(len(entries) == 1, "recipe must pin one registered calibration reference")
+    return spec.reference(entries[0])
+
+
+def lock_calibration_reference(control, supplied):
+    require((control is None) == (supplied is None), "pass --calibration-reference only when the selected tiers require it")
+    if control is None:
+        return None
+    files = control["files"]
+    first = supplied.absolute()
+    expected_names = [PurePosixPath(item["path"]).name for item in files]
+    if len(files) > 1:
+        shard = SHARD.fullmatch(first.name)
+        require(shard is not None and shard[2] == "00001" and int(shard[3]) == len(files) and expected_names == [
+            f"{shard[1]}-{index:05d}-of-{shard[3]}.gguf" for index in range(1, len(files) + 1)],
+            "calibration reference must use the complete pinned GGUF shard set in order")
+    require(first.name == expected_names[0], "calibration reference has the wrong file name")
+    for item, name in zip(files, expected_names, strict=True):
+        require(identity(first.with_name(name)) == {key: item[key] for key in ("bytes", "sha256")},
+                f"calibration reference differs from the pinned artifact: {name}")
+    return {**control, "first": str(first)}
+
+
+def calibrate_reference(control, corpus, directory, env):
+    directory.mkdir(exist_ok=True)
+    calibration_env = {name: value for name, value in env.items() if not name.startswith(("HALO_QUANT_", "HALO_CONVERSION_"))
+                       and name not in ("HALO_CALIBRATION_LAZY_TABLE", "HALO_SOURCE_RECEIPT")}
+    calibration_env.update(HALO_CALIBRATION_ONLY="1", HALO_QUANT_TYPE="Q4_K_M")
+    subprocess.run(["bash", str(ASSETS / "bin" / "calibrate.sh"), control["first"], str(corpus), "1", str(directory)],
+                   env=calibration_env, check=True, stdout=sys.stderr)
+    checksums = (directory / "calibration-inputs.sha256").read_text(encoding="utf-8").splitlines()
+    expected = [item["sha256"] for item in control["files"]]
+    require([line.split(maxsplit=1)[0].removeprefix("\\") for line in checksums[:len(expected)]] == expected,
+            "native calibration used different reference shards")
+    matrix = directory / "calibration.imatrix"
+    return {"path": str(matrix), **identity(matrix)}
 
 
 def selected_tiers(recipe, tiers):
@@ -165,8 +214,16 @@ def layout_identities(default, overrides):
     return result
 
 
+def serving_geometry(recipe, args):
+    context = getattr(args, "context", None)
+    slots = getattr(args, "slots", None)
+    require(context is None or context % 256 == 0, "--context must be a multiple of 256")
+    return {**recipe, "context": context or recipe["context"], "slots": slots or recipe["slots"]}
+
+
 def plan(args):
     recipe, lock, source = recipe_for(args.recipe)
+    recipe = serving_geometry(recipe, args)
     tiers = selected_tiers(recipe, args.tier)
     default_layout, layouts = kv_layouts(args, tiers)
     native_dry_run = getattr(args, "native_dry_run", False)
@@ -178,11 +235,13 @@ def plan(args):
     for tier in tiers:
         variant = recipe["variants"][str(tier)]
         variants[str(tier)] = {**variant, **serving_settings(recipe, variant)}
+    control = calibration_reference(recipe, tiers)
     return {"schema": 1, "model": recipe["model"], "checkpoint": source["repo"],
             "checkpoint_revision": source["revision"], "converter_revision": lock["converter_revision"],
             "license": source["license"], "redistribution": recipe["redistribution"],
             "context": recipe["context"], "slots": recipe["slots"], "cache": recipe["cache"],
             "disk": estimate(recipe, source, tiers),
+            **({"calibration_reference": control} if control else {}),
             "requires_kv_layout": bool(recipe.get("requires_kv_layout") and default_layout is None and
                                        len(layouts) < len(tiers)),
             "tiers": {str(tier): native_plan(recipe, tier, layouts.get(tier, default_layout), reference,
@@ -329,6 +388,7 @@ def search_pins(args, recipe, tiers):
 def build(args):
     require(sys.platform == "linux", "model builds require Linux and the pinned ROCm tools")
     recipe, lock, source = recipe_for(args.recipe)
+    recipe = serving_geometry(recipe, args)
     tiers = selected_tiers(recipe, args.tier)
     root = args.work_dir.resolve()
     require(not any((path / ".git").exists() for path in (root, *root.parents)),
@@ -341,9 +401,12 @@ def build(args):
             "provide measured KV geometry for each selected tier")
     layout_inputs = layout_identities(default_layout, layouts)
     env, settings = controlled_env(args)
+    pins = search_pins(args, recipe, tiers)
     require(args.calibration != "partial" or
-            all(recipe["variants"][str(tier)].get("calibration") != "pooled" for tier in tiers),
+            all(recipe["variants"][str(tier)].get("calibration") != "pooled" or
+                str(tier) in pins.get("imatrix", {}).get("tiers", ()) for tier in tiers),
             "selected recipe requires physical pooled reference calibration")
+    control = lock_calibration_reference(calibration_reference(recipe, tiers), getattr(args, "calibration_reference", None))
     tool_hashes = {}
     for tool in TOOLS:
         executable = shutil.which(tool)
@@ -363,9 +426,10 @@ def build(args):
               "tier_inputs": {str(tier): {"template": identity(ASSETS / "configs" / f"{tier}-node.json"),
                                          "rules": identity(rules_for(recipe["variants"][str(tier)]))
                                          if "rules" in recipe["variants"][str(tier)] else None} for tier in tiers}}
-    pins = search_pins(args, recipe, tiers)
     if pins:
         inputs["search_pins"] = pins
+    if control:
+        inputs["calibration_reference"] = control
     with job_lock(root):
         lock_file = root / "inputs.json"
         if lock_file.exists():
@@ -403,13 +467,15 @@ def build(args):
                 temporary.rename(corpus)
         if args.corpus:
             require(identity(corpus) == inputs["corpus"], "calibration corpus changed")
+        control_matrix = calibrate_reference(control, corpus, root / "calibration-reference", env) if control else None
         candidates = {}
         for tier in tiers:
             layout = layouts.get(tier, default_layout)
             native_dry_run = recipe["variants"][str(tier)].get("native_dry_run", False)
             tier_env, tier_reference = dict(env), reference
-            if str(tier) in pins.get("imatrix", {}).get("tiers", ()):
-                tier_env.update(HALO_IMATRIX_FILE=pins["imatrix"]["path"], HALO_IMATRIX_SHA256=pins["imatrix"]["sha256"])
+            matrix = pins["imatrix"] if str(tier) in pins.get("imatrix", {}).get("tiers", ()) else control_matrix
+            if matrix:
+                tier_env.update(HALO_IMATRIX_FILE=matrix["path"], HALO_IMATRIX_SHA256=matrix["sha256"])
             if str(tier) in pins.get("source_gguf", {}).get("tiers", ()):
                 tier_reference = Path(pins["source_gguf"]["path"])
             planned = native_plan(recipe, tier, layout, tier_reference, native_dry_run=native_dry_run)
@@ -426,5 +492,7 @@ def build(args):
                 "conversion source or KV layout changed during the build")
         receipt = {"schema": 1, "inputs": inputs, "corpus": identity(corpus),
                    "reference": read_json(reference.parent / "receipt.json")["files"], "variants": candidates}
+        if control_matrix:
+            receipt["calibration_matrix"] = {key: control_matrix[key] for key in ("bytes", "sha256")}
         save_json(root / RECEIPT, receipt)
         return receipt

@@ -39,7 +39,12 @@ pub fn write_preset(
     let mut devices = vec!["ROCm0".to_owned()];
     if !peers.is_empty() {
         devices.extend((0..peers.len()).map(|rank| format!("RPC{rank}")));
-        let split = split
+        let shares = model.tensor_split.as_deref().unwrap_or(split);
+        ensure!(
+            shares.len() == devices.len(),
+            "tensor split must match active devices"
+        );
+        let split = shares
             .iter()
             .map(u64::to_string)
             .collect::<Vec<_>>()
@@ -79,7 +84,8 @@ pub fn write_preset(
         };
         writeln!(
             output,
-            "ubatch-size = 256\nreasoning = {}",
+            "ubatch-size = {}\nreasoning = {}",
+            model.microbatch.unwrap_or(256),
             model.reasoning.as_deref().unwrap_or(default)
         )?;
         if let Some(tokens) = model.reasoning_budget_tokens {
@@ -115,6 +121,19 @@ mod tests {
         assert!(preset.contains("cache-ram = 0\n"));
         assert!(preset.contains("reasoning-budget = 96\n"));
         assert!(preset.contains("verbosity = 5\n"));
+        model.microbatch = Some(128);
+        model.tensor_split = Some(vec![30, 31]);
+        let mut tuned = String::new();
+        write_preset(
+            &mut tuned,
+            Path::new("/weights/generation.gguf"),
+            &model,
+            &["10.0.0.2:50052".into()],
+            &[64, 67],
+            false,
+        )?;
+        assert!(tuned.contains("tensor-split = 30,31\n"));
+        assert!(tuned.contains("ubatch-size = 128\n"));
         let mut preset = String::new();
         write_preset(
             &mut preset,

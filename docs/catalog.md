@@ -1,6 +1,6 @@
 # Model catalog
 
-The head loads `configs/<N>-node.json` from `HF_REPO` at immutable `HF_REVISION`, or from `HALO_MANIFEST_FILE`. A manifest locks artifact paths, byte counts, and SHA-256 hashes. Generation profiles can declare head-only placement, reasoning controls, zero RAM prompt cache, and verified lazy tables. A tier with multiple generation IDs declares `default_generation`.
+The head loads `configs/<N>-node.json` from `HF_REPO` at immutable `HF_REVISION`. `HALO_MANIFEST_FILE` accepts a local manifest or a directory of `<N>-node.json` manifests. A manifest locks artifact paths, byte counts, and SHA-256 hashes. Generation profiles can declare head-only placement, reasoning controls, zero RAM prompt cache, and verified lazy tables. A tier with multiple generation IDs declares `default_generation`.
 
 Use the same model ID across tiers so hardware selection also selects the model's weights and serving profile. A local catalog assembled from multiple tiers records the minimum node count for models available only in a larger tier.
 

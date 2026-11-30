@@ -1,5 +1,22 @@
 [
   {
+    "model": {"id": "hy4-flash", "kind": "generation", "context": 4096, "slots": 2, "cache": "q8_0", "microbatch": 128},
+    "fields": {
+      "general.architecture": "hy_v4_flash",
+      "hy_v4_flash.block_count": 4,
+      "hy_v4_flash.context_length": 1048576,
+      "hy_v4_flash.nextn_predict_layers": 1,
+      "hy_v4_flash.attention.head_count_kv": 1,
+      "hy_v4_flash.attention.key_length": 576,
+      "hy_v4_flash.attention.sliding_window": 512,
+      "hy_v4_flash.attention.sliding_window_pattern": [true, false, true, false],
+      "hy_v4_flash.attention.indexer.types": [false, true, false],
+      "hy_v4_flash.attention.indexer.key_length": 128,
+      "hy_v4_flash.attention.indexer.kpool": 4
+    },
+    "bytes": 8808448
+  },
+  {
     "model": {
       "id": "test-llama",
       "context": 4096,
@@ -16,6 +33,26 @@
       "llama.attention.head_count_kv": 4
     },
     "bytes": 35651584
+  },
+  {
+    "model": {
+      "id": "minimax-m3-1-flash",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q4_0",
+      "kind": "generation"
+    },
+    "fields": {
+      "general.architecture": "minimax-m3",
+      "minimax-m3.block_count": 60,
+      "minimax-m3.context_length": 1048576,
+      "minimax-m3.leading_dense_block_count": 3,
+      "minimax-m3.attention.head_count_kv": 4,
+      "minimax-m3.attention.key_length": 128,
+      "minimax-m3.attention.value_length": 128,
+      "minimax-m3.attention.indexer.key_length": 128
+    },
+    "bytes": 1401421824
   },
   {
     "model": {
