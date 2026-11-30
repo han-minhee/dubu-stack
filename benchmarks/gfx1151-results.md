@@ -114,6 +114,19 @@ requests with the same Q8_0 KV and full 61-layer ROCm placement.
 The depth sweep recorded 48 timed swap-ins, zero swap-outs, and zero OOM
 kills. Its JSON output hash matched the second node's original probe.
 
+## Swap attribution during native evaluation
+
+A 180-second kernel trace covered part of the Gemma held-out perplexity
+run on the second Strix Halo node. It attributed all seven swap reads
+during that window to the container control plane. Five came from
+`dockerd` and two from `containerd`. The host swap-in counter rose by
+seven, with zero swap-outs and zero OOM kills. The attribution applies
+to this trace window.
+
+For the serving-backend replay, use a Linux process descriptor to watch
+the native evaluator during timing. Record host counters and the
+evaluator cgroup's memory counters alongside the timing output.
+
 ## K and IQ format comparison
 
 On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the
