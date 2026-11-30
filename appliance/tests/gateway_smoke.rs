@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use halo_appliance::backend::Backend;
 use halo_appliance::catalog::Kind;
-use halo_appliance::gateway::router;
+use halo_appliance::gateway::{pingap_config_with_timeout, router_with_profile_timeouts};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -122,6 +122,13 @@ async fn upstream(State(state): State<Arc<FakeBackend>>, request: Request<Body>)
 }
 
 async fn start(embeddings: bool) -> Result<Servers> {
+    start_with_profile_timeout(embeddings, None).await
+}
+
+async fn start_with_profile_timeout(
+    embeddings: bool,
+    timeout: Option<Duration>,
+) -> Result<Servers> {
     let fake = Arc::new(FakeBackend {
         loaded: Mutex::new(Some(NATIVE.to_owned())),
         embeddings,
@@ -136,7 +143,11 @@ async fn start(embeddings: bool) -> Result<Servers> {
     if embeddings {
         models.insert(EMBEDDING.to_owned(), Kind::Embedding);
     }
-    let app = router(models, NATIVE.to_owned(), KEY, backend)?;
+    let timeouts = timeout
+        .into_iter()
+        .map(|timeout| (NATIVE.to_owned(), timeout))
+        .collect();
+    let app = router_with_profile_timeouts(models, NATIVE.to_owned(), KEY, backend, timeouts)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let router = listener.local_addr()?;
     let upstream = Router::new().fallback(upstream).with_state(fake.clone());
@@ -154,6 +165,32 @@ async fn start(embeddings: bool) -> Result<Servers> {
             }),
         ],
     })
+}
+
+#[tokio::test]
+async fn profile_timeout_bounds_a_stalled_stream() -> Result<()> {
+    let configured = pingap_config_with_timeout(
+        "127.0.0.1:8000",
+        "127.0.0.1:8001",
+        None,
+        Duration::from_secs(300),
+    )?;
+    assert!(configured.contains("\nread_timeout = \"305s\""));
+    assert!(configured.contains("\ndownstream_read_timeout = \"15s\""));
+
+    let servers = start_with_profile_timeout(false, Some(Duration::from_millis(100))).await?;
+    let origin = format!("http://{}", servers.router);
+    let mut response = post(
+        &client().build()?,
+        &origin,
+        ROUTES[0],
+        json!({"model": NATIVE}),
+    )
+    .await?;
+    first_frame(&mut response, NATIVE).await?;
+    let result = tokio::time::timeout(Duration::from_secs(2), response.chunk()).await?;
+    assert!(result.is_err());
+    Ok(())
 }
 
 fn client() -> reqwest::ClientBuilder {

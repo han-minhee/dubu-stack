@@ -72,6 +72,34 @@ class BuildTest(unittest.TestCase):
                 self.assertRegex(data["checkpoint_revision"], r"^[a-f0-9]{40}$")
                 self.assertGreater(data["disk"]["fresh_job_free_bytes"], data["disk"]["source_bytes"])
 
+    def test_plan_passes_serving_settings_and_measured_kv_receipt_per_tier(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            recipe, _, _ = model.recipe_for("qwen3-8-27b")
+            recipe["variants"]["2"].update(context=65536, slots=1, cache="f16", placement="pooled",
+                                           request_timeout_seconds=300)
+            path = root / "recipe.json"
+            path.write_text(json.dumps(recipe))
+            args = Namespace(recipe=str(path), tier=[1, 2], reference=None, kv_layout=None, tier_kv_layout=[])
+            plan = model.plan(args)
+            self.assertTrue(plan["requires_kv_layout"])
+            self.assertEqual(plan["tiers"]["1"]["context"], 4096)
+            self.assertEqual(plan["tiers"]["2"]["context"], 65536)
+            args.reference = root / "reference.gguf"
+            args.kv_layout = root / "default.json"
+            pair = root / "pair=64k.json"
+            for file in (args.reference, args.kv_layout, pair):
+                file.touch()
+            args.tier_kv_layout = [f"2={pair}"]
+            with patch.object(model, "run_script", return_value=Namespace(stdout="{}")) as run:
+                self.assertFalse(model.plan(args)["requires_kv_layout"])
+                single, pooled = [call.args for call in run.call_args_list]
+            self.assertEqual(single[single.index("--kv-layout") + 1], str(args.kv_layout.resolve()))
+            for option, value in {"--context": "65536", "--slots": "1", "--cache": "f16",
+                                  "--placement": "pooled", "--kv-layout": str(pair.resolve()),
+                                  "--request-timeout-seconds": "300"}.items():
+                self.assertEqual(pooled[pooled.index(option) + 1], value)
+
     def test_minimax_native_plans_size_the_shipped_mixed_quantization(self):
         recipe, _, _ = model.recipe_for("minimax-m3-1-flash")
         reference, layout = Path("reference.gguf"), Path("kv-layout.json")

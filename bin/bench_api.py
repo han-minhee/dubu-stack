@@ -21,7 +21,7 @@ class IncompleteStream(RuntimeError):
 
 
 def measure(base, key, model, request_id, prompt=None, max_tokens=128, activation_timeout=0,
-            reasoning_budget=None):
+            reasoning_budget=None, *, request_timeout=120):
     if prompt is None:
         prompt = (f"Write a short factual description of landmark number {request_id % 17 + 1} "
                   "from a numbered list of notable bridges. Include a title and the city.")
@@ -36,7 +36,7 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
     attempts = 0
     while True:
         try:
-            response = urlopen(request, timeout=120)
+            response = urlopen(request, timeout=request_timeout)
             break
         except HTTPError as error:
             with error:
@@ -122,11 +122,12 @@ def main():
     parser.add_argument("--soak-minutes", type=int, default=0)
     parser.add_argument("--prompt-file", type=Path, help="UTF-8 prompt shared by the requests")
     parser.add_argument("--max-tokens", type=int, default=128)
+    parser.add_argument("--request-timeout", type=int, default=120, help="socket idle timeout in seconds")
     parser.add_argument("--warmup", type=int, default=0, help="discard this many serial warmup requests")
     parser.add_argument("--activation-timeout", type=int, default=0,
                         help="include up to this many seconds of 503 activation retries in first-token latency")
     args = parser.parse_args()
-    if min(args.requests, args.max_tokens) < 1 or min(args.soak_minutes, args.warmup, args.activation_timeout) < 0:
+    if min(args.requests, args.max_tokens, args.request_timeout) < 1 or min(args.soak_minutes, args.warmup, args.activation_timeout) < 0:
         parser.error("requests and output tokens must be positive, and durations and warmup must be non-negative")
     prompt = args.prompt_file.read_bytes() if args.prompt_file else None
     if prompt is not None and not prompt.strip():
@@ -138,7 +139,7 @@ def main():
     options = (prompt.decode("utf-8") if prompt else None, args.max_tokens, args.activation_timeout)
 
     for index in range(args.warmup):
-        measure(base, key, args.model, index, *options)
+        measure(base, key, args.model, index, *options, request_timeout=args.request_timeout)
 
     def run(request_id):
         nonlocal active, batch_peak
@@ -146,7 +147,7 @@ def main():
             active += 1
             batch_peak = max(batch_peak, active)
         try:
-            return measure(base, key, args.model, request_id, *options)
+            return measure(base, key, args.model, request_id, *options, request_timeout=args.request_timeout)
         except HTTPError as error:
             return {"request_id": request_id, "failure": f"HTTP {error.code}"}
         except IncompleteStream as error:
@@ -176,6 +177,7 @@ def main():
     print(json.dumps({"model": args.model, "concurrency": args.concurrency,
                       "observed_concurrency": observed_concurrency,
                       "elapsed_seconds": elapsed, "max_tokens": args.max_tokens, "warmup_requests": args.warmup,
+                      "request_timeout_seconds": args.request_timeout,
                       "prompt_sha256": hashlib.sha256(prompt).hexdigest() if prompt else None,
                       "successful_requests": len(samples), "failed_requests": len(failures),
                       **summarize(samples, elapsed), "samples": samples, "failures": failures}, indent=2))

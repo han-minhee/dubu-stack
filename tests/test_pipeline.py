@@ -180,6 +180,19 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(two["target_artifact_bytes"], 100 * pipeline.GIB)
             self.assertEqual(two["estimate"], {"recipe": "solver"})
 
+    def test_head_placement_cannot_use_worker_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.gguf"
+            path.write_bytes(tensor_file())
+            plan, _, profile = self.plan(path, nodes=(2,), placement="head", target_gib=120)
+            self.assertEqual(plan["variants"][0]["status"], "infeasible")
+            self.assertEqual(profile["placement"], "head")
+            plan, _, profile = self.plan(path, nodes=(2,), placement="head", generation_only=True,
+                                         node_gib_list=(13, 9))
+            with patch.object(pipeline, "resident_model_bytes", return_value=2 * pipeline.GIB):
+                with self.assertRaisesRegex(ValueError, "actual output exceeds the tier memory budget"):
+                    pipeline.finalize(plan["variants"][0], profile, [path], generation_only=True, lazy=False)
+
     def test_measured_gtt_uses_head_first_runtime_reserves_and_limits_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "reference.gguf"

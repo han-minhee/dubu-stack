@@ -20,5 +20,14 @@ Give complex architectures a backend-derived KV profile using
 `--kv-layout`. The planner checks the estimated fit and the builder
 rechecks actual shard sizes and KV before admitting a candidate.
 
+A variant can override the recipe's `context` (tokens per request), `slots`, and
+`cache`. Set `placement` to `head` for a head-local model or `pooled` to use the
+available GPU pool. Pass `--tier-kv-layout 1=single.json --tier-kv-layout 2=pair.json`
+when the selected tiers use different measured KV geometry. Each receipt must
+match the context, slots, and cache of its tier.
+For a measured long prefill, set `request_timeout_seconds` on the affected
+variant to cover the observed request idle time. Generation profiles without
+an override use the 115-second gateway default.
+
 A recipe file enables a build attempt. Physical qualification determines
 the published support matrix. See the [release runbook](../docs/release.md).

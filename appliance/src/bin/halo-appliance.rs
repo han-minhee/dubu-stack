@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod appliance {
+    use std::collections::BTreeMap;
     use std::env;
     use std::fs;
     use std::os::unix::fs::FileTypeExt;
@@ -11,7 +12,9 @@ mod appliance {
     use anyhow::{Context, Result, bail, ensure};
     use halo_appliance::backend::Backend;
     use halo_appliance::catalog::{Kind, Placement, generation_budget};
-    use halo_appliance::gateway::{Models, pingap_config, router};
+    use halo_appliance::gateway::{
+        Models, pingap_config_with_timeout, router_with_profile_timeouts,
+    };
     use halo_appliance::linux::{
         Transport, peers, private_address, render_path, require_device_access, setting, uid,
         validate_device_capacity, worker_arguments,
@@ -141,9 +144,27 @@ mod appliance {
             Path::new("/run/secrets/tls.key"),
         ));
         let pingap_path = run.join("pingap.toml");
+        let generation_timeouts = manifest
+            .models
+            .iter()
+            .filter_map(|model| {
+                model
+                    .request_timeout_seconds
+                    .map(|seconds| (model.id.clone(), Duration::from_secs(seconds)))
+            })
+            .collect::<BTreeMap<_, _>>();
         fs::write(
             &pingap_path,
-            pingap_config("0.0.0.0:8000", ROUTER_ADDRESS, tls)?,
+            pingap_config_with_timeout(
+                "0.0.0.0:8000",
+                ROUTER_ADDRESS,
+                tls,
+                generation_timeouts
+                    .values()
+                    .copied()
+                    .max()
+                    .unwrap_or_default(),
+            )?,
         )?;
         let status = Exec::new(PINGAP)
             .env("PINGAP_DISABLE_ACME", "1")
@@ -196,11 +217,12 @@ mod appliance {
             .build()?
             .block_on(async move {
                 let backend = Backend::new(format!("http://{BACKEND_ADDRESS}"))?;
-                let app = router(
+                let app = router_with_profile_timeouts(
                     routes.clone(),
                     default.clone(),
                     key.trim_end_matches(['\r', '\n']),
                     backend.clone(),
+                    generation_timeouts,
                 )?;
                 let process = Head {
                     preset,

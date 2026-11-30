@@ -100,6 +100,17 @@ class PublishTests(unittest.TestCase):
     def operations(self, repo):
         return next(call.kwargs["operations"] for call in self.api.create_commit.call_args_list if call.args == (repo,))
 
+    def test_local_catalog_assembles_only_requested_tiers_and_names_required_topology(self):
+        variant, _ = self.variant("extra", 2)
+        self.publish(online=False, variants=[("extra", variant)], options=("--tier", "1", "--tier", "2"))
+        tiers = self.output / "configs"
+        single = json.loads((tiers / "1-node.json").read_text())
+        pair = json.loads((tiers / "2-node.json").read_text())
+        self.assertEqual(single["minimum_nodes"], {"extra": 2})
+        self.assertEqual(pair["status"], "candidate")
+        self.assertIn("extra", {profile["id"] for profile in pair["models"]})
+        self.assertFalse((tiers / "4-node.json").exists())
+
     def manifest_readback(self, repo, name, *, revision, token):
         self.assertEqual(token, TOKEN)
         raw = self.contents[repo, revision][name]

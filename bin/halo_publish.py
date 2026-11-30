@@ -56,8 +56,10 @@ def assemble(manifest, variants):
         require(alias not in models or models[alias]["kind"] == "generation",
                 f"variant {alias} would replace an embedding profile")
         models[alias] = profile
-    return validate({**manifest, "status": "candidate", "default_generation": default,
-                     "models": list(models.values())}, manifest["nodes"], allow_candidate=True)
+    result = {**manifest, "status": "candidate", "default_generation": default, "models": list(models.values())}
+    if "minimum_nodes" in result:
+        result["minimum_nodes"] = {name: tier for name, tier in result["minimum_nodes"].items() if name not in models}
+    return validate(result, manifest["nodes"], allow_candidate=True)
 
 
 def verify_snapshots(snapshots):
@@ -224,6 +226,8 @@ def main():
     parser.add_argument("--models", type=Path, required=True,
                         help="directory with verified filenames under a subdirectory per model ID")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--tier", type=int, choices=TIER_GIB, action="append",
+                        help="validate a local subset of tiers (repeatable)")
     parser.add_argument("--variant", action="append", default=[], metavar="MODEL=MANIFEST",
                         help="add or replace a tier profile using a pipeline manifest beside its weights")
     parser.add_argument("--model-docs", action="append", default=[], metavar="MODEL=DIRECTORY",
@@ -244,14 +248,20 @@ def main():
             "--expected-parent requires a full commit SHA")
     require(not options.repo or options.repo.casefold() != RETIRED_REPO,
             "halo-models is retired; use a manifest-only catalog such as han-minhee/halo-catalog")
+    tiers = sorted(options.tier or TIER_GIB)
+    require(len(tiers) == len(set(tiers)) and (not options.repo or tiers == sorted(TIER_GIB)),
+            "repeated tier or incomplete publication tiers")
     variants = load_variants(options.variant)
+    require(all(not profiles or nodes in tiers for nodes, profiles in variants.items()),
+            "supplied a variant for a tier outside the selected catalog")
     documents = load_model_docs(options.model_docs)
     manifests = {}
     local_models = set()
     references = []
     verified = {}
     snapshots = {}
-    for nodes, budget in TIER_GIB.items():
+    for nodes in tiers:
+        budget = TIER_GIB[nodes]
         relative = f"configs/{nodes}-node.json"
         manifest = validate(json.loads((options.configs / f"{nodes}-node.json").read_text()), nodes, allow_candidate=True)
         manifest = assemble(manifest, variants[nodes])
@@ -291,6 +301,19 @@ def main():
             require(allocated + default_embedding_bytes + reserve <= limit * GIB,
                     f"{model['id']}: model and node reserves exceed {limit} GiB")
         manifests[relative] = manifest
+
+    minimum = {}
+    for nodes in tiers:
+        for model in manifests[f"configs/{nodes}-node.json"]["models"]:
+            if model["kind"] == "generation":
+                minimum.setdefault(model["id"], nodes)
+    for nodes in tiers:
+        manifest = manifests[f"configs/{nodes}-node.json"]
+        present = {model["id"] for model in manifest["models"]}
+        required = {**manifest.get("minimum_nodes", {}), **{name: tier for name, tier in minimum.items() if tier > nodes}}
+        if required:
+            manifest["minimum_nodes"] = {name: tier for name, tier in required.items() if name not in present}
+        validate(manifest, nodes, allow_candidate=True)
 
     for model in documents:
         require(model in local_models, f"{model}: model documents require a local weight in the tiers")

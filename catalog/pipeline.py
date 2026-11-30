@@ -17,7 +17,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 from gguf import (  # noqa: E402
     BLOCKS, GGUF, GIB, LAZY_ARCHITECTURES, LAZY_TABLE, MODEL_ID,
-    aligned, digest_file, generation_split_gib, inspect_model, kv_bytes, require, resident_model_bytes, row_size, validate,
+    aligned, digest_file, generation_split_gib, inspect_model, kv_bytes, require, require_request_timeout,
+    resident_model_bytes, row_size, validate,
 )
 from generate_calibration import records  # noqa: E402
 from reference_receipt import LOCK, inventory, load_receipt, reference_shards, validate_reference_geometry  # noqa: E402
@@ -141,7 +142,7 @@ def tier_settings(nodes, generation_only, node_gib_list=None):
 
 def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation_only, lazy,
             recipe_name=None, target_gib=None, conversion_lock=None, node_gib_list=None,
-            native_dry_run=False, rules=None, allow_requantize=False):
+            native_dry_run=False, rules=None, allow_requantize=False, placement=None, request_timeout_seconds=None):
     require(MODEL_ID.fullmatch(f"{model_id}-2node"), "invalid model ID")
     require(not native_dry_run or recipe_name is not None, "native dry-run sizing requires a fixed recipe")
     require(node_gib_list is None or len(nodes) == 1, "a measured GTT list requires a single node tier")
@@ -173,6 +174,11 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
         if layout is not None or "require explicit KV geometry" not in str(exc):
             raise
         return {**output, "status": "requires-kv-layout", "reason": str(exc), "variants": []}, fields, None
+    if placement is not None:
+        require(placement in ("head", "pooled"), "invalid generation placement")
+        profile["placement"] = placement
+    if request_timeout_seconds is not None:
+        profile["request_timeout_seconds"] = require_request_timeout(request_timeout_seconds)
     estimates = []
     if native_dry_run:
         require(allow_requantize or not output["requires_requantize"],
@@ -182,7 +188,8 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
         estimates = [{"recipe": recipe.name, **estimate(tensors, recipe, lazy, fields=fields)} for recipe in recipes]
     variants = []
     for tier, split in splits.items():
-        limit = max(0, sum(split) * GIB - profile["kv_bytes"])
+        budget = split[0] if placement == "head" else sum(split)
+        limit = max(0, budget * GIB - profile["kv_bytes"])
         variant = {"id": f"{model_id}-{tier}node", "nodes": tier, "available_weight_bytes": limit}
         if node_gib_list is not None:
             variant.update(node_gib_list=list(node_gib_list), generation_split_gib=split)
@@ -193,8 +200,9 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
             variant["target_artifact_bytes"] = target_bytes
             selection = {"recipe": "solver"} if target_bytes <= limit else None
         variants.append({**variant, "estimate": selection, "status": "planned" if selection else "infeasible"})
-    return {**output, "status": "planned", "variants": variants, "context": profile["context"],
-            "kv_bytes": profile["kv_bytes"]}, fields, profile
+    settings = ("context", "slots", "cache", "kv_bytes", "placement", "request_timeout_seconds")
+    return {**output, "status": "planned", "variants": variants,
+            **{key: profile[key] for key in settings if key in profile}}, fields, profile
 
 
 def quant_basename(directory, variant, recipe):
@@ -268,7 +276,8 @@ def finalize(variant, profile, files, *, generation_only, lazy):
         require(entry.get("lazy_table"), "quantized output is missing the lazy lookup tensor")
     entry["kv_bytes"] = inspect_model(entry, files[0].parent, verify_hash=False)
     reserves, embeddings, split = tier_settings(variant["nodes"], generation_only, variant.get("node_gib_list"))
-    require(entry["kv_bytes"] + resident_model_bytes(entry) <= sum(split) * GIB,
+    budget = split[0] if entry.get("placement") == "head" else sum(split)
+    require(entry["kv_bytes"] + resident_model_bytes(entry) <= budget * GIB,
             "actual output exceeds the tier memory budget")
     manifest = validate({
         "schema": 1, "nodes": variant["nodes"], "status": "candidate",
@@ -287,6 +296,8 @@ def main():
     parser.add_argument("--context", type=int)
     parser.add_argument("--slots", type=int, default=4)
     parser.add_argument("--cache", choices=("q8_0", "f16"), default="q8_0")
+    parser.add_argument("--placement", choices=("head", "pooled"), help="admit weights against the head or pool")
+    parser.add_argument("--request-timeout-seconds", type=int, help="measured generation response idle budget")
     parser.add_argument("--kv-layout", type=Path, help="backend-verified KV layout or profile at the requested settings")
     parser.add_argument("--corpus", type=Path)
     parser.add_argument("--conversion-receipt", type=Path, help="bind the reference shards to a locked publisher conversion")
@@ -325,7 +336,8 @@ def main():
                                    lazy=args.lazy_table, recipe_name=args.recipe, target_gib=args.target_gib,
                                    conversion_lock=lock, node_gib_list=node_gib_list,
                                    native_dry_run=args.native_dry_run, rules=rules,
-                                   allow_requantize=args.allow_requantize)
+                                   allow_requantize=args.allow_requantize, placement=args.placement,
+                                   request_timeout_seconds=args.request_timeout_seconds)
         if rules_sha256 is not None:
             require(digest_file(rules) == rules_sha256, "tensor rules changed during planning")
             plan["rules_sha256"] = rules_sha256
