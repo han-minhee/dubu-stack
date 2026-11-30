@@ -74,7 +74,9 @@ class RegistryTest(unittest.TestCase):
         self.assertTrue(cal_repos)
         for name in ("gemma-4-31b", "inkling-2-mini"):
             spec = specs.load(name)
-            self.assertEqual(spec["win"]["decode_floor_pct"], -2.0)
+            self.assertIsNone(spec["win"]["decode_floor_pct"])
+            self.assertIsNone(spec["win"]["size_slack_pct"])
+            self.assertEqual(spec["eval"]["long_ctx"]["ctx"], 32768)
             self.assertEqual({c["id"] for c in spec["calibration"]}, {"public-v1", "public-v1-c2048", "synthetic-v1"})
             self.assertEqual(spec["calibration"][1]["chunks"], 1000000 // 2048)
 

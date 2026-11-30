@@ -146,7 +146,7 @@
     "full_chunks": 128,
     "tokens": 262144,
     "long_ctx": {
-      "ctx": 16384,
+      "ctx": 32768,
       "chunks": 4
     },
     "speed": {
@@ -174,9 +174,8 @@
     "refine_trials": 16
   },
   "win": {
-    "all_speed_cells_no_worse": true,
-    "decode_floor_pct": -2,
-    "prefill_floor_pct": -2,
+    "decode_floor_pct": null,
+    "prefill_floor_pct": null,
     "size_slack_pct": null
   },
   "size_grid_gib": [

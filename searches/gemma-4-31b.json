@@ -20,14 +20,19 @@
   "size_grid_gib": [
     16,
     18,
-    20
+    20,
+    24,
+    28,
+    32
   ],
   "layer_bands": {
     "edge": 2,
     "split": 4
   },
   "win": {
-    "all_speed_cells_no_worse": true
+    "size_slack_pct": null,
+    "decode_floor_pct": null,
+    "prefill_floor_pct": null
   },
   "calibration": [
     {
@@ -68,8 +73,8 @@
       "wikipedia-ko"
     ],
     "long_ctx": {
-      "ctx": 8192,
-      "chunks": 8
+      "ctx": 32768,
+      "chunks": 4
     }
   }
 }

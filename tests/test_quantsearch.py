@@ -546,21 +546,32 @@ class SearchFlowTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "measured win"):
                 promote.promote(Namespace(store=root / "store", trial=winner, tier=[1], rules_name=None,
                                           checkout=checkout, allow_screen=False))
-            self.assertFalse((checkout / "catalog" / "gemma-4-31b-search.types").exists())
+            self.assertFalse(list((checkout / "catalog").glob("*.types")))
             receipt_path.write_text(saved_receipt, encoding="utf-8")
             promoted = promote.promote(Namespace(store=root / "store", trial=winner, tier=[1], rules_name=None,
                                                  checkout=checkout, allow_screen=False))
             recipe = json.loads((checkout / "recipes" / "gemma-4-31b.json").read_text())
             pinned = recipe["variants"]["1"].pop("imatrix")
+            rules_path = Path(promoted["rules"])
+            self.assertRegex(rules_path.name, r"^gemma-4-31b-search-[a-f0-9]{16}\.types$")
             self.assertEqual(recipe["variants"]["1"], {"quant": "Q4_K_M", "output_gib": 22,
-                                                       "rules": "gemma-4-31b-search.types"})
+                                                       "rules": rules_path.name})
             self.assertEqual(pinned["sha256"], promoted["imatrix_sha256"])
             self.assertEqual(Path(promoted["imatrix"]).parent, (root / "store" / "promoted").resolve())
             self.assertEqual(recipe["variants"]["2"]["quant"], "Q4_K_S")
-            rules = (checkout / "catalog" / "gemma-4-31b-search.types").read_text()
+            rules = rules_path.read_text()
             names = [name for group in worker.groups for name in group.tensors]
             self.assertTrue(all(apply_rules(rules, names).values()))
             self.assertEqual(promoted["tiers"], ["1"])
+            legacy = checkout / "catalog" / "gemma-4-31b-shared.types"
+            legacy.write_text("token_embd.weight=q8_0\n")
+            recipe["variants"]["2"]["rules"] = legacy.name
+            recipe_path = checkout / "recipes" / "gemma-4-31b.json"
+            recipe_path.write_text(json.dumps(recipe))
+            with self.assertRaisesRegex(ValueError, "used by an unselected tier"):
+                promote.promote(Namespace(store=root / "store", trial=winner, tier=[1], rules_name=legacy.name,
+                                          checkout=checkout, allow_screen=False))
+            self.assertEqual(legacy.read_text(), "token_embd.weight=q8_0\n")
             screen = next(t["id"] for t in worker.queue.list("done") if t["phase"] == "refine")
             with self.assertRaisesRegex(ValueError, "full-fidelity"):
                 promote.promote(Namespace(store=root / "store", trial=screen, tier=[1], rules_name=None,

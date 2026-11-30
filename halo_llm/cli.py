@@ -128,7 +128,7 @@ def quant_commands(parser):
     promote_parser.add_argument("store", type=Path)
     promote_parser.add_argument("trial")
     promote_parser.add_argument("--tier", type=int, choices=model.TIERS, action="append")
-    promote_parser.add_argument("--rules-name", help="catalog rules file name (default: <model>-search.types)")
+    promote_parser.add_argument("--rules-name", help="catalog rules file name (default: derived from the contents)")
     promote_parser.add_argument("--checkout", type=Path, default=ASSETS, help="halo-llm checkout to update")
     promote_parser.add_argument("--allow-screen", action="store_true")
     promote_parser.add_argument("--imatrix-output", type=Path,

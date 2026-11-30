@@ -4,7 +4,7 @@
 measured points beat each locked reference on gfx1151. The search compares file
 size, KL divergence (KLD) against reference logits, and prefill and decode
 throughput. References include Unsloth and publisher files. A winning recipe
-can be promoted as a base quantizer plus a `catalog/*.types`
+can be promoted as a base quantizer plus a content-named `catalog/*.types`
 rules file, so [model recipes](../catalog/README.md), the quality gate and
 [qualification](qualification.md) consume it unchanged.
 
@@ -88,9 +88,12 @@ logits. The front uses measured values and the promotion rule separately checks
 absolute bytes, KLD with standard errors, top-token agreement, tail KLD, and
 the throughput floors. A spec without `holdout_corpora` reuses its search
 corpora at full fidelity. The report records whether validation used an
-independent holdout. The shipped specs set `win.all_speed_cells_no_worse`,
-which requires matching benchmark cells and at least the reference median
-throughput in every cell.
+independent holdout. The Strix specs for Gemma 4 31B, Inkling 2 Mini and Qwen
+3.8 27B include larger weight budgets and 32K held-out KLD. Their promotion
+rules allow a quality improvement to justify larger weights and lower
+throughput. Benchmarks remain part of the report. Check physical fit and
+generated-task quality at the intended serving context before shipping a
+selected candidate.
 
 ## Running
 
