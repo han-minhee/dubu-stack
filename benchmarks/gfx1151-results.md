@@ -212,6 +212,56 @@ artifacts. [Pinned weight locks](../searches/qwen3-8-27b.json)
 The later legacy UD-Q4_K_M control reached the 90 °C guard during the
 depth sweep. It has no complete row in this comparison.
 
+### Routed MiniMax projection shapes
+
+The gfx1151 row-wave study `eca6d0473` measured single-token indexed
+matvec for both MiniMax expert projection shapes. Each dispatch uses
+four of 128 experts. The harness compares every output to a CPU dot
+product of the same dequantized weights and FP32 inputs. The worst
+normalized mean squared error was `2.28e-8`. Every process recorded zero
+host swap-ins, swap-outs, and OOM kills.
+
+Values are microseconds per dispatch. Each cell averages the medians
+from two process runs in opposite layout order. Each median uses seven
+groups of 128 dispatches.
+
+| Weight type | Output rows × input columns | Active weight MB | Default | One wave | Two waves | Four waves |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Q3_K | 3,072 × 6,144 | 32.44 | 105.65 | 101.54 | 104.75 | 104.30 |
+| Q3_K | 6,144 × 3,072 | 32.44 | 108.31 | 106.76 | 107.40 | 106.68 |
+| IQ3_XXS | 3,072 × 6,144 | 28.90 | 137.71 | 139.39 | 139.29 | 135.80 |
+| IQ3_XXS | 6,144 × 3,072 | 28.90 | 141.37 | 142.16 | 140.80 | 140.23 |
+| IQ3_S | 3,072 × 6,144 | 32.44 | 180.18 | 159.45 | 159.30 | 159.39 |
+| IQ3_S | 6,144 × 3,072 | 32.44 | 160.03 | 160.52 | 161.83 | 159.31 |
+| Q4_K | 3,072 × 6,144 | 42.47 | 196.96 | 194.50 | 194.54 | 195.03 |
+| Q4_K | 6,144 × 3,072 | 42.47 | 240.13 | 188.50 | 190.46 | 195.22 |
+
+Q3_K and IQ3_S use the same active bytes at both shapes. Under the
+one-wave layout, Q3_K took 36% and 33% less time at the two shapes.
+The default IQ3_S and Q4_K timings for one shape each differed
+substantially between the two processes. Use the full-model matrix to
+test the mixed publisher GGUFs. Repeated deterministic inputs also
+permit cache reuse, so use the streaming test for physical bandwidth.
+
+Separate ROCProfiler runs disabled HIP graphs to record kernel time.
+Indexed matvec accounted for 97.8% of summed GPU kernel time in both
+layouts. Q8_1 activation quantization accounted for about 2.2%. Q3_K's
+kernel median fell from 98.46 to 87.20 microseconds for 3,072 output rows
+and from 103.15 to 82.27 for 6,144 rows. The one-wave kernel used 56
+vector registers versus 48 for the default, with zero scratch spills.
+The graph-enabled dispatch results above show smaller changes.
+
+To build the [routed matvec harness](gfx1151-routed-matvec.cpp) against
+the exact native study build, set `GGML_LIB` to the directory holding
+its GGML shared libraries.
+
+```sh
+c++ -O2 -std=c++17 -I"$LLAMA_SRC/ggml/include" gfx1151-routed-matvec.cpp \
+  -L"$GGML_LIB" -lggml -lggml-base -o "$SCRATCH/routed-matvec"
+LD_LIBRARY_PATH="$GGML_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  GGML_HIP_HALO_MMVQ_ROW_WAVES=1 "$SCRATCH/routed-matvec" "$GGML_LIB"
+```
+
 ## One-node screen at the November 30 fork tip
 
 The native study used `65bf2b3af` plus the indexed MMQ destination-ID change
