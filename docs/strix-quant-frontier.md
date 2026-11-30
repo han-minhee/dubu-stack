@@ -392,6 +392,22 @@ native dry run estimated 84,791.36 MiB of tensor payloads. One four-column
 convolution tensor falls back to F16. The stock IQ3_XXS recipe attempted to
 compress an output hyperconnection tensor absent from the calibration matrix.
 
+The pooled [Q4_K probe rules](../catalog/qwen3-8-flash-next-2node-q4-k.types)
+use Q4_K for the routed gate and up tensors and IQ4_NL for the 640-column
+routed down tensors. Q4_K and IQ4_NL take the same space for supported row
+shapes. The native dry runs used the same publisher conversion, importance
+matrix, and Q4_0 lazy embedding table.
+
+| Pooled comparison | Routed expert tensors | Native payload, MiB |
+| --- | --- | ---: |
+| IQ4_NL base | 147 IQ4_NL | 98,591.36 |
+| Q4_K_M base | 98 Q4_K, 24 Q5_0, 25 Q8_0 | 111,050.81 |
+| Q4_K gate and up, IQ4_NL down | 98 Q4_K, 49 IQ4_NL | 98,591.36 |
+
+These estimates come from all 1,086 tensors. The equal-size probe tests
+the kernel choice independently of weight size. Serving and held-out
+quality measurements are required to select the tier's recipe.
+
 The fallback calibration inputs below have public file identities. Keep
 them separate from Halo-generated calibration and evaluate their outputs on
 the same holdout as the local recipes. MiniMax's publisher expert tensors
