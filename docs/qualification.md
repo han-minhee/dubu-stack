@@ -33,6 +33,8 @@ docker buildx build --platform linux/amd64 --target perplexity-tool --output typ
 
 Use `halo-llm evidence check-sdk`, `bench-matrix --profile standard`, `check-worker-recovery`, and `collect-qualification`. Set `HALO_NATIVE_LOGS=1` and preserve raw `llama-server` output for placement checks.
 
+Add `--concurrent-retrieval 2` or `--concurrent-retrieval 4` to `check-sdk` to send that many simultaneous chat requests per model with distinct synthetic values. Each response must return its own value and omit the others. The SDK receipt records the number of requests. Use the benchmark and placement evidence to verify server-side concurrency.
+
 Capture `/proc/vmstat` on every host around the same workload window. Use cgroup `memory.stat` or a kernel swap trace to attribute host page-ins before a retry.
 
 ## Behavior comparisons

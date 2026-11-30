@@ -5,11 +5,14 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import Barrier
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-from check_sdk import DEFAULT_EMBEDDING, SSE_ROUTES, completions_stream, embeddings, generation_probe, main
+from check_sdk import (DEFAULT_EMBEDDING, SSE_ROUTES, check_concurrent_retrieval, completions_stream,
+                       embeddings, generation_probe, main)
 from verify_release import verify_sdk
 
 try:
@@ -35,6 +38,34 @@ class ReceiptTests(unittest.TestCase):
         verify_sdk({"routes_checked": 5, "embeddings_status": 404,
                     "sse": ["chat/completions", "responses", "messages"]}, [])
         self.assertEqual(SSE_ROUTES, ["chat/completions", "responses", "messages"])
+
+
+class ConcurrentRetrievalTests(unittest.TestCase):
+    def check_replies(self, reply, requests=4):
+        arrived = Barrier(requests, timeout=5)
+
+        def create(*, model, messages, max_tokens, temperature):
+            self.assertEqual((model, max_tokens, temperature), (MODEL, 32, 0))
+            code = messages[0]["content"].rsplit(": ", 1)[1].removesuffix(".")
+            arrived.wait()
+            message = SimpleNamespace(content=reply(code))
+            return SimpleNamespace(model=model, choices=[SimpleNamespace(message=message)])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        check_concurrent_retrieval(client, MODEL, requests, 32)
+
+    def test_accepts_each_request_own_code(self):
+        for requests in (2, 4):
+            with self.subTest(requests=requests):
+                self.check_replies(lambda code: f"`{code}`", requests)
+
+    def test_rejects_peer_code_even_when_own_code_is_present(self):
+        with self.assertRaisesRegex(AssertionError, "another request's code"):
+            self.check_replies(lambda code: f"{code} HALO-721002")
+
+    def test_rejects_partial_code_match(self):
+        with self.assertRaisesRegex(AssertionError, "missed its code"):
+            self.check_replies(lambda code: f"{code}0")
 
 
 @unittest.skipIf(openai is None, "requires the OpenAI, Anthropic and httpx packages")
@@ -178,18 +209,22 @@ class SdkWireTests(unittest.TestCase):
     def probe(self):
         return generation_probe(self.oai, self.claude, MODEL, 0, openai.APIStatusError, max_tokens=32)
 
-    def test_cli_adds_verified_legacy_completion_without_changing_release_shape(self):
+    def cli_receipt(self, *flags):
         with tempfile.TemporaryDirectory() as folder:
             key = Path(folder) / "api-key"
             key.write_text(KEY + "\n")
-            args = ["check_sdk", "http://fixture.invalid", str(key), "--generation", MODEL, "--generation-only"]
+            args = ["check_sdk", "http://fixture.invalid", str(key), "--generation", MODEL, "--generation-only", *flags]
             with patch.object(openai, "OpenAI", return_value=self.oai), \
                     patch.object(anthropic, "Anthropic", return_value=self.claude) as factory, \
                     patch.object(sys, "argv", args), patch("sys.stdout", new_callable=io.StringIO) as output:
                 main()
             self.assertEqual(factory.call_args.kwargs["auth_token"], KEY)
-        receipt = json.loads(output.getvalue())
+        return json.loads(output.getvalue())
+
+    def test_cli_adds_verified_legacy_completion_without_changing_release_shape(self):
+        receipt = self.cli_receipt()
         verify_sdk(receipt, [], MODEL)
+        self.assertNotIn("concurrent_retrieval", receipt)
         self.assertEqual(receipt["legacy_completions_sse"][MODEL], {
             "done": True, "finish_reason": "stop", "usage": {"prompt_tokens": 5, "completion_tokens": 1},
         })
@@ -197,6 +232,13 @@ class SdkWireTests(unittest.TestCase):
             self.records, [(route, stream) for route in ("chat/completions", "responses", "completions", "messages")
                            for stream in (False, True)],
         )
+
+    def test_cli_records_optional_concurrent_retrieval(self):
+        with patch("check_sdk.check_concurrent_retrieval") as probe:
+            receipt = self.cli_receipt("--concurrent-retrieval", "4")
+        probe.assert_called_once_with(self.oai, MODEL, 4, 32)
+        self.assertEqual(receipt["concurrent_retrieval"], {MODEL: {"requests": 4}})
+        verify_sdk(receipt, [], MODEL)
 
     def test_legacy_completion_rejects_bad_wire_termination_usage_and_mime(self):
         for failure, message in (("done", r"\[DONE\]"), ("usage", "positive prompt"),
