@@ -73,6 +73,30 @@ The reservation expired during the canary step. The host recorded 39
 swap-ins from timing start through cleanup. This run supplies observed
 serving timings and leaves the Q5_K_M profile unqualified.
 
+## Paired Qwen 27B quantization and row-wave screens
+
+Two counterbalanced blocks on one Strix Halo node completed all ten
+model and kernel arms with 66/66 layers on ROCm. The pinned HIP study
+build used Flash Attention, Q8_0 KV, batch 2,048, and microbatch 256.
+Each entry is the median of the two block medians, with two samples per
+block. Prefill adds 512 prompt tokens, and decode generates 64 tokens.
+Rates are tokens/s.
+
+| Artifact and layout | Weights, GB | Prefill at 0 | Decode at 0 | Prefill at 8,192 | Decode at 8,192 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Legacy Unsloth UD-Q4_K_M (`322e194f`) | 16.46 | 213.59 | 4.99 | 139.97 | 5.32 |
+| Halo solver (`e70fe83d`), default waves | 19.33 | 193.35 | 4.40 | 147.28 | 4.32 |
+| Halo Q5_K_M (`5b61e13d`) | 19.64 | 184.64 | 4.31 | 117.98 | 4.44 |
+| Halo solver, one row wave | 19.33 | 211.70 | 4.31 | 144.62 | 4.34 |
+| Halo solver, two row waves | 19.33 | 204.75 | 4.36 | 156.11 | 4.42 |
+
+The published quant led decode at both depths. The Halo solver with two
+row waves improved its own 8,192-depth prefill by 6.4% and decode by
+2.4%, with a 0.9% decode slowdown at depth zero. All reverse-order arms
+recorded zero swap or OOM events. The first publisher, solver default,
+and solver one-wave arms recorded host paging. The paired screen leaves
+runtime selection pending clean paired evidence and matching quality.
+
 ## Matched 32K Gemma quantization screen
 
 A second Strix Halo node ran Unsloth's Q4_K_M and both Halo builds using
