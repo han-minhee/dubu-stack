@@ -272,6 +272,34 @@ To build the [routed matvec harness](gfx1151-routed-matvec.cpp) against
 the exact native study build, set `GGML_LIB` to the directory holding
 its GGML shared libraries.
 
+### Q3_K signed-byte unpacking
+
+An `eca6d0473` study variant expanded each high bit into the signed byte
+before issuing one dot product. Both builds matched the CPU dot-product
+oracle at each projection shape, with maximum NMSE `1.95e-8`. The variant
+passed four selected ROCm operator cases at each wave setting. All eight
+timed processes recorded zero swap-ins, swap-outs, and OOM kills.
+
+Each cell averages the medians from two counterbalanced processes with
+HIP graphs enabled. The table gives microseconds per dispatch.
+
+| Output rows × input columns | Row layout | Baseline | Signed-byte variant | Time increase |
+| --- | --- | ---: | ---: | ---: |
+| 3,072 × 6,144 | Default | 96.44 | 101.18 | 4.9% |
+| 3,072 × 6,144 | One wave | 91.16 | 97.53 | 7.0% |
+| 6,144 × 3,072 | Default | 96.59 | 105.67 | 9.4% |
+| 6,144 × 3,072 | One wave | 94.83 | 102.16 | 7.7% |
+
+With graphs disabled, ROCProfiler one-wave kernel medians increased from
+85.48 to 96.60 and 88.96 to 93.01 microseconds. Both builds used 56 vector
+registers and zero scratch at these shapes. The increased dispatch time
+keeps this unpacking variant out of the runtime. The one-wave baseline
+remains a candidate for the full-model Q3_K comparison.
+
+The baseline and signed-byte HIP libraries had SHA-256 prefixes `d297627e`
+and `da5f3933`. The experimental diff was `048d4fb9` and the harness binary
+was `fc1f6b25`.
+
 ```sh
 c++ -O2 -std=c++17 -I"$LLAMA_SRC/ggml/include" gfx1151-routed-matvec.cpp \
   -L"$GGML_LIB" -lggml -lggml-base -o "$SCRATCH/routed-matvec"
