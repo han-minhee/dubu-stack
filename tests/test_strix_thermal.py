@@ -1,8 +1,10 @@
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from bin.strix_thermal import Governor
+from bin.strix_thermal import Governor, PACKAGE_FIELDS, package_limits
 
 
 class ThermalGovernorTest(unittest.TestCase):
@@ -69,3 +71,31 @@ class ThermalGovernorTest(unittest.TestCase):
                     self.assertEqual(int(cap.read_text()), 65_000_000)
                     raise RuntimeError("request failed")
             self.assertEqual(int(cap.read_text()), 100_000_000)
+
+    def test_package_caps_preserve_stricter_limits_and_restore_on_failure(self):
+        original = {"stapm-limit": 80_000, "fast-limit": 45_000, "slow-limit": 75_000, "tctl-temp": 90}
+        applied = {"stapm-limit": 55_000, "fast-limit": 45_000, "slow-limit": 55_000, "tctl-temp": 82}
+        for failure in ("workload", "write"):
+            with self.subTest(failure=failure):
+                limits = original.copy()
+
+                def firmware(args, **_):
+                    if args[-1] == "--info":
+                        report = ["CPU Family: Strix Halo", *(f"| {label} | {limits[option] / scale:.3f} | {option} |"
+                                  for label, option, scale in PACKAGE_FIELDS)]
+                        return subprocess.CompletedProcess(args, 0, stdout="\n".join(report))
+                    for assignment in args[3:]:
+                        key, value = assignment.removeprefix("--").split("=")
+                        limits[key] = int(value)
+                        if failure == "write" and limits[key] != original[key]:
+                            raise subprocess.CalledProcessError(1, args)
+                    return subprocess.CompletedProcess(args, 0)
+
+                error = RuntimeError if failure == "workload" else subprocess.CalledProcessError
+                message = "workload failed" if failure == "workload" else "returned non-zero"
+                with patch("bin.strix_thermal.subprocess.run", side_effect=firmware), self.assertRaisesRegex(error, message):
+                    with package_limits(Path(__file__), watts=55, tctl=82) as receipt:
+                        self.assertEqual(receipt, {"before": original, "applied": applied})
+                        self.assertEqual(limits, applied)
+                        raise RuntimeError("workload failed")
+                self.assertEqual(limits, original)
