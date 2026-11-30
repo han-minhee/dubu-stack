@@ -100,6 +100,20 @@ explicit request for plain JSON, API JSON-object mode, and API JSON-schema
 mode each returned the expected parseable object. This probe tested the
 published control and matched the output hash from all three arms.
 
+The first node completed a separate depth sweep with the same Halo Q4_K_M
+weights (`48e5ac96`). Each row reports the median of three uncached
+requests with the same Q8_0 KV and full 61-layer ROCm placement.
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | First visible token, s |
+| ---: | ---: | ---: | ---: |
+| 512 | 156.64 | 3.82 | 3.27 |
+| 2,048 | 97.87 | 4.50 | 20.93 |
+| 8,192 | 100.07 | 3.37 | 81.86 |
+| 30,720 | 74.74 | 2.67 | 411.04 |
+
+The depth sweep recorded 48 timed swap-ins, zero swap-outs, and zero OOM
+kills. Its JSON output hash matched the second node's original probe.
+
 ## K and IQ format comparison
 
 On gfx1151 at fork tip `b425fb9ac`, the dense HIP matmul benchmark used the
