@@ -138,6 +138,22 @@ requests with the same Q8_0 KV and full 61-layer ROCm placement.
 The depth sweep recorded 48 timed swap-ins, zero swap-outs, and zero OOM
 kills. Its JSON output hash matched the second node's original probe.
 
+### Bilingual perplexity on the serving backend
+
+The `b425fb9ac` native evaluator ran fixed English and Korean held-out
+fixtures on the second Strix Halo node. Lower perplexity is better. These
+values apply to the fixed text and its scoring setup.
+
+| Artifact | English perplexity | Korean perplexity |
+| --- | ---: | ---: |
+| Unsloth Q4_K_M (`38bd64c8`) | 17,874.8782 | 593.1178 |
+| Halo Q4_K_M (`48e5ac96`) | 17,419.8233 | 560.8305 |
+| Halo IQ4_NL (`dd6b43a9`) | 8,608.5283 | 495.3134 |
+
+IQ4_NL lowered perplexity by 51.8% in English and 16.5% in Korean relative
+to the publisher control. This cleared the threshold to start the matched
+164-task HumanEval and nine-canary comparison on the same backend.
+
 ## Swap attribution during native evaluation
 
 A 180-second kernel trace covered part of the Gemma held-out perplexity

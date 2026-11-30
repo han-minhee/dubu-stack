@@ -48,6 +48,25 @@ The matrix metadata records 253 chunks of 512 tokens. The run records
 preserve the matrix, exact rules, model hashes, build commands, and all
 six throughput cells per artifact.
 
+### Publisher-size fused probe
+
+`bin/strix_qwen_fused_rules.py` maps the legacy Unsloth control's 674 shared
+tensor types onto the Halo BF16 reference and derives a type for each of its
+96 fused projections. It preserves the publisher type where both segments
+agree. For the 25 mixed projections the allocator minimizes a row-weighted
+squared difference in nominal bits per weight under the published
+16,464,440,224-byte file ceiling. The proxy captures precision and storage.
+Quality and throughput require matched model runs.
+
+```sh
+PYTHONPATH=. python3 bin/strix_qwen_fused_rules.py \
+  "$BF16" "$PUBLISHED" "$RULES" "$RECEIPT"
+```
+
+The `b425fb9ac` quantizer dry run matched all 770 exact rules and measured
+15,689.35 MiB of tensor payload at 4.8173 bits per weight. The whole-file
+size is checked separately when the weight artifact is written.
+
 ## Inputs and baseline
 
 Use the release-pinned `llama.cpp-halo` converter and inference tools. Save
