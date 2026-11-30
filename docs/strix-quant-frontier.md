@@ -385,6 +385,10 @@ and holds the token IDs and backend identity constant. Interpret screening
 p95 as the maximum of three samples. Arithmetic, structured JSON, and
 retrieval canaries run after each phase.
 
+Completed timing windows can appear as `measured` with rejected physical
+evidence or failed canaries. Use these comparisons for diagnosis. Catalog
+selection requires `screened` and `confirmed` rows with passing canaries.
+
 Run long confirmations as ten independent reservations with
 `--confirm-block 1` through `--confirm-block 10`. Each block measures two
 requests per depth and alternates the depth order. For manual runs pass a

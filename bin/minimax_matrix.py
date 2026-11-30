@@ -324,24 +324,19 @@ def read_window(path, cell_id, cell, phase, block, identities, prompt_hashes):
               "token IDs differ across comparison cells")
         check(all(math.isfinite(sample[k]) and sample[k] > 0
                   for k in ("ttft_seconds", "prefill_tps", "decode_tps")), "invalid timing sample")
-    proof = path.with_suffix(".physical.json")
-    placement = None
-    if proof.is_file():
-        placement = physical(receipt, cell, read(proof), path.parent)
-        check(set(receipt["canaries"]) == set(CANARY_PROMPTS) and
-              all(v["passed"] is True for v in receipt["canaries"].values()), "serving canaries failed")
-    return receipt, pins, placement
+    return receipt, pins
 
 
 def record_physical(directory, cell_id, cell, phase, block, snapshot):
     timing = directory / f"{cell_id}.{phase_name(phase, block)}.json"
     proof = timing.with_suffix(".physical.json")
     check(not proof.exists(), "physical evidence already exists for this phase")
-    receipt, _, _ = read_window(timing, cell_id, cell, phase, block, None, {})
+    receipt, _ = read_window(timing, cell_id, cell, phase, block, None, {})
     check(receipt.get("weights_sha256") == weight_identity(cell)["weights_sha256"],
           "timing receipt lacks the verified Q3 weights identity")
     raw = native_log(directory, snapshot["native_log"])
     index = {**snapshot, "receipt_sha256": digest(receipt), "native_log_sha256": sha256(raw).hexdigest()}
+    # Keep rejected observations available for the diagnostic report.
     persist(proof, index, new=True)
     return physical(receipt, cell, index, directory)
 
@@ -363,23 +358,32 @@ def report(protocol, directory):
             try:
                 check(not found or not path.exists(), "legacy and block confirmation receipts overlap")
                 samples, placements, canary_results = [], [], []
+                physical_failures = {}
                 sessions = set()
                 observed_hashes = prompt_hashes.copy()
                 pins = identities
-                for window, block in found or [(path, None)]:
-                    receipt, pins, placement = read_window(window, cell_id, cell, phase, block, pins, observed_hashes)
+                available = found or [(path, None)]
+                for window, block in available:
+                    receipt, pins = read_window(window, cell_id, cell, phase, block, pins, observed_hashes)
                     if block is not None:
                         session = receipt["session_id"]
                         check(re.fullmatch(r"[a-zA-Z0-9_.:-]{8,200}", session) and session not in sessions,
                               "confirmation blocks reuse a native process")
                         sessions.add(session)
                     samples.extend(receipt["samples"])
-                    placements.append(placement)
                     canary_results.append(receipt["canaries"])
+                    proof = window.with_suffix(".physical.json")
+                    if proof.is_file():
+                        try:
+                            placements.append(physical(receipt, cell, read(proof), directory))
+                        except (ValueError, KeyError, TypeError, OSError) as error:
+                            physical_failures[phase_name(phase, block)] = str(error)
                 identities = pins
                 prompt_hashes = observed_hashes
                 if found and len(found) != len(windows):
                     rows[name] = {"status": "partial", "blocks": [block for _, block in found]}
+                    if physical_failures:
+                        rows[name]["physical_failures"] = physical_failures
                     continue
                 timings = {}
                 for length in coverage["prompts"]:
@@ -393,9 +397,17 @@ def report(protocol, directory):
                 rows[name] = row
                 if found:
                     row["blocks"] = [block for _, block in found]
-                if all(placements):
+                if physical_failures:
+                    row["physical_failures"] = physical_failures
+                if len(placements) == len(available):
                     row["placement"] = placements if found else placements[0]
-                    row["status"] = "screened" if phase == "screen" else "confirmed"
+                    row["canaries_passed"] = all(isinstance(block_canaries, dict) and
+                                                 set(block_canaries) == set(CANARY_PROMPTS) and
+                                                 all(isinstance(v, dict) and v.get("passed") is True
+                                                     for v in block_canaries.values())
+                                                 for block_canaries in canary_results)
+                    if row["canaries_passed"]:
+                        row["status"] = "screened" if phase == "screen" else "confirmed"
             except (ValueError, KeyError, TypeError, OSError) as error:
                 rows.setdefault(name, {}).update(status="failed", failure=str(error))
     comparisons = []

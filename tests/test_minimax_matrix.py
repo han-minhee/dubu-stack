@@ -175,9 +175,24 @@ class MiniMaxMatrixTest(unittest.TestCase):
             log.write_text(raw.replace("V (q4_0)", "V (q8_0)"))
             with self.assertRaisesRegex(ValueError, "log changed"):
                 matrix.physical(receipt, cell, index, root)
+            row = matrix.report(matrix.plan(), root)["rows"][f"{name}.screen"]
+            self.assertEqual(row["status"], "measured")
+            self.assertEqual(row["timings"]["512"]["decode_tps"], 12)
+            self.assertIn("log changed", row["physical_failures"]["screen"])
             index["native_log_sha256"] = matrix.sha256(log.read_bytes()).hexdigest()
             with self.assertRaisesRegex(ValueError, "requested KV"):
                 matrix.physical(receipt, cell, index, root)
+
+            log.write_text(raw)
+            receipt["canaries"]["json"]["passed"] = False
+            matrix.persist(timing, receipt)
+            index["receipt_sha256"] = matrix.digest(receipt)
+            index["native_log_sha256"] = matrix.sha256(log.read_bytes()).hexdigest()
+            matrix.persist(timing.with_suffix(".physical.json"), index)
+            row = matrix.report(matrix.plan(), root)["rows"][f"{name}.screen"]
+            self.assertEqual(row["status"], "measured")
+            self.assertFalse(row["canaries_passed"])
+            self.assertEqual(row["placement"]["offloaded_layers"], 61)
 
     def test_selection_rejects_faster_cell_without_matched_quality(self):
         protocol = matrix.plan()
