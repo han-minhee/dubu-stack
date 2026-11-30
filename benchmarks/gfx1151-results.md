@@ -154,6 +154,23 @@ IQ4_NL lowered perplexity by 51.8% in English and 16.5% in Korean relative
 to the publisher control. This cleared the threshold to start the matched
 164-task HumanEval and nine-canary comparison on the same backend.
 
+A first-node cross-check used the same Halo Q4_K_M weight and the first four
+English chunks. The Q8_0, microbatch 256 arm reproduced the second node's
+four-chunk estimate exactly. CPU evaluation of the same text also
+returned high absolute perplexity.
+
+| Backend | KV | Flash Attention | Microbatch | English perplexity |
+| --- | --- | --- | ---: | ---: |
+| ROCm | Q8_0 | On | 256 | 9,861.0312 |
+| ROCm | Q8_0 | On | 128 | 9,872.9932 |
+| ROCm | F16 | On | 256 | 10,000.8748 |
+| ROCm | F16 | Off | 256 | 10,709.5800 |
+| CPU | F16 | Off | 256 | 9,745.9514 |
+
+All ROCm arms placed 61 layers on the GPU. The four-chunk comparison
+checks the score scale and sensitivity to runtime settings. The matched
+coding and canary evaluation supplies separate generated-output evidence.
+
 ## Swap attribution during native evaluation
 
 A 180-second kernel trace covered part of the Gemma held-out perplexity
