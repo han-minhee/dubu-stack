@@ -300,6 +300,17 @@ The baseline and signed-byte HIP libraries had SHA-256 prefixes `d297627e`
 and `da5f3933`. The experimental diff was `048d4fb9` and the harness binary
 was `fc1f6b25`.
 
+A second variant replaced high-bit expansion with a packed add and XOR.
+The addition fits in each byte and the XOR produces the same signed value.
+Native parity and the CPU dot-product oracle passed again, with zero
+paging and OOM kills. The baseline and variant dispatch medians were
+97.12/97.09 and 94.11/95.53 microseconds at 3,072 × 6,144 for the default
+and one-wave layouts. At 6,144 × 3,072 they were 99.40/101.73 and
+96.15/97.19 microseconds. The one-wave baseline cut dispatch time by 3.1%
+and 3.3%. These measurements favor testing the existing
+one-wave layout in the full model. The packed add/XOR variant stays out of
+the runtime.
+
 ```sh
 c++ -O2 -std=c++17 -I"$LLAMA_SRC/ggml/include" gfx1151-routed-matvec.cpp \
   -L"$GGML_LIB" -lggml -lggml-base -o "$SCRATCH/routed-matvec"
