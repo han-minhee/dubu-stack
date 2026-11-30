@@ -1,6 +1,7 @@
 """Fetch reference GGUFs and promote a winning trial into the shipped recipe format."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 import re
 import shutil
@@ -56,7 +57,7 @@ def fetch_corpora(args):
 
 
 def promote(args):
-    """Write catalog/<model>-search.types and point recipe tiers at it."""
+    """Pin the winning tensor rules and point the selected recipe tiers at them."""
     store = args.store.resolve(strict=True)
     queue = Queue(store)
     state = load_state(store)
@@ -71,16 +72,26 @@ def promote(args):
     candidate = next((point for point in candidates if point.id == args.trial), None)
     require(candidate is not None and all(pareto.beats(candidate, ref, state["spec"].get("win"))[0] for ref in references),
             "promotion requires a measured win against every reference")
+    if receipt["fidelity"] == "full" and state["spec"]["eval"].get("long_ctx"):
+        require(all(point.long_kld is not None for point in (candidate, *references)),
+                "promotion requires measured long-context KLD for the candidate and every reference")
     payload = trial["payload"]
     rules = payload["rules"]
     require(payload["base"] in RECIPE_QUANTS, f"base {payload['base']} is not a shipped recipe quantizer")
     model = state["spec"]["model"]
-    name = args.rules_name or f"{model}-search.types"
+    digest = sha256(rules.encode("utf-8")).hexdigest()
+    name = args.rules_name or f"{model}-search-{digest[:16]}.types"
     require(re.fullmatch(r"[A-Za-z0-9_-]+\.types", name), "invalid rules file name")
     catalog = Path(args.checkout) / "catalog"
     recipe_path = Path(args.checkout) / "recipes" / f"{state['spec']['recipe']}.json"
     recipe = read_json(recipe_path)
     tiers = [str(tier) for tier in (args.tier or map(int, recipe["variants"]))]
+    require(len(tiers) == len(set(tiers)) and set(tiers) <= recipe["variants"].keys(),
+            "select distinct tiers present in the recipe")
+    rules_path = catalog / name
+    if any(variant.get("rules") == name for tier, variant in recipe["variants"].items() if tier not in tiers):
+        require(rules_path.is_file() and rules_path.read_text(encoding="utf-8") == rules,
+                f"{name} is used by an unselected tier; use a different rules name")
     # Builds must reproduce what was measured: pin the exact imatrix and source checkpoint.
     from .worker import imatrix_path
     source = payload.get("source", specs.PRIMARY_SOURCE)
@@ -100,7 +111,6 @@ def promote(args):
     shutil.copyfile(matrix, pinned_matrix)
     require(identity(pinned_matrix)["sha256"] == matrix_identity["sha256"], "imatrix changed while copying")
     for tier in tiers:
-        require(tier in recipe["variants"], f"recipe has no tier {tier}")
         variant = recipe["variants"][tier]
         require(receipt["bytes"] <= variant["output_gib"] * GIB, f"tier {tier}: trial exceeds output_gib")
         variant.pop("target_gib", None)
@@ -111,9 +121,9 @@ def promote(args):
         else:
             variant["source"] = source_pin
     # The rules format is one pattern=type per line, so provenance lives in the returned receipt.
-    (catalog / name).write_text(rules, encoding="utf-8", newline="\n")
+    rules_path.write_text(rules, encoding="utf-8", newline="\n")
     recipe_path.write_text(json.dumps(recipe, indent=2) + "\n", encoding="utf-8", newline="\n")
-    return {"rules": str(catalog / name), "recipe": str(recipe_path), "tiers": tiers, "trial": args.trial,
+    return {"rules": str(rules_path), "recipe": str(recipe_path), "tiers": tiers, "trial": args.trial,
             "calibration": payload["calibration"], "search_spec_sha256": state["spec_sha256"],
             "build_corpus": corpus["path"], "calibration_ctx": corpus.get("ctx"),
             "calibration_chunks": corpus.get("chunks"),

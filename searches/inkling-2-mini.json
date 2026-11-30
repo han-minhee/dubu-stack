@@ -20,7 +20,10 @@
   "size_grid_gib": [
     14,
     16,
-    18
+    18,
+    22,
+    26,
+    32
   ],
   "type_palette": [
     "q3_k",
@@ -40,7 +43,9 @@
     "sensitivity_types": ["q8_0", "q3_k", "iq4_xs", "iq4_nl"]
   },
   "win": {
-    "all_speed_cells_no_worse": true
+    "size_slack_pct": null,
+    "decode_floor_pct": null,
+    "prefill_floor_pct": null
   },
   "calibration": [
     {
@@ -81,8 +86,8 @@
       "wikipedia-ko"
     ],
     "long_ctx": {
-      "ctx": 8192,
-      "chunks": 8
+      "ctx": 32768,
+      "chunks": 4
     }
   }
 }
