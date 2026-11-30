@@ -30,6 +30,29 @@ class MiniMaxMatrixTest(unittest.TestCase):
         self.assertTrue(all(pair["baseline"] in protocol["cells"] and pair["candidate"] in protocol["cells"]
                             for pair in protocol["quality_pairs"]))
 
+    def test_local_k3_is_an_independent_weight_arm(self):
+        published = matrix.plan()["cells"]["q3-k-xl-q8_0-tcp"]["manifest"]
+        generation = published["models"][0]
+
+        def local(weight_hash):
+            return {**published, "models": [{**generation, "files": [
+                {**file, "sha256": weight_hash} for file in generation["files"]]}]}
+
+        iq3, k3 = local("a" * 64), local("b" * 64)
+        self.assertEqual(len(matrix.plan(iq3)["cells"]), 18)
+        protocol = matrix.plan(iq3, local_k3=k3)
+        self.assertEqual(len(protocol["cells"]), 24)
+        self.assertEqual(len(protocol["quality_pairs"]), 52)
+        with self.assertRaisesRegex(ValueError, "distinct weights"):
+            matrix.plan(iq3, local_k3=iq3)
+        direct = [pair for pair in protocol["quality_pairs"]
+                  if pair["baseline"].startswith("halo-q3-") and pair["candidate"].startswith("halo-k3-")]
+        self.assertEqual(len(direct), 6)
+        for pair in direct:
+            control, candidate = (protocol["cells"][pair[key]] for key in ("baseline", "candidate"))
+            self.assertEqual((control["cache"], control["transport"]), (candidate["cache"], candidate["transport"]))
+            self.assertNotEqual(matrix.weight_identity(control), matrix.weight_identity(candidate))
+
     def test_screen_uses_exact_uncached_tokens_and_keeps_unmeasured_cells(self):
         protocol = matrix.plan()
         name = "iq3-s-q4_0-tcp"

@@ -327,13 +327,32 @@ UD-Q3_K_XL. These estimates exclude KV and compute allocations. Repeat
 with Q8_0 and Q4_0 KV at the same placement. Require observed per-node
 residency and quality evidence before selecting a serving default.
 
+The pinned publisher headers show these formats across 57 routed layers.
+The active payload estimate counts four of 128 experts per tensor. [Unsloth MiniMax GGUFs](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/tree/b17b7f5459c0b8f127ea12ee774409b282521d6a)
+
+| Publisher artifact | IQ3_XXS tensors | IQ4_XS tensors | NVFP4 tensors | Routed active GB per token |
+| --- | ---: | ---: | ---: | ---: |
+| UD-IQ3_S | 156 | 12 | 3 | 5.12 |
+| UD-Q3_K_XL | 112 | 56 | 3 | 5.61 |
+
+The [local K3 rule](../catalog/minimax-m3-1-flash-q3-k.types) assigns
+Q3_K to all 171 routed gate, up, and down tensors. Two dry runs on
+the same packed reference and importance matrix with `b425fb9ac`
+changed those 171 types from IQ3_XXS to Q3_K and matched every other
+assignment. The K3 layout uses 181,150.56 MiB of tensors and the paired
+IQ3 layout uses 162,682.56 MiB. At `31,30`, K3 weights account for 87.27
+GiB on the head and 89.63 GiB on the worker before KV and compute
+allocations. The packed NVFP4 reference makes this a requantization trial.
+
 #### MiniMax test matrices
 
 Use `halo-llm evidence minimax-matrix plan plan.json` to generate the 12
 deployment cells. Each published GGUF runs with Q4_0 and Q8_0 K/V over TCP,
 one USB4 cable (`direct_one`), and two bonded USB4 cables (`bond`). Add
 `--local-manifest <path>` to each matrix command to include a local Q3 recipe
-in six more cells. Run `verify-weights --cell <cell> --weights-root <dir>
+in six more cells. Add `--local-k3-manifest <path>` for the separate K3
+recipe and six matched private IQ3-to-K3 comparisons when both are supplied.
+Run `verify-weights --cell <cell> --weights-root <dir>
 <receipt>` on the model host to check the shard hashes, all tensor headers
 and the expected KV allocation. A local recipe needs that receipt to run.
 
@@ -403,8 +422,9 @@ device buffers, K/V types, zero paging and OOM kills, temperatures below
 90°C, and bidirectional traffic. USB4 payload deltas must match across
 peers on each cable.
 
-Run `quality <quality-dir>` for the 20 matched comparisons across cache,
-weights and transport. Use one directory per cell with `binding.json`
+Run `quality <quality-dir>` to score matched cache, weight, and transport
+comparisons. The published matrix has 20 pairs and the matrix with both
+local candidates has 52. Use one directory per cell with `binding.json`
 containing its `cell` and `deployment_sha256` from the timing receipt.
 Include the English and Korean perplexity runs under `ppl/`, the complete
 `humaneval.json` and serving `canaries.json` required by the
