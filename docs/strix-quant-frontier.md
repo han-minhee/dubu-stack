@@ -64,8 +64,16 @@ PYTHONPATH=. python3 bin/strix_qwen_fused_rules.py \
 ```
 
 The `b425fb9ac` quantizer dry run matched all 770 exact rules and measured
-15,689.35 MiB of tensor payload at 4.8173 bits per weight. The whole-file
-size is checked separately when the weight artifact is written.
+15,689.35 MiB of tensor payload at 4.8173 bits per weight. The completed
+GGUF matched all 770 assignments and is 16,462,467,456 bytes, which is
+1,972,768 bytes below the publisher control. Its SHA-256 is
+`04ef65179d03f829c064c9c3e6e21200bdb7c00fea289d092e62e9802b1c8bda`.
+
+The fused build used the retained 253-chunk importance matrix. The input
+embedding, output, and seven projections in the last next-token prediction
+block had no importance entries. The matched serving profile disables
+speculative decoding. Use the measured serving, bilingual perplexity,
+HumanEval, and chat canaries to decide promotion.
 
 ## Calibrated Inkling Q5 candidate
 
