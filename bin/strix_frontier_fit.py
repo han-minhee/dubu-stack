@@ -3,9 +3,11 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from random import Random
+import signal
 import socket
 import subprocess
 import time
@@ -16,7 +18,7 @@ from halo_llm.common import require, save_json
 from halo_llm.quantsearch.evaluate import artifact_identity, require_full_offload
 from strix_frontier import CACHE, RUNTIME, host_monitor
 from strix_frontier_blocks import cool
-from strix_thermal import DEFAULT_WATTS, EMERGENCY_MILLIDEGREES, govern_process
+from strix_thermal import DEFAULT_WATTS, EMERGENCY_MILLIDEGREES, govern_process, package_limits
 
 
 def request(url, route, body=None, timeout=240):
@@ -27,10 +29,11 @@ def request(url, route, body=None, timeout=240):
 
 
 def run(model, context, slots, port, output, reserve_bytes, decode=1, *, lazy=False, verify_resident=False,
-        watts=DEFAULT_WATTS):
+        watts=DEFAULT_WATTS, ryzenadj=None, package_temperature=None):
     output.mkdir(parents=True, exist_ok=True)
     require(context >= 128 and slots >= 1 and 1024 <= port <= 65535 and 1 <= decode <= 64,
             "invalid fit geometry")
+    require(ryzenadj is not None or package_temperature is None, "package temperature requires the firmware tool")
     artifact = artifact_identity(Path(model)) if context >= 32768 else None
     if context >= 32768:
         cool()
@@ -46,7 +49,9 @@ def run(model, context, slots, port, output, reserve_bytes, decode=1, *, lazy=Fa
     base = f"http://127.0.0.1:{port}"
     log = output / "server.log"
     steady_storage_read_bytes = None
-    with host_monitor(output / "host.json") as telemetry:
+    limits = (package_limits(ryzenadj, watts=watts, tctl=package_temperature)
+              if ryzenadj is not None else nullcontext())
+    with limits as package, host_monitor(output / "host.json") as telemetry:
         with log.open("w", encoding="utf-8") as stream:
             process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
             thermal = None
@@ -114,6 +119,8 @@ def run(model, context, slots, port, output, reserve_bytes, decode=1, *, lazy=Fa
         result["artifact"] = artifact
     if steady_storage_read_bytes is not None:
         result["steady_storage_read_bytes"] = steady_storage_read_bytes
+    if package is not None:
+        result["package_limits"] = package
     save_json(output / "fit.json", result)
 
 
@@ -129,9 +136,19 @@ def main():
     parser.add_argument("--lazy", action="store_true", help="enable the model's lazy lookup table")
     parser.add_argument("--verify-resident", action="store_true", help="measure storage reads after a full warmup")
     parser.add_argument("--power-target-watts", type=int, default=DEFAULT_WATTS)
+    parser.add_argument("--ryzenadj", type=Path, help="use the node's RyzenAdj executable to cap package power")
+    parser.add_argument("--package-temperature", type=int, help="optional firmware Tctl cap in degrees Celsius")
     args = parser.parse_args()
+    if args.ryzenadj is not None:
+        def interrupted(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, interrupted)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, interrupted)
     run(args.model, args.context, args.slots, args.port, args.output, args.reserve_bytes, args.decode,
-        lazy=args.lazy, verify_resident=args.verify_resident, watts=args.power_target_watts)
+        lazy=args.lazy, verify_resident=args.verify_resident, watts=args.power_target_watts,
+        ryzenadj=args.ryzenadj, package_temperature=args.package_temperature)
 
 
 if __name__ == "__main__":

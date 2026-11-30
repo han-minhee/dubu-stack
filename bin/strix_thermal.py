@@ -3,6 +3,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import signal
@@ -13,6 +14,12 @@ import time
 
 DEFAULT_WATTS = 65
 EMERGENCY_MILLIDEGREES = 90000
+PACKAGE_FIELDS = (
+    ("STAPM LIMIT", "stapm-limit", 1000),
+    ("PPT LIMIT FAST", "fast-limit", 1000),
+    ("PPT LIMIT SLOW", "slow-limit", 1000),
+    ("THM LIMIT CORE", "tctl-temp", 1),
+)
 
 
 def strix_device():
@@ -28,6 +35,61 @@ def write_sysfs(path, value):
                    stdout=subprocess.DEVNULL, timeout=5, check=True)
     if path.read_text().strip() != str(value):
         raise RuntimeError(f"{path.name}: the requested limit did not take effect")
+
+
+@contextmanager
+def package_limits(executable, *, watts, tctl=None):
+    """Apply and restore package limits while the caller holds the node lease."""
+    if type(watts) is not int or watts <= 0:
+        raise ValueError("expected a positive package power cap in watts")
+    if tctl is not None and (type(tctl) is not int or not 0 < tctl <= EMERGENCY_MILLIDEGREES // 1000):
+        raise ValueError("invalid package Tctl cap")
+    command = ["sudo", "-n", str(Path(executable).resolve(strict=True))]
+    fields = PACKAGE_FIELDS if tctl is not None else PACKAGE_FIELDS[:3]
+
+    def read_limits():
+        result = subprocess.run([*command, "--info"], capture_output=True, text=True, timeout=10)
+        if result.returncode:
+            detail = (result.stderr or result.stdout).strip().splitlines()
+            raise RuntimeError(f"could not read firmware limits: {detail[-1] if detail else result.returncode}")
+        if "CPU Family: Strix Halo" not in result.stdout.splitlines():
+            raise RuntimeError("Strix Halo package limits are unavailable")
+        rows = {}
+        for line in result.stdout.splitlines():
+            if line.startswith("|"):
+                _, name, value, *_ = line.split("|")
+                rows[name.strip()] = value.strip()
+        limits = {}
+        for name, option, scale in fields:
+            try:
+                value = Decimal(rows.get(name, "NaN")) * scale
+            except InvalidOperation as error:
+                raise RuntimeError(f"invalid firmware readback for {name}") from error
+            if not value.is_finite() or value <= 0 or value != value.to_integral_value():
+                raise RuntimeError(f"invalid firmware readback for {name}")
+            limits[option] = int(value)
+        return limits
+
+    def write_limits(expected):
+        args = [f"--{name}={value}" for name, value in expected.items()]
+        subprocess.run([*command, *args], check=True, capture_output=True, text=True, timeout=10)
+        observed = read_limits()
+        if observed != expected:
+            raise RuntimeError(f"package limit readback differs from request: {observed}")
+
+    before = read_limits()
+    requested = {"stapm-limit": watts * 1000, "fast-limit": watts * 1000, "slow-limit": watts * 1000}
+    if tctl is not None:
+        requested["tctl-temp"] = tctl
+    applied = {option: min(value, requested.get(option, value)) for option, value in before.items()}
+    if applied == before:
+        yield {"before": before, "applied": applied}
+        return
+    try:
+        write_limits(applied)
+        yield {"before": before, "applied": applied}
+    finally:
+        write_limits(before)
 
 
 class Governor:

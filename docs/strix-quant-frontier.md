@@ -191,6 +191,12 @@ PYTHONPATH=. python3 bin/strix_frontier_fit.py "$MODEL" "$RECEIPTS/fit-4" \
 4096-token, four-slot serving geometry on a dedicated loopback port and
 records full offload, memory, thermals, concurrent outputs, and paging.
 Include the deployment's embedding and runtime reserves in `BYTES`.
+On a leased Strix Halo node, `strix_frontier_fit.py --ryzenadj PATH`
+uses the node's RyzenAdj executable to apply `--power-target-watts`
+to the package and optionally `--package-temperature` to the firmware Tctl
+limit. It requires firmware readback, preserves tighter existing limits,
+and restores the prior values when the fit workload exits. The fit receipt
+records both sets of limits.
 
 `halo_llm.quantsearch.confirmation.compare` takes exact `bytes` and a
 `samples` mapping for each artifact. The protocol maps each metric to
