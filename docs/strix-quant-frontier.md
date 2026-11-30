@@ -67,6 +67,23 @@ The `b425fb9ac` quantizer dry run matched all 770 exact rules and measured
 15,689.35 MiB of tensor payload at 4.8173 bits per weight. The whole-file
 size is checked separately when the weight artifact is written.
 
+## Calibrated Inkling Q5 candidate
+
+The `b425fb9ac` quantizer used the pinned Inkling 2 Mini BF16 conversion
+`5b93a91d` and the 867-chunk importance matrix `35ba8a57`. It generated
+`Q5_K_M` with `--imatrix` and `--max-buffer-size 1024`. All 704 output
+tensor shapes and types matched the native dry run.
+
+| Artifact | GGUF bytes |
+| --- | ---: |
+| Publisher control (`78fcedcf`) | 16,610,544,608 |
+| Calibrated Halo Q4 (`019157a5`) | 17,627,940,832 |
+| Calibrated Halo Q5_K_M (`c8d079c1`) | 19,906,436,704 |
+
+The Q5 artifact has 189 Q5_K tensors and 24 native fallback tensors,
+split equally between Q5_1 and Q8_0. Compare the three artifacts on matched
+32K, Q8_0 KV serving and bilingual held-out scoring before ranking them.
+
 ## Inputs and baseline
 
 Use the release-pinned `llama.cpp-halo` converter and inference tools. Save
