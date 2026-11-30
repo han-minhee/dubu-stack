@@ -44,6 +44,12 @@ def positive(value):
     return type(value) is int and value > 0
 
 
+def require_request_timeout(value):
+    require(type(value) is int and 115 <= value <= 21600,
+            "request_timeout_seconds must be an integer between 115 and 21600")
+    return value
+
+
 def aligned(value, alignment):
     return (value + alignment - 1) // alignment * alignment
 
@@ -194,6 +200,11 @@ def validate(manifest, nodes, allow_candidate=False):
     if len(generation) > 1 or "default_generation" in manifest:
         default = manifest.get("default_generation")
         require(isinstance(default, str) and default in generation, "default_generation must name a generation profile")
+    minimum_nodes = manifest.get("minimum_nodes", {})
+    require(isinstance(minimum_nodes, dict) and len(minimum_nodes) <= 32 and all(
+        isinstance(name, str) and MODEL_ID.fullmatch(name) and name not in names and
+        name not in QWEN3_EMBEDDING_DIMENSIONS and type(tier) is int and nodes < tier <= 4
+        for name, tier in minimum_nodes.items()), "invalid minimum node requirements")
     require(manifest.get("status") == "qualified" or
             (allow_candidate and manifest.get("status") == "candidate"), "catalog tier is not qualified")
     reserves = manifest.get("reserve_gib")
@@ -225,6 +236,9 @@ def validate_model_lock(model):
         budget = model["prompt_cache_ram_mib"]
         require(model.get("kind") == "generation" and type(budget) is int and budget == 0,
                 "prompt_cache_ram_mib must be the integer 0 on a generation profile")
+    if "request_timeout_seconds" in model:
+        require(model.get("kind") == "generation", "a generation profile is required for request_timeout_seconds")
+        require_request_timeout(model["request_timeout_seconds"])
     require(model.get("cache") in ("f16", "q8_0"), "unsupported KV cache type")
     kv = model.get("kv_bytes")
     require(kv is None or positive(kv), "invalid model KV budget")

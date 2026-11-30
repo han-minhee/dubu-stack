@@ -2,6 +2,16 @@
 
 The head loads `configs/<N>-node.json` from `HF_REPO` at immutable `HF_REVISION`, or from `HALO_MANIFEST_FILE`. A manifest locks artifact paths, byte counts, and SHA-256 hashes. Generation profiles can declare head-only placement, reasoning controls, zero RAM prompt cache, and verified lazy tables. A tier with multiple generation IDs declares `default_generation`.
 
+Use the same model ID across tiers so hardware selection also selects the model's weights and serving profile. A local catalog assembled from multiple tiers records the minimum node count for models available only in a larger tier.
+
+```sh
+halo-llm catalog validate --tier 1 --tier 2 --configs configs --models "$MODELS" \
+  --variant "gemma-4-31b=$SINGLE_VARIANT" --variant "gemma-4-31b=$PAIR_VARIANT" \
+  --output "$CANDIDATE"
+```
+
+The variants keep candidate status and require `HALO_ALLOW_CANDIDATE=1` for an isolated serving test.
+
 Qwen3 embeddings use a head-local 4,096-token slot and return L2-normalized vectors.
 
 | Model ID | Dimensions | Activation |

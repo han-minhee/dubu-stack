@@ -36,6 +36,8 @@ def model_commands(parser):
         action.add_argument("--tier", type=int, choices=model.TIERS, action="append",
                             help="select a tier, repeat for multiple tiers (default: all tiers in the recipe)")
         action.add_argument("--kv-layout", type=Path, help="backend-measured KV profile for the recipe settings")
+        action.add_argument("--tier-kv-layout", action="append", metavar="TIER=FILE",
+                            help="override the measured KV profile for one selected tier (repeatable)")
     plan.add_argument("--reference", type=Path, help="first shard of a converted reference GGUF")
     plan.add_argument("--native-dry-run", action="store_true",
                       help="size fixed tiers with llama-quantize.bin using the reference and tensor rules")
@@ -151,6 +153,10 @@ def catalog_commands(parser):
     validate.add_argument("--configs", type=Path, default=ASSETS / "configs")
     validate.add_argument("--models", type=Path, required=True)
     validate.add_argument("--output", type=Path, required=True)
+    validate.add_argument("--tier", type=int, choices=model.TIERS, action="append",
+                          help="build a local catalog for selected tiers (repeatable)")
+    validate.add_argument("--variant", action="append", metavar="MODEL=MANIFEST",
+                          help="replace or add a profile from a local pipeline output (repeatable)")
 
 
 def archive_args(parser):

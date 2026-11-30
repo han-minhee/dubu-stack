@@ -21,6 +21,7 @@ use crate::catalog::Kind;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(120);
 const RETRY: u64 = 3;
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(115);
 
 pub type Models = BTreeMap<String, Kind>;
 
@@ -57,6 +58,7 @@ struct Gateway {
     default: String,
     bearer: Vec<u8>,
     upstream: Backend,
+    generation_timeouts: BTreeMap<String, Duration>,
     active: Arc<Semaphore>,
     generation: Arc<Generation>,
 }
@@ -138,6 +140,16 @@ impl Gateway {
 }
 
 pub fn router(models: Models, default: String, key: &str, upstream: Backend) -> Result<Router> {
+    router_with_profile_timeouts(models, default, key, upstream, BTreeMap::new())
+}
+
+pub fn router_with_profile_timeouts(
+    models: Models,
+    default: String,
+    key: &str,
+    upstream: Backend,
+    generation_timeouts: BTreeMap<String, Duration>,
+) -> Result<Router> {
     ensure!(
         (32..=256).contains(&key.len())
             && key
@@ -163,6 +175,7 @@ pub fn router(models: Models, default: String, key: &str, upstream: Backend) -> 
         default,
         bearer: format!("Bearer {key}").into_bytes(),
         upstream,
+        generation_timeouts,
         active: Arc::new(Semaphore::new(128)),
         generation: Arc::new(generation),
     });
@@ -170,6 +183,15 @@ pub fn router(models: Models, default: String, key: &str, upstream: Backend) -> 
 }
 
 pub fn pingap_config(listen: &str, upstream: &str, tls: Option<(&Path, &Path)>) -> Result<String> {
+    pingap_config_with_timeout(listen, upstream, tls, DEFAULT_REQUEST_TIMEOUT)
+}
+
+pub fn pingap_config_with_timeout(
+    listen: &str,
+    upstream: &str,
+    tls: Option<(&Path, &Path)>,
+    request_timeout: Duration,
+) -> Result<String> {
     // JSON-quoted strings are also valid TOML basic strings for these paths and addresses.
     let quote = |value: &str| serde_json::to_string(value);
     let mut config = format!(
@@ -188,11 +210,12 @@ max_retries = 0
 [upstreams.halo]
 addrs = [{}]
 connection_timeout = "5s"
-read_timeout = "120s"
+read_timeout = "{}s"
 write_timeout = "120s"
 "#,
         quote(listen)?,
-        quote(upstream)?
+        quote(upstream)?,
+        request_timeout.max(DEFAULT_REQUEST_TIMEOUT).as_secs() + 5
     );
     if let Some((cert, key)) = tls {
         config.push_str(&format!(
@@ -365,6 +388,11 @@ async fn handle(State(state): State<Arc<Gateway>>, request: Request<Body>) -> Re
             None,
         );
     }
+    let request_timeout = state
+        .generation_timeouts
+        .get(model)
+        .copied()
+        .unwrap_or(DEFAULT_REQUEST_TIMEOUT);
 
     let lease = if kind == Kind::Generation {
         match state.acquire(model) {
@@ -422,8 +450,7 @@ async fn handle(State(state): State<Arc<Gateway>>, request: Request<Body>) -> Re
             upstream = upstream.header(name, value);
         }
     }
-    let Ok(Ok(proxy)) =
-        tokio::time::timeout(Duration::from_secs(115), upstream.body(incoming).send()).await
+    let Ok(Ok(proxy)) = tokio::time::timeout(request_timeout, upstream.body(incoming).send()).await
     else {
         return route.error(
             StatusCode::BAD_GATEWAY,
@@ -446,16 +473,18 @@ async fn handle(State(state): State<Arc<Gateway>>, request: Request<Body>) -> Re
         }
     }
     let status = proxy.status();
-    let result =
-        futures_util::stream::unfold((proxy, lease, active), |(mut proxy, lease, active)| async {
-            let value = match tokio::time::timeout(Duration::from_secs(115), proxy.chunk()).await {
+    let result = futures_util::stream::unfold(
+        (proxy, lease, active),
+        move |(mut proxy, lease, active)| async move {
+            let value = match tokio::time::timeout(request_timeout, proxy.chunk()).await {
                 Ok(Ok(Some(chunk))) => Ok(chunk),
                 Ok(Ok(None)) => return None,
                 Ok(Err(error)) => Err(std::io::Error::other(error)),
                 Err(error) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error)),
             };
             Some((value, (proxy, lease, active)))
-        });
+        },
+    );
     (status, headers, Body::from_stream(result)).into_response()
 }
 

@@ -11,9 +11,9 @@ import sys
 from .common import ASSETS, IN_WHEEL, identity, job_lock, read_json, require, run_script, save_json
 
 if IN_WHEEL:
-    from ._assets.catalog.gguf import GIB, SHARD, inspect_model, validate
+    from ._assets.catalog.gguf import GIB, SHARD, inspect_model, require_request_timeout, validate
 else:
-    from catalog.gguf import GIB, SHARD, inspect_model, validate
+    from catalog.gguf import GIB, SHARD, inspect_model, require_request_timeout, validate
 
 TIERS = (1, 2, 4)
 LOCK_PATH = ASSETS / "catalog" / "checkpoint-lock.json"
@@ -21,6 +21,22 @@ CALIBRATION_PATH = ASSETS / "catalog" / "calibration-lock.json"
 MODEL_ID = re.compile(r"[a-z0-9][a-z0-9-]{1,48}")
 RECEIPT = "model-receipt.json"
 TOOLS = ("llama-imatrix.bin", "llama-quantize.bin")
+
+
+def serving_settings(recipe, variant):
+    context = variant.get("context", recipe["context"])
+    slots = variant.get("slots", recipe["slots"])
+    cache = variant.get("cache", recipe["cache"])
+    require(type(context) is int and context >= 256 and context % 256 == 0 and
+            type(slots) is int and 1 <= slots <= 32 and cache in ("q8_0", "f16"),
+            "invalid recipe serving settings")
+    settings = {"context": context, "slots": slots, "cache": cache}
+    if "placement" in variant:
+        require(variant["placement"] in ("head", "pooled"), "invalid generation placement")
+        settings["placement"] = variant["placement"]
+    if "request_timeout_seconds" in variant:
+        settings["request_timeout_seconds"] = require_request_timeout(variant["request_timeout_seconds"])
+    return settings
 
 
 def recipe_for(name):
@@ -32,16 +48,16 @@ def recipe_for(name):
     require(recipe["schema"] == 1 and MODEL_ID.fullmatch(recipe["model"]), "invalid recipe version or model ID")
     require(recipe["redistribution"] in ("review-required", "upstream-or-local") and
             recipe["baseline"] in ("publisher-reference", "locked-control"), "invalid release metadata")
+    serving_settings(recipe, {})
     require(type(recipe["reference_gib"]) is int and recipe["reference_gib"] > 0 and
-            type(recipe["context"]) is int and recipe["context"] >= 256 and recipe["context"] % 256 == 0 and
-            type(recipe["slots"]) is int and 1 <= recipe["slots"] <= 32 and
-            recipe["cache"] in ("q8_0", "f16") and recipe["reasoning"] in ("on", "off", "auto"),
+            recipe["reasoning"] in ("on", "off", "auto"),
             "invalid recipe resource settings")
     require(recipe.get("split_max_size") in (None, "40G"), "unsupported conversion shard size")
     variants = recipe["variants"]
     require(isinstance(variants, dict) and variants and set(variants) <= set(map(str, TIERS)),
             "recipes must select one or more shipped tiers")
     for tier, variant in variants.items():
+        serving_settings(recipe, variant)
         require(type(variant["output_gib"]) is int and 1 <= variant["output_gib"] <= 440 and
                 ("quant" in variant) != ("target_gib" in variant), f"invalid variant for tier {tier}")
         if "quant" in variant:
@@ -99,9 +115,14 @@ def estimate(recipe, source, tiers):
 
 def native_args(recipe, tier, layout, *, native_dry_run=False):
     variant = recipe["variants"][str(tier)]
-    args = ["--model-id", recipe["model"], "--nodes", str(tier), "--context", str(recipe["context"]),
-            "--slots", str(recipe["slots"]), "--cache", recipe["cache"], "--reasoning", recipe["reasoning"],
+    profile = serving_settings(recipe, variant)
+    args = ["--model-id", recipe["model"], "--nodes", str(tier), "--context", str(profile["context"]),
+            "--slots", str(profile["slots"]), "--cache", profile["cache"], "--reasoning", recipe["reasoning"],
             "--disk-gib", str(variant["output_gib"])]
+    if "placement" in profile:
+        args += ["--placement", profile["placement"]]
+    if "request_timeout_seconds" in profile:
+        args += ["--request-timeout-seconds", str(profile["request_timeout_seconds"])]
     args += ["--recipe", variant["quant"]] if "quant" in variant else ["--target-gib", str(variant["target_gib"])]
     if layout:
         args += ["--kv-layout", str(layout)]
@@ -126,23 +147,47 @@ def read_output(result):
     return json.loads(result.stdout)
 
 
+def kv_layouts(args, tiers):
+    default = args.kv_layout.resolve(strict=True) if args.kv_layout else None
+    overrides = {}
+    for value in getattr(args, "tier_kv_layout", ()) or ():
+        tier, separator, path = value.partition("=")
+        require(separator and path and tier in map(str, tiers) and int(tier) not in overrides,
+                "--tier-kv-layout needs one TIER=FILE entry per selected tier")
+        overrides[int(tier)] = Path(path).resolve(strict=True)
+    return default, overrides
+
+
+def layout_identities(default, overrides):
+    result = {"kv_layout": identity(default) if default else None}
+    if overrides:
+        result["tier_kv_layouts"] = {str(tier): identity(path) for tier, path in overrides.items()}
+    return result
+
+
 def plan(args):
     recipe, lock, source = recipe_for(args.recipe)
     tiers = selected_tiers(recipe, args.tier)
-    layout = args.kv_layout.resolve(strict=True) if args.kv_layout else None
+    default_layout, layouts = kv_layouts(args, tiers)
     native_dry_run = getattr(args, "native_dry_run", False)
     if native_dry_run:
         require(args.reference is not None and all("quant" in recipe["variants"][str(tier)] for tier in tiers),
                 "--native-dry-run requires --reference and fixed quantizers for every selected tier")
     reference = args.reference.resolve(strict=True) if args.reference else None
+    variants = {}
+    for tier in tiers:
+        variant = recipe["variants"][str(tier)]
+        variants[str(tier)] = {**variant, **serving_settings(recipe, variant)}
     return {"schema": 1, "model": recipe["model"], "checkpoint": source["repo"],
             "checkpoint_revision": source["revision"], "converter_revision": lock["converter_revision"],
             "license": source["license"], "redistribution": recipe["redistribution"],
             "context": recipe["context"], "slots": recipe["slots"], "cache": recipe["cache"],
             "disk": estimate(recipe, source, tiers),
-            "requires_kv_layout": bool(recipe.get("requires_kv_layout") and layout is None),
-            "tiers": {str(tier): native_plan(recipe, tier, layout, reference, native_dry_run=native_dry_run)
-                      if reference else recipe["variants"][str(tier)] for tier in tiers}}
+            "requires_kv_layout": bool(recipe.get("requires_kv_layout") and default_layout is None and
+                                       len(layouts) < len(tiers)),
+            "tiers": {str(tier): native_plan(recipe, tier, layouts.get(tier, default_layout), reference,
+                                           native_dry_run=native_dry_run) if reference else variants[str(tier)]
+                      for tier in tiers}}
 
 
 def converter_identity(converter, revision):
@@ -291,8 +336,10 @@ def build(args):
     require(not (args.offline and args.aria2) and (args.aria2 or (args.rate_limit == "0" and not args.scratch)),
             "aria2, rate limit and scratch settings apply only to online checkpoint staging")
     converter = args.converter.resolve(strict=True)
-    layout = args.kv_layout.resolve(strict=True) if args.kv_layout else None
-    require(layout is not None or not recipe.get("requires_kv_layout"), "provide measured KV geometry with --kv-layout")
+    default_layout, layouts = kv_layouts(args, tiers)
+    require(default_layout is not None or len(layouts) == len(tiers) or not recipe.get("requires_kv_layout"),
+            "provide measured KV geometry for each selected tier")
+    layout_inputs = layout_identities(default_layout, layouts)
     env, settings = controlled_env(args)
     require(args.calibration != "partial" or
             all(recipe["variants"][str(tier)].get("calibration") != "pooled" for tier in tiers),
@@ -308,7 +355,7 @@ def build(args):
               "converter_revision": lock["converter_revision"],
               "converter": converter_identity(converter, lock["converter_revision"]),
               "tools": tool_hashes, "calibration": settings,
-              "kv_layout": identity(layout) if layout else None,
+              **layout_inputs,
               "corpus": identity(args.corpus.resolve(strict=True)) if args.corpus else {"rounds": rounds},
               "scripts": {name: identity(ASSETS / name) for name in
                           ("bin/calibrate.sh", "catalog/pipeline.py", "catalog/generate_calibration.py",
@@ -358,6 +405,7 @@ def build(args):
             require(identity(corpus) == inputs["corpus"], "calibration corpus changed")
         candidates = {}
         for tier in tiers:
+            layout = layouts.get(tier, default_layout)
             native_dry_run = recipe["variants"][str(tier)].get("native_dry_run", False)
             tier_env, tier_reference = dict(env), reference
             if str(tier) in pins.get("imatrix", {}).get("tiers", ()):
@@ -374,7 +422,7 @@ def build(args):
             require(read_output(result)["status"] == "candidate", f"tier {tier}: quantization did not finish")
             candidates[str(tier)] = inspect_candidate(root, tier, model)
         require(converter_identity(converter, lock["converter_revision"]) == inputs["converter"] and
-                (layout is None or identity(layout) == inputs["kv_layout"]),
+                layout_identities(default_layout, layouts) == layout_inputs,
                 "conversion source or KV layout changed during the build")
         receipt = {"schema": 1, "inputs": inputs, "corpus": identity(corpus),
                    "reference": read_json(reference.parent / "receipt.json")["files"], "variants": candidates}

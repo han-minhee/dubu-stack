@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -86,6 +86,8 @@ pub struct Model {
     pub reasoning: Option<String>,
     pub reasoning_budget_tokens: Option<u64>,
     pub prompt_cache_ram_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_timeout_seconds: Option<u64>,
     #[serde(default)]
     pub lazy_table: bool,
     pub lazy_table_bytes: Option<u64>,
@@ -172,6 +174,8 @@ pub struct Manifest {
     pub reserve_gib: Vec<u64>,
     pub default_generation: Option<String>,
     pub models: Vec<Model>,
+    #[serde(default)]
+    minimum_nodes: HashMap<String, usize>,
 }
 
 fn ascii_component(value: &str) -> bool {
@@ -298,6 +302,7 @@ impl Manifest {
                 "reasoning",
                 "reasoning_budget_tokens",
                 "prompt_cache_ram_mib",
+                "request_timeout_seconds",
                 "lazy_table_bytes",
                 "kv_layout",
             ] {
@@ -344,9 +349,26 @@ impl Manifest {
                     model.id
                 ),
             }
+            ensure!(
+                model.request_timeout_seconds.is_none_or(|seconds| {
+                    model.kind == Kind::Generation && (115..=21600).contains(&seconds)
+                }),
+                "{}: invalid generation request timeout",
+                model.id
+            );
             model.validate()?;
         }
         ensure!(!generation.is_empty(), "missing generation model");
+        ensure!(
+            manifest.minimum_nodes.len() <= 32
+                && manifest.minimum_nodes.iter().all(|(id, &tier)| {
+                    valid_id(id)
+                        && embedding_dimensions(id).is_none()
+                        && !ids.contains(id.as_str())
+                        && (nodes + 1..=4).contains(&tier)
+                }),
+            "invalid minimum node requirements"
+        );
         if generation.len() > 1 || source.get("default_generation").is_some() {
             ensure!(
                 manifest
@@ -383,6 +405,9 @@ impl Manifest {
         );
         allowed.insert(default.to_owned());
         for name in &allowed {
+            if let Some(nodes) = self.minimum_nodes.get(name) {
+                anyhow::bail!("{name} requires at least {nodes} nodes");
+            }
             ensure!(
                 self.models
                     .iter()
@@ -509,6 +534,19 @@ mod tests {
             )?;
             assert!(budgets[0] < 110);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn selection_explains_a_model_available_on_a_larger_tier() -> Result<()> {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../configs/1-node.json"))?;
+        value["minimum_nodes"] = serde_json::json!({"pair-model": 2});
+        let mut manifest = Manifest::parse(&serde_json::to_vec(&value)?, 1, true)?;
+        let error = manifest.select("pair-model", "", "").unwrap_err();
+        assert_eq!(error.to_string(), "pair-model requires at least 2 nodes");
+        value["minimum_nodes"] = serde_json::json!({"gemma-4-31b": 2});
+        assert!(Manifest::parse(&serde_json::to_vec(&value)?, 1, true).is_err());
         Ok(())
     }
 }

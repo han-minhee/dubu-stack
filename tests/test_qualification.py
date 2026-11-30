@@ -443,14 +443,16 @@ class BenchmarkTest(unittest.TestCase):
     def test_reports_measured_wall_elapsed_and_concurrency(self):
         barrier = Barrier(4, timeout=2)
 
-        def measure(*_):
+        def measure(*_, request_timeout):
+            self.assertEqual(request_timeout, 300)
             barrier.wait()
             return {"ttft_seconds": 0.001, "elapsed_seconds": 0.001, "completion_tokens": 1}
 
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as stdout:
             key = Path(directory) / "key"
             key.write_text("fixture")
-            args = ["bench_api", "https://example.invalid", str(key), "--concurrency", "4", "--requests", "4"]
+            args = ["bench_api", "https://example.invalid", str(key), "--concurrency", "4", "--requests", "4",
+                    "--request-timeout", "300"]
             with patch.object(sys, "argv", args), patch.object(bench_api, "measure", measure):
                 bench_api.main()
         report = json.loads(stdout.getvalue())
