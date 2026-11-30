@@ -633,3 +633,64 @@ study branch tree. The model runs peaked at 86.0 °C on the GPU and
 86.125 °C on Tctl with zero thermal aborts. The 0.5-second package
 samples during tuning peaked at 80.36 W. Both experiments remain on
 the study branch.
+
+## Quality-first Strix screening
+
+The physical Strix roofline reached 242.74 GB/s on a 512 MiB streaming
+read. Register-resident WMMA reached 52.29 TFLOP/s for FP16 and 47.75
+TFLOP/s for BF16. The roofline window recorded zero swap and OOM deltas.
+
+The table gives medians of three native samples with full ROCm offload,
+Q8_0 KV, Flash Attention, and microbatch 256. Prefill starts at depth zero.
+The Q6_K row uses the current fork study build. The first three rows use
+the retained Strix build. Compare their rates as screens before running a
+matched weight and backend comparison.
+
+| Artifact | Prefill 2,048 tok/s | Decode 96 tok/s | Host swap-ins |
+| --- | ---: | ---: | ---: |
+| Gemma 4 31B Halo Q4_K_M | 283.00 | 11.22 | 0 |
+| Qwen3.8 27B Halo Q5_K_M | 330.98 | 11.32 | 0 |
+| Inkling 2 Mini Halo mixed Q4 | 632.63 | 31.07 | 1 |
+| Qwen3.8 27B Q6_K | 254.51 | 9.99 | 1 |
+
+The Q6_K artifact is 22,430,994,816 bytes. The build verified the locked
+BF16 reference and the 253-chunk importance matrix. Its SHA-256 is
+`ddcb189909f0f080cb36d3e0bb39115125c9e1d9cdf718a4455a4210ba748bb6`.
+In two held-out 8K windows per language, perplexity moved from 7.4434 to
+7.4257 in English and from 6.3956 to 6.3855 in Korean. Both differences
+fell within the reported uncertainty. All four runs recorded zero swap
+and OOM deltas. Quality at the intended serving context remains open.
+
+In retained ROCprofiler traces, quantized matvec accounted for 94.6% of
+Gemma decode kernel time, 95.0% for Qwen, and 64.6% for Inkling. Inkling
+spent another 12.0% in depth mixing and the loop controller. Quantized
+matmul accounted for 87.3%, 85.6%, and 59.9% of the three prefill traces,
+respectively. These shares use summed kernel duration.
+
+The authenticated Gemma candidate evaluated all 32,512 prompt tokens
+and returned all three archive keys placed across the prompt. Native
+timings were 188.63 prefill and 7.43 decode tok/s, with no swap or OOM
+delta. This was a single synthetic retrieval canary. The 65,280-token
+follow-up reached the 90 °C stop threshold during prefill.
+
+The isolated appliance's optimized controller reached readiness in
+60.04 s. Authenticated streams completed for Gemma, Qwen, and Inkling
+with decode rates of 11.13, 11.24, and 31.01 tok/s, respectively. First
+visible-token latencies were 0.42, 15.35, and 19.68 s. The Qwen and
+Inkling latencies include activation and model loading. The request
+window recorded zero swap and OOM deltas.
+
+The opt-in routed matvec experiment groups four output rows per wave for
+Q4_K, Q5_K, and IQ4_NL on gfx1151. Both layouts passed all 25 selected
+operator checks. For a Q4_K indexed projection with 128 experts, eight
+selected experts, 768 output rows, and K=2048, seven counterbalanced
+blocks measured a 5.54% median speed gain at four tokens (paired 95%
+interval 5.13% to 6.43%). The interval at eight tokens was −3.05% to
+3.94%. The timing window had one host-wide swap-in page. The experiment
+then gained 1.63% at microbatch four and lost 0.67% at microbatch eight in
+three matched Inkling prefill pairs with unchanged paging counters.
+ROCprofiler confirmed both specializations. VGPRs increased from 40 to 56
+with zero scratch in both arms. The experiment remains a study build.
+
+The second Strix host remained occupied. Flash Next and MiniMax pooled
+quality, direct USB4 serving, recovery, and soak still need a paired run.
