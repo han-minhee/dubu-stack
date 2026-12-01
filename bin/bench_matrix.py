@@ -115,7 +115,7 @@ def measure(base, key, model, request_id, prompt, max_tokens, activation_timeout
     return result
 
 
-def run_cell(base, key, model, case, concurrency, batches, max_tokens, reasoning_budget=None, *, interactive_prompt=None):
+def run_cell(base, key, model, case, concurrency, batches, max_tokens, reasoning_budget=None, *, interactive_prompt=None, timeout=240):
     active = peak = 0
     lock = Lock()
 
@@ -127,7 +127,7 @@ def run_cell(base, key, model, case, concurrency, batches, max_tokens, reasoning
             active += 1
             peak = max(peak, active)
         try:
-            options = {} if interactive_prompt is None else {"uncached": True, "timeout": 240}
+            options = {} if interactive_prompt is None else {"uncached": True, "timeout": timeout}
             measured = measure(base, key, model, request_id, prompt, max_tokens, 0, reasoning_budget, **options)
             if interactive_prompt is not None and "failure" not in measured and measured["prompt_tokens"] != int(case):
                 measured["failure"] = "prompt token count differs from the interactive cell"
@@ -169,7 +169,7 @@ def manifest_summary(manifest, models, digest):
         raise ValueError("the supplied manifest must describe every selected generation model")
     return {"sha256": digest, "nodes": manifest["nodes"], "profiles": {
         model: {**{name: profiles[model].get(name) for name in ("context", "slots", "cache", "placement", "lazy_table")},
-                **{name: profiles[model][name] for name in ("microbatch", "tensor_split") if name in profiles[model]},
+                **{name: profiles[model][name] for name in ("microbatch", "tensor_split", "request_timeout_seconds") if name in profiles[model]},
                 "weights": [{name: item.get(name) for name in ("bytes", "sha256", "revision")}
                             for item in profiles[model]["files"]]}
         for model in models}}
@@ -204,7 +204,8 @@ def campaign(base, key, output, models, settings, identities, manifest, interact
                     persist(output, receipt)
                     cell = run_cell(base, key, model, case, concurrency, settings["batches_per_cell"],
                                     settings["max_tokens"], budget,
-                                    interactive_prompt=interactive_prompts[case] if interactive_prompts else None)
+                                    interactive_prompt=interactive_prompts[case] if interactive_prompts else None,
+                                    timeout=settings.get("http_inactivity_timeout_seconds", 240))
                     model_receipt["cells"].append(cell)
                     failed |= bool(cell["failures"]) or cell["observed_concurrency"] < concurrency
                     receipt["in_progress"] = None
@@ -267,6 +268,7 @@ def main(argv=None):
             raise ValueError("key file must contain a Halo bearer key")
         manifest = load_manifest(args.manifest, models)
         prompts = {}
+        timeout = 120
         prompt_files = {str(n): path for n in (512, 2048, 8192, 30720)
                         if (path := getattr(args, f"prompt_{n}")) is not None}
         if args.profile == "interactive":
@@ -274,6 +276,9 @@ def main(argv=None):
                     not args.image_digest or not args.source_commit):
                 raise ValueError("interactive requires one model, a manifest, both prompts, and image and source pins")
             profile = manifest["profiles"][models[0]]
+            timeout = profile.get("request_timeout_seconds", 240)
+            if type(timeout) is not int or not 115 <= timeout <= 21600:
+                raise ValueError("interactive manifest has an invalid request timeout")
             if (profile["context"], profile["slots"]) != (32768, 1):
                 raise ValueError("interactive requires one 32768-token slot")
             if ("2048" in prompt_files) != ("8192" in prompt_files):
@@ -290,7 +295,7 @@ def main(argv=None):
                 "concurrency": preset["concurrency"], "batches_per_cell": preset["batches"],
                 "max_tokens": max_tokens, "temperature": 0, "stream": True,
                 "reasoning_budgets": budgets,
-                "activation_timeout_seconds": args.activation_timeout, "http_inactivity_timeout_seconds": 240 if prompts else 120,
+                "activation_timeout_seconds": args.activation_timeout, "http_inactivity_timeout_seconds": timeout,
                 "prompt_label_format": None if prompts else PROMPT_LABEL,
                 "case_prompt_sha256": {case: sha256((prompts or PROMPTS)[case]) for case in cases},
                 "probe_prompt_sha256": sha256(PROBE_PROMPT),

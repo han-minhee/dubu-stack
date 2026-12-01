@@ -91,6 +91,29 @@ class MatrixTest(unittest.TestCase):
         measure.assert_not_called()
         self.assertEqual(self.receipt.read_bytes(), b"prior receipt")
 
+    def test_four_depth_cli_pins_all_prompts_and_observes_the_deployed_timeout(self):
+        key = self.root / "key"
+        key.write_text("k" * 48)
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps({"nodes": 2, "models": [{"id": "model", "kind": "generation",
+            "context": 32768, "slots": 1, "files": [], "request_timeout_seconds": 1800}]}))
+        args = ["http://localhost", str(key), str(self.receipt), "--profile", "interactive", "--model", "model",
+                "--manifest", str(manifest), "--image-digest", "sha256:" + "a" * 64, "--source-commit", "b" * 40]
+        cases = ("512", "2048", "8192", "30720")
+        for case in cases:
+            path = self.root / case
+            path.write_text("prompt " + case)
+            args.extend(["--prompt-" + case, str(path)])
+        with patch.object(bench_matrix, "install_opener"), patch.object(bench_matrix, "campaign", return_value=0) as run:
+            self.assertEqual(bench_matrix.main(args), 0)
+        settings = run.call_args.args[4]
+        self.assertEqual(settings["cases"], cases)
+        self.assertEqual(settings["http_inactivity_timeout_seconds"], 1800)
+        self.assertEqual(settings["case_prompt_sha256"], {case: bench_matrix.sha256("prompt " + case) for case in cases})
+        i = args.index("--prompt-8192")
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            bench_matrix.main(args[:i] + args[i + 2:])
+
     def test_quick_cli_records_locked_settings_and_uses_a_single_case(self):
         key = self.root / "key"
         key.write_text("K" * 48)
