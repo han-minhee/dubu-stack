@@ -1153,22 +1153,29 @@ targeted a 65 W GPU package limit.
 
 | Model | Nodes used | Prompt tokens | First visible token (s) | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Gemma 4 31B publisher Q4_K_M | 1 | 512 | 5.22 | 98.32 | — |
-| Gemma 4 31B publisher Q4_K_M | 1 | 30,720 | 357.74 | 85.89 | — |
+| Gemma 4 31B publisher Q4_K_M | 1 | 512 | 5.36 | 95.96 | 4.58 |
+| Gemma 4 31B publisher Q4_K_M | 1 | 2,048 | 15.76 | 130.03 | 4.17 |
+| Gemma 4 31B publisher Q4_K_M | 1 | 8,192 | 70.67 | 115.96 | 3.86 |
+| Gemma 4 31B publisher Q4_K_M | 1 | 30,720 | 357.26 | 86.01 | 3.10 |
 | Qwen3.8 27B fused mixed | 1 | 512 | 5.54 | 95.24 | 5.88 |
+| Qwen3.8 27B fused mixed | 1 | 2,048 | 13.96 | 154.57 | 6.10 |
+| Qwen3.8 27B fused mixed | 1 | 8,192 | 54.68 | 151.85 | 5.17 |
 | Qwen3.8 27B fused mixed | 1 | 30,720 | 236.13 | 130.21 | 4.73 |
 | Qwen3.8 Flash Next mixed | 1 | 512 | 2.07 | 294.69 | 11.55 |
+| Qwen3.8 Flash Next mixed | 1 | 2,048 | 7.78 | 274.93 | 10.43 |
+| Qwen3.8 Flash Next mixed | 1 | 8,192 | 32.79 | 252.58 | 18.37 |
 | Qwen3.8 Flash Next mixed | 1 | 30,720 | 145.22 | 211.85 | 9.79 |
 | MiniMax M3.1 Flash mixed Q3_K | 2 | 512 | 7.68 | 72.19 | 3.74 |
 | MiniMax M3.1 Flash mixed Q3_K | 2 | 2,048 | 27.29 | 76.82 | 3.50 |
 | MiniMax M3.1 Flash mixed Q3_K | 2 | 8,192 | 121.64 | 67.72 | 3.34 |
 | MiniMax M3.1 Flash mixed Q3_K | 2 | 30,720 | 815.42 | 37.70 | 3.57 |
 
-The Gemma requests each stopped after two tokens. Inkling 2 Mini Q5_K_M
-produced no visible text at the 64-token cap with a zero reasoning budget.
-With reasoning set to off and a 256-token cap, it answered the short English,
-Korean, and JSON canaries. The 512-token prose test still returned an empty
-visible stream under that retry profile.
+Gemma's initial prompts stopped after two tokens. The table uses a revised
+prompt that elicited all 64 requested tokens at each depth. Inkling 2 Mini
+Q5_K_M produced no visible text at the 64-token cap with a zero reasoning
+budget. With reasoning set to off and a 256-token cap, it answered the short
+English, Korean, and JSON canaries. The prose benchmark continued to return
+empty visible streams at all four depths.
 
 MiniMax used the 30:31 layer split, Q4_0 KV, and one direct USB4STREAM link.
 The server offloaded all 61 layers and allocated 84,999 MiB on the head GPU
@@ -1180,3 +1187,18 @@ included 110.52 GB of head-to-worker traffic at an average of 151 MB/s.
 Host-wide counters recorded paging on both nodes and zero OOM kills.
 Repeated warm runs, held-out quality comparisons, and bonded USB4 remain
 open for qualification.
+
+Two new GGUFs were built and checksummed. The Qwen3.8 27B experiment
+changed 61 fused feed-forward tensors from IQ4_XS to Q4_K and produced
+16,632,369,536 bytes. Its GGUF header matched all 770 assignments in
+the tensor rules. The fresh Gemma 4 31B Q4_K_M build without an
+importance matrix produced 18,687,064,288 bytes and preserved the
+names and dimensions of all 833 source tensors.
+
+| Experiment | GGUF SHA-256 |
+| --- | --- |
+| Qwen3.8 27B mixed Q4_K | `74bfec77c512a06d1f373a94c62d8136f31ef385b2697eb3b30913847df78897` |
+| Gemma 4 31B Q4_K_M | `b60a53bdf75408af369a24bdba6847c727feb46e9577dea2039f1602c95a3253` |
+
+These builds await matched hardware and quality comparisons against the
+serving candidates in the table.
