@@ -72,6 +72,15 @@ class BuildTest(unittest.TestCase):
                 self.assertRegex(data["checkpoint_revision"], r"^[a-f0-9]{40}$")
                 self.assertGreater(data["disk"]["fresh_job_free_bytes"], data["disk"]["source_bytes"])
 
+    def test_disk_budget_counts_head_weights_once_and_pooled_outputs_separately(self):
+        recipe, _, source = model.recipe_for("qwen3-8-27b")
+        def size(tiers):
+            return model.estimate(recipe, source, tiers)["quantized_disk_budget_bytes"]
+        self.assertEqual(size([1, 2]), size([2]))
+        self.assertEqual(size([1, 2, 4]), size([1]) + size([4]))
+        recipe["variants"]["2"]["placement"] = "pooled"
+        self.assertEqual(size([1, 2]), size([1]) + size([2]))
+
     def test_plan_passes_serving_settings_and_measured_kv_receipt_per_tier(self):
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace)

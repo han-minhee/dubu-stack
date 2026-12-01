@@ -158,10 +158,17 @@ def selected_tiers(recipe, tiers):
     return sorted(tiers)
 
 
+def shared_head_weights(recipe, tiers):
+    variants = recipe["variants"]
+    return (1 in tiers and 2 in tiers and variants["2"].get("placement") == "head"
+            and variants["1"] == variants["2"])
+
+
 def estimate(recipe, source, tiers):
     source_bytes = sum(item["bytes"] for item in source["files"])
     reference_bytes = recipe["reference_gib"] * GIB
-    output_bytes = sum(recipe["variants"][str(tier)]["output_gib"] for tier in tiers) * GIB
+    outputs = [tier for tier in tiers if tier != 2] if shared_head_weights(recipe, tiers) else tiers
+    output_bytes = sum(recipe["variants"][str(tier)]["output_gib"] for tier in outputs) * GIB
     return {"source_bytes": source_bytes, "reference_disk_budget_bytes": reference_bytes,
             "quantized_disk_budget_bytes": output_bytes,
             "fresh_job_free_bytes": source_bytes + reference_bytes + output_bytes + 20 * GIB}
@@ -547,8 +554,7 @@ def build(args):
             planned = native_plan(recipe, tier, layout, tier_reference, native_dry_run=native_dry_run)
             require(planned["status"] == "planned" and planned["variants"][0]["status"] == "planned",
                     planned.get("reason", f"recipe does not fit tier {tier}"))
-            if (tier == 2 and "1" in candidates and recipe["variants"]["2"].get("placement") == "head" and
-                    recipe["variants"]["1"] == recipe["variants"]["2"]):
+            if tier == 2 and shared_head_weights(recipe, tiers):
                 candidates["2"] = reuse_head_candidate(root, candidates["1"]["entry"], planned)
                 continue
             result = run_script("catalog/pipeline.py", tier_reference, root / "quantization" / str(tier),

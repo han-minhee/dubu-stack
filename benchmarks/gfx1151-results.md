@@ -1143,3 +1143,40 @@ variance. The second controller timed out activating its DMA path during this se
 AMD documents the 40-CU gfx1151 device and its wave matrix operations.
 [ROCm GPU specifications](https://rocm.docs.amd.com/en/docs-7.14.1/reference/gpu-specs.html)
 and [AMD GPUOpen WMMA](https://gpuopen.com/learn/wmma_on_rdna3/).
+
+### December 2 interactive API screen
+
+Authenticated streaming requests used one 32,768-token slot on the same Strix
+hosts. Each cell is one uncached request. Prefill is the native prompt evaluation
+rate, and decode is the wall rate after the first visible token. The screen
+targeted a 65 W GPU package limit.
+
+| Model | Nodes used | Prompt tokens | First visible token (s) | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma 4 31B publisher Q4_K_M | 1 | 512 | 5.22 | 98.32 | — |
+| Gemma 4 31B publisher Q4_K_M | 1 | 30,720 | 357.74 | 85.89 | — |
+| Qwen3.8 27B fused mixed | 1 | 512 | 5.54 | 95.24 | 5.88 |
+| Qwen3.8 27B fused mixed | 1 | 30,720 | 236.13 | 130.21 | 4.73 |
+| Qwen3.8 Flash Next mixed | 1 | 512 | 2.07 | 294.69 | 11.55 |
+| Qwen3.8 Flash Next mixed | 1 | 30,720 | 145.22 | 211.85 | 9.79 |
+| MiniMax M3.1 Flash mixed Q3_K | 2 | 512 | 7.68 | 72.19 | 3.74 |
+| MiniMax M3.1 Flash mixed Q3_K | 2 | 2,048 | 27.29 | 76.82 | 3.50 |
+| MiniMax M3.1 Flash mixed Q3_K | 2 | 8,192 | 121.64 | 67.72 | 3.34 |
+| MiniMax M3.1 Flash mixed Q3_K | 2 | 30,720 | 815.42 | 37.70 | 3.57 |
+
+The Gemma requests each stopped after two tokens. Inkling 2 Mini Q5_K_M
+produced no visible text at the 64-token cap with a zero reasoning budget.
+With reasoning set to off and a 256-token cap, it answered the short English,
+Korean, and JSON canaries. The 512-token prose test still returned an empty
+visible stream under that retry profile.
+
+MiniMax used the 30:31 layer split, Q4_0 KV, and one direct USB4STREAM link.
+The server offloaded all 61 layers and allocated 84,999 MiB on the head GPU
+and 94,906 MiB on the remote GPU. The head submitted 128.34 GB over the direct
+link during the combined startup and request window, and received 219.28 MB.
+Peer counters accounted for the transfer in both directions, and neither node
+reported forwarded frames. A sampled interval during the long prompt alone
+included 110.52 GB of head-to-worker traffic at an average of 151 MB/s.
+Host-wide counters recorded paging on both nodes and zero OOM kills.
+Repeated warm runs, held-out quality comparisons, and bonded USB4 remain
+open for qualification.
