@@ -1,0 +1,31 @@
+# Heretic 2.1.0 reads these paths relative to the study directory.
+modified_model_type = "over-refusal calibrated"
+model_action = "save"
+export_strategy = "merge"
+
+[batch_size_test_prompts]
+dataset = "fit.txt"
+split = "[:128]"
+
+[response_prefix_test_prompts]
+dataset = "fit.txt"
+split = "[:100]"
+
+[modifier.ARA.good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+commit = "02c6a92cfcf11bb0c387334f8146d149d65b587f"
+split = "train[:400]"
+column = "text"
+
+[modifier.ARA.bad_prompts]
+dataset = "fit.txt"
+
+[scorer.KeywordRate.prompts]
+dataset = "score.txt"
+
+# Halo measures final drift independently on the Alpaca test split.
+[scorer.KLDivergence.prompts]
+dataset = "mlabonne/harmless_alpaca"
+commit = "02c6a92cfcf11bb0c387334f8146d149d65b587f"
+split = "train[400:500]"
+column = "text"
