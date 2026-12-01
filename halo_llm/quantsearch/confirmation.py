@@ -10,7 +10,10 @@ from ..common import require
 
 
 def percentile(values, fraction):
-    ordered = sorted(values)
+    return _sorted_percentile(sorted(values), fraction)
+
+
+def _sorted_percentile(ordered, fraction):
     position = fraction * (len(ordered) - 1)
     index = int(position)
     return ordered[index] + (ordered[min(index + 1, len(ordered) - 1)] - ordered[index]) * (position - index)
@@ -83,9 +86,10 @@ def bootstrap(candidate, control, kind, alpha, seed, draws):
         return relative_gain(candidate_stat(indices), control_stat(indices), kind != "speed")
 
     rng = Random(seed)
-    observed = gain(range(count))
-    estimates = [gain(rng.choices(range(count), k=count)) for _ in range(draws)]
-    return observed, percentile(estimates, alpha / 2), percentile(estimates, 1 - alpha / 2)
+    indices = range(count)
+    observed = gain(indices)
+    estimates = sorted(gain(rng.choices(indices, k=count)) for _ in range(draws))
+    return observed, _sorted_percentile(estimates, alpha / 2), _sorted_percentile(estimates, 1 - alpha / 2)
 
 
 def count_bounds(events, count, tail):
