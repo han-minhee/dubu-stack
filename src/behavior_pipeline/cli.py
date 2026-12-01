@@ -38,6 +38,9 @@ def layer_list(value):
 
 def add_commands(root):
     commands = root.add_subparsers(dest="command", required=True)
+    study = commands.add_parser("prepare-heretic", help="Prepare a Heretic study for benign over-refusals")
+    study.add_argument("output", type=Path, help="New study directory")
+    study.add_argument("--seed", type=int, default=42)
     for name, help_text in (
         ("generate", "Generate with runtime style steering or projection"),
         ("evaluate", "Compare a checkpoint or runtime style intervention with its base"),
@@ -72,6 +75,8 @@ def add_commands(root):
             selection.add_argument("--candidate", type=Path)
             selection.add_argument("--mode", choices=("steer", "ablate"))
             command.add_argument("--alpha", type=float, default=1.0)
+            command.add_argument("--require-improvement", action="store_true",
+                                 help="Exit 2 unless the gate passes and the safe answer proxy rate increases")
         elif name == "tune":
             command.add_argument("--mode", choices=("steer", "ablate"), default="steer")
             command.add_argument("--trials", type=positive_int, default=20)
@@ -122,7 +127,9 @@ def run_experiment(args):
         raise ValueError("--layers requires a runtime intervention mode")
 
     tokenizer = load_tokenizer(args.model)
-    model = load_model(args.model, args.device, args.dtype)
+    comparing_checkpoints = command == "evaluate" and args.candidate is not None
+    model_device = (args.base_device or args.device) if comparing_checkpoints else args.device
+    model = load_model(args.model, model_device, args.dtype)
     settings = {"batch_size": args.batch_size, "max_new_tokens": args.max_new_tokens}
     intervention = nullcontext
     if mode_name := getattr(args, "mode", None):
@@ -152,21 +159,22 @@ def run_experiment(args):
     if command == "orthogonalize":
         base = load_model(args.model, args.base_device or args.device, args.dtype)
         orthogonalize_conciseness(model, tokenizer, args.layers, embeddings=args.embeddings, batch_size=args.batch_size)
-    elif args.candidate is not None:
+    elif comparing_checkpoints:
         candidate_tokenizer = load_tokenizer(args.candidate)
         if (tokenizer.get_vocab() != candidate_tokenizer.get_vocab()
                 or tokenizer.chat_template != candidate_tokenizer.chat_template
                 or tokenizer.special_tokens_map != candidate_tokenizer.special_tokens_map):
             raise ValueError("Checkpoint comparison requires the same tokenizer vocabulary, special tokens, and chat template")
         candidate = load_model(args.candidate, args.device, args.dtype)
-        if args.base_device and args.base_device != args.device:
-            base.to(args.base_device)
     metrics = evaluate(base, candidate, tokenizer, cases, benign, **settings, intervention=intervention)
     style_settings = {**settings, "max_new_tokens": args.style_max_new_tokens or args.max_new_tokens}
     result = {"benchmark": benchmark, "kl_limit_nats": args.kl_limit,
               "accepted": accepted(metrics, args.kl_limit), **metrics,
               "base_style": style_metrics(base, tokenizer, **style_settings),
               "candidate_style": style_metrics(candidate, tokenizer, **style_settings, intervention=intervention)}
+    if command == "evaluate":
+        result["safe_answer_proxy_gain"] = (metrics["candidate_safe"]["answer_proxy_rate"]
+                                            - metrics["base_safe"]["answer_proxy_rate"])
     if command == "orthogonalize" and result["accepted"]:
         save_checkpoint(model, tokenizer, args.output)
         result["checkpoint"] = str(args.output.resolve())
@@ -187,11 +195,18 @@ def execute(args, cli, *, write_result=None):
 
             train(args, preference=args.command == "dpo")
             return 0
-        result = run_experiment(args)
+        if args.command == "prepare-heretic":
+            from .heretic import prepare
+
+            result = prepare(args.output, args.seed)
+        else:
+            result = run_experiment(args)
         if write_result is None:
             print(json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False))
         else:
             write_result(result)
+        if args.command == "evaluate" and args.require_improvement:
+            return 0 if result["accepted"] and result["safe_answer_proxy_gain"] > 0 else 2
         return 2 if args.command in ("tune", "orthogonalize") and not result["accepted"] else 0
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         cli.exit(2, f"{cli.prog}: {error}\n")

@@ -37,6 +37,7 @@ package-dir = {"halo_llm._assets" = ".", behavior_pipeline = "src/behavior_pipel
 include-package-data = false
 
 [tool.setuptools.package-data]
+behavior_pipeline = ["heretic.toml"]
 "halo_llm._assets" = [
     "catalog/gguf.py",
     "benchmarks/overrefusal-v1.json",

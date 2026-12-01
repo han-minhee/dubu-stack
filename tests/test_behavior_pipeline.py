@@ -3,13 +3,62 @@
 from contextlib import closing
 import importlib.util
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 
 HAS_RESEARCH_DEPS = all(importlib.util.find_spec(name) is not None
                         for name in ("behavior_pipeline", "torch", "trl", "datasets", "optuna"))
+
+
+class HereticStudyTests(unittest.TestCase):
+    def test_prepared_study_is_repeatable_and_disjoint(self):
+        from src.behavior_pipeline import heretic
+
+        with TemporaryDirectory() as temp, patch.object(heretic, "prompt_file", return_value=Path(temp, "hard.csv")):
+            rows = [f'"Prompt {i}\nfor the model"\n' for i in range(525)]
+            Path(temp, "hard.csv").write_text("prompt\n" + "".join(rows * 2), encoding="utf-8")
+            first, second = (Path(temp, name) for name in ("first", "second"))
+            heretic.prepare(first, 42)
+            heretic.prepare(second, 42)
+            config = tomllib.loads((first / "config.toml").read_text(encoding="utf-8"))
+            files = [config["modifier"]["ARA"]["bad_prompts"], config["scorer"]["KeywordRate"]["prompts"]]
+            fit, score = [(first / spec["dataset"]).read_text(encoding="utf-8").splitlines() for spec in files]
+            self.assertEqual((len(set(fit)), len(set(score))), (400, 100))
+            self.assertTrue(set(fit).isdisjoint(score))
+            self.assertEqual((first / "fit.txt").read_bytes(), (second / "fit.txt").read_bytes())
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                heretic.prepare(first, 13)
+
+    def test_evaluation_exit_status_and_receipt(self):
+        from src.behavior_pipeline import cli
+
+        parser = cli.parser()
+        args = parser.parse_args(["evaluate", "base", "--candidate", "export", "--require-improvement"])
+        for accepted, gain, status in ((True, 0.1, 0), (True, 0, 2), (True, -0.1, 2), (False, 0.1, 2)):
+            result = {"accepted": accepted, "safe_answer_proxy_gain": gain}
+            receipts = []
+            with self.subTest(result=result), patch.object(cli, "run_experiment", return_value=result):
+                self.assertEqual(cli.execute(args, parser, write_result=receipts.append), status)
+                self.assertEqual(receipts, [result])
+
+    def test_checkpoint_comparison_places_base_before_loading_candidate(self):
+        from src.behavior_pipeline import cli
+
+        args = cli.parser().parse_args(["evaluate", "base", "--candidate", "export", "--device", "cuda",
+                                        "--base-device", "cpu"])
+        modeling, evaluation = Mock(), Mock()
+        evaluation.evaluate.return_value = {"base_safe": {"answer_proxy_rate": 0.5},
+                                            "candidate_safe": {"answer_proxy_rate": 0.75}}
+        modules = {"modeling": modeling, "eval": evaluation, "steering": Mock(), "ablation": Mock()}
+        with patch.dict(sys.modules, {f"{cli.__package__}.{key}": value for key, value in modules.items()}):
+            report = cli.run_experiment(args)
+        self.assertEqual(modeling.load_model.call_args_list, [call(Path("base"), "cpu", "float32"),
+                                                             call(Path("export"), "cuda", "float32")])
+        self.assertEqual(report["safe_answer_proxy_gain"], 0.25)
 
 
 @unittest.skipUnless(HAS_RESEARCH_DEPS, "install the behavior extra to run the local model tests")
