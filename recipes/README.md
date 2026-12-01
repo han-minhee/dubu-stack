@@ -6,10 +6,10 @@ Checkpoint licenses, hashes, and converter revisions come from the existing
 
 | Recipe ID | Initial candidate | Default tiers |
 | --- | --- | --- |
-| `gemma-4-31b` | Q4_K_S | 1, 2, 4 |
-| `inkling-2-mini` | Q4_K_M with gfx1151 tensor rules | 1, 2, 4 |
-| `qwen3-8-27b` | 18 GiB solver with tensor rules | 1, 2, 4 |
-| `qwen3-8-flash-next` | IQ4_NL with measured lazy lookup and pooled calibration | 2, 4 |
+| `gemma-4-31b` | Q4_K_M on one and two nodes, Q4_K_S on four | 1, 2, 4 |
+| `inkling-2-mini` | Calibrated Q5_K_M on one and two nodes, mixed Q4_K_M on four | 1, 2, 4 |
+| `qwen3-8-27b` | Fused 770-tensor allocation on one and two nodes, 18 GiB solver on four | 1, 2, 4 |
+| `qwen3-8-flash-next` | IQ4_NL with measured lazy lookup and pooled calibration | 1, 2, 4 |
 | `minimax-m3-1-flash` | Q3_K_M pooled reference screen | 2, 4 |
 | `hy4-flash` | Q3_K_M with lazy Engram on one node, Q4_K_M on two nodes | 1, 2 |
 

@@ -230,8 +230,8 @@ def main(argv=None):
     parser.add_argument("output", type=Path, help="new JSON receipt in an existing directory")
     parser.add_argument("--model", action="append", required=True, help="generation ID, repeated in execution order")
     parser.add_argument("--profile", choices=tuple(PROFILES), default="quick")
-    parser.add_argument("--prompt-512", type=Path, help="interactive prompt that renders to 512 tokens")
-    parser.add_argument("--prompt-30720", type=Path, help="interactive prompt that renders to 30,720 tokens")
+    for length in (512, 2048, 8192, 30720):
+        parser.add_argument(f"--prompt-{length}", type=Path, help=f"interactive prompt that renders to {length:,} tokens")
     parser.add_argument("--max-tokens", type=int, help="output cap override (16 to 1024)")
     parser.add_argument("--reasoning-budget", action="append", default=[], metavar="MODEL=TOKENS",
                         help="override the native reasoning budget for a selected model")
@@ -267,6 +267,8 @@ def main(argv=None):
             raise ValueError("key file must contain a Halo bearer key")
         manifest = load_manifest(args.manifest, models)
         prompts = {}
+        prompt_files = {str(n): path for n in (512, 2048, 8192, 30720)
+                        if (path := getattr(args, f"prompt_{n}")) is not None}
         if args.profile == "interactive":
             if (len(models) != 1 or not manifest or not args.prompt_512 or not args.prompt_30720 or
                     not args.image_digest or not args.source_commit):
@@ -274,21 +276,23 @@ def main(argv=None):
             profile = manifest["profiles"][models[0]]
             if (profile["context"], profile["slots"]) != (32768, 1):
                 raise ValueError("interactive requires one 32768-token slot")
-            prompts = {"512": args.prompt_512.read_text(encoding="utf-8"),
-                       "30720": args.prompt_30720.read_text(encoding="utf-8")}
+            if ("2048" in prompt_files) != ("8192" in prompt_files):
+                raise ValueError("supply both intermediate prompts for the four-depth interactive matrix")
+            prompts = {length: path.read_text(encoding="utf-8") for length, path in prompt_files.items()}
             if not all(prompt.strip() for prompt in prompts.values()):
                 raise ValueError("interactive prompts must contain text")
-        elif args.prompt_512 or args.prompt_30720:
+        elif prompt_files:
             raise ValueError("prompt files require the interactive profile")
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(str(error))
-    settings = {"profile": args.profile, "model_order": models, "cases": preset["cases"],
+    cases = tuple(prompts) if prompts else preset["cases"]
+    settings = {"profile": args.profile, "model_order": models, "cases": cases,
                 "concurrency": preset["concurrency"], "batches_per_cell": preset["batches"],
                 "max_tokens": max_tokens, "temperature": 0, "stream": True,
                 "reasoning_budgets": budgets,
                 "activation_timeout_seconds": args.activation_timeout, "http_inactivity_timeout_seconds": 240 if prompts else 120,
                 "prompt_label_format": None if prompts else PROMPT_LABEL,
-                "case_prompt_sha256": {case: sha256((prompts or PROMPTS)[case]) for case in preset["cases"]},
+                "case_prompt_sha256": {case: sha256((prompts or PROMPTS)[case]) for case in cases},
                 "probe_prompt_sha256": sha256(PROBE_PROMPT),
                 "tool_sha256": {Path(path).name: sha256(Path(path).read_bytes())
                                 for path in (__file__, bench_api.__file__)}}

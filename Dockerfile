@@ -1,5 +1,5 @@
 ARG ROCM_BUILDER=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
-ARG LLAMA_REVISION=b425fb9ac08cd6266a2ef9278b92cca839d71df3
+ARG LLAMA_REVISION=1f1bea07da0d5c35148f36ee83ef429d314dde15
 ARG LLAMA_CONVERTER_REVISION=171527522610996f5f0acf12334e185156ca8f44
 FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build-rust
 
@@ -38,7 +38,8 @@ COPY appliance/backend-pins.env /src/
 RUN . /src/backend-pins.env && \
     fetch-source.sh https://github.com/han-minhee/usb4-rdma.git "$USB4_REVISION" /src/usb4
 ARG BUILD_JOBS=4
-RUN cd /src/usb4 && cargo build --locked --release -j "${BUILD_JOBS}" -p usb4-llama-rpc && \
+RUN cd /src/usb4 && cargo build --locked --release -j "${BUILD_JOBS}" -p usb4-llama-rpc -p usb4-rdma-ctl && \
+    install -D target/release/usb4-rdma-ctl /staging/opt/halo/bin/usb4-rdma-ctl && \
     install -D target/release/libusb4_rpc.so /opt/usb4/lib/libusb4_rpc.so && \
     install -D include/usb4_rpc.h /opt/usb4/include/usb4_rpc.h && \
     install -D adapters/llama-rpc/usb4_socket.hpp /opt/usb4/include/usb4_socket.hpp

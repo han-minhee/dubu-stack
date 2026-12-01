@@ -8,5 +8,26 @@
   "slots": 4,
   "cache": "q8_0",
   "reasoning": "off",
-  "variants": {"1": {"quant": "Q4_K_S", "output_gib": 22}, "2": {"quant": "Q4_K_S", "output_gib": 22}, "4": {"quant": "Q4_K_S", "output_gib": 22}}
+  "variants": {
+    "1": {
+      "quant": "Q4_K_M",
+      "output_gib": 22,
+      "context": 32768,
+      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900
+    },
+    "2": {
+      "quant": "Q4_K_M",
+      "output_gib": 22,
+      "context": 32768,
+      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900
+    },
+    "4": {
+      "quant": "Q4_K_S",
+      "output_gib": 22
+    }
+  }
 }

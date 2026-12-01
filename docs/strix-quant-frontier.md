@@ -294,8 +294,8 @@ threshold. Keep the thermal trace with each receipt.
 
 Build candidate manifests with `halo-llm model build --context 32768 --slots 1`
 and the corresponding measured KV layout. Use `halo-llm evidence bench-matrix
---profile interactive` with a deployed manifest, image and source pins, and
-`--prompt-512` and `--prompt-30720` files. Use the same text and reasoning budget
+--profile interactive` with a deployed manifest, image and source pins, and prompt files for 512, 2,048, 8,192 and 30,720 rendered tokens. Pass them with
+`--prompt-512`, `--prompt-2048`, `--prompt-8192` and `--prompt-30720`. Use the same text and reasoning budget
 across variants of each model. The runner verifies actual token counts after
 chat templating and asks the server to disable prompt caching for each timed
 request.

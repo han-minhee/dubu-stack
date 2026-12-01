@@ -473,11 +473,13 @@ class BenchmarkTest(unittest.TestCase):
                             b'data: {"choices":[{"delta":{"content":"  "}}]}\n'
                             b'data: {"choices":[{"delta":{"content":"visible"}}]}\n'
                             b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n'
-                            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":4}}\n'
+                            b'data: {"usage":{"prompt_tokens":12,"completion_tokens":4},"timings":{"prompt_per_second":77,"predicted_per_second":9}}\n'
                             b'data: [DONE]\n')
         with patch.object(bench_api, "urlopen", return_value=stream):
             with patch.object(bench_api.time, "monotonic", side_effect=(0, 1, 2, 3, 4)):
                 sample = bench_api.measure("https://example.invalid", "fixture", "inkling-2-mini", 0)
+        self.assertEqual(sample["prefill_tokens_per_second"], 77)
+        self.assertEqual(sample["backend_decode_tokens_per_second"], 9)
         self.assertEqual(sample["first_generated_token_seconds"], 1)
         self.assertEqual(sample["ttft_seconds"], 3)
         self.assertEqual(sample["decode_tokens_per_second"], 1.5)

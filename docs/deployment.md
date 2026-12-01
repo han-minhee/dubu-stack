@@ -27,7 +27,7 @@ To stage a local candidate, keep task-owned GGUFs and `HEAD_CACHE_DIR` on the sa
 
 ## Workers
 
-Use private IPv4 links. Set `HALO_RPC_TRANSPORT=tcp` for Ethernet or `usb4` for the pinned USB4 fabric. USB4 needs a matching daemon socket under `USB4_SOCKET_DIR` on each host, matching user IDs, and private IP bootstrap. Wait for `fabric_ready` before starting the appliances. [Pinned USB4 setup](https://github.com/han-minhee/usb4-rdma/blob/f4acbd35640262aec4c4fac0d5cf3a6dc69c8bd7/docs/QUICKSTART.md)
+Use private IPv4 links. Set `HALO_RPC_TRANSPORT=tcp` for Ethernet or `usb4` for the pinned USB4 fabric. USB4 needs a matching daemon socket under `USB4_SOCKET_DIR` on each host, matching user IDs, and private IP bootstrap. The appliance image includes the matching `/opt/halo/bin/usb4-rdma-ctl` for the fabric sidecar and link telemetry. Start a daemon at each end with the same topology and epoch. The worker accepts private IP bootstrap once the fabric is ready. On a pooled run, compare `monitor --links` before and after inference. Each cable’s transmitted bytes must match received bytes at the opposite end. [Pinned USB4 setup](https://github.com/han-minhee/usb4-rdma/blob/5c339eac38d33fe2ffc1a02181ca1c27a84791c6/docs/QUICKSTART.md)
 
 1. On each worker set `RPC_LISTEN_IP`, `HALO_RPC_ALLOWED_PEER` to the head IP, and `WORKER_CACHE_DIR`. Allow TCP `RPC_PORT` from that head IP for both transports. USB4 uses the connection for its handshake. Run `bin/halo-compose.sh -p halo-llm --profile worker up -d`.
 2. On the head set `RPC_PEERS` to a comma-separated list of `ip:port` pairs and `NODE_GIB_LIST` to measured GTT GiB, highest-capacity head first. Start the head as above.

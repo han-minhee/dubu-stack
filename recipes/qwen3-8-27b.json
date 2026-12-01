@@ -9,5 +9,33 @@
   "cache": "q8_0",
   "reasoning": "off",
   "requires_kv_layout": true,
-  "variants": {"1": {"target_gib": 18, "output_gib": 18, "rules": "qwen3-8-27b.types"}, "2": {"target_gib": 18, "output_gib": 18, "rules": "qwen3-8-27b.types"}, "4": {"target_gib": 18, "output_gib": 18, "rules": "qwen3-8-27b.types"}}
+  "variants": {
+    "1": {
+      "output_gib": 18,
+      "rules": "qwen3-8-27b-lean.types",
+      "quant": "Q4_K_M",
+      "pure": true,
+      "native_dry_run": true,
+      "context": 32768,
+      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900
+    },
+    "2": {
+      "output_gib": 18,
+      "rules": "qwen3-8-27b-lean.types",
+      "quant": "Q4_K_M",
+      "pure": true,
+      "native_dry_run": true,
+      "context": 32768,
+      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900
+    },
+    "4": {
+      "target_gib": 18,
+      "output_gib": 18,
+      "rules": "qwen3-8-27b.types"
+    }
+  }
 }

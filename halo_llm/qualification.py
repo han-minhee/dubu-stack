@@ -121,7 +121,7 @@ def zero_swap(pair, load):
     require(before == after, "host swap or OOM counters changed")
 
 
-def verify_network(evidence, cell, roles, load, model):
+def verify_network(evidence, cell, roles, load, model, *, head_local=False):
     transport = cell["transport"]
     workers = set(roles) - {"head"}
     pings = evidence.get("ping", {})
@@ -152,10 +152,13 @@ def verify_network(evidence, cell, roles, load, model):
             head = [{**snapshot, "links": [snapshot["links"][index] for index in cable_indices]}
                     for snapshot in snapshots["head"]]
             for cable in usb4_links({"head": head, "worker": snapshots[worker]}, expected_count):
+                if head_local:
+                    require(all(value == 0 for value in cable.values()), "head-local inference used USB4 payloads")
+                    continue
                 require(cable["head_tx"] == cable["worker_rx"] > 0 and cable["head_rx"] == cable["worker_tx"] > 0,
                         "USB4 payload counters do not match across a physical link")
     recovery = evidence.get("recovery", {})
-    require(set(recovery) == workers, "each worker needs independent interruption and recovery evidence")
+    require(set(recovery) == (set() if head_local else workers), "each worker needs independent interruption and recovery evidence")
     for record in recovery.values():
         fault = load(record["fault"])
         restored = load(record["benchmark"])
@@ -277,6 +280,8 @@ def qualify_cell(root, evidence, cell, pins, catalog, load):
     tier = len(cell["hosts"])
     profile_id = f"{cell['model']}-{tier}node"
     catalog_path, manifest = catalog[tier]
+    if any(item["id"] == cell["model"] for item in manifest["models"]):
+        profile_id = cell["model"]
     roles = host_capacity(evidence["hosts"], cell)
     if evidence["status"] == "insufficient-memory":
         proof = load(evidence["admission"])
@@ -335,7 +340,7 @@ def qualify_cell(root, evidence, cell, pins, catalog, load):
     require(set(evidence["vmstat"]) == set(roles), "benchmark vmstat evidence must cover the whole layout")
     for pair in evidence["vmstat"].values():
         zero_swap(pair, load)
-    verify_network(evidence, cell, roles, load, profile_id)
+    verify_network(evidence, cell, roles, load, profile_id, head_local=profile.get("placement") == "head")
     quality = evidence["quality"]
     comparison = load(evidence["comparison"])
     require(comparison["baseline"] == recipe["baseline"] and

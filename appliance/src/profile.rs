@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::catalog::{Kind, Model};
+use crate::catalog::{Kind, Model, Placement};
 
 pub fn write_preset(
     output: &mut String,
@@ -37,7 +37,7 @@ pub fn write_preset(
     )?;
 
     let mut devices = vec!["ROCm0".to_owned()];
-    if !peers.is_empty() {
+    if model.kind == Kind::Generation && model.placement == Placement::Pooled && !peers.is_empty() {
         devices.extend((0..peers.len()).map(|rank| format!("RPC{rank}")));
         let shares = model.tensor_split.as_deref().unwrap_or(split);
         ensure!(
@@ -105,6 +105,18 @@ mod tests {
     fn pins_generation_and_embedding_placement() -> Result<()> {
         let manifest = Manifest::parse(include_bytes!("../../configs/2-node.json"), 2, true)?;
         let mut model = manifest.models[0].clone();
+        let mut head = String::new();
+        write_preset(
+            &mut head,
+            Path::new("/weights/head.gguf"),
+            &model,
+            &["127.0.0.1:50052".into()],
+            &[64, 67],
+            false,
+        )?;
+        assert!(head.contains("device = ROCm0\n"));
+        assert!(!head.contains("rpc = ") && !head.contains("tensor-split = "));
+        model.placement = Placement::Pooled;
         model.prompt_cache_ram_mib = Some(0);
         model.reasoning_budget_tokens = Some(96);
         let mut preset = String::new();
@@ -134,11 +146,16 @@ mod tests {
         )?;
         assert!(tuned.contains("tensor-split = 30,31\n"));
         assert!(tuned.contains("ubatch-size = 128\n"));
+        let embedding = manifest
+            .models
+            .iter()
+            .find(|item| item.kind == crate::catalog::Kind::Embedding)
+            .expect("embedding model in 2-node manifest");
         let mut preset = String::new();
         write_preset(
             &mut preset,
             Path::new("/weights/embed.gguf"),
-            &manifest.models[1],
+            embedding,
             &[],
             &[],
             false,

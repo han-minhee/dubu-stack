@@ -11,7 +11,7 @@ mod appliance {
 
     use anyhow::{Context, Result, bail, ensure};
     use halo_appliance::backend::Backend;
-    use halo_appliance::catalog::{Kind, Placement, generation_budget};
+    use halo_appliance::catalog::{Kind, generation_budget};
     use halo_appliance::gateway::{
         Models, pingap_config_with_timeout, router_with_profile_timeouts,
     };
@@ -186,18 +186,12 @@ mod appliance {
         let mut presets = String::new();
         let mut routes = Models::new();
         for (model, staged) in manifest.models.iter().zip(staged) {
-            let model_peers =
-                if model.kind == Kind::Generation && model.placement != Placement::Head {
-                    peers.as_slice()
-                } else {
-                    &[]
-                };
             let runtime_model = staged.runtime_model(run, model)?;
             write_preset(
                 &mut presets,
                 &runtime_model,
                 model,
-                model_peers,
+                &peers,
                 &budgets,
                 native_logs,
             )?;
@@ -367,6 +361,18 @@ mod appliance {
                 "matching usb4-rdma socket is required"
             );
             require_device_access(&socket)?;
+            let ready = Exec::new("/opt/halo/bin/usb4-rdma-ctl")
+                .arg("monitor")
+                .arg("--socket")
+                .arg(&socket)
+                .arg("--links")
+                .output()
+                .context("query USB4 fabric readiness")?;
+            ensure!(
+                ready.status.success(),
+                "USB4 fabric is unavailable: {}",
+                String::from_utf8_lossy(&ready.stderr).trim()
+            );
         }
         let render = render_path(&setting("HALO_RENDER_DEVICE", "/dev/dri/renderD128"))?;
         let capacity = validate_device_capacity(&render)?;

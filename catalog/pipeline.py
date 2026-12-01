@@ -100,8 +100,10 @@ def estimate(tensors, recipe, lazy, *, fields=None):
     return {"estimated_resident_bytes": total - lazy_bytes, "estimated_bpw": total * 8 / max(1, elements)}
 
 
-def estimate_native(first, recipe, lazy, rules, allow_requantize):
+def estimate_native(first, recipe, lazy, rules, allow_requantize, pure=False):
     command = ["llama-quantize.bin", "--dry-run"]
+    if pure:
+        command.append("--pure")
     if len(reference_shards(first)) > 1:
         command.append("--keep-split")
     if allow_requantize:
@@ -143,7 +145,7 @@ def tier_settings(nodes, generation_only, node_gib_list=None):
 
 def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation_only, lazy,
             recipe_name=None, target_gib=None, conversion_lock=None, node_gib_list=None,
-            native_dry_run=False, rules=None, allow_requantize=False, placement=None, request_timeout_seconds=None):
+            native_dry_run=False, rules=None, allow_requantize=False, pure=False, placement=None, request_timeout_seconds=None):
     require(MODEL_ID.fullmatch(f"{model_id}-2node"), "invalid model ID")
     require(not native_dry_run or recipe_name is not None, "native dry-run sizing requires a fixed recipe")
     require(node_gib_list is None or len(nodes) == 1, "a measured GTT list requires a single node tier")
@@ -188,7 +190,7 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
     if native_dry_run:
         require(allow_requantize or not output["requires_requantize"],
                 "native dry-run sizing of a quantized reference requires --allow-requantize")
-        estimates = [{"recipe": recipes[0].name, **estimate_native(first, recipes[0], lazy, rules, allow_requantize)}]
+        estimates = [{"recipe": recipes[0].name, **estimate_native(first, recipes[0], lazy, rules, allow_requantize, pure)}]
     elif target_gib is None:
         estimates = [{"recipe": recipe.name, **estimate(tensors, recipe, lazy, fields=fields)} for recipe in recipes]
     variants = []
@@ -224,7 +226,7 @@ def quant_basename(directory, variant, recipe):
 
 
 def quantize(first, output_dir, name, recipe, limit, corpus, lazy, allow_requantize, *,
-             target_gib=None, rules=None, shared_matrix_dir=None, conversion=None, disk_gib=None):
+             target_gib=None, rules=None, shared_matrix_dir=None, conversion=None, disk_gib=None, pure=False):
     output_dir.mkdir(parents=True, exist_ok=True)
     if not corpus.exists():
         with corpus.open("x", encoding="utf-8", newline="\n") as handle:
@@ -232,6 +234,7 @@ def quantize(first, output_dir, name, recipe, limit, corpus, lazy, allow_requant
                 handle.write("\n".join(records(index)) + "\n")
     env = {**os.environ, "HALO_QUANT_BASENAME": name, "HALO_QUANT_TYPE": recipe,
            "HALO_CALIBRATION_LAZY_TABLE": str(int(lazy)),
+           "HALO_QUANT_PURE": str(int(pure)),
            "HALO_ALLOW_REQUANTIZE": str(int(allow_requantize))}
     env.pop("HALO_QUANT_RULES_FILE", None)
     env.pop("HALO_SHARED_IMATRIX_DIR", None)
@@ -311,6 +314,7 @@ def main():
     parser.add_argument("--disk-gib", type=int, help="disk admission target for fixed recipes")
     parser.add_argument("--shared-matrix-dir", type=Path, help="private verified importance matrix cache")
     parser.add_argument("--lazy-table", action="store_true", help="use only after native lazy placement is verified")
+    parser.add_argument("--pure", action="store_true", help="disable automatic tensor-type mixing")
     parser.add_argument("--allow-requantize", action="store_true")
     quantization = parser.add_mutually_exclusive_group()
     quantization.add_argument("--recipe", choices=[recipe.name for recipe in RECIPES],
@@ -341,8 +345,10 @@ def main():
                                    lazy=args.lazy_table, recipe_name=args.recipe, target_gib=args.target_gib,
                                    conversion_lock=lock, node_gib_list=node_gib_list,
                                    native_dry_run=args.native_dry_run, rules=rules,
-                                   allow_requantize=args.allow_requantize, placement=args.placement,
+                                   allow_requantize=args.allow_requantize, pure=args.pure, placement=args.placement,
                                    request_timeout_seconds=args.request_timeout_seconds)
+        if args.pure:
+            plan["pure"] = True
         if rules_sha256 is not None:
             require(digest_file(rules) == rules_sha256, "tensor rules changed during planning")
             plan["rules_sha256"] = rules_sha256
@@ -377,7 +383,7 @@ def main():
                                      variant["available_weight_bytes"], corpus, args.lazy_table,
                                      args.allow_requantize, target_gib=args.target_gib, rules=rules,
                                      shared_matrix_dir=shared_matrix_dir, conversion=conversion,
-                                     disk_gib=args.disk_gib)
+                                     disk_gib=args.disk_gib, pure=args.pure)
                     require(rules is None or digest_file(rules) == rules_sha256, "tensor rules changed during quantization")
                     require(conversion is None or digest_file(conversion.path) == conversion.sha256,
                             "conversion receipt changed during quantization")

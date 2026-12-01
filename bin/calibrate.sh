@@ -105,6 +105,11 @@ if [[ -n ${HALO_IMATRIX_FILE:-}${HALO_IMATRIX_SHA256:-} ]]; then
     [[ ${sha#\\} == "$HALO_IMATRIX_SHA256" ]] || fail 'pinned importance matrix SHA-256 mismatch'
     provenance+=("$pinned_matrix")
 fi
+case ${HALO_QUANT_PURE:-0} in
+    0) ;;
+    1) quant_flags+=(--pure) ;;
+    *) fail 'HALO_QUANT_PURE must be 0 or 1' ;;
+esac
 case ${HALO_ALLOW_REQUANTIZE:-0} in
     0) ;;
     1) quant_flags+=(--allow-requantize) ;;

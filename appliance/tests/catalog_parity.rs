@@ -148,7 +148,10 @@ fn offline_staging_resumes_and_reuses_sha_keyed_blobs() -> Result<()> {
 
     let cases: Vec<Geometry> =
         serde_json::from_str(include_str!("../../tests/fixtures/gguf-geometry.json"))?;
-    let mut fixture = cases.into_iter().next().expect("fixture");
+    let mut fixture = cases
+        .into_iter()
+        .find(|case| case.model["id"] == "test-llama")
+        .expect("test-llama fixture");
     let bytes = gguf(&fixture.fields, 32, 8, 34);
     let sha = hex::encode(Sha256::digest(&bytes));
     fixture.model["files"] = json!([{"path":"weights/test.gguf","bytes":bytes.len(),"sha256":sha}]);
