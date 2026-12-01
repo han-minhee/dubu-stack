@@ -1,0 +1,143 @@
+{
+  "schema": 1,
+  "models": {
+    "krea-2-turbo-bf16": {
+      "name": "Krea 2 Turbo BF16",
+      "repo": "Comfy-Org/Krea-2",
+      "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+      "license": "krea-2-community-license",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "Comfy-Org/Krea-2",
+          "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+          "path": "diffusion_models/krea2_turbo_bf16.safetensors",
+          "target": "diffusion_models/krea2_turbo_bf16.safetensors",
+          "size": 26283332608,
+          "sha256": "78bbf8f4165eda19cea3cb06c78089221932a39e2eed8af9da741f942c47ffb3"
+        },
+        {
+          "role": "clip",
+          "repo": "Comfy-Org/Krea-2",
+          "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+          "path": "text_encoders/qwen3vl_4b_bf16.safetensors",
+          "target": "text_encoders/qwen3vl_4b_bf16.safetensors",
+          "size": 8875719384,
+          "sha256": "36f3ff447ef59201722e8f9ce6020c9819fdcfba6aa2608c4e09b1c0ce114e34"
+        },
+        {
+          "role": "vae",
+          "repo": "Comfy-Org/Krea-2",
+          "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+          "path": "vae/qwen_image_vae.safetensors",
+          "target": "vae/qwen_image_vae.safetensors",
+          "size": 253806246,
+          "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"
+        }
+      ],
+      "loras": {
+        "retro-anime": {
+          "style_id": "retro-anime",
+          "trigger": "Purple retro anime style",
+          "scale": 1.0,
+          "repo": "Comfy-Org/Krea-2",
+          "revision": "eb1eddd3983a54678545a9b2c178c5853b30f7be",
+          "path": "loras/krea2_retroanime.safetensors",
+          "target": "loras/krea2_retroanime.safetensors",
+          "size": 469291992,
+          "sha256": "ca42107783d9e517c5d62cb9a9db9ab2ba4887d90e9dad97a9d1a7fe6ff14c56"
+        },
+        "felt-miniature": {
+          "style_id": "felt-miniature",
+          "trigger": "felt craft miniature style",
+          "scale": 1.2,
+          "repo": "ilkerzgi/krea-2-felt-craft-miniature-lora",
+          "revision": "3e9cbc816d4405f11ff55c5dd62d2bfcb977a283",
+          "path": "felt-craft-miniature-comfy.safetensors",
+          "target": "loras/felt-craft-miniature-comfy.safetensors",
+          "size": 234676792,
+          "sha256": "e58f062611134b62987b78c6a34b8cd2c43d63e5b57f7f164666a48b188e8ea9"
+        },
+        "warm-editorial": {
+          "style_id": "warm-editorial",
+          "trigger": "warm tonal editorial style",
+          "scale": 1.0,
+          "repo": "ilkerzgi/fal-Krea-2-Style-LoRAs",
+          "revision": "0b64a72e1a3fb070d716f99763724f7cebd3e3a2",
+          "path": "comfy/warm-tonal-editorial.safetensors",
+          "target": "loras/warm-tonal-editorial.safetensors",
+          "size": 234676792,
+          "sha256": "d774a955a999926ae1daaf9187f87241ad5eee88d20c35baa1fde3340702226c"
+        },
+        "risograph": {
+          "style_id": "risograph",
+          "trigger": "cyan pink risograph style",
+          "scale": 1.0,
+          "repo": "ilkerzgi/krea-2-cyan-pink-risograph-lora",
+          "revision": "dc9b111ac9c8213227669a2c8e6d73c9372389a4",
+          "path": "cyan-pink-risograph-comfy.safetensors",
+          "target": "loras/cyan-pink-risograph-comfy.safetensors",
+          "size": 234676792,
+          "sha256": "57e90215820fdcab5c48af5f16b840ba6475f3ed269e65ccf5327ed340badfd8"
+        },
+        "minimalist": {
+          "style_id": "gouache",
+          "trigger": "airy gouache minimalist style",
+          "scale": 1.0,
+          "repo": "ilkerzgi/krea-2-airy-gouache-minimalist-lora",
+          "revision": "28a0ccbb81c22e717fc54348eacf83485e2531dd",
+          "path": "airy-gouache-minimalist-comfy.safetensors",
+          "target": "loras/airy-gouache-minimalist-comfy.safetensors",
+          "size": 234676792,
+          "sha256": "09b4fc0948161505d6aa8545d74f81f87623eee8f733475e30893d1a745eb4d9"
+        },
+        "chibi-pastel-anime": {
+          "style_id": "chibi-watercolor-pastel-anime",
+          "trigger": "chibi watercolor pastel anime style",
+          "scale": 1.0,
+          "repo": "ilkerzgi/krea-2-chibi-watercolor-pastel-anime-lora",
+          "revision": "d31a45c8511e63ece2be412f4b2d6b718b6fec3f",
+          "path": "chibi-watercolor-pastel-anime-comfy.safetensors",
+          "target": "loras/chibi-watercolor-pastel-anime-comfy.safetensors",
+          "size": 234676792,
+          "sha256": "1bd31c6d8aaa57fcedb5cc6109fb22047555dfae3f3ba912283c850e027b497d"
+        }
+      }
+    },
+    "minimax-h3-image": {
+      "name": "MiniMax H3 Image",
+      "repo": "MiniMaxAI/MiniMax-H3-Image",
+      "revision": "8ced60068623def5b74b4d10558117cb61d6482d",
+      "license": "MiniMax-H3-Image Community License Agreement",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "Abiray/MiniMax-H3-Image-GGUF",
+          "revision": "fec7ec774db49d0c785bdc2174a488576b7396dd",
+          "path": "MiniMax-H3-Image-Pruned-Q4_K_M.gguf",
+          "target": "diffusion_models/MiniMax-H3-Image-Pruned-Q4_K_M.gguf",
+          "size": 11573106304,
+          "sha256": "e545379320e533f9d60e2d831a9489d94889158e88cd681ea7940da47882015f"
+        },
+        {
+          "role": "clip",
+          "repo": "Abiray/MiniMax-H3-GGUF",
+          "revision": "9fc3454d3ebe1be1bade862cd4a5011f325a22cb",
+          "path": "text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
+          "target": "text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
+          "size": 14576977960,
+          "sha256": "ccfaa8d786cafce211cb4cd3ab69b64a5240f124eb237d62c0178e58d3ba5121"
+        },
+        {
+          "role": "vae",
+          "repo": "Comfy-Org/MiniMax-H3-Image",
+          "revision": "89c635085f539d03ad35485ed542c5a286e3c6d6",
+          "path": "vae/minimax_h3_image_vae_fp16.safetensors",
+          "target": "vae/minimax_h3_image_vae_fp16.safetensors",
+          "size": 1168505312,
+          "sha256": "d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af"
+        }
+      ]
+    }
+  }
+}

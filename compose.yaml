@@ -1,0 +1,125 @@
+name: halo-image
+services:
+  comfy:
+    image: ${HALO_IMAGE_COMFY_IMAGE:-halo-image-comfy:gfx1151}
+    pull_policy: never
+    restart: "no"
+    init: true
+    user: "${HALO_IMAGE_UID:-1000}:${HALO_IMAGE_GID:-1000}"
+    group_add: ["${HALO_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/kfd:/dev/kfd", "/dev/dri/renderD128:/dev/dri/renderD128"]
+    mem_limit: ${HALO_IMAGE_MEM_LIMIT:-32g}
+    memswap_limit: ${HALO_IMAGE_MEM_LIMIT:-32g}
+    shm_size: 256m
+    tmpfs: ["/tmp:size=1g,mode=1777"]
+    environment:
+      HOME: /state
+      XDG_CACHE_HOME: /state/cache
+      HIP_VISIBLE_DEVICES: "0"
+      PYTHONDONTWRITEBYTECODE: "1"
+    command:
+      - --listen
+      - 0.0.0.0
+      - --port
+      - "8188"
+      - --base-directory
+      - /opt/comfy
+      - --input-directory
+      - /state/input
+      - --output-directory
+      - /state/output
+      - --temp-directory
+      - /tmp/comfy
+      - --user-directory
+      - /state/user
+      - --offline
+      - --disable-auto-launch
+      - --disable-all-custom-nodes
+      - --whitelist-custom-nodes
+      - ComfyUI-GGUF
+      - --disable-assets
+      - --cache-none
+      - --disable-dynamic-vram
+      - --disable-pinned-memory
+      - --lowvram
+      - --reserve-vram
+      - "${HALO_IMAGE_RESERVE_VRAM_GB:-84}"
+    volumes:
+      - type: bind
+        source: ${HALO_IMAGE_MODELS:?Set verified ComfyUI model root}
+        target: /opt/comfy/models
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z
+      - type: bind
+        source: ${HALO_IMAGE_STATE:?Set private state directory}/comfy
+        target: /state
+        bind:
+          create_host_path: false
+          selinux: Z
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8188/system_stats', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+    networks: [private]
+
+  gateway:
+    image: ${HALO_IMAGE_GATEWAY_IMAGE:-halo-image-gateway:latest}
+    pull_policy: never
+    restart: "no"
+    init: true
+    user: "${HALO_IMAGE_UID:-1000}:${HALO_IMAGE_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    depends_on:
+      comfy:
+        condition: service_healthy
+    ports:
+      - "${HALO_IMAGE_BIND_IP:-127.0.0.1}:${HALO_IMAGE_PORT:-8100}:8100"
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8100"
+      - --comfy-url
+      - http://comfy:8188
+      - --state-dir
+      - /state
+      - --model-root
+      - /models
+      - --token-file
+      - /private/api_key
+    volumes:
+      - type: bind
+        source: ${HALO_IMAGE_MODELS:?Set verified ComfyUI model root}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z
+      - type: bind
+        source: ${HALO_IMAGE_STATE:?Set private state directory}/gateway
+        target: /state
+        bind:
+          create_host_path: false
+          selinux: Z
+      - type: bind
+        source: ${HALO_IMAGE_PRIVATE:?Set private secrets directory}
+        target: /private
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z
+    networks: [private]
+
+networks:
+  private: {}
