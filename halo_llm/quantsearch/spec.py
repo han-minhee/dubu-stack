@@ -239,9 +239,6 @@ def validate_groups(groups, palette):
     require(len({group["id"] for group in groups}) == len(groups), "duplicate group id")
 
 
-# ---------------------------------------------------------------- presets
-
-
 def preset_path(name):
     return ASSETS / "searches" / "presets" / f"{name}.json"
 

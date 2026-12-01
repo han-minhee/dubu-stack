@@ -91,9 +91,6 @@ def usable(entry, role):
     return entry["role"] in (role, "both")
 
 
-# ---------------------------------------------------------------- documents
-
-
 def canonical_messages(value):
     """Normalize a messages list; None when it is not plain role/content text."""
     if not isinstance(value, list) or not value:
@@ -213,9 +210,6 @@ def select(name, entry, root, role, char_budget, seed):
     documents = [(order[index], document) for index, document in dataset_documents(name, entry, root)
                  if index in chosen]
     return [document for _, document in sorted(documents, key=lambda pair: pair[0])]
-
-
-# ---------------------------------------------------------------- rendering
 
 
 class Renderer:
@@ -382,9 +376,6 @@ def require_unbiased(eval_names, calibration_corpora, reg):
     require(not (eval_generated and cal_generated),
             f"evaluation corpora {sorted(eval_generated)} come from the same templates as calibration "
             f"{sorted(cal_generated)}; evaluate on held-out public or local text instead")
-
-
-# ---------------------------------------------------------------- fetching
 
 
 def fetch(names, root, *, aria2=False, rate_limit="12M", scratch=None, reg=None):
