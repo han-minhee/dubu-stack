@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "halo-image"
+version = "0.1.0"
+description = "ROCm Strix Halo ComfyUI image generation service and model lock tooling"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+
+[project.optional-dependencies]
+image = ["pillow>=10.0"]
+
+[project.scripts]
+halo-image = "halo_image.cli:main"
+
+[project.urls]
+Repository = "https://github.com/han-minhee/halo-image"
+
+[tool.setuptools]
+packages = ["halo_image", "halo_image._assets"]
+package-dir = {"halo_image._assets" = "."}
+include-package-data = false
+
+[tool.setuptools.package-data]
+"halo_image._assets" = [
+    "models/lock.json",
+    "workflows/*.json",
+]
