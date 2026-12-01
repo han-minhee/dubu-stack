@@ -94,7 +94,9 @@ def interactive_measurements(report, model, tier, expected):
             locked == expected and [row["id"] for row in report["models"]] == [model],
             "interactive benchmark does not match the frozen model and tier")
     cells = {cell["case"]: cell for cell in report["models"][0]["cells"]}
-    require(cells.keys() == {"512", "30720"}, "interactive benchmark lacks a required prompt length")
+    require(len(cells) == len(report["models"][0]["cells"]) and
+            set(cells) in ({"512", "30720"}, {"512", "2048", "8192", "30720"}),
+            "interactive benchmark has missing or duplicate prompt lengths")
     result = {}
     for length, cell in cells.items():
         samples = cell["samples"]
@@ -142,8 +144,8 @@ def select_interactive(protocol, receipts, comparisons):
                     metrics["512"]["p95"] > 5 or metrics["30720"]["p95"] > 180):
                 rejected[label] = "one-node Flash Next did not pass the residency and serving floors"
                 continue
-        ratios = [value for length, row in metrics.items() for value in (
-            row["decode"] / baseline[length]["decode"], baseline[length]["ttft"] / row["ttft"])]
+        ratios = [value for length in ("512", "30720") for value in (
+            metrics[length]["decode"] / baseline[length]["decode"], baseline[length]["ttft"] / metrics[length]["ttft"])]
         rows.append({"label": label, "bytes": expected["bytes"], "score": geometric_mean(ratios), "metrics": metrics})
     best = max((row["score"] for row in rows), default=0.0)
     winner = min((row for row in rows if row["score"] >= best * 0.98),

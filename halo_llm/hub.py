@@ -168,7 +168,8 @@ def publish_model(args):
         for notice in notices:
             shutil.copyfile(notice, release / notice.name)
         profiles = {}
-        checksums = []
+        checksums = set()
+        shared_files = {}
         for tier, variant in receipt["variants"].items():
             entry = deepcopy(variant["entry"])
             profiles[tier] = entry
@@ -176,12 +177,15 @@ def publish_model(args):
                 basename = PurePosixPath(item["path"]).name
                 origin = root / "quantization" / tier / entry["id"] / basename
                 target = release / "variants" / f"{tier}node" / basename
+                if tier in ("1", "2") and entry.get("placement") == "head":
+                    target = shared_files.setdefault((basename, item["bytes"], item["sha256"]), target)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                os.link(origin, target)
+                if not target.exists():
+                    os.link(origin, target)
                 require(identity(target) == {key: item[key] for key in ("bytes", "sha256")},
                         f"GGUF changed before upload: {basename}")
                 item["path"] = target.relative_to(stage).as_posix()
-                checksums.append(f"{item['sha256']}  {target.relative_to(release).as_posix()}")
+                checksums.add(f"{item['sha256']}  {target.relative_to(release).as_posix()}")
         (release / "SHA256SUMS").write_text("\n".join(sorted(checksums)) + "\n", encoding="utf-8", newline="\n")
         save_json(release / "recipe.json", receipt["inputs"]["recipe"])
         save_json(release / "provenance.json", {"schema": 1, "source_commit": args.source_commit,
@@ -195,6 +199,21 @@ def publish_model(args):
                 item.update(repo=args.repo, revision=revision)
         return {"schema": 1, "version": release_version, "source_commit": args.source_commit, "repo": args.repo,
                 "revision": revision, "build_sha256": object_digest(receipt), "profiles": profiles}
+
+
+def deployment_profile(profiles, tier):
+    selected = profiles.get(str(tier))
+    single = profiles.get("1")
+    if tier == 2 and single and single.get("placement") == "head" and (
+            selected is None or selected.get("placement") == "head"):
+        selected, source_tier = single, 1
+    else:
+        source_tier = tier
+    if selected is None or tier == 4:
+        return selected
+    suffix = f"-{source_tier}node"
+    require(selected["id"].endswith(suffix), "publication profile ID differs from its source tier")
+    return {**selected, "id": selected["id"].removesuffix(suffix)}
 
 
 def assemble(args):
@@ -235,9 +254,10 @@ def assemble(args):
     for tier in model.TIERS:
         relative = TEMPLATE.format(tier=tier)
         manifest = read_json(ASSETS / relative)
-        profiles = [record["profiles"][str(tier)] for record in records if str(tier) in record["profiles"]]
+        profiles = [profile for record in records
+                    if (profile := deployment_profile(record["profiles"], tier)) is not None]
         manifest.update(status="qualified", models=[*profiles, *embeddings_by_tier[tier]],
-                        default_generation=f"{args.default}-{tier}node")
+                        default_generation=f"{args.default}-{tier}node" if tier == 4 else args.default)
         manifests[relative] = validate(manifest, tier)
     for relative, manifest in manifests.items():
         target = output / relative

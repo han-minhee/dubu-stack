@@ -1,5 +1,7 @@
 """Build one recipe in a locked, resumable workspace."""
 
+from contextlib import contextmanager
+from importlib.metadata import version
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -7,14 +9,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from .common import ASSETS, IN_WHEEL, identity, job_lock, read_json, require, run_script, save_json
 from .quantsearch import spec
 
 if IN_WHEEL:
-    from ._assets.catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, require_request_timeout, validate
+    from ._assets.catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, require_request_timeout, resident_model_bytes, validate
 else:
-    from catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, require_request_timeout, validate
+    from catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, require_request_timeout, resident_model_bytes, validate
 
 TIERS = (1, 2, 4)
 LOCK_PATH = ASSETS / "catalog" / "checkpoint-lock.json"
@@ -62,6 +65,8 @@ def recipe_for(name):
             "recipes must select one or more shipped tiers")
     for tier, variant in variants.items():
         serving_settings(recipe, variant)
+        require(type(variant.get("pure", False)) is bool and (not variant.get("pure") or "quant" in variant),
+                f"pure quantization requires a fixed quantizer for tier {tier}")
         require(type(variant["output_gib"]) is int and 1 <= variant["output_gib"] <= 440 and
                 ("quant" in variant) != ("target_gib" in variant), f"invalid variant for tier {tier}")
         if "quant" in variant:
@@ -181,6 +186,8 @@ def native_args(recipe, tier, layout, *, native_dry_run=False):
         args.append("--native-dry-run")
     if variant.get("lazy_table"):
         args.append("--lazy-table")
+    if variant.get("pure"):
+        args.append("--pure")
     if variant.get("allow_requantize"):
         args.append("--allow-requantize")
     return args
@@ -218,7 +225,11 @@ def serving_geometry(recipe, args):
     context = getattr(args, "context", None)
     slots = getattr(args, "slots", None)
     require(context is None or context % 256 == 0, "--context must be a multiple of 256")
-    return {**recipe, "context": context or recipe["context"], "slots": slots or recipe["slots"]}
+    overrides = {name: value for name, value in (("context", context), ("slots", slots)) if value is not None}
+    if not overrides:
+        return recipe
+    return {**recipe, **overrides, "variants": {tier: {**variant, **overrides}
+                                                for tier, variant in recipe["variants"].items()}}
 
 
 def plan(args):
@@ -303,6 +314,34 @@ def validate_reference(directory):
     return files
 
 
+@contextmanager
+def converter_source(source, model, scratch):
+    config = source / "tokenizer_config.json"
+    if model != "gemma-4-31b" or not config.is_file() or version("transformers").split(".")[0] != "4":
+        yield source
+        return
+    tokenizer = read_json(config)
+    extra = tokenizer.get("extra_special_tokens")
+    if not isinstance(extra, list):
+        yield source
+        return
+    # Transformers 4 uses additional_special_tokens for unnamed special tokens.
+    # Only translate tokens already marked special at fixed IDs in the locked vocabulary.
+    special = {row["content"] for row in read_json(source / "tokenizer.json")["added_tokens"] if row["special"]}
+    require(all(isinstance(token, str) and token in special for token in extra),
+            "Gemma tokenizer references a missing special token")
+    tokenizer.pop("extra_special_tokens")
+    tokenizer["additional_special_tokens"] = list(dict.fromkeys([*tokenizer.get("additional_special_tokens", []), *extra]))
+    with tempfile.TemporaryDirectory(dir=scratch, prefix=".tokenizer-") as directory:
+        view = Path(directory) / source.name
+        view.mkdir()
+        for item in source.iterdir():
+            if item.name != config.name:
+                (view / item.name).symlink_to(item.resolve())
+        save_json(view / config.name, tokenizer)
+        yield view
+
+
 def convert(root, converter, recipe, inputs):
     directory = root / "reference"
     if directory.exists():
@@ -322,7 +361,9 @@ def convert(root, converter, recipe, inputs):
                "--outtype", "bf16", "--outfile", str(pending / "reference.gguf")]
     if recipe.get("split_max_size"):
         command += ["--split-max-size", recipe["split_max_size"]]
-    subprocess.run(command, check=True, stdout=sys.stderr)
+    with converter_source(root / "source", recipe.get("model"), root) as source:
+        command[2] = str(source)
+        subprocess.run(command, check=True, stdout=sys.stderr)
     files = validate_reference(pending)
     save_json(pending / "receipt.json", {"inputs": inputs, "files": {path.name: identity(path) for path in files}})
     pending.rename(directory)
@@ -341,6 +382,31 @@ def inspect_candidate(root, tier, model):
     require({file.name for file in directory.glob("*.gguf")} ==
             {Path(file["path"]).name for file in entry["files"]}, "unexpected GGUF artifacts in candidate directory")
     return {"manifest_sha256": identity(manifest_file)["sha256"], "entry": entry}
+
+
+def reuse_head_candidate(root, entry, plan):
+    variant, = plan["variants"]
+    require(entry["placement"] == "head" and variant["nodes"] == 2 and
+            resident_model_bytes(entry) <= variant["available_weight_bytes"], "head artifact exceeds the pair budget")
+    directory = root / "quantization" / "2" / variant["id"]
+    directory.mkdir(parents=True, exist_ok=True)
+    single = root / "quantization" / "1" / entry["id"]
+    files = []
+    for item in entry["files"]:
+        name = PurePosixPath(item["path"]).name
+        source, target = single / name, directory / name
+        if target.exists():
+            require(target.samefile(source), f"existing tier weight differs from the single-node file: {name}")
+        else:
+            os.link(source, target)
+        files.append({**item, "path": f"weights/{variant['id']}/{name}"})
+    profile = {**entry, "id": variant["id"], "files": files, "kv_bytes": plan["kv_bytes"]}
+    template = read_json(ASSETS / "configs/2-node.json")
+    embeddings = [item for item in template["models"] if item["kind"] == "embedding"]
+    manifest = {"schema": 1, "nodes": 2, "status": "candidate",
+                "reserve_gib": template["reserve_gib"], "models": [profile, *embeddings]}
+    save_json(directory / "manifest.json", validate(manifest, 2, allow_candidate=True))
+    return inspect_candidate(root, 2, variant["id"])
 
 
 def verify(root, tiers=None):
@@ -481,6 +547,10 @@ def build(args):
             planned = native_plan(recipe, tier, layout, tier_reference, native_dry_run=native_dry_run)
             require(planned["status"] == "planned" and planned["variants"][0]["status"] == "planned",
                     planned.get("reason", f"recipe does not fit tier {tier}"))
+            if (tier == 2 and "1" in candidates and recipe["variants"]["2"].get("placement") == "head" and
+                    recipe["variants"]["1"] == recipe["variants"]["2"]):
+                candidates["2"] = reuse_head_candidate(root, candidates["1"]["entry"], planned)
+                continue
             result = run_script("catalog/pipeline.py", tier_reference, root / "quantization" / str(tier),
                                 *native_args(recipe, tier, layout, native_dry_run=native_dry_run), "--corpus", corpus,
                                 "--shared-matrix-dir", root / "imatrix", env=tier_env, capture=True)

@@ -84,6 +84,23 @@ class CatalogTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not qualified"):
                 validate(manifest, count)
 
+    def test_strix_tier_rosters_automatically_bind_single_optimized_quant(self):
+        one = validate(json.loads(Path("configs/1-node.json").read_text()), 1, allow_candidate=True)
+        two = validate(json.loads(Path("configs/2-node.json").read_text()), 2, allow_candidate=True)
+        one_gens = [m for m in one["models"] if m["kind"] == "generation"]
+        two_gens = [m for m in two["models"] if m["kind"] == "generation"]
+        self.assertEqual([m["id"] for m in one_gens],
+                         ["gemma-4-31b", "qwen3-8-27b", "inkling-2-mini", "qwen3-8-flash-next"])
+        self.assertEqual(one.get("minimum_nodes"), {"minimax-m3-1-flash": 2})
+        self.assertEqual([m["id"] for m in two_gens],
+                         ["gemma-4-31b", "qwen3-8-27b", "inkling-2-mini", "qwen3-8-flash-next", "minimax-m3-1-flash"])
+        for single, paired in zip(one_gens, two_gens):
+            self.assertEqual(paired, {**single, "placement": "head"})
+            self.assertEqual((single["context"], single["slots"]), (32768, 1))
+        minimax = next(m for m in two_gens if m["id"] == "minimax-m3-1-flash")
+        self.assertEqual(minimax["placement"], "pooled")
+        self.assertEqual(minimax["tensor_split"], [30, 31])
+
     def test_requires_one_generation_profile(self):
         model = candidate()["models"][0]
         embedding = {**model, "kind": "embedding", "id": "legacy-embedding"}
@@ -100,8 +117,14 @@ class CatalogTest(unittest.TestCase):
 
     def test_multi_generation_requires_default_and_explicit_activation(self):
         manifest = candidate()
-        default = manifest["models"][0]["id"]
-        other = {**manifest["models"][0], "id": "inkling-2-mini", "placement": "head"}
+        default_model = manifest["models"][0]
+        default = default_model["id"]
+        manifest = {
+            **manifest,
+            "models": [default_model] + [m for m in manifest["models"] if m["kind"] == "embedding"],
+        }
+        manifest.pop("default_generation", None)
+        other = {**default_model, "id": "alt-generation", "placement": "head"}
         manifest["models"].append(other)
         with self.assertRaisesRegex(ValueError, "default_generation"):
             validate(manifest, 1, allow_candidate=True)
@@ -139,7 +162,8 @@ class CatalogTest(unittest.TestCase):
 
     def test_generation_reasoning_budget_validation(self):
         manifest = candidate()
-        generation, embedding = manifest["models"][:2]
+        generation = next(m for m in manifest["models"] if m["kind"] == "generation")
+        embedding = next(m for m in manifest["models"] if m["kind"] == "embedding")
         for budget in (-1, True, None, "96", generation["context"]):
             with self.subTest(budget=budget), self.assertRaisesRegex(ValueError, "reasoning token budget"):
                 generation["reasoning_budget_tokens"] = budget
@@ -153,7 +177,9 @@ class CatalogTest(unittest.TestCase):
 
     def test_prompt_cache_ram_is_generation_only_and_disable_only(self):
         manifest = candidate()
-        generation, embedding = manifest["models"][:2]
+        generation = next(m for m in manifest["models"] if m["kind"] == "generation")
+        embedding = next(m for m in manifest["models"] if m["kind"] == "embedding")
+        generation.pop("prompt_cache_ram_mib", None)
         self.assertNotIn("prompt_cache_ram_mib", validate(manifest, 1, allow_candidate=True)["models"][0])
         for budget in (-1, 1, True, False, None, 0.0, "0"):
             with self.subTest(budget=budget), self.assertRaisesRegex(ValueError, "prompt_cache_ram_mib"):
@@ -167,17 +193,19 @@ class CatalogTest(unittest.TestCase):
 
     def test_selects_default_and_optional_embeddings(self):
         manifest = validate(candidate(), 1, allow_candidate=True)
-        generation = manifest["models"][0]["id"]
+        generation = manifest.get("default_generation", manifest["models"][0]["id"])
+        total_models = len(manifest["models"])
         for optional, expected in (
             ("", [generation, "qwen3-embedding-0.6b"]),
             ("qwen3-embedding-4b", [generation, "qwen3-embedding-0.6b", "qwen3-embedding-4b"]),
             ("qwen3-embedding-8b", [generation, "qwen3-embedding-0.6b", "qwen3-embedding-8b"]),
-            ("qwen3-embedding-8b,qwen3-embedding-4b", [model["id"] for model in manifest["models"]]),
+            ("qwen3-embedding-8b,qwen3-embedding-4b",
+             [generation, "qwen3-embedding-0.6b", "qwen3-embedding-4b", "qwen3-embedding-8b"]),
         ):
             with self.subTest(optional=optional):
                 selected = select_models(manifest, optional)
                 self.assertEqual([model["id"] for model in selected["models"]], expected)
-                self.assertEqual(len(manifest["models"]), 4)
+                self.assertEqual(len(manifest["models"]), total_models)
         for optional in ("Qwen3-Embedding-4B", " qwen3-embedding-4b", "qwen3-embedding-0.6b", "abc"):
             with self.subTest(optional=optional), self.assertRaisesRegex(ValueError, "Invalid IDs"):
                 select_models(manifest, optional)

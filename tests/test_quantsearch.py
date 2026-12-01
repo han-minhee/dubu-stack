@@ -555,10 +555,11 @@ class SearchFlowTest(unittest.TestCase):
             rules_path = Path(promoted["rules"])
             self.assertRegex(rules_path.name, r"^gemma-4-31b-search-[a-f0-9]{16}\.types$")
             self.assertEqual(recipe["variants"]["1"], {"quant": "Q4_K_M", "output_gib": 22,
-                                                       "rules": rules_path.name})
+                                                       "rules": rules_path.name, "context": 32768, "slots": 1,
+                                                       "placement": "head", "request_timeout_seconds": 900})
             self.assertEqual(pinned["sha256"], promoted["imatrix_sha256"])
             self.assertEqual(Path(promoted["imatrix"]).parent, (root / "store" / "promoted").resolve())
-            self.assertEqual(recipe["variants"]["2"]["quant"], "Q4_K_S")
+            self.assertEqual(recipe["variants"]["2"]["quant"], "Q4_K_M")
             rules = rules_path.read_text()
             names = [name for group in worker.groups for name in group.tensors]
             self.assertTrue(all(apply_rules(rules, names).values()))

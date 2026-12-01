@@ -14,7 +14,7 @@
     "2": {
       "quant": "Q3_K_M",
       "output_gib": 190,
-      "rules": "minimax-m3-1-flash-gfx1151.types",
+      "rules": "minimax-m3-1-flash-q3-k.types",
       "native_dry_run": true,
       "allow_requantize": true,
       "calibration": "pooled"

@@ -1103,3 +1103,43 @@ with zero scratch in both arms. The experiment remains a study build.
 
 The second Strix host remained occupied. Flash Next and MiniMax pooled
 quality, direct USB4 serving, recovery, and soak still need a paired run.
+
+## December 1 integrated HIP and USB4 screen
+
+The integrated fork at `1f1bea07d` carries the Strix MMQ, MMVQ and fusion changes from
+`766f8f2aa`. The following native llama-bench measurements used a Radeon 8060S in
+wave32 mode, full layer offload, Flash Attention, Q8_0 KV, batch 2048 and microbatch 256.
+Each cell averages three repetitions. The depth-zero columns show the original and
+integrated kernels with the same weights. The last column starts after 8,192 tokens.
+
+| Weights | Prefill 2,048, original → integrated (tok/s) | Decode 64, original → integrated (tok/s) | Integrated decode at depth 8,192 (tok/s) |
+| --- | ---: | ---: | ---: |
+| Gemma 4 31B publisher Q4_K_M | 281.39 → 292.93 | 11.06 → 11.42 | 9.63 |
+| Qwen3.8 27B fused mixed | 360.18 → 362.49 | 13.15 → 13.35 | 12.97 |
+| Qwen3.8 Flash Next mixed | 554.42 → 585.31 | 26.22 → 26.38 | 25.04 |
+| Inkling 2 Mini calibrated Q5_K_M | 590.50 → 609.89 | 31.60 → 31.80 | 30.39 |
+
+Two 2,048-token chunks at matched precision gave 100% top-token agreement between
+the rebuilt HIP backend and its baseline on all four fixed artifacts. The p99 KL
+divergences were 0.000026, 0.000024, 0.000018 and 0.000000 in table order. This
+experiment measures kernel parity. Quantization quality requires a higher-precision
+weight reference.
+
+Gemma's 512-token prefill trace spent 73.05% of summed kernel time in Q4_K MMQ.
+Flash Next's 32-token decode spent 39.15% in unfused Q8_0 MMVQ and 10.90% in a
+fused Q8_0 shape. Its prefill used several weight formats, including IQ3_XXS,
+IQ4_NL and Q8_0. A separate gfx1151-only 16-byte Q8_0 fragment experiment passed
+seven native operator cases. Alternating five-repeat Gemma decode runs gave
+11.377 and 11.363 tok/s at baseline and 11.371 and 11.358 tok/s with the wider
+fragment. `GGML_HIP_HALO_Q8_MMVQ_WIDE` remains off by default.
+
+A single negotiated 40 Gbit/s USB4STREAM link carried two concurrent tensor uploads,
+verified downloads and an RPC graph after 35 seconds idle. For 48 transfers
+totaling 402,656,448 application bytes, median elapsed time over three runs was
+0.673 s at the previous appliance pin and 0.657 s after updating the fabric and RPC
+adapter. The updated runs ranged from 0.464 to 0.720 s. This sample shows substantial
+variance. The second controller timed out activating its DMA path during this session.
+
+AMD documents the 40-CU gfx1151 device and its wave matrix operations.
+[ROCm GPU specifications](https://rocm.docs.amd.com/en/docs-7.14.1/reference/gpu-specs.html)
+and [AMD GPUOpen WMMA](https://gpuopen.com/learn/wmma_on_rdna3/).

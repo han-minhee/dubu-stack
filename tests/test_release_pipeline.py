@@ -83,7 +83,7 @@ class BuildTest(unittest.TestCase):
             args = Namespace(recipe=str(path), tier=[1, 2], reference=None, kv_layout=None, tier_kv_layout=[])
             plan = model.plan(args)
             self.assertTrue(plan["requires_kv_layout"])
-            self.assertEqual(plan["tiers"]["1"]["context"], 4096)
+            self.assertEqual(plan["tiers"]["1"]["context"], 32768)
             self.assertEqual(plan["tiers"]["2"]["context"], 65536)
             args.reference = root / "reference.gguf"
             args.kv_layout = root / "default.json"
@@ -149,8 +149,9 @@ class BuildTest(unittest.TestCase):
     def test_minimax_native_plans_size_the_shipped_mixed_quantization(self):
         recipe, _, _ = model.recipe_for("minimax-m3-1-flash")
         reference, layout = Path("reference.gguf"), Path("kv-layout.json")
-        rules = model.ASSETS / "catalog" / "minimax-m3-1-flash-gfx1151.types"
         for tier in (2, 4):
+            suffix = "q3-k" if tier == 2 else "gfx1151"
+            rules = model.ASSETS / "catalog" / f"minimax-m3-1-flash-{suffix}.types"
             with self.subTest(tier=tier), patch.object(model, "run_script",
                                                        return_value=Namespace(stdout="{}")) as run:
                 native_dry_run = recipe["variants"][str(tier)]["native_dry_run"]
@@ -197,6 +198,30 @@ class BuildTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match"):
                 model.convert(root, converter, recipe, {"source": "fixture"})
 
+    def test_gemma_tokenizer_view_preserves_source_and_special_tokens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            original = {"extra_special_tokens": ["<video>"], "additional_special_tokens": ["<image>"]}
+            save_json(source / "tokenizer_config.json", original)
+            save_json(source / "tokenizer.json", {"added_tokens": [{"content": "<video>", "special": True, "id": 7}]})
+            with patch.object(model, "version", return_value="4.57.6"):
+                with model.converter_source(source, "gemma-4-31b", root) as view:
+                    self.assertEqual(json.loads((view / "tokenizer_config.json").read_text()),
+                                     {"additional_special_tokens": ["<image>", "<video>"]})
+                    self.assertTrue((view / "tokenizer.json").samefile(source / "tokenizer.json"))
+            self.assertEqual(json.loads((source / "tokenizer_config.json").read_text()), original)
+
+    def test_head_weights_keep_their_id_and_files_across_topologies(self):
+        single = {"id": "tiny-1node", "placement": "head", "files": [{"sha256": "a" * 64}]}
+        for tier in (1, 2):
+            profile = hub.deployment_profile({"1": single}, tier)
+            self.assertEqual(profile, {**single, "id": "tiny"})
+        self.assertEqual(single["id"], "tiny-1node")
+        pooled = {"id": "tiny-2node", "placement": "pooled", "files": [{"sha256": "b" * 64}]}
+        self.assertEqual(hub.deployment_profile({"1": single, "2": pooled}, 2), {**pooled, "id": "tiny"})
+
     def test_native_plan_and_candidate_verification_reuse_gguf_checks(self):
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace)
@@ -204,6 +229,7 @@ class BuildTest(unittest.TestCase):
             samples = tensor_file()
             reference.write_bytes(samples)
             recipe, _, _ = model.recipe_for("gemma-4-31b")
+            recipe["variants"]["1"]["context"] = 4096  # synthetic GGUF training context
             planned = model.native_plan(recipe, 1, None, reference)
             self.assertEqual("planned", planned["variants"][0]["status"])
             directory = root / "quantization" / "1" / "gemma-4-31b-1node"
@@ -216,6 +242,12 @@ class BuildTest(unittest.TestCase):
             save_json(directory / "manifest.json", {"schema": 1, "nodes": 1, "status": "candidate",
                                                     "reserve_gib": [12], "models": [entry]})
             check = model.inspect_candidate(root, 1, directory.name)
+            head_entry = {**entry, "placement": "head"}
+            pair = {"variants": [{"id": "gemma-4-31b-2node", "nodes": 2, "available_weight_bytes": 1 << 30}],
+                    "kv_bytes": entry["kv_bytes"]}
+            repeated = model.reuse_head_candidate(root, head_entry, pair)
+            self.assertEqual(model.reuse_head_candidate(root, head_entry, pair), repeated)
+            self.assertTrue((root / "quantization/2/gemma-4-31b-2node/tiny.gguf").samefile(target))
             inputs = {"recipe": recipe, "tiers": [1]}
             save_json(root / "inputs.json", inputs)
             save_json(root / model.RECEIPT, {"schema": 1, "inputs": inputs, "variants": {"1": check}})

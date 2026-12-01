@@ -289,11 +289,16 @@ def main():
         budget = TIER_GIB[nodes]
         relative = f"configs/{nodes}-node.json"
         manifest = validate(json.loads((options.configs / f"{nodes}-node.json").read_text()), nodes, allow_candidate=True)
-        manifest = assemble(manifest, variants[nodes])
+        tier_variants = dict(variants[nodes])
+        if nodes == 2:
+            for alias, (profile, directory) in variants[1].items():
+                if profile.get("placement") == "head":
+                    tier_variants.setdefault(alias, (profile, directory))
+        manifest = assemble(manifest, tier_variants)
         default_embedding_bytes = 0
         generation_sizes = []
         for model in manifest["models"]:
-            variant = variants[nodes].get(model["id"])
+            variant = tier_variants.get(model["id"])
             root = variant[1] if variant else options.models / model["id"]
             for item in model["files"]:
                 if options.repo and "repo" in item:
@@ -308,7 +313,7 @@ def main():
                     blobs.setdefault(item["sha256"], (filename, item, record["stat"]))
                 if "repo" not in item:
                     local_models.add(model["id"])
-                    references.append((model["id"], nodes, item, filename))
+                    references.append((model["id"], nodes, model.get("placement"), item, filename))
             calculated = inspect_model(model, root, verify_hash=False)
             require(model.get("kv_bytes") in (None, calculated), f"{model['id']}: locked KV size mismatch")
             model["kv_bytes"] = calculated
@@ -357,8 +362,11 @@ def main():
             "confirm redistribution terms before uploading weights")
     destinations = model_destinations(options.model_repo, options.repo, local_models, documents)
     weights = {model: {} for model in destinations}
-    for model, nodes, item, file in references:
+    shared_names = {}
+    for model, nodes, placement, item, file in references:
         name = release_filename(destinations[model], model, nodes, file.name)
+        if nodes in (1, 2) and placement == "head":
+            name = shared_names.setdefault((model, item["sha256"], file.name), name)
         pinned = weights[model].setdefault(name.casefold(), (name, file, item["sha256"]))
         require(pinned[0] == name and pinned[2] == item["sha256"],
                 f"{model}: colliding GGUF filenames in the release: {name}")
@@ -382,7 +390,7 @@ def main():
     revisions = {model: publish_model(api, repo, parents[model], documents[model],
                                      {name: (file, sha) for name, file, sha in weights[model].values()}, snapshots, token)
                  for model, repo in destinations.items()}
-    for model, _, item, _ in references:
+    for model, _, _, item, _ in references:
         item["revision"] = revisions[model]
     output = manifest_bytes(manifests)
     revision = commit_files(api, options.repo, before, output, {}, snapshots, token, kind="catalog", target=target)

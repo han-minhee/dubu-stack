@@ -9,5 +9,27 @@
   "cache": "q8_0",
   "reasoning": "on",
   "requires_kv_layout": true,
-  "variants": {"1": {"quant": "Q4_K_M", "output_gib": 24, "rules": "inkling-2-mini-gfx1151.types"}, "2": {"quant": "Q4_K_M", "output_gib": 24, "rules": "inkling-2-mini-gfx1151.types"}, "4": {"quant": "Q4_K_M", "output_gib": 24, "rules": "inkling-2-mini-gfx1151.types"}}
+  "variants": {
+    "1": {
+      "quant": "Q5_K_M",
+      "output_gib": 22,
+      "context": 32768,
+      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900
+    },
+    "2": {
+      "quant": "Q5_K_M",
+      "output_gib": 22,
+      "context": 32768,
+      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900
+    },
+    "4": {
+      "quant": "Q4_K_M",
+      "output_gib": 24,
+      "rules": "inkling-2-mini-gfx1151.types"
+    }
+  }
 }

@@ -55,6 +55,7 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
     first_content = first_generated = last_generated = None
     complete = False
     usage = {}
+    timings = {}
     finish_reason = None
     with response:
         for line in response:
@@ -81,6 +82,8 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
                     first_generated = last_generated
                 if visible and first_content is None:
                     first_content = last_generated
+            if isinstance(event.get("timings"), dict):
+                timings.update(event["timings"])
             event_usage = event.get("usage")
             if isinstance(event_usage, dict) and event_usage:
                 usage = event_usage
@@ -94,20 +97,29 @@ def measure(base, key, model, request_id, prompt=None, max_tokens=128, activatio
     tokens = usage.get("completion_tokens")
     if type(prompt_tokens) is not int or prompt_tokens <= 0 or type(tokens) is not int or tokens <= 0:
         raise IncompleteStream("completed stream had no positive token usage", usage, finish_reason)
+    if uncached and (timings.get("cache_n", 0) or (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)):
+        raise IncompleteStream("uncached request reused prompt tokens", usage, finish_reason)
+    def backend_rate(name):
+        rate = timings.get(name)
+        return rate if type(rate) in (float, int) and math.isfinite(rate) and rate > 0 else None
+
     decode = last_generated - first_generated
     return {"ttft_seconds": first_content, "elapsed_seconds": time.monotonic() - start,
             "first_generated_token_seconds": first_generated,
             "prompt_tokens": prompt_tokens, "completion_tokens": tokens, "finish_reason": finish_reason,
             "decode_tokens_per_second": (tokens - 1) / decode if tokens > 1 and decode else None,
-            "activation_retries": attempts}
+            "prefill_tokens_per_second": backend_rate("prompt_per_second"),
+            "backend_decode_tokens_per_second": backend_rate("predicted_per_second"), "activation_retries": attempts}
 
 
 def summarize(samples, elapsed):
     ttft = sorted(sample["ttft_seconds"] for sample in samples)
     decode = [sample["decode_tokens_per_second"] for sample in samples
               if sample.get("decode_tokens_per_second") is not None]
+    prefill = [row["prefill_tokens_per_second"] for row in samples if row.get("prefill_tokens_per_second") is not None]
     tokens = [sample["completion_tokens"] for sample in samples]
     return {
+        "median_prefill_tokens_per_second": statistics.median(prefill) if prefill else None,
         "median_ttft_seconds": statistics.median(ttft) if ttft else None,
         "p95_ttft_seconds": ttft[math.ceil(len(ttft) * 0.95) - 1] if ttft else None,
         "median_decode_tokens_per_second": statistics.median(decode) if decode else None,

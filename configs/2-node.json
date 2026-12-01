@@ -2,6 +2,7 @@
   "schema": 1,
   "nodes": 2,
   "status": "candidate",
+  "default_generation": "gemma-4-31b",
   "reserve_gib": [
     12,
     8
@@ -10,10 +11,11 @@
     {
       "id": "gemma-4-31b",
       "kind": "generation",
-      "context": 4096,
-      "slots": 4,
+      "context": 32768,
+      "slots": 1,
       "cache": "q8_0",
-      "kv_bytes": 2941255680,
+      "microbatch": 256,
+      "kv_bytes": 1983119360,
       "files": [
         {
           "repo": "unsloth/gemma-4-31B-it-GGUF",
@@ -22,7 +24,167 @@
           "bytes": 18323733440,
           "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"
         }
-      ]
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900,
+      "placement": "head"
+    },
+    {
+      "id": "qwen3-8-27b",
+      "kind": "generation",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 1140850688,
+      "files": [
+        {
+          "path": "weights/qwen3-8-27b/qwen3-8-27b-lean.gguf",
+          "bytes": 16462467456,
+          "sha256": "04ef65179d03f829c064c9c3e6e21200bdb7c00fea289d092e62e9802b1c8bda"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900,
+      "placement": "head"
+    },
+    {
+      "id": "inkling-2-mini",
+      "kind": "generation",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "reasoning": "on",
+      "microbatch": 256,
+      "kv_bytes": 681836544,
+      "files": [
+        {
+          "path": "weights/inkling-2-mini/inkling-2-mini-halo-calibrated-q5-k-m.gguf",
+          "bytes": 19906436704,
+          "sha256": "c8d079c11e7adceb58f15cc71ce0fe8572936c3f434d2c3e760a9b8a188903d5"
+        }
+      ],
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900,
+      "placement": "head"
+    },
+    {
+      "id": "qwen3-8-flash-next",
+      "kind": "generation",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "lazy_table": true,
+      "lazy_table_bytes": 28800138240,
+      "kv_bytes": 534773760,
+      "files": [
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00001-of-00009.gguf",
+          "bytes": 2417207424,
+          "sha256": "acd76a27124f8d081174f30174714ea160e96a688d57de81af4e0eef70286019"
+        },
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00002-of-00009.gguf",
+          "bytes": 28800138432,
+          "sha256": "ff035076c16bd8de19c98ae69b7117496497b030008d6ccf97ecc9495d18edbb"
+        },
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00003-of-00009.gguf",
+          "bytes": 9060699712,
+          "sha256": "3ec526fb01c47a8db721b853b2993c567fbd84683683e20da47f6d8590f2a802"
+        },
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00004-of-00009.gguf",
+          "bytes": 9392741728,
+          "sha256": "580ccd51d47e8861b5be34698259521e3c5b40fb14043b3a653eee1ecdd184fc"
+        },
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00005-of-00009.gguf",
+          "bytes": 9279678592,
+          "sha256": "5c7fe3da34eae171e31d21f6c94eec4a564f442bfc8a12421ca47dc3d3f3967d"
+        },
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00006-of-00009.gguf",
+          "bytes": 8994778720,
+          "sha256": "e757dc03e1958f37ee8ac35b26c3e5dcd0a0be5a37b61f07b0ec82b883ab1a69"
+        },
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00007-of-00009.gguf",
+          "bytes": 9271127168,
+          "sha256": "ed497a55b7a8a01ec97c0262e5d4989e7e689694d2d307654ccb4a1ea2cd2ff0"
+        },
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00008-of-00009.gguf",
+          "bytes": 9225628000,
+          "sha256": "7cb176f88cfc8ad660362cd2cde6435370bc7fda12a4e5961f43f2c67881519e"
+        },
+        {
+          "path": "weights/qwen3-8-flash-next/1-node/model-00009-of-00009.gguf",
+          "bytes": 2479199680,
+          "sha256": "81fa0768501d19f6debca4f047ae94f2723444f8c010594280ea8bba35eef3fe"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900,
+      "placement": "head"
+    },
+    {
+      "id": "minimax-m3-1-flash",
+      "kind": "generation",
+      "placement": "pooled",
+      "tensor_split": [
+        30,
+        31
+      ],
+      "context": 32768,
+      "slots": 1,
+      "cache": "q4_0",
+      "microbatch": 256,
+      "kv_bytes": 1415577600,
+      "files": [
+        {
+          "path": "weights/minimax-m3-1-flash/model-00001-of-00007.gguf",
+          "bytes": 30112878880,
+          "sha256": "0600fffce51bc90a4a9b62384381b7c5453ebf2b3f421cdd11e3a9e006076b00"
+        },
+        {
+          "path": "weights/minimax-m3-1-flash/model-00002-of-00007.gguf",
+          "bytes": 30104635744,
+          "sha256": "87fac41306976fbd0c0a1ae15982278c1ce066a97840864b7a931b82ef7713d0"
+        },
+        {
+          "path": "weights/minimax-m3-1-flash/model-00003-of-00007.gguf",
+          "bytes": 30104635744,
+          "sha256": "9381c88ab581232007c28c71837c4d8407cc99a0014df53b4901765fe8297938"
+        },
+        {
+          "path": "weights/minimax-m3-1-flash/model-00004-of-00007.gguf",
+          "bytes": 30104635744,
+          "sha256": "0748594e33f66a78e4dea7518c6b89c61631d6514239b0ea2c48dc5d0d32ba0f"
+        },
+        {
+          "path": "weights/minimax-m3-1-flash/model-00005-of-00007.gguf",
+          "bytes": 30104635744,
+          "sha256": "e852a8899e3e62bd1906d70963d1950f9a9a7b0eaf786abb22dc958379be5371"
+        },
+        {
+          "path": "weights/minimax-m3-1-flash/model-00006-of-00007.gguf",
+          "bytes": 28296380928,
+          "sha256": "073133d59c9170c248e90047a0e5db01f82d7b445b68d90ef300e04735bdee04"
+        },
+        {
+          "path": "weights/minimax-m3-1-flash/model-00007-of-00007.gguf",
+          "bytes": 11130660352,
+          "sha256": "2dfa395abe59454b232f3aa5660d274831ff161aa239bef177a94e094ed2be5a"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 1800
     },
     {
       "id": "qwen3-embedding-0.6b",
