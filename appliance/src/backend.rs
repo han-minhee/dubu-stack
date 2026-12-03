@@ -173,6 +173,39 @@ impl Backend {
         Ok(())
     }
 
+    pub async fn smoke_generation(&self, model: &str) -> Result<()> {
+        let response = self
+            .client
+            .post(format!("{}/v1/chat/completions", self.origin))
+            .timeout(Duration::from_secs(60))
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "stream": false
+            }))
+            .send()
+            .await
+            .context("send startup smoke generation request")?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "startup smoke generation for {model} returned {}",
+            response.status()
+        );
+        let body: Value = response
+            .json()
+            .await
+            .context("decode startup smoke generation response")?;
+        ensure!(
+            body.get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|choices| !choices.is_empty()),
+            "startup smoke generation for {model} returned no choices"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn switch(
         &self,
         models: &Models,

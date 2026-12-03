@@ -80,12 +80,60 @@ def rocm_version():
     if version_file.is_file():
         return version_file.read_text().strip()
     if shutil.which("dpkg-query"):
-        version = subprocess.run(
-            ["dpkg-query", "-W", "-f=${Version}", "amdrocm10.1-gfx1151"],
+        for package in ("amdrocm10.2-gfx1151", "amdrocm10.1-gfx1151"):
+            version = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Version}", package],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=False,
+            )
+            if version.returncode == 0 and version.stdout.strip():
+                return version.stdout.strip()
+        wildcard = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Version}\n", "amdrocm*-gfx1151"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=False,
         )
-        if version.returncode == 0:
-            return version.stdout.strip()
+        if wildcard.returncode == 0:
+            versions = [line.strip() for line in wildcard.stdout.splitlines() if line.strip()]
+            if versions:
+                return versions[-1]
+    return None
+
+
+def read_energy_uj(*, rapl_path=Path("/sys/class/powercap/intel-rapl:0/energy_uj"),
+                   drm_root=Path("/sys/class/drm")):
+    """Read CPU RAPL and amdgpu energy counters in microjoules when available."""
+    cpu_uj = None
+    try:
+        cpu_uj = int(Path(rapl_path).read_text().strip())
+    except (OSError, ValueError):
+        pass
+
+    gpu_uj = None
+    try:
+        for hwmon in Path(drm_root).glob("card*/device/hwmon/hwmon*"):
+            name_path = hwmon / "name"
+            if name_path.is_file() and name_path.read_text().strip() == "amdgpu":
+                energy_path = hwmon / "energy1_input"
+                if energy_path.is_file():
+                    gpu_uj = int(energy_path.read_text().strip())
+                    break
+    except (OSError, ValueError):
+        pass
+
+    return {"cpu_uj": cpu_uj, "gpu_uj": gpu_uj}
+
+
+def read_junction_temp_c(*, drm_root=Path("/sys/class/drm")):
+    """Read amdgpu junction temperature in Celsius (temp2_input, falling back to temp1_input)."""
+    try:
+        for hwmon in Path(drm_root).glob("card*/device/hwmon/hwmon*"):
+            name_path = hwmon / "name"
+            if name_path.is_file() and name_path.read_text().strip() == "amdgpu":
+                for sensor in ("temp2_input", "temp1_input"):
+                    sensor_path = hwmon / sensor
+                    if sensor_path.is_file():
+                        return int(sensor_path.read_text().strip()) / 1000.0
+    except (OSError, ValueError):
+        pass
     return None
 
 
@@ -129,10 +177,24 @@ def local_memory_budget(gtt_paths, meminfo=Path("/proc/meminfo")):
             "reserve_bytes": reserve, "admissible_bytes": max(0, min(total - used, available_kib * 1024) - reserve)}
 
 
-def run_once(command, env, log, timeout, gtt_paths):
+def _energy_delta_joules(before, after):
+    total_uj = 0
+    found = False
+    for key in ("cpu_uj", "gpu_uj"):
+        start = before.get(key)
+        end = after.get(key)
+        if start is not None and end is not None and end >= start:
+            total_uj += end - start
+            found = True
+    return total_uj / 1_000_000.0 if found else None
+
+
+def run_once(command, env, log, timeout, gtt_paths, *, expected_tokens=0):
     before = vmstat()
+    energy_before = read_energy_uj()
     initial_gtt = gtt_peak = gtt_used(gtt_paths)
     peak_rss = 0
+    peak_junction_c = read_junction_temp_c()
     start = time.monotonic()
     with log.with_suffix(".jsonl").open("wb") as stdout, log.with_suffix(".log").open("wb") as stderr:
         with subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr) as process:
@@ -141,6 +203,9 @@ def run_once(command, env, log, timeout, gtt_paths):
                     peak_rss = max(peak_rss, rss_kib(process.pid))
                     if gtt_peak is not None:
                         gtt_peak = max(gtt_peak, gtt_used(gtt_paths))
+                    temp_c = read_junction_temp_c()
+                    if temp_c is not None:
+                        peak_junction_c = temp_c if peak_junction_c is None else max(peak_junction_c, temp_c)
                     if time.monotonic() - start > timeout:
                         raise TimeoutError(f"llama-bench exceeded {timeout} seconds")
                     time.sleep(0.1)
@@ -149,9 +214,18 @@ def run_once(command, env, log, timeout, gtt_paths):
                     process.kill()
                     process.wait()
     after = vmstat()
+    energy_after = read_energy_uj()
+    energy_joules = _energy_delta_joules(energy_before, energy_after)
+    joules_per_token = (
+        energy_joules / expected_tokens
+        if energy_joules is not None and expected_tokens > 0
+        else None
+    )
     vm_delta = {key: after[key] - before[key] for key in VM_COUNTERS}
     result = {"log": log.name, "returncode": process.returncode, "peak_rss_kib": peak_rss,
-              "gtt_initial_bytes": initial_gtt, "gtt_peak_sampled_bytes": gtt_peak, "vmstat_delta": vm_delta}
+              "gtt_initial_bytes": initial_gtt, "gtt_peak_sampled_bytes": gtt_peak,
+              "peak_junction_c": peak_junction_c, "energy_joules": energy_joules,
+              "joules_per_token": joules_per_token, "vmstat_delta": vm_delta}
     return result
 
 
@@ -283,7 +357,10 @@ def run(args):
             order = (0, 1) if trial % 2 == 0 else (1, 0)
             for arm in order:
                 log = args.output / f"{trial:02d}-{receipt['arms'][arm]['name']}"
-                sample = run_once(commands[arm], environments[arm], log, args.timeout, gtt_paths)
+                sample = run_once(
+                    commands[arm], environments[arm], log, args.timeout, gtt_paths,
+                    expected_tokens=len(args.depths) * tokens,
+                )
                 sample.update(arm=arm, trial=trial, warmup=trial == 0)
                 receipt["runs"].append(sample)
                 if sample["returncode"] or any(sample["vmstat_delta"].values()):

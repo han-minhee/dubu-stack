@@ -18,8 +18,12 @@ Components: main
 Architectures: amd64
 Signed-By: /etc/apt/keyrings/amdrocm.gpg
 APT
+ROCM_SERIES="${ROCM_SERIES:-10.2}"
+ROCM_VERSION="${ROCM_VERSION:-10.2.0-2}"
+
 apt-update.sh
 apt-get install -y --no-install-recommends \
-    amdrocm10.1-gfx1151=10.1.0-3 amdrocm-core-dev10.1-gfx1151=10.1.0-3
+    "amdrocm${ROCM_SERIES}-gfx1151=${ROCM_VERSION}" \
+    "amdrocm-core-dev${ROCM_SERIES}-gfx1151=${ROCM_VERSION}"
 rm -rf /var/lib/apt/lists/*
 test -x /opt/rocm/llvm/bin/clang++

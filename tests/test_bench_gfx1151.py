@@ -105,3 +105,37 @@ class Gfx1151BenchmarkTest(unittest.TestCase):
             first_pair = [call.args[0] for call in runs.call_args_list[:2]]
             self.assertEqual([cmd[cmd.index("-m") + 1] for cmd in first_pair], [str(old), str(new)])
             self.assertTrue(all(cmd[cmd.index("-ctk") + 1] == "q4_0" for cmd in first_pair))
+
+    def test_rocm_version_probes_10_2_then_10_1(self):
+        not_found = SimpleNamespace(returncode=1, stdout="")
+        found_102 = SimpleNamespace(returncode=0, stdout="10.2.0-2\n")
+        found_101 = SimpleNamespace(returncode=0, stdout="10.1.0-3\n")
+        with (patch.object(bench_gfx1151.Path, "is_file", return_value=False),
+              patch.object(bench_gfx1151.shutil, "which", return_value="/usr/bin/dpkg-query"),
+              patch.object(bench_gfx1151.subprocess, "run", side_effect=[found_102])):
+            self.assertEqual(bench_gfx1151.rocm_version(), "10.2.0-2")
+        with (patch.object(bench_gfx1151.Path, "is_file", return_value=False),
+              patch.object(bench_gfx1151.shutil, "which", return_value="/usr/bin/dpkg-query"),
+              patch.object(bench_gfx1151.subprocess, "run", side_effect=[not_found, found_101])):
+            self.assertEqual(bench_gfx1151.rocm_version(), "10.1.0-3")
+
+    def test_energy_and_junction_temp_readers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rapl = root / "energy_uj"
+            rapl.write_text("12500000\n")
+            hwmon = root / "drm/card0/device/hwmon/hwmon3"
+            hwmon.mkdir(parents=True)
+            (hwmon / "name").write_text("amdgpu\n")
+            (hwmon / "energy1_input").write_text("4500000\n")
+            (hwmon / "temp2_input").write_text("83500\n")
+
+            energy = bench_gfx1151.read_energy_uj(rapl_path=rapl, drm_root=root / "drm")
+            self.assertEqual(energy, {"cpu_uj": 12500000, "gpu_uj": 4500000})
+            self.assertAlmostEqual(bench_gfx1151.read_junction_temp_c(drm_root=root / "drm"), 83.5)
+
+            delta = bench_gfx1151._energy_delta_joules(
+                {"cpu_uj": 10_000_000, "gpu_uj": 2_000_000},
+                energy,
+            )
+            self.assertAlmostEqual(delta, 5.0)

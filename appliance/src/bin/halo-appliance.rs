@@ -7,17 +7,20 @@ mod appliance {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command as Exec;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail, ensure};
+    use halo_appliance::admission::{AdmissionDecision, AdmissionLimits, evaluate_admission};
     use halo_appliance::backend::Backend;
-    use halo_appliance::catalog::{Kind, generation_budget};
+    use halo_appliance::catalog::{GIB, Kind, generation_budget};
     use halo_appliance::gateway::{
-        Models, pingap_config_with_timeout, router_with_profile_timeouts,
+        AdmissionHook, GatewayOptions, Models, TelemetryHook, pingap_config_with_timeout,
+        router_with_options,
     };
     use halo_appliance::linux::{
-        Transport, peers, private_address, render_path, require_device_access, setting, uid,
-        validate_device_capacity, worker_arguments,
+        Transport, peers, private_address, render_path, require_device_access,
+        sample_memory_snapshot, setting, uid, validate_device_capacity, worker_arguments,
     };
     use halo_appliance::profile::write_preset;
     use halo_appliance::staging::{Hub, VerifyMode, stage};
@@ -74,7 +77,7 @@ mod appliance {
             .into())
     }
 
-    fn head(capacity: u64, transport: Transport) -> Result<()> {
+    fn head(capacity: u64, transport: Transport, render: PathBuf) -> Result<()> {
         let run = Path::new(RUN);
         let peers = peers(&setting("RPC_PEERS", ""))?;
         ensure!(
@@ -206,17 +209,60 @@ mod appliance {
             .collect::<Vec<_>>();
         let cache = run.join("llama-cache");
         fs::create_dir_all(&cache)?;
+        let reserve_gib = setting("HALO_OS_RESERVE_GIB", "16")
+            .parse::<u64>()
+            .context("invalid HALO_OS_RESERVE_GIB")?;
+        let max_junction_c = setting("HALO_MAX_JUNCTION_C", "95")
+            .parse::<f32>()
+            .context("invalid HALO_MAX_JUNCTION_C")?;
+        ensure!(
+            max_junction_c.is_finite() && max_junction_c > 0.0,
+            "HALO_MAX_JUNCTION_C must be positive"
+        );
+        let startup_smoke = env_flag("HALO_STARTUP_SMOKE", "1")?;
+        let coordination_file = {
+            let value = setting("HALO_COORDINATION_FILE", "");
+            (!value.trim().is_empty()).then(|| PathBuf::from(value))
+        };
+        let limits = AdmissionLimits {
+            reserve_bytes: reserve_gib
+                .checked_mul(GIB)
+                .context("HALO_OS_RESERVE_GIB exceeds range")?,
+            max_junction_c,
+        };
+        let render_for_admission = render.clone();
+        let admission: AdmissionHook =
+            Arc::new(
+                move || match sample_memory_snapshot(&render_for_admission) {
+                    Ok(snapshot) => evaluate_admission(&snapshot, &limits, 0),
+                    Err(error) => {
+                        eprintln!("Halo memory snapshot probe failed: {error:#}");
+                        AdmissionDecision::Denied {
+                            code: "insufficient_headroom",
+                            reason: "Unable to verify unified memory headroom".to_owned(),
+                            retry_after_s: 5,
+                        }
+                    }
+                },
+            );
+        let telemetry: TelemetryHook = Arc::new(move || sample_memory_snapshot(&render).ok());
+
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
             .block_on(async move {
                 let backend = Backend::new(format!("http://{BACKEND_ADDRESS}"))?;
-                let app = router_with_profile_timeouts(
+                let app = router_with_options(
                     routes.clone(),
                     default.clone(),
                     key.trim_end_matches(['\r', '\n']),
                     backend.clone(),
-                    generation_timeouts,
+                    GatewayOptions {
+                        generation_timeouts,
+                        admission: Some(admission),
+                        coordination_file,
+                        telemetry: Some(telemetry),
+                    },
                 )?;
                 let process = Head {
                     preset,
@@ -226,6 +272,7 @@ mod appliance {
                     routes,
                     default,
                     embeddings,
+                    startup_smoke,
                     app,
                     pingap_path,
                 };
@@ -241,6 +288,7 @@ mod appliance {
         routes: Models,
         default: String,
         embeddings: Vec<String>,
+        startup_smoke: bool,
         app: axum::Router,
         pingap_path: PathBuf,
     }
@@ -304,6 +352,9 @@ mod appliance {
             self.backend
                 .check_generation(&self.routes, &self.default)
                 .await?;
+            if self.startup_smoke {
+                self.backend.smoke_generation(&self.default).await?;
+            }
             let listener = TcpListener::bind(ROUTER_ADDRESS).await?;
             let mut pingap = Exec::new(PINGAP);
             pingap
@@ -377,7 +428,7 @@ mod appliance {
         let render = render_path(&setting("HALO_RENDER_DEVICE", "/dev/dri/renderD128"))?;
         let capacity = validate_device_capacity(&render)?;
         match setting("NODE_ROLE", "head").as_str() {
-            "head" => head(capacity, transport),
+            "head" => head(capacity, transport, render),
             "worker" => worker(transport),
             _ => bail!("NODE_ROLE must be head or worker"),
         }
