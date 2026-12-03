@@ -22,3 +22,4 @@ Dockerfile text eol=lf
 *.rs text eol=lf
 Cargo.lock text eol=lf
 appliance/llama-rpc.patch whitespace=-blank-at-eol
+appliance/llama-qwen4.patch whitespace=-blank-at-eol

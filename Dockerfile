@@ -1,6 +1,7 @@
 ARG ROCM_BUILDER=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 ARG LLAMA_REVISION=1f1bea07da0d5c35148f36ee83ef429d314dde15
 ARG LLAMA_CONVERTER_REVISION=171527522610996f5f0acf12334e185156ca8f44
+ARG QWEN4_CONVERTER_REVISION=74e7f44650e264c311e777cd894e24f9847dc050
 FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build-rust
 
 FROM build-rust AS build-control
@@ -27,9 +28,18 @@ FROM backend-compiler AS converter-source
 ARG LLAMA_CONVERTER_REVISION
 RUN fetch-source.sh https://github.com/han-minhee/llama.cpp-uma.git "$LLAMA_CONVERTER_REVISION" /src/llama
 
+FROM backend-compiler AS qwen4-converter-source
+ARG QWEN4_CONVERTER_REVISION
+RUN fetch-source.sh https://github.com/ggml-org/llama.cpp.git "$QWEN4_CONVERTER_REVISION" "/src/converters/$QWEN4_CONVERTER_REVISION"
+
 FROM backend-compiler AS backend-source
 ARG LLAMA_REVISION
 RUN fetch-source.sh https://github.com/han-minhee/llama.cpp-uma.git "$LLAMA_REVISION" /src/llama
+COPY appliance/llama-qwen4.patch /src/
+# Backport ggml-org/llama.cpp #33380 and #33626 to the pinned UMA runtime.
+RUN if [ "$LLAMA_REVISION" = 1f1bea07da0d5c35148f36ee83ef429d314dde15 ]; then \
+      git -C /src/llama apply /src/llama-qwen4.patch; \
+    fi
 FROM backend-source AS build-backend
 # Use the pinned compiler's bin and lib directories without its Debian tools.
 COPY --from=build-rust /usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin/ /opt/uma-rust/bin/
@@ -115,13 +125,15 @@ FROM runtime-base AS tools
 COPY --from=build-backend /staging-tools/ /
 # Quantization search workers score candidates by KL divergence.
 COPY --from=build-perplexity /out/ /
-ENV UMA_CONVERTER=/opt/llama.cpp PATH=/opt/uma/venv/bin:/opt/uma/bin:$PATH PYTHONDONTWRITEBYTECODE=1
+ENV UMA_CONVERTER=/opt/llama.cpp UMA_CONVERTER_ROOT=/opt/uma/converters \
+    PATH=/opt/uma/venv/bin:/opt/uma/bin:$PATH PYTHONDONTWRITEBYTECODE=1
 RUN apt-update.sh && apt-get install -y --no-install-recommends aria2 git python3 python3-venv util-linux && \
     rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/uma/venv
 RUN --mount=type=cache,id=uma-llm-tools-pip-amd64,target=/var/cache/uma-build/pip,sharing=locked \
     pip install --cache-dir /var/cache/uma-build/pip --timeout 120 \
         --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0'
 COPY --from=converter-source --chown=10001:10001 /src/llama /opt/llama.cpp
+COPY --from=qwen4-converter-source --chown=10001:10001 /src/converters /opt/uma/converters
 COPY pyproject.toml README.md LICENSE /src/uma/
 COPY uma_llm /src/uma/uma_llm
 COPY src/behavior_pipeline /src/uma/src/behavior_pipeline

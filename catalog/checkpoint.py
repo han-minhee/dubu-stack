@@ -129,9 +129,12 @@ def publisher_source(key, lock):
     require(lock.get("schema") == 1 and re.fullmatch(r"[a-f0-9]{40}", lock.get("converter_revision", "")),
             "unknown checkpoint lock schema or converter revision")
     model = lock["models"][key]
+    revision = model.get("converter_revision", lock["converter_revision"])
+    require(isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{40}", revision),
+            "invalid checkpoint converter revision")
     files = checkpoint_files(model)
     return {"model": key, "repo": model["repo"], "revision": model["revision"], "license": model["license"],
-            "converter_revision": lock["converter_revision"]}, files
+            "converter_revision": revision}, files
 
 
 def run(action, key, lock, root, use_aria2=False, rate_limit="0", scratch=None):

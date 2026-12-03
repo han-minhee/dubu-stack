@@ -15,11 +15,14 @@ class CheckpointTest(unittest.TestCase):
     def test_public_checkpoint_inventory(self):
         lock = json.loads(checkpoint.LOCK.read_text())
         expected = {"inkling-2-mini": 2, "qwen3-8-flash-next": 131, "qwen3-8-27b": 18,
-                    "gemma-4-31b": 2, "minimax-m3-1-flash": 48, "hy4-flash": 148}
+                    "gemma-4-31b": 2, "minimax-m3-1-flash": 48, "hy4-flash": 148, "qwen4-35b-a3b": 33}
         self.assertEqual(set(lock["models"]), set(expected))
         for model, shards in expected.items():
             files = checkpoint.checkpoint_files(lock["models"][model])
             self.assertEqual(sum(item["path"].endswith(".safetensors") for item in files), shards)
+        for name, model in lock["models"].items():
+            source, _ = checkpoint.publisher_source(name, lock)
+            self.assertEqual(source["converter_revision"], model.get("converter_revision", lock["converter_revision"]))
 
     def test_stage_resumes_verified_files_and_verify_hashes_again(self):
         assets = {"config.json": b"{}", "model.safetensors.index.json": b'{"weight_map":{"weight":"model.safetensors"}}',

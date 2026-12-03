@@ -44,8 +44,7 @@ def model_commands(parser):
     plan.add_argument("--native-dry-run", action="store_true",
                       help="size fixed tiers with llama-quantize.bin using the reference and tensor rules")
     build.add_argument("work_dir", type=Path, help="dedicated writable job directory outside Git")
-    build.add_argument("--converter", type=Path, default=os.environ.get("UMA_CONVERTER"),
-                       required=not os.environ.get("UMA_CONVERTER"), help="clean pinned llama.cpp source checkout")
+    build.add_argument("--converter", type=Path, help="override the tools image's pinned llama.cpp checkout")
     build.add_argument("--offline", action="store_true", help="verify already staged source without network downloads")
     build.add_argument("--aria2", action="store_true", help="resume public checkpoint downloads with aria2c")
     build.add_argument("--rate-limit", default="0", help="aria2 transfer cap, for example 12M")
