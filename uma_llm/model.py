@@ -324,29 +324,42 @@ def validate_reference(directory):
 
 @contextmanager
 def converter_source(source, model, scratch):
-    config = source / "tokenizer_config.json"
-    if model != "gemma-4-31b" or not config.is_file() or version("transformers").split(".")[0] != "4":
+    tokenizer_dir = source / "tokenizer-compat" if model == "qwen4-35b-a3b" else source
+    config = tokenizer_dir / "tokenizer_config.json"
+    if model not in ("gemma-4-31b", "qwen4-35b-a3b") or not config.is_file() or version("transformers").split(".")[0] != "4":
         yield source
         return
     tokenizer = read_json(config)
-    extra = tokenizer.get("extra_special_tokens")
-    if not isinstance(extra, list):
-        yield source
-        return
-    # Transformers 4 uses additional_special_tokens for unnamed special tokens.
-    # Only translate tokens already marked special at fixed IDs in the locked vocabulary.
-    special = {row["content"] for row in read_json(source / "tokenizer.json")["added_tokens"] if row["special"]}
-    require(all(isinstance(token, str) and token in special for token in extra),
-            "Gemma tokenizer references a missing special token")
-    tokenizer.pop("extra_special_tokens")
-    tokenizer["additional_special_tokens"] = list(dict.fromkeys([*tokenizer.get("additional_special_tokens", []), *extra]))
+    if model == "qwen4-35b-a3b":
+        if tokenizer.get("tokenizer_class") != "TokenizersBackend":
+            yield source
+            return
+        # Transformers 4 loads the published tokenizer.json through its generic fast tokenizer.
+        tokenizer["tokenizer_class"] = "PreTrainedTokenizerFast"
+    else:
+        extra = tokenizer.get("extra_special_tokens")
+        if not isinstance(extra, list):
+            yield source
+            return
+        # Transformers 4 uses additional_special_tokens for unnamed special tokens.
+        # Only translate tokens already marked special at fixed IDs in the locked vocabulary.
+        special = {row["content"] for row in read_json(source / "tokenizer.json")["added_tokens"] if row["special"]}
+        require(all(isinstance(token, str) and token in special for token in extra),
+                "Gemma tokenizer references a missing special token")
+        tokenizer.pop("extra_special_tokens")
+        tokenizer["additional_special_tokens"] = list(dict.fromkeys([
+            *tokenizer.get("additional_special_tokens", []), *extra
+        ]))
     with tempfile.TemporaryDirectory(dir=scratch, prefix=".tokenizer-") as directory:
         view = Path(directory) / source.name
-        view.mkdir()
-        for item in source.iterdir():
-            if item.name != config.name:
-                (view / item.name).symlink_to(item.resolve())
-        save_json(view / config.name, tokenizer)
+        folders = (source,) if tokenizer_dir == source else (source, tokenizer_dir)
+        for folder in folders:
+            destination = view / folder.relative_to(source)
+            destination.mkdir()
+            for item in folder.iterdir():
+                if item not in (config, tokenizer_dir):
+                    (destination / item.name).symlink_to(item.resolve(), target_is_directory=item.is_dir())
+        save_json(view / config.relative_to(source), tokenizer)
         yield view
 
 
