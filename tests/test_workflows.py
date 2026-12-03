@@ -6,6 +6,7 @@ import unittest
 from halo_image.workflows import (
     build_krea2_workflow,
     build_minimax_h3_workflow,
+    build_wan22_ti2v_workflow,
     krea2_workflow_sha256,
     minimax_h3_sidecar,
 )
@@ -81,6 +82,25 @@ class WorkflowsTest(unittest.TestCase):
             set(sidecar["file_sha256s"]),
             {"diffusion", "clip", "vae"},
         )
+
+    def test_wan22_ti2v_5b_t2v_and_i2v_workflows(self) -> None:
+        t2v = build_wan22_ti2v_workflow("A lighthouse in fog", width=1280, height=704, frames=121, seed=7)
+        self.assertEqual(t2v["latent"]["class_type"], "EmptyHunyuanLatentVideo")
+        self.assertEqual(t2v["latent"]["inputs"]["length"], 121)
+        self.assertEqual(t2v["decode"]["class_type"], "VAEDecodeTiled")
+
+        i2v = build_wan22_ti2v_workflow(
+            "Waves roll toward shore",
+            width=832,
+            height=480,
+            frames=81,
+            reference_image="start.png",
+        )
+        self.assertEqual(i2v["latent"]["class_type"], "Wan22ImageToVideoLatent")
+        self.assertEqual(i2v["reference"]["inputs"]["image"], "start.png")
+
+        with self.assertRaises(ValueError):
+            build_wan22_ti2v_workflow("Bad frames", frames=120)
 
 
 if __name__ == "__main__":
