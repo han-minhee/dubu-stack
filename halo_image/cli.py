@@ -23,6 +23,7 @@ from .models import (
     stage_models,
     verify_model_root,
 )
+from .qualify import compute_image_parity, qualify_vcn_transcode
 from .workflows import DEFAULT_WORKFLOWS_DIR, minimax_h3_sidecar
 
 
@@ -97,6 +98,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         disabled_models=disabled,
         admission_policy=policy,
         render_device=args.render_device,
+        backend=args.backend,
     )
     engine = ImageGatewayEngine(cfg)
     server = create_http_server(
@@ -195,6 +197,29 @@ def _cmd_probe_idle(args: argparse.Namespace) -> int:
     return 0 if any(r["idle"] for r in reports) else 2
 
 
+def _cmd_qualify_vcn(args: argparse.Namespace) -> int:
+    receipt = qualify_vcn_transcode(
+        args.render_device,
+        args.work_dir,
+        width=args.width,
+        height=args.height,
+        frames=args.frames,
+        fps=args.fps,
+    )
+    print(json.dumps(receipt, indent=2))
+    return 0 if (receipt["ok"] and (not args.require_vaapi or receipt["hardware_vaapi"])) else 1
+
+
+def _cmd_qualify_parity(args: argparse.Namespace) -> int:
+    receipt = compute_image_parity(
+        args.reference.read_bytes(),
+        args.candidate.read_bytes(),
+        min_psnr_db=args.min_psnr_db,
+    )
+    print(json.dumps(receipt, indent=2))
+    return 0 if receipt["passed"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="halo-image", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -252,6 +277,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--render-device",
         default=os.environ.get("HALO_IMAGE_RENDER_DEVICE", "/dev/dri/renderD128"),
     )
+    p_srv.add_argument(
+        "--backend",
+        choices=["comfyui", "diffusers"],
+        default=os.environ.get("HALO_IMAGE_BACKEND", "comfyui"),
+    )
 
     p_rf = sub.add_parser("render-flowy", help="Render a Flowy MiniMax H3 cover or portrait candidate")
     p_rf.add_argument("work", type=Path)
@@ -271,6 +301,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--min-mem-gib", type=float, default=20.0)
     p_pr.add_argument("--min-disk-gib", type=float, default=80.0)
 
+    p_qual = sub.add_parser("qualify", help="Run Experiment 3 VCN and image parity checks")
+    qsub = p_qual.add_subparsers(dest="qualify_cmd", required=True)
+
+    p_vcn = qsub.add_parser("vcn", help="Qualify hardware VA-API VCN MP4 transcoding")
+    p_vcn.add_argument("--render-device", default="/dev/dri/renderD128")
+    p_vcn.add_argument("--work-dir", type=Path, default=Path("/tmp/halo-vcn-qualify"))
+    p_vcn.add_argument("--width", type=int, default=1280)
+    p_vcn.add_argument("--height", type=int, default=704)
+    p_vcn.add_argument("--frames", type=int, default=24)
+    p_vcn.add_argument("--fps", type=int, default=24)
+    p_vcn.add_argument("--require-vaapi", action="store_true")
+
+    p_par = qsub.add_parser("parity", help="Compute image PSNR/MAE parity between two PNGs")
+    p_par.add_argument("reference", type=Path)
+    p_par.add_argument("candidate", type=Path)
+    p_par.add_argument("--min-psnr-db", type=float, default=30.0)
+
     return parser
 
 
@@ -289,6 +336,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_render_flowy(args)
     if args.cmd == "probe-idle":
         return _cmd_probe_idle(args)
+    if args.cmd == "qualify":
+        if args.qualify_cmd == "vcn":
+            return _cmd_qualify_vcn(args)
+        return _cmd_qualify_parity(args)
     return 1
 
 

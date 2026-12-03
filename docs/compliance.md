@@ -22,7 +22,7 @@ docker build \
   -t halo-image-comfy:rocm10.1 -f Dockerfile .
 ```
 
-- `compose.yaml` pins `--use-flash-attention` on ComfyUI (never `auto`) to bypass the ROCm 10.2 AOTriton slowdown (`#10098`) and keep attention deterministic across restarts.
+- `compose.yaml` sets `FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE` and pins `${HALO_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}` on ComfyUI (never `auto`) so attention stays deterministically routed through PyTorch ROCm 10.2 Triton Flash/Efficient SDPA instead of requiring an external `flash-attn` wheel (`--use-flash-attention`, which is absent from AMD's `whl-next` indexes and remains available via `HALO_IMAGE_ATTENTION_FLAG` for custom images), bypassing the ROCm 10.2 AOTriton slowdown (`#10098`).
 
 ## Unified-Memory Co-Location with `halo-llm`
 
