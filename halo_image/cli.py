@@ -13,6 +13,7 @@ import sys
 from typing import Any
 from urllib.request import Request, urlopen
 
+from .admission import AdmissionPolicy
 from .gateway import GatewayConfig, ImageGatewayEngine, create_http_server
 from .idle_probe import probe_remote_host
 from .models import (
@@ -70,6 +71,19 @@ def _cmd_models_assemble(args: argparse.Namespace) -> int:
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     token = _read_token(args.token_file)
+    env_disabled = [
+        item.strip()
+        for item in os.environ.get("HALO_IMAGE_DISABLED_MODELS", "").split(",")
+        if item.strip()
+    ]
+    disabled = tuple(dict.fromkeys([*env_disabled, *(args.disable_model or [])]))
+    coord_env = os.environ.get("HALO_IMAGE_LLM_COORD_FILE", "").strip()
+    coord_file = args.llm_coord_file or (Path(coord_env) if coord_env else None)
+    policy = AdmissionPolicy(
+        reserve_gib=float(args.reserve_gib),
+        max_junction_c=float(args.max_junction_c),
+        llm_coord_file=coord_file,
+    )
     cfg = GatewayConfig(
         comfy_url=args.comfy_url,
         state_dir=args.state_dir,
@@ -80,6 +94,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         allow_unauthenticated_loopback=args.allow_unauthenticated_loopback,
         poll_interval_s=args.poll_interval,
         render_timeout_s=args.timeout,
+        disabled_models=disabled,
+        admission_policy=policy,
+        render_device=args.render_device,
     )
     engine = ImageGatewayEngine(cfg)
     server = create_http_server(
@@ -95,6 +112,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         pass
     finally:
         server.server_close()
+        engine.shutdown()
     return 0
 
 
@@ -218,6 +236,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--tls-key", type=Path, default=None)
     p_srv.add_argument("--poll-interval", type=float, default=1.0)
     p_srv.add_argument("--timeout", type=float, default=900.0)
+    p_srv.add_argument(
+        "--reserve-gib",
+        type=float,
+        default=float(os.environ.get("HALO_IMAGE_RESERVE_GIB", "16")),
+    )
+    p_srv.add_argument(
+        "--max-junction-c",
+        type=float,
+        default=float(os.environ.get("HALO_IMAGE_MAX_JUNCTION_C", "95")),
+    )
+    p_srv.add_argument("--llm-coord-file", type=Path, default=None)
+    p_srv.add_argument("--disable-model", action="append", default=[])
+    p_srv.add_argument(
+        "--render-device",
+        default=os.environ.get("HALO_IMAGE_RENDER_DEVICE", "/dev/dri/renderD128"),
+    )
 
     p_rf = sub.add_parser("render-flowy", help="Render a Flowy MiniMax H3 cover or portrait candidate")
     p_rf.add_argument("work", type=Path)

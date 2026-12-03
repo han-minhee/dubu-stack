@@ -8,11 +8,13 @@ from pathlib import Path
 import struct
 import tempfile
 from threading import Thread
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+from halo_image.admission import AdmissionGovernor, AdmissionPolicy
 from halo_image.gateway import GatewayConfig, ImageGatewayEngine, create_http_server
 from halo_image.models import load_lock
 from halo_image.workflows import krea2_workflow_sha256
@@ -86,12 +88,14 @@ class _MockComfy:
                     pid = req["prompt_id"]
                     graph = req["prompt"]
                     parent.submitted.append(graph)
-                    if "latent" in graph:
+                    if "latent" in graph and "width" in graph["latent"]["inputs"]:
                         w = graph["latent"]["inputs"]["width"]
                         h = graph["latent"]["inputs"]["height"]
-                    else:
+                    elif "4" in graph:
                         w = graph["4"]["inputs"]["width"]
                         h = graph["4"]["inputs"]["height"]
+                    else:
+                        w, h = 1280, 704
                     parent.outputs[pid] = _fake_png(w, h, pid.encode())
                     self._send(200, json.dumps({"prompt_id": pid}).encode())
                     return
@@ -114,12 +118,18 @@ class _MockComfy:
         return f"http://{host}:{port}"
 
 
-def _req(url: str, payload: dict | None = None, token: str | None = None) -> tuple[int, dict]:
+def _req(
+    url: str,
+    payload: dict | None = None,
+    token: str | None = None,
+    *,
+    method: str | None = None,
+) -> tuple[int, dict]:
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = None if payload is None else json.dumps(payload).encode()
-    req = Request(url, data=data, headers=headers)
+    req = Request(url, data=data, headers=headers, method=method)
     try:
         with urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode())
@@ -128,6 +138,13 @@ def _req(url: str, payload: dict | None = None, token: str | None = None) -> tup
             return err.code, json.loads(err.read().decode())
         finally:
             err.close()
+
+
+def _req_bytes(url: str, token: str | None = None) -> tuple[int, bytes, str]:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    req = Request(url, headers=headers)
+    with urlopen(req, timeout=10) as resp:
+        return resp.status, resp.read(), resp.headers.get("Content-Type", "")
 
 
 class GatewayTest(unittest.TestCase):
@@ -247,6 +264,111 @@ class GatewayTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+                engine.shutdown()
+
+    def test_disabled_models_and_async_media_jobs_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _MockComfy() as comfy:
+            tmp_path = Path(tmp)
+            model_root = tmp_path / "models"
+            lock_path = tmp_path / "lock.json"
+            self._populate_dummy_models_and_lock(model_root, lock_path)
+            state_dir = tmp_path / "state"
+            token = "test-secret-token"
+
+            def fake_transcoder(
+                input_path: Path,
+                _scratch: Path,
+                artifact_path: Path,
+                **_kwargs: object,
+            ) -> dict:
+                artifact_path.parent.mkdir(parents=True, exist_ok=True)
+                mp4 = b"\x00\x00\x00\x18ftypmp42" + input_path.read_bytes()
+                artifact_path.write_bytes(mp4)
+                return {
+                    "codec": "hevc_vaapi",
+                    "sha256": hashlib.sha256(mp4).hexdigest(),
+                    "bytes": len(mp4),
+                    "path": str(artifact_path),
+                }
+
+            governor = AdmissionGovernor(
+                AdmissionPolicy(),
+                meminfo_path=tmp_path / "missing-meminfo",
+                drm_root=tmp_path / "missing-drm",
+            )
+            engine = ImageGatewayEngine(
+                GatewayConfig(
+                    comfy_url=comfy.url,
+                    state_dir=state_dir,
+                    model_root=model_root,
+                    lock_path=lock_path,
+                    bearer_token=token,
+                    poll_interval_s=0.01,
+                    disabled_models=("minimax-h3-image",),
+                ),
+                governor=governor,
+                transcoder=fake_transcoder,
+            )
+            server = create_http_server("127.0.0.1", 0, engine)
+            t = Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                status, err = _req(
+                    base + "/v1/images/generations",
+                    {"model": "minimax-h3-image", "prompt": "Disabled cover"},
+                    token=token,
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(err["error"], "model_disabled_by_policy")
+
+                video_req = {
+                    "model": "wan2.2-ti2v-5b",
+                    "prompt": "Lantern swaying in breeze",
+                    "size": "1280x704",
+                    "frames": 121,
+                    "fps": 24,
+                    "steps": 24,
+                    "idempotency_key": "video-job-1",
+                }
+                status, created = _req(base + "/v1/media/jobs", video_req, token=token)
+                self.assertEqual(status, 202)
+                job_id = created["job_id"]
+
+                status, replay = _req(base + "/v1/media/jobs", video_req, token=token)
+                self.assertEqual(status, 200)
+                self.assertEqual(replay["job_id"], job_id)
+
+                deadline = time.monotonic() + 5.0
+                job = created
+                while time.monotonic() < deadline and job["status"] not in {"SUCCEEDED", "FAILED"}:
+                    _, job = _req(base + f"/v1/media/jobs/{job_id}", token=token)
+                    time.sleep(0.02)
+                self.assertEqual(job["status"], "SUCCEEDED")
+                self.assertEqual(job["artifact_mime"], "video/mp4")
+
+                art_status, art_bytes, art_mime = _req_bytes(
+                    base + f"/v1/media/jobs/{job_id}/artifact", token=token
+                )
+                self.assertEqual(art_status, 200)
+                self.assertEqual(art_mime, "video/mp4")
+                self.assertIn(b"ftypmp42", art_bytes)
+
+                status, listing = _req(base + "/v1/media/jobs", token=token)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(listing["data"]), 1)
+
+                status, del_res = _req(
+                    base + f"/v1/media/jobs/{job_id}",
+                    token=token,
+                    method="DELETE",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(del_res["status"], "SUCCEEDED")
+            finally:
+                server.shutdown()
+                server.server_close()
+                engine.shutdown()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,11 @@ from .models import DEFAULT_LOCK_PATH, load_lock
 
 DEFAULT_WORKFLOWS_DIR = Path(__file__).resolve().parents[1] / "workflows"
 
+WAN22_ALLOWED_SIZES = {
+    "1280x704": (1280, 704),
+    "832x480": (832, 480),
+}
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -105,6 +110,65 @@ def build_minimax_h3_workflow(
     graph["4"]["inputs"]["height"] = h
     graph["6"]["inputs"]["seed"] = int(seed)
     graph["8"]["inputs"]["filename_prefix"] = filename_prefix or f"flowy/{kind}"
+    return graph
+
+
+def build_wan22_ti2v_workflow(
+    prompt: str,
+    *,
+    width: int = 1280,
+    height: int = 704,
+    frames: int = 121,
+    fps: int = 24,
+    steps: int = 24,
+    cfg: float = 5.0,
+    seed: int = 42,
+    reference_image: str | None = None,
+    filename_prefix: str = "halo/wan22",
+    workflows_dir: Path = DEFAULT_WORKFLOWS_DIR,
+) -> dict[str, Any]:
+    """Build a Wan 2.2 TI2V-5B T2V or I2V workflow using tiled 3D VAE decode."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Wan 2.2 prompt must be a non-empty string")
+    if (int(width), int(height)) not in WAN22_ALLOWED_SIZES.values():
+        raise ValueError(f"Unsupported Wan 2.2 resolution: {width}x{height}")
+    if int(frames) < 1 or int(frames) > 121 or (int(frames) - 1) % 4 != 0:
+        raise ValueError("Wan 2.2 frames must be in 1..121 and satisfy (frames - 1) % 4 == 0")
+    if int(steps) < 1 or int(steps) > 50:
+        raise ValueError("Wan 2.2 steps must be between 1 and 50")
+    if int(fps) < 1 or int(fps) > 60:
+        raise ValueError("Wan 2.2 fps must be between 1 and 60")
+
+    spec = load_workflow_spec("wan22_ti2v_5b.json", workflows_dir=workflows_dir)
+    graph = copy.deepcopy(spec["prompt"])
+    graph["positive"]["inputs"]["text"] = prompt
+    graph["sampler"]["inputs"]["seed"] = int(seed)
+    graph["sampler"]["inputs"]["steps"] = int(steps)
+    graph["sampler"]["inputs"]["cfg"] = float(cfg)
+    graph["save"]["inputs"]["filename_prefix"] = filename_prefix
+    graph["save"]["inputs"]["fps"] = float(fps)
+
+    if reference_image:
+        graph["reference"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": reference_image},
+        }
+        graph["latent"] = {
+            "class_type": "Wan22ImageToVideoLatent",
+            "inputs": {
+                "vae": ["vae", 0],
+                "start_image": ["reference", 0],
+                "width": int(width),
+                "height": int(height),
+                "length": int(frames),
+                "batch_size": 1,
+            },
+        }
+    else:
+        graph["latent"]["inputs"]["width"] = int(width)
+        graph["latent"]["inputs"]["height"] = int(height)
+        graph["latent"]["inputs"]["length"] = int(frames)
+
     return graph
 
 
