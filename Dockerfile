@@ -37,6 +37,8 @@ RUN python -c 'from importlib.metadata import version; print("torch==" + version
     && pip check \
     && rm -f /tmp/torch-constraint
 
-RUN EXPECTED_ROCM="${ROCM_VERSION}" python -c 'import os; from importlib.metadata import version; import torch; expected = os.environ["EXPECTED_ROCM"]; assert version("rocm") == expected and torch.__version__.endswith("+rocm" + expected) and torch.version.hip; print("ROCm SDK", version("rocm"), "HIP", torch.version.hip)'
+RUN EXPECTED_ROCM="${ROCM_VERSION}" python -c 'import os; from importlib.metadata import version; import torch; expected = os.environ["EXPECTED_ROCM"]; assert version("rocm") == expected and torch.__version__.endswith("+rocm" + expected) and torch.version.hip; print("ROCm SDK", version("rocm"), "HIP", torch.version.hip)' \
+    && mkdir -p /opt/comfy \
+    && ln -s /app/ComfyUI/custom_nodes /opt/comfy/custom_nodes
 
 ENTRYPOINT ["python", "main.py"]

@@ -20,6 +20,7 @@ services:
       XDG_CACHE_HOME: /state/cache
       HIP_VISIBLE_DEVICES: "0"
       PYTHONDONTWRITEBYTECODE: "1"
+      FLASH_ATTENTION_TRITON_AMD_ENABLE: "TRUE"
     command:
       - --listen
       - 0.0.0.0
@@ -42,7 +43,7 @@ services:
       - ComfyUI-GGUF
       - --disable-assets
       - --cache-none
-      - --use-flash-attention
+      - "${HALO_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}"
       - --disable-dynamic-vram
       - --disable-pinned-memory
       - --lowvram
@@ -76,9 +77,11 @@ services:
     restart: "no"
     init: true
     user: "${HALO_IMAGE_UID:-1000}:${HALO_IMAGE_GID:-1000}"
+    group_add: ["${HALO_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    devices: ["${HALO_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}:${HALO_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}"]
     tmpfs: ["/tmp:size=256m,mode=1777"]
     environment:
       HALO_IMAGE_RESERVE_GIB: ${HALO_IMAGE_RESERVE_GIB:-16}
@@ -86,6 +89,7 @@ services:
       HALO_IMAGE_LLM_COORD_FILE: ${HALO_IMAGE_LLM_COORD_FILE:-}
       HALO_IMAGE_DISABLED_MODELS: ${HALO_IMAGE_DISABLED_MODELS:-}
       HALO_IMAGE_RENDER_DEVICE: ${HALO_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}
+      HALO_IMAGE_BACKEND: ${HALO_IMAGE_BACKEND:-comfyui}
     depends_on:
       comfy:
         condition: service_healthy

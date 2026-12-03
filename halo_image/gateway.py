@@ -21,6 +21,7 @@ from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .admission import AdmissionGovernor, AdmissionPolicy
+from .diffusers_worker import JobCancelledError, PhasedDiffusersRunner
 from .jobs import (
     CANCELLED,
     DENOISING,
@@ -240,6 +241,9 @@ class GatewayConfig:
     disabled_models: tuple[str, ...] = ()
     admission_policy: AdmissionPolicy | None = None
     render_device: str = "/dev/dri/renderD128"
+    backend: str = "comfyui"
+    enable_torch_compile: bool = False
+    inductor_cache_dir: Path | None = None
     start_job_worker: bool = True
 
 
@@ -252,7 +256,10 @@ class ImageGatewayEngine:
         comfy: ComfyClient | None = None,
         governor: AdmissionGovernor | None = None,
         transcoder: Callable[..., dict[str, Any]] | None = None,
+        diffusers_runner: PhasedDiffusersRunner | None = None,
     ) -> None:
+        if config.backend not in {"comfyui", "diffusers"}:
+            raise ValueError(f"Unsupported media backend: {config.backend!r}")
         self.config = config
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
         self.lock_data = load_lock(config.lock_path)
@@ -266,6 +273,16 @@ class ImageGatewayEngine:
         self._disabled_models = {m.strip() for m in config.disabled_models if m.strip()}
         self.governor = governor or AdmissionGovernor(config.admission_policy)
         self._transcoder = transcoder or transcode_to_mp4_atomic
+        self._diffusers_runner = diffusers_runner or (
+            PhasedDiffusersRunner(
+                self.governor,
+                model_root=config.model_root,
+                enable_compile=config.enable_torch_compile,
+                inductor_cache_dir=config.inductor_cache_dir,
+            )
+            if config.backend == "diffusers"
+            else None
+        )
         self._render_lock = Lock()
         self.job_store = MediaJobStore(config.state_dir)
         self.job_store.recover_incomplete_jobs()
@@ -774,34 +791,54 @@ class ImageGatewayEngine:
                 )
                 return
 
-            stage = ENCODING
-            self.job_store.transition(job_id, ENCODING)
-            prompt_id, graph = self._build_media_job_graph(job_id, payload)
+            if self.config.backend == "diffusers" and self._diffusers_runner is not None:
+                def on_phase(new_phase: str) -> None:
+                    nonlocal stage
+                    stage = new_phase
+                    self.job_store.transition(job_id, new_phase)
 
-            if self.job_store.is_cancel_requested(job_id):
-                self.job_store.transition(job_id, CANCELLED)
-                return
+                def on_progress(step_idx: int, _total: int) -> None:
+                    self.job_store.transition(job_id, DENOISING, step_current=step_idx)
 
-            stage = DENOISING
-            self.job_store.transition(job_id, DENOISING, step_current=0)
-            with self._render_lock:
-                raw_bytes, filename, mime = self.comfy.render_media(
-                    prompt_id,
-                    graph,
-                    cancel_check=lambda: self._stop_event.is_set()
-                    or self.job_store.is_cancel_requested(job_id),
+                with self._render_lock:
+                    raw_bytes, filename, mime = self._diffusers_runner.run(
+                        model,
+                        payload,
+                        priority=priority,
+                        cancel_check=lambda: self._stop_event.is_set()
+                        or self.job_store.is_cancel_requested(job_id),
+                        phase_cb=on_phase,
+                        progress_cb=on_progress,
+                    )
+            else:
+                stage = ENCODING
+                self.job_store.transition(job_id, ENCODING)
+                prompt_id, graph = self._build_media_job_graph(job_id, payload)
+
+                if self.job_store.is_cancel_requested(job_id):
+                    self.job_store.transition(job_id, CANCELLED)
+                    return
+
+                stage = DENOISING
+                self.job_store.transition(job_id, DENOISING, step_current=0)
+                with self._render_lock:
+                    raw_bytes, filename, mime = self.comfy.render_media(
+                        prompt_id,
+                        graph,
+                        cancel_check=lambda: self._stop_event.is_set()
+                        or self.job_store.is_cancel_requested(job_id),
+                    )
+
+                if self.job_store.is_cancel_requested(job_id):
+                    self.job_store.transition(job_id, CANCELLED)
+                    return
+
+                stage = VAE_DECODE
+                self.job_store.transition(
+                    job_id,
+                    VAE_DECODE,
+                    step_current=int(job.get("step_total") or 0),
                 )
-
-            if self.job_store.is_cancel_requested(job_id):
-                self.job_store.transition(job_id, CANCELLED)
-                return
-
-            stage = VAE_DECODE
-            self.job_store.transition(
-                job_id,
-                VAE_DECODE,
-                step_current=int(job.get("step_total") or 0),
-            )
 
             if job["media_type"] == "video":
                 stage = TRANSCODING
@@ -836,6 +873,9 @@ class ImageGatewayEngine:
                     artifact_sha256=digest,
                     artifact_mime=mime,
                 )
+        except JobCancelledError:
+            self.job_store.transition(job_id, CANCELLED)
+            return
         except GatewayError as exc:
             if exc.code == "job_cancelled":
                 self.job_store.transition(job_id, CANCELLED)
