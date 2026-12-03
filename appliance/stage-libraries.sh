@@ -43,7 +43,7 @@ for component in rocblas hipblaslt; do
         done < <(find -L "$source/" -type f -print0)
     done
 done
-# ROCm 10.1 resolves runtime code objects from the sibling KPack directory.
+# ROCm 10.1/10.2 resolves runtime code objects from the sibling KPack directory.
 # ROCm's library prefix can contain symlinks to the versioned Core SDK.
 rocm_root=$(dirname "$(readlink -f /opt/rocm/lib)")
 kpack_dir="$rocm_root/.kpack"

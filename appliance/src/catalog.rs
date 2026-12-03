@@ -97,6 +97,8 @@ pub struct Model {
     #[serde(default)]
     pub lazy_table: bool,
     pub lazy_table_bytes: Option<u64>,
+    #[serde(default)]
+    pub kv_unified: bool,
 }
 
 impl Model {
@@ -319,6 +321,7 @@ impl Manifest {
                 "tensor_split",
                 "lazy_table_bytes",
                 "kv_layout",
+                "kv_unified",
             ] {
                 ensure!(
                     !original.get(key).is_some_and(serde_json::Value::is_null),
@@ -366,7 +369,8 @@ impl Manifest {
                             "lazy_table",
                             "lazy_table_bytes",
                             "reasoning",
-                            "kv_layout"
+                            "kv_layout",
+                            "kv_unified"
                         ]
                         .iter()
                         .all(|key| original.get(key).is_none()),

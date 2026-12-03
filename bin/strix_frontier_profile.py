@@ -57,7 +57,7 @@ def profile(config, model, pack, output):
             limits = ["-v", f"{pack}:/pack:ro", "-v", f"{model}:/model.gguf:ro", "-w", "/output",
                       "-e", "HOME=/output", "-e", "LD_LIBRARY_PATH=/pack/halo/lib:/opt/rocm/lib"]
             result = recorder.run(directory / "thermal", args, gpu=True, container_options=limits,
-                                  entrypoint="/opt/rocm/core-10.1/bin/rocprofv3", image=config["profile_image"])
+                                  entrypoint=config.get("rocprof_entrypoint", "/opt/rocm/bin/rocprofv3"), image=config["profile_image"])
             require(result["returncode"] == 0 and not result["thermal_abort"], f"{label}: ROCprof did not complete")
             traces = sorted((directory / "raw").rglob("*_results.json"))
             require(len(traces) == 1, f"{label}: expected one kernel trace")

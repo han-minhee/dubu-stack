@@ -100,15 +100,24 @@ pub fn gpu_sysfs(render: &Path) -> Result<PathBuf> {
         .join("device"))
 }
 
-pub fn memory_bytes() -> Result<u64> {
-    let info = fs::read_to_string("/proc/meminfo")?;
+pub fn parse_meminfo_bytes(info: &str, key: &str) -> Result<u64> {
     let kib = info
         .lines()
-        .find_map(|line| property(line, "MemTotal:"))
+        .find_map(|line| property(line, key))
         .and_then(|value| value.split_whitespace().next())
-        .context("missing host memory amount")?
+        .with_context(|| format!("missing {key} in meminfo"))?
         .parse::<u64>()?;
     kib.checked_mul(1024).context("host memory exceeds range")
+}
+
+pub fn memory_bytes() -> Result<u64> {
+    let info = fs::read_to_string("/proc/meminfo")?;
+    parse_meminfo_bytes(&info, "MemTotal:")
+}
+
+pub fn available_memory_bytes() -> Result<u64> {
+    let info = fs::read_to_string("/proc/meminfo")?;
+    parse_meminfo_bytes(&info, "MemAvailable:")
 }
 
 pub fn gtt_bytes(render: &Path) -> Result<u64> {
@@ -117,6 +126,46 @@ pub fn gtt_bytes(render: &Path) -> Result<u64> {
             .trim()
             .parse()?,
     )
+}
+
+pub fn gtt_used_bytes(render: &Path) -> Result<u64> {
+    Ok(
+        fs::read_to_string(gpu_sysfs(render)?.join("mem_info_gtt_used"))?
+            .trim()
+            .parse()?,
+    )
+}
+
+pub fn gpu_junction_temp_c(render: &Path) -> Option<f32> {
+    let hwmon_dir = gpu_sysfs(render).ok()?.join("hwmon");
+    let entries = fs::read_dir(hwmon_dir).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if fs::read_to_string(dir.join("name"))
+            .ok()
+            .is_some_and(|name| name.trim() == "amdgpu")
+        {
+            for sensor in ["temp2_input", "temp1_input"] {
+                if let Ok(raw) = fs::read_to_string(dir.join(sensor))
+                    && let Ok(millideg) = raw.trim().parse::<u64>()
+                {
+                    return Some(millideg as f32 / 1000.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn sample_memory_snapshot(render: &Path) -> Result<crate::admission::MemorySnapshot> {
+    let info = fs::read_to_string("/proc/meminfo")?;
+    Ok(crate::admission::MemorySnapshot {
+        total_bytes: parse_meminfo_bytes(&info, "MemTotal:")?,
+        available_bytes: parse_meminfo_bytes(&info, "MemAvailable:")?,
+        gtt_total_bytes: gtt_bytes(render)?,
+        gtt_used_bytes: gtt_used_bytes(render)?,
+        junction_temp_c: gpu_junction_temp_c(render),
+    })
 }
 
 pub fn uid() -> u32 {
@@ -245,6 +294,21 @@ mod tests {
             "ROCm0"
         );
         assert!(peers("10.0.0.1:42,10.0.0.1:42").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_meminfo_total_and_available() -> Result<()> {
+        let sample = "MemTotal:       131072000 kB\nMemAvailable:   100663296 kB\n";
+        assert_eq!(
+            parse_meminfo_bytes(sample, "MemTotal:")?,
+            131_072_000 * 1024
+        );
+        assert_eq!(
+            parse_meminfo_bytes(sample, "MemAvailable:")?,
+            100_663_296 * 1024
+        );
+        assert!(parse_meminfo_bytes(sample, "MemFree:").is_err());
         Ok(())
     }
 }

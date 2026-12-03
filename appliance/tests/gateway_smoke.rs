@@ -7,9 +7,14 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
+use halo_appliance::admission::{
+    AdmissionLimits, CoordinationState, MemorySnapshot, evaluate_admission,
+};
 use halo_appliance::backend::Backend;
-use halo_appliance::catalog::Kind;
-use halo_appliance::gateway::{pingap_config_with_timeout, router_with_profile_timeouts};
+use halo_appliance::catalog::{GIB, Kind};
+use halo_appliance::gateway::{
+    GatewayOptions, pingap_config_with_timeout, router_with_options, router_with_profile_timeouts,
+};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -376,6 +381,114 @@ async fn exercise(
     servers.upstream.release.add_permits(1);
     assert_eq!(restored.bytes().await?, "data: done\n\n");
 
+    Ok(())
+}
+
+async fn start_with_options(embeddings: bool, options: GatewayOptions) -> Result<Servers> {
+    let fake = Arc::new(FakeBackend {
+        loaded: Mutex::new(Some(NATIVE.to_owned())),
+        embeddings,
+        release: Arc::new(Semaphore::new(0)),
+    });
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend = Backend::new(format!("http://{}", upstream_listener.local_addr()?))?;
+    let mut models = [NATIVE, ALTERNATE, BROKEN]
+        .into_iter()
+        .map(|id| (id.to_owned(), Kind::Generation))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if embeddings {
+        models.insert(EMBEDDING.to_owned(), Kind::Embedding);
+    }
+    let app = router_with_options(models, NATIVE.to_owned(), KEY, backend, options)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let router = listener.local_addr()?;
+    let upstream = Router::new().fallback(upstream).with_state(fake.clone());
+    Ok(Servers {
+        router,
+        upstream: fake,
+        tasks: vec![
+            tokio::spawn(async move {
+                axum::serve(upstream_listener, upstream)
+                    .await
+                    .expect("serve mock");
+            }),
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve router");
+            }),
+        ],
+    })
+}
+
+#[tokio::test]
+async fn admission_denial_returns_503_with_retry_after() -> Result<()> {
+    let temp = Arc::new(Mutex::new(72.0_f32));
+    let avail_gib = Arc::new(Mutex::new(60_u64));
+    let temp_probe = temp.clone();
+    let avail_probe = avail_gib.clone();
+    let options = GatewayOptions {
+        admission: Some(Arc::new(move || {
+            let snapshot = MemorySnapshot {
+                total_bytes: 128 * GIB,
+                available_bytes: *avail_probe.lock().expect("avail lock") * GIB,
+                gtt_total_bytes: 112 * GIB,
+                gtt_used_bytes: 40 * GIB,
+                junction_temp_c: Some(*temp_probe.lock().expect("temp lock")),
+            };
+            evaluate_admission(&snapshot, &AdmissionLimits::default(), 0)
+        })),
+        ..GatewayOptions::default()
+    };
+    let servers = start_with_options(false, options).await?;
+    let origin = format!("http://{}", servers.router);
+    let http = client().build()?;
+
+    *avail_gib.lock().expect("avail lock") = 12;
+    let denied_mem = post(&http, &origin, ROUTES[0], json!({"model": NATIVE})).await?;
+    assert_eq!(denied_mem.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(denied_mem.headers().contains_key("retry-after"));
+    assert_eq!(
+        denied_mem.json::<Value>().await?["error"]["code"],
+        "insufficient_headroom"
+    );
+
+    *avail_gib.lock().expect("avail lock") = 60;
+    *temp.lock().expect("temp lock") = 96.0;
+    let denied_temp = post(&http, &origin, ROUTES[0], json!({"model": NATIVE})).await?;
+    assert_eq!(denied_temp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(denied_temp.headers().contains_key("retry-after"));
+    assert_eq!(
+        denied_temp.json::<Value>().await?["error"]["code"],
+        "thermal_throttled"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordination_file_tracks_active_generation_requests() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let coord_path = scratch.path().join("llm-coord.json");
+    let options = GatewayOptions {
+        coordination_file: Some(coord_path.clone()),
+        ..GatewayOptions::default()
+    };
+    let servers = start_with_options(false, options).await?;
+    let origin = format!("http://{}", servers.router);
+    let http = client().build()?;
+
+    let initial: CoordinationState = serde_json::from_slice(&std::fs::read(&coord_path)?)?;
+    assert_eq!(initial.active_generation_requests, 0);
+    assert_eq!(initial.active_model.as_deref(), Some(NATIVE));
+
+    let mut active = post(&http, &origin, ROUTES[0], json!({"stream": true})).await?;
+    first_frame(&mut active, NATIVE).await?;
+    let during: CoordinationState = serde_json::from_slice(&std::fs::read(&coord_path)?)?;
+    assert_eq!(during.active_generation_requests, 1);
+
+    servers.upstream.release.add_permits(1);
+    assert_eq!(active.bytes().await?, "data: done\n\n");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let after: CoordinationState = serde_json::from_slice(&std::fs::read(&coord_path)?)?;
+    assert_eq!(after.active_generation_requests, 0);
     Ok(())
 }
 

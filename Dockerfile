@@ -15,11 +15,13 @@ RUN tar -xzf /tmp/pingap.tar.gz -C /tmp && install /tmp/pingap-linux-musl-x86-ru
 ADD https://raw.githubusercontent.com/vicanso/pingap/5c8c3130127020e48f37896c7d5c46e8ec3442fb/LICENSE /out/pingap.LICENSE
 
 FROM ${ROCM_BUILDER} AS backend-compiler
+ARG ROCM_SERIES=10.2
+ARG ROCM_VERSION=10.2.0-2
 ENV DEBIAN_FRONTEND=noninteractive
 COPY appliance/apt-update.sh /usr/local/bin/
 RUN apt-update.sh && apt-get install -y --no-install-recommends ca-certificates curl git cmake ninja-build build-essential python3 binutils gpg libnuma1 libdrm-dev && rm -rf /var/lib/apt/lists/*
 COPY appliance/fetch-source.sh appliance/install-rocm.sh /usr/local/bin/
-RUN install-rocm.sh
+RUN ROCM_SERIES="$ROCM_SERIES" ROCM_VERSION="$ROCM_VERSION" install-rocm.sh
 
 FROM backend-compiler AS converter-source
 ARG LLAMA_CONVERTER_REVISION
@@ -54,6 +56,7 @@ RUN git -C /src/llama apply /src/halo/llama-rpc.patch && \
     { [ "$GGML_HIP_HALO_MMVQ_STUDY" = OFF ] || grep -q 'option(GGML_HIP_HALO_MMVQ_STUDY ' /src/llama/ggml/src/ggml-hip/CMakeLists.txt; } && \
     cmake -S /src/llama -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DGGML_NATIVE=OFF -DGGML_HIP=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGPU_TARGETS=gfx1151 \
+      -DGGML_HIP_NO_VMM=ON -DGGML_HIP_MMQ_MFMA=ON \
       -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF -DGGML_CUDA_FA_ALL_QUANTS=ON \
       -DLLAMA_BUILD_TESTS="$LLAMA_VALIDATION" -DLLAMA_BUILD_EXAMPLES=OFF \
       -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF \

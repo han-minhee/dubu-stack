@@ -1,3 +1,4 @@
+pub mod admission;
 pub mod backend;
 pub mod catalog;
 pub mod gateway;

@@ -33,7 +33,8 @@ pub fn write_preset(
     )?;
     writeln!(
         output,
-        "fit = off\ngpu-layers = all\nload-mode = none\nflash-attn = on\ncache-type-k = {cache}\ncache-type-v = {cache}\nkv-unified = false"
+        "fit = off\ngpu-layers = all\nload-mode = none\nflash-attn = on\ncache-type-k = {cache}\ncache-type-v = {cache}\nkv-unified = {}",
+        if model.kv_unified { "true" } else { "false" }
     )?;
 
     let mut devices = vec!["ROCm0".to_owned()];
@@ -166,6 +167,18 @@ mod tests {
         assert!(
             write_preset(&mut preset, Path::new("bad\npath"), &model, &[], &[], false).is_err()
         );
+        assert!(head.contains("kv-unified = false\n"));
+        model.kv_unified = true;
+        let mut unified = String::new();
+        write_preset(
+            &mut unified,
+            Path::new("/weights/generation.gguf"),
+            &model,
+            &[],
+            &[],
+            false,
+        )?;
+        assert!(unified.contains("kv-unified = true\n"));
         Ok(())
     }
 }
