@@ -45,9 +45,10 @@ weights. The MiniMax search uses UD-IQ3_S for scoring and UD-Q3_K_XL
 as its comparison, with a Q3 floor for every weight tensor.
 [Flash Next control](https://huggingface.co/ggml-org/Qwen3.8-Flash-Next-GGUF) · [MiniMax controls](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF)
 
-Qwen4 35B-A3B uses Unsloth's UD-Q4_K_M and UD-Q4_K_XL as comparison weights.
-Keep both GGUF shards together and disable speculative decoding for matched
-text-generation runs. [Unsloth controls](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/742bc191ff171a5678cc369d5d82436612426e23)
+Qwen4 35B-A3B uses Unsloth's UD-Q4_K_M, UD-Q4_K_XL and UD-Q8_K_XL as
+comparison weights. Keep both GGUF shards together and disable speculative
+decoding for matched text-generation runs.
+[Unsloth controls](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/742bc191ff171a5678cc369d5d82436612426e23)
 
 ## Search specs
 
