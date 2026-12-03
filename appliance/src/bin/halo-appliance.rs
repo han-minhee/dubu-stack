@@ -7,16 +7,18 @@ mod appliance {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command as Exec;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail, ensure};
-    use halo_appliance::admission::{AdmissionDecision, AdmissionLimits, evaluate_admission};
+    use halo_appliance::admission::{
+        AdmissionDecision, AdmissionLimits, RestartTracker, evaluate_admission,
+    };
     use halo_appliance::backend::Backend;
     use halo_appliance::catalog::{GIB, Kind, generation_budget};
     use halo_appliance::gateway::{
-        AdmissionHook, GatewayOptions, Models, TelemetryHook, pingap_config_with_timeout,
-        router_with_options,
+        AdmissionHook, GatewayOptions, MediaUpstream, Models, TelemetryHook,
+        pingap_config_with_timeout, router_with_options,
     };
     use halo_appliance::linux::{
         Transport, peers, private_address, render_path, require_device_access,
@@ -224,6 +226,29 @@ mod appliance {
             let value = setting("HALO_COORDINATION_FILE", "");
             (!value.trim().is_empty()).then(|| PathBuf::from(value))
         };
+        let media_upstream = {
+            let origin = setting("HALO_MEDIA_UPSTREAM", "");
+            if origin.trim().is_empty() {
+                None
+            } else {
+                let key_path = setting("HALO_MEDIA_API_KEY_FILE", "");
+                let bearer = if key_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(
+                        fs::read_to_string(key_path.trim())
+                            .context("read HALO_MEDIA_API_KEY_FILE")?
+                            .trim_end_matches(['\r', '\n'])
+                            .to_owned(),
+                    )
+                };
+                Some(MediaUpstream {
+                    origin: origin.trim().to_owned(),
+                    bearer,
+                })
+            }
+        };
+        let active_model_watch = Arc::new(Mutex::new(Some(default.clone())));
         let limits = AdmissionLimits {
             reserve_bytes: reserve_gib
                 .checked_mul(GIB)
@@ -262,6 +287,8 @@ mod appliance {
                         admission: Some(admission),
                         coordination_file,
                         telemetry: Some(telemetry),
+                        media_upstream,
+                        active_model_watch: Some(active_model_watch.clone()),
                     },
                 )?;
                 let process = Head {
@@ -273,6 +300,7 @@ mod appliance {
                     default,
                     embeddings,
                     startup_smoke,
+                    active_model_watch,
                     app,
                     pingap_path,
                 };
@@ -289,6 +317,7 @@ mod appliance {
         default: String,
         embeddings: Vec<String>,
         startup_smoke: bool,
+        active_model_watch: Arc<Mutex<Option<String>>>,
         app: axum::Router,
         pingap_path: PathBuf,
     }
@@ -319,7 +348,7 @@ mod appliance {
             result
         }
 
-        async fn serve(self, children: &mut Vec<(i32, Child)>) -> Result<()> {
+        async fn spawn_and_ready_llama(&self) -> Result<(i32, Child)> {
             let mut native = Exec::new(LLAMA);
             strip_llama_env(&mut native);
             transport_env(&mut native, self.transport)
@@ -333,50 +362,71 @@ mod appliance {
                     "--models-memory-margin",
                     "0",
                 ]);
-            children.push(spawn(native)?);
+            let mut child = spawn(native)?;
             let deadline = Instant::now() + Duration::from_secs(45);
             loop {
                 match self.backend.readiness(&self.routes).await {
                     Ok(()) => break,
-                    Err(error)
-                        if children[0].1.try_wait()?.is_some() || Instant::now() >= deadline =>
-                    {
+                    Err(error) if child.1.try_wait()?.is_some() || Instant::now() >= deadline => {
                         return Err(error).context("llama-server did not start");
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
                 }
             }
-            for model in std::iter::once(&self.default).chain(&self.embeddings) {
+            let target_generation = self
+                .active_model_watch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| self.default.clone());
+            for model in std::iter::once(&target_generation).chain(&self.embeddings) {
                 self.backend.load(&self.routes, model).await?;
             }
             self.backend
-                .check_generation(&self.routes, &self.default)
+                .check_generation(&self.routes, &target_generation)
                 .await?;
             if self.startup_smoke {
-                self.backend.smoke_generation(&self.default).await?;
+                self.backend.smoke_generation(&target_generation).await?;
             }
+            Ok(child)
+        }
+
+        async fn serve(self, children: &mut Vec<(i32, Child)>) -> Result<()> {
+            children.push(self.spawn_and_ready_llama().await?);
             let listener = TcpListener::bind(ROUTER_ADDRESS).await?;
             let mut pingap = Exec::new(PINGAP);
             pingap
                 .env("PINGAP_DISABLE_ACME", "1")
                 .arg("-c")
-                .arg(self.pingap_path);
+                .arg(&self.pingap_path);
             children.push(spawn(pingap)?);
-            tokio::select! {
-                result = axum::serve(listener, self.app) => result.context("router stopped"),
-                result = poll_children(children) => result,
-            }
-        }
-    }
 
-    async fn poll_children(children: &mut [(i32, Child)]) -> Result<()> {
-        loop {
-            for (_, child) in &mut *children {
-                if let Some(status) = child.try_wait()? {
-                    bail!("a supervised head process exited: {status}");
+            let app = self.app.clone();
+            let mut server = std::pin::pin!(async move {
+                axum::serve(listener, app).await.context("router stopped")
+            });
+            let mut tracker = RestartTracker::default();
+            loop {
+                tokio::select! {
+                    result = &mut server => return result,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        if let Some(status) = children[1].1.try_wait()? {
+                            bail!("pingap exited: {status}");
+                        }
+                        if let Some(status) = children[0].1.try_wait()? {
+                            let Some(delay) = tracker.record_failure(Instant::now()) else {
+                                bail!("llama-server exited repeatedly ({status}); quarantined");
+                            };
+                            eprintln!(
+                                "llama-server exited ({status}); restarting in {}s",
+                                delay.as_secs()
+                            );
+                            tokio::time::sleep(delay).await;
+                            children[0] = self.spawn_and_ready_llama().await?;
+                        }
+                    }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 

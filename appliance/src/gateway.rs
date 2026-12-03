@@ -22,6 +22,7 @@ use crate::backend::Backend;
 use crate::catalog::Kind;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
+const MAX_MEDIA_BODY: usize = 32 * 1024 * 1024;
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(120);
 const RETRY: u64 = 3;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(115);
@@ -30,12 +31,20 @@ pub type Models = BTreeMap<String, Kind>;
 pub type AdmissionHook = Arc<dyn Fn() -> AdmissionDecision + Send + Sync>;
 pub type TelemetryHook = Arc<dyn Fn() -> Option<MemorySnapshot> + Send + Sync>;
 
+#[derive(Clone, Debug)]
+pub struct MediaUpstream {
+    pub origin: String,
+    pub bearer: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct GatewayOptions {
     pub generation_timeouts: BTreeMap<String, Duration>,
     pub admission: Option<AdmissionHook>,
     pub coordination_file: Option<PathBuf>,
     pub telemetry: Option<TelemetryHook>,
+    pub media_upstream: Option<MediaUpstream>,
+    pub active_model_watch: Option<Arc<Mutex<Option<String>>>>,
 }
 
 struct Resident {
@@ -50,10 +59,16 @@ struct Generation {
     drained: Notify,
     coordination_file: Option<PathBuf>,
     telemetry: Option<TelemetryHook>,
+    active_model_watch: Option<Arc<Mutex<Option<String>>>>,
 }
 
 impl Generation {
     fn publish_coordination(&self, readers: usize, active: Option<String>) {
+        if let Some(watch) = &self.active_model_watch {
+            *watch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = active.clone();
+        }
         let Some(path) = &self.coordination_file else {
             return;
         };
@@ -100,6 +115,7 @@ struct Gateway {
     default: String,
     bearer: Vec<u8>,
     upstream: Backend,
+    media_upstream: Option<MediaUpstream>,
     generation_timeouts: BTreeMap<String, Duration>,
     admission: Option<AdmissionHook>,
     active: Arc<Semaphore>,
@@ -246,6 +262,7 @@ pub fn router_with_options(
         drained: Notify::new(),
         coordination_file: options.coordination_file,
         telemetry: options.telemetry,
+        active_model_watch: options.active_model_watch,
     });
     generation.publish_coordination(0, Some(default.clone()));
     let state = Arc::new(Gateway {
@@ -253,6 +270,7 @@ pub fn router_with_options(
         default,
         bearer: format!("Bearer {key}").into_bytes(),
         upstream,
+        media_upstream: options.media_upstream,
         generation_timeouts: options.generation_timeouts,
         admission: options.admission,
         active: Arc::new(Semaphore::new(128)),
@@ -318,10 +336,31 @@ enum Route {
     Generation,
     Messages,
     Embedding,
+    Media,
 }
 
 impl Route {
-    fn pick(request: &Request<Body>, embeddings: bool) -> Option<Self> {
+    fn is_media_path(method: &Method, path: &str) -> bool {
+        match (method, path) {
+            (&Method::POST, "/v1/images/generations" | "/v1/media/jobs") => true,
+            (&Method::GET, "/v1/loras" | "/v1/media/jobs") => true,
+            (&Method::GET | &Method::DELETE, path) if path.starts_with("/v1/media/jobs/") => {
+                let rest = &path["/v1/media/jobs/".len()..];
+                if rest.is_empty() {
+                    return false;
+                }
+                if *method == Method::GET
+                    && let Some(job_id) = rest.strip_suffix("/artifact")
+                {
+                    return !job_id.is_empty() && !job_id.contains('/');
+                }
+                !rest.contains('/')
+            }
+            _ => false,
+        }
+    }
+
+    fn pick(request: &Request<Body>, embeddings: bool, media_enabled: bool) -> Option<Self> {
         match (request.method(), request.uri().path()) {
             (&Method::GET, "/v1/models") => Some(Self::Models),
             (&Method::POST, "/v1/chat/completions" | "/v1/responses" | "/v1/completions") => {
@@ -329,6 +368,9 @@ impl Route {
             }
             (&Method::POST, "/v1/messages") => Some(Self::Messages),
             (&Method::POST, "/v1/embeddings") if embeddings => Some(Self::Embedding),
+            (method, path) if media_enabled && Self::is_media_path(method, path) => {
+                Some(Self::Media)
+            }
             _ => None,
         }
     }
@@ -365,10 +407,134 @@ impl Route {
     }
 }
 
+async fn forward_media(
+    state: &Arc<Gateway>,
+    media: &MediaUpstream,
+    request: Request<Body>,
+) -> Response {
+    let Ok(active) = state.active.clone().try_acquire_owned() else {
+        return Route::Media.error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            "Too many requests in progress",
+            None,
+        );
+    };
+    let (parts, body) = request.into_parts();
+    let method = match parts.method {
+        Method::GET => reqwest::Method::GET,
+        Method::POST => reqwest::Method::POST,
+        Method::DELETE => reqwest::Method::DELETE,
+        _ => {
+            return Route::Media.error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Unsupported media HTTP method",
+                None,
+            );
+        }
+    };
+    let target = format!(
+        "{}{}",
+        media.origin.trim_end_matches('/'),
+        parts
+            .uri
+            .path_and_query()
+            .map_or(parts.uri.path(), |p| p.as_str())
+    );
+    let mut upstream = state
+        .upstream
+        .client
+        .request(method, target)
+        .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(token) = &media.bearer {
+        upstream = upstream.bearer_auth(token);
+    }
+    if parts.method == Method::POST {
+        let Some(length) = body_length(&parts.headers) else {
+            return Route::Media.error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "A valid Content-Length is required",
+                None,
+            );
+        };
+        if length > MAX_MEDIA_BODY {
+            return Route::Media.error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+                "Request body exceeds 32 MiB",
+                None,
+            );
+        }
+        let read = tokio::time::timeout(Duration::from_secs(15), to_bytes(body, length)).await;
+        let Ok(Ok(raw_body)) = read else {
+            return Route::Media.error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Failed to read media request body",
+                None,
+            );
+        };
+        if raw_body.len() != length {
+            return Route::Media.error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Request body length mismatch",
+                None,
+            );
+        }
+        let content_type = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json");
+        upstream = upstream
+            .header(header::CONTENT_TYPE, content_type)
+            .body(raw_body);
+    }
+
+    let timeout = Duration::from_secs(900);
+    let Ok(Ok(proxy)) = tokio::time::timeout(timeout, upstream.send()).await else {
+        return Route::Media.error(
+            StatusCode::BAD_GATEWAY,
+            "media_upstream_unavailable",
+            "Media backend is unavailable",
+            None,
+        );
+    };
+    let mut headers = HeaderMap::new();
+    for name in [
+        "content-type",
+        "content-encoding",
+        "etag",
+        "retry-after",
+        "cache-control",
+        "content-length",
+    ] {
+        if let Some(value) = proxy.headers().get(name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    let status = proxy.status();
+    let result =
+        futures_util::stream::unfold((proxy, active), move |(mut proxy, active)| async move {
+            let value = match tokio::time::timeout(timeout, proxy.chunk()).await {
+                Ok(Ok(Some(chunk))) => Ok(chunk),
+                Ok(Ok(None)) => return None,
+                Ok(Err(error)) => Err(std::io::Error::other(error)),
+                Err(error) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, error)),
+            };
+            Some((value, (proxy, active)))
+        });
+    (status, headers, Body::from_stream(result)).into_response()
+}
+
 async fn handle(State(state): State<Arc<Gateway>>, request: Request<Body>) -> Response {
     let Some(route) = Route::pick(
         &request,
         state.models.values().any(|&model| model == Kind::Embedding),
+        state.media_upstream.is_some(),
     ) else {
         return Route::Models.error(StatusCode::NOT_FOUND, "not_found", "Not found", None);
     };
@@ -388,6 +554,11 @@ async fn handle(State(state): State<Arc<Gateway>>, request: Request<Body>) -> Re
     if route == Route::Models {
         return Json(json!({"object":"list","data":state.models.keys().map(|model|
             json!({"id":model,"object":"model","created":0,"owned_by":"halo"})).collect::<Vec<_>>() })).into_response();
+    }
+    if route == Route::Media
+        && let Some(media) = &state.media_upstream
+    {
+        return forward_media(&state, media, request).await;
     }
 
     let Some(length) = body_length(request.headers()) else {

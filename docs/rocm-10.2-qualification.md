@@ -22,8 +22,8 @@ docker buildx build --platform linux/amd64 --target runtime \
 
 ## Experiment Matrix (Post-Build Hardware Gates)
 
-1. **Experiment 1 (ROCm 10.2 vs 10.1 & GTT Policy)**: Run a 30-minute soak verifying 0 memory-aperture faults (`#10097`), `>=0.99x` `llama-bench` parity via `python3 bin/bench_gfx1151.py`, `>=1.05x` ComfyUI `--use-flash-attention` throughput, and valid `energy_joules` / `peak_junction_c` telemetry.
+1. **Experiment 1 (ROCm 10.2 vs 10.1 & GTT Policy)**: Run a 30-minute soak verifying 0 memory-aperture faults (`#10097`), `>=0.99x` `llama-bench` parity via `python3 bin/bench_gfx1151.py`, `>=1.05x` ComfyUI `--use-pytorch-cross-attention` with `FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE` (overridable via `HALO_IMAGE_ATTENTION_FLAG`) throughput, and valid `energy_joules` / `peak_junction_c` telemetry.
 2. **Experiment 2 (Language Saturation & Kernel Ablation)**: Run `halo-llm evidence bench-matrix` across `C=1, 2, 4, 8` and `bin/bench_gfx1151.py` ablations; keep `llama.cpp-halo` HIP as default unless `vLLM 0.32.0` is provisioned for dedicated `C>=4` / batched-embedding profiles.
-3. **Experiment 3 (Image Parity & Wan 2.2 TI2V-5B Video)**: Qualify `halo-image` on ROCm 10.2.0 (`--use-flash-attention`) and `/v1/media/jobs` (`wan2.2-ti2v-5b`, `1280x704`, 121 frames at 24 fps, FFmpeg `hevc_vaapi`, VMAF `>=93`, 0 swap).
+3. **Experiment 3 (Image Parity & Wan 2.2 TI2V-5B Video)**: Qualify `halo-image` on ROCm 10.2.0 (`--use-pytorch-cross-attention` + `FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE`, overridable via `HALO_IMAGE_ATTENTION_FLAG`) and `/v1/media/jobs` (`wan2.2-ti2v-5b`, `1280x704`, 121 frames at 24 fps, FFmpeg `hevc_vaapi`, VMAF `>=93`, 0 swap).
 4. **Experiment 4 (Mixed-Load Co-Location)**: Run concurrent LLM + media bursts with `HALO_COORDINATION_FILE` shared; promote media to a dedicated node if LLM `p99` TPOT exceeds `1.60x` isolated baseline.
 5. **Experiment 5 (USB4 Pooling Gate)**: Keep `HALO_RPC_TRANSPORT=local` by default; enable `usb4` only after `usb4-rdma` achieves `>=30 Gb/s` bonded goodput, `0` stalls `>1 ms`, and `>=1.50x` `B=1` scaling on models exceeding single-node usable capacity.

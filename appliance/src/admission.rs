@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -126,6 +127,50 @@ pub fn write_coordination_state(path: &Path, state: &CoordinationState) -> Resul
     Ok(())
 }
 
+/// Bounded exponential backoff tracker for supervised worker restarts.
+#[derive(Debug)]
+pub struct RestartTracker {
+    window: Duration,
+    max_restarts: usize,
+    base_backoff: Duration,
+    history: VecDeque<Instant>,
+}
+
+impl Default for RestartTracker {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(120), 3, Duration::from_secs(1))
+    }
+}
+
+impl RestartTracker {
+    pub fn new(window: Duration, max_restarts: usize, base_backoff: Duration) -> Self {
+        Self {
+            window,
+            max_restarts,
+            base_backoff,
+            history: VecDeque::new(),
+        }
+    }
+
+    /// Record an unexpected worker exit; returns the sleep backoff or `None` if quarantined.
+    pub fn record_failure(&mut self, now: Instant) -> Option<Duration> {
+        while let Some(&oldest) = self.history.front() {
+            if now.saturating_duration_since(oldest) > self.window {
+                self.history.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.history.len() >= self.max_restarts {
+            return None;
+        }
+        let attempt = u32::try_from(self.history.len()).unwrap_or(u32::MAX);
+        self.history.push_back(now);
+        let multiplier = 1u32.checked_shl(attempt.min(4)).unwrap_or(16);
+        Some(self.base_backoff.saturating_mul(multiplier))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +264,28 @@ mod tests {
         let loaded: CoordinationState = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(loaded, state);
         Ok(())
+    }
+
+    #[test]
+    fn restart_tracker_backs_off_quarantines_and_resets() {
+        let mut tracker = RestartTracker::new(Duration::from_secs(60), 3, Duration::from_secs(1));
+        let start = Instant::now();
+        assert_eq!(tracker.record_failure(start), Some(Duration::from_secs(1)));
+        assert_eq!(
+            tracker.record_failure(start + Duration::from_secs(5)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            tracker.record_failure(start + Duration::from_secs(10)),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            tracker.record_failure(start + Duration::from_secs(15)),
+            None
+        );
+        assert_eq!(
+            tracker.record_failure(start + Duration::from_secs(76)),
+            Some(Duration::from_secs(1))
+        );
     }
 }

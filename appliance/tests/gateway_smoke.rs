@@ -13,7 +13,8 @@ use halo_appliance::admission::{
 use halo_appliance::backend::Backend;
 use halo_appliance::catalog::{GIB, Kind};
 use halo_appliance::gateway::{
-    GatewayOptions, pingap_config_with_timeout, router_with_options, router_with_profile_timeouts,
+    GatewayOptions, MediaUpstream, pingap_config_with_timeout, router_with_options,
+    router_with_profile_timeouts,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -489,6 +490,136 @@ async fn coordination_file_tracks_active_generation_requests() -> Result<()> {
     tokio::time::sleep(Duration::from_millis(25)).await;
     let after: CoordinationState = serde_json::from_slice(&std::fs::read(&coord_path)?)?;
     assert_eq!(after.active_generation_requests, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn media_proxy_disabled_by_default_and_forwards_when_enabled() -> Result<()> {
+    let disabled_servers = start(false).await?;
+    let http = client().build()?;
+    let disabled_origin = format!("http://{}", disabled_servers.router);
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/loras"),
+        (reqwest::Method::GET, "/v1/media/jobs"),
+        (reqwest::Method::POST, "/v1/images/generations"),
+        (reqwest::Method::POST, "/v1/media/jobs"),
+    ] {
+        let mut req = http
+            .request(method.clone(), format!("{disabled_origin}{path}"))
+            .bearer_auth(KEY);
+        if method == reqwest::Method::POST {
+            req = req.json(&json!({"prompt": "test"}));
+        }
+        assert_eq!(req.send().await?.status(), 404);
+    }
+
+    async fn mock_media(request: Request<Body>) -> Response {
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer media-secret")
+        );
+        let path = request.uri().path().to_owned();
+        match (request.method().clone(), path.as_str()) {
+            (axum::http::Method::GET, "/v1/loras") => {
+                Json(json!({"retro-anime": {"status": "verified"}})).into_response()
+            }
+            (axum::http::Method::POST, "/v1/media/jobs") => (
+                StatusCode::ACCEPTED,
+                Json(json!({"job_id": "mj_1", "status": "QUEUED"})),
+            )
+                .into_response(),
+            (axum::http::Method::GET, "/v1/media/jobs/mj_1/artifact") => (
+                [("content-type", "video/mp4"), ("etag", "\"abc123\"")],
+                Bytes::from_static(b"mp4bytes"),
+            )
+                .into_response(),
+            (axum::http::Method::DELETE, "/v1/media/jobs/mj_1") => {
+                Json(json!({"job_id": "mj_1", "status": "CANCELLED"})).into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    let media_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let media_addr = media_listener.local_addr()?;
+    let media_task = tokio::spawn(async move {
+        let app = Router::new().fallback(mock_media);
+        axum::serve(media_listener, app)
+            .await
+            .expect("serve mock media");
+    });
+
+    let servers = start_with_options(
+        false,
+        GatewayOptions {
+            media_upstream: Some(MediaUpstream {
+                origin: format!("http://{media_addr}"),
+                bearer: Some("media-secret".to_owned()),
+            }),
+            ..GatewayOptions::default()
+        },
+    )
+    .await?;
+    let origin = format!("http://{}", servers.router);
+
+    assert_eq!(
+        http.get(format!("{origin}/v1/loras"))
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    let loras = http
+        .get(format!("{origin}/v1/loras"))
+        .bearer_auth(KEY)
+        .send()
+        .await?;
+    assert_eq!(loras.status(), 200);
+    assert_eq!(
+        loras.json::<Value>().await?["retro-anime"]["status"],
+        "verified"
+    );
+
+    let created = http
+        .post(format!("{origin}/v1/media/jobs"))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "wan2.2-ti2v-5b", "prompt": "waves"}))
+        .send()
+        .await?;
+    assert_eq!(created.status(), 202);
+    assert_eq!(created.json::<Value>().await?["job_id"], "mj_1");
+
+    let artifact = http
+        .get(format!("{origin}/v1/media/jobs/mj_1/artifact"))
+        .bearer_auth(KEY)
+        .send()
+        .await?;
+    assert_eq!(artifact.status(), 200);
+    assert_eq!(
+        artifact
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        artifact.headers().get("etag").and_then(|v| v.to_str().ok()),
+        Some("\"abc123\"")
+    );
+    assert_eq!(artifact.bytes().await?, "mp4bytes");
+
+    let cancelled = http
+        .delete(format!("{origin}/v1/media/jobs/mj_1"))
+        .bearer_auth(KEY)
+        .send()
+        .await?;
+    assert_eq!(cancelled.status(), 200);
+    assert_eq!(cancelled.json::<Value>().await?["status"], "CANCELLED");
+
+    media_task.abort();
     Ok(())
 }
 
