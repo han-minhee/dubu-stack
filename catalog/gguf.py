@@ -372,10 +372,10 @@ def inspect_model(model, root, verify_hash=True):
     if model.get("lazy_table"):
         require(fields.get("general.architecture") in LAZY_ARCHITECTURES and
                 lazy_bytes == model["lazy_table_bytes"], f"{model['id']}: lazy lookup table size or architecture mismatch")
-    return kv_bytes(model, fields)
+    return kv_bytes(model, fields, tensor_names=tensor_names)
 
 
-def kv_bytes(model, fields):
+def kv_bytes(model, fields, *, tensor_names=()):
     arch = fields.get("general.architecture", "")
     require(isinstance(arch, str) and arch, "GGUF architecture missing")
     if model["kind"] == "embedding":
@@ -538,7 +538,8 @@ def kv_bytes(model, fields):
         if sparse is None:
             dense = fields.get(prefix + "leading_dense_block_count", 0)
             require(type(dense) is int and 0 <= dense <= layers, "invalid MiniMax M3 leading layer count")
-            sparse = [index >= dense for index in range(layers)]
+            sparse = [index >= dense or f"blk.{index}.indexer.q_proj.weight" in tensor_names
+                      for index in range(layers)]
         if type(sparse) is bool:
             sparse = [sparse] * layers
         require(isinstance(sparse, list) and len(sparse) == layers and all(type(value) is bool for value in sparse),

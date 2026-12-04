@@ -365,6 +365,16 @@ class SharedGeometryTest(unittest.TestCase):
             with self.subTest(model=case["model"]["id"]):
                 self.assertEqual(kv_bytes(case["model"], case["fields"]), case["bytes"])
 
+    def test_minimax_counts_early_indexers_without_an_explicit_mask(self):
+        path = Path(__file__).with_name("fixtures") / "gguf-geometry.json"
+        case = next(item for item in json.loads(path.read_text(encoding="utf-8"))
+                    if item["fields"]["general.architecture"] == "minimax-m3")
+        fields = case["fields"]
+        early = {f"blk.{index}.indexer.q_proj.weight" for index in range(3)}
+        self.assertEqual(kv_bytes(case["model"], fields, tensor_names=early), 1415577600)
+        fields["minimax-m3.attention.indexer.types"] = [False] * 3 + [True] * 57
+        self.assertEqual(kv_bytes(case["model"], fields, tensor_names=early), case["bytes"])
+
     def test_ernie_full_checkpoint_and_mla_cache_type(self):
         path = Path(__file__).with_name("fixtures") / "gguf-geometry.json"
         case = next(item for item in json.loads(path.read_text(encoding="utf-8"))

@@ -34,13 +34,14 @@ def fetch_refs(args):
         model = {"repo": item["repo"], "revision": item["revision"]}
         for entry in item["files"]:
             path = target / entry["path"]
+            verified = None
             if not path.exists():
                 if args.aria2:
-                    checkpoint.download_aria2(model, entry, target, args.rate_limit, args.scratch)
+                    verified = checkpoint.download_aria2(model, entry, target, args.rate_limit, args.scratch)
                 else:
                     from huggingface_hub import hf_hub_download
                     hf_hub_download(item["repo"], entry["path"], revision=item["revision"], local_dir=target)
-            checkpoint.verify_file(path, entry, None)
+            checkpoint.verify_file(path, entry, verified)
         fetched[item["id"]] = str(target / item["files"][0]["path"])
     return {"references": fetched}
 

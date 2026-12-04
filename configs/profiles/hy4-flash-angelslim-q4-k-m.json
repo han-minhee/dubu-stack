@@ -25,5 +25,7 @@
       "revision": "c50d4dd30be42f2b91138e5731de0e2f32ad56b2"
     }
   ],
+  "lazy_table": true,
+  "lazy_table_bytes": 63360615936,
   "kv_bytes": 361703424
 }

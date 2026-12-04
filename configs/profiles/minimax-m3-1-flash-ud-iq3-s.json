@@ -6,7 +6,7 @@
   "cache": "q4_0",
   "placement": "pooled",
   "reasoning": "off",
-  "kv_bytes": 1401421824,
+  "kv_bytes": 1415577600,
   "files": [
     {
       "path": "weights/controls/minimax/MiniMax-M3.1-Flash-UD-IQ3_S-00001-of-00005.gguf",
