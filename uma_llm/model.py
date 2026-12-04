@@ -59,6 +59,7 @@ def recipe_for(name):
             recipe["reasoning"] in ("on", "off", "auto"),
             "invalid recipe resource settings")
     require(recipe.get("split_max_size") in (None, "40G"), "unsupported conversion shard size")
+    require(type(recipe.get("omit_mtp", False)) is bool, "omit_mtp must be a boolean")
     if "calibration_reference" in recipe:
         require(isinstance(recipe["calibration_reference"], str) and spec.REF_ID.fullmatch(recipe["calibration_reference"]),
                 "invalid calibration reference ID")
@@ -382,6 +383,8 @@ def convert(root, converter, recipe, inputs):
                "--outtype", "bf16", "--outfile", str(pending / "reference.gguf")]
     if recipe.get("split_max_size"):
         command += ["--split-max-size", recipe["split_max_size"]]
+    if recipe.get("omit_mtp"):
+        command += ["--no-mtp"]
     with converter_source(root / "source", recipe.get("model"), root) as source:
         command[2] = str(source)
         subprocess.run(command, check=True, stdout=sys.stderr)
