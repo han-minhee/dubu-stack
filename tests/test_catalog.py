@@ -364,3 +364,15 @@ class SharedGeometryTest(unittest.TestCase):
         for case in json.loads(path.read_text(encoding="utf-8")):
             with self.subTest(model=case["model"]["id"]):
                 self.assertEqual(kv_bytes(case["model"], case["fields"]), case["bytes"])
+
+    def test_ernie_full_checkpoint_and_mla_cache_type(self):
+        path = Path(__file__).with_name("fixtures") / "gguf-geometry.json"
+        case = next(item for item in json.loads(path.read_text(encoding="utf-8"))
+                    if item["fields"]["general.architecture"] == "ernie5_5")
+        model, fields = case["model"], case["fields"]
+        fields["ernie5_5.block_count"] = 43
+        fields["ernie5_5.attention.compress_ratios"] = [128] + ([128] * 6 + [0]) * 6
+        self.assertEqual(kv_bytes(model, fields), 305922048)
+        self.assertEqual(kv_bytes({**model, "slots": 2}, fields), 2 * 305922048)
+        with self.assertRaisesRegex(ValueError, "requires an F16 cache"):
+            kv_bytes({**model, "cache": "q8_0"}, fields)
