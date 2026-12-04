@@ -18,14 +18,14 @@ TIER_GIB = {1: 110, 2: 220, 4: 440}
 MODEL_DOCUMENTS = ("LICENSE", "README.md", "NOTICE")
 MAX_DOCUMENT_BYTES = 1024 * 1024
 HUB_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
-MODEL_MARKER = "unsown-model.json"
-RETIRED_REPO = "han-minhee/unsown-models"
+MODEL_MARKER = "uma-model.json"
+RETIRED_REPO = "han-minhee/uma-models"
 
 
 def require_owned_weight_repo(repo, catalog_repo):
     owner = catalog_repo.partition("/")[0].casefold()
     require(repo.partition("/")[0].casefold() == owner
-            and repo.casefold() not in {catalog_repo.casefold(), "han-minhee/unsown-catalog", RETIRED_REPO},
+            and repo.casefold() not in {catalog_repo.casefold(), "han-minhee/uma-catalog", RETIRED_REPO},
             f"{repo}: weights must use a dedicated repository owned by {owner}")
 
 
@@ -96,9 +96,9 @@ def model_destinations(arguments, catalog_repo, local_models, documents):
     reserved = set()
     for argument in arguments:
         model, separator, repo = argument.partition("=")
-        require(separator and MODEL_ID.fullmatch(model) and HUB_REPO.fullmatch(repo) and repo.endswith("-unsown")
+        require(separator and MODEL_ID.fullmatch(model) and HUB_REPO.fullmatch(repo) and repo.endswith("-uma")
                 and "--" not in repo and ".." not in repo,
-                "use --model-repo MODEL=OWNER/Model-Name-unsown")
+                "use --model-repo MODEL=OWNER/Model-Name-uma")
         require_owned_weight_repo(repo, catalog_repo)
         require(model not in destinations and repo.casefold() not in reserved,
                 "each model needs a distinct repository separate from the catalog")
@@ -118,7 +118,7 @@ def release_filename(repo, model, nodes, filename):
     title = repo.split("/", 1)[1]
     shard = SHARD.fullmatch(filename)
     stem = shard[1] if shard else filename.removesuffix(".gguf")
-    prefixes = sorted({title, title.removesuffix("-unsown"), model}, key=len, reverse=True)
+    prefixes = sorted({title, title.removesuffix("-uma"), model}, key=len, reverse=True)
     for prefix in prefixes:
         lower = stem.casefold()
         if lower == prefix.casefold() or lower.startswith(prefix.casefold() + "-"):
@@ -141,7 +141,7 @@ def commit_files(api, repo, before, documents, weights, snapshots, token, *, kin
                       for name, (file, _) in weights.items())
     verify_snapshots(snapshots)
     result = api.create_commit(repo, operations=operations, parent_commit=before.sha,
-                               commit_message=f"Publish verified Unsown {kind}", repo_type="model", **(target or {}))
+                               commit_message=f"Publish verified UMA {kind}", repo_type="model", **(target or {}))
     try:
         require(REVISION.fullmatch(result.oid), f"{kind} commit is missing an immutable revision")
         info = api.model_info(repo, revision=result.oid, files_metadata=True)
@@ -254,7 +254,7 @@ def main():
                         help="add or replace a tier profile using a pipeline manifest beside its weights")
     parser.add_argument("--model-docs", action="append", default=[], metavar="MODEL=DIRECTORY",
                         help="supply the model card, LICENSE, and optional NOTICE for a local model")
-    parser.add_argument("--model-repo", action="append", default=[], metavar="MODEL=OWNER/NAME-unsown",
+    parser.add_argument("--model-repo", action="append", default=[], metavar="MODEL=OWNER/NAME-uma",
                         help="publish a local model's GGUF variants in its own private repository")
     parser.add_argument("--repo", help="private Hugging Face catalog repository for the tier manifests")
     parser.add_argument("--revision", help="existing branch to publish to, defaulting to the Hub default branch")
@@ -271,7 +271,7 @@ def main():
     require(options.expected_parent is None or REVISION.fullmatch(options.expected_parent),
             "--expected-parent requires a full commit SHA")
     require(not options.repo or options.repo.casefold() != RETIRED_REPO,
-            "unsown-models is retired; use a manifest-only catalog such as han-minhee/unsown-catalog")
+            "uma-models is retired; use a manifest-only catalog such as han-minhee/uma-catalog")
     tiers = sorted(options.tier or TIER_GIB)
     require(len(tiers) == len(set(tiers)) and (not options.repo or tiers == sorted(TIER_GIB)),
             "repeated tier or incomplete publication tiers")
@@ -402,4 +402,4 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        sys.exit(f"unsown_publish: {exc}")
+        sys.exit(f"uma_publish: {exc}")

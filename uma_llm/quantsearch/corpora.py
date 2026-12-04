@@ -147,7 +147,7 @@ def read_rows(path, form, columns):
         try:
             import pyarrow.parquet as parquet
         except ImportError as error:
-            raise ValueError("parquet corpora need pyarrow (pip install 'unsown-llm[quant]')") from error
+            raise ValueError("parquet corpora need pyarrow (pip install 'uma-llm[quant]')") from error
         handle = parquet.ParquetFile(path)
         present = [c for c in columns if c in handle.schema_arrow.names]
         require(set(present) == set(columns), f"{path.name}: missing columns {sorted(set(columns) - set(present))}")
@@ -225,7 +225,7 @@ class Renderer:
                 from jinja2.ext import Extension
                 from jinja2.sandbox import ImmutableSandboxedEnvironment
             except ImportError as error:
-                raise ValueError("chat-template rendering needs jinja2 (pip install 'unsown-llm[quant]')") from error
+                raise ValueError("chat-template rendering needs jinja2 (pip install 'uma-llm[quant]')") from error
 
             def raise_exception(message):
                 raise ValueError(message)

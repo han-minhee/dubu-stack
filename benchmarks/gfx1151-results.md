@@ -85,12 +85,12 @@ Rates are tokens/s.
 | Artifact and layout | Weights, GB | Prefill at 0 | Decode at 0 | Prefill at 8,192 | Decode at 8,192 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Legacy Unsloth UD-Q4_K_M (`322e194f`) | 16.46 | 213.59 | 4.99 | 139.97 | 5.32 |
-| Unsown solver (`e70fe83d`), default waves | 19.33 | 193.35 | 4.40 | 147.28 | 4.32 |
-| Unsown Q5_K_M (`5b61e13d`) | 19.64 | 184.64 | 4.31 | 117.98 | 4.44 |
-| Unsown solver, one row wave | 19.33 | 211.70 | 4.31 | 144.62 | 4.34 |
-| Unsown solver, two row waves | 19.33 | 204.75 | 4.36 | 156.11 | 4.42 |
+| UMA solver (`e70fe83d`), default waves | 19.33 | 193.35 | 4.40 | 147.28 | 4.32 |
+| UMA Q5_K_M (`5b61e13d`) | 19.64 | 184.64 | 4.31 | 117.98 | 4.44 |
+| UMA solver, one row wave | 19.33 | 211.70 | 4.31 | 144.62 | 4.34 |
+| UMA solver, two row waves | 19.33 | 204.75 | 4.36 | 156.11 | 4.42 |
 
-The published quant led decode at both depths. The Unsown solver with two
+The published quant led decode at both depths. The UMA solver with two
 row waves improved its own 8,192-depth prefill by 6.4% and decode by
 2.4%, with a 0.9% decode slowdown at depth zero. All reverse-order arms
 recorded zero swap or OOM events. The first publisher, solver default,
@@ -99,8 +99,8 @@ runtime selection pending clean paired evidence and matching quality.
 
 ## Matched 32K Gemma quantization screen
 
-A second Strix Halo node ran Unsloth's Q4_K_M and both Unsown builds using
-llama.cpp-unsown `b425fb9ac`, Flash Attention, 256-token microbatches, and
+A second Strix Halo node ran Unsloth's Q4_K_M and both UMA builds using
+llama.cpp-uma `b425fb9ac`, Flash Attention, 256-token microbatches, and
 one 32,768-token slot with Q8_0 KV. All 61 layers offloaded to ROCm on
 every arm. Each entry gives the median of two uncached requests per
 prompt length. Each request generated 64 tokens.
@@ -108,8 +108,8 @@ prompt length. Each request generated 64 tokens.
 | Artifact | Size, GB | Prefill tok/s at 512 | Decode tok/s at 512 | First token at 512, s | Prefill tok/s at 30,720 | Decode tok/s at 30,720 | First token at 30,720, s | Host swap-ins during timings |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Unsloth Q4_K_M (`38bd64c8`) | 18.32 | 133.16 | 3.57 | 4.52 | 77.59 | 2.69 | 395.94 | 59 |
-| Unsown Q4_K_M (`48e5ac96`) | 18.32 | 113.23 | 3.66 | 5.13 | 77.50 | 2.70 | 396.42 | 61 |
-| Unsown IQ4_NL (`dd6b43a9`) | 17.65 | 180.33 | 3.64 | 3.74 | 75.71 | 2.88 | 405.79 | 33 |
+| UMA Q4_K_M (`48e5ac96`) | 18.32 | 113.23 | 3.66 | 5.13 | 77.50 | 2.70 | 396.42 | 61 |
+| UMA IQ4_NL (`dd6b43a9`) | 17.65 | 180.33 | 3.64 | 3.74 | 75.71 | 2.88 | 405.79 | 33 |
 
 IQ4_NL reduced the artifact size by 3.7%. At 30,720 tokens it decoded
 7.1% faster and took 2.5% longer to emit the first visible token. The
@@ -124,7 +124,7 @@ explicit request for plain JSON, API JSON-object mode, and API JSON-schema
 mode each returned the expected parseable object. This probe tested the
 published control and matched the output hash from all three arms.
 
-The first node completed a separate depth sweep with the same Unsown Q4_K_M
+The first node completed a separate depth sweep with the same UMA Q4_K_M
 weights (`48e5ac96`). Each row reports the median of three uncached
 requests with the same Q8_0 KV and full 61-layer ROCm placement.
 
@@ -147,14 +147,14 @@ values apply to the fixed text and its scoring setup.
 | Artifact | English perplexity | Korean perplexity |
 | --- | ---: | ---: |
 | Unsloth Q4_K_M (`38bd64c8`) | 17,874.8782 | 593.1178 |
-| Unsown Q4_K_M (`48e5ac96`) | 17,419.8233 | 560.8305 |
-| Unsown IQ4_NL (`dd6b43a9`) | 8,608.5283 | 495.3134 |
+| UMA Q4_K_M (`48e5ac96`) | 17,419.8233 | 560.8305 |
+| UMA IQ4_NL (`dd6b43a9`) | 8,608.5283 | 495.3134 |
 
 IQ4_NL lowered perplexity by 51.8% in English and 16.5% in Korean relative
 to the publisher control. This cleared the threshold to start the matched
 164-task HumanEval and nine-canary comparison on the same backend.
 
-A first-node cross-check used the same Unsown Q4_K_M weight and the first four
+A first-node cross-check used the same UMA Q4_K_M weight and the first four
 English chunks. The Q8_0, microbatch 256 arm reproduced the second node's
 four-chunk estimate exactly. CPU evaluation of the same text also
 returned high absolute perplexity.
@@ -335,7 +335,7 @@ microbenchmarks with two operations counted per multiply-add.
 | Gemma 4 31B IT Q4_K_M | 296.33 | 282.67 | 11.21 | — |
 | Qwen3.8 27B Unsloth UD-Q4_K_M control | 364.13 | 365.04 | 13.06 | — |
 | Qwen3.8 27B calibrated Q5_K_M | 328.87 | 327.96 | 11.29 | 10.05 |
-| Inkling 2 Mini Unsown mixed quant | 653.39 | 629.00 | 30.96 | 26.88 |
+| Inkling 2 Mini UMA mixed quant | 653.39 | 629.00 | 30.96 | 26.88 |
 | Inkling 2 Mini with direct indexed IDs | 648.82 | 627.82 | 30.99 | — |
 
 Rows use full HIP layer offload, Q8_0 KV, a 256-token microbatch, and
@@ -758,7 +758,7 @@ transactions.
 ## Single-wave and grouped-wave matvec
 
 The matched comparison uses clean upstream `918fe468d`, the base of
-the Unsown HIP series. Candidate `c8a9dfe8b` adds single-token Q8_0, Q4_K,
+the UMA HIP series. Candidate `c8a9dfe8b` adds single-token Q8_0, Q4_K,
 Q5_K, Q6_K, IQ1_S, IQ4_NL, and IQ4_XS layouts for gfx1151. Each wave
 computes an independent row using the original reduction order. The
 one-wave layout skips the workgroup barrier. The two- and four-wave
@@ -774,16 +774,16 @@ offload. Flash Next used lazy token table loading in all arms. Each
 screen cell used three repeats. Reported screen rates use the median
 because cold first repeats were slower in several cells.
 
-| Model | Stock HIP | Unsown control | One wave | Two waves | Four waves |
+| Model | Stock HIP | UMA control | One wave | Two waves | Four waves |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen3.8 Flash Next IQ4_NL | 26.247 | 26.258 | 26.346 | 26.295 | 26.336 |
 | MiniMax M3.1 Flash Maya-XS-IQ1_S | 15.010 | 14.992 | 15.051 | 15.132 | 15.084 |
 | Gemma 4 31B IT Q4_K_M | 11.230 | 11.234 | 11.277 | 11.263 | 11.233 |
 | Inkling 2 Mini UD-Q4_K_M | 31.270 | 31.181 | 31.448 | 31.334 | 31.249 |
 
-Rates are decode tokens/s. The Unsown control uses the same study build
+Rates are decode tokens/s. The UMA control uses the same study build
 with the layout switch off to isolate the kernel change. On Gemma and
-Inkling, the standalone `d3431272f` Unsown build measured 11.239 and
+Inkling, the standalone `d3431272f` UMA build measured 11.239 and
 31.294 tokens/s, respectively. The matched `MUL_MAT` and `MUL_MAT_ID`
 operator checks passed 93 cases for each wave layout.
 
@@ -805,7 +805,7 @@ The Inkling trace attributed 65% of GPU kernel time to quantized matvec,
 of which 44% was NVFP4. Candidate `4e4e4519a` routes NVFP4 through the
 independent wave layouts. Four waves measured 31.626 tokens/s in the
 warm retest, versus 31.312 with the switch off, for a 1.0% gain. All four
-greedy requests matched stock and the Unsown control. The NVFP4 operator
+greedy requests matched stock and the UMA control. The NVFP4 operator
 checks passed 34 cases at each of the one- and four-wave settings.
 Summed NVFP4 kernel time in a 16-token trace fell from 121.37 ms on the
 original control to 118.20 ms with the four-wave candidate.
@@ -858,7 +858,7 @@ results motivate testing the dispatch path on the existing GGUFs before
 changing their weight format. Nathan Wilson's RADV attention work motivates
 a separate Vulkan arm at the same upstream revision. [RDNA Boosts profiling](https://github.com/stew675/llama-cpp-rdna-boosts/blob/main/benchmarks/v2-results.md) · [Hipfire kernel notes](https://hipfire.dev/learn/rdna-wmma/) · [Strix Halo Vulkan experiments](https://github.com/Nathanw1014/strix-halo-llamacpp/blob/master/EXPLORING.md)
 
-Clean upstream is `918fe468d`. The Unsown arms used the preceding
+Clean upstream is `918fe468d`. The UMA arms used the preceding
 selected matvec settings and the same 80 W and 90 °C envelope. Every HIP
 arm used full GPU allocation, Flash Attention, Q8_0 KV, and microbatch
 256. The shallow `tg96` screen reports the median of the last two of
@@ -875,7 +875,7 @@ Set `GGML_CUDA_GRAPH_CHUNK_SIZE=0` to capture each graph as one unit, or
 `128` to split it into smaller chunks. `GGML_CUDA_DISABLE_GRAPHS=1`
 tests direct dispatch. These are per-process settings in the stock source.
 
-| Model | Stock | Unsown control | One capture | 128-node capture | Direct dispatch |
+| Model | Stock | UMA control | One capture | 128-node capture | Direct dispatch |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Inkling 2 Mini | 31.48 | 31.75 | 29.51 | 31.44 | 31.83 |
 | Gemma 4 31B | 11.23 | 11.27 | 11.27 | 11.25 | |
@@ -956,7 +956,7 @@ decode change varied by request, with most changes under 2%.
 ## Flash Next and MiniMax HIP follow-up
 
 The matched GPU runs used a Ryzen AI Max+ 395 with ROCm 10.1 and the
-same split GGUF files under clean upstream `918fe468d` and Unsown study
+same split GGUF files under clean upstream `918fe468d` and UMA study
 `c8a9dfe8b`. All 49 Flash Next layers and 61 MiniMax layers ran on
 gfx1151. Both hosts were set to 80 W for STAPM and the fast and slow
 power limits, and 90 °C for Tctl. Flash Next used lazy token table
@@ -966,11 +966,11 @@ The rates are means from two repeats per cell at zero starting depth.
 | Model | HIP build | pp512 | pp2048 | tg96 | Change in tg96 vs stock |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Qwen3.8 Flash Next IQ4_NL | Stock | 517.35 | 589.99 | 26.06 | |
-| Qwen3.8 Flash Next IQ4_NL | Unsown, one wave per block | 519.37 | 583.36 | 26.40 | +1.29% |
+| Qwen3.8 Flash Next IQ4_NL | UMA, one wave per block | 519.37 | 583.36 | 26.40 | +1.29% |
 | MiniMax M3.1 Flash Maya-XS-IQ1_S | Stock | 156.82 | 175.19 | 14.96 | |
-| MiniMax M3.1 Flash Maya-XS-IQ1_S | Unsown, two independent waves per block | 153.47 | 170.27 | 15.07 | +0.72% |
+| MiniMax M3.1 Flash Maya-XS-IQ1_S | UMA, two independent waves per block | 153.47 | 170.27 | 15.07 | +0.72% |
 
-The Unsown rates equal 64.6% and 69.4% of the earlier weights-only
+The UMA rates equal 64.6% and 69.4% of the earlier weights-only
 bandwidth estimates of 40.9 and 21.7 tokens/s. These are estimates from
 active weight bytes and a streaming read benchmark. The application
 also spends time on KV traffic, intermediate tensors and dispatches.
@@ -1057,9 +1057,9 @@ matched weight and backend comparison.
 
 | Artifact | Prefill 2,048 tok/s | Decode 96 tok/s | Host swap-ins |
 | --- | ---: | ---: | ---: |
-| Gemma 4 31B Unsown Q4_K_M | 283.00 | 11.22 | 0 |
-| Qwen3.8 27B Unsown Q5_K_M | 330.98 | 11.32 | 0 |
-| Inkling 2 Mini Unsown mixed Q4 | 632.63 | 31.07 | 1 |
+| Gemma 4 31B UMA Q4_K_M | 283.00 | 11.22 | 0 |
+| Qwen3.8 27B UMA Q5_K_M | 330.98 | 11.32 | 0 |
+| Inkling 2 Mini UMA mixed Q4 | 632.63 | 31.07 | 1 |
 | Qwen3.8 27B Q6_K | 254.51 | 9.99 | 1 |
 
 The Q6_K artifact is 22,430,994,816 bytes. The build verified the locked

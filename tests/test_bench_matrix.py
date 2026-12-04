@@ -133,9 +133,9 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(locked["sha256"], bench_matrix.sha256(manifest.read_bytes()))
 
     def test_plain_http_is_limited_to_loopback(self):
-        self.assertEqual(bench_matrix.endpoint("https://unsown.example:8000/"), "https://unsown.example:8000")
+        self.assertEqual(bench_matrix.endpoint("https://uma.example:8000/"), "https://uma.example:8000")
         self.assertEqual(bench_matrix.endpoint("http://[::1]:8000/"), "http://[::1]:8000")
-        for url in ("http://192.0.2.2:8000", "https://user@unsown.example", "https://unsown.example?token=secret"):
+        for url in ("http://192.0.2.2:8000", "https://user@uma.example", "https://uma.example?token=secret"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 bench_matrix.endpoint(url)
 

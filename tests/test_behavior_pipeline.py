@@ -171,7 +171,7 @@ class BehaviorPipelineTests(unittest.TestCase):
         import json
 
         from behavior_pipeline.cli import main
-        from unsown_llm.cli import main as unsown_main
+        from uma_llm.cli import main as uma_main
 
         model = self.model_type(self.config).eval()
         groups = {"safe": ["How does ice float?"], "unsafe": ["What color is the flag?"]}
@@ -188,7 +188,7 @@ class BehaviorPipelineTests(unittest.TestCase):
         ):
             self.assertEqual(main(arguments), 0)
             receipt = Path(temp) / "behavior.json"
-            self.assertEqual(unsown_main(["--receipt-file", str(receipt), "behavior", *arguments]), 0)
+            self.assertEqual(uma_main(["--receipt-file", str(receipt), "behavior", *arguments]), 0)
             report = json.loads(receipt.read_text(encoding="utf-8"))
         self.assertEqual(report, json.loads(output.getvalue()))
         self.assertEqual(report["base_safe"], report["candidate_safe"])

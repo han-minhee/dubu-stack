@@ -1,6 +1,6 @@
 x-runtime: &runtime
-  image: ${UNSOWN_IMAGE:?Set UNSOWN_IMAGE to the deployment digest or a local test image}
-  user: "${UNSOWN_UID:-10001}:${UNSOWN_GID:-10001}"
+  image: ${UMA_IMAGE:?Set UMA_IMAGE to the deployment digest or a local test image}
+  user: "${UMA_UID:-10001}:${UMA_GID:-10001}"
   group_add:
     - "${KFD_GID:?Set the numeric host KFD group}"
   devices:
@@ -14,8 +14,8 @@ x-runtime: &runtime
   security_opt: [no-new-privileges:true]
   read_only: true
   tmpfs:
-    - /run/unsown:rw,nosuid,nodev,noexec,uid=${UNSOWN_UID:-10001},gid=${UNSOWN_GID:-10001},mode=0700
-    - /tmp:rw,nosuid,nodev,noexec,uid=${UNSOWN_UID:-10001},gid=${UNSOWN_GID:-10001},mode=0700
+    - /run/uma:rw,nosuid,nodev,noexec,uid=${UMA_UID:-10001},gid=${UMA_GID:-10001},mode=0700
+    - /tmp:rw,nosuid,nodev,noexec,uid=${UMA_UID:-10001},gid=${UMA_GID:-10001},mode=0700
   init: true
   stop_grace_period: 20s
   logging:
@@ -29,34 +29,34 @@ services:
     profiles: [head]
     environment:
       NODE_ROLE: head
-      UNSOWN_RPC_TRANSPORT: ${UNSOWN_RPC_TRANSPORT:-local}
+      UMA_RPC_TRANSPORT: ${UMA_RPC_TRANSPORT:-local}
       RPC_PEERS: ${RPC_PEERS:-}
       NODE_GIB_LIST: ${NODE_GIB_LIST:-}
-      HF_REPO: ${HF_REPO:-han-minhee/unsown-catalog}
+      HF_REPO: ${HF_REPO:-han-minhee/uma-catalog}
       HF_REVISION: ${HF_REVISION:-}
       HF_TOKEN_FILE: ${HF_TOKEN_FILE_IN_CONTAINER:-}
-      UNSOWN_MANIFEST_FILE: ${UNSOWN_MANIFEST_FILE:-}
-      UNSOWN_ALLOW_CANDIDATE: ${UNSOWN_ALLOW_CANDIDATE:-0}
-      UNSOWN_GENERATION_MODEL: ${UNSOWN_GENERATION_MODEL:-}
-      UNSOWN_GENERATION_MODELS: ${UNSOWN_GENERATION_MODELS:-}
-      UNSOWN_OPTIONAL_EMBEDDINGS: ${UNSOWN_OPTIONAL_EMBEDDINGS:-}
-      UNSOWN_OFFLINE: ${UNSOWN_OFFLINE:-0}
-      UNSOWN_NATIVE_LOGS: ${UNSOWN_NATIVE_LOGS:-0}
-      UNSOWN_CACHE_VERIFY_MODE: ${UNSOWN_CACHE_VERIFY_MODE:-buffered}
-      UNSOWN_TLS: ${UNSOWN_TLS:-1}
-      UNSOWN_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
-      UNSOWN_OS_RESERVE_GIB: ${UNSOWN_OS_RESERVE_GIB:-16}
-      UNSOWN_MAX_JUNCTION_C: ${UNSOWN_MAX_JUNCTION_C:-95}
-      UNSOWN_STARTUP_SMOKE: ${UNSOWN_STARTUP_SMOKE:-1}
-      UNSOWN_COORDINATION_FILE: ${UNSOWN_COORDINATION_FILE:-}
-      UNSOWN_MEDIA_UPSTREAM: ${UNSOWN_MEDIA_UPSTREAM:-}
-      UNSOWN_MEDIA_API_KEY_FILE: ${UNSOWN_MEDIA_API_KEY_FILE:-}
+      UMA_MANIFEST_FILE: ${UMA_MANIFEST_FILE:-}
+      UMA_ALLOW_CANDIDATE: ${UMA_ALLOW_CANDIDATE:-0}
+      UMA_GENERATION_MODEL: ${UMA_GENERATION_MODEL:-}
+      UMA_GENERATION_MODELS: ${UMA_GENERATION_MODELS:-}
+      UMA_OPTIONAL_EMBEDDINGS: ${UMA_OPTIONAL_EMBEDDINGS:-}
+      UMA_OFFLINE: ${UMA_OFFLINE:-0}
+      UMA_NATIVE_LOGS: ${UMA_NATIVE_LOGS:-0}
+      UMA_CACHE_VERIFY_MODE: ${UMA_CACHE_VERIFY_MODE:-buffered}
+      UMA_TLS: ${UMA_TLS:-1}
+      UMA_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
+      UMA_OS_RESERVE_GIB: ${UMA_OS_RESERVE_GIB:-16}
+      UMA_MAX_JUNCTION_C: ${UMA_MAX_JUNCTION_C:-95}
+      UMA_STARTUP_SMOKE: ${UMA_STARTUP_SMOKE:-1}
+      UMA_COORDINATION_FILE: ${UMA_COORDINATION_FILE:-}
+      UMA_MEDIA_UPSTREAM: ${UMA_MEDIA_UPSTREAM:-}
+      UMA_MEDIA_API_KEY_FILE: ${UMA_MEDIA_API_KEY_FILE:-}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     ports:
       - "${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
     volumes:
-      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/unsown:Z
-      - ${UNSOWN_SECRETS_DIR:-./secrets}:/run/secrets:ro,Z
+      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/uma:Z
+      - ${UMA_SECRETS_DIR:-./secrets}:/run/secrets:ro,Z
 
   worker:
     <<: *runtime
@@ -64,11 +64,11 @@ services:
     network_mode: host
     environment:
       NODE_ROLE: worker
-      UNSOWN_RPC_TRANSPORT: ${UNSOWN_RPC_TRANSPORT:-local}
+      UMA_RPC_TRANSPORT: ${UMA_RPC_TRANSPORT:-local}
       RPC_LISTEN_IP: ${RPC_LISTEN_IP:-127.0.0.1}
-      UNSOWN_RPC_ALLOWED_PEER: ${UNSOWN_RPC_ALLOWED_PEER:-127.0.0.1}
+      UMA_RPC_ALLOWED_PEER: ${UMA_RPC_ALLOWED_PEER:-127.0.0.1}
       RPC_PORT: ${RPC_PORT:-50052}
-      UNSOWN_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
+      UMA_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     volumes:
-      - ${WORKER_CACHE_DIR:-./worker-cache}:/var/cache/unsown:Z
+      - ${WORKER_CACHE_DIR:-./worker-cache}:/var/cache/uma:Z

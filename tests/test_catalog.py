@@ -135,7 +135,7 @@ class CatalogTest(unittest.TestCase):
         selected = select_models(manifest, "", generation_ids=f"{other['id']},{default}")
         self.assertEqual(selected["default_generation"], other["id"])
         self.assertEqual([m["id"] for m in selected["models"] if m["kind"] == "generation"], [default, other["id"]])
-        with self.assertRaisesRegex(ValueError, "must be in UNSOWN_GENERATION_MODELS"):
+        with self.assertRaisesRegex(ValueError, "must be in UMA_GENERATION_MODELS"):
             select_models(manifest, "", default, other["id"])
         with self.assertRaisesRegex(ValueError, "outside the active catalog"):
             select_models(manifest, "", "qwen3-embedding-0.6b")

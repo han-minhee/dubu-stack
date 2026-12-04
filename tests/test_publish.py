@@ -14,14 +14,14 @@ from unittest.mock import Mock, patch
 from test_catalog import tensor_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-import unsown_publish
+import uma_publish
 
 
-REPO = "example/unsown-test"
+REPO = "example/uma-test"
 TOKEN = "fixture-token"
 PARENT = "a" * 40
 REVISION = "b" * 40
-TINY_REPO = "example/Tiny-unsown"
+TINY_REPO = "example/Tiny-uma"
 TINYPIN = "d" * 40
 TIERS = (1, 2, 4)
 MANIFESTS = [f"configs/{nodes}-node.json" for nodes in TIERS]
@@ -136,7 +136,7 @@ class PublishTests(unittest.TestCase):
         return path, artifact
 
     def publish(self, *, online=True, approved=True, variants=(), options=(), defaults=True):
-        args = ["unsown_publish", "--configs", str(self.configs), "--models", str(self.models),
+        args = ["uma_publish", "--configs", str(self.configs), "--models", str(self.models),
                 "--output", str(self.output)]
         aliases = set()
         for nodes in TIERS:
@@ -149,7 +149,7 @@ class PublishTests(unittest.TestCase):
             args.extend(("--repo", REPO, "--token-file", str(self.token_file)))
             for alias in sorted(aliases):
                 if defaults and "--model-repo" not in options:
-                    args.extend(("--model-repo", f"{alias}=example/{alias.title()}-unsown"))
+                    args.extend(("--model-repo", f"{alias}=example/{alias.title()}-uma"))
                 if defaults and "--model-docs" not in options:
                     directory = self.root / "default-documents" / alias
                     directory.mkdir(parents=True, exist_ok=True)
@@ -160,7 +160,7 @@ class PublishTests(unittest.TestCase):
             args.append("--redistribution-approved")
         args.extend(options)
         with patch.object(sys, "argv", args), patch.dict(sys.modules, {"huggingface_hub": self.hub}),                 patch("sys.stdout", new_callable=io.StringIO) as stdout:
-            unsown_publish.main()
+            uma_publish.main()
         return stdout.getvalue().strip()
 
     def model_docs(self, *, notice=False):
@@ -225,12 +225,12 @@ class PublishTests(unittest.TestCase):
     def test_publishes_variant_from_optimizer_directory_to_its_own_repo(self):
         manifest, lock = self.variant("extra", 4)
         self.assertEqual(self.publish(variants=[("extra", manifest)]), REVISION)
-        operations = self.operations("example/Extra-unsown")
-        self.assertEqual(operations[-1].path_in_repo, "Extra-unsown-4node.gguf")
+        operations = self.operations("example/Extra-uma")
+        self.assertEqual(operations[-1].path_in_repo, "Extra-uma-4node.gguf")
         self.assertEqual(operations[-1].path_or_fileobj, str(manifest.parent / Path(lock["path"]).name))
         tier = json.loads(self.operations(REPO)[-1].path_or_fileobj)
         self.assertEqual(tier["models"][1]["files"][0], {
-            **lock, "path": "Extra-unsown-4node.gguf", "repo": "example/Extra-unsown", "revision": "e" * 40,
+            **lock, "path": "Extra-uma-4node.gguf", "repo": "example/Extra-uma", "revision": "e" * 40,
         })
 
     def test_offline_validation_writes_all_tiers_without_hub_access(self):
@@ -271,15 +271,15 @@ class PublishTests(unittest.TestCase):
         self.hub.HfApi.assert_not_called()
 
     def test_reuses_the_hash_but_inspects_every_tier(self):
-        inspect = unsown_publish.inspect_model
+        inspect = uma_publish.inspect_model
         with patch("checkpoint.hashlib.file_digest", wraps=hashlib.file_digest) as digest, \
-                patch.object(unsown_publish, "inspect_model", wraps=inspect) as placement:
+                patch.object(uma_publish, "inspect_model", wraps=inspect) as placement:
             self.publish(online=False)
         self.assertEqual(digest.call_count, 1)
         self.assertEqual(placement.call_count, len(TIERS))
 
     def test_changed_weight_cannot_reuse_a_previous_tier_hash(self):
-        inspect = unsown_publish.inspect_model
+        inspect = uma_publish.inspect_model
         raw = self.artifact.read_bytes()
         modified = raw[:-1] + bytes([raw[-1] ^ 1])
         original = self.artifact.stat()
@@ -290,7 +290,7 @@ class PublishTests(unittest.TestCase):
             os.utime(self.artifact, ns=(original.st_atime_ns, original.st_mtime_ns - 2_000_000_000))
             return result
 
-        with patch.object(unsown_publish, "inspect_model", side_effect=inspect_and_change):
+        with patch.object(uma_publish, "inspect_model", side_effect=inspect_and_change):
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 self.publish()
         self.assertFalse(self.output.exists())
@@ -313,14 +313,14 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(transaction.kwargs["parent_commit"], PARENT)
         self.assertEqual(transaction.kwargs["repo_type"], "model")
         files = [item.path_in_repo for item in self.operations(TINY_REPO)]
-        self.assertEqual(files, ["LICENSE", "README.md", "unsown-model.json", "SHA256SUMS"] +
-                         [f"Tiny-unsown-{nodes}node.gguf" for nodes in TIERS])
+        self.assertEqual(files, ["LICENSE", "README.md", "uma-model.json", "SHA256SUMS"] +
+                         [f"Tiny-uma-{nodes}node.gguf" for nodes in TIERS])
         operations = self.operations(REPO)
         self.assertEqual([item.path_in_repo for item in operations], MANIFESTS)
         for nodes, operation in zip(TIERS, operations):
             self.assertEqual(operation.path_or_fileobj, (self.output / operation.path_in_repo).read_bytes())
             self.assertEqual(json.loads(operation.path_or_fileobj)["models"][0]["files"][0], {
-                **self.lock, "path": f"Tiny-unsown-{nodes}node.gguf", "repo": TINY_REPO, "revision": TINYPIN,
+                **self.lock, "path": f"Tiny-uma-{nodes}node.gguf", "repo": TINY_REPO, "revision": TINYPIN,
             })
 
     def test_publishes_model_documents_to_root_and_pins_candidate_branch(self):
@@ -363,9 +363,9 @@ class PublishTests(unittest.TestCase):
         old_path = self.root / "retained.gguf"
         old_weight = tensor_file(tensor="retained")
         old_path.write_bytes(old_weight)
-        old_name = "Tiny-unsown-1node-Q8_0.gguf"
+        old_name = "Tiny-uma-1node-Q8_0.gguf"
         self.contents[TINY_REPO, PARENT] = {
-            "unsown-model.json": b'{\n  "schema": 1,\n  "model": "tiny"\n}\n',
+            "uma-model.json": b'{\n  "schema": 1,\n  "model": "tiny"\n}\n',
             old_name: str(old_path),
         }
         self.assertEqual(self.publish(), REVISION)
@@ -373,7 +373,7 @@ class PublishTests(unittest.TestCase):
         self.assertNotIn(old_name, operations)
         checksums = dict(line.split("  ")[::-1] for line in operations["SHA256SUMS"].decode().splitlines())
         self.assertEqual(checksums, {old_name: hashlib.sha256(old_weight).hexdigest(),
-                                     **{f"Tiny-unsown-{n}node.gguf": self.lock["sha256"] for n in TIERS}})
+                                     **{f"Tiny-uma-{n}node.gguf": self.lock["sha256"] for n in TIERS}})
 
     def test_reports_the_written_revision_when_model_document_readback_fails(self):
         self.bad_manifest = "LICENSE"
@@ -412,8 +412,8 @@ class PublishTests(unittest.TestCase):
         self.write_tier(4, {**self.profile, "id": "other", "files": [different]})
         self.assertEqual(self.publish(), REVISION)
         four = json.loads(self.operations(REPO)[-1].path_or_fileobj)["models"][0]["files"][0]
-        self.assertEqual(four["repo"], "example/Other-unsown")
-        self.assertEqual(four["path"], "Other-unsown-4node-tiny.gguf")
+        self.assertEqual(four["repo"], "example/Other-uma")
+        self.assertEqual(four["path"], "Other-uma-4node-tiny.gguf")
 
     def test_foreign_weight_lock_allowed_locally_but_rejected_before_hub(self):
         reference = {**self.lock, "repo": "upstream/Tiny", "revision": "c" * 40}
@@ -425,12 +425,12 @@ class PublishTests(unittest.TestCase):
 
     def test_rejects_foreign_model_upload_destination_before_hub(self):
         with self.assertRaisesRegex(ValueError, "repository owned by example"):
-            self.publish(options=("--model-repo", "tiny=upstream/Tiny-unsown"))
+            self.publish(options=("--model-repo", "tiny=upstream/Tiny-uma"))
         self.hub.HfApi.assert_not_called()
 
     def test_checks_ownership_of_every_model_before_uploading_weights(self):
         variant, _ = self.variant("zeta", 4)
-        existing = "example/Zeta-unsown"
+        existing = "example/Zeta-uma"
         self.contents[existing, PARENT] = {"model.safetensors": b"unrelated weight"}
         with self.assertRaisesRegex(ValueError, "use an empty model repository"):
             self.publish(variants=[("zeta", variant)])
@@ -441,15 +441,15 @@ class PublishTests(unittest.TestCase):
             self.publish(defaults=False)
         with self.assertRaisesRegex(ValueError, "supply --model-docs"):
             self.publish(defaults=False, options=("--model-repo", f"tiny={TINY_REPO}"))
-        with self.assertRaisesRegex(ValueError, "unsown-models is retired"):
-            self.publish(options=("--repo", "han-minhee/unsown-models"))
+        with self.assertRaisesRegex(ValueError, "uma-models is retired"):
+            self.publish(options=("--repo", "han-minhee/uma-models"))
         self.hub.HfApi.assert_not_called()
 
     def test_published_filename_preserves_quantization_and_shard_sequence(self):
         self.assertEqual(
-            unsown_publish.release_filename("han-minhee/Inkling-2-Mini-unsown", "inkling-2-mini", 2,
+            uma_publish.release_filename("han-minhee/Inkling-2-Mini-uma", "inkling-2-mini", 2,
                                           "inkling-2-mini-2node-UD-Q4_K_M-00001-of-00002.gguf"),
-            "Inkling-2-Mini-unsown-2node-UD-Q4_K_M-00001-of-00002.gguf",
+            "Inkling-2-Mini-uma-2node-UD-Q4_K_M-00001-of-00002.gguf",
         )
 
     def test_requires_redistribution_approval_before_contacting_hub(self):

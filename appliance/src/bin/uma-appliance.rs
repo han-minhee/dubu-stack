@@ -11,30 +11,30 @@ mod appliance {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail, ensure};
-    use unsown_appliance::admission::{
-        AdmissionDecision, AdmissionLimits, RestartTracker, evaluate_admission,
-    };
-    use unsown_appliance::backend::Backend;
-    use unsown_appliance::catalog::{GIB, Kind, generation_budget};
-    use unsown_appliance::gateway::{
-        AdmissionHook, GatewayOptions, MediaUpstream, Models, TelemetryHook,
-        pingap_config_with_timeout, router_with_options,
-    };
-    use unsown_appliance::linux::{
-        Transport, peers, private_address, render_path, require_device_access,
-        sample_memory_snapshot, setting, uid, validate_device_capacity, worker_arguments,
-    };
-    use unsown_appliance::profile::write_preset;
-    use unsown_appliance::staging::{Hub, VerifyMode, stage};
     use tokio::net::TcpListener;
     use tokio::process::{Child, Command};
     use tokio::signal::unix::{SignalKind, signal};
+    use uma_appliance::admission::{
+        AdmissionDecision, AdmissionLimits, RestartTracker, evaluate_admission,
+    };
+    use uma_appliance::backend::Backend;
+    use uma_appliance::catalog::{GIB, Kind, generation_budget};
+    use uma_appliance::gateway::{
+        AdmissionHook, GatewayOptions, MediaUpstream, Models, TelemetryHook,
+        pingap_config_with_timeout, router_with_options,
+    };
+    use uma_appliance::linux::{
+        Transport, peers, private_address, render_path, require_device_access,
+        sample_memory_snapshot, setting, uid, validate_device_capacity, worker_arguments,
+    };
+    use uma_appliance::profile::write_preset;
+    use uma_appliance::staging::{Hub, VerifyMode, stage};
 
-    const RUN: &str = "/run/unsown";
-    const CACHE: &str = "/var/cache/unsown/models";
-    const LLAMA: &str = "/opt/unsown/bin/llama-server.bin";
-    const RPC: &str = "/opt/unsown/bin/ggml-rpc-server.bin";
-    const PINGAP: &str = "/opt/unsown/bin/pingap";
+    const RUN: &str = "/run/uma";
+    const CACHE: &str = "/var/cache/uma/models";
+    const LLAMA: &str = "/opt/uma/bin/llama-server.bin";
+    const RPC: &str = "/opt/uma/bin/ggml-rpc-server.bin";
+    const PINGAP: &str = "/opt/uma/bin/pingap";
     const BACKEND_ADDRESS: &str = "127.0.0.1:13305";
     const ROUTER_ADDRESS: &str = "127.0.0.1:13306";
 
@@ -55,7 +55,7 @@ mod appliance {
     }
 
     fn transport_env(command: &mut Exec, transport: Transport) -> &mut Exec {
-        command.env("UNSOWN_RPC_TRANSPORT", transport.name()).env(
+        command.env("UMA_RPC_TRANSPORT", transport.name()).env(
             "GGML_RPC_USB4",
             if transport == Transport::Usb4 {
                 "1"
@@ -66,14 +66,14 @@ mod appliance {
     }
 
     fn worker(transport: Transport) -> Result<()> {
-        let source = private_address(&setting("UNSOWN_RPC_ALLOWED_PEER", "127.0.0.1"))?;
+        let source = private_address(&setting("UMA_RPC_ALLOWED_PEER", "127.0.0.1"))?;
         let args = worker_arguments(
             &setting("RPC_LISTEN_IP", "127.0.0.1"),
             &setting("RPC_PORT", "50052"),
             transport,
         )?;
         Err(transport_env(&mut Exec::new(RPC), transport)
-            .env("UNSOWN_RPC_ALLOWED_PEER", source.to_string())
+            .env("UMA_RPC_ALLOWED_PEER", source.to_string())
             .args(args)
             .exec()
             .into())
@@ -115,20 +115,20 @@ mod appliance {
             revision: &revision,
             token: token.as_deref().unwrap_or_default().trim(),
         };
-        let local = env::var_os("UNSOWN_MANIFEST_FILE")
+        let local = env::var_os("UMA_MANIFEST_FILE")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
-        let offline = env_flag("UNSOWN_OFFLINE", "0")?;
+        let offline = env_flag("UMA_OFFLINE", "0")?;
         let mut manifest = hub.manifest(
             nodes.len(),
             local.as_deref(),
-            env_flag("UNSOWN_ALLOW_CANDIDATE", "0")?,
+            env_flag("UMA_ALLOW_CANDIDATE", "0")?,
             offline,
         )?;
         let default = manifest.select(
-            &setting("UNSOWN_GENERATION_MODEL", ""),
-            &setting("UNSOWN_GENERATION_MODELS", ""),
-            &setting("UNSOWN_OPTIONAL_EMBEDDINGS", ""),
+            &setting("UMA_GENERATION_MODEL", ""),
+            &setting("UMA_GENERATION_MODELS", ""),
+            &setting("UMA_OPTIONAL_EMBEDDINGS", ""),
         )?;
 
         let locked = manifest
@@ -137,14 +137,14 @@ mod appliance {
             .map(|model| model.kv_bytes.unwrap_or_default())
             .collect::<Vec<_>>();
         generation_budget(&manifest, &nodes, &locked)?;
-        let verify = match setting("UNSOWN_CACHE_VERIFY_MODE", "buffered").as_str() {
+        let verify = match setting("UMA_CACHE_VERIFY_MODE", "buffered").as_str() {
             "buffered" => VerifyMode::Buffered,
             "direct" => VerifyMode::Direct,
-            _ => bail!("UNSOWN_CACHE_VERIFY_MODE must be buffered or direct"),
+            _ => bail!("UMA_CACHE_VERIFY_MODE must be buffered or direct"),
         };
         let key = fs::read_to_string(setting("API_KEY_FILE", "/run/secrets/api_key"))
             .context("read API key file")?;
-        let tls = env_flag("UNSOWN_TLS", "1")?.then_some((
+        let tls = env_flag("UMA_TLS", "1")?.then_some((
             Path::new("/run/secrets/tls.crt"),
             Path::new("/run/secrets/tls.key"),
         ));
@@ -185,9 +185,9 @@ mod appliance {
             .map(|model| model.kv_bytes)
             .collect::<Vec<_>>();
         let budgets = generation_budget(&manifest, &nodes, &measured)?;
-        println!("Unsown capacity (GiB): {nodes:?}. Generation split: {budgets:?}.");
+        println!("UMA capacity (GiB): {nodes:?}. Generation split: {budgets:?}.");
 
-        let native_logs = env_flag("UNSOWN_NATIVE_LOGS", "0")?;
+        let native_logs = env_flag("UMA_NATIVE_LOGS", "0")?;
         let mut presets = String::new();
         let mut routes = Models::new();
         for (model, staged) in manifest.models.iter().zip(staged) {
@@ -211,33 +211,33 @@ mod appliance {
             .collect::<Vec<_>>();
         let cache = run.join("llama-cache");
         fs::create_dir_all(&cache)?;
-        let reserve_gib = setting("UNSOWN_OS_RESERVE_GIB", "16")
+        let reserve_gib = setting("UMA_OS_RESERVE_GIB", "16")
             .parse::<u64>()
-            .context("invalid UNSOWN_OS_RESERVE_GIB")?;
-        let max_junction_c = setting("UNSOWN_MAX_JUNCTION_C", "95")
+            .context("invalid UMA_OS_RESERVE_GIB")?;
+        let max_junction_c = setting("UMA_MAX_JUNCTION_C", "95")
             .parse::<f32>()
-            .context("invalid UNSOWN_MAX_JUNCTION_C")?;
+            .context("invalid UMA_MAX_JUNCTION_C")?;
         ensure!(
             max_junction_c.is_finite() && max_junction_c > 0.0,
-            "UNSOWN_MAX_JUNCTION_C must be positive"
+            "UMA_MAX_JUNCTION_C must be positive"
         );
-        let startup_smoke = env_flag("UNSOWN_STARTUP_SMOKE", "1")?;
+        let startup_smoke = env_flag("UMA_STARTUP_SMOKE", "1")?;
         let coordination_file = {
-            let value = setting("UNSOWN_COORDINATION_FILE", "");
+            let value = setting("UMA_COORDINATION_FILE", "");
             (!value.trim().is_empty()).then(|| PathBuf::from(value))
         };
         let media_upstream = {
-            let origin = setting("UNSOWN_MEDIA_UPSTREAM", "");
+            let origin = setting("UMA_MEDIA_UPSTREAM", "");
             if origin.trim().is_empty() {
                 None
             } else {
-                let key_path = setting("UNSOWN_MEDIA_API_KEY_FILE", "");
+                let key_path = setting("UMA_MEDIA_API_KEY_FILE", "");
                 let bearer = if key_path.trim().is_empty() {
                     None
                 } else {
                     Some(
                         fs::read_to_string(key_path.trim())
-                            .context("read UNSOWN_MEDIA_API_KEY_FILE")?
+                            .context("read UMA_MEDIA_API_KEY_FILE")?
                             .trim_end_matches(['\r', '\n'])
                             .to_owned(),
                     )
@@ -252,7 +252,7 @@ mod appliance {
         let limits = AdmissionLimits {
             reserve_bytes: reserve_gib
                 .checked_mul(GIB)
-                .context("UNSOWN_OS_RESERVE_GIB exceeds range")?,
+                .context("UMA_OS_RESERVE_GIB exceeds range")?,
             max_junction_c,
         };
         let render_for_admission = render.clone();
@@ -261,7 +261,7 @@ mod appliance {
                 move || match sample_memory_snapshot(&render_for_admission) {
                     Ok(snapshot) => evaluate_admission(&snapshot, &limits, 0),
                     Err(error) => {
-                        eprintln!("Unsown memory snapshot probe failed: {error:#}");
+                        eprintln!("UMA memory snapshot probe failed: {error:#}");
                         AdmissionDecision::Denied {
                             code: "insufficient_headroom",
                             reason: "Unable to verify unified memory headroom".to_owned(),
@@ -454,7 +454,7 @@ mod appliance {
         for subdir in ["home", "xdg"] {
             fs::create_dir_all(Path::new(RUN).join(subdir))?;
         }
-        let transport = Transport::parse(&setting("UNSOWN_RPC_TRANSPORT", "local"))?;
+        let transport = Transport::parse(&setting("UMA_RPC_TRANSPORT", "local"))?;
         if transport == Transport::Usb4 {
             let socket = PathBuf::from(setting("USB4_RDMA_SOCKET", ""));
             ensure!(
@@ -462,7 +462,7 @@ mod appliance {
                 "matching usb4-rdma socket is required"
             );
             require_device_access(&socket)?;
-            let ready = Exec::new("/opt/unsown/bin/usb4-rdma-ctl")
+            let ready = Exec::new("/opt/uma/bin/usb4-rdma-ctl")
                 .arg("monitor")
                 .arg("--socket")
                 .arg(&socket)
@@ -475,7 +475,7 @@ mod appliance {
                 String::from_utf8_lossy(&ready.stderr).trim()
             );
         }
-        let render = render_path(&setting("UNSOWN_RENDER_DEVICE", "/dev/dri/renderD128"))?;
+        let render = render_path(&setting("UMA_RENDER_DEVICE", "/dev/dri/renderD128"))?;
         let capacity = validate_device_capacity(&render)?;
         match setting("NODE_ROLE", "head").as_str() {
             "head" => head(capacity, transport, render),
@@ -490,7 +490,7 @@ fn main() -> std::process::ExitCode {
     match appliance::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("unsown-llm startup failed: {error:#}");
+            eprintln!("uma-llm startup failed: {error:#}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -498,6 +498,6 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("unsown-appliance requires Linux");
+    eprintln!("uma-appliance requires Linux");
     std::process::exit(1);
 }

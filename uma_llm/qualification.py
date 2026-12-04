@@ -249,7 +249,7 @@ def qualify(descriptor, archives):
     catalog_facts = {f"configs/{tier}-node.json": identity(path) for tier, (path, _) in catalog.items()}
     publication = load(data["catalog_receipt"])
     require(publication["schema"] == 1 and publication["version"] == data["version"] and
-            publication["revision"] == pins["catalog_revision"] and publication["repo"] == "han-minhee/unsown-catalog" and
+            publication["revision"] == pins["catalog_revision"] and publication["repo"] == "han-minhee/uma-catalog" and
             {name: publication["files"].get(name) for name in catalog_facts} == catalog_facts,
             "qualification catalog differs from its staged Hub revision")
 

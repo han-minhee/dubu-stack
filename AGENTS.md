@@ -1,6 +1,6 @@
-# unsown-llm
+# uma-llm
 
-Use the installed shared rules from agent-rules. Run `agent-workflow start`
+Part of the `uma-inference` stack focused on Unified Memory Architecture (UMA) devices (validated on AMD Strix Halo and Gorgon Halo `gfx1151`). Use the installed shared rules from agent-rules. Run `agent-workflow start`
 for applicable guidance and `agent-workflow check` for repository checks.
 
 Read `README.md`, `docs/development.md`, and `docs/release.md` before making

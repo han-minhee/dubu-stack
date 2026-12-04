@@ -1,11 +1,11 @@
 services:
   head:
     environment:
-      UNSOWN_RPC_TRANSPORT: ${UNSOWN_RPC_TRANSPORT:-usb4}
+      UMA_RPC_TRANSPORT: ${UMA_RPC_TRANSPORT:-usb4}
     volumes:
       - ${USB4_SOCKET_DIR:?Set the verified host daemon directory}:/run/usb4-rdma:ro,z
   worker:
     environment:
-      UNSOWN_RPC_TRANSPORT: ${UNSOWN_RPC_TRANSPORT:-usb4}
+      UMA_RPC_TRANSPORT: ${UMA_RPC_TRANSPORT:-usb4}
     volumes:
       - ${USB4_SOCKET_DIR:?Set the verified host daemon directory}:/run/usb4-rdma:ro,z

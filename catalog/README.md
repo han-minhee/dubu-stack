@@ -4,7 +4,7 @@
 
 ## Supported recipes
 
-| Profile ID | Target weight | `UNSOWN_QUANT_TYPE` | Notes |
+| Profile ID | Target weight | `UMA_QUANT_TYPE` | Notes |
 | --- | ---: | --- | --- |
 | `gemma-4-31b` | 18 GiB | `solver` / `Q4_K_S` | Default control (`gemma-4-31b-control.types`) or solver |
 | `qwen3-8-27b` | 18 GiB | `solver` / `Q4_K_S` | `catalog/qwen3-8-27b.types` (or `-gfx1151.types` fixed comparison) |
@@ -16,7 +16,7 @@ Check upstream licenses before redistributing derivatives (notably Qwen Flash Ne
 
 MiniMax builds use the pinned quantizer to size the protected tensor mix. To run
 the same sizing check before starting a build, use the tools image with
-`unsown-llm model plan minimax-m3-1-flash --tier 2 --reference "$REFERENCE" --kv-layout "$KV_LAYOUT" --native-dry-run`.
+`uma-llm model plan minimax-m3-1-flash --tier 2 --reference "$REFERENCE" --kv-layout "$KV_LAYOUT" --native-dry-run`.
 
 ## 1. Stage and convert a source checkpoint
 
@@ -72,13 +72,13 @@ To find per-tensor rules that beat unsloth and publisher GGUFs on size, KLD and 
 For custom `bin/calibrate.sh` jobs or splitting calibration from CPU quantization:
 
 ```sh
-export UNSOWN_SOURCE_RECEIPT="$JOB/source-receipt.json"
-export UNSOWN_QUANT_BASENAME="$MODEL-unsown-v1"
-export UNSOWN_QUANT_TYPE=solver
-export UNSOWN_QUANT_RULES_FILE="$PWD/catalog/$MODEL.types"
+export UMA_SOURCE_RECEIPT="$JOB/source-receipt.json"
+export UMA_QUANT_BASENAME="$MODEL-uma-v1"
+export UMA_QUANT_TYPE=solver
+export UMA_QUANT_RULES_FILE="$PWD/catalog/$MODEL.types"
 bin/calibrate.sh "$REFERENCE" "$JOB/corpus.txt" "$TARGET_GIB" "$JOB/quant"
 ```
 
-- **Two-node calibration**: Set `UNSOWN_CALIBRATION_MODE=usb4` (or `tcp`) with `RPC_PEERS` and `NODE_TENSOR_SPLIT`; add `UNSOWN_CALIBRATION_LAZY_TABLE=1` for Flash Next.
-- **Imatrix handoff**: Run `UNSOWN_CALIBRATION_ONLY=1` on a GPU host, copy the verified imatrix directory to another host, and set `UNSOWN_IMATRIX_SOURCE_JOB` to skip re-calibration when reusing the same reference, corpus, and quantizer binary.
-- **Memory-constrained tuning**: Use `UNSOWN_CALIBRATION_CTX_SIZE=512 UNSOWN_CALIBRATION_BATCH_SIZE=512 UNSOWN_CALIBRATION_UBATCH_SIZE=128 UNSOWN_CALIBRATION_FIT=off` and `UNSOWN_QUANT_THREADS=4` as needed.
+- **Two-node calibration**: Set `UMA_CALIBRATION_MODE=usb4` (or `tcp`) with `RPC_PEERS` and `NODE_TENSOR_SPLIT`; add `UMA_CALIBRATION_LAZY_TABLE=1` for Flash Next.
+- **Imatrix handoff**: Run `UMA_CALIBRATION_ONLY=1` on a GPU host, copy the verified imatrix directory to another host, and set `UMA_IMATRIX_SOURCE_JOB` to skip re-calibration when reusing the same reference, corpus, and quantizer binary.
+- **Memory-constrained tuning**: Use `UMA_CALIBRATION_CTX_SIZE=512 UMA_CALIBRATION_BATCH_SIZE=512 UMA_CALIBRATION_UBATCH_SIZE=128 UMA_CALIBRATION_FIT=off` and `UMA_QUANT_THREADS=4` as needed.

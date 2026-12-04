@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# != 3 ]]; then
-    printf 'usage: %s LLAMA_SOURCE NATIVE_UNSOWN_DIR OUTPUT\n' "$0" >&2
+    printf 'usage: %s LLAMA_SOURCE NATIVE_UMA_DIR OUTPUT\n' "$0" >&2
     exit 2
 fi
 
