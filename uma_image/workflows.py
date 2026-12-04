@@ -41,7 +41,7 @@ def build_krea2_workflow(
     cfg: float = 1.0,
     lora_file: str | None = None,
     lora_strength: float = 1.0,
-    filename_prefix: str = "unsown/krea2",
+    filename_prefix: str = "uma/krea2",
     workflows_dir: Path = DEFAULT_WORKFLOWS_DIR,
 ) -> dict[str, Any]:
     if not isinstance(prompt, str) or not prompt.strip():
@@ -124,7 +124,7 @@ def build_wan22_ti2v_workflow(
     cfg: float = 5.0,
     seed: int = 42,
     reference_image: str | None = None,
-    filename_prefix: str = "unsown/wan22",
+    filename_prefix: str = "uma/wan22",
     workflows_dir: Path = DEFAULT_WORKFLOWS_DIR,
 ) -> dict[str, Any]:
     """Build a Wan 2.2 TI2V-5B T2V or I2V workflow using tiled 3D VAE decode."""

@@ -5,8 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from unsown_image.admission import AdmissionGovernor, AdmissionPolicy
-from unsown_image.diffusers_worker import (
+from uma_image.admission import AdmissionGovernor, AdmissionPolicy
+from uma_image.diffusers_worker import (
     JobCancelledError,
     PhasedDiffusersRunner,
     StepPermitController,
@@ -62,7 +62,7 @@ class DiffusersWorkerTest(unittest.TestCase):
                     json.dumps(
                         {
                             "schema": 1,
-                            "service": "unsown-llm",
+                            "service": "uma-llm",
                             "active_generation_requests": active,
                             "updated_at_ms": int(now_s[0] * 1000),
                         }

@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "unsown-image"
+name = "uma-image"
 version = "0.1.0"
-description = "ROCm Strix Halo ComfyUI image generation service and model lock tooling"
+description = "UMA-focused ROCm image and video generation service and model lock tooling (validated on AMD Strix Halo)"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -14,18 +14,18 @@ license = "MIT"
 image = ["pillow>=10.0"]
 
 [project.scripts]
-unsown-image = "unsown_image.cli:main"
+uma-image = "uma_image.cli:main"
 
 [project.urls]
-Repository = "https://github.com/han-minhee/unsown-image"
+Repository = "https://github.com/han-minhee/uma-image"
 
 [tool.setuptools]
-packages = ["unsown_image", "unsown_image._assets"]
-package-dir = {"unsown_image._assets" = "."}
+packages = ["uma_image", "uma_image._assets"]
+package-dir = {"uma_image._assets" = "."}
 include-package-data = false
 
 [tool.setuptools.package-data]
-"unsown_image._assets" = [
+"uma_image._assets" = [
     "models/lock.json",
     "workflows/*.json",
 ]

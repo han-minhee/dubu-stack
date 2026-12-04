@@ -5,7 +5,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from unsown_image.qualify import (
+from uma_image.qualify import (
     check_same_seed_determinism,
     compute_image_parity,
     qualify_vcn_transcode,
