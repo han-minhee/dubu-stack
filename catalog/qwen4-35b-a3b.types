@@ -1,0 +1,4 @@
+^per_layer_token_embd\.weight$=q5_0
+^output_hc_(down|up)\.weight$=bf16
+^blk\.[0-9]+\.hc_(attn|ffn)_(down_inject|up)\.weight$=bf16
+^blk\.[0-9]+\.(ssm_beta_alpha|ple_conv1d)\.weight$=bf16

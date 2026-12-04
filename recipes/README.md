@@ -10,6 +10,7 @@ Checkpoint licenses, hashes, and converter revisions come from the existing
 | `inkling-2-mini` | Calibrated Q5_K_M on one and two nodes, mixed Q4_K_M on four | 1, 2, 4 |
 | `qwen3-8-27b` | Fused 770-tensor allocation on one and two nodes, 18 GiB solver on four | 1, 2, 4 |
 | `qwen3-8-flash-next` | IQ4_NL with measured lazy lookup and pooled calibration | 1, 2, 4 |
+| `qwen4-35b-a3b` | Calibrated Q4_K_M with a lazy Q5_0 n-gram table | 1 |
 | `minimax-m3-1-flash` | Q3_K_M pooled reference screen | 2, 4 |
 | `hy4-flash` | Q3_K_M with lazy Engram on one node, Q4_K_M on two nodes | 1, 2 |
 
@@ -32,3 +33,8 @@ an override use the 115-second gateway default.
 
 A recipe file enables a build attempt. Physical qualification determines
 the published support matrix. See the [release runbook](../docs/release.md).
+
+Qwen4 builds use the publisher's BF16 checkpoint and the Qwen4 converter pinned
+in the checkpoint lock. They produce a text generation candidate and require
+a measured Qwen4 KV layout. The standard build does not package the vision
+projector or a separate speculative decoding head.

@@ -15,8 +15,10 @@ from .common import ASSETS, IN_WHEEL, identity, job_lock, read_json, require, ru
 from .quantsearch import spec
 
 if IN_WHEEL:
+    from ._assets.catalog.checkpoint import publisher_source
     from ._assets.catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, require_request_timeout, resident_model_bytes, validate
 else:
+    from catalog.checkpoint import publisher_source
     from catalog.gguf import GIB, KV_CACHE_TYPES, SHARD, inspect_model, require_request_timeout, resident_model_bytes, validate
 
 TIERS = (1, 2, 4)
@@ -97,9 +99,8 @@ def recipe_for(name):
                     all(re.fullmatch(r"[0-9a-f]{64}", str(item)) for item in source_lock["gguf_sha256"]),
                     f"invalid source checkpoint lock for tier {tier}")
     lock = read_json(LOCK_PATH)
-    require(lock["schema"] == 1, "unsupported checkpoint lock")
-    source = lock["models"][recipe["model"]]
-    return recipe, lock, source
+    source, files = publisher_source(recipe["model"], lock)
+    return recipe, lock, {**source, "files": files}
 
 
 def rules_for(variant):
@@ -240,7 +241,7 @@ def serving_geometry(recipe, args):
 
 
 def plan(args):
-    recipe, lock, source = recipe_for(args.recipe)
+    recipe, _, source = recipe_for(args.recipe)
     recipe = serving_geometry(recipe, args)
     tiers = selected_tiers(recipe, args.tier)
     default_layout, layouts = kv_layouts(args, tiers)
@@ -255,7 +256,7 @@ def plan(args):
         variants[str(tier)] = {**variant, **serving_settings(recipe, variant)}
     control = calibration_reference(recipe, tiers)
     return {"schema": 1, "model": recipe["model"], "checkpoint": source["repo"],
-            "checkpoint_revision": source["revision"], "converter_revision": lock["converter_revision"],
+            "checkpoint_revision": source["revision"], "converter_revision": source["converter_revision"],
             "license": source["license"], "redistribution": recipe["redistribution"],
             "context": recipe["context"], "slots": recipe["slots"], "cache": recipe["cache"],
             "disk": estimate(recipe, source, tiers),
@@ -468,7 +469,15 @@ def build(args):
             "place the job directory outside Git")
     require(not (args.offline and args.aria2) and (args.aria2 or (args.rate_limit == "0" and not args.scratch)),
             "aria2, rate limit and scratch settings apply only to online checkpoint staging")
-    converter = args.converter.resolve(strict=True)
+    converter_revision = source["converter_revision"]
+    converter = args.converter
+    if converter is None:
+        if converter_revision != lock["converter_revision"] and os.environ.get("UMA_CONVERTER_ROOT"):
+            converter = Path(os.environ["UMA_CONVERTER_ROOT"]) / converter_revision
+        elif os.environ.get("UMA_CONVERTER"):
+            converter = Path(os.environ["UMA_CONVERTER"])
+    require(converter is not None, f"provide --converter at {converter_revision}")
+    converter = converter.resolve(strict=True)
     default_layout, layouts = kv_layouts(args, tiers)
     require(default_layout is not None or len(layouts) == len(tiers) or not recipe.get("requires_kv_layout"),
             "provide measured KV geometry for each selected tier")
@@ -488,8 +497,8 @@ def build(args):
     rounds = read_json(CALIBRATION_PATH)["rounds"]
     inputs = {"recipe": recipe, "tiers": tiers, "source": {key: source[key] for key in ("repo", "revision", "license")},
               "checkpoint_lock": identity(LOCK_PATH), "calibration_lock": identity(CALIBRATION_PATH),
-              "converter_revision": lock["converter_revision"],
-              "converter": converter_identity(converter, lock["converter_revision"]),
+              "converter_revision": converter_revision,
+              "converter": converter_identity(converter, converter_revision),
               "tools": tool_hashes, "calibration": settings,
               **layout_inputs,
               "corpus": identity(args.corpus.resolve(strict=True)) if args.corpus else {"rounds": rounds},
@@ -563,7 +572,7 @@ def build(args):
             model = f"{recipe['model']}-{tier}node"
             require(read_output(result)["status"] == "candidate", f"tier {tier}: quantization did not finish")
             candidates[str(tier)] = inspect_candidate(root, tier, model)
-        require(converter_identity(converter, lock["converter_revision"]) == inputs["converter"] and
+        require(converter_identity(converter, converter_revision) == inputs["converter"] and
                 layout_identities(default_layout, layouts) == layout_inputs,
                 "conversion source or KV layout changed during the build")
         receipt = {"schema": 1, "inputs": inputs, "corpus": identity(corpus),
