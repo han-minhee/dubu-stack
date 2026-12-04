@@ -68,6 +68,22 @@ bash bin/optimize_model.sh "$REFERENCE" "$JOB/pipeline" "$MODEL" \
 
 To find per-tensor rules that beat unsloth and publisher GGUFs on size, KLD and gfx1151 speed, see [quantization search](../docs/quant-search.md). The search promotes its winner into `catalog/<model>-search.types` and the recipe.
 
+### ERNIE 5.5 Flash Preview dense Q8_0
+
+Use the converted ERNIE GGUF with BF16 dense weights and MXFP4 routed
+experts. The trial puts selected attention and feed-forward projections
+in Q8_0 and specifies a type for every tensor. Use F16 KV for serving
+and run the [qualification checks](../docs/qualification.md) on the full model.
+The verifier checks tokenizer metadata and compares sampled bytes from each
+unchanged tensor.
+
+```sh
+python3 catalog/ernie_dense_q8.py "$REFERENCE" --rules "$JOB/ernie-dense-q8.types"
+llama-quantize --pure --tensor-type-file "$JOB/ernie-dense-q8.types" \
+  "$REFERENCE" "$JOB/ernie-dense-q8.gguf" Q8_0
+python3 catalog/ernie_dense_q8.py "$REFERENCE" --verify "$JOB/ernie-dense-q8.gguf"
+```
+
 ## 4. Manual calibration and imatrix reuse
 
 For custom `bin/calibrate.sh` jobs or splitting calibration from CPU quantization:
