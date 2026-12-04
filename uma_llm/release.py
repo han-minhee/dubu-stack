@@ -13,7 +13,7 @@ from zipfile import ZipFile
 from . import hub, images, qualification
 from .common import identity, read_json, require, save_json
 
-REPO = "han-minhee/unsown-llm"
+REPO = "han-minhee/uma-llm"
 
 
 def archives(args):
@@ -21,7 +21,7 @@ def archives(args):
 
 
 def candidates(args):
-    require(images.COMMIT.fullmatch(args.source_commit), "expected a pinned Unsown Git commit")
+    require(images.COMMIT.fullmatch(args.source_commit), "expected a pinned UMA Git commit")
     sources = archives(args)
     metadata = {target: images.inspect_archive(archive, args.source_commit, target)
                 for target, archive in sources.items()}
@@ -63,7 +63,7 @@ def public_artifacts(report, descriptor):
 
     weights = verify_hub_artifacts(HfApi(token=False), report, descriptor, public=True)
     variants = {}
-    with tempfile.TemporaryDirectory(prefix="unsown-anonymous-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="uma-anonymous-") as scratch:
         clean = {**os.environ, "DOCKER_CONFIG": scratch}
         for target, package in images.PACKAGES.items():
             images.visibility(package, allowed=("public",))
@@ -78,7 +78,7 @@ def public_artifacts(report, descriptor):
 
 
 def verify_wheel(path, release_version, git, commit):
-    require(path.name == f"unsown_llm-{release_version[1:]}-py3-none-any.whl",
+    require(path.name == f"uma_llm-{release_version[1:]}-py3-none-any.whl",
             "wheel filename does not match the release version")
     tree = subprocess.check_output([*git, "ls-tree", "-r", "--name-only", commit], text=True).splitlines()
 
@@ -102,7 +102,7 @@ def verify_wheel(path, release_version, git, commit):
             if ((relative.parent == PurePosixPath() and relative.suffix == ".py") or
                     any(fnmatchcase(relative.as_posix(), pattern) for pattern in patterns)):
                 expected[(module / relative).as_posix()] = original.as_posix()
-    dist_info = f"unsown_llm-{release_version[1:]}.dist-info"
+    dist_info = f"uma_llm-{release_version[1:]}.dist-info"
     with ZipFile(path) as wheel:
         names = wheel.namelist()
         require(wheel.testzip() is None and len(set(names)) == len(names) and
@@ -147,7 +147,7 @@ def gh_release(release_version, assets, note):
     current = fetch()
     if current is None:
         subprocess.run(["gh", "release", "create", release_version, *repo, "--verify-tag", "--title",
-                        f"Unsown LLM {release_version}", "--draft", "--notes-file", str(note)], check=True)
+                        f"UMA LLM {release_version}", "--draft", "--notes-file", str(note)], check=True)
         current = fetch()
     require(current is not None, "could not read back the GitHub release draft")
     old = {item["name"]: item for item in current["assets"]}
@@ -174,7 +174,7 @@ def github(args):
     report = qualification.qualify(descriptor, archives(args))
     git_and_wheel(args, report)
     refs, weights = public_artifacts(report, descriptor)
-    with tempfile.TemporaryDirectory(prefix="unsown-release-") as directory:
+    with tempfile.TemporaryDirectory(prefix="uma-release-") as directory:
         stage = Path(directory)
         manifest = {
             "schema": 1, "version": report["version"], "source_commit": report["identities"]["source_commit"],

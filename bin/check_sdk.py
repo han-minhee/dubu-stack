@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the selected Unsown profiles through the OpenAI and Anthropic SDKs."""
+"""Verify the selected UMA profiles through the OpenAI and Anthropic SDKs."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -12,7 +12,7 @@ import time
 
 DEFAULT_EMBEDDING = "qwen3-embedding-0.6b"
 EMBEDDING_DIMENSIONS = {DEFAULT_EMBEDDING: 1024, "qwen3-embedding-4b": 2560, "qwen3-embedding-8b": 4096}
-UNKNOWN_EMBEDDING = "unlisted-unsown-embedding"
+UNKNOWN_EMBEDDING = "unlisted-uma-embedding"
 # Keep the release collector's existing SSE field stable.
 SSE_ROUTES = ["chat/completions", "responses", "messages"]
 
@@ -23,7 +23,7 @@ def check_model(observed, expected, route):
 
 
 def check_concurrent_retrieval(client, model, requests, max_tokens):
-    codes = [f"UNSOWN-{721001 + index}" for index in range(requests)]
+    codes = [f"UMA-{721001 + index}" for index in range(requests)]
     start = Barrier(requests, timeout=10)
 
     def retrieve(index):
@@ -41,7 +41,7 @@ def check_concurrent_retrieval(client, model, requests, max_tokens):
             if len(response.choices) != 1:
                 raise AssertionError(f"{label} did not return one completion")
             content = response.choices[0].message.content or ""
-            returned = set(re.findall(r"\bUNSOWN-[0-9]{6}\b", content))
+            returned = set(re.findall(r"\bUMA-[0-9]{6}\b", content))
             code = codes[index]
             if returned.intersection(codes) - {code}:
                 raise AssertionError(f"{label} returned another request's code")

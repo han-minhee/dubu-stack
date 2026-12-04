@@ -212,7 +212,7 @@ def train(args):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
-        raise ValueError("install PyTorch and unsown-llm[training] in the training environment") from exc
+        raise ValueError("install PyTorch and uma-llm[training] in the training environment") from exc
     require(not args.output.exists(), "choose a new output directory")
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)

@@ -326,7 +326,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "unsown-appliance"
+name = "uma-appliance"
 version = "0.1.0"
 dependencies = [
  "anyhow",

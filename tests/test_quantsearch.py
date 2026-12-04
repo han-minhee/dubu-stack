@@ -15,11 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
 from generate_calibration import records, variant_records  # noqa: E402
 
 from catalog.gguf import aligned, row_size  # noqa: E402
-from unsown_llm.common import identity  # noqa: E402
-from unsown_llm.quantsearch import allocator, evaluate, ggml, pareto, promote, search, spec as specs, taxonomy  # noqa: E402
-from unsown_llm.quantsearch import queue as queue_module  # noqa: E402
-from unsown_llm.quantsearch.queue import Queue  # noqa: E402
-from unsown_llm.quantsearch import worker as worker_module  # noqa: E402
+from uma_llm.common import identity  # noqa: E402
+from uma_llm.quantsearch import allocator, evaluate, ggml, pareto, promote, search, spec as specs, taxonomy  # noqa: E402
+from uma_llm.quantsearch import queue as queue_module  # noqa: E402
+from uma_llm.quantsearch.queue import Queue  # noqa: E402
+from uma_llm.quantsearch import worker as worker_module  # noqa: E402
 
 BF16, Q4_K, Q6_K, F32 = 30, 12, 14, 0
 ROLES = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")

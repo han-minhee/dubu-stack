@@ -70,7 +70,7 @@ def canaries(path):
             passed = row['correct']
             if batch['workload']['prompt'] == 'json':
                 try:
-                    passed = passed and json.loads(row['text']) == {'name': 'unsown', 'enabled': True, 'ports': [8080, 8081]}
+                    passed = passed and json.loads(row['text']) == {'name': 'uma', 'enabled': True, 'ports': [8080, 8081]}
                 except (ValueError, KeyError):
                     passed = False
             checks[key] = bool(passed)

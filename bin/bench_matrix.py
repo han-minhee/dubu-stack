@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a bounded Unsown API benchmark matrix and checkpoint the receipt after each cell."""
+"""Run a bounded UMA API benchmark matrix and checkpoint the receipt after each cell."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -163,7 +163,7 @@ def load_manifest(path, models):
 
 def manifest_summary(manifest, models, digest):
     if not isinstance(manifest, dict) or not isinstance(manifest.get("models"), list):
-        raise ValueError("expected a Unsown manifest with a model list")
+        raise ValueError("expected a UMA manifest with a model list")
     profiles = {item["id"]: item for item in manifest["models"] if item.get("kind") == "generation"}
     if not all(model in profiles for model in models):
         raise ValueError("the supplied manifest must describe every selected generation model")
@@ -265,7 +265,7 @@ def main(argv=None):
         base = endpoint(args.base_url)
         key = args.key_file.read_text().strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", key):
-            raise ValueError("key file must contain a Unsown bearer key")
+            raise ValueError("key file must contain a UMA bearer key")
         manifest = load_manifest(args.manifest, models)
         prompts = {}
         timeout = 120

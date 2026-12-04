@@ -15,7 +15,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 GROUP_ID = re.compile(r"[a-z0-9][a-z0-9_]{0,47}")
 SOURCE_ID = re.compile(r"[a-z0-9][a-z0-9-]{1,31}")
 PRIMARY_SOURCE = "bf16"
-REFERENCE_KINDS = ("publisher", "unsloth", "community", "unsown")
+REFERENCE_KINDS = ("publisher", "unsloth", "community", "uma")
 SOURCE_KINDS = ("qat", "checkpoint")
 TOP = {"schema", "model", "recipe", "references", "size_grid_gib", "type_palette", "groups", "layer_bands",
        "calibration", "eval", "budget", "win", "sources", "preset", "priors", "scoring_reference", "allow_requantize",

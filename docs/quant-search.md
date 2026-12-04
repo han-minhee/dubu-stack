@@ -1,6 +1,6 @@
 # Quantization search
 
-`unsown-llm quant` searches per-tensor quantization recipes and reports which
+`uma-llm quant` searches per-tensor quantization recipes and reports which
 measured points beat each locked reference on gfx1151. The search compares file
 size, KL divergence (KLD) against reference logits, and prefill and decode
 throughput. References include Unsloth and publisher files. A winning recipe
@@ -112,14 +112,14 @@ Use the tools image on each Linux node. The store must be one shared volume
 outside Git.
 
 ```sh
-unsown-llm quant fetch-refs gemma-4-31b --output "$STORE/references" --aria2
-unsown-llm quant fetch-corpora gemma-4-31b --output "$STORE/corpora-src" --aria2
-unsown-llm quant init gemma-4-31b "$STORE" --reference "$JOB/reference/reference.gguf" \
+uma-llm quant fetch-refs gemma-4-31b --output "$STORE/references" --aria2
+uma-llm quant fetch-corpora gemma-4-31b --output "$STORE/corpora-src" --aria2
+uma-llm quant init gemma-4-31b "$STORE" --reference "$JOB/reference/reference.gguf" \
   --corpus wikipedia-en=/data/wikipedia-en.txt --corpus wikipedia-ko=/data/wikipedia-ko.txt
-unsown-llm quant worker "$STORE"            # on every node
-unsown-llm quant advance "$STORE" --watch   # on one node
-unsown-llm quant report "$STORE"
-unsown-llm quant promote "$STORE" <trial> --tier 1
+uma-llm quant worker "$STORE"            # on every node
+uma-llm quant advance "$STORE" --watch   # on one node
+uma-llm quant report "$STORE"
+uma-llm quant promote "$STORE" <trial> --tier 1
 ```
 
 ### Pooled models

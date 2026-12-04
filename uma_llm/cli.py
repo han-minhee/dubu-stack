@@ -1,4 +1,4 @@
-"""The unsown-llm command line interface."""
+"""The uma-llm command line interface."""
 
 import argparse
 import json
@@ -44,8 +44,8 @@ def model_commands(parser):
     plan.add_argument("--native-dry-run", action="store_true",
                       help="size fixed tiers with llama-quantize.bin using the reference and tensor rules")
     build.add_argument("work_dir", type=Path, help="dedicated writable job directory outside Git")
-    build.add_argument("--converter", type=Path, default=os.environ.get("UNSOWN_CONVERTER"),
-                       required=not os.environ.get("UNSOWN_CONVERTER"), help="clean pinned llama.cpp source checkout")
+    build.add_argument("--converter", type=Path, default=os.environ.get("UMA_CONVERTER"),
+                       required=not os.environ.get("UMA_CONVERTER"), help="clean pinned llama.cpp source checkout")
     build.add_argument("--offline", action="store_true", help="verify already staged source without network downloads")
     build.add_argument("--aria2", action="store_true", help="resume public checkpoint downloads with aria2c")
     build.add_argument("--rate-limit", default="0", help="aria2 transfer cap, for example 12M")
@@ -108,7 +108,7 @@ def quant_commands(parser):
     work.add_argument("store", type=Path, nargs="+", help="one or more search stores, highest priority first")
     work.add_argument("--capabilities", default="gpu,cpu",
                       help="gpu (score, imatrix, speed) and/or cpu (quantize); a CPU-only node passes cpu")
-    work.add_argument("--node-lock", default="/tmp/unsown-quant-node.lock",
+    work.add_argument("--node-lock", default="/tmp/uma-quant-node.lock",
                       help="node-local lock file: speed runs hold it exclusively (empty to disable)")
     work.add_argument("--nodes", type=int, choices=(1, 2, 4), default=1, help="node count this worker controls")
     work.add_argument("--gpu-args", default="-ngl 999 -fa on -dev ROCm0",
@@ -132,7 +132,7 @@ def quant_commands(parser):
     promote_parser.add_argument("trial")
     promote_parser.add_argument("--tier", type=int, choices=model.TIERS, action="append")
     promote_parser.add_argument("--rules-name", help="catalog rules file name (default: derived from the contents)")
-    promote_parser.add_argument("--checkout", type=Path, default=ASSETS, help="unsown-llm checkout to update")
+    promote_parser.add_argument("--checkout", type=Path, default=ASSETS, help="uma-llm checkout to update")
     promote_parser.add_argument("--allow-screen", action="store_true")
     promote_parser.add_argument("--imatrix-output", type=Path,
                                 help="directory outside Git for the pinned importance matrix (default: STORE/promoted)")
@@ -277,7 +277,7 @@ def main(argv=None):
     import sys
 
     argv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(prog="unsown-llm", description=__doc__)
+    parser = argparse.ArgumentParser(prog="uma-llm", description=__doc__)
     parser.add_argument("--receipt-file", type=Path, help="save the JSON result atomically instead of printing it")
     group = parser.add_subparsers(required=True)
     model_commands(group.add_parser("model", help="plan, build, and verify model variants"))
@@ -292,7 +292,7 @@ def main(argv=None):
         if exc.name != "behavior_pipeline":
             raise
         behavior_cli = None
-        behavior.description = "Install unsown-llm[behavior] to run local model behavior experiments."
+        behavior.description = "Install uma-llm[behavior] to run local model behavior experiments."
     else:
         behavior_cli.add_commands(behavior)
     behavior.set_defaults(run_behavior=True)
@@ -305,7 +305,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if getattr(args, "run_behavior", False):
         if behavior_cli is None:
-            behavior.error("install unsown-llm[behavior] to run local model behavior experiments")
+            behavior.error("install uma-llm[behavior] to run local model behavior experiments")
         if not args.receipt_file:
             return behavior_cli.execute(args, behavior)
         if args.command in ("sft", "dpo"):
@@ -322,5 +322,5 @@ def main(argv=None):
         else:
             print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError, subprocess.SubprocessError) as exc:
-        parser.exit(1, f"unsown-llm: {exc}\n")
+        parser.exit(1, f"uma-llm: {exc}\n")
     return 0

@@ -1,6 +1,6 @@
 services:
   vllm:
-    image: ${UNSOWN_VLLM_IMAGE:-unsown-llm-vllm:rocm10.2.0}
+    image: ${UMA_VLLM_IMAGE:-uma-llm-vllm:rocm10.2.0}
     build:
       context: .
       dockerfile: Dockerfile.vllm
@@ -25,15 +25,15 @@ services:
     ports:
       - "127.0.0.1:${VLLM_PORT:-8002}:8000"
     volumes:
-      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/unsown:ro,Z
+      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/uma:ro,Z
     command:
       - --host
       - 0.0.0.0
       - --port
       - "8000"
       - --model
-      - ${UNSOWN_VLLM_MODEL:?Set model path or ID for vLLM secondary lane}
+      - ${UMA_VLLM_MODEL:?Set model path or ID for vLLM secondary lane}
       - --max-model-len
-      - ${UNSOWN_VLLM_MAX_MODEL_LEN:-32768}
+      - ${UMA_VLLM_MAX_MODEL_LEN:-32768}
       - --gpu-memory-utilization
-      - ${UNSOWN_VLLM_GPU_MEM_UTIL:-0.85}
+      - ${UMA_VLLM_GPU_MEM_UTIL:-0.85}

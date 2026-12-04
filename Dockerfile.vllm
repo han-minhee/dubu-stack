@@ -5,11 +5,11 @@ ENV FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE \
     TORCH_BLAS_PREFER_HIPBLASLT=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-COPY --chmod=0755 <<'EOF' /usr/local/bin/unsown-vllm-entrypoint
+COPY --chmod=0755 <<'EOF' /usr/local/bin/uma-vllm-entrypoint
 #!/usr/bin/env sh
 set -eu
 unset ROCM_PATH LD_LIBRARY_PATH
 exec python3 -m vllm.entrypoints.openai.api_server "$@"
 EOF
 
-ENTRYPOINT ["/usr/local/bin/unsown-vllm-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/uma-vllm-entrypoint"]

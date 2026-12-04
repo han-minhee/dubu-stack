@@ -17,7 +17,7 @@ recorded paging and lacks sealed-holdout and process-level repeat evidence.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Legacy Unsloth UD-Q4_K_M | 16,464,440,224 | 0.007192 | 0.090112 | 360.31 | 12.841 |
 | Current Unsloth UD-Q4_K_M | 16,564,259,744 | 0.006615 | 0.074547 | 358.04 | 12.762 |
-| Retained Unsown gfx1151 fixed recipe | 19,275,764,096 | 0.011776 | 0.053302 | 353.45 | 11.269 |
+| Retained UMA gfx1151 fixed recipe | 19,275,764,096 | 0.011776 | 0.053302 | 353.45 | 11.269 |
 | Stock Q4_K_M | 17,005,351,104 | 0.020098 | 0.155525 | 331.84 | 12.612 |
 | Pure Q4_K, retained imatrix | 15,388,066,176 | 0.020035 | 0.101510 | 358.02 | 13.831 |
 | Protected FFN down | 16,367,604,096 | 0.012273 | 0.082371 | 362.22 | 12.990 |
@@ -51,7 +51,7 @@ six throughput cells per artifact.
 ### Publisher-size fused probe
 
 `bin/strix_qwen_fused_rules.py` maps the legacy Unsloth control's 674 shared
-tensor types onto the Unsown BF16 reference and derives a type for each of its
+tensor types onto the UMA BF16 reference and derives a type for each of its
 96 fused projections. It preserves the publisher type where both segments
 agree. For the 25 mixed projections the allocator minimizes a row-weighted
 squared difference in nominal bits per weight under the published
@@ -85,8 +85,8 @@ tensor shapes and types matched the native dry run.
 | Artifact | GGUF bytes |
 | --- | ---: |
 | Publisher control (`78fcedcf`) | 16,610,544,608 |
-| Calibrated Unsown Q4 (`019157a5`) | 17,627,940,832 |
-| Calibrated Unsown Q5_K_M (`c8d079c1`) | 19,906,436,704 |
+| Calibrated UMA Q4 (`019157a5`) | 17,627,940,832 |
+| Calibrated UMA Q5_K_M (`c8d079c1`) | 19,906,436,704 |
 
 The Q5 artifact has 189 Q5_K tensors and 24 native fallback tensors,
 split equally between Q5_1 and Q8_0. Compare the three artifacts on matched
@@ -94,7 +94,7 @@ split equally between Q5_1 and Q8_0. Compare the three artifacts on matched
 
 ## Inputs and baseline
 
-Use the release-pinned `llama.cpp-unsown` converter and inference tools. Save
+Use the release-pinned `llama.cpp-uma` converter and inference tools. Save
 the conversion receipt, image and binary identities, ROCm and kernel version,
 device architecture, and the source and GGUF hashes. A converted reference
 needs verified source precision even if the GGUF reports BF16. Record
@@ -108,7 +108,7 @@ permutation, against the originating Safetensors shards. It also verifies
 the vocabulary IDs and BPE merges against the publisher tokenizer.
 
 `searches/qwen3-8-27b.json` pins legacy and current Unsloth artifacts and
-BaseQuant Medium. Use the current Unsown catalog build and pinned stock
+BaseQuant Medium. Use the current UMA catalog build and pinned stock
 `Q4_K_S`, `Q4_K_M`, and `Q5_K_M` as local controls. Preserve their original
 bytes and type layouts. Download one published control at a time when the
 execution filesystem holds only one working GGUF.
@@ -137,9 +137,9 @@ reserve. Use a recorded thermal guard and collect paging and placement
 evidence separately.
 
 ```sh
-unsown-llm quant fetch-refs qwen3-8-27b --only unsloth-ud-q4_k_m \
+uma-llm quant fetch-refs qwen3-8-27b --only unsloth-ud-q4_k_m \
   --output "$STORE/references" --aria2
-unsown-llm quant fetch-corpora qwen3-8-27b --output "$STORE/corpora-src" --aria2
+uma-llm quant fetch-corpora qwen3-8-27b --output "$STORE/corpora-src" --aria2
 hf download --repo-type dataset Salesforce/wikitext \
   wikitext-103-raw-v1/train-00000-of-00002.parquet \
   --revision b08601e04326c79dfdd32d625aee71d232d685c3 \
@@ -223,7 +223,7 @@ limit. It requires firmware readback, preserves tighter existing limits,
 and restores the prior values when the fit workload exits. The fit receipt
 records both sets of limits.
 
-`unsown_llm.quantsearch.confirmation.compare` takes exact `bytes` and a
+`uma_llm.quantsearch.confirmation.compare` takes exact `bytes` and a
 `samples` mapping for each artifact. The protocol maps each metric to
 `speed`, `mean-kld`, `p99-kld`, or `task`. Use shared document IDs with
 arrays of per-token KLD, run-block IDs with throughput, and task IDs with
@@ -254,8 +254,8 @@ observation count and keeps failed attempts. Record the input fingerprints
 and preserve completed matrices in durable task storage.
 
 ```sh
-bash benchmarks/build_strix_instruments.sh "$PINNED_SOURCE" "$NATIVE_UNSOWN" "$INSTRUMENTS"
-export LD_LIBRARY_PATH="$INSTRUMENTS:$NATIVE_UNSOWN/lib:$ROCM_LIB"
+bash benchmarks/build_strix_instruments.sh "$PINNED_SOURCE" "$NATIVE_UMA" "$INSTRUMENTS"
+export LD_LIBRARY_PATH="$INSTRUMENTS:$NATIVE_UMA/lib:$ROCM_LIB"
 export STRIX_BENCH_LIBRARY="$INSTRUMENTS/libllama-bench-impl.so"
 export STRIX_KLD_LIBRARY="$INSTRUMENTS/libllama-perplexity-impl.so"
 PYTHONPATH=. python3 bin/strix_frontier_blocks.py "$TIMING_PROTOCOL" "$RECEIPTS/timing"
@@ -292,8 +292,8 @@ threshold. Keep the thermal trace with each receipt.
 
 ### Interactive tier selection
 
-Build candidate manifests with `unsown-llm model build --context 32768 --slots 1`
-and the corresponding measured KV layout. Use `unsown-llm evidence bench-matrix
+Build candidate manifests with `uma-llm model build --context 32768 --slots 1`
+and the corresponding measured KV layout. Use `uma-llm evidence bench-matrix
 --profile interactive` with a deployed manifest, image and source pins, and prompt files for 512, 2,048, 8,192 and 30,720 rendered tokens. Pass them with
 `--prompt-512`, `--prompt-2048`, `--prompt-8192` and `--prompt-30720`. Use the same text and reasoning budget
 across variants of each model. The runner verifies actual token counts after
@@ -354,7 +354,7 @@ allocations. The packed NVFP4 reference makes this a requantization trial.
 
 #### MiniMax test matrices
 
-Use `unsown-llm evidence minimax-matrix plan plan.json` to generate the 12
+Use `uma-llm evidence minimax-matrix plan plan.json` to generate the 12
 deployment cells. Each published GGUF runs with Q4_0 and Q8_0 K/V over TCP,
 one USB4 cable (`direct_one`), and two bonded USB4 cables (`bond`). Add
 `--local-manifest <path>` to each matrix command to include a local Q3 recipe
@@ -372,12 +372,12 @@ type and select its physical transport. Run the collector against the
 authenticated loopback endpoint:
 
 ```sh
-unsown-llm evidence minimax-matrix run --cell "$cell" --phase screen \
+uma-llm evidence minimax-matrix run --cell "$cell" --phase screen \
   --base-url http://127.0.0.1:41994 --key-file "$key_file" \
   --image-digest "$image_digest" --source-commit "$source_commit" \
   --weights-receipt "$weights_receipt" \
   "$evidence/$cell.screen.json"
-unsown-llm evidence minimax-matrix report "$evidence"
+uma-llm evidence minimax-matrix report "$evidence"
 ```
 
 Use `verify-weights --cell "$cell" --weights-root "$weights" "$weights_receipt"`
@@ -483,7 +483,7 @@ the kernel choice independently of weight size. Serving and held-out
 quality measurements are required to select the tier's recipe.
 
 The fallback calibration inputs below have public file identities. Keep
-them separate from Unsown-generated calibration and evaluate their outputs on
+them separate from UMA-generated calibration and evaluate their outputs on
 the same holdout as the local recipes. MiniMax's publisher expert tensors
 are NVFP4, so compressing them further is a requantization trial.
 
@@ -499,7 +499,7 @@ a Q4_0 lazy Engram lookup on one node and a Q4_K_M base with a pooled Q8_0
 lookup on two nodes. Both target a single 32K slot with Q8_0 cache. The
 [search specification](../searches/hy4-flash.json) uses the publisher-linked
 Q4_K_M conversion for calibration and scoring during candidate selection.
-For `unsown-llm model build hy4-flash`, pass the first local AngelSlim shard
+For `uma-llm model build hy4-flash`, pass the first local AngelSlim shard
 as `--calibration-reference` and use `--calibration tcp` or `usb4` with the
 measured split. The builder verifies the shards, collects one importance
 matrix for the selected tiers, and uses it to quantize the converted Tencent

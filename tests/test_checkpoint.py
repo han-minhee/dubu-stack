@@ -101,7 +101,7 @@ class CheckpointTest(unittest.TestCase):
             with self.subTest(published=published), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 target = root / item["path"]
-                partial = root / ".unsown-downloads" / item["path"]
+                partial = root / ".uma-downloads" / item["path"]
                 installed = {}
 
                 def finish_transfer(_command, **_kwargs):

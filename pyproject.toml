@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "unsown-llm"
+name = "uma-llm"
 version = "0.1.0"
-description = "Build, qualify, and release GGUF profiles for the Unsown ROCm appliance"
+description = "Build, qualify, and release GGUF profiles for the UMA-focused ROCm appliance (validated on AMD Strix Halo)"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -25,20 +25,20 @@ behavior = [
 ]
 
 [project.scripts]
-unsown-llm = "unsown_llm.cli:main"
+uma-llm = "uma_llm.cli:main"
 behavior-pipeline = "behavior_pipeline.cli:main"
 
 [project.urls]
-Repository = "https://github.com/han-minhee/unsown-llm"
+Repository = "https://github.com/han-minhee/uma-llm"
 
 [tool.setuptools]
-packages = ["unsown_llm", "unsown_llm.quantsearch", "unsown_llm._assets", "behavior_pipeline"]
-package-dir = {"unsown_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
+packages = ["uma_llm", "uma_llm.quantsearch", "uma_llm._assets", "behavior_pipeline"]
+package-dir = {"uma_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
 include-package-data = false
 
 [tool.setuptools.package-data]
 behavior_pipeline = ["heretic.toml"]
-"unsown_llm._assets" = [
+"uma_llm._assets" = [
     "catalog/gguf.py",
     "benchmarks/overrefusal-v1.json",
     "benchmarks/quality-gate.py",
@@ -52,7 +52,7 @@ behavior_pipeline = ["heretic.toml"]
     "bin/check_worker_recovery.py",
     "bin/collect_qualification.py",
     "bin/compare_matrix.py",
-    "bin/unsown_publish.py",
+    "bin/uma_publish.py",
     "bin/verify_oci_archive.py",
     "bin/verify_release.py",
     "catalog/checkpoint.py",

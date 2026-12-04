@@ -61,7 +61,7 @@ class ConcurrentRetrievalTests(unittest.TestCase):
 
     def test_rejects_peer_code_even_when_own_code_is_present(self):
         with self.assertRaisesRegex(AssertionError, "another request's code"):
-            self.check_replies(lambda code: f"{code} UNSOWN-721002")
+            self.check_replies(lambda code: f"{code} UMA-721002")
 
     def test_rejects_partial_code_match(self):
         with self.assertRaisesRegex(AssertionError, "missed its code"):

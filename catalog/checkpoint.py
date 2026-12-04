@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 
 LOCK = Path(__file__).with_name("checkpoint-lock.json")
-RECEIPT = ".unsown-source-receipt.json"
+RECEIPT = ".uma-source-receipt.json"
 GIB = 1024 ** 3
 
 
@@ -93,7 +93,7 @@ def copy_verified(partial, target, item):
 
 
 def download_aria2(model, item, root, rate_limit, scratch=None):
-    local_partial = root / ".unsown-downloads" / item["path"]
+    local_partial = root / ".uma-downloads" / item["path"]
     partial = local_partial
     if scratch is not None and not (local_partial.exists() or local_partial.with_suffix(
             local_partial.suffix + ".aria2").exists()):

@@ -27,7 +27,7 @@ impl Transport {
             "local" | "" => Ok(Self::Local),
             "tcp" => Ok(Self::Tcp),
             "usb4" => Ok(Self::Usb4),
-            _ => anyhow::bail!("UNSOWN_RPC_TRANSPORT must be local, tcp, or usb4"),
+            _ => anyhow::bail!("UMA_RPC_TRANSPORT must be local, tcp, or usb4"),
         }
     }
 

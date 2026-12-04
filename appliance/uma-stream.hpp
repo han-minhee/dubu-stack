@@ -14,15 +14,15 @@
 
 #include "usb4_socket.hpp"
 
-namespace unsown {
+namespace uma {
 
 inline bool required() {
-    const char *mode = std::getenv("UNSOWN_RPC_TRANSPORT");
+    const char *mode = std::getenv("UMA_RPC_TRANSPORT");
     return mode && std::strcmp(mode, "usb4") == 0;
 }
 
 inline bool peer_allowed(int fd) {
-    const char *address = std::getenv("UNSOWN_RPC_ALLOWED_PEER");
+    const char *address = std::getenv("UMA_RPC_ALLOWED_PEER");
     if (!address) return true;
     in_addr expected{};
     sockaddr_in peer{};
@@ -33,7 +33,7 @@ inline bool peer_allowed(int fd) {
 }
 
 class Stream {
-    static constexpr std::array<char, 8> magic = {'H', 'A', 'L', 'O', 'L', 'L', 'M', 2};
+    static constexpr std::array<char, 8> magic = {'U', 'M', 'A', '-', 'L', 'L', 'M', 2};
     std::unique_ptr<Usb4Socket> socket;
 
     static void exchange(int fd, std::array<char, 8> &header, bool write) {
@@ -75,4 +75,4 @@ public:
     bool flush() { return socket->flush(); }
 };
 
-}  // namespace unsown
+}  // namespace uma

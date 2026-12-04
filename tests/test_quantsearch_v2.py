@@ -14,11 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quant_sim  # noqa: E402
 import test_quantsearch as base  # noqa: E402
 
-from unsown_llm import model  # noqa: E402
-from unsown_llm.common import identity  # noqa: E402
-from unsown_llm.quantsearch import allocator, corpora, evaluate, pareto, promote, search, spec as specs  # noqa: E402
-from unsown_llm.quantsearch import surrogate, taxonomy  # noqa: E402
-from unsown_llm.quantsearch import worker as worker_module  # noqa: E402
+from uma_llm import model  # noqa: E402
+from uma_llm.common import identity  # noqa: E402
+from uma_llm.quantsearch import allocator, corpora, evaluate, pareto, promote, search, spec as specs  # noqa: E402
+from uma_llm.quantsearch import surrogate, taxonomy  # noqa: E402
+from uma_llm.quantsearch import worker as worker_module  # noqa: E402
 
 HAS_JINJA = importlib.util.find_spec("jinja2") is not None
 
@@ -32,7 +32,7 @@ def write_jsonl(path, rows):
 def lock_file(path, root, name, rows, role, fields, **extra):
     """Write one jsonl dataset under root/name and return its registry entry."""
     data = write_jsonl(root / name / "data.jsonl", rows)
-    from unsown_llm.common import identity
+    from uma_llm.common import identity
     facts = identity(data)
     return {"kind": "hf-dataset", "role": role, "repo": f"owner/{name}", "revision": "c" * 40, "license": "mit",
             "format": "jsonl", "fields": fields, "files": [{"path": "data.jsonl", **facts}], **extra}

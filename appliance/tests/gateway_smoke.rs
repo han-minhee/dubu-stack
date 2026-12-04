@@ -7,19 +7,19 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use unsown_appliance::admission::{
-    AdmissionLimits, CoordinationState, MemorySnapshot, evaluate_admission,
-};
-use unsown_appliance::backend::Backend;
-use unsown_appliance::catalog::{GIB, Kind};
-use unsown_appliance::gateway::{
-    GatewayOptions, MediaUpstream, pingap_config_with_timeout, router_with_options,
-    router_with_profile_timeouts,
-};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use uma_appliance::admission::{
+    AdmissionLimits, CoordinationState, MemorySnapshot, evaluate_admission,
+};
+use uma_appliance::backend::Backend;
+use uma_appliance::catalog::{GIB, Kind};
+use uma_appliance::gateway::{
+    GatewayOptions, MediaUpstream, pingap_config_with_timeout, router_with_options,
+    router_with_profile_timeouts,
+};
 
 const KEY: &str = "A0123456789_ABCDEF0123456789_bearer";
 const NATIVE: &str = "gemma-4-31b";
@@ -641,9 +641,9 @@ async fn router_http_contract() -> Result<()> {
 async fn packaged_pingap_contract() -> Result<()> {
     use std::path::Path;
 
-    use unsown_appliance::gateway::pingap_config;
+    use uma_appliance::gateway::pingap_config;
 
-    let bin = std::env::var("UNSOWN_SMOKE_PINGAP").context("set UNSOWN_SMOKE_PINGAP")?;
+    let bin = std::env::var("UMA_SMOKE_PINGAP").context("set UMA_SMOKE_PINGAP")?;
     let cert = Path::new("/fixture/tls/tls.crt");
     let key = Path::new("/fixture/tls/tls.key");
     for tls in [false, true] {
@@ -652,7 +652,7 @@ async fn packaged_pingap_contract() -> Result<()> {
             let allocation = std::net::TcpListener::bind("127.0.0.1:0")?;
             let public = allocation.local_addr()?;
             drop(allocation);
-            let scratch = tempfile::tempdir_in("/run/unsown")?;
+            let scratch = tempfile::tempdir_in("/run/uma")?;
             let config = scratch.path().join("pingap.toml");
             std::fs::write(
                 &config,

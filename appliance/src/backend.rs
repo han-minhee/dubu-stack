@@ -241,7 +241,7 @@ impl Backend {
             return Ok(Some(target.to_owned()));
         }
         if let Err(error) = activation {
-            eprintln!("Unsown model load for {target}: {error:#}");
+            eprintln!("UMA model load for {target}: {error:#}");
         }
         self.unload(models, target).await?;
         let inventory = self.inventory(models).await?;
