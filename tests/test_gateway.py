@@ -14,10 +14,10 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
-from halo_image.admission import AdmissionGovernor, AdmissionPolicy
-from halo_image.gateway import GatewayConfig, ImageGatewayEngine, create_http_server
-from halo_image.models import load_lock
-from halo_image.workflows import krea2_workflow_sha256
+from unsown_image.admission import AdmissionGovernor, AdmissionPolicy
+from unsown_image.gateway import GatewayConfig, ImageGatewayEngine, create_http_server
+from unsown_image.models import load_lock
+from unsown_image.workflows import krea2_workflow_sha256
 
 
 def _fake_png(width: int, height: int, tag: bytes = b"test") -> bytes:

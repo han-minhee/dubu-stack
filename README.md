@@ -1,4 +1,4 @@
-# Halo Image
+# Unsown Image
 
 ROCm `gfx1151` ComfyUI worker, bounded HTTP gateway, and pinned model-lock tooling for Flowy and Glancey image generation on AMD Strix Halo.
 
@@ -13,8 +13,8 @@ Pinned checksums and Hugging Face revisions live in [models/lock.json](models/lo
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v
-python3 -m halo_image.cli models verify --root /path/to/halo-image-models
-python3 -m halo_image.cli probe-idle gpu-a.example.invalid gpu-b.example.invalid
+python3 -m unsown_image.cli models verify --root /path/to/unsown-image-models
+python3 -m unsown_image.cli probe-idle gpu-a.example.invalid gpu-b.example.invalid
 ```
 
 Replace the example names with your GPU hosts' SSH names.

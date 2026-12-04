@@ -16,7 +16,7 @@ BUSY_PATTERNS = (
     "comfy",
     "seal-full",
     "stage.py",
-    "halo-qual",
+    "unsown-qual",
     "vllm",
     "sglang",
     "flash-mtp",

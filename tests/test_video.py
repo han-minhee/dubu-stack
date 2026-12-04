@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
-from halo_image.video import build_ffmpeg_command, transcode_to_mp4_atomic
+from unsown_image.video import build_ffmpeg_command, transcode_to_mp4_atomic
 
 
 class VideoTranscodeTest(unittest.TestCase):
