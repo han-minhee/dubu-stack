@@ -561,6 +561,52 @@ impl Geometry<'_> {
         ])
     }
 
+    fn ernie_ratios(&self) -> Result<&[Value]> {
+        let ratios = self
+            .get("attention.compress_ratios")
+            .as_array()
+            .filter(|v| {
+                v.len() == self.layers && v.iter().all(|v| matches!(v.as_u64(), Some(0 | 128)))
+            })
+            .context("invalid ERNIE 5.5 compression ratios")?;
+        ensure!(
+            self.kind == 1 || ratios.iter().all(|v| v.as_u64() != Some(0)),
+            "ERNIE 5.5 MLA requires an F16 cache"
+        );
+        Ok(ratios)
+    }
+
+    fn ernie(&self, ratios: &[Value]) -> Result<u128> {
+        let draft = self.as_usize("nextn_predict_layers", 0)?;
+        let heads = heads(self.get("attention.head_count_kv"), self.layers)?;
+        ensure!(
+            draft < self.layers && heads.iter().all(|head| head.as_u64() == Some(1)),
+            "invalid ERNIE 5.5 KV geometry"
+        );
+        let trunk = &ratios[..self.layers - draft];
+        let mla = trunk
+            .iter()
+            .filter(|ratio| ratio.as_u64() == Some(0))
+            .count();
+        let hca = trunk.len() - mla;
+        let mla_width = u128::from(self.pos("attention.kv_lora_rank")?)
+            + u128::from(self.pos("rope.dimension_count")?)
+            + u128::from(self.pos("attention.indexer.key_length")?);
+        let hca_width = u128::from(self.pos("attention.key_length_swa")?);
+        let window = u128::from(self.pos("attention.sliding_window")?);
+        let sliding = self.context.min(window + self.microbatch).div_ceil(256) * 256;
+        let compressed = self.context.div_ceil(128).div_ceil(256) * 256;
+        let per_slot = self.sum_layers([
+            self.repeated(row(mla_width, self.kind)?, self.context, mla as u128),
+            self.repeated(
+                row(hca_width, self.kind)?,
+                sliding + compressed,
+                hca as u128,
+            ),
+        ])?;
+        self.repeated(per_slot, self.slots, 1)
+    }
+
     fn minimax(&self) -> Result<u128> {
         self.standard_cache()?;
         let heads = heads(self.get("attention.head_count_kv"), self.layers)?;
@@ -684,6 +730,11 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
             Cache::Q8_0 => 8,
         },
     };
+    let ernie_ratios = if arch == "ernie5_5" {
+        Some(geometry.ernie_ratios()?)
+    } else {
+        None
+    };
     let bytes = if let Some(layout) = &model.kv_layout {
         ensure!(
             !layout.is_empty() && layout.len() <= layers,
@@ -713,6 +764,7 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
             )?,
             "inkling2_loop" => geometry.repeated(geometry.inkling()?, geometry.slots, 1)?,
             "hy_v4_flash" => geometry.hy4_flash()?,
+            "ernie5_5" => geometry.ernie(ernie_ratios.context("missing ERNIE 5.5 ratios")?)?,
             "minimax-m3" => {
                 geometry.repeated(geometry.minimax()?, geometry.context, geometry.slots)?
             }

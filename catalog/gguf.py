@@ -394,6 +394,13 @@ def kv_bytes(model, fields):
     require(positive(layers) and positive(limit) and model["context"] <= limit, "invalid GGUF layer or context geometry")
     kind = KV_CACHE_TYPES[model["cache"]]
     microbatch = model.get("microbatch", 256)
+    if arch == "ernie5_5":
+        attention = prefix + "attention."
+        ratios = fields.get(attention + "compress_ratios")
+        require(isinstance(ratios, list) and len(ratios) == layers and
+                all(type(ratio) is int and ratio in (0, 128) for ratio in ratios),
+                "invalid ERNIE 5.5 compression ratios")
+        require(0 not in ratios or kind == KV_CACHE_TYPES["f16"], "ERNIE 5.5 MLA requires an F16 cache")
     # Complex architectures use per-layer widths and allocated cell counts from
     # the pinned backend receipt. Entries cover only layers owning KV tensors.
     if model["kind"] == "generation" and "kv_layout" in model:
@@ -494,6 +501,25 @@ def kv_bytes(model, fields):
         local_layers = sum(sliding[:trunk])
         return (swa * local_layers * row_size(k_swa, kind) +
                 full * ((trunk - local_layers) * row_size(k, kind) + sum(indexed) * row_size(2 * index_width, kind)))
+    if arch == "ernie5_5":
+        nextn = fields.get(prefix + "nextn_predict_layers", 0)
+        heads = fields.get(attention + "head_count_kv")
+        if type(heads) is int:
+            heads = [heads] * layers
+        require(type(nextn) is int and 0 <= nextn < layers and isinstance(heads, list) and
+                len(heads) == layers and all(type(head) is int and head == 1 for head in heads),
+                "invalid ERNIE 5.5 KV geometry")
+        trunk = ratios[:layers - nextn]
+        window, hca_width, rank, index_width = (fields.get(attention + key) for key in
+                ("sliding_window", "key_length_swa", "kv_lora_rank", "indexer.key_length"))
+        rope = fields.get(prefix + "rope.dimension_count")
+        require(all(map(positive, (window, hca_width, rank, index_width, rope))), "invalid ERNIE 5.5 key widths")
+        context = aligned(model["context"], 256)
+        sliding = aligned(min(context, window + microbatch), 256)
+        compressed = aligned((context + 127) // 128, 256)
+        # The indexer shares the full MLA K row. HCA has separate raw and compressed K rows.
+        return model["slots"] * (trunk.count(0) * context * row_size(rank + rope + index_width, kind) +
+                                 trunk.count(128) * (sliding + compressed) * row_size(hca_width, kind))
     if arch == "minimax-m3":
         attention = prefix + "attention."
         require(not fields.get(attention + "sliding_window") and

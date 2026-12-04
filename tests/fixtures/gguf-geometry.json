@@ -130,5 +130,28 @@
       "unfamiliar.context_length": 4096
     },
     "bytes": 278528
+  },
+  {
+    "model": {
+      "id": "ernie-5-5-flash-preview",
+      "kind": "generation",
+      "context": 32768,
+      "slots": 1,
+      "cache": "f16",
+      "microbatch": 256
+    },
+    "fields": {
+      "general.architecture": "ernie5_5",
+      "ernie5_5.block_count": 3,
+      "ernie5_5.context_length": 1048576,
+      "ernie5_5.attention.head_count_kv": 1,
+      "ernie5_5.attention.compress_ratios": [128, 128, 0],
+      "ernie5_5.attention.sliding_window": 128,
+      "ernie5_5.attention.key_length_swa": 512,
+      "ernie5_5.attention.kv_lora_rank": 512,
+      "ernie5_5.attention.indexer.key_length": 128,
+      "ernie5_5.rope.dimension_count": 64
+    },
+    "bytes": 47710208
   }
 ]
