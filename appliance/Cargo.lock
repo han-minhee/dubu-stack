@@ -326,7 +326,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "halo-appliance"
+name = "unsown-appliance"
 version = "0.1.0"
 dependencies = [
  "anyhow",

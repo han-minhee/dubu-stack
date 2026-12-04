@@ -1,6 +1,6 @@
 # Quantization search
 
-`halo-llm quant` searches per-tensor quantization recipes and reports which
+`unsown-llm quant` searches per-tensor quantization recipes and reports which
 measured points beat each locked reference on gfx1151. The search compares file
 size, KL divergence (KLD) against reference logits, and prefill and decode
 throughput. References include Unsloth and publisher files. A winning recipe
@@ -112,14 +112,14 @@ Use the tools image on each Linux node. The store must be one shared volume
 outside Git.
 
 ```sh
-halo-llm quant fetch-refs gemma-4-31b --output "$STORE/references" --aria2
-halo-llm quant fetch-corpora gemma-4-31b --output "$STORE/corpora-src" --aria2
-halo-llm quant init gemma-4-31b "$STORE" --reference "$JOB/reference/reference.gguf" \
+unsown-llm quant fetch-refs gemma-4-31b --output "$STORE/references" --aria2
+unsown-llm quant fetch-corpora gemma-4-31b --output "$STORE/corpora-src" --aria2
+unsown-llm quant init gemma-4-31b "$STORE" --reference "$JOB/reference/reference.gguf" \
   --corpus wikipedia-en=/data/wikipedia-en.txt --corpus wikipedia-ko=/data/wikipedia-ko.txt
-halo-llm quant worker "$STORE"            # on every node
-halo-llm quant advance "$STORE" --watch   # on one node
-halo-llm quant report "$STORE"
-halo-llm quant promote "$STORE" <trial> --tier 1
+unsown-llm quant worker "$STORE"            # on every node
+unsown-llm quant advance "$STORE" --watch   # on one node
+unsown-llm quant report "$STORE"
+unsown-llm quant promote "$STORE" <trial> --tier 1
 ```
 
 ### Pooled models

@@ -233,7 +233,7 @@ class QualificationTest(unittest.TestCase):
         scoped = self.data["catalog_manifest"]["generation_models"]
         logs = {}
         for model in scoped:
-            artifact = f"/run/halo/models/chat/{model}/{model}.gguf"
+            artifact = f"/run/unsown/models/chat/{model}/{model}.gguf"
             path = self.root / f"{model}.log"
             path.write_text(
                 f"[Info] (Process) 0.00.022.512 I srv load_model: loading model '{artifact}'\n"
@@ -243,7 +243,7 @@ class QualificationTest(unittest.TestCase):
                 "load_tensors: ROCm0 model buffer size = 8741.85 MiB\n"
                 "load_tensors: ROCm_Host model buffer size = 756.00 MiB\n"
                 "load_tensors: RPC0[127.0.0.1:50062] model buffer size = 8718.00 MiB\n"
-                "srv load_model: loading model '/run/halo/models/embeddings/qwen/embedding.gguf'\n"
+                "srv load_model: loading model '/run/unsown/models/embeddings/qwen/embedding.gguf'\n"
                 "load_tensors: offloaded 3/29 layers to GPU\n"
             )
             logs[model] = path.name

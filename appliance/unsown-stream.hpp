@@ -14,15 +14,15 @@
 
 #include "usb4_socket.hpp"
 
-namespace halo {
+namespace unsown {
 
 inline bool required() {
-    const char *mode = std::getenv("HALO_RPC_TRANSPORT");
+    const char *mode = std::getenv("UNSOWN_RPC_TRANSPORT");
     return mode && std::strcmp(mode, "usb4") == 0;
 }
 
 inline bool peer_allowed(int fd) {
-    const char *address = std::getenv("HALO_RPC_ALLOWED_PEER");
+    const char *address = std::getenv("UNSOWN_RPC_ALLOWED_PEER");
     if (!address) return true;
     in_addr expected{};
     sockaddr_in peer{};
@@ -75,4 +75,4 @@ public:
     bool flush() { return socket->flush(); }
 };
 
-}  // namespace halo
+}  // namespace unsown

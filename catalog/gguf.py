@@ -288,17 +288,17 @@ def validate_model_lock(model):
 
 def select_models(manifest, optional_embeddings, generation_id="", generation_ids=""):
     requested = optional_embeddings.split(",") if optional_embeddings else []
-    require(len(requested) == len(set(requested)), "duplicate ID in HALO_OPTIONAL_EMBEDDINGS")
+    require(len(requested) == len(set(requested)), "duplicate ID in UNSOWN_OPTIONAL_EMBEDDINGS")
     optional_ids = {model["id"] for model in manifest["models"] if model.get("optional")}
     unknown = set(requested) - optional_ids
-    require(not unknown, "HALO_OPTIONAL_EMBEDDINGS must contain only optional model IDs from the active catalog. "
+    require(not unknown, "UNSOWN_OPTIONAL_EMBEDDINGS must contain only optional model IDs from the active catalog. "
             f"Invalid IDs: {', '.join(map(repr, sorted(unknown)))}")
     generations = [model["id"] for model in manifest["models"] if model["kind"] == "generation"]
     if generation_ids:
         selected = generation_ids.split(",")
-        require(len(selected) == len(set(selected)), "duplicate ID in HALO_GENERATION_MODELS")
+        require(len(selected) == len(set(selected)), "duplicate ID in UNSOWN_GENERATION_MODELS")
         default = generation_id or selected[0]
-        require(default in selected, "HALO_GENERATION_MODEL must be in HALO_GENERATION_MODELS")
+        require(default in selected, "UNSOWN_GENERATION_MODEL must be in UNSOWN_GENERATION_MODELS")
     else:
         default = generation_id or manifest.get("default_generation", generations[0])
         selected = [default]

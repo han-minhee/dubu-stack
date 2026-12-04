@@ -1,5 +1,5 @@
 use anyhow::Result;
-use halo_appliance::catalog::{Model, inspect_model};
+use unsown_appliance::catalog::{Model, inspect_model};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -142,8 +142,8 @@ fn minimax_rejects_iq1_in_a_later_shard() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn offline_staging_resumes_and_reuses_sha_keyed_blobs() -> Result<()> {
-    use halo_appliance::catalog::Manifest;
-    use halo_appliance::staging::{Hub, VerifyMode, stage};
+    use unsown_appliance::catalog::Manifest;
+    use unsown_appliance::staging::{Hub, VerifyMode, stage};
     use sha2::{Digest, Sha256};
 
     let cases: Vec<Geometry> =

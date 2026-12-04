@@ -280,7 +280,7 @@ def run(args):
 
     base_env = {key: value for key, value in os.environ.items()
                 if key not in TUNING and not key.startswith("HSA_OVERRIDE_GFX_VERSION")}
-    base_env["HALO_RPC_TRANSPORT"] = args.transport
+    base_env["UNSOWN_RPC_TRANSPORT"] = args.transport
     binaries = [args.baseline.resolve(strict=True), args.candidate.resolve(strict=True)]
     environments = [base_env | tuning_env(args.baseline_env), base_env | tuning_env(args.candidate_env)]
     ubatches = [args.ubatch, args.candidate_ubatch or args.ubatch]

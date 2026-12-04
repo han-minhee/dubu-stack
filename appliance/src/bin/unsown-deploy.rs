@@ -10,7 +10,7 @@ mod host {
     use std::process::{Command, Stdio};
 
     use anyhow::{Context, Result, bail, ensure};
-    use halo_appliance::linux::{
+    use unsown_appliance::linux::{
         Transport, device_group, gpu_sysfs, gtt_bytes, memory_bytes, property, render_path,
         setting, topology, uid,
     };
@@ -56,7 +56,7 @@ mod host {
                 break;
             } else {
                 bail!(
-                    "export HALO_RPC_TRANSPORT when passing an unrecognized Compose project option"
+                    "export UNSOWN_RPC_TRANSPORT when passing an unrecognized Compose project option"
                 );
             }
         }
@@ -68,8 +68,8 @@ mod host {
         let mut level = None;
         for line in output.split(|byte| *byte == b'\n') {
             for (key, setting) in [
-                (b"HALO_RPC_TRANSPORT=".as_slice(), &mut transport),
-                (b"HALO_USB4_SELINUX_LEVEL=".as_slice(), &mut level),
+                (b"UNSOWN_RPC_TRANSPORT=".as_slice(), &mut transport),
+                (b"UNSOWN_USB4_SELINUX_LEVEL=".as_slice(), &mut level),
             ] {
                 if let Some(value) = line.strip_prefix(key) {
                     ensure!(
@@ -113,8 +113,8 @@ mod host {
         if kfd != render {
             command.arg("-f").arg(root.join("compose.gpu-groups.yaml"));
         }
-        let transport = env::var("HALO_RPC_TRANSPORT").ok();
-        let level = env::var("HALO_USB4_SELINUX_LEVEL").ok();
+        let transport = env::var("UNSOWN_RPC_TRANSPORT").ok();
+        let level = env::var("UNSOWN_USB4_SELINUX_LEVEL").ok();
         let (transport, level) =
             if transport.is_none() || (transport.as_deref() == Some("usb4") && level.is_none()) {
                 let mut probe = Command::new(command.get_program());
@@ -140,18 +140,18 @@ mod host {
                 (transport, level)
             };
         let transport = Transport::parse(transport.as_deref().unwrap_or_default())?;
-        command.env("HALO_RPC_TRANSPORT", transport.name());
+        command.env("UNSOWN_RPC_TRANSPORT", transport.name());
         if transport == Transport::Usb4 {
             command.arg("-f").arg(root.join("compose.usb4.yaml"));
             if let Some(level) = level.filter(|value| !value.is_empty()) {
                 ensure!(
                     valid_level(&level),
-                    "set HALO_USB4_SELINUX_LEVEL to the running sidecar MCS level"
+                    "set UNSOWN_USB4_SELINUX_LEVEL to the running sidecar MCS level"
                 );
                 command
                     .arg("-f")
                     .arg(root.join("compose.usb4.selinux.yaml"))
-                    .env("HALO_USB4_SELINUX_LEVEL", level);
+                    .env("UNSOWN_USB4_SELINUX_LEVEL", level);
             }
         }
         Err(command.args(args).exec().into())
@@ -161,7 +161,7 @@ mod host {
         let write_ttm = args.len() == 1 && args[0] == "--write-ttm";
         ensure!(
             args.is_empty() || write_ttm,
-            "usage: halo-deploy host-setup [--write-ttm]"
+            "usage: unsown-deploy host-setup [--write-ttm]"
         );
         let render = render_path(&setting("RENDER_DEVICE", "/dev/dri/renderD128"))?;
         let kfd_gid = device_group(Path::new("/dev/kfd"))?;
@@ -252,7 +252,7 @@ mod host {
                 }
             }
         }
-        let config = "/etc/modprobe.d/90-halo-llm-ttm.conf";
+        let config = "/etc/modprobe.d/90-unsown-llm-ttm.conf";
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -273,7 +273,7 @@ mod host {
             Some("compose") => compose(Path::new("."), &args[1..]),
             Some("host-setup") => preflight(&args[1..]),
             _ => bail!(
-                "usage: halo-deploy compose [--root DIR] [COMPOSE_ARGS...] | host-setup [--write-ttm]"
+                "usage: unsown-deploy compose [--root DIR] [COMPOSE_ARGS...] | host-setup [--write-ttm]"
             ),
         }
     }
@@ -286,7 +286,7 @@ mod host {
         fn compose_probes_project_args_only() -> Result<()> {
             let args = [
                 "-p",
-                "halo",
+                "unsown",
                 "--env-file=config.env",
                 "--profile",
                 "head",
@@ -298,7 +298,7 @@ mod host {
             assert_eq!(compose_options(&args)?, &args[..5]);
             assert!(compose_options(&["-f".into(), "-".into()]).is_err());
             let (transport, level) = read_compose_settings(
-                b"HALO_RPC_TRANSPORT=usb4\nHF_TOKEN=private\nHALO_USB4_SELINUX_LEVEL=s0:c1,c2\n",
+                b"UNSOWN_RPC_TRANSPORT=usb4\nHF_TOKEN=private\nUNSOWN_USB4_SELINUX_LEVEL=s0:c1,c2\n",
             )?;
             assert_eq!(transport.as_deref(), Some("usb4"));
             assert!(level.as_deref().is_some_and(valid_level));
@@ -311,7 +311,7 @@ mod host {
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     if let Err(error) = host::run() {
-        eprintln!("halo-deploy: {error:#}");
+        eprintln!("unsown-deploy: {error:#}");
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
@@ -319,6 +319,6 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("halo-deploy requires Linux");
+    eprintln!("unsown-deploy requires Linux");
     std::process::exit(1);
 }

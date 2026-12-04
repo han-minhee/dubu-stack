@@ -75,7 +75,7 @@ impl Generation {
         let snapshot = self.telemetry.as_ref().and_then(|probe| probe());
         let state = CoordinationState {
             schema: 1,
-            service: "halo-llm".to_owned(),
+            service: "unsown-llm".to_owned(),
             active_generation_requests: readers,
             active_model: active,
             updated_at_ms: now_epoch_ms(),
@@ -85,7 +85,7 @@ impl Generation {
             junction_temp_c: snapshot.and_then(|s| s.junction_temp_c),
         };
         if let Err(error) = write_coordination_state(path, &state) {
-            eprintln!("Halo coordination state write: {error:#}");
+            eprintln!("Unsown coordination state write: {error:#}");
         }
     }
 }
@@ -172,7 +172,7 @@ impl Gateway {
                         {
                             Ok(model) => model,
                             Err(error) => {
-                                eprintln!("Halo model switch: {error:#}");
+                                eprintln!("Unsown model switch: {error:#}");
                                 None
                             }
                         }
@@ -186,7 +186,7 @@ impl Gateway {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if active.as_deref() != Some(&target) {
-                            eprintln!("Halo model activation for {target} did not complete");
+                            eprintln!("Unsown model activation for {target} did not complete");
                             slot.failures
                                 .insert(target, Instant::now() + Duration::from_secs(30));
                         } else {
@@ -294,17 +294,17 @@ pub fn pingap_config_with_timeout(
     let mut config = format!(
         r#"[servers.api]
 addr = {}
-locations = ["halo"]
+locations = ["unsown"]
 threads = 1
 downstream_read_timeout = "15s"
 downstream_write_timeout = "120s"
 
-[locations.halo]
+[locations.unsown]
 path = "/"
-upstream = "halo"
+upstream = "unsown"
 max_retries = 0
 
-[upstreams.halo]
+[upstreams.unsown]
 addrs = [{}]
 connection_timeout = "5s"
 read_timeout = "{}s"
@@ -317,7 +317,7 @@ write_timeout = "120s"
     if let Some((cert, key)) = tls {
         config.push_str(&format!(
             r#"
-[certificates.halo]
+[certificates.unsown]
 is_default = true
 tls_cert = {}
 tls_key = {}
@@ -553,7 +553,7 @@ async fn handle(State(state): State<Arc<Gateway>>, request: Request<Body>) -> Re
     }
     if route == Route::Models {
         return Json(json!({"object":"list","data":state.models.keys().map(|model|
-            json!({"id":model,"object":"model","created":0,"owned_by":"halo"})).collect::<Vec<_>>() })).into_response();
+            json!({"id":model,"object":"model","created":0,"owned_by":"unsown"})).collect::<Vec<_>>() })).into_response();
     }
     if route == Route::Media
         && let Some(media) = &state.media_upstream

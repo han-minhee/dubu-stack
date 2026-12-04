@@ -46,7 +46,7 @@ class MiniMaxMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct weights"):
             matrix.plan(iq3, local_k3=iq3)
         direct = [pair for pair in protocol["quality_pairs"]
-                  if pair["baseline"].startswith("halo-q3-") and pair["candidate"].startswith("halo-k3-")]
+                  if pair["baseline"].startswith("unsown-q3-") and pair["candidate"].startswith("unsown-k3-")]
         self.assertEqual(len(direct), 6)
         for pair in direct:
             control, candidate = (protocol["cells"][pair[key]] for key in ("baseline", "candidate"))

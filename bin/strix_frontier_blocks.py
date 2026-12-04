@@ -8,8 +8,8 @@ from pathlib import Path
 import subprocess
 import time
 
-from halo_llm.common import read_json, require, save_json
-from halo_llm.quantsearch.evaluate import artifact_identity
+from unsown_llm.common import read_json, require, save_json
+from unsown_llm.quantsearch.evaluate import artifact_identity
 from strix_frontier import CACHE, MeasuredRunner, RUNTIME, host_counters, native_identity, trial_label
 from strix_thermal import DEFAULT_WATTS, govern_process
 

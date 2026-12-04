@@ -4,20 +4,20 @@ set -euo pipefail
 image=${1:?Pass the image tag or digest to test}
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 restricted=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges=true
-    --tmpfs "/run/halo:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700"
+    --tmpfs "/run/unsown:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700"
     --tmpfs "/tmp:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700")
 
-docker run "${restricted[@]}" --entrypoint /opt/halo/bin/llama-server.bin "$image" --version
-docker run "${restricted[@]}" --entrypoint /opt/halo/bin/ggml-rpc-server.bin "$image" --help
-docker run "${restricted[@]}" --entrypoint /opt/halo/bin/pingap "$image" --version
+docker run "${restricted[@]}" --entrypoint /opt/unsown/bin/llama-server.bin "$image" --version
+docker run "${restricted[@]}" --entrypoint /opt/unsown/bin/ggml-rpc-server.bin "$image" --help
+docker run "${restricted[@]}" --entrypoint /opt/unsown/bin/pingap "$image" --version
 docker run "${restricted[@]}" --entrypoint sh "$image" -ec '
     if command -v python3 || command -v nginx; then exit 1; fi
     for binary in llama-bench llama-imatrix llama-quantize llama-perplexity; do
-        test ! -e "/opt/halo/bin/$binary"
-        test ! -e "/opt/halo/bin/$binary.bin"
+        test ! -e "/opt/unsown/bin/$binary"
+        test ! -e "/opt/unsown/bin/$binary.bin"
     done
-    test ! -e /opt/halo/bin/test-backend-ops
-    set -- /opt/halo/lib/libggml-cuda.so* /opt/halo/lib/libggml-vulkan.so*
+    test ! -e /opt/unsown/bin/test-backend-ops
+    set -- /opt/unsown/lib/libggml-cuda.so* /opt/unsown/lib/libggml-vulkan.so*
     for library do test ! -e "$library"; done
 '
 
@@ -34,7 +34,7 @@ smoke=$(cargo +1.100.0 test --locked --manifest-path "$root/appliance/Cargo.toml
     --test gateway_smoke --no-run --message-format=json |
     python3 -c 'import json,sys; paths = [d["executable"] for d in map(json.loads, sys.stdin) if d.get("target", {}).get("name") == "gateway_smoke" and d.get("executable")]; (path,) = paths; print(path)')
 install -m0755 "$smoke" "$scratch/gateway-smoke"
-docker run "${restricted[@]}" -e HALO_SMOKE_PINGAP=/opt/halo/bin/pingap \
+docker run "${restricted[@]}" -e UNSOWN_SMOKE_PINGAP=/opt/unsown/bin/pingap \
     -v "$scratch:/fixture:ro,Z" --entrypoint /fixture/gateway-smoke "$image" \
     --ignored --exact packaged_pingap_contract
 

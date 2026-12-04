@@ -6,9 +6,9 @@ import hashlib
 from pathlib import Path
 import struct
 
-from halo_llm.common import identity, read_json, require, save_json
-from halo_llm.quantsearch.confirmation import load_kld_blocks
-from halo_llm.quantsearch.evaluate import artifact_identity, cache_options
+from unsown_llm.common import identity, read_json, require, save_json
+from unsown_llm.quantsearch.confirmation import load_kld_blocks
+from unsown_llm.quantsearch.evaluate import artifact_identity, cache_options
 from strix_frontier import CACHE, RUNTIME, check_space, compare_layout, host_monitor, inspect_gguf, native_identity, trial_label
 from strix_frontier_blocks import TimedRunner, arm_environment, cool
 

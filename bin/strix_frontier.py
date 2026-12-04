@@ -11,8 +11,8 @@ import sys
 from threading import Event, Thread
 
 from catalog.gguf import GGUF
-from halo_llm.common import identity, object_digest, read_json, require, save_json
-from halo_llm.quantsearch import evaluate, ggml, taxonomy
+from unsown_llm.common import identity, object_digest, read_json, require, save_json
+from unsown_llm.quantsearch import evaluate, ggml, taxonomy
 
 
 RUNTIME = ("-ngl", "999", "-fa", "on", "-dev", "ROCm0", "-b", "2048", "-ub", "256")

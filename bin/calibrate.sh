@@ -34,15 +34,15 @@ quant_flags=()
 quant_threads=()
 matrix_flags=()
 provenance=()
-type=${HALO_QUANT_TYPE:-solver}
-name=${HALO_QUANT_BASENAME:-candidate}
-buffer=${HALO_QUANT_BUFFER_MIB:-1024}
-calibration_only=${HALO_CALIBRATION_ONLY:-0}
+type=${UNSOWN_QUANT_TYPE:-solver}
+name=${UNSOWN_QUANT_BASENAME:-candidate}
+buffer=${UNSOWN_QUANT_BUFFER_MIB:-1024}
+calibration_only=${UNSOWN_CALIBRATION_ONLY:-0}
 [[ $name =~ ^[a-zA-Z0-9][A-Za-z0-9_.-]{0,99}$ && $buffer =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid candidate name or buffer size'
-[[ $calibration_only == 0 || $calibration_only == 1 ]] || fail 'HALO_CALIBRATION_ONLY must be 0 or 1'
-if [[ -n ${HALO_QUANT_THREADS:-} ]]; then
-    [[ $HALO_QUANT_THREADS =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid HALO_QUANT_THREADS'
-    quant_threads=("$HALO_QUANT_THREADS")
+[[ $calibration_only == 0 || $calibration_only == 1 ]] || fail 'UNSOWN_CALIBRATION_ONLY must be 0 or 1'
+if [[ -n ${UNSOWN_QUANT_THREADS:-} ]]; then
+    [[ $UNSOWN_QUANT_THREADS =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid UNSOWN_QUANT_THREADS'
+    quant_threads=("$UNSOWN_QUANT_THREADS")
 fi
 quant_flags+=(--max-buffer-size "$buffer")
 if [[ $type == solver ]]; then
@@ -51,23 +51,23 @@ if [[ $type == solver ]]; then
 else
     [[ $type =~ ^[A-Z0-9_]+$ ]] || fail 'invalid quantization type'
 fi
-if [[ -n ${HALO_QUANT_RULES_FILE:-} ]]; then
-    rules=$(realpath "$HALO_QUANT_RULES_FILE")
+if [[ -n ${UNSOWN_QUANT_RULES_FILE:-} ]]; then
+    rules=$(realpath "$UNSOWN_QUANT_RULES_FILE")
     quant_flags+=(--tensor-type-file "$rules")
     provenance+=("$rules")
 fi
-if [[ -n ${HALO_SOURCE_RECEIPT:-} ]]; then
-    provenance+=("$(realpath "$HALO_SOURCE_RECEIPT")")
+if [[ -n ${UNSOWN_SOURCE_RECEIPT:-} ]]; then
+    provenance+=("$(realpath "$UNSOWN_SOURCE_RECEIPT")")
 fi
 reference_hashes=()
-if [[ -n ${HALO_CONVERSION_RECEIPT:-}${HALO_CONVERSION_RECEIPT_SHA256:-}${HALO_CONVERSION_SHARDS_SHA256:-} ]]; then
-    [[ -n ${HALO_CONVERSION_RECEIPT:-} && ${HALO_CONVERSION_RECEIPT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
+if [[ -n ${UNSOWN_CONVERSION_RECEIPT:-}${UNSOWN_CONVERSION_RECEIPT_SHA256:-}${UNSOWN_CONVERSION_SHARDS_SHA256:-} ]]; then
+    [[ -n ${UNSOWN_CONVERSION_RECEIPT:-} && ${UNSOWN_CONVERSION_RECEIPT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
         fail 'missing or invalid conversion receipt lock'
-    receipt=$(realpath -e "$HALO_CONVERSION_RECEIPT")
+    receipt=$(realpath -e "$UNSOWN_CONVERSION_RECEIPT")
     sha=$(sha256sum -- "$receipt")
     sha=${sha%% *}
-    [[ ${sha#\\} == "$HALO_CONVERSION_RECEIPT_SHA256" ]] || fail 'conversion receipt SHA-256 mismatch'
-    read -r -a reference_hashes <<< "${HALO_CONVERSION_SHARDS_SHA256:-}"
+    [[ ${sha#\\} == "$UNSOWN_CONVERSION_RECEIPT_SHA256" ]] || fail 'conversion receipt SHA-256 mismatch'
+    read -r -a reference_hashes <<< "${UNSOWN_CONVERSION_SHARDS_SHA256:-}"
     [[ ${#reference_hashes[@]} == "$shard_count" ]] || fail 'conversion receipt is missing shard digests'
     provenance+=("$receipt")
 fi
@@ -85,8 +85,8 @@ matrix_input_hashes() {
     LC_ALL=C head -n "$((shard_count + 2))" -- "$1" | sed 's/^\\//; s/ .*//'
 }
 matrix_source=
-if [[ -n ${HALO_IMATRIX_SOURCE_JOB:-} ]]; then
-    matrix_source=$(realpath -e "$HALO_IMATRIX_SOURCE_JOB")
+if [[ -n ${UNSOWN_IMATRIX_SOURCE_JOB:-} ]]; then
+    matrix_source=$(realpath -e "$UNSOWN_IMATRIX_SOURCE_JOB")
     [[ $matrix_source != "$build_dir" &&
        -s $matrix_source/calibration-inputs.sha256 &&
        -s $matrix_source/calibration-imatrix.sha256 &&
@@ -96,32 +96,32 @@ if [[ -n ${HALO_IMATRIX_SOURCE_JOB:-} ]]; then
 fi
 # A recipe promoted from the quantization search pins the exact matrix it measured.
 pinned_matrix=
-if [[ -n ${HALO_IMATRIX_FILE:-}${HALO_IMATRIX_SHA256:-} ]]; then
-    [[ -n ${HALO_IMATRIX_FILE:-} && ${HALO_IMATRIX_SHA256:-} =~ ^[a-f0-9]{64}$ && -z $matrix_source ]] ||
-        fail 'a pinned importance matrix needs HALO_IMATRIX_FILE, HALO_IMATRIX_SHA256 and no source job'
-    pinned_matrix=$(realpath -e "$HALO_IMATRIX_FILE")
+if [[ -n ${UNSOWN_IMATRIX_FILE:-}${UNSOWN_IMATRIX_SHA256:-} ]]; then
+    [[ -n ${UNSOWN_IMATRIX_FILE:-} && ${UNSOWN_IMATRIX_SHA256:-} =~ ^[a-f0-9]{64}$ && -z $matrix_source ]] ||
+        fail 'a pinned importance matrix needs UNSOWN_IMATRIX_FILE, UNSOWN_IMATRIX_SHA256 and no source job'
+    pinned_matrix=$(realpath -e "$UNSOWN_IMATRIX_FILE")
     sha=$(sha256sum -- "$pinned_matrix")
     sha=${sha%% *}
-    [[ ${sha#\\} == "$HALO_IMATRIX_SHA256" ]] || fail 'pinned importance matrix SHA-256 mismatch'
+    [[ ${sha#\\} == "$UNSOWN_IMATRIX_SHA256" ]] || fail 'pinned importance matrix SHA-256 mismatch'
     provenance+=("$pinned_matrix")
 fi
-case ${HALO_QUANT_PURE:-0} in
+case ${UNSOWN_QUANT_PURE:-0} in
     0) ;;
     1) quant_flags+=(--pure) ;;
-    *) fail 'HALO_QUANT_PURE must be 0 or 1' ;;
+    *) fail 'UNSOWN_QUANT_PURE must be 0 or 1' ;;
 esac
-case ${HALO_ALLOW_REQUANTIZE:-0} in
+case ${UNSOWN_ALLOW_REQUANTIZE:-0} in
     0) ;;
     1) quant_flags+=(--allow-requantize) ;;
-    *) fail 'HALO_ALLOW_REQUANTIZE must be 0 or 1' ;;
+    *) fail 'UNSOWN_ALLOW_REQUANTIZE must be 0 or 1' ;;
 esac
-case ${HALO_CALIBRATION_LAZY_TABLE:-0} in
+case ${UNSOWN_CALIBRATION_LAZY_TABLE:-0} in
     0) ;;
     1) matrix_flags+=(--lazy-mode on) ;;
-    *) fail 'HALO_CALIBRATION_LAZY_TABLE must be 0 or 1' ;;
+    *) fail 'UNSOWN_CALIBRATION_LAZY_TABLE must be 0 or 1' ;;
 esac
-for setting in HALO_CALIBRATION_CTX_SIZE:--ctx-size HALO_CALIBRATION_BATCH_SIZE:--batch-size \
-    HALO_CALIBRATION_UBATCH_SIZE:--ubatch-size HALO_CALIBRATION_CHUNKS:--chunks HALO_CALIBRATION_THREADS:--threads; do
+for setting in UNSOWN_CALIBRATION_CTX_SIZE:--ctx-size UNSOWN_CALIBRATION_BATCH_SIZE:--batch-size \
+    UNSOWN_CALIBRATION_UBATCH_SIZE:--ubatch-size UNSOWN_CALIBRATION_CHUNKS:--chunks UNSOWN_CALIBRATION_THREADS:--threads; do
     parameter=${setting%%:*}
     value=${!parameter:-}
     [[ -n $value ]] || continue
@@ -130,30 +130,30 @@ for setting in HALO_CALIBRATION_CTX_SIZE:--ctx-size HALO_CALIBRATION_BATCH_SIZE:
     fi
     matrix_flags+=("${setting#*:}" "$value")
 done
-case ${HALO_CALIBRATION_FIT:-} in
+case ${UNSOWN_CALIBRATION_FIT:-} in
     "") ;;
-    on|off) matrix_flags+=(--fit "$HALO_CALIBRATION_FIT") ;;
-    *) fail 'HALO_CALIBRATION_FIT must be on or off' ;;
+    on|off) matrix_flags+=(--fit "$UNSOWN_CALIBRATION_FIT") ;;
+    *) fail 'UNSOWN_CALIBRATION_FIT must be on or off' ;;
 esac
 if (( shard_count > 1 )); then
     quant_flags+=(--keep-split)
 fi
 
-case ${HALO_CALIBRATION_MODE:-partial} in
+case ${UNSOWN_CALIBRATION_MODE:-partial} in
     partial)
-        layers=${HALO_CALIBRATION_GPU_LAYERS:-25}
-        load_mode=${HALO_CALIBRATION_LOAD_MODE:-mmap}
+        layers=${UNSOWN_CALIBRATION_GPU_LAYERS:-25}
+        load_mode=${UNSOWN_CALIBRATION_LOAD_MODE:-mmap}
         [[ $layers =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'invalid partial GPU layer count'
         case $load_mode in
             mmap|none) ;;
-            *) fail 'HALO_CALIBRATION_LOAD_MODE must be mmap or none' ;;
+            *) fail 'UNSOWN_CALIBRATION_LOAD_MODE must be mmap or none' ;;
         esac
         offload=(-ngl "$layers" -lm "$load_mode" --device ROCm0)
         ;;
     usb4|tcp)
         : "${RPC_PEERS:?Set the pinned worker endpoint list}"
         : "${NODE_TENSOR_SPLIT:?Set the measured layer weights}"
-        export HALO_RPC_TRANSPORT=${HALO_CALIBRATION_MODE}
+        export UNSOWN_RPC_TRANSPORT=${UNSOWN_CALIBRATION_MODE}
         IFS=, read -ra peers <<< "$RPC_PEERS"
         devices=ROCm0
         for i in "${!peers[@]}"; do
@@ -161,7 +161,7 @@ case ${HALO_CALIBRATION_MODE:-partial} in
         done
         offload=(-ngl all -lm none --rpc "$RPC_PEERS" --device "$devices" --split-mode layer --tensor-split "$NODE_TENSOR_SPLIT")
         ;;
-    *) echo 'HALO_CALIBRATION_MODE must be partial, usb4, or tcp' >&2; exit 2 ;;
+    *) echo 'UNSOWN_CALIBRATION_MODE must be partial, usb4, or tcp' >&2; exit 2 ;;
 esac
 cd "$build_dir"
 exec 9>.calibration.lock
@@ -183,7 +183,7 @@ completed=0
 if [[ -e calibration-inputs.sha256 && -e calibration-results.sha256 ]]; then
     check_reference_hashes calibration-inputs.sha256
     sha256sum --check --quiet calibration-inputs.sha256 calibration-results.sha256
-    if [[ -z ${HALO_SHARED_IMATRIX_DIR:-} || ! -f calibration-imatrix.sha256 ]]; then
+    if [[ -z ${UNSOWN_SHARED_IMATRIX_DIR:-} || ! -f calibration-imatrix.sha256 ]]; then
         exit 0
     fi
     completed=1
@@ -206,14 +206,14 @@ else
 fi
 
 shared_matrix=
-if [[ -n ${HALO_SHARED_IMATRIX_DIR:-} && -z $pinned_matrix ]]; then
-    shared_dir=$(realpath -e "$HALO_SHARED_IMATRIX_DIR")
+if [[ -n ${UNSOWN_SHARED_IMATRIX_DIR:-} && -z $pinned_matrix ]]; then
+    shared_dir=$(realpath -e "$UNSOWN_SHARED_IMATRIX_DIR")
     [[ -d $shared_dir ]] || fail 'the shared importance matrix directory is missing'
     # The optimizer shares this private directory within a single invocation.
     key=$({
         # Preserve the ordered source, corpus, and imatrix executable checksums.
         head -n "$((shard_count + 2))" calibration-inputs.sha256
-        printf '%q ' "${HALO_CALIBRATION_MODE:-partial}" "${offload[@]}" "${matrix_flags[@]}"
+        printf '%q ' "${UNSOWN_CALIBRATION_MODE:-partial}" "${offload[@]}" "${matrix_flags[@]}"
         printf '\n'
     } | sha256sum)
     shared_matrix=$shared_dir/${key%% *}
@@ -258,7 +258,7 @@ if (( completed || calibration_only )); then
     exit 0
 fi
 
-if [[ $type == Q3_K_M && -n ${HALO_QUANT_RULES_FILE:-} ]]; then
+if [[ $type == Q3_K_M && -n ${UNSOWN_QUANT_RULES_FILE:-} ]]; then
     rules_sha=$(sha256sum < "$rules")
     if [[ ${rules_sha%% *} == 80f7e56bd0e50e892bb2a54b7a7324e75635573944353077eea9afebdb62dd0c ]]; then
         python3 "${script%/*}/../catalog/reference_receipt.py" --check-minimax-matrix "$input" calibration.imatrix

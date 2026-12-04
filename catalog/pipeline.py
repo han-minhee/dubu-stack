@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan and validate native GGUF quantization for Halo catalog tiers."""
+"""Plan and validate native GGUF quantization for Unsown catalog tiers."""
 
 import argparse
 from contextlib import nullcontext
@@ -232,23 +232,23 @@ def quantize(first, output_dir, name, recipe, limit, corpus, lazy, allow_requant
         with corpus.open("x", encoding="utf-8", newline="\n") as handle:
             for index in range(64):
                 handle.write("\n".join(records(index)) + "\n")
-    env = {**os.environ, "HALO_QUANT_BASENAME": name, "HALO_QUANT_TYPE": recipe,
-           "HALO_CALIBRATION_LAZY_TABLE": str(int(lazy)),
-           "HALO_QUANT_PURE": str(int(pure)),
-           "HALO_ALLOW_REQUANTIZE": str(int(allow_requantize))}
-    env.pop("HALO_QUANT_RULES_FILE", None)
-    env.pop("HALO_SHARED_IMATRIX_DIR", None)
-    env.pop("HALO_CALIBRATION_ONLY", None)
-    env.pop("HALO_CONVERSION_RECEIPT", None)
-    env.pop("HALO_CONVERSION_RECEIPT_SHA256", None)
-    env.pop("HALO_CONVERSION_SHARDS_SHA256", None)
+    env = {**os.environ, "UNSOWN_QUANT_BASENAME": name, "UNSOWN_QUANT_TYPE": recipe,
+           "UNSOWN_CALIBRATION_LAZY_TABLE": str(int(lazy)),
+           "UNSOWN_QUANT_PURE": str(int(pure)),
+           "UNSOWN_ALLOW_REQUANTIZE": str(int(allow_requantize))}
+    env.pop("UNSOWN_QUANT_RULES_FILE", None)
+    env.pop("UNSOWN_SHARED_IMATRIX_DIR", None)
+    env.pop("UNSOWN_CALIBRATION_ONLY", None)
+    env.pop("UNSOWN_CONVERSION_RECEIPT", None)
+    env.pop("UNSOWN_CONVERSION_RECEIPT_SHA256", None)
+    env.pop("UNSOWN_CONVERSION_SHARDS_SHA256", None)
     if rules is not None:
-        env["HALO_QUANT_RULES_FILE"] = str(rules)
+        env["UNSOWN_QUANT_RULES_FILE"] = str(rules)
     if shared_matrix_dir is not None:
-        env["HALO_SHARED_IMATRIX_DIR"] = str(shared_matrix_dir)
+        env["UNSOWN_SHARED_IMATRIX_DIR"] = str(shared_matrix_dir)
     if conversion is not None:
-        env.update(HALO_CONVERSION_RECEIPT=str(conversion.path), HALO_CONVERSION_RECEIPT_SHA256=conversion.sha256,
-                   HALO_CONVERSION_SHARDS_SHA256=" ".join(conversion.reference_hashes))
+        env.update(UNSOWN_CONVERSION_RECEIPT=str(conversion.path), UNSOWN_CONVERSION_RECEIPT_SHA256=conversion.sha256,
+                   UNSOWN_CONVERSION_SHARDS_SHA256=" ".join(conversion.reference_hashes))
     # Resident capacity can exclude the lazy tensor, so reserve at least the
     # full source size on disk for a lazy job.
     if target_gib is None:

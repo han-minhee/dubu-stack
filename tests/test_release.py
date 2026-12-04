@@ -164,7 +164,7 @@ def write(data):
 
 if tool == "gh":
     assert args == ["api", "--hostname", "github.com",
-                    "users/han-minhee/packages/container/halo-llm", "--jq", ".visibility"]
+                    "users/han-minhee/packages/container/unsown-llm", "--jq", ".visibility"]
     print("public" if scenario == "public" else "private")
     sys.exit(0)
 if tool == "cosign":
@@ -185,7 +185,7 @@ elif command == "config":
     assert digest(ref) == runtime
     write({"config": {"Labels": {
         "org.opencontainers.image.revision": "f" * 40 if scenario == "wrong_source" else source,
-        "org.opencontainers.image.source": "https://github.com/han-minhee/halo-llm",
+        "org.opencontainers.image.source": "https://github.com/han-minhee/unsown-llm",
     }}})
 elif command == "manifest" and target:
     if state.exists() or scenario in {"different_tag", "same_tag"}:
@@ -213,7 +213,7 @@ elif command == "blob":
     subject = "f" * 64 if scenario == "wrong_subject" else runtime.removeprefix("sha256:")
     write({"_type": "https://in-toto.io/Statement/v1", "predicateType": kind,
            "subject": [{"digest": {"sha256": subject}}],
-           "predicate": {"spdxVersion": "SPDX-2.3", "packages": [{"name": "halo-llm"}]}
+           "predicate": {"spdxVersion": "SPDX-2.3", "packages": [{"name": "unsown-llm"}]}
            if blob == spdx else {"buildDefinition": {"buildType": "test-local"}}})
 elif command == "tag":
     assert digest(ref) == image and rest == ["v0.1.0"]

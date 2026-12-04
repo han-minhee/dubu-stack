@@ -1,4 +1,4 @@
-# Contributing to Halo LLM
+# Contributing to Unsown LLM
 
 Open a focused issue for changes to recipe formats, catalog or API behavior,
 the build pipeline, or hardware support. In a pull request, include the

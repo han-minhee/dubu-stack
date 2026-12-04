@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "halo-stream.hpp"
+#include "unsown-stream.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -16,7 +16,7 @@
 int main(int argc, char **argv) {
     assert(argc >= 2);
     const std::string mode = argv[1];
-    const char *flush_complete = std::getenv("HALO_TEST_FLUSH_COMPLETE");
+    const char *flush_complete = std::getenv("UNSOWN_TEST_FLUSH_COMPLETE");
     const bool server = mode == "server" || mode == "rogue-server";
     assert(server || mode == "client" || mode == "client-reject" || mode == "incompatible");
     const char previous[8] = {'H', 'A', 'L', 'O', 'L', 'L', 'M', 1};
@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
         connection = accept(fd, nullptr, nullptr);
         assert(connection >= 0);
         close(fd);
-        if (!halo::peer_allowed(connection)) {
+        if (!unsown::peer_allowed(connection)) {
             close(connection);
             return 2;
         }
@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
         }
     }
     try {
-        halo::Stream stream(connection, server);
+        unsown::Stream stream(connection, server);
         assert(mode != "client-reject");
         close(connection);
         connection = -1;

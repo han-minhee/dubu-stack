@@ -1,8 +1,8 @@
 import unittest
 
-from halo_llm.quantsearch.confirmation import compare, percentile, tail_sampler, task_gain
-from halo_llm.quantsearch.pareto import Point, beats, front
-from halo_llm.quantsearch.spec import load
+from unsown_llm.quantsearch.confirmation import compare, percentile, tail_sampler, task_gain
+from unsown_llm.quantsearch.pareto import Point, beats, front
+from unsown_llm.quantsearch.spec import load
 
 
 class ConfirmationTests(unittest.TestCase):

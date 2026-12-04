@@ -44,7 +44,7 @@ run_case() {
     local worker i port server_rc=0 client_rc=0
     local flush_complete=$tmp/flushed-$server_mode-$client_mode
     : > "$tmp/port"
-    USB4_RDMA_SOCKET="$tmp/0.sock" HALO_RPC_ALLOWED_PEER="$allowed_peer" HALO_TEST_FLUSH_COMPLETE="$flush_complete" \
+    USB4_RDMA_SOCKET="$tmp/0.sock" UNSOWN_RPC_ALLOWED_PEER="$allowed_peer" UNSOWN_TEST_FLUSH_COMPLETE="$flush_complete" \
         timeout 75 "$tmp/stream" "$server_mode" > "$tmp/port" &
     worker=$!
     pids+=("$worker")
@@ -53,7 +53,7 @@ run_case() {
         sleep 0.1
     done
     read -r port < "$tmp/port"
-    USB4_RDMA_SOCKET="$tmp/1.sock" HALO_TEST_FLUSH_COMPLETE="$flush_complete" \
+    USB4_RDMA_SOCKET="$tmp/1.sock" UNSOWN_TEST_FLUSH_COMPLETE="$flush_complete" \
         timeout 65 "$tmp/stream" "$client_mode" "$port" || client_rc=$?
     wait "$worker" || server_rc=$?
     unset 'pids[${#pids[@]}-1]'
@@ -83,12 +83,12 @@ assert client["submitted_payload_bytes"] == server["received_payload_bytes"] == 
 PY
 echo 'USB4 RPC passed fragmentation, 35 seconds idle, a contended idle receive, peer closure, version checks, and peer admission (Linux emulation)'
 
-if [[ -n ${HALO_TEST_ARTIFACT_DIR:-} ]]; then
-    install -d "$HALO_TEST_ARTIFACT_DIR"
-    install "$bin/usb4-rdma-ctl" "$tmp/stream" "$HALO_TEST_ARTIFACT_DIR/"
-    install -m0644 "$bin/libusb4_rpc.so" "$HALO_TEST_ARTIFACT_DIR/"
+if [[ -n ${UNSOWN_TEST_ARTIFACT_DIR:-} ]]; then
+    install -d "$UNSOWN_TEST_ARTIFACT_DIR"
+    install "$bin/usb4-rdma-ctl" "$tmp/stream" "$UNSOWN_TEST_ARTIFACT_DIR/"
+    install -m0644 "$bin/libusb4_rpc.so" "$UNSOWN_TEST_ARTIFACT_DIR/"
     (
-        cd "$HALO_TEST_ARTIFACT_DIR"
+        cd "$UNSOWN_TEST_ARTIFACT_DIR"
         sha256sum usb4-rdma-ctl stream libusb4_rpc.so > SHA256SUMS
     )
 fi

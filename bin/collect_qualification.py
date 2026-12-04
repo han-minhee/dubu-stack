@@ -149,7 +149,7 @@ def native_placement(raw, profile, nodes, *, artifact_path=None):
     placement = profile.get("placement", "pooled")
     devices = native_devices(nodes, placement)
     basename = PurePosixPath(profile["files"][0]["path"]).name
-    artifact = artifact_path or f"/run/halo/models/chat/{model}/{basename}"
+    artifact = artifact_path or f"/run/unsown/models/chat/{model}/{basename}"
     paths_and_output = MODEL_LOAD.split(text)[1:]
     output = [body for path, body in zip(paths_and_output[::2], paths_and_output[1::2], strict=True)
               if path == artifact]
