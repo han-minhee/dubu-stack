@@ -1,12 +1,14 @@
 # Compliance, ROCm 10.2.0, and Co-Location Policy
 
+This stack (`uma-image` and its `uma-video` workload under `uma-inference`) focuses on Unified Memory Architecture (UMA) devices, with AMD Strix Halo (`gfx1151`) as the current validated target.
+
 ## Model Lock and Licensing Audit
 
 `models/lock.json` pins 12 verified image artifacts across two base models:
 
 - **`krea-2-turbo-bf16`** (`Comfy-Org/Krea-2`, `krea-2-community-license`): Drop-in ComfyUI Krea 2 workflow (`workflows/krea2.json`) with 6 Glancey style LoRAs. Note this is `Comfy-Org/Krea-2`, not `FLUX.1-Krea-dev`.
-- **`minimax-h3-image`** (`MiniMaxAI/MiniMax-H3-Image`, `MiniMax-H3-Image Community License Agreement`): Subject to territorial exclusions (including the United States, the European Union, the United Kingdom, and South Korea) and revenue thresholds. In excluded territories, disable local inference via `UNSOWN_IMAGE_DISABLED_MODELS=minimax-h3-image` (or `--disable-model minimax-h3-image`), which returns HTTP `403 model_disabled_by_policy` while keeping `models/lock.json` checksums intact.
-- **`wan2.2-ti2v-5b`** (`workflows/wan22_ti2v_5b.json`, Apache 2.0): Selected first `unsown-video` workload (`1280x704` or `832x480` fast tier, up to 121 frames at 24 fps, tiled 3D VAE decode) paired with FFmpeg VA-API VCN muxing (`hevc_vaapi`, falling back to `av1_vaapi`, `h264_vaapi`, or `libx265`).
+- **`minimax-h3-image`** (`MiniMaxAI/MiniMax-H3-Image`, `MiniMax-H3-Image Community License Agreement`): Subject to territorial exclusions (including the United States, the European Union, the United Kingdom, and South Korea) and revenue thresholds. In excluded territories, disable local inference via `UMA_IMAGE_DISABLED_MODELS=minimax-h3-image` (or `--disable-model minimax-h3-image`), which returns HTTP `403 model_disabled_by_policy` while keeping `models/lock.json` checksums intact.
+- **`wan2.2-ti2v-5b`** (`workflows/wan22_ti2v_5b.json`, Apache 2.0): Selected first `uma-video` workload (`1280x704` or `832x480` fast tier, up to 121 frames at 24 fps, tiled 3D VAE decode) paired with FFmpeg VA-API VCN muxing (`hevc_vaapi`, falling back to `av1_vaapi`, `h264_vaapi`, or `libx265`).
 
 ## ROCm 10.2.0 and Attention Pinning
 
@@ -19,12 +21,12 @@ docker build \
   --build-arg TORCH_VERSION=2.14.0 \
   --build-arg TORCHVISION_VERSION=0.29.0a0 \
   --build-arg TORCHAUDIO_VERSION=2.11.0.3 \
-  -t unsown-image-comfy:rocm10.1 -f Dockerfile .
+  -t uma-image-comfy:rocm10.1 -f Dockerfile .
 ```
 
-- `compose.yaml` sets `FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE` and pins `${UNSOWN_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}` on ComfyUI (never `auto`) so attention stays deterministically routed through PyTorch ROCm 10.2 Triton Flash/Efficient SDPA instead of requiring an external `flash-attn` wheel (`--use-flash-attention`, which is absent from AMD's `whl-next` indexes and remains available via `UNSOWN_IMAGE_ATTENTION_FLAG` for custom images), bypassing the ROCm 10.2 AOTriton slowdown (`#10098`).
+- `compose.yaml` sets `FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE` and pins `${UMA_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}` on ComfyUI (never `auto`) so attention stays deterministically routed through PyTorch ROCm 10.2 Triton Flash/Efficient SDPA instead of requiring an external `flash-attn` wheel (`--use-flash-attention`, which is absent from AMD's `whl-next` indexes and remains available via `UMA_IMAGE_ATTENTION_FLAG` for custom images), bypassing the ROCm 10.2 AOTriton slowdown (`#10098`).
 
-## Unified-Memory Co-Location with `unsown-llm`
+## Unified-Memory Co-Location with `uma-llm`
 
-- `unsown-image` enforces `UNSOWN_IMAGE_RESERVE_GIB=16` and `UNSOWN_IMAGE_MAX_JUNCTION_C=95` before synchronous `/v1/images/generations` and queued `/v1/media/jobs` execution.
-- Mount `unsown-llm`'s `UNSOWN_COORDINATION_FILE` into the gateway and set `UNSOWN_IMAGE_LLM_COORD_FILE` so queued media jobs yield to active LLM streaming requests with bounded aging (`30s` for `P2_image`, `90s` for `P3_video`).
+- `uma-image` enforces `UMA_IMAGE_RESERVE_GIB=16` and `UMA_IMAGE_MAX_JUNCTION_C=95` before synchronous `/v1/images/generations` and queued `/v1/media/jobs` execution.
+- Mount `uma-llm`'s `UMA_COORDINATION_FILE` into the gateway and set `UMA_IMAGE_LLM_COORD_FILE` so queued media jobs yield to active LLM streaming requests with bounded aging (`30s` for `P2_image`, `90s` for `P3_video`).

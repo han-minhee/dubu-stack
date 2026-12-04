@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from unsown_image.idle_probe import evaluate_node_snapshot, parse_meminfo_available_gib
+from uma_image.idle_probe import evaluate_node_snapshot, parse_meminfo_available_gib
 
 
 class IdleProbeTest(unittest.TestCase):

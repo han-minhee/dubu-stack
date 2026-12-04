@@ -1,18 +1,18 @@
-name: unsown-image
+name: uma-image
 services:
   comfy:
-    image: ${UNSOWN_IMAGE_COMFY_IMAGE:-unsown-image-comfy:gfx1151}
+    image: ${UMA_IMAGE_COMFY_IMAGE:-uma-image-comfy:gfx1151}
     pull_policy: never
     restart: "no"
     init: true
-    user: "${UNSOWN_IMAGE_UID:-1000}:${UNSOWN_IMAGE_GID:-1000}"
-    group_add: ["${UNSOWN_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
+    user: "${UMA_IMAGE_UID:-1000}:${UMA_IMAGE_GID:-1000}"
+    group_add: ["${UMA_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     devices: ["/dev/kfd:/dev/kfd", "/dev/dri/renderD128:/dev/dri/renderD128"]
-    mem_limit: ${UNSOWN_IMAGE_MEM_LIMIT:-32g}
-    memswap_limit: ${UNSOWN_IMAGE_MEM_LIMIT:-32g}
+    mem_limit: ${UMA_IMAGE_MEM_LIMIT:-32g}
+    memswap_limit: ${UMA_IMAGE_MEM_LIMIT:-32g}
     shm_size: 256m
     tmpfs: ["/tmp:size=1g,mode=1777"]
     environment:
@@ -43,22 +43,22 @@ services:
       - ComfyUI-GGUF
       - --disable-assets
       - --cache-none
-      - "${UNSOWN_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}"
+      - "${UMA_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}"
       - --disable-dynamic-vram
       - --disable-pinned-memory
       - --lowvram
       - --reserve-vram
-      - "${UNSOWN_IMAGE_RESERVE_VRAM_GB:-84}"
+      - "${UMA_IMAGE_RESERVE_VRAM_GB:-84}"
     volumes:
       - type: bind
-        source: ${UNSOWN_IMAGE_MODELS:?Set verified ComfyUI model root}
+        source: ${UMA_IMAGE_MODELS:?Set verified ComfyUI model root}
         target: /opt/comfy/models
         read_only: true
         bind:
           create_host_path: false
           selinux: z
       - type: bind
-        source: ${UNSOWN_IMAGE_STATE:?Set private state directory}/comfy
+        source: ${UMA_IMAGE_STATE:?Set private state directory}/comfy
         target: /state
         bind:
           create_host_path: false
@@ -72,29 +72,29 @@ services:
     networks: [private]
 
   gateway:
-    image: ${UNSOWN_IMAGE_GATEWAY_IMAGE:-unsown-image-gateway:latest}
+    image: ${UMA_IMAGE_GATEWAY_IMAGE:-uma-image-gateway:latest}
     pull_policy: never
     restart: "no"
     init: true
-    user: "${UNSOWN_IMAGE_UID:-1000}:${UNSOWN_IMAGE_GID:-1000}"
-    group_add: ["${UNSOWN_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
+    user: "${UMA_IMAGE_UID:-1000}:${UMA_IMAGE_GID:-1000}"
+    group_add: ["${UMA_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    devices: ["${UNSOWN_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}:${UNSOWN_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}"]
+    devices: ["${UMA_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}:${UMA_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}"]
     tmpfs: ["/tmp:size=256m,mode=1777"]
     environment:
-      UNSOWN_IMAGE_RESERVE_GIB: ${UNSOWN_IMAGE_RESERVE_GIB:-16}
-      UNSOWN_IMAGE_MAX_JUNCTION_C: ${UNSOWN_IMAGE_MAX_JUNCTION_C:-95}
-      UNSOWN_IMAGE_LLM_COORD_FILE: ${UNSOWN_IMAGE_LLM_COORD_FILE:-}
-      UNSOWN_IMAGE_DISABLED_MODELS: ${UNSOWN_IMAGE_DISABLED_MODELS:-}
-      UNSOWN_IMAGE_RENDER_DEVICE: ${UNSOWN_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}
-      UNSOWN_IMAGE_BACKEND: ${UNSOWN_IMAGE_BACKEND:-comfyui}
+      UMA_IMAGE_RESERVE_GIB: ${UMA_IMAGE_RESERVE_GIB:-16}
+      UMA_IMAGE_MAX_JUNCTION_C: ${UMA_IMAGE_MAX_JUNCTION_C:-95}
+      UMA_IMAGE_LLM_COORD_FILE: ${UMA_IMAGE_LLM_COORD_FILE:-}
+      UMA_IMAGE_DISABLED_MODELS: ${UMA_IMAGE_DISABLED_MODELS:-}
+      UMA_IMAGE_RENDER_DEVICE: ${UMA_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}
+      UMA_IMAGE_BACKEND: ${UMA_IMAGE_BACKEND:-comfyui}
     depends_on:
       comfy:
         condition: service_healthy
     ports:
-      - "${UNSOWN_IMAGE_BIND_IP:-127.0.0.1}:${UNSOWN_IMAGE_PORT:-8100}:8100"
+      - "${UMA_IMAGE_BIND_IP:-127.0.0.1}:${UMA_IMAGE_PORT:-8100}:8100"
     command:
       - serve
       - --host
@@ -111,20 +111,20 @@ services:
       - /private/api_key
     volumes:
       - type: bind
-        source: ${UNSOWN_IMAGE_MODELS:?Set verified ComfyUI model root}
+        source: ${UMA_IMAGE_MODELS:?Set verified ComfyUI model root}
         target: /models
         read_only: true
         bind:
           create_host_path: false
           selinux: z
       - type: bind
-        source: ${UNSOWN_IMAGE_STATE:?Set private state directory}/gateway
+        source: ${UMA_IMAGE_STATE:?Set private state directory}/gateway
         target: /state
         bind:
           create_host_path: false
           selinux: Z
       - type: bind
-        source: ${UNSOWN_IMAGE_PRIVATE:?Set private secrets directory}
+        source: ${UMA_IMAGE_PRIVATE:?Set private secrets directory}
         target: /private
         read_only: true
         bind:
