@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/uma-core",
+    "crates/uma-gguf",
+    "crates/uma-kernels",
+    "crates/uma-kv",
+    "crates/uma-tokenizer",
+    "crates/uma-models",
+    "crates/uma-engine",
+    "crates/uma-server",
+    "crates/uma-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+bytemuck = { version = "1.16", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+cubecl = "0.11.4"
+half = { version = "2.5", features = ["bytemuck", "serde"] }
+memmap2 = "0.9"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+uma-core = { path = "crates/uma-core" }
+uma-gguf = { path = "crates/uma-gguf" }
+uma-kernels = { path = "crates/uma-kernels" }
+uma-kv = { path = "crates/uma-kv" }
+uma-tokenizer = { path = "crates/uma-tokenizer" }
+uma-models = { path = "crates/uma-models" }
+uma-engine = { path = "crates/uma-engine" }
+uma-server = { path = "crates/uma-server" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

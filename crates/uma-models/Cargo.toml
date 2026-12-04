@@ -1,0 +1,18 @@
+[package]
+name = "uma-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+cubecl.workspace = true
+half.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uma-core.workspace = true
+uma-gguf.workspace = true
+uma-kernels.workspace = true
+uma-kv.workspace = true

@@ -1,0 +1,456 @@
+use cubecl::prelude::*;
+
+use crate::backend::{GpuBuffer, UmaDevice};
+
+const MAX_PLANES_PER_CUBE: usize = 32;
+
+/// Numerically overflow-safe `tanh(x)` for CubeCL/WGSL (`exp(-2*|x|)` stays in `(0, 1]`).
+#[cube]
+pub(crate) fn tanh_safe(x: f32) -> f32 {
+    let ax = f32::abs(x);
+    let e = f32::exp(-2.0f32 * ax);
+    let mag = (1.0f32 - e) / (1.0f32 + e);
+    select(x < 0.0f32, -mag, mag)
+}
+
+#[cube]
+pub(crate) fn gelu_tanh_scalar(g: f32) -> f32 {
+    let k = 0.797_884_6_f32; // sqrt(2 / pi)
+    let inner = k * (g + 0.044715f32 * g * g * g);
+    0.5f32 * g * (1.0f32 + tanh_safe(inner))
+}
+
+/// Fused SwiGLU: `out[i] = (gate[i] / (1.0 + exp(-gate[i]))) * up[i]`.
+#[cube(launch_unchecked)]
+fn fused_swiglu_kernel(gate: &[f32], up: &[f32], out: &mut [f32], total: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        let g = gate[idx];
+        let silu = g / (1.0f32 + f32::exp(-g));
+        out[idx] = silu * up[idx];
+    }
+}
+
+/// Fused GeGLU (Gemma 4 tanh-GELU): `out[i] = gelu_tanh(gate[i]) * up[i]`.
+#[cube(launch_unchecked)]
+fn fused_geglu_kernel(gate: &[f32], up: &[f32], out: &mut [f32], total: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        out[idx] = gelu_tanh_scalar(gate[idx]) * up[idx];
+    }
+}
+
+/// Fused SwiGLU-OAI (MiniMax M3.1): clamped gate/up with alpha sigmoid and +1 bias on up.
+#[cube(launch_unchecked)]
+fn fused_swiglu_oai_kernel(
+    gate: &[f32],
+    up: &[f32],
+    out: &mut [f32],
+    total: u32,
+    alpha: f32,
+    limit: f32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        let g = f32::min(gate[idx], limit);
+        let u = f32::min(f32::max(up[idx], -limit), limit);
+        let sig = 1.0f32 / (1.0f32 + f32::exp(-alpha * g));
+        out[idx] = g * sig * (u + 1.0f32);
+    }
+}
+
+/// Fused SiTU (Inkling 2): `beta * tanh(gate / beta) * sigmoid(gate) * lb_up`.
+#[cube(launch_unchecked)]
+fn fused_situ_kernel(
+    gate: &[f32],
+    up: &[f32],
+    out: &mut [f32],
+    total: u32,
+    beta: f32,
+    linear_beta: f32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        let g = gate[idx];
+        let u_raw = up[idx];
+        let sig = 1.0f32 / (1.0f32 + f32::exp(-g));
+        let act = beta * tanh_safe(g / beta) * sig;
+        let u = select(
+            linear_beta > 0.0f32,
+            linear_beta * tanh_safe(u_raw / linear_beta),
+            u_raw,
+        );
+        out[idx] = act * u;
+    }
+}
+
+/// Attention output gating (Qwen 4 QSA, Inkling 2): `out[i] = x[i] * sigmoid(gate[i])`.
+#[cube(launch_unchecked)]
+fn sigmoid_mul_kernel(x: &[f32], gate: &[f32], out: &mut [f32], total: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        let sig = 1.0f32 / (1.0f32 + f32::exp(-gate[idx]));
+        out[idx] = x[idx] * sig;
+    }
+}
+
+/// Gemma 4 / Inkling 2 logit softcapping in-place: `buf[i] = cap * tanh(buf[i] / cap)`.
+#[cube(launch_unchecked)]
+fn softcap_tanh_kernel(buf: &mut [f32], total: u32, cap: f32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        buf[idx] = cap * tanh_safe(buf[idx] / cap);
+    }
+}
+
+#[cube(launch_unchecked)]
+fn scale_inplace_kernel(buf: &mut [f32], total: u32, scale: f32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        buf[idx] = buf[idx] * scale;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn silu_inplace_kernel(buf: &mut [f32], total: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        let v = buf[idx];
+        buf[idx] = v / (1.0f32 + f32::exp(-v));
+    }
+}
+
+/// Gemma 4 PLE multiply: `out[i] = gelu_tanh(gate[i]) * x[i]`.
+#[cube(launch_unchecked)]
+fn gelu_tanh_mul_kernel(x: &[f32], gate: &[f32], out: &mut [f32], total: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        out[idx] = gelu_tanh_scalar(gate[idx]) * x[idx];
+    }
+}
+
+/// Fused Gemma-4 PLE slice + GeLU-tanh gate multiply:
+/// `out[row, col] = gelu_tanh(gate[row, col]) * ple_all[(row_offset + row) * tot_p + layer_offset + col]`.
+#[cube(launch_unchecked)]
+fn ple_gate_mul_kernel(
+    ple_all: &[f32],
+    gate: &[f32],
+    out: &mut [f32],
+    tot_p: u32,
+    row_offset: u32,
+    layer_offset: u32,
+    pdim: u32,
+    total: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        let p_u = pdim as usize;
+        let row = idx / p_u;
+        let col = idx % p_u;
+        let ple_idx =
+            ((row_offset as usize) + row) * (tot_p as usize) + (layer_offset as usize) + col;
+        out[idx] = gelu_tanh_scalar(gate[idx]) * ple_all[ple_idx];
+    }
+}
+
+/// Numerically stable row-wise softmax (used for MoE routing and sampling).
+#[cube(launch_unchecked)]
+fn softmax_rows_kernel(logits: &[f32], out: &mut [f32], cols: u32) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+
+    let mut local_max = f32::new(-1.0e30_f32);
+    let mut c = tid;
+    while c < cols_usize {
+        local_max = f32::max(local_max, logits[row_off + c]);
+        c += cube_dim;
+    }
+    let plane_m = plane_max(local_max);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_m;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut row_max = f32::new(-1.0e30_f32);
+    for p in 0..n_planes {
+        row_max = f32::max(row_max, shared[p]);
+    }
+
+    let mut local_sum = 0.0f32;
+    let mut c2 = tid;
+    while c2 < cols_usize {
+        let e = f32::exp(logits[row_off + c2] - row_max);
+        out[row_off + c2] = e;
+        local_sum += e;
+        c2 += cube_dim;
+    }
+    let plane_s = plane_sum(local_sum);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_s;
+    }
+    sync_cube();
+
+    let mut row_sum = 0.0f32;
+    for p in 0..n_planes {
+        row_sum += shared[p];
+    }
+    let inv_sum = 1.0f32 / row_sum;
+
+    let mut c3 = tid;
+    while c3 < cols_usize {
+        out[row_off + c3] = out[row_off + c3] * inv_sum;
+        c3 += cube_dim;
+    }
+}
+
+pub fn fused_swiglu(
+    dev: &UmaDevice,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        fused_swiglu_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            gate.as_arg(),
+            up.as_arg(),
+            out.as_arg(),
+            total_elems as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn softmax_rows(
+    dev: &UmaDevice,
+    logits: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        softmax_rows_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            logits.as_arg(),
+            out.as_arg(),
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn fused_geglu(
+    dev: &UmaDevice,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        fused_geglu_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            gate.as_arg(),
+            up.as_arg(),
+            out.as_arg(),
+            total_elems as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn fused_swiglu_oai(
+    dev: &UmaDevice,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+    alpha: f32,
+    limit: f32,
+) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        fused_swiglu_oai_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            gate.as_arg(),
+            up.as_arg(),
+            out.as_arg(),
+            total_elems as u32,
+            alpha,
+            limit,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn fused_situ(
+    dev: &UmaDevice,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+    beta: f32,
+    linear_beta: f32,
+) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        fused_situ_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            gate.as_arg(),
+            up.as_arg(),
+            out.as_arg(),
+            total_elems as u32,
+            beta,
+            linear_beta,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn sigmoid_mul(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    gate: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        sigmoid_mul_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            x.as_arg(),
+            gate.as_arg(),
+            out.as_arg(),
+            total_elems as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn gelu_tanh_mul(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    gate: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        gelu_tanh_mul_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            x.as_arg(),
+            gate.as_arg(),
+            out.as_arg(),
+            total_elems as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ple_gate_mul(
+    dev: &UmaDevice,
+    ple_all: &GpuBuffer,
+    gate: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    tot_p: usize,
+    row_offset: usize,
+    layer_offset: usize,
+    pdim: usize,
+) {
+    let total_elems = batch * pdim;
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        ple_gate_mul_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            ple_all.as_arg(),
+            gate.as_arg(),
+            out.as_arg(),
+            tot_p as u32,
+            row_offset as u32,
+            layer_offset as u32,
+            pdim as u32,
+            total_elems as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn softcap_tanh(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize, cap: f32) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        softcap_tanh_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            buf.as_arg(),
+            total_elems as u32,
+            cap,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn scale_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize, scale: f32) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        scale_inplace_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            buf.as_arg(),
+            total_elems as u32,
+            scale,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn silu_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        silu_inplace_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            buf.as_arg(),
+            total_elems as u32,
+        );
+    }
+    dev.record_launch();
+}
