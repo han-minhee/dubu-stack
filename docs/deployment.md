@@ -32,4 +32,9 @@ Use private IPv4 links. Set `UMA_RPC_TRANSPORT=tcp` for Ethernet or `usb4` for t
 1. On each worker set `RPC_LISTEN_IP`, `UMA_RPC_ALLOWED_PEER` to the head IP, and `WORKER_CACHE_DIR`. Allow TCP `RPC_PORT` from that head IP for both transports. USB4 uses the connection for its handshake. Run `bin/uma-compose.sh -p uma-llm --profile worker up -d`.
 2. On the head set `RPC_PEERS` to a comma-separated list of `ip:port` pairs and `NODE_GIB_LIST` to measured GTT GiB, highest-capacity head first. Start the head as above.
 
+For a standalone worker with a read-only root, give the runtime user a writable
+`/tmp` tmpfs, as Compose does. On Strix Halo, a worker can allocate a large model
+buffer and then report ROCm out of memory on the first tensor padding write when
+`/tmp` is read-only. Keep the runtime's unlimited memlock setting too.
+
 For SELinux, run the USB4 daemon in a confined sidecar with the device and read-only ConfigFS mounts. Export the sidecar’s MCS level as `UMA_USB4_SELINUX_LEVEL`. For rootless Podman use `crun`, `--userns=keep-id --group-add=keep-groups`, matching mount ownership, and unlimited memlock.

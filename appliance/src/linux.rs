@@ -194,6 +194,8 @@ pub fn require_device_access(path: &Path) -> Result<()> {
 }
 
 pub fn validate_device_capacity(render: &Path) -> Result<u64> {
+    require_device_access(Path::new("/tmp"))
+        .context("ROCm needs a writable /tmp during model loading. For a read-only root, mount /tmp as tmpfs for the runtime user")?;
     for path in [Path::new("/dev/kfd"), render] {
         device_group(path)?;
         require_device_access(path)
