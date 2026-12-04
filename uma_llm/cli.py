@@ -70,9 +70,28 @@ def verify_model(args):
 
 
 def quant_commands(parser):
-    from .quantsearch import promote, search, worker
+    from .quantsearch import gsq, promote, rco, search, worker
 
     group = parser.add_subparsers(required=True)
+    gsq_parser = command(group, "gsq", "Refine a Q2_K or Q3_K GGUF seed at the same size.", gsq.run)
+    gsq_parser.add_argument("reference", type=Path, help="first shard of the high-precision GGUF")
+    gsq_parser.add_argument("gguf_seed", type=Path, help="first shard of the quantized GGUF")
+    gsq_parser.add_argument("imatrix", type=Path, help="matching GGUF importance matrix")
+    gsq_parser.add_argument("output", type=Path, help="new directory for refined shards and their receipt")
+    gsq_parser.add_argument("--tensor", default=r"^blk\.", help="regex selecting quantized tensor names")
+    gsq_parser.add_argument("--device", default="cuda", help="PyTorch device (cuda for ROCm)")
+    gsq_parser.add_argument("--steps", type=bounded(1, 256), default=32)
+    gsq_parser.add_argument("--blocks", type=bounded(1, 65536), default=8192)
+    gsq_parser.add_argument("--seed", type=int, default=0)
+    rco_parser = command(group, "rco", "Allocate GGUF types with budget-constrained native logit probes.", rco.run)
+    rco_parser.add_argument("store", type=Path, help="initialized search store with tensor group inventory")
+    rco_parser.add_argument("probes", type=Path, help="matched llama-perplexity logit export manifest")
+    rco_parser.add_argument("output", type=Path, help="new JSON receipt with exact tensor rules")
+    rco_parser.add_argument("--budget-bytes", type=int, required=True)
+    rco_parser.add_argument("--device", default="cuda", help="PyTorch device (cuda for ROCm)")
+    rco_parser.add_argument("--steps", type=bounded(2, 4096), default=96)
+    rco_parser.add_argument("--rows", type=bounded(1, 4096), default=8)
+    rco_parser.add_argument("--seed", type=int, default=0)
     fetch = command(group, "fetch-refs", "Download and verify a search spec's reference GGUFs.", promote.fetch_refs)
     fetch.add_argument("spec", help="shipped search ID or search spec JSON")
     fetch.add_argument("--output", type=Path, required=True, help="reference directory, one subdirectory per reference")

@@ -113,6 +113,34 @@ selected candidate.
 
 ## Running
 
+### Low-bit experiments
+
+Run the experiments in a ROCm PyTorch environment with NumPy. Keep the
+search corpus and native evaluation settings fixed across arms.
+
+```sh
+uma-llm quant gsq "$REFERENCE" "$SEED" "$IMATRIX" "$GSQ_DIR" \
+  --tensor '^blk\.0\.ffn_up\.weight$' --device cuda
+uma-llm quant rco "$STORE" "$PROBES" "$RCO_RECEIPT" \
+  --budget-bytes "$BUDGET" --device cuda
+```
+
+GSQ learns assignments and local scale codes within the existing Q2_K or
+Q3_K superblock. It retains the seed on unobserved experts and when a proposed
+block increases activation-weighted reconstruction error. The receipt records
+file hashes, refined expert counts, and the reconstruction screen.
+[GSQ paper](https://arxiv.org/abs/2604.18556) · [Reference code](https://github.com/IST-DASLab/GSQ).
+
+For RCO, export teacher, anchor, and one-group type probe logits with the
+same `llama-perplexity --save-all-logits` settings and token file. Use a JSON
+manifest with `schema: 1`, `teacher`, `anchor`, and `groups`. The groups map
+search group IDs to GGML type names and relative export paths. Use `null` for
+the anchor type in each group. RCO learns a budget-constrained assignment
+from KL loss over combined logit deltas. The receipt supplies tensor-type
+rules for a native dry run and measured artifact build. The full model
+quality and serving checks determine which arms advance.
+[RCO paper](https://arxiv.org/abs/2605.00649) · [Reference code](https://github.com/IST-DASLab/RCO).
+
 Use the tools image on each Linux node. The store must be one shared volume
 outside Git.
 
