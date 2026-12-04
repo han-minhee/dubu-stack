@@ -57,6 +57,7 @@ behavior_pipeline = ["heretic.toml"]
     "bin/verify_release.py",
     "catalog/checkpoint.py",
     "catalog/convert_spooled.py",
+    "catalog/ernie_dense_q8.py",
     "catalog/generate_calibration.py",
     "catalog/pipeline.py",
     "catalog/reference_receipt.py",
