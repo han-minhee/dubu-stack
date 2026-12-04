@@ -26,6 +26,7 @@ pub fn write_preset(
         .checked_mul(model.slots)
         .context("context exceeds range")?;
     let cache = model.cache.name();
+    let load_mode = model.load_mode.unwrap_or_default().name();
     writeln!(
         output,
         "[{}]\nmodel = {path}\nctx-size = {context}\nparallel = {}",
@@ -33,7 +34,7 @@ pub fn write_preset(
     )?;
     writeln!(
         output,
-        "fit = off\ngpu-layers = all\nload-mode = none\nflash-attn = on\ncache-type-k = {cache}\ncache-type-v = {cache}\nkv-unified = {}",
+        "fit = off\ngpu-layers = all\nload-mode = {load_mode}\nflash-attn = on\ncache-type-k = {cache}\ncache-type-v = {cache}\nkv-unified = {}",
         if model.kv_unified { "true" } else { "false" }
     )?;
 
@@ -116,6 +117,7 @@ mod tests {
             false,
         )?;
         assert!(head.contains("device = ROCm0\n"));
+        assert!(head.contains("load-mode = none\n"));
         assert!(!head.contains("rpc = ") && !head.contains("tensor-split = "));
         model.placement = Placement::Pooled;
         model.prompt_cache_ram_mib = Some(0);
@@ -135,6 +137,7 @@ mod tests {
         assert!(preset.contains("reasoning-budget = 96\n"));
         assert!(preset.contains("verbosity = 5\n"));
         model.microbatch = Some(128);
+        model.load_mode = Some(crate::catalog::LoadMode::Dio);
         model.tensor_split = Some(vec![30, 31]);
         let mut tuned = String::new();
         write_preset(
@@ -147,6 +150,7 @@ mod tests {
         )?;
         assert!(tuned.contains("tensor-split = 30,31\n"));
         assert!(tuned.contains("ubatch-size = 128\n"));
+        assert!(tuned.contains("load-mode = dio\n"));
         let embedding = manifest
             .models
             .iter()

@@ -37,4 +37,8 @@ For a standalone worker with a read-only root, give the runtime user a writable
 buffer and then report ROCm out of memory on the first tensor padding write when
 `/tmp` is read-only. Keep the runtime's unlimited memlock setting too.
 
+Generation candidates can set `load_mode` to `dio` to measure direct I/O on
+local weight storage. Omitting the field uses the buffered `none` mode. The
+candidate's load mode is recorded with its qualification results.
+
 For SELinux, run the USB4 daemon in a confined sidecar with the device and read-only ConfigFS mounts. Export the sidecar’s MCS level as `UMA_USB4_SELINUX_LEVEL`. For rootless Podman use `crun`, `--userns=keep-id --group-add=keep-groups`, matching mount ownership, and unlimited memlock.

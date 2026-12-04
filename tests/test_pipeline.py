@@ -73,11 +73,13 @@ class PipelineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "reference.gguf"
             path.write_bytes(tensor_file())
-            plan, _, profile = self.plan(path, nodes=(1, 2, 4))
+            plan, _, profile = self.plan(path, nodes=(1, 2, 4), load_mode="dio")
             self.assertEqual([item["nodes"] for item in plan["variants"]], [1, 2, 4])
+            self.assertEqual(plan["load_mode"], "dio")
             self.assertEqual(plan["variants"][0]["estimate"]["recipe"], "Q8_0")
             manifest = pipeline.finalize(plan["variants"][0], profile, [path], generation_only=False, lazy=False)
             self.assertEqual(manifest["status"], "candidate")
+            self.assertEqual(manifest["models"][0]["load_mode"], "dio")
             self.assertEqual(manifest["models"][0]["files"][0]["sha256"], pipeline.digest_file(path))
             self.assertEqual(manifest["models"][1]["id"], "qwen3-embedding-0.6b")
             four_node = pipeline.finalize(plan["variants"][2], profile, [path], generation_only=False, lazy=False)

@@ -253,6 +253,9 @@ def validate_model_lock(model):
         microbatch = model["microbatch"]
         require(model.get("kind") == "generation" and type(microbatch) is int and microbatch in (128, 256, 512),
                 "invalid generation microbatch")
+    if "load_mode" in model:
+        require(model.get("kind") == "generation" and model["load_mode"] in ("none", "dio"),
+                "load_mode must be none or dio on a generation profile")
     require(model.get("cache") in tuple(KV_CACHE_TYPES), "unsupported KV cache type")
     kv = model.get("kv_bytes")
     require(kv is None or positive(kv), "invalid model KV budget")

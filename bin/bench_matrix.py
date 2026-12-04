@@ -169,7 +169,9 @@ def manifest_summary(manifest, models, digest):
         raise ValueError("the supplied manifest must describe every selected generation model")
     return {"sha256": digest, "nodes": manifest["nodes"], "profiles": {
         model: {**{name: profiles[model].get(name) for name in ("context", "slots", "cache", "placement", "lazy_table")},
-                **{name: profiles[model][name] for name in ("microbatch", "tensor_split", "request_timeout_seconds") if name in profiles[model]},
+                **{name: profiles[model][name]
+                   for name in ("microbatch", "tensor_split", "request_timeout_seconds", "load_mode")
+                   if name in profiles[model]},
                 "weights": [{name: item.get(name) for name in ("bytes", "sha256", "revision")}
                             for item in profiles[model]["files"]]}
         for model in models}}
