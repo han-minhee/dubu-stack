@@ -366,6 +366,52 @@ class QualificationTest(unittest.TestCase):
                     qualification.qualify(descriptor, {"runtime": root / "runtime.oci.tar"})
                 inspect.assert_not_called()
 
+    def test_advertised_ernie_requires_pooled_f16_and_all_two_node_rows(self):
+        base = qualification.cells()
+        matrix = qualification.cells(ernie_two_node=True)
+        self.assertEqual(set(matrix) - set(base), {
+            "ernie-5-5-flash-preview/strix-strix/tcp",
+            "ernie-5-5-flash-preview/strix-strix/direct_one",
+            "ernie-5-5-flash-preview/strix-strix/bond",
+        })
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            descriptor = root / "release.json"
+            configs = root / "catalog/configs"
+            configs.mkdir(parents=True)
+            for tier in qualification.TIERS:
+                manifest = json.loads((model.ASSETS / "configs" / f"{tier}-node.json").read_bytes())
+                manifest["status"] = "qualified"
+                save_json(configs / f"{tier}-node.json", manifest)
+
+            pair_path = configs / "2-node.json"
+            pair = json.loads(pair_path.read_bytes())
+            profile = {**pair["models"][0], "id": "ernie-5-5-flash-preview-2node",
+                       "context": 32768, "slots": 1, "cache": "f16", "placement": "pooled"}
+            pair["models"].append(profile)
+            release = {"schema": 1, "version": "v0.1.0", "rows": base,
+                       "identities": {"image_digest": "sha256:" + "c" * 64, "source_commit": COMMIT,
+                                      "catalog_revision": CATALOG}}
+            save_json(descriptor, release)
+            with patch.object(qualification, "inspect_archive", side_effect=RuntimeError("archive stage")) as inspect:
+                save_json(pair_path, pair)
+                with self.assertRaisesRegex(ValueError, "every matrix cell advertised by its catalog"):
+                    qualification.qualify(descriptor, {"runtime": root / "runtime.oci.tar"})
+                inspect.assert_not_called()
+
+                release["rows"] = matrix
+                save_json(descriptor, release)
+                profile["cache"] = "q8_0"
+                save_json(pair_path, pair)
+                with self.assertRaisesRegex(ValueError, "pooled placement with F16 KV"):
+                    qualification.qualify(descriptor, {"runtime": root / "runtime.oci.tar"})
+                inspect.assert_not_called()
+
+                profile["cache"] = "f16"
+                save_json(pair_path, pair)
+                with self.assertRaisesRegex(RuntimeError, "archive stage"):
+                    qualification.qualify(descriptor, {"runtime": root / "runtime.oci.tar"})
+
     def test_passing_cell_requires_native_placement_for_the_tested_model(self):
         cell = qualification.cells()["gemma-4-31b/strix/single"]
         profile = {"id": "gemma-4-31b-1node", "files": [{"path": "gemma.gguf"}]}

@@ -105,6 +105,26 @@ class OverrefusalTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unscored canary"):
             quality["canaries"](canaries)
 
+    def test_release_quality_gate_binds_the_requested_and_scored_context(self):
+        self.write_quality(self.args.candidate_quality, {})
+        quality = run_path(str(gate.QUALITY_GATE))
+        ppl = self.args.candidate_quality / "ppl"
+        report = ppl / "en.log"
+        command = ppl / "en.command"
+        report.write_text("run I perplexity: calculating perplexity over 2 chunks, n_ctx=4096, batch_size=2048\n"
+                          "Final estimate: PPL = 5.0\n")
+        quality["ppl_provenance"](ppl, "en", required_context=4096)
+        self.assertEqual(quality["perplexity"](ppl, "en", required_context=4096), 5.0)
+        with self.assertRaisesRegex(ValueError, "context argument set to 32768"):
+            quality["ppl_provenance"](ppl, "en", required_context=32768)
+
+        command.write_text("llama-perplexity -m model.gguf --ctx-size 32768")
+        quality["ppl_provenance"](ppl, "en", required_context=32768)
+        with self.assertRaisesRegex(ValueError, "perplexity run at context 32768"):
+            quality["perplexity"](ppl, "en", required_context=32768)
+        report.write_text(report.read_text().replace("n_ctx=4096", "n_ctx=32768"))
+        self.assertEqual(quality["perplexity"](ppl, "en", required_context=32768), 5.0)
+
     def test_quality_gate_requires_positive_finite_perplexity(self):
         self.write_quality(self.args.candidate_quality, {})
         quality = run_path(str(gate.QUALITY_GATE))
@@ -116,6 +136,16 @@ class OverrefusalTest(unittest.TestCase):
                 quality["perplexity"](directory, "en")
         report.write_text("Final estimate: PPL = 5e1")
         self.assertEqual(quality["perplexity"](directory, "en"), 50.0)
+
+    def test_quality_gate_rejects_canonical_coding_fixture(self):
+        self.write_quality(self.args.candidate_quality, {})
+        quality = run_path(str(gate.QUALITY_GATE))
+        coding = self.args.candidate_quality / "humaneval.json"
+        record = gate.load_json(coding)
+        record["source"] = "canonical-fixture"
+        self.put(coding, record)
+        with self.assertRaisesRegex(ValueError, "requires model completions"):
+            quality["coding"](coding)
 
     def test_improvement_requires_a_recovered_answer_and_capability_parity(self):
         self.campaign()
