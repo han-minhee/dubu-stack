@@ -1,18 +1,18 @@
-name: halo-image
+name: unsown-image
 services:
   comfy:
-    image: ${HALO_IMAGE_COMFY_IMAGE:-halo-image-comfy:gfx1151}
+    image: ${UNSOWN_IMAGE_COMFY_IMAGE:-unsown-image-comfy:gfx1151}
     pull_policy: never
     restart: "no"
     init: true
-    user: "${HALO_IMAGE_UID:-1000}:${HALO_IMAGE_GID:-1000}"
-    group_add: ["${HALO_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
+    user: "${UNSOWN_IMAGE_UID:-1000}:${UNSOWN_IMAGE_GID:-1000}"
+    group_add: ["${UNSOWN_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     devices: ["/dev/kfd:/dev/kfd", "/dev/dri/renderD128:/dev/dri/renderD128"]
-    mem_limit: ${HALO_IMAGE_MEM_LIMIT:-32g}
-    memswap_limit: ${HALO_IMAGE_MEM_LIMIT:-32g}
+    mem_limit: ${UNSOWN_IMAGE_MEM_LIMIT:-32g}
+    memswap_limit: ${UNSOWN_IMAGE_MEM_LIMIT:-32g}
     shm_size: 256m
     tmpfs: ["/tmp:size=1g,mode=1777"]
     environment:
@@ -43,22 +43,22 @@ services:
       - ComfyUI-GGUF
       - --disable-assets
       - --cache-none
-      - "${HALO_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}"
+      - "${UNSOWN_IMAGE_ATTENTION_FLAG:---use-pytorch-cross-attention}"
       - --disable-dynamic-vram
       - --disable-pinned-memory
       - --lowvram
       - --reserve-vram
-      - "${HALO_IMAGE_RESERVE_VRAM_GB:-84}"
+      - "${UNSOWN_IMAGE_RESERVE_VRAM_GB:-84}"
     volumes:
       - type: bind
-        source: ${HALO_IMAGE_MODELS:?Set verified ComfyUI model root}
+        source: ${UNSOWN_IMAGE_MODELS:?Set verified ComfyUI model root}
         target: /opt/comfy/models
         read_only: true
         bind:
           create_host_path: false
           selinux: z
       - type: bind
-        source: ${HALO_IMAGE_STATE:?Set private state directory}/comfy
+        source: ${UNSOWN_IMAGE_STATE:?Set private state directory}/comfy
         target: /state
         bind:
           create_host_path: false
@@ -72,29 +72,29 @@ services:
     networks: [private]
 
   gateway:
-    image: ${HALO_IMAGE_GATEWAY_IMAGE:-halo-image-gateway:latest}
+    image: ${UNSOWN_IMAGE_GATEWAY_IMAGE:-unsown-image-gateway:latest}
     pull_policy: never
     restart: "no"
     init: true
-    user: "${HALO_IMAGE_UID:-1000}:${HALO_IMAGE_GID:-1000}"
-    group_add: ["${HALO_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
+    user: "${UNSOWN_IMAGE_UID:-1000}:${UNSOWN_IMAGE_GID:-1000}"
+    group_add: ["${UNSOWN_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    devices: ["${HALO_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}:${HALO_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}"]
+    devices: ["${UNSOWN_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}:${UNSOWN_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}"]
     tmpfs: ["/tmp:size=256m,mode=1777"]
     environment:
-      HALO_IMAGE_RESERVE_GIB: ${HALO_IMAGE_RESERVE_GIB:-16}
-      HALO_IMAGE_MAX_JUNCTION_C: ${HALO_IMAGE_MAX_JUNCTION_C:-95}
-      HALO_IMAGE_LLM_COORD_FILE: ${HALO_IMAGE_LLM_COORD_FILE:-}
-      HALO_IMAGE_DISABLED_MODELS: ${HALO_IMAGE_DISABLED_MODELS:-}
-      HALO_IMAGE_RENDER_DEVICE: ${HALO_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}
-      HALO_IMAGE_BACKEND: ${HALO_IMAGE_BACKEND:-comfyui}
+      UNSOWN_IMAGE_RESERVE_GIB: ${UNSOWN_IMAGE_RESERVE_GIB:-16}
+      UNSOWN_IMAGE_MAX_JUNCTION_C: ${UNSOWN_IMAGE_MAX_JUNCTION_C:-95}
+      UNSOWN_IMAGE_LLM_COORD_FILE: ${UNSOWN_IMAGE_LLM_COORD_FILE:-}
+      UNSOWN_IMAGE_DISABLED_MODELS: ${UNSOWN_IMAGE_DISABLED_MODELS:-}
+      UNSOWN_IMAGE_RENDER_DEVICE: ${UNSOWN_IMAGE_RENDER_DEVICE:-/dev/dri/renderD128}
+      UNSOWN_IMAGE_BACKEND: ${UNSOWN_IMAGE_BACKEND:-comfyui}
     depends_on:
       comfy:
         condition: service_healthy
     ports:
-      - "${HALO_IMAGE_BIND_IP:-127.0.0.1}:${HALO_IMAGE_PORT:-8100}:8100"
+      - "${UNSOWN_IMAGE_BIND_IP:-127.0.0.1}:${UNSOWN_IMAGE_PORT:-8100}:8100"
     command:
       - serve
       - --host
@@ -111,20 +111,20 @@ services:
       - /private/api_key
     volumes:
       - type: bind
-        source: ${HALO_IMAGE_MODELS:?Set verified ComfyUI model root}
+        source: ${UNSOWN_IMAGE_MODELS:?Set verified ComfyUI model root}
         target: /models
         read_only: true
         bind:
           create_host_path: false
           selinux: z
       - type: bind
-        source: ${HALO_IMAGE_STATE:?Set private state directory}/gateway
+        source: ${UNSOWN_IMAGE_STATE:?Set private state directory}/gateway
         target: /state
         bind:
           create_host_path: false
           selinux: Z
       - type: bind
-        source: ${HALO_IMAGE_PRIVATE:?Set private secrets directory}
+        source: ${UNSOWN_IMAGE_PRIVATE:?Set private secrets directory}
         target: /private
         read_only: true
         bind:

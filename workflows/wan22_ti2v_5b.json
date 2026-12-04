@@ -98,7 +98,7 @@
     "save": {
       "class_type": "SaveAnimatedWEBP",
       "inputs": {
-        "filename_prefix": "halo/wan22",
+        "filename_prefix": "unsown/wan22",
         "fps": 24.0,
         "lossless": false,
         "quality": 92,

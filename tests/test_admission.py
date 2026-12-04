@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from halo_image.admission import AdmissionGovernor, AdmissionPolicy
+from unsown_image.admission import AdmissionGovernor, AdmissionPolicy
 
 
 class AdmissionTest(unittest.TestCase):
@@ -94,7 +94,7 @@ class AdmissionTest(unittest.TestCase):
                 json.dumps(
                     {
                         "schema": 1,
-                        "service": "halo-llm",
+                        "service": "unsown-llm",
                         "active_generation_requests": 1,
                         "updated_at_ms": int((now_s - 2.0) * 1000),
                     }
@@ -117,7 +117,7 @@ class AdmissionTest(unittest.TestCase):
                 json.dumps(
                     {
                         "schema": 1,
-                        "service": "halo-llm",
+                        "service": "unsown-llm",
                         "active_generation_requests": 2,
                         "updated_at_ms": int((now_s - 60.0) * 1000),
                     }

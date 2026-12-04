@@ -5,8 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from halo_image.admission import AdmissionGovernor, AdmissionPolicy
-from halo_image.diffusers_worker import (
+from unsown_image.admission import AdmissionGovernor, AdmissionPolicy
+from unsown_image.diffusers_worker import (
     JobCancelledError,
     PhasedDiffusersRunner,
     StepPermitController,
@@ -62,7 +62,7 @@ class DiffusersWorkerTest(unittest.TestCase):
                     json.dumps(
                         {
                             "schema": 1,
-                            "service": "halo-llm",
+                            "service": "unsown-llm",
                             "active_generation_requests": active,
                             "updated_at_ms": int(now_s[0] * 1000),
                         }

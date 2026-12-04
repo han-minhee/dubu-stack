@@ -1,4 +1,4 @@
-"""CLI entrypoint for halo-image model verification, gateway serving, and probes."""
+"""CLI entrypoint for unsown-image model verification, gateway serving, and probes."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def _read_token(token_file: Path | None) -> str | None:
         if os.name != "nt" and (token_file.stat().st_mode & 0o077):
             raise SystemExit(f"Token file must be owner-only (0600): {token_file}")
         return token_file.read_text(encoding="utf-8").strip()
-    env_tok = os.environ.get("HALO_IMAGE_API_KEY", "").strip()
+    env_tok = os.environ.get("UNSOWN_IMAGE_API_KEY", "").strip()
     return env_tok or None
 
 
@@ -74,11 +74,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     token = _read_token(args.token_file)
     env_disabled = [
         item.strip()
-        for item in os.environ.get("HALO_IMAGE_DISABLED_MODELS", "").split(",")
+        for item in os.environ.get("UNSOWN_IMAGE_DISABLED_MODELS", "").split(",")
         if item.strip()
     ]
     disabled = tuple(dict.fromkeys([*env_disabled, *(args.disable_model or [])]))
-    coord_env = os.environ.get("HALO_IMAGE_LLM_COORD_FILE", "").strip()
+    coord_env = os.environ.get("UNSOWN_IMAGE_LLM_COORD_FILE", "").strip()
     coord_file = args.llm_coord_file or (Path(coord_env) if coord_env else None)
     policy = AdmissionPolicy(
         reserve_gib=float(args.reserve_gib),
@@ -221,7 +221,7 @@ def _cmd_qualify_parity(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="halo-image", description=__doc__)
+    parser = argparse.ArgumentParser(prog="unsown-image", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_models = sub.add_parser("models", help="Verify, stage, or assemble pinned image weights")
@@ -264,23 +264,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--reserve-gib",
         type=float,
-        default=float(os.environ.get("HALO_IMAGE_RESERVE_GIB", "16")),
+        default=float(os.environ.get("UNSOWN_IMAGE_RESERVE_GIB", "16")),
     )
     p_srv.add_argument(
         "--max-junction-c",
         type=float,
-        default=float(os.environ.get("HALO_IMAGE_MAX_JUNCTION_C", "95")),
+        default=float(os.environ.get("UNSOWN_IMAGE_MAX_JUNCTION_C", "95")),
     )
     p_srv.add_argument("--llm-coord-file", type=Path, default=None)
     p_srv.add_argument("--disable-model", action="append", default=[])
     p_srv.add_argument(
         "--render-device",
-        default=os.environ.get("HALO_IMAGE_RENDER_DEVICE", "/dev/dri/renderD128"),
+        default=os.environ.get("UNSOWN_IMAGE_RENDER_DEVICE", "/dev/dri/renderD128"),
     )
     p_srv.add_argument(
         "--backend",
         choices=["comfyui", "diffusers"],
-        default=os.environ.get("HALO_IMAGE_BACKEND", "comfyui"),
+        default=os.environ.get("UNSOWN_IMAGE_BACKEND", "comfyui"),
     )
 
     p_rf = sub.add_parser("render-flowy", help="Render a Flowy MiniMax H3 cover or portrait candidate")
@@ -306,7 +306,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_vcn = qsub.add_parser("vcn", help="Qualify hardware VA-API VCN MP4 transcoding")
     p_vcn.add_argument("--render-device", default="/dev/dri/renderD128")
-    p_vcn.add_argument("--work-dir", type=Path, default=Path("/tmp/halo-vcn-qualify"))
+    p_vcn.add_argument("--work-dir", type=Path, default=Path("/tmp/unsown-vcn-qualify"))
     p_vcn.add_argument("--width", type=int, default=1280)
     p_vcn.add_argument("--height", type=int, default=704)
     p_vcn.add_argument("--frames", type=int, default=24)

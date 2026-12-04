@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from halo_image.jobs import (
+from unsown_image.jobs import (
     CANCELLED,
     DENOISING,
     ENCODING,
