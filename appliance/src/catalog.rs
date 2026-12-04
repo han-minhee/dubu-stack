@@ -40,6 +40,23 @@ impl Cache {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+pub enum LoadMode {
+    #[default]
+    None,
+    Dio,
+}
+
+impl LoadMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Dio => "dio",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum Placement {
     #[default]
     Pooled,
@@ -93,6 +110,8 @@ pub struct Model {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub microbatch: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_mode: Option<LoadMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tensor_split: Option<Vec<u64>>,
     #[serde(default)]
     pub lazy_table: bool,
@@ -144,6 +163,11 @@ impl Model {
             self.microbatch
                 .is_none_or(|n| self.kind == Kind::Generation && matches!(n, 128 | 256 | 512)),
             "{}: invalid generation microbatch",
+            self.id
+        );
+        ensure!(
+            self.load_mode.is_none() || self.kind == Kind::Generation,
+            "{}: load mode requires a generation profile",
             self.id
         );
         for item in &self.files {
@@ -318,6 +342,7 @@ impl Manifest {
                 "prompt_cache_ram_mib",
                 "request_timeout_seconds",
                 "microbatch",
+                "load_mode",
                 "tensor_split",
                 "lazy_table_bytes",
                 "kv_layout",

@@ -63,6 +63,21 @@ class CatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "microbatch"):
             validate(manifest, 2, allow_candidate=True)
 
+    def test_direct_io_load_mode_applies_to_generation(self):
+        manifest = candidate()
+        generation = next(profile for profile in manifest["models"] if profile["kind"] == "generation")
+        generation["load_mode"] = "dio"
+        self.assertEqual(validate(manifest, 1, allow_candidate=True), manifest)
+        for value in (None, "mmap", True):
+            generation["load_mode"] = value
+            with self.assertRaisesRegex(ValueError, "load_mode"):
+                validate(manifest, 1, allow_candidate=True)
+        del generation["load_mode"]
+        embedding = next(profile for profile in manifest["models"] if profile["kind"] == "embedding")
+        embedding["load_mode"] = "dio"
+        with self.assertRaisesRegex(ValueError, "load_mode"):
+            validate(manifest, 1, allow_candidate=True)
+
     def test_minimax_rejects_sub_q3_tensor_in_a_later_shard(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

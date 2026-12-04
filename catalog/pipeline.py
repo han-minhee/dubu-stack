@@ -145,7 +145,8 @@ def tier_settings(nodes, generation_only, node_gib_list=None):
 
 def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation_only, lazy,
             recipe_name=None, target_gib=None, conversion_lock=None, node_gib_list=None,
-            native_dry_run=False, rules=None, allow_requantize=False, pure=False, placement=None, request_timeout_seconds=None):
+            native_dry_run=False, rules=None, allow_requantize=False, pure=False, placement=None,
+            request_timeout_seconds=None, load_mode=None):
     require(MODEL_ID.fullmatch(f"{model_id}-2node"), "invalid model ID")
     require(not native_dry_run or recipe_name is not None, "native dry-run sizing requires a fixed recipe")
     require(node_gib_list is None or len(nodes) == 1, "a measured GTT list requires a single node tier")
@@ -186,6 +187,9 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
         profile["placement"] = placement
     if request_timeout_seconds is not None:
         profile["request_timeout_seconds"] = require_request_timeout(request_timeout_seconds)
+    if load_mode is not None:
+        require(load_mode in ("none", "dio"), "load_mode must be none or dio on a generation profile")
+        profile["load_mode"] = load_mode
     estimates = []
     if native_dry_run:
         require(allow_requantize or not output["requires_requantize"],
@@ -207,7 +211,7 @@ def prepare(first, model_id, *, nodes, context, slots, cache, layout, generation
             variant["target_artifact_bytes"] = target_bytes
             selection = {"recipe": "solver"} if target_bytes <= limit else None
         variants.append({**variant, "estimate": selection, "status": "planned" if selection else "infeasible"})
-    settings = ("context", "slots", "cache", "kv_bytes", "placement", "request_timeout_seconds")
+    settings = ("context", "slots", "cache", "kv_bytes", "placement", "request_timeout_seconds", "load_mode")
     return {**output, "status": "planned", "variants": variants,
             **{key: profile[key] for key in settings if key in profile}}, fields, profile
 
@@ -305,6 +309,7 @@ def main():
     parser.add_argument("--slots", type=int, default=4)
     parser.add_argument("--cache", choices=KV_CACHE_TYPES, default="q8_0")
     parser.add_argument("--placement", choices=("head", "pooled"), help="admit weights against the head or pool")
+    parser.add_argument("--load-mode", choices=("none", "dio"), help="model loading mode for a generation candidate")
     parser.add_argument("--request-timeout-seconds", type=int, help="measured generation response idle budget")
     parser.add_argument("--kv-layout", type=Path, help="backend-verified KV layout or profile at the requested settings")
     parser.add_argument("--corpus", type=Path)
@@ -346,7 +351,7 @@ def main():
                                    conversion_lock=lock, node_gib_list=node_gib_list,
                                    native_dry_run=args.native_dry_run, rules=rules,
                                    allow_requantize=args.allow_requantize, pure=args.pure, placement=args.placement,
-                                   request_timeout_seconds=args.request_timeout_seconds)
+                                   request_timeout_seconds=args.request_timeout_seconds, load_mode=args.load_mode)
         if args.pure:
             plan["pure"] = True
         if rules_sha256 is not None:
