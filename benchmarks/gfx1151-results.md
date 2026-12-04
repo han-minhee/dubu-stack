@@ -1,5 +1,815 @@
 # Strix Halo ablation results
 
+## December 2 authenticated 32K screen
+
+Each request used a 32,768-token slot, a 32,512-token uncached prompt, and
+64 generated tokens. The same server binary ran the local and TCP RPC cases.
+The three canaries cover arithmetic, JSON, and retrieval.
+
+| Model | Nodes | KV | Prefill tok/s | Decode tok/s | Canaries |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Gemma 4 31B Q4_K_M | 1 | Q8_0 | 195.09 | 7.50 | 2/3 |
+| Qwen3.8 27B Halo lean | 1 | Q8_0 | 288.49 | 11.48 | 3/3 |
+| Inkling 2 Mini Q5_K_M | 1 | Q8_0 | 435.99 | 26.82 | 0/3 |
+| Qwen3.8 Flash Next pooled Q4 | 2 | Q8_0 | 752.23 | 20.31 | 3/3 |
+| MiniMax M3.1 Flash Q3 | 2 | Q4_0 | 88.20 | 7.65 | 3/3 |
+| Hy4 Flash IQ3_XXS | 2 | Q8_0 | 319.50 | 9.21 | 3/3 |
+| ERNIE 5.5 Flash Preview MXFP4/BF16 | 2 | F16 | 264.01 | 7.44 | 0/3 |
+
+The Inkling rerun with reasoning disabled measured 445.16 prefill and 26.93
+decode tok/s. It missed all three canaries again and recorded 18 swap-ins.
+
+On the same Q5_K_M weights, the legacy 64-token requests with a zero
+reasoning budget reproduced the three misses. With `reasoning_effort=none`
+and a 256-token cap, the rendered prompts matched the publisher template
+and all three canaries passed after the 32K prefill. Requests used 33, 60,
+and 84 generated tokens. The raw publisher-formatted token prompts also
+passed all three and stopped at EOS. This run measured 435.35 prefill and
+26.72 decode tok/s and recorded 14 host swap-ins with zero swap-outs or
+OOM kills. [Pinned publisher template](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/chat_template.jinja)
+
+Host swap-ins occurred in every cell. At microbatch 256, the MiniMax head
+recorded 2,328 swap-ins and 5,812 swap-outs. Its worker recorded 1,626
+swap-ins and 3,125 swap-outs. The server reported 4.26 GiB and 7.81 GiB of
+actual compute buffers on the head and worker.
+
+Both two-node models also completed 32K with a read-only root and writable
+`/tmp` on both nodes. Flash Next measured 749.02 prefill and 20.33 decode
+tok/s with 3/3 canaries and 2,923 head swap-ins. MiniMax at microbatch 128
+measured 93.45 prefill and 7.55 decode tok/s with 3/3 canaries. Compute
+buffers fell to 2.15 GiB and 3.92 GiB. Head paging reached 58,048 swap-ins
+and 77,726 swap-outs during this run. Keep the two runs as serving diagnostics
+until matched quality and swap-free physical runs pass.
+
+### Full ERNIE on two nodes
+
+The 162.20 GB GGUF preserved 126 MXFP4 expert tensor groups across 43
+transformer layers. The first TCP run loaded in 109.16 s and reached its
+first token in 123.16 s. The head recorded 38 swap-ins and 1,771
+swap-outs. The worker recorded 43 swap-ins and zero swap-outs.
+Neither host recorded an OOM kill. During the prefill window, the head
+sent 6.86 GB over Ethernet and median GPU utilization was 92.5% on
+the head and 87.0% on the worker.
+
+An independent comparison with the pinned publisher Safetensors
+matched 1,134 packed MXFP4 blocks in the full GGUF. The audit sampled
+three experts and three block positions in each of the 126 routed tensor
+groups and compared the FP4 codes and scale byte. [Pinned publisher weights](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview/tree/ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe)
+
+In the full model's 64-token decode window, eight head samples covered
+7.02 seconds. Median head GPU utilization was 46%. The head transmitted
+19.0 MB and received 44.6 MB across that sampled interval. The weight
+inventory estimates 19.61 GB per token if each dense weight and routed
+expert selected for the token is read once. Dense and shared weights
+account for 16.80 GB. At the measured 242.63 GB/s streaming rate, that
+gives a weights-only estimate of 12.38 tok/s for sequential layer
+placement. The actual run decoded at 7.44 tok/s. The estimate excludes
+KV traffic, kernel dispatch, and RPC latency.
+
+The native quantizer dry run selected 379 BF16 dense projections for
+Q8_0 and reduced the estimated full payload from 162.19 to 156.24 GB.
+On the three-layer slice, the generated GGUF preserved the tensor shapes
+and planned types. Eleven tokenizer metadata fields and sampled bytes
+from all 77 unchanged tensors matched. A single Strix Halo with F16 KV
+and 30,720 tokens of existing context decoded at 67.47 tok/s across two
+64-token repetitions, compared with 55.28 tok/s for the BF16 slice.
+Full-model performance and quality remain pending.
+
+The same artifact with ERNIE's publisher chat format measured 264.37
+prefill and 7.41 decode tok/s. Arithmetic, JSON, retrieval, and a
+system/multiturn check passed before and after the 32K sample. Verbose
+placement showed 44/44 eligible layers offloaded and 291.75 MiB of
+F16 key buffers across both GPUs. The buffers were 264.00 MiB of MLA
+keys, 18.50 MiB of raw HCA keys, and 9.25 MiB of compressed HCA keys.
+[Publisher chat renderer](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview/blob/cf778e9c1cc74d4da3ac40c66c473082d3c3dd07/encoding_ernie.py)
+
+The built-in template and stop-token fix matched the publisher renders
+after normal BOS handling. All four checks passed before and after the
+32K request. With the host prompt cache and context checkpoints
+disabled, prefill was 263.03 tok/s and decode was 7.43 tok/s. Neither host
+recorded swap-outs during the observed window. The head and worker
+recorded 580 and 36 swap-ins, respectively.
+
+On the full GGUF with F16 KV and two-node TCP, the streaming evaluator
+scored 4.4826 on held-out English Wikipedia and 4.3898 on Korean
+Wikipedia. Each run scored two 32,768-token chunks of the pinned corpus.
+The head and worker recorded 2,590 and 23 swap-ins in English and 112
+and 47 in Korean. Both runs recorded zero swap-outs and OOM kills.
+
+The full GGUF passed 119 of 164 HumanEval tasks (72.6%) with one 32K slot,
+F16 KV, and two-node TCP. The native JSON and retrieval canaries both
+passed. During the coding run the worker recorded 1,271 swap-ins and 29
+swap-outs with zero OOM kills.
+These are absolute results for the converted weights.
+
+The full dense-Q8 assembly quantized 379 BF16 dense projections on CPU in
+144.78 s (`156,253,222,144` file bytes, `156,244,768,604` planned payload
+bytes vs `162,194,126,684` input payload bytes) and passed layout and
+metadata verification. In a two-node A/B comparison over RPC (F16 KV, `44/44` layers offloaded, `32,512`-token prompt,
+matching output hash), the dense-Q8 artifact loaded in 89.12 s vs
+94.13 s for the BF16 baseline, reached first token in 118.22 s
+(`275.02` tok/s) vs 124.87 s (`260.39` tok/s), and increased decode
+throughput from 7.44 to 10.50 tok/s (+41.0%), with `4/4` post-32K
+canaries passing on both arms and head vmstat deltas of `65/0/0` vs
+`175/0/0` swap-ins/swap-outs/OOM kills. In
+matched 32K F16 KV scoring after verifying unchanged sampled tensor
+hashes (`1,092` tensors, `2a524498557d67498352ff7e18e7d3ffd586dbfe273cfe00fcf80c3bedb54212`),
+dense-Q8 passed the relative quality gate (`passed: true`, zero new
+canary failures, worker restored) with full release gates still pending.
+
+| Metric (32K, F16 KV) | BF16 / MXFP4 baseline | Dense-Q8 candidate | Delta |
+| --- | ---: | ---: | ---: |
+| English Wikipedia (2 chunks) | 4.4826 | 4.4818 | −0.02% |
+| Korean Wikipedia (2 chunks) | 4.3898 | 4.3924 | +0.06% |
+| HumanEval (164 tasks) | 119 / 164 (72.6%) | 119 / 164 (72.6%) | 0.0 pp |
+
+### Direct I/O on the two-node head
+
+The same Flash Next weights, Q8_0 KV, and 32K prompt loaded in 48.04 s with
+`--load-mode dio`, down from 63.05 s. The run measured 745.50 prefill and
+20.22 decode tok/s with 3/3 canaries and the same sampled output hash.
+Head swap-ins fell from 2,923 to 15. The worker recorded 86 swap-ins,
+and neither host swapped out pages during this run.
+
+A follow-up build capped the direct-I/O staging window for large RPC tensors
+at 64 MiB plus alignment. Flash Next loaded in 47.05 s and measured 739.68
+prefill and 20.33 decode tok/s. The sampled output and three smoke canaries
+matched the earlier direct-I/O run. The head and worker recorded 48 and 62
+swap-ins respectively. Neither host recorded swap-outs or OOM kills.
+
+The bounded staging build also ran two fixed Flash Next layer splits with
+the same weights, prompt and 32K slot. Automatic placement gave the best
+prefill in this screen. All three placements matched the sampled output
+hash and passed all three smoke canaries.
+
+| Layer split | RPC weight buffer | Load, s | Prefill tok/s | Decode tok/s | Head / worker swap-ins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Automatic | 32.63 GiB | 47.05 | 739.68 | 20.33 | 48 / 62 |
+| 32:16 | 20.11 GiB | 36.03 | 554.70 | 20.27 | 45 / 37 |
+| 16:32 | 43.76 GiB | 56.05 | 636.01 | 20.30 | 135 / 21 |
+
+On the same pooled Flash Next GGUF, the original direct-I/O loader and
+bounded staging build produced identical held-out perplexity to four
+decimal places. Both processed two 32,768-token chunks in each language
+with identical input hashes and scoring options.
+
+| Corpus | Original loader | Bounded staging |
+| --- | ---: | ---: |
+| English Wikipedia | 5.2094 | 5.2094 |
+| Korean Wikipedia | 5.4860 | 5.4860 |
+
+This comparison covers the loader change on one weight artifact. The
+pooled Q4 candidate also passed 139 of 164 HumanEval tasks (84.8%) in a
+single 32K slot. During a six-minute coding sample, both container cgroups
+recorded zero swap-ins and swap-outs. The host counters rose by 48 and 12
+swap-ins on the head and worker respectively. The pinned weight control
+and swap-free timed measurements are still needed for qualification.
+
+The Flash Next Q4 candidate passed the JSON and retrieval canaries after
+an uncached 32,512-token prefill at 739.26 tok/s and 64 decode tokens at
+20.27 tok/s. Time to first token was 44.00 s. The canary receipt binds
+the prompts and request parameters for comparison with the pinned
+IQ4_NL control. The head and worker recorded 10 and 133 swap-ins,
+respectively, with zero swap-outs or OOM kills.
+
+The pinned IQ4_NL control and the Q4 candidate have matching tokenizer
+metadata and 48 trunk layers, with 1,056 tensors in the control and
+1,086 in the candidate, and identical first 65,536 token IDs on each
+frozen Wikipedia corpus. The verified IQ4_NL control (`102,048,909,152`
+bytes across two shards) loaded in 54.08 s on the 32K serving canary
+pass and measured 757.59 prefill and 19.96 decode tok/s (42.93 s time to
+first token, 9/249 head and 13,504/19,656 worker swap-ins/swap-outs,
+zero OOM kills), passing the retrieval canary and producing the same
+markdown-fenced JSON output as the candidate. Under identical 32K Q8_0
+scoring (`benchmarks/quality-gate.py --require-context 32768`), the
+pooled Q4 candidate passed the relative quality gate against the pinned
+IQ4_NL control (zero new canary failures; worker recorded 189 swap-ins,
+661 swap-outs, and zero OOM kills during the control PPL and coding
+phases). Full release gates (swap-free serving, SDK, physical transport,
+recovery, soak, and signed packaging) remain pending.
+
+| Metric (32K, Q8_0 KV) | Pinned IQ4_NL control | Pooled Q4 candidate | Delta |
+| --- | ---: | ---: | ---: |
+| English Wikipedia (2 chunks) | 5.2177 | 5.2094 | −0.16% |
+| Korean Wikipedia (2 chunks) | 5.4949 | 5.4860 | −0.16% |
+| HumanEval (164 tasks) | 133 / 164 (81.1%) | 139 / 164 (84.8%) | +3.66 pp |
+
+The Q4 candidate includes one embedded draft block. With a three-token
+draft enabled, the same 32K sample decoded at 37.62 tok/s. Prefill fell
+to 624.23 tok/s and time to first token rose from 44.00 to 52.09 s.
+The 64 generated tokens
+matched the baseline output hash, all 47 proposed draft tokens were
+accepted, and both canaries passed. The head and worker recorded 8 and
+266 swap-ins respectively, with zero swap-outs or OOM kills.
+
+The mixed-prompt follow-up kept the same Q4 weights, two-node TCP setup,
+and 32,768-token slot. Each request greedily generated 96 tokens. All
+four prompts reproduced every token across two draft-off runs. The
+three-token draft diverged on three of four prompts. The one-token draft
+diverged on all four. The default serving configuration keeps MTP off.
+
+| Request | Draft off tok/s | One-token draft tok/s | First difference | Three-token draft tok/s | First difference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prose | 23.89 | 29.36 | 9 | 30.43 | 49 |
+| Python | 23.90 | 32.15 | 41 | 40.81 | Exact |
+| Retrieval summary | 23.04 | 30.89 | 65 | 35.39 | 69 |
+| NDJSON | 24.02 | 33.05 | 44 | 42.30 | 44 |
+
+MiniMax Q3 at microbatch 256 loaded in 131.11 s with direct I/O, compared
+with 227.32 s in the earlier buffered run. It measured 87.38 prefill and
+7.57 decode tok/s with 3/3 canaries. The head recorded 4,027 swap-ins and
+11,669 swap-outs. The worker recorded 91 swap-ins and no swap-outs. Both
+direct I/O cases remain serving diagnostics.
+
+With the bounded staging build, MiniMax loaded in 131.11 s and measured
+87.36 prefill and 7.65 decode tok/s. The sampled output and all three
+canaries matched the initial direct-I/O run. The head recorded 317 swap-ins
+and one swap-out. The worker recorded 425 swap-ins and 1,613 swap-outs.
+Neither host recorded an OOM kill.
+
+Head Ethernet transmit counters increased by 104 GB through model load
+and 143 GB through the subsequent requests. Cumulative prefill fell from
+202 tok/s at 12,288 tokens to 92 tok/s at 30,720 tokens. Median head GPU busy
+fell from 66% in the early prefill window to 26% in the late window while
+the median GPU temperature fell from 72 to 59 °C. The load time and late
+prefill are separate targets.
+
+A separate 12,288-token MiniMax trace, including the smoke canaries,
+observed 99.52 GB of weight uploads in requests of at most 64 MiB. After
+the first graph, the worker received 25.39 GB through tensor writes. The
+attention mask and four similarly sized copies of a graph leaf accounted
+for 24.45 GB. These volumes use the sizes printed by the worker trace.
+
+Sharing immutable per-stream mask views across layers let the scheduler
+reuse each backend copy. The same build used `LLAMA_MINIMAX_COMPACT_MASKS=1`
+to transmit the position and attention masks as FP16 and add them to FP32
+scores. On the same 32,512-token prompt, prefill increased from 87.36 to
+165.28 tok/s and decode moved from 7.65 to 7.73 tok/s. Time to first token
+fell from 372.18 to 196.72 s. Post-load head Ethernet traffic fell from
+143.25 to 8.07 GB. The sampled output hash and all three canary hashes
+matched. These measurements combine both changes in one run.
+
+At shutdown the reported compute buffers were 527.53 MiB on the head and
+449.39 MiB on the worker, compared with 4,364.82 MiB and 7,999.93 MiB in
+the previous run. The head recorded 285 swap-ins and 2,757 swap-outs. The
+worker recorded 56 swap-ins and no swap-outs. Neither host recorded an OOM
+kill. Three mixed-precision ROCm operator checks and 72 native CTest cases
+passed. The held-out and swap-free runs remain pending.
+
+With shared views and compact masks disabled, the same prompt ran at 150.24
+prefill and 7.63 decode tok/s, with a 216.41 s time to first token. Post-load
+traffic was 6.93 GB, the sampled output hash matched, and all three smoke
+canaries passed. Head and worker swap-ins were 88 and 26. Neither host
+recorded swap-outs or OOM kills. This isolates the bulk of the traffic
+reduction to sharing mask views. Repeat the comparison to rank the two
+mask formats on prefill and paging.
+
+On the same Q3 weights and Q4_0 KV, the legacy and shared-mask builds
+both scored 657.3973 on two English 4K chunks. In the matched candidate
+run, the shared-mask build loaded in 130.16 s, measured 147.58 prefill
+(220.31 s TTFT) and 7.52 decode tok/s with JSON and retrieval canaries
+passing (`572/227/0` swap-ins/swap-outs/OOM kills), and scored 2,145.7282
+in English and 55,879.6036 in Korean on two 32K chunks per language before
+HumanEval hit a per-task timeout and exited 137 at task 123/164 (worker
+exited 0). The 4K result establishes parity at that context, while the
+32K scores show the seven-shard candidate remains collapsed ahead of the
+pinned weight control.
+
+The MiniMax cache comparison used the same Q3 weights, backend, corpus
+hashes, layer split, and batch settings. Each arm used the same type for
+both K and V.
+
+| KV type | Two 4K English chunks | First 32K English chunk |
+| --- | ---: | ---: |
+| Q4_0 | 657.3973 | 1,918.7377 |
+| Q8_0 | 364.7468 | 1,976.3072 |
+| F16 | 391.1739 | 1,881.5602 |
+
+Q8_0 had the lowest 4K score and raised perplexity by 3.0% on the
+matched first 32K chunk compared with Q4_0. During that 32K Q8_0 run,
+the head and worker recorded 63 and 21 swap-ins, respectively. The worker
+recorded 4,716 swap-outs. The sampled container cgroup swap peak was zero
+on both hosts. F16 lowered perplexity by 1.9% against Q4_0 on the same
+32K chunk. It recorded 118 and 7,928 swap-ins and 1,222 and 7,806
+swap-outs on the head and worker. The single English chunk is a cache
+diagnostic. Swap-free serving at F16 KV remains pending; bilingual quality
+against the pinned weight control under Q4_0 KV is recorded below.
+
+The streaming evaluator reproduced 1,881.5602 on the same English 32K
+chunk with F16 KV and identical scoring arguments. The measured pass
+took 331.70 s, compared with 327.12 s for the original evaluator. Peak
+sampled head cgroup memory fell from 16.72 GB to 3.67 GB. Both cgroups
+showed zero swap in the streaming samples. Host swap-ins fell from 118
+to 42 on the head and from 7,928 to 23 on the worker. Host swap-outs
+fell from 1,222 to 31 on the head and from 7,806 to zero on the worker.
+Both runs recorded zero OOM kills.
+
+The 175.45 GB MiniMax UD-IQ3_S control has indexer weights in all 60
+layers. Its GGUF omits the indexer mask. The original server and scorer
+stopped at 1,179 of 1,191 tensors during metadata load. Both passed the
+same metadata probe after the fallback detected the stored indexers.
+The control headers matched all 1,191 shared tensor shapes and all 12
+tokenizer fields. The candidate has 168 additional expert projection
+scales. The patched native scorer's loader produced identical first
+65,536 token IDs on each frozen Wikipedia corpus in a metadata-only
+probe. The 32K Q4_0 KV budget for this control is 1,415,577,600 bytes.
+
+The gfx1151 study build at `3f708eca3` folds a contiguous per-expert
+Q3_K weight scale into single-token matvec. On the Radeon 8060S,
+ROCProfiler counted two fewer scale launches across two operator cases.
+Both matvec variants used 48 vector registers per thread and no scratch.
+Four native operator checks passed with the switch on and off, including
+strided-scale and two-token cases that use the existing epilogue.
+
+| MiniMax projection shape | Separate scale (µs) | Fused scale (µs) | Latency change |
+| --- | ---: | ---: | ---: |
+| Gate/up, K=6144 and 3072 rows | 94.88 | 91.27 | −3.8% |
+| Down, K=3072 and 6144 rows | 96.42 | 92.39 | −4.2% |
+
+Each median uses three runs with warm weights and four selected experts.
+In the third pair, the fused variant was slightly slower for both shapes.
+The timing window recorded 50 host swap-ins and zero swap-outs or OOM kills.
+`GGML_HIP_HALO_Q3_K_EXPERT_SCALE=1` is opt-in pending a full-model comparison.
+
+A weight audit compared 27 groups of four expert rows across layers 3,
+29, and 59 with the pinned IQ3_S control. The median candidate-to-control
+norm ratio was 13,447 before applying the stored scales and 0.982 after
+applying both artifacts' scales. The scaled ratios ranged from 0.980 to
+0.999. Three sampled Q3_K projections gave bitwise-identical results on
+direct ROCm and loopback TCP RPC. Relative RMSE against the native CPU
+backend ranged from 0.58% to 1.38% in that operator check.
+
+In 28 sampled dense tensors, the first layer's Q3_K gate and up projections
+had 16.0% and 16.1% relative RMSE against Q6_K. Sampled attention, embedding,
+and output rows had at most 1.9% error. Sampled F32 indexer projections and
+norms matched exactly. The assembled trial replaces the six gate and up
+projections in the first three layers with Q6_K, adding 176,947,200 logical
+bytes to the last shard. The native metadata probe opened all seven shards
+and 60 layers and reproduced the first 65,536 original token IDs in each
+frozen corpus, and source sealing verified all six extracted byte ranges
+against the pinned IQ3_S second shard (`49,433,893,696` bytes). In the
+one-chunk English 32K F16 KV diagnostic on two nodes, the partial Q6_K
+trial scored `2,087.8856 ± 97.29193` in `325.72 s` (`168/245` head and
+`1,375/1,571` worker swap-ins/swap-outs, zero OOM kills; worker restored)
+vs `1,881.5602 ± 87.67476` for the original candidate (`+10.97%`, release
+gate `false`), confirming that upgrading only those six projections does
+not recover candidate perplexity.
+
+In the matched two-node 32K baseline run on the pinned
+5-shard `MiniMax-M3.1-Flash-UD-IQ3_S` control (`175,450,454,084` bytes,
+`1,191` tensors, SHA-verified in the model receipt;
+`Q4_0` KV, `30,31` layer split, compact masks and updated indexer), the pinned
+control closely matched the Q3_K_M candidate at 32K:
+- **32K Serve (`32,512` prompt tokens)**: loaded in `119.16 s` (vs `130.16 s`
+  for the candidate), reached first token in `217.31 s` (`149.62` prefill
+  tok/s vs `147.58`), decoded at `7.78` tok/s (vs `7.52`), passed `retrieval`
+  and failed `json` (Markdown code fence) canaries, and recorded `63/0/0` head
+  phase (`16/0/0` in `measure.json`) and `10/25/0` worker vmstat deltas.
+- **Bilingual 32K Q4_0 PPL (2 chunks per language)**: EN Wikipedia
+  `2,109.2844 ± 69.22208` (vs `2,145.7282 ± 71.86828` for the candidate,
+  `+1.73%`) and KO Wikipedia `49,096.3588 ± 1134.19351` (vs `55,879.6036 ±
+  1323.81739`, `+13.82%`), with `136/88/0` head and `51/7/0` worker vmstat
+  deltas (`zero` OOM kills). Both the pinned upstream `UD-IQ3_S` control and
+  the Q3_K_M candidate exhibit collapsed 32K Q4_0 perplexity on this stack.
+- **HumanEval (32K Q4_0 KV)**: reached `137` of `164` task generations before
+  hitting the `6,500 s` timeout (vs `123/164` for the candidate), with a
+  `411/1/0` worker vmstat delta.
+
+In a follow-up two-node diagnostic on the same pinned `UD-IQ3_S` control,
+`llama-perplexity` on one `4,096`-token English Wikipedia chunk
+scored `341.2481 ± 39.64562` on raw text (`Q4_0` KV, FA/MSA on), `384.6004 ±
+41.66262` with `]~b]` prepended, `340.1124 ± 36.75811` with `]~!b[]~b]`
+prepended, and `265.1607 ± 30.39497` with `--flash-attn off` and `F16` KV
+(dense attention fallback). On the same loaded `8,192`-context server (`115.18 s`
+load, `Q4_0` KV), `HumanEval/0` degenerated under raw `/completion` (`"""`),
+emitted closing minimax tool tokens after `]~b]`, began solving the function
+before looping after `]~!b[]~b]`, and produced a coherent `<mm:think>` trace and
+valid JSON canary output under `/v1/chat/completions`, showing that plain-text
+perplexity and raw `/completion` HumanEval elicit degenerate behavior from the
+chat-framed checkpoint. Using ROCm binaries from `01ecb6ee1`, `test-llama-archs -a '^minimax-m3$'` passed both `ROCm0`
+(`gfx1151` `NMSE vs. CPU 4.86e-07`, `Roundtrip OK`, `Mixed batch 0.00e+00`) and
+`CPU` (`0.00e+00`, `7.05e-13`; `2/2` passed). [Pinned control](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/tree/b17b7f5459c0b8f127ea12ee774409b282521d6a/UD-IQ3_S)
+
+### Hy4 Flash on two nodes
+
+The verified 87.80 GB IQ3_XXS GGUF loaded in 35.05 s with direct I/O.
+The run used Q8_0 KV and lazy loading for the 35.64 GB Engram table.
+Time to first token was 101.77 s after a 32,512-token uncached prompt.
+Arithmetic, JSON, and retrieval passed after the 64-token decode sample.
+The head recorded 8 swap-ins and 2 swap-outs. The worker recorded 67
+swap-ins and zero swap-outs. Neither host recorded an OOM kill.
+
+Approximate prefill and decode windows were aligned using the native log
+timestamp. Peak sampled GTT use was 27.26 GB on the head and 26.18 GB
+on the worker. Median GPU busy time was 93% and 81% during prefill and
+53% and 45% during decode, respectively. The worker received 5.16 GB
+across 101 prefill samples. Both container cgroups reported zero swap in
+the sampled readings.
+
+Counting dense weights and 16 of 512 experts per routed group gives
+an estimated 8.65 GB of weights per generated token. At the measured
+242.63 GB/s streaming bandwidth, sequential layer placement gives a
+weights-only estimate of 28.05 tok/s. The estimate excludes Engram
+lookups, KV, kernel dispatch, and RPC latency.
+
+The IQ3_XXS candidate scored 36.9607 ± 0.97687 on English Wikipedia and
+13.9655 ± 0.28275 on Korean Wikipedia. Each run scored two 32,768-token
+chunks with Q8_0 KV over TCP. The worker recorded 335 and 21 swap-ins
+respectively, zero swap-outs and OOM kills, and restored its previous
+service after each run. On the same two-node 32K Q8_0 setup, IQ3_XXS
+passed 40 of 164 HumanEval tasks (24.4%); the JSON canary passed and the
+retrieval canary appended a closing thinking tag (`correct=false`), while
+the worker recorded 5,159 swap-ins, 26 swap-outs, and zero OOM kills.
+
+In the matched two-node 32K comparison with Q8_0 KV,
+`Hy4-flash-IQ3_XXS` (`nace-iq3-xxs`) was compared directly
+against the pinned `Hy4-flash-Q4_K_M` baseline (`angelslim-q4-k-m`):
+- **32K Serve (`32,512` prompt tokens)**: `nace-iq3-xxs` loaded in `32.05 s`,
+  reached first token in `102.84 s` (`316.16` prefill tok/s), decoded at
+  `9.25` tok/s, and passed `3/3` canaries (`72/0/0` head and included in
+  `90/0/0` worker vmstat); `angelslim-q4-k-m` loaded in `57.10 s`, reached first
+  token in `105.34 s` (`308.65` prefill tok/s), decoded at `8.77` tok/s, and
+  passed `1/3` canaries (`arithmetic` and `json` failed; `18/0/0` head vmstat).
+- **Bilingual 32K PPL (2 chunks)**: EN Wikipedia `40.5574 ± 1.13576`
+  (baseline) vs `36.9607 ± 0.97687` (candidate, `-8.87%`, `passed: true`; head
+  `21/0/0` vs `46/0/0`, worker `123/0/0`); KO Wikipedia `12.4465 ± 0.25441`
+  (baseline) vs `13.9655 ± 0.28275` (candidate, `+12.20%`, `passed: false`; head
+  `13/0/0` vs `37/0/0`, worker `109/0/0`).
+- **HumanEval (164 tasks, 32K Q8_0 KV) and Gate Verdict**: `29/164` (`17.7%`,
+  `174/0/0` head vmstat) baseline vs `40/164` (`24.4%`, `-6.71 pp` loss /
+  `+6.71 pp` gain, `passed: true`, `573/0/0` head and `1,699/0/0` worker vmstat).
+  However, a new coding retrieval canary failure and the `+12.20%` Korean PPL
+  increase failed `quality-gate.py` overall (`quality-verdict.json`
+  `passed: false`, `quality-verdict.exit: 1`, zero OOM kills).
+
+In the follow-up two-node experiment
+(`LLAMA_HY4_POOL_CACHE` in `llama.cpp-uma` commit `01ecb6ee1`), persisting
+pooled Hy4 indexer keys inside the DSA KV cache passed single-node `ROCm0`
+(`gfx1151`) and CPU parity (`steps=23 max_abs_diff=0.000e+00`, `hy_v4_flash`
+`NMSE vs. CPU 5.92e-07`, `Mixed batch 0.00e+00`, `2/2` passed) and raised
+two-node 32K `Hy4-flash-IQ3_XXS.gguf` decode throughput by `+50.39%`. On the
+same verified weights and runtime (`32,512`-token prompt, `Q8_0` KV, worker
+restored), `LLAMA_HY4_POOL_CACHE=0` loaded in `31.05 s`, reached first token in
+`103.42 s` (`314.39` prefill tok/s), and decoded at `9.41` tok/s (`3/3` canaries
+passed, `6/0/0` head vmstat), while `LLAMA_HY4_POOL_CACHE=1` loaded in
+`30.04 s`, reached first token in `103.71 s` (`313.53` prefill tok/s, `-0.28%`),
+and decoded at `14.15` tok/s with identical 32K output SHA-256 and `3/3` canaries
+(`13/0/0` head and `81/0/0` worker vmstat delta, zero OOM kills).
+
+Repeating the same `LLAMA_HY4_POOL_CACHE` A/B on the pinned
+`Hy4-flash-Q4_K_M` weights (`angelslim-q4-k-m`, `32,512`-token prompt, `Q8_0` KV)
+yielded a `+50.49%` decode speedup: `LLAMA_HY4_POOL_CACHE=0` loaded in
+`62.07 s`, reached first token in `103.07 s` (`315.48` prefill tok/s), and
+decoded at `8.87` tok/s (`18/0/0` head vmstat), while `LLAMA_HY4_POOL_CACHE=1`
+loaded in `55.09 s`, reached first token in `103.44 s` (`314.33` prefill tok/s,
+`-0.36%`), and decoded at `13.34` tok/s with bit-identical 32K output SHA-256
+and canary hashes (`14/0/0` head and `15/0/0` combined worker vmstat delta,
+zero OOM kills).
+
+### Live single-cable USB4 32K measurements
+
+Using the unified `llama.cpp-uma` (`01ecb6ee1`) + `usb4-rdma` (`0bb20b0`,
+`libusb4_rpc.so` host-staging transport) runtime over the active single-cable
+USB4 link at 20.0 Gb/s,
+all four two-node 32K serving runs completed with zero OOM kills, zero swap-outs
+(`pswpout=0`), exact byte conservation between peer USB4 fabric counters:
+
+- **ERNIE 5.5 Flash Preview Dense-Q8** (`F16`
+  KV, `32,512` prompt tokens, `legA.head.exit=0`, `legA.worker.exit=0`): loaded
+  in `96.10 s`, reached first token in `124.34 s` (`261.49` prefill tok/s),
+  and decoded at `10.51` tok/s (`8/8` template-match cases matched, `8/8`
+  cold + after-32K chat canaries passed, `193/0/0` head vmstat delta). Peer
+  USB4 delta: `84,107,925,866` B TX (`78.33` GiB) / `99,002,296` B RX.
+- **Hy4 Flash `IQ3_XXS`** (`Q8_0` KV,
+  `LLAMA_HY4_POOL_CACHE=1`): loaded in `32.03 s`, reached first token in
+  `114.03 s` (`285.13` prefill tok/s), and decoded at `14.32` tok/s (`3/3`
+  canaries passed, `18/0/0` head vmstat delta). Peer USB4 delta:
+  `29,871,312,719` B TX (`27.82` GiB) / `208,396,256` B RX.
+- **Hy4 Flash `Q4_K_M`** (`Q8_0` KV,
+  `LLAMA_HY4_POOL_CACHE=1`): loaded in `59.06 s`, reached first token in
+  `113.16 s` (`287.34` prefill tok/s), and decoded at `13.38` tok/s (`1/3`
+  canaries passed, `retrieval: true`, `2/0/0` head vmstat delta). Peer USB4
+  delta: `51,138,958,135` B TX (`47.63` GiB) / `237,679,372` B RX. Combined Leg A
+  worker USB4 totals matched the exact sum (`165,118,196,720` B RX,
+  `545,077,924` B TX; `145/0/0` worker vmstat delta).
+- **Qwen3.8 Flash Next `IQ4_NL`** (`Q8_0` KV,
+  `legB.head.exit=0`, `legB.worker.exit=0`): loaded in `52.07 s`, reached first
+  token in `44.50 s` (`730.81` prefill tok/s), and decoded at `20.08` tok/s
+  (`retrieval` canary passed with `UMBRA-8247`, raw `json` canary returned
+  fenced markdown JSON, `5/0/0` head and `9/0/0` worker vmstat deltas). Peer
+  USB4 delta: `40,347,232,919` B TX (`37.58` GiB) / `793,626,428` B RX on
+  the head, conserved 1:1 on the worker.
+
+Over the same 20.0 Gb/s USB4 link, worker interruption recovery and MiniMax
+`Q3_K_M` 32K serving completed with model weights on local NVMe storage. An
+initial Flash Q4 load over SSHFS exceeded the 420 s deadline with direct I/O.
+
+- **Flash Next `IQ4_NL` USB4 worker recovery** (`32K Q8_0 KV`): pre-kill chat check returned `"46"`; killing ONLY the
+  scoped USB4 worker triggered `early EOF` in `4.44 s`
+  (`killed_after_content: true`, `normal_completion: false`), and post-recovery
+  restart passed `"42"` (`126/0/0` head vmstat delta, `73,252,947,804` B TX /
+  `252,469,320` B RX).
+- **MiniMax M3.1 Flash `Q3_K_M` candidate (`30,31` split, `Q4_0` KV,
+  `LLAMA_MINIMAX_COMPACT_MASKS=1`)** on local XFS NVMe (`32,512` prompt
+  tokens, `64` decode tokens): loaded in `137.17 s`, reached first token in
+  `205.32 s` (`158.35` prefill tok/s), decoded at `7.14` tok/s, passed `3/3`
+  chat-framed canaries (`arithmetic`, `json`, `retrieval`), recorded `48/0/0`
+  head vmstat delta (`13/90/0` combined Leg 1 worker vmstat delta),
+  and transmitted `103,514,923,385` B TX / `777,872,520` B RX (`176,767,871,189`
+  B combined RX / `1,030,341,840` B TX exact 1:1 conservation on the worker).
+- **ERNIE 5.5 Flash Preview Dense-Q8 USB4 worker recovery** (`32K F16 KV`):
+  pre-kill check returned `"46"`; stopping the USB4 worker
+  triggered `early EOF` in `0.090 s` (`killed_after_content: true`,
+  `normal_completion: false`), post-recovery restart passed `"42"`, head/worker
+  vmstat deltas were `37/0/0` and `6/0/0`, and peer USB4 traffic was
+  `148,701,297,955` B TX / `74,790,304` B RX conserved 1:1.
+
+### Linux source, appliance, and MiniMax chat HumanEval-16 diagnostic
+
+- **Linux source, appliance Rust, and emulated USB4 transport checks**: `python3 -m unittest discover -s tests`
+  passed (`Ran 292 tests in 14.701s`, `OK (skipped=14)`), both Docker Compose
+  and SELinux security-opt config validations exited `0`, and inside
+  `rust:1.100.0-bookworm` against exported `usb4-rdma` (`0bb20b0`),
+  `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
+  `cargo test --locked --manifest-path appliance/Cargo.toml` (`6` library, `1`
+  deploy, `3` catalog parity, and `2` gateway smoke passed with `1` ignored
+  `packaged_pingap_contract`), and all `4` cases of `tests/transport_smoke.cpp`
+  (`server/client`, `server/incompatible`, `rogue-server/client-reject`,
+  `server/client-reject`, `2,097,170` / `2,097,171` byte conservation) exited
+  `0`. (`shellcheck`, `actionlint`, `crane`, and full OCI candidate image builds
+  were outside this run.)
+- **Matched chat-framed MiniMax HumanEval-16 diagnostic**: on single-cable
+  USB4 (`8192` ctx, `Q4_0` KV, `LLAMA_MINIMAX_COMPACT_MASKS=1`, `-ts 30,31`,
+  model weights on local NVMe storage), evaluating `HumanEval/0` through
+  `HumanEval/15` via `/v1/chat/completions` (`temperature=0`, `seed=1`,
+  `reasoning_budget_tokens=0`) scored **`16/16` (`100.0%`)** on both
+  `Q3_K_M` candidate (`136.19 s` load, `1,338` tokens in `178.24 s`, `13/0/0`
+  head vmstat delta, `99,991,431,212` B TX / `1,114,828,328` B RX) and pinned
+  `UD-IQ3_S` baseline (`125.18 s` load, `1,742` tokens in `211.06 s`, `4/0/0`
+  head vmstat delta, `92,522,110,182` B TX / `1,458,959,592` B RX; combined
+  `192,513,541,394` B RX / `2,573,787,920` B TX conserved 1:1 with `6/0/0`
+  worker vmstat delta). This confirms that the earlier `r30`/`r50` coding
+  failures came from raw `/completion` prompts rather than `/v1/chat/completions`
+  quality, while full 164-task 32K release qualification remains separate.
+
+### Full 4-model USB4 recovery, MiniMax 32K chat HumanEval-164, and SDK checks
+
+- **Compact MiniMax FP16 sparse masks enabled by default (`395e4f2df` on
+  `llama.cpp-uma`)**: `LLAMA_MINIMAX_COMPACT_MASKS` now defaults on (disable
+  with `0`). Verified `minimax-m3` parity with both `compact=1` (`ROCm0` `NMSE`
+  `3.32e-07`, `Mixed batch` `0.00e+00`, `CPU` `0.00e+00` / `4.79e-13`; `2/2`
+  passed) and `compact=0` (`ROCm0` `NMSE` `4.04e-07`, `Mixed batch` `0.00e+00`,
+  `CPU` `0.00e+00` / `1.63e-12`; `2/2` passed), alongside CPU parity on a second host with the default setting
+  (`0.00e+00` / `2.79e-12`) and with compact masks disabled
+  (`0.00e+00` / `8.20e-13`), and
+  `ctest test-hy4-pool-cache` (`0.21 s`, passed).
+- **Single-cable USB4 worker-interruption recoveries
+  (`--reasoning-format none` for `check_worker_recovery.py`)**:
+  - **Hy4 Flash `Q4_K_M` (`angelslim-q4-k-m`, `LLAMA_HY4_POOL_CACHE=1`, `32K
+    Q8_0` KV)**: pre-check passed, `check_worker_recovery.py` detected `early
+    EOF` in `0.067 s`, post-recovery restart succeeded (`6/0/0` head vmstat
+    delta, `90,718,286,545` B TX / `9,451,088` B RX).
+  - **MiniMax M3.1 Flash `Q3_K_M` (`30,31` split, `Q4_0` KV, `32K`)**:
+    pre-check passed (`<mm:think></mm:think>46`), `check_worker_recovery.py`
+    detected `early EOF` in `5.11 s`, post-recovery restart succeeded
+    (`<mm:think></mm:think>42`), `9/0/0` head and `52/0/0` worker vmstat
+    deltas, and `199,067,967,452` B TX / `12,007,424` B RX conserved `1:1`.
+- **Matched chat-framed Hy4 HumanEval-16 diagnostic (`usb4-qual-r57`)**:
+  over live single-cable USB4 (`8192` ctx, `Q8_0` KV, `LLAMA_HY4_POOL_CACHE=1`,
+  `/v1/chat/completions`, `reasoning_budget_tokens=0`), `angelslim-q4-k-m`
+  (`Q4_K_M`) scored **`16/16` (`100.0%`)** (`59.08 s` load, `1,330` tokens in
+  `104.15 s`, `1/0/0` head vmstat, `45,849,610,064` B TX / `718,523,056` B RX)
+  vs. `nace-iq3-xxs` (`IQ3_XXS`) **`15/16` (`93.75%`)** (`34.05 s` load,
+  `1,888` tokens in `130.50 s`, `5/0/0` head and `0/0/0` worker vmstat,
+  `25,925,501,909` B TX / `999,219,092` B RX conserved `1:1`).
+- **Full 164-task 32K matched chat-framed MiniMax HumanEval**:
+  over live single-cable USB4 (`32768` ctx, `Q4_0` KV, `-ts 30,31`,
+  `LLAMA_MINIMAX_COMPACT_MASKS=1`, local XFS NVMe weights, `/v1/chat/completions`
+  `temperature=0`, `seed=1`, `max_tokens=512`, `reasoning_budget_tokens=0`,
+  sandboxed execution via `humaneval-execution.py`, worker restored):
+  - **`Q3_K_M` candidate**: **`148/164` (`90.24%`)**, `136.19 s` load,
+    `16,696` tokens in `2,168.14 s`, `31/0/0` head vmstat delta,
+    `105,393,723,632` B TX / `14,211,223,688` B RX.
+  - **Pinned `UD-IQ3_S` baseline**: **`149/164` (`90.85%`)**, `125.17 s` load,
+    `16,998` tokens in `2,114.43 s`, `56/0/0` head vmstat delta,
+    `97,834,536,783` B TX / `14,461,892,776` B RX (`delta: -0.61 pp`,
+    combined `203,228,260,415` B RX / `28,673,116,464` B TX conserved `1:1`
+    with `19/0/0` worker vmstat delta and zero swap-outs or OOM kills).
+- **Authenticated OpenAI and Anthropic SDK checks over single-cable USB4**:
+  using `openai` `3.62.2` and `anthropic` `2.16.0`, both **ERNIE 5.5 Flash Preview
+  Dense-Q8** (`ernie-5-5-flash-preview-2node`, `32K F16` KV, `0/0/0` head /
+  `2/0/0` worker vmstat, `74,440,301,933` B TX / `152,443,100` B RX conserved
+  `1:1`) and **Qwen3.8 Flash Next `IQ4_NL`** (`qwen3-8-flash-next`, `32K Q8_0`
+  KV, `9/0/0` head / `9/0/0` worker vmstat, `37,060,812,258` B TX /
+  `656,364,028` B RX conserved `1:1`) passed `401` unauthorized rejection,
+  `/v1/models`, `/v1/chat/completions` (non-stream + SSE), `/v1/completions`
+  (non-stream + SSE), `/v1/responses` (non-stream + SSE), and Anthropic
+  `/v1/messages` (non-stream + SSE).
+
+### Bonded USB4 recovery and 32K measurements
+
+Two USB4 links negotiated 40.0 Gb/s each for 80.0 Gb/s aggregate. Both hosts
+used the same runtime with `llama.cpp-uma` `395e4f2df` and `usb4-rdma`
+`0bb20b0`. The build enabled `LLAMA_HY4_POOL_CACHE` and
+`LLAMA_MINIMAX_COMPACT_MASKS` by default.
+
+- **Bonded USB4 `rpc-stream.py` (`0bb20b0`, 8 rounds, CRC32
+  verified)**: with default 1-window sends, `4,096` B after `1,000 ms` idle
+  measured **`176.89 µs`** p50 (`412.73 µs` p99) and `16,777,233` B bulk
+  measured **`12.26 Gbit/s`** (`10.94 ms` p50). Enabling `USB4_RPC_PIPELINE_SEND=1`
+  measured **`182.68 µs`** p50 idle and **`12.67 Gbit/s`** bulk (`10.59 ms`
+  p50, vs `7.12 Gbit/s` single-cable), with cumulative `302,063,922` B (`cable0`
+  `150,999,193` B + `cable1` `151,064,729` B) and `144` B checksum ACKs (`72` +
+  `72` B) conserved `1:1`.
+- **Two-node bonded USB4 32K matrix (`395e4f2df` + `0bb20b0`,
+  local NVMe weights, `0/0/0` swap-ins/swap-outs/OOM kills on
+  both hosts across all 10 phases)**:
+  - **Leg A (`286,462,533,265` B TX /
+    `1,417,508,580` B RX conserved `1:1` across `cable0` `143.02 GB` /
+    `714.88 MB` and `cable1` `143.44 GB` / `702.63 MB`)**:
+    - **ERNIE 5.5 Flash Preview Dense-Q8 (`32K F16` KV)**: `63.07 s` load
+      (vs `96.10 s` single cable), `106.23 s` TTFT (`306.06` prefill vs
+      `261.49`), `10.28` decode tok/s, `8/8` template & `8/8` chat canaries; SDK
+      `6/6` routes; 20-request bonded soak **`20/20` passed (`16.144 s`, p50
+      `0.805 s`)**; `check_worker_recovery.py` **`0.117 s`**.
+    - **Hy4 Flash `angelslim-q4-k-m` (`32K Q8_0` KV, default pool cache)**:
+      `40.05 s` load (vs `59.06 s`), `100.20 s` TTFT (`324.48` prefill vs
+      `287.34`), `7.71` decode tok/s under sustained back-to-back thermal
+      pacing, `1/3` raw canaries (`retrieval: true`); SDK `6/6` routes
+      (`--reasoning-format none`); recovery **`0.075 s`**.
+    - **Hy4 Flash `nace-iq3-xxs` (`32K Q8_0` KV, default pool cache)**:
+      `23.03 s` load (vs `32.03 s`), `99.13 s` TTFT (`328.00` prefill vs
+      `285.13`), `8.80` decode tok/s, **`3/3` canaries**.
+  - **Leg B (`312,442,092,800` B TX /
+    `5,810,761,472` B RX conserved `1:1` across `cable0` `155.61 GB` /
+    `2.91 GB` and `cable1` `156.83 GB` / `2.90 GB`)**:
+    - **Qwen3.8 Flash Next `IQ4_NL` (`32K Q8_0` KV)**: `36.05 s` load (vs
+      `52.07 s` single cable), `37.31 s` TTFT (`871.68` prefill vs `730.81`),
+      `20.56` decode tok/s, **`3/3` canaries**; SDK `6/6` routes; 20-request
+      bonded soak **`20/20` passed (`8.666 s`, p50 `0.440 s`)**; recovery
+      **`14.94 s`**.
+    - **Qwen3.8 Flash Next 9-shard (`configs/2-node.json`, `32K Q8_0` KV)**:
+      `28.04 s` load, `39.01 s` TTFT (`833.59` prefill), `21.31` decode tok/s,
+      `2/3` raw canaries (`arithmetic: true`, `retrieval: true`).
+    - **MiniMax M3.1 Flash `Q3_K_M` (`32K Q4_0` KV, `-ts 30,31`, default compact
+      FP16 masks)**: `92.13 s` load (vs `137.17 s` single cable), `205.99 s` TTFT
+      (`157.84` prefill), `6.95` decode tok/s, **`3/3` canaries**; SDK `6/6`
+      routes (`--reasoning-format none`); recovery **`5.25 s`**.
+- **Full 164-task 32K matched chat-framed Hy4 HumanEval**: over bonded USB4
+  (`32768` ctx, `Q8_0` KV, `humaneval-execution.py`, `0/0/0` vmstat deltas on
+  both hosts across both arms):
+  - **`angelslim-q4-k-m` (`Q4_K_M`)**: **`153/164` (`93.29%`)**, `40.06 s` load,
+    `13,417` tokens in `1,048.87 s`, `51,164,941,581` B TX / `7,403,425,280` B
+    RX conserved `1:1`.
+  - **`nace-iq3-xxs` (`IQ3_XXS`)**: **`151/164` (`92.07%`)**, `23.03 s` load,
+    `20,290` tokens in `1,366.08 s` (delta `+1.22 pp`, `153` vs `151`).
+- **One-node 32K and authenticated SDK checks (`395e4f2df`,
+  `32K Q8_0` KV, `0/0/0` vmstat deltas)**:
+  - **Gemma 4 31B (`Q4_K_M`)**: `6 s` load, `154.42 s` TTFT (`210.55` prefill,
+    `7.12` decode tok/s), **`3/3` canaries**, **`6/6` SDK routes**.
+  - **Qwen3.8 27B (`lean`)**: `5 s` load, `104.67 s` TTFT (`310.62` prefill,
+    `8.00` decode tok/s), **`3/3` canaries**, **`6/6` SDK routes**.
+  - **Inkling 2 Mini (`Q5_K_M`)**: `6 s` load, `68.48 s` TTFT (`474.75`
+    prefill, `20.06` decode tok/s); reproduced `0/3` canaries and
+    `/v1/chat/completions` `<|content_thinking|><|end_message|>` loop under
+    `reasoning_budget_tokens=0` (with `5/6` SDK routes passing: `401`, `/v1/models`,
+    `/v1/completions`, `/v1/responses`, `/v1/messages`), consistent with the
+    December 2 `reasoning_effort=none` behavior note above.
+
+### Two-node decode bandwidth at 32K
+
+The GGUF inventories count one read of the dense and shared weights and
+the selected routed experts per token. The Flash Next draft block is
+disabled. The estimate counts one input embedding row where a separate
+output tensor exists and excludes the lazy Engram tables. It assumes
+serial layer placement and uses the slower measured streaming rate of
+242.63 GB/s. KV, activation traffic, kernel launches, and RPC are outside
+this estimate. The observed column uses the native 32,512-prompt-token,
+64-output-token TCP runs above.
+
+| Model | Active weight GB per token | Weights-only tok/s | Observed tok/s | Observed share |
+| --- | ---: | ---: | ---: | ---: |
+| Flash Next pooled Q4, draft off | 5.78 | 41.95 | 20.27 | 48% |
+| MiniMax Q3, shared mask views | 16.68 | 14.55 | 7.63 | 52% |
+| Hy4 IQ3_XXS | 8.65 | 28.05 | 9.21 | 33% |
+| ERNIE MXFP4/BF16, built-in chat | 19.61 | 12.38 | 7.43 | 60% |
+
+Hy4 has the largest gap to its weights-only estimate, about 73 ms per
+token. In an approximately six-second decode sample, head GPU busy was
+53% median, receive averaged 15.6 MB/s and transmit averaged 10.5 MB/s.
+The head cgroup recorded zero major faults in that interval. MiniMax
+with shared views averaged 86.2 MB/s head transmit and 16.1 MB/s receive,
+with 43.5% median GPU busy. These interface averages leave room on the
+10 Gbit/s link. The samples cannot resolve per-call RPC stalls or the
+cost of Hy4's Engram lookup.
+
+The MiniMax leading-Q6 trial adds 176.95 MB of active weights, or 0.73 ms
+per token at the streaming rate. The full ERNIE dense-Q8 plan cuts 5.95 GB
+from the active estimate and raises the weights-only rate to 17.77 tok/s.
+If the rest of the measured latency holds steady, that saves about 24.5 ms
+per token and yields 9.08 tok/s. All three changes have now been measured on
+two nodes. ERNIE dense-Q8 achieved `10.50` vs `7.44` baseline decode tok/s
+(`+41.0%`). The MiniMax one-chunk English F16 diagnostic showed `+10.97%` PPL.
+The Hy4 pool cache achieved `14.15` decode tok/s on `Hy4-flash-IQ3_XXS.gguf` (`50%`
+of the `28.05` tok/s weights-only rate).
+
+### Worker startup
+
+The failing worker launch had a read-only root without a writable `/tmp`.
+Using the same ROCm libraries, a test allocated 33,414 and 94,000 MiB buffers
+and attempted a padding write and segmented upload. Both padding writes
+failed without a writable `/tmp`, including with unlimited memlock. Both
+sizes passed with the Compose-style `/tmp` tmpfs while the root stayed
+read-only. The subsequent TCP runs loaded both complete GGUFs.
+
+## December 2 physical screen
+
+The two Ryzen AI Max+ 395 nodes sustained 242.63 and 243.26 GB/s on the
+1 GiB streaming read, or 94.8% and 95.0% of the nominal 256 GB/s link.
+Register-resident FP16 WMMA reached 51.38 and 52.24 TFLOP/s, or 85.6%
+and 87.1% of the published 60 TFLOP/s peak. These ceilings apply to the
+corresponding microbenchmarks. [AMD Ryzen AI Max+ 395 specifications](https://www.amd.com/en/products/processors/desktops/ryzen/ryzen-ai-halo/ryzen-ai-max-plus-395.html) · [RDNA3 and RDNA3.5 WMMA reference](https://rocm-handbook.amd.com/projects/amd-rocm-optimization-guide/en/develop/compiler-builtins/rdna/rdna3-dense-wmma-builtins.html).
+
+| Model and weights | Prefill at 512 tok/s | Decode at 64 tok/s |
+| --- | ---: | ---: |
+| Gemma 4 31B Q4_K_M | 294.06 | 11.26 |
+| Qwen3.8 27B Halo lean | 365.52 | 13.37 |
+| Inkling 2 Mini Halo Q5_K_M | 582.94 | 31.69 |
+| Qwen3.8 Flash Next Halo mixed | 570.76 | 26.75 |
+
+These are native ROCm smoke measurements with three repetitions and Q8_0
+KV. The first three rows used the staged benchmark binaries. The Flash Next
+row used the ERNIE-capable study build. Host swap-ins occurred during the
+screen. Use clean paired serving runs for tier qualification.
+
+| F16 lightning indexer, 64 heads, one token | Stock | Fused heads | Lower kernel time |
+| --- | ---: | ---: | ---: |
+| 4,096 keys | 13.62 µs | 10.24 µs | 24.8% |
+| 65,536 keys | 148.14 µs | 127.88 µs | 13.7% |
+
+Mean timings come from two interleaved runs per arm. The gfx1151 variant
+reduces the weighted head scores in Wave32 registers, removing the shared
+score tile and one barrier per head chunk. It passed CPU comparisons on an
+8,193-key tail and a four-token 32,768-key case. Use
+`GGML_HIP_HALO_LID_FUSED_HEADS=1` to opt into this dispatch during qualification.
+
+GSQ refined one real Q3_K tensor in the Halo lean Qwen artifact. It
+reduced the activation-weighted reconstruction score from 11.37057 to
+11.37029. Both GGUFs were 16,462,467,456 bytes. The matched HIP smoke
+measured 362.18 and 356.57 prefill tok/s, then 13.37 and 13.36 decode
+tok/s for the seed and GSQ builds respectively. Two 512-token perplexity
+windows measured mean KLD 0.000636 relative to the seed and 96.67% top
+token agreement. The host recorded swap-ins during the timed screen.
+
+ROCprofiler's Qwen 27B decode trace recorded 1,245.83 ms of summed GPU
+kernel time. Quantized matvec accounted for 1,169.83 ms (93.9%), gated
+DeltaNet for 20.94 ms (1.7%), and activation quantization for 11.32 ms
+(0.9%). The layer weights and output projection in the lean GGUF total
+15.74 GB. Reading them once per token gives a weight-streaming estimate
+of 16.27 tok/s at nominal bandwidth and 15.42 tok/s at measured bandwidth,
+before KV and activation traffic. The measured 13.37 tok/s is 86.7% of
+the latter estimate. Decode tuning should concentrate on reducing
+quantized matvec traffic across the full token step.
+
+A three-layer ERNIE 5.5 Flash Preview slice using real publisher weights
+and 16 routed experts loaded and ran on ROCm after the converter preserved
+MXFP4 and the empty indexer cache skipped rotation. With F16 KV, it processed
+512-token prefill at 3,009.43 tok/s and a 32-token decode at 60.35 tok/s.
+The slice covers compressed and indexed attention. The full 43-layer model
+requires its own throughput and quality run.
+
+On the same slice, RCO compared native logits from two single-projection
+Q3_K to Q4_K upgrades. It assigned Q4_K to `blk.0.ffn_up.weight` and kept
+`blk.0.ffn_gate.weight` at Q3_K. The assignment used the full 1,513,775,772-byte
+tensor payload budget. The optimizer used logit deltas from eight calibration
+rows. Measure held-out whole-model quality before selecting this recipe.
+
+The 189.9 GB MiniMax M3.1 Flash Q3 study artifact failed both early two-node TCP
+RPC loading attempts. The second used a 30:31 layer split and non-mmap
+loading. The worker rejected a host-to-device upload with a ROCm invalid
+argument error. Paging counters increased on both hosts during that attempt.
+The head exited before producing benchmark results.
+
+The 103.38 GB Flash Next pooled Q4 artifact reached 678.05 prefill and
+21.64 decode tok/s at depth zero in the December 1 TCP archive. With the
+new native build the worker ran out of ROCm memory during tensor padding
+initialization both with its default SDMA setting and with SDMA disabled
+in both containers. The archived binaries reproduced the allocation failure
+in the read-only worker setup. The authenticated screen above used a worker
+with writable scratch.
+
+The locked Hy4 Flash IQ3_XXS transfer resumed from the archived partial file.
+The outstanding ranges repeatedly timed out. The complete control and the
+higher-precision comparison still need verification before a matched run.
+
+The single-cable USB4 RPC screen verified the data in every 16 MiB + 17-byte
+transfer. The optional send pipeline changed application throughput from
+7.08 to 7.12 Gbit/s, about one-third of the repository's measured 2.68 GB/s
+raw-device rate per cable. The secondary link timed out during kernel DMA
+activation, including with fresh paired endpoints. A scoped controller reset
+preserved the primary link. The secondary peer still needs to enumerate
+before another bonded CRC and throughput run.
+
 ## Roofline and profiling rerun
 
 The Radeon 8060S reached 242.60 GB/s on the 512 MiB streaming workload,
