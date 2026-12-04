@@ -68,10 +68,18 @@ def checkpoint_files(model):
 
 
 def publish_verified(staged, target, item):
+    verified = verify_file(staged, item, None)
     try:
         os.link(staged, target)
     except FileExistsError:
-        verify_file(target, item, None)
+        verified = verify_file(target, item, None)
+    error = f"published file changed: {item['path']}"
+    require(stat_identity(target.stat())[:-1] == verified["stat"][:-1], error)
+    staged.unlink()
+    # Linking and dropping the staging name can update ctime.
+    identity = stat_identity(target.stat())
+    require(identity[:-1] == verified["stat"][:-1], error)
+    return {"sha256": verified["sha256"], "stat": identity}
 
 
 def copy_verified(partial, target, item):
@@ -84,12 +92,12 @@ def copy_verified(partial, target, item):
                 shutil.copyfileobj(source, stream, length=8 * 1024 * 1024)
             stream.flush()
             os.fsync(stream.fileno())
-        verify_file(temporary, item, None)
-        publish_verified(temporary, target, item)
+        verified = publish_verified(temporary, target, item)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     partial.unlink()
+    return verified
 
 
 def download_aria2(model, item, root, rate_limit, scratch=None):
@@ -114,15 +122,11 @@ def download_aria2(model, item, root, rate_limit, scratch=None):
                    f"--dir={partial.parent}", f"--out={partial.name}", f"--max-download-limit={rate_limit}", url]
         # Keep worker progress out of stdout so the caller can redirect the final receipt there.
         subprocess.run(command, check=True, stdout=sys.stderr)
-    verify_file(partial, item, None)
     target = root / item["path"]
     target.parent.mkdir(parents=True, exist_ok=True)
     if partial.parent.stat().st_dev == target.parent.stat().st_dev:
-        publish_verified(partial, target, item)
-        partial.unlink()
-    else:
-        copy_verified(partial, target, item)
-    return {"sha256": item["sha256"], "stat": stat_identity(target.stat())}
+        return publish_verified(partial, target, item)
+    return copy_verified(partial, target, item)
 
 
 def publisher_source(key, lock):

@@ -36,7 +36,7 @@ PHASES = {"screen": {"prompts": [512, 2048, 8192, 30720], "repeats": 3},
 CONFIRM_BLOCKS = range(1, 11)
 SETTINGS = {"context": CONTEXT, "slots": 1, "batch": 2048, "microbatch": 256,
             "tensor_split": "31,30", "decode_tokens": 64}
-KV_BYTES = {"q4_0": 1401421824, "q8_0": 2647130112}
+KV_BYTES = {"q4_0": 1415577600, "q8_0": 2673868800}
 FILL = "The research team recorded each garden plot and checked its plant count. "
 CANARY_PROMPTS = {
     "arithmetic": ("Calculate 17 + 29. Reply with just the integer.", "46"),

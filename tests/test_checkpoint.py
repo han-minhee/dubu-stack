@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -123,6 +124,35 @@ class CheckpointTest(unittest.TestCase):
                         self.assertEqual(partial.read_bytes(), raw)
                 self.assertEqual(checkpoint.stat_identity(target.stat()), installed["identity"])
                 self.assertEqual(target.read_bytes(), published)
+
+    def test_reference_fetch_reuses_the_checksum_of_a_single_download(self):
+        from uma_llm.quantsearch import promote
+
+        raw = b"verified weights"
+        file = {"path": "part-01.gguf", "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        ref = {"id": "direct", "repo": "publisher/checkpoint", "revision": "a" * 40, "files": [file]}
+
+        def complete_transfer(command, **_kwargs):
+            partial = Path(next(arg.removeprefix("--dir=") for arg in command if arg.startswith("--dir=")))
+            (partial / file["path"]).write_bytes(raw)
+
+        runtime = promote.checkpoint
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(spec="example", output=root, only=None, aria2=True, rate_limit="1M", scratch=None)
+            with patch.object(promote.specs, "load", return_value={"references": [ref]}), \
+                    patch.object(runtime.subprocess, "run", side_effect=complete_transfer) as fetch, \
+                    patch.object(runtime.hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+                result = promote.fetch_refs(args)
+                self.assertEqual(digest.call_count, 1)
+                fetch.assert_called_once()
+                digest.reset_mock()
+                self.assertEqual(promote.fetch_refs(args), result)
+                self.assertEqual(digest.call_count, 1)
+                path = Path(result["references"]["direct"])
+                path.write_bytes(b"changed weights!")
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    promote.fetch_refs(args)
 
 
 if __name__ == "__main__":
