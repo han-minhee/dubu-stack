@@ -198,9 +198,11 @@ def verified_report(args):
 def release_commands(parser):
     group = parser.add_subparsers(required=True)
     matrix = command(group, "matrix", "List every required release evidence cell.",
-                     lambda args: qualification.cells(args.hy4_tier))
+                     lambda args: qualification.cells(args.hy4_tier, ernie_two_node=args.ernie_two_node))
     matrix.add_argument("--hy4-tier", type=int, choices=qualification.HY4_TIERS, action="append", default=[],
                         help="include Strix Halo evidence for an advertised HY4 Flash tier")
+    matrix.add_argument("--ernie-two-node", action="store_true",
+                        help="include Strix Halo evidence for two-node ERNIE 5.5 Flash Preview")
     verify = command(group, "verify", "Check a complete physical release descriptor and both OCI archives.", verified_report)
     verify.add_argument("descriptor", type=Path)
     archive_args(verify)

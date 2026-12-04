@@ -8,11 +8,17 @@ import re
 import shlex
 
 
-def perplexity(directory, language):
+def perplexity(directory, language, *, required_context=None):
     matches = []
     for path in directory.glob('*' + language + '*'):
         if path.is_file():
-            matches.extend(re.findall(r'Final estimate: PPL = (\S+)', path.read_text(errors='replace')))
+            log = path.read_text(errors='replace')
+            estimates = re.findall(r'Final estimate: PPL = (\S+)', log)
+            if estimates and required_context is not None:
+                contexts = re.findall(r'perplexity: calculating perplexity over [1-9]\d* chunks, n_ctx=(\d+)\b', log)
+                if contexts != [str(required_context)]:
+                    raise ValueError(f'Expected one {language} perplexity run at context {required_context} in {path}')
+            matches.extend(estimates)
     if len(matches) != 1:
         raise ValueError(f'Expected one final {language} perplexity in {directory}, found {len(matches)}')
     value = float(matches[0])
@@ -21,11 +27,15 @@ def perplexity(directory, language):
     return value
 
 
-def ppl_provenance(directory, language, allow_kv_change=False):
+def ppl_provenance(directory, language, allow_kv_change=False, *, required_context=None):
     command = shlex.split((directory / (language + '.command')).read_text())
     model_index = command.index('-m')
     # Candidate backends/models may differ; every scoring option must match.
     options = command[1:model_index] + command[model_index + 2:]
+    if required_context is not None:
+        contexts = [value for flag, value in zip(options, options[1:]) if flag in ('-c', '--ctx-size')]
+        if contexts != [str(required_context)]:
+            raise ValueError(f'Expected one {language} context argument set to {required_context} in {directory}')
     if allow_kv_change:
         for flag in ('--cache-type-k', '--cache-type-v'):
             index = options.index(flag)
@@ -44,6 +54,8 @@ def ppl_provenance(directory, language, allow_kv_change=False):
 
 def coding(path):
     data = json.loads(path.read_text())
+    if data.get('source') == 'canonical-fixture':
+        raise ValueError('HumanEval qualification requires model completions')
     if any(type(row.get('passed')) is not bool for row in data['rows']):
         raise ValueError('HumanEval scores must be booleans')
     tasks = {row['task_id']: row['passed'] for row in data['rows']}
@@ -84,13 +96,18 @@ def main():
     parser.add_argument('--baseline', type=Path, required=True, help='Directory containing ppl/, humaneval.json, canaries.json')
     parser.add_argument('--candidate', type=Path, required=True)
     parser.add_argument('--allow-kv-change', action='store_true', help='Declare KV precision as an experimental factor; retain all scoring and corpus checks')
+    parser.add_argument('--require-context', type=int, help='Require both native logs to score at this context size')
     args = parser.parse_args()
+    if args.require_context is not None and args.require_context <= 0:
+        parser.error('--require-context must be positive')
     result = {}
     for language in ('en', 'ko'):
-        metadata = [ppl_provenance(root / 'ppl', language, args.allow_kv_change) for root in (args.baseline, args.candidate)]
+        metadata = [ppl_provenance(root / 'ppl', language, args.allow_kv_change, required_context=args.require_context)
+                    for root in (args.baseline, args.candidate)]
         if metadata[0] != metadata[1]:
             raise ValueError('Perplexity corpus or scoring options differ')
-        a, b = [perplexity(root / 'ppl', language) for root in (args.baseline, args.candidate)]
+        a, b = [perplexity(root / 'ppl', language, required_context=args.require_context)
+                for root in (args.baseline, args.candidate)]
         result['ppl_' + language] = {'baseline': a, 'candidate': b, 'relative_increase': b / a - 1,
                                    'passed': b / a <= 1.01, 'kv_change_declared': args.allow_kv_change}
     (a, am), (b, bm) = [coding(root / 'humaneval.json') for root in (args.baseline, args.candidate)]

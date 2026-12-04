@@ -26,6 +26,7 @@ else:
 MODELS = ("gemma-4-31b", "inkling-2-mini", "qwen3-8-27b", "qwen3-8-flash-next", "minimax-m3-1-flash")
 HY4 = "hy4-flash"
 HY4_TIERS = (1, 2)
+ERNIE = "ernie-5-5-flash-preview"
 FAMILIES = ("gorgon", "strix")
 COUNTS = {1: ("single",), 2: ("tcp", "direct_one", "bond"), 4: ("tcp", "direct_one")}
 TIERS = (1, 2, 4)
@@ -34,7 +35,7 @@ EMBEDDINGS = [DEFAULT, "qwen3-embedding-4b", "qwen3-embedding-8b"]
 CASES = ("prose", "code", "structured", "korean", "context")
 
 
-def cells(hy4_tiers=()):
+def cells(hy4_tiers=(), *, ernie_two_node=False):
     require(set(hy4_tiers) <= set(HY4_TIERS), "HY4 Flash supports Strix Halo tiers 1 and 2")
     result = {}
     for model in MODELS:
@@ -44,10 +45,13 @@ def cells(hy4_tiers=()):
                     for transport in transports:
                         cell_id = "/".join((model, "-".join((head, *workers)), transport))
                         result[cell_id] = {"model": model, "hosts": [head, *workers], "transport": transport}
-    for nodes in sorted(set(hy4_tiers)):
+    optional = [(HY4, nodes) for nodes in sorted(set(hy4_tiers))]
+    if ernie_two_node:
+        optional.append((ERNIE, 2))
+    for model, nodes in optional:
         hosts = ["strix"] * nodes
         for transport in COUNTS[nodes]:
-            result[f"{HY4}/{'-'.join(hosts)}/{transport}"] = {"model": HY4, "hosts": hosts, "transport": transport}
+            result[f"{model}/{'-'.join(hosts)}/{transport}"] = {"model": model, "hosts": hosts, "transport": transport}
     return result
 
 
@@ -213,20 +217,29 @@ def qualify(descriptor, archives):
     require(data["schema"] == 1 and set(pins) == {"source_commit", "catalog_revision", "image_digest"} and
             COMMIT.fullmatch(pins["source_commit"]) and COMMIT.fullmatch(pins["catalog_revision"]) and
             SHA.fullmatch(pins["image_digest"]), "invalid release descriptor identities")
-    require(set(cells()) <= set(data["rows"]) <= set(cells(HY4_TIERS)),
+    require(set(cells()) <= set(data["rows"]) <= set(cells(HY4_TIERS, ernie_two_node=True)),
             "release evidence must name every matrix cell exactly once")
     catalog = {}
     hy4_tiers = []
+    ernie_two_node = False
     for tier in TIERS:
         path = file_at(root, f"catalog/configs/{tier}-node.json")
         manifest = validate(read_json(path), tier)
         catalog[tier] = path, manifest
         for profile in manifest["models"]:
-            if profile["kind"] == "generation" and re.fullmatch(r"hy4-flash(?:-[124]node)?", profile["id"]):
+            if profile["kind"] != "generation":
+                continue
+            if re.fullmatch(r"hy4-flash(?:-[124]node)?", profile["id"]):
                 require(tier in HY4_TIERS and profile["id"] == f"{HY4}-{tier}node",
                         "HY4 Flash needs a canonical one- or two-node profile")
                 hy4_tiers.append(tier)
-    matrix = cells(hy4_tiers)
+            if re.fullmatch(rf"{ERNIE}(?:-[124]node)?", profile["id"]):
+                require(tier == 2 and profile["id"] == f"{ERNIE}-2node",
+                        "ERNIE 5.5 Flash Preview needs a canonical two-node profile")
+                require(profile["cache"] == "f16" and profile.get("placement") == "pooled",
+                        "ERNIE 5.5 Flash Preview needs pooled placement with F16 KV")
+                ernie_two_node = True
+    matrix = cells(hy4_tiers, ernie_two_node=ernie_two_node)
     require(set(data["rows"]) == set(matrix), "release evidence must name every matrix cell advertised by its catalog")
     images = {target: inspect_archive(archive, pins["source_commit"], target) for target, archive in archives.items()}
     require(images["runtime"]["digest"] == pins["image_digest"] and
@@ -263,6 +276,8 @@ def qualify(descriptor, archives):
                 for model in MODELS), "each model requires a supported passing tier")
     require(all(checked[key]["status"] == "passed" for key, cell in matrix.items() if cell["model"] == HY4),
             "each advertised HY4 Flash tier needs passing Strix Halo evidence")
+    require(all(checked[key]["status"] == "passed" for key, cell in matrix.items() if cell["model"] == ERNIE),
+            "advertised ERNIE 5.5 Flash Preview needs passing Strix Halo evidence")
     for key, row in checked.items():
         if row["status"] == "insufficient-memory":
             cell = matrix[key]
@@ -304,7 +319,11 @@ def qualify_cell(root, evidence, cell, pins, catalog, load):
                 "unsupported topology needs a documented four-node USB4 capability limit")
         return {"status": evidence["status"], "evidence_sha256": identity(file_at(root, evidence["topology_limit"]))["sha256"]}
     require(evidence["status"] == "passed", "matrix cell has no passing outcome")
-    recipe = read_json(ASSETS / "recipes" / f"{cell['model']}.json")
+    if cell["model"] == ERNIE:
+        # ERNIE serves the converted publisher checkpoint with its packed expert weights.
+        recipe = {"reasoning": "off", "baseline": "publisher-reference", "redistribution": "review-required"}
+    else:
+        recipe = read_json(ASSETS / "recipes" / f"{cell['model']}.json")
     public = next((item for item in manifest["models"] if item["id"] == profile_id), None)
     if public is None:
         require(recipe["redistribution"] == "upstream-or-local",
@@ -348,7 +367,8 @@ def qualify_cell(root, evidence, cell, pins, catalog, load):
             "quality and performance comparison is not bound to the candidate and pinned control")
     quality_report = run_script("benchmarks/quality-gate.py",
                                 "--baseline", file_at(root, quality["baseline"]),
-                                "--candidate", file_at(root, quality["candidate"]), capture=True)
+                                "--candidate", file_at(root, quality["candidate"]),
+                                "--require-context", str(profile["context"]), capture=True)
     require(json.loads(quality_report.stdout)["passed"] is True, "held-out quality gate did not pass")
     optimized = improvement(comparison, resident_model_bytes(profile) + profile["kv_bytes"])
     return {"status": "passed", "profile": profile_id, "manifest_sha256": identity(manifest_file)["sha256"],
