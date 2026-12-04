@@ -222,6 +222,32 @@ class BuildTest(unittest.TestCase):
                     self.assertTrue((view / "tokenizer.json").samefile(source / "tokenizer.json"))
             self.assertEqual(json.loads((source / "tokenizer_config.json").read_text()), original)
 
+    def test_qwen4_tokenizer_view_uses_fast_backend_without_changing_token_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            compat = source / "tokenizer-compat"
+            compat.mkdir(parents=True)
+            original = {"tokenizer_class": "TokenizersBackend", "eos_token": "<|im_end|>"}
+            save_json(compat / "tokenizer_config.json", original)
+            save_json(compat / "tokenizer.json", {"model": {"ignore_merges": True}})
+            (compat / "chat_template.jinja").write_text("template", encoding="utf-8")
+            (source / "model.safetensors").write_bytes(b"weights")
+
+            with patch.object(model, "version", return_value="4.57.6"):
+                with model.converter_source(source, "qwen4-35b-a3b", root) as view:
+                    target = view / compat.name
+                    self.assertEqual(json.loads((target / "tokenizer_config.json").read_text()),
+                                     {**original, "tokenizer_class": "PreTrainedTokenizerFast"})
+                    for name in ("tokenizer.json", "chat_template.jinja"):
+                        self.assertTrue((target / name).samefile(compat / name))
+                    self.assertTrue((view / "model.safetensors").samefile(source / "model.safetensors"))
+            self.assertEqual(json.loads((compat / "tokenizer_config.json").read_text()), original)
+
+            with patch.object(model, "version", return_value="5.24.0"):
+                with model.converter_source(source, "qwen4-35b-a3b", root) as view:
+                    self.assertEqual(view, source)
+
     def test_head_weights_keep_their_id_and_files_across_topologies(self):
         single = {"id": "tiny-1node", "placement": "head", "files": [{"sha256": "a" * 64}]}
         for tier in (1, 2):
