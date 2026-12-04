@@ -251,7 +251,7 @@ mod tests {
         let path = dir.path().join("nested").join("llm-coord.json");
         let state = CoordinationState {
             schema: 1,
-            service: "halo-llm".into(),
+            service: "unsown-llm".into(),
             active_generation_requests: 2,
             active_model: Some("gemma-4-31b".into()),
             updated_at_ms: 1_700_000_000_000,

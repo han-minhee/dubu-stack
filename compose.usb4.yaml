@@ -1,11 +1,11 @@
 services:
   head:
     environment:
-      HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-usb4}
+      UNSOWN_RPC_TRANSPORT: ${UNSOWN_RPC_TRANSPORT:-usb4}
     volumes:
       - ${USB4_SOCKET_DIR:?Set the verified host daemon directory}:/run/usb4-rdma:ro,z
   worker:
     environment:
-      HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-usb4}
+      UNSOWN_RPC_TRANSPORT: ${UNSOWN_RPC_TRANSPORT:-usb4}
     volumes:
       - ${USB4_SOCKET_DIR:?Set the verified host daemon directory}:/run/usb4-rdma:ro,z

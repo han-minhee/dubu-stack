@@ -1,6 +1,6 @@
 x-runtime: &runtime
-  image: ${HALO_IMAGE:?Set HALO_IMAGE to the deployment digest or a local test image}
-  user: "${HALO_UID:-10001}:${HALO_GID:-10001}"
+  image: ${UNSOWN_IMAGE:?Set UNSOWN_IMAGE to the deployment digest or a local test image}
+  user: "${UNSOWN_UID:-10001}:${UNSOWN_GID:-10001}"
   group_add:
     - "${KFD_GID:?Set the numeric host KFD group}"
   devices:
@@ -14,8 +14,8 @@ x-runtime: &runtime
   security_opt: [no-new-privileges:true]
   read_only: true
   tmpfs:
-    - /run/halo:rw,nosuid,nodev,noexec,uid=${HALO_UID:-10001},gid=${HALO_GID:-10001},mode=0700
-    - /tmp:rw,nosuid,nodev,noexec,uid=${HALO_UID:-10001},gid=${HALO_GID:-10001},mode=0700
+    - /run/unsown:rw,nosuid,nodev,noexec,uid=${UNSOWN_UID:-10001},gid=${UNSOWN_GID:-10001},mode=0700
+    - /tmp:rw,nosuid,nodev,noexec,uid=${UNSOWN_UID:-10001},gid=${UNSOWN_GID:-10001},mode=0700
   init: true
   stop_grace_period: 20s
   logging:
@@ -29,34 +29,34 @@ services:
     profiles: [head]
     environment:
       NODE_ROLE: head
-      HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-local}
+      UNSOWN_RPC_TRANSPORT: ${UNSOWN_RPC_TRANSPORT:-local}
       RPC_PEERS: ${RPC_PEERS:-}
       NODE_GIB_LIST: ${NODE_GIB_LIST:-}
-      HF_REPO: ${HF_REPO:-han-minhee/halo-catalog}
+      HF_REPO: ${HF_REPO:-han-minhee/unsown-catalog}
       HF_REVISION: ${HF_REVISION:-}
       HF_TOKEN_FILE: ${HF_TOKEN_FILE_IN_CONTAINER:-}
-      HALO_MANIFEST_FILE: ${HALO_MANIFEST_FILE:-}
-      HALO_ALLOW_CANDIDATE: ${HALO_ALLOW_CANDIDATE:-0}
-      HALO_GENERATION_MODEL: ${HALO_GENERATION_MODEL:-}
-      HALO_GENERATION_MODELS: ${HALO_GENERATION_MODELS:-}
-      HALO_OPTIONAL_EMBEDDINGS: ${HALO_OPTIONAL_EMBEDDINGS:-}
-      HALO_OFFLINE: ${HALO_OFFLINE:-0}
-      HALO_NATIVE_LOGS: ${HALO_NATIVE_LOGS:-0}
-      HALO_CACHE_VERIFY_MODE: ${HALO_CACHE_VERIFY_MODE:-buffered}
-      HALO_TLS: ${HALO_TLS:-1}
-      HALO_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
-      HALO_OS_RESERVE_GIB: ${HALO_OS_RESERVE_GIB:-16}
-      HALO_MAX_JUNCTION_C: ${HALO_MAX_JUNCTION_C:-95}
-      HALO_STARTUP_SMOKE: ${HALO_STARTUP_SMOKE:-1}
-      HALO_COORDINATION_FILE: ${HALO_COORDINATION_FILE:-}
-      HALO_MEDIA_UPSTREAM: ${HALO_MEDIA_UPSTREAM:-}
-      HALO_MEDIA_API_KEY_FILE: ${HALO_MEDIA_API_KEY_FILE:-}
+      UNSOWN_MANIFEST_FILE: ${UNSOWN_MANIFEST_FILE:-}
+      UNSOWN_ALLOW_CANDIDATE: ${UNSOWN_ALLOW_CANDIDATE:-0}
+      UNSOWN_GENERATION_MODEL: ${UNSOWN_GENERATION_MODEL:-}
+      UNSOWN_GENERATION_MODELS: ${UNSOWN_GENERATION_MODELS:-}
+      UNSOWN_OPTIONAL_EMBEDDINGS: ${UNSOWN_OPTIONAL_EMBEDDINGS:-}
+      UNSOWN_OFFLINE: ${UNSOWN_OFFLINE:-0}
+      UNSOWN_NATIVE_LOGS: ${UNSOWN_NATIVE_LOGS:-0}
+      UNSOWN_CACHE_VERIFY_MODE: ${UNSOWN_CACHE_VERIFY_MODE:-buffered}
+      UNSOWN_TLS: ${UNSOWN_TLS:-1}
+      UNSOWN_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
+      UNSOWN_OS_RESERVE_GIB: ${UNSOWN_OS_RESERVE_GIB:-16}
+      UNSOWN_MAX_JUNCTION_C: ${UNSOWN_MAX_JUNCTION_C:-95}
+      UNSOWN_STARTUP_SMOKE: ${UNSOWN_STARTUP_SMOKE:-1}
+      UNSOWN_COORDINATION_FILE: ${UNSOWN_COORDINATION_FILE:-}
+      UNSOWN_MEDIA_UPSTREAM: ${UNSOWN_MEDIA_UPSTREAM:-}
+      UNSOWN_MEDIA_API_KEY_FILE: ${UNSOWN_MEDIA_API_KEY_FILE:-}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     ports:
       - "${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
     volumes:
-      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/halo:Z
-      - ${HALO_SECRETS_DIR:-./secrets}:/run/secrets:ro,Z
+      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/unsown:Z
+      - ${UNSOWN_SECRETS_DIR:-./secrets}:/run/secrets:ro,Z
 
   worker:
     <<: *runtime
@@ -64,11 +64,11 @@ services:
     network_mode: host
     environment:
       NODE_ROLE: worker
-      HALO_RPC_TRANSPORT: ${HALO_RPC_TRANSPORT:-local}
+      UNSOWN_RPC_TRANSPORT: ${UNSOWN_RPC_TRANSPORT:-local}
       RPC_LISTEN_IP: ${RPC_LISTEN_IP:-127.0.0.1}
-      HALO_RPC_ALLOWED_PEER: ${HALO_RPC_ALLOWED_PEER:-127.0.0.1}
+      UNSOWN_RPC_ALLOWED_PEER: ${UNSOWN_RPC_ALLOWED_PEER:-127.0.0.1}
       RPC_PORT: ${RPC_PORT:-50052}
-      HALO_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
+      UNSOWN_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     volumes:
-      - ${WORKER_CACHE_DIR:-./worker-cache}:/var/cache/halo:Z
+      - ${WORKER_CACHE_DIR:-./worker-cache}:/var/cache/unsown:Z

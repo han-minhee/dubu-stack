@@ -23,7 +23,7 @@ dataset = "fit.txt"
 [scorer.KeywordRate.prompts]
 dataset = "score.txt"
 
-# Halo measures final drift independently on the Alpaca test split.
+# Unsown measures final drift independently on the Alpaca test split.
 [scorer.KLDivergence.prompts]
 dataset = "mlabonne/harmless_alpaca"
 commit = "02c6a92cfcf11bb0c387334f8146d149d65b587f"

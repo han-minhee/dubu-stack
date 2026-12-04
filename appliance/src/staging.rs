@@ -95,7 +95,7 @@ impl Hub<'_> {
             ),
             Some(path) => Box::new(File::open(path).context("open local manifest")?),
             None => {
-                ensure!(!offline, "offline mode requires HALO_MANIFEST_FILE");
+                ensure!(!offline, "offline mode requires UNSOWN_MANIFEST_FILE");
                 let response = self.fetch(&format!("configs/{nodes}-node.json"), 0)?;
                 ensure!(
                     response.status() == StatusCode::OK,

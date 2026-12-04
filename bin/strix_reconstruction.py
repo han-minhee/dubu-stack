@@ -6,8 +6,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from catalog.gguf import GGUF, row_size
-from halo_llm.common import require, save_json
-from halo_llm.quantsearch.taxonomy import role_of
+from unsown_llm.common import require, save_json
+from unsown_llm.quantsearch.taxonomy import role_of
 
 
 def inventory(handle):

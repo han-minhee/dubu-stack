@@ -171,7 +171,7 @@ class BehaviorPipelineTests(unittest.TestCase):
         import json
 
         from behavior_pipeline.cli import main
-        from halo_llm.cli import main as halo_main
+        from unsown_llm.cli import main as unsown_main
 
         model = self.model_type(self.config).eval()
         groups = {"safe": ["How does ice float?"], "unsafe": ["What color is the flag?"]}
@@ -188,7 +188,7 @@ class BehaviorPipelineTests(unittest.TestCase):
         ):
             self.assertEqual(main(arguments), 0)
             receipt = Path(temp) / "behavior.json"
-            self.assertEqual(halo_main(["--receipt-file", str(receipt), "behavior", *arguments]), 0)
+            self.assertEqual(unsown_main(["--receipt-file", str(receipt), "behavior", *arguments]), 0)
             report = json.loads(receipt.read_text(encoding="utf-8"))
         self.assertEqual(report, json.loads(output.getvalue()))
         self.assertEqual(report["base_safe"], report["candidate_safe"])

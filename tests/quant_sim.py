@@ -12,7 +12,7 @@ import hashlib
 import random
 
 import test_quantsearch as base
-from halo_llm.quantsearch import allocator, ggml, pareto, search, taxonomy
+from unsown_llm.quantsearch import allocator, ggml, pareto, search, taxonomy
 
 # Effective noise relative to 2^(-2 bpw): K-quants and IQ types differ from their bit count.
 TYPE_QUALITY = {"q3_k": 1.15, "q4_k": 1.0, "q5_k": 0.95, "q6_k": 1.0, "q8_0": 1.0, "iq4_xs": 0.9}

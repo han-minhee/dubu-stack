@@ -184,7 +184,7 @@ def report(candidates, references, rule=None):
 def markdown(summary, points):
     by_id = {p.id: p for p in points}
     gib = 1024 ** 3
-    lines = ["| Reference | GiB | KLD | tok/s | Best Halo candidate | GiB | KLD | tok/s |",
+    lines = ["| Reference | GiB | KLD | tok/s | Best Unsown candidate | GiB | KLD | tok/s |",
              "| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |"]
     for row in summary["references"]:
         best = row["best"]

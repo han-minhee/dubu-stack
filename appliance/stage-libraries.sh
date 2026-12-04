@@ -6,19 +6,19 @@ trap 'rm -rf -- "$inspection"' EXIT
 cp -L /build/bin/libggml-hip.so "$inspection/hip.so"
 /opt/rocm/llvm/bin/llvm-objdump --offloading "$inspection/hip.so" > "$inspection/architecture.txt"
 grep -qm1 -F gfx1151 "$inspection/architecture.txt"
-install -d "$base/opt/halo/bin" "$base/opt/halo/lib" "$base/opt/rocm/lib" "$base/usr/share/doc/halo-llm"
+install -d "$base/opt/unsown/bin" "$base/opt/unsown/lib" "$base/opt/rocm/lib" "$base/usr/share/doc/unsown-llm"
 for binary in llama-server ggml-rpc-server; do
-    install "/build/bin/$binary" "$base/opt/halo/bin/$binary.bin"
+    install "/build/bin/$binary" "$base/opt/unsown/bin/$binary.bin"
 done
-install -d /staging-tools/opt/halo/bin
+install -d /staging-tools/opt/unsown/bin
 for binary in llama-bench llama-imatrix llama-quantize; do
-    install "/build/bin/$binary" "/staging-tools/opt/halo/bin/$binary.bin"
+    install "/build/bin/$binary" "/staging-tools/opt/unsown/bin/$binary.bin"
 done
-cp -L /opt/usb4/lib/libusb4_rpc.so "$base/opt/halo/lib/"
+cp -L /opt/usb4/lib/libusb4_rpc.so "$base/opt/unsown/lib/"
 mapfile -t llama_libraries < <(find /build/bin -maxdepth 1 -regextype posix-extended \
     -regex '.*/lib[^/]+\.so(\.[0-9]+)*')
 for library in "${llama_libraries[@]}"; do
-    cp -a "$library" "$base/opt/halo/lib/"
+    cp -a "$library" "$base/opt/unsown/lib/"
 done
 export LD_LIBRARY_PATH=/build/bin:/opt/rocm/lib:/opt/rocm/lib64:/opt/usb4/lib
 for binary in /build/bin/llama-server /build/bin/ggml-rpc-server "${llama_libraries[@]}"; do
@@ -56,10 +56,10 @@ if test -d /usr/share/doc; then
     for notice in /usr/share/doc/amdrocm-*/copyright; do
         if [[ -f $notice ]]; then
             package=$(basename "$(dirname "$notice")")
-            cp "$notice" "$base/usr/share/doc/halo-llm/$package.copyright"
+            cp "$notice" "$base/usr/share/doc/unsown-llm/$package.copyright"
         fi
     done
 fi
-cp /src/llama/LICENSE "$base/usr/share/doc/halo-llm/llama.cpp.LICENSE"
-cp /src/usb4/LICENSE "$base/usr/share/doc/halo-llm/usb4-rdma.LICENSE"
-cp /src/usb4/NOTICE "$base/usr/share/doc/halo-llm/usb4-rdma.NOTICE"
+cp /src/llama/LICENSE "$base/usr/share/doc/unsown-llm/llama.cpp.LICENSE"
+cp /src/usb4/LICENSE "$base/usr/share/doc/unsown-llm/usb4-rdma.LICENSE"
+cp /src/usb4/NOTICE "$base/usr/share/doc/unsown-llm/usb4-rdma.NOTICE"

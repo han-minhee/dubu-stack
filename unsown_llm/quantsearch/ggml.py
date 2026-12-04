@@ -19,7 +19,7 @@ NAMES = {**{kind: name for name, kind in TYPES.items()}, 40: "nvfp4"}
 SUB_Q3 = {name for name, kind in TYPES.items() if kind in SUB_Q3_TYPES}
 # Types whose low-bit quantization is unusable without an importance matrix.
 NEEDS_IMATRIX = {"iq2_xxs", "iq2_xs", "iq2_s", "iq1_s", "iq1_m", "iq3_xxs"}
-# Fast single-token and few-row kernels on gfx1151 (llama.cpp-halo mmvq/mmq-few).
+# Fast single-token and few-row kernels on gfx1151 (llama.cpp-unsown mmvq/mmq-few).
 GFX1151_FAST = ("q3_k", "q4_k", "q5_k", "q6_k", "iq4_nl", "iq4_xs", "q8_0")
 # Keep in sync with fallback_type_for in the pinned llama.cpp quantizer.
 UNALIGNED_TYPES = {

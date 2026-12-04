@@ -64,7 +64,7 @@ def job_lock(root):
         fcntl = None
 
     root.mkdir(parents=True, exist_ok=True)
-    with (root / ".halo-job.lock").open("a+b") as stream:
+    with (root / ".unsown-job.lock").open("a+b") as stream:
         if fcntl is not None:
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)

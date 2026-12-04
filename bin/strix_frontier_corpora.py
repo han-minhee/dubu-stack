@@ -6,8 +6,8 @@ import hashlib
 from pathlib import Path
 import re
 
-from halo_llm.common import require, save_json
-from halo_llm.quantsearch import corpora, spec, taxonomy
+from unsown_llm.common import require, save_json
+from unsown_llm.quantsearch import corpora, spec, taxonomy
 
 
 PROSE = {

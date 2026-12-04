@@ -7,12 +7,12 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use halo_appliance::admission::{
+use unsown_appliance::admission::{
     AdmissionLimits, CoordinationState, MemorySnapshot, evaluate_admission,
 };
-use halo_appliance::backend::Backend;
-use halo_appliance::catalog::{GIB, Kind};
-use halo_appliance::gateway::{
+use unsown_appliance::backend::Backend;
+use unsown_appliance::catalog::{GIB, Kind};
+use unsown_appliance::gateway::{
     GatewayOptions, MediaUpstream, pingap_config_with_timeout, router_with_options,
     router_with_profile_timeouts,
 };
@@ -641,9 +641,9 @@ async fn router_http_contract() -> Result<()> {
 async fn packaged_pingap_contract() -> Result<()> {
     use std::path::Path;
 
-    use halo_appliance::gateway::pingap_config;
+    use unsown_appliance::gateway::pingap_config;
 
-    let bin = std::env::var("HALO_SMOKE_PINGAP").context("set HALO_SMOKE_PINGAP")?;
+    let bin = std::env::var("UNSOWN_SMOKE_PINGAP").context("set UNSOWN_SMOKE_PINGAP")?;
     let cert = Path::new("/fixture/tls/tls.crt");
     let key = Path::new("/fixture/tls/tls.key");
     for tls in [false, true] {
@@ -652,7 +652,7 @@ async fn packaged_pingap_contract() -> Result<()> {
             let allocation = std::net::TcpListener::bind("127.0.0.1:0")?;
             let public = allocation.local_addr()?;
             drop(allocation);
-            let scratch = tempfile::tempdir_in("/run/halo")?;
+            let scratch = tempfile::tempdir_in("/run/unsown")?;
             let config = scratch.path().join("pingap.toml");
             std::fs::write(
                 &config,

@@ -1,10 +1,10 @@
-# Release Halo LLM
+# Release Unsown LLM
 
-Stable releases attach the `halo-llm` Python wheel, `release-manifest.json`, and `qualification.json` to GitHub Releases, paired with signed GHCR container images and immutable Hugging Face commits in `han-minhee/halo-catalog`.
+Stable releases attach the `unsown-llm` Python wheel, `release-manifest.json`, and `qualification.json` to GitHub Releases, paired with signed GHCR container images and immutable Hugging Face commits in `han-minhee/unsown-catalog`.
 
 ## 1. Build wheel and candidate images
 
-Prerequisites: Linux amd64, Python 3.12+, Docker Buildx/Compose, `shellcheck`, `actionlint`, `jq`, Rust 1.100.0 with Clippy and rustfmt, `gh`, `crane`, `skopeo`, and `cosign` (with `HALO_COSIGN_PUBLIC_KEY` and a 0600 HF token file).
+Prerequisites: Linux amd64, Python 3.12+, Docker Buildx/Compose, `shellcheck`, `actionlint`, `jq`, Rust 1.100.0 with Clippy and rustfmt, `gh`, `crane`, `skopeo`, and `cosign` (with `UNSOWN_COSIGN_PUBLIC_KEY` and a 0600 HF token file).
 
 ```sh
 VERSION=v0.1.0
@@ -13,11 +13,11 @@ mkdir -p "$WORK/wheel-source"
 git archive "$SOURCE" | tar -xf - -C "$WORK/wheel-source"
 python3 -m venv "$WORK/venv" && . "$WORK/venv/bin/activate"
 python -m pip wheel --no-deps --wheel-dir "$WORK" "$WORK/wheel-source"
-python -m pip install "$WORK/halo_llm-0.1.0-py3-none-any.whl[hub,qualification]"
+python -m pip install "$WORK/unsown_llm-0.1.0-py3-none-any.whl[hub,qualification]"
 
-halo-llm --receipt-file "$WORK/runtime.json" image build --output "$WORK/runtime.oci.tar"
-halo-llm --receipt-file "$WORK/tools.json" image build --target tools --output "$WORK/tools.oci.tar"
-halo-llm --receipt-file "$WORK/candidates.json" publish candidates \
+unsown-llm --receipt-file "$WORK/runtime.json" image build --output "$WORK/runtime.oci.tar"
+unsown-llm --receipt-file "$WORK/tools.json" image build --target tools --output "$WORK/tools.oci.tar"
+unsown-llm --receipt-file "$WORK/candidates.json" publish candidates \
   --runtime "$WORK/runtime.oci.tar" --tools "$WORK/tools.oci.tar" \
   --source-commit "$SOURCE" --key "$COSIGN_SIGNING_KEY"
 
@@ -30,18 +30,18 @@ bash bin/check_release.sh "$RUNTIME" "$TOOLS" "$WORK/transport" > "$WORK/linux-c
 ## 2. Build and stage models and catalog
 
 ```sh
-halo-llm model plan gemma-4-31b --tier 1
+unsown-llm model plan gemma-4-31b --tier 1
 docker run --rm --device /dev/kfd --device /dev/dri/renderD128 \
   --group-add "$KFD_GID" --group-add "$RENDER_GID" --ulimit memlock=-1:-1 \
   -v "$MODEL_WORK:/work" "$TOOLS" model build gemma-4-31b /work/gemma --tier 1 --tier 2 --tier 4
-halo-llm --receipt-file "$WORK/gemma-build.json" model verify "$MODEL_WORK/gemma"
+unsown-llm --receipt-file "$WORK/gemma-build.json" model verify "$MODEL_WORK/gemma"
 ```
 
 Record upstream license approval (`schema: 1`, `redistribution_approved: true`, `source`, `build_sha256`, `license_sha256`, `notices`) in `$WORK/gemma-review.json`, prepare a concise measurements Markdown file, and stage privately to Hugging Face:
 
 ```sh
-halo-llm --receipt-file "$WORK/gemma-hub.json" publish model "$MODEL_WORK/gemma" \
-  --repo han-minhee/halo-gemma-4-31b-it-gguf --version "$VERSION" --source-commit "$SOURCE" \
+unsown-llm --receipt-file "$WORK/gemma-hub.json" publish model "$MODEL_WORK/gemma" \
+  --repo han-minhee/unsown-gemma-4-31b-it-gguf --version "$VERSION" --source-commit "$SOURCE" \
   --review "$WORK/gemma-review.json" --license-file "$WORK/upstream-gemma/LICENSE" \
   --measurements "$WORK/gemma-measurements.md" --token-file "$HF_TOKEN_FILE"
 ```
@@ -49,24 +49,24 @@ halo-llm --receipt-file "$WORK/gemma-hub.json" publish model "$MODEL_WORK/gemma"
 Assemble, verify, and publish the catalog manifests (pass `--expected-parent` when updating an existing catalog commit):
 
 ```sh
-halo-llm catalog assemble --publication "$WORK/gemma-hub.json" \
+unsown-llm catalog assemble --publication "$WORK/gemma-hub.json" \
   --publication "$WORK/inkling-hub.json" --publication "$WORK/qwen27b-hub.json" \
   --embedding-catalog "$EMBEDDING_CATALOG" --output "$WORK/catalog" --token-file "$HF_TOKEN_FILE"
-halo-llm catalog materialize "$WORK/catalog" --models "$WORK/materialized" --token-file "$HF_TOKEN_FILE"
-halo-llm catalog validate --configs "$WORK/catalog/configs" --models "$WORK/materialized" --output "$WORK/validated-configs"
-halo-llm --receipt-file "$WORK/catalog-receipt.json" publish catalog "$WORK/catalog" \
+unsown-llm catalog materialize "$WORK/catalog" --models "$WORK/materialized" --token-file "$HF_TOKEN_FILE"
+unsown-llm catalog validate --configs "$WORK/catalog/configs" --models "$WORK/materialized" --output "$WORK/validated-configs"
+unsown-llm --receipt-file "$WORK/catalog-receipt.json" publish catalog "$WORK/catalog" \
   --version "$VERSION" --expected-parent "$CATALOG_PARENT" --token-file "$HF_TOKEN_FILE"
 ```
 
 ## 3. Qualify the release matrix
 
-Collect physical evidence for all rows returned by `halo-llm release matrix` into `$WORK/release.json` (`schema: 1`, `version`, `identities`, `linux_checks`, `catalog_receipt`, `rows`):
+Collect physical evidence for all rows returned by `unsown-llm release matrix` into `$WORK/release.json` (`schema: 1`, `version`, `identities`, `linux_checks`, `catalog_receipt`, `rows`):
 
 - Passing rows include `hosts`, `benchmark` (`bin/bench_matrix.py --profile standard`), `placement_log` (raw `llama-server` output), `sdk`, `vmstat` (before/after), `quality`, and `comparison`. The profile must set the recipe’s reasoning mode. Pooled runs also need `ping` and `recovery`. USB4 needs `links` and `head_links`. Bonded runs need `soak`.
 - Unsupported/insufficient rows supply `hosts` and an `admission` or `topology_limit` JSON report.
 
 ```sh
-halo-llm --receipt-file "$WORK/verified.json" release verify "$WORK/release.json" \
+unsown-llm --receipt-file "$WORK/verified.json" release verify "$WORK/release.json" \
   --runtime "$WORK/runtime.oci.tar" --tools "$WORK/tools.oci.tar"
 ```
 
@@ -78,10 +78,10 @@ After auditing Git history, licenses, and private host identifiers:
 2. Tag and sign `$SOURCE`, test deployment from a clean Linux checkout with anonymous registry/Hub pulls, and publish the GitHub release assets:
 
 ```sh
-halo-llm publish images "$WORK/release.json" --key "$COSIGN_SIGNING_KEY" --token-file "$HF_TOKEN_FILE" \
+unsown-llm publish images "$WORK/release.json" --key "$COSIGN_SIGNING_KEY" --token-file "$HF_TOKEN_FILE" \
   --runtime "$WORK/runtime.oci.tar" --tools "$WORK/tools.oci.tar"
-git tag -s "$VERSION" "$SOURCE" -m "Halo LLM $VERSION"
+git tag -s "$VERSION" "$SOURCE" -m "Unsown LLM $VERSION"
 git push origin "refs/tags/$VERSION"
-halo-llm publish github "$WORK/release.json" --runtime "$WORK/runtime.oci.tar" \
-  --tools "$WORK/tools.oci.tar" --wheel "$WORK/halo_llm-0.1.0-py3-none-any.whl"
+unsown-llm publish github "$WORK/release.json" --runtime "$WORK/runtime.oci.tar" \
+  --tools "$WORK/tools.oci.tar" --wheel "$WORK/unsown_llm-0.1.0-py3-none-any.whl"
 ```

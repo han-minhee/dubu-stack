@@ -14,8 +14,8 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from halo_llm.common import require, save_json
-from halo_llm.quantsearch.evaluate import artifact_identity, require_full_offload
+from unsown_llm.common import require, save_json
+from unsown_llm.quantsearch.evaluate import artifact_identity, require_full_offload
 from strix_frontier import CACHE, RUNTIME, host_monitor
 from strix_frontier_blocks import cool
 from strix_thermal import DEFAULT_WATTS, EMERGENCY_MILLIDEGREES, govern_process, package_limits

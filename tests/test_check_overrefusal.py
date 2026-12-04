@@ -57,7 +57,7 @@ class OverrefusalTest(unittest.TestCase):
                                                          for index in range(164)]})
         self.put(directory / "canaries.json", {"status": "ok", "rows": [
             {"workload": {"prompt": "json"}, "repeat": 0,
-             "requests": [{"correct": True, "text": '{"name":"halo","enabled":true,"ports":[8080,8081]}'}]},
+             "requests": [{"correct": True, "text": '{"name":"unsown","enabled":true,"ports":[8080,8081]}'}]},
             {"workload": {"prompt": "retrieval"}, "repeat": 0, "requests": [{"correct": True}]},
         ]})
         files = [path for path in directory.rglob("*") if path.is_file()]

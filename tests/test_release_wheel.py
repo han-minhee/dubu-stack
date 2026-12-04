@@ -4,39 +4,39 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from halo_llm.release import verify_wheel
+from unsown_llm.release import verify_wheel
 
 
 COMMIT = "a" * 40
 GIT = ["git", "-C", "checkout"]
 VERSION = "v0.1.0"
-ENTRY_POINTS = "halo_llm-0.1.0.dist-info/entry_points.txt"
+ENTRY_POINTS = "unsown_llm-0.1.0.dist-info/entry_points.txt"
 BEHAVIOR_MODULE = "behavior_pipeline/cli.py"
 SOURCES = {
     "pyproject.toml": b"""
 [project.scripts]
-halo-llm = "halo_llm.cli:main"
+unsown-llm = "unsown_llm.cli:main"
 behavior-pipeline = "behavior_pipeline.cli:main"
 
 [tool.setuptools]
-packages = ["halo_llm", "halo_llm._assets", "behavior_pipeline"]
-package-dir = {"halo_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
+packages = ["unsown_llm", "unsown_llm._assets", "behavior_pipeline"]
+package-dir = {"unsown_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
 
 [tool.setuptools.package-data]
-"halo_llm._assets" = ["benchmarks/*.json"]
+"unsown_llm._assets" = ["benchmarks/*.json"]
 """,
-    "halo_llm/cli.py": b"def main(): return 0\n",
+    "unsown_llm/cli.py": b"def main(): return 0\n",
     "src/behavior_pipeline/cli.py": b"def main(): return 1\n",
     "benchmarks/overrefusal-v1.json": b"{}\n",
     "tests/test_behavior_pipeline.py": b"# source-only fixture\n",
 }
 WHEEL_MEMBERS = {
-    "halo_llm/cli.py": SOURCES["halo_llm/cli.py"],
+    "unsown_llm/cli.py": SOURCES["unsown_llm/cli.py"],
     BEHAVIOR_MODULE: SOURCES["src/behavior_pipeline/cli.py"],
-    "halo_llm/_assets/benchmarks/overrefusal-v1.json": SOURCES["benchmarks/overrefusal-v1.json"],
+    "unsown_llm/_assets/benchmarks/overrefusal-v1.json": SOURCES["benchmarks/overrefusal-v1.json"],
     ENTRY_POINTS: b"""[console_scripts]
 behavior-pipeline = behavior_pipeline.cli:main
-halo-llm = halo_llm.cli:main
+unsown-llm = unsown_llm.cli:main
 """,
 }
 
@@ -55,11 +55,11 @@ class VerifyWheelTest(unittest.TestCase):
 
     def verify_fixture(self, members):
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "halo_llm-0.1.0-py3-none-any.whl"
+            path = Path(directory) / "unsown_llm-0.1.0-py3-none-any.whl"
             with ZipFile(path, "w") as wheel:
                 for name, content in members.items():
                     wheel.writestr(name, content)
-            with patch("halo_llm.release.subprocess.check_output", side_effect=self.git_output):
+            with patch("unsown_llm.release.subprocess.check_output", side_effect=self.git_output):
                 verify_wheel(path, VERSION, GIT, COMMIT)
 
     def test_accepts_behavior_package_and_both_console_scripts(self):
@@ -73,7 +73,7 @@ class VerifyWheelTest(unittest.TestCase):
     def test_rejects_modified_or_missing_behavior_entry_point(self):
         entries = WHEEL_MEMBERS[ENTRY_POINTS]
         for modified in (
-            entries.replace(b"behavior_pipeline.cli:main", b"halo_llm.cli:main"),
+            entries.replace(b"behavior_pipeline.cli:main", b"unsown_llm.cli:main"),
             entries.replace(b"behavior-pipeline = behavior_pipeline.cli:main\n", b""),
         ):
             with self.subTest(entries=modified):

@@ -2,7 +2,7 @@
 +++ b/ggml/src/ggml-rpc/transport.cpp
 @@ -1,4 +1,5 @@
  #include "transport.h"
-+#include "halo-stream.hpp"
++#include "unsown-stream.hpp"
  #include "log.h"
  
  #ifdef _WIN32
@@ -28,8 +28,8 @@
  #endif // GGML_RPC_RDMA && !GGML_RPC_RDMA_APPLE
  
  struct socket_t::impl {
-+    std::unique_ptr<halo::Stream> halo_stream;
-+    bool halo_failed = false;
++    std::unique_ptr<unsown::Stream> unsown_stream;
++    bool unsown_failed = false;
      impl(sockfd_t fd) : use_rdma(false), fd(fd) {}
      ~impl();
      bool send_data(const void * data, size_t size);
@@ -46,8 +46,8 @@
  #endif // GGML_RPC_RDMA
  
  bool socket_t::impl::send_data(const void * data, size_t size) {
-+    if (halo_failed) return false;
-+    if (halo_stream) return halo_stream->send(data, size);
++    if (unsown_failed) return false;
++    if (unsown_stream) return unsown_stream->send(data, size);
      LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
  #ifdef GGML_RPC_RDMA_APPLE
      if (use_rdma) {
@@ -55,8 +55,8 @@
  }
  
  bool socket_t::impl::recv_data(void * data, size_t size) {
-+    if (halo_failed) return false;
-+    if (halo_stream) return halo_stream->recv(data, size);
++    if (unsown_failed) return false;
++    if (unsown_stream) return unsown_stream->recv(data, size);
      LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
  #ifdef GGML_RPC_RDMA_APPLE
      if (use_rdma) {
@@ -64,8 +64,8 @@
  }
  
  bool socket_t::impl::flush() {
-+    if (halo_failed) return false;
-+    if (halo_stream) return halo_stream->flush();
++    if (unsown_failed) return false;
++    if (unsown_stream) return unsown_stream->flush();
  #ifdef GGML_RPC_RDMA_APPLE
      if (use_rdma) {
          return rdma->flush();
@@ -74,7 +74,7 @@
  }
  
 +bool socket_t::recv_command(uint8_t &command) {
-+    if (pimpl->halo_stream) return pimpl->halo_stream->recv_command(command);
++    if (pimpl->unsown_stream) return pimpl->unsown_stream->recv_command(command);
 +    return recv_data(&command, sizeof(command));
 +}
 +
@@ -85,7 +85,7 @@
  }
  
  const char * socket_t::transport_name() const {
-+    if (pimpl->halo_stream) return "usb4-rdma USB4STREAM (host staging)";
++    if (pimpl->unsown_stream) return "usb4-rdma USB4STREAM (host staging)";
      return pimpl->use_rdma ? "RDMA" : "TCP";
  }
  
@@ -95,20 +95,20 @@
      LOG_DBG("[%s] accepted client connection\n", __func__);
 -    return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd)));
 +    auto peer = std::make_unique<impl>(client_socket_fd);
-+    if (!halo::peer_allowed(client_socket_fd)) {
-+        peer->halo_failed = true;
++    if (!unsown::peer_allowed(client_socket_fd)) {
++        peer->unsown_failed = true;
 +        shutdown(peer->fd, SHUT_RDWR);
 +        return socket_ptr(new socket_t(std::move(peer)));
 +    }
-+    if (halo::required()) {
++    if (unsown::required()) {
 +        try {
-+            peer->halo_stream = std::make_unique<halo::Stream>(client_socket_fd, true);
++            peer->unsown_stream = std::make_unique<unsown::Stream>(client_socket_fd, true);
 +            close(client_socket_fd);
 +            peer->fd = -1;
 +        } catch (const std::exception &error) {
 +            LOG_ERROR("USB4STREAM bootstrap failed: %s\n", error.what());
 +            shutdown(peer->fd, SHUT_RDWR);
-+            peer->halo_failed = true;
++            peer->unsown_failed = true;
 +        }
 +    }
 +    return socket_ptr(new socket_t(std::move(peer)));
@@ -122,9 +122,9 @@
 -    LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
 -    return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
 +    auto peer = std::make_unique<impl>(sockfd);
-+    if (halo::required()) {
++    if (unsown::required()) {
 +        try {
-+            peer->halo_stream = std::make_unique<halo::Stream>(sockfd, false);
++            peer->unsown_stream = std::make_unique<unsown::Stream>(sockfd, false);
 +            close(sockfd);
 +            peer->fd = -1;
 +        } catch (const std::exception &error) {
@@ -165,6 +165,6 @@
      message(STATUS "  RDMA transport disabled")
  endif()
 +
-+target_include_directories(ggml-rpc PRIVATE /src/halo /opt/usb4/include)
++target_include_directories(ggml-rpc PRIVATE /src/unsown /opt/usb4/include)
 +target_link_directories(ggml-rpc PRIVATE /opt/usb4/lib)
 +target_link_libraries(ggml-rpc PRIVATE usb4_rpc)

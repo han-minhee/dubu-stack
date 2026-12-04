@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two complete Halo benchmark matrices under matched serving conditions."""
+"""Compare two complete Unsown benchmark matrices under matched serving conditions."""
 
 import argparse
 import hashlib

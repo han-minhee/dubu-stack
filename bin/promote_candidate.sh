@@ -12,8 +12,8 @@ image_digest=$3
 source_commit=$4
 catalog_revision=$5
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-repository=ghcr.io/han-minhee/halo-llm
-source_url=https://github.com/han-minhee/halo-llm
+repository=ghcr.io/han-minhee/unsown-llm
+source_url=https://github.com/han-minhee/unsown-llm
 
 fail() {
     printf 'promote_candidate: %s\n' "$1" >&2
@@ -26,7 +26,7 @@ python3 "$root/bin/verify_release.py" "$receipt" --image-digest "$image_digest" 
     --source-commit "$source_commit" --catalog-revision "$catalog_revision" --require-native-placement
 
 private_package() {
-    [[ $(gh api --hostname github.com users/han-minhee/packages/container/halo-llm --jq .visibility) == private ]] ||
+    [[ $(gh api --hostname github.com users/han-minhee/packages/container/unsown-llm --jq .visibility) == private ]] ||
         fail 'could not verify private GHCR package visibility'
 }
 
@@ -96,7 +96,7 @@ while IFS= read -r manifest; do
 done <<< "$attestations"
 [[ $sbom == true && $provenance == true ]] || fail 'candidate requires both SPDX SBOM and SLSA provenance'
 
-lock="${TMPDIR:-/tmp}/halo-llm-release-$(id -u).lock"
+lock="${TMPDIR:-/tmp}/unsown-llm-release-$(id -u).lock"
 (umask 077 && mkdir -- "$lock") || fail 'another local promotion holds the lock'
 lookup_error="$lock/tag-lookup"
 cleanup() {

@@ -1,4 +1,4 @@
-# halo-llm
+# unsown-llm
 
 Use the installed shared rules from agent-rules. Run `agent-workflow start`
 for applicable guidance and `agent-workflow check` for repository checks.

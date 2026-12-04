@@ -138,9 +138,9 @@ def lock_calibration_reference(control, supplied):
 
 def calibrate_reference(control, corpus, directory, env):
     directory.mkdir(exist_ok=True)
-    calibration_env = {name: value for name, value in env.items() if not name.startswith(("HALO_QUANT_", "HALO_CONVERSION_"))
-                       and name not in ("HALO_CALIBRATION_LAZY_TABLE", "HALO_SOURCE_RECEIPT")}
-    calibration_env.update(HALO_CALIBRATION_ONLY="1", HALO_QUANT_TYPE="Q4_K_M")
+    calibration_env = {name: value for name, value in env.items() if not name.startswith(("UNSOWN_QUANT_", "UNSOWN_CONVERSION_"))
+                       and name not in ("UNSOWN_CALIBRATION_LAZY_TABLE", "UNSOWN_SOURCE_RECEIPT")}
+    calibration_env.update(UNSOWN_CALIBRATION_ONLY="1", UNSOWN_QUANT_TYPE="Q4_K_M")
     subprocess.run(["bash", str(ASSETS / "bin" / "calibrate.sh"), control["first"], str(corpus), "1", str(directory)],
                    env=calibration_env, check=True, stdout=sys.stderr)
     checksums = (directory / "calibration-inputs.sha256").read_text(encoding="utf-8").splitlines()
@@ -280,12 +280,12 @@ def converter_identity(converter, revision):
 
 def controlled_env(args):
     env = dict(os.environ)
-    for name in ("HALO_SOURCE_RECEIPT", "HALO_IMATRIX_SOURCE_JOB", "HALO_SHARED_IMATRIX_DIR",
-                 "HALO_IMATRIX_FILE", "HALO_IMATRIX_SHA256",
-                 "HALO_QUANT_BUFFER_MIB", "HALO_CALIBRATION_GPU_LAYERS", "HALO_CALIBRATION_LOAD_MODE",
-                 "HALO_CALIBRATION_MODE", "HALO_RPC_TRANSPORT", "RPC_PEERS", "NODE_TENSOR_SPLIT"):
+    for name in ("UNSOWN_SOURCE_RECEIPT", "UNSOWN_IMATRIX_SOURCE_JOB", "UNSOWN_SHARED_IMATRIX_DIR",
+                 "UNSOWN_IMATRIX_FILE", "UNSOWN_IMATRIX_SHA256",
+                 "UNSOWN_QUANT_BUFFER_MIB", "UNSOWN_CALIBRATION_GPU_LAYERS", "UNSOWN_CALIBRATION_LOAD_MODE",
+                 "UNSOWN_CALIBRATION_MODE", "UNSOWN_RPC_TRANSPORT", "RPC_PEERS", "NODE_TENSOR_SPLIT"):
         env.pop(name, None)
-    settings = {"HALO_CALIBRATION_MODE": args.calibration, "HALO_QUANT_BUFFER_MIB": str(args.buffer_mib)}
+    settings = {"UNSOWN_CALIBRATION_MODE": args.calibration, "UNSOWN_QUANT_BUFFER_MIB": str(args.buffer_mib)}
     if args.calibration in ("tcp", "usb4"):
         require(args.rpc_peers and args.tensor_split, "pooled calibration requires --rpc-peers and --tensor-split")
         peers = args.rpc_peers.split(",")
@@ -297,7 +297,7 @@ def controlled_env(args):
         settings.update(RPC_PEERS=args.rpc_peers, NODE_TENSOR_SPLIT=args.tensor_split)
     else:
         require(not args.rpc_peers and not args.tensor_split, "RPC arguments apply to pooled calibration")
-        settings.update(HALO_CALIBRATION_GPU_LAYERS=str(args.gpu_layers), HALO_CALIBRATION_LOAD_MODE=args.load_mode)
+        settings.update(UNSOWN_CALIBRATION_GPU_LAYERS=str(args.gpu_layers), UNSOWN_CALIBRATION_LOAD_MODE=args.load_mode)
     env.update(settings)
     return env, settings
 
@@ -526,7 +526,7 @@ def build(args):
                 checkpoint_args += ["--scratch", args.scratch]
         facts = read_output(run_script("catalog/checkpoint.py", *checkpoint_args, capture=True))
         save_json(source_receipt, facts)
-        env["HALO_SOURCE_RECEIPT"] = str(source_receipt)
+        env["UNSOWN_SOURCE_RECEIPT"] = str(source_receipt)
         reference = convert(root, converter, recipe, facts)
         corpus = args.corpus.resolve(strict=True) if args.corpus else root / "corpus.txt"
         if not args.corpus:
@@ -548,7 +548,7 @@ def build(args):
             tier_env, tier_reference = dict(env), reference
             matrix = pins["imatrix"] if str(tier) in pins.get("imatrix", {}).get("tiers", ()) else control_matrix
             if matrix:
-                tier_env.update(HALO_IMATRIX_FILE=matrix["path"], HALO_IMATRIX_SHA256=matrix["sha256"])
+                tier_env.update(UNSOWN_IMATRIX_FILE=matrix["path"], UNSOWN_IMATRIX_SHA256=matrix["sha256"])
             if str(tier) in pins.get("source_gguf", {}).get("tiers", ()):
                 tier_reference = Path(pins["source_gguf"]["path"])
             planned = native_plan(recipe, tier, layout, tier_reference, native_dry_run=native_dry_run)
