@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 import re
 
-from uma_llm.common import read_json, require, save_json
-from uma_llm.quantsearch.confirmation import bootstrap
+from dubu_llm.common import read_json, require, save_json
+from dubu_llm.quantsearch.confirmation import bootstrap
 
 
 WINDOW = re.compile(r"^\s*(\d+)\s+[\d.]+\s*±\s*[\d.]+\s+-?[\d.]+\s*±\s*[\d.]+"

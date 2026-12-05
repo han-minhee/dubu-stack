@@ -61,7 +61,7 @@
       "kv_bytes": 681836544,
       "files": [
         {
-          "path": "weights/inkling-2-mini/inkling-2-mini-uma-calibrated-q5-k-m.gguf",
+          "path": "weights/inkling-2-mini/inkling-2-mini-dubu-calibrated-q5-k-m.gguf",
           "bytes": 19906436704,
           "sha256": "c8d079c11e7adceb58f15cc71ce0fe8572936c3f434d2c3e760a9b8a188903d5"
         }

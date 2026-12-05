@@ -4,7 +4,7 @@ import struct
 import tempfile
 import unittest
 
-from uma_llm.quantsearch import gsq, rco
+from dubu_llm.quantsearch import gsq, rco
 
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires numpy")

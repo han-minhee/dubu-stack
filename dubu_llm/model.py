@@ -140,9 +140,9 @@ def lock_calibration_reference(control, supplied):
 
 def calibrate_reference(control, corpus, directory, env):
     directory.mkdir(exist_ok=True)
-    calibration_env = {name: value for name, value in env.items() if not name.startswith(("UMA_QUANT_", "UMA_CONVERSION_"))
-                       and name not in ("UMA_CALIBRATION_LAZY_TABLE", "UMA_SOURCE_RECEIPT")}
-    calibration_env.update(UMA_CALIBRATION_ONLY="1", UMA_QUANT_TYPE="Q4_K_M")
+    calibration_env = {name: value for name, value in env.items() if not name.startswith(("DUBU_QUANT_", "DUBU_CONVERSION_"))
+                       and name not in ("DUBU_CALIBRATION_LAZY_TABLE", "DUBU_SOURCE_RECEIPT")}
+    calibration_env.update(DUBU_CALIBRATION_ONLY="1", DUBU_QUANT_TYPE="Q4_K_M")
     subprocess.run(["bash", str(ASSETS / "bin" / "calibrate.sh"), control["first"], str(corpus), "1", str(directory)],
                    env=calibration_env, check=True, stdout=sys.stderr)
     checksums = (directory / "calibration-inputs.sha256").read_text(encoding="utf-8").splitlines()
@@ -282,12 +282,12 @@ def converter_identity(converter, revision):
 
 def controlled_env(args):
     env = dict(os.environ)
-    for name in ("UMA_SOURCE_RECEIPT", "UMA_IMATRIX_SOURCE_JOB", "UMA_SHARED_IMATRIX_DIR",
-                 "UMA_IMATRIX_FILE", "UMA_IMATRIX_SHA256",
-                 "UMA_QUANT_BUFFER_MIB", "UMA_CALIBRATION_GPU_LAYERS", "UMA_CALIBRATION_LOAD_MODE",
-                 "UMA_CALIBRATION_MODE", "UMA_RPC_TRANSPORT", "RPC_PEERS", "NODE_TENSOR_SPLIT"):
+    for name in ("DUBU_SOURCE_RECEIPT", "DUBU_IMATRIX_SOURCE_JOB", "DUBU_SHARED_IMATRIX_DIR",
+                 "DUBU_IMATRIX_FILE", "DUBU_IMATRIX_SHA256",
+                 "DUBU_QUANT_BUFFER_MIB", "DUBU_CALIBRATION_GPU_LAYERS", "DUBU_CALIBRATION_LOAD_MODE",
+                 "DUBU_CALIBRATION_MODE", "DUBU_RPC_TRANSPORT", "RPC_PEERS", "NODE_TENSOR_SPLIT"):
         env.pop(name, None)
-    settings = {"UMA_CALIBRATION_MODE": args.calibration, "UMA_QUANT_BUFFER_MIB": str(args.buffer_mib)}
+    settings = {"DUBU_CALIBRATION_MODE": args.calibration, "DUBU_QUANT_BUFFER_MIB": str(args.buffer_mib)}
     if args.calibration in ("tcp", "usb4"):
         require(args.rpc_peers and args.tensor_split, "pooled calibration requires --rpc-peers and --tensor-split")
         peers = args.rpc_peers.split(",")
@@ -299,7 +299,7 @@ def controlled_env(args):
         settings.update(RPC_PEERS=args.rpc_peers, NODE_TENSOR_SPLIT=args.tensor_split)
     else:
         require(not args.rpc_peers and not args.tensor_split, "RPC arguments apply to pooled calibration")
-        settings.update(UMA_CALIBRATION_GPU_LAYERS=str(args.gpu_layers), UMA_CALIBRATION_LOAD_MODE=args.load_mode)
+        settings.update(DUBU_CALIBRATION_GPU_LAYERS=str(args.gpu_layers), DUBU_CALIBRATION_LOAD_MODE=args.load_mode)
     env.update(settings)
     return env, settings
 
@@ -488,10 +488,10 @@ def build(args):
     converter_revision = source["converter_revision"]
     converter = args.converter
     if converter is None:
-        if converter_revision != lock["converter_revision"] and os.environ.get("UMA_CONVERTER_ROOT"):
-            converter = Path(os.environ["UMA_CONVERTER_ROOT"]) / converter_revision
-        elif os.environ.get("UMA_CONVERTER"):
-            converter = Path(os.environ["UMA_CONVERTER"])
+        if converter_revision != lock["converter_revision"] and os.environ.get("DUBU_CONVERTER_ROOT"):
+            converter = Path(os.environ["DUBU_CONVERTER_ROOT"]) / converter_revision
+        elif os.environ.get("DUBU_CONVERTER"):
+            converter = Path(os.environ["DUBU_CONVERTER"])
     require(converter is not None, f"provide --converter at {converter_revision}")
     converter = converter.resolve(strict=True)
     default_layout, layouts = kv_layouts(args, tiers)
@@ -551,7 +551,7 @@ def build(args):
                 checkpoint_args += ["--scratch", args.scratch]
         facts = read_output(run_script("catalog/checkpoint.py", *checkpoint_args, capture=True))
         save_json(source_receipt, facts)
-        env["UMA_SOURCE_RECEIPT"] = str(source_receipt)
+        env["DUBU_SOURCE_RECEIPT"] = str(source_receipt)
         reference = convert(root, converter, recipe, facts)
         corpus = args.corpus.resolve(strict=True) if args.corpus else root / "corpus.txt"
         if not args.corpus:
@@ -573,7 +573,7 @@ def build(args):
             tier_env, tier_reference = dict(env), reference
             matrix = pins["imatrix"] if str(tier) in pins.get("imatrix", {}).get("tiers", ()) else control_matrix
             if matrix:
-                tier_env.update(UMA_IMATRIX_FILE=matrix["path"], UMA_IMATRIX_SHA256=matrix["sha256"])
+                tier_env.update(DUBU_IMATRIX_FILE=matrix["path"], DUBU_IMATRIX_SHA256=matrix["sha256"])
             if str(tier) in pins.get("source_gguf", {}).get("tiers", ()):
                 tier_reference = Path(pins["source_gguf"]["path"])
             planned = native_plan(recipe, tier, layout, tier_reference, native_dry_run=native_dry_run)

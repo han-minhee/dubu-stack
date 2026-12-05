@@ -11,13 +11,13 @@ import tempfile
 
 from .common import require
 
-SOURCE_URL = "https://github.com/han-minhee/uma-llm"
+SOURCE_URL = "https://github.com/han-minhee/dubu-llm"
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 SHA = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
-PACKAGES = {"runtime": "uma-llm", "tools": "uma-llm-tools"}
+PACKAGES = {"runtime": "dubu-llm", "tools": "dubu-llm-tools"}
 
 
 def inspect_archive(archive, source_commit, target):
@@ -64,7 +64,7 @@ def inspect_archive(archive, source_commit, target):
         labels = config["config"]["Labels"]
         require(labels.get("org.opencontainers.image.revision") == source_commit and
                 labels.get("org.opencontainers.image.source") == SOURCE_URL and
-                labels.get("io.uma-llm.image.target") == target, "OCI labels differ from the release inputs")
+                labels.get("io.dubu-llm.image.target") == target, "OCI labels differ from the release inputs")
         require(config["config"].get("User") == "10001:10001", "OCI image must be non-root")
         predicates = set()
         for entry in root["manifests"]:
@@ -109,13 +109,13 @@ def build(args):
     output = args.output.resolve()
     require(not output.exists(), "OCI archive destination already exists")
     require(output.parent.is_dir(), "create the archive directory first")
-    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".uma-image-") as staging:
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".dubu-image-") as staging:
         archive = Path(staging) / "image.tar"
         subprocess.run(["docker", "buildx", "build", "--target", args.target, "--platform", "linux/amd64",
                         "--sbom=true", "--provenance=mode=max", "--tag", f"{PACKAGES[args.target]}:build",
                         "--label", f"org.opencontainers.image.source={SOURCE_URL}",
                         "--label", f"org.opencontainers.image.revision={commit}",
-                        "--label", f"io.uma-llm.image.target={args.target}",
+                        "--label", f"io.dubu-llm.image.target={args.target}",
                         "--output", f"type=oci,dest={archive}", "."], cwd=checkout, check=True)
         report = inspect_archive(archive, commit, args.target)
         require(not output.exists(), "archive destination appeared during build")
@@ -199,7 +199,7 @@ def ensure_registry_tag(repo, tag, digest, create_command):
 
 
 def public_key():
-    return Path(os.environ.get("UMA_COSIGN_PUBLIC_KEY", "keys/cosign.pub")).resolve(strict=True)
+    return Path(os.environ.get("DUBU_COSIGN_PUBLIC_KEY", "keys/cosign.pub")).resolve(strict=True)
 
 
 def signature_command(reference):

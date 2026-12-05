@@ -267,7 +267,7 @@ def main(argv=None):
         base = endpoint(args.base_url)
         key = args.key_file.read_text().strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", key):
-            raise ValueError("key file must contain a UMA bearer key")
+            raise ValueError("key file must contain a Dubu bearer key")
         manifest = load_manifest(args.manifest, models)
         prompts = {}
         timeout = 120

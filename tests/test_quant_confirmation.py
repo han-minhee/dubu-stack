@@ -1,8 +1,8 @@
 import unittest
 
-from uma_llm.quantsearch.confirmation import compare, percentile, tail_sampler, task_gain
-from uma_llm.quantsearch.pareto import Point, beats, front
-from uma_llm.quantsearch.spec import load
+from dubu_llm.quantsearch.confirmation import compare, percentile, tail_sampler, task_gain
+from dubu_llm.quantsearch.pareto import Point, beats, front
+from dubu_llm.quantsearch.spec import load
 
 
 class ConfirmationTests(unittest.TestCase):

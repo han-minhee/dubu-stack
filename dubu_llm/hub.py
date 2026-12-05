@@ -16,8 +16,8 @@ if IN_WHEEL:
 else:
     from catalog.gguf import validate, verify_tier_roster
 
-MODEL_REPO = re.compile(r"han-minhee/(?:uma-[a-z0-9][a-z0-9-]*-gguf|[A-Za-z0-9][A-Za-z0-9_.-]*-uma)")
-CATALOG_REPO = "han-minhee/uma-catalog"
+MODEL_REPO = re.compile(r"han-minhee/(?:dubu-[a-z0-9][a-z0-9-]*-gguf|[A-Za-z0-9][A-Za-z0-9_.-]*-dubu)")
+CATALOG_REPO = "han-minhee/dubu-catalog"
 TEMPLATE = "configs/{tier}-node.json"
 
 
@@ -99,7 +99,7 @@ def resumable_upload(api, repo, stage, paths, release_version, *, expected_catal
         revision = before.sha
     else:
         result = api.upload_folder(repo_id=repo, repo_type="model", folder_path=stage, allow_patterns=paths,
-                                   parent_commit=before.sha, commit_message=f"Stage UMA LLM {release_version}")
+                                   parent_commit=before.sha, commit_message=f"Stage Dubu LLM {release_version}")
         revision = result.oid
     confirm(api, repo, revision, payload, private=True)
     api.create_tag(repo, repo_type="model", tag=release_version, revision=revision, exist_ok=True)
@@ -131,9 +131,9 @@ def card(receipt, commit, release_version, results):
     lines = ["---", "library_name: llama.cpp", "tags:", "- gguf", "- rocm",
              f"base_model: {source['repo']}", "base_model_relation: quantized",
              f"license: {source['license'].lower()}", "---", "",
-             f"# {source['repo'].split('/')[-1]} (UMA LLM)", "",
-             f"Quantized GGUF weights for [UMA LLM {release_version}](https://github.com/han-minhee/uma-llm/releases/tag/{release_version}) on AMD ROCm (`gfx1151`), built from [{source['repo']}](https://huggingface.co/{source['repo']}/tree/{source['revision']}).",
-             f"Serving profile: {recipe['context']} tokens/slot, {recipe['slots']} slots, {recipe['cache']} KV ([recipe](recipe.json), [source](https://github.com/han-minhee/uma-llm/blob/{commit}/recipes/{recipe['model']}.json)).",
+             f"# {source['repo'].split('/')[-1]} (Dubu LLM)", "",
+             f"Quantized GGUF weights for [Dubu LLM {release_version}](https://github.com/han-minhee/dubu-llm/releases/tag/{release_version}) on AMD ROCm (`gfx1151`), built from [{source['repo']}](https://huggingface.co/{source['repo']}/tree/{source['revision']}).",
+             f"Serving profile: {recipe['context']} tokens/slot, {recipe['slots']} slots, {recipe['cache']} KV ([recipe](recipe.json), [source](https://github.com/han-minhee/dubu-llm/blob/{commit}/recipes/{recipe['model']}.json)).",
              "", "| Tier | Quantizer | GGUF bytes |", "| --- | --- | ---: |"]
     for tier, variant in sorted(receipt["variants"].items()):
         spec = recipe["variants"][tier]
@@ -146,7 +146,7 @@ def card(receipt, commit, release_version, results):
 
 
 def publish_model(args):
-    require(MODEL_REPO.fullmatch(args.repo), "expected a dedicated han-minhee/uma-*-gguf model repository")
+    require(MODEL_REPO.fullmatch(args.repo), "expected a dedicated han-minhee/dubu-*-gguf model repository")
     release_version = version(args.version)
     require(COMMIT.fullmatch(args.source_commit), "model card needs an immutable UMA source commit")
     root = args.work_dir.resolve()
@@ -155,7 +155,7 @@ def publish_model(args):
     api = api_for(args.token_file)
     results = args.measurements.read_text(encoding="utf-8")
     require(results.strip() and len(results) < 32000, "supply a reviewed Markdown measurement summary")
-    with tempfile.TemporaryDirectory(dir=root, prefix=".uma-hub-") as directory:
+    with tempfile.TemporaryDirectory(dir=root, prefix=".dubu-hub-") as directory:
         stage = Path(directory)
         release = stage / release_version
         release.mkdir()
@@ -307,14 +307,14 @@ def validate_catalog(args):
         flags.extend(("--variant", variant))
     if getattr(args, "offline_cache", None) is not None:
         flags.extend(("--offline-cache", args.offline_cache))
-    run_script("bin/uma_publish.py", *flags)
+    run_script("bin/dubu_publish.py", *flags)
     return {"schema": 1, "config_dir": str(args.output.resolve()), "tiers": sorted(set(tiers))}
 
 
 def publish_catalog(args):
     release_version = version(args.version)
     expected_parent = getattr(args, "expected_parent", None)
-    with tempfile.TemporaryDirectory(prefix="uma-catalog-") as directory:
+    with tempfile.TemporaryDirectory(prefix="dubu-catalog-") as directory:
         stage = Path(directory)
         paths = []
         for tier in model.TIERS:
@@ -327,8 +327,8 @@ def publish_catalog(args):
             shutil.copyfile(source, destination)
             paths.append(relative)
         if expected_parent is None:
-            (stage / "README.md").write_text("# UMA LLM catalog\n\n"
-                                            "Pinned model and embedding manifests for the UMA LLM serving image.\n",
+            (stage / "README.md").write_text("# Dubu LLM catalog\n\n"
+                                            "Pinned model and embedding manifests for the Dubu LLM serving image.\n",
                                             encoding="utf-8", newline="\n")
             paths.append("README.md")
         api = api_for(args.token_file)

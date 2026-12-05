@@ -21,24 +21,24 @@ cd "$root"
     python3 -m unittest discover -s tests -p 'test_*.py' -v
     shellcheck -x bin/*.sh appliance/*.sh tests/*.sh
     actionlint
-    UMA_IMAGE=uma-llm:check KFD_GID=109 docker compose --profile head --profile worker config --quiet
-    UMA_IMAGE=uma-llm:check KFD_GID=109 RENDER_GID=110 USB4_SOCKET_DIR=/tmp/uma-check \
-        UMA_USB4_SELINUX_LEVEL=s0:c100,c200 \
+    DUBU_IMAGE=dubu-llm:check KFD_GID=109 docker compose --profile head --profile worker config --quiet
+    DUBU_IMAGE=dubu-llm:check KFD_GID=109 RENDER_GID=110 USB4_SOCKET_DIR=/tmp/dubu-check \
+        DUBU_USB4_SELINUX_LEVEL=s0:c100,c200 \
         docker compose -f compose.yaml -f compose.usb4.yaml -f compose.gpu-groups.yaml \
         -f compose.usb4.selinux.yaml --profile head --profile worker config --format json |
         jq -e '[.services.head, .services.worker] | all(.security_opt | sort == ["label=level:s0:c100,c200", "no-new-privileges:true"])'
 
-    UMA_TEST_ARTIFACT_DIR="$transport_dir" bash tests/transport_smoke.sh
+    DUBU_TEST_ARTIFACT_DIR="$transport_dir" bash tests/transport_smoke.sh
     docker pull "$runtime"
     docker pull "$tools"
     bash tests/image_smoke.sh "$runtime"
     docker run --rm --network none "$tools" model plan gemma-4-31b --tier 1
     docker run --rm --network none --entrypoint behavior-pipeline "$tools" --help
-    docker run --rm --network none --entrypoint /opt/uma/venv/bin/python "$tools" \
+    docker run --rm --network none --entrypoint /opt/dubu/venv/bin/python "$tools" \
         /opt/llama.cpp/convert_hf_to_gguf.py --help
     for tool in llama-imatrix llama-quantize; do
         status=0
-        usage=$(docker run --rm --network none --entrypoint "/opt/uma/bin/$tool.bin" "$tools" --help 2>&1) || status=$?
+        usage=$(docker run --rm --network none --entrypoint "/opt/dubu/bin/$tool.bin" "$tools" --help 2>&1) || status=$?
         if (( status > 1 )) || [[ $usage != *Usage* && $usage != *usage* ]]; then
             printf '%s
 ' "$usage"
@@ -46,7 +46,7 @@ cd "$root"
         fi
     done
     docker run --rm --network none --entrypoint sh "$runtime" -ec \
-        'for tool in llama-bench llama-imatrix llama-quantize llama-perplexity; do test ! -e "/opt/uma/bin/$tool.bin"; done'
+        'for tool in llama-bench llama-imatrix llama-quantize llama-perplexity; do test ! -e "/opt/dubu/bin/$tool.bin"; done'
 } >&2
 
 jq -n --arg revision "$(git rev-parse HEAD)" --arg runtime "${runtime##*@}" --arg tools "${tools##*@}" \

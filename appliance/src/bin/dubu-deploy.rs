@@ -10,7 +10,7 @@ mod host {
     use std::process::{Command, Stdio};
 
     use anyhow::{Context, Result, bail, ensure};
-    use uma_appliance::linux::{
+    use dubu_appliance::linux::{
         Transport, device_group, gpu_sysfs, gtt_bytes, memory_bytes, property, render_path,
         setting, topology, uid,
     };
@@ -56,7 +56,7 @@ mod host {
                 break;
             } else {
                 bail!(
-                    "export UMA_RPC_TRANSPORT when passing an unrecognized Compose project option"
+                    "export DUBU_RPC_TRANSPORT when passing an unrecognized Compose project option"
                 );
             }
         }
@@ -68,8 +68,8 @@ mod host {
         let mut level = None;
         for line in output.split(|byte| *byte == b'\n') {
             for (key, setting) in [
-                (b"UMA_RPC_TRANSPORT=".as_slice(), &mut transport),
-                (b"UMA_USB4_SELINUX_LEVEL=".as_slice(), &mut level),
+                (b"DUBU_RPC_TRANSPORT=".as_slice(), &mut transport),
+                (b"DUBU_USB4_SELINUX_LEVEL=".as_slice(), &mut level),
             ] {
                 if let Some(value) = line.strip_prefix(key) {
                     ensure!(
@@ -113,8 +113,8 @@ mod host {
         if kfd != render {
             command.arg("-f").arg(root.join("compose.gpu-groups.yaml"));
         }
-        let transport = env::var("UMA_RPC_TRANSPORT").ok();
-        let level = env::var("UMA_USB4_SELINUX_LEVEL").ok();
+        let transport = env::var("DUBU_RPC_TRANSPORT").ok();
+        let level = env::var("DUBU_USB4_SELINUX_LEVEL").ok();
         let (transport, level) =
             if transport.is_none() || (transport.as_deref() == Some("usb4") && level.is_none()) {
                 let mut probe = Command::new(command.get_program());
@@ -140,18 +140,18 @@ mod host {
                 (transport, level)
             };
         let transport = Transport::parse(transport.as_deref().unwrap_or_default())?;
-        command.env("UMA_RPC_TRANSPORT", transport.name());
+        command.env("DUBU_RPC_TRANSPORT", transport.name());
         if transport == Transport::Usb4 {
             command.arg("-f").arg(root.join("compose.usb4.yaml"));
             if let Some(level) = level.filter(|value| !value.is_empty()) {
                 ensure!(
                     valid_level(&level),
-                    "set UMA_USB4_SELINUX_LEVEL to the running sidecar MCS level"
+                    "set DUBU_USB4_SELINUX_LEVEL to the running sidecar MCS level"
                 );
                 command
                     .arg("-f")
                     .arg(root.join("compose.usb4.selinux.yaml"))
-                    .env("UMA_USB4_SELINUX_LEVEL", level);
+                    .env("DUBU_USB4_SELINUX_LEVEL", level);
             }
         }
         Err(command.args(args).exec().into())
@@ -161,7 +161,7 @@ mod host {
         let write_ttm = args.len() == 1 && args[0] == "--write-ttm";
         ensure!(
             args.is_empty() || write_ttm,
-            "usage: uma-deploy host-setup [--write-ttm]"
+            "usage: dubu-deploy host-setup [--write-ttm]"
         );
         let render = render_path(&setting("RENDER_DEVICE", "/dev/dri/renderD128"))?;
         let kfd_gid = device_group(Path::new("/dev/kfd"))?;
@@ -252,7 +252,7 @@ mod host {
                 }
             }
         }
-        let config = "/etc/modprobe.d/90-uma-llm-ttm.conf";
+        let config = "/etc/modprobe.d/90-dubu-llm-ttm.conf";
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -273,7 +273,7 @@ mod host {
             Some("compose") => compose(Path::new("."), &args[1..]),
             Some("host-setup") => preflight(&args[1..]),
             _ => bail!(
-                "usage: uma-deploy compose [--root DIR] [COMPOSE_ARGS...] | host-setup [--write-ttm]"
+                "usage: dubu-deploy compose [--root DIR] [COMPOSE_ARGS...] | host-setup [--write-ttm]"
             ),
         }
     }
@@ -286,7 +286,7 @@ mod host {
         fn compose_probes_project_args_only() -> Result<()> {
             let args = [
                 "-p",
-                "uma",
+                "dubu",
                 "--env-file=config.env",
                 "--profile",
                 "head",
@@ -298,7 +298,7 @@ mod host {
             assert_eq!(compose_options(&args)?, &args[..5]);
             assert!(compose_options(&["-f".into(), "-".into()]).is_err());
             let (transport, level) = read_compose_settings(
-                b"UMA_RPC_TRANSPORT=usb4\nHF_TOKEN=private\nUMA_USB4_SELINUX_LEVEL=s0:c1,c2\n",
+                b"DUBU_RPC_TRANSPORT=usb4\nHF_TOKEN=private\nDUBU_USB4_SELINUX_LEVEL=s0:c1,c2\n",
             )?;
             assert_eq!(transport.as_deref(), Some("usb4"));
             assert!(level.as_deref().is_some_and(valid_level));
@@ -311,7 +311,7 @@ mod host {
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     if let Err(error) = host::run() {
-        eprintln!("uma-deploy: {error:#}");
+        eprintln!("dubu-deploy: {error:#}");
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
@@ -319,6 +319,6 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("uma-deploy requires Linux");
+    eprintln!("dubu-deploy requires Linux");
     std::process::exit(1);
 }

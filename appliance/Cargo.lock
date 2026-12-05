@@ -326,7 +326,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "uma-appliance"
+name = "dubu-appliance"
 version = "0.1.0"
 dependencies = [
  "anyhow",

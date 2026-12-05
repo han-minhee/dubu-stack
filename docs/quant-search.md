@@ -1,6 +1,6 @@
 # Quantization search
 
-`uma-llm quant` searches per-tensor quantization recipes and reports which
+`dubu-llm quant` searches per-tensor quantization recipes and reports which
 measured points beat each locked reference on gfx1151. The search compares file
 size, KL divergence (KLD) against reference logits, and prefill and decode
 throughput. References include Unsloth and publisher files. A winning recipe
@@ -119,9 +119,9 @@ Run the experiments in a ROCm PyTorch environment with NumPy. Keep the
 search corpus and native evaluation settings fixed across arms.
 
 ```sh
-uma-llm quant gsq "$REFERENCE" "$SEED" "$IMATRIX" "$GSQ_DIR" \
+dubu-llm quant gsq "$REFERENCE" "$SEED" "$IMATRIX" "$GSQ_DIR" \
   --tensor '^blk\.0\.ffn_up\.weight$' --device cuda
-uma-llm quant rco "$STORE" "$PROBES" "$RCO_RECEIPT" \
+dubu-llm quant rco "$STORE" "$PROBES" "$RCO_RECEIPT" \
   --budget-bytes "$BUDGET" --device cuda
 ```
 
@@ -145,14 +145,14 @@ Use the tools image on each Linux node. The store must be one shared volume
 outside Git.
 
 ```sh
-uma-llm quant fetch-refs gemma-4-31b --output "$STORE/references" --aria2
-uma-llm quant fetch-corpora gemma-4-31b --output "$STORE/corpora-src" --aria2
-uma-llm quant init gemma-4-31b "$STORE" --reference "$JOB/reference/reference.gguf" \
+dubu-llm quant fetch-refs gemma-4-31b --output "$STORE/references" --aria2
+dubu-llm quant fetch-corpora gemma-4-31b --output "$STORE/corpora-src" --aria2
+dubu-llm quant init gemma-4-31b "$STORE" --reference "$JOB/reference/reference.gguf" \
   --corpus wikipedia-en=/data/wikipedia-en.txt --corpus wikipedia-ko=/data/wikipedia-ko.txt
-uma-llm quant worker "$STORE"            # on every node
-uma-llm quant advance "$STORE" --watch   # on one node
-uma-llm quant report "$STORE"
-uma-llm quant promote "$STORE" <trial> --tier 1
+dubu-llm quant worker "$STORE"            # on every node
+dubu-llm quant advance "$STORE" --watch   # on one node
+dubu-llm quant report "$STORE"
+dubu-llm quant promote "$STORE" <trial> --tier 1
 ```
 
 ### Pooled models

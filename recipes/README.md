@@ -1,6 +1,6 @@
 # Model recipes
 
-These version 1 recipes drive `uma-llm model plan` and `model build`.
+These version 1 recipes drive `dubu-llm model plan` and `model build`.
 Checkpoint licenses, hashes, and converter revisions come from the existing
 [checkpoint lock](../catalog/checkpoint-lock.json).
 

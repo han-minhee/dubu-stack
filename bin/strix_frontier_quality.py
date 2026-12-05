@@ -6,9 +6,9 @@ import hashlib
 from pathlib import Path
 import struct
 
-from uma_llm.common import identity, read_json, require, save_json
-from uma_llm.quantsearch.confirmation import load_kld_blocks
-from uma_llm.quantsearch.evaluate import artifact_identity, cache_options
+from dubu_llm.common import identity, read_json, require, save_json
+from dubu_llm.quantsearch.confirmation import load_kld_blocks
+from dubu_llm.quantsearch.evaluate import artifact_identity, cache_options
 from strix_frontier import CACHE, RUNTIME, check_space, compare_layout, host_monitor, inspect_gguf, native_identity, trial_label
 from strix_frontier_blocks import TimedRunner, arm_environment, cool
 

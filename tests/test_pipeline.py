@@ -265,8 +265,8 @@ class PipelineTest(unittest.TestCase):
                                           corpus, False, False, target_gib=18, rules=rules)
             self.assertEqual(files, [candidate])
             self.assertEqual(run.call_args.args[0][-2], "18")
-            self.assertEqual(run.call_args.kwargs["env"]["UMA_QUANT_TYPE"], "solver")
-            self.assertEqual(run.call_args.kwargs["env"]["UMA_QUANT_RULES_FILE"], str(rules))
+            self.assertEqual(run.call_args.kwargs["env"]["DUBU_QUANT_TYPE"], "solver")
+            self.assertEqual(run.call_args.kwargs["env"]["DUBU_QUANT_RULES_FILE"], str(rules))
 
     def test_conversion_receipt_keeps_locked_publisher_and_complete_shard_set(self):
         lock = json.loads(LOCK.read_text(encoding="utf-8"))
@@ -384,7 +384,7 @@ class PipelineTest(unittest.TestCase):
                 "df": 'printf "\nname 1 1 1000000000 1 mount\n"',
                 "llama-imatrix.bin": 'while [[ $1 != -o ]]; do shift; done\nprintf "test matrix\n" > "$2"',
                 "python3": ('[[ $# == 4 && -f $1 && $2 == --check-minimax-matrix && $4 == calibration.imatrix && -s $4 ]]\n'
-                            '[[ ! -e .quantize ]]\nprintf "preflight\n" >&2\nexit "${UMA_TEST_PREFLIGHT_EXIT:-0}"'),
+                            '[[ ! -e .quantize ]]\nprintf "preflight\n" >&2\nexit "${DUBU_TEST_PREFLIGHT_EXIT:-0}"'),
                 "llama-quantize.bin": 'printf "quantizer\n" >&2\ncp -- "${@: -3:1}" "${@: -2:1}"',
             }
             for name, body in binaries.items():
@@ -394,39 +394,39 @@ class PipelineTest(unittest.TestCase):
             reference, corpus = root / "reference.gguf", root / "corpus.txt"
             reference.write_bytes(tensor_file())
             corpus.write_text("test corpus\n", encoding="utf-8")
-            env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "UMA_QUANT_TYPE": "Q3_K_M",
-                   "UMA_QUANT_RULES_FILE": str(pipeline.ROOT / "catalog/minimax-m3-1-flash-gfx1151.types")}
+            env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "DUBU_QUANT_TYPE": "Q3_K_M",
+                   "DUBU_QUANT_RULES_FILE": str(pipeline.ROOT / "catalog/minimax-m3-1-flash-gfx1151.types")}
             command = ["bash", "bin/calibrate.sh", str(reference), str(corpus), "1"]
             job = root / "quantization"
             job.mkdir()
-            failed = subprocess.run([*command, str(job)], env=env | {"UMA_TEST_PREFLIGHT_EXIT": "1"},
+            failed = subprocess.run([*command, str(job)], env=env | {"DUBU_TEST_PREFLIGHT_EXIT": "1"},
                                     capture_output=True, text=True, cwd=pipeline.ROOT)
             self.assertEqual(failed.returncode, 1)
             self.assertIn("preflight\n", failed.stderr)
             self.assertNotIn("quantizer\n", failed.stderr)
             self.assertFalse((job / ".quantize").exists())
             subprocess.run([*command, str(job)], env=env, check=True, cwd=pipeline.ROOT, capture_output=True)
-            completed = subprocess.run([*command, str(job)], env=env | {"UMA_TEST_PREFLIGHT_EXIT": "1"},
+            completed = subprocess.run([*command, str(job)], env=env | {"DUBU_TEST_PREFLIGHT_EXIT": "1"},
                                        check=True, cwd=pipeline.ROOT, capture_output=True, text=True)
             self.assertNotIn("preflight\n", completed.stderr)
             matrix_only = root / "matrix-only"
             matrix_only.mkdir()
             calibrated = subprocess.run([*command, str(matrix_only)], cwd=pipeline.ROOT, check=True,
-                                        env=env | {"UMA_CALIBRATION_ONLY": "1", "UMA_TEST_PREFLIGHT_EXIT": "1"},
+                                        env=env | {"DUBU_CALIBRATION_ONLY": "1", "DUBU_TEST_PREFLIGHT_EXIT": "1"},
                                         capture_output=True, text=True)
             self.assertNotIn("preflight\n", calibrated.stderr)
             self.assertTrue((matrix_only / "calibration.imatrix").is_file())
             self.assertFalse((matrix_only / ".quantize").exists())
 
             alternative_rules = root / "custom.types"
-            alternative_rules.write_bytes(Path(env["UMA_QUANT_RULES_FILE"]).read_bytes() + b"\n")
+            alternative_rules.write_bytes(Path(env["DUBU_QUANT_RULES_FILE"]).read_bytes() + b"\n")
             for variant, rules in (("custom", str(alternative_rules)), ("generic", "")):
                 with self.subTest(rules=variant):
                     output = root / variant
                     output.mkdir()
                     generated = subprocess.run(
                         [*command, str(output)], check=True, cwd=pipeline.ROOT, capture_output=True, text=True,
-                        env=env | {"UMA_QUANT_RULES_FILE": rules, "UMA_TEST_PREFLIGHT_EXIT": "1"},
+                        env=env | {"DUBU_QUANT_RULES_FILE": rules, "DUBU_TEST_PREFLIGHT_EXIT": "1"},
                     )
                     self.assertNotIn("preflight\n", generated.stderr)
                     self.assertIn("quantizer\n", generated.stderr)
@@ -498,14 +498,14 @@ class PipelineTest(unittest.TestCase):
             tools.mkdir()
             native_log = root / "native-runs"
             binaries = {"df": 'printf "\nname 1 1 1000000000 1 mount\n"',
-                        "llama-imatrix.bin": 'echo run >> "$UMA_TEST_RUNS"\n'
+                        "llama-imatrix.bin": 'echo run >> "$DUBU_TEST_RUNS"\n'
                                              'while [[ $1 != -o ]]; do shift; done\nprintf matrix > "$2"',
                         "llama-quantize.bin": 'cp -- "${@: -3:1}" "${@: -2:1}"'}
             for name, body in binaries.items():
                 executable = tools / name
                 executable.write_text(f"#!/bin/bash\nset -eu\n{body}\n", encoding="utf-8")
                 executable.chmod(0o700)
-            env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "UMA_TEST_RUNS": str(native_log)}
+            env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "DUBU_TEST_RUNS": str(native_log)}
             args = [sys.executable, str(pipeline.ROOT / "catalog/pipeline.py"), str(reference), str(root / "candidate"),
                     "--model-id", model, "--nodes", "1", "--target-gib", "1", "--conversion-receipt", str(receipt)]
             reference.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
@@ -529,13 +529,13 @@ class PipelineTest(unittest.TestCase):
             binaries = {
                 "df": 'printf "\\nname 1 1 1000000000 1 mount\\n"',
                 "llama-imatrix.bin": (
-                    'printf "run\\n" >> "$UMA_TEST_IMATRIX_COUNT"\n'
-                    'printf "%s\\n" "$*" >> "$UMA_TEST_IMATRIX_ARGS"\n'
+                    'printf "run\\n" >> "$DUBU_TEST_IMATRIX_COUNT"\n'
+                    'printf "%s\\n" "$*" >> "$DUBU_TEST_IMATRIX_ARGS"\n'
                     'while [[ $1 != -o ]]; do shift; done\n'
                     'printf "test imatrix\\n" > "$2"'
                 ),
                 "llama-quantize.bin": (
-                    'printf "%s\\n" "$*" >> "$UMA_TEST_QUANT_ARGS"\n'
+                    'printf "%s\\n" "$*" >> "$DUBU_TEST_QUANT_ARGS"\n'
                     'if [[ ${!#} =~ ^[1-9][0-9]*$ ]]; then set -- "${@:1:$#-1}"; fi\n'
                     'cp -- "${@: -3:1}" "${@: -2:1}"'
                 ),
@@ -549,9 +549,9 @@ class PipelineTest(unittest.TestCase):
             work, count, native_args = root / "jobs", root / "imatrix-count", root / "imatrix-args"
             quant_args = root / "quant-args"
             env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}',
-                   "UMA_TEST_IMATRIX_COUNT": str(count), "UMA_TEST_IMATRIX_ARGS": str(native_args),
-                   "UMA_TEST_QUANT_ARGS": str(quant_args), "LC_ALL": "C"}
-            env.pop("UMA_QUANT_THREADS", None)
+                   "DUBU_TEST_IMATRIX_COUNT": str(count), "DUBU_TEST_IMATRIX_ARGS": str(native_args),
+                   "DUBU_TEST_QUANT_ARGS": str(quant_args), "LC_ALL": "C"}
+            env.pop("DUBU_QUANT_THREADS", None)
             command = [sys.executable, str(pipeline.ROOT / "catalog" / "pipeline.py"), str(reference), str(work),
                        "--model-id", "test-model", "--nodes", "1,2,4", "--target-gib", "1"]
             first = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
@@ -568,7 +568,7 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(list(work.glob(".imatrix-*")), [])
 
             origin = receipts[0].parent
-            matched_env = env | {"UMA_IMATRIX_SOURCE_JOB": str(origin), "UMA_QUANT_THREADS": "4"}
+            matched_env = env | {"DUBU_IMATRIX_SOURCE_JOB": str(origin), "DUBU_QUANT_THREADS": "4"}
             recipe_command = [*command[:3], str(root / "alternate"), "--model-id", "test-model",
                               "--nodes", "1", "--recipe", "Q4_K_S", "--corpus", str(work / "corpus.txt")]
             alternate = subprocess.run(recipe_command, env=matched_env, capture_output=True, text=True, check=True)
@@ -577,8 +577,8 @@ class PipelineTest(unittest.TestCase):
             self.assertTrue(quant_calls[0].endswith(" F16"))
             self.assertTrue(quant_calls[-1].endswith(" Q4_K_S 4"))
             self.assertEqual((revised / "calibration-options.txt").read_text().split()[-1], "4")
-            for threads, error in (("2", "options changed"), ("0", "invalid UMA_QUANT_THREADS")):
-                rejected = subprocess.run(recipe_command, env=matched_env | {"UMA_QUANT_THREADS": threads},
+            for threads, error in (("2", "options changed"), ("0", "invalid DUBU_QUANT_THREADS")):
+                rejected = subprocess.run(recipe_command, env=matched_env | {"DUBU_QUANT_THREADS": threads},
                                           capture_output=True, text=True)
                 self.assertEqual(rejected.returncode, 1)
                 self.assertIn(error, rejected.stderr)
@@ -598,24 +598,24 @@ class PipelineTest(unittest.TestCase):
             matrix_job.mkdir()
             calibration = ["bash", str(pipeline.ROOT / "bin/calibrate.sh"), str(reference),
                            str(work / "corpus.txt"), "999", str(matrix_job)]
-            matrix_env = env | {"UMA_CALIBRATION_ONLY": "1", "UMA_CALIBRATION_CTX_SIZE": "512",
-                                "UMA_CALIBRATION_BATCH_SIZE": "512", "UMA_CALIBRATION_UBATCH_SIZE": "128",
-                                "UMA_CALIBRATION_CHUNKS": "24", "UMA_CALIBRATION_THREADS": "8",
-                                "UMA_CALIBRATION_FIT": "off"}
+            matrix_env = env | {"DUBU_CALIBRATION_ONLY": "1", "DUBU_CALIBRATION_CTX_SIZE": "512",
+                                "DUBU_CALIBRATION_BATCH_SIZE": "512", "DUBU_CALIBRATION_UBATCH_SIZE": "128",
+                                "DUBU_CALIBRATION_CHUNKS": "24", "DUBU_CALIBRATION_THREADS": "8",
+                                "DUBU_CALIBRATION_FIT": "off"}
             subprocess.run(calibration, env=matrix_env, capture_output=True, text=True, check=True)
             expected = "--ctx-size 512 --batch-size 512 --ubatch-size 128 --chunks 24 --threads 8 --fit off"
             default_args, explicit_args = native_args.read_text().splitlines()
             self.assertNotIn("--ctx-size", default_args)
             self.assertTrue(explicit_args.endswith(expected))
             self.assertIn(expected, (matrix_job / "calibration-options.txt").read_text())
-            different = subprocess.run(calibration, env=matrix_env | {"UMA_CALIBRATION_CHUNKS": "1"},
+            different = subprocess.run(calibration, env=matrix_env | {"DUBU_CALIBRATION_CHUNKS": "1"},
                                        capture_output=True, text=True)
             self.assertEqual(different.returncode, 1)
             self.assertIn("options changed", different.stderr)
-            invalid = subprocess.run(calibration, env=matrix_env | {"UMA_CALIBRATION_BATCH_SIZE": "2147483648"},
+            invalid = subprocess.run(calibration, env=matrix_env | {"DUBU_CALIBRATION_BATCH_SIZE": "2147483648"},
                                      capture_output=True, text=True)
             self.assertEqual(invalid.returncode, 1)
-            self.assertIn("invalid UMA_CALIBRATION_BATCH_SIZE", invalid.stderr)
+            self.assertIn("invalid DUBU_CALIBRATION_BATCH_SIZE", invalid.stderr)
             self.assertTrue((matrix_job / "calibration-imatrix.sha256").is_file())
             self.assertFalse((matrix_job / "calibration-results.sha256").exists())
             self.assertFalse((matrix_job / "candidate.gguf").exists())
@@ -630,7 +630,7 @@ class PipelineTest(unittest.TestCase):
             portable = [*command[:2], str(mirrored_reference), str(root / "portable"),
                         "--model-id", "test-model", "--nodes", "1", "--target-gib", "1",
                         "--corpus", str(mirrored_corpus)]
-            result = subprocess.run(portable, env=env | {"UMA_IMATRIX_SOURCE_JOB": str(matrix_job)},
+            result = subprocess.run(portable, env=env | {"DUBU_IMATRIX_SOURCE_JOB": str(matrix_job)},
                                     capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(result.stdout)["status"], "candidate")
             self.assertEqual(count.read_text(), "run\nrun\n")
@@ -639,8 +639,8 @@ class PipelineTest(unittest.TestCase):
             legacy_tier = legacy / "test-model-1node"
             legacy_tier.mkdir(parents=True)
             corpus = work / "corpus.txt"
-            legacy_env = env | {"UMA_QUANT_BASENAME": legacy_tier.name, "UMA_QUANT_TYPE": "solver",
-                                "UMA_IMATRIX_SOURCE_JOB": str(matrix_job)}
+            legacy_env = env | {"DUBU_QUANT_BASENAME": legacy_tier.name, "DUBU_QUANT_TYPE": "solver",
+                                "DUBU_IMATRIX_SOURCE_JOB": str(matrix_job)}
             subprocess.run(["bash", str(pipeline.ROOT / "bin/calibrate.sh"), str(reference), str(corpus),
                             "1", str(legacy_tier)], env=legacy_env, capture_output=True, text=True, check=True)
             lock = legacy_tier / "calibration-options.txt"

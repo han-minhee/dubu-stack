@@ -76,7 +76,7 @@ def plan(local=None, *, local_k3=None, microbatch=256, tensor_split=(31, 30)):
             **file, "path": f"weights/controls/minimax/{PurePosixPath(file['path']).name}",
             "source_path": file["path"], "repo": ref["repo"], "revision": ref["revision"],
         } for file in ref["files"]]
-    for label, supplied in (("uma-q3", local), ("uma-k3", local_k3)):
+    for label, supplied in (("dubu-q3", local), ("dubu-k3", local_k3)):
         if supplied is None:
             continue
         candidate = validate(supplied, 2, allow_candidate=True)
@@ -88,7 +88,7 @@ def plan(local=None, *, local_k3=None, microbatch=256, tensor_split=(31, 30)):
               "local weights need the standard MiniMax cache geometry")
         weights[label] = variant["files"]
     if local is not None and local_k3 is not None:
-        check([file["sha256"] for file in weights["uma-q3"]] != [file["sha256"] for file in weights["uma-k3"]],
+        check([file["sha256"] for file in weights["dubu-q3"]] != [file["sha256"] for file in weights["dubu-k3"]],
               "local MiniMax arms must use distinct weights")
     embeddings = [m for m in template["models"] if m["kind"] == "embedding" and not m.get("optional")]
     cells = {}
@@ -113,8 +113,8 @@ def plan(local=None, *, local_k3=None, microbatch=256, tensor_split=(31, 30)):
             pairs.append({"axis": "transport", "baseline": name(label, cache, "tcp"), "candidate": candidate})
     if local is not None and local_k3 is not None:
         for cache, transport in product(CACHES, TRANSPORTS):
-            pairs.append({"axis": "weights", "baseline": name("uma-q3", cache, transport),
-                          "candidate": name("uma-k3", cache, transport)})
+            pairs.append({"axis": "weights", "baseline": name("dubu-q3", cache, transport),
+                          "candidate": name("dubu-k3", cache, transport)})
     settings = {**SETTINGS, "microbatch": microbatch, "tensor_split": f"{split[0]},{split[1]}"}
     return {"schema": 1, "model": MODEL, "settings": settings, "phases": PHASES,
             "confirmation_blocks": {"count": len(CONFIRM_BLOCKS), "repeats": 2},

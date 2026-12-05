@@ -105,7 +105,7 @@ class CheckpointTest(unittest.TestCase):
             with self.subTest(published=published), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 target = root / item["path"]
-                partial = root / ".uma-downloads" / item["path"]
+                partial = root / ".dubu-downloads" / item["path"]
                 installed = {}
 
                 def finish_transfer(_command, **_kwargs):
@@ -126,7 +126,7 @@ class CheckpointTest(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), published)
 
     def test_reference_fetch_reuses_the_checksum_of_a_single_download(self):
-        from uma_llm.quantsearch import promote
+        from dubu_llm.quantsearch import promote
 
         raw = b"verified weights"
         file = {"path": "part-01.gguf", "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}

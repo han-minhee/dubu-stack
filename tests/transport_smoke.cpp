@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "uma-stream.hpp"
+#include "dubu-stream.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -16,7 +16,7 @@
 int main(int argc, char **argv) {
     assert(argc >= 2);
     const std::string mode = argv[1];
-    const char *flush_complete = std::getenv("UMA_TEST_FLUSH_COMPLETE");
+    const char *flush_complete = std::getenv("DUBU_TEST_FLUSH_COMPLETE");
     const bool server = mode == "server" || mode == "rogue-server";
     assert(server || mode == "client" || mode == "client-reject" || mode == "incompatible");
     const char previous[8] = {'H', 'A', 'L', 'O', 'L', 'L', 'M', 1};

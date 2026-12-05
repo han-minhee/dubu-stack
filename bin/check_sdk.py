@@ -12,7 +12,7 @@ import time
 
 DEFAULT_EMBEDDING = "qwen3-embedding-0.6b"
 EMBEDDING_DIMENSIONS = {DEFAULT_EMBEDDING: 1024, "qwen3-embedding-4b": 2560, "qwen3-embedding-8b": 4096}
-UNKNOWN_EMBEDDING = "unlisted-uma-embedding"
+UNKNOWN_EMBEDDING = "unlisted-dubu-embedding"
 # Keep the release collector's existing SSE field stable.
 SSE_ROUTES = ["chat/completions", "responses", "messages"]
 

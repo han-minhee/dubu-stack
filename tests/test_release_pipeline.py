@@ -10,8 +10,8 @@ from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
 
-from uma_llm import hub, images, model, qualification, release
-from uma_llm.common import identity, save_json
+from dubu_llm import hub, images, model, qualification, release
+from dubu_llm.common import identity, save_json
 from test_catalog import tensor_file
 
 COMMIT = "a" * 40
@@ -31,7 +31,7 @@ def archive_fixture(path, target, *, attest=True, wrong_subject=False):
         "User": "10001:10001", "Labels": {
             "org.opencontainers.image.source": images.SOURCE_URL,
             "org.opencontainers.image.revision": COMMIT,
-            "io.uma-llm.image.target": target,
+            "io.dubu-llm.image.target": target,
         },
     }}, "application/vnd.oci.image.config.v1+json")
     layer = add(b"fixture" * (2 if target == "tools" else 1), "application/vnd.oci.image.layer.v1.tar+gzip")
@@ -134,13 +134,13 @@ class BuildTest(unittest.TestCase):
             control = model.lock_calibration_reference({"files": files}, first)
             working = root / "build"
             corpus = root / "corpus.txt"
-            env = {"UMA_CALIBRATION_MODE": "tcp", "UMA_QUANT_RULES_FILE": "tier.types"}
+            env = {"DUBU_CALIBRATION_MODE": "tcp", "DUBU_QUANT_RULES_FILE": "tier.types"}
 
             def native(command, **kwargs):
                 self.assertEqual(command[2:4], [str(first), str(corpus)])
-                self.assertEqual(kwargs["env"]["UMA_CALIBRATION_MODE"], "tcp")
-                self.assertEqual(kwargs["env"]["UMA_CALIBRATION_ONLY"], "1")
-                self.assertNotIn("UMA_QUANT_RULES_FILE", kwargs["env"])
+                self.assertEqual(kwargs["env"]["DUBU_CALIBRATION_MODE"], "tcp")
+                self.assertEqual(kwargs["env"]["DUBU_CALIBRATION_ONLY"], "1")
+                self.assertNotIn("DUBU_QUANT_RULES_FILE", kwargs["env"])
                 (working / "calibration.imatrix").write_bytes(b"calibration")
                 (working / "calibration-inputs.sha256").write_text(
                     "".join(f"{item['sha256']}  {item['path']}\n" for item in files), encoding="utf-8")
@@ -198,7 +198,7 @@ class BuildTest(unittest.TestCase):
                 encoding="utf-8",
             )
             recipe = {"reference_gib": 1}
-            with patch("uma_llm.model.free_space"):
+            with patch("dubu_llm.model.free_space"):
                 reference = model.convert(root, converter, recipe, {"source": "fixture"})
             self.assertEqual(reference.read_bytes(), b"reference")
             self.assertFalse(pending.exists())
@@ -304,7 +304,7 @@ class CatalogOwnershipTest(unittest.TestCase):
                 manifest["status"] = "qualified"
                 save_json(root / relative, manifest)
             args = Namespace(catalog=root, version="v0.1.0", token_file=None)
-            with patch("uma_llm.hub.api_for") as api:
+            with patch("dubu_llm.hub.api_for") as api:
                 with self.assertRaisesRegex(ValueError, "dedicated han-minhee model repository"):
                     hub.publish_catalog(args)
                 api.assert_not_called()
@@ -460,7 +460,7 @@ class HubTest(unittest.TestCase):
         api.list_repo_refs.return_value = Namespace(tags=[])
         next_commit = "d" * 40
         version = "v0.2.0"
-        weight = {"path": "model.gguf", "repo": "han-minhee/release-fixture-uma", "revision": CATALOG,
+        weight = {"path": "model.gguf", "repo": "han-minhee/release-fixture-dubu", "revision": CATALOG,
                   "bytes": 1, "sha256": "9" * 64}
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace)
@@ -574,7 +574,7 @@ class HubTest(unittest.TestCase):
             stage = Path(workspace)
             artifact = stage / "README.md"
             artifact.write_text("release", encoding="utf-8")
-            with patch("uma_llm.hub.confirm") as confirm:
+            with patch("dubu_llm.hub.confirm") as confirm:
                 self.assertEqual(CATALOG, hub.resumable_upload(api, "test/model", stage, ["README.md"], "v0.1.0"))
                 confirm.assert_called_once_with(api, "test/model", CATALOG, {"README.md": identity(artifact)},
                                                 private=False)

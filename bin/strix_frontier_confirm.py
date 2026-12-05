@@ -6,8 +6,8 @@ from math import isfinite
 from pathlib import Path
 from statistics import geometric_mean, median
 
-from uma_llm.common import identity, object_digest, read_json, require, save_json
-from uma_llm.quantsearch.confirmation import compare
+from dubu_llm.common import identity, object_digest, read_json, require, save_json
+from dubu_llm.quantsearch.confirmation import compare
 
 
 def artifact(row):

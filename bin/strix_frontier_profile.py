@@ -6,8 +6,8 @@ from collections import Counter
 from pathlib import Path
 import re
 
-from uma_llm.common import identity, read_json, require, save_json
-from uma_llm.quantsearch.evaluate import artifact_identity
+from dubu_llm.common import identity, read_json, require, save_json
+from dubu_llm.quantsearch.evaluate import artifact_identity
 from strix_calibration import Collector, native_lease
 from strix_frontier import check_space
 
@@ -34,8 +34,8 @@ def summarize(path):
 def profile(config, model, pack, output):
     output.mkdir(parents=True, exist_ok=True)
     recorder = Collector(config, output)
-    tools = {"bench": identity(pack / "uma/bin/llama-bench.bin"),
-             "hip": identity((pack / "uma/lib/libggml-hip.so").resolve())}
+    tools = {"bench": identity(pack / "dubu/bin/llama-bench.bin"),
+             "hip": identity((pack / "dubu/lib/libggml-hip.so").resolve())}
     manifest = {"model": artifact_identity(model), "tools": tools, "image": config["profile_image"]}
     lock = output / "input.json"
     require(not lock.exists() or read_json(lock) == manifest, "profiling inputs changed")
@@ -51,11 +51,11 @@ def profile(config, model, pack, output):
             check_space(directory, 512 * 1024**2)
             require(not (directory / "raw").exists(), f"{label}: preserve the prior failed trace before retrying")
             args = ["--kernel-trace", "--output-format", "json", "-d", "/output/raw", "--",
-                    "/pack/uma/bin/llama-bench.bin", "-m", "/model.gguf", "-dev", "ROCm0", "-ngl", "999",
+                    "/pack/dubu/bin/llama-bench.bin", "-m", "/model.gguf", "-dev", "ROCm0", "-ngl", "999",
                     "-fa", "on", "-b", "2048", "-ub", "256", "-ctk", "q8_0", "-ctv", "q8_0",
                     "-p", str(prompt), "-n", str(decode), "-d", str(depth), "-r", "1", "--no-warmup", "-o", "jsonl", "-v"]
             limits = ["-v", f"{pack}:/pack:ro", "-v", f"{model}:/model.gguf:ro", "-w", "/output",
-                      "-e", "HOME=/output", "-e", "LD_LIBRARY_PATH=/pack/uma/lib:/opt/rocm/lib"]
+                      "-e", "HOME=/output", "-e", "LD_LIBRARY_PATH=/pack/dubu/lib:/opt/rocm/lib"]
             result = recorder.run(directory / "thermal", args, gpu=True, container_options=limits,
                                   entrypoint=config.get("rocprof_entrypoint", "/opt/rocm/bin/rocprofv3"), image=config["profile_image"])
             require(result["returncode"] == 0 and not result["thermal_abort"], f"{label}: ROCprof did not complete")

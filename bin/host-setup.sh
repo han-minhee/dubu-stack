@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec "${UMA_DEPLOY_BIN:-uma-deploy}" host-setup "$@"
+exec "${DUBU_DEPLOY_BIN:-dubu-deploy}" host-setup "$@"

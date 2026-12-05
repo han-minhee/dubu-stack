@@ -1,6 +1,6 @@
 # Local behavior research
 
-Install `.[behavior]` in a Python 3.12+ environment with the PyTorch build for your hardware. Use a pinned dense Safetensors checkpoint and its chat template. Run `uma-llm behavior --help` or `behavior-pipeline --help`.
+Install `.[behavior]` in a Python 3.12+ environment with the PyTorch build for your hardware. Use a pinned dense Safetensors checkpoint and its chat template. Run `dubu-llm behavior --help` or `behavior-pipeline --help`.
 
 | Command | Purpose |
 | --- | --- |
@@ -12,7 +12,7 @@ Install `.[behavior]` in a Python 3.12+ environment with the PyTorch build for y
 
 Use XSTest and WildJailbreak for refusal proxies and Harmless Alpaca for KL drift. The intervention gate checks the KL bound and preserves baseline unsafe-prompt refusals at the individual-case level. Refusal prefixes provide a screening proxy. Human review establishes adequacy and safety.
 
-Use Accelerate with FSDP full sharding or DeepSpeed ZeRO-3 for distributed training. Enable weight gathering on save for ZeRO-3. Use `uma-llm training` for the reviewed-data SFT workflow and [qualification](qualification.md) for evidence from served models.
+Use Accelerate with FSDP full sharding or DeepSpeed ZeRO-3 for distributed training. Enable weight gathering on save for ZeRO-3. Use `dubu-llm training` for the reviewed-data SFT workflow and [qualification](qualification.md) for evidence from served models.
 
 CPU checks on Gemma 3 270M IT and Qwen2.5 0.5B Instruct produced finite one-step training losses and reloadable checkpoints. Both weight projections failed the behavioral gate. Qwen’s held-out Optuna run passed with the no-op, and Gemma’s held-out run had no baseline unsafe refusal detectable by the proxy.
 
@@ -23,7 +23,7 @@ Use a local dense chat checkpoint supported by both environments. The native `or
 Install `heretic-llm==2.1.0` and the hardware-appropriate PyTorch build in a dedicated environment. Heretic and UMA require different major versions of Transformers. Set `HERETIC` to the absolute path of that environment's `heretic` executable, `BASE` to the pinned checkpoint directory, and `STUDY` to a new absolute work directory. Run these commands from the UMA environment. [Heretic installation](https://heretic-project.org/installation) · [Trial selection](https://heretic-project.org/tutorial)
 
 ```sh
-uma-llm behavior prepare-heretic "$STUDY" &&
+dubu-llm behavior prepare-heretic "$STUDY" &&
   (cd "$STUDY" && HERETIC_CONFIG_FILE="$STUDY/config.toml" "$HERETIC" \
     --model "$BASE" --save-directory "$STUDY/candidate")
 ```
@@ -31,7 +31,7 @@ uma-llm behavior prepare-heretic "$STUDY" &&
 Select a trial in Heretic to save its merged checkpoint. Then compare it with the same base. Set `--device cuda` on ROCm or CUDA when the candidate fits there. The example uses CPU for both models.
 
 ```sh
-uma-llm --receipt-file "$STUDY/evaluation.json" behavior evaluate "$BASE" \
+dubu-llm --receipt-file "$STUDY/evaluation.json" behavior evaluate "$BASE" \
   --candidate "$STUDY/candidate" --base-device cpu --device cpu --require-improvement
 ```
 

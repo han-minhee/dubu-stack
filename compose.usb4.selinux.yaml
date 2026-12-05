@@ -1,7 +1,7 @@
 services:
   head:
     security_opt:
-      - label=level:${UMA_USB4_SELINUX_LEVEL:?Set the USB4 sidecar SELinux level}
+      - label=level:${DUBU_USB4_SELINUX_LEVEL:?Set the USB4 sidecar SELinux level}
   worker:
     security_opt:
-      - label=level:${UMA_USB4_SELINUX_LEVEL:?Set the USB4 sidecar SELinux level}
+      - label=level:${DUBU_USB4_SELINUX_LEVEL:?Set the USB4 sidecar SELinux level}

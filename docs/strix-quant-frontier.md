@@ -137,9 +137,9 @@ reserve. Use a recorded thermal guard and collect paging and placement
 evidence separately.
 
 ```sh
-uma-llm quant fetch-refs qwen3-8-27b --only unsloth-ud-q4_k_m \
+dubu-llm quant fetch-refs qwen3-8-27b --only unsloth-ud-q4_k_m \
   --output "$STORE/references" --aria2
-uma-llm quant fetch-corpora qwen3-8-27b --output "$STORE/corpora-src" --aria2
+dubu-llm quant fetch-corpora qwen3-8-27b --output "$STORE/corpora-src" --aria2
 hf download --repo-type dataset Salesforce/wikitext \
   wikitext-103-raw-v1/train-00000-of-00002.parquet \
   --revision b08601e04326c79dfdd32d625aee71d232d685c3 \
@@ -223,7 +223,7 @@ limit. It requires firmware readback, preserves tighter existing limits,
 and restores the prior values when the fit workload exits. The fit receipt
 records both sets of limits.
 
-`uma_llm.quantsearch.confirmation.compare` takes exact `bytes` and a
+`dubu_llm.quantsearch.confirmation.compare` takes exact `bytes` and a
 `samples` mapping for each artifact. The protocol maps each metric to
 `speed`, `mean-kld`, `p99-kld`, or `task`. Use shared document IDs with
 arrays of per-token KLD, run-block IDs with throughput, and task IDs with
@@ -292,8 +292,8 @@ threshold. Keep the thermal trace with each receipt.
 
 ### Interactive tier selection
 
-Build candidate manifests with `uma-llm model build --context 32768 --slots 1`
-and the corresponding measured KV layout. Use `uma-llm evidence bench-matrix
+Build candidate manifests with `dubu-llm model build --context 32768 --slots 1`
+and the corresponding measured KV layout. Use `dubu-llm evidence bench-matrix
 --profile interactive` with a deployed manifest, image and source pins, and prompt files for 512, 2,048, 8,192 and 30,720 rendered tokens. Pass them with
 `--prompt-512`, `--prompt-2048`, `--prompt-8192` and `--prompt-30720`. Use the same text and reasoning budget
 across variants of each model. The runner verifies actual token counts after
@@ -354,7 +354,7 @@ allocations. The packed NVFP4 reference makes this a requantization trial.
 
 #### MiniMax test matrices
 
-Use `uma-llm evidence minimax-matrix plan plan.json` to generate the 12
+Use `dubu-llm evidence minimax-matrix plan plan.json` to generate the 12
 deployment cells. Each published GGUF runs with Q4_0 and Q8_0 K/V over TCP,
 one USB4 cable (`direct_one`), and two bonded USB4 cables (`bond`). Add
 `--local-manifest <path>` to each matrix command to include a local Q3 recipe
@@ -372,12 +372,12 @@ type and select its physical transport. Run the collector against the
 authenticated loopback endpoint:
 
 ```sh
-uma-llm evidence minimax-matrix run --cell "$cell" --phase screen \
+dubu-llm evidence minimax-matrix run --cell "$cell" --phase screen \
   --base-url http://127.0.0.1:41994 --key-file "$key_file" \
   --image-digest "$image_digest" --source-commit "$source_commit" \
   --weights-receipt "$weights_receipt" \
   "$evidence/$cell.screen.json"
-uma-llm evidence minimax-matrix report "$evidence"
+dubu-llm evidence minimax-matrix report "$evidence"
 ```
 
 Use `verify-weights --cell "$cell" --weights-root "$weights" "$weights_receipt"`
@@ -499,7 +499,7 @@ a Q4_0 lazy Engram lookup on one node and a Q4_K_M base with a pooled Q8_0
 lookup on two nodes. Both target a single 32K slot with Q8_0 cache. The
 [search specification](../searches/hy4-flash.json) uses the publisher-linked
 Q4_K_M conversion for calibration and scoring during candidate selection.
-For `uma-llm model build hy4-flash`, pass the first local AngelSlim shard
+For `dubu-llm model build hy4-flash`, pass the first local AngelSlim shard
 as `--calibration-reference` and use `--calibration tcp` or `usb4` with the
 measured split. The builder verifies the shards, collects one importance
 matrix for the selected tiers, and uses it to quantize the converted Tencent

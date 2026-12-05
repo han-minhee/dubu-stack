@@ -16,7 +16,7 @@ import time
 from uuid import uuid4
 
 from catalog.gguf import GGUF
-from uma_llm.common import identity, read_json, require, save_json
+from dubu_llm.common import identity, read_json, require, save_json
 from strix_frontier import check_space, host_monitor
 from strix_frontier_blocks import cool
 from strix_thermal import DEFAULT_WATTS, Governor
@@ -118,17 +118,17 @@ class Collector:
                 time.sleep(3)
 
     def run(self, prefix, args, *, gpu, corpora=None, container_options=(),
-            entrypoint="/opt/uma/bin/llama-imatrix.bin", image=None):
+            entrypoint="/opt/dubu/bin/llama-imatrix.bin", image=None):
         output = prefix.parent
         output.mkdir(parents=True, exist_ok=True)
         check_space(output, 128 * 1024**2)
-        name = f"uma-strix-cal-{uuid4().hex[:12]}"
+        name = f"dubu-strix-cal-{uuid4().hex[:12]}"
         config = self.config
         pod_args = ["run", "--rm", "--name", name, "--read-only", "--pull", "never", "--network", "none",
                     "--userns", "keep-id", "--user", f"{os.getuid()}:{os.getgid()}",
                     "--group-add", "keep-groups", "--security-opt", "label=disable",
-                    "-e", "LD_LIBRARY_PATH=/opt/uma/lib:/opt/rocm/lib", "-v", f"{output}:/output"]
-        if entrypoint == "/opt/uma/bin/llama-imatrix.bin":
+                    "-e", "LD_LIBRARY_PATH=/opt/dubu/lib:/opt/rocm/lib", "-v", f"{output}:/output"]
+        if entrypoint == "/opt/dubu/bin/llama-imatrix.bin":
             pod_args += ["-v", f'{config["reference"]}:/bf/reference.gguf:ro']
         if gpu:
             for device in config["devices"]:

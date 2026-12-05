@@ -14,15 +14,15 @@
 
 #include "usb4_socket.hpp"
 
-namespace uma {
+namespace dubu {
 
 inline bool required() {
-    const char *mode = std::getenv("UMA_RPC_TRANSPORT");
+    const char *mode = std::getenv("DUBU_RPC_TRANSPORT");
     return mode && std::strcmp(mode, "usb4") == 0;
 }
 
 inline bool peer_allowed(int fd) {
-    const char *address = std::getenv("UMA_RPC_ALLOWED_PEER");
+    const char *address = std::getenv("DUBU_RPC_ALLOWED_PEER");
     if (!address) return true;
     in_addr expected{};
     sockaddr_in peer{};
@@ -75,4 +75,4 @@ public:
     bool flush() { return socket->flush(); }
 };
 
-}  // namespace uma
+}  // namespace dubu

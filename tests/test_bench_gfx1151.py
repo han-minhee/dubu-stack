@@ -93,6 +93,7 @@ class Gfx1151BenchmarkTest(unittest.TestCase):
             probe = SimpleNamespace(returncode=0, stdout="gfx1151\nROCm0: Radeon (114688 MiB, 114688 MiB free)")
             with (patch.object(bench_gfx1151.platform, "system", return_value="Linux"),
                   patch.object(bench_gfx1151.platform, "machine", return_value="x86_64"),
+                  patch.object(bench_gfx1151.platform, "release", return_value="fixture-kernel"),
                   patch.object(bench_gfx1151, "rocm_version", return_value="10.1"),
                   patch.object(bench_gfx1151.subprocess, "run", side_effect=[linkage, probe, linkage, probe]),
                   patch.object(bench_gfx1151, "run_once", return_value={"returncode": 0, "vmstat_delta": {}}) as runs,

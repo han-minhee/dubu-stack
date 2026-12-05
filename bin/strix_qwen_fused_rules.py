@@ -7,8 +7,8 @@ from pathlib import Path
 import re
 
 from catalog.gguf import GGUF, aligned
-from uma_llm.common import require, save_json
-from uma_llm.quantsearch import allocator, ggml, taxonomy
+from dubu_llm.common import require, save_json
+from dubu_llm.quantsearch import allocator, ggml, taxonomy
 
 
 FUSED = {

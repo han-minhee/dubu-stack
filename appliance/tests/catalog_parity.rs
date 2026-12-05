@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use uma_appliance::catalog::{Model, inspect_model};
+use dubu_appliance::catalog::{Model, inspect_model};
 
 #[derive(Deserialize)]
 struct Geometry {
@@ -143,8 +143,8 @@ fn minimax_rejects_iq1_in_a_later_shard() -> Result<()> {
 #[test]
 fn offline_staging_resumes_and_reuses_sha_keyed_blobs() -> Result<()> {
     use sha2::{Digest, Sha256};
-    use uma_appliance::catalog::Manifest;
-    use uma_appliance::staging::{Hub, VerifyMode, stage};
+    use dubu_appliance::catalog::Manifest;
+    use dubu_appliance::staging::{Hub, VerifyMode, stage};
 
     let cases: Vec<Geometry> =
         serde_json::from_str(include_str!("../../tests/fixtures/gguf-geometry.json"))?;

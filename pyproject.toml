@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "uma-llm"
+name = "dubu-llm"
 version = "0.1.0"
 description = "Build, qualify, and release GGUF profiles for the UMA-focused ROCm appliance (validated on AMD Strix Halo)"
 readme = "README.md"
@@ -25,20 +25,20 @@ behavior = [
 ]
 
 [project.scripts]
-uma-llm = "uma_llm.cli:main"
+dubu-llm = "dubu_llm.cli:main"
 behavior-pipeline = "behavior_pipeline.cli:main"
 
 [project.urls]
-Repository = "https://github.com/han-minhee/uma-llm"
+Repository = "https://github.com/han-minhee/dubu-llm"
 
 [tool.setuptools]
-packages = ["uma_llm", "uma_llm.quantsearch", "uma_llm._assets", "behavior_pipeline"]
-package-dir = {"uma_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
+packages = ["dubu_llm", "dubu_llm.quantsearch", "dubu_llm._assets", "behavior_pipeline"]
+package-dir = {"dubu_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
 include-package-data = false
 
 [tool.setuptools.package-data]
 behavior_pipeline = ["heretic.toml"]
-"uma_llm._assets" = [
+"dubu_llm._assets" = [
     "catalog/gguf.py",
     "benchmarks/overrefusal-v1.json",
     "benchmarks/quality-gate.py",
@@ -52,7 +52,7 @@ behavior_pipeline = ["heretic.toml"]
     "bin/check_worker_recovery.py",
     "bin/collect_qualification.py",
     "bin/compare_matrix.py",
-    "bin/uma_publish.py",
+    "bin/dubu_publish.py",
     "bin/verify_oci_archive.py",
     "bin/verify_release.py",
     "catalog/checkpoint.py",

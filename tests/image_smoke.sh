@@ -4,20 +4,20 @@ set -euo pipefail
 image=${1:?Pass the image tag or digest to test}
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 restricted=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges=true
-    --tmpfs "/run/uma:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700"
+    --tmpfs "/run/dubu:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700"
     --tmpfs "/tmp:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700")
 
-docker run "${restricted[@]}" --entrypoint /opt/uma/bin/llama-server.bin "$image" --version
-docker run "${restricted[@]}" --entrypoint /opt/uma/bin/ggml-rpc-server.bin "$image" --help
-docker run "${restricted[@]}" --entrypoint /opt/uma/bin/pingap "$image" --version
+docker run "${restricted[@]}" --entrypoint /opt/dubu/bin/llama-server.bin "$image" --version
+docker run "${restricted[@]}" --entrypoint /opt/dubu/bin/ggml-rpc-server.bin "$image" --help
+docker run "${restricted[@]}" --entrypoint /opt/dubu/bin/pingap "$image" --version
 docker run "${restricted[@]}" --entrypoint sh "$image" -ec '
     if command -v python3 || command -v nginx; then exit 1; fi
     for binary in llama-bench llama-imatrix llama-quantize llama-perplexity; do
-        test ! -e "/opt/uma/bin/$binary"
-        test ! -e "/opt/uma/bin/$binary.bin"
+        test ! -e "/opt/dubu/bin/$binary"
+        test ! -e "/opt/dubu/bin/$binary.bin"
     done
-    test ! -e /opt/uma/bin/test-backend-ops
-    set -- /opt/uma/lib/libggml-cuda.so* /opt/uma/lib/libggml-vulkan.so*
+    test ! -e /opt/dubu/bin/test-backend-ops
+    set -- /opt/dubu/lib/libggml-cuda.so* /opt/dubu/lib/libggml-vulkan.so*
     for library do test ! -e "$library"; done
 '
 
@@ -34,7 +34,7 @@ smoke=$(cargo +1.100.0 test --locked --manifest-path "$root/appliance/Cargo.toml
     --test gateway_smoke --no-run --message-format=json |
     python3 -c 'import json,sys; paths = [d["executable"] for d in map(json.loads, sys.stdin) if d.get("target", {}).get("name") == "gateway_smoke" and d.get("executable")]; (path,) = paths; print(path)')
 install -m0755 "$smoke" "$scratch/gateway-smoke"
-docker run "${restricted[@]}" -e UMA_SMOKE_PINGAP=/opt/uma/bin/pingap \
+docker run "${restricted[@]}" -e DUBU_SMOKE_PINGAP=/opt/dubu/bin/pingap \
     -v "$scratch:/fixture:ro,Z" --entrypoint /fixture/gateway-smoke "$image" \
     --ignored --exact packaged_pingap_contract
 

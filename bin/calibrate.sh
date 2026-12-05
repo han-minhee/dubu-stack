@@ -34,15 +34,15 @@ quant_flags=()
 quant_threads=()
 matrix_flags=()
 provenance=()
-type=${UMA_QUANT_TYPE:-solver}
-name=${UMA_QUANT_BASENAME:-candidate}
-buffer=${UMA_QUANT_BUFFER_MIB:-1024}
-calibration_only=${UMA_CALIBRATION_ONLY:-0}
+type=${DUBU_QUANT_TYPE:-solver}
+name=${DUBU_QUANT_BASENAME:-candidate}
+buffer=${DUBU_QUANT_BUFFER_MIB:-1024}
+calibration_only=${DUBU_CALIBRATION_ONLY:-0}
 [[ $name =~ ^[a-zA-Z0-9][A-Za-z0-9_.-]{0,99}$ && $buffer =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid candidate name or buffer size'
-[[ $calibration_only == 0 || $calibration_only == 1 ]] || fail 'UMA_CALIBRATION_ONLY must be 0 or 1'
-if [[ -n ${UMA_QUANT_THREADS:-} ]]; then
-    [[ $UMA_QUANT_THREADS =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid UMA_QUANT_THREADS'
-    quant_threads=("$UMA_QUANT_THREADS")
+[[ $calibration_only == 0 || $calibration_only == 1 ]] || fail 'DUBU_CALIBRATION_ONLY must be 0 or 1'
+if [[ -n ${DUBU_QUANT_THREADS:-} ]]; then
+    [[ $DUBU_QUANT_THREADS =~ ^[1-9][0-9]{0,3}$ ]] || fail 'invalid DUBU_QUANT_THREADS'
+    quant_threads=("$DUBU_QUANT_THREADS")
 fi
 quant_flags+=(--max-buffer-size "$buffer")
 if [[ $type == solver ]]; then
@@ -51,23 +51,23 @@ if [[ $type == solver ]]; then
 else
     [[ $type =~ ^[A-Z0-9_]+$ ]] || fail 'invalid quantization type'
 fi
-if [[ -n ${UMA_QUANT_RULES_FILE:-} ]]; then
-    rules=$(realpath "$UMA_QUANT_RULES_FILE")
+if [[ -n ${DUBU_QUANT_RULES_FILE:-} ]]; then
+    rules=$(realpath "$DUBU_QUANT_RULES_FILE")
     quant_flags+=(--tensor-type-file "$rules")
     provenance+=("$rules")
 fi
-if [[ -n ${UMA_SOURCE_RECEIPT:-} ]]; then
-    provenance+=("$(realpath "$UMA_SOURCE_RECEIPT")")
+if [[ -n ${DUBU_SOURCE_RECEIPT:-} ]]; then
+    provenance+=("$(realpath "$DUBU_SOURCE_RECEIPT")")
 fi
 reference_hashes=()
-if [[ -n ${UMA_CONVERSION_RECEIPT:-}${UMA_CONVERSION_RECEIPT_SHA256:-}${UMA_CONVERSION_SHARDS_SHA256:-} ]]; then
-    [[ -n ${UMA_CONVERSION_RECEIPT:-} && ${UMA_CONVERSION_RECEIPT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
+if [[ -n ${DUBU_CONVERSION_RECEIPT:-}${DUBU_CONVERSION_RECEIPT_SHA256:-}${DUBU_CONVERSION_SHARDS_SHA256:-} ]]; then
+    [[ -n ${DUBU_CONVERSION_RECEIPT:-} && ${DUBU_CONVERSION_RECEIPT_SHA256:-} =~ ^[a-f0-9]{64}$ ]] ||
         fail 'missing or invalid conversion receipt lock'
-    receipt=$(realpath -e "$UMA_CONVERSION_RECEIPT")
+    receipt=$(realpath -e "$DUBU_CONVERSION_RECEIPT")
     sha=$(sha256sum -- "$receipt")
     sha=${sha%% *}
-    [[ ${sha#\\} == "$UMA_CONVERSION_RECEIPT_SHA256" ]] || fail 'conversion receipt SHA-256 mismatch'
-    read -r -a reference_hashes <<< "${UMA_CONVERSION_SHARDS_SHA256:-}"
+    [[ ${sha#\\} == "$DUBU_CONVERSION_RECEIPT_SHA256" ]] || fail 'conversion receipt SHA-256 mismatch'
+    read -r -a reference_hashes <<< "${DUBU_CONVERSION_SHARDS_SHA256:-}"
     [[ ${#reference_hashes[@]} == "$shard_count" ]] || fail 'conversion receipt is missing shard digests'
     provenance+=("$receipt")
 fi
@@ -85,8 +85,8 @@ matrix_input_hashes() {
     LC_ALL=C head -n "$((shard_count + 2))" -- "$1" | sed 's/^\\//; s/ .*//'
 }
 matrix_source=
-if [[ -n ${UMA_IMATRIX_SOURCE_JOB:-} ]]; then
-    matrix_source=$(realpath -e "$UMA_IMATRIX_SOURCE_JOB")
+if [[ -n ${DUBU_IMATRIX_SOURCE_JOB:-} ]]; then
+    matrix_source=$(realpath -e "$DUBU_IMATRIX_SOURCE_JOB")
     [[ $matrix_source != "$build_dir" &&
        -s $matrix_source/calibration-inputs.sha256 &&
        -s $matrix_source/calibration-imatrix.sha256 &&
@@ -96,32 +96,32 @@ if [[ -n ${UMA_IMATRIX_SOURCE_JOB:-} ]]; then
 fi
 # A recipe promoted from the quantization search pins the exact matrix it measured.
 pinned_matrix=
-if [[ -n ${UMA_IMATRIX_FILE:-}${UMA_IMATRIX_SHA256:-} ]]; then
-    [[ -n ${UMA_IMATRIX_FILE:-} && ${UMA_IMATRIX_SHA256:-} =~ ^[a-f0-9]{64}$ && -z $matrix_source ]] ||
-        fail 'a pinned importance matrix needs UMA_IMATRIX_FILE, UMA_IMATRIX_SHA256 and no source job'
-    pinned_matrix=$(realpath -e "$UMA_IMATRIX_FILE")
+if [[ -n ${DUBU_IMATRIX_FILE:-}${DUBU_IMATRIX_SHA256:-} ]]; then
+    [[ -n ${DUBU_IMATRIX_FILE:-} && ${DUBU_IMATRIX_SHA256:-} =~ ^[a-f0-9]{64}$ && -z $matrix_source ]] ||
+        fail 'a pinned importance matrix needs DUBU_IMATRIX_FILE, DUBU_IMATRIX_SHA256 and no source job'
+    pinned_matrix=$(realpath -e "$DUBU_IMATRIX_FILE")
     sha=$(sha256sum -- "$pinned_matrix")
     sha=${sha%% *}
-    [[ ${sha#\\} == "$UMA_IMATRIX_SHA256" ]] || fail 'pinned importance matrix SHA-256 mismatch'
+    [[ ${sha#\\} == "$DUBU_IMATRIX_SHA256" ]] || fail 'pinned importance matrix SHA-256 mismatch'
     provenance+=("$pinned_matrix")
 fi
-case ${UMA_QUANT_PURE:-0} in
+case ${DUBU_QUANT_PURE:-0} in
     0) ;;
     1) quant_flags+=(--pure) ;;
-    *) fail 'UMA_QUANT_PURE must be 0 or 1' ;;
+    *) fail 'DUBU_QUANT_PURE must be 0 or 1' ;;
 esac
-case ${UMA_ALLOW_REQUANTIZE:-0} in
+case ${DUBU_ALLOW_REQUANTIZE:-0} in
     0) ;;
     1) quant_flags+=(--allow-requantize) ;;
-    *) fail 'UMA_ALLOW_REQUANTIZE must be 0 or 1' ;;
+    *) fail 'DUBU_ALLOW_REQUANTIZE must be 0 or 1' ;;
 esac
-case ${UMA_CALIBRATION_LAZY_TABLE:-0} in
+case ${DUBU_CALIBRATION_LAZY_TABLE:-0} in
     0) ;;
     1) matrix_flags+=(--lazy-mode on) ;;
-    *) fail 'UMA_CALIBRATION_LAZY_TABLE must be 0 or 1' ;;
+    *) fail 'DUBU_CALIBRATION_LAZY_TABLE must be 0 or 1' ;;
 esac
-for setting in UMA_CALIBRATION_CTX_SIZE:--ctx-size UMA_CALIBRATION_BATCH_SIZE:--batch-size \
-    UMA_CALIBRATION_UBATCH_SIZE:--ubatch-size UMA_CALIBRATION_CHUNKS:--chunks UMA_CALIBRATION_THREADS:--threads; do
+for setting in DUBU_CALIBRATION_CTX_SIZE:--ctx-size DUBU_CALIBRATION_BATCH_SIZE:--batch-size \
+    DUBU_CALIBRATION_UBATCH_SIZE:--ubatch-size DUBU_CALIBRATION_CHUNKS:--chunks DUBU_CALIBRATION_THREADS:--threads; do
     parameter=${setting%%:*}
     value=${!parameter:-}
     [[ -n $value ]] || continue
@@ -130,30 +130,30 @@ for setting in UMA_CALIBRATION_CTX_SIZE:--ctx-size UMA_CALIBRATION_BATCH_SIZE:--
     fi
     matrix_flags+=("${setting#*:}" "$value")
 done
-case ${UMA_CALIBRATION_FIT:-} in
+case ${DUBU_CALIBRATION_FIT:-} in
     "") ;;
-    on|off) matrix_flags+=(--fit "$UMA_CALIBRATION_FIT") ;;
-    *) fail 'UMA_CALIBRATION_FIT must be on or off' ;;
+    on|off) matrix_flags+=(--fit "$DUBU_CALIBRATION_FIT") ;;
+    *) fail 'DUBU_CALIBRATION_FIT must be on or off' ;;
 esac
 if (( shard_count > 1 )); then
     quant_flags+=(--keep-split)
 fi
 
-case ${UMA_CALIBRATION_MODE:-partial} in
+case ${DUBU_CALIBRATION_MODE:-partial} in
     partial)
-        layers=${UMA_CALIBRATION_GPU_LAYERS:-25}
-        load_mode=${UMA_CALIBRATION_LOAD_MODE:-mmap}
+        layers=${DUBU_CALIBRATION_GPU_LAYERS:-25}
+        load_mode=${DUBU_CALIBRATION_LOAD_MODE:-mmap}
         [[ $layers =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'invalid partial GPU layer count'
         case $load_mode in
             mmap|none) ;;
-            *) fail 'UMA_CALIBRATION_LOAD_MODE must be mmap or none' ;;
+            *) fail 'DUBU_CALIBRATION_LOAD_MODE must be mmap or none' ;;
         esac
         offload=(-ngl "$layers" -lm "$load_mode" --device ROCm0)
         ;;
     usb4|tcp)
         : "${RPC_PEERS:?Set the pinned worker endpoint list}"
         : "${NODE_TENSOR_SPLIT:?Set the measured layer weights}"
-        export UMA_RPC_TRANSPORT=${UMA_CALIBRATION_MODE}
+        export DUBU_RPC_TRANSPORT=${DUBU_CALIBRATION_MODE}
         IFS=, read -ra peers <<< "$RPC_PEERS"
         devices=ROCm0
         for i in "${!peers[@]}"; do
@@ -161,7 +161,7 @@ case ${UMA_CALIBRATION_MODE:-partial} in
         done
         offload=(-ngl all -lm none --rpc "$RPC_PEERS" --device "$devices" --split-mode layer --tensor-split "$NODE_TENSOR_SPLIT")
         ;;
-    *) echo 'UMA_CALIBRATION_MODE must be partial, usb4, or tcp' >&2; exit 2 ;;
+    *) echo 'DUBU_CALIBRATION_MODE must be partial, usb4, or tcp' >&2; exit 2 ;;
 esac
 cd "$build_dir"
 exec 9>.calibration.lock
@@ -183,7 +183,7 @@ completed=0
 if [[ -e calibration-inputs.sha256 && -e calibration-results.sha256 ]]; then
     check_reference_hashes calibration-inputs.sha256
     sha256sum --check --quiet calibration-inputs.sha256 calibration-results.sha256
-    if [[ -z ${UMA_SHARED_IMATRIX_DIR:-} || ! -f calibration-imatrix.sha256 ]]; then
+    if [[ -z ${DUBU_SHARED_IMATRIX_DIR:-} || ! -f calibration-imatrix.sha256 ]]; then
         exit 0
     fi
     completed=1
@@ -206,14 +206,14 @@ else
 fi
 
 shared_matrix=
-if [[ -n ${UMA_SHARED_IMATRIX_DIR:-} && -z $pinned_matrix ]]; then
-    shared_dir=$(realpath -e "$UMA_SHARED_IMATRIX_DIR")
+if [[ -n ${DUBU_SHARED_IMATRIX_DIR:-} && -z $pinned_matrix ]]; then
+    shared_dir=$(realpath -e "$DUBU_SHARED_IMATRIX_DIR")
     [[ -d $shared_dir ]] || fail 'the shared importance matrix directory is missing'
     # The optimizer shares this private directory within a single invocation.
     key=$({
         # Preserve the ordered source, corpus, and imatrix executable checksums.
         head -n "$((shard_count + 2))" calibration-inputs.sha256
-        printf '%q ' "${UMA_CALIBRATION_MODE:-partial}" "${offload[@]}" "${matrix_flags[@]}"
+        printf '%q ' "${DUBU_CALIBRATION_MODE:-partial}" "${offload[@]}" "${matrix_flags[@]}"
         printf '\n'
     } | sha256sum)
     shared_matrix=$shared_dir/${key%% *}
@@ -258,7 +258,7 @@ if (( completed || calibration_only )); then
     exit 0
 fi
 
-if [[ $type == Q3_K_M && -n ${UMA_QUANT_RULES_FILE:-} ]]; then
+if [[ $type == Q3_K_M && -n ${DUBU_QUANT_RULES_FILE:-} ]]; then
     rules_sha=$(sha256sum < "$rules")
     if [[ ${rules_sha%% *} == 80f7e56bd0e50e892bb2a54b7a7324e75635573944353077eea9afebdb62dd0c ]]; then
         python3 "${script%/*}/../catalog/reference_receipt.py" --check-minimax-matrix "$input" calibration.imatrix

@@ -1,4 +1,4 @@
-"""The uma-llm command line interface."""
+"""The dubu-llm command line interface."""
 
 import argparse
 import json
@@ -126,7 +126,7 @@ def quant_commands(parser):
     work.add_argument("store", type=Path, nargs="+", help="one or more search stores, highest priority first")
     work.add_argument("--capabilities", default="gpu,cpu",
                       help="gpu (score, imatrix, speed) and/or cpu (quantize); a CPU-only node passes cpu")
-    work.add_argument("--node-lock", default="/tmp/uma-quant-node.lock",
+    work.add_argument("--node-lock", default="/tmp/dubu-quant-node.lock",
                       help="node-local lock file: speed runs hold it exclusively (empty to disable)")
     work.add_argument("--nodes", type=int, choices=(1, 2, 4), default=1, help="node count this worker controls")
     work.add_argument("--gpu-args", default="-ngl 999 -fa on -dev ROCm0",
@@ -150,7 +150,7 @@ def quant_commands(parser):
     promote_parser.add_argument("trial")
     promote_parser.add_argument("--tier", type=int, choices=model.TIERS, action="append")
     promote_parser.add_argument("--rules-name", help="catalog rules file name (default: derived from the contents)")
-    promote_parser.add_argument("--checkout", type=Path, default=ASSETS, help="uma-llm checkout to update")
+    promote_parser.add_argument("--checkout", type=Path, default=ASSETS, help="dubu-llm checkout to update")
     promote_parser.add_argument("--allow-screen", action="store_true")
     promote_parser.add_argument("--imatrix-output", type=Path,
                                 help="directory outside Git for the pinned importance matrix (default: STORE/promoted)")
@@ -297,7 +297,7 @@ def main(argv=None):
     import sys
 
     argv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(prog="uma-llm", description=__doc__)
+    parser = argparse.ArgumentParser(prog="dubu-llm", description=__doc__)
     parser.add_argument("--receipt-file", type=Path, help="save the JSON result atomically instead of printing it")
     group = parser.add_subparsers(required=True)
     model_commands(group.add_parser("model", help="plan, build, and verify model variants"))
@@ -312,7 +312,7 @@ def main(argv=None):
         if exc.name != "behavior_pipeline":
             raise
         behavior_cli = None
-        behavior.description = "Install uma-llm[behavior] to run local model behavior experiments."
+        behavior.description = "Install dubu-llm[behavior] to run local model behavior experiments."
     else:
         behavior_cli.add_commands(behavior)
     behavior.set_defaults(run_behavior=True)
@@ -325,7 +325,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if getattr(args, "run_behavior", False):
         if behavior_cli is None:
-            behavior.error("install uma-llm[behavior] to run local model behavior experiments")
+            behavior.error("install dubu-llm[behavior] to run local model behavior experiments")
         if not args.receipt_file:
             return behavior_cli.execute(args, behavior)
         if args.command in ("sft", "dpo"):
@@ -342,5 +342,5 @@ def main(argv=None):
         else:
             print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError, subprocess.SubprocessError) as exc:
-        parser.exit(1, f"uma-llm: {exc}\n")
+        parser.exit(1, f"dubu-llm: {exc}\n")
     return 0

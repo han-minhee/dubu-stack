@@ -236,23 +236,23 @@ def quantize(first, output_dir, name, recipe, limit, corpus, lazy, allow_requant
         with corpus.open("x", encoding="utf-8", newline="\n") as handle:
             for index in range(64):
                 handle.write("\n".join(records(index)) + "\n")
-    env = {**os.environ, "UMA_QUANT_BASENAME": name, "UMA_QUANT_TYPE": recipe,
-           "UMA_CALIBRATION_LAZY_TABLE": str(int(lazy)),
-           "UMA_QUANT_PURE": str(int(pure)),
-           "UMA_ALLOW_REQUANTIZE": str(int(allow_requantize))}
-    env.pop("UMA_QUANT_RULES_FILE", None)
-    env.pop("UMA_SHARED_IMATRIX_DIR", None)
-    env.pop("UMA_CALIBRATION_ONLY", None)
-    env.pop("UMA_CONVERSION_RECEIPT", None)
-    env.pop("UMA_CONVERSION_RECEIPT_SHA256", None)
-    env.pop("UMA_CONVERSION_SHARDS_SHA256", None)
+    env = {**os.environ, "DUBU_QUANT_BASENAME": name, "DUBU_QUANT_TYPE": recipe,
+           "DUBU_CALIBRATION_LAZY_TABLE": str(int(lazy)),
+           "DUBU_QUANT_PURE": str(int(pure)),
+           "DUBU_ALLOW_REQUANTIZE": str(int(allow_requantize))}
+    env.pop("DUBU_QUANT_RULES_FILE", None)
+    env.pop("DUBU_SHARED_IMATRIX_DIR", None)
+    env.pop("DUBU_CALIBRATION_ONLY", None)
+    env.pop("DUBU_CONVERSION_RECEIPT", None)
+    env.pop("DUBU_CONVERSION_RECEIPT_SHA256", None)
+    env.pop("DUBU_CONVERSION_SHARDS_SHA256", None)
     if rules is not None:
-        env["UMA_QUANT_RULES_FILE"] = str(rules)
+        env["DUBU_QUANT_RULES_FILE"] = str(rules)
     if shared_matrix_dir is not None:
-        env["UMA_SHARED_IMATRIX_DIR"] = str(shared_matrix_dir)
+        env["DUBU_SHARED_IMATRIX_DIR"] = str(shared_matrix_dir)
     if conversion is not None:
-        env.update(UMA_CONVERSION_RECEIPT=str(conversion.path), UMA_CONVERSION_RECEIPT_SHA256=conversion.sha256,
-                   UMA_CONVERSION_SHARDS_SHA256=" ".join(conversion.reference_hashes))
+        env.update(DUBU_CONVERSION_RECEIPT=str(conversion.path), DUBU_CONVERSION_RECEIPT_SHA256=conversion.sha256,
+                   DUBU_CONVERSION_SHARDS_SHA256=" ".join(conversion.reference_hashes))
     # Resident capacity can exclude the lazy tensor, so reserve at least the
     # full source size on disk for a lazy job.
     if target_gib is None:

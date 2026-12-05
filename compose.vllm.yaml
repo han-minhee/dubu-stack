@@ -1,6 +1,7 @@
+name: dubu-llm-vllm
 services:
   vllm:
-    image: ${UMA_VLLM_IMAGE:-uma-llm-vllm:rocm10.2.0}
+    image: ${DUBU_VLLM_IMAGE:-dubu-llm-vllm:rocm10.2.0}
     build:
       context: .
       dockerfile: Dockerfile.vllm
@@ -25,15 +26,15 @@ services:
     ports:
       - "127.0.0.1:${VLLM_PORT:-8002}:8000"
     volumes:
-      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/uma:ro,Z
+      - ${HEAD_CACHE_DIR:-./head-cache}:/var/cache/dubu:ro,Z
     command:
       - --host
       - 0.0.0.0
       - --port
       - "8000"
       - --model
-      - ${UMA_VLLM_MODEL:?Set model path or ID for vLLM secondary lane}
+      - ${DUBU_VLLM_MODEL:?Set model path or ID for vLLM secondary lane}
       - --max-model-len
-      - ${UMA_VLLM_MAX_MODEL_LEN:-32768}
+      - ${DUBU_VLLM_MAX_MODEL_LEN:-32768}
       - --gpu-memory-utilization
-      - ${UMA_VLLM_GPU_MEM_UTIL:-0.85}
+      - ${DUBU_VLLM_GPU_MEM_UTIL:-0.85}
