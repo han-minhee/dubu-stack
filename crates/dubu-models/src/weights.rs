@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use dubu_core::{
-    DType, DubuCacheFile, DubuCacheTensorData, DubuShardFile, f32_to_f16_bits,
-    q8_0_repack_byte_sizes, repack_q4_0, repack_q4_k, repack_q8_0_multi_into, write_dubu_cache,
+    DType, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
+    f32_to_f16_bits, q8_0_repack_byte_sizes, repack_q4_0, repack_q4_k, repack_q8_0_multi_into,
 };
 use dubu_gguf::{GgmlType, GgufFile};
 use dubu_kernels::{GpuBuffer, UmaDevice};
@@ -79,6 +79,21 @@ pub struct TransformerWeights {
     pub output: Option<WeightMatrix>,
     pub total_gpu_bytes: u64,
     pub variant: ModelWeightsVariant,
+}
+
+impl TransformerWeights {
+    /// Bytes held in host-resident mmap/RAM tables on UMA devices (e.g. Gemma 4 / Qwen 4 PLE).
+    pub fn host_resident_bytes(&self) -> u64 {
+        match &self.variant {
+            ModelWeightsVariant::Gemma4(g) => {
+                g.per_layer_tok_embd.as_ref().map_or(0, |t| t.byte_len())
+            }
+            ModelWeightsVariant::Qwen4(q) => {
+                q.per_layer_tok_embd.as_ref().map_or(0, |t| t.byte_len())
+            }
+            _ => 0,
+        }
+    }
 }
 
 pub(crate) struct PreparedTensor {
@@ -657,73 +672,129 @@ impl TransformerWeights {
             }
         }
 
-        let prepared: Vec<PreparedTensor> = if let Some(ref cfile) = cache {
+        let mut uploaded: std::collections::HashMap<String, WeightMatrix> =
+            std::collections::HashMap::with_capacity(matrix_names.len());
+        const STREAM_BATCH: usize = 8;
+
+        if let Some(ref cfile) = cache {
             let mut map = std::collections::HashMap::with_capacity(cfile.header.tensors.len());
             for entry in &cfile.header.tensors {
-                map.insert(entry.name.clone(), entry.clone());
+                map.insert(entry.name.as_str(), entry);
             }
-            matrix_names
-                .par_iter()
-                .map(|name| {
-                    if let Some(entry) = map.get(name) {
+            let mut misses = Vec::new();
+            dev.with_persistent_allocations(|| -> Result<()> {
+                for name in &matrix_names {
+                    if let Some(&entry) = map.get(name.as_str()) {
                         let (qa, sb) = cfile.tensor_slices(entry)?;
-                        let words_a: Vec<u32> = bytemuck::cast_slice(qa).to_vec();
-                        let words_b: Vec<u32> = bytemuck::cast_slice(sb).to_vec();
-                        let blocks_per_row = entry.cols / 32;
-                        Ok(PreparedTensor {
-                            name: name.clone(),
-                            dtype: entry.dtype,
-                            rows: entry.rows,
-                            cols: entry.cols,
-                            words_a,
-                            words_b,
-                            bytes_a: Vec::new(),
-                            bytes_b: Vec::new(),
-                            qs_row_stride_u32: entry.cols / 4,
-                            scales_per_row_u32: blocks_per_row.div_ceil(2),
-                            is_direct_q4k: false,
-                        })
+                        let wm = match entry.dtype {
+                            DType::Q4_0 => WeightMatrix::Q4_0SoA {
+                                qs: dev.create_u32_from_bytes(qa),
+                                scales: dev.create_u32_from_bytes(sb),
+                                rows: entry.rows,
+                                cols: entry.cols,
+                                scales_per_row_u32: (entry.cols / 32).div_ceil(2),
+                            },
+                            DType::Q4_K => WeightMatrix::Q4KSoA {
+                                qs: dev.create_u32_from_bytes(qa),
+                                scales_mins: dev.create_u32_from_bytes(sb),
+                                rows: entry.rows,
+                                cols: entry.cols,
+                            },
+                            _ => {
+                                misses.push(name.clone());
+                                continue;
+                            }
+                        };
+                        total_gpu_bytes += wm.gpu_bytes();
+                        uploaded.insert(name.clone(), wm);
                     } else {
-                        prepare_matrix_from_gguf(gguf, name, opts.repack_soa)
+                        misses.push(name.clone());
                     }
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            let items = matrix_names
-                .par_iter()
-                .map(|name| prepare_matrix_from_gguf(gguf, name, opts.repack_soa))
-                .collect::<Result<Vec<_>>>()?;
-
-            if opts.repack_soa && opts.use_cache {
-                let cache_tensors: Vec<DubuCacheTensorData<'_>> = items
-                    .iter()
-                    .filter(|t| {
-                        matches!(t.dtype, DType::Q4_K | DType::Q4_0)
-                            && !t.words_a.is_empty()
-                            && !t.is_direct_q4k
-                    })
-                    .map(|t| DubuCacheTensorData {
-                        name: t.name.clone(),
-                        dtype: t.dtype,
-                        rows: t.rows,
-                        cols: t.cols,
-                        qs: &t.words_a,
-                        scales: &t.words_b,
-                    })
-                    .collect();
-                if !cache_tensors.is_empty() {
-                    let _ = write_dubu_cache(&cache_path, gguf.fingerprint(), &cache_tensors);
                 }
-            }
-            items
-        };
+                for chunk in misses.chunks(STREAM_BATCH) {
+                    let items = chunk
+                        .par_iter()
+                        .map(|name| prepare_matrix_from_gguf(gguf, name, opts.repack_soa))
+                        .collect::<Result<Vec<_>>>()?;
+                    for p in items {
+                        let name = p.name.clone();
+                        let wm = upload_matrix(dev, p);
+                        total_gpu_bytes += wm.gpu_bytes();
+                        uploaded.insert(name, wm);
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            let mut cache_writer = if opts.repack_soa && opts.use_cache {
+                let mut specs = Vec::new();
+                for name in &matrix_names {
+                    if let Ok(info) = gguf.tensor_info(name)
+                        && let Ok(dt) = info.ggml_type.to_dtype()
+                        && let Ok((rows, cols)) = info.matrix_shape()
+                    {
+                        match dt {
+                            DType::Q4_K => {
+                                let total_blocks = rows * (cols / 256);
+                                specs.push(DubuCacheTensorSpec {
+                                    name: name.clone(),
+                                    dtype: DType::Q4_K,
+                                    rows,
+                                    cols,
+                                    qs_len_bytes: total_blocks * 32 * 4,
+                                    scales_len_bytes: total_blocks * 8 * 4,
+                                });
+                            }
+                            DType::Q4_0 => {
+                                let blocks_per_row = cols / 32;
+                                specs.push(DubuCacheTensorSpec {
+                                    name: name.clone(),
+                                    dtype: DType::Q4_0,
+                                    rows,
+                                    cols,
+                                    qs_len_bytes: rows * blocks_per_row * 4 * 4,
+                                    scales_len_bytes: rows * blocks_per_row.div_ceil(2) * 4,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if specs.is_empty() {
+                    None
+                } else {
+                    DubuCacheStreamWriter::create(&cache_path, gguf.fingerprint(), &specs).ok()
+                }
+            } else {
+                None
+            };
 
-        let mut uploaded: std::collections::HashMap<String, WeightMatrix> =
-            std::collections::HashMap::with_capacity(prepared.len());
-        for p in prepared {
-            let wm = upload_matrix(dev, p);
-            total_gpu_bytes += wm.gpu_bytes();
-            uploaded.insert(matrix_names.remove(0), wm);
+            dev.with_persistent_allocations(|| -> Result<()> {
+                for chunk in matrix_names.chunks(STREAM_BATCH) {
+                    let items = chunk
+                        .par_iter()
+                        .map(|name| prepare_matrix_from_gguf(gguf, name, opts.repack_soa))
+                        .collect::<Result<Vec<_>>>()?;
+                    for p in items {
+                        if let Some(writer) = cache_writer.as_mut()
+                            && matches!(p.dtype, DType::Q4_K | DType::Q4_0)
+                            && !p.words_a.is_empty()
+                            && !p.is_direct_q4k
+                            && writer.write_next(&p.name, &p.words_a, &p.words_b).is_err()
+                        {
+                            cache_writer = None;
+                        }
+                        let name = p.name.clone();
+                        let wm = upload_matrix(dev, p);
+                        total_gpu_bytes += wm.gpu_bytes();
+                        uploaded.insert(name, wm);
+                    }
+                }
+                Ok(())
+            })?;
+            if let Some(writer) = cache_writer {
+                let _ = writer.finish();
+            }
         }
 
         let mut take_mat = |name: &str| -> Result<WeightMatrix> {

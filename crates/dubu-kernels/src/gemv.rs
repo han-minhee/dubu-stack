@@ -1,4 +1,5 @@
 use cubecl::prelude::*;
+use dubu_core::profile::TargetFamily;
 use half::f16;
 
 use crate::activation::gelu_tanh_scalar;
@@ -778,6 +779,150 @@ fn gemv_q4_0_soa_halfplane_b1_kernel(
         }
         if v3 {
             out[r3] = acc3;
+        }
+    }
+}
+
+/// Fused FFN `gate + up + GeGLU` `Q4_0` SoA GEMV (`batch == 1`) with 128-bit weight loads:
+/// Each plane processes 2 output rows (`r0, r1`), reading one full 32-weight block (`16B` vec4)
+/// for both `gate` and `up` per lane while sharing `x` register loads.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_q4_0_soa_gate_up_geglu_vec4_b1_kernel(
+    g_qs: &[Vector<u32, Const<4>>],
+    g_scales: &[u32],
+    u_qs: &[Vector<u32, Const<4>>],
+    u_scales: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    scales_per_row_u32: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let row0 = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) * 2u32;
+    let r0 = row0 as usize;
+    let r1 = r0 + 1usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let spr_u = scales_per_row_u32 as usize;
+    let blocks_per_row = cols_u / 32usize;
+
+    let v0 = r0 < rows_u;
+    let v1 = r1 < rows_u;
+
+    let mut ag0 = 0.0f32;
+    let mut au0 = 0.0f32;
+    let mut ag1 = 0.0f32;
+    let mut au1 = 0.0f32;
+
+    if v0 {
+        let mut b_idx = lane;
+        while b_idx < blocks_per_row {
+            let xb = b_idx * 8usize;
+            let xv0 = x[xb];
+            let xv1 = x[xb + 1usize];
+            let xv2 = x[xb + 2usize];
+            let xv3 = x[xb + 3usize];
+            let xv4 = x[xb + 4usize];
+            let xv5 = x[xb + 5usize];
+            let xv6 = x[xb + 6usize];
+            let xv7 = x[xb + 7usize];
+            let sum_v = xv0 + xv1 + xv2 + xv3 + xv4 + xv5 + xv6 + xv7;
+            let sx = (sum_v.extract(0usize)
+                + sum_v.extract(1usize)
+                + sum_v.extract(2usize)
+                + sum_v.extract(3usize))
+                * 8.0f32;
+
+            ag0 += q4_0_block_vec4_dot(
+                g_qs,
+                g_scales,
+                r0,
+                b_idx,
+                blocks_per_row,
+                spr_u,
+                xv0,
+                xv1,
+                xv2,
+                xv3,
+                xv4,
+                xv5,
+                xv6,
+                xv7,
+                sx,
+            );
+            au0 += q4_0_block_vec4_dot(
+                u_qs,
+                u_scales,
+                r0,
+                b_idx,
+                blocks_per_row,
+                spr_u,
+                xv0,
+                xv1,
+                xv2,
+                xv3,
+                xv4,
+                xv5,
+                xv6,
+                xv7,
+                sx,
+            );
+            if v1 {
+                ag1 += q4_0_block_vec4_dot(
+                    g_qs,
+                    g_scales,
+                    r1,
+                    b_idx,
+                    blocks_per_row,
+                    spr_u,
+                    xv0,
+                    xv1,
+                    xv2,
+                    xv3,
+                    xv4,
+                    xv5,
+                    xv6,
+                    xv7,
+                    sx,
+                );
+                au1 += q4_0_block_vec4_dot(
+                    u_qs,
+                    u_scales,
+                    r1,
+                    b_idx,
+                    blocks_per_row,
+                    spr_u,
+                    xv0,
+                    xv1,
+                    xv2,
+                    xv3,
+                    xv4,
+                    xv5,
+                    xv6,
+                    xv7,
+                    sx,
+                );
+            }
+
+            b_idx += stride;
+        }
+    }
+
+    let sg0 = plane_sum(ag0);
+    let su0 = plane_sum(au0);
+    let sg1 = plane_sum(ag1);
+    let su1 = plane_sum(au1);
+    if UNIT_POS_PLANE == 0u32 {
+        if v0 {
+            out[r0] = gelu_tanh_scalar(sg0) * su0;
+        }
+        if v1 {
+            out[r1] = gelu_tanh_scalar(sg1) * su1;
         }
     }
 }
@@ -3995,6 +4140,110 @@ fn gemv_q4k_soa_kernel(
     }
 }
 
+/// Row-Pair UMA-SoA `Q4_K` GEMV (`batch == 1`) using 128-bit `vec4` loads for weights & `x`.
+/// Eliminates inner register arrays to prevent register spills on Apple Silicon Metal / small-RF GPUs.
+#[cube(launch_unchecked)]
+fn gemv_q4k_soa_row_pair_b1_vec4_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    scales_mins: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let plane_id = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
+    let row0 = (plane_id * 2u32) as usize;
+    let row1 = row0 + 1usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 256usize;
+    let v_end = blocks_per_row * 8usize;
+
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let has_r0 = row0 < rows_u;
+    let has_r1 = row1 < rows_u;
+
+    if has_r0 {
+        let rq0 = row0 * v_end;
+        let rsm0 = row0 * v_end;
+        let rq1 = select(has_r1, row1 * v_end, rq0);
+        let rsm1 = select(has_r1, row1 * v_end, rsm0);
+
+        let mut v_idx = lane;
+        while v_idx < v_end {
+            let b_idx = v_idx / 8usize;
+            let local_v = v_idx % 8usize;
+            let chunk = local_v / 2usize;
+            let half = local_v % 2usize;
+            let xv_base = b_idx * 64usize + chunk * 16usize + half * 4usize;
+
+            let sm_off0 = rsm0 + b_idx * 8usize + chunk * 2usize;
+            let sm0_a = scales_mins[sm_off0];
+            let sm1_a = scales_mins[sm_off0 + 1usize];
+            let qv_a = qs[rq0 + v_idx];
+
+            let sm_off1 = rsm1 + b_idx * 8usize + chunk * 2usize;
+            let sm0_b = scales_mins[sm_off1];
+            let sm1_b = scales_mins[sm_off1 + 1usize];
+            let qv_b = qs[rq1 + v_idx];
+
+            let d1_a = unpack_f16_lo(sm0_a);
+            let m1_a = unpack_f16_hi(sm0_a);
+            let d2_a = unpack_f16_lo(sm1_a);
+            let m2_a = unpack_f16_hi(sm1_a);
+
+            let d1_b = unpack_f16_lo(sm0_b);
+            let m1_b = unpack_f16_hi(sm0_b);
+            let d2_b = unpack_f16_lo(sm1_b);
+            let m2_b = unpack_f16_hi(sm1_b);
+
+            #[unroll]
+            for wi in 0..4usize {
+                let q_a = qv_a.extract(wi);
+                let q_b = qv_b.extract(wi);
+                let xlo = x[xv_base + wi];
+                let xhi = x[xv_base + wi + 8usize];
+
+                #[unroll]
+                for bi in 0..4usize {
+                    let sh = (bi * 8usize) as u32;
+                    let xl = xlo.extract(bi);
+                    let xh = xhi.extract(bi);
+
+                    let ba = (q_a >> sh) & 0xFFu32;
+                    let w0_a = d1_a * f32::cast_from(ba & 0x0Fu32) - m1_a;
+                    let w1_a = d2_a * f32::cast_from(ba >> 4u32) - m2_a;
+                    acc0 = fma(w0_a, xl, acc0);
+                    acc0 = fma(w1_a, xh, acc0);
+
+                    let bb = (q_b >> sh) & 0xFFu32;
+                    let w0_b = d1_b * f32::cast_from(bb & 0x0Fu32) - m1_b;
+                    let w1_b = d2_b * f32::cast_from(bb >> 4u32) - m2_b;
+                    acc1 = fma(w0_b, xl, acc1);
+                    acc1 = fma(w1_b, xh, acc1);
+                }
+            }
+            v_idx += stride;
+        }
+    }
+
+    let s0 = plane_sum(acc0);
+    let s1 = plane_sum(acc1);
+    if UNIT_POS_PLANE == 0u32 {
+        if has_r0 {
+            out[row0] = s0;
+        }
+        if has_r1 {
+            out[row1] = s1;
+        }
+    }
+}
+
 /// Row-Pair UMA-SoA `Q4_K` GEMV (`llama.cpp-uma` Strix Halo row-pair design):
 /// Each plane processes 2 output rows (`row0`, `row0 + 1`) simultaneously, reading `x` once into
 /// registers and pipelining independent DRAM loads for both rows' weights & SoA scales.
@@ -4364,8 +4613,15 @@ pub fn gemv_q4_0_soa(
             dev.record_launch();
             return;
         }
-        if cols >= 2048 && (cols / 32).is_multiple_of(64) && qs.len.is_multiple_of(4) {
-            let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, 256, 4);
+        let is_apple = dev.profile.family == TargetFamily::AppleSilicon;
+        let vec4_ok = if is_apple {
+            cols >= 1024 && qs.len.is_multiple_of(4)
+        } else {
+            cols >= 2048 && (cols / 32).is_multiple_of(64) && qs.len.is_multiple_of(4)
+        };
+        if vec4_ok {
+            let desired_cdim = if is_apple { 128 } else { 256 };
+            let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 4);
             unsafe {
                 gemv_q4_0_soa_row_quad_vec4_b1_kernel::launch_unchecked(
                     &dev.client,
@@ -4384,7 +4640,7 @@ pub fn gemv_q4_0_soa(
             dev.record_launch();
             return;
         }
-        let desired_cdim = if rows <= 512 { 128 } else { 256 };
+        let desired_cdim = if is_apple || rows <= 512 { 128 } else { 256 };
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 4);
         unsafe {
             gemv_q4_0_soa_row_quad_b1_kernel::launch_unchecked(
@@ -4442,7 +4698,31 @@ pub fn gemv_q4_0_soa_gate_up_geglu_b1(
     } else {
         panic!("gemv_q4_0_soa_gate_up_geglu_b1 requires x.len multiple of 4");
     };
-    let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, 256, 2);
+    let is_apple = dev.profile.family == TargetFamily::AppleSilicon;
+    let desired_cdim = if is_apple { 128 } else { 256 };
+    if g_qs.len.is_multiple_of(4) && u_qs.len.is_multiple_of(4) && cols >= 1024 {
+        let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
+        unsafe {
+            gemv_q4_0_soa_gate_up_geglu_vec4_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                g_qs.as_vec4_arg(),
+                g_scales.as_arg(),
+                u_qs.as_vec4_arg(),
+                u_scales.as_arg(),
+                x_arg,
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                scales_per_row_u32 as u32,
+                cubes_x,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
     unsafe {
         gemv_q4_0_soa_gate_up_geglu_b1_kernel::launch_unchecked(
             &dev.client,
@@ -4476,7 +4756,11 @@ pub fn gemv_q4_0_soa_ple_gate_mul_b1(
     scales_per_row_u32: usize,
     ple_offset: usize,
 ) {
-    let desired_cdim = if rows <= 512 { 128 } else { 256 };
+    let desired_cdim = if dev.profile.family == TargetFamily::AppleSilicon || rows <= 512 {
+        128
+    } else {
+        256
+    };
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 4);
     unsafe {
         gemv_q4_0_soa_ple_gate_mul_b1_kernel::launch_unchecked(
@@ -5229,7 +5513,31 @@ pub fn gemv_q4k_soa_row_pair(
     batch: usize,
 ) {
     assert!((1..=4).contains(&batch));
-    let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows.div_ceil(2));
+    let desired_cdim = if dev.profile.family == TargetFamily::AppleSilicon {
+        128
+    } else {
+        256
+    };
+    if batch == 1 && qs.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols >= 256 {
+        let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
+        unsafe {
+            gemv_q4k_soa_row_pair_b1_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                qs.as_vec4_arg(),
+                scales_mins.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                cubes_x,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
     unsafe {
         gemv_q4k_soa_row_pair_kernel::launch_unchecked(
             &dev.client,

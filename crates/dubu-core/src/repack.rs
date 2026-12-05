@@ -445,6 +445,154 @@ pub struct DubuCacheTensorData<'a> {
     pub scales: &'a [u32],
 }
 
+/// Metadata describing a tensor to be written via [`DubuCacheStreamWriter`].
+pub struct DubuCacheTensorSpec {
+    pub name: String,
+    pub dtype: DType,
+    pub rows: usize,
+    pub cols: usize,
+    pub qs_len_bytes: usize,
+    pub scales_len_bytes: usize,
+}
+
+/// Streaming `.dubu-cache` writer that writes the header upfront and appends each tensor
+/// sequentially so callers do not have to hold all repacked tensors in RAM simultaneously.
+pub struct DubuCacheStreamWriter {
+    writer: BufWriter<File>,
+    header: DubuCacheHeader,
+    data_base: usize,
+    cursor: usize,
+    next_idx: usize,
+}
+
+impl DubuCacheStreamWriter {
+    pub fn create(
+        path: &Path,
+        source_fingerprint: u64,
+        specs: &[DubuCacheTensorSpec],
+    ) -> Result<Self> {
+        let mut entries = Vec::with_capacity(specs.len());
+        let mut data_offset = 0usize;
+        for s in specs {
+            let qs_offset = align_up(data_offset, 64);
+            let scales_offset = align_up(qs_offset + s.qs_len_bytes, 64);
+            data_offset = scales_offset + s.scales_len_bytes;
+            entries.push(DubuCacheTensorEntry {
+                name: s.name.clone(),
+                dtype: s.dtype,
+                rows: s.rows,
+                cols: s.cols,
+                qs_offset,
+                qs_len_bytes: s.qs_len_bytes,
+                scales_offset,
+                scales_len_bytes: s.scales_len_bytes,
+            });
+        }
+
+        let header = DubuCacheHeader {
+            source_fingerprint,
+            tensors: entries,
+        };
+        let header_bytes = serde_json::to_vec(&header)
+            .map_err(|e| CoreError::CacheError(format!("serialize header: {e}")))?;
+
+        let file = File::create(path)
+            .map_err(|e| CoreError::CacheError(format!("create {}: {e}", path.display())))?;
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(CACHE_MAGIC)
+            .map_err(|e| CoreError::CacheError(e.to_string()))?;
+        writer
+            .write_all(&CACHE_VERSION.to_le_bytes())
+            .map_err(|e| CoreError::CacheError(e.to_string()))?;
+        writer
+            .write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .map_err(|e| CoreError::CacheError(e.to_string()))?;
+        writer
+            .write_all(&header_bytes)
+            .map_err(|e| CoreError::CacheError(e.to_string()))?;
+
+        let header_end = 16 + header_bytes.len();
+        let data_base = align_up(header_end, 64);
+        let mut cursor = header_end;
+        let pad = [0u8; 64];
+        if data_base > cursor {
+            writer
+                .write_all(&pad[..data_base - cursor])
+                .map_err(|e| CoreError::CacheError(e.to_string()))?;
+            cursor = data_base;
+        }
+
+        Ok(Self {
+            writer,
+            header,
+            data_base,
+            cursor,
+            next_idx: 0,
+        })
+    }
+
+    pub fn write_next(&mut self, name: &str, qs: &[u32], scales: &[u32]) -> Result<()> {
+        let entry =
+            self.header.tensors.get(self.next_idx).ok_or_else(|| {
+                CoreError::CacheError("stream cache write past end of specs".into())
+            })?;
+        if entry.name != name {
+            return Err(CoreError::CacheError(format!(
+                "stream cache tensor order mismatch: expected {}, got {name}",
+                entry.name
+            )));
+        }
+        let qs_bytes: &[u8] = bytemuck::cast_slice(qs);
+        let sc_bytes: &[u8] = bytemuck::cast_slice(scales);
+        if qs_bytes.len() != entry.qs_len_bytes || sc_bytes.len() != entry.scales_len_bytes {
+            return Err(CoreError::CacheError(format!(
+                "stream cache tensor byte size mismatch for {name}"
+            )));
+        }
+        let pad = [0u8; 64];
+        let abs_qs = self.data_base + entry.qs_offset;
+        if abs_qs > self.cursor {
+            self.writer
+                .write_all(&pad[..abs_qs - self.cursor])
+                .map_err(|e| CoreError::CacheError(e.to_string()))?;
+            self.cursor = abs_qs;
+        }
+        self.writer
+            .write_all(qs_bytes)
+            .map_err(|e| CoreError::CacheError(e.to_string()))?;
+        self.cursor += entry.qs_len_bytes;
+
+        let abs_sc = self.data_base + entry.scales_offset;
+        if abs_sc > self.cursor {
+            self.writer
+                .write_all(&pad[..abs_sc - self.cursor])
+                .map_err(|e| CoreError::CacheError(e.to_string()))?;
+            self.cursor = abs_sc;
+        }
+        self.writer
+            .write_all(sc_bytes)
+            .map_err(|e| CoreError::CacheError(e.to_string()))?;
+        self.cursor += entry.scales_len_bytes;
+        self.next_idx += 1;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        if self.next_idx != self.header.tensors.len() {
+            return Err(CoreError::CacheError(format!(
+                "stream cache incomplete: wrote {}/{} tensors",
+                self.next_idx,
+                self.header.tensors.len()
+            )));
+        }
+        self.writer
+            .flush()
+            .map_err(|e| CoreError::CacheError(e.to_string()))?;
+        Ok(())
+    }
+}
+
 /// Write a `.dubu-cache` file with 64-byte aligned SoA tensor streams for zero-copy mmap reload.
 pub fn write_dubu_cache(
     path: &Path,
@@ -578,5 +726,73 @@ impl DubuCacheFile {
             )));
         }
         Ok((&self.mmap[qs_start..qs_end], &self.mmap[sc_start..sc_end]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_writer_matches_mmap_reader() {
+        let dir = std::env::temp_dir().join("dubu_core_repack_stream_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let cache_path = dir.join("stream_test.dubu-cache");
+        let _ = std::fs::remove_file(&cache_path);
+
+        let qs0 = vec![0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+        let sc0 = vec![0x3c00_3c00u32];
+        let qs1 = vec![0x0102_0304u32, 0x0506_0708];
+        let sc1 = vec![0x4000_4000u32, 0x4100_4100];
+
+        let specs = vec![
+            DubuCacheTensorSpec {
+                name: "blk.0.attn_q.weight".into(),
+                dtype: DType::Q4_0,
+                rows: 1,
+                cols: 32,
+                qs_len_bytes: std::mem::size_of_val(qs0.as_slice()),
+                scales_len_bytes: std::mem::size_of_val(sc0.as_slice()),
+            },
+            DubuCacheTensorSpec {
+                name: "blk.0.attn_k.weight".into(),
+                dtype: DType::Q4_K,
+                rows: 1,
+                cols: 16,
+                qs_len_bytes: std::mem::size_of_val(qs1.as_slice()),
+                scales_len_bytes: std::mem::size_of_val(sc1.as_slice()),
+            },
+        ];
+
+        let mut writer = DubuCacheStreamWriter::create(&cache_path, 0xdead_beef, &specs)
+            .expect("create stream cache");
+        writer
+            .write_next("blk.0.attn_q.weight", &qs0, &sc0)
+            .expect("write t0");
+        writer
+            .write_next("blk.0.attn_k.weight", &qs1, &sc1)
+            .expect("write t1");
+        writer.finish().expect("finish stream cache");
+
+        {
+            let mapped = DubuCacheFile::open(&cache_path).expect("open stream cache");
+            assert_eq!(mapped.header.source_fingerprint, 0xdead_beef);
+            assert_eq!(mapped.header.tensors.len(), 2);
+
+            let (r_qs0, r_sc0) = mapped
+                .tensor_slices(&mapped.header.tensors[0])
+                .expect("read t0");
+            assert_eq!(r_qs0, bytemuck::cast_slice::<u32, u8>(&qs0));
+            assert_eq!(r_sc0, bytemuck::cast_slice::<u32, u8>(&sc0));
+
+            let (r_qs1, r_sc1) = mapped
+                .tensor_slices(&mapped.header.tensors[1])
+                .expect("read t1");
+            assert_eq!(r_qs1, bytemuck::cast_slice::<u32, u8>(&qs1));
+            assert_eq!(r_sc1, bytemuck::cast_slice::<u32, u8>(&sc1));
+        }
+
+        let _ = std::fs::remove_file(&cache_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

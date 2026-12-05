@@ -386,11 +386,7 @@ async fn async_main() -> Result<()> {
                         },
                         max_context_len: ctx,
                         kv_dtype: kv_dt,
-                        max_batch: if dev.profile.family == TargetFamily::AmdRdnaUma {
-                            1536
-                        } else {
-                            128
-                        },
+                        max_batch: default_max_batch(&dev),
                     },
                     &dist_cfg,
                 )?;
@@ -436,9 +432,20 @@ async fn async_main() -> Result<()> {
     }
 }
 
+fn default_max_batch(dev: &UmaDevice) -> usize {
+    if dev.profile.family == TargetFamily::AmdRdnaUma {
+        1536
+    } else if UmaMemoryBudget::detect_system_ram() <= 24 * 1024 * 1024 * 1024 {
+        64
+    } else {
+        128
+    }
+}
+
 fn cmd_info(dev: &UmaDevice) -> Result<()> {
     let p = &dev.profile;
     let ram = UmaMemoryBudget::detect_system_ram();
+    let budget = UmaMemoryBudget::for_system_uma(ram);
     println!("dubu-engine device info");
     println!("  Adapter          : {}", p.name);
     println!("  Fingerprint      : {}", dev.fingerprint);
@@ -465,8 +472,10 @@ fn cmd_info(dev: &UmaDevice) -> Result<()> {
         p.last_level_cache_bytes as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "  Detected sys RAM : {:.2} GiB",
-        ram as f64 / (1024.0 * 1024.0 * 1024.0)
+        "  Detected sys RAM : {:.2} GiB (allocatable {:.2} GiB, reserve {:.2} GiB)",
+        ram as f64 / (1024.0 * 1024.0 * 1024.0),
+        budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        budget.reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
     );
     println!(
         "  Tuning knobs     : dense_gemv_max_batch={}, q4k_ksplit={}, kv_row_pad={}B, prefer_q8_kv={}",
@@ -489,11 +498,7 @@ fn cmd_run(
     dist_cfg: DistConfig,
 ) -> Result<()> {
     let t_load = Instant::now();
-    let max_batch = if dev.profile.family == TargetFamily::AmdRdnaUma {
-        1536
-    } else {
-        128
-    };
+    let max_batch = default_max_batch(&dev);
     let engine = Engine::load_dist(
         dev,
         &model_path,
@@ -552,9 +557,8 @@ fn cmd_worker(
     repack_soa: bool,
     dist_cfg: DistConfig,
 ) -> Result<()> {
-    let is_amd_uma = dev.profile.family == TargetFamily::AmdRdnaUma;
     let engine = Engine::load_dist(
-        dev,
+        dev.clone(),
         &model_path,
         EngineConfig {
             load_options: LoadOptions {
@@ -563,7 +567,7 @@ fn cmd_worker(
             },
             max_context_len: ctx,
             kv_dtype,
-            max_batch: if is_amd_uma { 1536 } else { 128 },
+            max_batch: default_max_batch(&dev),
         },
         &dist_cfg,
     )?;
@@ -656,6 +660,7 @@ fn cmd_bench(
             model_path.display()
         );
         let is_amd_uma = dev.profile.family == TargetFamily::AmdRdnaUma;
+        let max_batch = default_max_batch(&dev);
         let t_load = Instant::now();
         let engine = Engine::load_dist(
             dev,
@@ -667,14 +672,20 @@ fn cmd_bench(
                 },
                 max_context_len: ctx,
                 kv_dtype,
-                max_batch: if is_amd_uma { 1536 } else { 128 },
+                max_batch,
             },
             &dist_cfg,
         )?;
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        let gib = 1024.0 * 1024.0 * 1024.0;
         println!(
-            "load: {load_ms:.1} ms | GPU resident: {:.2} MiB | arch: {:?}",
+            "load: {load_ms:.1} ms | GPU resident: {:.2} MiB | host PLE: {:.2} MiB | KV: {:.2} MiB | scratch: {:.2} MiB | UMA: {:.2}/{:.2} GiB | arch: {:?}",
             engine.model.weights.total_gpu_bytes as f64 / (1024.0 * 1024.0),
+            engine.budget.host_weights_bytes as f64 / (1024.0 * 1024.0),
+            engine.budget.kv_cache_bytes as f64 / (1024.0 * 1024.0),
+            engine.budget.scratch_bytes as f64 / (1024.0 * 1024.0),
+            engine.budget.allocated_bytes() as f64 / gib,
+            engine.budget.allocatable_bytes() as f64 / gib,
             engine.model.config.arch
         );
 

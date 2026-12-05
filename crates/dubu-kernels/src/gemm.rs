@@ -739,6 +739,229 @@ fn gemm_64x64_q_f16_kernel(
     let _ = b_out1;
 }
 
+#[cube]
+fn unpack_f16_vec4(v: Vector<f16, Const<4>>) -> Vector<f32, Const<4>> {
+    let mut out = Vector::<f32, Const<4>>::empty();
+    out.insert(0usize, f32::cast_from(v.extract(0usize)));
+    out.insert(1usize, f32::cast_from(v.extract(1usize)));
+    out.insert(2usize, f32::cast_from(v.extract(2usize)));
+    out.insert(3usize, f32::cast_from(v.extract(3usize)));
+    out
+}
+
+/// Single-wave (`CubeDim = 64`) native `f16` `64x64x32` (`TM=8, TN=8`) GEMM for `Q4_K SoA` with FP32 accumulators.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_64x64_q4k_f16_kernel(
+    qs: &[u32],
+    scales_mins: &[f16],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let m_base = (CUBE_POS_X as usize) * BLK64_N;
+    let b_base = (CUBE_POS_Y as usize) * BLK64_M;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let batch_u = batch as usize;
+    let sb_per_row = cols_u / 256usize;
+    let blocks_per_row = cols_u / 32usize;
+    let qs_stride = sb_per_row * 32usize;
+    let spr_f16 = sb_per_row * 16usize;
+    let vec4_cols = cols_u / 4usize;
+
+    let mut buf_w = Shared::<[Vector<f16, Const<4>>]>::new_slice(512usize);
+    let mut buf_x = Shared::<[Vector<f16, Const<4>>]>::new_slice(512usize);
+
+    let mut c00 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c01 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c02 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c03 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c04 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c05 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c06 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c07 = Vector::<f32, Const<4>>::new(0.0f32);
+
+    let mut c10 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c11 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c12 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c13 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c14 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c15 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c16 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c17 = Vector::<f32, Const<4>>::new(0.0f32);
+
+    let mg = tid / 4usize;
+    let kc = tid % 4usize;
+    let gm0 = m_base + mg * 4usize;
+    let gm1 = gm0 + 1usize;
+    let gm2 = gm0 + 2usize;
+    let gm3 = gm0 + 3usize;
+
+    let th_r = tid % 8usize;
+    let th_c = tid / 8usize;
+    let mg0 = th_r * 2usize;
+    let mg1 = mg0 + 1usize;
+    let bg0 = th_c * 2usize;
+    let bg1 = bg0 + 1usize;
+    let zero_h = f16::new(0.0f32);
+    let k_base = kc * 8usize;
+
+    for blk in 0..blocks_per_row {
+        load_x_tile_64x32_f16(x, &mut buf_x, blk, b_base, batch_u, vec4_cols, tid);
+
+        let sb = blk / 8usize;
+        let kt = blk % 8usize;
+        let chunk = kt / 2usize;
+        let use_hi = (kt % 2usize) != 0usize;
+        let sm_off = blk * 2usize;
+
+        let d0 = if gm0 < rows_u {
+            scales_mins[gm0 * spr_f16 + sm_off]
+        } else {
+            zero_h
+        };
+        let m0 = if gm0 < rows_u {
+            scales_mins[gm0 * spr_f16 + sm_off + 1usize]
+        } else {
+            zero_h
+        };
+        let d1 = if gm1 < rows_u {
+            scales_mins[gm1 * spr_f16 + sm_off]
+        } else {
+            zero_h
+        };
+        let m1 = if gm1 < rows_u {
+            scales_mins[gm1 * spr_f16 + sm_off + 1usize]
+        } else {
+            zero_h
+        };
+        let d2 = if gm2 < rows_u {
+            scales_mins[gm2 * spr_f16 + sm_off]
+        } else {
+            zero_h
+        };
+        let m2 = if gm2 < rows_u {
+            scales_mins[gm2 * spr_f16 + sm_off + 1usize]
+        } else {
+            zero_h
+        };
+        let d3 = if gm3 < rows_u {
+            scales_mins[gm3 * spr_f16 + sm_off]
+        } else {
+            zero_h
+        };
+        let m3 = if gm3 < rows_u {
+            scales_mins[gm3 * spr_f16 + sm_off + 1usize]
+        } else {
+            zero_h
+        };
+        let d_vec = pack_f16_vec4(d0, d1, d2, d3);
+        let m_vec = pack_f16_vec4(m0, m1, m2, m3);
+
+        #[unroll]
+        for sub in 0..2usize {
+            let q_off = sb * 32usize + chunk * 8usize + kc * 2usize + sub;
+            let q0 = if gm0 < rows_u {
+                qs[gm0 * qs_stride + q_off]
+            } else {
+                0u32
+            };
+            let q1 = if gm1 < rows_u {
+                qs[gm1 * qs_stride + q_off]
+            } else {
+                0u32
+            };
+            let q2 = if gm2 < rows_u {
+                qs[gm2 * qs_stride + q_off]
+            } else {
+                0u32
+            };
+            let q3 = if gm3 < rows_u {
+                qs[gm3 * qs_stride + q_off]
+            } else {
+                0u32
+            };
+            #[unroll]
+            for byte_i in 0..4usize {
+                let sh = (byte_i * 8usize) as u32;
+                let b0 = (q0 >> sh) & 0xFFu32;
+                let b1 = (q1 >> sh) & 0xFFu32;
+                let b2 = (q2 >> sh) & 0xFFu32;
+                let b3 = (q3 >> sh) & 0xFFu32;
+                let n0 = select(use_hi, b0 >> 4u32, b0 & 0x0Fu32);
+                let n1 = select(use_hi, b1 >> 4u32, b1 & 0x0Fu32);
+                let n2 = select(use_hi, b2 >> 4u32, b2 & 0x0Fu32);
+                let n3 = select(use_hi, b3 >> 4u32, b3 & 0x0Fu32);
+                let vq = pack_f16_vec4(
+                    f16::cast_from(n0),
+                    f16::cast_from(n1),
+                    f16::cast_from(n2),
+                    f16::cast_from(n3),
+                );
+                buf_w[(k_base + sub * 4usize + byte_i) * 16usize + mg] = vq * d_vec - m_vec;
+            }
+        }
+        sync_cube();
+
+        let mut k = 0usize;
+        while k < BLK64_K {
+            #[unroll]
+            for dk in 0..4usize {
+                let kk = k + dk;
+                let w0 = unpack_f16_vec4(buf_w[kk * 16usize + mg0]);
+                let w1 = unpack_f16_vec4(buf_w[kk * 16usize + mg1]);
+                let x0 = buf_x[kk * 16usize + bg0];
+                let x1 = buf_x[kk * 16usize + bg1];
+
+                let xv0 = Vector::new(f32::cast_from(x0.extract(0usize)));
+                let xv1 = Vector::new(f32::cast_from(x0.extract(1usize)));
+                let xv2 = Vector::new(f32::cast_from(x0.extract(2usize)));
+                let xv3 = Vector::new(f32::cast_from(x0.extract(3usize)));
+                let xv4 = Vector::new(f32::cast_from(x1.extract(0usize)));
+                let xv5 = Vector::new(f32::cast_from(x1.extract(1usize)));
+                let xv6 = Vector::new(f32::cast_from(x1.extract(2usize)));
+                let xv7 = Vector::new(f32::cast_from(x1.extract(3usize)));
+
+                c00 = fma(w0, xv0, c00);
+                c01 = fma(w0, xv1, c01);
+                c02 = fma(w0, xv2, c02);
+                c03 = fma(w0, xv3, c03);
+                c04 = fma(w0, xv4, c04);
+                c05 = fma(w0, xv5, c05);
+                c06 = fma(w0, xv6, c06);
+                c07 = fma(w0, xv7, c07);
+
+                c10 = fma(w1, xv0, c10);
+                c11 = fma(w1, xv1, c11);
+                c12 = fma(w1, xv2, c12);
+                c13 = fma(w1, xv3, c13);
+                c14 = fma(w1, xv4, c14);
+                c15 = fma(w1, xv5, c15);
+                c16 = fma(w1, xv6, c16);
+                c17 = fma(w1, xv7, c17);
+            }
+            k += 4usize;
+        }
+        sync_cube();
+    }
+
+    let m_out0 = m_base + mg0 * 4usize;
+    let m_out1 = m_base + mg1 * 4usize;
+    let b_out0 = b_base + bg0 * 4usize;
+    let b_out1 = b_base + bg1 * 4usize;
+    store_tile_64x64_f32(
+        out, b_out0, m_out0, batch_u, rows_u, c00, c01, c02, c03, c04, c05, c06, c07,
+    );
+    store_tile_64x64_f32(
+        out, b_out0, m_out1, batch_u, rows_u, c10, c11, c12, c13, c14, c15, c16, c17,
+    );
+    let _ = b_out1;
+}
+
 /// Single-wave (`CubeDim = 64`) native `f16` `64x64x32` (`TM=8, TN=8`) GEMM for `F16Packed`.
 #[cube(launch_unchecked)]
 fn gemm_64x64_f16_packed_kernel(
@@ -6683,6 +6906,25 @@ pub fn gemm_q4k_soa(
     rows: usize,
     cols: usize,
 ) {
+    if dev.supports_f16 && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
+        let (count, dim) = gemm_grid_64x64_wave(batch, rows);
+        unsafe {
+            gemm_64x64_q4k_f16_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                dim,
+                qs.as_arg(),
+                scales_mins.as_f16_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let (count, dim) = gemm_grid(batch, rows);
     unsafe {
         gemm_q4k_soa_kernel::launch_unchecked(
