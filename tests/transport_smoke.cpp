@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
         connection = accept(fd, nullptr, nullptr);
         assert(connection >= 0);
         close(fd);
-        if (!uma::peer_allowed(connection)) {
+        if (!dubu::peer_allowed(connection)) {
             close(connection);
             return 2;
         }
@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
         }
     }
     try {
-        uma::Stream stream(connection, server);
+        dubu::Stream stream(connection, server);
         assert(mode != "client-reject");
         close(connection);
         connection = -1;
