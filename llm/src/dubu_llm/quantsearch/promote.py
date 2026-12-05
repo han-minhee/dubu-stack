@@ -6,16 +6,13 @@ from pathlib import Path
 import re
 import shutil
 
-from ..common import IN_WHEEL, identity, read_json, require
+from ..common import identity, read_json, require
 from . import pareto, spec as specs
 from .queue import Queue
 from .search import RECIPE_FTYPE, GIB, points
 from .worker import state as load_state
 
-if IN_WHEEL:
-    from .._assets.catalog import checkpoint
-else:
-    from catalog import checkpoint
+from ..catalog import checkpoint
 
 RECIPE_QUANTS = set(RECIPE_FTYPE.values())
 
@@ -83,8 +80,14 @@ def promote(args):
     digest = sha256(rules.encode("utf-8")).hexdigest()
     name = args.rules_name or f"{model}-search-{digest[:16]}.types"
     require(re.fullmatch(r"[A-Za-z0-9_-]+\.types", name), "invalid rules file name")
-    catalog = Path(args.checkout) / "catalog"
-    recipe_path = Path(args.checkout) / "recipes" / f"{state['spec']['recipe']}.json"
+    checkout = Path(args.checkout)
+    for component in (checkout / "llm", checkout):
+        assets = component / "src/dubu_llm/_assets"
+        if (assets / "recipes").is_dir():
+            checkout = assets
+            break
+    catalog = checkout / "catalog"
+    recipe_path = checkout / "recipes" / f"{state['spec']['recipe']}.json"
     recipe = read_json(recipe_path)
     tiers = [str(tier) for tier in (args.tier or map(int, recipe["variants"]))]
     require(len(tiers) == len(set(tiers)) and set(tiers) <= recipe["variants"].keys(),

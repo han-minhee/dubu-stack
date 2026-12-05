@@ -12,9 +12,10 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
-from generate_calibration import records, variant_records  # noqa: E402
+from dubu_llm.common import ASSETS
+from dubu_llm.catalog.generate_calibration import records, variant_records  # noqa: E402
 
-from catalog.gguf import aligned, row_size  # noqa: E402
+from dubu_llm.catalog.gguf import aligned, row_size  # noqa: E402
 from dubu_llm.common import identity  # noqa: E402
 from dubu_llm.quantsearch import allocator, evaluate, ggml, pareto, promote, search, spec as specs, taxonomy  # noqa: E402
 from dubu_llm.quantsearch import queue as queue_module  # noqa: E402
@@ -537,7 +538,7 @@ class SearchFlowTest(unittest.TestCase):
             (checkout / "catalog").mkdir(parents=True)
             (checkout / "recipes").mkdir()
             (checkout / "recipes" / "gemma-4-31b.json").write_text(
-                Path("recipes/gemma-4-31b.json").read_text(encoding="utf-8"), encoding="utf-8")
+                (ASSETS / "recipes/gemma-4-31b.json").read_text(encoding="utf-8"), encoding="utf-8")
             receipt_path = worker.queue.trial_dir(winner) / "receipt.json"
             saved_receipt = receipt_path.read_text(encoding="utf-8")
             receipt = json.loads(saved_receipt)

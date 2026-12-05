@@ -11,9 +11,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-from check_sdk import (DEFAULT_EMBEDDING, SSE_ROUTES, check_concurrent_retrieval, completions_stream,
+from dubu_llm.evidence.check_sdk import (DEFAULT_EMBEDDING, SSE_ROUTES, check_concurrent_retrieval, completions_stream,
                        embeddings, generation_probe, main)
-from verify_release import verify_sdk
+from dubu_llm.evidence.verify_release import verify_sdk
 
 try:
     import anthropic

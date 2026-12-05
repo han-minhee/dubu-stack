@@ -8,19 +8,13 @@ import re
 import statistics
 from subprocess import CalledProcessError
 
-from .common import ASSETS, IN_WHEEL, identity, read_json, require, run_script
+from .common import ASSETS, identity, read_json, require, run_script
 from .images import COMMIT, SHA, inspect_archive, version
 
-if IN_WHEEL:
-    from ._assets.catalog.gguf import GIB, resident_model_bytes, validate
-    from ._assets.bin.bench_matrix import manifest_summary
-    from ._assets.bin.collect_qualification import native_placement, ping, usb4_links, vmstat
-    from ._assets.bin.verify_release import verify_sdk
-else:
-    from catalog.gguf import GIB, resident_model_bytes, validate
-    from bin.bench_matrix import manifest_summary
-    from bin.collect_qualification import native_placement, ping, usb4_links, vmstat
-    from bin.verify_release import verify_sdk
+from .catalog.gguf import GIB, resident_model_bytes, validate
+from .evidence.bench_matrix import manifest_summary
+from .evidence.collect_qualification import native_placement, ping, usb4_links, vmstat
+from .evidence.verify_release import verify_sdk
 
 
 MODELS = ("gemma-4-31b", "inkling-2-mini", "qwen3-8-27b", "qwen3-8-flash-next", "minimax-m3-1-flash")

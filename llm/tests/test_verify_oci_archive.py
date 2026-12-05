@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-from verify_oci_archive import CONFIG, EMPTY_CONFIG, INDEX, MANIFEST, SOURCE, SPDX, verify_archive
+from dubu_llm.evidence.verify_oci_archive import CONFIG, EMPTY_CONFIG, INDEX, MANIFEST, SOURCE, SPDX, verify_archive
 
 
 COMMIT = "1" * 40

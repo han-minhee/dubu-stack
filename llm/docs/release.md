@@ -1,18 +1,19 @@
-# Release Dubu LLM
+# Release Dubu
 
-Stable releases attach the `dubu-llm` Python wheel, `release-manifest.json`, and `qualification.json` to GitHub Releases, paired with signed GHCR container images and immutable Hugging Face commits in `han-minhee/dubu-catalog`.
+Stable releases attach the `dubu-llm` and `dubu-image` wheels, `release-manifest.json`, and `qualification.json` to GitHub Releases, paired with signed GHCR container images and immutable Hugging Face commits in `han-minhee/dubu-catalog`.
 
-## 1. Build wheel and candidate images
+## 1. Build wheels and candidate images
 
 Prerequisites: Linux amd64, Python 3.12+, Docker Buildx/Compose, `shellcheck`, `actionlint`, `jq`, Rust 1.100.0 with Clippy and rustfmt, `gh`, `crane`, `skopeo`, and `cosign` (with `DUBU_COSIGN_PUBLIC_KEY` and a 0600 HF token file).
 
 ```sh
 VERSION=v0.1.0
+cd "$(git rev-parse --show-toplevel)"
 SOURCE=$(git rev-parse HEAD)
 mkdir -p "$WORK/wheel-source"
-git archive "$SOURCE" | tar -xf - -C "$WORK/wheel-source"
+git archive "$SOURCE" llm image | tar -xf - -C "$WORK/wheel-source"
 python3 -m venv "$WORK/venv" && . "$WORK/venv/bin/activate"
-python -m pip wheel --no-deps --wheel-dir "$WORK" "$WORK/wheel-source"
+python -m pip wheel --no-deps --wheel-dir "$WORK" "$WORK/wheel-source/llm" "$WORK/wheel-source/image"
 python -m pip install "$WORK/dubu_llm-0.1.0-py3-none-any.whl[hub,qualification]"
 
 dubu-llm --receipt-file "$WORK/runtime.json" image build --output "$WORK/runtime.oci.tar"
@@ -24,7 +25,7 @@ dubu-llm --receipt-file "$WORK/candidates.json" publish candidates \
 RUNTIME=$(jq -r .runtime.ref "$WORK/candidates.json")
 TOOLS=$(jq -r .tools.ref "$WORK/candidates.json")
 mkdir -p "$WORK/transport"
-bash bin/check_release.sh "$RUNTIME" "$TOOLS" "$WORK/transport" > "$WORK/linux-checks.json"
+bash llm/bin/check_release.sh "$RUNTIME" "$TOOLS" "$WORK/transport" > "$WORK/linux-checks.json"
 ```
 
 ## 2. Build and stage models and catalog
@@ -72,7 +73,7 @@ dubu-llm --receipt-file "$WORK/verified.json" release verify "$WORK/release.json
 
 ## 4. Publish packages and GitHub release
 
-After auditing Git history, licenses, and private host identifiers:
+First verify that the Engine workspace, Rust appliance, and both Python packages declare `$VERSION` without its leading `v`. Complete the Image gateway and worker builds and Engine checks for `$SOURCE`. Then audit Git history, licenses, and private host identifiers.
 
 1. Promote and verify GHCR images (`publish images`), then mark the release packages and approved HF catalog/model repos public.
 2. Tag and sign `$SOURCE`, test deployment from a clean Linux checkout with anonymous registry/Hub pulls, and publish the GitHub release assets:
@@ -80,8 +81,9 @@ After auditing Git history, licenses, and private host identifiers:
 ```sh
 dubu-llm publish images "$WORK/release.json" --key "$COSIGN_SIGNING_KEY" --token-file "$HF_TOKEN_FILE" \
   --runtime "$WORK/runtime.oci.tar" --tools "$WORK/tools.oci.tar"
-git tag -s "$VERSION" "$SOURCE" -m "Dubu LLM $VERSION"
+git tag -s "$VERSION" "$SOURCE" -m "Dubu $VERSION"
 git push origin "refs/tags/$VERSION"
 dubu-llm publish github "$WORK/release.json" --runtime "$WORK/runtime.oci.tar" \
-  --tools "$WORK/tools.oci.tar" --wheel "$WORK/dubu_llm-0.1.0-py3-none-any.whl"
+  --tools "$WORK/tools.oci.tar" --wheel "$WORK/dubu_llm-0.1.0-py3-none-any.whl" \
+  --image-wheel "$WORK/dubu_image-0.1.0-py3-none-any.whl"
 ```

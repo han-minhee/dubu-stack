@@ -1035,7 +1035,7 @@ The 14.35 GB UD-IQ4_XS contains 8.06 GB of IQ4_XS. Its measured decode
 lead was 18–19% at both depths. The host recorded 2–9 swap-ins per
 configuration, zero swap-outs and zero OOM kills. The highest temperature
 was 89.125 °C. The results provide a speed screen for these specific
-artifacts. [Pinned weight locks](../searches/qwen3-8-27b.json)
+artifacts. [Pinned weight locks](../src/dubu_llm/_assets/searches/qwen3-8-27b.json)
 The later legacy UD-Q4_K_M control reached the 90 °C guard during the
 depth sweep. It has no complete row in this comparison.
 

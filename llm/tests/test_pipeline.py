@@ -14,9 +14,9 @@ from unittest.mock import patch
 from test_catalog import tensor_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
-import pipeline
-from checkpoint import LOCK, publisher_source
-from reference_receipt import check_flash_quantization, check_minimax_matrix, load_receipt, make_receipt, validate_reference_geometry
+from dubu_llm.catalog import pipeline
+from dubu_llm.catalog.checkpoint import LOCK, publisher_source
+from dubu_llm.catalog.reference_receipt import check_flash_quantization, check_minimax_matrix, load_receipt, make_receipt, validate_reference_geometry
 
 
 def minimax_expert_tensors():
@@ -321,7 +321,7 @@ class PipelineTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             reference, matrix = Path(tmp) / "reference.gguf", Path(tmp) / "calibration.imatrix"
-            with patch("reference_receipt.inventory", return_value=(
+            with patch("dubu_llm.catalog.reference_receipt.inventory", return_value=(
                 {"general.architecture": "minimax-m3"}, reference_tensors, 0,
             )):
                 def check(tensors):
@@ -365,7 +365,7 @@ class PipelineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             reference = Path(tmp) / "reference.gguf"
             matrix = Path(tmp) / "calibration.imatrix"
-            with patch("reference_receipt.inventory", side_effect=AssertionError("must not inspect weights")):
+            with patch("dubu_llm.catalog.reference_receipt.inventory", side_effect=AssertionError("must not inspect weights")):
                 matrix.write_bytes(b"legacy format")
                 check_minimax_matrix(reference, matrix)
             matrix.write_bytes(b"GGUF")
@@ -506,7 +506,7 @@ class PipelineTest(unittest.TestCase):
                 executable.write_text(f"#!/bin/bash\nset -eu\n{body}\n", encoding="utf-8")
                 executable.chmod(0o700)
             env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "DUBU_TEST_RUNS": str(native_log)}
-            args = [sys.executable, str(pipeline.ROOT / "catalog/pipeline.py"), str(reference), str(root / "candidate"),
+            args = [sys.executable, "-m", "dubu_llm.catalog.pipeline", str(reference), str(root / "candidate"),
                     "--model-id", model, "--nodes", "1", "--target-gib", "1", "--conversion-receipt", str(receipt)]
             reference.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
             rejected = subprocess.run(args, env=env, capture_output=True, text=True)
@@ -552,7 +552,7 @@ class PipelineTest(unittest.TestCase):
                    "DUBU_TEST_IMATRIX_COUNT": str(count), "DUBU_TEST_IMATRIX_ARGS": str(native_args),
                    "DUBU_TEST_QUANT_ARGS": str(quant_args), "LC_ALL": "C"}
             env.pop("DUBU_QUANT_THREADS", None)
-            command = [sys.executable, str(pipeline.ROOT / "catalog" / "pipeline.py"), str(reference), str(work),
+            command = [sys.executable, "-m", "dubu_llm.catalog.pipeline", str(reference), str(work),
                        "--model-id", "test-model", "--nodes", "1,2,4", "--target-gib", "1"]
             first = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
             variants = json.loads(first.stdout)["variants"]

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from bin import minimax_matrix as matrix
+from dubu_llm.evidence import minimax_matrix as matrix
 
 
 class MiniMaxMatrixTest(unittest.TestCase):

@@ -11,7 +11,7 @@ import tempfile
 
 from .common import require
 
-SOURCE_URL = "https://github.com/han-minhee/dubu-llm"
+from .source import LLM_COMPONENT, SOURCE_URL, monorepo_root
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 SHA = re.compile(r"sha256:[0-9a-f]{64}")
@@ -97,13 +97,13 @@ def inspect_archive(archive, source_commit, target):
 
 
 def build(args):
-    checkout = args.checkout.resolve()
+    checkout = monorepo_root(args.checkout)
+    component = checkout / LLM_COMPONENT
     git = ["git", "-C", str(checkout)]
-    require((checkout / "Dockerfile").is_file() and
-            not subprocess.check_output([*git, "rev-parse", "--show-prefix"], text=True).strip() and
+    require((component / "Dockerfile").is_file() and
             not subprocess.check_output([*git, "status", "--porcelain", "--untracked-files=normal"],
                                         text=True).strip(),
-            "build the release from a clean UMA Git checkout")
+            "build the release from a clean Dubu Git checkout")
     commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     require(COMMIT.fullmatch(commit), "could not identify the source commit")
     output = args.output.resolve()
@@ -116,7 +116,7 @@ def build(args):
                         "--label", f"org.opencontainers.image.source={SOURCE_URL}",
                         "--label", f"org.opencontainers.image.revision={commit}",
                         "--label", f"io.dubu-llm.image.target={args.target}",
-                        "--output", f"type=oci,dest={archive}", "."], cwd=checkout, check=True)
+                        "--output", f"type=oci,dest={archive}", "."], cwd=component, check=True)
         report = inspect_archive(archive, commit, args.target)
         require(not output.exists(), "archive destination appeared during build")
         archive.rename(output)

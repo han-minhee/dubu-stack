@@ -105,7 +105,11 @@ mod tests {
 
     #[test]
     fn pins_generation_and_embedding_placement() -> Result<()> {
-        let manifest = Manifest::parse(include_bytes!("../../configs/2-node.json"), 2, true)?;
+        let manifest = Manifest::parse(
+            include_bytes!("../../src/dubu_llm/_assets/configs/2-node.json"),
+            2,
+            true,
+        )?;
         let mut model = manifest.models[0].clone();
         let mut head = String::new();
         write_preset(

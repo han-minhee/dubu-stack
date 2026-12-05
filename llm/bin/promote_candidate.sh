@@ -13,7 +13,7 @@ source_commit=$4
 catalog_revision=$5
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 repository=ghcr.io/han-minhee/dubu-llm
-source_url=https://github.com/han-minhee/dubu-llm
+source_url=https://github.com/han-minhee/dubu
 
 fail() {
     printf 'promote_candidate: %s\n' "$1" >&2

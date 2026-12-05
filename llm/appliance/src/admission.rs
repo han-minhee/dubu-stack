@@ -261,8 +261,15 @@ mod tests {
             junction_temp_c: Some(76.5),
         };
         write_coordination_state(&path, &state)?;
-        let loaded: CoordinationState = serde_json::from_slice(&fs::read(&path)?)?;
+        let bytes = fs::read(&path)?;
+        let loaded: CoordinationState = serde_json::from_slice(&bytes)?;
         assert_eq!(loaded, state);
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/coordination-v1.json"))?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes)?,
+            fixture
+        );
         Ok(())
     }
 

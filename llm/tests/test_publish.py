@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from test_catalog import tensor_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-import dubu_publish
+from dubu_llm.catalog import publish as dubu_publish
 
 
 REPO = "example/dubu-test"
@@ -272,7 +272,7 @@ class PublishTests(unittest.TestCase):
 
     def test_reuses_the_hash_but_inspects_every_tier(self):
         inspect = dubu_publish.inspect_model
-        with patch("checkpoint.hashlib.file_digest", wraps=hashlib.file_digest) as digest, \
+        with patch("dubu_llm.catalog.checkpoint.hashlib.file_digest", wraps=hashlib.file_digest) as digest, \
                 patch.object(dubu_publish, "inspect_model", wraps=inspect) as placement:
             self.publish(online=False)
         self.assertEqual(digest.call_count, 1)

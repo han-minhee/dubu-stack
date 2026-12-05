@@ -10,13 +10,10 @@ import subprocess
 import sys
 import tempfile
 
-from ..common import IN_WHEEL, identity, require, save_json
+from ..common import identity, require, save_json
 from .taxonomy import shards
 
-if IN_WHEEL:
-    from .._assets.catalog.gguf import GGUF, row_size
-else:
-    from catalog.gguf import GGUF, row_size
+from ..catalog.gguf import GGUF, row_size
 
 
 def chunks(packed, bits, width):

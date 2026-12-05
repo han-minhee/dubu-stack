@@ -8,13 +8,10 @@ import shutil
 import tempfile
 
 from . import model
-from .common import ASSETS, IN_WHEEL, identity, object_digest, read_json, require, save_json, run_script
+from .common import ASSETS, identity, object_digest, read_json, require, save_json, run_script
 from .images import COMMIT, version
 
-if IN_WHEEL:
-    from ._assets.catalog.gguf import validate, verify_tier_roster
-else:
-    from catalog.gguf import validate, verify_tier_roster
+from .catalog.gguf import validate, verify_tier_roster
 
 MODEL_REPO = re.compile(r"han-minhee/(?:dubu-[a-z0-9][a-z0-9-]*-gguf|[A-Za-z0-9][A-Za-z0-9_.-]*-dubu)")
 CATALOG_REPO = "han-minhee/dubu-catalog"
@@ -132,8 +129,8 @@ def card(receipt, commit, release_version, results):
              f"base_model: {source['repo']}", "base_model_relation: quantized",
              f"license: {source['license'].lower()}", "---", "",
              f"# {source['repo'].split('/')[-1]} (Dubu LLM)", "",
-             f"Quantized GGUF weights for [Dubu LLM {release_version}](https://github.com/han-minhee/dubu-llm/releases/tag/{release_version}) on AMD ROCm (`gfx1151`), built from [{source['repo']}](https://huggingface.co/{source['repo']}/tree/{source['revision']}).",
-             f"Serving profile: {recipe['context']} tokens/slot, {recipe['slots']} slots, {recipe['cache']} KV ([recipe](recipe.json), [source](https://github.com/han-minhee/dubu-llm/blob/{commit}/recipes/{recipe['model']}.json)).",
+             f"Quantized GGUF weights for [Dubu LLM {release_version}](https://github.com/han-minhee/dubu/releases/tag/{release_version}) on AMD ROCm (`gfx1151`), built from [{source['repo']}](https://huggingface.co/{source['repo']}/tree/{source['revision']}).",
+             f"Serving profile: {recipe['context']} tokens/slot, {recipe['slots']} slots, {recipe['cache']} KV ([recipe](recipe.json), [source](https://github.com/han-minhee/dubu/blob/{commit}/llm/src/dubu_llm/_assets/recipes/{recipe['model']}.json)).",
              "", "| Tier | Quantizer | GGUF bytes |", "| --- | --- | ---: |"]
     for tier, variant in sorted(receipt["variants"].items()):
         spec = recipe["variants"][tier]

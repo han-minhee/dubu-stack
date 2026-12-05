@@ -13,12 +13,9 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 
-from ..common import ASSETS, IN_WHEEL, identity, read_json, require
+from ..common import ASSETS, identity, read_json, require
 
-if IN_WHEEL:
-    from .._assets.catalog import generate_calibration
-else:
-    from catalog import generate_calibration
+from ..catalog import generate_calibration
 
 LOCK = ASSETS / "catalog" / "corpora-lock.json"
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,48}")
@@ -380,10 +377,7 @@ def require_unbiased(eval_names, calibration_corpora, reg):
 
 def fetch(names, root, *, aria2=False, rate_limit="12M", scratch=None, reg=None):
     """Download every pinned dataset file for ``names`` and verify size and SHA-256."""
-    if IN_WHEEL:
-        from .._assets.catalog import checkpoint
-    else:
-        from catalog import checkpoint
+    from ..catalog import checkpoint
     reg = reg or registry()
     fetched = {}
     for name in names:

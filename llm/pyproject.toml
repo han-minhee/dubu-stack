@@ -29,42 +29,26 @@ dubu-llm = "dubu_llm.cli:main"
 behavior-pipeline = "behavior_pipeline.cli:main"
 
 [project.urls]
-Repository = "https://github.com/han-minhee/dubu-llm"
+Repository = "https://github.com/han-minhee/dubu/tree/main/llm"
 
 [tool.setuptools]
-packages = ["dubu_llm", "dubu_llm.quantsearch", "dubu_llm._assets", "behavior_pipeline"]
-package-dir = {"dubu_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
+package-dir = {"" = "src"}
 include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
 
 [tool.setuptools.package-data]
 behavior_pipeline = ["heretic.toml"]
-"dubu_llm._assets" = [
-    "catalog/gguf.py",
-    "benchmarks/overrefusal-v1.json",
-    "benchmarks/quality-gate.py",
-    "bin/calibrate.sh",
-    "bin/bench_api.py",
-    "bin/bench_gfx1151.py",
-    "bin/bench_matrix.py",
-    "bin/minimax_matrix.py",
-    "bin/check_overrefusal.py",
-    "bin/check_sdk.py",
-    "bin/check_worker_recovery.py",
-    "bin/collect_qualification.py",
-    "bin/compare_matrix.py",
-    "bin/dubu_publish.py",
-    "bin/verify_oci_archive.py",
-    "bin/verify_release.py",
-    "catalog/checkpoint.py",
-    "catalog/convert_spooled.py",
-    "catalog/ernie_dense_q8.py",
-    "catalog/generate_calibration.py",
-    "catalog/pipeline.py",
-    "catalog/reference_receipt.py",
-    "catalog/*-lock.json",
-    "catalog/*.types",
-    "configs/*-node.json",
-    "recipes/*.json",
-    "searches/*.json",
-    "searches/presets/*.json",
+dubu_llm = [
+    "_assets/benchmarks/overrefusal-v1.json",
+    "_assets/bin/calibrate.sh",
+    "_assets/catalog/*-lock.json",
+    "_assets/catalog/*.types",
+    "_assets/configs/*-node.json",
+    "_assets/configs/profiles/*.json",
+    "_assets/recipes/*.json",
+    "_assets/searches/*.json",
+    "_assets/searches/presets/*.json",
 ]
