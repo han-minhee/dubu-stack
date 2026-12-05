@@ -1,25 +1,29 @@
-# Deployment
+# Deploy the Linux appliance
 
-Dubu targets Unified Memory Architecture (UMA) Linux hosts (validated on AMD Strix Halo `gfx1151`) with the inbox `amdgpu` driver, Docker Compose, and optional `usb4-rdma` sidecars for multi-node pooling.
+Use a Strix Halo host with the distribution's `amdgpu` driver, Docker Compose, and access to the GPU devices. Run [the host check](../deploy/host-setup.sh) before starting a container. Use [the CLI quickstart](quickstart.md) for a local model without Compose.
 
-## Host Setup
+## Build and start
 
-Install `dubu-deploy` (`cargo build --locked --release -p dubu-appliance --bin dubu-deploy`) and run [`deploy/host-setup.sh`](../deploy/host-setup.sh) on each host to verify GPU groups, GTT, TTM `pages_limit`, and USB4 devices (`--write-ttm` as root when needed).
-
-## Containers & Compose
-
-Build the pure-Rust appliance image and external ComfyUI worker image from the repository root:
+From the repository root:
 
 ```sh
-docker build -t dubu:latest -f deploy/docker/appliance.Dockerfile .
+docker build -t dubu:local -f deploy/docker/appliance.Dockerfile .
 docker build -t dubu-image-comfy:gfx1151 -f deploy/docker/media-comfy.Dockerfile .
+cargo build --locked --release -p dubu-appliance --bin dubu-deploy
 ```
 
-Start head, worker, or ComfyUI media services with [`deploy/compose/compose.yaml`](../deploy/compose/compose.yaml) (and `compose.usb4.yaml` / `compose.gpu-groups.yaml` / `compose.usb4.selinux.yaml` overlays):
+Set `DUBU_IMAGE=dubu:local`. Set `DUBU_SECRETS_DIR` and `HEAD_CACHE_DIR` to absolute host directories. Make them accessible to the container user. Put the API key in `api_key` and the TLS certificate and key in `tls.crt` and `tls.key` in the secrets directory. Bind the API to loopback for the first test.
+
+Use the [one-node Qwen smoke catalog](../deploy/examples/qwen3-1-node.json) for a small test. Copy it to the secrets directory as `model.json`, set `DUBU_MANIFEST_FILE=/run/secrets/model.json` and `DUBU_ALLOW_CANDIDATE=1`, and stage the pinned GGUF as a regular file named by its SHA-256 under `HEAD_CACHE_DIR/models`. Set `DUBU_OFFLINE=1` for a fully staged run.
 
 ```sh
-dubu-deploy compose --root deploy/compose -p dubu --profile full up -d
+./target/release/dubu-deploy compose --root deploy/compose --profile head up -d head
 ```
 
-- Set `DUBU_COMFY_URL=http://comfy:8188` on `head` to serve `dubu-media` routes (`/v1/images/generations`, `/v1/media/jobs`, `/v1/loras`) directly in-process inside `dubu-appliance` with shared UMA/thermal admission and LLM request yielding.
-- Set `DUBU_RPC_TRANSPORT=usb4` with `USB4_SOCKET_DIR` and `RPC_PEERS` for pooled multi-node deployments; see [`usb4-rdma`](https://github.com/han-minhee/usb4-rdma) for fabric setup.
+Pass the API key as a bearer token to `GET /v1/models`, then try `POST /v1/chat/completions` with the model ID `qwen3-0.6b`. Use a trusted certificate and the name it covers.
+
+## Add ComfyUI
+
+Set `DUBU_COMFY_URL=http://comfy:8188` and `DUBU_IMAGE_RENDER_GID` to the render device's group. Set `DUBU_IMAGE_MODELS` and `DUBU_IMAGE_STATE` to the verified model and state directories. Start the `full` profile with `head comfy`. Follow the [media guide](media/pipeline.md) to verify the files and submit a job. If you use an existing ComfyUI service, set its URL and start only `head`.
+
+[Two hosts over USB4](usb4.md) · [Release checks](release.md)

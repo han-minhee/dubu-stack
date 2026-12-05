@@ -15,7 +15,7 @@ Discrete-VRAM inference engines (`llama.cpp` / `ggml`, vLLM/Marlin, TensorRT-LLM
 
 In this study, we survey the **2024–2026 LLM quantization landscape** through the UMA roofline lens, invent and implement **8 UMA-native weight & KV quantization formats + kernel hacks** in pure Rust + CubeCL `0.11.4`, verify **100% CPU-vs-GPU numerical parity** on live hardware, and benchmark them across synthetic LLM distributions and real matrix shapes up to `14336x6144` (exceeding LLC).
 
-### Headline Measured Wins on Adreno X2-90 (`uma bench --quant-lab --iters 30`)
+### Headline Measured Wins on Adreno X2-90 (`dubu bench --quant-lab --iters 30`)
 
 | Discovery / Format | Footprint | Quality Highlight (`[1024x4096]`) | Speed Highlight (`[14336x6144]` >LLC or `ctx=8192`) |
 | --- | --- | --- | --- |
@@ -97,7 +97,7 @@ All quantizers/dequantizers live in [`dubu_quant.rs`](file:///c:/Users/han-m/Dow
 
 ## Part 3 — Real Empirical Results on Qualcomm Adreno X2-90 (228 GB/s UMA)
 
-All results below were measured on `win01` (`Qualcomm(R) Adreno(TM) X2-90 GPU`, `wgpu`, `plane_dim=64`) with `.\target\release\uma.exe bench --quant-lab --iters 30` after explicit GPU clock warmup and 100% unit-test parity pass (`cargo test --workspace`: all 35 tests passing).
+All results below were measured on an Adreno X2-90 test system (`Qualcomm(R) Adreno(TM) X2-90 GPU`, `wgpu`, `plane_dim=64`) with `.\target\release\dubu.exe bench --quant-lab --iters 30` after explicit GPU clock warmup and 100% unit-test parity pass (`cargo test --workspace`: all 35 tests passing).
 
 ### 3.1 Part A — Reconstruction & MatVec Quality (`[1024 x 4096]`)
 
@@ -189,4 +189,4 @@ Using actual measured primitives (`Q4_K SoA = 0.747 ms`, `UQ4_BF = 0.659 ms`, `D
 3. **Promote `KV_Q4_H` + Flash-Decoding (`dubu-kv` & `attention.rs`):**  
    Integrate `flash_attention_kv_q4h_split` (auto-enabling split-K when `kv_len >= 512`) and add split-K to existing `F16` / `Q8_0` `flash_attention_ex` so all KV formats benefit from `4x–6x` long-context decode speedups.
 4. **Cross-Platform Validation Targets:**  
-   Re-run `uma --backend hip bench --quant-lab --iters 30` on **AMD Strix Halo (`gfx1151`, 32 MiB MALL)** and `uma --backend metal-native bench --quant-lab --iters 30` on **Apple M4/Max** to calibrate `U_PROG24`/`U_SPQ3` `ksplit` and `n_splits` per hardware profile.
+   Re-run `dubu --backend hip bench --quant-lab --iters 30` on **AMD Strix Halo (`gfx1151`, 32 MiB MALL)** and `uma --backend metal-native bench --quant-lab --iters 30` on **Apple M4/Max** to calibrate `U_PROG24`/`U_SPQ3` `ksplit` and `n_splits` per hardware profile.

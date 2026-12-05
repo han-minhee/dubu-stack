@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Dubu runs AI models on computers with shared CPU and GPU memory.">
+  <title>DUBU</title>
+  <link rel="icon" href="dubu-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <img src="dubu-icon.svg" alt="" width="100" height="100">
+      <h1>DUBU</h1>
+      <p class="name-note">Dubu (<span lang="ko">두부</span>) means tofu in Korean.</p>
+      <p class="intro">A Rust inference engine for computers with shared CPU and GPU memory.</p>
+      <nav aria-label="Project links">
+        <a class="primary" href="https://github.com/han-minhee/dubu/blob/main/docs/quickstart.md">Get started</a>
+        <a href="https://github.com/han-minhee/dubu">View on GitHub</a>
+      </nav>
+    </header>
+    <section aria-labelledby="workloads">
+      <h2 id="workloads">Run models on your own hardware</h2>
+      <p>Run a GGUF model from the terminal or serve text through an OpenAI-compatible API. The Linux appliance can send image and video jobs to ComfyUI.</p>
+      <a href="https://github.com/han-minhee/dubu/blob/main/docs/engine/targets.md">Hardware and backends</a>
+    </section>
+    <section aria-labelledby="usb4">
+      <h2 id="usb4">Connect two Linux hosts</h2>
+      <p>Dubu can give each machine a set of model layers and pass activations between them over <code>usb4-rdma</code>.</p>
+      <a href="https://github.com/han-minhee/dubu/blob/main/docs/usb4.md">How USB4 works</a>
+    </section>
+  </main>
+  <footer><a href="https://github.com/han-minhee/dubu/blob/main/LICENSE">MIT license</a></footer>
+</body>
+</html>

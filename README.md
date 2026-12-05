@@ -1,16 +1,30 @@
-# Dubu
+# DUBU
 
-<img src="docs/assets/dubu-icon.svg" alt="Dubu" width="84" height="84">
+Dubu (두부) means tofu in Korean.
 
-Pure-Rust AI inference, media gateway, and appliance stack for Unified Memory Architecture (UMA) devices (validated on AMD Strix Halo `gfx1151`, Apple Silicon, and Snapdragon X).
+<img src="docs/assets/dubu-icon.svg" alt="" width="84" height="84">
 
-| Component | Entry point |
-| --- | --- |
-| Engine & CLI | [`dubu`](crates/dubu-cli/src/main.rs) (`info`, `run`, `bench`, `repack`, `quantize`, `eval`, `serve`, `media`, `ops`) |
-| Appliance | [`dubu-appliance`](crates/dubu-appliance/src/bin/dubu-appliance.rs) & `dubu-deploy` (Pingap TLS + Axum gateway, LLM + ComfyUI media, UMA admission) |
-| Media Gateway | [`dubu-media`](crates/dubu-media/src/lib.rs) (ComfyUI workflow dispatch, atomic job queue, VCN VA-API video muxing, model lock verification) |
-| Operations | [`dubu-ops`](crates/dubu-ops/src/lib.rs) (Catalog & release verification, Heretic study prep) |
+Dubu is a Rust inference engine for computers with shared CPU and GPU memory. Run a GGUF model locally, serve text through an OpenAI-compatible API, or send image and video jobs to ComfyUI.
 
-Read [Architecture](docs/architecture.md), [Deployment](docs/deployment.md), [Release](docs/release.md), and [Heretic Calibration](docs/heretic.md).
+Dubu budgets model weights and the KV cache against available RAM. It can repack supported quantized weights for GPU reads. On two Linux hosts, the native engine can split a model by layer and send activations over USB4. [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
 
-Run `bash scripts/check.sh` on Linux/macOS or `cargo test --locked` across the workspace crates to verify a checkout.
+## Get started
+
+Use the locked Rust toolchain and a supported GPU backend. Download the [pinned Qwen3-0.6B Q8_0 GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf), then run these commands from the checkout. See [the quickstart](docs/quickstart.md) for the checksum and platform commands.
+
+```sh
+cargo build --locked --release -p dubu-cli
+./target/release/dubu info
+./target/release/dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 8
+```
+
+## Targets
+
+| Hardware | OS | Target |
+| --- | --- | --- |
+| AMD Strix Halo | Linux | Engine, appliance, and ComfyUI |
+| AMD Gorgon Halo | Linux | HIP engine |
+| Apple Silicon | macOS | Metal engine |
+| Snapdragon X / X2 | Windows Arm64 | WGPU engine |
+
+[Hardware details](docs/engine/targets.md) · [Deployment](docs/deployment.md) · [Two hosts over USB4](docs/usb4.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT](LICENSE)
