@@ -270,7 +270,9 @@ mod appliance {
                     }
                 },
             );
-        let telemetry: TelemetryHook = Arc::new(move || sample_memory_snapshot(&render).ok());
+        let render_for_telemetry = render.clone();
+        let telemetry: TelemetryHook =
+            Arc::new(move || sample_memory_snapshot(&render_for_telemetry).ok());
 
         let media_config = {
             let comfy_url = setting("DUBU_COMFY_URL", "");
@@ -301,7 +303,7 @@ mod appliance {
                 Some(cfg)
             }
         };
-        let render_for_media = render.clone();
+        let render_for_media = render;
         let limits_for_media = limits;
         let media_admission: dubu_media::AdmissionHook =
             Arc::new(
