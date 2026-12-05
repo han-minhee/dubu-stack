@@ -1,0 +1,20 @@
+{
+  "source_repo": "google/gemma-4-31B-it",
+  "source_revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+  "tensor_shards": [
+    {
+      "path": "model-00001-of-00002.safetensors",
+      "bytes": 49784788364,
+      "sha256": "eeef8791537bc04f110967c513149e037d2a9ae97d49add7291ebfa62806bbfa"
+    },
+    {
+      "path": "model-00002-of-00002.safetensors",
+      "bytes": 12761549884,
+      "sha256": "018912220f559f7025d60333e0996183cd538aa77ad6f4988a89ce47be681f10"
+    }
+  ],
+  "converter_revision": "171527522610996f5f0acf12334e185156ca8f44",
+  "corpus": "generate_calibration.py",
+  "rounds": 256,
+  "initial_target_gib": 18
+}

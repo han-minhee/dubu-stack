@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dubu-llm"
+version = "0.1.0"
+description = "Build, qualify, and release GGUF profiles for the UMA-focused ROCm appliance (validated on AMD Strix Halo)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+
+[project.optional-dependencies]
+hub = ["huggingface-hub==0.36.2"]
+quant = ["pyarrow==21.0.0", "jinja2>=3.1.6,<4"]
+qualification = ["anthropic", "openai"]
+training = ["transformers==4.52.4", "jinja2>=3.1.6,<4"]
+behavior = [
+    "torch>=2.6",
+    "transformers==4.52.4",
+    "datasets>=3.6,<4",
+    "accelerate>=1.7,<2",
+    "optuna>=4,<5",
+    "trl==0.19.1",
+]
+
+[project.scripts]
+dubu-llm = "dubu_llm.cli:main"
+behavior-pipeline = "behavior_pipeline.cli:main"
+
+[project.urls]
+Repository = "https://github.com/han-minhee/dubu-llm"
+
+[tool.setuptools]
+packages = ["dubu_llm", "dubu_llm.quantsearch", "dubu_llm._assets", "behavior_pipeline"]
+package-dir = {"dubu_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
+include-package-data = false
+
+[tool.setuptools.package-data]
+behavior_pipeline = ["heretic.toml"]
+"dubu_llm._assets" = [
+    "catalog/gguf.py",
+    "benchmarks/overrefusal-v1.json",
+    "benchmarks/quality-gate.py",
+    "bin/calibrate.sh",
+    "bin/bench_api.py",
+    "bin/bench_gfx1151.py",
+    "bin/bench_matrix.py",
+    "bin/minimax_matrix.py",
+    "bin/check_overrefusal.py",
+    "bin/check_sdk.py",
+    "bin/check_worker_recovery.py",
+    "bin/collect_qualification.py",
+    "bin/compare_matrix.py",
+    "bin/dubu_publish.py",
+    "bin/verify_oci_archive.py",
+    "bin/verify_release.py",
+    "catalog/checkpoint.py",
+    "catalog/convert_spooled.py",
+    "catalog/ernie_dense_q8.py",
+    "catalog/generate_calibration.py",
+    "catalog/pipeline.py",
+    "catalog/reference_receipt.py",
+    "catalog/*-lock.json",
+    "catalog/*.types",
+    "configs/*-node.json",
+    "recipes/*.json",
+    "searches/*.json",
+    "searches/presets/*.json",
+]

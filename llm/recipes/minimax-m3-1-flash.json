@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "model": "minimax-m3-1-flash",
+  "baseline": "publisher-reference",
+  "redistribution": "upstream-or-local",
+  "reference_gib": 650,
+  "split_max_size": "40G",
+  "context": 32768,
+  "slots": 1,
+  "cache": "q4_0",
+  "reasoning": "off",
+  "requires_kv_layout": true,
+  "variants": {
+    "2": {
+      "quant": "Q3_K_M",
+      "output_gib": 190,
+      "rules": "minimax-m3-1-flash-q3-k.types",
+      "native_dry_run": true,
+      "allow_requantize": true,
+      "calibration": "pooled"
+    },
+    "4": {
+      "quant": "Q3_K_M",
+      "output_gib": 190,
+      "rules": "minimax-m3-1-flash-gfx1151.types",
+      "native_dry_run": true,
+      "allow_requantize": true,
+      "calibration": "pooled"
+    }
+  }
+}

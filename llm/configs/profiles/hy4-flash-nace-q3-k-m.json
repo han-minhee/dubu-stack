@@ -1,0 +1,39 @@
+{
+  "id": "hy4-flash",
+  "kind": "generation",
+  "context": 32768,
+  "slots": 1,
+  "cache": "q8_0",
+  "placement": "head",
+  "reasoning": "off",
+  "prompt_cache_ram_mib": 0,
+  "files": [
+    {
+      "path": "weights/controls/hy4-flash/nace-q3-k-m/Hy4-flash-Q3_K_M-00001-of-00003.gguf",
+      "source_path": "Hy4-flash-Q3_K_M-00001-of-00003.gguf",
+      "sha256": "c2cf148cf967b265df083e9314d346c7679d061ad6b50ae4bcecdfe97bc57ee0",
+      "bytes": 45708492096,
+      "repo": "nace-ai/Hy4-flash-GGUF",
+      "revision": "4ae9e2a4510f5a0d102f658569924a104a2b4b5c"
+    },
+    {
+      "path": "weights/controls/hy4-flash/nace-q3-k-m/Hy4-flash-Q3_K_M-00002-of-00003.gguf",
+      "source_path": "Hy4-flash-Q3_K_M-00002-of-00003.gguf",
+      "sha256": "16926a10d7859e8c4d5600ca5b49a60e2a7d2e0498e1265fa8a35a07bd1dfe22",
+      "bytes": 45845379520,
+      "repo": "nace-ai/Hy4-flash-GGUF",
+      "revision": "4ae9e2a4510f5a0d102f658569924a104a2b4b5c"
+    },
+    {
+      "path": "weights/controls/hy4-flash/nace-q3-k-m/Hy4-flash-Q3_K_M-00003-of-00003.gguf",
+      "source_path": "Hy4-flash-Q3_K_M-00003-of-00003.gguf",
+      "sha256": "f706cee4ef1781d470d32efec3bb78aad2f443a89ad21e5549abef2201a55469",
+      "bytes": 15937703200,
+      "repo": "nace-ai/Hy4-flash-GGUF",
+      "revision": "4ae9e2a4510f5a0d102f658569924a104a2b4b5c"
+    }
+  ],
+  "lazy_table": true,
+  "lazy_table_bytes": 35640346464,
+  "kv_bytes": 361703424
+}

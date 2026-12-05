@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "note": "Mixture of experts: routed experts banded by layer, shared experts kept apart from routed ones.",
+  "groups": [
+    {
+      "id": "ffn_gate_up_exps",
+      "pattern": "\\.ffn_(gate|up)_exps\\.",
+      "banded": true
+    },
+    {
+      "id": "ffn_down_exps",
+      "pattern": "\\.ffn_down_exps\\.",
+      "banded": true
+    },
+    {
+      "id": "ffn_shexp",
+      "pattern": "\\.ffn_(gate|up|down)_shexp\\.",
+      "banded": true
+    }
+  ],
+  "global_types": {
+    "output": [
+      "q6_k",
+      "q8_0",
+      "bf16"
+    ],
+    "token_embd": [
+      "q6_k",
+      "q8_0",
+      "bf16"
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+services:
+  head:
+    environment:
+      DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-usb4}
+    volumes:
+      - ${USB4_SOCKET_DIR:?Set the verified host daemon directory}:/run/usb4-rdma:ro,z
+  worker:
+    environment:
+      DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-usb4}
+    volumes:
+      - ${USB4_SOCKET_DIR:?Set the verified host daemon directory}:/run/usb4-rdma:ro,z

@@ -1,0 +1,17 @@
+name: Model recipe problem
+description: Report a planning, conversion, calibration, or quantization issue
+title: "[Recipe] "
+body:
+  - type: input
+    id: recipe
+    attributes:
+      label: Recipe, source commit, and tier
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Failed stage and command
+      description: Include redacted output and the model and converter pins.
+    validations:
+      required: true

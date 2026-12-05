@@ -1,0 +1,12 @@
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -2819,6 +2819,6 @@
+ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+     GGML_UNUSED(dev);
+-    GGML_UNUSED(op);
+-    //TODO: call the remote backend and cache the results
+-    return true;
++    // RPC does not report kernel capabilities. ROCm cannot use indexed
++    // attention bias, so let the graph build a dense bias mask.
++    return !ggml_flash_attn_ext_has_indexed_bias(op);
+ }

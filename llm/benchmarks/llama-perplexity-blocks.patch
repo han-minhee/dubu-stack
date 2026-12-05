@@ -1,0 +1,31 @@
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -11,5 +11,6 @@
+ #include <clocale>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+@@ -473,3 +474,4 @@
+-    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true);
+-
++    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true,
++                                                       std::getenv("LLAMA_KLD_PARSE_SPECIAL") != nullptr);
++
+     auto tim2 = std::chrono::high_resolution_clock::now();
+@@ -1889,2 +1891,13 @@
++    if (const char * path = std::getenv("LLAMA_KLD_BLOCKS")) {
++        // Save the native values before sorting destroys the input block order.
++        GGML_ASSERT(kld.count == kld_values.size());
++        const uint32_t header[] = { static_cast<uint32_t>(n_chunk), n_ctx - 1 - n_ctx/2 };
++        std::ofstream blocks(path, std::ios::binary);
++        blocks.write(reinterpret_cast<const char *>(header), sizeof(header));
++        blocks.write(reinterpret_cast<const char *>(kld_values.data()), kld_values.size() * sizeof(float));
++        blocks.close();
++        GGML_ASSERT(blocks.good());
++    }
++
+     std::sort(kld_values.begin(), kld_values.end());
+     std::sort(p_diff_values.begin(), p_diff_values.end());

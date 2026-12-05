@@ -1,0 +1,3 @@
+^per_layer_token_embd\.weight$=q8_0
+^(token_embd|output)\.weight$=q8_0
+^blk\.[0-9]+\.(attn_[a-z0-9_]+|indexer_[a-z0-9_]+|engram_kv|ffn_routed_(up|down))\.weight$=q8_0

@@ -1,0 +1,110 @@
+{
+  "schema": 1,
+  "model": "hy4-flash",
+  "references": [
+    {
+      "id": "nace-iq3-xxs",
+      "kind": "community",
+      "repo": "nace-ai/Hy4-flash-GGUF",
+      "revision": "4ae9e2a4510f5a0d102f658569924a104a2b4b5c",
+      "files": [
+        {
+          "path": "IQ3_XXS/Hy4-flash-IQ3_XXS.gguf",
+          "bytes": 87796196000,
+          "sha256": "c55669343447da1bfdaec26b8509c5cfbd2b5e2388464e9784f0dc5f4d274b4a"
+        }
+      ]
+    },
+    {
+      "id": "nace-q3-k-m",
+      "kind": "community",
+      "repo": "nace-ai/Hy4-flash-GGUF",
+      "revision": "4ae9e2a4510f5a0d102f658569924a104a2b4b5c",
+      "files": [
+        {
+          "path": "Hy4-flash-Q3_K_M-00001-of-00003.gguf",
+          "bytes": 45708492096,
+          "sha256": "c2cf148cf967b265df083e9314d346c7679d061ad6b50ae4bcecdfe97bc57ee0"
+        },
+        {
+          "path": "Hy4-flash-Q3_K_M-00002-of-00003.gguf",
+          "bytes": 45845379520,
+          "sha256": "16926a10d7859e8c4d5600ca5b49a60e2a7d2e0498e1265fa8a35a07bd1dfe22"
+        },
+        {
+          "path": "Hy4-flash-Q3_K_M-00003-of-00003.gguf",
+          "bytes": 15937703200,
+          "sha256": "f706cee4ef1781d470d32efec3bb78aad2f443a89ad21e5549abef2201a55469"
+        }
+      ]
+    },
+    {
+      "id": "angelslim-q4-k-m",
+      "kind": "publisher",
+      "repo": "AngelSlim/Hy4-flash-GGUF",
+      "revision": "c50d4dd30be42f2b91138e5731de0e2f32ad56b2",
+      "files": [
+        {
+          "path": "Hy4-flash-Q4_K_M-00001-of-00002.gguf",
+          "bytes": 104986517504,
+          "sha256": "d6f76e5620f949bb50b23d0104786a4d091c487b6bee331facbeb996445ebe14"
+        },
+        {
+          "path": "Hy4-flash-Q4_K_M-00002-of-00002.gguf",
+          "bytes": 63360616128,
+          "sha256": "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839"
+        }
+      ]
+    }
+  ],
+  "scoring_reference": "angelslim-q4-k-m",
+  "calibrate_on_scoring_reference": true,
+  "size_grid_gib": [
+    82,
+    100,
+    118,
+    140,
+    157
+  ],
+  "type_palette": [
+    "q3_k",
+    "iq3_s",
+    "iq4_xs",
+    "q4_k",
+    "q5_k",
+    "q6_k",
+    "q8_0"
+  ],
+  "layer_bands": {
+    "edge": 2,
+    "split": 4
+  },
+  "eval": {
+    "corpora": [
+      "smoltalk-test",
+      "opencode-eval",
+      "aya-test"
+    ],
+    "holdout_corpora": [
+      "math500",
+      "wikipedia-en",
+      "wikipedia-ko"
+    ],
+    "long_ctx": {
+      "ctx": 32768,
+      "chunks": 2
+    },
+    "speed": {
+      "prompts": [
+        512,
+        2048
+      ],
+      "tokens": 64,
+      "depths": [
+        0,
+        8192
+      ],
+      "repetitions": 5
+    }
+  }
+}

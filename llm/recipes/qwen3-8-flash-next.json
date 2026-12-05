@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "model": "qwen3-8-flash-next",
+  "baseline": "publisher-reference",
+  "redistribution": "upstream-or-local",
+  "reference_gib": 760,
+  "split_max_size": "40G",
+  "context": 4096,
+  "slots": 4,
+  "cache": "q8_0",
+  "reasoning": "off",
+  "requires_kv_layout": true,
+  "variants": {
+    "1": {
+      "quant": "IQ4_NL",
+      "output_gib": 105,
+      "rules": "qwen3-8-flash-next-1node.types",
+      "lazy_table": true,
+      "native_dry_run": true,
+      "calibration": "pooled",
+      "context": 32768,
+      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900
+    },
+    "2": {
+      "quant": "IQ4_NL",
+      "output_gib": 105,
+      "rules": "qwen3-8-flash-next-1node.types",
+      "lazy_table": true,
+      "native_dry_run": true,
+      "calibration": "pooled",
+      "context": 32768,
+      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900
+    },
+    "4": {
+      "quant": "IQ4_NL",
+      "output_gib": 150,
+      "rules": "qwen3-8-flash-next.types",
+      "lazy_table": true,
+      "calibration": "pooled"
+    }
+  }
+}
