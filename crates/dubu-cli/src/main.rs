@@ -235,95 +235,6 @@ fn parse_kv_dtype(s: &str) -> Result<KvDType> {
     }
 }
 
-#[cfg(test)]
-mod launch_tests {
-    use super::*;
-
-    #[test]
-    fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
-        let common = [
-            "--dist-mode",
-            "pp",
-            "--world-size",
-            "2",
-            "--transport",
-            "usb4",
-            "--bootstrap",
-            "10.1.0.1:42100",
-            "--layer-split",
-            "14,14",
-        ];
-        let direct = Cli::try_parse_from(["dubu", "serve", "--model", "fixture.gguf", "--lazy"])?;
-        assert!(matches!(
-            direct.command,
-            Commands::Serve {
-                model: Some(_),
-                lazy: true,
-                ..
-            }
-        ));
-        let head = Cli::try_parse_from(
-            [
-                "dubu",
-                "--backend",
-                "hip",
-                "serve",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "13305",
-                "--catalog",
-                "native-models.json",
-                "--rank",
-                "0",
-            ]
-            .into_iter()
-            .chain(common),
-        )?;
-        let Commands::Serve {
-            dist,
-            catalog: Some(_),
-            model: None,
-            ..
-        } = head.command
-        else {
-            anyhow::bail!("head did not select the native catalog");
-        };
-        assert_eq!(dist.to_config()?.layer_split, Some(vec![14, 14]));
-        let worker = Cli::try_parse_from(
-            [
-                "dubu",
-                "--backend",
-                "hip",
-                "worker",
-                "--model",
-                "fixture.gguf",
-                "--ctx",
-                "2048",
-                "--kv-dtype",
-                "q8_0",
-                "--rank",
-                "1",
-            ]
-            .into_iter()
-            .chain(common),
-        )?;
-        assert!(matches!(
-            worker.command,
-            Commands::Worker {
-                dist: DistArgs { rank: 1, .. },
-                ..
-            }
-        ));
-        assert!(Cli::try_parse_from(["dubu", "serve"]).is_err());
-        assert!(
-            Cli::try_parse_from(["dubu", "serve", "--catalog", "a.json", "--model", "a.gguf"])
-                .is_err()
-        );
-        Ok(())
-    }
-}
-
 fn main() -> Result<()> {
     // Windows defaults the main thread to a 1 MiB stack, which clap's unoptimized
     // debug Command builder can overflow; run on an 8 MiB stack matching Linux.
@@ -2551,4 +2462,93 @@ fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
+        let common = [
+            "--dist-mode",
+            "pp",
+            "--world-size",
+            "2",
+            "--transport",
+            "usb4",
+            "--bootstrap",
+            "10.1.0.1:42100",
+            "--layer-split",
+            "14,14",
+        ];
+        let direct = Cli::try_parse_from(["dubu", "serve", "--model", "fixture.gguf", "--lazy"])?;
+        assert!(matches!(
+            direct.command,
+            Commands::Serve {
+                model: Some(_),
+                lazy: true,
+                ..
+            }
+        ));
+        let head = Cli::try_parse_from(
+            [
+                "dubu",
+                "--backend",
+                "hip",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "13305",
+                "--catalog",
+                "native-models.json",
+                "--rank",
+                "0",
+            ]
+            .into_iter()
+            .chain(common),
+        )?;
+        let Commands::Serve {
+            dist,
+            catalog: Some(_),
+            model: None,
+            ..
+        } = head.command
+        else {
+            anyhow::bail!("head did not select the native catalog");
+        };
+        assert_eq!(dist.to_config()?.layer_split, Some(vec![14, 14]));
+        let worker = Cli::try_parse_from(
+            [
+                "dubu",
+                "--backend",
+                "hip",
+                "worker",
+                "--model",
+                "fixture.gguf",
+                "--ctx",
+                "2048",
+                "--kv-dtype",
+                "q8_0",
+                "--rank",
+                "1",
+            ]
+            .into_iter()
+            .chain(common),
+        )?;
+        assert!(matches!(
+            worker.command,
+            Commands::Worker {
+                dist: DistArgs { rank: 1, .. },
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["dubu", "serve"]).is_err());
+        assert!(
+            Cli::try_parse_from(["dubu", "serve", "--catalog", "a.json", "--model", "a.gguf"])
+                .is_err()
+        );
+        Ok(())
+    }
 }
