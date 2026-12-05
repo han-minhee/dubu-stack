@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "model": "qwen4-35b-a3b",
+  "baseline": "publisher-reference",
+  "redistribution": "review-required",
+  "reference_gib": 112,
+  "split_max_size": "40G",
+  "omit_mtp": true,
+  "context": 4096,
+  "slots": 4,
+  "cache": "q8_0",
+  "reasoning": "off",
+  "requires_kv_layout": true,
+  "variants": {
+    "1": {
+      "quant": "Q4_K_M",
+      "output_gib": 36,
+      "rules": "qwen4-35b-a3b.types",
+      "lazy_table": true,
+      "native_dry_run": true,
+      "placement": "head"
+    }
+  }
+}

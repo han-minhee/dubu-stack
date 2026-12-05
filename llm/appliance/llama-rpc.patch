@@ -1,0 +1,170 @@
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -1,4 +1,5 @@
+ #include "transport.h"
++#include "dubu-stream.hpp"
+ #include "log.h"
+ 
+ #ifdef _WIN32
+@@ -50,7 +51,7 @@
+ 
+ #if defined(GGML_RPC_RDMA) && !defined(GGML_RPC_RDMA_APPLE)
+ static constexpr size_t RDMA_CHUNK    = 256 * 1024;   // 256 KiB per send/recv (fits default 8 MiB memlock)
+-static constexpr int    RDMA_RX_DEPTH = 24;            // pre-posted recv ring: 24 × 256 KiB = 6 MiB
++static constexpr int    RDMA_RX_DEPTH = 24;            // pre-posted recv ring: 24 Ã— 256 KiB = 6 MiB
+ // keep polling the CQ for this long after the last activity, then sleep until the next completion
+ static constexpr auto   RDMA_SPIN_TIME = std::chrono::milliseconds(100);
+ 
+@@ -67,7 +68,7 @@
+     void          * tx_buf = nullptr;
+     struct ibv_mr * tx_mr  = nullptr;
+ 
+-    void          * rx_buf = nullptr; // RDMA_RX_DEPTH × RDMA_CHUNK contiguous
++    void          * rx_buf = nullptr; // RDMA_RX_DEPTH Ã— RDMA_CHUNK contiguous
+     struct ibv_mr * rx_mr  = nullptr;
+     int             rx_head = 0;
+ 
+@@ -130,6 +131,8 @@
+ #endif // GGML_RPC_RDMA && !GGML_RPC_RDMA_APPLE
+ 
+ struct socket_t::impl {
++    std::unique_ptr<dubu::Stream> dubu_stream;
++    bool dubu_failed = false;
+     impl(sockfd_t fd) : use_rdma(false), fd(fd) {}
+     ~impl();
+     bool send_data(const void * data, size_t size);
+@@ -272,7 +275,7 @@
+                 found_version = IBV_GID_TYPE_ROCE_V1;
+             }
+         } else {
+-            // Explicit GID index from GGML_RDMA_GID — fetch its type for logging.
++            // Explicit GID index from GGML_RDMA_GID â€” fetch its type for logging.
+             ibv_gid_entry entry = {};
+             if (ibv_query_gid_ex(ctx, ib_port, found_gid, &entry, 0) == 0) {
+                 found_version = entry.gid_type;
+@@ -547,6 +550,8 @@
+ #endif // GGML_RPC_RDMA
+ 
+ bool socket_t::impl::send_data(const void * data, size_t size) {
++    if (dubu_failed) return false;
++    if (dubu_stream) return dubu_stream->send(data, size);
+     LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
+ #ifdef GGML_RPC_RDMA_APPLE
+     if (use_rdma) {
+@@ -572,6 +577,8 @@
+ }
+ 
+ bool socket_t::impl::recv_data(void * data, size_t size) {
++    if (dubu_failed) return false;
++    if (dubu_stream) return dubu_stream->recv(data, size);
+     LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
+ #ifdef GGML_RPC_RDMA_APPLE
+     if (use_rdma) {
+@@ -664,6 +671,8 @@
+ }
+ 
+ bool socket_t::impl::flush() {
++    if (dubu_failed) return false;
++    if (dubu_stream) return dubu_stream->flush();
+ #ifdef GGML_RPC_RDMA_APPLE
+     if (use_rdma) {
+         return rdma->flush();
+@@ -686,6 +695,11 @@
+     return pimpl->recv_data(data, size);
+ }
+ 
++bool socket_t::recv_command(uint8_t &command) {
++    if (pimpl->dubu_stream) return pimpl->dubu_stream->recv_command(command);
++    return recv_data(&command, sizeof(command));
++}
++
+ bool socket_t::flush() {
+     return pimpl->flush();
+ }
+@@ -699,6 +713,7 @@
+ }
+ 
+ const char * socket_t::transport_name() const {
++    if (pimpl->dubu_stream) return "usb4-rdma USB4STREAM (host staging)";
+     return pimpl->use_rdma ? "RDMA" : "TCP";
+ }
+ 
+@@ -733,7 +748,24 @@
+         return nullptr;
+     }
+     LOG_DBG("[%s] accepted client connection\n", __func__);
+-    return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd)));
++    auto peer = std::make_unique<impl>(client_socket_fd);
++    if (!dubu::peer_allowed(client_socket_fd)) {
++        peer->dubu_failed = true;
++        shutdown(peer->fd, SHUT_RDWR);
++        return socket_ptr(new socket_t(std::move(peer)));
++    }
++    if (dubu::required()) {
++        try {
++            peer->dubu_stream = std::make_unique<dubu::Stream>(client_socket_fd, true);
++            close(client_socket_fd);
++            peer->fd = -1;
++        } catch (const std::exception &error) {
++            LOG_ERROR("USB4STREAM bootstrap failed: %s\n", error.what());
++            shutdown(peer->fd, SHUT_RDWR);
++            peer->dubu_failed = true;
++        }
++    }
++    return socket_ptr(new socket_t(std::move(peer)));
+ }
+ 
+ socket_ptr socket_t::create_server(const char * host, int port) {
+@@ -785,8 +817,19 @@
+     if (::connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+         return nullptr;
+     }
+-    LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
+-    return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
++    auto peer = std::make_unique<impl>(sockfd);
++    if (dubu::required()) {
++        try {
++            peer->dubu_stream = std::make_unique<dubu::Stream>(sockfd, false);
++            close(sockfd);
++            peer->fd = -1;
++        } catch (const std::exception &error) {
++            LOG_ERROR("USB4STREAM bootstrap failed: %s\n", error.what());
++            shutdown(peer->fd, SHUT_RDWR);
++            return nullptr;
++        }
++    }
++    return socket_ptr(new socket_t(std::move(peer)));
+ }
+ 
+ #ifdef _WIN32
+--- a/ggml/src/ggml-rpc/transport.h
++++ b/ggml/src/ggml-rpc/transport.h
+@@ -15,6 +15,7 @@
+ 
+     bool send_data(const void * data, size_t size);
+     bool recv_data(void * data, size_t size);
++    bool recv_command(uint8_t &command);
+     // Must be called at every message boundary: the RDMA transport coalesces
+     // writes into fixed-size frames and posts the trailing partial frame only
+     // here. No-op on TCP.
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -2630,7 +2630,7 @@
+     LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
+     std::vector<uint8_t> input;
+     while (true) {
+-        if (!sock->recv_data(&cmd, 1)) {
++        if (!sock->recv_command(cmd)) {
+             break;
+         }
+         if (cmd >= RPC_CMD_COUNT) {
+--- a/ggml/src/ggml-rpc/CMakeLists.txt
++++ b/ggml/src/ggml-rpc/CMakeLists.txt
+@@ -50,3 +50,7 @@
+ else()
+     message(STATUS "  RDMA transport disabled")
+ endif()
++
++target_include_directories(ggml-rpc PRIVATE /src/dubu /opt/usb4/include)
++target_link_directories(ggml-rpc PRIVATE /opt/usb4/lib)
++target_link_libraries(ggml-rpc PRIVATE usb4_rpc)

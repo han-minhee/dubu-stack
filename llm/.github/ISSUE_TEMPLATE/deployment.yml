@@ -1,0 +1,18 @@
+name: Deployment problem
+description: Report an issue with the serving image, hardware, or API
+title: "[Deployment] "
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Image, catalog, and hardware
+      description: Include the image digest, catalog commit, kernel and ROCm versions, APU family, and topology.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Commands and observed behavior
+      description: Share redacted output and what you expected to happen.
+    validations:
+      required: true

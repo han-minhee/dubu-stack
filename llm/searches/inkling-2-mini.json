@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "model": "inkling-2-mini",
+  "references": [
+    {
+      "id": "unsloth-ud-q4_k_m",
+      "kind": "unsloth",
+      "repo": "unsloth/Inkling-2-Mini-GGUF",
+      "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+      "files": [
+        {
+          "path": "Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
+          "bytes": 16610544608,
+          "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+        }
+      ],
+      "note": "The locked control in configs/profiles/inkling-2-mini-control.json"
+    }
+  ],
+  "size_grid_gib": [
+    14,
+    16,
+    18,
+    22,
+    26,
+    32
+  ],
+  "type_palette": [
+    "q3_k",
+    "iq3_s",
+    "iq4_xs",
+    "iq4_nl",
+    "q4_k",
+    "q5_k",
+    "q6_k",
+    "q8_0"
+  ],
+  "layer_bands": {
+    "edge": 2,
+    "split": 4
+  },
+  "budget": {
+    "sensitivity_types": ["q8_0", "q3_k", "iq4_xs", "iq4_nl"]
+  },
+  "win": {
+    "size_slack_pct": null,
+    "decode_floor_pct": null,
+    "prefill_floor_pct": null
+  },
+  "calibration": [
+    {
+      "id": "public-v1",
+      "corpora": {
+        "tulu3-sft": 4,
+        "ultrachat-sft": 2,
+        "oss-instruct-code": 2,
+        "gsm8k-train": 1,
+        "aya-train": 1
+      },
+      "tokens": 1000000,
+      "ctx": 512
+    },
+    {
+      "id": "public-v1-c2048",
+      "corpora": {
+        "tulu3-sft": 4,
+        "ultrachat-sft": 2,
+        "oss-instruct-code": 2,
+        "gsm8k-train": 1,
+        "aya-train": 1
+      },
+      "tokens": 1000000,
+      "ctx": 2048
+    },
+    "synthetic-v1"
+  ],
+  "eval": {
+    "corpora": [
+      "smoltalk-test",
+      "opencode-eval",
+      "aya-test"
+    ],
+    "holdout_corpora": [
+      "math500",
+      "wikipedia-en",
+      "wikipedia-ko"
+    ],
+    "long_ctx": {
+      "ctx": 32768,
+      "chunks": 4
+    }
+  }
+}
