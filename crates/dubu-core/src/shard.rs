@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
@@ -173,9 +174,22 @@ impl DubuShardWriter {
     }
 }
 
+/// Zero-copy mmap slice view into one plane of a `.dubu-shard` v2 tensor.
+pub struct DubuShardPlaneView {
+    mmap: Arc<Mmap>,
+    start: usize,
+    len: usize,
+}
+
+impl DubuShardPlaneView {
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmap[self.start..self.start + self.len]
+    }
+}
+
 /// Zero-copy memory-mapped `.dubu-shard` v2 reader.
 pub struct DubuShardFile {
-    mmap: Mmap,
+    mmap: Arc<Mmap>,
     pub header: DubuShardHeader,
     index: HashMap<String, usize>,
 }
@@ -191,7 +205,7 @@ impl DubuShardFile {
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let file = File::open(path).map_err(cache_err)?;
-        let mmap = unsafe { Mmap::map(&file).map_err(cache_err)? };
+        let mmap = Arc::new(unsafe { Mmap::map(&file).map_err(cache_err)? });
         #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::Sequential);
         if mmap.len() < PREAMBLE_BYTES {
@@ -283,7 +297,15 @@ impl DubuShardFile {
         let _ = name;
     }
 
-    pub fn plane_bytes(&self, entry: &DubuShardTensorEntry, plane_name: &str) -> Result<&[u8]> {
+    pub fn mmap_arc(&self) -> Arc<Mmap> {
+        Arc::clone(&self.mmap)
+    }
+
+    pub fn plane_range(
+        &self,
+        entry: &DubuShardTensorEntry,
+        plane_name: &str,
+    ) -> Result<(usize, usize)> {
         let plane = entry
             .planes
             .iter()
@@ -305,7 +327,25 @@ impl DubuShardFile {
                 entry.name
             )));
         }
-        Ok(&self.mmap[start..end])
+        Ok((start, len))
+    }
+
+    pub fn plane_view(
+        &self,
+        entry: &DubuShardTensorEntry,
+        plane_name: &str,
+    ) -> Result<DubuShardPlaneView> {
+        let (start, len) = self.plane_range(entry, plane_name)?;
+        Ok(DubuShardPlaneView {
+            mmap: Arc::clone(&self.mmap),
+            start,
+            len,
+        })
+    }
+
+    pub fn plane_bytes(&self, entry: &DubuShardTensorEntry, plane_name: &str) -> Result<&[u8]> {
+        let (start, len) = self.plane_range(entry, plane_name)?;
+        Ok(&self.mmap[start..start + len])
     }
 
     pub fn plane_u32_vec(

@@ -25,8 +25,8 @@ pub use repack::{
     repack_q8_0_multi_into, write_dubu_cache,
 };
 pub use shard::{
-    DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardTensorEntry, DubuShardWriter,
-    SHARD_FORMAT_VERSION, SHARD_MAGIC,
+    DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneView, DubuShardTensorEntry,
+    DubuShardWriter, SHARD_FORMAT_VERSION, SHARD_MAGIC,
 };
 pub use uma_quant::*;
 

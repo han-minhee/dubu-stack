@@ -854,11 +854,18 @@ impl ModelConfig {
                     .and_then(|v| v.as_str())
             })
             .unwrap_or("");
-        if !arch_name.to_ascii_lowercase().contains("minimaxm3")
-            && tc.get("sparse_attention_config").is_none()
-        {
+        let model_type = tc
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| root.get("model_type").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let is_qwen4 = arch_name.to_ascii_lowercase().contains("qwen4")
+            || model_type.to_ascii_lowercase().contains("qwen4");
+        let is_minimax = arch_name.to_ascii_lowercase().contains("minimaxm3")
+            || tc.get("sparse_attention_config").is_some();
+        if !is_minimax && !is_qwen4 {
             return Err(ModelError::Unsupported(format!(
-                "HF config.json architecture '{arch_name}' is not supported by from_hf_dir"
+                "HF config.json architecture '{arch_name}' (model_type '{model_type}') is not supported by from_hf_dir"
             )));
         }
 
@@ -877,6 +884,100 @@ impl ModelConfig {
         let b = |key: &str, default: bool| -> bool {
             tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
         };
+
+        if is_qwen4 {
+            let n_layers = u("num_hidden_layers", 40);
+            let hd = u("head_dim", 256);
+            let rope_dim = tc
+                .get("rotary_dim")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or_else(|| {
+                    ((hd as f32) * f("partial_rotary_factor", 0.25)).round() as usize
+                });
+            let recurrent_layers: Vec<bool> = tc
+                .get("layer_types")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|x| x.as_str().unwrap_or("full_attention") != "full_attention")
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ple_layers: Vec<usize> = tc
+                .get("ple_layer_ids")
+                .or_else(|| tc.get("ple_layers"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let shared_inter = u(
+                "shared_expert_intermediate_size",
+                u("moe_intermediate_size", 512),
+            );
+            let ple_ngram_size = u("ple_ngram_size", 3);
+            let ple_heads_per_ngram = u("ple_heads_per_ngram", 8);
+            let ple_n_heads = u(
+                "ple_n_heads",
+                ple_ngram_size.saturating_sub(1) * ple_heads_per_ngram,
+            );
+            let has_mtp = b("mtp", false)
+                || root.get("mtp").and_then(|v| v.as_bool()).unwrap_or(false)
+                || u("num_nextn_predict_layers", 0) > 0;
+            return Ok(Self {
+                arch: ModelArch::Qwen4,
+                n_layers,
+                hidden_size: u("hidden_size", 2048),
+                intermediate_size: u("intermediate_size", shared_inter),
+                expert_intermediate_size: u("moe_intermediate_size", 512),
+                n_heads: u("num_attention_heads", 16),
+                n_kv_heads: u("num_key_value_heads", 2),
+                head_dim: hd,
+                vocab_size: u("vocab_size", 248320),
+                max_context_len: u("max_position_embeddings", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-6),
+                rope_theta: f("rope_theta", 10_000_000.0),
+                rope_neox: true,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: b("attention_bias", false),
+                has_qk_norm: true,
+                n_experts: u("num_experts", 256),
+                n_experts_used: u("num_experts_per_tok", 8),
+                frontier: FrontierConfig {
+                    rope_dim,
+                    shared_intermediate_size: shared_inter,
+                    has_shared_expert: shared_inter > 0,
+                    shared_expert_gated: true,
+                    ffn_activation: FfnActivation::SwiGlu,
+                    qwen4: Qwen4Config {
+                        hc_mult: u("hc_count", 4),
+                        hc_low_rank: u("hc_lowrank", 256),
+                        full_attention_interval: u("full_attention_interval", 4),
+                        recurrent_layers,
+                        ssm_d_conv: u("linear_conv_kernel_dim", 4),
+                        ssm_k_heads: u("linear_num_key_heads", 16),
+                        ssm_v_heads: u("linear_num_value_heads", 32),
+                        ssm_d_k: u("linear_key_head_dim", 128),
+                        ssm_d_v: u("linear_value_head_dim", 128),
+                        qsa_indexer_heads: u("indexer_n_heads", 4),
+                        qsa_indexer_dim: u("indexer_head_dim", 128),
+                        qsa_compress_ratio: u("indexer_compress_ratio", 4),
+                        qsa_top_k: u("indexer_topk", 16),
+                        ple_layers,
+                        ple_ngram_size,
+                        ple_n_heads,
+                        ple_heads_per_ngram,
+                        ple_conv_kernel: u("ple_conv_kernel_size", 4),
+                        has_mtp,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            });
+        }
 
         let n_layers = u("num_hidden_layers", 60);
         let moe_freq: Vec<usize> = tc

@@ -13,7 +13,7 @@ pub mod qwen4;
 mod tests;
 
 use cubecl::prelude::*;
-use dubu_core::{DType, dequantize_row};
+use dubu_core::{DType, DubuShardFile, DubuShardPlaneView, dequantize_row};
 use dubu_gguf::{GgufFile, MappedTensorView};
 use dubu_kernels::{GpuBuffer, UmaDevice, activation, sampling};
 use half::{bf16, f16};
@@ -1533,12 +1533,33 @@ pub fn cpu_rope_ex(
     }
 }
 
+enum HostEmbeddingBacking {
+    Gguf {
+        view: MappedTensorView,
+        dtype: DType,
+        row_bytes: usize,
+    },
+    ShardData {
+        view: DubuShardPlaneView,
+        dtype: DType,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    },
+    ShardQ8SoA {
+        qs: DubuShardPlaneView,
+        scales: DubuShardPlaneView,
+        rows: usize,
+        cols: usize,
+        qs_row_bytes: usize,
+        scales_row_bytes: usize,
+    },
+}
+
 /// Host-resident zero-copy mmap embedding table for huge PLE tables (`per_layer_token_embd.weight`)
 /// that exceed iGPU single-buffer limits (`> 1 GiB` on WGPU) and only need `batch` row gathers/step.
 pub struct HostEmbeddingTable {
-    view: MappedTensorView,
-    dtype: DType,
-    row_bytes: usize,
+    backing: HostEmbeddingBacking,
 }
 
 impl HostEmbeddingTable {
@@ -1549,9 +1570,54 @@ impl HostEmbeddingTable {
                 let dtype = view.ggml_type.to_dtype()?;
                 let row_bytes = dtype.row_bytes(view.cols)?;
                 return Ok(Some(Self {
-                    view,
-                    dtype,
-                    row_bytes,
+                    backing: HostEmbeddingBacking::Gguf {
+                        view,
+                        dtype,
+                        row_bytes,
+                    },
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn load_shard_opt_any(shard: &DubuShardFile, names: &[&str]) -> Result<Option<Self>> {
+        for &name in names {
+            if shard.has_tensor(name) {
+                let entry = shard.tensor(name)?;
+                if entry.shape.len() != 2 {
+                    return Err(crate::config::ModelError::Unsupported(format!(
+                        "expected 2D shape for HostEmbeddingTable {name}, got {:?}",
+                        entry.shape
+                    )));
+                }
+                let rows = entry.shape[0];
+                let cols = entry.shape[1];
+                if entry.dtype == DType::Q8_0 && entry.planes.iter().any(|p| p.plane_name == "qs") {
+                    let qs = shard.plane_view(entry, "qs")?;
+                    let scales = shard.plane_view(entry, "scales")?;
+                    let (qs_u32, sc_u32) = dubu_core::repack::q8_0_row_strides(cols, false);
+                    return Ok(Some(Self {
+                        backing: HostEmbeddingBacking::ShardQ8SoA {
+                            qs,
+                            scales,
+                            rows,
+                            cols,
+                            qs_row_bytes: qs_u32 * 4,
+                            scales_row_bytes: sc_u32 * 4,
+                        },
+                    }));
+                }
+                let view = shard.plane_view(entry, "data")?;
+                let row_bytes = entry.dtype.row_bytes(cols)?;
+                return Ok(Some(Self {
+                    backing: HostEmbeddingBacking::ShardData {
+                        view,
+                        dtype: entry.dtype,
+                        rows,
+                        cols,
+                        row_bytes,
+                    },
                 }));
             }
         }
@@ -1559,19 +1625,75 @@ impl HostEmbeddingTable {
     }
 
     pub fn byte_len(&self) -> u64 {
-        self.view.bytes().len() as u64
+        match &self.backing {
+            HostEmbeddingBacking::Gguf { view, .. } => view.bytes().len() as u64,
+            HostEmbeddingBacking::ShardData { view, .. } => view.bytes().len() as u64,
+            HostEmbeddingBacking::ShardQ8SoA { qs, scales, .. } => {
+                (qs.bytes().len() + scales.bytes().len()) as u64
+            }
+        }
     }
 
     pub fn lookup_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let cols = self.view.cols;
-        let raw = self.view.bytes();
-        let mut out = Vec::with_capacity(tokens.len() * cols);
-        for &tok in tokens {
-            let r = (tok as usize).min(self.view.rows.saturating_sub(1));
-            let slice = &raw[r * self.row_bytes..(r + 1) * self.row_bytes];
-            out.extend_from_slice(&cpu_dequant_slice(self.dtype, slice, 1, cols)?);
+        match &self.backing {
+            HostEmbeddingBacking::Gguf {
+                view,
+                dtype,
+                row_bytes,
+            } => {
+                let cols = view.cols;
+                let raw = view.bytes();
+                let mut out = Vec::with_capacity(tokens.len() * cols);
+                for &tok in tokens {
+                    let r = (tok as usize).min(view.rows.saturating_sub(1));
+                    let slice = &raw[r * *row_bytes..(r + 1) * *row_bytes];
+                    out.extend_from_slice(&cpu_dequant_slice(*dtype, slice, 1, cols)?);
+                }
+                Ok(out)
+            }
+            HostEmbeddingBacking::ShardData {
+                view,
+                dtype,
+                rows,
+                cols,
+                row_bytes,
+            } => {
+                let raw = view.bytes();
+                let mut out = Vec::with_capacity(tokens.len() * *cols);
+                for &tok in tokens {
+                    let r = (tok as usize).min(rows.saturating_sub(1));
+                    let slice = &raw[r * *row_bytes..(r + 1) * *row_bytes];
+                    out.extend_from_slice(&cpu_dequant_slice(*dtype, slice, 1, *cols)?);
+                }
+                Ok(out)
+            }
+            HostEmbeddingBacking::ShardQ8SoA {
+                qs,
+                scales,
+                rows,
+                cols,
+                qs_row_bytes,
+                scales_row_bytes,
+            } => {
+                let qs_raw = qs.bytes();
+                let sc_raw = scales.bytes();
+                let n_blocks = *cols / 32;
+                let mut out = Vec::with_capacity(tokens.len() * *cols);
+                for &tok in tokens {
+                    let r = (tok as usize).min(rows.saturating_sub(1));
+                    let q_row = &qs_raw[r * *qs_row_bytes..(r + 1) * *qs_row_bytes];
+                    let s_row = &sc_raw[r * *scales_row_bytes..(r + 1) * *scales_row_bytes];
+                    for b in 0..n_blocks {
+                        let d = f16::from_le_bytes([s_row[b * 2], s_row[b * 2 + 1]]).to_f32();
+                        let qb = &q_row[b * 32..(b + 1) * 32];
+                        for &byte in qb {
+                            out.push((byte as i8) as f32 * d);
+                        }
+                    }
+                }
+                Ok(out)
+            }
         }
-        Ok(out)
     }
 }
 
@@ -1592,6 +1714,15 @@ pub enum PackedMoeProj {
         n_experts: usize,
         rows_per_expert: usize,
         cols: usize,
+    },
+    UProg24 {
+        plane_hi: GpuBuffer,
+        plane_lo: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        padded_rows: usize,
     },
     U3Tmac64 {
         bitplanes: GpuBuffer,
@@ -1616,6 +1747,7 @@ impl PackedMoeProj {
         match self {
             Self::Q8_0SoA { n_experts, .. }
             | Self::F32 { n_experts, .. }
+            | Self::UProg24 { n_experts, .. }
             | Self::U3Tmac64 { n_experts, .. }
             | Self::U2Tmac { n_experts, .. } => *n_experts,
         }
@@ -1627,6 +1759,9 @@ impl PackedMoeProj {
                 rows_per_expert, ..
             }
             | Self::F32 {
+                rows_per_expert, ..
+            }
+            | Self::UProg24 {
                 rows_per_expert, ..
             }
             | Self::U3Tmac64 {
@@ -1642,6 +1777,7 @@ impl PackedMoeProj {
         match self {
             Self::Q8_0SoA { cols, .. }
             | Self::F32 { cols, .. }
+            | Self::UProg24 { cols, .. }
             | Self::U3Tmac64 { cols, .. }
             | Self::U2Tmac { cols, .. } => *cols,
         }
@@ -1660,6 +1796,12 @@ impl PackedMoeProj {
                 scales,
                 ..
             } => (qs.byte_len() + scales.byte_len()) as u64,
+            Self::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                ..
+            } => (plane_hi.byte_len() + plane_lo.byte_len() + scales.byte_len()) as u64,
             Self::F32 { buf, .. } => buf.byte_len() as u64,
         }
     }

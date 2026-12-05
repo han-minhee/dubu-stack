@@ -2330,3 +2330,942 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
     let _ = std::fs::remove_file(&p_r0);
     let _ = std::fs::remove_file(&p_r1);
 }
+
+#[test]
+fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
+    use dubu_core::{
+        DType, DubuShardWriter, quantize_u3_tmac_64_with_imatrix, quantize_uprog24, quantize_uq4_bf,
+    };
+    use dubu_dist::inproc::create_inproc_world;
+    use dubu_dist::{CommBackend, ParallelMode, WireDType};
+    use half::bf16;
+    use std::sync::Arc;
+
+    let mut rng = Rng::new(4008);
+    let h = 64usize;
+    let vocab = 32usize;
+    let n_layers = 2usize;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 64usize;
+    let rot_dim = 32usize;
+    let idim = 64usize;
+    let bsize = 4usize;
+    let dense_inter = 128usize;
+    let e_inter = 128usize;
+    let s_inter = 128usize;
+    let n_experts = 4usize;
+
+    let mut cfg_w = GgufBuilder::new();
+    cfg_w.add_str("general.architecture", "minimax-m3");
+    cfg_w.add_u32("minimax-m3.block_count", n_layers as u32);
+    cfg_w.add_u32("minimax-m3.embedding_length", h as u32);
+    cfg_w.add_u32("minimax-m3.feed_forward_length", dense_inter as u32);
+    cfg_w.add_u32("minimax-m3.expert_feed_forward_length", e_inter as u32);
+    cfg_w.add_u32(
+        "minimax-m3.expert_shared_feed_forward_length",
+        s_inter as u32,
+    );
+    cfg_w.add_u32("minimax-m3.leading_dense_block_count", 1);
+    cfg_w.add_u32("minimax-m3.expert_count", n_experts as u32);
+    cfg_w.add_u32("minimax-m3.expert_used_count", 2);
+    cfg_w.add_u32("minimax-m3.attention.head_count", nh as u32);
+    cfg_w.add_u32("minimax-m3.attention.head_count_kv", nkv as u32);
+    cfg_w.add_u32("minimax-m3.attention.key_length", hd as u32);
+    cfg_w.add_u32("minimax-m3.rope.dimension_count", rot_dim as u32);
+    cfg_w.add_f32("minimax-m3.rope.freq_base", 10_000.0);
+    cfg_w.add_f32("minimax-m3.attention.layer_norm_rms_epsilon", 1e-6);
+    cfg_w.add_bool_array("minimax-m3.attention.indexer.types", &[false, true]);
+    cfg_w.add_u32("minimax-m3.attention.indexer.head_count", nkv as u32);
+    cfg_w.add_u32("minimax-m3.attention.indexer.key_length", idim as u32);
+    cfg_w.add_u32("minimax-m3.attention.indexer.block_size", bsize as u32);
+    cfg_w.add_u32("minimax-m3.attention.indexer.local_blocks", 1);
+    cfg_w.add_u32("minimax-m3.attention.indexer.top_k", 1);
+    cfg_w.add_mat("token_embd.weight", h, vocab, &mut rng, 0.01);
+    cfg_w.add_mat("output.weight", h, vocab, &mut rng, 0.01);
+    cfg_w.add_vec("output_norm.weight", &vec![1.0f32; h]);
+    let (_cfg_guard, cfg_gguf) = cfg_w.open("minimax_m3_het_cfg");
+    let cfg = ModelConfig::from_gguf(&cfg_gguf).unwrap();
+    let meta_json = serde_json::json!({ "config": cfg });
+
+    let slice_cols = |w: &[f32], rows: usize, total_cols: usize, c0: usize, c_len: usize| {
+        let mut out = Vec::with_capacity(rows * c_len);
+        for r in 0..rows {
+            out.extend_from_slice(&w[r * total_cols + c0..r * total_cols + c0 + c_len]);
+        }
+        out
+    };
+    let add_encoded = |writer: &mut DubuShardWriter,
+                       name: &str,
+                       rows: usize,
+                       cols: usize,
+                       w: &[f32],
+                       dt: DType,
+                       axis: Option<u8>| match dt {
+        DType::U_PROG24 => {
+            let rep = quantize_uprog24(w, rows, cols).unwrap();
+            writer
+                .add_tensor(
+                    name,
+                    dt,
+                    vec![rows, cols],
+                    rep.padded_rows,
+                    axis,
+                    &[
+                        ("plane_hi", bytemuck::cast_slice(&rep.plane_hi)),
+                        ("plane_lo", bytemuck::cast_slice(&rep.plane_lo)),
+                        ("scales", bytemuck::cast_slice(&rep.scales)),
+                    ],
+                )
+                .unwrap();
+        }
+        DType::UQ4_BF => {
+            let rep = quantize_uq4_bf(w, rows, cols).unwrap();
+            writer
+                .add_tensor(
+                    name,
+                    dt,
+                    vec![rows, cols],
+                    rep.padded_rows,
+                    axis,
+                    &[
+                        ("qs", bytemuck::cast_slice(&rep.qs)),
+                        ("scales_mins", bytemuck::cast_slice(&rep.scales_mins)),
+                    ],
+                )
+                .unwrap();
+        }
+        DType::BF16 => {
+            let mut bytes = Vec::with_capacity(w.len() * 2);
+            for &v in w {
+                bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+            writer
+                .add_tensor(name, dt, vec![rows, cols], rows, axis, &[("data", &bytes)])
+                .unwrap();
+        }
+        DType::F32 => {
+            writer
+                .add_tensor(
+                    name,
+                    dt,
+                    vec![rows, cols],
+                    rows,
+                    axis,
+                    &[("data", bytemuck::cast_slice(w))],
+                )
+                .unwrap();
+        }
+        other => panic!("unexpected test dtype {other:?}"),
+    };
+    let write_2d = |writers: &mut [DubuShardWriter],
+                    name: &str,
+                    rows: usize,
+                    cols: usize,
+                    w: &[f32],
+                    dt: DType,
+                    axis: Option<u8>| {
+        let tp = writers.len();
+        for (rank, wr) in writers.iter_mut().enumerate() {
+            match axis {
+                None => add_encoded(wr, name, rows, cols, w, dt, None),
+                Some(0) => {
+                    let sr = rows / tp;
+                    let r0 = rank * sr;
+                    add_encoded(
+                        wr,
+                        name,
+                        sr,
+                        cols,
+                        &w[r0 * cols..(r0 + sr) * cols],
+                        dt,
+                        Some(0),
+                    );
+                }
+                Some(1) => {
+                    let sc = cols / tp;
+                    let c0 = rank * sc;
+                    add_encoded(
+                        wr,
+                        name,
+                        rows,
+                        sc,
+                        &slice_cols(w, rows, cols, c0, sc),
+                        dt,
+                        Some(1),
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    };
+    let write_1d = |writers: &mut [DubuShardWriter], name: &str, v: &[f32]| {
+        for wr in writers.iter_mut() {
+            wr.add_tensor(
+                name,
+                DType::F32,
+                vec![v.len()],
+                v.len(),
+                None,
+                &[("data", bytemuck::cast_slice(v))],
+            )
+            .unwrap();
+        }
+    };
+
+    let pid = std::process::id();
+    let p_tp1 = std::env::temp_dir().join(format!("uma_m3_het_tp1_{pid}.dubu-shard"));
+    let p_r0 = std::env::temp_dir().join(format!("uma_m3_het_r0_{pid}.dubu-shard"));
+    let p_r1 = std::env::temp_dir().join(format!("uma_m3_het_r1_{pid}.dubu-shard"));
+    let mut tp1_w = vec![
+        DubuShardWriter::create(
+            &p_tp1,
+            "minimax-m3",
+            0,
+            1,
+            "tp",
+            "m31-quality-2node",
+            meta_json.clone(),
+        )
+        .unwrap(),
+    ];
+    let mut tp2_w = vec![
+        DubuShardWriter::create(
+            &p_r0,
+            "minimax-m3",
+            0,
+            2,
+            "tp",
+            "m31-quality-2node",
+            meta_json.clone(),
+        )
+        .unwrap(),
+        DubuShardWriter::create(
+            &p_r1,
+            "minimax-m3",
+            1,
+            2,
+            "tp",
+            "m31-quality-2node",
+            meta_json,
+        )
+        .unwrap(),
+    ];
+
+    let token_embd = rng.vec(vocab * h, 0.25);
+    let output_w = rng.vec(vocab * h, 0.25);
+    let output_norm = rng.norm_vec(h);
+    for writers in [&mut tp1_w[..], &mut tp2_w[..]] {
+        write_2d(
+            writers,
+            "token_embd.weight",
+            vocab,
+            h,
+            &token_embd,
+            DType::BF16,
+            Some(0),
+        );
+        write_2d(
+            writers,
+            "output.weight",
+            vocab,
+            h,
+            &output_w,
+            DType::UQ4_BF,
+            Some(0),
+        );
+        write_1d(writers, "output_norm.weight", &output_norm);
+    }
+    for l in 0..n_layers {
+        let an = rng.norm_vec(h);
+        let fnm = rng.norm_vec(h);
+        let qn = rng.norm_vec(hd);
+        let kn = rng.norm_vec(hd);
+        let wq = rng.vec(nh * hd * h, 0.12);
+        let wk = rng.vec(nkv * hd * h, 0.12);
+        let wv = rng.vec(nkv * hd * h, 0.12);
+        let wo = rng.vec(h * nh * hd, 0.12);
+        for writers in [&mut tp1_w[..], &mut tp2_w[..]] {
+            write_1d(writers, &format!("blk.{l}.attn_norm.weight"), &an);
+            write_1d(writers, &format!("blk.{l}.ffn_norm.weight"), &fnm);
+            write_1d(writers, &format!("blk.{l}.attn_q_norm.weight"), &qn);
+            write_1d(writers, &format!("blk.{l}.attn_k_norm.weight"), &kn);
+            write_2d(
+                writers,
+                &format!("blk.{l}.attn_q.weight"),
+                nh * hd,
+                h,
+                &wq,
+                DType::U_PROG24,
+                Some(0),
+            );
+            write_2d(
+                writers,
+                &format!("blk.{l}.attn_k.weight"),
+                nkv * hd,
+                h,
+                &wk,
+                DType::U_PROG24,
+                Some(0),
+            );
+            write_2d(
+                writers,
+                &format!("blk.{l}.attn_v.weight"),
+                nkv * hd,
+                h,
+                &wv,
+                DType::U_PROG24,
+                Some(0),
+            );
+            write_2d(
+                writers,
+                &format!("blk.{l}.attn_output.weight"),
+                h,
+                nh * hd,
+                &wo,
+                DType::U_PROG24,
+                Some(1),
+            );
+        }
+        if l == 1 {
+            let iqp = rng.vec(nkv * idim * h, 0.15);
+            let ikp = rng.vec(idim * h, 0.15);
+            let iqn = rng.norm_vec(idim);
+            let ikn = rng.norm_vec(idim);
+            for writers in [&mut tp1_w[..], &mut tp2_w[..]] {
+                write_2d(
+                    writers,
+                    "blk.1.indexer.q_proj.weight",
+                    nkv * idim,
+                    h,
+                    &iqp,
+                    DType::BF16,
+                    None,
+                );
+                write_2d(
+                    writers,
+                    "blk.1.indexer.k_proj.weight",
+                    idim,
+                    h,
+                    &ikp,
+                    DType::BF16,
+                    None,
+                );
+                write_1d(writers, "blk.1.indexer.q_norm.weight", &iqn);
+                write_1d(writers, "blk.1.indexer.k_norm.weight", &ikn);
+            }
+        }
+        if l == 0 {
+            let fg = rng.vec(dense_inter * h, 0.12);
+            let fu = rng.vec(dense_inter * h, 0.12);
+            let fd = rng.vec(h * dense_inter, 0.12);
+            for writers in [&mut tp1_w[..], &mut tp2_w[..]] {
+                write_2d(
+                    writers,
+                    "blk.0.ffn_gate.weight",
+                    dense_inter,
+                    h,
+                    &fg,
+                    DType::U_PROG24,
+                    Some(0),
+                );
+                write_2d(
+                    writers,
+                    "blk.0.ffn_up.weight",
+                    dense_inter,
+                    h,
+                    &fu,
+                    DType::U_PROG24,
+                    Some(0),
+                );
+                write_2d(
+                    writers,
+                    "blk.0.ffn_down.weight",
+                    h,
+                    dense_inter,
+                    &fd,
+                    DType::U_PROG24,
+                    Some(1),
+                );
+            }
+        } else {
+            let router = rng.vec(n_experts * h, 0.2);
+            let bias = rng.vec(n_experts, 0.05);
+            let sg = rng.vec(s_inter * h, 0.12);
+            let su = rng.vec(s_inter * h, 0.12);
+            let sd = rng.vec(h * s_inter, 0.12);
+            let ge = rng.vec(n_experts * e_inter * h, 0.12);
+            let ue = rng.vec(n_experts * e_inter * h, 0.12);
+            let de = rng.vec(n_experts * h * e_inter, 0.12);
+            for writers in [&mut tp1_w[..], &mut tp2_w[..]] {
+                write_2d(
+                    writers,
+                    "blk.1.ffn_gate_inp.weight",
+                    n_experts,
+                    h,
+                    &router,
+                    DType::F32,
+                    None,
+                );
+                write_1d(writers, "blk.1.exp_probs_b.bias", &bias);
+                write_2d(
+                    writers,
+                    "blk.1.ffn_gate_shexp.weight",
+                    s_inter,
+                    h,
+                    &sg,
+                    DType::U_PROG24,
+                    Some(0),
+                );
+                write_2d(
+                    writers,
+                    "blk.1.ffn_up_shexp.weight",
+                    s_inter,
+                    h,
+                    &su,
+                    DType::U_PROG24,
+                    Some(0),
+                );
+                write_2d(
+                    writers,
+                    "blk.1.ffn_down_shexp.weight",
+                    h,
+                    s_inter,
+                    &sd,
+                    DType::U_PROG24,
+                    Some(1),
+                );
+
+                // Heterogeneous MoE: U3_TMAC_64 for gate_exps + up_exps, U_PROG24 for down_exps
+                let tp = writers.len();
+                for (tname, erows, ecols, data, axis, is_down) in [
+                    ("blk.1.ffn_gate_exps.weight", e_inter, h, &ge, 0u8, false),
+                    ("blk.1.ffn_up_exps.weight", e_inter, h, &ue, 0u8, false),
+                    ("blk.1.ffn_down_exps.weight", h, e_inter, &de, 1u8, true),
+                ] {
+                    for (rank, wr) in writers.iter_mut().enumerate() {
+                        let (sr, sc) = if axis == 0 {
+                            (erows / tp, ecols)
+                        } else {
+                            (erows, ecols / tp)
+                        };
+                        let mut p0 = Vec::new();
+                        let mut p1 = Vec::new();
+                        let mut p2 = Vec::new();
+                        let mut padded = 0;
+                        for e in 0..n_experts {
+                            let eslice = &data[e * erows * ecols..(e + 1) * erows * ecols];
+                            let sub = if axis == 0 {
+                                let r0 = rank * sr;
+                                eslice[r0 * sc..(r0 + sr) * sc].to_vec()
+                            } else {
+                                let c0 = rank * sc;
+                                slice_cols(eslice, sr, ecols, c0, sc)
+                            };
+                            if is_down {
+                                let rep = quantize_uprog24(&sub, sr, sc).unwrap();
+                                padded = rep.padded_rows;
+                                p0.extend_from_slice(bytemuck::cast_slice(&rep.plane_hi));
+                                p1.extend_from_slice(bytemuck::cast_slice(&rep.plane_lo));
+                                p2.extend_from_slice(bytemuck::cast_slice(&rep.scales));
+                            } else {
+                                let rep =
+                                    quantize_u3_tmac_64_with_imatrix(&sub, sr, sc, None).unwrap();
+                                padded = rep.padded_rows;
+                                p0.extend_from_slice(bytemuck::cast_slice(&rep.bitplanes));
+                                p1.extend_from_slice(bytemuck::cast_slice(&rep.scales));
+                            }
+                        }
+                        if is_down {
+                            wr.add_tensor(
+                                tname,
+                                DType::U_PROG24,
+                                vec![n_experts, sr, sc],
+                                padded,
+                                Some(axis),
+                                &[("plane_hi", &p0), ("plane_lo", &p1), ("scales", &p2)],
+                            )
+                            .unwrap();
+                        } else {
+                            wr.add_tensor(
+                                tname,
+                                DType::U3_TMAC_64,
+                                vec![n_experts, sr, sc],
+                                padded,
+                                Some(axis),
+                                &[("bitplanes", &p0), ("scales", &p1)],
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for wr in tp1_w.into_iter().chain(tp2_w) {
+        wr.finish().unwrap();
+    }
+
+    let dev = gpu_device();
+    let s1 = dubu_core::DubuShardFile::open(&p_tp1).unwrap();
+    let m1 = TransformerModel::from_uma_shard_dist(dev.clone(), &s1, &LoadOptions::default(), None)
+        .unwrap();
+    let kv_cfg1 = m1
+        .config
+        .kv_cache_config_dist(&dev.profile, 32, KvDType::Q4H, None)
+        .unwrap();
+    let mut kv1 = PagedKvCache::new(&dev, kv_cfg1).unwrap();
+    let mut seq1 = kv1.new_sequence(&dev);
+    let mut scr1 = ExecutionScratch::new(&dev, &m1.config, 8);
+    m1.forward_logits_gpu(&[1, 3, 2, 4, 5], &mut kv1, &mut seq1, 0, &mut scr1)
+        .unwrap();
+    m1.forward_logits_gpu(&[6], &mut kv1, &mut seq1, 5, &mut scr1)
+        .unwrap();
+    let tp1_logits = m1.read_logits(&scr1).unwrap()[..vocab].to_vec();
+
+    let comms = create_inproc_world(2, WireDType::Bf16);
+    let paths = [&p_r0, &p_r1];
+    let results: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..2)
+            .map(|r| {
+                let comm: Arc<dyn CommBackend> = comms[r].clone();
+                let shard_path = paths[r];
+                let dev_r = dev.clone();
+                s.spawn(move || {
+                    let sh = dubu_core::DubuShardFile::open(shard_path).unwrap();
+                    let model = TransformerModel::from_uma_shard_dist(
+                        dev_r.clone(),
+                        &sh,
+                        &LoadOptions::default(),
+                        Some((comm, ParallelMode::TensorParallel, None)),
+                    )
+                    .unwrap();
+                    let kv_cfg = model
+                        .config
+                        .kv_cache_config_dist(&dev_r.profile, 32, KvDType::Q4H, model.dist.as_ref())
+                        .unwrap();
+                    let mut kv = PagedKvCache::new(&dev_r, kv_cfg).unwrap();
+                    let mut seq = kv.new_sequence(&dev_r);
+                    let mut scr = ExecutionScratch::new(&dev_r, &model.config, 8);
+                    model
+                        .forward_logits_gpu(&[1, 3, 2, 4, 5], &mut kv, &mut seq, 0, &mut scr)
+                        .unwrap();
+                    model
+                        .forward_logits_gpu(&[6], &mut kv, &mut seq, 5, &mut scr)
+                        .unwrap();
+                    model.read_logits(&scr).unwrap()[..vocab].to_vec()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_logits_close("het tp2 r0 vs r1", &results[0], &results[1], 1e-4);
+    let dot: f32 = tp1_logits
+        .iter()
+        .zip(results[0].iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    let n1: f32 = tp1_logits.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let n2: f32 = results[0].iter().map(|v| v * v).sum::<f32>().sqrt();
+    let cos = dot / (n1 * n2).max(1e-6);
+    assert!(cos > 0.90, "heterogeneous TP=2 vs TP=1 cos too low: {cos}");
+
+    let _ = std::fs::remove_file(&p_tp1);
+    let _ = std::fs::remove_file(&p_r0);
+    let _ = std::fs::remove_file(&p_r1);
+}
+
+#[test]
+fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
+    use crate::arch::{cpu_load_3d_slices, cpu_load_matrix};
+    use crate::weights::read_f32_vector;
+    use dubu_core::{
+        DType, DubuShardWriter, quantize_q8_0_row, quantize_uprog24, repack_q8_0_multi_bytes,
+    };
+
+    let n_trunk = 2usize;
+    let total_blocks = 3usize;
+    let h = 128usize;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 64usize;
+    let rot_dim = 32usize;
+    let hc = 4usize;
+    let hc_lr = 32usize;
+    let d_conv = 4usize;
+    let nkh = 2usize;
+    let nvh = 4usize;
+    let dk = 128usize;
+    let dv = 128usize;
+    let conv_ch = nkh * dk * 2 + nvh * dv;
+    let val_dim = nvh * dv;
+    let idx_h = 2usize;
+    let idx_d = 64usize;
+    let kpool = 4usize;
+    let n_exp = 4usize;
+    let n_used = 2usize;
+    let e_inter = 64usize;
+    let s_inter = 64usize;
+    let vocab = 64usize;
+    let ple_vocab = 24usize;
+    let ple_dim = 32usize;
+    let ple_ngram = 3usize;
+    let ple_hpn = 2usize;
+    let p_heads = (ple_ngram - 1) * ple_hpn;
+    let ple_kern = 4usize;
+
+    let mut rng = Rng::new(0x9E4A_B10Cu64);
+    let mut w = GgufBuilder::new();
+    w.add_str("general.architecture", "qwen4exp");
+    w.add_u32("qwen4exp.block_count", total_blocks as u32);
+    w.add_u32("qwen4exp.nextn_predict_layers", 1);
+    w.add_u32("qwen4exp.embedding_length", h as u32);
+    w.add_u32("qwen4exp.feed_forward_length", e_inter as u32);
+    w.add_u32("qwen4exp.expert_feed_forward_length", e_inter as u32);
+    w.add_u32("qwen4exp.expert_shared_feed_forward_length", s_inter as u32);
+    w.add_u32("qwen4exp.expert_count", n_exp as u32);
+    w.add_u32("qwen4exp.expert_used_count", n_used as u32);
+    w.add_u32("qwen4exp.attention.head_count", nh as u32);
+    w.add_u32("qwen4exp.attention.head_count_kv", nkv as u32);
+    w.add_u32("qwen4exp.attention.key_length", hd as u32);
+    w.add_u32("qwen4exp.rope.dimension_count", rot_dim as u32);
+    w.add_f32("qwen4exp.rope.freq_base", 10_000_000.0);
+    w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+    w.add_u32("qwen4exp.hyper_connection.count", hc as u32);
+    w.add_u32("qwen4exp.hyper_connection.low_rank", hc_lr as u32);
+    w.add_u32_array("qwen4exp.attention.recurrent_layers", &[1, 0, 0]);
+    w.add_u32_array(
+        "qwen4exp.attention.compress_ratios",
+        &[0, kpool as u32, kpool as u32],
+    );
+    w.add_u32("qwen4exp.ssm.conv_kernel", d_conv as u32);
+    w.add_u32("qwen4exp.ssm.group_count", nkh as u32);
+    w.add_u32("qwen4exp.ssm.time_step_rank", nvh as u32);
+    w.add_u32("qwen4exp.ssm.state_size", dk as u32);
+    w.add_u32("qwen4exp.attention.indexer.head_count", idx_h as u32);
+    w.add_u32("qwen4exp.attention.indexer.key_length", idx_d as u32);
+    w.add_u32("qwen4exp.attention.indexer.top_k", 8);
+    w.add_u32_array("qwen4exp.ple.layers", &[1]);
+    w.add_u32("qwen4exp.ple.ngram_size", ple_ngram as u32);
+    w.add_u32("qwen4exp.ple.heads_per_ngram", ple_hpn as u32);
+    w.add_u64_array("qwen4exp.ple.layer_multipliers", &[13, 97, 193]);
+    w.add_u64_array("qwen4exp.ple.head_vocab_sizes", &[6, 6, 6, 6]);
+    w.add_u64_array("qwen4exp.ple.head_offsets", &[0, 6, 12, 18]);
+    w.add_u32("qwen4exp.ple.eos_token_id", 2);
+    w.add_u32("qwen4exp.ple.image_token_id", 5);
+    w.add_u32("qwen4exp.ple.conv_kernel", ple_kern as u32);
+
+    w.add_mat_q8("token_embd.weight", h, vocab, &mut rng, 0.2);
+    w.add_mat_q8("output.weight", h, vocab, &mut rng, 0.2);
+    w.add_vec("output_hc_norm.weight", &rng.norm_vec(hc * h));
+    w.add_mat_q8("output_hc_down.weight", hc * h, hc_lr, &mut rng, 0.15);
+    w.add_mat_q8("output_hc_up.weight", hc_lr, hc * h, &mut rng, 0.15);
+    w.add_mat_q8(
+        "per_layer_token_embd.weight",
+        ple_dim,
+        ple_vocab,
+        &mut rng,
+        0.2,
+    );
+    w.add_vec("per_layer_token_embd.scale", &[0.75]);
+
+    let add_real_hc = |wb: &mut GgufBuilder, prefix: &str, r: &mut Rng| {
+        wb.add_vec(&format!("{prefix}_norm.weight"), &r.norm_vec(hc * h));
+        wb.add_mat_q8(
+            &format!("{prefix}_down_inject.weight"),
+            hc * h,
+            hc_lr + hc,
+            r,
+            0.15,
+        );
+        wb.add_mat_q8(&format!("{prefix}_up.weight"), hc_lr, hc * h, r, 0.15);
+    };
+    let add_real_moe = |wb: &mut GgufBuilder, l: usize, r: &mut Rng| {
+        wb.add_mat(&format!("blk.{l}.ffn_gate_inp.weight"), h, n_exp, r, 0.25);
+        wb.add_3d_q8(
+            &format!("blk.{l}.ffn_gate_exps.weight"),
+            h,
+            e_inter,
+            n_exp,
+            r,
+            0.2,
+        );
+        wb.add_3d_q8(
+            &format!("blk.{l}.ffn_up_exps.weight"),
+            h,
+            e_inter,
+            n_exp,
+            r,
+            0.2,
+        );
+        wb.add_3d_q8(
+            &format!("blk.{l}.ffn_down_exps.weight"),
+            e_inter,
+            h,
+            n_exp,
+            r,
+            0.2,
+        );
+        wb.add_mat_q8(
+            &format!("blk.{l}.ffn_gate_shexp.weight"),
+            h,
+            s_inter,
+            r,
+            0.2,
+        );
+        wb.add_mat_q8(&format!("blk.{l}.ffn_up_shexp.weight"), h, s_inter, r, 0.2);
+        wb.add_mat_q8(
+            &format!("blk.{l}.ffn_down_shexp.weight"),
+            s_inter,
+            h,
+            r,
+            0.2,
+        );
+        wb.add_vec(
+            &format!("blk.{l}.ffn_gate_inp_shexp.weight"),
+            &r.vec(h, 0.15),
+        );
+    };
+
+    add_real_hc(&mut w, "blk.0.hc_attn", &mut rng);
+    w.add_mat_q8(
+        "blk.0.attn_qkv_gate.weight",
+        h,
+        conv_ch + val_dim,
+        &mut rng,
+        0.15,
+    );
+    w.add_mat_q8("blk.0.ssm_beta_alpha.weight", h, 2 * nvh, &mut rng, 0.15);
+    w.add_vec("blk.0.ssm_dt.bias", &rng.vec(nvh, 0.1));
+    let mut sa = rng.vec(nvh, 0.05);
+    for x in &mut sa {
+        *x = -x.abs() - 0.02;
+    }
+    w.add_vec("blk.0.ssm_a", &sa);
+    w.add_vec("blk.0.ssm_conv1d.weight", &rng.vec(conv_ch * d_conv, 0.15));
+    w.add_vec("blk.0.ssm_norm.weight", &rng.norm_vec(dv));
+    w.add_mat_q8("blk.0.ssm_out.weight", val_dim, h, &mut rng, 0.15);
+    add_real_hc(&mut w, "blk.0.hc_ffn", &mut rng);
+    add_real_moe(&mut w, 0, &mut rng);
+
+    add_real_hc(&mut w, "blk.1.hc_attn", &mut rng);
+    w.add_mat_q8("blk.1.attn_q.weight", h, 2 * nh * hd, &mut rng, 0.15);
+    w.add_mat_q8("blk.1.attn_k.weight", h, nkv * hd, &mut rng, 0.15);
+    w.add_mat_q8("blk.1.attn_v.weight", h, nkv * hd, &mut rng, 0.15);
+    w.add_mat_q8("blk.1.attn_output.weight", nh * hd, h, &mut rng, 0.15);
+    w.add_vec("blk.1.attn_q_norm.weight", &rng.norm_vec(hd));
+    w.add_vec("blk.1.attn_k_norm.weight", &rng.norm_vec(hd));
+    w.add_mat_q8(
+        "blk.1.indexer.q_proj.weight",
+        h,
+        idx_h * idx_d,
+        &mut rng,
+        0.15,
+    );
+    w.add_mat_q8("blk.1.indexer.k_proj.weight", h, idx_d, &mut rng, 0.15);
+    w.add_vec("blk.1.indexer.q_norm.weight", &rng.norm_vec(idx_d));
+    w.add_vec("blk.1.indexer.k_norm.weight", &rng.norm_vec(idx_d));
+    w.add_mat_q8(
+        "blk.1.ple_key.weight",
+        p_heads * ple_dim,
+        hc * h,
+        &mut rng,
+        0.15,
+    );
+    w.add_mat_q8(
+        "blk.1.ple_value.weight",
+        p_heads * ple_dim,
+        h,
+        &mut rng,
+        0.15,
+    );
+    w.add_vec("blk.1.ple_norm_key.weight", &rng.norm_vec(hc * h));
+    w.add_vec("blk.1.ple_norm_query.weight", &rng.norm_vec(hc * h));
+    w.add_vec("blk.1.ple_norm_conv.weight", &rng.norm_vec(hc * h));
+    w.add_vec("blk.1.ple_conv1d.weight", &rng.vec(ple_kern * hc * h, 0.1));
+    add_real_hc(&mut w, "blk.1.hc_ffn", &mut rng);
+    add_real_moe(&mut w, 1, &mut rng);
+
+    w.add_mat_q8("blk.2.nextn.eh_proj.weight", 2 * h, h, &mut rng, 0.15);
+    w.add_vec("blk.2.nextn.enorm.weight", &rng.norm_vec(h));
+    w.add_vec("blk.2.nextn.hnorm.weight", &rng.norm_vec(hc * h));
+    w.add_vec("blk.2.nextn.hc_head_norm.weight", &rng.norm_vec(hc * h));
+    w.add_mat_q8(
+        "blk.2.nextn.hc_head_down.weight",
+        hc * h,
+        hc_lr,
+        &mut rng,
+        0.15,
+    );
+    w.add_mat_q8(
+        "blk.2.nextn.hc_head_up.weight",
+        hc_lr,
+        hc * h,
+        &mut rng,
+        0.15,
+    );
+    add_real_hc(&mut w, "blk.2.nextn.hc_attn", &mut rng);
+    w.add_mat_q8("blk.2.attn_q.weight", h, 2 * nh * hd, &mut rng, 0.15);
+    w.add_mat_q8("blk.2.attn_k.weight", h, nkv * hd, &mut rng, 0.15);
+    w.add_mat_q8("blk.2.attn_v.weight", h, nkv * hd, &mut rng, 0.15);
+    w.add_mat_q8("blk.2.attn_output.weight", nh * hd, h, &mut rng, 0.15);
+    w.add_vec("blk.2.attn_q_norm.weight", &rng.norm_vec(hd));
+    w.add_vec("blk.2.attn_k_norm.weight", &rng.norm_vec(hd));
+    w.add_mat_q8(
+        "blk.2.indexer.q_proj.weight",
+        h,
+        idx_h * idx_d,
+        &mut rng,
+        0.15,
+    );
+    w.add_mat_q8("blk.2.indexer.k_proj.weight", h, idx_d, &mut rng, 0.15);
+    w.add_vec("blk.2.indexer.q_norm.weight", &rng.norm_vec(idx_d));
+    w.add_vec("blk.2.indexer.k_norm.weight", &rng.norm_vec(idx_d));
+    add_real_hc(&mut w, "blk.2.nextn.hc_ffn", &mut rng);
+    add_real_moe(&mut w, 2, &mut rng);
+
+    let (_guard, gguf) = w.open("qwen4_shard_src");
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    let cpu = CpuQwen4Model::from_gguf(&gguf, cfg.clone()).unwrap();
+
+    let shard_path = std::env::temp_dir().join(format!(
+        "uma_qwen4_uprog24_{}.dubu-shard",
+        std::process::id()
+    ));
+    {
+        let meta_json = serde_json::json!({ "config": cfg });
+        let mut sw = DubuShardWriter::create(
+            &shard_path,
+            "qwen4",
+            0,
+            1,
+            "tp",
+            "qwen4-uprog24-hq",
+            meta_json,
+        )
+        .unwrap();
+        for (name, info) in &gguf.tensors {
+            if info.dims.len() == 1 {
+                let v = read_f32_vector(&gguf, name).unwrap();
+                sw.add_tensor(
+                    name,
+                    DType::F32,
+                    vec![v.len()],
+                    v.len(),
+                    None,
+                    &[("data", bytemuck::cast_slice(&v))],
+                )
+                .unwrap();
+            } else if info.dims.len() == 2 {
+                let (rows, cols) = info.matrix_shape().unwrap();
+                let mat = cpu_load_matrix(&gguf, name).unwrap();
+                if cols.is_multiple_of(32) {
+                    let mut raw_q8 = Vec::new();
+                    for r in 0..rows {
+                        raw_q8.extend_from_slice(
+                            &quantize_q8_0_row(&mat[r * cols..(r + 1) * cols]).unwrap(),
+                        );
+                    }
+                    let rep = repack_q8_0_multi_bytes(&[(&raw_q8, rows)], cols, false).unwrap();
+                    sw.add_tensor(
+                        name,
+                        DType::Q8_0,
+                        vec![rows, cols],
+                        rows,
+                        None,
+                        &[
+                            ("qs", bytemuck::cast_slice(&rep.qs)),
+                            ("scales", bytemuck::cast_slice(&rep.scales)),
+                        ],
+                    )
+                    .unwrap();
+                } else {
+                    sw.add_tensor(
+                        name,
+                        DType::F32,
+                        vec![rows, cols],
+                        rows,
+                        None,
+                        &[("data", bytemuck::cast_slice(&mat))],
+                    )
+                    .unwrap();
+                }
+            } else if info.dims.len() == 3 {
+                let (n_e, sr, sc) = info.shape_3d().unwrap();
+                let slices = cpu_load_3d_slices(&gguf, name).unwrap();
+                let mut phi = Vec::new();
+                let mut plo = Vec::new();
+                let mut psc = Vec::new();
+                let mut padded = 0;
+                for s in &slices {
+                    let rep = quantize_uprog24(s, sr, sc).unwrap();
+                    padded = rep.padded_rows;
+                    phi.extend_from_slice(&rep.plane_hi);
+                    plo.extend_from_slice(&rep.plane_lo);
+                    psc.extend_from_slice(&rep.scales);
+                }
+                sw.add_tensor(
+                    name,
+                    DType::U_PROG24,
+                    vec![n_e, sr, sc],
+                    padded,
+                    None,
+                    &[
+                        ("plane_hi", bytemuck::cast_slice(&phi)),
+                        ("plane_lo", bytemuck::cast_slice(&plo)),
+                        ("scales", bytemuck::cast_slice(&psc)),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        sw.finish().unwrap();
+    }
+
+    let dev = gpu_device();
+    let shard = dubu_core::DubuShardFile::open(&shard_path).unwrap();
+    let gpu =
+        TransformerModel::from_uma_shard_dist(dev.clone(), &shard, &LoadOptions::default(), None)
+            .unwrap();
+    assert_eq!(gpu.config.n_layers, n_trunk);
+    let kv_cfg = gpu
+        .config
+        .kv_cache_config(&dev.profile, 64, KvDType::F16)
+        .unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut scratch = ExecutionScratch::new(&dev, &gpu.config, 24);
+
+    let mut seq = kv.new_sequence(&dev);
+    let short_prompt = [1u32, 4, 7, 2, 11, 3];
+    let (gpu_prefill, hc_state) = gpu
+        .forward_qwen4_with_mtp_state(&short_prompt, &mut kv, &mut seq, 0, &mut scratch)
+        .unwrap();
+    let (cpu_prefill, _) = cpu.forward_with_mtp(&short_prompt, None);
+    let dot: f32 = gpu_prefill
+        .iter()
+        .zip(cpu_prefill.iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    let n1: f32 = gpu_prefill.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let n2: f32 = cpu_prefill.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let cos = dot / (n1 * n2).max(1e-6);
+    assert!(cos > 0.96, "qwen4 shard uprog24 prefill cos={cos}");
+
+    let nt = argmax(&gpu_prefill) as u32;
+    let (gpu_mtp, _) = gpu
+        .forward_mtp_logits_gpu(nt, &hc_state, &mut kv, &mut seq, 0, &mut scratch)
+        .unwrap();
+    let (_, cpu_mtp) = cpu.forward_with_mtp(&short_prompt, Some(nt));
+    let cpu_mtp_v = cpu_mtp.unwrap();
+    let dot_m: f32 = gpu_mtp
+        .iter()
+        .zip(cpu_mtp_v.iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    let m1: f32 = gpu_mtp.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let m2: f32 = cpu_mtp_v.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let cos_m = dot_m / (m1 * m2).max(1e-6);
+    assert!(cos_m > 0.96, "qwen4 shard uprog24 mtp cos={cos_m}");
+
+    let _ = std::fs::remove_file(&shard_path);
+}

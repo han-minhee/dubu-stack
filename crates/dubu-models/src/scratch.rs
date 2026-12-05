@@ -50,6 +50,8 @@ pub struct ExecutionScratch {
     pub q4_moe_top_w: GpuBuffer,
     pub q4_moe_act_qs: GpuBuffer,
     pub q4_moe_act_sc: GpuBuffer,
+    pub q4_moe_act: GpuBuffer,
+    pub q4_moe_act_rot: GpuBuffer,
     pub q4_moe_expert_offsets: GpuBuffer,
     pub q4_moe_sorted_tok: GpuBuffer,
     pub q4_moe_sorted_w: GpuBuffer,
@@ -208,6 +210,8 @@ impl ExecutionScratch {
                     .max(4),
             )),
             q4_moe_act_sc: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff.div_ceil(32))),
+            q4_moe_act: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff)),
+            q4_moe_act_rot: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff)),
             q4_moe_expert_offsets: dev.empty_u32(q4_len(q4_n_exp + 1)),
             q4_moe_sorted_tok: dev.empty_u32(q4_len(max_batch * q4_k_used)),
             q4_moe_sorted_w: dev.empty_f32(q4_len(max_batch * q4_k_used)),
@@ -344,6 +348,8 @@ impl ExecutionScratch {
             + self.q4_moe_top_w.byte_len()
             + self.q4_moe_act_qs.byte_len()
             + self.q4_moe_act_sc.byte_len()
+            + self.q4_moe_act.byte_len()
+            + self.q4_moe_act_rot.byte_len()
             + self.q4_moe_expert_offsets.byte_len()
             + self.q4_moe_sorted_tok.byte_len()
             + self.q4_moe_sorted_w.byte_len()
