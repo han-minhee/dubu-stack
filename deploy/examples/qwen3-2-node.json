@@ -2,14 +2,14 @@
   "schema": 1,
   "nodes": 2,
   "status": "candidate",
-  "default_generation": "qwen3-0.6b",
+  "default_generation": "qwen3-600m",
   "reserve_gib": [
     12,
     12
   ],
   "models": [
     {
-      "id": "qwen3-0.6b",
+      "id": "qwen3-600m",
       "kind": "generation",
       "context": 2048,
       "slots": 1,

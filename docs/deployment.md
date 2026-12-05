@@ -20,7 +20,7 @@ Use the [one-node Qwen smoke catalog](../deploy/examples/qwen3-1-node.json) for 
 ./target/release/dubu-deploy compose --root deploy/compose --profile head up -d head
 ```
 
-Pass the API key as a bearer token to `GET /v1/models`, then try `POST /v1/chat/completions` with the model ID `qwen3-0.6b`. Use a trusted certificate and the name it covers.
+Pass the API key as a bearer token to `GET /v1/models`, then try `POST /v1/chat/completions` with the model ID `qwen3-600m`. Use a trusted certificate and the name it covers.
 
 ## Add ComfyUI
 
