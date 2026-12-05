@@ -298,9 +298,16 @@ class PublishTests(unittest.TestCase):
 
     def test_refuses_a_weight_changed_after_validation_before_creating_commit(self):
         raw = self.artifact.read_bytes()
-        self.api.create_repo.side_effect = lambda *args, **kwargs: self.artifact.write_bytes(
-            raw[:-1] + bytes([raw[-1] ^ 1])
-        )
+        original_stat = self.artifact.stat()
+
+        def change_weight(*args, **kwargs):
+            self.artifact.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+            os.utime(
+                self.artifact,
+                ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns + 2_000_000_000),
+            )
+
+        self.api.create_repo.side_effect = change_weight
         with self.assertRaisesRegex(ValueError, "file changed during catalog validation"):
             self.publish()
         self.api.create_commit.assert_not_called()
