@@ -1,2 +1,9 @@
-__pycache__/
-.venv/
+target/
+*.gguf
+*.dubu-cache
+*.dubu-shard
+*.dubu-logits
+*.dubu-acts
+*.safetensors
+.DS_Store
+Thumbs.db

@@ -1,0 +1,381 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use dubu_core::align_up;
+use memmap2::Mmap;
+
+use crate::types::{GgmlType, GgufError, GgufMetadata, GgufTensorInfo, GgufValue, Result};
+
+const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.pos + n > self.buf.len() {
+            return Err(GgufError::InvalidFormat(format!(
+                "unexpected EOF at offset {} (need {n} bytes, len {})",
+                self.pos,
+                self.buf.len()
+            )));
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_i8(&mut self) -> Result<i8> {
+        Ok(self.read_u8()? as i8)
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16(&mut self) -> Result<i16> {
+        let b = self.read_bytes(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64> {
+        let b = self.read_bytes(8)?;
+        Ok(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32> {
+        let b = self.read_bytes(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_f64(&mut self) -> Result<f64> {
+        let b = self.read_bytes(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_string(&mut self) -> Result<String> {
+        let len = self.read_u64()? as usize;
+        let bytes = self.read_bytes(len)?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn read_value(&mut self, ty: u32) -> Result<GgufValue> {
+        match ty {
+            0 => Ok(GgufValue::U8(self.read_u8()?)),
+            1 => Ok(GgufValue::I8(self.read_i8()?)),
+            2 => Ok(GgufValue::U16(self.read_u16()?)),
+            3 => Ok(GgufValue::I16(self.read_i16()?)),
+            4 => Ok(GgufValue::U32(self.read_u32()?)),
+            5 => Ok(GgufValue::I32(self.read_i32()?)),
+            6 => Ok(GgufValue::F32(self.read_f32()?)),
+            7 => Ok(GgufValue::Bool(self.read_u8()? != 0)),
+            8 => Ok(GgufValue::String(self.read_string()?)),
+            9 => {
+                let elem_ty = self.read_u32()?;
+                let count = self.read_u64()? as usize;
+                let mut arr = Vec::with_capacity(count.min(1_048_576));
+                for _ in 0..count {
+                    arr.push(self.read_value(elem_ty)?);
+                }
+                Ok(GgufValue::Array(arr))
+            }
+            10 => Ok(GgufValue::U64(self.read_u64()?)),
+            11 => Ok(GgufValue::I64(self.read_i64()?)),
+            12 => Ok(GgufValue::F64(self.read_f64()?)),
+            other => Err(GgufError::Unsupported(format!(
+                "gguf metadata value type {other}"
+            ))),
+        }
+    }
+}
+
+struct MappedShard {
+    mmap: Arc<Mmap>,
+    data_offset: usize,
+}
+
+/// Owned zero-copy view into a memory-mapped GGUF tensor payload (used for host-resident lazy PLE tables).
+#[derive(Clone)]
+pub struct MappedTensorView {
+    mmap: Arc<Mmap>,
+    start: usize,
+    byte_len: usize,
+    pub ggml_type: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl MappedTensorView {
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmap[self.start..self.start + self.byte_len]
+    }
+}
+
+/// Zero-copy memory-mapped GGUF reader supporting single and multi-shard GGUF files.
+pub struct GgufFile {
+    shards: Vec<MappedShard>,
+    pub metadata: GgufMetadata,
+    pub tensors: BTreeMap<String, GgufTensorInfo>,
+    pub path: PathBuf,
+}
+
+impl GgufFile {
+    /// Open a GGUF file (automatically discovering `-00002-of-0000N.gguf` shards if present).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let first_path = path.as_ref().to_path_buf();
+        let shard_paths = discover_shards(&first_path);
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut combined_kv = BTreeMap::new();
+        let mut tensors = BTreeMap::new();
+        let mut version = 3u32;
+        let mut alignment = 32usize;
+
+        for (shard_idx, shard_path) in shard_paths.iter().enumerate() {
+            let file = File::open(shard_path)?;
+            // Safety: model files are read-only while mapped for inference.
+            let mmap = Arc::new(unsafe { Mmap::map(&file)? });
+            #[cfg(unix)]
+            let _ = mmap.advise(memmap2::Advice::Sequential);
+            let (shard_meta, shard_tensors, data_offset) = parse_shard(&mmap, shard_idx)?;
+            if shard_idx == 0 {
+                version = shard_meta.version;
+                alignment = shard_meta.alignment;
+                combined_kv = shard_meta.kv;
+            }
+            for t in shard_tensors {
+                tensors.insert(t.name.clone(), t);
+            }
+            shards.push(MappedShard { mmap, data_offset });
+        }
+
+        Ok(Self {
+            shards,
+            metadata: GgufMetadata {
+                version,
+                alignment,
+                kv: combined_kv,
+            },
+            tensors,
+            path: first_path,
+        })
+    }
+
+    pub fn tensor_info(&self, name: &str) -> Result<&GgufTensorInfo> {
+        self.tensors
+            .get(name)
+            .ok_or_else(|| GgufError::Missing(format!("tensor {name}")))
+    }
+
+    /// Zero-copy slice into the memory-mapped GGUF tensor payload.
+    pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        let info = self.tensor_info(name)?;
+        let shard = self
+            .shards
+            .get(info.shard_index)
+            .ok_or_else(|| GgufError::InvalidFormat("bad shard index".into()))?;
+        let start = shard.data_offset + info.offset;
+        let end = start + info.byte_len;
+        if end > shard.mmap.len() {
+            return Err(GgufError::InvalidFormat(format!(
+                "tensor {name} [{start}..{end}] exceeds shard length {}",
+                shard.mmap.len()
+            )));
+        }
+        Ok(&shard.mmap[start..end])
+    }
+
+    /// Return an owned, zero-copy `MappedTensorView` for lazy host-resident row lookups (e.g., large PLE tables).
+    pub fn mapped_tensor_view(&self, name: &str) -> Result<MappedTensorView> {
+        let info = self.tensor_info(name)?;
+        let (rows, cols) = info.matrix_shape()?;
+        let shard = self
+            .shards
+            .get(info.shard_index)
+            .ok_or_else(|| GgufError::InvalidFormat("bad shard index".into()))?;
+        let start = shard.data_offset + info.offset;
+        let end = start + info.byte_len;
+        if end > shard.mmap.len() {
+            return Err(GgufError::InvalidFormat(format!(
+                "tensor {name} [{start}..{end}] exceeds shard length {}",
+                shard.mmap.len()
+            )));
+        }
+        Ok(MappedTensorView {
+            mmap: Arc::clone(&shard.mmap),
+            start,
+            byte_len: info.byte_len,
+            ggml_type: info.ggml_type,
+            rows,
+            cols,
+        })
+    }
+
+    /// Zero-copy 2D `[rows, cols]` slice inside a packed 3D tensor `[cols, rows, slices]`.
+    pub fn tensor_3d_slice_bytes(&self, name: &str, slice_idx: usize) -> Result<&[u8]> {
+        let info = self.tensor_info(name)?;
+        let (slices, _rows, _cols) = info.shape_3d()?;
+        if slice_idx >= slices {
+            return Err(GgufError::InvalidFormat(format!(
+                "tensor {name} slice {slice_idx} out of range (slices={slices})"
+            )));
+        }
+        let slice_bytes = info.slice_byte_size()?;
+        let raw = self.tensor_bytes(name)?;
+        let start = slice_idx * slice_bytes;
+        Ok(&raw[start..start + slice_bytes])
+    }
+
+    pub fn total_tensor_bytes(&self) -> usize {
+        self.tensors.values().map(|t| t.byte_len).sum()
+    }
+
+    /// Compute a lightweight fingerprint for `.dubu-cache` invalidation without hashing gigabytes.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&(self.shards.len() as u64).to_le_bytes());
+        for shard in &self.shards {
+            mix(&(shard.mmap.len() as u64).to_le_bytes());
+            let head = &shard.mmap[..shard.mmap.len().min(4096)];
+            mix(head);
+        }
+        h
+    }
+}
+
+fn discover_shards(first: &Path) -> Vec<PathBuf> {
+    let Some(name) = first.file_name().and_then(|s| s.to_str()) else {
+        return vec![first.to_path_buf()];
+    };
+    if let Some(pos) = name.find("-00001-of-")
+        && let Some(suffix) = name.get(pos + 10..)
+        && let Some(count_str) = suffix.strip_suffix(".gguf")
+        && let Ok(total) = count_str.parse::<usize>()
+        && total > 1
+    {
+        let prefix = &name[..pos];
+        let parent = first.parent().unwrap_or_else(|| Path::new("."));
+        let mut out = Vec::with_capacity(total);
+        for i in 1..=total {
+            let candidate = parent.join(format!("{prefix}-{i:05}-of-{total:05}.gguf"));
+            if candidate.exists() {
+                out.push(candidate);
+            } else {
+                return vec![first.to_path_buf()];
+            }
+        }
+        return out;
+    }
+    vec![first.to_path_buf()]
+}
+
+fn parse_shard(buf: &[u8], shard_idx: usize) -> Result<(GgufMetadata, Vec<GgufTensorInfo>, usize)> {
+    let mut c = Cursor::new(buf);
+    let magic = c.read_bytes(4)?;
+    if magic != GGUF_MAGIC {
+        return Err(GgufError::InvalidFormat("missing GGUF magic".into()));
+    }
+    let version = c.read_u32()?;
+    if version != 2 && version != 3 {
+        return Err(GgufError::Unsupported(format!("GGUF version {version}")));
+    }
+    let tensor_count = c.read_u64()? as usize;
+    let kv_count = c.read_u64()? as usize;
+
+    let mut kv = BTreeMap::new();
+    for _ in 0..kv_count {
+        let key = c.read_string()?;
+        let vtype = c.read_u32()?;
+        let val = c.read_value(vtype)?;
+        kv.insert(key, val);
+    }
+
+    let alignment = kv
+        .get("general.alignment")
+        .and_then(GgufValue::as_u32)
+        .unwrap_or(32) as usize;
+    if !alignment.is_power_of_two() || alignment == 0 {
+        return Err(GgufError::InvalidFormat(format!(
+            "non-power-of-two general.alignment {alignment}"
+        )));
+    }
+
+    let mut tensors = Vec::with_capacity(tensor_count);
+    for _ in 0..tensor_count {
+        let name = c.read_string()?;
+        let n_dims = c.read_u32()? as usize;
+        let mut dims = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            dims.push(c.read_u64()? as usize);
+        }
+        let ggml_type = GgmlType::from_u32(c.read_u32()?)?;
+        let offset = c.read_u64()? as usize;
+        let dtype = ggml_type.to_dtype()?;
+        let n_elems: usize = dims.iter().copied().product::<usize>().max(1);
+        let bs = dtype.block_size();
+        if !n_elems.is_multiple_of(bs) {
+            return Err(GgufError::InvalidFormat(format!(
+                "tensor {name} elements {n_elems} not divisible by block size {bs}"
+            )));
+        }
+        let byte_len = (n_elems / bs) * dtype.block_bytes();
+        tensors.push(GgufTensorInfo {
+            name,
+            dims,
+            ggml_type,
+            offset,
+            shard_index: shard_idx,
+            byte_len,
+        });
+    }
+
+    let data_offset = align_up(c.pos, alignment);
+    Ok((
+        GgufMetadata {
+            version,
+            alignment,
+            kv,
+        },
+        tensors,
+        data_offset,
+    ))
+}

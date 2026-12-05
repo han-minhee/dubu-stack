@@ -1,0 +1,17 @@
+[package]
+name = "dubu-dist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+usb4-rdma = ["dep:usb4-rdma-core"]
+
+[dependencies]
+half.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+usb4-rdma-core = { git = "https://github.com/han-minhee/usb4-rdma.git", rev = "73b143f25c5d0b038e94d1d30d9e874a37f4336e", optional = true }

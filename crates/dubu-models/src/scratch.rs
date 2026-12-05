@@ -1,0 +1,1187 @@
+use dubu_core::DType;
+use dubu_kernels::{GpuBuffer, UmaDevice, embedding, gemm, gemv, uma_quant_kernels};
+
+use crate::config::ModelConfig;
+
+/// Pre-allocated GPU activation scratch buffers: zero heap/VRAM allocations per generated token!
+pub struct ExecutionScratch {
+    pub max_batch: usize,
+    pub ksplit: u32,
+    pub x: GpuBuffer,
+    pub residual: GpuBuffer,
+    pub normed: GpuBuffer,
+    pub q: GpuBuffer,
+    pub k: GpuBuffer,
+    pub v: GpuBuffer,
+    pub attn_out: GpuBuffer,
+    pub attn_split_out: GpuBuffer,
+    pub gate: GpuBuffer,
+    pub up: GpuBuffer,
+    pub ffn_out: GpuBuffer,
+    pub logits: GpuBuffer,
+    pub argmax_out: GpuBuffer,
+    pub partial_scratch: GpuBuffer,
+    pub x_q8_qs: GpuBuffer,
+    pub x_q8_scales: GpuBuffer,
+    pub x_q8_qs_alt: GpuBuffer,
+    pub x_q8_scales_alt: GpuBuffer,
+    pub moe_router_logits: GpuBuffer,
+    pub moe_probs: GpuBuffer,
+    pub moe_accum: GpuBuffer,
+    // Qwen 4 persistent zero-alloc scratch
+    pub q4_xn: GpuBuffer,
+    pub q4_hc_lo_inj: GpuBuffer,
+    pub q4_hc_lo: GpuBuffer,
+    pub q4_hc_inj: GpuBuffer,
+    pub q4_hc_gate: GpuBuffer,
+    pub q4_cur: GpuBuffer,
+    pub q4_block_out: GpuBuffer,
+    pub q4_ba: GpuBuffer,
+    pub q4_dn_q: GpuBuffer,
+    pub q4_dn_k: GpuBuffer,
+    pub q4_dn_v: GpuBuffer,
+    pub q4_dn_beta: GpuBuffer,
+    pub q4_dn_g: GpuBuffer,
+    pub q4_dn_out: GpuBuffer,
+    pub q4_q_gate: GpuBuffer,
+    pub q4_idx_q: GpuBuffer,
+    pub q4_idx_k: GpuBuffer,
+    pub q4_moe_top_idx: GpuBuffer,
+    pub q4_moe_top_w: GpuBuffer,
+    pub q4_moe_act_qs: GpuBuffer,
+    pub q4_moe_act_sc: GpuBuffer,
+    pub q4_moe_expert_offsets: GpuBuffer,
+    pub q4_moe_sorted_tok: GpuBuffer,
+    pub q4_moe_sorted_w: GpuBuffer,
+    pub q4_moe_slot_to_sorted: GpuBuffer,
+    pub q4_moe_grouped_x_qs: GpuBuffer,
+    pub q4_moe_grouped_x_sc: GpuBuffer,
+    pub q4_moe_grouped_out: GpuBuffer,
+    pub q4_moe_sh_out: GpuBuffer,
+    pub q4_moe_sh_gate: GpuBuffer,
+    pub q4_ple_k: GpuBuffer,
+    pub q4_ple_q: GpuBuffer,
+    pub q4_ple_v: GpuBuffer,
+    pub q4_ple_conv: GpuBuffer,
+    // MiniMax M3.1-Flash zero-alloc scratch
+    pub mm_normed_fwht: GpuBuffer,
+    pub mm_q_rot: GpuBuffer,
+    pub mm_attn_out_rot: GpuBuffer,
+    pub mm_attn_partial_out: GpuBuffer,
+    pub mm_attn_partial_ml: GpuBuffer,
+    pub mm_iq: GpuBuffer,
+    pub mm_iq_rot: GpuBuffer,
+    pub mm_ik: GpuBuffer,
+    pub mm_msa_scores: GpuBuffer,
+    pub mm_msa_sel_blocks: GpuBuffer,
+    pub mm_moe_top_idx: GpuBuffer,
+    pub mm_moe_top_w: GpuBuffer,
+    pub mm_moe_act: GpuBuffer,
+    pub mm_moe_act_rot: GpuBuffer,
+    pub mm_shared_out: GpuBuffer,
+    pub mm_dense_act_rot: GpuBuffer,
+    pub mm_comm_buf: GpuBuffer,
+    pub mm_comm_bf16_tx: GpuBuffer,
+    pub mm_comm_bf16_tx_host: Vec<u8>,
+    pub mm_comm_bf16_rx_host: Vec<u8>,
+    pub mm_moe_slot_out: GpuBuffer,
+    pub mm_moe_tile_meta: GpuBuffer,
+    pub mm_moe_tile_count: GpuBuffer,
+    pub mm_comm_host: Vec<f32>,
+}
+
+impl ExecutionScratch {
+    pub fn new(dev: &UmaDevice, cfg: &ModelConfig, max_batch: usize) -> Self {
+        let max_batch = max_batch.max(1);
+        let ksplit = dev.profile.q4k_ksplit.max(1);
+        let f = &cfg.frontier;
+        let hc_mult = match cfg.arch {
+            crate::config::ModelArch::Qwen4 => f.qwen4.hc_mult.max(1),
+            crate::config::ModelArch::DeepSeekV41 => f.deepseek41.hc_mult.max(1),
+            _ => 1,
+        };
+        let stream_hidden = cfg.hidden_size * hc_mult;
+        let max_head_dim = cfg
+            .head_dim
+            .max(f.gemma4.head_dim_global)
+            .max(f.gemma4.head_dim_swa);
+        let max_q_dim = (cfg.n_heads * max_head_dim * 2)
+            .max(
+                f.qwen4.ssm_k_heads * f.qwen4.ssm_d_k * 2
+                    + f.qwen4.ssm_v_heads * f.qwen4.ssm_d_v * 2,
+            )
+            .max(f.deepseek41.q_lora_rank)
+            .max(f.deepseek41.o_groups * f.deepseek41.o_group_rank)
+            .max(cfg.q_dim());
+        let max_kv_dim = (cfg.n_kv_heads * max_head_dim)
+            .max(f.gemma4.n_kv_heads_global * max_head_dim)
+            .max(f.deepseek41.kv_lora_rank + f.deepseek41.csa2_indexer_dim)
+            .max(cfg.kv_dim());
+        let max_inter = cfg
+            .intermediate_size
+            .max(cfg.expert_intermediate_size)
+            .max(f.shared_intermediate_size)
+            .max(f.gemma4.ple_dim * cfg.n_layers)
+            .max(max_q_dim + 2 * max_kv_dim);
+        let max_batch_proj = max_inter.max(max_q_dim).max(stream_hidden);
+        let q8_words = (max_batch * max_batch_proj)
+            .div_ceil(4)
+            .next_multiple_of(4)
+            .max(4);
+        let q8_blocks = (max_batch * max_batch_proj).div_ceil(32).max(1);
+
+        let is_qwen4 = cfg.arch == crate::config::ModelArch::Qwen4;
+        let hc_lr = f.qwen4.hc_low_rank.max(256);
+        let q4_k_used = cfg.n_experts_used.max(1);
+        let q4_n_exp = cfg.n_experts.max(1);
+        let q4_d_ff = cfg.expert_intermediate_size.max(1);
+        let q4_s_dk = (f.qwen4.ssm_k_heads * f.qwen4.ssm_d_k).max(1);
+        let q4_s_dv = (f.qwen4.ssm_v_heads * f.qwen4.ssm_d_v).max(1);
+        let q4_s_nvh = f.qwen4.ssm_v_heads.max(1);
+        let q4_idx_h = f.qwen4.qsa_indexer_heads.max(1);
+        let q4_idx_d = f.qwen4.qsa_indexer_dim.max(1);
+        let q4_ple_v_dim = (f.qwen4.ple_n_heads * cfg.head_dim).max(stream_hidden);
+        let q4_len = |n: usize| if is_qwen4 { n.max(1) } else { 1 };
+        let q4_ple_len = |n: usize| {
+            if is_qwen4 && !f.qwen4.ple_layers.is_empty() {
+                n.max(1)
+            } else {
+                1
+            }
+        };
+        let is_mm = cfg.arch == crate::config::ModelArch::MiniMaxM3;
+        let mm_len = |n: usize| if is_mm { n.max(1) } else { 1 };
+        let mm_msa_k = f.minimax_m3.msa_top_k.max(1);
+        let mm_msa_bsize = f.minimax_m3.msa_block_size.max(1);
+        let mm_msa_init_blocks = cfg.max_context_len.div_ceil(mm_msa_bsize).clamp(1, 4096);
+        let mm_ik_h = f.minimax_m3.msa_indexer_heads.max(cfg.n_kv_heads).max(1);
+        let mm_ik_d = f.minimax_m3.msa_indexer_dim.max(1);
+        let mm_split_batch = max_batch.min(8);
+
+        Self {
+            max_batch,
+            ksplit,
+            x: dev.empty_f32(max_batch * stream_hidden),
+            residual: dev.empty_f32(max_batch * stream_hidden),
+            normed: dev.empty_f32(max_batch * stream_hidden),
+            q: dev.empty_f32(max_batch * max_q_dim),
+            k: dev.empty_f32(max_batch * max_kv_dim),
+            v: dev.empty_f32(max_batch * max_kv_dim),
+            attn_out: dev.empty_f32(max_batch * max_q_dim),
+            attn_split_out: dev.empty_f32((8 * cfg.n_heads.max(1) * (max_head_dim + 2)).max(1)),
+            gate: dev.empty_f32(max_batch * max_inter),
+            up: dev.empty_f32(max_batch * max_inter),
+            ffn_out: dev.empty_f32(max_batch * stream_hidden),
+            logits: dev.empty_f32(cfg.vocab_size),
+            argmax_out: dev.empty_u32(2),
+            partial_scratch: dev
+                .empty_f32((max_batch * max_batch_proj).max(cfg.vocab_size) * (ksplit as usize)),
+            x_q8_qs: dev.empty_u32(q8_words),
+            x_q8_scales: dev.empty_f32(q8_blocks),
+            x_q8_qs_alt: dev.empty_u32(q8_words),
+            x_q8_scales_alt: dev.empty_f32(q8_blocks),
+            moe_router_logits: dev.empty_f32(max_batch * cfg.n_experts.max(1)),
+            moe_probs: dev.empty_f32(max_batch * cfg.n_experts.max(1)),
+            moe_accum: dev.empty_f32(max_batch * cfg.hidden_size),
+            q4_xn: dev.empty_f32(q4_len(max_batch * stream_hidden)),
+            q4_hc_lo_inj: dev.empty_f32(q4_len(max_batch * (hc_lr + hc_mult).max(stream_hidden))),
+            q4_hc_lo: dev.empty_f32(q4_len(max_batch * hc_lr)),
+            q4_hc_inj: dev.empty_f32(q4_len(max_batch * hc_mult)),
+            q4_hc_gate: dev.empty_f32(q4_len(max_batch * stream_hidden)),
+            q4_cur: dev.empty_f32(q4_len(max_batch * cfg.hidden_size)),
+            q4_block_out: dev.empty_f32(q4_len(max_batch * cfg.hidden_size)),
+            q4_ba: dev.empty_f32(q4_len(max_batch * 2 * q4_s_nvh)),
+            q4_dn_q: dev.empty_f32(q4_len(max_batch * q4_s_dk)),
+            q4_dn_k: dev.empty_f32(q4_len(max_batch * q4_s_dk)),
+            q4_dn_v: dev.empty_f32(q4_len(max_batch * q4_s_dv)),
+            q4_dn_beta: dev.empty_f32(q4_len(max_batch * q4_s_nvh)),
+            q4_dn_g: dev.empty_f32(q4_len(max_batch * q4_s_nvh)),
+            q4_dn_out: dev.empty_f32(q4_len(max_batch * q4_s_dv)),
+            q4_q_gate: dev.empty_f32(q4_len(max_batch * cfg.n_heads.max(1) * max_head_dim)),
+            q4_idx_q: dev.empty_f32(q4_len(max_batch * q4_idx_h * q4_idx_d)),
+            q4_idx_k: dev.empty_f32(q4_len(max_batch * q4_idx_d)),
+            q4_moe_top_idx: dev.empty_u32(q4_len(max_batch * q4_k_used)),
+            q4_moe_top_w: dev.empty_f32(q4_len(max_batch * q4_k_used)),
+            q4_moe_act_qs: dev.empty_u32(q4_len(
+                (max_batch * q4_k_used * q4_d_ff.div_ceil(32) * 8)
+                    .next_multiple_of(4)
+                    .max(4),
+            )),
+            q4_moe_act_sc: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff.div_ceil(32))),
+            q4_moe_expert_offsets: dev.empty_u32(q4_len(q4_n_exp + 1)),
+            q4_moe_sorted_tok: dev.empty_u32(q4_len(max_batch * q4_k_used)),
+            q4_moe_sorted_w: dev.empty_f32(q4_len(max_batch * q4_k_used)),
+            q4_moe_slot_to_sorted: dev.empty_u32(q4_len(max_batch * q4_k_used)),
+            q4_moe_grouped_x_qs: dev.empty_u32(q4_len(
+                (max_batch * q4_k_used * cfg.hidden_size.div_ceil(32) * 8)
+                    .next_multiple_of(4)
+                    .max(4),
+            )),
+            q4_moe_grouped_x_sc: dev
+                .empty_f32(q4_len(max_batch * q4_k_used * cfg.hidden_size.div_ceil(32))),
+            q4_moe_grouped_out: dev.empty_f32(q4_len(max_batch * q4_k_used * cfg.hidden_size)),
+            q4_moe_sh_out: dev.empty_f32(q4_len(max_batch * cfg.hidden_size)),
+            q4_moe_sh_gate: dev.empty_f32(q4_len(max_batch)),
+            q4_ple_k: dev.empty_f32(q4_ple_len(max_batch * stream_hidden)),
+            q4_ple_q: dev.empty_f32(q4_ple_len(max_batch * stream_hidden)),
+            q4_ple_v: dev.empty_f32(q4_ple_len(max_batch * q4_ple_v_dim)),
+            q4_ple_conv: dev.empty_f32(q4_ple_len(max_batch * stream_hidden)),
+            mm_normed_fwht: dev.empty_f32(mm_len(max_batch * cfg.hidden_size)),
+            mm_q_rot: dev.empty_f32(mm_len(max_batch * max_q_dim)),
+            mm_attn_out_rot: dev.empty_f32(mm_len(max_batch * max_q_dim)),
+            mm_attn_partial_out: dev.empty_f32(mm_len(
+                mm_split_batch * cfg.n_heads.max(1) * 8 * max_head_dim,
+            )),
+            mm_attn_partial_ml: dev.empty_f32(mm_len(mm_split_batch * cfg.n_heads.max(1) * 8 * 2)),
+            mm_iq: dev.empty_f32(mm_len(max_batch * mm_ik_h * mm_ik_d)),
+            mm_iq_rot: dev.empty_f32(mm_len(max_batch * mm_ik_h * mm_ik_d)),
+            mm_ik: dev.empty_f32(mm_len(max_batch * mm_ik_d)),
+            mm_msa_scores: dev.empty_f32(mm_len(
+                max_batch * cfg.n_kv_heads.max(1) * mm_msa_init_blocks,
+            )),
+            mm_msa_sel_blocks: dev.empty_u32(mm_len(max_batch * cfg.n_kv_heads.max(1) * mm_msa_k)),
+            mm_moe_top_idx: dev.empty_u32(mm_len(max_batch * q4_k_used)),
+            mm_moe_top_w: dev.empty_f32(mm_len(max_batch * q4_k_used)),
+            mm_moe_act: dev.empty_f32(mm_len(max_batch * q4_k_used * q4_d_ff)),
+            mm_moe_act_rot: dev.empty_f32(mm_len(max_batch * q4_k_used * q4_d_ff)),
+            mm_shared_out: dev.empty_f32(mm_len(max_batch * cfg.hidden_size)),
+            mm_dense_act_rot: dev.empty_f32(mm_len(max_batch * max_inter)),
+            mm_comm_buf: dev.empty_f32(mm_len(cfg.hidden_size)),
+            mm_comm_bf16_tx: dev.empty_u32(mm_len(cfg.hidden_size.div_ceil(2))),
+            mm_comm_bf16_tx_host: if is_mm {
+                Vec::with_capacity(max_batch * cfg.hidden_size * 2)
+            } else {
+                Vec::new()
+            },
+            mm_comm_bf16_rx_host: if is_mm {
+                Vec::with_capacity(max_batch * cfg.hidden_size * 2)
+            } else {
+                Vec::new()
+            },
+            mm_moe_slot_out: dev.empty_f32(1),
+            mm_moe_tile_meta: dev.empty_u32(mm_len(256 * 34)),
+            mm_moe_tile_count: dev.empty_u32(mm_len(1)),
+            mm_comm_host: if is_mm {
+                Vec::with_capacity(max_batch * cfg.hidden_size)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    pub fn ensure_mm_moe_slot_out(&mut self, dev: &UmaDevice, needed: usize) {
+        if self.mm_moe_slot_out.len < needed {
+            self.mm_moe_slot_out = dev.empty_f32(needed);
+        }
+    }
+
+    pub fn ensure_mm_msa_scores(&mut self, dev: &UmaDevice, needed: usize) {
+        if self.mm_msa_scores.len < needed {
+            self.mm_msa_scores = dev.empty_f32(needed.next_power_of_two().max(needed));
+        }
+    }
+
+    pub fn ensure_mm_comm_buf(&mut self, dev: &UmaDevice, len: usize) {
+        let exact = len.max(1);
+        if self.mm_comm_buf.len != exact {
+            self.mm_comm_buf = dev.empty_f32(exact);
+        }
+        let pairs = exact.div_ceil(2).max(1);
+        if self.mm_comm_bf16_tx.len != pairs {
+            self.mm_comm_bf16_tx = dev.empty_u32(pairs);
+        }
+    }
+
+    pub fn ensure_mm_attn_partial(&mut self, dev: &UmaDevice, out_len: usize, ml_len: usize) {
+        if self.mm_attn_partial_out.len < out_len {
+            self.mm_attn_partial_out = dev.empty_f32(out_len.next_power_of_two().max(out_len));
+        }
+        if self.mm_attn_partial_ml.len < ml_len {
+            self.mm_attn_partial_ml = dev.empty_f32(ml_len.next_power_of_two().max(ml_len));
+        }
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        (self.x.byte_len()
+            + self.residual.byte_len()
+            + self.normed.byte_len()
+            + self.q.byte_len()
+            + self.k.byte_len()
+            + self.v.byte_len()
+            + self.attn_out.byte_len()
+            + self.attn_split_out.byte_len()
+            + self.gate.byte_len()
+            + self.up.byte_len()
+            + self.ffn_out.byte_len()
+            + self.logits.byte_len()
+            + self.argmax_out.byte_len()
+            + self.partial_scratch.byte_len()
+            + self.x_q8_qs.byte_len()
+            + self.x_q8_scales.byte_len()
+            + self.x_q8_qs_alt.byte_len()
+            + self.x_q8_scales_alt.byte_len()
+            + self.moe_router_logits.byte_len()
+            + self.moe_probs.byte_len()
+            + self.moe_accum.byte_len()
+            + self.q4_xn.byte_len()
+            + self.q4_hc_lo_inj.byte_len()
+            + self.q4_hc_lo.byte_len()
+            + self.q4_hc_inj.byte_len()
+            + self.q4_hc_gate.byte_len()
+            + self.q4_cur.byte_len()
+            + self.q4_block_out.byte_len()
+            + self.q4_ba.byte_len()
+            + self.q4_dn_q.byte_len()
+            + self.q4_dn_k.byte_len()
+            + self.q4_dn_v.byte_len()
+            + self.q4_dn_beta.byte_len()
+            + self.q4_dn_g.byte_len()
+            + self.q4_dn_out.byte_len()
+            + self.q4_q_gate.byte_len()
+            + self.q4_idx_q.byte_len()
+            + self.q4_idx_k.byte_len()
+            + self.q4_moe_top_idx.byte_len()
+            + self.q4_moe_top_w.byte_len()
+            + self.q4_moe_act_qs.byte_len()
+            + self.q4_moe_act_sc.byte_len()
+            + self.q4_moe_expert_offsets.byte_len()
+            + self.q4_moe_sorted_tok.byte_len()
+            + self.q4_moe_sorted_w.byte_len()
+            + self.q4_moe_slot_to_sorted.byte_len()
+            + self.q4_moe_grouped_x_qs.byte_len()
+            + self.q4_moe_grouped_x_sc.byte_len()
+            + self.q4_moe_grouped_out.byte_len()
+            + self.q4_moe_sh_out.byte_len()
+            + self.q4_moe_sh_gate.byte_len()
+            + self.q4_ple_k.byte_len()
+            + self.q4_ple_q.byte_len()
+            + self.q4_ple_v.byte_len()
+            + self.q4_ple_conv.byte_len()
+            + self.mm_normed_fwht.byte_len()
+            + self.mm_q_rot.byte_len()
+            + self.mm_attn_out_rot.byte_len()
+            + self.mm_attn_partial_out.byte_len()
+            + self.mm_attn_partial_ml.byte_len()
+            + self.mm_iq.byte_len()
+            + self.mm_iq_rot.byte_len()
+            + self.mm_ik.byte_len()
+            + self.mm_msa_scores.byte_len()
+            + self.mm_msa_sel_blocks.byte_len()
+            + self.mm_moe_top_idx.byte_len()
+            + self.mm_moe_top_w.byte_len()
+            + self.mm_moe_act.byte_len()
+            + self.mm_moe_act_rot.byte_len()
+            + self.mm_shared_out.byte_len()
+            + self.mm_dense_act_rot.byte_len()
+            + self.mm_comm_buf.byte_len()
+            + self.mm_comm_bf16_tx.byte_len()
+            + self.mm_moe_slot_out.byte_len()
+            + self.mm_moe_tile_meta.byte_len()
+            + self.mm_moe_tile_count.byte_len()) as u64
+    }
+}
+
+/// Device-resident weight matrix supporting zero-copy F32/F16/BF16, Direct GGUF Q4_K,
+/// UMA SoA Q4_K/Q4_0/Q8_0, and UMA frontier quants (UQ4_BF, U_PROG24, U3_TMAC, U3_TMAC_64, U2_TMAC).
+pub enum WeightMatrix {
+    F32 {
+        buf: GpuBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    F16Packed {
+        buf: GpuBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    Bf16Packed {
+        buf: GpuBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    Q4_0SoA {
+        qs: GpuBuffer,
+        scales: GpuBuffer,
+        rows: usize,
+        cols: usize,
+        scales_per_row_u32: usize,
+    },
+    Q8_0SoA {
+        qs: GpuBuffer,
+        scales: GpuBuffer,
+        rows: usize,
+        cols: usize,
+        qs_row_stride_u32: usize,
+        scales_per_row_u32: usize,
+    },
+    Q4KSoA {
+        qs: GpuBuffer,
+        scales_mins: GpuBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    Q4KDirect {
+        raw_u32: GpuBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    Uq4Bf {
+        qs: GpuBuffer,
+        scales_mins: GpuBuffer,
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+    UProg24 {
+        plane_hi: GpuBuffer,
+        plane_lo: GpuBuffer,
+        scales: GpuBuffer,
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+    U3Tmac {
+        bitplanes: GpuBuffer,
+        scales: GpuBuffer,
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+    U3Tmac64 {
+        bitplanes: GpuBuffer,
+        scales: GpuBuffer,
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+    U2Tmac {
+        bitplanes: GpuBuffer,
+        scales: GpuBuffer,
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+}
+
+pub fn use_dp4a_gemv(dev: &UmaDevice) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("UMA_GEMV_DP4A")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("0") | Some("false") | Some("no") => Some(false),
+            Some("1") | Some("true") | Some("yes") => Some(true),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(dev.supports_native_dp4a) && dev.supports_f16
+}
+
+/// Returns whether unfused `batch == 1` `Q8_0` projections (`wo`, `ffn_down`) should run
+/// explicit `quantize_f32_to_q8_1` + `dp4a` GEMV (`UMA_GEMV_DP4A_UNFUSED=0` uses `f16s` directly).
+pub fn use_dp4a_unfused_gemv(dev: &UmaDevice) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("UMA_GEMV_DP4A_UNFUSED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("0") | Some("false") | Some("no") => Some(false),
+            Some("1") | Some("true") | Some("yes") => Some(true),
+            _ => None,
+        }
+    });
+    use_dp4a_gemv(dev) && ov.unwrap_or(true)
+}
+
+impl WeightMatrix {
+    pub fn rows(&self) -> usize {
+        match *self {
+            Self::F32 { rows, .. }
+            | Self::F16Packed { rows, .. }
+            | Self::Bf16Packed { rows, .. }
+            | Self::Q4_0SoA { rows, .. }
+            | Self::Q8_0SoA { rows, .. }
+            | Self::Q4KSoA { rows, .. }
+            | Self::Q4KDirect { rows, .. }
+            | Self::Uq4Bf { rows, .. }
+            | Self::UProg24 { rows, .. }
+            | Self::U3Tmac { rows, .. }
+            | Self::U3Tmac64 { rows, .. }
+            | Self::U2Tmac { rows, .. } => rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match *self {
+            Self::F32 { cols, .. }
+            | Self::F16Packed { cols, .. }
+            | Self::Bf16Packed { cols, .. }
+            | Self::Q4_0SoA { cols, .. }
+            | Self::Q8_0SoA { cols, .. }
+            | Self::Q4KSoA { cols, .. }
+            | Self::Q4KDirect { cols, .. }
+            | Self::Uq4Bf { cols, .. }
+            | Self::UProg24 { cols, .. }
+            | Self::U3Tmac { cols, .. }
+            | Self::U3Tmac64 { cols, .. }
+            | Self::U2Tmac { cols, .. } => cols,
+        }
+    }
+
+    pub fn dtype(&self) -> DType {
+        match self {
+            Self::F32 { .. } => DType::F32,
+            Self::F16Packed { .. } => DType::F16,
+            Self::Bf16Packed { .. } => DType::BF16,
+            Self::Q4_0SoA { .. } => DType::Q4_0,
+            Self::Q8_0SoA { .. } => DType::Q8_0,
+            Self::Q4KSoA { .. } | Self::Q4KDirect { .. } => DType::Q4_K,
+            Self::Uq4Bf { .. } => DType::UQ4_BF,
+            Self::UProg24 { .. } => DType::U_PROG24,
+            Self::U3Tmac { .. } => DType::U3_TMAC,
+            Self::U3Tmac64 { .. } => DType::U3_TMAC_64,
+            Self::U2Tmac { .. } => DType::U2_TMAC,
+        }
+    }
+
+    pub fn expects_fwht_input(&self) -> bool {
+        matches!(
+            self,
+            Self::UProg24 { .. }
+                | Self::U3Tmac { .. }
+                | Self::U3Tmac64 { .. }
+                | Self::U2Tmac { .. }
+        )
+    }
+
+    pub fn gpu_bytes(&self) -> u64 {
+        match self {
+            Self::F32 { buf, .. }
+            | Self::F16Packed { buf, .. }
+            | Self::Bf16Packed { buf, .. }
+            | Self::Q4KDirect { raw_u32: buf, .. } => buf.byte_len() as u64,
+            Self::Q4_0SoA { qs, scales, .. }
+            | Self::Q8_0SoA { qs, scales, .. }
+            | Self::U3Tmac {
+                bitplanes: qs,
+                scales,
+                ..
+            }
+            | Self::U3Tmac64 {
+                bitplanes: qs,
+                scales,
+                ..
+            }
+            | Self::U2Tmac {
+                bitplanes: qs,
+                scales,
+                ..
+            } => (qs.byte_len() + scales.byte_len()) as u64,
+            Self::Q4KSoA {
+                qs, scales_mins, ..
+            }
+            | Self::Uq4Bf {
+                qs, scales_mins, ..
+            } => (qs.byte_len() + scales_mins.byte_len()) as u64,
+            Self::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                ..
+            } => (plane_hi.byte_len() + plane_lo.byte_len() + scales.byte_len()) as u64,
+        }
+    }
+
+    /// Return whether this matrix is eligible for `b=1` `Q8_0 x Q8_1` dp4a GEMV (`rows >= 64`).
+    pub fn can_gemv_q8_0_b1(&self) -> bool {
+        matches!(
+            self,
+            Self::Q8_0SoA {
+                qs,
+                rows,
+                cols,
+                qs_row_stride_u32,
+                ..
+            } if *rows >= 64
+                && cols.is_multiple_of(32)
+                && qs.len.is_multiple_of(4)
+                && qs_row_stride_u32.is_multiple_of(4)
+        )
+    }
+
+    /// Execute `batch == 1` `Q8_0 x Q8_1` dp4a GEMV consuming pre-quantized `(x_q8_qs, x_q8_scales)`.
+    pub fn linear_prequantized_q8_1(
+        &self,
+        dev: &UmaDevice,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        out: &GpuBuffer,
+    ) -> bool {
+        if let Self::Q8_0SoA {
+            qs,
+            scales,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        } = self
+            && dev.supports_f16
+            && *rows >= 64
+            && cols.is_multiple_of(32)
+            && qs.len.is_multiple_of(4)
+            && qs_row_stride_u32.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q8_0_q8_1_b1(
+                dev,
+                qs,
+                scales,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                *rows,
+                *cols,
+                *qs_row_stride_u32,
+                *scales_per_row_u32,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Dispatch linear projection using `Q8_1` activation quantization for `Q8_0` weights
+    /// on `batch == 1` (`dp4a` GEMV) and `batch > gemv_max` (WMMA / Split-K `dp4a` GEMM).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_with_q8_1(
+        &self,
+        dev: &UmaDevice,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        batch: usize,
+    ) {
+        let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
+        if let Self::Q8_0SoA {
+            qs,
+            scales,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        } = self
+        {
+            if batch == 1
+                && use_dp4a_unfused_gemv(dev)
+                && *rows >= 64
+                && cols.is_multiple_of(32)
+                && x.len.is_multiple_of(4)
+                && qs.len.is_multiple_of(4)
+                && qs_row_stride_u32.is_multiple_of(4)
+            {
+                gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, 1, *cols);
+                gemv::gemv_q8_0_q8_1_b1(
+                    dev,
+                    qs,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    *rows,
+                    *cols,
+                    *qs_row_stride_u32,
+                    *scales_per_row_u32,
+                );
+                return;
+            }
+            if batch > gemv_max {
+                gemm::gemm_q8_0_soa_with_scratch(
+                    dev,
+                    qs,
+                    scales,
+                    x,
+                    out,
+                    Some(partial_scratch),
+                    Some(x_q8_qs),
+                    Some(x_q8_scales),
+                    batch,
+                    *rows,
+                    *cols,
+                    *qs_row_stride_u32,
+                    *scales_per_row_u32,
+                );
+                return;
+            }
+        }
+        self.linear(dev, x, out, partial_scratch, batch);
+    }
+
+    /// Dispatch linear projection like [`Self::linear_with_q8_1`], reusing pre-quantized `(x_q8_qs, x_q8_scales)`
+    /// for `batch > dense_gemv_max_batch` (avoiding duplicate `Q8_1` quantization across paired projections).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_with_q8_1_reuse_x(
+        &self,
+        dev: &UmaDevice,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        batch: usize,
+    ) {
+        let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
+        if batch > gemv_max
+            && let Self::Q8_0SoA {
+                qs,
+                scales,
+                rows,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            } = self
+        {
+            gemm::gemm_q8_0_soa_with_prequantized_scratch(
+                dev,
+                qs,
+                scales,
+                x,
+                out,
+                Some(partial_scratch),
+                Some(x_q8_qs),
+                Some(x_q8_scales),
+                batch,
+                *rows,
+                *cols,
+                *qs_row_stride_u32,
+                *scales_per_row_u32,
+            );
+            return;
+        }
+        self.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
+    }
+
+    /// Dispatch linear projection on an ALREADY block-32 FWHT-rotated activation `x_rot`.
+    /// For non-FWHT weight formats, callers must pass unrotated input via [`Self::linear`].
+    pub fn linear_pre_fwht(
+        &self,
+        dev: &UmaDevice,
+        x_rot: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        batch: usize,
+    ) {
+        match self {
+            Self::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                rows,
+                cols,
+                ..
+            } => {
+                if batch == 1 {
+                    uma_quant_kernels::gemv_uprog24_full(
+                        dev, plane_hi, plane_lo, scales, x_rot, out, *rows, *cols,
+                    );
+                } else {
+                    uma_quant_kernels::gemm_uprog24_full(
+                        dev, plane_hi, plane_lo, scales, x_rot, out, batch, *rows, *cols,
+                    );
+                }
+            }
+            Self::U3Tmac64 {
+                bitplanes,
+                scales,
+                rows,
+                cols,
+                ..
+            } => {
+                if batch == 1 {
+                    uma_quant_kernels::gemv_u3_tmac_64_rowquad(
+                        dev, bitplanes, scales, x_rot, out, *rows, *cols,
+                    );
+                } else {
+                    uma_quant_kernels::gemm_u3_tmac_64(
+                        dev, bitplanes, scales, x_rot, out, batch, *rows, *cols,
+                    );
+                }
+            }
+            Self::U2Tmac {
+                bitplanes,
+                scales,
+                rows,
+                cols,
+                ..
+            } => {
+                if batch == 1 {
+                    uma_quant_kernels::gemv_u2_tmac_rowquad(
+                        dev, bitplanes, scales, x_rot, out, *rows, *cols,
+                    );
+                } else {
+                    uma_quant_kernels::gemm_u2_tmac(
+                        dev, bitplanes, scales, x_rot, out, batch, *rows, *cols,
+                    );
+                }
+            }
+            Self::U3Tmac {
+                bitplanes,
+                scales,
+                rows,
+                cols,
+                ..
+            } => {
+                if batch == 1 {
+                    uma_quant_kernels::gemv_u3_tmac_rowquad(
+                        dev, bitplanes, scales, x_rot, out, *rows, *cols,
+                    );
+                } else {
+                    let row_in = dev.empty_f32(*cols);
+                    let row_out = dev.empty_f32(*rows);
+                    // Fallback: copy per token through `gemv_u3_tmac_rowquad` if `U3_TMAC` is ever batched.
+                    for t in 0..batch {
+                        crate::arch::copy_slice(dev, x_rot, &row_in, t * *cols, 0, *cols);
+                        uma_quant_kernels::gemv_u3_tmac_rowquad(
+                            dev, bitplanes, scales, &row_in, &row_out, *rows, *cols,
+                        );
+                        crate::arch::copy_slice(dev, &row_out, out, 0, t * *rows, *rows);
+                    }
+                }
+            }
+            _ => self.linear(dev, x_rot, out, partial_scratch, batch),
+        }
+    }
+
+    /// Dispatch linear projection `out = x * W^T` selecting GEMV (`<= dense_gemv_max_batch`)
+    /// or tiled shared-memory GEMM (`> dense_gemv_max_batch`).
+    pub fn linear(
+        &self,
+        dev: &UmaDevice,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        batch: usize,
+    ) {
+        if self.expects_fwht_input() {
+            let needed = batch * self.cols();
+            if partial_scratch.len >= needed {
+                uma_quant_kernels::fwht_rows_block32(dev, x, partial_scratch, needed);
+                self.linear_pre_fwht(dev, partial_scratch, out, partial_scratch, batch);
+            } else {
+                let tmp_rot = dev.empty_f32(needed);
+                uma_quant_kernels::fwht_rows_block32(dev, x, &tmp_rot, needed);
+                self.linear_pre_fwht(dev, &tmp_rot, out, partial_scratch, batch);
+            }
+            return;
+        }
+        let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
+        if batch <= gemv_max {
+            match self {
+                Self::F32 { buf, rows, cols } => {
+                    gemv::gemv_f32(dev, buf, x, out, *rows, *cols, batch);
+                }
+                Self::F16Packed { buf, rows, cols } => {
+                    gemv::gemv_f16_packed(dev, buf, x, out, *rows, *cols, batch);
+                }
+                Self::Bf16Packed { buf, rows, cols } => {
+                    uma_quant_kernels::gemm_bf16(dev, buf, x, out, batch, *rows, *cols);
+                }
+                Self::Uq4Bf {
+                    qs,
+                    scales_mins,
+                    rows,
+                    cols,
+                    ..
+                } => {
+                    if batch == 1 {
+                        uma_quant_kernels::gemv_uq4_bf_rowquad(
+                            dev,
+                            qs,
+                            scales_mins,
+                            x,
+                            out,
+                            *rows,
+                            *cols,
+                        );
+                    } else {
+                        uma_quant_kernels::gemm_uq4_bf(
+                            dev,
+                            qs,
+                            scales_mins,
+                            x,
+                            out,
+                            batch,
+                            *rows,
+                            *cols,
+                        );
+                    }
+                }
+                Self::Q4_0SoA {
+                    qs,
+                    scales,
+                    rows,
+                    cols,
+                    scales_per_row_u32,
+                } => {
+                    gemv::gemv_q4_0_soa(
+                        dev,
+                        qs,
+                        scales,
+                        x,
+                        out,
+                        *rows,
+                        *cols,
+                        *scales_per_row_u32,
+                        batch,
+                    );
+                }
+                Self::Q8_0SoA {
+                    qs,
+                    scales,
+                    rows,
+                    cols,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                } => {
+                    gemv::gemv_q8_0_soa_strided(
+                        dev,
+                        qs,
+                        scales,
+                        x,
+                        out,
+                        *rows,
+                        *cols,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                        batch,
+                    );
+                }
+                Self::Q4KSoA {
+                    qs,
+                    scales_mins,
+                    rows,
+                    cols,
+                } => {
+                    // Use K-splitting only for decode/tiny-batch wide matrices exceeding LLC.
+                    let use_ksplit = if *cols >= 2048
+                        && (*rows * *cols) > (dev.profile.last_level_cache_bytes / 2)
+                    {
+                        dev.profile.q4k_ksplit
+                    } else {
+                        1
+                    };
+                    gemv::gemv_q4k_soa(
+                        dev,
+                        qs,
+                        scales_mins,
+                        x,
+                        out,
+                        Some(partial_scratch),
+                        *rows,
+                        *cols,
+                        batch,
+                        use_ksplit,
+                    );
+                }
+                Self::Q4KDirect {
+                    raw_u32,
+                    rows,
+                    cols,
+                } => {
+                    gemv::gemv_q4k_direct(dev, raw_u32, x, out, *rows, *cols, batch);
+                }
+                Self::UProg24 { .. }
+                | Self::U3Tmac { .. }
+                | Self::U3Tmac64 { .. }
+                | Self::U2Tmac { .. } => unreachable!(),
+            }
+        } else {
+            match self {
+                Self::F32 { buf, rows, cols } => {
+                    gemm::gemm_f32(dev, buf, x, out, batch, *rows, *cols);
+                }
+                Self::F16Packed { buf, rows, cols } => {
+                    gemm::gemm_f16_packed(dev, buf, x, out, batch, *rows, *cols);
+                }
+                Self::Bf16Packed { buf, rows, cols } => {
+                    uma_quant_kernels::gemm_bf16(dev, buf, x, out, batch, *rows, *cols);
+                }
+                Self::Uq4Bf {
+                    qs,
+                    scales_mins,
+                    rows,
+                    cols,
+                    ..
+                } => {
+                    uma_quant_kernels::gemm_uq4_bf(
+                        dev,
+                        qs,
+                        scales_mins,
+                        x,
+                        out,
+                        batch,
+                        *rows,
+                        *cols,
+                    );
+                }
+                Self::Q4_0SoA {
+                    qs,
+                    scales,
+                    rows,
+                    cols,
+                    scales_per_row_u32,
+                } => {
+                    gemm::gemm_q4_0_soa(
+                        dev,
+                        qs,
+                        scales,
+                        x,
+                        out,
+                        batch,
+                        *rows,
+                        *cols,
+                        *scales_per_row_u32,
+                    );
+                }
+                Self::Q8_0SoA {
+                    qs,
+                    scales,
+                    rows,
+                    cols,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                } => {
+                    gemm::gemm_q8_0_soa_strided(
+                        dev,
+                        qs,
+                        scales,
+                        x,
+                        out,
+                        batch,
+                        *rows,
+                        *cols,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                    );
+                }
+                Self::Q4KSoA {
+                    qs,
+                    scales_mins,
+                    rows,
+                    cols,
+                } => {
+                    gemm::gemm_q4k_soa(dev, qs, scales_mins, x, out, batch, *rows, *cols);
+                }
+                Self::Q4KDirect {
+                    raw_u32,
+                    rows,
+                    cols,
+                } => {
+                    gemv::gemv_q4k_direct(dev, raw_u32, x, out, *rows, *cols, batch.min(8));
+                }
+                Self::UProg24 { .. }
+                | Self::U3Tmac { .. }
+                | Self::U3Tmac64 { .. }
+                | Self::U2Tmac { .. } => unreachable!(),
+            }
+        }
+    }
+
+    /// Gather token embeddings for `token_ids` into `out` (`[batch, cols]`), supporting vocab sharding.
+    pub fn embed_gather_sharded(
+        &self,
+        dev: &UmaDevice,
+        token_ids: &GpuBuffer,
+        out: &GpuBuffer,
+        batch: usize,
+        vocab_offset: usize,
+        local_vocab: usize,
+    ) {
+        match self {
+            Self::Bf16Packed { buf, cols, .. } => {
+                embedding::embedding_bf16_sharded(
+                    dev,
+                    buf,
+                    token_ids,
+                    out,
+                    batch,
+                    *cols,
+                    vocab_offset,
+                    local_vocab,
+                );
+            }
+            _ => {
+                assert_eq!(
+                    vocab_offset,
+                    0,
+                    "vocab-sharded embedding currently requires BF16Packed (got {:?})",
+                    self.dtype()
+                );
+                let _ = local_vocab;
+                self.embed_gather(dev, token_ids, out, batch);
+            }
+        }
+    }
+
+    /// Gather token embeddings for `token_ids` into `out` (`[batch, cols]`).
+    pub fn embed_gather(
+        &self,
+        dev: &UmaDevice,
+        token_ids: &GpuBuffer,
+        out: &GpuBuffer,
+        batch: usize,
+    ) {
+        match self {
+            Self::F32 { buf, cols, .. } => {
+                embedding::embedding_f32(dev, buf, token_ids, out, batch, *cols);
+            }
+            Self::F16Packed { buf, cols, .. } => {
+                embedding::embedding_f16_packed(dev, buf, token_ids, out, batch, *cols);
+            }
+            Self::Bf16Packed { buf, rows, cols } => {
+                embedding::embedding_bf16_sharded(dev, buf, token_ids, out, batch, *cols, 0, *rows);
+            }
+            Self::Q8_0SoA {
+                qs,
+                scales,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+                ..
+            } => {
+                embedding::embedding_q8_0_soa_strided(
+                    dev,
+                    qs,
+                    scales,
+                    token_ids,
+                    out,
+                    batch,
+                    *cols,
+                    *qs_row_stride_u32,
+                    *scales_per_row_u32,
+                );
+            }
+            Self::Q4KSoA {
+                qs,
+                scales_mins,
+                cols,
+                ..
+            } => {
+                embedding::embedding_q4k_soa(dev, qs, scales_mins, token_ids, out, batch, *cols);
+            }
+            Self::Q4_0SoA { .. }
+            | Self::Q4KDirect { .. }
+            | Self::Uq4Bf { .. }
+            | Self::UProg24 { .. }
+            | Self::U3Tmac { .. }
+            | Self::U3Tmac64 { .. }
+            | Self::U2Tmac { .. } => {
+                panic!("unsupported embedding dtype {:?}", self.dtype());
+            }
+        }
+    }
+}

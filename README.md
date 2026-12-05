@@ -1,13 +1,16 @@
 # Dubu
 
-AI inference for unified-memory devices. The stack includes a CubeCL inference engine, a ROCm LLM appliance, and an image and video gateway.
+<img src="docs/assets/dubu-icon.svg" alt="Dubu" width="84" height="84">
+
+Pure-Rust AI inference, media gateway, and appliance stack for Unified Memory Architecture (UMA) devices (validated on AMD Strix Halo `gfx1151`, Apple Silicon, and Snapdragon X).
 
 | Component | Entry point |
 | --- | --- |
-| Engine | `dubu` Rust CLI and engine |
-| [LLM](llm/README.md) | `dubu-llm` tools and `dubu-deploy` |
-| [Image](image/README.md) | `dubu-image` gateway and media tools |
+| Engine & CLI | [`dubu`](crates/dubu-cli/src/main.rs) (`info`, `run`, `bench`, `repack`, `quantize`, `eval`, `serve`, `media`, `ops`) |
+| Appliance | [`dubu-appliance`](crates/dubu-appliance/src/bin/dubu-appliance.rs) & `dubu-deploy` (Pingap TLS + Axum gateway, LLM + ComfyUI media, UMA admission) |
+| Media Gateway | [`dubu-media`](crates/dubu-media/src/lib.rs) (ComfyUI workflow dispatch, atomic job queue, VCN VA-API video muxing, model lock verification) |
+| Operations | [`dubu-ops`](crates/dubu-ops/src/lib.rs) (Catalog & release verification, Heretic study prep) |
 
-Read the [architecture](docs/architecture.md) for code ownership and the [release procedure](llm/docs/release.md) for the shared signed tag.
+Read [Architecture](docs/architecture.md), [Deployment](docs/deployment.md), [Release](docs/release.md), and [Heretic Calibration](docs/heretic.md).
 
-Run `python scripts/check.py` to verify the checkout. Pass a component such as `llm` or `image` to run its isolated checks. Use `--native` on an approved Linux development host to add the locked Rust appliance checks.
+Run `bash scripts/check.sh` on Linux/macOS or `cargo test --locked` across the workspace crates to verify a checkout.

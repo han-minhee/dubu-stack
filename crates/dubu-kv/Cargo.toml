@@ -1,0 +1,13 @@
+[package]
+name = "dubu-kv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cubecl.workspace = true
+half.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+dubu-core.workspace = true
+dubu-kernels.workspace = true

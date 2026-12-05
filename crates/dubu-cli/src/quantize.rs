@@ -1,0 +1,1240 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use dubu_core::{
+    DType, DubuShardWriter, ImatrixTable, KVALUES_FP4, dequantize_row, f32_to_f16_bits,
+    quantize_u2_tmac_with_imatrix, quantize_u3_tmac_64_with_imatrix, quantize_u3_tmac_with_imatrix,
+    quantize_uprog24, quantize_uq4_bf, ue4m3_to_f32,
+};
+use dubu_gguf::{GgmlType, GgufFile, ImatrixFile};
+use dubu_models::ModelConfig;
+use dubu_tokenizer::Tokenizer;
+use half::{bf16, f16};
+use rayon::prelude::*;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantRecipe {
+    M31MaxCtx,
+    M31U364,
+    M31U2,
+}
+
+impl QuantRecipe {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" | "m31-maxctx" | "maxctx" => Ok(Self::M31MaxCtx),
+            "m31-u3-64" | "u3-64" => Ok(Self::M31U364),
+            "m31-u2" | "u2" => Ok(Self::M31U2),
+            other => {
+                bail!("unknown recipe '{other}' (expected auto, m31-maxctx, m31-u3-64, m31-u2)")
+            }
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::M31MaxCtx => "m31-maxctx",
+            Self::M31U364 => "m31-u3-64",
+            Self::M31U2 => "m31-u2",
+        }
+    }
+
+    fn tensor_dtype(self, name: &str, layer_idx: Option<usize>) -> DType {
+        if name.ends_with("_norm.weight")
+            || name.ends_with(".bias")
+            || name.ends_with("ffn_gate_inp.weight")
+            || name.ends_with("norm.weight")
+        {
+            return DType::F32;
+        }
+        if name.contains(".indexer.q_proj") || name.contains(".indexer.k_proj") {
+            return DType::BF16;
+        }
+        if name == "token_embd.weight" {
+            return match self {
+                Self::M31MaxCtx | Self::M31U2 => DType::BF16,
+                Self::M31U364 => DType::UQ4_BF,
+            };
+        }
+        if name == "output.weight" {
+            return match self {
+                Self::M31MaxCtx | Self::M31U2 => DType::UQ4_BF,
+                Self::M31U364 => DType::U_PROG24,
+            };
+        }
+        if name.contains(".ffn_") && name.contains("_exps.weight") {
+            if matches!(self, Self::M31U2)
+                && let Some(l) = layer_idx
+                && (15..45).contains(&l)
+            {
+                return DType::U2_TMAC;
+            }
+            return DType::U3_TMAC_64;
+        }
+        if name.contains(".attn_") || name.contains(".ffn_") {
+            return DType::U_PROG24;
+        }
+        DType::BF16
+    }
+}
+
+pub struct QuantizeArgs {
+    pub input: PathBuf,
+    pub imatrix: Option<PathBuf>,
+    pub tp: usize,
+    pub recipe: String,
+    pub output_dir: PathBuf,
+    pub threads: usize,
+    pub analyze: bool,
+}
+
+pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
+    if args.threads > 0 {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(args.threads)
+            .build_global();
+    }
+    if args.tp == 0 {
+        bail!("--tp must be >= 1");
+    }
+    let recipe = QuantRecipe::parse(&args.recipe)?;
+    let is_hf_dir =
+        args.input.is_dir() && args.input.join("model.safetensors.index.json").is_file();
+
+    let (config, tokenizer_opt) = if is_hf_dir {
+        let cfg = ModelConfig::from_hf_dir(&args.input)
+            .context("failed to parse HF config.json from --input")?;
+        let tok = Tokenizer::from_hf_dir(&args.input).ok();
+        (cfg, tok)
+    } else {
+        let gguf = GgufFile::open(&args.input)
+            .with_context(|| format!("failed to open GGUF input {}", args.input.display()))?;
+        let cfg = ModelConfig::from_gguf(&gguf)?;
+        let tok = Tokenizer::from_gguf(&gguf.metadata).ok();
+        (cfg, tok)
+    };
+
+    print_analysis(&config, args.tp, recipe);
+    if args.analyze {
+        return Ok(());
+    }
+
+    let imatrix = if let Some(im_path) = &args.imatrix {
+        tracing::info!("loading imatrix from {}", im_path.display());
+        Some(ImatrixFile::load(im_path).context("failed to load imatrix GGUF")?)
+    } else {
+        None
+    };
+
+    std::fs::create_dir_all(&args.output_dir).with_context(|| {
+        format!(
+            "failed to create output directory {}",
+            args.output_dir.display()
+        )
+    })?;
+
+    let metadata_json = serde_json::json!({
+        "config": config,
+        "tokenizer": tokenizer_opt.as_ref().map(|t| t.to_serializable()),
+    });
+
+    let mut writers = Vec::with_capacity(args.tp);
+    for rank in 0..args.tp {
+        let out_path = args.output_dir.join(format!("rank{rank}.dubu-shard"));
+        let w = DubuShardWriter::create(
+            &out_path,
+            config.arch.prefix(),
+            rank,
+            args.tp,
+            "tp",
+            recipe.name(),
+            metadata_json.clone(),
+        )
+        .with_context(|| format!("failed to create {}", out_path.display()))?;
+        writers.push(w);
+    }
+
+    if is_hf_dir {
+        let mut st = SafeTensorsSource::open(&args.input)?;
+        quantize_hf_model(&mut st, &config, recipe, imatrix.as_ref(), &mut writers)?;
+    } else {
+        let gguf = GgufFile::open(&args.input)?;
+        quantize_gguf_model(&gguf, &config, recipe, imatrix.as_ref(), &mut writers)?;
+    }
+
+    for (rank, w) in writers.into_iter().enumerate() {
+        let header = w.finish()?;
+        let payload_bytes: u64 = header.tensors.iter().map(|t| t.total_bytes()).sum();
+        let out_path = args.output_dir.join(format!("rank{rank}.dubu-shard"));
+        let disk_bytes = std::fs::metadata(&out_path)?.len();
+        println!(
+            "wrote {} ({} tensors, {:.2} GiB payload, {:.2} GiB on disk)",
+            out_path.display(),
+            header.tensors.len(),
+            payload_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
+    Ok(())
+}
+
+fn est_matrix_bytes(rows: usize, cols: usize, dt: DType) -> usize {
+    match dt {
+        DType::F32 => rows * cols * 4,
+        DType::BF16 | DType::F16 => rows * cols * 2,
+        DType::UQ4_BF => {
+            let pr = rows.div_ceil(4) * 4;
+            (pr * (cols / 64) * 9) * 4
+        }
+        DType::U_PROG24 => {
+            let pr = rows.div_ceil(4) * 4;
+            let bpr = cols / 32;
+            (pr * bpr * 4 + rows.div_ceil(4) * bpr) * 4
+        }
+        DType::U3_TMAC => {
+            let pr = rows.div_ceil(4) * 4;
+            let bpr = cols / 32;
+            (pr * bpr * 3 + rows.div_ceil(4) * bpr) * 4
+        }
+        DType::U3_TMAC_64 => {
+            let pr = rows.div_ceil(4) * 4;
+            let bpr = cols / 64;
+            (pr * bpr * 6 + rows.div_ceil(4) * bpr) * 4
+        }
+        DType::U2_TMAC => {
+            let pr = rows.div_ceil(4) * 4;
+            let bpr = cols / 32;
+            (pr * bpr * 2 + rows.div_ceil(4) * bpr) * 4
+        }
+        _ => dt.matrix_bytes(rows, cols).unwrap_or(rows * cols),
+    }
+}
+
+fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let h = config.hidden_size;
+    let q_dim = config.q_dim();
+    let kv_dim = config.kv_dim();
+    let vocab_tp = config.vocab_size / tp;
+
+    let emb_dt = recipe.tensor_dtype("token_embd.weight", None);
+    let out_dt = recipe.tensor_dtype("output.weight", None);
+    let attn_dt = recipe.tensor_dtype("blk.0.attn_q.weight", Some(0));
+    let dense_dt = recipe.tensor_dtype("blk.0.ffn_gate.weight", Some(0));
+    let ik_dt = recipe.tensor_dtype("blk.0.indexer.q_proj.weight", Some(0));
+
+    let emb_bytes = est_matrix_bytes(vocab_tp, h, emb_dt);
+    let out_bytes = est_matrix_bytes(vocab_tp, h, out_dt);
+    let mut attn_bytes = 0usize;
+    let mut dense_bytes = 0usize;
+    let mut moe_bytes = 0usize;
+    let mut indexer_bytes = 0usize;
+    let mut norm_router_bytes = h * 4; // output_norm
+
+    for l in 0..config.n_layers {
+        attn_bytes += est_matrix_bytes(q_dim / tp, h, attn_dt)
+            + est_matrix_bytes(kv_dim / tp, h, attn_dt) * 2
+            + est_matrix_bytes(h, q_dim / tp, attn_dt);
+        norm_router_bytes += h * 4 * 2 + config.head_dim * 4 * 2;
+        if config.frontier.minimax_m3.msa_indexer_dim > 0 {
+            let ik_d = config.frontier.minimax_m3.msa_indexer_dim;
+            let ik_h = config.frontier.minimax_m3.msa_indexer_heads;
+            indexer_bytes +=
+                est_matrix_bytes(ik_h * ik_d, h, ik_dt) + est_matrix_bytes(ik_d, h, ik_dt);
+            norm_router_bytes += ik_d * 4 * 2;
+        }
+        if l < config.frontier.n_layer_dense_lead || config.n_experts == 0 {
+            let inter = config.intermediate_size / tp;
+            dense_bytes +=
+                est_matrix_bytes(inter, h, dense_dt) * 2 + est_matrix_bytes(h, inter, dense_dt);
+        } else {
+            let sh = config.frontier.shared_intermediate_size / tp;
+            dense_bytes +=
+                est_matrix_bytes(sh, h, dense_dt) * 2 + est_matrix_bytes(h, sh, dense_dt);
+            let moe_dt = recipe.tensor_dtype("blk.x.ffn_gate_exps.weight", Some(l));
+            let ex_inter = config.expert_intermediate_size / tp;
+            let per_exp =
+                est_matrix_bytes(ex_inter, h, moe_dt) * 2 + est_matrix_bytes(h, ex_inter, moe_dt);
+            moe_bytes += per_exp * config.n_experts;
+            norm_router_bytes += config.n_experts * h * 4 + config.n_experts * 4;
+        }
+    }
+
+    let weights_total = emb_bytes
+        + out_bytes
+        + attn_bytes
+        + dense_bytes
+        + moe_bytes
+        + indexer_bytes
+        + norm_router_bytes;
+    let ctx = config.max_context_len;
+    let kv_q4h_bytes = config.n_layers * ctx * (config.n_kv_heads / tp).max(1) * 2 * 68;
+    let ik_q4h_bytes = if config.frontier.minimax_m3.msa_indexer_dim > 0 {
+        config.n_layers * ctx * 68
+    } else {
+        0
+    };
+    let scratch_rdma_bytes = (1.5 * gib) as usize;
+    let total_node = weights_total + kv_q4h_bytes + ik_q4h_bytes + scratch_rdma_bytes;
+
+    println!(
+        "=== UMA Quantization Analysis (tp={tp}, recipe={}, ctx={ctx}) ===",
+        recipe.name()
+    );
+    println!(
+        "  token_embd ({:<10}): {:.2} GiB / node",
+        emb_dt.name(),
+        emb_bytes as f64 / gib
+    );
+    println!(
+        "  lm_head    ({:<10}): {:.2} GiB / node",
+        out_dt.name(),
+        out_bytes as f64 / gib
+    );
+    println!(
+        "  attention  ({:<10}): {:.2} GiB / node",
+        attn_dt.name(),
+        attn_bytes as f64 / gib
+    );
+    println!(
+        "  indexer    ({:<10}): {:.2} GiB / node",
+        ik_dt.name(),
+        indexer_bytes as f64 / gib
+    );
+    println!(
+        "  dense+sh   ({:<10}): {:.2} GiB / node",
+        dense_dt.name(),
+        dense_bytes as f64 / gib
+    );
+    println!(
+        "  routed moe             : {:.2} GiB / node",
+        moe_bytes as f64 / gib
+    );
+    println!(
+        "  norms+router (f32)     : {:.2} GiB / node",
+        norm_router_bytes as f64 / gib
+    );
+    println!("  -------------------------------------------");
+    println!(
+        "  weights total / node   : {:.2} GiB",
+        weights_total as f64 / gib
+    );
+    println!(
+        "  KV_Q4_H @ ctx={ctx:<7}: {:.2} GiB / node",
+        kv_q4h_bytes as f64 / gib
+    );
+    println!(
+        "  IK_Q4_H @ ctx={ctx:<7}: {:.2} GiB / node",
+        ik_q4h_bytes as f64 / gib
+    );
+    println!(
+        "  scratch + RDMA est     : {:.2} GiB / node",
+        scratch_rdma_bytes as f64 / gib
+    );
+    println!(
+        "  TOTAL PER NODE         : {:.2} GiB",
+        total_node as f64 / gib
+    );
+}
+
+#[inline]
+fn fp8_e4m3fn_to_f32(b: u8) -> f32 {
+    if (b & 0x7F) == 0x7F {
+        return 0.0;
+    }
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0xF) as i32;
+    let man = (b & 7) as f32;
+    let val = if exp == 0 {
+        man * (-9.0f32).exp2()
+    } else {
+        (1.0 + man * 0.125) * ((exp - 7) as f32).exp2()
+    };
+    sign * val
+}
+
+#[derive(Clone)]
+struct StTensorMeta {
+    dtype: String,
+    shape: Vec<usize>,
+    start: usize,
+    end: usize,
+}
+
+struct MappedStShard {
+    data: Vec<u8>,
+    data_base: usize,
+    tensors: HashMap<String, StTensorMeta>,
+}
+
+struct SafeTensorsSource {
+    dir: PathBuf,
+    weight_map: HashMap<String, String>,
+    open_order: VecDeque<String>,
+    shards: HashMap<String, MappedStShard>,
+    use_gemma_norm: bool,
+}
+
+impl SafeTensorsSource {
+    fn open(dir: &Path) -> Result<Self> {
+        let idx_raw = std::fs::read(dir.join("model.safetensors.index.json"))?;
+        let idx: Value = serde_json::from_slice(&idx_raw)?;
+        let wm_obj = idx
+            .get("weight_map")
+            .and_then(|v| v.as_object())
+            .context("invalid model.safetensors.index.json")?;
+        let mut weight_map = HashMap::with_capacity(wm_obj.len());
+        for (k, v) in wm_obj {
+            if let Some(s) = v.as_str() {
+                weight_map.insert(k.clone(), s.to_owned());
+            }
+        }
+        let cfg_raw = std::fs::read(dir.join("config.json"))?;
+        let cfg_val: Value = serde_json::from_slice(&cfg_raw)?;
+        let tc = cfg_val.get("text_config").unwrap_or(&cfg_val);
+        let use_gemma_norm = tc
+            .get("use_gemma_norm")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            weight_map,
+            open_order: VecDeque::new(),
+            shards: HashMap::new(),
+            use_gemma_norm,
+        })
+    }
+
+    fn resolve_key(&self, candidates: &[&str]) -> Option<String> {
+        candidates
+            .iter()
+            .find(|&&k| self.weight_map.contains_key(k))
+            .map(|&s| s.to_owned())
+    }
+
+    fn resolve_linear_base(&self, candidates: &[&str]) -> Option<String> {
+        candidates
+            .iter()
+            .find(|&&k| {
+                self.weight_map.contains_key(&format!("{k}.weight"))
+                    || self.weight_map.contains_key(&format!("{k}.weight_packed"))
+            })
+            .map(|&s| s.to_owned())
+    }
+
+    fn ensure_shard(&mut self, file_name: &str) -> Result<()> {
+        if self.shards.contains_key(file_name) {
+            return Ok(());
+        }
+        // Keep at most 1 full shard in RAM so NAS stays well below swap while eliminating
+        // random mmap page-fault seeks across spinning disks.
+        while !self.open_order.is_empty() {
+            if let Some(evict) = self.open_order.pop_front() {
+                self.shards.remove(&evict);
+            }
+        }
+        let path = self.dir.join(file_name);
+        let mut file = File::open(&path)?;
+        let file_len = file.metadata()?.len() as usize;
+        if file_len < 8 {
+            bail!("truncated safetensors {}", path.display());
+        }
+        let mut data = Vec::with_capacity(file_len);
+        let mut chunk = vec![0u8; 8 * 1024 * 1024];
+        loop {
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..n]);
+        }
+        if data.len() < 8 {
+            bail!("truncated safetensors {}", path.display());
+        }
+        let hlen = u64::from_le_bytes(data[0..8].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&data[8..8 + hlen])?;
+        let obj = header
+            .as_object()
+            .context("safetensors header not object")?;
+        let mut tensors = HashMap::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == "__metadata__" {
+                continue;
+            }
+            let dtype = v
+                .get("dtype")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let shape: Vec<usize> = v
+                .get("shape")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let offs = v
+                .get("data_offsets")
+                .and_then(|a| a.as_array())
+                .context("missing data_offsets")?;
+            let start = offs[0].as_u64().unwrap_or(0) as usize;
+            let end = offs[1].as_u64().unwrap_or(0) as usize;
+            tensors.insert(
+                k.clone(),
+                StTensorMeta {
+                    dtype,
+                    shape,
+                    start,
+                    end,
+                },
+            );
+        }
+        self.shards.insert(
+            file_name.to_owned(),
+            MappedStShard {
+                data,
+                data_base: 8 + hlen,
+                tensors,
+            },
+        );
+        self.open_order.push_back(file_name.to_owned());
+        Ok(())
+    }
+
+    fn raw_tensor_ref(&mut self, name: &str) -> Result<(StTensorMeta, &[u8])> {
+        let shard_name = self
+            .weight_map
+            .get(name)
+            .with_context(|| format!("missing safetensors tensor {name}"))?
+            .clone();
+        self.ensure_shard(&shard_name)?;
+        let shard = self.shards.get(&shard_name).unwrap();
+        let meta = shard
+            .tensors
+            .get(name)
+            .with_context(|| format!("tensor {name} missing in {shard_name}"))?
+            .clone();
+        let bytes = &shard.data[shard.data_base + meta.start..shard.data_base + meta.end];
+        Ok((meta, bytes))
+    }
+
+    fn raw_tensor(&mut self, name: &str) -> Result<(StTensorMeta, Vec<u8>)> {
+        let (meta, bytes) = self.raw_tensor_ref(name)?;
+        Ok((meta, bytes.to_vec()))
+    }
+
+    fn load_f32(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+        let (meta, bytes) = self.raw_tensor_ref(name)?;
+        let n: usize = meta.shape.iter().product::<usize>().max(1);
+        let out: Vec<f32> = match meta.dtype.as_str() {
+            "F32" => bytes
+                .par_chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            "BF16" => bytes
+                .par_chunks_exact(2)
+                .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect(),
+            "F16" => bytes
+                .par_chunks_exact(2)
+                .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect(),
+            other => bail!("load_f32 unsupported dtype {other} for {name}"),
+        };
+        debug_assert_eq!(out.len(), n);
+        Ok((meta.shape, out))
+    }
+
+    fn load_norm_f32(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+        let (shape, mut vals) = self.load_f32(name)?;
+        if self.use_gemma_norm {
+            for v in &mut vals {
+                *v += 1.0;
+            }
+        }
+        Ok((shape, vals))
+    }
+
+    fn load_linear_f32(&mut self, base_without_weight: &str) -> Result<(usize, usize, Vec<f32>)> {
+        let packed_name = format!("{base_without_weight}.weight_packed");
+        if self.weight_map.contains_key(&packed_name) {
+            let (p_meta, p_bytes) = self.raw_tensor(&packed_name)?;
+            let rows = p_meta.shape[0];
+            let half_cols = p_meta.shape[1];
+            let cols = half_cols * 2;
+            let (s_meta, s_bytes) =
+                self.raw_tensor(&format!("{base_without_weight}.weight_scale"))?;
+            let n_sc = s_meta.shape[1];
+            let gscale_name = format!("{base_without_weight}.weight_global_scale");
+            let inv_global = if self.weight_map.contains_key(&gscale_name) {
+                let (_, gs) = self.load_f32(&gscale_name)?;
+                if gs[0] != 0.0 { 1.0 / gs[0] } else { 1.0 }
+            } else {
+                1.0
+            };
+            let mut out = vec![0.0f32; rows * cols];
+            out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
+                let pr = &p_bytes[r * half_cols..(r + 1) * half_cols];
+                let sr = &s_bytes[r * n_sc..(r + 1) * n_sc];
+                for j in 0..half_cols {
+                    let b = pr[j];
+                    let s0 = ue4m3_to_f32(sr[(2 * j) / 16] & 0x7F) * inv_global;
+                    let s1 = ue4m3_to_f32(sr[(2 * j + 1) / 16] & 0x7F) * inv_global;
+                    dst[2 * j] = KVALUES_FP4[(b & 0x0F) as usize] * s0;
+                    dst[2 * j + 1] = KVALUES_FP4[(b >> 4) as usize] * s1;
+                }
+            });
+            return Ok((rows, cols, out));
+        }
+
+        let w_name = format!("{base_without_weight}.weight");
+        let (w_meta, w_bytes) = self.raw_tensor(&w_name)?;
+        let rows = w_meta.shape[0];
+        let cols = w_meta.shape[1];
+        let sinv_name = format!("{base_without_weight}.weight_scale_inv");
+        if w_meta.dtype == "F8_E4M3" && self.weight_map.contains_key(&sinv_name) {
+            let (s_meta, s_bytes) = self.raw_tensor(&sinv_name)?;
+            let s_cols = s_meta.shape[1];
+            let grp = cols / s_cols;
+            let mut out = vec![0.0f32; rows * cols];
+            out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
+                let wr = &w_bytes[r * cols..(r + 1) * cols];
+                let sr = &s_bytes[r * s_cols..(r + 1) * s_cols];
+                for (c, dv) in dst.iter_mut().enumerate() {
+                    let sb = sr[c / grp];
+                    let scale = if sb == 0 {
+                        f32::from_bits(0x0040_0000)
+                    } else {
+                        f32::from_bits((sb as u32) << 23)
+                    };
+                    *dv = fp8_e4m3fn_to_f32(wr[c]) * scale;
+                }
+            });
+            return Ok((rows, cols, out));
+        }
+
+        let (_, out) = self.load_f32(&w_name)?;
+        Ok((rows, cols, out))
+    }
+}
+
+type EncodedPlanes = (usize, Vec<(&'static str, Vec<u8>)>);
+
+fn encode_plane_matrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    dtype: DType,
+    imp: Option<&[f32]>,
+) -> Result<EncodedPlanes> {
+    Ok(match dtype {
+        DType::U3_TMAC_64 => {
+            let rep = quantize_u3_tmac_64_with_imatrix(weights, rows, cols, imp)?;
+            (
+                rep.padded_rows,
+                vec![
+                    ("bitplanes", bytemuck::cast_slice(&rep.bitplanes).to_vec()),
+                    ("scales", bytemuck::cast_slice(&rep.scales).to_vec()),
+                ],
+            )
+        }
+        DType::U3_TMAC => {
+            let rep = quantize_u3_tmac_with_imatrix(weights, rows, cols, imp)?;
+            (
+                rep.padded_rows,
+                vec![
+                    ("bitplanes", bytemuck::cast_slice(&rep.bitplanes).to_vec()),
+                    ("scales", bytemuck::cast_slice(&rep.scales).to_vec()),
+                ],
+            )
+        }
+        DType::U2_TMAC => {
+            let rep = quantize_u2_tmac_with_imatrix(weights, rows, cols, imp)?;
+            (
+                rep.padded_rows,
+                vec![
+                    ("bitplanes", bytemuck::cast_slice(&rep.bitplanes).to_vec()),
+                    ("scales", bytemuck::cast_slice(&rep.scales).to_vec()),
+                ],
+            )
+        }
+        DType::U_PROG24 => {
+            let rep = quantize_uprog24(weights, rows, cols)?;
+            (
+                rep.padded_rows,
+                vec![
+                    ("plane_hi", bytemuck::cast_slice(&rep.plane_hi).to_vec()),
+                    ("plane_lo", bytemuck::cast_slice(&rep.plane_lo).to_vec()),
+                    ("scales", bytemuck::cast_slice(&rep.scales).to_vec()),
+                ],
+            )
+        }
+        DType::UQ4_BF => {
+            let rep = quantize_uq4_bf(weights, rows, cols)?;
+            (
+                rep.padded_rows,
+                vec![
+                    ("qs", bytemuck::cast_slice(&rep.qs).to_vec()),
+                    (
+                        "scales_mins",
+                        bytemuck::cast_slice(&rep.scales_mins).to_vec(),
+                    ),
+                ],
+            )
+        }
+        DType::BF16 => {
+            let mut bytes = Vec::with_capacity(weights.len() * 2);
+            for &v in weights {
+                bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+            (rows, vec![("data", bytes)])
+        }
+        DType::F16 => {
+            let mut bytes = Vec::with_capacity(weights.len() * 2);
+            for &v in weights {
+                bytes.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            }
+            (rows, vec![("data", bytes)])
+        }
+        DType::F32 => (rows, vec![("data", bytemuck::cast_slice(weights).to_vec())]),
+        other => bail!("encode_plane_matrix does not support target dtype {other:?}"),
+    })
+}
+
+fn slice_cols(
+    weights: &[f32],
+    rows: usize,
+    total_cols: usize,
+    c0: usize,
+    c_len: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * c_len];
+    out.par_chunks_mut(c_len).enumerate().for_each(|(r, dst)| {
+        let src = &weights[r * total_cols + c0..r * total_cols + c0 + c_len];
+        dst.copy_from_slice(src);
+    });
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_sharded_2d(
+    writers: &mut [DubuShardWriter],
+    name: &str,
+    rows: usize,
+    cols: usize,
+    weights: &[f32],
+    dtype: DType,
+    shard_axis: Option<u8>,
+    imatrix: Option<&ImatrixTable>,
+) -> Result<()> {
+    let tp = writers.len();
+    for (rank, w) in writers.iter_mut().enumerate() {
+        match shard_axis {
+            None => {
+                let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
+                let (padded, planes) =
+                    encode_plane_matrix(weights, rows, cols, dtype, imp.as_deref())?;
+                let refs: Vec<(&str, &[u8])> =
+                    planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+                w.add_tensor(name, dtype, vec![rows, cols], padded, None, &refs)?;
+            }
+            Some(0) => {
+                let shard_rows = rows / tp;
+                let r0 = rank * shard_rows;
+                let sub = &weights[r0 * cols..(r0 + shard_rows) * cols];
+                let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
+                let (padded, planes) =
+                    encode_plane_matrix(sub, shard_rows, cols, dtype, imp.as_deref())?;
+                let refs: Vec<(&str, &[u8])> =
+                    planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+                w.add_tensor(name, dtype, vec![shard_rows, cols], padded, Some(0), &refs)?;
+            }
+            Some(1) => {
+                let shard_cols = cols / tp;
+                let c0 = rank * shard_cols;
+                let sub = slice_cols(weights, rows, cols, c0, shard_cols);
+                let imp =
+                    imatrix.and_then(|t| t.shard_importance(name, cols, c0, shard_cols, None));
+                let (padded, planes) =
+                    encode_plane_matrix(&sub, rows, shard_cols, dtype, imp.as_deref())?;
+                let refs: Vec<(&str, &[u8])> =
+                    planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+                w.add_tensor(name, dtype, vec![rows, shard_cols], padded, Some(1), &refs)?;
+            }
+            Some(other) => bail!("unsupported shard_axis {other}"),
+        }
+    }
+    Ok(())
+}
+
+fn write_replicated_1d(writers: &mut [DubuShardWriter], name: &str, vals: &[f32]) -> Result<()> {
+    let bytes = bytemuck::cast_slice::<f32, u8>(vals);
+    for w in writers {
+        w.add_tensor(
+            name,
+            DType::F32,
+            vec![vals.len()],
+            vals.len(),
+            None,
+            &[("data", bytes)],
+        )?;
+    }
+    Ok(())
+}
+
+fn quantize_hf_model(
+    st: &mut SafeTensorsSource,
+    config: &ModelConfig,
+    recipe: QuantRecipe,
+    imatrix: Option<&ImatrixTable>,
+    writers: &mut [DubuShardWriter],
+) -> Result<()> {
+    let tp = writers.len();
+    {
+        let emb_key = st
+            .resolve_linear_base(&["language_model.model.embed_tokens", "model.embed_tokens"])
+            .context("missing embed_tokens")?;
+        let (r, c, w) = st.load_linear_f32(&emb_key)?;
+        write_sharded_2d(
+            writers,
+            "token_embd.weight",
+            r,
+            c,
+            &w,
+            recipe.tensor_dtype("token_embd.weight", None),
+            Some(0),
+            imatrix,
+        )?;
+    }
+
+    if !config.tie_word_embeddings {
+        let out_key = st
+            .resolve_linear_base(&["language_model.lm_head", "lm_head"])
+            .context("missing lm_head")?;
+        let (r, c, w) = st.load_linear_f32(&out_key)?;
+        write_sharded_2d(
+            writers,
+            "output.weight",
+            r,
+            c,
+            &w,
+            recipe.tensor_dtype("output.weight", None),
+            Some(0),
+            imatrix,
+        )?;
+    }
+
+    let onorm_key = st
+        .resolve_key(&["language_model.model.norm.weight", "model.norm.weight"])
+        .context("missing final norm.weight")?;
+    let (_, onorm) = st.load_norm_f32(&onorm_key)?;
+    write_replicated_1d(writers, "output_norm.weight", &onorm)?;
+
+    let prefix = if st
+        .weight_map
+        .keys()
+        .any(|k| k.starts_with("language_model.model."))
+    {
+        "language_model.model"
+    } else {
+        "model"
+    };
+
+    for l in 0..config.n_layers {
+        println!("quantizing layer {}/{}...", l + 1, config.n_layers);
+        let lp = format!("{prefix}.layers.{l}");
+        let (_, an) = st.load_norm_f32(&format!("{lp}.input_layernorm.weight"))?;
+        write_replicated_1d(writers, &format!("blk.{l}.attn_norm.weight"), &an)?;
+        let (_, fnm) = st.load_norm_f32(&format!("{lp}.post_attention_layernorm.weight"))?;
+        write_replicated_1d(writers, &format!("blk.{l}.ffn_norm.weight"), &fnm)?;
+
+        for (st_s, gg_s, axis) in [
+            ("self_attn.q_proj", "attn_q", Some(0u8)),
+            ("self_attn.k_proj", "attn_k", Some(0u8)),
+            ("self_attn.v_proj", "attn_v", Some(0u8)),
+            ("self_attn.o_proj", "attn_output", Some(1u8)),
+        ] {
+            let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
+            let gname = format!("blk.{l}.{gg_s}.weight");
+            write_sharded_2d(
+                writers,
+                &gname,
+                rows,
+                cols,
+                &mat,
+                recipe.tensor_dtype(&gname, Some(l)),
+                axis,
+                imatrix,
+            )?;
+        }
+        if config.has_qk_norm {
+            let (_, qn) = st.load_norm_f32(&format!("{lp}.self_attn.q_norm.weight"))?;
+            write_replicated_1d(writers, &format!("blk.{l}.attn_q_norm.weight"), &qn)?;
+            let (_, kn) = st.load_norm_f32(&format!("{lp}.self_attn.k_norm.weight"))?;
+            write_replicated_1d(writers, &format!("blk.{l}.attn_k_norm.weight"), &kn)?;
+        }
+
+        if config.frontier.minimax_m3.msa_indexer_dim > 0 {
+            for (st_s, gg_s) in [
+                ("self_attn.index_q_proj", "indexer.q_proj"),
+                ("self_attn.index_k_proj", "indexer.k_proj"),
+            ] {
+                let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
+                let gname = format!("blk.{l}.{gg_s}.weight");
+                write_sharded_2d(
+                    writers,
+                    &gname,
+                    rows,
+                    cols,
+                    &mat,
+                    recipe.tensor_dtype(&gname, Some(l)),
+                    None,
+                    imatrix,
+                )?;
+            }
+            for (st_s, gg_s) in [
+                ("self_attn.index_q_norm.weight", "indexer.q_norm.weight"),
+                ("self_attn.index_k_norm.weight", "indexer.k_norm.weight"),
+            ] {
+                if st.weight_map.contains_key(&format!("{lp}.{st_s}")) {
+                    let (_, v) = st.load_norm_f32(&format!("{lp}.{st_s}"))?;
+                    write_replicated_1d(writers, &format!("blk.{l}.{gg_s}"), &v)?;
+                }
+            }
+        }
+
+        if l < config.frontier.n_layer_dense_lead || config.n_experts == 0 {
+            for (st_s, gg_s, axis) in [
+                ("mlp.gate_proj", "ffn_gate", Some(0u8)),
+                ("mlp.up_proj", "ffn_up", Some(0u8)),
+                ("mlp.down_proj", "ffn_down", Some(1u8)),
+            ] {
+                let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
+                let gname = format!("blk.{l}.{gg_s}.weight");
+                write_sharded_2d(
+                    writers,
+                    &gname,
+                    rows,
+                    cols,
+                    &mat,
+                    recipe.tensor_dtype(&gname, Some(l)),
+                    axis,
+                    imatrix,
+                )?;
+            }
+        } else {
+            let (rr, rc, gate_w) = st.load_linear_f32(&format!("{lp}.block_sparse_moe.gate"))?;
+            write_sharded_2d(
+                writers,
+                &format!("blk.{l}.ffn_gate_inp.weight"),
+                rr,
+                rc,
+                &gate_w,
+                DType::F32,
+                None,
+                None,
+            )?;
+            let bias_key = format!("{lp}.block_sparse_moe.e_score_correction_bias");
+            if st.weight_map.contains_key(&bias_key) {
+                let (_, bv) = st.load_f32(&bias_key)?;
+                write_replicated_1d(writers, &format!("blk.{l}.exp_probs_b.bias"), &bv)?;
+            }
+            for (st_s, gg_s, axis) in [
+                (
+                    "block_sparse_moe.shared_experts.gate_proj",
+                    "ffn_gate_shexp",
+                    Some(0u8),
+                ),
+                (
+                    "block_sparse_moe.shared_experts.up_proj",
+                    "ffn_up_shexp",
+                    Some(0u8),
+                ),
+                (
+                    "block_sparse_moe.shared_experts.down_proj",
+                    "ffn_down_shexp",
+                    Some(1u8),
+                ),
+            ] {
+                let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
+                let gname = format!("blk.{l}.{gg_s}.weight");
+                write_sharded_2d(
+                    writers,
+                    &gname,
+                    rows,
+                    cols,
+                    &mat,
+                    recipe.tensor_dtype(&gname, Some(l)),
+                    axis,
+                    imatrix,
+                )?;
+            }
+
+            // Stream and stack routed experts [n_experts] directly into quantized plane buffers per rank.
+            for (st_w, gg_e, axis) in [
+                ("w1", "ffn_gate_exps.weight", 0u8),
+                ("w3", "ffn_up_exps.weight", 0u8),
+                ("w2", "ffn_down_exps.weight", 1u8),
+            ] {
+                let gname = format!("blk.{l}.{gg_e}");
+                let dt = recipe.tensor_dtype(&gname, Some(l));
+                let mut rank_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut rank_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut rank_p2: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut plane_names: Vec<&'static str> = Vec::new();
+                let mut out_rows = 0usize;
+                let mut out_cols = 0usize;
+                let mut exp_padded_rows = 0usize;
+
+                for e in 0..config.n_experts {
+                    let base = format!("{lp}.block_sparse_moe.experts.{e}.{st_w}");
+                    let (erows, ecols, mat) = st.load_linear_f32(&base)?;
+                    for rank in 0..tp {
+                        let (sr, sc, sub, imp) = if axis == 0 {
+                            let s = erows / tp;
+                            let r0 = rank * s;
+                            let imp =
+                                imatrix.and_then(|t| t.row_importance(&gname, ecols, Some(e)));
+                            (s, ecols, mat[r0 * ecols..(r0 + s) * ecols].to_vec(), imp)
+                        } else {
+                            let s = ecols / tp;
+                            let c0 = rank * s;
+                            let imp = imatrix
+                                .and_then(|t| t.shard_importance(&gname, ecols, c0, s, Some(e)));
+                            (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp)
+                        };
+                        let (padded, planes) =
+                            encode_plane_matrix(&sub, sr, sc, dt, imp.as_deref())?;
+                        if rank == 0 && e == 0 {
+                            out_rows = sr;
+                            out_cols = sc;
+                            exp_padded_rows = padded;
+                            plane_names = planes.iter().map(|(n, _)| *n).collect();
+                        }
+                        if !planes.is_empty() {
+                            rank_p0[rank].extend_from_slice(&planes[0].1);
+                        }
+                        if planes.len() > 1 {
+                            rank_p1[rank].extend_from_slice(&planes[1].1);
+                        }
+                        if planes.len() > 2 {
+                            rank_p2[rank].extend_from_slice(&planes[2].1);
+                        }
+                    }
+                }
+                for rank in 0..tp {
+                    let mut p_refs: Vec<(&str, &[u8])> = Vec::new();
+                    if !plane_names.is_empty() {
+                        p_refs.push((plane_names[0], &rank_p0[rank]));
+                    }
+                    if plane_names.len() > 1 {
+                        p_refs.push((plane_names[1], &rank_p1[rank]));
+                    }
+                    if plane_names.len() > 2 {
+                        p_refs.push((plane_names[2], &rank_p2[rank]));
+                    }
+                    writers[rank].add_tensor(
+                        &gname,
+                        dt,
+                        vec![config.n_experts, out_rows, out_cols],
+                        exp_padded_rows,
+                        Some(axis),
+                        &p_refs,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_gguf_2d_f32(gguf: &GgufFile, name: &str) -> Result<(usize, usize, Vec<f32>)> {
+    let info = gguf.tensor_info(name)?;
+    let (rows, cols) = info.matrix_shape()?;
+    let dtype = info.ggml_type.to_dtype()?;
+    let bytes = gguf.tensor_bytes(name)?;
+    let row_bytes = dtype.row_bytes(cols)?;
+    let mut out = vec![0.0f32; rows * cols];
+    out.par_chunks_mut(cols)
+        .enumerate()
+        .try_for_each(|(r, dst)| {
+            dequantize_row(dtype, &bytes[r * row_bytes..(r + 1) * row_bytes], dst)
+        })?;
+    Ok((rows, cols, out))
+}
+
+fn quantize_gguf_model(
+    gguf: &GgufFile,
+    _config: &ModelConfig,
+    recipe: QuantRecipe,
+    imatrix: Option<&ImatrixTable>,
+    writers: &mut [DubuShardWriter],
+) -> Result<()> {
+    let tp = writers.len();
+    for (name, info) in &gguf.tensors {
+        let layer_idx = name
+            .strip_prefix("blk.")
+            .and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse::<usize>().ok());
+        if info.dims.len() == 1 {
+            if name.ends_with(".scale") {
+                continue;
+            }
+            let n = info.dims[0];
+            let bytes = gguf.tensor_bytes(name)?;
+            let dt = info.ggml_type.to_dtype()?;
+            let mut vals = vec![0.0f32; n];
+            dequantize_row(dt, bytes, &mut vals)?;
+            write_replicated_1d(writers, name, &vals)?;
+            continue;
+        }
+        if info.dims.len() == 2 {
+            let (rows, cols, mat) = load_gguf_2d_f32(gguf, name)?;
+            let axis = if name == "token_embd.weight"
+                || name == "output.weight"
+                || name.ends_with(".attn_q.weight")
+                || name.ends_with(".attn_k.weight")
+                || name.ends_with(".attn_v.weight")
+                || name.ends_with(".ffn_gate.weight")
+                || name.ends_with(".ffn_up.weight")
+                || name.ends_with(".ffn_gate_shexp.weight")
+                || name.ends_with(".ffn_up_shexp.weight")
+            {
+                Some(0u8)
+            } else if name.ends_with(".attn_output.weight")
+                || name.ends_with(".ffn_down.weight")
+                || name.ends_with(".ffn_down_shexp.weight")
+            {
+                Some(1u8)
+            } else {
+                None
+            };
+            let target_dt = if name.ends_with("ffn_gate_inp.weight") {
+                DType::F32
+            } else {
+                recipe.tensor_dtype(name, layer_idx)
+            };
+            write_sharded_2d(writers, name, rows, cols, &mat, target_dt, axis, imatrix)?;
+            continue;
+        }
+        if info.dims.len() == 3 && name.ends_with("_exps.weight") {
+            let cols = info.dims[0];
+            let erows = info.dims[1];
+            let n_exp = info.dims[2];
+            let axis = if name.contains("ffn_down_exps") {
+                1u8
+            } else {
+                0u8
+            };
+            let target_dt = recipe.tensor_dtype(name, layer_idx);
+            let src_dt = match info.ggml_type {
+                GgmlType::F32 => DType::F32,
+                GgmlType::F16 => DType::F16,
+                GgmlType::BF16 => DType::BF16,
+                other => other.to_dtype()?,
+            };
+            let exp_scales: Option<Vec<f32>> = {
+                let scale_name = name.replace(".weight", ".scale");
+                if gguf.tensors.contains_key(&scale_name) {
+                    let sinfo = gguf.tensor_info(&scale_name)?;
+                    let sdt = sinfo.ggml_type.to_dtype()?;
+                    let sbytes = gguf.tensor_bytes(&scale_name)?;
+                    let mut sv = vec![0.0f32; n_exp];
+                    dequantize_row(sdt, sbytes, &mut sv)?;
+                    Some(sv)
+                } else {
+                    None
+                }
+            };
+            println!(
+                "quantizing {name} ({n_exp} experts, {erows}x{cols}, has_scale={}) -> {target_dt:?}...",
+                exp_scales.is_some()
+            );
+            let _ = std::io::stdout().flush();
+            let row_bytes = src_dt.row_bytes(cols)?;
+            let raw = gguf.tensor_bytes(name)?;
+            let exp_bytes = erows * row_bytes;
+            let mut rank_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
+            let mut rank_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
+            let mut rank_p2: Vec<Vec<u8>> = vec![Vec::new(); tp];
+            let mut plane_names: Vec<&'static str> = Vec::new();
+            let mut out_rows = 0usize;
+            let mut out_cols = 0usize;
+            let mut exp_padded = 0usize;
+
+            for e in 0..n_exp {
+                let eraw = &raw[e * exp_bytes..(e + 1) * exp_bytes];
+                let mut mat = vec![0.0f32; erows * cols];
+                mat.par_chunks_mut(cols)
+                    .enumerate()
+                    .try_for_each(|(r, dst)| {
+                        dequantize_row(src_dt, &eraw[r * row_bytes..(r + 1) * row_bytes], dst)
+                    })?;
+                if let Some(sv) = &exp_scales {
+                    let sc = sv[e];
+                    if sc != 1.0 {
+                        mat.par_iter_mut().for_each(|v| *v *= sc);
+                    }
+                }
+                for rank in 0..tp {
+                    let (sr, sc, sub, imp) = if axis == 0 {
+                        let s = erows / tp;
+                        let r0 = rank * s;
+                        let imp = imatrix.and_then(|t| t.row_importance(name, cols, Some(e)));
+                        (s, cols, mat[r0 * cols..(r0 + s) * cols].to_vec(), imp)
+                    } else {
+                        let s = cols / tp;
+                        let c0 = rank * s;
+                        let imp =
+                            imatrix.and_then(|t| t.shard_importance(name, cols, c0, s, Some(e)));
+                        (erows, s, slice_cols(&mat, erows, cols, c0, s), imp)
+                    };
+                    let (padded, planes) =
+                        encode_plane_matrix(&sub, sr, sc, target_dt, imp.as_deref())?;
+                    if rank == 0 && e == 0 {
+                        out_rows = sr;
+                        out_cols = sc;
+                        exp_padded = padded;
+                        plane_names = planes.iter().map(|(n, _)| *n).collect();
+                    }
+                    if !planes.is_empty() {
+                        rank_p0[rank].extend_from_slice(&planes[0].1);
+                    }
+                    if planes.len() > 1 {
+                        rank_p1[rank].extend_from_slice(&planes[1].1);
+                    }
+                    if planes.len() > 2 {
+                        rank_p2[rank].extend_from_slice(&planes[2].1);
+                    }
+                }
+            }
+            for rank in 0..tp {
+                let mut p_refs: Vec<(&str, &[u8])> = Vec::new();
+                if !plane_names.is_empty() {
+                    p_refs.push((plane_names[0], &rank_p0[rank]));
+                }
+                if plane_names.len() > 1 {
+                    p_refs.push((plane_names[1], &rank_p1[rank]));
+                }
+                if plane_names.len() > 2 {
+                    p_refs.push((plane_names[2], &rank_p2[rank]));
+                }
+                writers[rank].add_tensor(
+                    name,
+                    target_dt,
+                    vec![n_exp, out_rows, out_cols],
+                    exp_padded,
+                    Some(axis),
+                    &p_refs,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}

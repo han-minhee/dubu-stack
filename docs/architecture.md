@@ -1,11 +1,17 @@
 # Architecture
 
-Engine, LLM, and Image each own their build context, dependency metadata, and deployment settings. Dubu releases bind the component versions to one signed Git tag. `llama.cpp-uma` and `usb4-rdma` are external pinned dependencies.
+Dubu is a single pure-Rust Cargo workspace organized by runtime layer, paired with declarative catalog data and container deployment definitions. `usb4-rdma` is an external pinned dependency (`crates/dubu-dist`), and `llama.cpp` is used only as an optional external benchmark baseline (`benchmarks/llama-cpp/`).
 
-- **Engine** owns model execution, weight layout, token and KV state, and distributed transport. CLI and HTTP adapters use its execution interfaces. Profiling and comparative evaluation belong to the benchmark package.
-- **LLM** owns HTTP inference through the Rust appliance and the ROCm backend. The Python package contains model builds, catalog publication, qualification evidence, and release tools. Python and Rust share catalog validation fixtures.
-- **Image** owns workflow translation, the media gateway, and the persistent job lifecycle. Its ComfyUI and Diffusers clients implement rendering. FFmpeg handles video transcoding.
+## Crates
 
-The appliance writes the coordination status atomically. Image reads its `updated_at_ms` and `active_generation_requests` to enforce its existing bounded yield policy. The [version 1 fixture](../llm/tests/fixtures/coordination-v1.json) is checked by the Rust writer and the [Python reader](../tests/contracts/test_coordination.py).
+- **Core & Storage**: `dubu-core` (DType, `DeviceProfile`, `UmaMemoryBudget`, quantizers, `.dubu-shard` v2, `.dubu-cache` SoA repacking, imatrix), `dubu-gguf` (zero-copy GGUF v2/v3 reader/writer), `dubu-tokenizer`, `dubu-kv` (heterogeneous paged & row-padded UMA KV cache).
+- **Compute & Distributed**: `dubu-kernels` (CubeCL 0.11.4 `#[cube]` kernels for HIP/Vulkan/Metal/WGPU), `dubu-dist` (`inproc`, `tcp`, and optional Linux `usb4-rdma`).
+- **Models & Serving**: `dubu-models`, `dubu-engine`, `dubu-server` (OpenAI + `/models/{load,unload}` HTTP backend).
+- **Appliance & Media**: `dubu-media` (ComfyUI-only image/video workflow builders, crash-safe atomic job ledger, FFmpeg VCN VA-API transcoding, SHA-256 model lock verification), `dubu-appliance` (Axum + Pingap TLS control plane hosting LLM residency, UMA/thermal admission, and in-process or proxied `dubu-media` routes, plus `dubu-deploy`).
+- **Benchmarking & Ops**: `dubu-bench` (`dubu eval`: 4-tier perf/SLO, KLD/PPL quant fidelity, RULER + over-refusal behavioral suites, Pareto gates, `--endpoint-kind llama-cpp`), `dubu-ops` (`dubu ops`: catalog verification, release checks, Heretic study preparation), `dubu-cli` (`dubu` unified binary).
 
-Use separate build, authentication, GPU, and physical transport receipts. See [Dubu releases](../llm/docs/release.md) for promotion and artifact identity checks.
+## Declarative Data & Deployment
+
+- `catalog/`: Model recipes (`recipes/`), node tier profiles (`profiles/`), ComfyUI model locks and workflows (`media/`), and Heretic config (`heretic/config.toml`).
+- `deploy/`: Pinned external revisions (`pins.env`), Dockerfiles (`docker/appliance.Dockerfile`, `docker/media-comfy.Dockerfile`), Compose overlays (`compose/`), and `host-setup.sh`.
+- `benchmarks/`: Upstream `llama.cpp` comparison patches (`llama-cpp/`), low-level `gfx1151` HIP instruments (`hardware/`), and behavioral corpora (`corpora/`).

@@ -1,0 +1,45 @@
+[package]
+name = "dubu-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["wgpu"]
+wgpu = ["dubu-kernels/wgpu"]
+vulkan = ["dubu-kernels/vulkan"]
+metal = ["dubu-kernels/metal"]
+metal-native = ["dubu-kernels/metal-native"]
+hip = ["dubu-kernels/hip"]
+cpu = ["dubu-kernels/cpu"]
+usb4-rdma = ["dubu-dist/usb4-rdma"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+cubecl.workspace = true
+half.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dubu-bench.workspace = true
+dubu-core.workspace = true
+dubu-dist.workspace = true
+dubu-engine.workspace = true
+dubu-gguf.workspace = true
+dubu-kernels.workspace = true
+dubu-kv.workspace = true
+dubu-media.workspace = true
+dubu-models.workspace = true
+dubu-ops.workspace = true
+dubu-server.workspace = true
+dubu-tokenizer.workspace = true
+
+[[bin]]
+name = "dubu"
+path = "src/main.rs"

@@ -1,3 +1,0 @@
-^per_layer_token_embd\.weight$=q4_0
-^(token_embd|output)\.weight$=q8_0
-^blk\.[0-9]+\.(attn_[a-z0-9_]+|ssm_[a-z0-9_]+|ffn_gate_inp|ffn_(gate|up|down)_shexp)\.weight$=q8_0
