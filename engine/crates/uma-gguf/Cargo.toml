@@ -1,0 +1,13 @@
+[package]
+name = "uma-gguf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+half.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uma-core.workspace = true

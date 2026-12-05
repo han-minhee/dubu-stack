@@ -1,0 +1,21 @@
+[package]
+name = "uma-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cubecl.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uma-core.workspace = true
+uma-dist.workspace = true
+uma-gguf.workspace = true
+uma-kernels.workspace = true
+uma-kv.workspace = true
+uma-models.workspace = true
+uma-tokenizer.workspace = true

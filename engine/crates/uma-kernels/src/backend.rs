@@ -1,0 +1,408 @@
+use std::sync::Arc;
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uma_core::{DType, DeviceProfile};
+
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error("no suitable CubeCL compute device available: {0}")]
+    NoDevice(String),
+    #[error("CubeCL server error: {0}")]
+    Server(String),
+    #[error("invalid kernel argument or shape: {0}")]
+    InvalidArg(String),
+}
+
+pub type Result<T> = std::result::Result<T, KernelError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackendPreference {
+    Auto,
+    Vulkan,
+    Dx12,
+    Metal,
+    MetalNative,
+    Hip,
+    Wgpu,
+    Cpu,
+}
+
+impl BackendPreference {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "vulkan" | "vk" => Ok(Self::Vulkan),
+            "dx12" | "d3d12" => Ok(Self::Dx12),
+            "metal" | "msl" => Ok(Self::Metal),
+            "metal-native" => Ok(Self::MetalNative),
+            "hip" | "rocm" => Ok(Self::Hip),
+            "wgpu" => Ok(Self::Wgpu),
+            "cpu" => Ok(Self::Cpu),
+            other => Err(KernelError::InvalidArg(format!(
+                "unknown backend preference: {other}"
+            ))),
+        }
+    }
+}
+
+/// Active CubeCL device handle + calibrated UMA profile.
+#[derive(Clone)]
+pub struct UmaDevice {
+    pub client: Client,
+    pub profile: DeviceProfile,
+    pub max_alloc_bytes: u64,
+    pub max_units_per_cube: u32,
+    pub plane_size_min: u32,
+    pub supports_f16: bool,
+    pub supports_cmma_f16_f32: bool,
+    pub supports_cmma_bf16_f32: bool,
+    pub supports_cmma_i8_i32: bool,
+    pub supports_native_dp4a: bool,
+    pub fingerprint: String,
+    pub launch_count: Arc<std::sync::atomic::AtomicU64>,
+    sync_handle: Handle,
+}
+
+impl UmaDevice {
+    /// Initialize the best UMA compute device according to `pref`.
+    pub fn init(pref: BackendPreference) -> Result<Self> {
+        let (device, backend_label): (cubecl::Device, &'static str) = match pref {
+            BackendPreference::Auto => Self::select_auto()?,
+            BackendPreference::Vulkan => (Self::select_wgpu_vulkan()?, "wgpu-vulkan"),
+            BackendPreference::Dx12 => (
+                cubecl::Device::dx12(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
+                    .or_else(|_| {
+                        cubecl::Device::dx12(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+                    })
+                    .or_else(|_| cubecl::Device::dx12(cubecl::device::WgpuDeviceKind::default()))
+                    .map_err(|e| KernelError::NoDevice(e.to_string()))?,
+                "wgpu-dx12",
+            ),
+            BackendPreference::Metal => (
+                cubecl::Device::metal_msl(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
+                    .or_else(|_| {
+                        cubecl::Device::metal_msl(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+                    })
+                    .map_err(|e| KernelError::NoDevice(e.to_string()))?,
+                "wgpu-metal",
+            ),
+            BackendPreference::MetalNative => (
+                cubecl::Device::metal(cubecl::device::MetalDevice::IntegratedGpu(0))
+                    .or_else(|_| cubecl::Device::metal(cubecl::device::MetalDevice::DiscreteGpu(0)))
+                    .map_err(|e| KernelError::NoDevice(e.to_string()))?,
+                "metal-native",
+            ),
+            BackendPreference::Hip => (
+                cubecl::Device::rocm(0).map_err(|e| KernelError::NoDevice(e.to_string()))?,
+                "rocm-hip",
+            ),
+            BackendPreference::Wgpu => (
+                cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
+                    .or_else(|_| {
+                        cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+                    })
+                    .map_err(|e| KernelError::NoDevice(e.to_string()))?,
+                "wgpu",
+            ),
+            BackendPreference::Cpu => (
+                cubecl::Device::cpu().map_err(|e| KernelError::NoDevice(e.to_string()))?,
+                "cpu",
+            ),
+        };
+
+        let client = device.client();
+        let props = client.properties().clone();
+        let identity_name = if props.identity.name.is_empty() {
+            client.name().to_owned()
+        } else {
+            props.identity.name.clone()
+        };
+        let combined_id = format!("{identity_name} ({})", props.identity.fingerprint);
+        let plane_size_min = props.hardware.plane_size_min.max(1);
+        let plane_dim = props
+            .hardware
+            .plane_size_max
+            .max(props.hardware.plane_size_min);
+        let max_shared = props.hardware.max_shared_memory_size;
+        let supports_cmma =
+            props.hardware.num_tensor_cores.is_some() || !props.features.matmul.cmma.is_empty();
+        let f16_ty = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16);
+        let bf16_ty = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::BF16);
+        let f32_ty = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32);
+        let i8_ty = cubecl::ir::ElemType::Int(cubecl::ir::IntKind::I8);
+        let i32_ty = cubecl::ir::ElemType::Int(cubecl::ir::IntKind::I32);
+        let supports_f16 = props.supports_type(f16_ty);
+        let has_cmma_16 = |ab_ty, cd_ty| {
+            props.features.matmul.cmma.iter().any(|c| {
+                c.a_type == ab_ty
+                    && c.b_type == ab_ty
+                    && c.cd_type == cd_ty
+                    && c.m == 16
+                    && c.n == 16
+                    && c.k == 16
+            })
+        };
+        let supports_cmma_f16_f32 = has_cmma_16(f16_ty, f32_ty);
+        let supports_cmma_bf16_f32 = props.supports_type(bf16_ty) && has_cmma_16(bf16_ty, f32_ty);
+        let supports_cmma_i8_i32 = props.supports_type(i8_ty) && has_cmma_16(i8_ty, i32_ty);
+        let supports_native_dp4a = backend_label == "wgpu-vulkan" && supports_f16;
+        let unified_memory =
+            !matches!(pref, BackendPreference::Cpu) && !matches!(device, cubecl::Device::Cpu(_));
+
+        let mut profile = DeviceProfile::detect(
+            &combined_id,
+            backend_label,
+            plane_dim,
+            max_shared,
+            supports_cmma,
+            unified_memory,
+        );
+        profile.name = identity_name;
+
+        let max_alloc_bytes = props.memory.max_page_size;
+        let max_units_per_cube = props.hardware.max_units_per_cube.max(256);
+
+        let sync_handle = client.empty(4);
+        Ok(Self {
+            client,
+            profile,
+            max_alloc_bytes,
+            max_units_per_cube,
+            plane_size_min,
+            supports_f16,
+            supports_cmma_f16_f32,
+            supports_cmma_bf16_f32,
+            supports_cmma_i8_i32,
+            supports_native_dp4a,
+            fingerprint: props.identity.fingerprint,
+            launch_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            sync_handle,
+        })
+    }
+
+    fn select_wgpu_vulkan() -> Result<cubecl::Device> {
+        cubecl::Device::vulkan(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
+            .or_else(|_| cubecl::Device::vulkan(cubecl::device::WgpuDeviceKind::DiscreteGpu(0)))
+            .or_else(|_| cubecl::Device::vulkan(cubecl::device::WgpuDeviceKind::default()))
+            .map_err(|e| KernelError::NoDevice(e.to_string()))
+    }
+
+    fn select_auto() -> Result<(cubecl::Device, &'static str)> {
+        if let Ok(d) = cubecl::Device::rocm(0) {
+            return Ok((d, "rocm-hip"));
+        }
+        if let Ok(d) = cubecl::Device::metal(cubecl::device::MetalDevice::IntegratedGpu(0)) {
+            return Ok((d, "metal-native"));
+        }
+        if let Ok(d) = cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
+            .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0)))
+        {
+            return Ok((d, "wgpu"));
+        }
+        if let Ok(d) = cubecl::Device::cpu() {
+            return Ok((d, "cpu"));
+        }
+        Ok((cubecl::Device::default(), "default"))
+    }
+
+    #[inline]
+    pub fn record_launch(&self) {
+        self.launch_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn launch_count(&self) -> u64 {
+        self.launch_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn reset_launch_count(&self) {
+        self.launch_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn create_f32(&self, data: &[f32]) -> GpuBuffer {
+        let handle = self.client.create_from_slice(f32::as_bytes(data));
+        GpuBuffer {
+            handle,
+            len: data.len(),
+            dtype: DType::F32,
+        }
+    }
+
+    pub fn create_u32(&self, data: &[u32]) -> GpuBuffer {
+        let handle = self.client.create_from_slice(u32::as_bytes(data));
+        GpuBuffer {
+            handle,
+            len: data.len(),
+            dtype: DType::F32, // word buffer
+        }
+    }
+
+    pub fn create_u32_from_vec_u8(&self, mut data: Vec<u8>) -> GpuBuffer {
+        let pad = (4 - (data.len() % 4)) % 4;
+        if pad > 0 {
+            data.resize(data.len() + pad, 0);
+        }
+        let len = data.len() / 4;
+        let handle = self
+            .client
+            .create(cubecl::bytes::Bytes::from_bytes_vec(data));
+        GpuBuffer {
+            handle,
+            len,
+            dtype: DType::F32,
+        }
+    }
+
+    pub fn with_persistent_allocations<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        self.client.memory_persistent_allocation((), |_| f())
+    }
+
+    pub fn create_u32_from_bytes(&self, bytes: &[u8]) -> GpuBuffer {
+        let pad = (4 - (bytes.len() % 4)) % 4;
+        if pad == 0 {
+            let handle = self.client.create_from_slice(bytes);
+            GpuBuffer {
+                handle,
+                len: bytes.len() / 4,
+                dtype: DType::F32,
+            }
+        } else {
+            let mut buf = Vec::with_capacity(bytes.len() + pad);
+            buf.extend_from_slice(bytes);
+            buf.resize(bytes.len() + pad, 0);
+            let handle = self.client.create_from_slice(&buf);
+            GpuBuffer {
+                handle,
+                len: buf.len() / 4,
+                dtype: DType::F32,
+            }
+        }
+    }
+
+    pub fn empty_f32(&self, len: usize) -> GpuBuffer {
+        let alloc_len = len.max(1);
+        let handle = self.client.empty(alloc_len * size_of::<f32>());
+        GpuBuffer {
+            handle,
+            len: alloc_len,
+            dtype: DType::F32,
+        }
+    }
+
+    pub fn zeros_f32(&self, len: usize) -> GpuBuffer {
+        let alloc_len = len.max(1);
+        let zeros = vec![0.0f32; alloc_len];
+        self.create_f32(&zeros)
+    }
+
+    pub fn empty_u32(&self, len: usize) -> GpuBuffer {
+        let alloc_len = len.max(1);
+        let handle = self.client.empty(alloc_len * size_of::<u32>());
+        GpuBuffer {
+            handle,
+            len: alloc_len,
+            dtype: DType::F32,
+        }
+    }
+
+    pub fn zeros_u32(&self, len: usize) -> GpuBuffer {
+        let alloc_len = len.max(1);
+        let zeros = vec![0u32; alloc_len];
+        self.create_u32(&zeros)
+    }
+
+    pub fn read_f32(&self, buf: &GpuBuffer) -> Result<Vec<f32>> {
+        let bytes = self
+            .client
+            .read_one(buf.handle.clone())
+            .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        Ok(f32::from_bytes(&bytes)[..buf.len].to_vec())
+    }
+
+    pub fn read_u32(&self, buf: &GpuBuffer) -> Result<Vec<u32>> {
+        let bytes = self
+            .client
+            .read_one(buf.handle.clone())
+            .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        Ok(u32::from_bytes(&bytes)[..buf.len].to_vec())
+    }
+
+    pub fn read_bytes(&self, buf: &GpuBuffer) -> Result<cubecl::bytes::Bytes> {
+        self.client
+            .read_one(buf.handle.clone())
+            .map_err(|e| KernelError::Server(format!("{e:?}")))
+    }
+
+    pub fn read_bytes_into(&self, buf: &GpuBuffer, n_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
+        let bytes = self
+            .client
+            .read_one(buf.handle.clone())
+            .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        let copy_len = n_bytes.min(bytes.len());
+        out.clear();
+        out.extend_from_slice(&bytes[..copy_len]);
+        Ok(())
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        let _ = self
+            .client
+            .read_one(self.sync_handle.clone())
+            .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        Ok(())
+    }
+
+    /// Optimal 1D cube size bounded by hardware `max_units_per_cube`.
+    pub fn cube_dim_1d(&self, desired: u32) -> u32 {
+        desired
+            .min(self.max_units_per_cube)
+            .max(self.profile.plane_dim)
+    }
+}
+
+/// Device-resident GPU buffer handle with logical element length (`f32` or `u32` words).
+#[derive(Clone, Debug)]
+pub struct GpuBuffer {
+    pub handle: Handle,
+    pub len: usize,
+    pub dtype: DType,
+}
+
+impl GpuBuffer {
+    pub fn byte_len(&self) -> usize {
+        self.len * 4
+    }
+
+    pub fn as_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len) }
+    }
+
+    /// View this buffer as a slice of 128-bit `Vector<T, Const<4>>` elements.
+    pub fn as_vec4_arg(&self) -> BufferArg {
+        debug_assert!(
+            self.len.is_multiple_of(4),
+            "vec4 buffer len {} not divisible by 4",
+            self.len
+        );
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len / 4) }
+    }
+
+    /// View a packed `u32` buffer (2x `f16` per `u32`) as `self.len * 2` native `half::f16` elements.
+    pub fn as_f16_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len * 2) }
+    }
+
+    /// View a packed `u32` buffer (2x `f16` per `u32`, `len` even) as `self.len / 2` `Vector<half::f16, Const<4>>` elements.
+    pub fn as_f16_vec4_arg(&self) -> BufferArg {
+        debug_assert!(
+            self.len.is_multiple_of(2),
+            "f16 vec4 buffer len {} not divisible by 2",
+            self.len
+        );
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len / 2) }
+    }
+}

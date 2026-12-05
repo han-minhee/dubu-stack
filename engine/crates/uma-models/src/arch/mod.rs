@@ -1,0 +1,1779 @@
+#![allow(
+    clippy::too_many_arguments,
+    clippy::assign_op_pattern,
+    clippy::unnecessary_cast
+)]
+
+pub mod deepseek41;
+pub mod gemma4;
+pub mod inkling2;
+pub mod minimax_m3;
+pub mod qwen4;
+#[cfg(test)]
+mod tests;
+
+use cubecl::prelude::*;
+use half::{bf16, f16};
+use uma_core::{DType, dequantize_row};
+use uma_gguf::{GgufFile, MappedTensorView};
+use uma_kernels::{GpuBuffer, UmaDevice, activation, sampling};
+
+use crate::config::{FfnActivation, ModelConfig, Result};
+use crate::scratch::{ExecutionScratch, WeightMatrix};
+use crate::weights::{
+    ExpertWeights, LoadOptions, prepare_raw_slice, read_f32_vector, upload_matrix,
+};
+pub use uma_kernels::indexer::select_top_k_indices as indexer_top_k;
+
+#[cube(launch_unchecked)]
+fn add_into_kernel(a: &[f32], b: &[f32], out: &mut [f32], len: u32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < (len as usize) {
+        out[i] = a[i] + b[i];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn add_inplace_kernel(dst: &mut [f32], src: &[f32], len: u32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < (len as usize) {
+        dst[i] = dst[i] + src[i];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn copy_slice_kernel(src: &[f32], dst: &mut [f32], src_off: u32, dst_off: u32, len: u32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < (len as usize) {
+        dst[(dst_off as usize) + i] = src[(src_off as usize) + i];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn mul_elem_kernel(a: &[f32], b: &[f32], out: &mut [f32], len: u32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < (len as usize) {
+        out[i] = a[i] * b[i];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn add_bias_kernel(buf: &mut [f32], bias: &[f32], batch: u32, cols: u32) {
+    let i = ABSOLUTE_POS as usize;
+    let cols_u = cols as usize;
+    if i < (batch as usize) * cols_u {
+        buf[i] = buf[i] + bias[i % cols_u];
+    }
+}
+
+pub fn add_into(dev: &UmaDevice, a: &GpuBuffer, b: &GpuBuffer, out: &GpuBuffer, len: usize) {
+    let cubes = (len as u32).div_ceil(256);
+    unsafe {
+        add_into_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            a.as_arg(),
+            b.as_arg(),
+            out.as_arg(),
+            len as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn add_inplace(dev: &UmaDevice, dst: &GpuBuffer, src: &GpuBuffer, len: usize) {
+    let cubes = (len as u32).div_ceil(256);
+    unsafe {
+        add_inplace_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            dst.as_arg(),
+            src.as_arg(),
+            len as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn copy_slice(
+    dev: &UmaDevice,
+    src: &GpuBuffer,
+    dst: &GpuBuffer,
+    src_off: usize,
+    dst_off: usize,
+    len: usize,
+) {
+    let cubes = (len as u32).div_ceil(256);
+    unsafe {
+        copy_slice_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            src.as_arg(),
+            dst.as_arg(),
+            src_off as u32,
+            dst_off as u32,
+            len as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn mul_elem(dev: &UmaDevice, a: &GpuBuffer, b: &GpuBuffer, out: &GpuBuffer, len: usize) {
+    let cubes = (len as u32).div_ceil(256);
+    unsafe {
+        mul_elem_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            a.as_arg(),
+            b.as_arg(),
+            out.as_arg(),
+            len as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn add_bias(dev: &UmaDevice, buf: &GpuBuffer, bias: &GpuBuffer, batch: usize, cols: usize) {
+    let cubes = ((batch * cols) as u32).div_ceil(256);
+    unsafe {
+        add_bias_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            buf.as_arg(),
+            bias.as_arg(),
+            batch as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+// ---------- Zero-Drain GPU Tensor Utility Kernels (UMA iGPU Optimization) ----------
+
+#[cube(launch_unchecked)]
+fn split_interleaved_q_gate_kernel(
+    q_full: &[f32],
+    q_out: &mut [f32],
+    gate_out: &mut [f32],
+    total: u32,
+    head_dim: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    let hd = head_dim as usize;
+    if idx < (total as usize) {
+        let bh = idx / hd;
+        let d = idx % hd;
+        let src_base = bh * 2usize * hd;
+        q_out[idx] = q_full[src_base + d];
+        gate_out[idx] = q_full[src_base + hd + d];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn split_deltanet_qkv_kernel(
+    conv_out: &[f32],
+    q_out: &mut [f32],
+    k_out: &mut [f32],
+    v_out: &mut [f32],
+    batch: u32,
+    k_dim: u32,
+    v_dim: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    let kd = k_dim as usize;
+    let vd = v_dim as usize;
+    let conv_ch = 2usize * kd + vd;
+    if idx < (batch as usize) * conv_ch {
+        let t = idx / conv_ch;
+        let c = idx % conv_ch;
+        let val = conv_out[idx];
+        if c < kd {
+            q_out[t * kd + c] = val;
+        } else if c < 2usize * kd {
+            k_out[t * kd + (c - kd)] = val;
+        } else {
+            v_out[t * vd + (c - 2usize * kd)] = val;
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
+fn signed_sqrt_dot_gate_kernel(
+    x_norm: &[f32],
+    k_norm: &[f32],
+    w_opt: &[f32],
+    value: &[f32],
+    dst: &mut [f32],
+    hc: u32,
+    hidden: u32,
+    #[comptime] has_w: bool,
+    #[comptime] add_to_dst: bool,
+) {
+    let t = CUBE_POS_X as usize;
+    let s = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let h_u = hidden as usize;
+    let hc_u = hc as usize;
+    let off = (t * hc_u + s) * h_u;
+
+    let mut local_dot = 0.0f32;
+    let mut d = tid;
+    while d < h_u {
+        let p = x_norm[off + d] * k_norm[off + d];
+        let term = if has_w { p * w_opt[s * h_u + d] } else { p };
+        local_dot += term;
+        d += cdim;
+    }
+
+    let p_sum = plane_sum(local_dot);
+    let mut sh = Shared::<[f32]>::new_slice(32usize);
+    if UNIT_POS_PLANE == 0u32 {
+        sh[PLANE_POS as usize] = p_sum;
+    }
+    sync_cube();
+    let n_planes = cdim / (PLANE_DIM as usize);
+    let mut dot = 0.0f32;
+    for p in 0..n_planes {
+        dot += sh[p];
+    }
+    dot = dot / f32::sqrt(f32::cast_from(hidden));
+    let mag = f32::sqrt(f32::max(f32::abs(dot), 1.0e-6_f32));
+    let signed_mag = select(dot < 0.0f32, -mag, mag);
+    let gate = 1.0f32 / (1.0f32 + f32::exp(-signed_mag));
+
+    let v_base = t * h_u;
+    let mut d2 = tid;
+    while d2 < h_u {
+        let gv = value[v_base + d2] * gate;
+        dst[off + d2] = if add_to_dst { dst[off + d2] + gv } else { gv };
+        d2 += cdim;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn mul_broadcast_row_kernel(buf: &mut [f32], vec: &[f32], batch: u32, cols: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    let c_u = cols as usize;
+    if idx < (batch as usize) * c_u {
+        buf[idx] = buf[idx] * vec[idx % c_u];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn scale_rows_by_vec_kernel(buf: &mut [f32], scales: &[f32], batch: u32, row_elems: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    let re = row_elems as usize;
+    if idx < (batch as usize) * re {
+        buf[idx] = buf[idx] * scales[idx / re];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn interleave_pair_kernel(a: &[f32], b: &[f32], dst: &mut [f32], batch: u32, cols: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    let c_u = cols as usize;
+    let c2 = c_u * 2usize;
+    if idx < (batch as usize) * c2 {
+        let t = idx / c2;
+        let rem = idx % c2;
+        dst[idx] = if rem < c_u {
+            a[t * c_u + rem]
+        } else {
+            b[t * c_u + (rem - c_u)]
+        };
+    }
+}
+
+#[cube(launch_unchecked)]
+fn strided_cols_kernel(
+    buf_a: &[f32],
+    buf_b: &mut [f32],
+    batch: u32,
+    wide_cols: u32,
+    col_off: u32,
+    slice_cols: u32,
+    #[comptime] scatter: bool,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    let sc = slice_cols as usize;
+    let wc = wide_cols as usize;
+    let co = col_off as usize;
+    if idx < (batch as usize) * sc {
+        let t = idx / sc;
+        let c = idx % sc;
+        if scatter {
+            buf_b[t * wc + co + c] = buf_a[idx];
+        } else {
+            buf_b[idx] = buf_a[t * wc + co + c];
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
+fn mean_cols_kernel(src: &[f32], dst: &mut [f32], batch: u32, cols: u32) {
+    let t = ABSOLUTE_POS as usize;
+    let c_u = cols as usize;
+    if t < (batch as usize) {
+        let mut s = 0.0f32;
+        for c in 0..c_u {
+            s += src[t * c_u + c];
+        }
+        dst[t] = s / f32::cast_from(cols);
+    }
+}
+
+pub fn split_interleaved_q_gate(
+    dev: &UmaDevice,
+    q_full: &GpuBuffer,
+    q_out: &GpuBuffer,
+    gate_out: &GpuBuffer,
+    total_elems: usize,
+    head_dim: usize,
+) {
+    let cubes = (total_elems as u32).div_ceil(256);
+    unsafe {
+        split_interleaved_q_gate_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            q_full.as_arg(),
+            q_out.as_arg(),
+            gate_out.as_arg(),
+            total_elems as u32,
+            head_dim as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn split_deltanet_qkv(
+    dev: &UmaDevice,
+    conv_out: &GpuBuffer,
+    q_out: &GpuBuffer,
+    k_out: &GpuBuffer,
+    v_out: &GpuBuffer,
+    batch: usize,
+    k_dim: usize,
+    v_dim: usize,
+) {
+    let total = batch * (2 * k_dim + v_dim);
+    let cubes = (total as u32).div_ceil(256);
+    unsafe {
+        split_deltanet_qkv_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            conv_out.as_arg(),
+            q_out.as_arg(),
+            k_out.as_arg(),
+            v_out.as_arg(),
+            batch as u32,
+            k_dim as u32,
+            v_dim as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn signed_sqrt_dot_gate(
+    dev: &UmaDevice,
+    x_norm: &GpuBuffer,
+    k_norm: &GpuBuffer,
+    weight_opt: Option<&GpuBuffer>,
+    value: &GpuBuffer,
+    dst: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    hidden: usize,
+    add_to_dst: bool,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    let has_w = weight_opt.is_some();
+    let w_buf = weight_opt.unwrap_or(x_norm);
+    unsafe {
+        signed_sqrt_dot_gate_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, hc as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            x_norm.as_arg(),
+            k_norm.as_arg(),
+            w_buf.as_arg(),
+            value.as_arg(),
+            dst.as_arg(),
+            hc as u32,
+            hidden as u32,
+            has_w,
+            add_to_dst,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn mul_broadcast_row(
+    dev: &UmaDevice,
+    buf: &GpuBuffer,
+    vec: &GpuBuffer,
+    batch: usize,
+    cols: usize,
+) {
+    let cubes = ((batch * cols) as u32).div_ceil(256);
+    unsafe {
+        mul_broadcast_row_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            buf.as_arg(),
+            vec.as_arg(),
+            batch as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn scale_rows_by_vec(
+    dev: &UmaDevice,
+    buf: &GpuBuffer,
+    scales: &GpuBuffer,
+    batch: usize,
+    row_elems: usize,
+) {
+    let cubes = ((batch * row_elems) as u32).div_ceil(256);
+    unsafe {
+        scale_rows_by_vec_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            buf.as_arg(),
+            scales.as_arg(),
+            batch as u32,
+            row_elems as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn interleave_pair(
+    dev: &UmaDevice,
+    a: &GpuBuffer,
+    b: &GpuBuffer,
+    dst: &GpuBuffer,
+    batch: usize,
+    cols: usize,
+) {
+    let cubes = ((batch * 2 * cols) as u32).div_ceil(256);
+    unsafe {
+        interleave_pair_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            a.as_arg(),
+            b.as_arg(),
+            dst.as_arg(),
+            batch as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn extract_strided_cols(
+    dev: &UmaDevice,
+    src_wide: &GpuBuffer,
+    dst_slice: &GpuBuffer,
+    batch: usize,
+    wide_cols: usize,
+    col_off: usize,
+    slice_cols: usize,
+) {
+    let cubes = ((batch * slice_cols) as u32).div_ceil(256);
+    unsafe {
+        strided_cols_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            src_wide.as_arg(),
+            dst_slice.as_arg(),
+            batch as u32,
+            wide_cols as u32,
+            col_off as u32,
+            slice_cols as u32,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn scatter_strided_cols(
+    dev: &UmaDevice,
+    src_slice: &GpuBuffer,
+    dst_wide: &GpuBuffer,
+    batch: usize,
+    wide_cols: usize,
+    col_off: usize,
+    slice_cols: usize,
+) {
+    let cubes = ((batch * slice_cols) as u32).div_ceil(256);
+    unsafe {
+        strided_cols_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            src_slice.as_arg(),
+            dst_wide.as_arg(),
+            batch as u32,
+            wide_cols as u32,
+            col_off as u32,
+            slice_cols as u32,
+            true,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn mean_cols(dev: &UmaDevice, src: &GpuBuffer, dst: &GpuBuffer, batch: usize, cols: usize) {
+    let cubes = (batch as u32).div_ceil(256);
+    unsafe {
+        mean_cols_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            src.as_arg(),
+            dst.as_arg(),
+            batch as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+// ---------- Weight Loading Helpers (GPU + CPU) ----------
+
+pub fn load_matrix(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    name: &str,
+    opts: &LoadOptions,
+    bytes: &mut u64,
+) -> Result<WeightMatrix> {
+    let info = gguf.tensor_info(name)?;
+    let (rows, cols) = info.matrix_shape()?;
+    let raw = gguf.tensor_bytes(name)?;
+    let prep = prepare_raw_slice(name, info.ggml_type, rows, cols, raw, opts.repack_soa)?;
+    let wm = upload_matrix(dev, prep);
+    *bytes += wm.gpu_bytes();
+    Ok(wm)
+}
+
+pub fn load_opt_matrix(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    name: &str,
+    opts: &LoadOptions,
+    bytes: &mut u64,
+) -> Result<Option<WeightMatrix>> {
+    if gguf.tensors.contains_key(name) {
+        Ok(Some(load_matrix(dev, gguf, name, opts, bytes)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn load_vec(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    name: &str,
+    bytes: &mut u64,
+) -> Result<GpuBuffer> {
+    let v = read_f32_vector(gguf, name)?;
+    let buf = dev.create_f32(&v);
+    *bytes += buf.byte_len() as u64;
+    Ok(buf)
+}
+
+pub fn load_opt_vec(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    name: &str,
+    bytes: &mut u64,
+) -> Result<Option<GpuBuffer>> {
+    if gguf.tensors.contains_key(name) {
+        Ok(Some(load_vec(dev, gguf, name, bytes)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn load_opt_host_vec(gguf: &GgufFile, name: &str) -> Result<Option<Vec<f32>>> {
+    if gguf.tensors.contains_key(name) {
+        Ok(Some(read_f32_vector(gguf, name)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn load_3d_matrix_slices(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    name: &str,
+    opts: &LoadOptions,
+    bytes: &mut u64,
+) -> Result<Vec<WeightMatrix>> {
+    let info = gguf.tensor_info(name)?;
+    let (slices, rows, cols) = info.shape_3d()?;
+    let mut out = Vec::with_capacity(slices);
+    for s in 0..slices {
+        let raw = gguf.tensor_3d_slice_bytes(name, s)?;
+        let prep = prepare_raw_slice(
+            &format!("{name}.{s}"),
+            info.ggml_type,
+            rows,
+            cols,
+            raw,
+            opts.repack_soa,
+        )?;
+        let wm = upload_matrix(dev, prep);
+        *bytes += wm.gpu_bytes();
+        out.push(wm);
+    }
+    Ok(out)
+}
+
+/// Shared MoE + Dense + Shared Expert FFN block across all frontier architectures.
+#[allow(clippy::large_enum_variant)]
+pub enum FrontierFfnWeights {
+    Dense {
+        gate: WeightMatrix,
+        up: WeightMatrix,
+        down: WeightMatrix,
+    },
+    Moe {
+        router: WeightMatrix,
+        exp_probs_b: Option<Vec<f32>>,
+        experts: Vec<ExpertWeights>,
+        shared_gate: Option<WeightMatrix>,
+        shared_up: Option<WeightMatrix>,
+        shared_down: Option<WeightMatrix>,
+        shared_gate_inp: Option<WeightMatrix>,
+    },
+}
+
+impl FrontierFfnWeights {
+    pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
+        match self {
+            Self::Dense { gate, up, down } => gate.gpu_bytes() + up.gpu_bytes() + down.gpu_bytes(),
+            Self::Moe {
+                router,
+                experts,
+                shared_gate,
+                shared_up,
+                shared_down,
+                shared_gate_inp,
+                ..
+            } => {
+                let mut total = router.gpu_bytes();
+                if let Some(ex) = experts.first() {
+                    total += (ex.gate.gpu_bytes() + ex.up.gpu_bytes() + ex.down.gpu_bytes())
+                        * (n_experts_used as u64);
+                }
+                for m in [shared_gate, shared_up, shared_down, shared_gate_inp]
+                    .into_iter()
+                    .flatten()
+                {
+                    total += m.gpu_bytes();
+                }
+                total
+            }
+        }
+    }
+}
+
+pub fn load_frontier_ffn_weights(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    l: usize,
+    cfg: &ModelConfig,
+    opts: &LoadOptions,
+    bytes: &mut u64,
+) -> Result<FrontierFfnWeights> {
+    let is_dense = cfg.n_experts == 0 || l < cfg.frontier.n_layer_dense_lead;
+    if is_dense {
+        let gate = load_matrix(dev, gguf, &format!("blk.{l}.ffn_gate.weight"), opts, bytes)?;
+        let up = load_matrix(dev, gguf, &format!("blk.{l}.ffn_up.weight"), opts, bytes)?;
+        let down = load_matrix(dev, gguf, &format!("blk.{l}.ffn_down.weight"), opts, bytes)?;
+        return Ok(FrontierFfnWeights::Dense { gate, up, down });
+    }
+
+    let router = load_matrix(
+        dev,
+        gguf,
+        &format!("blk.{l}.ffn_gate_inp.weight"),
+        opts,
+        bytes,
+    )?;
+    let exp_probs_b = load_opt_host_vec(gguf, &format!("blk.{l}.exp_probs_b.bias"))?
+        .or(load_opt_host_vec(
+            gguf,
+            &format!("blk.{l}.ffn_exp_probs_b"),
+        )?)
+        .or(load_opt_host_vec(
+            gguf,
+            &format!("blk.{l}.ffn_exp_probs_b.weight"),
+        )?);
+
+    let mut experts = Vec::with_capacity(cfg.n_experts);
+    let gate_up_3d = format!("blk.{l}.ffn_gate_up_exps.weight");
+    let gate_3d = format!("blk.{l}.ffn_gate_exps.weight");
+    let up_3d = format!("blk.{l}.ffn_up_exps.weight");
+    let down_3d = format!("blk.{l}.ffn_down_exps.weight");
+
+    if gguf.tensors.contains_key(&gate_up_3d) && gguf.tensors.contains_key(&down_3d) {
+        let gu_info = gguf.tensor_info(&gate_up_3d)?;
+        let (slices, total_rows, cols) = gu_info.shape_3d()?;
+        let half_rows = total_rows / 2;
+        let down_info = gguf.tensor_info(&down_3d)?;
+        let (_, d_rows, d_cols) = down_info.shape_3d()?;
+        for e in 0..slices.min(cfg.n_experts) {
+            let gu_raw = gguf.tensor_3d_slice_bytes(&gate_up_3d, e)?;
+            let half_bytes = gu_raw.len() / 2;
+            let gp = prepare_raw_slice(
+                &format!("blk.{l}.ffn_gate.{e}"),
+                gu_info.ggml_type,
+                half_rows,
+                cols,
+                &gu_raw[..half_bytes],
+                opts.repack_soa,
+            )?;
+            let up = prepare_raw_slice(
+                &format!("blk.{l}.ffn_up.{e}"),
+                gu_info.ggml_type,
+                half_rows,
+                cols,
+                &gu_raw[half_bytes..],
+                opts.repack_soa,
+            )?;
+            let dp_raw = gguf.tensor_3d_slice_bytes(&down_3d, e)?;
+            let dp = prepare_raw_slice(
+                &format!("blk.{l}.ffn_down.{e}"),
+                down_info.ggml_type,
+                d_rows,
+                d_cols,
+                dp_raw,
+                opts.repack_soa,
+            )?;
+            let gate = upload_matrix(dev, gp);
+            let up = upload_matrix(dev, up);
+            let down = upload_matrix(dev, dp);
+            *bytes += gate.gpu_bytes() + up.gpu_bytes() + down.gpu_bytes();
+            experts.push(ExpertWeights { gate, up, down });
+        }
+    } else if gguf.tensors.contains_key(&gate_3d)
+        && gguf.tensors.contains_key(&up_3d)
+        && gguf.tensors.contains_key(&down_3d)
+    {
+        let gates = load_3d_matrix_slices(dev, gguf, &gate_3d, opts, bytes)?;
+        let ups = load_3d_matrix_slices(dev, gguf, &up_3d, opts, bytes)?;
+        let downs = load_3d_matrix_slices(dev, gguf, &down_3d, opts, bytes)?;
+        for ((g, u), d) in gates.into_iter().zip(ups).zip(downs) {
+            experts.push(ExpertWeights {
+                gate: g,
+                up: u,
+                down: d,
+            });
+        }
+    } else {
+        for e in 0..cfg.n_experts {
+            let gate = load_matrix(
+                dev,
+                gguf,
+                &format!("blk.{l}.ffn_gate.{e}.weight"),
+                opts,
+                bytes,
+            )?;
+            let up = load_matrix(
+                dev,
+                gguf,
+                &format!("blk.{l}.ffn_up.{e}.weight"),
+                opts,
+                bytes,
+            )?;
+            let down = load_matrix(
+                dev,
+                gguf,
+                &format!("blk.{l}.ffn_down.{e}.weight"),
+                opts,
+                bytes,
+            )?;
+            experts.push(ExpertWeights { gate, up, down });
+        }
+    }
+
+    let shared_gate = load_opt_matrix(
+        dev,
+        gguf,
+        &format!("blk.{l}.ffn_gate_shexp.weight"),
+        opts,
+        bytes,
+    )?;
+    let shared_up = load_opt_matrix(
+        dev,
+        gguf,
+        &format!("blk.{l}.ffn_up_shexp.weight"),
+        opts,
+        bytes,
+    )?;
+    let shared_down = load_opt_matrix(
+        dev,
+        gguf,
+        &format!("blk.{l}.ffn_down_shexp.weight"),
+        opts,
+        bytes,
+    )?;
+    let shared_gate_inp = load_opt_matrix(
+        dev,
+        gguf,
+        &format!("blk.{l}.ffn_gate_inp_shexp.weight"),
+        opts,
+        bytes,
+    )?;
+
+    Ok(FrontierFfnWeights::Moe {
+        router,
+        exp_probs_b,
+        experts,
+        shared_gate,
+        shared_up,
+        shared_down,
+        shared_gate_inp,
+    })
+}
+
+pub fn apply_ffn_activation_gpu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    out: &GpuBuffer,
+    len: usize,
+) {
+    match cfg.frontier.ffn_activation {
+        FfnActivation::SwiGlu => activation::fused_swiglu(dev, gate, up, out, len),
+        FfnActivation::GeGlu => activation::fused_geglu(dev, gate, up, out, len),
+        FfnActivation::SwiGluOai => activation::fused_swiglu_oai(
+            dev,
+            gate,
+            up,
+            out,
+            len,
+            cfg.frontier.swiglu_oai_alpha,
+            cfg.frontier.swiglu_oai_limit,
+        ),
+        FfnActivation::SiTu => activation::fused_situ(
+            dev,
+            gate,
+            up,
+            out,
+            len,
+            cfg.frontier.inkling2.situ_beta,
+            cfg.frontier.inkling2.situ_linear_beta,
+        ),
+    }
+}
+
+/// Executes dense or MoE (+ optional shared expert) FFN on GPU, writing result into `out_buf` (`[batch, hidden_size]`).
+/// Optionally accepts pre-computed router input (`gemma4_router_inp`) for Gemma 4's normalized/scaled MoE router.
+pub fn gpu_forward_ffn(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    ffn: &FrontierFfnWeights,
+    inp: &GpuBuffer,
+    router_inp_opt: Option<&GpuBuffer>,
+    out_buf: &GpuBuffer,
+    batch: usize,
+    scratch: &mut ExecutionScratch,
+) -> Result<()> {
+    let h = cfg.hidden_size;
+    match ffn {
+        FrontierFfnWeights::Dense { gate, up, down } => {
+            let inter = gate.rows();
+            gate.linear(dev, inp, &scratch.gate, &scratch.partial_scratch, batch);
+            up.linear(dev, inp, &scratch.up, &scratch.partial_scratch, batch);
+            apply_ffn_activation_gpu(
+                dev,
+                cfg,
+                &scratch.gate,
+                &scratch.up,
+                &scratch.gate,
+                batch * inter,
+            );
+            down.linear(dev, &scratch.gate, out_buf, &scratch.partial_scratch, batch);
+            Ok(())
+        }
+        FrontierFfnWeights::Moe {
+            router,
+            exp_probs_b,
+            experts,
+            shared_gate,
+            shared_up,
+            shared_down,
+            shared_gate_inp,
+        } => {
+            let n_exp = experts.len();
+            let k_used = cfg.n_experts_used.min(n_exp).max(1);
+            let mut out_host = vec![0.0f32; batch * h];
+            let router_src = router_inp_opt.unwrap_or(inp);
+            let tok_in_buf = dev.empty_f32(h);
+            let router_row_buf = dev.empty_f32(h);
+
+            for t in 0..batch {
+                copy_slice(dev, inp, &tok_in_buf, t * h, 0, h);
+                copy_slice(dev, router_src, &router_row_buf, t * h, 0, h);
+                router.linear(
+                    dev,
+                    &router_row_buf,
+                    &scratch.moe_router_logits,
+                    &scratch.partial_scratch,
+                    1,
+                );
+                let weights = if cfg.frontier.expert_gating_sigmoid {
+                    let logits = dev.read_f32(&scratch.moe_router_logits)?;
+                    logits[..n_exp]
+                        .iter()
+                        .map(|&z| 1.0 / (1.0 + (-z).exp()))
+                        .collect::<Vec<_>>()
+                } else {
+                    activation::softmax_rows(
+                        dev,
+                        &scratch.moe_router_logits,
+                        &scratch.moe_probs,
+                        1,
+                        n_exp,
+                    );
+                    dev.read_f32(&scratch.moe_probs)?[..n_exp].to_vec()
+                };
+
+                let mut scored: Vec<(usize, f32)> = (0..n_exp)
+                    .map(|i| {
+                        let bias = exp_probs_b.as_ref().map(|b| b[i]).unwrap_or(0.0);
+                        (i, weights[i] + bias)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+                let raw_selected: Vec<(usize, f32)> = scored[..k_used]
+                    .iter()
+                    .map(|&(idx, _)| (idx, weights[idx]))
+                    .collect();
+                let sum_w: f32 = raw_selected.iter().map(|&(_, w)| w).sum();
+                let scale = cfg.frontier.expert_weights_scale;
+
+                sampling::zero_f32(dev, &scratch.moe_accum, h);
+                for (ex_id, w_val) in raw_selected {
+                    let eff_w = if cfg.frontier.expert_weights_norm && k_used > 1 {
+                        (w_val / sum_w.max(1e-9)) * scale
+                    } else {
+                        w_val * scale
+                    };
+                    let ex = &experts[ex_id];
+                    let e_inter = ex.gate.rows();
+                    ex.gate
+                        .linear(dev, &tok_in_buf, &scratch.gate, &scratch.partial_scratch, 1);
+                    ex.up
+                        .linear(dev, &tok_in_buf, &scratch.up, &scratch.partial_scratch, 1);
+                    apply_ffn_activation_gpu(
+                        dev,
+                        cfg,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        e_inter,
+                    );
+                    ex.down.linear(
+                        dev,
+                        &scratch.gate,
+                        &scratch.ffn_out,
+                        &scratch.partial_scratch,
+                        1,
+                    );
+                    sampling::scale_add_f32(dev, &scratch.moe_accum, &scratch.ffn_out, eff_w, h);
+                }
+
+                // Shared expert (+ optional sigmoid shared gate)
+                if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
+                    let sh_inter = sg.rows();
+                    sg.linear(dev, &tok_in_buf, &scratch.gate, &scratch.partial_scratch, 1);
+                    su.linear(dev, &tok_in_buf, &scratch.up, &scratch.partial_scratch, 1);
+                    activation::fused_swiglu(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        sh_inter,
+                    );
+                    sd.linear(
+                        dev,
+                        &scratch.gate,
+                        &scratch.ffn_out,
+                        &scratch.partial_scratch,
+                        1,
+                    );
+                    let gate_scale = if let Some(ginp) = shared_gate_inp {
+                        ginp.linear(
+                            dev,
+                            &tok_in_buf,
+                            &scratch.moe_router_logits,
+                            &scratch.partial_scratch,
+                            1,
+                        );
+                        let gv = dev.read_f32(&scratch.moe_router_logits)?[0];
+                        1.0 / (1.0 + (-gv).exp())
+                    } else {
+                        1.0
+                    };
+                    sampling::scale_add_f32(
+                        dev,
+                        &scratch.moe_accum,
+                        &scratch.ffn_out,
+                        gate_scale,
+                        h,
+                    );
+                }
+
+                let acc_host = dev.read_f32(&scratch.moe_accum)?;
+                out_host[t * h..(t + 1) * h].copy_from_slice(&acc_host[..h]);
+            }
+
+            let uploaded = dev.create_f32(&out_host);
+            copy_slice(dev, &uploaded, out_buf, 0, 0, batch * h);
+            Ok(())
+        }
+    }
+}
+
+// ---------- Rolling N-Gram Hash (Qwen 4 PLE & DeepSeek V4.1 Engram) ----------
+
+pub fn compute_ngram_hash_indices(
+    prev_history: &[u32],
+    batch_tokens: &[u32],
+    token_map: Option<&[i32]>,
+    ngram_size: usize,
+    n_heads: usize,
+    heads_per_ngram: usize,
+    multipliers: &[u64],
+    vocab_sizes: &[u64],
+    offsets: &[u64],
+    eos_token: u32,
+) -> Vec<u32> {
+    let map_tok = |t: u32| -> u32 {
+        if let Some(m) = token_map
+            && let Some(&mapped) = m.get(t as usize)
+            && mapped >= 0
+        {
+            return mapped as u32;
+        }
+        t
+    };
+
+    let mut full: Vec<u32> = prev_history.iter().map(|&t| map_tok(t)).collect();
+    let base_idx = full.len();
+    full.extend(batch_tokens.iter().map(|&t| map_tok(t)));
+    let eos = map_tok(eos_token);
+
+    let mut out = Vec::with_capacity(batch_tokens.len() * n_heads);
+    for b in 0..batch_tokens.len() {
+        let pos = base_idx + b;
+        let mut ctx = vec![eos as u64; ngram_size];
+        ctx[0] = full[pos] as u64;
+        let mut cut = false;
+        for s in 1..ngram_size {
+            if pos < s {
+                cut = true;
+            }
+            let t = if cut { eos } else { full[pos - s] };
+            if t == eos {
+                cut = true;
+            }
+            ctx[s] = if cut { eos as u64 } else { t as u64 };
+        }
+
+        for n in 2..=ngram_size {
+            let mut mixed = ctx[0].wrapping_mul(multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx[j].wrapping_mul(multipliers[j]);
+            }
+            let base_h = (n - 2) * heads_per_ngram;
+            for g in 0..heads_per_ngram {
+                let h_i = base_h + g;
+                if h_i < n_heads {
+                    let v = vocab_sizes.get(h_i).copied().unwrap_or(1).max(1);
+                    let off = offsets.get(h_i).copied().unwrap_or(0);
+                    out.push(((mixed % v) + off) as u32);
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------- CPU Reference Loaders & Primitives ----------
+
+pub fn cpu_load_matrix(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
+    let info = gguf.tensor_info(name)?;
+    let (rows, cols) = info.matrix_shape()?;
+    cpu_dequant_slice(
+        info.ggml_type.to_dtype()?,
+        gguf.tensor_bytes(name)?,
+        rows,
+        cols,
+    )
+}
+
+pub fn cpu_load_opt_matrix(gguf: &GgufFile, name: &str) -> Result<Option<Vec<f32>>> {
+    if gguf.tensors.contains_key(name) {
+        Ok(Some(cpu_load_matrix(gguf, name)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn cpu_load_3d_slices(gguf: &GgufFile, name: &str) -> Result<Vec<Vec<f32>>> {
+    let info = gguf.tensor_info(name)?;
+    let (slices, rows, cols) = info.shape_3d()?;
+    let dt = info.ggml_type.to_dtype()?;
+    let mut out = Vec::with_capacity(slices);
+    for s in 0..slices {
+        let raw = gguf.tensor_3d_slice_bytes(name, s)?;
+        out.push(cpu_dequant_slice(dt, raw, rows, cols)?);
+    }
+    Ok(out)
+}
+
+pub fn cpu_dequant_slice(dtype: DType, raw: &[u8], rows: usize, cols: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; rows * cols];
+    match dtype {
+        DType::F32 => {
+            for (i, c) in raw[..rows * cols * 4].as_chunks::<4>().0.iter().enumerate() {
+                out[i] = f32::from_le_bytes(*c);
+            }
+        }
+        DType::F16 => {
+            for (i, c) in raw[..rows * cols * 2].as_chunks::<2>().0.iter().enumerate() {
+                out[i] = f16::from_le_bytes(*c).to_f32();
+            }
+        }
+        DType::BF16 => {
+            for (i, c) in raw[..rows * cols * 2].as_chunks::<2>().0.iter().enumerate() {
+                out[i] = bf16::from_le_bytes(*c).to_f32();
+            }
+        }
+        other => {
+            let rb = other.row_bytes(cols)?;
+            for r in 0..rows {
+                dequantize_row(
+                    other,
+                    &raw[r * rb..(r + 1) * rb],
+                    &mut out[r * cols..(r + 1) * cols],
+                )?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub struct CpuExpert {
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+}
+
+pub enum CpuFrontierFfn {
+    Dense {
+        gate: Vec<f32>,
+        up: Vec<f32>,
+        down: Vec<f32>,
+        inter: usize,
+    },
+    Moe {
+        router: Vec<f32>,
+        exp_probs_b: Option<Vec<f32>>,
+        experts: Vec<CpuExpert>,
+        inter: usize,
+        shared_gate: Option<Vec<f32>>,
+        shared_up: Option<Vec<f32>>,
+        shared_down: Option<Vec<f32>>,
+        shared_gate_inp: Option<Vec<f32>>,
+        shared_inter: usize,
+    },
+}
+
+pub fn cpu_load_frontier_ffn(
+    gguf: &GgufFile,
+    l: usize,
+    cfg: &ModelConfig,
+) -> Result<CpuFrontierFfn> {
+    let h = cfg.hidden_size;
+    let is_dense = cfg.n_experts == 0 || l < cfg.frontier.n_layer_dense_lead;
+    if is_dense {
+        let gate_name = format!("blk.{l}.ffn_gate.weight");
+        let (inter, _) = gguf.tensor_info(&gate_name)?.matrix_shape()?;
+        return Ok(CpuFrontierFfn::Dense {
+            gate: cpu_load_matrix(gguf, &gate_name)?,
+            up: cpu_load_matrix(gguf, &format!("blk.{l}.ffn_up.weight"))?,
+            down: cpu_load_matrix(gguf, &format!("blk.{l}.ffn_down.weight"))?,
+            inter,
+        });
+    }
+    let router = cpu_load_matrix(gguf, &format!("blk.{l}.ffn_gate_inp.weight"))?;
+    let exp_probs_b = load_opt_host_vec(gguf, &format!("blk.{l}.exp_probs_b.bias"))?
+        .or(load_opt_host_vec(
+            gguf,
+            &format!("blk.{l}.ffn_exp_probs_b"),
+        )?)
+        .or(load_opt_host_vec(
+            gguf,
+            &format!("blk.{l}.ffn_exp_probs_b.weight"),
+        )?);
+
+    let mut experts = Vec::with_capacity(cfg.n_experts);
+    let inter: usize;
+    let gate_up_3d = format!("blk.{l}.ffn_gate_up_exps.weight");
+    let gate_3d = format!("blk.{l}.ffn_gate_exps.weight");
+    let up_3d = format!("blk.{l}.ffn_up_exps.weight");
+    let down_3d = format!("blk.{l}.ffn_down_exps.weight");
+
+    if gguf.tensors.contains_key(&gate_up_3d) && gguf.tensors.contains_key(&down_3d) {
+        let gu_info = gguf.tensor_info(&gate_up_3d)?;
+        let (slices, total_rows, cols) = gu_info.shape_3d()?;
+        inter = total_rows / 2;
+        let down_info = gguf.tensor_info(&down_3d)?;
+        let (_, dr, dc) = down_info.shape_3d()?;
+        for e in 0..slices.min(cfg.n_experts) {
+            let gu_raw = gguf.tensor_3d_slice_bytes(&gate_up_3d, e)?;
+            let hb = gu_raw.len() / 2;
+            let dt = gu_info.ggml_type.to_dtype()?;
+            experts.push(CpuExpert {
+                gate: cpu_dequant_slice(dt, &gu_raw[..hb], inter, cols)?,
+                up: cpu_dequant_slice(dt, &gu_raw[hb..], inter, cols)?,
+                down: cpu_dequant_slice(
+                    down_info.ggml_type.to_dtype()?,
+                    gguf.tensor_3d_slice_bytes(&down_3d, e)?,
+                    dr,
+                    dc,
+                )?,
+            });
+        }
+    } else if gguf.tensors.contains_key(&gate_3d) {
+        let info = gguf.tensor_info(&gate_3d)?;
+        inter = info.shape_3d()?.1;
+        let gates = cpu_load_3d_slices(gguf, &gate_3d)?;
+        let ups = cpu_load_3d_slices(gguf, &up_3d)?;
+        let downs = cpu_load_3d_slices(gguf, &down_3d)?;
+        for ((g, u), d) in gates.into_iter().zip(ups).zip(downs) {
+            experts.push(CpuExpert {
+                gate: g,
+                up: u,
+                down: d,
+            });
+        }
+    } else {
+        let (r, _) = gguf
+            .tensor_info(&format!("blk.{l}.ffn_gate.0.weight"))?
+            .matrix_shape()?;
+        inter = r;
+        for e in 0..cfg.n_experts {
+            experts.push(CpuExpert {
+                gate: cpu_load_matrix(gguf, &format!("blk.{l}.ffn_gate.{e}.weight"))?,
+                up: cpu_load_matrix(gguf, &format!("blk.{l}.ffn_up.{e}.weight"))?,
+                down: cpu_load_matrix(gguf, &format!("blk.{l}.ffn_down.{e}.weight"))?,
+            });
+        }
+    }
+    let shared_gate = cpu_load_opt_matrix(gguf, &format!("blk.{l}.ffn_gate_shexp.weight"))?;
+    let shared_up = cpu_load_opt_matrix(gguf, &format!("blk.{l}.ffn_up_shexp.weight"))?;
+    let shared_down = cpu_load_opt_matrix(gguf, &format!("blk.{l}.ffn_down_shexp.weight"))?;
+    let shared_gate_inp = cpu_load_opt_matrix(gguf, &format!("blk.{l}.ffn_gate_inp_shexp.weight"))?;
+    let shared_inter = shared_gate
+        .as_ref()
+        .map(|g| g.len() / h)
+        .unwrap_or(cfg.frontier.shared_intermediate_size);
+
+    Ok(CpuFrontierFfn::Moe {
+        router,
+        exp_probs_b,
+        experts,
+        inter,
+        shared_gate,
+        shared_up,
+        shared_down,
+        shared_gate_inp,
+        shared_inter,
+    })
+}
+
+pub fn cpu_matmul(a: &[f32], b: &[f32], batch: usize, rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; batch * rows];
+    for t in 0..batch {
+        let xr = &a[t * cols..(t + 1) * cols];
+        for r in 0..rows {
+            let wr = &b[r * cols..(r + 1) * cols];
+            out[t * rows + r] = xr.iter().zip(wr.iter()).map(|(x, w)| x * w).sum();
+        }
+    }
+    out
+}
+
+pub fn cpu_rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let ss: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ss + eps).sqrt();
+    x.iter().zip(w.iter()).map(|(&a, &b)| a * inv * b).collect()
+}
+
+pub fn cpu_rms_norm_no_weight(x: &[f32], eps: f32) -> Vec<f32> {
+    let ss: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ss + eps).sqrt();
+    x.iter().map(|&a| a * inv).collect()
+}
+
+pub fn cpu_l2_norm(x: &[f32], eps: f32) -> Vec<f32> {
+    let ss: f32 = x.iter().map(|v| v * v).sum();
+    let inv = 1.0 / (ss + eps).sqrt();
+    x.iter().map(|&a| a * inv).collect()
+}
+
+pub fn cpu_l2_clip(x: &[f32], scale: Option<&[f32]>, thresh: f32, eps: f32) -> Vec<f32> {
+    let norm = (x.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+    let c = (thresh / norm).min(1.0);
+    x.iter()
+        .enumerate()
+        .map(|(i, &v)| v * scale.map(|s| s[i]).unwrap_or(1.0) * c)
+        .collect()
+}
+
+pub fn cpu_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+pub fn cpu_gelu_tanh(g: f32) -> f32 {
+    let t = (0.797_884_6_f32 * (g + 0.044715 * g * g * g)).tanh();
+    0.5 * g * (1.0 + t)
+}
+
+pub fn cpu_apply_ffn_act(cfg: &ModelConfig, gate: &[f32], up: &[f32]) -> Vec<f32> {
+    gate.iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| match cfg.frontier.ffn_activation {
+            FfnActivation::SwiGlu => (g * cpu_sigmoid(g)) * u,
+            FfnActivation::GeGlu => cpu_gelu_tanh(g) * u,
+            FfnActivation::SwiGluOai => {
+                let lim = cfg.frontier.swiglu_oai_limit;
+                let a = cfg.frontier.swiglu_oai_alpha;
+                let gc = g.min(lim);
+                let uc = u.clamp(-lim, lim);
+                gc * cpu_sigmoid(a * gc) * (uc + 1.0)
+            }
+            FfnActivation::SiTu => {
+                let b = cfg.frontier.inkling2.situ_beta;
+                let lb = cfg.frontier.inkling2.situ_linear_beta;
+                let act = b * (g / b).tanh() * cpu_sigmoid(g);
+                let uu = if lb > 0.0 { lb * (u / lb).tanh() } else { u };
+                act * uu
+            }
+        })
+        .collect()
+}
+
+pub fn cpu_forward_ffn(
+    cfg: &ModelConfig,
+    ffn: &CpuFrontierFfn,
+    inp: &[f32],
+    router_inp: Option<&[f32]>,
+    batch: usize,
+) -> Vec<f32> {
+    let h = cfg.hidden_size;
+    match ffn {
+        CpuFrontierFfn::Dense {
+            gate,
+            up,
+            down,
+            inter,
+        } => {
+            let g = cpu_matmul(inp, gate, batch, *inter, h);
+            let u = cpu_matmul(inp, up, batch, *inter, h);
+            let act = cpu_apply_ffn_act(cfg, &g, &u);
+            cpu_matmul(&act, down, batch, h, *inter)
+        }
+        CpuFrontierFfn::Moe {
+            router,
+            exp_probs_b,
+            experts,
+            inter,
+            shared_gate,
+            shared_up,
+            shared_down,
+            shared_gate_inp,
+            shared_inter,
+        } => {
+            let n_exp = experts.len();
+            let k_used = cfg.n_experts_used.min(n_exp).max(1);
+            let r_src = router_inp.unwrap_or(inp);
+            let mut out = vec![0.0f32; batch * h];
+            for t in 0..batch {
+                let x_row = &inp[t * h..(t + 1) * h];
+                let r_row = &r_src[t * h..(t + 1) * h];
+                let logits = cpu_matmul(r_row, router, 1, n_exp, h);
+                let weights: Vec<f32> = if cfg.frontier.expert_gating_sigmoid {
+                    logits.iter().map(|&v| cpu_sigmoid(v)).collect()
+                } else {
+                    let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let ex: Vec<f32> = logits.iter().map(|&v| (v - mx).exp()).collect();
+                    let sm: f32 = ex.iter().sum();
+                    ex.into_iter().map(|v| v / sm).collect()
+                };
+                let mut scored: Vec<(usize, f32)> = (0..n_exp)
+                    .map(|i| {
+                        (
+                            i,
+                            weights[i] + exp_probs_b.as_ref().map(|b| b[i]).unwrap_or(0.0),
+                        )
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let sel: Vec<(usize, f32)> = scored[..k_used]
+                    .iter()
+                    .map(|&(id, _)| (id, weights[id]))
+                    .collect();
+                let sum_w: f32 = sel.iter().map(|&(_, w)| w).sum();
+                let scale = cfg.frontier.expert_weights_scale;
+
+                for (ex_id, w) in sel {
+                    let eff_w = if cfg.frontier.expert_weights_norm && k_used > 1 {
+                        (w / sum_w.max(1e-9)) * scale
+                    } else {
+                        w * scale
+                    };
+                    let ex = &experts[ex_id];
+                    let g = cpu_matmul(x_row, &ex.gate, 1, *inter, h);
+                    let u = cpu_matmul(x_row, &ex.up, 1, *inter, h);
+                    let act = cpu_apply_ffn_act(cfg, &g, &u);
+                    let y = cpu_matmul(&act, &ex.down, 1, h, *inter);
+                    for d in 0..h {
+                        out[t * h + d] += eff_w * y[d];
+                    }
+                }
+
+                if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
+                    let g = cpu_matmul(x_row, sg, 1, *shared_inter, h);
+                    let u = cpu_matmul(x_row, su, 1, *shared_inter, h);
+                    let act: Vec<f32> = g
+                        .iter()
+                        .zip(u.iter())
+                        .map(|(&gv, &uv)| gv * cpu_sigmoid(gv) * uv)
+                        .collect();
+                    let y = cpu_matmul(&act, sd, 1, h, *shared_inter);
+                    let gs = if let Some(gi) = shared_gate_inp {
+                        cpu_sigmoid(cpu_matmul(x_row, gi, 1, 1, h)[0])
+                    } else {
+                        1.0
+                    };
+                    for d in 0..h {
+                        out[t * h + d] += gs * y[d];
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+pub fn cpu_rope_ex(
+    v: &mut [f32],
+    pos: usize,
+    rot_dim: usize,
+    rope_offset: usize,
+    theta: f32,
+    neox: bool,
+    inverse: bool,
+    custom_freqs: Option<&[f32]>,
+) {
+    if rot_dim < 2 {
+        return;
+    }
+    let slice = &mut v[rope_offset..rope_offset + rot_dim];
+    let half = rot_dim / 2;
+    for pair_idx in 0..half {
+        let base_freq = theta.powf(-2.0 * (pair_idx as f32) / (rot_dim as f32));
+        let inv_freq = if let Some(freqs) = custom_freqs {
+            let ff = freqs[pair_idx];
+            if !ff.is_finite() || ff > 1.0e20 {
+                0.0
+            } else {
+                base_freq / ff
+            }
+        } else {
+            base_freq
+        };
+        let angle = (pos as f32) * inv_freq;
+        let cos_a = angle.cos();
+        let sin_a = if inverse { -angle.sin() } else { angle.sin() };
+        let (i0, i1) = if neox {
+            (pair_idx, pair_idx + half)
+        } else {
+            (pair_idx * 2, pair_idx * 2 + 1)
+        };
+        let x0 = slice[i0];
+        let x1 = slice[i1];
+        slice[i0] = x0 * cos_a - x1 * sin_a;
+        slice[i1] = x0 * sin_a + x1 * cos_a;
+    }
+}
+
+/// Host-resident zero-copy mmap embedding table for huge PLE tables (`per_layer_token_embd.weight`)
+/// that exceed iGPU single-buffer limits (`> 1 GiB` on WGPU) and only need `batch` row gathers/step.
+pub struct HostEmbeddingTable {
+    view: MappedTensorView,
+    dtype: DType,
+    row_bytes: usize,
+}
+
+impl HostEmbeddingTable {
+    pub fn load_opt_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Self>> {
+        for &name in names {
+            if gguf.tensors.contains_key(name) {
+                let view = gguf.mapped_tensor_view(name)?;
+                let dtype = view.ggml_type.to_dtype()?;
+                let row_bytes = dtype.row_bytes(view.cols)?;
+                return Ok(Some(Self {
+                    view,
+                    dtype,
+                    row_bytes,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn lookup_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let cols = self.view.cols;
+        let raw = self.view.bytes();
+        let mut out = Vec::with_capacity(tokens.len() * cols);
+        for &tok in tokens {
+            let r = (tok as usize).min(self.view.rows.saturating_sub(1));
+            let slice = &raw[r * self.row_bytes..(r + 1) * self.row_bytes];
+            out.extend_from_slice(&cpu_dequant_slice(self.dtype, slice, 1, cols)?);
+        }
+        Ok(out)
+    }
+}
+
+/// 3D packed MoE projection tensor (`[n_experts, rows_per_expert, cols]`) stored in a single GPU allocation.
+#[allow(clippy::large_enum_variant)]
+pub enum PackedMoeProj {
+    Q8_0SoA {
+        qs: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        qs_row_stride_u32: usize,
+        scales_per_row_u32: usize,
+    },
+    F32 {
+        buf: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+    },
+    U3Tmac64 {
+        bitplanes: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+    U2Tmac {
+        bitplanes: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+}
+
+impl PackedMoeProj {
+    pub fn n_experts(&self) -> usize {
+        match self {
+            Self::Q8_0SoA { n_experts, .. }
+            | Self::F32 { n_experts, .. }
+            | Self::U3Tmac64 { n_experts, .. }
+            | Self::U2Tmac { n_experts, .. } => *n_experts,
+        }
+    }
+
+    pub fn rows_per_expert(&self) -> usize {
+        match self {
+            Self::Q8_0SoA {
+                rows_per_expert, ..
+            }
+            | Self::F32 {
+                rows_per_expert, ..
+            }
+            | Self::U3Tmac64 {
+                rows_per_expert, ..
+            }
+            | Self::U2Tmac {
+                rows_per_expert, ..
+            } => *rows_per_expert,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Q8_0SoA { cols, .. }
+            | Self::F32 { cols, .. }
+            | Self::U3Tmac64 { cols, .. }
+            | Self::U2Tmac { cols, .. } => *cols,
+        }
+    }
+
+    pub fn byte_size(&self) -> u64 {
+        match self {
+            Self::Q8_0SoA { qs, scales, .. }
+            | Self::U3Tmac64 {
+                bitplanes: qs,
+                scales,
+                ..
+            }
+            | Self::U2Tmac {
+                bitplanes: qs,
+                scales,
+                ..
+            } => (qs.byte_len() + scales.byte_len()) as u64,
+            Self::F32 { buf, .. } => buf.byte_len() as u64,
+        }
+    }
+
+    pub fn active_gpu_bytes(&self, k_used: usize) -> u64 {
+        let ne = self.n_experts().max(1) as u64;
+        (self.byte_size() / ne) * (k_used as u64)
+    }
+}
+
+pub fn load_packed_moe_proj(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    packed_name: &str,
+    per_exp_prefix: &str,
+    n_experts: usize,
+    bytes_out: &mut u64,
+) -> Result<PackedMoeProj> {
+    if gguf.tensors.contains_key(packed_name) {
+        let info = gguf.tensor_info(packed_name)?;
+        let raw = gguf.tensor_bytes(packed_name)?;
+        let dims = &info.dims;
+        let (cols, rows_per_expert, actual_exp) = match dims.len() {
+            3 => (dims[0] as usize, dims[1] as usize, dims[2] as usize),
+            2 => (dims[0] as usize, dims[1] as usize, 1usize),
+            _ => {
+                return Err(crate::config::ModelError::Unsupported(format!(
+                    "expected 2D or 3D expert tensor {packed_name}, got {}D",
+                    dims.len()
+                )));
+            }
+        };
+        let dtype = info.ggml_type.to_dtype()?;
+        if dev.supports_f16 && dtype == DType::Q8_0 && cols.is_multiple_of(32) {
+            let rep = uma_core::repack::repack_q8_0_multi_into(
+                &[(raw, actual_exp * rows_per_expert)],
+                cols,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )?;
+            let b = (rep.qs.len() + rep.scales.len()) as u64;
+            *bytes_out += b;
+            let qs = dev.create_u32_from_vec_u8(rep.qs);
+            let scales = dev.create_u32_from_vec_u8(rep.scales);
+            return Ok(PackedMoeProj::Q8_0SoA {
+                qs,
+                scales,
+                n_experts: actual_exp,
+                rows_per_expert,
+                cols,
+                qs_row_stride_u32: rep.qs_row_stride_u32,
+                scales_per_row_u32: rep.scales_per_row_u32,
+            });
+        }
+        let data = cpu_dequant_slice(dtype, raw, actual_exp * rows_per_expert, cols)?;
+        *bytes_out += (data.len() * 4) as u64;
+        return Ok(PackedMoeProj::F32 {
+            buf: dev.create_f32(&data),
+            n_experts: actual_exp,
+            rows_per_expert,
+            cols,
+        });
+    }
+
+    // Per-expert fallback (`blk.{l}.ffn_{gate,up,down}.{e}.weight`).
+    let mut views = Vec::with_capacity(n_experts);
+    let mut cols = 0usize;
+    let mut rows_per_expert = 0usize;
+    let mut first_dtype = None;
+    for e in 0..n_experts {
+        let name = format!("{per_exp_prefix}.{e}.weight");
+        let info = gguf.tensor_info(&name)?;
+        let raw = gguf.tensor_bytes(&name)?;
+        let (r, c) = info.matrix_shape()?;
+        let dt = info.ggml_type.to_dtype()?;
+        if e == 0 {
+            cols = c;
+            rows_per_expert = r;
+            first_dtype = Some(dt);
+        }
+        views.push((raw, dt));
+    }
+    if dev.supports_f16
+        && first_dtype == Some(DType::Q8_0)
+        && cols.is_multiple_of(32)
+        && views.iter().all(|(_, dt)| *dt == DType::Q8_0)
+    {
+        let parts: Vec<(&[u8], usize)> = views
+            .iter()
+            .map(|&(raw, _)| (raw, rows_per_expert))
+            .collect();
+        let rep =
+            uma_core::repack::repack_q8_0_multi_into(&parts, cols, false, Vec::new(), Vec::new())?;
+        let b = (rep.qs.len() + rep.scales.len()) as u64;
+        *bytes_out += b;
+        let qs = dev.create_u32_from_vec_u8(rep.qs);
+        let scales = dev.create_u32_from_vec_u8(rep.scales);
+        return Ok(PackedMoeProj::Q8_0SoA {
+            qs,
+            scales,
+            n_experts,
+            rows_per_expert,
+            cols,
+            qs_row_stride_u32: rep.qs_row_stride_u32,
+            scales_per_row_u32: rep.scales_per_row_u32,
+        });
+    }
+
+    let mut f32_all = Vec::with_capacity(n_experts * rows_per_expert * cols);
+    for &(raw, dt) in &views {
+        f32_all.extend_from_slice(&cpu_dequant_slice(dt, raw, rows_per_expert, cols)?);
+    }
+    *bytes_out += (f32_all.len() * 4) as u64;
+    Ok(PackedMoeProj::F32 {
+        buf: dev.create_f32(&f32_all),
+        n_experts,
+        rows_per_expert,
+        cols,
+    })
+}

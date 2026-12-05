@@ -1,0 +1,23 @@
+[package]
+name = "uma-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["wgpu"]
+wgpu = ["cubecl/wgpu"]
+vulkan = ["wgpu", "cubecl/vulkan"]
+metal = ["wgpu", "cubecl/metal"]
+metal-native = ["cubecl/metal-native"]
+hip = ["cubecl/hip", "cubecl/hip-rocwmma"]
+cpu = ["cubecl/cpu"]
+
+[dependencies]
+bytemuck.workspace = true
+cubecl.workspace = true
+half.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uma-core.workspace = true

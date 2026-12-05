@@ -1,0 +1,558 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use half::bf16;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub mod bootstrap;
+pub mod inproc;
+pub mod tcp;
+#[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
+pub mod usb4;
+
+#[derive(Debug, Error)]
+pub enum DistError {
+    #[error("distributed transport I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("distributed protocol error: {0}")]
+    Protocol(String),
+    #[error("distributed timeout: {0}")]
+    Timeout(String),
+    #[error("unsupported distributed configuration: {0}")]
+    Unsupported(String),
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
+}
+
+pub type Result<T> = std::result::Result<T, DistError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ParallelMode {
+    #[default]
+    None,
+    TensorParallel,
+    PipelineParallel,
+}
+
+impl ParallelMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "none" | "single" | "local" => Ok(Self::None),
+            "tp" | "tensor" | "tensor-parallel" | "tensor_parallel" => Ok(Self::TensorParallel),
+            "pp" | "pipeline" | "pipeline-parallel" | "pipeline_parallel" => {
+                Ok(Self::PipelineParallel)
+            }
+            other => Err(DistError::InvalidArg(format!(
+                "unknown dist-mode '{other}' (expected none, tp, or pp)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TransportKind {
+    #[default]
+    Usb4Rdma,
+    Tcp,
+    InProcess,
+}
+
+impl TransportKind {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "usb4" | "usb4-rdma" | "rdma" => Ok(Self::Usb4Rdma),
+            "tcp" | "eth" | "ethernet" => Ok(Self::Tcp),
+            "inproc" | "in-process" => Ok(Self::InProcess),
+            other => Err(DistError::InvalidArg(format!(
+                "unknown transport '{other}' (expected usb4, tcp, or inproc)"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usb4Rdma => "usb4-rdma",
+            Self::Tcp => "tcp",
+            Self::InProcess => "in-process",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WireDType {
+    F32,
+    #[default]
+    Bf16,
+}
+
+impl WireDType {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "f32" | "fp32" => Ok(Self::F32),
+            "bf16" => Ok(Self::Bf16),
+            other => Err(DistError::InvalidArg(format!(
+                "unknown wire-dtype '{other}' (expected f32 or bf16)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistConfig {
+    pub mode: ParallelMode,
+    pub transport: TransportKind,
+    pub wire_dtype: WireDType,
+    pub rank: usize,
+    pub world_size: usize,
+    pub bootstrap_addr: String,
+    pub usb4_socket: Option<String>,
+    pub layer_split: Option<Vec<usize>>,
+}
+
+impl Default for DistConfig {
+    fn default() -> Self {
+        Self {
+            mode: ParallelMode::None,
+            transport: TransportKind::Usb4Rdma,
+            wire_dtype: WireDType::Bf16,
+            rank: 0,
+            world_size: 1,
+            bootstrap_addr: "127.0.0.1:42100".to_owned(),
+            usb4_socket: None,
+            layer_split: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CommStats {
+    pub ops: u64,
+    pub allreduce_calls: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub total_comm_us: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct AtomicCommStats {
+    pub ops: AtomicU64,
+    pub allreduce_calls: AtomicU64,
+    pub tx_bytes: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    pub total_comm_us: AtomicU64,
+}
+
+impl AtomicCommStats {
+    pub fn record(&self, is_allreduce: bool, tx: u64, rx: u64, elapsed_us: u64) {
+        self.ops.fetch_add(1, Ordering::Relaxed);
+        if is_allreduce {
+            self.allreduce_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        self.tx_bytes.fetch_add(tx, Ordering::Relaxed);
+        self.rx_bytes.fetch_add(rx, Ordering::Relaxed);
+        self.total_comm_us.fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> CommStats {
+        CommStats {
+            ops: self.ops.load(Ordering::Relaxed),
+            allreduce_calls: self.allreduce_calls.load(Ordering::Relaxed),
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            total_comm_us: self.total_comm_us.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.ops.store(0, Ordering::Relaxed);
+        self.allreduce_calls.store(0, Ordering::Relaxed);
+        self.tx_bytes.store(0, Ordering::Relaxed);
+        self.rx_bytes.store(0, Ordering::Relaxed);
+        self.total_comm_us.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Collective and point-to-point communication backend for distributed UMA inference.
+pub trait CommBackend: Send + Sync {
+    fn rank(&self) -> usize;
+    fn world_size(&self) -> usize;
+    fn transport_name(&self) -> &'static str;
+    fn wire_dtype(&self) -> WireDType;
+
+    fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()>;
+    fn all_reduce_argmax(&self, val: f32, idx: u32) -> Result<(f32, u32)>;
+    fn all_gather_f32(&self, send: &[f32], recv: &mut [f32]) -> Result<()>;
+    fn broadcast_bytes(&self, root: usize, buf: &mut [u8]) -> Result<()>;
+    fn send_bytes(&self, dst_rank: usize, tag: u64, data: &[u8]) -> Result<()>;
+    fn recv_bytes(&self, src_rank: usize, tag: u64, buf: &mut [u8]) -> Result<()>;
+    fn barrier(&self) -> Result<()>;
+
+    /// Full-duplex raw-byte peer exchange (`world_size == 2`) without CPU float conversions.
+    fn exchange_peer_bytes(&self, _send: &[u8], _recv: &mut [u8]) -> Result<()> {
+        Err(DistError::Unsupported(format!(
+            "{} does not implement raw exchange_peer_bytes",
+            self.transport_name()
+        )))
+    }
+
+    /// Full-duplex raw-byte peer exchange (`world_size == 2`) invoking `on_recv` directly
+    /// on the received transport slice when supported to avoid an extra host copy.
+    fn exchange_peer_bytes_in_place_recv(
+        &self,
+        send: &[u8],
+        on_recv: &mut dyn FnMut(&[u8]),
+    ) -> Result<()> {
+        let mut tmp = vec![0u8; send.len()];
+        self.exchange_peer_bytes(send, &mut tmp)?;
+        on_recv(&tmp);
+        Ok(())
+    }
+
+    fn stats(&self) -> CommStats;
+    fn reset_stats(&self);
+
+    /// Broadcast a variable-length frame from `root` to all peers (`rank == root` supplies `data`).
+    fn broadcast_vec(&self, root: usize, data: Vec<u8>) -> Result<Vec<u8>> {
+        let mut len_buf = if self.rank() == root {
+            (data.len() as u64).to_le_bytes()
+        } else {
+            [0u8; 8]
+        };
+        self.broadcast_bytes(root, &mut len_buf)?;
+        let len = u64::from_le_bytes(len_buf) as usize;
+        let mut out = if self.rank() == root {
+            data
+        } else {
+            vec![0u8; len]
+        };
+        if len > 0 {
+            self.broadcast_bytes(root, &mut out)?;
+        }
+        Ok(out)
+    }
+}
+
+/// Control-plane message broadcast by rank 0 to lockstep worker processes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerCommand {
+    Forward {
+        tokens: Vec<u32>,
+        start_pos: usize,
+        need_logits: bool,
+        need_argmax: bool,
+    },
+    ProfileDecode {
+        token: u32,
+        start_pos: usize,
+    },
+    ProfilePrefill {
+        tokens: Vec<u32>,
+        start_pos: usize,
+    },
+    ResetKv,
+    Shutdown,
+}
+
+impl WorkerCommand {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        match self {
+            Self::Forward {
+                tokens,
+                start_pos,
+                need_logits,
+                need_argmax,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&(*start_pos as u64).to_le_bytes());
+                out.push(u8::from(*need_logits));
+                out.push(u8::from(*need_argmax));
+                out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+                for &t in tokens {
+                    out.extend_from_slice(&t.to_le_bytes());
+                }
+            }
+            Self::ProfileDecode { token, start_pos } => {
+                out.push(2);
+                out.extend_from_slice(&(*start_pos as u64).to_le_bytes());
+                out.extend_from_slice(&token.to_le_bytes());
+            }
+            Self::ProfilePrefill { tokens, start_pos } => {
+                out.push(3);
+                out.extend_from_slice(&(*start_pos as u64).to_le_bytes());
+                out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+                for &t in tokens {
+                    out.extend_from_slice(&t.to_le_bytes());
+                }
+            }
+            Self::ResetKv => out.push(4),
+            Self::Shutdown => out.push(5),
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let Some(&tag) = bytes.first() else {
+            return Err(DistError::Protocol("empty worker command".into()));
+        };
+        match tag {
+            1 => {
+                if bytes.len() < 15 {
+                    return Err(DistError::Protocol("truncated Forward command".into()));
+                }
+                let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                let need_logits = bytes[9] != 0;
+                let need_argmax = bytes[10] != 0;
+                let n_tok = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
+                if bytes.len() != 15 + n_tok * 4 {
+                    return Err(DistError::Protocol("Forward token length mismatch".into()));
+                }
+                let mut tokens = Vec::with_capacity(n_tok);
+                for c in bytes[15..].as_chunks::<4>().0 {
+                    tokens.push(u32::from_le_bytes(*c));
+                }
+                Ok(Self::Forward {
+                    tokens,
+                    start_pos,
+                    need_logits,
+                    need_argmax,
+                })
+            }
+            2 => {
+                if bytes.len() != 13 {
+                    return Err(DistError::Protocol("invalid ProfileDecode command".into()));
+                }
+                let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                let token = u32::from_le_bytes(bytes[9..13].try_into().unwrap());
+                Ok(Self::ProfileDecode { token, start_pos })
+            }
+            3 => {
+                if bytes.len() < 13 {
+                    return Err(DistError::Protocol(
+                        "truncated ProfilePrefill command".into(),
+                    ));
+                }
+                let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                let n_tok = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+                if bytes.len() != 13 + n_tok * 4 {
+                    return Err(DistError::Protocol(
+                        "ProfilePrefill token length mismatch".into(),
+                    ));
+                }
+                let mut tokens = Vec::with_capacity(n_tok);
+                for c in bytes[13..].as_chunks::<4>().0 {
+                    tokens.push(u32::from_le_bytes(*c));
+                }
+                Ok(Self::ProfilePrefill { tokens, start_pos })
+            }
+            4 => Ok(Self::ResetKv),
+            5 => Ok(Self::Shutdown),
+            other => Err(DistError::Protocol(format!(
+                "unknown worker command tag {other}"
+            ))),
+        }
+    }
+}
+
+/// Encode `[f32]` into wire bytes (`F32` or `BF16` little-endian).
+#[inline]
+pub fn pack_wire_floats(src: &[f32], wire: WireDType, dst: &mut [u8]) {
+    match wire {
+        WireDType::F32 => {
+            debug_assert_eq!(dst.len(), src.len() * 4);
+            for (c, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+                *c = v.to_le_bytes();
+            }
+        }
+        WireDType::Bf16 => {
+            debug_assert_eq!(dst.len(), src.len() * 2);
+            for (c, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
+                *c = bf16::from_f32(v).to_bits().to_le_bytes();
+            }
+        }
+    }
+}
+
+/// Add decoded wire bytes into `dst`.
+#[inline]
+pub fn add_wire_floats(src: &[u8], wire: WireDType, dst: &mut [f32]) {
+    match wire {
+        WireDType::F32 => {
+            debug_assert_eq!(src.len(), dst.len() * 4);
+            for (c, out) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
+                *out += f32::from_le_bytes(*c);
+            }
+        }
+        WireDType::Bf16 => {
+            debug_assert_eq!(src.len(), dst.len() * 2);
+            for (c, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                let bits = u16::from_le_bytes(*c);
+                *out += f32::from_bits((bits as u32) << 16);
+            }
+        }
+    }
+}
+
+/// Decode wire bytes into `dst` (overwrite).
+#[inline]
+pub fn unpack_wire_floats(src: &[u8], wire: WireDType, dst: &mut [f32]) {
+    match wire {
+        WireDType::F32 => {
+            debug_assert_eq!(src.len(), dst.len() * 4);
+            for (c, out) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
+                *out = f32::from_le_bytes(*c);
+            }
+        }
+        WireDType::Bf16 => {
+            debug_assert_eq!(src.len(), dst.len() * 2);
+            for (c, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                let bits = u16::from_le_bytes(*c);
+                *out = f32::from_bits((bits as u32) << 16);
+            }
+        }
+    }
+}
+
+#[inline]
+pub const fn wire_elem_bytes(wire: WireDType) -> usize {
+    match wire {
+        WireDType::F32 => 4,
+        WireDType::Bf16 => 2,
+    }
+}
+
+/// Initialize a `CommBackend` from a `DistConfig`.
+pub fn init_comm(cfg: &DistConfig) -> Result<Option<Arc<dyn CommBackend>>> {
+    if cfg.world_size <= 1 || cfg.mode == ParallelMode::None {
+        return Ok(None);
+    }
+    if cfg.rank >= cfg.world_size {
+        return Err(DistError::InvalidArg(format!(
+            "rank {} must be < world_size {}",
+            cfg.rank, cfg.world_size
+        )));
+    }
+    match cfg.transport {
+        TransportKind::Tcp => {
+            let comm = tcp::TcpComm::connect(
+                cfg.rank,
+                cfg.world_size,
+                &cfg.bootstrap_addr,
+                cfg.wire_dtype,
+            )?;
+            Ok(Some(Arc::new(comm)))
+        }
+        TransportKind::Usb4Rdma => {
+            #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
+            {
+                let sock = cfg
+                    .usb4_socket
+                    .clone()
+                    .or_else(|| std::env::var("USB4_RDMA_SOCKET").ok())
+                    .ok_or_else(|| {
+                        DistError::InvalidArg(
+                            "usb4 transport requires --usb4-socket or USB4_RDMA_SOCKET".into(),
+                        )
+                    })?;
+                let comm = usb4::Usb4Comm::connect(
+                    cfg.rank,
+                    cfg.world_size,
+                    &sock,
+                    &cfg.bootstrap_addr,
+                    cfg.wire_dtype,
+                )?;
+                Ok(Some(Arc::new(comm)))
+            }
+            #[cfg(not(all(target_os = "linux", feature = "usb4-rdma")))]
+            {
+                Err(DistError::Unsupported(
+                    "usb4-rdma transport requires Linux build with --features usb4-rdma".into(),
+                ))
+            }
+        }
+        TransportKind::InProcess => Err(DistError::Unsupported(
+            "InProcess transport must be created with inproc::create_inproc_world".into(),
+        )),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RdmaBenchRow {
+    pub elems: usize,
+    pub wire_bytes: usize,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub bw_gbs: f64,
+}
+
+/// Measure collective `all_reduce_sum_f32` latency and bandwidth across payloads.
+pub fn bench_allreduce(
+    comm: &dyn CommBackend,
+    elem_counts: &[usize],
+    iters: usize,
+) -> Result<Vec<RdmaBenchRow>> {
+    let iters = iters.max(1);
+    let mut rows = Vec::with_capacity(elem_counts.len());
+    let elem_sz = wire_elem_bytes(comm.wire_dtype());
+    for &n in elem_counts {
+        let mut buf: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+        // Warmup
+        for _ in 0..5 {
+            comm.all_reduce_sum_f32(&mut buf)?;
+        }
+        comm.barrier()?;
+        let mut lats = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            comm.all_reduce_sum_f32(&mut buf)?;
+            lats.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        lats.sort_by(f64::total_cmp);
+        let p50 = lats[lats.len() / 2];
+        let p95 = lats[((lats.len() * 95) / 100).min(lats.len() - 1)];
+        let wire_bytes = n * elem_sz;
+        let bw_gbs = (wire_bytes as f64) / (p50 * 1e-6) / 1e9;
+        rows.push(RdmaBenchRow {
+            elems: n,
+            wire_bytes,
+            p50_us: p50,
+            p95_us: p95,
+            bw_gbs,
+        });
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_command_roundtrip() {
+        let cmds = vec![
+            WorkerCommand::Forward {
+                tokens: vec![1, 42, 999],
+                start_pos: 128,
+                need_logits: true,
+                need_argmax: false,
+            },
+            WorkerCommand::ProfileDecode {
+                token: 7,
+                start_pos: 5,
+            },
+            WorkerCommand::ProfilePrefill {
+                tokens: vec![10, 20, 30, 40],
+                start_pos: 0,
+            },
+            WorkerCommand::ResetKv,
+            WorkerCommand::Shutdown,
+        ];
+        for c in cmds {
+            let enc = c.encode();
+            let dec = WorkerCommand::decode(&enc).unwrap();
+            assert_eq!(dec, c);
+        }
+    }
+}

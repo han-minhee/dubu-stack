@@ -1,0 +1,696 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use usb4_rdma_core::{
+    AccessFlags, CompletionQueue, Context, EndpointHandle, OwnedMr, ProtectionDomain, QueuePair,
+    WcStatus, WorkCompletion,
+};
+
+use crate::bootstrap::{BootstrapCtrl, BootstrapPeer, exchange_peers_with_ctrl};
+use crate::{
+    AtomicCommStats, CommBackend, CommStats, DistError, Result, WireDType, add_wire_floats,
+    pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
+};
+
+const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
+const CTRL_TAG_BASE: u64 = 0x554D_4100_0000_0000;
+
+struct PeerRdma {
+    qp: QueuePair,
+    send_cq: CompletionQueue,
+    recv_cq: CompletionQueue,
+    remote_rkey: u64,
+    remote_mr_len: usize,
+}
+
+/// Zero-copy `usb4-rdma-core` collective & point-to-point communication backend.
+///
+/// Uses persistent daemon-shared `OwnedMr` regions (`memfd`) and full-duplex
+/// one-sided `RDMA_WRITE_WITH_IMM` for AllReduce / AllGather plus tagged `SEND`/`RECV`
+/// for control broadcasts and pipeline point-to-point frames.
+pub struct Usb4Comm {
+    rank: usize,
+    world_size: usize,
+    wire: WireDType,
+    _ctx: Context,
+    _pd: ProtectionDomain,
+    send_mr: OwnedMr,
+    recv_mr: OwnedMr,
+    peers: Vec<Option<PeerRdma>>,
+    ctrl: BootstrapCtrl,
+    next_wr_id: AtomicU64,
+    recv_slot: AtomicU64,
+    stats: AtomicCommStats,
+}
+
+fn map_rdma_err(err: usb4_rdma_core::Error) -> DistError {
+    DistError::Protocol(format!("usb4-rdma error: {err}"))
+}
+
+fn check_wc(wc: WorkCompletion, what: &str) -> Result<WorkCompletion> {
+    if wc.status == WcStatus::Success {
+        Ok(wc)
+    } else {
+        Err(DistError::Protocol(format!(
+            "{what} failed with status {:?}",
+            wc.status
+        )))
+    }
+}
+
+impl Usb4Comm {
+    pub fn connect(
+        rank: usize,
+        world_size: usize,
+        socket_path: &str,
+        bootstrap_addr: &str,
+        wire: WireDType,
+    ) -> Result<Self> {
+        let mr_bytes = std::env::var("UMA_RDMA_MR_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 64 * 1024)
+            .unwrap_or(DEFAULT_MR_BYTES);
+
+        let ctx = Context::open(socket_path).map_err(map_rdma_err)?;
+        let pd = ctx.alloc_pd();
+        let access = AccessFlags::LOCAL_READ
+            | AccessFlags::LOCAL_WRITE
+            | AccessFlags::REMOTE_READ
+            | AccessFlags::REMOTE_WRITE;
+        let send_mr = pd.alloc_mr(mr_bytes, access).map_err(map_rdma_err)?;
+        let recv_mr = pd.alloc_mr(mr_bytes, access).map_err(map_rdma_err)?;
+        let listener = pd.listen().map_err(map_rdma_err)?;
+        let local_handle = listener.handle();
+
+        let (all_peers, ctrl) = exchange_peers_with_ctrl(
+            rank,
+            world_size,
+            bootstrap_addr,
+            BootstrapPeer {
+                rank,
+                endpoint_handle: local_handle.to_bytes(),
+                mr_rkey: recv_mr.rkey(),
+                mr_len: recv_mr.len() as u64,
+                tcp_addr: String::new(),
+            },
+        )?;
+
+        let mut peers: Vec<Option<PeerRdma>> = (0..world_size).map(|_| None).collect();
+
+        // Establish full-mesh QPs deterministically:
+        // lower rank initiates connect() to higher rank's listener.
+        for peer in &all_peers {
+            if peer.rank > rank {
+                let send_cq = ctx.create_cq().map_err(map_rdma_err)?;
+                let recv_cq = ctx.create_cq().map_err(map_rdma_err)?;
+                let remote_handle =
+                    EndpointHandle::from_bytes(&peer.endpoint_handle).map_err(map_rdma_err)?;
+                let qp = pd
+                    .connect(&remote_handle, &send_cq, &recv_cq)
+                    .map_err(map_rdma_err)?;
+                // Send local rank ID so acceptor maps QP -> peer rank unambiguously.
+                let mut rank_buf = [0u8; 4];
+                rank_buf.copy_from_slice(&(rank as u32).to_le_bytes());
+                send_mr.write_bytes(0, &rank_buf).map_err(map_rdma_err)?;
+                qp.post_send(1, &send_mr, 0..4, CTRL_TAG_BASE)
+                    .map_err(map_rdma_err)?;
+                check_wc(
+                    send_cq
+                        .poll_blocking(Duration::from_secs(15))
+                        .map_err(map_rdma_err)?,
+                    "handshake send",
+                )?;
+                peers[peer.rank] = Some(PeerRdma {
+                    qp,
+                    send_cq,
+                    recv_cq,
+                    remote_rkey: peer.mr_rkey,
+                    remote_mr_len: peer.mr_len as usize,
+                });
+            }
+        }
+
+        for _ in 0..rank {
+            let send_cq = ctx.create_cq().map_err(map_rdma_err)?;
+            let recv_cq = ctx.create_cq().map_err(map_rdma_err)?;
+            let qp = listener
+                .accept(&send_cq, &recv_cq, Duration::from_secs(30))
+                .map_err(map_rdma_err)?;
+            qp.post_recv(1, &recv_mr, 0..4, CTRL_TAG_BASE)
+                .map_err(map_rdma_err)?;
+            check_wc(
+                recv_cq
+                    .poll_blocking(Duration::from_secs(15))
+                    .map_err(map_rdma_err)?,
+                "handshake recv",
+            )?;
+            let mut rank_buf = [0u8; 4];
+            recv_mr.read_bytes(0, &mut rank_buf).map_err(map_rdma_err)?;
+            let peer_rank = u32::from_le_bytes(rank_buf) as usize;
+            let p_info = all_peers
+                .get(peer_rank)
+                .ok_or_else(|| DistError::Protocol(format!("invalid peer rank {peer_rank}")))?;
+            peers[peer_rank] = Some(PeerRdma {
+                qp,
+                send_cq,
+                recv_cq,
+                remote_rkey: p_info.mr_rkey,
+                remote_mr_len: p_info.mr_len as usize,
+            });
+        }
+
+        drop(listener);
+
+        let comm = Self {
+            rank,
+            world_size,
+            wire,
+            _ctx: ctx,
+            _pd: pd,
+            send_mr,
+            recv_mr,
+            peers,
+            ctrl,
+            next_wr_id: AtomicU64::new(10),
+            recv_slot: AtomicU64::new(0),
+            stats: AtomicCommStats::default(),
+        };
+        comm.barrier()?;
+        Ok(comm)
+    }
+
+    #[inline]
+    fn alloc_wr(&self) -> u64 {
+        self.next_wr_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn next_pingpong_offset(&self, half_cap: usize) -> usize {
+        let slot = (self.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
+        slot * half_cap
+    }
+
+    #[inline]
+    fn peer(&self, r: usize) -> Result<&PeerRdma> {
+        self.peers
+            .get(r)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| DistError::InvalidArg(format!("no usb4 peer rank {r}")))
+    }
+
+    fn send_mr_slice_mut(&self, len: usize) -> Result<&mut [u8]> {
+        if len > self.send_mr.len() {
+            return Err(DistError::InvalidArg(format!(
+                "send len {len} exceeds send_mr {}",
+                self.send_mr.len()
+            )));
+        }
+        let ptr = self
+            .send_mr
+            .as_mut_ptr()
+            .ok_or_else(|| DistError::Protocol("send_mr not writable".into()))?;
+        // SAFETY: `send_mr` is exclusively owned for synchronous collective/send packing
+        // before posting RDMA and `len <= self.send_mr.len()`.
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+    }
+
+    fn recv_mr_slice(&self, offset: usize, len: usize) -> Result<&[u8]> {
+        if offset.saturating_add(len) > self.recv_mr.len() {
+            return Err(DistError::InvalidArg("recv_mr slice out of bounds".into()));
+        }
+        let ptr = self.recv_mr.as_ptr();
+        // SAFETY: `recv_mr` has completed inbound RDMA write / recv before reading.
+        Ok(unsafe { std::slice::from_raw_parts(ptr.add(offset), len) })
+    }
+
+    fn poll_send_and_recv(
+        send_cq: &CompletionQueue,
+        recv_cq: &CompletionQueue,
+        timeout: Duration,
+    ) -> Result<(WorkCompletion, WorkCompletion)> {
+        let start = Instant::now();
+        let spin_budget = Duration::from_millis(50);
+        let mut s_done: Option<WorkCompletion> = None;
+        let mut r_done: Option<WorkCompletion> = None;
+        let mut spins = 0u32;
+
+        loop {
+            if s_done.is_none() {
+                s_done = send_cq.poll_one().map_err(map_rdma_err)?;
+            }
+            if r_done.is_none() {
+                r_done = recv_cq.poll_one().map_err(map_rdma_err)?;
+            }
+            if let (Some(sw), Some(rw)) = (s_done, r_done) {
+                return Ok((
+                    check_wc(sw, "rdma_write_imm send")?,
+                    check_wc(rw, "rdma_write_imm recv")?,
+                ));
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 63) == 0 {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(DistError::Timeout(
+                        "usb4-rdma collective poll timed out".into(),
+                    ));
+                }
+                if elapsed >= spin_budget {
+                    std::thread::sleep(Duration::from_micros(5));
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn poll_one_blocking(
+        cq: &CompletionQueue,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<WorkCompletion> {
+        let start = Instant::now();
+        let spin_budget = Duration::from_millis(50);
+        let mut spins = 0u32;
+        loop {
+            if let Some(wc) = cq.poll_one().map_err(map_rdma_err)? {
+                return check_wc(wc, what);
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 63) == 0 {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(DistError::Timeout(format!("{what} timed out")));
+                }
+                if elapsed >= spin_budget {
+                    std::thread::sleep(Duration::from_micros(5));
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl CommBackend for Usb4Comm {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    fn transport_name(&self) -> &'static str {
+        "usb4-rdma"
+    }
+
+    fn wire_dtype(&self) -> WireDType {
+        self.wire
+    }
+
+    fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()> {
+        let t0 = Instant::now();
+        let elem_sz = wire_elem_bytes(self.wire);
+        let peer_limit = (0..self.world_size)
+            .filter(|&r| r != self.rank)
+            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .min()
+            .unwrap_or(self.recv_mr.len());
+        // Ping-pong 2 halves of `recv_mr` so a fast rank entering the next collective
+        // never overwrites the previous collective's slot while the peer is still reading it.
+        let half_cap = self.recv_mr.len().min(peer_limit) / 2;
+        let max_chunk_bytes = self.send_mr.len().min(half_cap);
+        let max_chunk_elems = (max_chunk_bytes / elem_sz).max(1);
+
+        let mut tx = 0u64;
+        let mut rx = 0u64;
+
+        if self.world_size == 2 {
+            let peer_rank = 1 - self.rank;
+            let p = self.peer(peer_rank)?;
+            for chunk in data.chunks_mut(max_chunk_elems) {
+                let nbytes = chunk.len() * elem_sz;
+                let remote_off = self.next_pingpong_offset(half_cap);
+                {
+                    let smr = self.send_mr_slice_mut(nbytes)?;
+                    pack_wire_floats(chunk, self.wire, smr);
+                    unpack_wire_floats(smr, self.wire, chunk);
+                }
+                let wr_recv = self.alloc_wr();
+                let wr_send = self.alloc_wr();
+                p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
+                    .map_err(map_rdma_err)?;
+                p.qp.post_rdma_write_imm(
+                    wr_send,
+                    &self.send_mr,
+                    0..nbytes,
+                    p.remote_rkey,
+                    remote_off as u64,
+                    wr_send,
+                )
+                .map_err(map_rdma_err)?;
+
+                Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+                let rmr = self.recv_mr_slice(remote_off, nbytes)?;
+                add_wire_floats(rmr, self.wire, chunk);
+                tx += nbytes as u64;
+                rx += nbytes as u64;
+            }
+        } else {
+            // Full-mesh pairwise exchange fallback for >2 ranks.
+            for chunk in data.chunks_mut(max_chunk_elems) {
+                let nbytes = chunk.len() * elem_sz;
+                let mut acc = vec![0.0f32; chunk.len()];
+                {
+                    let smr = self.send_mr_slice_mut(nbytes)?;
+                    pack_wire_floats(chunk, self.wire, smr);
+                    unpack_wire_floats(smr, self.wire, &mut acc);
+                }
+                for peer_rank in 0..self.world_size {
+                    if peer_rank == self.rank {
+                        continue;
+                    }
+                    let remote_off = self.next_pingpong_offset(half_cap);
+                    let p = self.peer(peer_rank)?;
+                    let wr_recv = self.alloc_wr();
+                    let wr_send = self.alloc_wr();
+                    p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
+                        .map_err(map_rdma_err)?;
+                    p.qp.post_rdma_write_imm(
+                        wr_send,
+                        &self.send_mr,
+                        0..nbytes,
+                        p.remote_rkey,
+                        remote_off as u64,
+                        wr_send,
+                    )
+                    .map_err(map_rdma_err)?;
+                    Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+                    let rmr = self.recv_mr_slice(remote_off, nbytes)?;
+                    add_wire_floats(rmr, self.wire, &mut acc);
+                    tx += nbytes as u64;
+                    rx += nbytes as u64;
+                }
+                chunk.copy_from_slice(&acc);
+            }
+        }
+
+        self.stats
+            .record(true, tx, rx, t0.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
+    fn all_reduce_argmax(&self, val: f32, idx: u32) -> Result<(f32, u32)> {
+        let t0 = Instant::now();
+        {
+            let smr = self.send_mr_slice_mut(8)?;
+            smr[0..4].copy_from_slice(&val.to_le_bytes());
+            smr[4..8].copy_from_slice(&idx.to_le_bytes());
+        }
+        let mut best_v = val;
+        let mut best_i = idx;
+        let mut tx = 0u64;
+        let mut rx = 0u64;
+
+        let peer_limit = (0..self.world_size)
+            .filter(|&r| r != self.rank)
+            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .min()
+            .unwrap_or(self.recv_mr.len());
+        let half_cap = self.recv_mr.len().min(peer_limit) / 2;
+        for peer_rank in 0..self.world_size {
+            if peer_rank == self.rank {
+                continue;
+            }
+            let remote_off = self.next_pingpong_offset(half_cap);
+            let p = self.peer(peer_rank)?;
+            let wr_recv = self.alloc_wr();
+            let wr_send = self.alloc_wr();
+            p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
+                .map_err(map_rdma_err)?;
+            p.qp.post_rdma_write_imm(
+                wr_send,
+                &self.send_mr,
+                0..8,
+                p.remote_rkey,
+                remote_off as u64,
+                wr_send,
+            )
+            .map_err(map_rdma_err)?;
+            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+            let rmr = self.recv_mr_slice(remote_off, 8)?;
+            let pv = f32::from_le_bytes(rmr[0..4].try_into().unwrap());
+            let pi = u32::from_le_bytes(rmr[4..8].try_into().unwrap());
+            if pv > best_v || (pv == best_v && pi < best_i) {
+                best_v = pv;
+                best_i = pi;
+            }
+            tx += 8;
+            rx += 8;
+        }
+        self.stats
+            .record(true, tx, rx, t0.elapsed().as_micros() as u64);
+        Ok((best_v, best_i))
+    }
+
+    fn all_gather_f32(&self, send: &[f32], recv: &mut [f32]) -> Result<()> {
+        let t0 = Instant::now();
+        let n = send.len();
+        if recv.len() != n * self.world_size {
+            return Err(DistError::InvalidArg(
+                "all_gather recv length mismatch".into(),
+            ));
+        }
+        let elem_sz = wire_elem_bytes(self.wire);
+        let nbytes = n * elem_sz;
+        {
+            let smr = self.send_mr_slice_mut(nbytes)?;
+            pack_wire_floats(send, self.wire, smr);
+            unpack_wire_floats(
+                smr,
+                self.wire,
+                &mut recv[self.rank * n..(self.rank + 1) * n],
+            );
+        }
+
+        let mut tx = 0u64;
+        let mut rx = 0u64;
+        let peer_limit = (0..self.world_size)
+            .filter(|&r| r != self.rank)
+            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .min()
+            .unwrap_or(self.recv_mr.len());
+        let half_cap = self.recv_mr.len().min(peer_limit) / 2;
+        if nbytes > half_cap {
+            return Err(DistError::InvalidArg(format!(
+                "all_gather_f32 payload {nbytes} exceeds half recv_mr {half_cap}"
+            )));
+        }
+        for peer_rank in 0..self.world_size {
+            if peer_rank == self.rank {
+                continue;
+            }
+            let remote_off = self.next_pingpong_offset(half_cap);
+            let p = self.peer(peer_rank)?;
+            let wr_recv = self.alloc_wr();
+            let wr_send = self.alloc_wr();
+            p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
+                .map_err(map_rdma_err)?;
+            p.qp.post_rdma_write_imm(
+                wr_send,
+                &self.send_mr,
+                0..nbytes,
+                p.remote_rkey,
+                remote_off as u64,
+                wr_send,
+            )
+            .map_err(map_rdma_err)?;
+            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+            let rmr = self.recv_mr_slice(remote_off, nbytes)?;
+            unpack_wire_floats(
+                rmr,
+                self.wire,
+                &mut recv[peer_rank * n..(peer_rank + 1) * n],
+            );
+            tx += nbytes as u64;
+            rx += nbytes as u64;
+        }
+        self.stats
+            .record(false, tx, rx, t0.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
+    fn broadcast_bytes(&self, root: usize, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if self.rank == root {
+            for peer_rank in 0..self.world_size {
+                if peer_rank != root {
+                    self.send_bytes(peer_rank, CTRL_TAG_BASE + 1, buf)?;
+                }
+            }
+        } else {
+            self.recv_bytes(root, CTRL_TAG_BASE + 1, buf)?;
+        }
+        Ok(())
+    }
+
+    fn send_bytes(&self, dst_rank: usize, tag: u64, data: &[u8]) -> Result<()> {
+        let t0 = Instant::now();
+        let p = self.peer(dst_rank)?;
+        let cap = self.send_mr.len();
+        let mut off = 0usize;
+        while off < data.len() {
+            let chunk = (data.len() - off).min(cap);
+            self.send_mr_slice_mut(chunk)?
+                .copy_from_slice(&data[off..off + chunk]);
+            let wr = self.alloc_wr();
+            p.qp.post_send(wr, &self.send_mr, 0..chunk, tag)
+                .map_err(map_rdma_err)?;
+            Self::poll_one_blocking(&p.send_cq, Duration::from_secs(300), "usb4 send")?;
+            off += chunk;
+        }
+        self.stats
+            .record(false, data.len() as u64, 0, t0.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
+    fn recv_bytes(&self, src_rank: usize, tag: u64, buf: &mut [u8]) -> Result<()> {
+        let t0 = Instant::now();
+        let p = self.peer(src_rank)?;
+        let cap = self.recv_mr.len();
+        let mut off = 0usize;
+        while off < buf.len() {
+            let chunk = (buf.len() - off).min(cap);
+            let wr = self.alloc_wr();
+            p.qp.post_standing_recv(wr, &self.recv_mr, 0..chunk, tag)
+                .map_err(map_rdma_err)?;
+            Self::poll_one_blocking(&p.recv_cq, Duration::from_secs(3600), "usb4 recv")?;
+            buf[off..off + chunk].copy_from_slice(self.recv_mr_slice(0, chunk)?);
+            off += chunk;
+        }
+        self.stats
+            .record(false, 0, buf.len() as u64, t0.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
+    fn barrier(&self) -> Result<()> {
+        self.ctrl.barrier()
+    }
+
+    fn exchange_peer_bytes(&self, send: &[u8], recv: &mut [u8]) -> Result<()> {
+        if self.world_size != 2 {
+            return Err(DistError::Unsupported(
+                "exchange_peer_bytes requires world_size == 2".into(),
+            ));
+        }
+        if send.len() != recv.len() {
+            return Err(DistError::InvalidArg(format!(
+                "exchange_peer_bytes len mismatch: {} vs {}",
+                send.len(),
+                recv.len()
+            )));
+        }
+        if send.is_empty() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let peer_rank = 1 - self.rank;
+        let p = self.peer(peer_rank)?;
+        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
+        let max_chunk = self.send_mr.len().min(half_cap).max(1);
+        let mut off = 0usize;
+        while off < send.len() {
+            let nbytes = (send.len() - off).min(max_chunk);
+            let remote_off = self.next_pingpong_offset(half_cap);
+            self.send_mr_slice_mut(nbytes)?
+                .copy_from_slice(&send[off..off + nbytes]);
+            let wr_recv = self.alloc_wr();
+            let wr_send = self.alloc_wr();
+            p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
+                .map_err(map_rdma_err)?;
+            p.qp.post_rdma_write_imm(
+                wr_send,
+                &self.send_mr,
+                0..nbytes,
+                p.remote_rkey,
+                remote_off as u64,
+                wr_send,
+            )
+            .map_err(map_rdma_err)?;
+            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+            let rmr = self.recv_mr_slice(remote_off, nbytes)?;
+            recv[off..off + nbytes].copy_from_slice(rmr);
+            off += nbytes;
+        }
+        self.stats.record(
+            true,
+            send.len() as u64,
+            recv.len() as u64,
+            t0.elapsed().as_micros() as u64,
+        );
+        Ok(())
+    }
+
+    fn exchange_peer_bytes_in_place_recv(
+        &self,
+        send: &[u8],
+        on_recv: &mut dyn FnMut(&[u8]),
+    ) -> Result<()> {
+        if self.world_size != 2 {
+            return Err(DistError::Unsupported(
+                "exchange_peer_bytes_in_place_recv requires world_size == 2".into(),
+            ));
+        }
+        if send.is_empty() {
+            on_recv(&[]);
+            return Ok(());
+        }
+        let peer_rank = 1 - self.rank;
+        let p = self.peer(peer_rank)?;
+        let half_cap = self.recv_mr.len().min(p.remote_mr_len) / 2;
+        let max_chunk = self.send_mr.len().min(half_cap).max(1);
+        if send.len() > max_chunk {
+            let mut tmp = vec![0u8; send.len()];
+            self.exchange_peer_bytes(send, &mut tmp)?;
+            on_recv(&tmp);
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let nbytes = send.len();
+        let remote_off = self.next_pingpong_offset(half_cap);
+        self.send_mr_slice_mut(nbytes)?.copy_from_slice(send);
+        let wr_recv = self.alloc_wr();
+        let wr_send = self.alloc_wr();
+        p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
+            .map_err(map_rdma_err)?;
+        p.qp.post_rdma_write_imm(
+            wr_send,
+            &self.send_mr,
+            0..nbytes,
+            p.remote_rkey,
+            remote_off as u64,
+            wr_send,
+        )
+        .map_err(map_rdma_err)?;
+        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+        let rmr = self.recv_mr_slice(remote_off, nbytes)?;
+        self.stats.record(
+            true,
+            nbytes as u64,
+            nbytes as u64,
+            t0.elapsed().as_micros() as u64,
+        );
+        on_recv(rmr);
+        Ok(())
+    }
+
+    fn stats(&self) -> CommStats {
+        self.stats.snapshot()
+    }
+
+    fn reset_stats(&self) {
+        self.stats.reset();
+    }
+}

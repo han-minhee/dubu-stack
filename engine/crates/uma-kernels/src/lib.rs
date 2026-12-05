@@ -1,0 +1,5890 @@
+#![allow(
+    clippy::manual_is_multiple_of,
+    clippy::assign_op_pattern,
+    clippy::manual_clamp,
+    clippy::unnecessary_cast
+)]
+
+pub mod activation;
+pub mod attention;
+pub mod backend;
+pub mod deltanet;
+pub mod embedding;
+pub mod fp16_util;
+pub mod gemm;
+pub mod gemv;
+pub mod hyperconn;
+pub mod indexer;
+pub mod moe;
+pub mod norm;
+pub mod rope;
+pub mod sampling;
+pub mod shortconv;
+pub mod uma_quant_kernels;
+
+pub use backend::{BackendPreference, GpuBuffer, KernelError, Result, UmaDevice};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uma_core::{
+        DType, dequantize_row, f32_to_f16_bits, quantize_q4_0_row, quantize_q4_k_row,
+        quantize_q8_0_row, repack_q4_0, repack_q4_k, repack_q8_0,
+    };
+
+    fn test_device() -> UmaDevice {
+        UmaDevice::init(BackendPreference::Auto)
+            .expect("GPU/Compute device required for uma-kernels tests")
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn gpu_rms_norm_and_fused_add() {
+        let dev = test_device();
+        let rows = 3;
+        let cols = 512;
+        let eps = 1e-5f32;
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.017).sin())
+            .collect();
+        let delta: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.5)
+            .collect();
+        let w: Vec<f32> = (0..cols)
+            .map(|i| 0.8 + 0.4 * ((i as f32) * 0.01).sin())
+            .collect();
+
+        let gx = dev.create_f32(&x);
+        let gw = dev.create_f32(&w);
+        let gout = dev.empty_f32(rows * cols);
+        norm::rms_norm(&dev, &gx, &gw, &gout, rows, cols, eps);
+        let gpu_out = dev.read_f32(&gout).unwrap();
+
+        for r in 0..rows {
+            let slice = &x[r * cols..(r + 1) * cols];
+            let ss: f32 = slice.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+            let inv = 1.0 / (ss + eps).sqrt();
+            let expected: Vec<f32> = slice
+                .iter()
+                .zip(w.iter())
+                .map(|(v, wt)| v * inv * wt)
+                .collect();
+            let err = max_abs_diff(&gpu_out[r * cols..(r + 1) * cols], &expected);
+            assert!(err < 1e-4, "rms_norm err={err}");
+        }
+
+        let gres = dev.create_f32(&x);
+        let gdelta = dev.create_f32(&delta);
+        let gnormed = dev.empty_f32(rows * cols);
+        norm::fused_add_rms_norm(&dev, &gres, &gdelta, &gw, &gnormed, rows, cols, eps);
+        let gpu_res = dev.read_f32(&gres).unwrap();
+        let gpu_normed = dev.read_f32(&gnormed).unwrap();
+        for r in 0..rows {
+            let sum_row: Vec<f32> = x[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(delta[r * cols..(r + 1) * cols].iter())
+                .map(|(a, b)| a + b)
+                .collect();
+            let ss: f32 = sum_row.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+            let inv = 1.0 / (ss + eps).sqrt();
+            let expected: Vec<f32> = sum_row
+                .iter()
+                .zip(w.iter())
+                .map(|(v, wt)| v * inv * wt)
+                .collect();
+            assert!(max_abs_diff(&gpu_res[r * cols..(r + 1) * cols], &sum_row) < 1e-5);
+            assert!(max_abs_diff(&gpu_normed[r * cols..(r + 1) * cols], &expected) < 1e-4);
+        }
+    }
+
+    #[test]
+    fn gpu_fused_swiglu_and_softmax() {
+        let dev = test_device();
+        let n = 512;
+        let gate: Vec<f32> = (0..n).map(|i| ((i as f32) - 256.0) * 0.02).collect();
+        let up: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).cos()).collect();
+        let g_gate = dev.create_f32(&gate);
+        let g_up = dev.create_f32(&up);
+        let g_out = dev.empty_f32(n);
+        activation::fused_swiglu(&dev, &g_gate, &g_up, &g_out, n);
+        let gpu_out = dev.read_f32(&g_out).unwrap();
+        let cpu_out: Vec<f32> = gate
+            .iter()
+            .zip(up.iter())
+            .map(|(g, u)| (g / (1.0 + (-g).exp())) * u)
+            .collect();
+        assert!(max_abs_diff(&gpu_out, &cpu_out) < 1e-4);
+
+        let g_sm = dev.empty_f32(n);
+        activation::softmax_rows(&dev, &g_gate, &g_sm, 2, 256);
+        let gpu_sm = dev.read_f32(&g_sm).unwrap();
+        for r in 0..2 {
+            let row = &gate[r * 256..(r + 1) * 256];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|v| (v - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            let expected: Vec<f32> = exps.iter().map(|e| e / sum).collect();
+            assert!(max_abs_diff(&gpu_sm[r * 256..(r + 1) * 256], &expected) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn gpu_gemv_all_dtypes_and_ksplit() {
+        let dev = test_device();
+        let rows = 32;
+        let cols = 512;
+        let batch = 3;
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.7)
+            .collect();
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i as f32) * 0.031).cos() * 0.5)
+            .collect();
+
+        let gx = dev.create_f32(&x);
+        let gout = dev.empty_f32(batch * rows);
+
+        // 1. F32 GEMV
+        let gw_f32 = dev.create_f32(&w_f32);
+        gemv::gemv_f32(&dev, &gw_f32, &gx, &gout, rows, cols, batch);
+        let gpu_f32 = dev.read_f32(&gout).unwrap();
+        let mut cpu_f32 = vec![0.0f32; batch * rows];
+        for b in 0..batch {
+            for r in 0..rows {
+                cpu_f32[b * rows + r] = w_f32[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(x[b * cols..(b + 1) * cols].iter())
+                    .map(|(a, c)| a * c)
+                    .sum();
+            }
+        }
+        assert!(max_abs_diff(&gpu_f32, &cpu_f32) < 1e-3, "f32 gemv mismatch");
+
+        // 2. F16 packed GEMV
+        let w_f16_u32: Vec<u32> = w_f32
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (f32_to_f16_bits(c[0]) as u32) | ((f32_to_f16_bits(c[1]) as u32) << 16))
+            .collect();
+        let gw_f16 = dev.create_u32(&w_f16_u32);
+        gemv::gemv_f16_packed(&dev, &gw_f16, &gx, &gout, rows, cols, batch);
+        let gpu_f16 = dev.read_f32(&gout).unwrap();
+        assert!(max_abs_diff(&gpu_f16, &cpu_f32) < 5e-2, "f16 gemv mismatch");
+
+        // 3. Q4_K Direct vs Q4_K SoA (ksplit=1 and ksplit=2)
+        let mut raw_q4k = Vec::new();
+        for r in 0..rows {
+            raw_q4k
+                .extend_from_slice(&quantize_q4_k_row(&w_f32[r * cols..(r + 1) * cols]).unwrap());
+        }
+        let mut deq_q4k = vec![0.0f32; rows * cols];
+        let rb = DType::Q4_K.row_bytes(cols).unwrap();
+        for r in 0..rows {
+            dequantize_row(
+                DType::Q4_K,
+                &raw_q4k[r * rb..(r + 1) * rb],
+                &mut deq_q4k[r * cols..(r + 1) * cols],
+            )
+            .unwrap();
+        }
+        let mut cpu_q4k = vec![0.0f32; batch * rows];
+        for b in 0..batch {
+            for r in 0..rows {
+                cpu_q4k[b * rows + r] = deq_q4k[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(x[b * cols..(b + 1) * cols].iter())
+                    .map(|(a, c)| a * c)
+                    .sum();
+            }
+        }
+
+        let g_raw_q4k = dev.create_u32_from_bytes(&raw_q4k);
+        gemv::gemv_q4k_direct(&dev, &g_raw_q4k, &gx, &gout, rows, cols, batch);
+        let gpu_direct = dev.read_f32(&gout).unwrap();
+        assert!(
+            max_abs_diff(&gpu_direct, &cpu_q4k) < 5e-2,
+            "q4k direct mismatch: {}",
+            max_abs_diff(&gpu_direct, &cpu_q4k)
+        );
+
+        let rep_q4k = repack_q4_k(&raw_q4k, rows, cols).unwrap();
+        let g_qs = dev.create_u32(&rep_q4k.qs);
+        let g_sm = dev.create_u32(&rep_q4k.scales_mins);
+        gemv::gemv_q4k_soa(&dev, &g_qs, &g_sm, &gx, &gout, None, rows, cols, batch, 1);
+        let gpu_soa1 = dev.read_f32(&gout).unwrap();
+        assert!(
+            max_abs_diff(&gpu_soa1, &cpu_q4k) < 5e-2,
+            "q4k soa ksplit=1 mismatch"
+        );
+        gemv::gemv_q4k_soa_row_pair(&dev, &g_qs, &g_sm, &gx, &gout, rows, cols, batch);
+        let gpu_rp = dev.read_f32(&gout).unwrap();
+        assert!(
+            max_abs_diff(&gpu_rp, &cpu_q4k) < 5e-2,
+            "q4k soa row-pair mismatch: {}",
+            max_abs_diff(&gpu_rp, &cpu_q4k)
+        );
+
+        let partial = dev.empty_f32(batch * rows * 2);
+        gemv::gemv_q4k_soa(
+            &dev,
+            &g_qs,
+            &g_sm,
+            &gx,
+            &gout,
+            Some(&partial),
+            rows,
+            cols,
+            batch,
+            2,
+        );
+        let gpu_soa2 = dev.read_f32(&gout).unwrap();
+        assert!(
+            max_abs_diff(&gpu_soa2, &cpu_q4k) < 5e-2,
+            "q4k soa ksplit=2 mismatch"
+        );
+
+        // 4. Q8_0 SoA and Q4_0 SoA GEMV
+        let mut raw_q8 = Vec::new();
+        let mut raw_q4_0 = Vec::new();
+        for r in 0..rows {
+            raw_q8.extend_from_slice(&quantize_q8_0_row(&w_f32[r * cols..(r + 1) * cols]).unwrap());
+            raw_q4_0
+                .extend_from_slice(&quantize_q4_0_row(&w_f32[r * cols..(r + 1) * cols]).unwrap());
+        }
+        let rep8 = repack_q8_0(&raw_q8, rows, cols).unwrap();
+        let g8_q = dev.create_u32(&rep8.qs);
+        let g8_s = dev.create_u32(&rep8.scales);
+        gemv::gemv_q8_0_soa(
+            &dev,
+            &g8_q,
+            &g8_s,
+            &gx,
+            &gout,
+            rows,
+            cols,
+            rep8.scales_per_row_u32,
+            batch,
+        );
+        let gpu_q8 = dev.read_f32(&gout).unwrap();
+        assert!(
+            max_abs_diff(&gpu_q8, &cpu_f32) < 0.25,
+            "q8_0 soa gemv mismatch"
+        );
+
+        let rep4 = repack_q4_0(&raw_q4_0, rows, cols).unwrap();
+        let g4_q = dev.create_u32(&rep4.qs);
+        let g4_s = dev.create_u32(&rep4.scales);
+        gemv::gemv_q4_0_soa(
+            &dev,
+            &g4_q,
+            &g4_s,
+            &gx,
+            &gout,
+            rows,
+            cols,
+            rep4.scales_per_row_u32,
+            batch,
+        );
+        let gpu_q4_0 = dev.read_f32(&gout).unwrap();
+        assert!(
+            max_abs_diff(&gpu_q4_0, &cpu_f32) < 1.0,
+            "q4_0 soa gemv mismatch"
+        );
+    }
+
+    #[test]
+    fn gpu_gemm_prefill_matches_cpu() {
+        let dev = test_device();
+        let batch = 20;
+        let rows = 36;
+        let cols = 256;
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+            .collect();
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.6)
+            .collect();
+        let mut raw_q4k = Vec::new();
+        for r in 0..rows {
+            raw_q4k
+                .extend_from_slice(&quantize_q4_k_row(&w_f32[r * cols..(r + 1) * cols]).unwrap());
+        }
+        let mut deq = vec![0.0f32; rows * cols];
+        let rb = DType::Q4_K.row_bytes(cols).unwrap();
+        for r in 0..rows {
+            dequantize_row(
+                DType::Q4_K,
+                &raw_q4k[r * rb..(r + 1) * rb],
+                &mut deq[r * cols..(r + 1) * cols],
+            )
+            .unwrap();
+        }
+        let mut cpu_out = vec![0.0f32; batch * rows];
+        for b in 0..batch {
+            for r in 0..rows {
+                cpu_out[b * rows + r] = deq[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(x[b * cols..(b + 1) * cols].iter())
+                    .map(|(a, c)| a * c)
+                    .sum();
+            }
+        }
+
+        let rep = repack_q4_k(&raw_q4k, rows, cols).unwrap();
+        let g_qs = dev.create_u32(&rep.qs);
+        let g_sm = dev.create_u32(&rep.scales_mins);
+        let gx = dev.create_f32(&x);
+        let gout = dev.empty_f32(batch * rows);
+        gemm::gemm_q4k_soa(&dev, &g_qs, &g_sm, &gx, &gout, batch, rows, cols);
+        let gpu_out = dev.read_f32(&gout).unwrap();
+        assert!(max_abs_diff(&gpu_out, &cpu_out) < 5e-2);
+
+        // Non-multiple-of-32 Q4_0 and Q8_0 SoA 32x32x32 prefill GEMM parity check
+        let b2 = 35usize;
+        let r2 = 67usize;
+        let c2 = 128usize;
+        let w2: Vec<f32> = (0..r2 * c2)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+            .collect();
+        let x2: Vec<f32> = (0..b2 * c2)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.7)
+            .collect();
+        let gx2 = dev.create_f32(&x2);
+
+        let mut raw_q4 = Vec::new();
+        let mut raw_q8 = Vec::new();
+        for r in 0..r2 {
+            let row = &w2[r * c2..(r + 1) * c2];
+            raw_q4.extend_from_slice(&quantize_q4_0_row(row).unwrap());
+            raw_q8.extend_from_slice(&quantize_q8_0_row(row).unwrap());
+        }
+
+        let mut deq4 = vec![0.0f32; r2 * c2];
+        let rb4 = DType::Q4_0.row_bytes(c2).unwrap();
+        for r in 0..r2 {
+            dequantize_row(
+                DType::Q4_0,
+                &raw_q4[r * rb4..(r + 1) * rb4],
+                &mut deq4[r * c2..(r + 1) * c2],
+            )
+            .unwrap();
+        }
+        let mut cpu4 = vec![0.0f32; b2 * r2];
+        for b in 0..b2 {
+            for r in 0..r2 {
+                cpu4[b * r2 + r] = deq4[r * c2..(r + 1) * c2]
+                    .iter()
+                    .zip(x2[b * c2..(b + 1) * c2].iter())
+                    .map(|(a, c)| a * c)
+                    .sum();
+            }
+        }
+        let rep4 = repack_q4_0(&raw_q4, r2, c2).unwrap();
+        let gqs4 = dev.create_u32(&rep4.qs);
+        let gsc4 = dev.create_u32(&rep4.scales);
+        let go4 = dev.empty_f32(b2 * r2);
+        gemm::gemm_q4_0_soa(
+            &dev,
+            &gqs4,
+            &gsc4,
+            &gx2,
+            &go4,
+            b2,
+            r2,
+            c2,
+            rep4.scales_per_row_u32,
+        );
+        let go4_diff = max_abs_diff(&dev.read_f32(&go4).unwrap(), &cpu4);
+        assert!(go4_diff < 1e-1, "gemm_q4_0_soa max_abs_diff={go4_diff}");
+
+        let mut deq8 = vec![0.0f32; r2 * c2];
+        let rb8 = DType::Q8_0.row_bytes(c2).unwrap();
+        for r in 0..r2 {
+            dequantize_row(
+                DType::Q8_0,
+                &raw_q8[r * rb8..(r + 1) * rb8],
+                &mut deq8[r * c2..(r + 1) * c2],
+            )
+            .unwrap();
+        }
+        let mut cpu8 = vec![0.0f32; b2 * r2];
+        for b in 0..b2 {
+            for r in 0..r2 {
+                cpu8[b * r2 + r] = deq8[r * c2..(r + 1) * c2]
+                    .iter()
+                    .zip(x2[b * c2..(b + 1) * c2].iter())
+                    .map(|(a, c)| a * c)
+                    .sum();
+            }
+        }
+        let rep8 = repack_q8_0(&raw_q8, r2, c2).unwrap();
+        let gqs8 = dev.create_u32(&rep8.qs);
+        let gsc8 = dev.create_u32(&rep8.scales);
+        let go8 = dev.empty_f32(b2 * r2);
+        gemm::gemm_q8_0_soa(
+            &dev,
+            &gqs8,
+            &gsc8,
+            &gx2,
+            &go8,
+            b2,
+            r2,
+            c2,
+            rep8.scales_per_row_u32,
+        );
+        assert!(max_abs_diff(&dev.read_f32(&go8).unwrap(), &cpu8) < 5e-2);
+
+        // Odd >64 boundary test for 64x64x32 F16Packed, Q4_0, and Q8_0 prefill GEMM
+        let b3 = 67usize;
+        let r3 = 131usize;
+        let c3 = 128usize;
+        let w3: Vec<f32> = (0..r3 * c3)
+            .map(|i| ((i as f32) * 0.011).cos() * 0.4)
+            .collect();
+        let x3: Vec<f32> = (0..b3 * c3)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.6)
+            .collect();
+        let gx3 = dev.create_f32(&x3);
+        let mut packed_f16 = Vec::with_capacity(r3 * (c3 / 2));
+        let mut w3_f16 = vec![0.0f32; r3 * c3];
+        for i in 0..(r3 * c3 / 2) {
+            let b0 = f32_to_f16_bits(w3[i * 2]);
+            let b1 = f32_to_f16_bits(w3[i * 2 + 1]);
+            packed_f16.push((b0 as u32) | ((b1 as u32) << 16));
+            w3_f16[i * 2] = half::f16::from_bits(b0).to_f32();
+            w3_f16[i * 2 + 1] = half::f16::from_bits(b1).to_f32();
+        }
+        let mut cpu_f16 = vec![0.0f32; b3 * r3];
+        for b in 0..b3 {
+            for r in 0..r3 {
+                cpu_f16[b * r3 + r] = w3_f16[r * c3..(r + 1) * c3]
+                    .iter()
+                    .zip(x3[b * c3..(b + 1) * c3].iter())
+                    .map(|(a, c)| a * c)
+                    .sum();
+            }
+        }
+        let gf16 = dev.create_u32(&packed_f16);
+        let go_f16 = dev.empty_f32(b3 * r3);
+        gemm::gemm_f16_packed(&dev, &gf16, &gx3, &go_f16, b3, r3, c3);
+        let f16_diff = max_abs_diff(&dev.read_f32(&go_f16).unwrap(), &cpu_f16);
+        assert!(f16_diff < 1e-1, "gemm_f16_packed max_abs_diff={f16_diff}");
+    }
+
+    #[test]
+    fn gpu_rope_kv_and_flash_attention_f16_and_q8() {
+        let dev = test_device();
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let block_size = 16usize;
+        let batch = 3usize;
+
+        for kv_q8 in [false, true] {
+            let row_stride_u32 = if kv_q8 {
+                (head_dim / 32) * 9
+            } else {
+                head_dim / 2
+            };
+            let cache_words = 2 * block_size * n_kv_heads * row_stride_u32;
+            let k_cache = dev.empty_u32(cache_words);
+            let v_cache = dev.empty_u32(cache_words);
+            let block_table = dev.create_u32(&[0, 1]);
+
+            let q_data: Vec<f32> = (0..batch * n_heads * head_dim)
+                .map(|i| ((i as f32) * 0.03).sin() * 0.5)
+                .collect();
+            let k_data: Vec<f32> = (0..batch * n_kv_heads * head_dim)
+                .map(|i| ((i as f32) * 0.05).cos() * 0.5)
+                .collect();
+            let v_data: Vec<f32> = (0..batch * n_kv_heads * head_dim)
+                .map(|i| ((i as f32) * 0.07).sin() * 0.4)
+                .collect();
+
+            let gq = dev.create_f32(&q_data);
+            let gk = dev.create_f32(&k_data);
+            let gv = dev.create_f32(&v_data);
+            let gout = dev.empty_f32(batch * n_heads * head_dim);
+
+            rope::fused_rope_kv_write(
+                &dev,
+                &gq,
+                &gk,
+                &gv,
+                None,
+                None,
+                &block_table,
+                &k_cache,
+                &v_cache,
+                0,
+                batch,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                block_size,
+                row_stride_u32,
+                10000.0,
+                1e-6,
+                true,
+                kv_q8,
+            );
+
+            attention::flash_attention(
+                &dev,
+                &gq,
+                &block_table,
+                &k_cache,
+                &v_cache,
+                &gout,
+                0,
+                batch,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                block_size,
+                row_stride_u32,
+                kv_q8,
+            );
+
+            let gpu_attn = dev.read_f32(&gout).unwrap();
+            let q_rot = dev.read_f32(&gq).unwrap();
+            let k_rot = dev.read_f32(&gk).unwrap();
+
+            // CPU causal GQA attention over exact rotated Q/K and V
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let gqa = n_heads / n_kv_heads;
+            let mut cpu_attn = vec![0.0f32; batch * n_heads * head_dim];
+            for b in 0..batch {
+                for h in 0..n_heads {
+                    let kv_h = h / gqa;
+                    let qh = &q_rot[(b * n_heads + h) * head_dim..(b * n_heads + h + 1) * head_dim];
+                    let mut scores = Vec::with_capacity(b + 1);
+                    for t in 0..=b {
+                        let kh = &k_rot[(t * n_kv_heads + kv_h) * head_dim
+                            ..(t * n_kv_heads + kv_h + 1) * head_dim];
+                        let s: f32 =
+                            qh.iter().zip(kh.iter()).map(|(a, c)| a * c).sum::<f32>() * scale;
+                        scores.push(s);
+                    }
+                    let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                    let sum: f32 = exps.iter().sum();
+                    for d in 0..head_dim {
+                        let mut acc = 0.0f32;
+                        for (t, &e) in exps.iter().enumerate() {
+                            acc += (e / sum) * v_data[(t * n_kv_heads + kv_h) * head_dim + d];
+                        }
+                        cpu_attn[(b * n_heads + h) * head_dim + d] = acc;
+                    }
+                }
+            }
+            let tol = if kv_q8 { 2e-2 } else { 2e-3 };
+            let err = max_abs_diff(&gpu_attn, &cpu_attn);
+            assert!(err < tol, "flash_attention kv_q8={kv_q8} err={err}");
+        }
+
+        // Prefill Q-tiled multi-plane FlashAttention parity (`batch=20, head_dim=256`, F16 & Q8_0 + SWA)
+        {
+            let p_batch = 20usize;
+            let p_nh = 4usize;
+            let p_nkv = 2usize;
+            let p_hd = 256usize;
+            let p_bs = 16usize;
+            for (kv_q8, window_size) in [(false, 0usize), (true, 8usize)] {
+                let row_stride_u32 = if kv_q8 { (p_hd / 32) * 9 } else { p_hd / 2 };
+                let cache_words = 2 * p_bs * p_nkv * row_stride_u32;
+                let k_cache = dev.empty_u32(cache_words);
+                let v_cache = dev.empty_u32(cache_words);
+                let block_table = dev.create_u32(&[0, 1]);
+
+                let q_data: Vec<f32> = (0..p_batch * p_nh * p_hd)
+                    .map(|i| ((i as f32) * 0.023).sin() * 0.35)
+                    .collect();
+                let k_data: Vec<f32> = (0..p_batch * p_nkv * p_hd)
+                    .map(|i| ((i as f32) * 0.037).cos() * 0.35)
+                    .collect();
+                let v_data: Vec<f32> = (0..p_batch * p_nkv * p_hd)
+                    .map(|i| ((i as f32) * 0.053).sin() * 0.4)
+                    .collect();
+
+                let gq = dev.create_f32(&q_data);
+                let gk = dev.create_f32(&k_data);
+                let gv = dev.create_f32(&v_data);
+                let gout = dev.empty_f32(p_batch * p_nh * p_hd);
+
+                rope::fused_rope_kv_write(
+                    &dev,
+                    &gq,
+                    &gk,
+                    &gv,
+                    None,
+                    None,
+                    &block_table,
+                    &k_cache,
+                    &v_cache,
+                    0,
+                    p_batch,
+                    p_nh,
+                    p_nkv,
+                    p_hd,
+                    p_bs,
+                    row_stride_u32,
+                    10000.0,
+                    1e-6,
+                    true,
+                    kv_q8,
+                );
+
+                let scale = 1.0 / (p_hd as f32).sqrt();
+                attention::flash_attention_ex(
+                    &dev,
+                    &gq,
+                    &block_table,
+                    &k_cache,
+                    &v_cache,
+                    &gout,
+                    0,
+                    p_batch,
+                    p_nh,
+                    p_nkv,
+                    p_hd,
+                    p_bs,
+                    row_stride_u32,
+                    kv_q8,
+                    attention::AttnConfig {
+                        scale,
+                        window_size,
+                        sinks: None,
+                    },
+                );
+
+                let gpu_attn = dev.read_f32(&gout).unwrap();
+                let q_rot = dev.read_f32(&gq).unwrap();
+                let k_rot = dev.read_f32(&gk).unwrap();
+                let gqa = p_nh / p_nkv;
+                let mut cpu_attn = vec![0.0f32; p_batch * p_nh * p_hd];
+                for b in 0..p_batch {
+                    let t_s = if window_size > 0 && (b + 1) > window_size {
+                        b + 1 - window_size
+                    } else {
+                        0
+                    };
+                    for h in 0..p_nh {
+                        let kv_h = h / gqa;
+                        let qh = &q_rot[(b * p_nh + h) * p_hd..(b * p_nh + h + 1) * p_hd];
+                        let mut scores = Vec::with_capacity(b + 1 - t_s);
+                        for t in t_s..=b {
+                            let kh =
+                                &k_rot[(t * p_nkv + kv_h) * p_hd..(t * p_nkv + kv_h + 1) * p_hd];
+                            let s: f32 =
+                                qh.iter().zip(kh.iter()).map(|(a, c)| a * c).sum::<f32>() * scale;
+                            scores.push(s);
+                        }
+                        let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                        let sum: f32 = exps.iter().sum();
+                        for d in 0..p_hd {
+                            let mut acc = 0.0f32;
+                            for (idx_t, t) in (t_s..=b).enumerate() {
+                                acc += (exps[idx_t] / sum) * v_data[(t * p_nkv + kv_h) * p_hd + d];
+                            }
+                            cpu_attn[(b * p_nh + h) * p_hd + d] = acc;
+                        }
+                    }
+                }
+                let tol = if kv_q8 { 2e-2 } else { 2e-3 };
+                let err = max_abs_diff(&gpu_attn, &cpu_attn);
+                assert!(
+                    err < tol,
+                    "flash_attention_prefill_tiled kv_q8={kv_q8} err={err}"
+                );
+            }
+        }
+
+        // GQA-pair Split-KV FlashDecoding + fused Q8_1 decode output (`hd=256`, `kv_len=24` & `80`)
+        if dev.plane_size_min >= 8
+            && matches!(256usize / (4 * dev.plane_size_min as usize), 1 | 2 | 4)
+            && 256usize.is_multiple_of(4 * dev.plane_size_min as usize)
+        {
+            let d_nh = 4usize;
+            let d_nkv = 2usize;
+            let d_hd = 256usize;
+            let d_bs = 16usize;
+            for kv_len in [24usize, 80usize] {
+                for kv_q8 in [false, true] {
+                    let n_blocks = kv_len.div_ceil(d_bs);
+                    let row_stride_u32 = if kv_q8 { (d_hd / 32) * 9 } else { d_hd / 2 };
+                    let cache_words = n_blocks * d_bs * d_nkv * row_stride_u32;
+                    let k_cache = dev.empty_u32(cache_words);
+                    let v_cache = dev.empty_u32(cache_words);
+                    let bt_vec: Vec<u32> = (0..n_blocks as u32).collect();
+                    let block_table = dev.create_u32(&bt_vec);
+
+                    let q_last: Vec<f32> = (0..d_nh * d_hd)
+                        .map(|i| ((i as f32) * 0.031).sin() * 0.35)
+                        .collect();
+                    let k_hist: Vec<f32> = (0..kv_len * d_nkv * d_hd)
+                        .map(|i| ((i as f32) * 0.041).cos() * 0.35)
+                        .collect();
+                    let v_hist: Vec<f32> = (0..kv_len * d_nkv * d_hd)
+                        .map(|i| ((i as f32) * 0.059).sin() * 0.4)
+                        .collect();
+
+                    let gq = dev.create_f32(&q_last);
+                    let gk = dev.create_f32(&k_hist);
+                    let gv = dev.create_f32(&v_hist);
+                    rope::kv_write_only(
+                        &dev,
+                        &gk,
+                        &gv,
+                        &block_table,
+                        &k_cache,
+                        &v_cache,
+                        0,
+                        kv_len,
+                        d_nkv,
+                        d_hd,
+                        d_bs,
+                        row_stride_u32,
+                        kv_q8,
+                    );
+
+                    let scale = 1.0 / (d_hd as f32).sqrt();
+                    let gqa = d_nh / d_nkv;
+                    let mut cpu_attn = vec![0.0f32; d_nh * d_hd];
+                    for h in 0..d_nh {
+                        let kv_h = h / gqa;
+                        let qh = &q_last[h * d_hd..(h + 1) * d_hd];
+                        let mut scores = Vec::with_capacity(kv_len);
+                        for t in 0..kv_len {
+                            let kh =
+                                &k_hist[(t * d_nkv + kv_h) * d_hd..(t * d_nkv + kv_h + 1) * d_hd];
+                            scores.push(
+                                qh.iter().zip(kh.iter()).map(|(a, c)| a * c).sum::<f32>() * scale,
+                            );
+                        }
+                        let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                        let sum: f32 = exps.iter().sum();
+                        for d in 0..d_hd {
+                            let mut acc = 0.0f32;
+                            for (t, &e) in exps.iter().enumerate() {
+                                acc += (e / sum) * v_hist[(t * d_nkv + kv_h) * d_hd + d];
+                            }
+                            cpu_attn[h * d_hd + d] = acc;
+                        }
+                    }
+
+                    let split_buf = dev.empty_f32(8 * d_nh * (d_hd + 2));
+                    let gout_f32 = dev.empty_f32(d_nh * d_hd);
+                    attention::flash_attention_ex_with_split(
+                        &dev,
+                        &gq,
+                        &block_table,
+                        &k_cache,
+                        &v_cache,
+                        &gout_f32,
+                        Some(&split_buf),
+                        kv_len - 1,
+                        1,
+                        d_nh,
+                        d_nkv,
+                        d_hd,
+                        d_bs,
+                        row_stride_u32,
+                        kv_q8,
+                        attention::AttnConfig {
+                            scale,
+                            window_size: 0,
+                            sinks: None,
+                        },
+                    );
+                    let gpu_f32 = dev.read_f32(&gout_f32).unwrap();
+                    let f32_tol = if kv_q8 { 2e-2 } else { 2e-3 };
+                    let f32_err = max_abs_diff(&gpu_f32, &cpu_attn);
+                    assert!(
+                        f32_err < f32_tol,
+                        "decode split_pair kv_len={kv_len} kv_q8={kv_q8} err={f32_err}"
+                    );
+
+                    let out_qs = dev.empty_u32((d_nh * d_hd) / 4);
+                    let out_scales = dev.empty_f32((d_nh * d_hd) / 32);
+                    let ok = attention::flash_attention_decode_q8_1(
+                        &dev,
+                        &gq,
+                        &block_table,
+                        &k_cache,
+                        &v_cache,
+                        &out_qs,
+                        &out_scales,
+                        Some(&split_buf),
+                        kv_len - 1,
+                        d_nh,
+                        d_nkv,
+                        d_hd,
+                        d_bs,
+                        row_stride_u32,
+                        kv_q8,
+                        attention::AttnConfig {
+                            scale,
+                            window_size: 0,
+                            sinks: None,
+                        },
+                    );
+                    assert!(
+                        ok,
+                        "flash_attention_decode_q8_1 unexpectedly returned false"
+                    );
+                    let qs_host = dev.read_u32(&out_qs).unwrap();
+                    let sc_host = dev.read_f32(&out_scales).unwrap();
+                    let mut deq = vec![0.0f32; d_nh * d_hd];
+                    for blk in 0..((d_nh * d_hd) / 32) {
+                        let d = sc_host[blk];
+                        for w in 0..8 {
+                            let packed = qs_host[blk * 8 + w];
+                            for bi in 0..4 {
+                                let v_i8 = ((packed >> (bi * 8)) & 0xFF) as u8 as i8;
+                                deq[blk * 32 + w * 4 + bi] = (v_i8 as f32) * d;
+                            }
+                        }
+                    }
+                    let q8_tol = if kv_q8 { 3e-2 } else { 2e-2 };
+                    let q8_err = max_abs_diff(&deq, &cpu_attn);
+                    assert!(
+                        q8_err < q8_tol,
+                        "flash_attention_decode_q8_1 kv_len={kv_len} kv_q8={kv_q8} err={q8_err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_embedding_and_argmax() {
+        let dev = test_device();
+        let vocab = 128usize;
+        let hidden = 256usize;
+        let mut table = Vec::with_capacity(vocab * hidden);
+        for i in 0..vocab * hidden {
+            table.push(((i as f32) * 0.021).sin());
+        }
+        let g_table = dev.create_f32(&table);
+        let g_toks = dev.create_u32(&[5, 42]);
+        let g_out = dev.empty_f32(2 * hidden);
+        embedding::embedding_f32(&dev, &g_table, &g_toks, &g_out, 2, hidden);
+        let gpu_emb = dev.read_f32(&g_out).unwrap();
+        assert!(max_abs_diff(&gpu_emb[..hidden], &table[5 * hidden..6 * hidden]) < 1e-6);
+        assert!(max_abs_diff(&gpu_emb[hidden..], &table[42 * hidden..43 * hidden]) < 1e-6);
+
+        let mut logits = vec![-1.0f32; 1024];
+        logits[777] = 9.5;
+        let g_logits = dev.create_f32(&logits);
+        let g_idx = dev.empty_u32(1);
+        sampling::argmax_f32(&dev, &g_logits, &g_idx, logits.len());
+        let idx = dev.read_u32(&g_idx).unwrap();
+        assert_eq!(idx[0], 777);
+    }
+
+    #[test]
+    fn gpu_frontier_activations_and_norms() {
+        let dev = test_device();
+        let n = 128usize;
+        let gate: Vec<f32> = (0..n).map(|i| ((i as f32) - 64.0) * 0.08).collect();
+        let up: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).cos() * 2.5).collect();
+        let gg = dev.create_f32(&gate);
+        let gu = dev.create_f32(&up);
+        let gout = dev.empty_f32(n);
+
+        // GeGLU
+        activation::fused_geglu(&dev, &gg, &gu, &gout, n);
+        let gpu_geglu = dev.read_f32(&gout).unwrap();
+        let cpu_geglu: Vec<f32> = gate
+            .iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| {
+                let t = (0.797_884_6_f32 * (g + 0.044715 * g * g * g)).tanh();
+                0.5 * g * (1.0 + t) * u
+            })
+            .collect();
+        assert!(max_abs_diff(&gpu_geglu, &cpu_geglu) < 1e-4);
+
+        // SwiGLU-OAI
+        activation::fused_swiglu_oai(&dev, &gg, &gu, &gout, n, 1.702, 7.0);
+        let gpu_oai = dev.read_f32(&gout).unwrap();
+        let cpu_oai: Vec<f32> = gate
+            .iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| {
+                let gc = g.min(7.0);
+                let uc = u.clamp(-7.0, 7.0);
+                gc * (1.0 / (1.0 + (-1.702 * gc).exp())) * (uc + 1.0)
+            })
+            .collect();
+        assert!(max_abs_diff(&gpu_oai, &cpu_oai) < 1e-4);
+
+        // SiTU
+        activation::fused_situ(&dev, &gg, &gu, &gout, n, 2.0, 3.0);
+        let gpu_situ = dev.read_f32(&gout).unwrap();
+        let cpu_situ: Vec<f32> = gate
+            .iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| {
+                let sig = 1.0 / (1.0 + (-g).exp());
+                let act = 2.0 * (g / 2.0).tanh() * sig;
+                let uu = 3.0 * (u / 3.0).tanh();
+                act * uu
+            })
+            .collect();
+        assert!(max_abs_diff(&gpu_situ, &cpu_situ) < 1e-4);
+
+        // Softcap
+        let gsc = dev.create_f32(&gate);
+        activation::softcap_tanh(&dev, &gsc, n, 30.0);
+        let gpu_sc = dev.read_f32(&gsc).unwrap();
+        let cpu_sc: Vec<f32> = gate.iter().map(|&v| 30.0 * (v / 30.0).tanh()).collect();
+        assert!(max_abs_diff(&gpu_sc, &cpu_sc) < 1e-4);
+
+        // Weightless RMSNorm, L2 norm, L2 clip, Gated RMSNorm (rows=4, cols=32)
+        let rows = 4;
+        let cols = 32;
+        let eps = 1e-6f32;
+        let scale: Vec<f32> = (0..cols).map(|i| 0.5 + (i as f32) * 0.03).collect();
+        let gscale = dev.create_f32(&scale);
+
+        norm::rms_norm_no_weight(&dev, &gg, &gout, rows, cols, eps);
+        let gpu_rmsnw = dev.read_f32(&gout).unwrap();
+        for r in 0..rows {
+            let row = &gate[r * cols..(r + 1) * cols];
+            let inv = 1.0 / (row.iter().map(|x| x * x).sum::<f32>() / cols as f32 + eps).sqrt();
+            let cpu: Vec<f32> = row.iter().map(|&x| x * inv).collect();
+            assert!(max_abs_diff(&gpu_rmsnw[r * cols..(r + 1) * cols], &cpu) < 1e-4);
+        }
+
+        norm::l2_norm_rows(&dev, &gg, &gout, rows, cols, eps);
+        let gpu_l2 = dev.read_f32(&gout).unwrap();
+        for r in 0..rows {
+            let row = &gate[r * cols..(r + 1) * cols];
+            let inv = 1.0 / (row.iter().map(|x| x * x).sum::<f32>() + eps).sqrt();
+            let cpu: Vec<f32> = row.iter().map(|&x| x * inv).collect();
+            assert!(max_abs_diff(&gpu_l2[r * cols..(r + 1) * cols], &cpu) < 1e-4);
+        }
+
+        norm::l2_clip_rows(&dev, &gg, Some(&gscale), &gout, rows, cols, 5.0, eps);
+        let gpu_clip = dev.read_f32(&gout).unwrap();
+        for r in 0..rows {
+            let row = &gate[r * cols..(r + 1) * cols];
+            let nrm = (row.iter().map(|x| x * x).sum::<f32>() + eps).sqrt();
+            let cf = (5.0 / nrm).min(1.0);
+            let cpu: Vec<f32> = row
+                .iter()
+                .zip(scale.iter())
+                .map(|(&x, &s)| x * s * cf)
+                .collect();
+            assert!(max_abs_diff(&gpu_clip[r * cols..(r + 1) * cols], &cpu) < 1e-4);
+        }
+
+        norm::gated_rms_norm(&dev, &gg, &gscale, &gu, &gout, rows, cols, eps);
+        let gpu_grm = dev.read_f32(&gout).unwrap();
+        for r in 0..rows {
+            let row = &gate[r * cols..(r + 1) * cols];
+            let urow = &up[r * cols..(r + 1) * cols];
+            let inv = 1.0 / (row.iter().map(|x| x * x).sum::<f32>() / cols as f32 + eps).sqrt();
+            let cpu: Vec<f32> = (0..cols)
+                .map(|c| {
+                    let z = urow[c];
+                    row[c] * inv * scale[c] * (z / (1.0 + (-z).exp()))
+                })
+                .collect();
+            assert!(max_abs_diff(&gpu_grm[r * cols..(r + 1) * cols], &cpu) < 1e-4);
+        }
+    }
+
+    #[test]
+    fn gpu_frontier_rope_variants() {
+        let dev = test_device();
+        let batch = 2;
+        let n_heads = 2;
+        let head_dim = 16;
+        let rot_dim = 8;
+        let rope_offset = 4;
+        let pos_start = 3;
+        let x: Vec<f32> = (0..batch * n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let freqs = vec![1.0f32, 3.0, 9.0, 27.0];
+        let gfreqs = dev.create_f32(&freqs);
+
+        // Apply forward offset + custom frequency NeoX RoPE, then apply inverse (`derope`) -> must recover original!
+        let gbuf = dev.create_f32(&x);
+        let mut cfg = rope::RopeConfig::standard(head_dim, 10000.0, true);
+        cfg.rot_dim = rot_dim;
+        cfg.rope_offset = rope_offset;
+        cfg.custom_freqs = Some(&gfreqs);
+        rope::rope_apply_inplace(&dev, &gbuf, pos_start, batch, n_heads, head_dim, cfg);
+        let after_fwd = dev.read_f32(&gbuf).unwrap();
+        // Verify unrotated dims [0..4] and [12..16] are completely unchanged and rotated dims match base_freq / ff
+        for b in 0..batch {
+            let pos = (pos_start + b) as f32;
+            for h in 0..n_heads {
+                let off = (b * n_heads + h) * head_dim;
+                assert!(max_abs_diff(&after_fwd[off..off + 4], &x[off..off + 4]) < 1e-6);
+                assert!(
+                    max_abs_diff(&after_fwd[off + 12..off + 16], &x[off + 12..off + 16]) < 1e-6
+                );
+                let half_r = rot_dim / 2;
+                for p in 0..half_r {
+                    let freq = 10000.0f32.powf(-2.0 * (p as f32) / (rot_dim as f32)) / freqs[p];
+                    let ang = pos * freq;
+                    let x0 = x[off + rope_offset + p];
+                    let x1 = x[off + rope_offset + p + half_r];
+                    assert!(
+                        (after_fwd[off + rope_offset + p] - (x0 * ang.cos() - x1 * ang.sin()))
+                            .abs()
+                            < 1e-5
+                    );
+                    assert!(
+                        (after_fwd[off + rope_offset + p + half_r]
+                            - (x0 * ang.sin() + x1 * ang.cos()))
+                        .abs()
+                            < 1e-5
+                    );
+                }
+            }
+        }
+        cfg.inverse = true;
+        rope::rope_apply_inplace(&dev, &gbuf, pos_start, batch, n_heads, head_dim, cfg);
+        let roundtrip = dev.read_f32(&gbuf).unwrap();
+        assert!(max_abs_diff(&roundtrip, &x) < 1e-5);
+    }
+
+    #[test]
+    fn gpu_frontier_attention_variants() {
+        let dev = test_device();
+        let seq_len = 6usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 32usize;
+        let block_size = 4usize;
+        let row_stride_u32 = head_dim / 2;
+
+        let k_data: Vec<f32> = (0..seq_len * n_kv_heads * head_dim)
+            .map(|i| ((i as f32) * 0.09).cos() * 0.5)
+            .collect();
+        let v_data: Vec<f32> = (0..seq_len * n_kv_heads * head_dim)
+            .map(|i| ((i as f32) * 0.14).sin() * 0.6)
+            .collect();
+        let q_data: Vec<f32> = (0..seq_len * n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.5)
+            .collect();
+
+        let n_blocks = seq_len.div_ceil(block_size);
+        let gk = dev.create_f32(&k_data);
+        let gv = dev.create_f32(&v_data);
+        let gq = dev.create_f32(&q_data);
+        let gbt = dev.create_u32(&(0..n_blocks as u32).collect::<Vec<_>>());
+        let gkc = dev.empty_u32(n_blocks * block_size * n_kv_heads * row_stride_u32);
+        let gvc = dev.empty_u32(n_blocks * block_size * n_kv_heads * row_stride_u32);
+        let gout = dev.empty_f32(seq_len * n_heads * head_dim);
+
+        rope::kv_write_only(
+            &dev,
+            &gk,
+            &gv,
+            &gbt,
+            &gkc,
+            &gvc,
+            0,
+            seq_len,
+            n_kv_heads,
+            head_dim,
+            block_size,
+            row_stride_u32,
+            false,
+        );
+
+        // 1. SWA (window=3) + attention sinks + scale=1.0
+        let sinks = vec![0.1f32, -0.3, 0.5, 0.0];
+        let gsinks = dev.create_f32(&sinks);
+        attention::flash_attention_ex(
+            &dev,
+            &gq,
+            &gbt,
+            &gkc,
+            &gvc,
+            &gout,
+            0,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            block_size,
+            row_stride_u32,
+            false,
+            attention::AttnConfig {
+                scale: 1.0,
+                window_size: 3,
+                sinks: Some(&gsinks),
+            },
+        );
+        let gpu_swa = dev.read_f32(&gout).unwrap();
+        let gqa = n_heads / n_kv_heads;
+        for b in 0..seq_len {
+            let t0 = (b + 1).saturating_sub(3);
+            for h in 0..n_heads {
+                let kvh = h / gqa;
+                let qh = &q_data[(b * n_heads + h) * head_dim..(b * n_heads + h + 1) * head_dim];
+                let mut sc = Vec::new();
+                for t in t0..=b {
+                    let kh = &k_data
+                        [(t * n_kv_heads + kvh) * head_dim..(t * n_kv_heads + kvh + 1) * head_dim];
+                    sc.push(qh.iter().zip(kh.iter()).map(|(a, c)| a * c).sum::<f32>());
+                }
+                let mx = sc.iter().copied().fold(sinks[h], f32::max);
+                let exps: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let denom = (sinks[h] - mx).exp() + exps.iter().sum::<f32>();
+                for d in 0..head_dim {
+                    let mut acc = 0.0;
+                    for (idx_t, t) in (t0..=b).enumerate() {
+                        acc +=
+                            (exps[idx_t] / denom) * v_data[(t * n_kv_heads + kvh) * head_dim + d];
+                    }
+                    let got = gpu_swa[(b * n_heads + h) * head_dim + d];
+                    assert!(
+                        (got - acc).abs() < 2e-3,
+                        "swa+sink err={}",
+                        (got - acc).abs()
+                    );
+                }
+            }
+        }
+
+        // 2. Sparse FlashAttention (selecting tokens [0, 2, 4] for last token)
+        let last_q = dev.create_f32(&q_data[(seq_len - 1) * n_heads * head_dim..]);
+        let gsel = dev.create_u32(&[0, 2, 4, 5]);
+        let gcnt = dev.create_u32(&[4]);
+        let gsout = dev.empty_f32(n_heads * head_dim);
+        attention::sparse_flash_attention(
+            &dev,
+            &last_q,
+            &gbt,
+            &gkc,
+            &gvc,
+            &gsel,
+            &gcnt,
+            &gsout,
+            1,
+            n_heads,
+            n_kv_heads,
+            1,
+            head_dim,
+            block_size,
+            row_stride_u32,
+            4,
+            false,
+            attention::AttnConfig::standard(head_dim),
+        );
+        let gpu_sp = dev.read_f32(&gsout).unwrap();
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        for h in 0..n_heads {
+            let kvh = h / gqa;
+            let qh = &q_data[((seq_len - 1) * n_heads + h) * head_dim..];
+            let sel = [0usize, 2, 4, 5];
+            let sc: Vec<f32> = sel
+                .iter()
+                .map(|&t| {
+                    let kh = &k_data[(t * n_kv_heads + kvh) * head_dim..];
+                    qh.iter()
+                        .zip(kh.iter())
+                        .take(head_dim)
+                        .map(|(a, c)| a * c)
+                        .sum::<f32>()
+                        * scale
+                })
+                .collect();
+            let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for d in 0..head_dim {
+                let expected: f32 = sel
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (exps[i] / sum) * v_data[(t * n_kv_heads + kvh) * head_dim + d])
+                    .sum();
+                assert!((gpu_sp[h * head_dim + d] - expected).abs() < 2e-3);
+            }
+        }
+
+        // 3. RelPos FlashAttention (NoPE + relative-position bias + zero sink)
+        let n_rel = 4usize;
+        let rel_extent = 5usize; // rel_bias rows = 4 (distances 0..4)
+        let rel_q: Vec<f32> = (0..seq_len * n_heads * n_rel)
+            .map(|i| ((i as f32) * 0.2).cos() * 0.3)
+            .collect();
+        let rel_bias: Vec<f32> = (0..(rel_extent - 1) * n_rel)
+            .map(|i| ((i as f32) * 0.15).sin() * 0.4)
+            .collect();
+        let q_sinks: Vec<f32> = (0..seq_len * n_heads).map(|i| (i as f32) * 0.05).collect();
+        let grel = dev.create_f32(&rel_q);
+        let grel_b = dev.create_f32(&rel_bias);
+        let gqsinks = dev.create_f32(&q_sinks);
+        attention::relpos_flash_attention(
+            &dev,
+            &gq,
+            &grel,
+            &grel_b,
+            &gqsinks,
+            &gbt,
+            &gkc,
+            &gvc,
+            &gout,
+            0,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            n_rel,
+            rel_extent,
+            block_size,
+            row_stride_u32,
+            0,
+            scale,
+            false,
+        );
+        let gpu_rel = dev.read_f32(&gout).unwrap();
+        for b in 0..seq_len {
+            for h in 0..n_heads {
+                let kvh = h / gqa;
+                let qh = &q_data[(b * n_heads + h) * head_dim..];
+                let rh = &rel_q[(b * n_heads + h) * n_rel..];
+                let sb = q_sinks[b * n_heads + h];
+                let sc: Vec<f32> = (0..=b)
+                    .map(|t| {
+                        let kh = &k_data[(t * n_kv_heads + kvh) * head_dim..];
+                        let qk = qh
+                            .iter()
+                            .zip(kh.iter())
+                            .take(head_dim)
+                            .map(|(a, c)| a * c)
+                            .sum::<f32>()
+                            * scale;
+                        let dist = b - t;
+                        let rb = if dist < rel_extent - 1 {
+                            (0..n_rel).map(|r| rh[r] * rel_bias[dist * n_rel + r]).sum()
+                        } else {
+                            0.0
+                        };
+                        qk + rb - sb
+                    })
+                    .collect();
+                let mx = sc.iter().copied().fold(0.0f32, f32::max);
+                let exps: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let denom = (0.0 - mx).exp() + exps.iter().sum::<f32>();
+                for d in 0..head_dim {
+                    let expected: f32 = (0..=b)
+                        .map(|t| (exps[t] / denom) * v_data[(t * n_kv_heads + kvh) * head_dim + d])
+                        .sum();
+                    assert!((gpu_rel[(b * n_heads + h) * head_dim + d] - expected).abs() < 2e-3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_frontier_deltanet_and_shortconv() {
+        let dev = test_device();
+        let batch = 4usize;
+        let n_k_heads = 2usize;
+        let n_v_heads = 4usize;
+        let dk = 8usize;
+        let dv = 8usize;
+        let d_conv = 4usize;
+        let ch = dk * n_k_heads * 2 + dv * n_v_heads;
+
+        let x: Vec<f32> = (0..batch * ch)
+            .map(|i| ((i as f32) * 0.07).sin() * 0.4)
+            .collect();
+        let cw: Vec<f32> = (0..ch * d_conv)
+            .map(|i| ((i as f32) * 0.13).cos() * 0.3)
+            .collect();
+
+        // Full 4-token prefill conv vs step-by-step single-token decode equivalence
+        let g_state_prefill = dev.zeros_f32((d_conv - 1) * ch);
+        let g_out_prefill = dev.empty_f32(batch * ch);
+        let gcw = dev.create_f32(&cw);
+        let gx_full = dev.create_f32(&x);
+        deltanet::ssm_conv1d(
+            &dev,
+            &gx_full,
+            &g_state_prefill,
+            &gcw,
+            &g_out_prefill,
+            batch,
+            ch,
+            d_conv,
+            1,
+            true,
+        );
+        let out_prefill = dev.read_f32(&g_out_prefill).unwrap();
+
+        let g_state_step = dev.zeros_f32((d_conv - 1) * ch);
+        let g_out_step = dev.empty_f32(ch);
+        let mut out_step_all = Vec::new();
+        for t in 0..batch {
+            let gx_t = dev.create_f32(&x[t * ch..(t + 1) * ch]);
+            deltanet::ssm_conv1d(
+                &dev,
+                &gx_t,
+                &g_state_step,
+                &gcw,
+                &g_out_step,
+                1,
+                ch,
+                d_conv,
+                1,
+                true,
+            );
+            out_step_all.extend(dev.read_f32(&g_out_step).unwrap());
+        }
+        assert!(max_abs_diff(&out_prefill, &out_step_all) < 1e-5);
+
+        // DeltaNet recurrence prefill vs decode equivalence + CPU check
+        let q: Vec<f32> = (0..batch * n_k_heads * dk)
+            .map(|i| ((i as f32) * 0.19).sin() * 0.3)
+            .collect();
+        let k: Vec<f32> = (0..batch * n_k_heads * dk)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.3)
+            .collect();
+        let v: Vec<f32> = (0..batch * n_v_heads * dv)
+            .map(|i| ((i as f32) * 0.11).sin() * 0.5)
+            .collect();
+        let beta: Vec<f32> = (0..batch * n_v_heads)
+            .map(|i| 0.2 + 0.1 * ((i % 4) as f32))
+            .collect();
+        let g: Vec<f32> = (0..batch * n_v_heads)
+            .map(|i| -0.05 * ((i % 4 + 1) as f32))
+            .collect();
+
+        let gs_full = dev.zeros_f32(n_v_heads * dk * dv);
+        let go_full = dev.empty_f32(batch * n_v_heads * dv);
+        let gq = dev.create_f32(&q);
+        let gk = dev.create_f32(&k);
+        let gv = dev.create_f32(&v);
+        let gbeta = dev.create_f32(&beta);
+        let gg = dev.create_f32(&g);
+        let q_scale = 1.0 / (dk as f32).sqrt();
+        deltanet::gated_delta_rule_step(
+            &dev, &gq, &gk, &gv, &gbeta, &gg, &gs_full, &go_full, batch, n_k_heads, n_v_heads, dk,
+            dv, q_scale,
+        );
+        let gpu_dn_full = dev.read_f32(&go_full).unwrap();
+
+        let gs_step = dev.zeros_f32(n_v_heads * dk * dv);
+        let go_step = dev.empty_f32(n_v_heads * dv);
+        let mut gpu_dn_step = Vec::new();
+        for t in 0..batch {
+            let gqt = dev.create_f32(&q[t * n_k_heads * dk..(t + 1) * n_k_heads * dk]);
+            let gkt = dev.create_f32(&k[t * n_k_heads * dk..(t + 1) * n_k_heads * dk]);
+            let gvt = dev.create_f32(&v[t * n_v_heads * dv..(t + 1) * n_v_heads * dv]);
+            let gbt = dev.create_f32(&beta[t * n_v_heads..(t + 1) * n_v_heads]);
+            let ggt = dev.create_f32(&g[t * n_v_heads..(t + 1) * n_v_heads]);
+            deltanet::gated_delta_rule_step(
+                &dev, &gqt, &gkt, &gvt, &gbt, &ggt, &gs_step, &go_step, 1, n_k_heads, n_v_heads,
+                dk, dv, q_scale,
+            );
+            gpu_dn_step.extend(dev.read_f32(&go_step).unwrap());
+        }
+        assert!(max_abs_diff(&gpu_dn_full, &gpu_dn_step) < 1e-5);
+
+        // ShortConv with dynamic taps: prefill vs step-by-step decode
+        let sc_heads = 2usize;
+        let sc_hd = 8usize;
+        let sc_ch = sc_heads * sc_hd;
+        let sc_k = 3usize;
+        let sc_x: Vec<f32> = (0..batch * sc_ch)
+            .map(|i| ((i as f32) * 0.1).cos())
+            .collect();
+        let sc_w: Vec<f32> = (0..sc_ch * sc_k)
+            .map(|i| ((i as f32) * 0.21).sin() * 0.3)
+            .collect();
+        let sc_dyn: Vec<f32> = (0..batch * sc_heads * sc_k)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.2)
+            .collect();
+        let g_sc_x = dev.create_f32(&sc_x);
+        let g_sc_w = dev.create_f32(&sc_w);
+        let g_sc_d = dev.create_f32(&sc_dyn);
+        let g_sc_st1 = dev.zeros_f32((sc_k - 1) * sc_ch);
+        let g_sc_o1 = dev.empty_f32(batch * sc_ch);
+        let scale = 1.0 / ((2 * sc_k + 1) as f32).sqrt();
+        shortconv::causal_shortconv(
+            &dev,
+            &g_sc_x,
+            &g_sc_st1,
+            &g_sc_w,
+            Some(&g_sc_d),
+            &g_sc_o1,
+            batch,
+            sc_heads,
+            sc_hd,
+            sc_k,
+            true,
+            scale,
+        );
+        let sc_prefill = dev.read_f32(&g_sc_o1).unwrap();
+
+        let g_sc_st2 = dev.zeros_f32((sc_k - 1) * sc_ch);
+        let g_sc_o2 = dev.empty_f32(sc_ch);
+        let mut sc_step_all = Vec::new();
+        for t in 0..batch {
+            let gxt = dev.create_f32(&sc_x[t * sc_ch..(t + 1) * sc_ch]);
+            let gdt = dev.create_f32(&sc_dyn[t * sc_heads * sc_k..(t + 1) * sc_heads * sc_k]);
+            shortconv::causal_shortconv(
+                &dev,
+                &gxt,
+                &g_sc_st2,
+                &g_sc_w,
+                Some(&gdt),
+                &g_sc_o2,
+                1,
+                sc_heads,
+                sc_hd,
+                sc_k,
+                true,
+                scale,
+            );
+            sc_step_all.extend(dev.read_f32(&g_sc_o2).unwrap());
+        }
+        assert!(max_abs_diff(&sc_prefill, &sc_step_all) < 1e-5);
+    }
+
+    #[test]
+    fn gpu_frontier_hyperconn_and_indexers() {
+        let dev = test_device();
+        let batch = 2usize;
+        let hc = 4usize;
+        let hidden = 32usize;
+
+        // mHC Sinkhorn: check doubly stochastic property (row & col sums ~= 1.0)
+        let mix_dim = (2 + hc) * hc;
+        let raw_mixes: Vec<f32> = (0..batch * mix_dim)
+            .map(|i| ((i as f32) * 0.27).sin() * 0.5)
+            .collect();
+        let hc_scale = vec![0.1f32, 0.2, 0.3];
+        let hc_base = vec![0.0f32; mix_dim];
+        let graw = dev.create_f32(&raw_mixes);
+        let gscale = dev.create_f32(&hc_scale);
+        let gbase = dev.create_f32(&hc_base);
+        let gpre = dev.empty_f32(batch * hc);
+        let gpost = dev.empty_f32(batch * hc);
+        let gcomb = dev.empty_f32(batch * hc * hc);
+        hyperconn::dsv41_mhc_split_sinkhorn(
+            &dev, &graw, &gscale, &gbase, &gpre, &gpost, &gcomb, batch, hc, 1e-6, 10,
+        );
+        let comb = dev.read_f32(&gcomb).unwrap();
+        for t in 0..batch {
+            let mat = &comb[t * hc * hc..(t + 1) * hc * hc];
+            for r in 0..hc {
+                let rsum: f32 = (0..hc).map(|c| mat[r * hc + c]).sum();
+                assert!((rsum - 1.0).abs() < 1e-2, "row sum={rsum}");
+            }
+            for c in 0..hc {
+                let csum: f32 = (0..hc).map(|r| mat[r * hc + c]).sum();
+                assert!((csum - 1.0).abs() < 1e-2, "col sum={csum}");
+            }
+        }
+
+        // Inkling 2 depth_mix vs CPU reference
+        let n_states = 3usize;
+        let n_queries = 2usize;
+        let states: Vec<f32> = (0..n_states * batch * hidden)
+            .map(|i| ((i as f32) * 0.05).sin())
+            .collect();
+        let queries: Vec<f32> = (0..n_queries * hidden)
+            .map(|i| ((i as f32) * 0.09).cos())
+            .collect();
+        let gstates = dev.create_f32(&states);
+        let gqueries = dev.create_f32(&queries);
+        let gmix_out = dev.empty_f32(n_queries * batch * hidden);
+        hyperconn::depth_mix(
+            &dev, &gstates, &gqueries, &gmix_out, n_states, n_queries, batch, hidden, 1e-6,
+        );
+        let gpu_mix = dev.read_f32(&gmix_out).unwrap();
+        let scale = 1.0 / (hidden as f32).sqrt();
+        for q_i in 0..n_queries {
+            for t in 0..batch {
+                let mut norm_s = Vec::new();
+                let mut logits = Vec::new();
+                for s in 0..n_states {
+                    let row = &states[(s * batch + t) * hidden..(s * batch + t + 1) * hidden];
+                    let inv = 1.0
+                        / (row.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + 1e-6).sqrt();
+                    let nv: Vec<f32> = row.iter().map(|v| v * inv).collect();
+                    let dot: f32 = nv
+                        .iter()
+                        .zip(&queries[q_i * hidden..(q_i + 1) * hidden])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    logits.push(dot * scale);
+                    norm_s.push(nv);
+                }
+                let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = logits.iter().map(|v| (v - mx).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for d in 0..hidden {
+                    let expected: f32 = (0..n_states).map(|s| (exps[s] / sum) * norm_s[s][d]).sum();
+                    assert!((gpu_mix[(q_i * batch + t) * hidden + d] - expected).abs() < 1e-4);
+                }
+            }
+        }
+
+        // QSA Pool & Score Indexer
+        let idx_dim = 16usize;
+        let ratio = 2usize;
+        let seq_len = 6usize;
+        let ik_raw: Vec<f32> = (0..seq_len * idx_dim)
+            .map(|i| ((i as f32) * 0.11).sin())
+            .collect();
+        let iq: Vec<f32> = (0..seq_len * 2 * idx_dim)
+            .map(|i| ((i as f32) * 0.07).cos())
+            .collect();
+        let n_pools = seq_len / ratio;
+        let gik_raw = dev.create_f32(&ik_raw);
+        let gik_pool = dev.empty_f32(n_pools * idx_dim);
+        indexer::qsa_pool_keys(&dev, &gik_raw, &gik_pool, 0, n_pools, ratio, idx_dim);
+        let gscores = dev.empty_f32(seq_len * n_pools);
+        let giq = dev.create_f32(&iq);
+        indexer::qsa_score_blocks(
+            &dev, &giq, &gik_pool, &gscores, seq_len, 0, 2, idx_dim, n_pools, ratio,
+        );
+        let scores = dev.read_f32(&gscores).unwrap();
+        // Token 0 cannot attend to pooled block 0 (ends at pos 1 > pos 0)
+        assert!(scores[0] < -1e20);
+        // Token 5 can attend to all 3 pooled blocks
+        for p in 0..n_pools {
+            assert!(scores[5 * n_pools + p] >= 0.0);
+        }
+    }
+
+    #[test]
+    fn gpu_rms_norm_residual_ple_rope_and_row_quad_gemv() {
+        let dev = test_device();
+
+        // 1) rms_norm_add_residual & rms_norm_scaled_add_residual
+        let rows = 3usize;
+        let cols = 64usize;
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let w: Vec<f32> = (0..cols)
+            .map(|i| 0.5 + 0.1 * ((i as f32) * 0.21).cos())
+            .collect();
+        let res_init: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.07).cos())
+            .collect();
+        let eps = 1e-6f32;
+        let scale = 0.70710677f32;
+
+        let gx = dev.create_f32(&x);
+        let gw = dev.create_f32(&w);
+        let gres1 = dev.create_f32(&res_init);
+        let gres2 = dev.create_f32(&res_init);
+        norm::rms_norm_add_residual(&dev, &gx, &gw, &gres1, rows, cols, eps);
+        norm::rms_norm_scaled_add_residual(&dev, &gx, &gw, &gres2, rows, cols, eps, scale);
+        let out1 = dev.read_f32(&gres1).unwrap();
+        let out2 = dev.read_f32(&gres2).unwrap();
+
+        let mut ref1 = res_init.clone();
+        let mut ref2 = res_init.clone();
+        for r in 0..rows {
+            let ss: f32 = x[r * cols..(r + 1) * cols].iter().map(|v| v * v).sum();
+            let inv = 1.0f32 / (ss / cols as f32 + eps).sqrt();
+            for c in 0..cols {
+                let n = x[r * cols + c] * inv * w[c];
+                ref1[r * cols + c] += n;
+                ref2[r * cols + c] += n * scale;
+            }
+        }
+        assert!(max_abs_diff(&out1, &ref1) < 1e-4);
+        assert!(max_abs_diff(&out2, &ref2) < 1e-4);
+
+        // 2) ple_gate_mul
+        let tot_p = 3usize * 16usize;
+        let pdim = 16usize;
+        let ple_all: Vec<f32> = (0..4 * tot_p).map(|i| ((i as f32) * 0.09).sin()).collect();
+        let gate: Vec<f32> = (0..2 * pdim).map(|i| ((i as f32) * 0.17).cos()).collect();
+        let gple = dev.create_f32(&ple_all);
+        let ggate = dev.create_f32(&gate);
+        let gout = dev.empty_f32(2 * pdim);
+        activation::ple_gate_mul(&dev, &gple, &ggate, &gout, 2, tot_p, 1, pdim, pdim);
+        let got_ple = dev.read_f32(&gout).unwrap();
+        let c_gelu = (2.0f32 / std::f32::consts::PI).sqrt();
+        for row in 0..2usize {
+            for col in 0..pdim {
+                let g = gate[row * pdim + col];
+                let gelu = 0.5 * g * (1.0 + (c_gelu * (g + 0.044715 * g * g * g)).tanh());
+                let expected = gelu * ple_all[(1 + row) * tot_p + pdim + col];
+                assert!((got_ple[row * pdim + col] - expected).abs() < 1e-4);
+            }
+        }
+
+        // 3) rms_norm_rope_inplace parity vs separate rms_norm + rope_apply_inplace
+        let batch = 2usize;
+        let nh = 4usize;
+        let hd = 64usize;
+        let q: Vec<f32> = (0..batch * nh * hd)
+            .map(|i| ((i as f32) * 0.15).sin())
+            .collect();
+        let qnw: Vec<f32> = (0..hd)
+            .map(|i| 0.8 + 0.2 * ((i as f32) * 0.1).sin())
+            .collect();
+        let gq_fused = dev.create_f32(&q);
+        let gq_ref_in = dev.create_f32(&q);
+        let gq_ref_out = dev.empty_f32(batch * nh * hd);
+        let gqnw = dev.create_f32(&qnw);
+        let rcfg = rope::RopeConfig::standard(hd, 10000.0, true);
+        norm::rms_norm(&dev, &gq_ref_in, &gqnw, &gq_ref_out, batch * nh, hd, eps);
+        rope::rope_apply_inplace(&dev, &gq_ref_out, 5, batch, nh, hd, rcfg);
+        rope::rms_norm_rope_inplace(&dev, &gq_fused, &gqnw, 5, batch, nh, hd, eps, rcfg);
+        let fused_res = dev.read_f32(&gq_fused).unwrap();
+        let ref_res = dev.read_f32(&gq_ref_out).unwrap();
+        assert!(max_abs_diff(&fused_res, &ref_res) < 1e-4);
+
+        // 4) Row-Quad Q4_0 and Q8_0 SoA GEMV parity on non-multiple-of-4 rows (65) and 256 rows
+        for &m_rows in &[65usize, 256usize] {
+            let k_cols = 256usize;
+            let weights: Vec<f32> = (0..m_rows * k_cols)
+                .map(|i| ((i as f32) * 0.037).sin() * 0.8)
+                .collect();
+            let mut raw_q4 = Vec::with_capacity(m_rows * (k_cols / 32) * 18);
+            let mut raw_q8 = Vec::with_capacity(m_rows * (k_cols / 32) * 34);
+            for r in 0..m_rows {
+                let row = &weights[r * k_cols..(r + 1) * k_cols];
+                raw_q4.extend_from_slice(&quantize_q4_0_row(row).unwrap());
+                raw_q8.extend_from_slice(&quantize_q8_0_row(row).unwrap());
+            }
+            let x_in: Vec<f32> = (0..k_cols).map(|i| ((i as f32) * 0.05).sin()).collect();
+            let gx_in = dev.create_f32(&x_in);
+
+            let rep4 = repack_q4_0(&raw_q4, m_rows, k_cols).unwrap();
+            let gqs4 = dev.create_u32(&rep4.qs);
+            let gsc4 = dev.create_u32(&rep4.scales);
+            let go4 = dev.empty_f32(m_rows);
+            gemv::gemv_q4_0_soa(
+                &dev,
+                &gqs4,
+                &gsc4,
+                &gx_in,
+                &go4,
+                m_rows,
+                k_cols,
+                rep4.scales_per_row_u32,
+                1,
+            );
+            let gpu4 = dev.read_f32(&go4).unwrap();
+            let bpr4 = (k_cols / 32) * 18;
+            let mut deq4 = vec![0.0f32; k_cols];
+            for r in 0..m_rows {
+                dequantize_row(DType::Q4_0, &raw_q4[r * bpr4..(r + 1) * bpr4], &mut deq4).unwrap();
+                let cpu_dot: f32 = (0..k_cols).map(|c| deq4[c] * x_in[c]).sum();
+                assert!(
+                    (gpu4[r] - cpu_dot).abs() < 2e-3,
+                    "q4 row {r}: {} vs {cpu_dot}",
+                    gpu4[r]
+                );
+            }
+
+            let rep8 = repack_q8_0(&raw_q8, m_rows, k_cols).unwrap();
+            let gqs8 = dev.create_u32(&rep8.qs);
+            let gsc8 = dev.create_u32(&rep8.scales);
+            let go8 = dev.empty_f32(m_rows);
+            gemv::gemv_q8_0_soa(
+                &dev,
+                &gqs8,
+                &gsc8,
+                &gx_in,
+                &go8,
+                m_rows,
+                k_cols,
+                rep8.scales_per_row_u32,
+                1,
+            );
+            let gpu8 = dev.read_f32(&go8).unwrap();
+            let bpr8 = (k_cols / 32) * 34;
+            let mut deq8 = vec![0.0f32; k_cols];
+            for r in 0..m_rows {
+                dequantize_row(DType::Q8_0, &raw_q8[r * bpr8..(r + 1) * bpr8], &mut deq8).unwrap();
+                let cpu_dot: f32 = (0..k_cols).map(|c| deq8[c] * x_in[c]).sum();
+                assert!(
+                    (gpu8[r] - cpu_dot).abs() < 2e-2,
+                    "q8 row {r}: {} vs {cpu_dot}",
+                    gpu8[r]
+                );
+            }
+        }
+
+        // 5) rms_norm_add_residual_and_scale & fused_post_add_pre_rms_norm
+        let pre_w: Vec<f32> = (0..cols)
+            .map(|i| 0.7 + 0.15 * ((i as f32) * 0.19).sin())
+            .collect();
+        let gpre_w = dev.create_f32(&pre_w);
+        let gres3 = dev.create_f32(&res_init);
+        let gres4 = dev.create_f32(&res_init);
+        let gnorm4 = dev.empty_f32(rows * cols);
+        let out_sc = 0.25f32;
+        let gres5 = dev.create_f32(&res_init);
+        let gnorm5 = dev.empty_f32(rows * cols);
+        let scale5 = 0.73f32;
+        norm::rms_norm_add_residual_and_scale(&dev, &gx, &gw, &gres3, rows, cols, eps, out_sc);
+        norm::fused_post_add_pre_rms_norm(
+            &dev, &gx, &gw, &gres4, &gpre_w, &gnorm4, rows, cols, eps,
+        );
+        norm::fused_post_add_scale_pre_rms_norm(
+            &dev, &gx, &gw, &gres5, &gpre_w, &gnorm5, rows, cols, eps, scale5,
+        );
+        let got3 = dev.read_f32(&gres3).unwrap();
+        let got4_res = dev.read_f32(&gres4).unwrap();
+        let got4_norm = dev.read_f32(&gnorm4).unwrap();
+        let got5_res = dev.read_f32(&gres5).unwrap();
+        let got5_norm = dev.read_f32(&gnorm5).unwrap();
+        for r in 0..rows {
+            let ss_x: f32 = x[r * cols..(r + 1) * cols].iter().map(|v| v * v).sum();
+            let inv_x = 1.0f32 / (ss_x / cols as f32 + eps).sqrt();
+            let mut updated = vec![0.0f32; cols];
+            let mut scaled = vec![0.0f32; cols];
+            for c in 0..cols {
+                let n = res_init[r * cols + c] + x[r * cols + c] * inv_x * w[c];
+                updated[c] = n;
+                scaled[c] = n * scale5;
+                assert!((got3[r * cols + c] - n * out_sc).abs() < 1e-4);
+                assert!((got4_res[r * cols + c] - n).abs() < 1e-4);
+                assert!((got5_res[r * cols + c] - scaled[c]).abs() < 1e-4);
+            }
+            let ss_r: f32 = updated.iter().map(|v| v * v).sum();
+            let inv_r = 1.0f32 / (ss_r / cols as f32 + eps).sqrt();
+            let ss_s: f32 = scaled.iter().map(|v| v * v).sum();
+            let inv_s = 1.0f32 / (ss_s / cols as f32 + eps).sqrt();
+            for c in 0..cols {
+                assert!((got4_norm[r * cols + c] - updated[c] * inv_r * pre_w[c]).abs() < 1e-4);
+                assert!((got5_norm[r * cols + c] - scaled[c] * inv_s * pre_w[c]).abs() < 1e-4);
+            }
+        }
+
+        // 5b) fused_post_add_scale_pre_rms_norm_q8_1 vs fused_post_add_scale_pre_rms_norm + quantize_f32_to_q8_1
+        {
+            let blocks_per_row = cols / 32;
+            let gres6 = dev.create_f32(&res_init);
+            let gx_q8_qs = dev.empty_u32(rows * blocks_per_row * 8);
+            let gx_q8_sc = dev.empty_f32(rows * blocks_per_row);
+            let gq5_ref_qs = dev.empty_u32(rows * blocks_per_row * 8);
+            let gq5_ref_sc = dev.empty_f32(rows * blocks_per_row);
+
+            norm::fused_post_add_scale_pre_rms_norm_q8_1(
+                &dev, &gx, &gw, &gres6, &gpre_w, &gx_q8_qs, &gx_q8_sc, rows, cols, eps, scale5,
+            );
+            gemv::quantize_f32_to_q8_1(&dev, &gnorm5, &gq5_ref_qs, &gq5_ref_sc, rows, cols);
+
+            let got6_res = dev.read_f32(&gres6).unwrap();
+            let got6_qs = dev.read_u32(&gx_q8_qs).unwrap();
+            let got6_sc = dev.read_f32(&gx_q8_sc).unwrap();
+            let ref_qs = dev.read_u32(&gq5_ref_qs).unwrap();
+            let ref_sc = dev.read_f32(&gq5_ref_sc).unwrap();
+
+            for i in 0..(rows * cols) {
+                assert!(
+                    (got6_res[i] - got5_res[i]).abs() < 1e-4,
+                    "q8_1 norm residual mismatch at {i}: {} vs {}",
+                    got6_res[i],
+                    got5_res[i]
+                );
+            }
+            for b in 0..(rows * blocks_per_row) {
+                let d = got6_sc[b];
+                assert!(
+                    (d - ref_sc[b]).abs() < 1e-4,
+                    "q8_1 scale mismatch at blk {b}: {d} vs {}",
+                    ref_sc[b]
+                );
+                for w_i in 0..8usize {
+                    let word = got6_qs[b * 8 + w_i];
+                    let ref_word = ref_qs[b * 8 + w_i];
+                    for lane in 0..4usize {
+                        let q = ((word >> (lane * 8)) & 0xFF) as i8;
+                        let rq = ((ref_word >> (lane * 8)) & 0xFF) as i8;
+                        assert!(
+                            (q as i32 - rq as i32).abs() <= 1,
+                            "q8_1 quant step mismatch blk={b} word={w_i} lane={lane}: {q} vs {rq}"
+                        );
+                        let col = (b % blocks_per_row) * 32 + w_i * 4 + lane;
+                        let r = b / blocks_per_row;
+                        let deq = (q as f32) * d;
+                        let expected = got5_norm[r * cols + col];
+                        assert!(
+                            (deq - expected).abs() < 0.03f32,
+                            "q8_1 dequant mismatch at r={r} c={col}: {deq} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6) Fused Q4_0 Gate+Up+GeGLU (rows=65) and PLE Gate+GeLU-Mul (rows=256)
+        {
+            let k_cols = 256usize;
+            let m_inter = 65usize;
+            let wg: Vec<f32> = (0..m_inter * k_cols)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.6)
+                .collect();
+            let wu: Vec<f32> = (0..m_inter * k_cols)
+                .map(|i| ((i as f32) * 0.043).cos() * 0.6)
+                .collect();
+            let mut raw_g = Vec::new();
+            let mut raw_u = Vec::new();
+            for r in 0..m_inter {
+                raw_g.extend_from_slice(
+                    &quantize_q4_0_row(&wg[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                );
+                raw_u.extend_from_slice(
+                    &quantize_q4_0_row(&wu[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                );
+            }
+            let x_in: Vec<f32> = (0..k_cols).map(|i| ((i as f32) * 0.07).sin()).collect();
+            let gx_in = dev.create_f32(&x_in);
+            let rep_g = repack_q4_0(&raw_g, m_inter, k_cols).unwrap();
+            let rep_u = repack_q4_0(&raw_u, m_inter, k_cols).unwrap();
+            let go_geglu = dev.empty_f32(m_inter);
+            gemv::gemv_q4_0_soa_gate_up_geglu_b1(
+                &dev,
+                &dev.create_u32(&rep_g.qs),
+                &dev.create_u32(&rep_g.scales),
+                &dev.create_u32(&rep_u.qs),
+                &dev.create_u32(&rep_u.scales),
+                &gx_in,
+                &go_geglu,
+                m_inter,
+                k_cols,
+                rep_g.scales_per_row_u32,
+            );
+            let got_geglu = dev.read_f32(&go_geglu).unwrap();
+            let bpr4 = (k_cols / 32) * 18;
+            let mut dg = vec![0.0f32; k_cols];
+            let mut du = vec![0.0f32; k_cols];
+            for r in 0..m_inter {
+                dequantize_row(DType::Q4_0, &raw_g[r * bpr4..(r + 1) * bpr4], &mut dg).unwrap();
+                dequantize_row(DType::Q4_0, &raw_u[r * bpr4..(r + 1) * bpr4], &mut du).unwrap();
+                let sg: f32 = dg.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                let su: f32 = du.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                let gelu = 0.5 * sg * (1.0 + (c_gelu * (sg + 0.044715 * sg * sg * sg)).tanh());
+                assert!((got_geglu[r] - gelu * su).abs() < 2e-3);
+            }
+
+            let m_ple = 256usize;
+            let wp: Vec<f32> = (0..m_ple * k_cols)
+                .map(|i| ((i as f32) * 0.027).sin() * 0.5)
+                .collect();
+            let mut raw_p = Vec::new();
+            for r in 0..m_ple {
+                raw_p.extend_from_slice(
+                    &quantize_q4_0_row(&wp[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                );
+            }
+            let rep_p = repack_q4_0(&raw_p, m_ple, k_cols).unwrap();
+            let ple_off = 17usize;
+            let ple_vec: Vec<f32> = (0..ple_off + m_ple + 8)
+                .map(|i| ((i as f32) * 0.11).cos())
+                .collect();
+            let go_ple = dev.empty_f32(m_ple);
+            gemv::gemv_q4_0_soa_ple_gate_mul_b1(
+                &dev,
+                &dev.create_u32(&rep_p.qs),
+                &dev.create_u32(&rep_p.scales),
+                &gx_in,
+                &dev.create_f32(&ple_vec),
+                &go_ple,
+                m_ple,
+                k_cols,
+                rep_p.scales_per_row_u32,
+                ple_off,
+            );
+            let got_ple2 = dev.read_f32(&go_ple).unwrap();
+            let mut dp = vec![0.0f32; k_cols];
+            for r in 0..m_ple {
+                dequantize_row(DType::Q4_0, &raw_p[r * bpr4..(r + 1) * bpr4], &mut dp).unwrap();
+                let sp: f32 = dp.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                let gelu = 0.5 * sp * (1.0 + (c_gelu * (sp + 0.044715 * sp * sp * sp)).tanh());
+                assert!((got_ple2[r] - gelu * ple_vec[ple_off + r]).abs() < 2e-3);
+            }
+        }
+
+        // 7) Decode plane-only FlashAttention (hd=256 and hd=512, F16 and Q8_0 KV cache)
+        let kv_len = 9usize;
+        let blk_size = 16usize;
+        let bt = dev.create_u32(&[0u32]);
+        for &d_head in &[256usize, 512usize] {
+            for &kv_q8 in &[false, true] {
+                let attn_nh = 4usize;
+                let attn_nkv = 2usize;
+                let row_stride_u32 = if kv_q8 { (d_head / 32) * 9 } else { d_head / 2 };
+                let q_vec: Vec<f32> = (0..attn_nh * d_head)
+                    .map(|i| ((i as f32) * 0.05).sin())
+                    .collect();
+                let mut k_cache = vec![0u32; blk_size * attn_nkv * row_stride_u32];
+                let mut v_cache = vec![0u32; blk_size * attn_nkv * row_stride_u32];
+                let mut k_ref = vec![0.0f32; kv_len * attn_nkv * d_head];
+                let mut v_ref = vec![0.0f32; kv_len * attn_nkv * d_head];
+                for t in 0..kv_len {
+                    for kh in 0..attn_nkv {
+                        let base = (t * attn_nkv + kh) * row_stride_u32;
+                        let kv_row_k: Vec<f32> = (0..d_head)
+                            .map(|d| ((t * 17 + kh * 7 + d) as f32 * 0.03).sin() * 0.7)
+                            .collect();
+                        let kv_row_v: Vec<f32> = (0..d_head)
+                            .map(|d| ((t * 13 + kh * 11 + d) as f32 * 0.04).cos() * 0.7)
+                            .collect();
+                        if !kv_q8 {
+                            for p in 0..(d_head / 2) {
+                                let k0 = f32_to_f16_bits(kv_row_k[p * 2]);
+                                let k1 = f32_to_f16_bits(kv_row_k[p * 2 + 1]);
+                                let v0 = f32_to_f16_bits(kv_row_v[p * 2]);
+                                let v1 = f32_to_f16_bits(kv_row_v[p * 2 + 1]);
+                                k_cache[base + p] = (k0 as u32) | ((k1 as u32) << 16);
+                                v_cache[base + p] = (v0 as u32) | ((v1 as u32) << 16);
+                                k_ref[(t * attn_nkv + kh) * d_head + p * 2] =
+                                    half::f16::from_bits(k0).to_f32();
+                                k_ref[(t * attn_nkv + kh) * d_head + p * 2 + 1] =
+                                    half::f16::from_bits(k1).to_f32();
+                                v_ref[(t * attn_nkv + kh) * d_head + p * 2] =
+                                    half::f16::from_bits(v0).to_f32();
+                                v_ref[(t * attn_nkv + kh) * d_head + p * 2 + 1] =
+                                    half::f16::from_bits(v1).to_f32();
+                            }
+                        } else {
+                            for sub in 0..(d_head / 32) {
+                                let ks = 0.05f32;
+                                let vs = 0.04f32;
+                                let ks_b = f32_to_f16_bits(ks);
+                                let vs_b = f32_to_f16_bits(vs);
+                                k_cache[base + sub * 9] = ks_b as u32;
+                                v_cache[base + sub * 9] = vs_b as u32;
+                                let ks_f = half::f16::from_bits(ks_b).to_f32();
+                                let vs_f = half::f16::from_bits(vs_b).to_f32();
+                                for w in 0..8 {
+                                    let mut kw = 0u32;
+                                    let mut vw = 0u32;
+                                    for b_i in 0..4 {
+                                        let d = sub * 32 + w * 4 + b_i;
+                                        let ki =
+                                            (kv_row_k[d] / ks_f).round().clamp(-127.0, 127.0) as i8;
+                                        let vi =
+                                            (kv_row_v[d] / vs_f).round().clamp(-127.0, 127.0) as i8;
+                                        kw |= ((ki as u8) as u32) << (b_i * 8);
+                                        vw |= ((vi as u8) as u32) << (b_i * 8);
+                                        k_ref[(t * attn_nkv + kh) * d_head + d] =
+                                            (ki as f32) * ks_f;
+                                        v_ref[(t * attn_nkv + kh) * d_head + d] =
+                                            (vi as f32) * vs_f;
+                                    }
+                                    k_cache[base + sub * 9 + 1 + w] = kw;
+                                    v_cache[base + sub * 9 + 1 + w] = vw;
+                                }
+                            }
+                        }
+                    }
+                }
+                let gq = dev.create_f32(&q_vec);
+                let gk = dev.create_u32(&k_cache);
+                let gv = dev.create_u32(&v_cache);
+                let go = dev.empty_f32(attn_nh * d_head);
+                let sc = 1.0f32 / (d_head as f32).sqrt();
+                attention::flash_attention_ex(
+                    &dev,
+                    &gq,
+                    &bt,
+                    &gk,
+                    &gv,
+                    &go,
+                    kv_len - 1,
+                    1,
+                    attn_nh,
+                    attn_nkv,
+                    d_head,
+                    blk_size,
+                    row_stride_u32,
+                    kv_q8,
+                    attention::AttnConfig {
+                        scale: sc,
+                        window_size: 4,
+                        sinks: None,
+                    },
+                );
+                let gpu_attn = dev.read_f32(&go).unwrap();
+                for h_i in 0..attn_nh {
+                    let kh = h_i / (attn_nh / attn_nkv);
+                    let qh = &q_vec[h_i * d_head..(h_i + 1) * d_head];
+                    let t_min = kv_len - 4;
+                    let mut scores = Vec::new();
+                    let mut mx = f32::NEG_INFINITY;
+                    for t in t_min..kv_len {
+                        let kr =
+                            &k_ref[(t * attn_nkv + kh) * d_head..(t * attn_nkv + kh + 1) * d_head];
+                        let s: f32 = qh.iter().zip(kr.iter()).map(|(a, b)| a * b).sum::<f32>() * sc;
+                        mx = mx.max(s);
+                        scores.push(s);
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                    let sum_e: f32 = exps.iter().sum();
+                    for d in 0..d_head {
+                        let mut ref_v = 0.0f32;
+                        for (idx, t) in (t_min..kv_len).enumerate() {
+                            ref_v += (exps[idx] / sum_e) * v_ref[(t * attn_nkv + kh) * d_head + d];
+                        }
+                        assert!(
+                            (gpu_attn[h_i * d_head + d] - ref_v).abs() < 5e-3,
+                            "decode attn hd={d_head} q8={kv_q8} h={h_i} d={d}: {} vs {ref_v}",
+                            gpu_attn[h_i * d_head + d]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 8) Half-plane Q4_0 (cols=256), Vec4 Q4_0 (cols=2048), and Vec4 Q8_0 (cols=1024) GEMV parity
+        for &(m_rows, k_cols, is_q8) in &[
+            (65usize, 256usize, false),
+            (65usize, 2048usize, false),
+            (65usize, 1024usize, true),
+        ] {
+            let weights: Vec<f32> = (0..m_rows * k_cols)
+                .map(|i| ((i as f32) * 0.021).sin() * 0.6)
+                .collect();
+            let x_in: Vec<f32> = (0..k_cols).map(|i| ((i as f32) * 0.033).cos()).collect();
+            let gx_in = dev.create_f32(&x_in);
+            let gout = dev.empty_f32(m_rows);
+            if !is_q8 {
+                let mut raw = Vec::with_capacity(m_rows * (k_cols / 32) * 18);
+                for r in 0..m_rows {
+                    raw.extend_from_slice(
+                        &quantize_q4_0_row(&weights[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                    );
+                }
+                let rep = repack_q4_0(&raw, m_rows, k_cols).unwrap();
+                gemv::gemv_q4_0_soa(
+                    &dev,
+                    &dev.create_u32(&rep.qs),
+                    &dev.create_u32(&rep.scales),
+                    &gx_in,
+                    &gout,
+                    m_rows,
+                    k_cols,
+                    rep.scales_per_row_u32,
+                    1,
+                );
+                let gpu = dev.read_f32(&gout).unwrap();
+                let bpr = (k_cols / 32) * 18;
+                let mut deq = vec![0.0f32; k_cols];
+                for r in 0..m_rows {
+                    dequantize_row(DType::Q4_0, &raw[r * bpr..(r + 1) * bpr], &mut deq).unwrap();
+                    let cpu_dot: f32 = deq.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                    assert!(
+                        (gpu[r] - cpu_dot).abs() < 5e-3,
+                        "q4 vec4/hp r={r} k={k_cols}"
+                    );
+                }
+            } else {
+                let mut raw = Vec::with_capacity(m_rows * (k_cols / 32) * 34);
+                for r in 0..m_rows {
+                    raw.extend_from_slice(
+                        &quantize_q8_0_row(&weights[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                    );
+                }
+                let rep = repack_q8_0(&raw, m_rows, k_cols).unwrap();
+                gemv::gemv_q8_0_soa(
+                    &dev,
+                    &dev.create_u32(&rep.qs),
+                    &dev.create_u32(&rep.scales),
+                    &gx_in,
+                    &gout,
+                    m_rows,
+                    k_cols,
+                    rep.scales_per_row_u32,
+                    1,
+                );
+                let gpu = dev.read_f32(&gout).unwrap();
+                let bpr = (k_cols / 32) * 34;
+                let mut deq = vec![0.0f32; k_cols];
+                for r in 0..m_rows {
+                    dequantize_row(DType::Q8_0, &raw[r * bpr..(r + 1) * bpr], &mut deq).unwrap();
+                    let cpu_dot: f32 = deq.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                    assert!((gpu[r] - cpu_dot).abs() < 3e-2, "q8 vec4 r={r} k={k_cols}");
+                }
+            }
+        }
+
+        // 9) packed QKV fused RoPE + KV write parity vs separate Q/K/V path
+        for &kv_q8 in &[false, true] {
+            let p_batch = 2usize;
+            let p_nh = 4usize;
+            let p_nkv = 2usize;
+            let p_hd = 64usize;
+            let p_bs = 16usize;
+            let rs_u32 = if kv_q8 { (p_hd / 32) * 9 } else { p_hd / 2 };
+            let qv: Vec<f32> = (0..p_batch * p_nh * p_hd)
+                .map(|i| ((i as f32) * 0.05).sin())
+                .collect();
+            let kv: Vec<f32> = (0..p_batch * p_nkv * p_hd)
+                .map(|i| ((i as f32) * 0.07).cos())
+                .collect();
+            let vv: Vec<f32> = (0..p_batch * p_nkv * p_hd)
+                .map(|i| ((i as f32) * 0.09).sin())
+                .collect();
+            let qnw2: Vec<f32> = (0..p_hd)
+                .map(|i| 0.9 + 0.1 * (i as f32 * 0.1).sin())
+                .collect();
+            let knw2: Vec<f32> = (0..p_hd)
+                .map(|i| 1.1 - 0.1 * (i as f32 * 0.1).cos())
+                .collect();
+            let mut packed = Vec::with_capacity(p_batch * (p_nh + 2 * p_nkv) * p_hd);
+            for b in 0..p_batch {
+                packed.extend_from_slice(&qv[b * p_nh * p_hd..(b + 1) * p_nh * p_hd]);
+                packed.extend_from_slice(&kv[b * p_nkv * p_hd..(b + 1) * p_nkv * p_hd]);
+                packed.extend_from_slice(&vv[b * p_nkv * p_hd..(b + 1) * p_nkv * p_hd]);
+            }
+            let gq_sep = dev.create_f32(&qv);
+            let gk_sep = dev.create_f32(&kv);
+            let gv_sep = dev.create_f32(&vv);
+            let gq_pk = dev.empty_f32(p_batch * p_nh * p_hd);
+            let g_qkv = dev.create_f32(&packed);
+            let gqn = dev.create_f32(&qnw2);
+            let gkn = dev.create_f32(&knw2);
+            let zeros_kv = vec![0u32; p_bs * p_nkv * rs_u32];
+            let kc_sep = dev.create_u32(&zeros_kv);
+            let vc_sep = dev.create_u32(&zeros_kv);
+            let kc_pk = dev.create_u32(&zeros_kv);
+            let vc_pk = dev.create_u32(&zeros_kv);
+            let mut rcfg_kv = rope::RopeConfig::standard(p_hd, 10000.0, true);
+            rcfg_kv.v_rms_norm = true;
+            rope::fused_rope_kv_write_ex(
+                &dev,
+                &gq_sep,
+                &gk_sep,
+                &gv_sep,
+                Some(&gqn),
+                Some(&gkn),
+                &bt,
+                &kc_sep,
+                &vc_sep,
+                2,
+                p_batch,
+                p_nh,
+                p_nkv,
+                p_hd,
+                p_bs,
+                rs_u32,
+                eps,
+                kv_q8,
+                rcfg_kv,
+            );
+            rope::fused_rope_kv_write_packed_qkv(
+                &dev,
+                &g_qkv,
+                &gq_pk,
+                Some(&gqn),
+                Some(&gkn),
+                &bt,
+                &kc_pk,
+                &vc_pk,
+                2,
+                p_batch,
+                p_nh,
+                p_nkv,
+                p_hd,
+                p_bs,
+                rs_u32,
+                eps,
+                kv_q8,
+                rcfg_kv,
+            );
+            assert!(
+                max_abs_diff(
+                    &dev.read_f32(&gq_pk).unwrap(),
+                    &dev.read_f32(&gq_sep).unwrap()
+                ) < 1e-5
+            );
+            assert_eq!(
+                dev.read_u32(&kc_pk).unwrap(),
+                dev.read_u32(&kc_sep).unwrap()
+            );
+            assert_eq!(
+                dev.read_u32(&vc_pk).unwrap(),
+                dev.read_u32(&vc_sep).unwrap()
+            );
+        }
+
+        // 10) Multi-batch plane FlashAttention & Split-KV FlashDecoding parity (kv_len=80, Q8_0)
+        {
+            let sp_kv_len = 80usize;
+            let sp_bs = 16usize;
+            let n_blk = sp_kv_len.div_ceil(sp_bs);
+            let sp_bt = dev.create_u32(&(0..n_blk as u32).collect::<Vec<u32>>());
+            for &d_head in &[256usize, 512usize] {
+                let nh_s = 4usize;
+                let nkv_s = 2usize;
+                let rs_u32 = (d_head / 32) * 9;
+                let mut kc = vec![0u32; n_blk * sp_bs * nkv_s * rs_u32];
+                let mut vc = vec![0u32; n_blk * sp_bs * nkv_s * rs_u32];
+                let mut k_ref = vec![0.0f32; sp_kv_len * nkv_s * d_head];
+                let mut v_ref = vec![0.0f32; sp_kv_len * nkv_s * d_head];
+                for t in 0..sp_kv_len {
+                    for kh in 0..nkv_s {
+                        let base = (t * nkv_s + kh) * rs_u32;
+                        for sub in 0..(d_head / 32) {
+                            let sb = f32_to_f16_bits(0.05);
+                            let sf = half::f16::from_bits(sb).to_f32();
+                            kc[base + sub * 9] = sb as u32;
+                            vc[base + sub * 9] = sb as u32;
+                            for w in 0..8 {
+                                let mut kw = 0u32;
+                                let mut vw = 0u32;
+                                for bi in 0..4 {
+                                    let d = sub * 32 + w * 4 + bi;
+                                    let ki = (((t * 13 + kh * 5 + d) % 31) as i32 - 15) as i8;
+                                    let vi = (((t * 17 + kh * 7 + d) % 31) as i32 - 15) as i8;
+                                    kw |= ((ki as u8) as u32) << (bi * 8);
+                                    vw |= ((vi as u8) as u32) << (bi * 8);
+                                    k_ref[(t * nkv_s + kh) * d_head + d] = (ki as f32) * sf;
+                                    v_ref[(t * nkv_s + kh) * d_head + d] = (vi as f32) * sf;
+                                }
+                                kc[base + sub * 9 + 1 + w] = kw;
+                                vc[base + sub * 9 + 1 + w] = vw;
+                            }
+                        }
+                    }
+                }
+                let q_sp: Vec<f32> = (0..nh_s * d_head)
+                    .map(|i| ((i as f32) * 0.03).sin())
+                    .collect();
+                let split_scratch = dev.empty_f32(8 * nh_s * (d_head + 2));
+                let go_sp = dev.empty_f32(nh_s * d_head);
+                let sc = 1.0f32 / (d_head as f32).sqrt();
+                attention::flash_attention_ex_with_split(
+                    &dev,
+                    &dev.create_f32(&q_sp),
+                    &sp_bt,
+                    &dev.create_u32(&kc),
+                    &dev.create_u32(&vc),
+                    &go_sp,
+                    Some(&split_scratch),
+                    sp_kv_len - 1,
+                    1,
+                    nh_s,
+                    nkv_s,
+                    d_head,
+                    sp_bs,
+                    rs_u32,
+                    true,
+                    attention::AttnConfig {
+                        scale: sc,
+                        window_size: 0,
+                        sinks: None,
+                    },
+                );
+                let got_sp = dev.read_f32(&go_sp).unwrap();
+                for h_i in 0..nh_s {
+                    let kh = h_i / (nh_s / nkv_s);
+                    let qh = &q_sp[h_i * d_head..(h_i + 1) * d_head];
+                    let mut scores = Vec::with_capacity(sp_kv_len);
+                    let mut mx = f32::NEG_INFINITY;
+                    for t in 0..sp_kv_len {
+                        let kr = &k_ref[(t * nkv_s + kh) * d_head..(t * nkv_s + kh + 1) * d_head];
+                        let s = qh.iter().zip(kr.iter()).map(|(a, b)| a * b).sum::<f32>() * sc;
+                        mx = mx.max(s);
+                        scores.push(s);
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                    let se: f32 = exps.iter().sum();
+                    for d in 0..d_head {
+                        let rv: f32 = (0..sp_kv_len)
+                            .map(|t| (exps[t] / se) * v_ref[(t * nkv_s + kh) * d_head + d])
+                            .sum();
+                        assert!((got_sp[h_i * d_head + d] - rv).abs() < 5e-3);
+                    }
+                }
+            }
+        }
+
+        // 11) Fused Q8_0 Gate+Up+GeGLU GEMV parity (batch=1)
+        {
+            let m_rows = 65usize;
+            let k_cols = 1024usize;
+            let x_in: Vec<f32> = (0..k_cols)
+                .map(|i| ((i as f32) * 0.029).cos() * 0.7)
+                .collect();
+            let w_gate: Vec<f32> = (0..m_rows * k_cols)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.45)
+                .collect();
+            let w_up: Vec<f32> = (0..m_rows * k_cols)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.45)
+                .collect();
+
+            let quant_mat = |w: &[f32]| -> (uma_core::RepackedQ8_0, Vec<u8>) {
+                let mut raw = Vec::with_capacity(m_rows * (k_cols / 32) * 34);
+                for r in 0..m_rows {
+                    raw.extend_from_slice(
+                        &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                    );
+                }
+                let rep = repack_q8_0(&raw, m_rows, k_cols).unwrap();
+                (rep, raw)
+            };
+            let (rep_g, raw_g) = quant_mat(&w_gate);
+            let (rep_u, raw_u) = quant_mat(&w_up);
+
+            let gx_in = dev.create_f32(&x_in);
+            let gout = dev.empty_f32(m_rows);
+            gemv::gemv_q8_0_soa_gate_up_geglu_b1(
+                &dev,
+                &dev.create_u32(&rep_g.qs),
+                &dev.create_u32(&rep_g.scales),
+                &dev.create_u32(&rep_u.qs),
+                &dev.create_u32(&rep_u.scales),
+                &gx_in,
+                &gout,
+                m_rows,
+                k_cols,
+                rep_g.scales_per_row_u32,
+            );
+            let gpu = dev.read_f32(&gout).unwrap();
+            let bpr = (k_cols / 32) * 34;
+            let mut deq_g = vec![0.0f32; k_cols];
+            let mut deq_u = vec![0.0f32; k_cols];
+            for r in 0..m_rows {
+                dequantize_row(DType::Q8_0, &raw_g[r * bpr..(r + 1) * bpr], &mut deq_g).unwrap();
+                dequantize_row(DType::Q8_0, &raw_u[r * bpr..(r + 1) * bpr], &mut deq_u).unwrap();
+                let dot_g: f32 = deq_g.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                let dot_u: f32 = deq_u.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                let s = 0.797_884_6_f32 * dot_g * (1.0 + 0.044_715_f32 * dot_g * dot_g);
+                let gelu = 0.5 * dot_g * (1.0 + s.tanh());
+                let cpu_val = gelu * dot_u;
+                assert!(
+                    (gpu[r] - cpu_val).abs() < 6e-2,
+                    "q8_0 gate_up_geglu r={r} gpu={} cpu={cpu_val}",
+                    gpu[r]
+                );
+            }
+        }
+
+        // 12) Q8_0 SoA GEMM & K-staggered GEMV parity (non-multiples of 64/128 + WMMA bf16/f16)
+        for &k_cols in &[256usize, 1024usize] {
+            let m_batch = 70usize;
+            let n_rows = 130usize;
+            let w: Vec<f32> = (0..n_rows * k_cols)
+                .map(|i| ((i as f32) * 0.019).sin() * 0.4)
+                .collect();
+            let x_in: Vec<f32> = (0..m_batch * k_cols)
+                .map(|i| ((i as f32) * 0.031).cos() * 0.6)
+                .collect();
+            let mut raw = Vec::with_capacity(n_rows * (k_cols / 32) * 34);
+            for r in 0..n_rows {
+                raw.extend_from_slice(
+                    &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                );
+            }
+            let rep = repack_q8_0(&raw, n_rows, k_cols).unwrap();
+            let gout = dev.empty_f32(m_batch * n_rows);
+            gemm::gemm_q8_0_soa(
+                &dev,
+                &dev.create_u32(&rep.qs),
+                &dev.create_u32(&rep.scales),
+                &dev.create_f32(&x_in),
+                &gout,
+                m_batch,
+                n_rows,
+                k_cols,
+                rep.scales_per_row_u32,
+            );
+            let gpu = dev.read_f32(&gout).unwrap();
+            let bpr = (k_cols / 32) * 34;
+            let mut deq_w = vec![0.0f32; n_rows * k_cols];
+            for r in 0..n_rows {
+                dequantize_row(
+                    DType::Q8_0,
+                    &raw[r * bpr..(r + 1) * bpr],
+                    &mut deq_w[r * k_cols..(r + 1) * k_cols],
+                )
+                .unwrap();
+            }
+            let mut max_err = 0.0f32;
+            for b in 0..m_batch {
+                for r in 0..n_rows {
+                    let xr = &x_in[b * k_cols..(b + 1) * k_cols];
+                    let wr = &deq_w[r * k_cols..(r + 1) * k_cols];
+                    let cpu_val: f32 = xr.iter().zip(wr.iter()).map(|(a, b)| a * b).sum();
+                    max_err = max_err.max((gpu[b * n_rows + r] - cpu_val).abs());
+                }
+            }
+            assert!(
+                max_err < 3e-1,
+                "gemm_q8_0_soa max_err={max_err} (k={k_cols}, f16={}, bf16={})",
+                dev.supports_cmma_f16_f32,
+                dev.supports_cmma_bf16_f32
+            );
+        }
+        {
+            let m_rows = 65usize;
+            let k_cols = 8192usize;
+            let w: Vec<f32> = (0..m_rows * k_cols)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+                .collect();
+            let x_in: Vec<f32> = (0..k_cols)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.5)
+                .collect();
+            let mut raw = Vec::with_capacity(m_rows * (k_cols / 32) * 34);
+            for r in 0..m_rows {
+                raw.extend_from_slice(
+                    &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                );
+            }
+            let rep = repack_q8_0(&raw, m_rows, k_cols).unwrap();
+            let gout = dev.empty_f32(m_rows);
+            gemv::gemv_q8_0_soa(
+                &dev,
+                &dev.create_u32(&rep.qs),
+                &dev.create_u32(&rep.scales),
+                &dev.create_f32(&x_in),
+                &gout,
+                m_rows,
+                k_cols,
+                rep.scales_per_row_u32,
+                1,
+            );
+            let gpu = dev.read_f32(&gout).unwrap();
+            let bpr = (k_cols / 32) * 34;
+            let mut deq = vec![0.0f32; k_cols];
+            for r in 0..m_rows {
+                dequantize_row(DType::Q8_0, &raw[r * bpr..(r + 1) * bpr], &mut deq).unwrap();
+                let cpu_dot: f32 = deq.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                assert!(
+                    (gpu[r] - cpu_dot).abs() < 1e-1,
+                    "q8 coalesced_pair r={r} gpu={} cpu={cpu_dot}",
+                    gpu[r]
+                );
+            }
+        }
+
+        // 13) Q8_1 quant + dp4a GEMV (quad + K-staggered pair + GateUpGeGLU) & Split-K GEMM parity
+        if dev.supports_f16 {
+            for &k_cols in &[1024usize, 8192usize] {
+                let m_rows = 65usize;
+                let w: Vec<f32> = (0..m_rows * k_cols)
+                    .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+                    .collect();
+                let x_in: Vec<f32> = (0..k_cols)
+                    .map(|i| ((i as f32) * 0.029).cos() * 0.65)
+                    .collect();
+                let mut raw = Vec::with_capacity(m_rows * (k_cols / 32) * 34);
+                for r in 0..m_rows {
+                    raw.extend_from_slice(
+                        &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                    );
+                }
+                let rep = repack_q8_0(&raw, m_rows, k_cols).unwrap();
+                let x_qs = dev.empty_u32((k_cols / 4).next_multiple_of(4));
+                let x_scales = dev.empty_f32(k_cols / 32);
+                let g_qs = dev.create_u32(&rep.qs);
+                let g_sc = dev.create_u32(&rep.scales);
+                let gx_f32 = dev.create_f32(&x_in);
+                gemv::quantize_f32_to_q8_1(&dev, &gx_f32, &x_qs, &x_scales, 1, k_cols);
+                let bpr = (k_cols / 32) * 34;
+                let mut deq = vec![0.0f32; k_cols];
+                let mut cpu_dots = vec![0.0f32; m_rows];
+                for (r, slot) in cpu_dots.iter_mut().enumerate().take(m_rows) {
+                    dequantize_row(DType::Q8_0, &raw[r * bpr..(r + 1) * bpr], &mut deq).unwrap();
+                    *slot = deq.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                }
+
+                for rpp in [1u32, 2, 4] {
+                    let gout = dev.empty_f32(m_rows);
+                    let cdim = (dev.profile.plane_dim * if rpp == 2 { 1 } else { 4 })
+                        .max(dev.profile.plane_dim);
+                    gemv::gemv_q8_0_q8_1_b1_with_rpp(
+                        &dev,
+                        &g_qs,
+                        &g_sc,
+                        &x_qs,
+                        &x_scales,
+                        &gout,
+                        m_rows,
+                        k_cols,
+                        k_cols / 4,
+                        rep.scales_per_row_u32,
+                        rpp,
+                        cdim,
+                    );
+                    let gpu = dev.read_f32(&gout).unwrap();
+                    let max_err = gpu
+                        .iter()
+                        .zip(cpu_dots.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_err < 3e-1,
+                        "gemv_q8_0_q8_1_b1 rpp={rpp} k={k_cols} max_err={max_err}"
+                    );
+
+                    let gout_f16s = dev.empty_f32(m_rows);
+                    gemv::gemv_q8_0_soa_f16s_b1_with_rpp(
+                        &dev,
+                        &g_qs,
+                        &g_sc,
+                        &gx_f32,
+                        &gout_f16s,
+                        m_rows,
+                        k_cols,
+                        k_cols / 4,
+                        rep.scales_per_row_u32,
+                        rpp,
+                        cdim,
+                    );
+                    let gpu_f16s = dev.read_f32(&gout_f16s).unwrap();
+                    let max_err_f16s = gpu_f16s
+                        .iter()
+                        .zip(cpu_dots.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_err_f16s < 1e-1,
+                        "gemv_q8_0_soa_f16s_b1 rpp={rpp} k={k_cols} max_err={max_err_f16s}"
+                    );
+                }
+            }
+
+            {
+                let m_rows = 65usize;
+                let k_cols = 1024usize;
+                let x_in: Vec<f32> = (0..k_cols)
+                    .map(|i| ((i as f32) * 0.031).cos() * 0.65)
+                    .collect();
+                let wg: Vec<f32> = (0..m_rows * k_cols)
+                    .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+                    .collect();
+                let wu: Vec<f32> = (0..m_rows * k_cols)
+                    .map(|i| ((i as f32) * 0.021).cos() * 0.4)
+                    .collect();
+                let quant_m = |w: &[f32]| -> (uma_core::RepackedQ8_0, Vec<u8>) {
+                    let mut raw = Vec::with_capacity(m_rows * (k_cols / 32) * 34);
+                    for r in 0..m_rows {
+                        raw.extend_from_slice(
+                            &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                        );
+                    }
+                    (repack_q8_0(&raw, m_rows, k_cols).unwrap(), raw)
+                };
+                let (rep_g, raw_g) = quant_m(&wg);
+                let (rep_u, raw_u) = quant_m(&wu);
+                let x_qs = dev.empty_u32((k_cols / 4).next_multiple_of(4));
+                let x_scales = dev.empty_f32(k_cols / 32);
+                gemv::quantize_f32_to_q8_1(
+                    &dev,
+                    &dev.create_f32(&x_in),
+                    &x_qs,
+                    &x_scales,
+                    1,
+                    k_cols,
+                );
+                let gout = dev.empty_f32(m_rows);
+                gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
+                    &dev,
+                    &dev.create_u32(&rep_g.qs),
+                    &dev.create_u32(&rep_g.scales),
+                    &dev.create_u32(&rep_u.qs),
+                    &dev.create_u32(&rep_u.scales),
+                    &x_qs,
+                    &x_scales,
+                    &gout,
+                    m_rows,
+                    k_cols,
+                    k_cols / 4,
+                    rep_g.scales_per_row_u32,
+                );
+                let gpu = dev.read_f32(&gout).unwrap();
+                let bpr = (k_cols / 32) * 34;
+                let mut deq_g = vec![0.0f32; k_cols];
+                let mut deq_u = vec![0.0f32; k_cols];
+                let mut max_err = 0.0f32;
+                for r in 0..m_rows {
+                    dequantize_row(DType::Q8_0, &raw_g[r * bpr..(r + 1) * bpr], &mut deq_g)
+                        .unwrap();
+                    dequantize_row(DType::Q8_0, &raw_u[r * bpr..(r + 1) * bpr], &mut deq_u)
+                        .unwrap();
+                    let dg: f32 = deq_g.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                    let du: f32 = deq_u.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                    let s = 0.797_884_6_f32 * dg * (1.0 + 0.044_715_f32 * dg * dg);
+                    let cpu_val = 0.5 * dg * (1.0 + s.tanh()) * du;
+                    max_err = max_err.max((gpu[r] - cpu_val).abs());
+                }
+                assert!(
+                    max_err < 2e-1,
+                    "gemv_q8_0_q8_1_gate_up_geglu_b1 max_err={max_err}"
+                );
+            }
+
+            {
+                // Fused Gate + Up + GeGLU emitting Q8_1 directly, chained into `gemv_q8_0_q8_1_b1`
+                let m_rows = 64usize;
+                let k_cols = 1024usize;
+                let d_rows = 64usize;
+                let x_in: Vec<f32> = (0..k_cols)
+                    .map(|i| ((i as f32) * 0.031).cos() * 0.65)
+                    .collect();
+                let wg: Vec<f32> = (0..m_rows * k_cols)
+                    .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+                    .collect();
+                let wu: Vec<f32> = (0..m_rows * k_cols)
+                    .map(|i| ((i as f32) * 0.021).cos() * 0.4)
+                    .collect();
+                let wd: Vec<f32> = (0..d_rows * m_rows)
+                    .map(|i| ((i as f32) * 0.019).sin() * 0.3)
+                    .collect();
+                let quant_m =
+                    |w: &[f32], r_cnt: usize, c_cnt: usize| -> (uma_core::RepackedQ8_0, Vec<u8>) {
+                        let mut raw = Vec::with_capacity(r_cnt * (c_cnt / 32) * 34);
+                        for r in 0..r_cnt {
+                            raw.extend_from_slice(
+                                &quantize_q8_0_row(&w[r * c_cnt..(r + 1) * c_cnt]).unwrap(),
+                            );
+                        }
+                        (repack_q8_0(&raw, r_cnt, c_cnt).unwrap(), raw)
+                    };
+                let (rep_g, raw_g) = quant_m(&wg, m_rows, k_cols);
+                let (rep_u, raw_u) = quant_m(&wu, m_rows, k_cols);
+                let (rep_d, raw_d) = quant_m(&wd, d_rows, m_rows);
+                let x_qs = dev.empty_u32((k_cols / 4).next_multiple_of(4));
+                let x_scales = dev.empty_f32(k_cols / 32);
+                gemv::quantize_f32_to_q8_1(
+                    &dev,
+                    &dev.create_f32(&x_in),
+                    &x_qs,
+                    &x_scales,
+                    1,
+                    k_cols,
+                );
+                let out_qs = dev.empty_u32((m_rows / 4).next_multiple_of(4));
+                let out_scales = dev.empty_f32(m_rows / 32);
+                let g_gqs = dev.create_u32(&rep_g.qs);
+                let g_gsc = dev.create_u32(&rep_g.scales);
+                let g_uqs = dev.create_u32(&rep_u.qs);
+                let g_usc = dev.create_u32(&rep_u.scales);
+                gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
+                    &dev,
+                    &g_gqs,
+                    &g_gsc,
+                    &g_uqs,
+                    &g_usc,
+                    &x_qs,
+                    &x_scales,
+                    &out_qs,
+                    &out_scales,
+                    m_rows,
+                    k_cols,
+                    k_cols / 4,
+                    rep_g.scales_per_row_u32,
+                );
+
+                let qs_host = dev.read_u32(&out_qs).unwrap();
+                let sc_host = dev.read_f32(&out_scales).unwrap();
+                let mut deq_act = vec![0.0f32; m_rows];
+                for blk in 0..(m_rows / 32) {
+                    let d = sc_host[blk];
+                    for w in 0..8 {
+                        let packed = qs_host[blk * 8 + w];
+                        for bi in 0..4 {
+                            let v_i8 = ((packed >> (bi * 8)) & 0xFF) as u8 as i8;
+                            deq_act[blk * 32 + w * 4 + bi] = (v_i8 as f32) * d;
+                        }
+                    }
+                }
+
+                let bpr = (k_cols / 32) * 34;
+                let mut deq_g = vec![0.0f32; k_cols];
+                let mut deq_u = vec![0.0f32; k_cols];
+                let mut cpu_act = vec![0.0f32; m_rows];
+                let mut act_err = 0.0f32;
+                for r in 0..m_rows {
+                    dequantize_row(DType::Q8_0, &raw_g[r * bpr..(r + 1) * bpr], &mut deq_g)
+                        .unwrap();
+                    dequantize_row(DType::Q8_0, &raw_u[r * bpr..(r + 1) * bpr], &mut deq_u)
+                        .unwrap();
+                    let dg: f32 = deq_g.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                    let du: f32 = deq_u.iter().zip(x_in.iter()).map(|(a, b)| a * b).sum();
+                    let s = 0.797_884_6_f32 * dg * (1.0 + 0.044_715_f32 * dg * dg);
+                    let cpu_val = 0.5 * dg * (1.0 + s.tanh()) * du;
+                    cpu_act[r] = cpu_val;
+                    act_err = act_err.max((deq_act[r] - cpu_val).abs());
+                }
+                assert!(
+                    act_err < 2.5e-1,
+                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1 act_err={act_err}"
+                );
+
+                // Chain into down projection GEMV
+                let gout_down = dev.empty_f32(d_rows);
+                gemv::gemv_q8_0_q8_1_b1(
+                    &dev,
+                    &dev.create_u32(&rep_d.qs),
+                    &dev.create_u32(&rep_d.scales),
+                    &out_qs,
+                    &out_scales,
+                    &gout_down,
+                    d_rows,
+                    m_rows,
+                    m_rows / 4,
+                    rep_d.scales_per_row_u32,
+                );
+                let gpu_down = dev.read_f32(&gout_down).unwrap();
+                let d_bpr = (m_rows / 32) * 34;
+                let mut deq_d = vec![0.0f32; m_rows];
+                let mut down_err = 0.0f32;
+                for r in 0..d_rows {
+                    dequantize_row(DType::Q8_0, &raw_d[r * d_bpr..(r + 1) * d_bpr], &mut deq_d)
+                        .unwrap();
+                    let cpu_val: f32 = deq_d.iter().zip(cpu_act.iter()).map(|(a, b)| a * b).sum();
+                    down_err = down_err.max((gpu_down[r] - cpu_val).abs());
+                }
+                assert!(
+                    down_err < 5e-1,
+                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1->down err={down_err}"
+                );
+            }
+
+            {
+                let m_batch = 70usize;
+                let n_rows = 130usize;
+                let k_cols = 4096usize;
+                let w: Vec<f32> = (0..n_rows * k_cols)
+                    .map(|i| ((i as f32) * 0.015).sin() * 0.25)
+                    .collect();
+                let x_in: Vec<f32> = (0..m_batch * k_cols)
+                    .map(|i| ((i as f32) * 0.027).cos() * 0.45)
+                    .collect();
+                let mut raw = Vec::with_capacity(n_rows * (k_cols / 32) * 34);
+                for r in 0..n_rows {
+                    raw.extend_from_slice(
+                        &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                    );
+                }
+                let rep = repack_q8_0(&raw, n_rows, k_cols).unwrap();
+                let gout = dev.empty_f32(m_batch * n_rows);
+                let scratch = dev.empty_f32(m_batch * n_rows * 4);
+                let x_qs = dev.empty_u32((m_batch * k_cols / 4).next_multiple_of(4));
+                let x_scales = dev.empty_f32(m_batch * (k_cols / 32));
+                gemm::gemm_q8_0_soa_with_scratch(
+                    &dev,
+                    &dev.create_u32(&rep.qs),
+                    &dev.create_u32(&rep.scales),
+                    &dev.create_f32(&x_in),
+                    &gout,
+                    Some(&scratch),
+                    Some(&x_qs),
+                    Some(&x_scales),
+                    m_batch,
+                    n_rows,
+                    k_cols,
+                    k_cols / 4,
+                    rep.scales_per_row_u32,
+                );
+                let gpu = dev.read_f32(&gout).unwrap();
+                let bpr = (k_cols / 32) * 34;
+                let mut deq_w = vec![0.0f32; n_rows * k_cols];
+                for r in 0..n_rows {
+                    dequantize_row(
+                        DType::Q8_0,
+                        &raw[r * bpr..(r + 1) * bpr],
+                        &mut deq_w[r * k_cols..(r + 1) * k_cols],
+                    )
+                    .unwrap();
+                }
+                let mut max_err = 0.0f32;
+                for b in 0..m_batch {
+                    for r in 0..n_rows {
+                        let xr = &x_in[b * k_cols..(b + 1) * k_cols];
+                        let wr = &deq_w[r * k_cols..(r + 1) * k_cols];
+                        let cpu_val: f32 = xr.iter().zip(wr.iter()).map(|(a, b)| a * b).sum();
+                        max_err = max_err.max((gpu[b * n_rows + r] - cpu_val).abs());
+                    }
+                }
+                assert!(
+                    max_err < 5e-1,
+                    "gemm_q8_0_soa_with_scratch split-k max_err={max_err}"
+                );
+            }
+        }
+
+        // Power-of-two padded repack_q8_0_bytes + large-K WMMA scale overflow guard
+        {
+            let k_cols = 4096usize;
+            let n_rows = 66usize;
+            let w: Vec<f32> = (0..n_rows * k_cols)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.3)
+                .collect();
+            let mut raw = Vec::with_capacity(n_rows * (k_cols / 32) * 34);
+            for r in 0..n_rows {
+                raw.extend_from_slice(
+                    &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                );
+            }
+            let rep = uma_core::repack_q8_0_bytes(&raw, n_rows, k_cols, true).unwrap();
+            assert_eq!(rep.qs_row_stride_u32, 1088);
+            let qs_buf = dev.create_u32_from_vec_u8(rep.qs);
+            let sc_buf = dev.create_u32_from_vec_u8(rep.scales);
+
+            let bpr = (k_cols / 32) * 34;
+            let mut deq_w = vec![0.0f32; n_rows * k_cols];
+            for r in 0..n_rows {
+                dequantize_row(
+                    DType::Q8_0,
+                    &raw[r * bpr..(r + 1) * bpr],
+                    &mut deq_w[r * k_cols..(r + 1) * k_cols],
+                )
+                .unwrap();
+            }
+
+            let x1: Vec<f32> = (0..k_cols)
+                .map(|i| ((i as f32) * 0.031).cos() * 0.5)
+                .collect();
+            let gx1 = dev.create_f32(&x1);
+            let gout1 = dev.empty_f32(n_rows);
+            gemv::gemv_q8_0_soa_strided(
+                &dev,
+                &qs_buf,
+                &sc_buf,
+                &gx1,
+                &gout1,
+                n_rows,
+                k_cols,
+                rep.qs_row_stride_u32,
+                rep.scales_per_row_u32,
+                1,
+            );
+            let gpu1 = dev.read_f32(&gout1).unwrap();
+            for r in 0..n_rows {
+                let wr = &deq_w[r * k_cols..(r + 1) * k_cols];
+                let cpu_val: f32 = x1.iter().zip(wr.iter()).map(|(a, b)| a * b).sum();
+                assert!(
+                    (gpu1[r] - cpu_val).abs() < 2e-1,
+                    "padded gemv r={r} gpu={} cpu={cpu_val}",
+                    gpu1[r]
+                );
+            }
+
+            for &m_batch in &[9usize, 64usize, 130usize] {
+                let x_in: Vec<f32> = (0..m_batch * k_cols)
+                    .map(|i| ((i as f32) * 0.023).cos() * 0.4)
+                    .collect();
+                let gout = dev.empty_f32(m_batch * n_rows);
+                let scratch = dev.empty_f32(m_batch * n_rows * 4);
+                let x_qs = dev.empty_u32((m_batch * k_cols / 4).next_multiple_of(4));
+                let x_scales = dev.empty_f32(m_batch * (k_cols / 32));
+                gemm::gemm_q8_0_soa_with_scratch(
+                    &dev,
+                    &qs_buf,
+                    &sc_buf,
+                    &dev.create_f32(&x_in),
+                    &gout,
+                    Some(&scratch),
+                    Some(&x_qs),
+                    Some(&x_scales),
+                    m_batch,
+                    n_rows,
+                    k_cols,
+                    rep.qs_row_stride_u32,
+                    rep.scales_per_row_u32,
+                );
+                let gpu = dev.read_f32(&gout).unwrap();
+                let mut max_err = 0.0f32;
+                for b in 0..m_batch {
+                    for r in 0..n_rows {
+                        let xr = &x_in[b * k_cols..(b + 1) * k_cols];
+                        let wr = &deq_w[r * k_cols..(r + 1) * k_cols];
+                        let cpu_val: f32 = xr.iter().zip(wr.iter()).map(|(a, b)| a * b).sum();
+                        max_err = max_err.max((gpu[b * n_rows + r] - cpu_val).abs());
+                    }
+                }
+                assert!(max_err < 5e-1, "padded gemm m={m_batch} max_err={max_err}");
+            }
+        }
+        // Batch=130, rows=140, cols=256 exercising 128x128 tile boundary + tails
+        {
+            let m_batch = 130usize;
+            let n_rows = 140usize;
+            let k_cols = 256usize;
+            let w: Vec<f32> = (0..n_rows * k_cols)
+                .map(|i| ((i as f32) * 0.029).sin() * 0.35)
+                .collect();
+            let x_in: Vec<f32> = (0..m_batch * k_cols)
+                .map(|i| ((i as f32) * 0.031).cos() * 0.45)
+                .collect();
+            let mut raw = Vec::with_capacity(n_rows * (k_cols / 32) * 34);
+            for r in 0..n_rows {
+                raw.extend_from_slice(
+                    &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                );
+            }
+            let rep = uma_core::repack_q8_0_bytes(&raw, n_rows, k_cols, true).unwrap();
+            let qs_buf = dev.create_u32_from_vec_u8(rep.qs);
+            let sc_buf = dev.create_u32_from_vec_u8(rep.scales);
+            let gout = dev.empty_f32(m_batch * n_rows);
+            let scratch = dev.empty_f32(m_batch * n_rows * 4);
+            let x_qs = dev.empty_u32((m_batch * k_cols / 4).next_multiple_of(4));
+            let x_scales = dev.empty_f32(m_batch * (k_cols / 32));
+            gemm::gemm_q8_0_soa_with_scratch(
+                &dev,
+                &qs_buf,
+                &sc_buf,
+                &dev.create_f32(&x_in),
+                &gout,
+                Some(&scratch),
+                Some(&x_qs),
+                Some(&x_scales),
+                m_batch,
+                n_rows,
+                k_cols,
+                rep.qs_row_stride_u32,
+                rep.scales_per_row_u32,
+            );
+            let gpu = dev.read_f32(&gout).unwrap();
+            let bpr = (k_cols / 32) * 34;
+            let mut deq_w = vec![0.0f32; n_rows * k_cols];
+            for r in 0..n_rows {
+                dequantize_row(
+                    DType::Q8_0,
+                    &raw[r * bpr..(r + 1) * bpr],
+                    &mut deq_w[r * k_cols..(r + 1) * k_cols],
+                )
+                .unwrap();
+            }
+            let mut max_err = 0.0f32;
+            for b in 0..m_batch {
+                for r in 0..n_rows {
+                    let xr = &x_in[b * k_cols..(b + 1) * k_cols];
+                    let wr = &deq_w[r * k_cols..(r + 1) * k_cols];
+                    let cpu_val: f32 = xr.iter().zip(wr.iter()).map(|(a, b)| a * b).sum();
+                    max_err = max_err.max((gpu[b * n_rows + r] - cpu_val).abs());
+                }
+            }
+            assert!(max_err < 2e-1, "batch=130 cols=256 gemm max_err={max_err}");
+        }
+        {
+            let m_batch = 9usize;
+            let n_rows = 32usize;
+            let k_cols = 21504usize;
+            let w: Vec<f32> = (0..n_rows * k_cols)
+                .map(|i| (((i as f32) * 0.013).sin() + 0.5) * 0.02)
+                .collect();
+            let x_in: Vec<f32> = (0..m_batch * k_cols)
+                .map(|i| {
+                    if i % 97 == 0 {
+                        40000.0
+                    } else {
+                        (((i as f32) * 0.019).cos() + 1.5) * 1000.0
+                    }
+                })
+                .collect();
+            let mut raw = Vec::with_capacity(n_rows * (k_cols / 32) * 34);
+            for r in 0..n_rows {
+                raw.extend_from_slice(
+                    &quantize_q8_0_row(&w[r * k_cols..(r + 1) * k_cols]).unwrap(),
+                );
+            }
+            let rep = uma_core::repack_q8_0_bytes(&raw, n_rows, k_cols, true).unwrap();
+            let qs_buf = dev.create_u32_from_vec_u8(rep.qs);
+            let sc_buf = dev.create_u32_from_vec_u8(rep.scales);
+            let gout = dev.empty_f32(m_batch * n_rows);
+            let scratch = dev.empty_f32(m_batch * n_rows * 4);
+            let x_qs = dev.empty_u32((m_batch * k_cols / 4).next_multiple_of(4));
+            let x_scales = dev.empty_f32(m_batch * (k_cols / 32));
+            gemm::gemm_q8_0_soa_with_scratch(
+                &dev,
+                &qs_buf,
+                &sc_buf,
+                &dev.create_f32(&x_in),
+                &gout,
+                Some(&scratch),
+                Some(&x_qs),
+                Some(&x_scales),
+                m_batch,
+                n_rows,
+                k_cols,
+                rep.qs_row_stride_u32,
+                rep.scales_per_row_u32,
+            );
+            let gpu = dev.read_f32(&gout).unwrap();
+            let bpr = (k_cols / 32) * 34;
+            let mut deq_w = vec![0.0f32; n_rows * k_cols];
+            for r in 0..n_rows {
+                dequantize_row(
+                    DType::Q8_0,
+                    &raw[r * bpr..(r + 1) * bpr],
+                    &mut deq_w[r * k_cols..(r + 1) * k_cols],
+                )
+                .unwrap();
+            }
+            let mut max_rel = 0.0f32;
+            for b in 0..m_batch {
+                for r in 0..n_rows {
+                    let xr = &x_in[b * k_cols..(b + 1) * k_cols];
+                    let wr = &deq_w[r * k_cols..(r + 1) * k_cols];
+                    let cpu_val: f32 = xr.iter().zip(wr.iter()).map(|(a, b)| a * b).sum();
+                    assert!(
+                        gpu[b * n_rows + r].is_finite(),
+                        "non-finite output at ({b},{r})"
+                    );
+                    let rel = (gpu[b * n_rows + r] - cpu_val).abs() / cpu_val.abs().max(1.0);
+                    max_rel = max_rel.max(rel);
+                }
+            }
+            assert!(max_rel < 2e-2, "large-K gemm max_rel={max_rel}");
+        }
+    }
+
+    #[test]
+    fn gpu_fwht_block32_parity() {
+        let dev = test_device();
+        let n = 512usize;
+        let x: Vec<f32> = (0..n)
+            .map(|i| ((i as f32) * 0.037).sin() * 2.1 + ((i as f32) * 0.11).cos() * 0.4)
+            .collect();
+        let mut cpu_ref = x.clone();
+        uma_core::fwht_blocks32(&mut cpu_ref).unwrap();
+
+        let gx = dev.create_f32(&x);
+        let go_shared = dev.empty_f32(n);
+        uma_quant_kernels::fwht_block32_shared(&dev, &gx, &go_shared, n);
+        let gpu_shared = dev.read_f32(&go_shared).unwrap();
+        assert!(
+            max_abs_diff(&gpu_shared, &cpu_ref) < 1e-4,
+            "fwht shared diff={}",
+            max_abs_diff(&gpu_shared, &cpu_ref)
+        );
+
+        let go_shuf = dev.empty_f32(n);
+        uma_quant_kernels::fwht_block32_shuffle(&dev, &gx, &go_shuf, n);
+        let gpu_shuf = dev.read_f32(&go_shuf).unwrap();
+        assert!(
+            max_abs_diff(&gpu_shuf, &cpu_ref) < 1e-4,
+            "fwht shuffle diff={}",
+            max_abs_diff(&gpu_shuf, &cpu_ref)
+        );
+    }
+
+    #[test]
+    fn gpu_uma_quant_all_formats_parity() {
+        let dev = test_device();
+        let rows = 13usize; // non-multiple of 4 to test Row-Quad tail bounds
+        let cols = 256usize;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| {
+                let base = ((i as f32) * 0.0173).sin() * 0.25 + ((i as f32) * 0.043).cos() * 0.15;
+                if i % 89 == 5 { base * 8.0 } else { base }
+            })
+            .collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|c| ((c as f32) * 0.029).cos() * 0.9 + ((c as f32) * 0.07).sin() * 0.2)
+            .collect();
+        let mut x_rot = x.clone();
+        uma_core::fwht_blocks32(&mut x_rot).unwrap();
+
+        let gx = dev.create_f32(&x);
+        let gx_rot = dev.create_f32(&x_rot);
+        let gout = dev.empty_f32(rows);
+
+        // 1. UQ4_BF (both scalar & vec4 128-bit load variants)
+        {
+            let q = uma_core::quantize_uq4_bf(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_uq4_bf_row(&q, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+            }
+            let cpu = uma_core::cpu_matvec_f32(&rec, &x, rows, cols, 1);
+            let g_qs = dev.create_u32(&q.qs);
+            let g_sm = dev.create_u32(&q.scales_mins);
+
+            uma_quant_kernels::gemv_uq4_bf_rowquad(&dev, &g_qs, &g_sm, &gx, &gout, rows, cols);
+            let gpu_s = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu_s, &cpu) < 1e-3,
+                "uq4_bf scalar diff={}",
+                max_abs_diff(&gpu_s, &cpu)
+            );
+
+            uma_quant_kernels::gemv_uq4_bf_vec4(&dev, &g_qs, &g_sm, &gx, &gout, rows, cols);
+            let gpu_v = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu_v, &cpu) < 1e-3,
+                "uq4_bf vec4 diff={}",
+                max_abs_diff(&gpu_v, &cpu)
+            );
+        }
+
+        // 2. UMx4H (both SMEM LUT & Register-file plane_shuffle LUT)
+        {
+            let q = uma_core::quantize_umx4_h(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_umx4_h_row(&q, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+            }
+            let cpu = uma_core::cpu_matvec_f32(&rec, &x, rows, cols, 1);
+            let g_qs = dev.create_u32(&q.qs);
+            let g_sc = dev.create_u32(&q.scales);
+
+            uma_quant_kernels::gemv_umx4_h_rowquad(
+                &dev, &g_qs, &g_sc, &gx_rot, &gout, rows, cols, false,
+            );
+            let gpu_sm = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu_sm, &cpu) < 1e-3,
+                "umx4_h smem diff={}",
+                max_abs_diff(&gpu_sm, &cpu)
+            );
+
+            uma_quant_kernels::gemv_umx4_h_rowquad(
+                &dev, &g_qs, &g_sc, &gx_rot, &gout, rows, cols, true,
+            );
+            let gpu_rg = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu_rg, &cpu) < 1e-3,
+                "umx4_h arith diff={}",
+                max_abs_diff(&gpu_rg, &cpu)
+            );
+        }
+
+        // 3A. U3_BP
+        {
+            let q = uma_core::quantize_u3_bp(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_u3_bp_row(&q, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+            }
+            let cpu = uma_core::cpu_matvec_f32(&rec, &x, rows, cols, 1);
+            let g_bp = dev.create_u32(&q.bitplanes);
+            let g_sc = dev.create_u32(&q.scales);
+            uma_quant_kernels::gemv_u3_bp_rowquad(&dev, &g_bp, &g_sc, &gx_rot, &gout, rows, cols);
+            let gpu = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu, &cpu) < 1e-3,
+                "u3_bp diff={}",
+                max_abs_diff(&gpu, &cpu)
+            );
+        }
+
+        // 3B. U3_TMAC
+        {
+            let q = uma_core::quantize_u3_tmac(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_u3_tmac_row(&q, r, &mut rec[r * cols..(r + 1) * cols])
+                    .unwrap();
+            }
+            let cpu = uma_core::cpu_matvec_f32(&rec, &x, rows, cols, 1);
+            let g_bp = dev.create_u32(&q.bitplanes);
+            let g_sc = dev.create_u32(&q.scales);
+            uma_quant_kernels::gemv_u3_tmac_rowquad(&dev, &g_bp, &g_sc, &gx_rot, &gout, rows, cols);
+            let gpu = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu, &cpu) < 1e-3,
+                "u3_tmac diff={}",
+                max_abs_diff(&gpu, &cpu)
+            );
+        }
+
+        // 4. U4D_LAT
+        {
+            let q = uma_core::quantize_u4d_lat(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_u4d_lat_row(&q, r, &mut rec[r * cols..(r + 1) * cols])
+                    .unwrap();
+            }
+            let cpu = uma_core::cpu_matvec_f32(&rec, &x, rows, cols, 1);
+            let g_c = dev.create_u32(&q.codes);
+            let g_s = dev.create_u32(&q.scales);
+            let g_cb = dev.create_f32(&uma_core::codebook_4d_flat());
+            uma_quant_kernels::gemv_u4d_lat_rowquad(
+                &dev, &g_c, &g_s, &g_cb, &gx_rot, &gout, rows, cols,
+            );
+            let gpu = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu, &cpu) < 1e-3,
+                "u4d_lat diff={}",
+                max_abs_diff(&gpu, &cpu)
+            );
+        }
+
+        // 5. U_PROG24 (Draft B=1 & Verify B=4)
+        {
+            let q = uma_core::quantize_uprog24(&w, rows, cols).unwrap();
+            let mut rec_d = vec![0.0f32; rows * cols];
+            let mut rec_f = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_uprog24_row(&q, r, &mut rec_d[r * cols..(r + 1) * cols], true)
+                    .unwrap();
+                uma_core::dequantize_uprog24_row(
+                    &q,
+                    r,
+                    &mut rec_f[r * cols..(r + 1) * cols],
+                    false,
+                )
+                .unwrap();
+            }
+            let cpu_d = uma_core::cpu_matvec_f32(&rec_d, &x, rows, cols, 1);
+            let g_hi = dev.create_u32(&q.plane_hi);
+            let g_lo = dev.create_u32(&q.plane_lo);
+            let g_sc = dev.create_u32(&q.scales);
+
+            uma_quant_kernels::gemv_uprog24_draft(&dev, &g_hi, &g_sc, &gx_rot, &gout, rows, cols);
+            let gpu_d = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu_d, &cpu_d) < 1e-3,
+                "uprog24 draft diff={}",
+                max_abs_diff(&gpu_d, &cpu_d)
+            );
+
+            let batch = 4usize;
+            let xb: Vec<f32> = (0..batch * cols)
+                .map(|i| ((i as f32) * 0.031).sin())
+                .collect();
+            let mut xb_rot = xb.clone();
+            uma_core::fwht_blocks32(&mut xb_rot).unwrap();
+            let cpu_f = uma_core::cpu_matvec_f32(&rec_f, &xb, rows, cols, batch);
+            let g_xb = dev.create_f32(&xb_rot);
+            let g_outb = dev.empty_f32(batch * rows);
+            uma_quant_kernels::gemv_uprog24_verify(
+                &dev, &g_hi, &g_lo, &g_sc, &g_xb, &g_outb, rows, cols, batch,
+            );
+            let gpu_f = dev.read_f32(&g_outb).unwrap();
+            assert!(
+                max_abs_diff(&gpu_f, &cpu_f) < 1e-3,
+                "uprog24 verify b4 diff={}",
+                max_abs_diff(&gpu_f, &cpu_f)
+            );
+        }
+
+        // 6. U_TQ16 (LUT & mulshift) & U_DTQ34
+        {
+            let lut = uma_core::ternary_lut_256();
+            let g_lut = dev.create_u32(&lut);
+
+            let q1 = uma_core::quantize_utq16(&w, rows, cols).unwrap();
+            let mut rec1 = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_utq16_row(&q1, r, &mut rec1[r * cols..(r + 1) * cols])
+                    .unwrap();
+            }
+            let cpu1 = uma_core::cpu_matvec_f32(&rec1, &x, rows, cols, 1);
+            let g_t = dev.create_u32(&q1.trits);
+            let g_s = dev.create_u32(&q1.scales);
+
+            uma_quant_kernels::gemv_utq16_rowquad(
+                &dev,
+                &g_t,
+                &g_s,
+                &g_lut,
+                &gx,
+                &gout,
+                rows,
+                cols,
+                q1.blocks_per_row,
+                false,
+            );
+            let gpu1_lut = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu1_lut, &cpu1) < 1e-3,
+                "utq16 lut diff={}",
+                max_abs_diff(&gpu1_lut, &cpu1)
+            );
+
+            uma_quant_kernels::gemv_utq16_rowquad(
+                &dev,
+                &g_t,
+                &g_s,
+                &g_lut,
+                &gx,
+                &gout,
+                rows,
+                cols,
+                q1.blocks_per_row,
+                true,
+            );
+            let gpu1_ms = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu1_ms, &cpu1) < 1e-3,
+                "utq16 mulshift diff={}",
+                max_abs_diff(&gpu1_ms, &cpu1)
+            );
+
+            let q2 = uma_core::quantize_udtq34(&w, rows, cols).unwrap();
+            let mut rec2 = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_udtq34_row(&q2, r, &mut rec2[r * cols..(r + 1) * cols])
+                    .unwrap();
+            }
+            let cpu2 = uma_core::cpu_matvec_f32(&rec2, &x, rows, cols, 1);
+            let g_t1 = dev.create_u32(&q2.trits1);
+            let g_t2 = dev.create_u32(&q2.trits2);
+            let g_s1 = dev.create_u32(&q2.scales1);
+            let g_s2 = dev.create_u32(&q2.scales2);
+            uma_quant_kernels::gemv_udtq34_rowquad(
+                &dev,
+                &g_t1,
+                &g_t2,
+                &g_s1,
+                &g_s2,
+                &g_lut,
+                &gx,
+                &gout,
+                rows,
+                cols,
+                q2.blocks_per_row,
+            );
+            let gpu2 = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu2, &cpu2) < 1e-3,
+                "udtq34 diff={}",
+                max_abs_diff(&gpu2, &cpu2)
+            );
+        }
+
+        // 7. U_SPQ3
+        {
+            let q = uma_core::quantize_uspq3(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                uma_core::dequantize_uspq3_row(&q, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+            }
+            let cpu = uma_core::cpu_matvec_f32(&rec, &x, rows, cols, 1);
+            let g_bp = dev.create_u32(&q.dense.bitplanes);
+            let g_sc = dev.create_u32(&q.dense.scales);
+            let g_outl = dev.create_u32(&q.outliers);
+            uma_quant_kernels::gemv_uspq3_rowquad(
+                &dev, &g_bp, &g_sc, &g_outl, &gx, &gout, rows, cols,
+            );
+            let gpu = dev.read_f32(&gout).unwrap();
+            assert!(
+                max_abs_diff(&gpu, &cpu) < 1e-3,
+                "uspq3 diff={}",
+                max_abs_diff(&gpu, &cpu)
+            );
+        }
+
+        // 8. KV_Q4_H Barrier-Free FlashAttention parity vs CPU online softmax over quantized KV
+        {
+            let n_heads = 4usize;
+            let n_kv_heads = 2usize;
+            let hd = 128usize;
+            let block_size = 16usize;
+            let kv_len = 40usize;
+            let row_stride_u32 = 17usize;
+            let n_blocks = kv_len.div_ceil(block_size);
+
+            let q_vec: Vec<f32> = (0..n_heads * hd)
+                .map(|i| ((i as f32) * 0.09).sin() * 0.5)
+                .collect();
+            let mut q_rot = q_vec.clone();
+            uma_core::fwht_blocks32(&mut q_rot).unwrap();
+
+            let mut k_raw = Vec::with_capacity(n_blocks * block_size * n_kv_heads * row_stride_u32);
+            let mut v_raw = Vec::with_capacity(n_blocks * block_size * n_kv_heads * row_stride_u32);
+            let mut k_rec = vec![0.0f32; kv_len * n_kv_heads * hd];
+            let mut v_rec = vec![0.0f32; kv_len * n_kv_heads * hd];
+
+            for pos in 0..(n_blocks * block_size) {
+                for kh in 0..n_kv_heads {
+                    let kf: Vec<f32> = (0..hd)
+                        .map(|d| (((pos * 13 + kh * 7 + d) as f32) * 0.05).sin() * 0.7)
+                        .collect();
+                    let vf: Vec<f32> = (0..hd)
+                        .map(|d| (((pos * 17 + kh * 11 + d) as f32) * 0.04).cos() * 0.6)
+                        .collect();
+                    let kq = uma_core::quantize_kv_q4_h_row(&kf).unwrap();
+                    let vq = uma_core::quantize_kv_q4_h_row(&vf).unwrap();
+                    k_raw.extend_from_slice(&kq);
+                    v_raw.extend_from_slice(&vq);
+                    if pos < kv_len {
+                        let base = (pos * n_kv_heads + kh) * hd;
+                        uma_core::dequantize_kv_q4_h_row(&kq, &mut k_rec[base..base + hd]).unwrap();
+                        uma_core::dequantize_kv_q4_h_row(&vq, &mut v_rec[base..base + hd]).unwrap();
+                    }
+                }
+            }
+
+            let bt: Vec<u32> = (0..n_blocks as u32).collect();
+            let g_qr = dev.create_f32(&q_rot);
+            let g_bt = dev.create_u32(&bt);
+            let g_kc = dev.create_u32(&k_raw);
+            let g_vc = dev.create_u32(&v_raw);
+            let g_or = dev.empty_f32(n_heads * hd);
+            let g_o = dev.empty_f32(n_heads * hd);
+            let scale = 1.0f32 / (hd as f32).sqrt();
+
+            uma_quant_kernels::flash_attention_kv_q4h(
+                &dev,
+                &g_qr,
+                &g_bt,
+                &g_kc,
+                &g_vc,
+                &g_or,
+                1,
+                kv_len - 1,
+                n_heads,
+                n_kv_heads,
+                hd,
+                block_size,
+                row_stride_u32,
+                scale,
+            );
+            uma_quant_kernels::fwht_block32_shared(&dev, &g_or, &g_o, n_heads * hd);
+            let gpu_fa = dev.read_f32(&g_o).unwrap();
+
+            let mut cpu_fa = vec![0.0f32; n_heads * hd];
+            for h in 0..n_heads {
+                let kh = h / (n_heads / n_kv_heads);
+                let mut scores = vec![0.0f32; kv_len];
+                let mut mx = f32::NEG_INFINITY;
+                for (pos, sc_slot) in scores.iter_mut().enumerate().take(kv_len) {
+                    let kb = (pos * n_kv_heads + kh) * hd;
+                    let mut dot = 0.0f32;
+                    for d in 0..hd {
+                        dot += q_vec[h * hd + d] * k_rec[kb + d];
+                    }
+                    *sc_slot = dot * scale;
+                    mx = mx.max(*sc_slot);
+                }
+                let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for (pos, &ev) in exps.iter().enumerate().take(kv_len) {
+                    let p = ev / sum;
+                    let vb = (pos * n_kv_heads + kh) * hd;
+                    for d in 0..hd {
+                        cpu_fa[h * hd + d] += p * v_rec[vb + d];
+                    }
+                }
+            }
+            assert!(
+                max_abs_diff(&gpu_fa, &cpu_fa) < 1e-3,
+                "kv_q4h fa diff={}",
+                max_abs_diff(&gpu_fa, &cpu_fa)
+            );
+
+            // Split-K Flash-Decoding parity (n_splits = 4)
+            let n_splits = 4usize;
+            let g_pout = dev.empty_f32(n_heads * n_splits * hd);
+            let g_pml = dev.empty_f32(n_heads * n_splits * 2);
+            let g_or_sp = dev.empty_f32(n_heads * hd);
+            let g_o_sp = dev.empty_f32(n_heads * hd);
+            uma_quant_kernels::flash_attention_kv_q4h_split(
+                &dev,
+                &g_qr,
+                &g_bt,
+                &g_kc,
+                &g_vc,
+                &g_pout,
+                &g_pml,
+                &g_or_sp,
+                1,
+                kv_len - 1,
+                n_heads,
+                n_kv_heads,
+                hd,
+                block_size,
+                row_stride_u32,
+                scale,
+                n_splits,
+            );
+            uma_quant_kernels::fwht_block32_shared(&dev, &g_or_sp, &g_o_sp, n_heads * hd);
+            let gpu_fa_sp = dev.read_f32(&g_o_sp).unwrap();
+            assert!(
+                max_abs_diff(&gpu_fa_sp, &cpu_fa) < 1e-3,
+                "kv_q4h split fa diff={}",
+                max_abs_diff(&gpu_fa_sp, &cpu_fa)
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_qwen4_kernels_parity() {
+        let dev = test_device();
+
+        // 1. Short-K Q8_0 x Q8_1 GEMV (cols = 256 and 512)
+        if dev.supports_f16 {
+            for &(rows, cols) in &[(128usize, 256usize), (96usize, 512usize)] {
+                let w: Vec<f32> = (0..rows * cols)
+                    .map(|i| (((i * 17) % 97) as f32 - 48.0) * 0.02)
+                    .collect();
+                let x: Vec<f32> = (0..cols)
+                    .map(|i| (((i * 13) % 53) as f32 - 26.0) * 0.03)
+                    .collect();
+                let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+                let mut w_deq = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    let qrow = quantize_q8_0_row(&w[r * cols..(r + 1) * cols]).unwrap();
+                    dequantize_row(DType::Q8_0, &qrow, &mut w_deq[r * cols..(r + 1) * cols])
+                        .unwrap();
+                    raw.extend_from_slice(&qrow);
+                }
+                let rep = repack_q8_0(&raw, rows, cols).unwrap();
+                let g_qs = dev.create_u32(&rep.qs);
+                let g_sc = dev.create_u32(&rep.scales);
+                let g_x = dev.create_f32(&x);
+                let g_xq = dev.empty_u32(cols / 4);
+                let g_xs = dev.empty_f32(cols / 32);
+                let g_out = dev.empty_f32(rows);
+                gemv::quantize_f32_to_q8_1(&dev, &g_x, &g_xq, &g_xs, 1, cols);
+                gemv::gemv_q8_0_q8_1_b1(
+                    &dev,
+                    &g_qs,
+                    &g_sc,
+                    &g_xq,
+                    &g_xs,
+                    &g_out,
+                    rows,
+                    cols,
+                    cols / 4,
+                    rep.scales_per_row_u32,
+                );
+                let gpu_out = dev.read_f32(&g_out).unwrap();
+                let mut cpu_out = vec![0.0f32; rows];
+                for r in 0..rows {
+                    let mut acc = 0.0f32;
+                    for c in 0..cols {
+                        acc += w_deq[r * cols + c] * x[c];
+                    }
+                    cpu_out[r] = acc;
+                }
+                assert!(
+                    max_abs_diff(&gpu_out, &cpu_out) < 5e-2,
+                    "shortk gemv cols={cols} diff={}",
+                    max_abs_diff(&gpu_out, &cpu_out)
+                );
+            }
+        }
+
+        // 2. Register-resident DeltaNet dk=128 (kh = vh % nkh) + conv1d_split_l2norm
+        {
+            let batch = 3usize;
+            let nkh = 4usize;
+            let nvh = 8usize;
+            let dk = 128usize;
+            let dv = 128usize;
+            let conv_ch = 2 * nkh * dk + nvh * dv;
+            let x_stride = conv_ch + nvh * dv;
+            let d_conv = 4usize;
+            let eps = 1e-6f32;
+
+            let qkv_gate: Vec<f32> = (0..batch * x_stride)
+                .map(|i| ((i as f32) * 0.07).sin() * 0.4)
+                .collect();
+            let conv_w: Vec<f32> = (0..conv_ch * d_conv)
+                .map(|i| ((i as f32) * 0.13).cos() * 0.25)
+                .collect();
+            let ba: Vec<f32> = (0..batch * 2 * nvh)
+                .map(|i| ((i as f32) * 0.19).sin() * 0.3)
+                .collect();
+            let dt: Vec<f32> = (0..nvh).map(|i| 0.1 * ((i % 3) as f32)).collect();
+            let sa: Vec<f32> = (0..nvh).map(|i| -0.05 * ((i % 4 + 1) as f32)).collect();
+            let ssm_nw: Vec<f32> = (0..dv).map(|i| 0.9 + 0.01 * (i as f32)).collect();
+
+            let g_qkvg = dev.create_f32(&qkv_gate);
+            let g_cs = dev.zeros_f32((d_conv - 1) * conv_ch);
+            let g_cw = dev.create_f32(&conv_w);
+            let g_q = dev.empty_f32(batch * nkh * dk);
+            let g_k = dev.empty_f32(batch * nkh * dk);
+            let g_v = dev.empty_f32(batch * nvh * dv);
+            let g_ba = dev.create_f32(&ba);
+            let g_dt = dev.create_f32(&dt);
+            let g_sa = dev.create_f32(&sa);
+            let g_ss = dev.zeros_f32(nvh * dk * dv);
+            let g_dno = dev.empty_f32(batch * nvh * dv);
+            let g_snw = dev.create_f32(&ssm_nw);
+            let g_gn_out = dev.empty_f32(batch * nvh * dv);
+            let g_gn_qs = dev.empty_u32(batch * (nvh * dv / 4).next_multiple_of(4));
+            let g_gn_sc = dev.empty_f32(batch * nvh * (dv / 32));
+
+            deltanet::deltanet_conv1d_split_l2norm(
+                &dev, &g_qkvg, &g_cs, &g_cw, &g_q, &g_k, &g_v, batch, x_stride, nkh, nvh, dk, dv,
+                d_conv, eps,
+            );
+            let q_scale = 1.0f32 / (dk as f32).sqrt();
+            if dev.profile.plane_dim == 64 {
+                deltanet::gated_delta_rule_step_fused_gates(
+                    &dev, &g_q, &g_k, &g_v, &g_ba, &g_dt, &g_sa, &g_ss, &g_dno, batch, nkh, nvh,
+                    dk, dv, q_scale,
+                );
+            } else {
+                let beta: Vec<f32> = (0..batch * nvh)
+                    .map(|idx| {
+                        let t = idx / nvh;
+                        let vh = idx % nvh;
+                        1.0 / (1.0 + (-ba[t * 2 * nvh + vh]).exp())
+                    })
+                    .collect();
+                let g: Vec<f32> = (0..batch * nvh)
+                    .map(|idx| {
+                        let t = idx / nvh;
+                        let vh = idx % nvh;
+                        let x = ba[t * 2 * nvh + nvh + vh] + dt[vh];
+                        let sp = x.max(0.0) + (1.0 + (-x.abs()).exp()).ln();
+                        sp * sa[vh]
+                    })
+                    .collect();
+                let gb = dev.create_f32(&beta);
+                let gg = dev.create_f32(&g);
+                deltanet::gated_delta_rule_step(
+                    &dev, &g_q, &g_k, &g_v, &gb, &gg, &g_ss, &g_dno, batch, nkh, nvh, dk, dv,
+                    q_scale,
+                );
+            }
+            norm::gated_rms_norm_sigmoid_q8_1(
+                &dev,
+                &g_dno,
+                &g_snw,
+                &g_qkvg,
+                &g_gn_qs,
+                &g_gn_sc,
+                Some(&g_gn_out),
+                batch,
+                nvh,
+                dv,
+                conv_ch,
+                x_stride,
+                eps,
+            );
+            let gpu_gn = dev.read_f32(&g_gn_out).unwrap();
+
+            // CPU reference (vh % nkh, sigmoid gate)
+            let mut conv_out = vec![0.0f32; batch * conv_ch];
+            for t in 0..batch {
+                for c in 0..conv_ch {
+                    let mut acc = 0.0f32;
+                    for k in 0..d_conv {
+                        let lag = d_conv - 1 - k;
+                        let xv = if t >= lag {
+                            qkv_gate[(t - lag) * x_stride + c]
+                        } else {
+                            0.0
+                        };
+                        acc += xv * conv_w[c * d_conv + k];
+                    }
+                    conv_out[t * conv_ch + c] = acc / (1.0 + (-acc).exp());
+                }
+            }
+            let mut state = vec![0.0f32; nvh * dk * dv];
+            let mut cpu_gn = vec![0.0f32; batch * nvh * dv];
+            for t in 0..batch {
+                let row = &conv_out[t * conv_ch..(t + 1) * conv_ch];
+                let mut qt = vec![0.0f32; nkh * dk];
+                let mut kt = vec![0.0f32; nkh * dk];
+                for kh in 0..nkh {
+                    let qh = &row[kh * dk..(kh + 1) * dk];
+                    let invq = 1.0 / (qh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                    for i in 0..dk {
+                        qt[kh * dk + i] = qh[i] * invq;
+                    }
+                    let ksl = &row[nkh * dk + kh * dk..nkh * dk + (kh + 1) * dk];
+                    let invk = 1.0 / (ksl.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                    for i in 0..dk {
+                        kt[kh * dk + i] = ksl[i] * invk;
+                    }
+                }
+                let vt = &row[2 * nkh * dk..];
+                for vh in 0..nvh {
+                    let kh = vh % nkh;
+                    let b_v = 1.0 / (1.0 + (-ba[t * 2 * nvh + vh]).exp());
+                    let a_in = ba[t * 2 * nvh + nvh + vh] + dt[vh];
+                    let sp = a_in.max(0.0) + (1.0 + (-a_in.abs()).exp()).ln();
+                    let decay = (sp * sa[vh]).exp();
+                    let mut dno = vec![0.0f32; dv];
+                    for j in 0..dv {
+                        let sb = (vh * dv + j) * dk;
+                        let mut pred = 0.0f32;
+                        for i in 0..dk {
+                            state[sb + i] *= decay;
+                            pred += state[sb + i] * kt[kh * dk + i];
+                        }
+                        let delta = b_v * (vt[vh * dv + j] - pred);
+                        let mut y = 0.0f32;
+                        for i in 0..dk {
+                            state[sb + i] += kt[kh * dk + i] * delta;
+                            y += state[sb + i] * (qt[kh * dk + i] * q_scale);
+                        }
+                        dno[j] = y;
+                    }
+                    let inv_r =
+                        1.0 / (dno.iter().map(|v| v * v).sum::<f32>() / (dv as f32) + eps).sqrt();
+                    for j in 0..dv {
+                        let zv = qkv_gate[t * x_stride + conv_ch + vh * dv + j];
+                        let sig_z = 1.0 / (1.0 + (-zv).exp());
+                        cpu_gn[(t * nvh + vh) * dv + j] = dno[j] * inv_r * ssm_nw[j] * sig_z;
+                    }
+                }
+            }
+            assert!(
+                max_abs_diff(&gpu_gn, &cpu_gn) < 2e-4,
+                "qwen4 deltanet+gated_norm diff={}",
+                max_abs_diff(&gpu_gn, &cpu_gn)
+            );
+        }
+
+        // 3. GPU MoE Q8_0 direct (batch=1) and bucket-sorted grouped (batch=20)
+        if dev.supports_f16 {
+            for &(h, d_ff) in &[(128usize, 64usize), (256usize, 512usize)] {
+                let n_exp = 8usize;
+                let k_used = 3usize;
+
+                let pack_exp = |rows_exp: usize, cols: usize, seed: f32| {
+                    let mut raw = Vec::new();
+                    let mut deq = vec![0.0f32; n_exp * rows_exp * cols];
+                    for er in 0..n_exp * rows_exp {
+                        let vals: Vec<f32> = (0..cols)
+                            .map(|c| (((er * 31 + c * 7) as f32) * seed).sin() * 0.25)
+                            .collect();
+                        let qr = quantize_q8_0_row(&vals).unwrap();
+                        dequantize_row(DType::Q8_0, &qr, &mut deq[er * cols..(er + 1) * cols])
+                            .unwrap();
+                        raw.extend_from_slice(&qr);
+                    }
+                    let rep = uma_core::repack::repack_q8_0_multi_into(
+                        &[(raw.as_slice(), n_exp * rows_exp)],
+                        cols,
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .unwrap();
+                    let g_qs = dev.create_u32_from_vec_u8(rep.qs);
+                    let g_sc = dev.create_u32_from_vec_u8(rep.scales);
+                    (
+                        g_qs,
+                        g_sc,
+                        rep.qs_row_stride_u32,
+                        rep.scales_per_row_u32,
+                        deq,
+                    )
+                };
+
+                let (g_qs, g_sc, gu_qstride, gu_sstride, gate_deq) = pack_exp(d_ff, h, 0.11);
+                let (u_qs, u_sc, _, _, up_deq) = pack_exp(d_ff, h, 0.17);
+                let (d_qs, d_sc, dn_qstride, dn_sstride, down_deq) = pack_exp(h, d_ff, 0.23);
+
+                for &batch in &[1usize, 20usize, 48usize] {
+                    let x: Vec<f32> = (0..batch * h)
+                        .map(|i| ((i as f32) * 0.09).cos() * 0.6)
+                        .collect();
+                    let logits: Vec<f32> = (0..batch * n_exp)
+                        .map(|i| ((i as f32) * 0.37).sin() * 2.0)
+                        .collect();
+                    let g_x = dev.create_f32(&x);
+                    let g_xq = dev.empty_u32((batch * h / 4).next_multiple_of(4));
+                    let g_xs = dev.empty_f32(batch * (h / 32));
+                    gemv::quantize_f32_to_q8_1(&dev, &g_x, &g_xq, &g_xs, batch, h);
+
+                    let g_rl = dev.create_f32(&logits);
+                    let g_ti = dev.empty_u32(batch * k_used);
+                    let g_tw = dev.empty_f32(batch * k_used);
+                    moe::moe_topk_softmax(
+                        &dev, &g_rl, &g_ti, &g_tw, batch, n_exp, k_used, true, 1.0,
+                    );
+
+                    let g_act_qs = dev.empty_u32((batch * k_used * (d_ff / 4)).next_multiple_of(4));
+                    let g_act_sc = dev.empty_f32(batch * k_used * (d_ff / 32));
+                    let g_out = dev.empty_f32(batch * h);
+
+                    if batch <= 16 {
+                        moe::moe_forward_q8_0_direct(
+                            &dev, &g_qs, &g_sc, &u_qs, &u_sc, &d_qs, &d_sc, &g_xq, &g_xs, &g_ti,
+                            &g_tw, &g_act_qs, &g_act_sc, None, &g_out, batch, h, d_ff, k_used,
+                            gu_qstride, gu_sstride, dn_qstride, dn_sstride,
+                        );
+                    } else {
+                        let g_off = dev.empty_u32(n_exp + 1);
+                        let g_st = dev.empty_u32(batch * k_used);
+                        let g_sw = dev.empty_f32(batch * k_used);
+                        let g_sts = dev.empty_u32(batch * k_used);
+                        let g_gxq = dev.empty_u32((batch * k_used * (h / 4)).next_multiple_of(4));
+                        let g_gxs = dev.empty_f32(batch * k_used * (h / 32));
+                        let g_go = dev.empty_f32(batch * k_used * h);
+                        moe::moe_forward_q8_0_grouped(
+                            &dev, &g_qs, &g_sc, &u_qs, &u_sc, &d_qs, &d_sc, &g_xq, &g_xs, &g_ti,
+                            &g_tw, &g_off, &g_st, &g_sw, &g_sts, &g_gxq, &g_gxs, &g_act_qs,
+                            &g_act_sc, &g_go, None, &g_out, batch, n_exp, h, d_ff, k_used,
+                            gu_qstride, gu_sstride, dn_qstride, dn_sstride,
+                        );
+                    }
+                    let gpu_out = dev.read_f32(&g_out).unwrap();
+
+                    let mut cpu_out = vec![0.0f32; batch * h];
+                    for t in 0..batch {
+                        let row_l = &logits[t * n_exp..(t + 1) * n_exp];
+                        let mx = row_l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let exps: Vec<f32> = row_l.iter().map(|&v| (v - mx).exp()).collect();
+                        let sm: f32 = exps.iter().sum();
+                        let probs: Vec<f32> = exps.iter().map(|&e| e / sm).collect();
+                        let mut scored: Vec<(usize, f32)> =
+                            probs.iter().copied().enumerate().collect();
+                        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        let wsum: f32 = scored[..k_used].iter().map(|&(_, w)| w).sum();
+                        for &(ex, w) in &scored[..k_used] {
+                            let ew = w / wsum;
+                            let mut act = vec![0.0f32; d_ff];
+                            for r in 0..d_ff {
+                                let mut sg = 0.0f32;
+                                let mut su = 0.0f32;
+                                for c in 0..h {
+                                    let xv = x[t * h + c];
+                                    sg += gate_deq[(ex * d_ff + r) * h + c] * xv;
+                                    su += up_deq[(ex * d_ff + r) * h + c] * xv;
+                                }
+                                act[r] = (sg / (1.0 + (-sg).exp())) * su;
+                            }
+                            for r in 0..h {
+                                let mut acc = 0.0f32;
+                                for c in 0..d_ff {
+                                    acc += down_deq[(ex * h + r) * d_ff + c] * act[c];
+                                }
+                                cpu_out[t * h + r] += ew * acc;
+                            }
+                        }
+                    }
+                    assert!(
+                        max_abs_diff(&gpu_out, &cpu_out) < 5e-2,
+                        "gpu moe batch={batch} diff={}",
+                        max_abs_diff(&gpu_out, &cpu_out)
+                    );
+                }
+            }
+        }
+
+        // 4. Qwen4 HC kernels + GPU MoE F32 + QSA rope split
+        {
+            let batch = 2usize;
+            let hc = 4usize;
+            let h = 64usize;
+            let eps = 1e-6f32;
+            let streams: Vec<f32> = (0..batch * hc * h)
+                .map(|i| ((i as f32) * 0.13).sin())
+                .collect();
+            let norm_w: Vec<f32> = (0..hc * h)
+                .map(|i| 0.8 + 0.3 * ((i as f32) * 0.05).cos())
+                .collect();
+            let gate: Vec<f32> = (0..batch * hc * h)
+                .map(|i| ((i as f32) * 0.19).cos() * 0.5)
+                .collect();
+            let inj: Vec<f32> = (0..batch * hc)
+                .map(|i| ((i as f32) * 0.27).sin() * 0.4)
+                .collect();
+            let bout: Vec<f32> = (0..batch * h)
+                .map(|i| ((i as f32) * 0.11).sin() * 0.3)
+                .collect();
+
+            let g_st = dev.create_f32(&streams);
+            let g_nw = dev.create_f32(&norm_w);
+            let g_xn = dev.empty_f32(batch * hc * h);
+            let g_gate = dev.create_f32(&gate);
+            let g_cur = dev.empty_f32(batch * h);
+            let g_inj = dev.create_f32(&inj);
+            let g_bout = dev.create_f32(&bout);
+            let g_xn2 = dev.empty_f32(batch * hc * h);
+
+            hyperconn::grouped_rms_norm_q8_1(
+                &dev,
+                &g_st,
+                &g_nw,
+                Some(&g_xn),
+                None,
+                None,
+                batch,
+                hc,
+                h,
+                eps,
+            );
+            hyperconn::qwen4_hc_collapse_gated_q8_1(
+                &dev,
+                &g_xn,
+                &g_gate,
+                Some(&g_cur),
+                None,
+                None,
+                batch,
+                hc,
+                h,
+                true,
+            );
+            hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
+                &dev,
+                &g_st,
+                &g_bout,
+                &g_inj,
+                &g_nw,
+                Some(&g_xn2),
+                None,
+                None,
+                batch,
+                hc,
+                h,
+                eps,
+            );
+            let gpu_cur = dev.read_f32(&g_cur).unwrap();
+            let gpu_xn2 = dev.read_f32(&g_xn2).unwrap();
+
+            let mut cpu_xn = vec![0.0f32; batch * hc * h];
+            for r in 0..batch * hc {
+                let s = r % hc;
+                let row = &streams[r * h..(r + 1) * h];
+                let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() / (h as f32) + eps).sqrt();
+                for c in 0..h {
+                    cpu_xn[r * h + c] = row[c] * inv * norm_w[s * h + c];
+                }
+            }
+            let mut cpu_cur = vec![0.0f32; batch * h];
+            for t in 0..batch {
+                for c in 0..h {
+                    let mut acc = 0.0f32;
+                    for s in 0..hc {
+                        let g = gate[(t * hc + s) * h + c];
+                        let sig = 1.0 / (1.0 + (-g).exp());
+                        acc += cpu_xn[(t * hc + s) * h + c] * sig;
+                    }
+                    cpu_cur[t * h + c] = acc / (hc as f32);
+                }
+            }
+            assert!(
+                max_abs_diff(&gpu_cur, &cpu_cur) < 1e-5,
+                "hc collapse diff={}",
+                max_abs_diff(&gpu_cur, &cpu_cur)
+            );
+
+            let mut cpu_st = streams.clone();
+            let mut cpu_xn2 = vec![0.0f32; batch * hc * h];
+            for r in 0..batch * hc {
+                let t = r / hc;
+                let s = r % hc;
+                let iw = 2.0 / (1.0 + (-inj[r]).exp());
+                for c in 0..h {
+                    cpu_st[r * h + c] += bout[t * h + c] * iw;
+                }
+                let row = &cpu_st[r * h..(r + 1) * h];
+                let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() / (h as f32) + eps).sqrt();
+                for c in 0..h {
+                    cpu_xn2[r * h + c] = row[c] * inv * norm_w[s * h + c];
+                }
+            }
+            assert!(
+                max_abs_diff(&gpu_xn2, &cpu_xn2) < 1e-5,
+                "hc inject+norm diff={}",
+                max_abs_diff(&gpu_xn2, &cpu_xn2)
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_gemm_f32_vec4_and_deltanet_4col_parity() {
+        let dev = test_device();
+
+        for &(batch, rows, cols) in &[(64usize, 256usize, 2048usize), (17usize, 33usize, 64usize)] {
+            let w: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.011).sin() * 0.25)
+                .collect();
+            let x: Vec<f32> = (0..batch * cols)
+                .map(|i| ((i as f32) * 0.017).cos() * 0.35)
+                .collect();
+            let mut cpu_out = vec![0.0f32; batch * rows];
+            for t in 0..batch {
+                for r in 0..rows {
+                    cpu_out[t * rows + r] = w[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x[t * cols..(t + 1) * cols].iter())
+                        .map(|(a, b)| a * b)
+                        .sum();
+                }
+            }
+            let gw = dev.create_f32(&w);
+            let gx = dev.create_f32(&x);
+            let gout = dev.empty_f32(batch * rows);
+            gemm::gemm_f32(&dev, &gw, &gx, &gout, batch, rows, cols);
+            let gpu_out = dev.read_f32(&gout).unwrap();
+            let diff = max_abs_diff(&gpu_out, &cpu_out);
+            assert!(diff < 1e-3, "gemm_f32 ({batch},{rows},{cols}) diff={diff}");
+        }
+
+        if dev.profile.plane_dim == 64 {
+            for &batch in &[24usize, 48usize, 53usize] {
+                let nkh = 2usize;
+                let nvh = 4usize;
+                let dk = 128usize;
+                let dv = 32usize;
+                let q_scale = 1.0f32 / (dk as f32).sqrt();
+                let q: Vec<f32> = (0..batch * nkh * dk)
+                    .map(|i| ((i as f32) * 0.013).sin() * 0.2)
+                    .collect();
+                let k: Vec<f32> = (0..batch * nkh * dk)
+                    .map(|i| ((i as f32) * 0.019).cos() * 0.2)
+                    .collect();
+                let v: Vec<f32> = (0..batch * nvh * dv)
+                    .map(|i| ((i as f32) * 0.023).sin() * 0.4)
+                    .collect();
+                let ba: Vec<f32> = (0..batch * 2 * nvh)
+                    .map(|i| ((i as f32) * 0.07).cos() * 0.5)
+                    .collect();
+                let dt: Vec<f32> = (0..nvh).map(|i| (i as f32) * 0.1 - 0.2).collect();
+                let ssm_a: Vec<f32> = (0..nvh).map(|i| -0.05 - (i as f32) * 0.02).collect();
+
+                let g_q = dev.create_f32(&q);
+                let g_k = dev.create_f32(&k);
+                let g_v = dev.create_f32(&v);
+                let g_ba = dev.create_f32(&ba);
+                let g_dt = dev.create_f32(&dt);
+                let g_sa = dev.create_f32(&ssm_a);
+                let g_b_tmp = dev.empty_f32(batch * nvh);
+                let g_g_tmp = dev.empty_f32(batch * nvh);
+                let s_ref = dev.zeros_f32(nvh * dk * dv);
+                let o_ref = dev.empty_f32(batch * nvh * dv);
+                deltanet::gated_delta_rule_step_fused_gates(
+                    &dev, &g_q, &g_k, &g_v, &g_ba, &g_dt, &g_sa, &s_ref, &o_ref, batch, nkh, nvh,
+                    dk, dv, q_scale,
+                );
+
+                let s_new = dev.zeros_f32(nvh * dk * dv);
+                let o_new = dev.empty_f32(batch * nvh * dv);
+                deltanet::gated_delta_rule_prefill_4col(
+                    &dev, &g_q, &g_k, &g_v, &g_ba, &g_dt, &g_sa, &g_b_tmp, &g_g_tmp, &s_new,
+                    &o_new, batch, nkh, nvh, dk, dv, q_scale,
+                );
+                let r_out = dev.read_f32(&o_ref).unwrap();
+                let n_out = dev.read_f32(&o_new).unwrap();
+                let r_st = dev.read_f32(&s_ref).unwrap();
+                let n_st = dev.read_f32(&s_new).unwrap();
+                assert!(
+                    max_abs_diff(&n_out, &r_out) < 1e-4,
+                    "deltanet chunk/4col batch={batch} out diff={}",
+                    max_abs_diff(&n_out, &r_out)
+                );
+                assert!(
+                    max_abs_diff(&n_st, &r_st) < 1e-4,
+                    "deltanet chunk/4col batch={batch} state diff={}",
+                    max_abs_diff(&n_st, &r_st)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_wave3_qwen4_optimizations_parity() {
+        let dev = test_device();
+
+        // 1. Fused QSA indexer pool + optional RMSNorm + RoPE vs reference sequence
+        {
+            let start_block = 2usize;
+            let n_new = 8usize;
+            let ratio = 4usize;
+            let idx_dim = 128usize;
+            let rot_dim = 64usize;
+            let total_tok = (start_block + n_new) * ratio;
+            let raw: Vec<f32> = (0..total_tok * idx_dim)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.6)
+                .collect();
+            let norm_w: Vec<f32> = (0..idx_dim)
+                .map(|i| 0.7 + 0.3 * ((i as f32) * 0.07).cos())
+                .collect();
+            let g_raw = dev.create_f32(&raw);
+            let g_nw = dev.create_f32(&norm_w);
+
+            for has_norm in [true, false] {
+                let g_ref = dev.zeros_f32((start_block + n_new) * idx_dim);
+                indexer::qsa_pool_keys(&dev, &g_raw, &g_ref, start_block, n_new, ratio, idx_dim);
+                let ref_tmp = dev.empty_f32(n_new * idx_dim);
+                let mut ref_host = dev.read_f32(&g_ref).unwrap();
+                let mut slice_host =
+                    ref_host[start_block * idx_dim..(start_block + n_new) * idx_dim].to_vec();
+                if has_norm {
+                    let g_sl = dev.create_f32(&slice_host);
+                    norm::rms_norm(&dev, &g_sl, &g_nw, &ref_tmp, n_new, idx_dim, 1e-6);
+                    slice_host = dev.read_f32(&ref_tmp).unwrap();
+                }
+                for blk_off in 0..n_new {
+                    let g_one =
+                        dev.create_f32(&slice_host[blk_off * idx_dim..(blk_off + 1) * idx_dim]);
+                    rope::rope_apply_inplace(
+                        &dev,
+                        &g_one,
+                        (start_block + blk_off) * ratio,
+                        1,
+                        1,
+                        idx_dim,
+                        rope::RopeConfig::standard(rot_dim, 10000.0, true),
+                    );
+                    let rot = dev.read_f32(&g_one).unwrap();
+                    ref_host
+                        [(start_block + blk_off) * idx_dim..(start_block + blk_off + 1) * idx_dim]
+                        .copy_from_slice(&rot);
+                }
+
+                let g_fused = dev.zeros_f32((start_block + n_new) * idx_dim);
+                indexer::qsa_pool_norm_rope_keys(
+                    &dev,
+                    &g_raw,
+                    if has_norm { Some(&g_nw) } else { None },
+                    &g_fused,
+                    start_block,
+                    n_new,
+                    ratio,
+                    idx_dim,
+                    rot_dim,
+                    10000.0,
+                    1e-6,
+                    true,
+                );
+                let fused_host = dev.read_f32(&g_fused).unwrap();
+                let diff = max_abs_diff(&fused_host, &ref_host);
+                assert!(
+                    diff < 1e-5,
+                    "qsa_pool_norm_rope_keys has_norm={has_norm} diff={diff}"
+                );
+            }
+        }
+
+        // 2. Single-pass MoE grouped fast paths (h=2048, d_ff=512) vs direct reference
+        if dev.supports_f16 && dev.profile.plane_dim == 64 {
+            let h = 2048usize;
+            let d_ff = 512usize;
+            let n_exp = 8usize;
+            let k_used = 2usize;
+            let batch = 20usize;
+
+            let pack_exp = |rows_exp: usize, cols: usize, seed: f32| {
+                let mut raw = Vec::new();
+                for er in 0..n_exp * rows_exp {
+                    let vals: Vec<f32> = (0..cols)
+                        .map(|c| (((er * 17 + c * 5) as f32) * seed).sin() * 0.2)
+                        .collect();
+                    let qr = quantize_q8_0_row(&vals).unwrap();
+                    raw.extend_from_slice(&qr);
+                }
+                let rep = uma_core::repack::repack_q8_0_multi_into(
+                    &[(raw.as_slice(), n_exp * rows_exp)],
+                    cols,
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap();
+                (
+                    dev.create_u32_from_vec_u8(rep.qs),
+                    dev.create_u32_from_vec_u8(rep.scales),
+                    rep.qs_row_stride_u32,
+                    rep.scales_per_row_u32,
+                )
+            };
+
+            let (g_qs, g_sc, gu_qstride, gu_sstride) = pack_exp(d_ff, h, 0.013);
+            let (u_qs, u_sc, _, _) = pack_exp(d_ff, h, 0.019);
+            let (d_qs, d_sc, dn_qstride, dn_sstride) = pack_exp(h, d_ff, 0.023);
+
+            let x: Vec<f32> = (0..batch * h)
+                .map(|i| ((i as f32) * 0.017).cos() * 0.5)
+                .collect();
+            let logits: Vec<f32> = (0..batch * n_exp)
+                .map(|i| ((i as f32) * 0.29).sin() * 1.5)
+                .collect();
+            let g_x = dev.create_f32(&x);
+            let g_xq = dev.empty_u32((batch * h / 4).next_multiple_of(4));
+            let g_xs = dev.empty_f32(batch * (h / 32));
+            gemv::quantize_f32_to_q8_1(&dev, &g_x, &g_xq, &g_xs, batch, h);
+
+            let g_rl = dev.create_f32(&logits);
+            let g_ti = dev.empty_u32(batch * k_used);
+            let g_tw = dev.empty_f32(batch * k_used);
+            moe::moe_topk_softmax(&dev, &g_rl, &g_ti, &g_tw, batch, n_exp, k_used, true, 1.0);
+
+            let g_act_qs = dev.empty_u32((batch * k_used * (d_ff / 4)).next_multiple_of(4));
+            let g_act_sc = dev.empty_f32(batch * k_used * (d_ff / 32));
+            let g_out_ref = dev.empty_f32(batch * h);
+            moe::moe_forward_q8_0_direct(
+                &dev, &g_qs, &g_sc, &u_qs, &u_sc, &d_qs, &d_sc, &g_xq, &g_xs, &g_ti, &g_tw,
+                &g_act_qs, &g_act_sc, None, &g_out_ref, batch, h, d_ff, k_used, gu_qstride,
+                gu_sstride, dn_qstride, dn_sstride,
+            );
+
+            let g_off = dev.empty_u32(n_exp + 1);
+            let g_st = dev.empty_u32(batch * k_used);
+            let g_sw = dev.empty_f32(batch * k_used);
+            let g_sts = dev.empty_u32(batch * k_used);
+            let g_gxq = dev.empty_u32((batch * k_used * (h / 4)).next_multiple_of(4));
+            let g_gxs = dev.empty_f32(batch * k_used * (h / 32));
+            let g_go = dev.empty_f32(batch * k_used * h);
+            let g_out_grp = dev.empty_f32(batch * h);
+            moe::moe_forward_q8_0_grouped(
+                &dev, &g_qs, &g_sc, &u_qs, &u_sc, &d_qs, &d_sc, &g_xq, &g_xs, &g_ti, &g_tw, &g_off,
+                &g_st, &g_sw, &g_sts, &g_gxq, &g_gxs, &g_act_qs, &g_act_sc, &g_go, None,
+                &g_out_grp, batch, n_exp, h, d_ff, k_used, gu_qstride, gu_sstride, dn_qstride,
+                dn_sstride,
+            );
+
+            let ref_out = dev.read_f32(&g_out_ref).unwrap();
+            let grp_out = dev.read_f32(&g_out_grp).unwrap();
+            let diff = max_abs_diff(&grp_out, &ref_out);
+            assert!(
+                diff < 2e-3,
+                "moe_forward_q8_0_grouped h=2048 d_ff=512 vs direct diff={diff}"
+            );
+        }
+
+        // 3. Parallel Conv1D split + L2Norm (t_chunk=32, ksize=4) vs CPU reference
+        {
+            let batch = 40usize;
+            let nkh = 2usize;
+            let nvh = 4usize;
+            let dk = 128usize;
+            let dv = 128usize;
+            let ksize = 4usize;
+            let hist = ksize - 1usize;
+            let conv_ch = 2 * nkh * dk + nvh * dv;
+            let x_stride = conv_ch + 64;
+            let eps = 1e-6f32;
+
+            let x: Vec<f32> = (0..batch * x_stride)
+                .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+                .collect();
+            let init_state: Vec<f32> = (0..hist * conv_ch)
+                .map(|i| ((i as f32) * 0.029).cos() * 0.25)
+                .collect();
+            let conv_w: Vec<f32> = (0..conv_ch * ksize)
+                .map(|i| ((i as f32) * 0.041).sin() * 0.3)
+                .collect();
+
+            let g_x = dev.create_f32(&x);
+            let g_st = dev.create_f32(&init_state);
+            let g_cw = dev.create_f32(&conv_w);
+            let g_q = dev.empty_f32(batch * nkh * dk);
+            let g_k = dev.empty_f32(batch * nkh * dk);
+            let g_v = dev.empty_f32(batch * nvh * dv);
+
+            deltanet::deltanet_conv1d_split_l2norm(
+                &dev, &g_x, &g_st, &g_cw, &g_q, &g_k, &g_v, batch, x_stride, nkh, nvh, dk, dv,
+                ksize, eps,
+            );
+
+            let gpu_q = dev.read_f32(&g_q).unwrap();
+            let gpu_k = dev.read_f32(&g_k).unwrap();
+            let gpu_v = dev.read_f32(&g_v).unwrap();
+            let gpu_st = dev.read_f32(&g_st).unwrap();
+
+            let mut cpu_q = vec![0.0f32; batch * nkh * dk];
+            let mut cpu_k = vec![0.0f32; batch * nkh * dk];
+            let mut cpu_v = vec![0.0f32; batch * nvh * dv];
+            let mut cpu_st = vec![0.0f32; hist * conv_ch];
+            for t in 0..batch {
+                let mut conv_row = vec![0.0f32; conv_ch];
+                for c in 0..conv_ch {
+                    let mut acc = 0.0f32;
+                    for k in 0..ksize {
+                        let sp = t + k;
+                        let xv = if sp < hist {
+                            init_state[sp * conv_ch + c]
+                        } else {
+                            x[(sp - hist) * x_stride + c]
+                        };
+                        acc += xv * conv_w[c * ksize + k];
+                    }
+                    conv_row[c] = acc / (1.0 + (-acc).exp());
+                }
+                for kh in 0..nkh {
+                    let qh = &conv_row[kh * dk..(kh + 1) * dk];
+                    let invq = 1.0 / (qh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                    for i in 0..dk {
+                        cpu_q[(t * nkh + kh) * dk + i] = qh[i] * invq;
+                    }
+                    let ksl = &conv_row[nkh * dk + kh * dk..nkh * dk + (kh + 1) * dk];
+                    let invk = 1.0 / (ksl.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                    for i in 0..dk {
+                        cpu_k[(t * nkh + kh) * dk + i] = ksl[i] * invk;
+                    }
+                }
+                for c in 0..nvh * dv {
+                    cpu_v[t * nvh * dv + c] = conv_row[2 * nkh * dk + c];
+                }
+            }
+            for s in 0..hist {
+                for c in 0..conv_ch {
+                    cpu_st[s * conv_ch + c] = x[(s + batch - hist) * x_stride + c];
+                }
+            }
+            assert!(max_abs_diff(&gpu_q, &cpu_q) < 1e-4);
+            assert!(max_abs_diff(&gpu_k, &cpu_k) < 1e-4);
+            assert!(max_abs_diff(&gpu_v, &cpu_v) < 1e-4);
+            assert!(max_abs_diff(&gpu_st, &cpu_st) < 1e-5);
+        }
+
+        // 4. HC register-cached inject+norm (h=2048) & fused hc_up_collapse_q8_1
+        {
+            let batch = 2usize;
+            let hc = 4usize;
+            let h = 2048usize;
+            let eps = 1e-6f32;
+            let streams: Vec<f32> = (0..batch * hc * h)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.7)
+                .collect();
+            let bout: Vec<f32> = (0..batch * h)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.3)
+                .collect();
+            let inj: Vec<f32> = (0..batch * hc)
+                .map(|i| ((i as f32) * 0.19).sin() * 0.4)
+                .collect();
+            let norm_w: Vec<f32> = (0..hc * h)
+                .map(|i| 0.8 + 0.25 * ((i as f32) * 0.011).cos())
+                .collect();
+
+            let g_st = dev.create_f32(&streams);
+            let g_bo = dev.create_f32(&bout);
+            let g_in = dev.create_f32(&inj);
+            let g_nw = dev.create_f32(&norm_w);
+            let g_xn = dev.empty_f32(batch * hc * h);
+            let g_qs = dev.empty_u32(batch * hc * (h / 4));
+            let g_sc = dev.empty_f32(batch * hc * (h / 32));
+            hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
+                &dev,
+                &g_st,
+                &g_bo,
+                &g_in,
+                &g_nw,
+                Some(&g_xn),
+                Some(&g_qs),
+                Some(&g_sc),
+                batch,
+                hc,
+                h,
+                eps,
+            );
+            let gpu_xn = dev.read_f32(&g_xn).unwrap();
+            let qs_h = dev.read_u32(&g_qs).unwrap();
+            let sc_h = dev.read_f32(&g_sc).unwrap();
+
+            let mut cpu_st = streams.clone();
+            let mut cpu_xn = vec![0.0f32; batch * hc * h];
+            for r in 0..batch * hc {
+                let t = r / hc;
+                let s = r % hc;
+                let iw = 2.0 / (1.0 + (-inj[r]).exp());
+                for c in 0..h {
+                    cpu_st[r * h + c] += bout[t * h + c] * iw;
+                }
+                let row = &cpu_st[r * h..(r + 1) * h];
+                let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() / (h as f32) + eps).sqrt();
+                for c in 0..h {
+                    cpu_xn[r * h + c] = row[c] * inv * norm_w[s * h + c];
+                }
+            }
+            assert!(
+                max_abs_diff(&gpu_xn, &cpu_xn) < 1e-5,
+                "hc h=2048 reg-cached norm diff={}",
+                max_abs_diff(&gpu_xn, &cpu_xn)
+            );
+            let mut deq_xn = vec![0.0f32; batch * hc * h];
+            for blk in 0..(batch * hc * (h / 32)) {
+                let d = sc_h[blk];
+                for w in 0..8 {
+                    let p = qs_h[blk * 8 + w];
+                    for bi in 0..4 {
+                        deq_xn[blk * 32 + w * 4 + bi] =
+                            (((p >> (bi * 8)) & 0xFF) as u8 as i8 as f32) * d;
+                    }
+                }
+            }
+            assert!(
+                max_abs_diff(&deq_xn, &cpu_xn) < 2.5e-2,
+                "hc h=2048 q8_1 diff={}",
+                max_abs_diff(&deq_xn, &cpu_xn)
+            );
+        }
+
+        if dev.supports_cmma_i8_i32
+            && dev.profile.plane_dim == 64
+            && dev.profile.family == uma_core::TargetFamily::AmdRdnaUma
+        {
+            let batch = 68usize;
+            let hc = 4usize;
+            let h = 256usize;
+            let hc_lr = 128usize;
+            let rows = hc * h;
+
+            let mut raw = Vec::new();
+            for r in 0..rows {
+                let vals: Vec<f32> = (0..hc_lr)
+                    .map(|c| (((r * 13 + c * 7) as f32) * 0.031).sin() * 0.25)
+                    .collect();
+                raw.extend_from_slice(&quantize_q8_0_row(&vals).unwrap());
+            }
+            let rep = uma_core::repack_q8_0_bytes(&raw, rows, hc_lr, true).unwrap();
+            let g_uqs = dev.create_u32_from_vec_u8(rep.qs);
+            let g_usc = dev.create_u32_from_vec_u8(rep.scales);
+
+            let lo: Vec<f32> = (0..batch * hc_lr)
+                .map(|i| ((i as f32) * 0.019).cos() * 0.5)
+                .collect();
+            let xn: Vec<f32> = (0..batch * hc * h)
+                .map(|i| ((i as f32) * 0.011).sin() * 0.6)
+                .collect();
+            let g_lo = dev.create_f32(&lo);
+            let g_lqs = dev.empty_u32((batch * hc_lr / 4).next_multiple_of(4));
+            let g_lsc = dev.empty_f32(batch * (hc_lr / 32));
+            gemv::quantize_f32_to_q8_1(&dev, &g_lo, &g_lqs, &g_lsc, batch, hc_lr);
+            let g_xn = dev.create_f32(&xn);
+
+            // Reference unfused
+            let g_gate_ref = dev.empty_f32(batch * rows);
+            gemm::gemm_q8_0_soa_with_prequantized_scratch(
+                &dev,
+                &g_uqs,
+                &g_usc,
+                &g_lo,
+                &g_gate_ref,
+                None,
+                Some(&g_lqs),
+                Some(&g_lsc),
+                batch,
+                rows,
+                hc_lr,
+                rep.qs_row_stride_u32,
+                rep.scales_per_row_u32,
+            );
+            let g_cur_ref = dev.empty_f32(batch * h);
+            let g_oqs_ref = dev.empty_u32(batch * (h / 4));
+            let g_osc_ref = dev.empty_f32(batch * (h / 32));
+            hyperconn::qwen4_hc_collapse_gated_q8_1(
+                &dev,
+                &g_xn,
+                &g_gate_ref,
+                Some(&g_cur_ref),
+                Some(&g_oqs_ref),
+                Some(&g_osc_ref),
+                batch,
+                hc,
+                h,
+                true,
+            );
+
+            // Fused CMMA HC up + collapse
+            let g_cur_fus = dev.empty_f32(batch * h);
+            let g_oqs_fus = dev.empty_u32(batch * (h / 4));
+            let g_osc_fus = dev.empty_f32(batch * (h / 32));
+            gemm::gemm_q8_0_q8_1_hc_up_collapse_q8_1(
+                &dev,
+                &g_uqs,
+                &g_usc,
+                &g_lqs,
+                &g_lsc,
+                &g_xn,
+                Some(&g_cur_fus),
+                Some(&g_oqs_fus),
+                Some(&g_osc_fus),
+                batch,
+                hc,
+                h,
+                hc_lr,
+                rep.qs_row_stride_u32,
+                rep.scales_per_row_u32,
+            );
+
+            let ref_cur = dev.read_f32(&g_cur_ref).unwrap();
+            let fus_cur = dev.read_f32(&g_cur_fus).unwrap();
+            let f32_diff = max_abs_diff(&fus_cur, &ref_cur);
+            assert!(f32_diff < 2e-3, "hc_up_collapse f32 diff={f32_diff}");
+
+            let r_qs = dev.read_u32(&g_oqs_ref).unwrap();
+            let r_sc = dev.read_f32(&g_osc_ref).unwrap();
+            let f_qs = dev.read_u32(&g_oqs_fus).unwrap();
+            let f_sc = dev.read_f32(&g_osc_fus).unwrap();
+            let deq_vec = |qs: &[u32], sc: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; batch * h];
+                for blk in 0..(batch * (h / 32)) {
+                    let d = sc[blk];
+                    for w in 0..8 {
+                        let p = qs[blk * 8 + w];
+                        for bi in 0..4 {
+                            out[blk * 32 + w * 4 + bi] =
+                                (((p >> (bi * 8)) & 0xFF) as u8 as i8 as f32) * d;
+                        }
+                    }
+                }
+                out
+            };
+            let q8_diff = max_abs_diff(&deq_vec(&f_qs, &f_sc), &deq_vec(&r_qs, &r_sc));
+            assert!(q8_diff < 2e-2, "hc_up_collapse q8_1 diff={q8_diff}");
+        }
+    }
+
+    #[test]
+    fn gpu_step4_minimax_kernels_parity() {
+        let dev = test_device();
+
+        // 1. Batched BF16, U3_TMAC_64, U2_TMAC, U_PROG24_full, UQ4_BF prefill GEMMs (batch=6 > 4)
+        let batch = 6usize;
+        let rows = 68usize; // tests Row-Quad partial last quad (68 = 17*4; also try non-mult-of-4 via 66)
+        let rows_odd = 66usize;
+        let cols = 128usize;
+
+        let mk_w = |r: usize, c: usize, seed: usize| -> Vec<f32> {
+            (0..r * c)
+                .map(|i| (((i * seed + 7) % 101) as f32 - 50.0) * 0.015)
+                .collect()
+        };
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 19 + 3) % 73) as f32 - 36.0) * 0.02)
+            .collect();
+        let g_x = dev.create_f32(&x);
+        let g_x_rot = dev.empty_f32(batch * cols);
+        uma_quant_kernels::fwht_rows_block32(&dev, &g_x, &g_x_rot, batch * cols);
+
+        // Compare FWHT rows parity against CPU
+        let gpu_x_rot = dev.read_f32(&g_x_rot).unwrap();
+        let mut cpu_x_rot = x.clone();
+        uma_core::fwht_blocks32(&mut cpu_x_rot).unwrap();
+        assert!(max_abs_diff(&gpu_x_rot, &cpu_x_rot) < 1e-4);
+
+        // 1a. BF16 packed GEMM (non-multiple-of-4 rows=66)
+        let w_bf = mk_w(rows_odd, cols, 13);
+        let mut bf_words = Vec::with_capacity(rows_odd * cols / 2);
+        let mut w_bf_rec = Vec::with_capacity(rows_odd * cols);
+        for pair in w_bf.as_chunks::<2>().0 {
+            let b0 = half::bf16::from_f32(pair[0]);
+            let b1 = half::bf16::from_f32(pair[1]);
+            bf_words.push((b0.to_bits() as u32) | ((b1.to_bits() as u32) << 16));
+            w_bf_rec.push(b0.to_f32());
+            w_bf_rec.push(b1.to_f32());
+        }
+        let g_wbf = dev.create_u32(&bf_words);
+        let g_obf = dev.empty_f32(batch * rows_odd);
+        uma_quant_kernels::gemm_bf16(&dev, &g_wbf, &g_x, &g_obf, batch, rows_odd, cols);
+        let gpu_obf = dev.read_f32(&g_obf).unwrap();
+        let cpu_obf = uma_core::cpu_matvec_f32(&w_bf_rec, &x, rows_odd, cols, batch);
+        assert!(
+            max_abs_diff(&gpu_obf, &cpu_obf) < 5e-4,
+            "gemm_bf16 mismatch"
+        );
+
+        // 1b. embedding_bf16_sharded
+        let g_toks = dev.create_u32(&[1u32, 33u32, 66u32]); // rank 1 owns [33..66) -> only 33 nonzero!
+        let g_emb_out = dev.empty_f32(3 * cols);
+        embedding::embedding_bf16_sharded(&dev, &g_wbf, &g_toks, &g_emb_out, 3, cols, 33, 33);
+        let emb_out = dev.read_f32(&g_emb_out).unwrap();
+        assert!(emb_out[..cols].iter().all(|&v| v == 0.0));
+        assert!(max_abs_diff(&emb_out[cols..2 * cols], &w_bf_rec[0..cols]) < 1e-5);
+        assert!(emb_out[2 * cols..3 * cols].iter().all(|&v| v == 0.0));
+
+        // 1c. U3_TMAC_64 GEMM
+        let w_u364 = mk_w(rows, cols, 23);
+        let rep64 = uma_core::quantize_u3_tmac_64(&w_u364, rows, cols).unwrap();
+        let mut deq64 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            uma_core::dequantize_u3_tmac_64_row(&rep64, r, &mut deq64[r * cols..(r + 1) * cols])
+                .unwrap();
+        }
+        let g_bp64 = dev.create_u32(&rep64.bitplanes);
+        let g_sc64 = dev.create_u32(&rep64.scales);
+        let g_o64 = dev.empty_f32(batch * rows);
+        uma_quant_kernels::gemm_u3_tmac_64(
+            &dev, &g_bp64, &g_sc64, &g_x_rot, &g_o64, batch, rows, cols,
+        );
+        let gpu_o64 = dev.read_f32(&g_o64).unwrap();
+        let cpu_o64 = uma_core::cpu_matvec_f32(&deq64, &x, rows, cols, batch);
+        assert!(
+            max_abs_diff(&gpu_o64, &cpu_o64) < 5e-4,
+            "gemm_u3_tmac_64 mismatch"
+        );
+
+        // 1d. U2_TMAC GEMM
+        let rep2 = uma_core::quantize_u2_tmac(&w_u364, rows, cols).unwrap();
+        let mut deq2 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            uma_core::dequantize_u2_tmac_row(&rep2, r, &mut deq2[r * cols..(r + 1) * cols])
+                .unwrap();
+        }
+        let g_bp2 = dev.create_u32(&rep2.bitplanes);
+        let g_sc2 = dev.create_u32(&rep2.scales);
+        let g_o2 = dev.empty_f32(batch * rows);
+        uma_quant_kernels::gemm_u2_tmac(&dev, &g_bp2, &g_sc2, &g_x_rot, &g_o2, batch, rows, cols);
+        let gpu_o2 = dev.read_f32(&g_o2).unwrap();
+        let cpu_o2 = uma_core::cpu_matvec_f32(&deq2, &x, rows, cols, batch);
+        assert!(
+            max_abs_diff(&gpu_o2, &cpu_o2) < 5e-4,
+            "gemm_u2_tmac mismatch"
+        );
+
+        // 1e. U_PROG24_full GEMM (batch=6 > MAX_VERIFY_BATCH)
+        let rep_up = uma_core::quantize_uprog24(&w_u364, rows, cols).unwrap();
+        let mut deq_up = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            uma_core::dequantize_uprog24_row(
+                &rep_up,
+                r,
+                &mut deq_up[r * cols..(r + 1) * cols],
+                false,
+            )
+            .unwrap();
+        }
+        let g_up_hi = dev.create_u32(&rep_up.plane_hi);
+        let g_up_lo = dev.create_u32(&rep_up.plane_lo);
+        let g_up_sc = dev.create_u32(&rep_up.scales);
+        let g_oup = dev.empty_f32(batch * rows);
+        uma_quant_kernels::gemm_uprog24_full(
+            &dev, &g_up_hi, &g_up_lo, &g_up_sc, &g_x_rot, &g_oup, batch, rows, cols,
+        );
+        let gpu_oup = dev.read_f32(&g_oup).unwrap();
+        let cpu_oup = uma_core::cpu_matvec_f32(&deq_up, &x, rows, cols, batch);
+        assert!(
+            max_abs_diff(&gpu_oup, &cpu_oup) < 5e-4,
+            "gemm_uprog24_full mismatch"
+        );
+
+        // 1f. UQ4_BF GEMM (batch=6)
+        let rep_uq = uma_core::quantize_uq4_bf(&w_u364, rows, cols).unwrap();
+        let mut deq_uq = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            uma_core::dequantize_uq4_bf_row(&rep_uq, r, &mut deq_uq[r * cols..(r + 1) * cols])
+                .unwrap();
+        }
+        let g_uqs = dev.create_u32(&rep_uq.qs);
+        let g_usm = dev.create_u32(&rep_uq.scales_mins);
+        let g_ouq = dev.empty_f32(batch * rows);
+        uma_quant_kernels::gemm_uq4_bf(&dev, &g_uqs, &g_usm, &g_x, &g_ouq, batch, rows, cols);
+        let gpu_ouq = dev.read_f32(&g_ouq).unwrap();
+        let cpu_ouq = uma_core::cpu_matvec_f32(&deq_uq, &x, rows, cols, batch);
+        assert!(
+            max_abs_diff(&gpu_ouq, &cpu_ouq) < 5e-4,
+            "gemm_uq4_bf mismatch"
+        );
+
+        // 2. fused_add_rms_norm_fwht parity
+        let res_in: Vec<f32> = (0..batch * cols).map(|i| (i as f32 * 0.03).sin()).collect();
+        let delta: Vec<f32> = (0..batch * cols).map(|i| (i as f32 * 0.05).cos()).collect();
+        let norm_w: Vec<f32> = (0..cols).map(|i| 0.8 + (i as f32) * 0.002).collect();
+        let g_res = dev.create_f32(&res_in);
+        let g_del = dev.create_f32(&delta);
+        let g_nw = dev.create_f32(&norm_w);
+        let g_nrm = dev.empty_f32(batch * cols);
+        let g_nrm_fwht = dev.empty_f32(batch * cols);
+        norm::fused_add_rms_norm_fwht(
+            &dev,
+            &g_res,
+            &g_del,
+            &g_nw,
+            &g_nrm,
+            &g_nrm_fwht,
+            batch,
+            cols,
+            1e-6,
+        );
+        let cpu_res: Vec<f32> = res_in.iter().zip(&delta).map(|(a, b)| a + b).collect();
+        let mut cpu_nrm = vec![0.0f32; batch * cols];
+        for t in 0..batch {
+            let s = &cpu_res[t * cols..(t + 1) * cols];
+            let ss: f32 = s.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+            let inv = 1.0 / (ss + 1e-6).sqrt();
+            for c in 0..cols {
+                cpu_nrm[t * cols + c] = s[c] * inv * norm_w[c];
+            }
+        }
+        let mut cpu_nrm_fwht = cpu_nrm.clone();
+        uma_core::fwht_blocks32(&mut cpu_nrm_fwht).unwrap();
+        assert!(max_abs_diff(&dev.read_f32(&g_nrm).unwrap(), &cpu_nrm) < 1e-4);
+        assert!(max_abs_diff(&dev.read_f32(&g_nrm_fwht).unwrap(), &cpu_nrm_fwht) < 1e-4);
+
+        // 3. End-to-end MiniMax Attention + MSA Q4H Parity:
+        // fused_rope_fwht_kv_q4h_write + fused_msa_ik_norm_rope_q4h_write +
+        // msa_score_blocks_q4h + msa_topk_blocks_gpu + sparse_flash_attention_kv_q4h_split
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 64usize;
+        let rot_dim = 32usize;
+        let seq_len = 8usize;
+        let msa_bs = 4usize;
+        let n_msa_blk = seq_len / msa_bs; // 2 blocks
+        let k_sel = 2usize;
+        let kv_bs = 4usize;
+        let row_stride_u32 = 9usize; // 64/32=2 subblocks -> 1 scale word + 8 q words = 9 u32
+        let ik_dim = 64usize;
+        let ik_heads = 2usize;
+
+        let q_in: Vec<f32> = (0..seq_len * nh * hd)
+            .map(|i| ((i as f32) * 0.07).sin() * 0.6)
+            .collect();
+        let k_in: Vec<f32> = (0..seq_len * nkv * hd)
+            .map(|i| ((i as f32) * 0.11).cos() * 0.6)
+            .collect();
+        let v_in: Vec<f32> = (0..seq_len * nkv * hd)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.5)
+            .collect();
+        let qn_w = vec![1.1f32; hd];
+        let kn_w = vec![0.9f32; hd];
+        let bt: Vec<u32> = vec![0, 1];
+
+        let g_qi = dev.create_f32(&q_in);
+        let g_ki = dev.create_f32(&k_in);
+        let g_vi = dev.create_f32(&v_in);
+        let g_qnw = dev.create_f32(&qn_w);
+        let g_knw = dev.create_f32(&kn_w);
+        let g_qo_rot = dev.empty_f32(seq_len * nh * hd);
+        let g_bt = dev.create_u32(&bt);
+        let g_kc = dev.empty_u32(bt.len() * kv_bs * nkv * row_stride_u32);
+        let g_vc = dev.empty_u32(bt.len() * kv_bs * nkv * row_stride_u32);
+
+        rope::fused_rope_fwht_kv_q4h_write(
+            &dev,
+            &g_qi,
+            &g_ki,
+            &g_vi,
+            Some(&g_qnw),
+            Some(&g_knw),
+            &g_qo_rot,
+            &g_bt,
+            &g_kc,
+            &g_vc,
+            0,
+            seq_len,
+            nh,
+            nkv,
+            hd,
+            rot_dim,
+            kv_bs,
+            row_stride_u32,
+            10_000.0,
+            1e-6,
+            true,
+        );
+
+        let iq_in: Vec<f32> = (0..seq_len * ik_heads * ik_dim)
+            .map(|i| ((i as f32) * 0.09).sin())
+            .collect();
+        let ik_in: Vec<f32> = (0..seq_len * ik_dim)
+            .map(|i| ((i as f32) * 0.17).cos())
+            .collect();
+        let g_iqi = dev.create_f32(&iq_in);
+        let g_iki = dev.create_f32(&ik_in);
+        let g_iqo_rot = dev.empty_f32(seq_len * ik_heads * ik_dim);
+        let g_ikc = dev.empty_u32(bt.len() * kv_bs * row_stride_u32);
+        rope::fused_msa_ik_norm_rope_q4h_write(
+            &dev,
+            &g_iqi,
+            &g_iki,
+            &g_qnw,
+            &g_knw,
+            &g_iqo_rot,
+            &g_bt,
+            &g_ikc,
+            0,
+            seq_len,
+            ik_heads,
+            ik_dim,
+            rot_dim,
+            kv_bs,
+            row_stride_u32,
+            10_000.0,
+            1e-6,
+            true,
+        );
+
+        let g_scores = dev.empty_f32(seq_len * nkv * n_msa_blk);
+        indexer::msa_score_blocks_q4h(
+            &dev,
+            &g_iqo_rot,
+            &g_bt,
+            &g_ikc,
+            &g_scores,
+            seq_len,
+            0,
+            ik_heads,
+            0,
+            nkv,
+            ik_dim,
+            kv_bs,
+            row_stride_u32,
+            msa_bs,
+            n_msa_blk,
+            1,
+        );
+        let g_sel = dev.empty_u32(seq_len * nkv * k_sel);
+        indexer::msa_topk_blocks_gpu(&dev, &g_scores, &g_sel, seq_len, nkv, n_msa_blk, k_sel);
+
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let g_pout = dev.empty_f32(seq_len * nh * 2 * hd);
+        let g_pml = dev.empty_f32(seq_len * nh * 4);
+        let g_aout_rot = dev.empty_f32(seq_len * nh * hd);
+        uma_quant_kernels::sparse_flash_attention_kv_q4h_split(
+            &dev,
+            &g_qo_rot,
+            &g_sel,
+            &g_bt,
+            &g_kc,
+            &g_vc,
+            &g_pout,
+            &g_pml,
+            &g_aout_rot,
+            seq_len,
+            0,
+            nh,
+            nkv,
+            hd,
+            kv_bs,
+            msa_bs,
+            k_sel,
+            row_stride_u32,
+            scale,
+            2,
+        );
+        // Compare against dense flash_attention_kv_q4h_split on full seq (since k_sel covers all 2 blocks!)
+        let g_aout_dense = dev.empty_f32(seq_len * nh * hd);
+        uma_quant_kernels::flash_attention_kv_q4h_split(
+            &dev,
+            &g_qo_rot,
+            &g_bt,
+            &g_kc,
+            &g_vc,
+            &g_pout,
+            &g_pml,
+            &g_aout_dense,
+            seq_len,
+            0,
+            nh,
+            nkv,
+            hd,
+            kv_bs,
+            row_stride_u32,
+            scale,
+            2,
+        );
+        let sparse_v = dev.read_f32(&g_aout_rot).unwrap();
+        let dense_v = dev.read_f32(&g_aout_dense).unwrap();
+        assert!(
+            max_abs_diff(&sparse_v, &dense_v) < 1e-4,
+            "sparse_flash_attention_kv_q4h_split vs dense mismatch"
+        );
+
+        // 4. moe_topk_sigmoid_bias + moe_forward_u3_tmac_64 + moe_forward_u2_tmac parity
+        let m_batch = 2usize;
+        let m_exp = 8usize;
+        let m_k = 3usize;
+        let m_h = 64usize;
+        let m_dff = 64usize;
+        let logits: Vec<f32> = (0..m_batch * m_exp)
+            .map(|i| (i as f32 * 0.4).sin())
+            .collect();
+        let bias: Vec<f32> = (0..m_exp).map(|i| (i as f32 - 3.5) * 0.05).collect();
+        let g_log = dev.create_f32(&logits);
+        let g_bias = dev.create_f32(&bias);
+        let g_tidx = dev.empty_u32(m_batch * m_k);
+        let g_tw = dev.empty_f32(m_batch * m_k);
+        moe::moe_topk_sigmoid_bias(
+            &dev,
+            &g_log,
+            Some(&g_bias),
+            &g_tidx,
+            &g_tw,
+            m_batch,
+            m_exp,
+            m_k,
+            true,
+            2.0,
+        );
+        let gpu_tidx = dev.read_u32(&g_tidx).unwrap();
+        let gpu_tw = dev.read_f32(&g_tw).unwrap();
+
+        // CPU reference sigmoid + bias gating
+        let mut cpu_idx = vec![0u32; m_batch * m_k];
+        let mut cpu_w = vec![0.0f32; m_batch * m_k];
+        for t in 0..m_batch {
+            let probs: Vec<f32> = (0..m_exp)
+                .map(|e| 1.0 / (1.0 + (-logits[t * m_exp + e]).exp()))
+                .collect();
+            let mut scored: Vec<(usize, f32)> =
+                (0..m_exp).map(|e| (e, probs[e] + bias[e])).collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(m_k);
+            let sum_p: f32 = scored.iter().map(|&(e, _)| probs[e]).sum();
+            for s in 0..m_k {
+                let e = scored[s].0;
+                cpu_idx[t * m_k + s] = e as u32;
+                cpu_w[t * m_k + s] = probs[e] * (2.0 / sum_p);
+            }
+        }
+        assert_eq!(gpu_tidx, cpu_idx);
+        assert!(max_abs_diff(&gpu_tw, &cpu_w) < 1e-5);
+
+        // Quantize 8 synthetic experts into stacked U3_TMAC_64 & U2_TMAC
+        let mut g64_bp = Vec::new();
+        let mut g64_sc = Vec::new();
+        let mut u64_bp = Vec::new();
+        let mut u64_sc = Vec::new();
+        let mut d64_bp = Vec::new();
+        let mut d64_sc = Vec::new();
+        let mut g2_bp = Vec::new();
+        let mut g2_sc = Vec::new();
+        let mut u2_bp = Vec::new();
+        let mut u2_sc = Vec::new();
+        let mut d2_bp = Vec::new();
+        let mut d2_sc = Vec::new();
+
+        let mut g64_deq = Vec::new();
+        let mut u64_deq = Vec::new();
+        let mut d64_deq = Vec::new();
+        for e in 0..m_exp {
+            let wg = mk_w(m_dff, m_h, 31 + e);
+            let wu = mk_w(m_dff, m_h, 41 + e);
+            let wd = mk_w(m_h, m_dff, 51 + e);
+
+            let rg64 = uma_core::quantize_u3_tmac_64(&wg, m_dff, m_h).unwrap();
+            let ru64 = uma_core::quantize_u3_tmac_64(&wu, m_dff, m_h).unwrap();
+            let rd64 = uma_core::quantize_u3_tmac_64(&wd, m_h, m_dff).unwrap();
+            g64_bp.extend_from_slice(&rg64.bitplanes);
+            g64_sc.extend_from_slice(&rg64.scales);
+            u64_bp.extend_from_slice(&ru64.bitplanes);
+            u64_sc.extend_from_slice(&ru64.scales);
+            d64_bp.extend_from_slice(&rd64.bitplanes);
+            d64_sc.extend_from_slice(&rd64.scales);
+
+            let mut dg = vec![0.0f32; m_dff * m_h];
+            let mut du = vec![0.0f32; m_dff * m_h];
+            let mut dd = vec![0.0f32; m_h * m_dff];
+            for r in 0..m_dff {
+                uma_core::dequantize_u3_tmac_64_row(&rg64, r, &mut dg[r * m_h..(r + 1) * m_h])
+                    .unwrap();
+                uma_core::dequantize_u3_tmac_64_row(&ru64, r, &mut du[r * m_h..(r + 1) * m_h])
+                    .unwrap();
+            }
+            for r in 0..m_h {
+                uma_core::dequantize_u3_tmac_64_row(&rd64, r, &mut dd[r * m_dff..(r + 1) * m_dff])
+                    .unwrap();
+            }
+            g64_deq.push(dg);
+            u64_deq.push(du);
+            d64_deq.push(dd);
+
+            let rg2 = uma_core::quantize_u2_tmac(&wg, m_dff, m_h).unwrap();
+            let ru2 = uma_core::quantize_u2_tmac(&wu, m_dff, m_h).unwrap();
+            let rd2 = uma_core::quantize_u2_tmac(&wd, m_h, m_dff).unwrap();
+            g2_bp.extend_from_slice(&rg2.bitplanes);
+            g2_sc.extend_from_slice(&rg2.scales);
+            u2_bp.extend_from_slice(&ru2.bitplanes);
+            u2_sc.extend_from_slice(&ru2.scales);
+            d2_bp.extend_from_slice(&rd2.bitplanes);
+            d2_sc.extend_from_slice(&rd2.scales);
+        }
+
+        let mx: Vec<f32> = (0..m_batch * m_h)
+            .map(|i| (i as f32 * 0.05).sin())
+            .collect();
+        let g_mx = dev.create_f32(&mx);
+        let g_mx_rot = dev.empty_f32(m_batch * m_h);
+        uma_quant_kernels::fwht_rows_block32(&dev, &g_mx, &g_mx_rot, m_batch * m_h);
+        let g_act = dev.empty_f32(m_batch * m_k * m_dff);
+        let g_act_rot = dev.empty_f32(m_batch * m_k * m_dff);
+        let g_sh = dev.create_f32(&vec![0.1f32; m_batch * m_h]);
+        let g_mout = dev.empty_f32(m_batch * m_h);
+
+        let gg64_bp = dev.create_u32(&g64_bp);
+        let gg64_sc = dev.create_u32(&g64_sc);
+        let gu64_bp = dev.create_u32(&u64_bp);
+        let gu64_sc = dev.create_u32(&u64_sc);
+        let gd64_bp = dev.create_u32(&d64_bp);
+        let gd64_sc = dev.create_u32(&d64_sc);
+
+        moe::moe_forward_u3_tmac_64(
+            &dev,
+            &gg64_bp,
+            &gg64_sc,
+            &gu64_bp,
+            &gu64_sc,
+            &gd64_bp,
+            &gd64_sc,
+            &g_mx_rot,
+            &g_tidx,
+            &g_tw,
+            &g_act,
+            &g_act_rot,
+            Some(&g_sh),
+            &g_mout,
+            m_batch,
+            m_h,
+            m_dff,
+            m_k,
+            1.702,
+            7.0,
+        );
+        let gpu_mout = dev.read_f32(&g_mout).unwrap();
+        for t in 0..m_batch {
+            let xr = &mx[t * m_h..(t + 1) * m_h];
+            let mut acc = vec![0.1f32; m_h];
+            for s in 0..m_k {
+                let e = cpu_idx[t * m_k + s] as usize;
+                let w = cpu_w[t * m_k + s];
+                let gv = uma_core::cpu_matvec_f32(&g64_deq[e], xr, m_dff, m_h, 1);
+                let uv = uma_core::cpu_matvec_f32(&u64_deq[e], xr, m_dff, m_h, 1);
+                let mut act = vec![0.0f32; m_dff];
+                for i in 0..m_dff {
+                    let gc = gv[i].min(7.0);
+                    let uc = uv[i].clamp(-7.0, 7.0);
+                    act[i] = (uc + 1.0) * (gc / (1.0 + (-gc * 1.702).exp()));
+                }
+                let dv = uma_core::cpu_matvec_f32(&d64_deq[e], &act, m_h, m_dff, 1);
+                for r in 0..m_h {
+                    acc[r] += w * dv[r];
+                }
+            }
+            assert!(
+                max_abs_diff(&gpu_mout[t * m_h..(t + 1) * m_h], &acc) < 1e-3,
+                "moe_forward_u3_tmac_64 mismatch"
+            );
+        }
+
+        // Verify expert-grouped WMMA tile16 MoE prefill path (batch = 70 >= 64)
+        let p_batch = 70usize;
+        let mut ptids = Vec::with_capacity(p_batch * m_k);
+        let mut ptw = Vec::with_capacity(p_batch * m_k);
+        for t in 0..p_batch {
+            for s in 0..m_k {
+                ptids.push(((t * 3 + s * 2) % m_exp) as u32);
+                ptw.push(0.25 + 0.1 * (s as f32));
+            }
+        }
+        let px: Vec<f32> = (0..p_batch * m_h)
+            .map(|i| (i as f32 * 0.03).cos())
+            .collect();
+        let g_px = dev.create_f32(&px);
+        let g_px_rot = dev.empty_f32(p_batch * m_h);
+        uma_quant_kernels::fwht_rows_block32(&dev, &g_px, &g_px_rot, p_batch * m_h);
+        let g_ptidx = dev.create_u32(&ptids);
+        let g_ptw = dev.create_f32(&ptw);
+        let g_pact = dev.empty_f32(p_batch * m_k * m_dff);
+        let g_pact_rot = dev.empty_f32(p_batch * m_k * m_dff);
+        let g_psh = dev.create_f32(&vec![0.1f32; p_batch * m_h]);
+        let g_pout = dev.empty_f32(p_batch * m_h);
+        moe::moe_forward_u3_tmac_64(
+            &dev,
+            &gg64_bp,
+            &gg64_sc,
+            &gu64_bp,
+            &gu64_sc,
+            &gd64_bp,
+            &gd64_sc,
+            &g_px_rot,
+            &g_ptidx,
+            &g_ptw,
+            &g_pact,
+            &g_pact_rot,
+            Some(&g_psh),
+            &g_pout,
+            p_batch,
+            m_h,
+            m_dff,
+            m_k,
+            1.702,
+            7.0,
+        );
+        let gpu_pout = dev.read_f32(&g_pout).unwrap();
+        for t in 0..p_batch {
+            let xr = &px[t * m_h..(t + 1) * m_h];
+            let mut acc = vec![0.1f32; m_h];
+            for s in 0..m_k {
+                let e = ptids[t * m_k + s] as usize;
+                let w = ptw[t * m_k + s];
+                let gv = uma_core::cpu_matvec_f32(&g64_deq[e], xr, m_dff, m_h, 1);
+                let uv = uma_core::cpu_matvec_f32(&u64_deq[e], xr, m_dff, m_h, 1);
+                let mut act = vec![0.0f32; m_dff];
+                for i in 0..m_dff {
+                    let gc = gv[i].min(7.0);
+                    let uc = uv[i].clamp(-7.0, 7.0);
+                    act[i] = (uc + 1.0) * (gc / (1.0 + (-gc * 1.702).exp()));
+                }
+                let dv = uma_core::cpu_matvec_f32(&d64_deq[e], &act, m_h, m_dff, 1);
+                for r in 0..m_h {
+                    acc[r] += w * dv[r];
+                }
+            }
+            let got = &gpu_pout[t * m_h..(t + 1) * m_h];
+            let mad = max_abs_diff(got, &acc);
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&g, &a) in got.iter().zip(acc.iter()) {
+                dot += (g as f64) * (a as f64);
+                na += (g as f64) * (g as f64);
+                nb += (a as f64) * (a as f64);
+            }
+            let cos = if na > 0.0 && nb > 0.0 {
+                dot / (na.sqrt() * nb.sqrt())
+            } else {
+                1.0
+            };
+            assert!(
+                mad < 2e-2 && cos > 0.999,
+                "moe_forward_u3_tmac_64 grouped batch={p_batch} mismatch at t={t}: max_abs_diff={mad}, cos={cos}"
+            );
+        }
+
+        // Verify gemm_uprog24_full parity at batch = 1 (vec4 GEMV), batch = 70 (WMMA tile32_k64),
+        // and batch = 512, 512x128 (WMMA tile64_k64, wgs_64 = 64).
+        let up_rows = 128usize;
+        let up_cols = 256usize;
+        let w_up = mk_w(up_rows, up_cols, 77);
+        let rep_up = uma_core::quantize_uprog24(&w_up, up_rows, up_cols).unwrap();
+        let mut deq_up = vec![0.0f32; up_rows * up_cols];
+        for r in 0..up_rows {
+            uma_core::dequantize_uprog24_row(
+                &rep_up,
+                r,
+                &mut deq_up[r * up_cols..(r + 1) * up_cols],
+                false,
+            )
+            .unwrap();
+        }
+        let g_hi = dev.create_u32(&rep_up.plane_hi);
+        let g_lo = dev.create_u32(&rep_up.plane_lo);
+        let g_sc = dev.create_u32(&rep_up.scales);
+        for &ubatch in &[1usize, 70usize] {
+            let ux: Vec<f32> = (0..ubatch * up_cols)
+                .map(|i| (i as f32 * 0.041).sin())
+                .collect();
+            let g_ux = dev.create_f32(&ux);
+            let g_ux_rot = dev.empty_f32(ubatch * up_cols);
+            uma_quant_kernels::fwht_rows_block32(&dev, &g_ux, &g_ux_rot, ubatch * up_cols);
+            let g_uout = dev.empty_f32(ubatch * up_rows);
+            uma_quant_kernels::gemm_uprog24_full(
+                &dev,
+                &g_hi,
+                &g_lo,
+                &g_sc,
+                &g_ux_rot,
+                &g_uout,
+                ubatch,
+                up_rows,
+                up_cols,
+            );
+            let got = dev.read_f32(&g_uout).unwrap();
+            let cpu = uma_core::cpu_matvec_f32(&deq_up, &ux, up_rows, up_cols, ubatch);
+            let mad = max_abs_diff(&got, &cpu);
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&g, &a) in got.iter().zip(cpu.iter()) {
+                dot += (g as f64) * (a as f64);
+                na += (g as f64) * (g as f64);
+                nb += (a as f64) * (a as f64);
+            }
+            let cos = if na > 0.0 && nb > 0.0 {
+                dot / (na.sqrt() * nb.sqrt())
+            } else {
+                1.0
+            };
+            assert!(
+                mad < 2e-2 && cos > 0.999,
+                "gemm_uprog24_full batch={ubatch} mismatch: mad={mad}, cos={cos}"
+            );
+        }
+        {
+            let t64_rows = 512usize;
+            let t64_cols = 128usize;
+            let t64_batch = 512usize;
+            let w_t64 = mk_w(t64_rows, t64_cols, 83);
+            let rep_t64 = uma_core::quantize_uprog24(&w_t64, t64_rows, t64_cols).unwrap();
+            let mut deq_t64 = vec![0.0f32; t64_rows * t64_cols];
+            for r in 0..t64_rows {
+                uma_core::dequantize_uprog24_row(
+                    &rep_t64,
+                    r,
+                    &mut deq_t64[r * t64_cols..(r + 1) * t64_cols],
+                    false,
+                )
+                .unwrap();
+            }
+            let ux64: Vec<f32> = (0..t64_batch * t64_cols)
+                .map(|i| (i as f32 * 0.029).cos() * 0.5)
+                .collect();
+            let g_t64_hi = dev.create_u32(&rep_t64.plane_hi);
+            let g_t64_lo = dev.create_u32(&rep_t64.plane_lo);
+            let g_t64_sc = dev.create_u32(&rep_t64.scales);
+            let g_ux64 = dev.create_f32(&ux64);
+            let g_ux64_rot = dev.empty_f32(t64_batch * t64_cols);
+            uma_quant_kernels::fwht_rows_block32(&dev, &g_ux64, &g_ux64_rot, t64_batch * t64_cols);
+            let g_out64 = dev.empty_f32(t64_batch * t64_rows);
+            uma_quant_kernels::gemm_uprog24_full(
+                &dev,
+                &g_t64_hi,
+                &g_t64_lo,
+                &g_t64_sc,
+                &g_ux64_rot,
+                &g_out64,
+                t64_batch,
+                t64_rows,
+                t64_cols,
+            );
+            let got64 = dev.read_f32(&g_out64).unwrap();
+            let cpu64 = uma_core::cpu_matvec_f32(&deq_t64, &ux64, t64_rows, t64_cols, t64_batch);
+            let mad64 = max_abs_diff(&got64, &cpu64);
+            let mut dot64 = 0.0f64;
+            let mut na64 = 0.0f64;
+            let mut nb64 = 0.0f64;
+            for (&g, &a) in got64.iter().zip(cpu64.iter()) {
+                dot64 += (g as f64) * (a as f64);
+                na64 += (g as f64) * (g as f64);
+                nb64 += (a as f64) * (a as f64);
+            }
+            let cos64 = dot64 / (na64.sqrt() * nb64.sqrt());
+            assert!(
+                mad64 < 5e-2 && cos64 > 0.9999,
+                "gemm_uprog24_full tile64_k64 mismatch: mad={mad64}, cos={cos64}"
+            );
+        }
+
+        // Verify BF16 vec4 GEMV (batch=1) + WMMA 64x64 (batch=50), F32 vec4 GEMV (batch=1), and GPU BF16 pack/add
+        let bf_rows = 128usize;
+        let bf_cols = 128usize;
+        let w_f32 = mk_w(bf_rows, bf_cols, 91);
+        let w_bf16_u32: Vec<u32> = w_f32
+            .chunks_exact(2)
+            .map(|c| {
+                let lo = half::bf16::from_f32(c[0]).to_bits() as u32;
+                let hi = half::bf16::from_f32(c[1]).to_bits() as u32;
+                lo | (hi << 16)
+            })
+            .collect();
+        let w_bf16_deq: Vec<f32> = w_f32
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_f32())
+            .collect();
+        let g_wbf = dev.create_u32(&w_bf16_u32);
+        let g_wf32 = dev.create_f32(&w_f32);
+        for &bbatch in &[1usize, 50usize] {
+            let bx: Vec<f32> = (0..bbatch * bf_cols)
+                .map(|i| (i as f32 * 0.037).cos())
+                .collect();
+            let g_bx = dev.create_f32(&bx);
+            let g_bout = dev.empty_f32(bbatch * bf_rows);
+            uma_quant_kernels::gemm_bf16(&dev, &g_wbf, &g_bx, &g_bout, bbatch, bf_rows, bf_cols);
+            let got = dev.read_f32(&g_bout).unwrap();
+            let cpu = uma_core::cpu_matvec_f32(&w_bf16_deq, &bx, bf_rows, bf_cols, bbatch);
+            let mad = max_abs_diff(&got, &cpu);
+            assert!(
+                mad < 2e-2,
+                "gemm_bf16 batch={bbatch} mismatch: mad={mad}"
+            );
+            if bbatch == 1 {
+                let g_fout = dev.empty_f32(bf_rows);
+                gemm::gemm_f32(&dev, &g_wf32, &g_bx, &g_fout, 1, bf_rows, bf_cols);
+                let fgot = dev.read_f32(&g_fout).unwrap();
+                let fcpu = uma_core::cpu_matvec_f32(&w_f32, &bx, bf_rows, bf_cols, 1);
+                assert!(
+                    max_abs_diff(&fgot, &fcpu) < 1e-4,
+                    "gemm_f32 batch=1 vec4 mismatch"
+                );
+            }
+        }
+
+        // Verify Step 5F-2/5F-4 kernels: gemm_f32 tile16_k128 at (64, 128, 4096),
+        // gemm_bf16 tile16_k128 at (64, 128, 1024),
+        // and hybrid MoE tiles_32 + tiles_16 with skewed routing (hot expert >= 20 tokens + cold <= 16).
+        {
+            let kbatch = 64usize;
+            let krows = 128usize;
+            let kcols_f32 = 4096usize;
+            let kw_f32 = mk_w(krows, kcols_f32, 107);
+            let kx_f32: Vec<f32> = (0..kbatch * kcols_f32)
+                .map(|i| (i as f32 * 0.021).sin() * 0.25)
+                .collect();
+            let g_kw_f32 = dev.create_f32(&kw_f32);
+            let g_kx_f32 = dev.create_f32(&kx_f32);
+            let g_kf_out = dev.empty_f32(kbatch * krows);
+            gemm::gemm_f32(
+                &dev,
+                &g_kw_f32,
+                &g_kx_f32,
+                &g_kf_out,
+                kbatch,
+                krows,
+                kcols_f32,
+            );
+            let kf_got = dev.read_f32(&g_kf_out).unwrap();
+            let kf_cpu = uma_core::cpu_matvec_f32(&kw_f32, &kx_f32, krows, kcols_f32, kbatch);
+            let kf_mad = max_abs_diff(&kf_got, &kf_cpu);
+            assert!(
+                kf_mad < 5e-2,
+                "gemm_f32 tile16_k128 mismatch: mad={kf_mad}"
+            );
+
+            let kcols = 1024usize;
+            let kw_bf_f32 = mk_w(krows, kcols, 113);
+            let kw_bf_u32: Vec<u32> = kw_bf_f32
+                .chunks_exact(2)
+                .map(|c| {
+                    let lo = half::bf16::from_f32(c[0]).to_bits() as u32;
+                    let hi = half::bf16::from_f32(c[1]).to_bits() as u32;
+                    lo | (hi << 16)
+                })
+                .collect();
+            let kw_bf_deq: Vec<f32> = kw_bf_f32
+                .iter()
+                .map(|&v| half::bf16::from_f32(v).to_f32())
+                .collect();
+            let kx: Vec<f32> = (0..kbatch * kcols)
+                .map(|i| (i as f32 * 0.021).sin() * 0.4)
+                .collect();
+            let g_kw_bf = dev.create_u32(&kw_bf_u32);
+            let g_kx = dev.create_f32(&kx);
+
+            let g_kb_out = dev.empty_f32(kbatch * krows);
+            uma_quant_kernels::gemm_bf16(&dev, &g_kw_bf, &g_kx, &g_kb_out, kbatch, krows, kcols);
+            let kb_got = dev.read_f32(&g_kb_out).unwrap();
+            let kb_cpu = uma_core::cpu_matvec_f32(&kw_bf_deq, &kx, krows, kcols, kbatch);
+            let kb_mad = max_abs_diff(&kb_got, &kb_cpu);
+            assert!(
+                kb_mad < 2e-2,
+                "gemm_bf16 tile16_k128 mismatch: mad={kb_mad}"
+            );
+
+            // Hybrid MoE: expert 0 gets >=64 tokens (tile32) while experts 1..m_exp-1 get <=16 or remainder (tile16)
+            let h_batch = 64usize;
+            let mut htids = Vec::with_capacity(h_batch * m_k);
+            let mut htw = Vec::with_capacity(h_batch * m_k);
+            for t in 0..h_batch {
+                for s in 0..m_k {
+                    if s == 0 {
+                        htids.push(0u32);
+                    } else {
+                        htids.push((1 + (t + s) % (m_exp - 1)) as u32);
+                    }
+                    htw.push(0.2 + 0.05 * (s as f32));
+                }
+            }
+            let hx: Vec<f32> = (0..h_batch * m_h)
+                .map(|i| (i as f32 * 0.017).cos() * 0.6)
+                .collect();
+            let g_hx = dev.create_f32(&hx);
+            let g_hx_rot = dev.empty_f32(h_batch * m_h);
+            uma_quant_kernels::fwht_rows_block32(&dev, &g_hx, &g_hx_rot, h_batch * m_h);
+            let g_htidx = dev.create_u32(&htids);
+            let g_htw = dev.create_f32(&htw);
+            let g_hact = dev.empty_f32(h_batch * m_k * m_dff);
+            let g_hact_rot = dev.empty_f32(h_batch * m_k * m_dff);
+            let g_hsh = dev.create_f32(&vec![0.05f32; h_batch * m_h]);
+            let g_hslot = dev.empty_f32(h_batch * m_k * m_h);
+            let g_hout = dev.empty_f32(h_batch * m_h);
+            moe::moe_forward_u3_tmac_64_with_scratch(
+                &dev,
+                &gg64_bp,
+                &gg64_sc,
+                &gu64_bp,
+                &gu64_sc,
+                &gd64_bp,
+                &gd64_sc,
+                &g_hx_rot,
+                &g_htidx,
+                &g_htw,
+                &g_hact,
+                &g_hact_rot,
+                Some(&g_hsh),
+                Some(&g_hslot),
+                &g_hout,
+                h_batch,
+                m_h,
+                m_dff,
+                m_k,
+                1.702,
+                7.0,
+            );
+            let hgot_all = dev.read_f32(&g_hout).unwrap();
+            for t in 0..h_batch {
+                let xr = &hx[t * m_h..(t + 1) * m_h];
+                let mut acc = vec![0.05f32; m_h];
+                for s in 0..m_k {
+                    let e = htids[t * m_k + s] as usize;
+                    let w = htw[t * m_k + s];
+                    let gv = uma_core::cpu_matvec_f32(&g64_deq[e], xr, m_dff, m_h, 1);
+                    let uv = uma_core::cpu_matvec_f32(&u64_deq[e], xr, m_dff, m_h, 1);
+                    let mut act = vec![0.0f32; m_dff];
+                    for i in 0..m_dff {
+                        let gc = gv[i].min(7.0);
+                        let uc = uv[i].clamp(-7.0, 7.0);
+                        act[i] = (uc + 1.0) * (gc / (1.0 + (-gc * 1.702).exp()));
+                    }
+                    let dv = uma_core::cpu_matvec_f32(&d64_deq[e], &act, m_h, m_dff, 1);
+                    for r in 0..m_h {
+                        acc[r] += w * dv[r];
+                    }
+                }
+                let got = &hgot_all[t * m_h..(t + 1) * m_h];
+                let mad = max_abs_diff(got, &acc);
+                assert!(
+                    mad < 2e-2,
+                    "moe_forward_u3_tmac_64 hybrid mismatch at t={t}: mad={mad}"
+                );
+            }
+        }
+        let loc: Vec<f32> = (0..128).map(|i| (i as f32 - 40.0) * 0.13).collect();
+        let peer: Vec<f32> = (0..128).map(|i| (i as f32 - 20.0) * -0.09).collect();
+        let g_loc = dev.create_f32(&loc);
+        let g_peer = dev.create_f32(&peer);
+        let g_pack = dev.empty_u32(64);
+        let g_sum = dev.empty_f32(128);
+        uma_quant_kernels::pack_f32_to_bf16_u32(&dev, &g_peer, &g_pack, 128);
+        uma_quant_kernels::add_f32_with_bf16_u32(&dev, &g_loc, &g_pack, &g_sum, 128);
+        let got_sum = dev.read_f32(&g_sum).unwrap();
+        let cpu_sum: Vec<f32> = loc
+            .iter()
+            .zip(peer.iter())
+            .map(|(&l, &p)| l + half::bf16::from_f32(p).to_f32())
+            .collect();
+        assert!(
+            max_abs_diff(&got_sum, &cpu_sum) < 1e-5,
+            "pack_f32_to_bf16_u32 + add_f32_with_bf16_u32 mismatch"
+        );
+
+        // Verify Step 5I-1 fused add_residual_comm_bf16_u32 and fused_add_comm_bf16_rms_norm_fwht
+        {
+            let f_res: Vec<f32> = (0..128).map(|i| (i as f32 * 0.07).sin() * 0.8).collect();
+            let f_wt: Vec<f32> = (0..64).map(|i| 0.8 + 0.005 * (i as f32)).collect();
+            let g_fres = dev.create_f32(&f_res);
+            let g_fwt = dev.create_f32(&f_wt);
+            let g_fnorm = dev.empty_f32(128);
+            let g_ffwht = dev.empty_f32(128);
+            norm::fused_add_comm_bf16_rms_norm_fwht(
+                &dev,
+                &g_fres,
+                &g_loc,
+                &g_pack,
+                &g_fwt,
+                &g_fnorm,
+                &g_ffwht,
+                2,
+                64,
+                1e-5,
+            );
+            let got_fres = dev.read_f32(&g_fres).unwrap();
+            let got_fnorm = dev.read_f32(&g_fnorm).unwrap();
+            let got_ffwht = dev.read_f32(&g_ffwht).unwrap();
+            let mut cpu_fres: Vec<f32> = f_res
+                .iter()
+                .zip(cpu_sum.iter())
+                .map(|(&r, &s)| r + s)
+                .collect();
+            assert!(
+                max_abs_diff(&got_fres, &cpu_fres) < 1e-5,
+                "fused_add_comm_bf16 residual mismatch"
+            );
+            let mut cpu_fnorm = vec![0.0f32; 128];
+            for r in 0..2usize {
+                let row = &cpu_fres[r * 64..(r + 1) * 64];
+                let ss: f32 = row.iter().map(|&v| v * v).sum();
+                let inv = 1.0 / (ss / 64.0 + 1e-5).sqrt();
+                for c in 0..64usize {
+                    cpu_fnorm[r * 64 + c] = row[c] * inv * f_wt[c];
+                }
+            }
+            assert!(
+                max_abs_diff(&got_fnorm, &cpu_fnorm) < 1e-4,
+                "fused_add_comm_bf16_rms_norm mismatch"
+            );
+            let mut cpu_ffwht = cpu_fnorm.clone();
+            uma_core::fwht_blocks32(&mut cpu_ffwht).unwrap();
+            assert!(
+                max_abs_diff(&got_ffwht, &cpu_ffwht) < 1e-4,
+                "fused_add_comm_bf16_rms_norm_fwht mismatch"
+            );
+
+            uma_quant_kernels::add_residual_comm_bf16_u32(&dev, &g_fres, &g_loc, &g_pack, 128);
+            let got_fres2 = dev.read_f32(&g_fres).unwrap();
+            for (r, &s) in cpu_fres.iter_mut().zip(cpu_sum.iter()) {
+                *r += s;
+            }
+            assert!(
+                max_abs_diff(&got_fres2, &cpu_fres) < 1e-5,
+                "add_residual_comm_bf16_u32 mismatch"
+            );
+        }
+
+        // Smoke + finiteness check on moe_forward_u2_tmac
+        let gg2_bp = dev.create_u32(&g2_bp);
+        let gg2_sc = dev.create_u32(&g2_sc);
+        let gu2_bp = dev.create_u32(&u2_bp);
+        let gu2_sc = dev.create_u32(&u2_sc);
+        let gd2_bp = dev.create_u32(&d2_bp);
+        let gd2_sc = dev.create_u32(&d2_sc);
+        moe::moe_forward_u2_tmac(
+            &dev,
+            &gg2_bp,
+            &gg2_sc,
+            &gu2_bp,
+            &gu2_sc,
+            &gd2_bp,
+            &gd2_sc,
+            &g_mx_rot,
+            &g_tidx,
+            &g_tw,
+            &g_act,
+            &g_act_rot,
+            Some(&g_sh),
+            &g_mout,
+            m_batch,
+            m_h,
+            m_dff,
+            m_k,
+            1.702,
+            7.0,
+        );
+        let gpu_u2_out = dev.read_f32(&g_mout).unwrap();
+        assert!(gpu_u2_out.iter().all(|v| v.is_finite()));
+
+        // Verify Step 5D.1 FlashAttention-2 WMMA prefill (batch=70, start_pos=17, hd=128)
+        {
+            let fa_batch = 70usize;
+            let fa_start = 17usize;
+            let fa_nh = 4usize;
+            let fa_nkv = 2usize;
+            let fa_hd = 128usize;
+            let fa_bs = 16usize;
+            let fa_kv_len = fa_start + fa_batch;
+            let fa_nblocks = fa_kv_len.div_ceil(fa_bs);
+            let fa_stride = 17usize;
+
+            let q_plain: Vec<f32> = (0..fa_batch * fa_nh * fa_hd)
+                .map(|i| ((i as f32) * 0.051).sin() * 0.4)
+                .collect();
+            let mut q_rot = q_plain.clone();
+            uma_core::fwht_blocks32(&mut q_rot).unwrap();
+
+            let mut k_raw = Vec::with_capacity(fa_nblocks * fa_bs * fa_nkv * fa_stride);
+            let mut v_raw = Vec::with_capacity(fa_nblocks * fa_bs * fa_nkv * fa_stride);
+            let mut k_rec = vec![0.0f32; fa_kv_len * fa_nkv * fa_hd];
+            let mut v_rec = vec![0.0f32; fa_kv_len * fa_nkv * fa_hd];
+            for pos in 0..(fa_nblocks * fa_bs) {
+                for kh in 0..fa_nkv {
+                    let kf: Vec<f32> = (0..fa_hd)
+                        .map(|d| (((pos * 11 + kh * 7 + d) as f32) * 0.043).sin() * 0.6)
+                        .collect();
+                    let vf: Vec<f32> = (0..fa_hd)
+                        .map(|d| (((pos * 19 + kh * 5 + d) as f32) * 0.037).cos() * 0.5)
+                        .collect();
+                    let kq = uma_core::quantize_kv_q4_h_row(&kf).unwrap();
+                    let vq = uma_core::quantize_kv_q4_h_row(&vf).unwrap();
+                    k_raw.extend_from_slice(&kq);
+                    v_raw.extend_from_slice(&vq);
+                    if pos < fa_kv_len {
+                        let base = (pos * fa_nkv + kh) * fa_hd;
+                        uma_core::dequantize_kv_q4_h_row(&kq, &mut k_rec[base..base + fa_hd])
+                            .unwrap();
+                        uma_core::dequantize_kv_q4_h_row(&vq, &mut v_rec[base..base + fa_hd])
+                            .unwrap();
+                    }
+                }
+            }
+            let bt: Vec<u32> = (0..fa_nblocks as u32).collect();
+            let g_qr = dev.create_f32(&q_rot);
+            let g_bt = dev.create_u32(&bt);
+            let g_kc = dev.create_u32(&k_raw);
+            let g_vc = dev.create_u32(&v_raw);
+            let g_or = dev.empty_f32(fa_batch * fa_nh * fa_hd);
+            let g_o = dev.empty_f32(fa_batch * fa_nh * fa_hd);
+            let fa_scale = 1.0f32 / (fa_hd as f32).sqrt();
+            uma_quant_kernels::flash_attention_kv_q4h(
+                &dev,
+                &g_qr,
+                &g_bt,
+                &g_kc,
+                &g_vc,
+                &g_or,
+                fa_batch,
+                fa_start,
+                fa_nh,
+                fa_nkv,
+                fa_hd,
+                fa_bs,
+                fa_stride,
+                fa_scale,
+            );
+            uma_quant_kernels::fwht_rows_block32(&dev, &g_or, &g_o, fa_batch * fa_nh * fa_hd);
+            let got_fa = dev.read_f32(&g_o).unwrap();
+
+            let mut cpu_fa = vec![0.0f32; fa_batch * fa_nh * fa_hd];
+            for b in 0..fa_batch {
+                let q_pos = fa_start + b;
+                let klen = q_pos + 1;
+                for h in 0..fa_nh {
+                    let kh = h / (fa_nh / fa_nkv);
+                    let qb = (b * fa_nh + h) * fa_hd;
+                    let mut scores = vec![0.0f32; klen];
+                    let mut mx = f32::NEG_INFINITY;
+                    for t in 0..klen {
+                        let kb = (t * fa_nkv + kh) * fa_hd;
+                        let mut dot = 0.0f32;
+                        for d in 0..fa_hd {
+                            dot += q_plain[qb + d] * k_rec[kb + d];
+                        }
+                        let sc = dot * fa_scale;
+                        scores[t] = sc;
+                        mx = mx.max(sc);
+                    }
+                    let mut sum_e = 0.0f32;
+                    for t in 0..klen {
+                        let e = (scores[t] - mx).exp();
+                        scores[t] = e;
+                        sum_e += e;
+                    }
+                    for t in 0..klen {
+                        let p = scores[t] / sum_e;
+                        let vb = (t * fa_nkv + kh) * fa_hd;
+                        for d in 0..fa_hd {
+                            cpu_fa[qb + d] += p * v_rec[vb + d];
+                        }
+                    }
+                }
+            }
+            let fa_mad = max_abs_diff(&got_fa, &cpu_fa);
+            assert!(
+                fa_mad < 5e-2,
+                "flash_attention_kv_q4h prefill WMMA mismatch: max_abs_diff={fa_mad}"
+            );
+        }
+
+        // Verify Step 5D.3 moe_forward_u3_tmac_64_with_scratch (tile32_k128, h=128, d_ff=128, batch=70)
+        // exercising both cnt <= 16 and cnt = 25 expert tiles.
+        {
+            let m3_batch = 70usize;
+            let m3_exp = 6usize;
+            let m3_k = 2usize;
+            let m3_h = 128usize;
+            let m3_dff = 128usize;
+
+            let mut mg = Vec::new();
+            let mut mgs = Vec::new();
+            let mut mu = Vec::new();
+            let mut mus = Vec::new();
+            let mut md = Vec::new();
+            let mut mds = Vec::new();
+            let mut g_deq = Vec::new();
+            let mut u_deq = Vec::new();
+            let mut d_deq = Vec::new();
+            for e in 0..m3_exp {
+                let wg = mk_w(m3_dff, m3_h, 300 + e);
+                let wu = mk_w(m3_dff, m3_h, 400 + e);
+                let wd = mk_w(m3_h, m3_dff, 500 + e);
+                let rg = uma_core::quantize_u3_tmac_64(&wg, m3_dff, m3_h).unwrap();
+                let ru = uma_core::quantize_u3_tmac_64(&wu, m3_dff, m3_h).unwrap();
+                let rd = uma_core::quantize_u3_tmac_64(&wd, m3_h, m3_dff).unwrap();
+                mg.extend_from_slice(&rg.bitplanes);
+                mgs.extend_from_slice(&rg.scales);
+                mu.extend_from_slice(&ru.bitplanes);
+                mus.extend_from_slice(&ru.scales);
+                md.extend_from_slice(&rd.bitplanes);
+                mds.extend_from_slice(&rd.scales);
+                let mut dg = vec![0.0f32; m3_dff * m3_h];
+                let mut du = vec![0.0f32; m3_dff * m3_h];
+                for r in 0..m3_dff {
+                    uma_core::dequantize_u3_tmac_64_row(&rg, r, &mut dg[r * m3_h..(r + 1) * m3_h])
+                        .unwrap();
+                    uma_core::dequantize_u3_tmac_64_row(&ru, r, &mut du[r * m3_h..(r + 1) * m3_h])
+                        .unwrap();
+                }
+                let mut dd = vec![0.0f32; m3_h * m3_dff];
+                for r in 0..m3_h {
+                    uma_core::dequantize_u3_tmac_64_row(&rd, r, &mut dd[r * m3_dff..(r + 1) * m3_dff])
+                        .unwrap();
+                }
+                g_deq.push(dg);
+                u_deq.push(du);
+                d_deq.push(dd);
+            }
+
+            let mut tids = Vec::with_capacity(m3_batch * m3_k);
+            let mut tws = Vec::with_capacity(m3_batch * m3_k);
+            for t in 0..m3_batch {
+                // First 25 tokens use expert 0 (cnt=25 > 16), remainder rotate through experts 1..5 (cnt <= 16)
+                let e0 = if t < 25 { 0u32 } else { (1 + (t % 5)) as u32 };
+                let e1 = (1 + ((t + 2) % 5)) as u32;
+                tids.push(e0);
+                tids.push(e1);
+                tws.push(0.65);
+                tws.push(0.35);
+            }
+            let mx: Vec<f32> = (0..m3_batch * m3_h)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+                .collect();
+            let g_mx = dev.create_f32(&mx);
+            let g_mx_rot = dev.empty_f32(m3_batch * m3_h);
+            uma_quant_kernels::fwht_rows_block32(&dev, &g_mx, &g_mx_rot, m3_batch * m3_h);
+            let g_tidx = dev.create_u32(&tids);
+            let g_tw = dev.create_f32(&tws);
+            let g_act = dev.empty_f32(m3_batch * m3_k * m3_dff);
+            let g_act_rot = dev.empty_f32(m3_batch * m3_k * m3_dff);
+            let g_slot = dev.empty_f32(m3_batch * m3_k * m3_h);
+            let g_out = dev.empty_f32(m3_batch * m3_h);
+
+            let gg = dev.create_u32(&mg);
+            let ggs = dev.create_u32(&mgs);
+            let gu = dev.create_u32(&mu);
+            let gus = dev.create_u32(&mus);
+            let gd = dev.create_u32(&md);
+            let gds = dev.create_u32(&mds);
+            moe::moe_forward_u3_tmac_64_with_scratch(
+                &dev,
+                &gg,
+                &ggs,
+                &gu,
+                &gus,
+                &gd,
+                &gds,
+                &g_mx_rot,
+                &g_tidx,
+                &g_tw,
+                &g_act,
+                &g_act_rot,
+                None,
+                Some(&g_slot),
+                &g_out,
+                m3_batch,
+                m3_h,
+                m3_dff,
+                m3_k,
+                1.702,
+                7.0,
+            );
+            let got_m3 = dev.read_f32(&g_out).unwrap();
+            for t in 0..m3_batch {
+                let xr = &mx[t * m3_h..(t + 1) * m3_h];
+                let mut acc = vec![0.0f32; m3_h];
+                for s in 0..m3_k {
+                    let e = tids[t * m3_k + s] as usize;
+                    let w = tws[t * m3_k + s];
+                    let gv = uma_core::cpu_matvec_f32(&g_deq[e], xr, m3_dff, m3_h, 1);
+                    let uv = uma_core::cpu_matvec_f32(&u_deq[e], xr, m3_dff, m3_h, 1);
+                    let mut act = vec![0.0f32; m3_dff];
+                    for i in 0..m3_dff {
+                        let gc = gv[i].min(7.0);
+                        let uc = uv[i].clamp(-7.0, 7.0);
+                        act[i] = (uc + 1.0) * (gc / (1.0 + (-gc * 1.702).exp()));
+                    }
+                    let dv = uma_core::cpu_matvec_f32(&d_deq[e], &act, m3_h, m3_dff, 1);
+                    for r in 0..m3_h {
+                        acc[r] += w * dv[r];
+                    }
+                }
+                let got = &got_m3[t * m3_h..(t + 1) * m3_h];
+                let mad = max_abs_diff(got, &acc);
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&g, &a) in got.iter().zip(acc.iter()) {
+                    dot += (g as f64) * (a as f64);
+                    na += (g as f64) * (g as f64);
+                    nb += (a as f64) * (a as f64);
+                }
+                let cos = if na > 0.0 && nb > 0.0 {
+                    dot / (na.sqrt() * nb.sqrt())
+                } else {
+                    1.0
+                };
+                assert!(
+                    mad < 1e-1 && cos > 0.9999,
+                    "moe_forward_u3_tmac_64 tile32_k128 mismatch at t={t}: mad={mad}, cos={cos}"
+                );
+            }
+
+            // Also verify w256 tile32_k128 path (batch = 310 > 300, h=128, d_ff=128)
+            let m4_batch = 310usize;
+            let mut tids4 = Vec::with_capacity(m4_batch * m3_k);
+            let mut tws4 = Vec::with_capacity(m4_batch * m3_k);
+            for t in 0..m4_batch {
+                let e0 = if t < 25 { 0u32 } else { (1 + (t % 5)) as u32 };
+                let e1 = (1 + ((t + 2) % 5)) as u32;
+                tids4.push(e0);
+                tids4.push(e1);
+                tws4.push(0.65);
+                tws4.push(0.35);
+            }
+            let mx4: Vec<f32> = (0..m4_batch * m3_h)
+                .map(|i| ((i as f32) * 0.019).sin() * 0.5)
+                .collect();
+            let g_mx4 = dev.create_f32(&mx4);
+            let g_mx4_rot = dev.empty_f32(m4_batch * m3_h);
+            uma_quant_kernels::fwht_rows_block32(&dev, &g_mx4, &g_mx4_rot, m4_batch * m3_h);
+            let g_tidx4 = dev.create_u32(&tids4);
+            let g_tw4 = dev.create_f32(&tws4);
+            let g_act4 = dev.empty_f32(m4_batch * m3_k * m3_dff);
+            let g_act4_rot = dev.empty_f32(m4_batch * m3_k * m3_dff);
+            let g_slot4 = dev.empty_f32(m4_batch * m3_k * m3_h);
+            let g_out4 = dev.empty_f32(m4_batch * m3_h);
+            moe::moe_forward_u3_tmac_64_with_scratch(
+                &dev,
+                &gg,
+                &ggs,
+                &gu,
+                &gus,
+                &gd,
+                &gds,
+                &g_mx4_rot,
+                &g_tidx4,
+                &g_tw4,
+                &g_act4,
+                &g_act4_rot,
+                None,
+                Some(&g_slot4),
+                &g_out4,
+                m4_batch,
+                m3_h,
+                m3_dff,
+                m3_k,
+                1.702,
+                7.0,
+            );
+            let got_m4 = dev.read_f32(&g_out4).unwrap();
+            for &t in &[0usize, 15, 16, 24, 294, 309] {
+                let xr = &mx4[t * m3_h..(t + 1) * m3_h];
+                let mut acc = vec![0.0f32; m3_h];
+                for s in 0..m3_k {
+                    let e = tids4[t * m3_k + s] as usize;
+                    let w = tws4[t * m3_k + s];
+                    let gv = uma_core::cpu_matvec_f32(&g_deq[e], xr, m3_dff, m3_h, 1);
+                    let uv = uma_core::cpu_matvec_f32(&u_deq[e], xr, m3_dff, m3_h, 1);
+                    let mut act = vec![0.0f32; m3_dff];
+                    for i in 0..m3_dff {
+                        let gc = gv[i].min(7.0);
+                        let uc = uv[i].clamp(-7.0, 7.0);
+                        act[i] = (uc + 1.0) * (gc / (1.0 + (-gc * 1.702).exp()));
+                    }
+                    let dv = uma_core::cpu_matvec_f32(&d_deq[e], &act, m3_h, m3_dff, 1);
+                    for r in 0..m3_h {
+                        acc[r] += w * dv[r];
+                    }
+                }
+                let got = &got_m4[t * m3_h..(t + 1) * m3_h];
+                let mad = max_abs_diff(got, &acc);
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&g, &a) in got.iter().zip(acc.iter()) {
+                    dot += (g as f64) * (a as f64);
+                    na += (g as f64) * (g as f64);
+                    nb += (a as f64) * (a as f64);
+                }
+                let cos = if na > 0.0 && nb > 0.0 {
+                    dot / (na.sqrt() * nb.sqrt())
+                } else {
+                    1.0
+                };
+                assert!(
+                    mad < 1e-1 && cos > 0.9999,
+                    "moe_forward_u3_tmac_64 tile32_k128 w256 mismatch at t={t}: mad={mad}, cos={cos}"
+                );
+            }
+        }
+    }
+}
