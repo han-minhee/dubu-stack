@@ -1,17 +1,23 @@
 # Architecture
 
-Dubu is a single pure-Rust Cargo workspace organized by runtime layer, paired with declarative catalog data and container deployment definitions. `usb4-rdma` is an external pinned dependency (`crates/dubu-dist`), and `llama.cpp` is used only as an optional external benchmark baseline (`benchmarks/llama-cpp/`).
+Dubu is one Rust workspace. The CLI, the HTTP server, and benchmarks use the
+same text engine. The appliance runs that server and routes authenticated
+requests to text or media services.
 
-## Crates
+- **Text engine.** `dubu-engine` runs generation with model code from
+  `dubu-models` and CubeCL kernels from `dubu-kernels`. GGUF, tokenization,
+  weight layouts, and the KV cache live in their own crates.
+- **Serving.** `dubu-server` owns model residency and the text API.
+  `dubu-appliance` stages the catalog, checks memory and thermal headroom,
+  launches the native server, and uses Pingap for TLS.
+- **Media.** `dubu-media` keeps the job ledger and sends workflows to
+  ComfyUI. It can share the appliance's admission checks or run on its own.
+- **Transport.** `dubu-dist` provides in-process, TCP, and Linux USB4
+  transports. [USB4 setup](usb4.md) covers the separate daemon and rank flow.
+- **Tools.** `dubu eval` runs benchmarks. `dubu ops` validates catalogs and
+  release inputs. [Benchmark baselines](../benchmarks/README.md) include
+  external `llama.cpp` comparisons.
 
-- **Core & Storage**: `dubu-core` (DType, `DeviceProfile`, `UmaMemoryBudget`, quantizers, `.dubu-shard` v2, `.dubu-cache` SoA repacking, imatrix), `dubu-gguf` (zero-copy GGUF v2/v3 reader/writer), `dubu-tokenizer`, `dubu-kv` (heterogeneous paged & row-padded UMA KV cache).
-- **Compute & Distributed**: `dubu-kernels` (CubeCL 0.11.4 `#[cube]` kernels for HIP/Vulkan/Metal/WGPU), `dubu-dist` (`inproc`, `tcp`, and optional Linux `usb4-rdma`).
-- **Models & Serving**: `dubu-models`, `dubu-engine`, `dubu-server` (OpenAI + `/models/{load,unload}` HTTP backend).
-- **Appliance & Media**: `dubu-media` (ComfyUI-only image/video workflow builders, crash-safe atomic job ledger, FFmpeg VCN VA-API transcoding, SHA-256 model lock verification), `dubu-appliance` (Axum + Pingap TLS control plane hosting LLM residency, UMA/thermal admission, and in-process or proxied `dubu-media` routes, plus `dubu-deploy`).
-- **Benchmarking & Ops**: `dubu-bench` (`dubu eval`: 4-tier perf/SLO, KLD/PPL quant fidelity, RULER + over-refusal behavioral suites, Pareto gates, `--endpoint-kind llama-cpp`), `dubu-ops` (`dubu ops`: catalog verification, release checks, Heretic study preparation), `dubu-cli` (`dubu` unified binary).
-
-## Declarative Data & Deployment
-
-- `catalog/`: Model recipes (`recipes/`), node tier profiles (`profiles/`), ComfyUI model locks and workflows (`media/`), and Heretic config (`heretic/config.toml`).
-- `deploy/`: Pinned external revisions (`pins.env`), Dockerfiles (`docker/appliance.Dockerfile`, `docker/media-comfy.Dockerfile`), Compose overlays (`compose/`), and `host-setup.sh`.
-- `benchmarks/`: Upstream `llama.cpp` comparison patches (`llama-cpp/`), low-level `gfx1151` HIP instruments (`hardware/`), and behavioral corpora (`corpora/`).
+Model, tuning, and media definitions live in [catalog](../catalog/).
+[Deploy](../deploy/) holds the container and Compose files. For the
+shared-memory design, read [Inference on shared memory](engine/architecture.md).
