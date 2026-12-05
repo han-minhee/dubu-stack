@@ -2,6 +2,10 @@
 
 Dubu splits a model at a layer boundary. Rank 0 serves the API and runs the first layers. Rank 1 runs the remaining layers. Each rank keeps its own weights and KV cache in its host's memory. Activations cross the cable via the local `usb4-rdma` daemons. A separate private TCP connection exchanges rank information and carries control traffic.
 
+In the transport project's two-host Strix Halo test, the median half-round-trip
+time for a 64-byte message was 6.7 µs over dual USB4 and 34.9 µs over 10 GbE TCP.
+Use paired model runs to measure the effect on inference. [Transport benchmark](https://github.com/han-minhee/usb4-rdma/blob/main/benchmarks/README.md#host-rdma-and-10-gbe-tcp)
+
 ## Before you start
 
 Use two supported Linux hosts with a direct USB4 cable. Follow the [usb4-rdma quickstart](https://github.com/han-minhee/usb4-rdma/blob/main/docs/QUICKSTART.md) to start one daemon per host using the revision in [the deployment pins](../deploy/pins.env). Run `usb4-rdma-ctl monitor --socket /path/to/node.sock --links` on both hosts. Confirm that the daemons report the intended live link.
