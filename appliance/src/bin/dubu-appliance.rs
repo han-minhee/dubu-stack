@@ -11,9 +11,6 @@ mod appliance {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail, ensure};
-    use tokio::net::TcpListener;
-    use tokio::process::{Child, Command};
-    use tokio::signal::unix::{SignalKind, signal};
     use dubu_appliance::admission::{
         AdmissionDecision, AdmissionLimits, RestartTracker, evaluate_admission,
     };
@@ -29,6 +26,9 @@ mod appliance {
     };
     use dubu_appliance::profile::write_preset;
     use dubu_appliance::staging::{Hub, VerifyMode, stage};
+    use tokio::net::TcpListener;
+    use tokio::process::{Child, Command};
+    use tokio::signal::unix::{SignalKind, signal};
 
     const RUN: &str = "/run/dubu";
     const CACHE: &str = "/var/cache/dubu/models";

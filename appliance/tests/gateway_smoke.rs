@@ -7,10 +7,6 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use reqwest::Client;
-use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use dubu_appliance::admission::{
     AdmissionLimits, CoordinationState, MemorySnapshot, evaluate_admission,
 };
@@ -20,6 +16,10 @@ use dubu_appliance::gateway::{
     GatewayOptions, MediaUpstream, pingap_config_with_timeout, router_with_options,
     router_with_profile_timeouts,
 };
+use reqwest::Client;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 const KEY: &str = "A0123456789_ABCDEF0123456789_bearer";
 const NATIVE: &str = "gemma-4-31b";
