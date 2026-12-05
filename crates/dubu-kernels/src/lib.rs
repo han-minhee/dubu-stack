@@ -5248,6 +5248,149 @@ mod tests {
             );
         }
 
+        // Verify moe_forward_uprog24 (both SwiGLU-OAI and standard SwiGLU) + add_sigmoid_gated_inplace
+        {
+            let mut gp_hi = Vec::new();
+            let mut gp_lo = Vec::new();
+            let mut gp_sc = Vec::new();
+            let mut up_hi_v = Vec::new();
+            let mut up_lo_v = Vec::new();
+            let mut up_sc_v = Vec::new();
+            let mut dp_hi = Vec::new();
+            let mut dp_lo = Vec::new();
+            let mut dp_sc = Vec::new();
+            let mut gp_deq = Vec::new();
+            let mut up_deq = Vec::new();
+            let mut dp_deq = Vec::new();
+            for e in 0..m_exp {
+                let wg = mk_w(m_dff, m_h, 131 + e);
+                let wu = mk_w(m_dff, m_h, 141 + e);
+                let wd = mk_w(m_h, m_dff, 151 + e);
+                let rg = dubu_core::quantize_uprog24(&wg, m_dff, m_h).unwrap();
+                let ru = dubu_core::quantize_uprog24(&wu, m_dff, m_h).unwrap();
+                let rd = dubu_core::quantize_uprog24(&wd, m_h, m_dff).unwrap();
+                gp_hi.extend_from_slice(&rg.plane_hi);
+                gp_lo.extend_from_slice(&rg.plane_lo);
+                gp_sc.extend_from_slice(&rg.scales);
+                up_hi_v.extend_from_slice(&ru.plane_hi);
+                up_lo_v.extend_from_slice(&ru.plane_lo);
+                up_sc_v.extend_from_slice(&ru.scales);
+                dp_hi.extend_from_slice(&rd.plane_hi);
+                dp_lo.extend_from_slice(&rd.plane_lo);
+                dp_sc.extend_from_slice(&rd.scales);
+                let mut dg = vec![0.0f32; m_dff * m_h];
+                let mut du = vec![0.0f32; m_dff * m_h];
+                let mut dd = vec![0.0f32; m_h * m_dff];
+                for r in 0..m_dff {
+                    dubu_core::dequantize_uprog24_row(
+                        &rg,
+                        r,
+                        &mut dg[r * m_h..(r + 1) * m_h],
+                        false,
+                    )
+                    .unwrap();
+                    dubu_core::dequantize_uprog24_row(
+                        &ru,
+                        r,
+                        &mut du[r * m_h..(r + 1) * m_h],
+                        false,
+                    )
+                    .unwrap();
+                }
+                for r in 0..m_h {
+                    dubu_core::dequantize_uprog24_row(
+                        &rd,
+                        r,
+                        &mut dd[r * m_dff..(r + 1) * m_dff],
+                        false,
+                    )
+                    .unwrap();
+                }
+                gp_deq.push(dg);
+                up_deq.push(du);
+                dp_deq.push(dd);
+            }
+            let gg_hi = dev.create_u32(&gp_hi);
+            let gg_lo = dev.create_u32(&gp_lo);
+            let gg_sc = dev.create_u32(&gp_sc);
+            let gu_hi = dev.create_u32(&up_hi_v);
+            let gu_lo = dev.create_u32(&up_lo_v);
+            let gu_sc = dev.create_u32(&up_sc_v);
+            let gd_hi = dev.create_u32(&dp_hi);
+            let gd_lo = dev.create_u32(&dp_lo);
+            let gd_sc = dev.create_u32(&dp_sc);
+
+            for &use_oai in &[true, false] {
+                let g_uout = dev.empty_f32(m_batch * m_h);
+                moe::moe_forward_uprog24(
+                    &dev,
+                    &gg_hi,
+                    &gg_lo,
+                    &gg_sc,
+                    &gu_hi,
+                    &gu_lo,
+                    &gu_sc,
+                    &gd_hi,
+                    &gd_lo,
+                    &gd_sc,
+                    &g_mx_rot,
+                    &g_tidx,
+                    &g_tw,
+                    &g_act,
+                    &g_act_rot,
+                    if use_oai { Some(&g_sh) } else { None },
+                    &g_uout,
+                    m_batch,
+                    m_h,
+                    m_dff,
+                    m_k,
+                    use_oai,
+                    1.702,
+                    7.0,
+                );
+                if !use_oai {
+                    let sh_logits = vec![0.4f32, -0.7f32];
+                    let g_sh_log = dev.create_f32(&sh_logits);
+                    moe::add_sigmoid_gated_inplace(&dev, &g_uout, &g_sh, &g_sh_log, m_batch, m_h);
+                }
+                let got = dev.read_f32(&g_uout).unwrap();
+                for t in 0..m_batch {
+                    let xr = &mx[t * m_h..(t + 1) * m_h];
+                    let sh_mul = if use_oai {
+                        1.0
+                    } else {
+                        let l = if t == 0 { 0.4f32 } else { -0.7f32 };
+                        1.0 / (1.0 + (-l).exp())
+                    };
+                    let mut acc = vec![0.1f32 * sh_mul; m_h];
+                    for s in 0..m_k {
+                        let e = cpu_idx[t * m_k + s] as usize;
+                        let w = cpu_w[t * m_k + s];
+                        let gv = dubu_core::cpu_matvec_f32(&gp_deq[e], xr, m_dff, m_h, 1);
+                        let uv = dubu_core::cpu_matvec_f32(&up_deq[e], xr, m_dff, m_h, 1);
+                        let mut act = vec![0.0f32; m_dff];
+                        for i in 0..m_dff {
+                            act[i] = if use_oai {
+                                let gc = gv[i].min(7.0);
+                                let uc = uv[i].clamp(-7.0, 7.0);
+                                (uc + 1.0) * (gc / (1.0 + (-gc * 1.702).exp()))
+                            } else {
+                                uv[i] * (gv[i] / (1.0 + (-gv[i]).exp()))
+                            };
+                        }
+                        let dv = dubu_core::cpu_matvec_f32(&dp_deq[e], &act, m_h, m_dff, 1);
+                        for r in 0..m_h {
+                            acc[r] += w * dv[r];
+                        }
+                    }
+                    assert!(
+                        max_abs_diff(&got[t * m_h..(t + 1) * m_h], &acc) < 2e-2,
+                        "moe_forward_uprog24 use_oai={use_oai} mismatch at t={t}"
+                    );
+                }
+            }
+        }
+
         // Verify BF16 vec4 GEMV (batch=1) + WMMA 64x64 (batch=50), F32 vec4 GEMV (batch=1), and GPU BF16 pack/add
         let bf_rows = 128usize;
         let bf_cols = 128usize;

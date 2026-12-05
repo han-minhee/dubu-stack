@@ -243,6 +243,20 @@ pub(crate) fn load_shard_matrix(
             let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
             WeightMatrix::Bf16Packed { buf, rows, cols }
         }
+        DType::Q8_0 => {
+            let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            let (qs_row_stride_u32, scales_per_row_u32) =
+                dubu_core::repack::q8_0_row_strides(cols, false);
+            WeightMatrix::Q8_0SoA {
+                qs,
+                scales,
+                rows,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            }
+        }
         DType::UQ4_BF => {
             let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
             let scales_mins = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales_mins")?);
@@ -341,6 +355,35 @@ pub(crate) fn load_shard_packed_moe(
     let cols = entry.shape[2];
     let padded_rows = entry.padded_rows;
     let proj = match entry.dtype {
+        DType::U_PROG24 => {
+            let plane_hi = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_hi")?);
+            let plane_lo = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_lo")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            crate::arch::PackedMoeProj::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::Q8_0 => {
+            let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            let (qs_row_stride_u32, scales_per_row_u32) =
+                dubu_core::repack::q8_0_row_strides(cols, false);
+            crate::arch::PackedMoeProj::Q8_0SoA {
+                qs,
+                scales,
+                n_experts,
+                rows_per_expert,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            }
+        }
         DType::U3_TMAC_64 => {
             let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
             let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
@@ -443,6 +486,24 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             ));
+            return Ok(Self {
+                token_embd,
+                layers: Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+            });
+        }
+
+        if cfg.arch == ModelArch::Qwen4 {
+            let variant =
+                ModelWeightsVariant::Qwen4(Box::new(crate::arch::qwen4::load_qwen4_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    &mut total_gpu_bytes,
+                )?));
             return Ok(Self {
                 token_embd,
                 layers: Vec::new(),

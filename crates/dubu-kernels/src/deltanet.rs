@@ -21,6 +21,7 @@ fn ssm_conv1d_kernel(
     conv_weight: &[f32],
     out: &mut [f32],
     batch: u32,
+    x_stride: u32,
     channels: u32,
     kernel_size: u32,
     dilation: u32,
@@ -28,6 +29,7 @@ fn ssm_conv1d_kernel(
 ) {
     let tid = UNIT_POS_X as usize;
     let c = (CUBE_POS_X as usize) * MAX_CHANNELS_PER_CUBE + tid;
+    let xs = x_stride as usize;
     let ch = channels as usize;
     let ksize = kernel_size as usize;
     let dil = dilation as usize;
@@ -49,7 +51,7 @@ fn ssm_conv1d_kernel(
                 let xv = if src_pos < hist {
                     sh_state[tid * MAX_CONV_HIST + src_pos]
                 } else {
-                    x[(src_pos - hist) * ch + c]
+                    x[(src_pos - hist) * xs + c]
                 };
                 acc += xv * conv_weight[c * ksize + k];
             }
@@ -64,7 +66,7 @@ fn ssm_conv1d_kernel(
             let val = if next_pos < hist {
                 sh_state[tid * MAX_CONV_HIST + next_pos]
             } else {
-                x[(next_pos - hist) * ch + c]
+                x[(next_pos - hist) * xs + c]
             };
             conv_state[s * ch + c] = val;
         }
@@ -382,10 +384,8 @@ fn gated_delta_rule_step_128_sub8_kernel(
     q_scale: f32,
 ) {
     let tile_id = CUBE_POS_X as usize;
-    let wave = PLANE_POS as usize;
-    let lane = UNIT_POS_PLANE as usize;
-    let col_in_wave = lane / 8usize;
-    let d_grp = lane % 8usize;
+    let tid = UNIT_POS_X as usize;
+    let d_grp = tid % 8usize;
 
     let dv = d_v as usize;
     let nkh = n_k_heads as usize;
@@ -393,7 +393,7 @@ fn gated_delta_rule_step_128_sub8_kernel(
     let n_tiles_v = dv / 32usize;
     let vh = tile_id / n_tiles_v;
     let kh = vh % nkh;
-    let col = (tile_id % n_tiles_v) * 32usize + wave * 8usize + col_in_wave;
+    let col = (tile_id % n_tiles_v) * 32usize + tid / 8usize;
     let batch_u = batch as usize;
 
     let p_state = (vh * dv + col) * 32usize + d_grp;
@@ -505,10 +505,16 @@ fn deltanet_conv1d_split_l2norm_kernel(
 
     let c0_local = lane;
     let c1_local = lane + pdim;
+    let c2_local = lane + 2usize * pdim;
+    let c3_local = lane + 3usize * pdim;
     let c0 = ch_base + c0_local;
     let c1 = ch_base + c1_local;
+    let c2 = ch_base + c2_local;
+    let c3 = ch_base + c3_local;
     let act0 = c0_local < head_dim;
     let act1 = c1_local < head_dim;
+    let act2 = c2_local < head_dim;
+    let act3 = c3_local < head_dim;
 
     let mut sh_hist = Shared::<[f32]>::new_slice(MAX_CHANNELS_PER_CUBE * MAX_CONV_HIST);
     if act0 {
@@ -521,10 +527,22 @@ fn deltanet_conv1d_split_l2norm_kernel(
             sh_hist[c1_local * MAX_CONV_HIST + s] = conv_state[s * ch + c1];
         }
     }
+    if act2 {
+        for s in 0..hist {
+            sh_hist[c2_local * MAX_CONV_HIST + s] = conv_state[s * ch + c2];
+        }
+    }
+    if act3 {
+        for s in 0..hist {
+            sh_hist[c3_local * MAX_CONV_HIST + s] = conv_state[s * ch + c3];
+        }
+    }
 
     for t in 0..batch_u {
         let mut acc0 = 0.0f32;
         let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
         if act0 {
             for k in 0..ksize {
                 let src_pos = t + k;
@@ -549,9 +567,37 @@ fn deltanet_conv1d_split_l2norm_kernel(
             }
             acc1 = acc1 / (1.0f32 + f32::exp(-acc1));
         }
+        if act2 {
+            for k in 0..ksize {
+                let src_pos = t + k;
+                let xv = if src_pos < hist {
+                    sh_hist[c2_local * MAX_CONV_HIST + src_pos]
+                } else {
+                    x[(src_pos - hist) * xs + c2]
+                };
+                acc2 += xv * conv_weight[c2 * ksize + k];
+            }
+            acc2 = acc2 / (1.0f32 + f32::exp(-acc2));
+        }
+        if act3 {
+            for k in 0..ksize {
+                let src_pos = t + k;
+                let xv = if src_pos < hist {
+                    sh_hist[c3_local * MAX_CONV_HIST + src_pos]
+                } else {
+                    x[(src_pos - hist) * xs + c3]
+                };
+                acc3 += xv * conv_weight[c3 * ksize + k];
+            }
+            acc3 = acc3 / (1.0f32 + f32::exp(-acc3));
+        }
 
         if is_q {
-            let ss = plane_sum(fma(acc0, acc0, acc1 * acc1));
+            let ss = plane_sum(fma(
+                acc0,
+                acc0,
+                fma(acc1, acc1, fma(acc2, acc2, acc3 * acc3)),
+            ));
             let inv = 1.0f32 / f32::sqrt(ss + eps);
             let out_base = (t * nkh + head_local) * dk;
             if act0 {
@@ -560,8 +606,18 @@ fn deltanet_conv1d_split_l2norm_kernel(
             if act1 {
                 q_out[out_base + c1_local] = acc1 * inv;
             }
+            if act2 {
+                q_out[out_base + c2_local] = acc2 * inv;
+            }
+            if act3 {
+                q_out[out_base + c3_local] = acc3 * inv;
+            }
         } else if is_k {
-            let ss = plane_sum(fma(acc0, acc0, acc1 * acc1));
+            let ss = plane_sum(fma(
+                acc0,
+                acc0,
+                fma(acc1, acc1, fma(acc2, acc2, acc3 * acc3)),
+            ));
             let inv = 1.0f32 / f32::sqrt(ss + eps);
             let out_base = (t * nkh + head_local) * dk;
             if act0 {
@@ -570,6 +626,12 @@ fn deltanet_conv1d_split_l2norm_kernel(
             if act1 {
                 k_out[out_base + c1_local] = acc1 * inv;
             }
+            if act2 {
+                k_out[out_base + c2_local] = acc2 * inv;
+            }
+            if act3 {
+                k_out[out_base + c3_local] = acc3 * inv;
+            }
         } else {
             let out_base = (t * nvh + head_local) * dv;
             if act0 {
@@ -577,6 +639,12 @@ fn deltanet_conv1d_split_l2norm_kernel(
             }
             if act1 {
                 v_out[out_base + c1_local] = acc1;
+            }
+            if act2 {
+                v_out[out_base + c2_local] = acc2;
+            }
+            if act3 {
+                v_out[out_base + c3_local] = acc3;
             }
         }
     }
@@ -601,6 +669,28 @@ fn deltanet_conv1d_split_l2norm_kernel(
                 x[(next_pos - hist) * xs + c1]
             };
             conv_state[s * ch + c1] = val;
+        }
+    }
+    if act2 {
+        for s in 0..hist {
+            let next_pos = s + batch_u;
+            let val = if next_pos < hist {
+                sh_hist[c2_local * MAX_CONV_HIST + next_pos]
+            } else {
+                x[(next_pos - hist) * xs + c2]
+            };
+            conv_state[s * ch + c2] = val;
+        }
+    }
+    if act3 {
+        for s in 0..hist {
+            let next_pos = s + batch_u;
+            let val = if next_pos < hist {
+                sh_hist[c3_local * MAX_CONV_HIST + next_pos]
+            } else {
+                x[(next_pos - hist) * xs + c3]
+            };
+            conv_state[s * ch + c3] = val;
         }
     }
 }
@@ -663,10 +753,16 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
 
     let c0_local = lane;
     let c1_local = lane + pdim;
+    let c2_local = lane + 2usize * pdim;
+    let c3_local = lane + 3usize * pdim;
     let c0 = ch_base + c0_local;
     let c1 = ch_base + c1_local;
+    let c2 = ch_base + c2_local;
+    let c3 = ch_base + c3_local;
     let act0 = c0_local < head_dim;
     let act1 = c1_local < head_dim;
+    let act2 = c2_local < head_dim;
+    let act3 = c3_local < head_dim;
 
     if ksize == 4usize {
         let mut w0_0 = 0.0f32;
@@ -727,9 +823,69 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
             };
         }
 
+        let mut w2_0 = 0.0f32;
+        let mut w2_1 = 0.0f32;
+        let mut w2_2 = 0.0f32;
+        let mut w2_3 = 0.0f32;
+        let mut h2_0 = 0.0f32;
+        let mut h2_1 = 0.0f32;
+        let mut h2_2 = 0.0f32;
+        if act2 {
+            w2_0 = conv_weight[c2 * 4usize];
+            w2_1 = conv_weight[c2 * 4usize + 1usize];
+            w2_2 = conv_weight[c2 * 4usize + 2usize];
+            w2_3 = conv_weight[c2 * 4usize + 3usize];
+            h2_0 = if t_start < 3usize {
+                conv_state[t_start * ch + c2]
+            } else {
+                x[(t_start - 3usize) * xs + c2]
+            };
+            h2_1 = if t_start + 1usize < 3usize {
+                conv_state[(t_start + 1usize) * ch + c2]
+            } else {
+                x[(t_start - 2usize) * xs + c2]
+            };
+            h2_2 = if t_start + 2usize < 3usize {
+                conv_state[(t_start + 2usize) * ch + c2]
+            } else {
+                x[(t_start - 1usize) * xs + c2]
+            };
+        }
+
+        let mut w3_0 = 0.0f32;
+        let mut w3_1 = 0.0f32;
+        let mut w3_2 = 0.0f32;
+        let mut w3_3 = 0.0f32;
+        let mut h3_0 = 0.0f32;
+        let mut h3_1 = 0.0f32;
+        let mut h3_2 = 0.0f32;
+        if act3 {
+            w3_0 = conv_weight[c3 * 4usize];
+            w3_1 = conv_weight[c3 * 4usize + 1usize];
+            w3_2 = conv_weight[c3 * 4usize + 2usize];
+            w3_3 = conv_weight[c3 * 4usize + 3usize];
+            h3_0 = if t_start < 3usize {
+                conv_state[t_start * ch + c3]
+            } else {
+                x[(t_start - 3usize) * xs + c3]
+            };
+            h3_1 = if t_start + 1usize < 3usize {
+                conv_state[(t_start + 1usize) * ch + c3]
+            } else {
+                x[(t_start - 2usize) * xs + c3]
+            };
+            h3_2 = if t_start + 2usize < 3usize {
+                conv_state[(t_start + 2usize) * ch + c3]
+            } else {
+                x[(t_start - 1usize) * xs + c3]
+            };
+        }
+
         for t in t_start..t_end {
             let mut acc0 = 0.0f32;
             let mut acc1 = 0.0f32;
+            let mut acc2 = 0.0f32;
+            let mut acc3 = 0.0f32;
             if act0 {
                 let x0_new = x[t * xs + c0];
                 let raw0 = fma(h0_0, w0_0, fma(h0_1, w0_1, fma(h0_2, w0_2, x0_new * w0_3)));
@@ -746,9 +902,29 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
                 h1_1 = h1_2;
                 h1_2 = x1_new;
             }
+            if act2 {
+                let x2_new = x[t * xs + c2];
+                let raw2 = fma(h2_0, w2_0, fma(h2_1, w2_1, fma(h2_2, w2_2, x2_new * w2_3)));
+                acc2 = raw2 / (1.0f32 + f32::exp(-raw2));
+                h2_0 = h2_1;
+                h2_1 = h2_2;
+                h2_2 = x2_new;
+            }
+            if act3 {
+                let x3_new = x[t * xs + c3];
+                let raw3 = fma(h3_0, w3_0, fma(h3_1, w3_1, fma(h3_2, w3_2, x3_new * w3_3)));
+                acc3 = raw3 / (1.0f32 + f32::exp(-raw3));
+                h3_0 = h3_1;
+                h3_1 = h3_2;
+                h3_2 = x3_new;
+            }
 
             if is_q {
-                let ss = plane_sum(fma(acc0, acc0, acc1 * acc1));
+                let ss = plane_sum(fma(
+                    acc0,
+                    acc0,
+                    fma(acc1, acc1, fma(acc2, acc2, acc3 * acc3)),
+                ));
                 let inv = 1.0f32 / f32::sqrt(ss + eps);
                 let out_base = (t * nkh + head_local) * dk;
                 if act0 {
@@ -757,8 +933,18 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
                 if act1 {
                     q_out[out_base + c1_local] = acc1 * inv;
                 }
+                if act2 {
+                    q_out[out_base + c2_local] = acc2 * inv;
+                }
+                if act3 {
+                    q_out[out_base + c3_local] = acc3 * inv;
+                }
             } else if is_k {
-                let ss = plane_sum(fma(acc0, acc0, acc1 * acc1));
+                let ss = plane_sum(fma(
+                    acc0,
+                    acc0,
+                    fma(acc1, acc1, fma(acc2, acc2, acc3 * acc3)),
+                ));
                 let inv = 1.0f32 / f32::sqrt(ss + eps);
                 let out_base = (t * nkh + head_local) * dk;
                 if act0 {
@@ -766,6 +952,12 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
                 }
                 if act1 {
                     k_out[out_base + c1_local] = acc1 * inv;
+                }
+                if act2 {
+                    k_out[out_base + c2_local] = acc2 * inv;
+                }
+                if act3 {
+                    k_out[out_base + c3_local] = acc3 * inv;
                 }
             } else {
                 let out_base = (t * nvh + head_local) * dv;
@@ -775,12 +967,20 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
                 if act1 {
                     v_out[out_base + c1_local] = acc1;
                 }
+                if act2 {
+                    v_out[out_base + c2_local] = acc2;
+                }
+                if act3 {
+                    v_out[out_base + c3_local] = acc3;
+                }
             }
         }
     } else {
         for t in t_start..t_end {
             let mut acc0 = 0.0f32;
             let mut acc1 = 0.0f32;
+            let mut acc2 = 0.0f32;
+            let mut acc3 = 0.0f32;
             if act0 {
                 for k in 0..ksize {
                     let src_pos = t + k;
@@ -805,9 +1005,37 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
                 }
                 acc1 = acc1 / (1.0f32 + f32::exp(-acc1));
             }
+            if act2 {
+                for k in 0..ksize {
+                    let src_pos = t + k;
+                    let xv = if src_pos < hist {
+                        conv_state[src_pos * ch + c2]
+                    } else {
+                        x[(src_pos - hist) * xs + c2]
+                    };
+                    acc2 += xv * conv_weight[c2 * ksize + k];
+                }
+                acc2 = acc2 / (1.0f32 + f32::exp(-acc2));
+            }
+            if act3 {
+                for k in 0..ksize {
+                    let src_pos = t + k;
+                    let xv = if src_pos < hist {
+                        conv_state[src_pos * ch + c3]
+                    } else {
+                        x[(src_pos - hist) * xs + c3]
+                    };
+                    acc3 += xv * conv_weight[c3 * ksize + k];
+                }
+                acc3 = acc3 / (1.0f32 + f32::exp(-acc3));
+            }
 
             if is_q {
-                let ss = plane_sum(fma(acc0, acc0, acc1 * acc1));
+                let ss = plane_sum(fma(
+                    acc0,
+                    acc0,
+                    fma(acc1, acc1, fma(acc2, acc2, acc3 * acc3)),
+                ));
                 let inv = 1.0f32 / f32::sqrt(ss + eps);
                 let out_base = (t * nkh + head_local) * dk;
                 if act0 {
@@ -816,8 +1044,18 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
                 if act1 {
                     q_out[out_base + c1_local] = acc1 * inv;
                 }
+                if act2 {
+                    q_out[out_base + c2_local] = acc2 * inv;
+                }
+                if act3 {
+                    q_out[out_base + c3_local] = acc3 * inv;
+                }
             } else if is_k {
-                let ss = plane_sum(fma(acc0, acc0, acc1 * acc1));
+                let ss = plane_sum(fma(
+                    acc0,
+                    acc0,
+                    fma(acc1, acc1, fma(acc2, acc2, acc3 * acc3)),
+                ));
                 let inv = 1.0f32 / f32::sqrt(ss + eps);
                 let out_base = (t * nkh + head_local) * dk;
                 if act0 {
@@ -826,6 +1064,12 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
                 if act1 {
                     k_out[out_base + c1_local] = acc1 * inv;
                 }
+                if act2 {
+                    k_out[out_base + c2_local] = acc2 * inv;
+                }
+                if act3 {
+                    k_out[out_base + c3_local] = acc3 * inv;
+                }
             } else {
                 let out_base = (t * nvh + head_local) * dv;
                 if act0 {
@@ -833,6 +1077,12 @@ fn deltanet_conv1d_split_l2norm_parallel_kernel(
                 }
                 if act1 {
                     v_out[out_base + c1_local] = acc1;
+                }
+                if act2 {
+                    v_out[out_base + c2_local] = acc2;
+                }
+                if act3 {
+                    v_out[out_base + c3_local] = acc3;
                 }
             }
         }
@@ -916,13 +1166,14 @@ fn deltanet_ba_exp_gates_kernel(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn ssm_conv1d(
+pub fn ssm_conv1d_strided(
     dev: &UmaDevice,
     x: &GpuBuffer,
     conv_state: &GpuBuffer,
     conv_weight: &GpuBuffer,
     out: &GpuBuffer,
     batch: usize,
+    x_stride: usize,
     channels: usize,
     kernel_size: usize,
     dilation: usize,
@@ -944,6 +1195,7 @@ pub fn ssm_conv1d(
             conv_weight.as_arg(),
             out.as_arg(),
             batch as u32,
+            x_stride as u32,
             channels as u32,
             kernel_size as u32,
             dilation as u32,
@@ -951,6 +1203,34 @@ pub fn ssm_conv1d(
         );
     }
     dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ssm_conv1d(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    conv_state: &GpuBuffer,
+    conv_weight: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    channels: usize,
+    kernel_size: usize,
+    dilation: usize,
+    apply_silu: bool,
+) {
+    ssm_conv1d_strided(
+        dev,
+        x,
+        conv_state,
+        conv_weight,
+        out,
+        batch,
+        channels,
+        channels,
+        kernel_size,
+        dilation,
+        apply_silu,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1092,8 +1372,10 @@ pub fn deltanet_conv1d_split_l2norm(
     let pdim = dev.profile.plane_dim as usize;
     let conv_ch = 2 * n_k_heads * d_k + n_v_heads * d_v;
     assert!(
-        d_k <= 2 * pdim
-            && d_v <= 2 * pdim
+        d_k <= 4 * pdim
+            && d_v <= 4 * pdim
+            && d_k <= MAX_CHANNELS_PER_CUBE
+            && d_v <= MAX_CHANNELS_PER_CUBE
             && kernel_size >= 1
             && (kernel_size - 1) <= MAX_CONV_HIST,
         "deltanet_conv1d_split_l2norm shape unsupported: dk={d_k}, dv={d_v}, k={kernel_size}, plane_dim={pdim}"
@@ -1222,9 +1504,14 @@ pub fn gated_delta_rule_prefill_4col(
     d_v: usize,
     q_scale: f32,
 ) {
+    let can_sub8 = d_v.is_multiple_of(32)
+        && q.len.is_multiple_of(4)
+        && k.len.is_multiple_of(4)
+        && ssm_state.len.is_multiple_of(4)
+        && dev.profile.plane_dim >= 8;
     assert!(
-        d_k == 128 && d_v.is_multiple_of(16) && dev.profile.plane_dim == 64,
-        "gated_delta_rule_prefill_4col requires dk=128, dv%16==0, plane_dim=64"
+        d_k == 128 && (can_sub8 || (d_v.is_multiple_of(16) && dev.profile.plane_dim == 64)),
+        "gated_delta_rule_prefill_4col requires dk=128 and sub8 or plane_dim=64"
     );
     let total_gates = batch * n_v_heads;
     let gate_cubes = (total_gates as u32).div_ceil(256);
@@ -1244,11 +1531,7 @@ pub fn gated_delta_rule_prefill_4col(
     }
     dev.record_launch();
 
-    if d_v.is_multiple_of(32)
-        && q.len.is_multiple_of(4)
-        && k.len.is_multiple_of(4)
-        && ssm_state.len.is_multiple_of(4)
-    {
+    if can_sub8 {
         let tiles_v = d_v / 32;
         let total_wgs = (n_v_heads * tiles_v) as u32;
         unsafe {

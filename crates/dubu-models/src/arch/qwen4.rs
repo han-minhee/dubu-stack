@@ -1,10 +1,10 @@
 use std::time::Instant;
 
-use dubu_core::TargetFamily;
+use dubu_core::{DubuShardFile, TargetFamily};
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
     GpuBuffer, UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, moe,
-    norm, rope, sampling,
+    norm, rope, sampling, uma_quant_kernels,
 };
 
 fn gpu_zero_f32(dev: &UmaDevice, len: usize) -> GpuBuffer {
@@ -23,7 +23,10 @@ use crate::arch::{
 use crate::config::{ModelConfig, ModelError, Result};
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-use crate::weights::{LoadOptions, read_f32_vector};
+use crate::weights::{
+    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
+    load_shard_packed_moe, load_shard_vec, read_f32_vector,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct Qwen4DecodeProfile {
@@ -321,6 +324,24 @@ fn load_opt_vec_any(
     Ok(None)
 }
 
+fn expand_hc_norm(
+    dev: &UmaDevice,
+    mut v: Vec<f32>,
+    h: usize,
+    hc: usize,
+    bytes: &mut u64,
+) -> GpuBuffer {
+    if v.len() == h && hc > 1 {
+        let mut rep = Vec::with_capacity(hc * h);
+        for _ in 0..hc {
+            rep.extend_from_slice(&v);
+        }
+        v = rep;
+    }
+    *bytes += (v.len() * 4) as u64;
+    dev.create_f32(&v)
+}
+
 /// Load a per-stream HC/PLE norm `[hc * h]` (expanding `[h]` to `[hc * h]` for synthetic GGUFs).
 fn load_hc_norm_any(
     dev: &UmaDevice,
@@ -332,16 +353,8 @@ fn load_hc_norm_any(
 ) -> Result<GpuBuffer> {
     for &name in names {
         if gguf.tensors.contains_key(name) {
-            let mut v = read_f32_vector(gguf, name)?;
-            if v.len() == h && hc > 1 {
-                let mut rep = Vec::with_capacity(hc * h);
-                for _ in 0..hc {
-                    rep.extend_from_slice(&v);
-                }
-                v = rep;
-            }
-            *bytes += (v.len() * 4) as u64;
-            return Ok(dev.create_f32(&v));
+            let v = read_f32_vector(gguf, name)?;
+            return Ok(expand_hc_norm(dev, v, h, hc, bytes));
         }
     }
     Err(ModelError::Unsupported(format!(
@@ -875,6 +888,624 @@ pub fn load_qwen4_weights(
         hc_head_down,
         hc_head_up,
         mtp,
+    })
+}
+
+fn read_shard_f32_vec(shard: &DubuShardFile, name: &str) -> Result<Vec<f32>> {
+    let entry = shard.tensor(name)?;
+    let raw = shard.plane_bytes(entry, "data")?;
+    match entry.dtype {
+        dubu_core::DType::F32 => Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()),
+        dubu_core::DType::BF16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_le_bytes(*c).to_f32())
+            .collect()),
+        dubu_core::DType::F16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::f16::from_le_bytes(*c).to_f32())
+            .collect()),
+        other => Err(ModelError::Unsupported(format!(
+            "unsupported 1D dubu-shard dtype {other:?} for {name}"
+        ))),
+    }
+}
+
+fn load_shard_matrix_advise(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    name: &str,
+    bytes: &mut u64,
+) -> Result<WeightMatrix> {
+    let wm = load_shard_matrix(dev, shard, name, bytes)?;
+    shard.advise_dontneed_tensor(name);
+    Ok(wm)
+}
+
+fn load_shard_opt_matrix_advise(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    name: &str,
+    bytes: &mut u64,
+) -> Result<Option<WeightMatrix>> {
+    let opt = load_shard_opt_matrix(dev, shard, name, bytes)?;
+    if opt.is_some() {
+        shard.advise_dontneed_tensor(name);
+    }
+    Ok(opt)
+}
+
+fn load_shard_matrix_any(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<WeightMatrix> {
+    for &name in names {
+        if shard.has_tensor(name) {
+            return load_shard_matrix_advise(dev, shard, name, bytes);
+        }
+    }
+    Err(ModelError::Unsupported(format!(
+        "missing required dubu-shard matrix: {}",
+        names.join(" | ")
+    )))
+}
+
+fn load_shard_opt_matrix_any(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<Option<WeightMatrix>> {
+    for &name in names {
+        if shard.has_tensor(name) {
+            return load_shard_opt_matrix_advise(dev, shard, name, bytes);
+        }
+    }
+    Ok(None)
+}
+
+fn load_shard_vec_any(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<GpuBuffer> {
+    for &name in names {
+        if shard.has_tensor(name) {
+            return load_shard_vec(dev, shard, name, bytes);
+        }
+    }
+    Err(ModelError::Unsupported(format!(
+        "missing required dubu-shard vector: {}",
+        names.join(" | ")
+    )))
+}
+
+fn load_shard_opt_vec_any(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<Option<GpuBuffer>> {
+    for &name in names {
+        if shard.has_tensor(name) {
+            return load_shard_opt_vec(dev, shard, name, bytes);
+        }
+    }
+    Ok(None)
+}
+
+fn load_shard_hc_norm_any(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    names: &[&str],
+    h: usize,
+    hc: usize,
+    bytes: &mut u64,
+) -> Result<GpuBuffer> {
+    for &name in names {
+        if shard.has_tensor(name) {
+            let v = read_shard_f32_vec(shard, name)?;
+            return Ok(expand_hc_norm(dev, v, h, hc, bytes));
+        }
+    }
+    Err(ModelError::Unsupported(format!(
+        "missing required dubu-shard HC norm: {}",
+        names.join(" | ")
+    )))
+}
+
+fn load_shard_1d_or_matrix_opt(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    name: &str,
+    h: usize,
+    bytes: &mut u64,
+) -> Result<Option<WeightMatrix>> {
+    if !shard.has_tensor(name) {
+        return Ok(None);
+    }
+    let entry = shard.tensor(name)?;
+    if entry.shape.len() == 1 {
+        let v = read_shard_f32_vec(shard, name)?;
+        let cols = v.len().max(h);
+        *bytes += (v.len() * 4) as u64;
+        let words: Vec<u32> = v.iter().map(|f| f.to_bits()).collect();
+        Ok(Some(WeightMatrix::F32 {
+            buf: dev.create_u32(&words),
+            rows: 1,
+            cols,
+        }))
+    } else {
+        load_shard_opt_matrix_advise(dev, shard, name, bytes)
+    }
+}
+
+fn load_shard_hc_mix(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    prefix: &str,
+    alt_prefix: Option<&str>,
+    cfg: &ModelConfig,
+    bytes: &mut u64,
+) -> Result<Qwen4HcMixWeights> {
+    let h = cfg.hidden_size;
+    let hc = cfg.frontier.qwen4.hc_mult.max(1);
+
+    let norm_a = format!("{prefix}_norm.weight");
+    let norm_b = alt_prefix.map(|p| format!("{p}_norm.weight"));
+    let norm = if let Some(nb) = norm_b.as_deref() {
+        load_shard_hc_norm_any(dev, shard, &[&norm_a, nb], h, hc, bytes)?
+    } else {
+        load_shard_hc_norm_any(dev, shard, &[&norm_a], h, hc, bytes)?
+    };
+
+    let up_a = format!("{prefix}_up.weight");
+    let up_b = alt_prefix.map(|p| format!("{p}_up.weight"));
+    let up = if let Some(ub) = up_b.as_deref() {
+        load_shard_matrix_any(dev, shard, &[&up_a, ub], bytes)?
+    } else {
+        load_shard_matrix_advise(dev, shard, &up_a, bytes)?
+    };
+
+    let di_a = format!("{prefix}_down_inject.weight");
+    let down_inject = match load_shard_opt_matrix_advise(dev, shard, &di_a, bytes)? {
+        Some(m) => Some(m),
+        None => match alt_prefix.map(|p| format!("{p}_down_inject.weight")) {
+            Some(di_b) => load_shard_opt_matrix_advise(dev, shard, &di_b, bytes)?,
+            None => None,
+        },
+    };
+    let (down, inject, hc_lr) = if let Some(ref di) = down_inject {
+        (None, None, di.rows().saturating_sub(hc).max(1))
+    } else {
+        let d_a = format!("{prefix}_down.weight");
+        let d_b = alt_prefix.map(|p| format!("{p}_down.weight"));
+        let down = if let Some(db) = d_b.as_deref() {
+            load_shard_matrix_any(dev, shard, &[&d_a, db], bytes)?
+        } else {
+            load_shard_matrix_advise(dev, shard, &d_a, bytes)?
+        };
+        let inj_a = format!("{prefix}_inject.weight");
+        let inject = match load_shard_opt_matrix_advise(dev, shard, &inj_a, bytes)? {
+            Some(m) => Some(m),
+            None => match alt_prefix.map(|p| format!("{p}_inject.weight")) {
+                Some(inj_b) => load_shard_opt_matrix_advise(dev, shard, &inj_b, bytes)?,
+                None => None,
+            },
+        };
+        let lr = down.rows();
+        (Some(down), inject, lr)
+    };
+
+    let full_channel_gate = up.rows() == hc * h;
+    Ok(Qwen4HcMixWeights {
+        norm,
+        down,
+        up,
+        inject,
+        down_inject,
+        hc_lr,
+        full_channel_gate,
+    })
+}
+
+fn load_shard_qsa_layer(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    l: usize,
+    bytes: &mut u64,
+) -> Result<Qwen4AttnWeights> {
+    Ok(Qwen4AttnWeights::Qsa {
+        wq: load_shard_matrix_advise(dev, shard, &format!("blk.{l}.attn_q.weight"), bytes)?,
+        wk: load_shard_matrix_advise(dev, shard, &format!("blk.{l}.attn_k.weight"), bytes)?,
+        wv: load_shard_matrix_advise(dev, shard, &format!("blk.{l}.attn_v.weight"), bytes)?,
+        wo: load_shard_matrix_advise(dev, shard, &format!("blk.{l}.attn_output.weight"), bytes)?,
+        q_norm: load_shard_vec_any(dev, shard, &[&format!("blk.{l}.attn_q_norm.weight")], bytes)?,
+        k_norm: load_shard_vec_any(dev, shard, &[&format!("blk.{l}.attn_k_norm.weight")], bytes)?,
+        index_q_proj: load_shard_opt_matrix_any(
+            dev,
+            shard,
+            &[
+                &format!("blk.{l}.indexer.q_proj.weight"),
+                &format!("blk.{l}.attn_indexer_q.weight"),
+                &format!("blk.{l}.index_q_proj.weight"),
+            ],
+            bytes,
+        )?,
+        index_k_proj: load_shard_opt_matrix_any(
+            dev,
+            shard,
+            &[
+                &format!("blk.{l}.indexer.k_proj.weight"),
+                &format!("blk.{l}.attn_indexer_k.weight"),
+                &format!("blk.{l}.index_k_proj.weight"),
+            ],
+            bytes,
+        )?,
+        index_q_norm: load_shard_opt_vec_any(
+            dev,
+            shard,
+            &[
+                &format!("blk.{l}.indexer.q_norm.weight"),
+                &format!("blk.{l}.attn_indexer_q_norm.weight"),
+                &format!("blk.{l}.index_q_norm.weight"),
+            ],
+            bytes,
+        )?,
+        index_k_norm: load_shard_opt_vec_any(
+            dev,
+            shard,
+            &[
+                &format!("blk.{l}.indexer.k_norm.weight"),
+                &format!("blk.{l}.attn_indexer_k_norm.weight"),
+                &format!("blk.{l}.index_k_norm.weight"),
+            ],
+            bytes,
+        )?,
+    })
+}
+
+fn load_shard_qwen4_ffn(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    l: usize,
+    cfg: &ModelConfig,
+    bytes: &mut u64,
+) -> Result<Qwen4FfnWeights> {
+    let router =
+        load_shard_matrix_advise(dev, shard, &format!("blk.{l}.ffn_gate_inp.weight"), bytes)?;
+    let g_name = format!("blk.{l}.ffn_gate_exps.weight");
+    let u_name = format!("blk.{l}.ffn_up_exps.weight");
+    let d_name = format!("blk.{l}.ffn_down_exps.weight");
+    let gate_exps = load_shard_packed_moe(dev, shard, &g_name, bytes)?;
+    shard.advise_dontneed_tensor(&g_name);
+    let up_exps = load_shard_packed_moe(dev, shard, &u_name, bytes)?;
+    shard.advise_dontneed_tensor(&u_name);
+    let down_exps = load_shard_packed_moe(dev, shard, &d_name, bytes)?;
+    shard.advise_dontneed_tensor(&d_name);
+    let gate_sh =
+        load_shard_opt_matrix_advise(dev, shard, &format!("blk.{l}.ffn_gate_shexp.weight"), bytes)?;
+    let up_sh =
+        load_shard_opt_matrix_advise(dev, shard, &format!("blk.{l}.ffn_up_shexp.weight"), bytes)?;
+    let down_sh =
+        load_shard_opt_matrix_advise(dev, shard, &format!("blk.{l}.ffn_down_shexp.weight"), bytes)?;
+    let shared = match (gate_sh, up_sh, down_sh) {
+        (Some(gate), Some(up), Some(down)) => {
+            let gate_inp = load_shard_1d_or_matrix_opt(
+                dev,
+                shard,
+                &format!("blk.{l}.ffn_gate_inp_shexp.weight"),
+                cfg.hidden_size,
+                bytes,
+            )?;
+            Some(Qwen4SharedExpertWeights {
+                gate,
+                up,
+                down,
+                gate_inp,
+            })
+        }
+        _ => None,
+    };
+    Ok(Qwen4FfnWeights {
+        router,
+        gate_exps,
+        up_exps,
+        down_exps,
+        shared,
+    })
+}
+
+pub fn load_qwen4_weights_shard(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    cfg: &ModelConfig,
+    bytes: &mut u64,
+) -> Result<Qwen4Weights> {
+    dev.with_persistent_allocations(|| -> Result<Qwen4Weights> {
+        let q4 = &cfg.frontier.qwen4;
+        let hc = q4.hc_mult.max(1);
+        let h = cfg.hidden_size;
+
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for l in 0..cfg.n_layers {
+            let attn_hc =
+                load_shard_hc_mix(dev, shard, &format!("blk.{l}.hc_attn"), None, cfg, bytes)?;
+            let attn = if q4.is_recurrent_layer(l) {
+                let qkv_gate = load_shard_opt_matrix_advise(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_qkv_gate.weight"),
+                    bytes,
+                )?;
+                let (wqkv, wqkv_gate) = if qkv_gate.is_some() {
+                    (None, None)
+                } else {
+                    (
+                        Some(load_shard_matrix_advise(
+                            dev,
+                            shard,
+                            &format!("blk.{l}.attn_qkv.weight"),
+                            bytes,
+                        )?),
+                        Some(load_shard_matrix_advise(
+                            dev,
+                            shard,
+                            &format!("blk.{l}.attn_gate.weight"),
+                            bytes,
+                        )?),
+                    )
+                };
+                let beta_alpha = load_shard_opt_matrix_advise(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.ssm_beta_alpha.weight"),
+                    bytes,
+                )?;
+                let (ssm_beta, ssm_alpha) = if beta_alpha.is_some() {
+                    (None, None)
+                } else {
+                    (
+                        Some(load_shard_matrix_advise(
+                            dev,
+                            shard,
+                            &format!("blk.{l}.ssm_beta.weight"),
+                            bytes,
+                        )?),
+                        Some(load_shard_matrix_advise(
+                            dev,
+                            shard,
+                            &format!("blk.{l}.ssm_alpha.weight"),
+                            bytes,
+                        )?),
+                    )
+                };
+                Qwen4AttnWeights::Linear {
+                    qkv_gate,
+                    wqkv,
+                    wqkv_gate,
+                    beta_alpha,
+                    ssm_beta,
+                    ssm_alpha,
+                    ssm_dt: load_shard_vec_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{l}.ssm_dt.bias")],
+                        bytes,
+                    )?,
+                    ssm_a: load_shard_vec_any(dev, shard, &[&format!("blk.{l}.ssm_a")], bytes)?,
+                    ssm_conv1d: load_shard_vec_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{l}.ssm_conv1d.weight")],
+                        bytes,
+                    )?,
+                    ssm_norm: load_shard_vec_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{l}.ssm_norm.weight")],
+                        bytes,
+                    )?,
+                    ssm_out: load_shard_matrix_advise(
+                        dev,
+                        shard,
+                        &format!("blk.{l}.ssm_out.weight"),
+                        bytes,
+                    )?,
+                }
+            } else {
+                load_shard_qsa_layer(dev, shard, l, bytes)?
+            };
+
+            let ffn_hc =
+                load_shard_hc_mix(dev, shard, &format!("blk.{l}.hc_ffn"), None, cfg, bytes)?;
+            let ffn = load_shard_qwen4_ffn(dev, shard, l, cfg, bytes)?;
+            let ple = if q4.ple_layers.contains(&l) {
+                Some(Qwen4PleLayerWeights {
+                    key: load_shard_matrix_advise(
+                        dev,
+                        shard,
+                        &format!("blk.{l}.ple_key.weight"),
+                        bytes,
+                    )?,
+                    value: load_shard_matrix_advise(
+                        dev,
+                        shard,
+                        &format!("blk.{l}.ple_value.weight"),
+                        bytes,
+                    )?,
+                    norm_key: load_shard_hc_norm_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{l}.ple_norm_key.weight")],
+                        h,
+                        hc,
+                        bytes,
+                    )?,
+                    norm_query: load_shard_hc_norm_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{l}.ple_norm_query.weight")],
+                        h,
+                        hc,
+                        bytes,
+                    )?,
+                    norm_conv: load_shard_hc_norm_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{l}.ple_norm_conv.weight")],
+                        h,
+                        hc,
+                        bytes,
+                    )?,
+                    conv1d: load_shard_vec_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{l}.ple_conv1d.weight")],
+                        bytes,
+                    )?,
+                })
+            } else {
+                None
+            };
+            layers.push(Qwen4LayerWeights {
+                attn_hc,
+                attn,
+                ffn_hc,
+                ffn,
+                ple,
+            });
+        }
+
+        let per_layer_tok_embd =
+            HostEmbeddingTable::load_shard_opt_any(shard, &["per_layer_token_embd.weight"])?;
+        let per_layer_tok_embd_scale = if shard.has_tensor("per_layer_token_embd.scale") {
+            read_shard_f32_vec(shard, "per_layer_token_embd.scale")?
+                .into_iter()
+                .next()
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+
+        let hc_head_norm = load_shard_hc_norm_any(
+            dev,
+            shard,
+            &["output_hc_norm.weight", "hc_head_norm.weight"],
+            h,
+            hc,
+            bytes,
+        )?;
+        let hc_head_down = load_shard_matrix_any(
+            dev,
+            shard,
+            &["output_hc_down.weight", "hc_head_down.weight"],
+            bytes,
+        )?;
+        let hc_head_up = load_shard_matrix_any(
+            dev,
+            shard,
+            &["output_hc_up.weight", "hc_head_up.weight"],
+            bytes,
+        )?;
+
+        let mtp = if q4.has_mtp {
+            let ml = cfg.n_layers;
+            let eh_proj_name = format!("blk.{ml}.nextn.eh_proj.weight");
+            if shard.has_tensor(&eh_proj_name) {
+                let hc_head_norm_mtp = load_shard_opt_vec_any(
+                    dev,
+                    shard,
+                    &[&format!("blk.{ml}.nextn.hc_head_norm.weight")],
+                    bytes,
+                )?
+                .map(|buf| {
+                    if buf.len == h && hc > 1 {
+                        let v = dev.read_f32(&buf).unwrap_or_default();
+                        let mut rep = Vec::with_capacity(hc * h);
+                        for _ in 0..hc {
+                            rep.extend_from_slice(&v);
+                        }
+                        dev.create_f32(&rep)
+                    } else {
+                        buf
+                    }
+                });
+                Some(Qwen4MtpWeights {
+                    enorm: load_shard_vec_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{ml}.nextn.enorm.weight")],
+                        bytes,
+                    )?,
+                    hnorm: load_shard_hc_norm_any(
+                        dev,
+                        shard,
+                        &[&format!("blk.{ml}.nextn.hnorm.weight")],
+                        h,
+                        hc,
+                        bytes,
+                    )?,
+                    eh_proj: load_shard_matrix_advise(dev, shard, &eh_proj_name, bytes)?,
+                    hc_head_norm: hc_head_norm_mtp,
+                    hc_head_down: load_shard_opt_matrix_advise(
+                        dev,
+                        shard,
+                        &format!("blk.{ml}.nextn.hc_head_down.weight"),
+                        bytes,
+                    )?,
+                    hc_head_up: load_shard_opt_matrix_advise(
+                        dev,
+                        shard,
+                        &format!("blk.{ml}.nextn.hc_head_up.weight"),
+                        bytes,
+                    )?,
+                    attn_hc: load_shard_hc_mix(
+                        dev,
+                        shard,
+                        &format!("blk.{ml}.nextn.hc_attn"),
+                        Some(&format!("blk.{ml}.hc_attn")),
+                        cfg,
+                        bytes,
+                    )?,
+                    attn: load_shard_qsa_layer(dev, shard, ml, bytes)?,
+                    ffn_hc: load_shard_hc_mix(
+                        dev,
+                        shard,
+                        &format!("blk.{ml}.nextn.hc_ffn"),
+                        Some(&format!("blk.{ml}.hc_ffn")),
+                        cfg,
+                        bytes,
+                    )?,
+                    ffn: load_shard_qwen4_ffn(dev, shard, ml, cfg, bytes)?,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(Qwen4Weights {
+            layers,
+            per_layer_tok_embd,
+            per_layer_tok_embd_scale,
+            hc_head_norm,
+            hc_head_down,
+            hc_head_up,
+            mtp,
+        })
     })
 }
 
@@ -1863,6 +2494,148 @@ fn gpu_run_qwen4_ffn_into_scratch(
             }
         }
         (
+            PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. },
+            PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. },
+            PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. },
+        ) if h.is_multiple_of(32) && d_ff.is_multiple_of(32) => {
+            let x_rot_tmp;
+            let x_rot = if scratch.partial_scratch.len >= batch * h {
+                &scratch.partial_scratch
+            } else {
+                x_rot_tmp = dev.empty_f32(batch * h);
+                &x_rot_tmp
+            };
+            uma_quant_kernels::fwht_rows_block32(dev, &scratch.q4_cur, x_rot, batch * h);
+            match (&ffn.gate_exps, &ffn.up_exps) {
+                (
+                    PackedMoeProj::UProg24 {
+                        plane_hi: g_hi,
+                        plane_lo: g_lo,
+                        scales: g_sc,
+                        ..
+                    },
+                    PackedMoeProj::UProg24 {
+                        plane_hi: u_hi,
+                        plane_lo: u_lo,
+                        scales: u_sc,
+                        ..
+                    },
+                ) => {
+                    moe::moe_stage1_uprog24(
+                        dev,
+                        g_hi,
+                        g_lo,
+                        g_sc,
+                        u_hi,
+                        u_lo,
+                        u_sc,
+                        x_rot,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_act,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                        false,
+                        1.0,
+                        0.0,
+                    );
+                }
+                (
+                    PackedMoeProj::U3Tmac64 {
+                        bitplanes: g_bp,
+                        scales: g_sc,
+                        ..
+                    },
+                    PackedMoeProj::U3Tmac64 {
+                        bitplanes: u_bp,
+                        scales: u_sc,
+                        ..
+                    },
+                ) => {
+                    moe::moe_stage1_u3_tmac_64(
+                        dev,
+                        g_bp,
+                        g_sc,
+                        u_bp,
+                        u_sc,
+                        x_rot,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_act,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                        false,
+                        1.0,
+                        0.0,
+                    );
+                }
+                _ => panic!("mismatched gate/up PackedMoeProj in Qwen4"),
+            }
+            uma_quant_kernels::fwht_rows_block32(
+                dev,
+                &scratch.q4_moe_act,
+                &scratch.q4_moe_act_rot,
+                batch * k_used * d_ff,
+            );
+            match &ffn.down_exps {
+                PackedMoeProj::UProg24 {
+                    plane_hi: d_hi,
+                    plane_lo: d_lo,
+                    scales: d_sc,
+                    ..
+                } => {
+                    moe::moe_stage2_uprog24(
+                        dev,
+                        d_hi,
+                        d_lo,
+                        d_sc,
+                        &scratch.q4_moe_act_rot,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        None,
+                        &scratch.q4_block_out,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                    );
+                }
+                PackedMoeProj::U3Tmac64 {
+                    bitplanes: d_bp,
+                    scales: d_sc,
+                    ..
+                } => {
+                    moe::moe_stage2_u3_tmac_64(
+                        dev,
+                        d_bp,
+                        d_sc,
+                        &scratch.q4_moe_act_rot,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        None,
+                        &scratch.q4_block_out,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                    );
+                }
+                _ => unreachable!(),
+            }
+            if let Some((sh_out, sh_gate)) = shared_opt {
+                moe::add_sigmoid_gated_inplace(
+                    dev,
+                    &scratch.q4_block_out,
+                    sh_out,
+                    sh_gate,
+                    batch,
+                    h,
+                );
+            }
+        }
+        (
             PackedMoeProj::F32 { buf: g_buf, .. },
             PackedMoeProj::F32 { buf: u_buf, .. },
             PackedMoeProj::F32 { buf: d_buf, .. },
@@ -2339,7 +3112,7 @@ fn gpu_forward_qwen4_core(
                     .entry(il)
                     .or_insert_with(|| gpu_zero_f32(dev, hist * conv_ch));
                 let pdim = dev.profile.plane_dim as usize;
-                if dk <= 2 * pdim && dv <= 2 * pdim {
+                if dk <= 4 * pdim && dv <= 4 * pdim && dk <= 128 && dv <= 128 {
                     deltanet::deltanet_conv1d_split_l2norm(
                         dev,
                         &scratch.q,
@@ -2358,13 +3131,14 @@ fn gpu_forward_qwen4_core(
                         eps,
                     );
                 } else {
-                    deltanet::ssm_conv1d(
+                    deltanet::ssm_conv1d_strided(
                         dev,
                         &scratch.q,
                         cstate,
                         ssm_conv1d,
                         &scratch.attn_out,
                         batch,
+                        x_stride,
                         conv_ch,
                         q4.ssm_d_conv,
                         1,
@@ -2403,11 +3177,12 @@ fn gpu_forward_qwen4_core(
                     .entry(il)
                     .or_insert_with(|| gpu_zero_f32(dev, nvh * dk * dv));
                 let q_scale = 1.0 / (dk as f32).sqrt();
-                if batch > 1
-                    && beta_alpha.is_some()
+                if beta_alpha.is_some()
                     && dk == 128
-                    && dv.is_multiple_of(16)
-                    && dev.profile.plane_dim == 64
+                    && ((batch > 1 && dv.is_multiple_of(16) && dev.profile.plane_dim == 64)
+                        || (dv.is_multiple_of(32)
+                            && dev.profile.plane_dim >= 8
+                            && (batch > 1 || dev.profile.plane_dim != 64)))
                 {
                     deltanet::gated_delta_rule_prefill_4col(
                         dev,

@@ -103,10 +103,14 @@ impl MiniMaxM3FfnWeights {
             } => {
                 matches!(
                     gate_exps,
-                    PackedMoeProj::U3Tmac64 { .. } | PackedMoeProj::U2Tmac { .. }
+                    PackedMoeProj::U3Tmac64 { .. }
+                        | PackedMoeProj::U2Tmac { .. }
+                        | PackedMoeProj::UProg24 { .. }
                 ) || matches!(
                     up_exps,
-                    PackedMoeProj::U3Tmac64 { .. } | PackedMoeProj::U2Tmac { .. }
+                    PackedMoeProj::U3Tmac64 { .. }
+                        | PackedMoeProj::U2Tmac { .. }
+                        | PackedMoeProj::UProg24 { .. }
                 ) || shared_gate.as_ref().is_some_and(|m| m.expects_fwht_input())
                     || shared_up.as_ref().is_some_and(|m| m.expects_fwht_input())
             }
@@ -1841,6 +1845,181 @@ fn gpu_forward_minimax_m3_core(
                             alpha,
                             limit,
                         );
+                    }
+                    (
+                        PackedMoeProj::UProg24 {
+                            plane_hi: g_hi,
+                            plane_lo: g_lo,
+                            scales: g_sc,
+                            ..
+                        },
+                        PackedMoeProj::UProg24 {
+                            plane_hi: u_hi,
+                            plane_lo: u_lo,
+                            scales: u_sc,
+                            ..
+                        },
+                        PackedMoeProj::UProg24 {
+                            plane_hi: d_hi,
+                            plane_lo: d_lo,
+                            scales: d_sc,
+                            ..
+                        },
+                    ) => {
+                        moe::moe_forward_uprog24(
+                            dev,
+                            g_hi,
+                            g_lo,
+                            g_sc,
+                            u_hi,
+                            u_lo,
+                            u_sc,
+                            d_hi,
+                            d_lo,
+                            d_sc,
+                            &scratch.mm_normed_fwht,
+                            &scratch.mm_moe_top_idx,
+                            &scratch.mm_moe_top_w,
+                            &scratch.mm_moe_act,
+                            &scratch.mm_moe_act_rot,
+                            shared_opt,
+                            ffn_dst,
+                            batch,
+                            h,
+                            d_ff_local,
+                            cfg.n_experts_used,
+                            true,
+                            alpha,
+                            limit,
+                        );
+                    }
+                    (
+                        PackedMoeProj::U3Tmac64 { .. } | PackedMoeProj::UProg24 { .. },
+                        PackedMoeProj::U3Tmac64 { .. } | PackedMoeProj::UProg24 { .. },
+                        PackedMoeProj::U3Tmac64 { .. } | PackedMoeProj::UProg24 { .. },
+                    ) => {
+                        match (gate_exps, up_exps) {
+                            (
+                                PackedMoeProj::UProg24 {
+                                    plane_hi: g_hi,
+                                    plane_lo: g_lo,
+                                    scales: g_sc,
+                                    ..
+                                },
+                                PackedMoeProj::UProg24 {
+                                    plane_hi: u_hi,
+                                    plane_lo: u_lo,
+                                    scales: u_sc,
+                                    ..
+                                },
+                            ) => {
+                                moe::moe_stage1_uprog24(
+                                    dev,
+                                    g_hi,
+                                    g_lo,
+                                    g_sc,
+                                    u_hi,
+                                    u_lo,
+                                    u_sc,
+                                    &scratch.mm_normed_fwht,
+                                    &scratch.mm_moe_top_idx,
+                                    &scratch.mm_moe_act,
+                                    batch,
+                                    h,
+                                    d_ff_local,
+                                    cfg.n_experts_used,
+                                    true,
+                                    alpha,
+                                    limit,
+                                );
+                            }
+                            (
+                                PackedMoeProj::U3Tmac64 {
+                                    bitplanes: g_bp,
+                                    scales: g_sc,
+                                    ..
+                                },
+                                PackedMoeProj::U3Tmac64 {
+                                    bitplanes: u_bp,
+                                    scales: u_sc,
+                                    ..
+                                },
+                            ) => {
+                                moe::moe_stage1_u3_tmac_64(
+                                    dev,
+                                    g_bp,
+                                    g_sc,
+                                    u_bp,
+                                    u_sc,
+                                    &scratch.mm_normed_fwht,
+                                    &scratch.mm_moe_top_idx,
+                                    &scratch.mm_moe_act,
+                                    batch,
+                                    h,
+                                    d_ff_local,
+                                    cfg.n_experts_used,
+                                    true,
+                                    alpha,
+                                    limit,
+                                );
+                            }
+                            _ => {
+                                return Err(ModelError::Unsupported(
+                                    "mismatched gate/up PackedMoeProj in MiniMaxM3".into(),
+                                ));
+                            }
+                        }
+                        dubu_kernels::uma_quant_kernels::fwht_rows_block32(
+                            dev,
+                            &scratch.mm_moe_act,
+                            &scratch.mm_moe_act_rot,
+                            batch * cfg.n_experts_used * d_ff_local,
+                        );
+                        match down_exps {
+                            PackedMoeProj::UProg24 {
+                                plane_hi: d_hi,
+                                plane_lo: d_lo,
+                                scales: d_sc,
+                                ..
+                            } => {
+                                moe::moe_stage2_uprog24(
+                                    dev,
+                                    d_hi,
+                                    d_lo,
+                                    d_sc,
+                                    &scratch.mm_moe_act_rot,
+                                    &scratch.mm_moe_top_idx,
+                                    &scratch.mm_moe_top_w,
+                                    shared_opt,
+                                    ffn_dst,
+                                    batch,
+                                    h,
+                                    d_ff_local,
+                                    cfg.n_experts_used,
+                                );
+                            }
+                            PackedMoeProj::U3Tmac64 {
+                                bitplanes: d_bp,
+                                scales: d_sc,
+                                ..
+                            } => {
+                                moe::moe_stage2_u3_tmac_64(
+                                    dev,
+                                    d_bp,
+                                    d_sc,
+                                    &scratch.mm_moe_act_rot,
+                                    &scratch.mm_moe_top_idx,
+                                    &scratch.mm_moe_top_w,
+                                    shared_opt,
+                                    ffn_dst,
+                                    batch,
+                                    h,
+                                    d_ff_local,
+                                    cfg.n_experts_used,
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
                     }
                     _ => {
                         return Err(ModelError::Unsupported(
