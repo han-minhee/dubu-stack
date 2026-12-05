@@ -1,0 +1,244 @@
+pub mod dtype;
+pub mod imatrix;
+pub mod memory;
+pub mod profile;
+pub mod quant;
+pub mod repack;
+pub mod shard;
+pub mod uma_quant;
+
+pub use dtype::{CoreError, DType, Result, align_up};
+pub use imatrix::{ImatrixEntry, ImatrixTable};
+pub use memory::UmaMemoryBudget;
+pub use profile::{DeviceProfile, TargetFamily};
+pub use quant::{
+    BlockQ4_0, BlockQ4K, BlockQ6K, BlockQ8_0, KVALUES_FP4, dequantize_q4_0_row,
+    dequantize_q4_k_row, dequantize_q6_k_row, dequantize_q8_0_row, dequantize_row,
+    e8m0_to_f32_half, f16_bits_to_f32, f32_to_f16_bits, get_scale_min_k4, quantize_q4_0_row,
+    quantize_q4_k_row, quantize_q8_0_row, ue4m3_to_f32,
+};
+pub use repack::{
+    RepackedQ4_0, RepackedQ4K, RepackedQ8_0, RepackedQ8_0Bytes, UmaCacheFile, UmaCacheHeader,
+    UmaCacheTensorData, UmaCacheTensorEntry, dequantize_repacked_q4_k_row, q8_0_repack_byte_sizes,
+    q8_0_row_strides, repack_q4_0, repack_q4_k, repack_q8_0, repack_q8_0_bytes,
+    repack_q8_0_multi_bytes, repack_q8_0_multi_into, write_uma_cache,
+};
+pub use shard::{
+    SHARD_FORMAT_VERSION, SHARD_MAGIC, UmaShardFile, UmaShardHeader, UmaShardPlane,
+    UmaShardTensorEntry, UmaShardWriter,
+};
+pub use uma_quant::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_detection_targets() {
+        let halo = DeviceProfile::detect(
+            "AMD Radeon 8060S Graphics (gfx1151)",
+            "hip",
+            64,
+            65536,
+            true,
+            true,
+        );
+        assert_eq!(halo.family, TargetFamily::AmdRdnaUma);
+        assert_eq!(halo.q4k_ksplit, 2);
+        assert_eq!(halo.kv_row_pad_bytes, 128);
+
+        let m4 = DeviceProfile::detect("Apple M4", "metal", 32, 32768, true, true);
+        assert_eq!(m4.family, TargetFamily::AppleSilicon);
+        assert_eq!(m4.plane_dim, 32);
+
+        let adreno = DeviceProfile::detect(
+            "Qualcomm(R) Adreno(TM) X2-90 GPU",
+            "vulkan",
+            64,
+            32768,
+            true,
+            true,
+        );
+        assert_eq!(adreno.family, TargetFamily::QualcommAdreno);
+        assert_eq!(adreno.plane_dim, 64);
+    }
+
+    #[test]
+    fn q4k_repack_matches_direct_dequant() {
+        let rows = 4;
+        let cols = 512;
+        let mut src = Vec::with_capacity(rows * cols);
+        for i in 0..(rows * cols) {
+            src.push(((i as f32) * 0.0137).sin() * 2.5 - 0.3);
+        }
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            raw.extend_from_slice(&quantize_q4_k_row(&src[r * cols..(r + 1) * cols]).unwrap());
+        }
+        let repacked = repack_q4_k(&raw, rows, cols).unwrap();
+
+        let mut direct_row = vec![0.0f32; cols];
+        let mut soa_row = vec![0.0f32; cols];
+        let row_bytes = DType::Q4_K.row_bytes(cols).unwrap();
+        for r in 0..rows {
+            dequantize_q4_k_row(&raw[r * row_bytes..(r + 1) * row_bytes], &mut direct_row).unwrap();
+            dequantize_repacked_q4_k_row(&repacked, r, &mut soa_row).unwrap();
+            for c in 0..cols {
+                let err = (direct_row[c] - soa_row[c]).abs();
+                assert!(
+                    err < 5e-3,
+                    "row {r} col {c}: direct={} soa={}",
+                    direct_row[c],
+                    soa_row[c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn q4_0_and_q8_0_roundtrip() {
+        let data: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.07).cos() * 1.8).collect();
+        let q8 = quantize_q8_0_row(&data).unwrap();
+        let mut out8 = vec![0.0f32; 128];
+        dequantize_q8_0_row(&q8, &mut out8).unwrap();
+        for (a, b) in data.iter().zip(out8.iter()) {
+            assert!((a - b).abs() < 0.03, "q8 mismatch {a} vs {b}");
+        }
+        let rep8 = repack_q8_0(&q8, 1, 128).unwrap();
+        assert_eq!(rep8.qs.len(), 32);
+        assert_eq!(rep8.scales.len(), 2);
+
+        let q4 = quantize_q4_0_row(&data).unwrap();
+        let mut out4 = vec![0.0f32; 128];
+        dequantize_q4_0_row(&q4, &mut out4).unwrap();
+        let rep4 = repack_q4_0(&q4, 1, 128).unwrap();
+        assert_eq!(rep4.qs.len(), 16);
+        assert_eq!(rep4.scales.len(), 2);
+    }
+
+    #[test]
+    fn uma_cache_roundtrip() {
+        let mut src = Vec::new();
+        for i in 0..512 {
+            src.push((i as f32 * 0.05).sin());
+        }
+        let raw = quantize_q4_k_row(&src).unwrap();
+        let rep = repack_q4_k(&raw, 2, 256).unwrap();
+
+        let dir = std::env::temp_dir();
+        let path = dir.join("uma_core_test_cache.uma-cache");
+        write_uma_cache(
+            &path,
+            0x1234_5678,
+            &[UmaCacheTensorData {
+                name: "blk.0.attn_q.weight".into(),
+                dtype: DType::Q4_K,
+                rows: 2,
+                cols: 256,
+                qs: &rep.qs,
+                scales: &rep.scales_mins,
+            }],
+        )
+        .unwrap();
+
+        let cache = UmaCacheFile::open(&path).unwrap();
+        assert_eq!(cache.header.source_fingerprint, 0x1234_5678);
+        assert_eq!(cache.header.tensors.len(), 1);
+        let (qs_bytes, sc_bytes) = cache.tensor_slices(&cache.header.tensors[0]).unwrap();
+        assert_eq!(qs_bytes, bytemuck::cast_slice::<u32, u8>(&rep.qs));
+        assert_eq!(sc_bytes, bytemuck::cast_slice::<u32, u8>(&rep.scales_mins));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nvfp4_mxfp4_q3k_q5k_dequantize_exact() {
+        // NVFP4: exp=7, man=0 -> 1.0 * 0.5 = 0.5 per KVALUES_FP4
+        let mut nv = [0u8; 36];
+        let ue4m3_one = 7u8 << 3; // raw=1.0, d=0.5
+        nv[..4].fill(ue4m3_one);
+        nv[4] = 0x12; // lo=2 (+2*0.5=1.0), hi=1 (+1*0.5=0.5)
+        nv[5] = 0x9A; // lo=0xA (-2*0.5=-1.0), hi=9 (-1*0.5=-0.5)
+        let mut out_nv = [0.0f32; 64];
+        dequantize_row(DType::NVFP4, &nv, &mut out_nv).unwrap();
+        assert!((out_nv[0] - 1.0).abs() < 1e-6);
+        assert!((out_nv[8] - 0.5).abs() < 1e-6);
+        assert!((out_nv[1] + 1.0).abs() < 1e-6);
+        assert!((out_nv[9] + 0.5).abs() < 1e-6);
+
+        // MXFP4: e=127 => E8M0=1.0 => d=0.5
+        let mut mx = [0u8; 17];
+        mx[0] = 127;
+        mx[1] = 0xB3; // lo=3 (+3*0.5=1.5), hi=0xB (-3*0.5=-1.5)
+        let mut out_mx = [0.0f32; 32];
+        dequantize_row(DType::MXFP4, &mx, &mut out_mx).unwrap();
+        assert!((out_mx[0] - 1.5).abs() < 1e-6);
+        assert!((out_mx[16] + 1.5).abs() < 1e-6);
+
+        // Q3_K: 1 block with d=1.0, scale=33 (+1), hmask=all 1s, q=1 => value=1.0
+        let mut q3 = [0u8; 110];
+        q3[..32].fill(0xFF);
+        q3[32..96].fill(0x55); // every 2-bit pair = 1
+        // Set all 16 6-bit scales to 33 (0x21): low 4 bits = 1, high 2 bits = 2
+        q3[96..104].fill(0x11);
+        q3[104..108].fill(0xAA);
+        q3[108..110].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        let mut out_q3 = [0.0f32; 256];
+        dequantize_row(DType::Q3_K, &q3, &mut out_q3).unwrap();
+        for &v in &out_q3 {
+            assert!((v - 1.0).abs() < 1e-5, "q3_k expected 1.0, got {v}");
+        }
+
+        // Q5_K: 1 block with d=1.0, dmin=0.0, all scales=1, qh=all 0xFF, qs=0x22 => 2 + 16 = 18.0
+        let mut q5 = [0u8; 176];
+        q5[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        q5[4..8].fill(1); // scales 0..3 = 1
+        q5[12..16].fill(1); // low 4 bits of scales 4..7 = 1, mins 4..7 high=0
+        q5[16..48].fill(0xFF); // qh bit always set (+16)
+        q5[48..176].fill(0x22); // lo=2, hi=2
+        let mut out_q5 = [0.0f32; 256];
+        dequantize_row(DType::Q5_K, &q5, &mut out_q5).unwrap();
+        for &v in &out_q5 {
+            assert!((v - 18.0).abs() < 1e-5, "q5_k expected 18.0, got {v}");
+        }
+    }
+
+    #[test]
+    fn uma_shard_v2_roundtrip() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("uma_core_test_shard_v2.uma-shard");
+        let meta = serde_json::json!({"max_position_embeddings": 1048576});
+        let mut writer =
+            UmaShardWriter::create(&path, "minimax-m3", 0, 2, "tp", "m31-maxctx", meta).unwrap();
+        let w: Vec<f32> = (0..256).map(|i| (i as f32 * 0.03).sin()).collect();
+        let rep = quantize_u3_tmac_64(&w, 4, 64).unwrap();
+        writer
+            .add_tensor(
+                "blk.3.ffn_gate_exps.weight",
+                DType::U3_TMAC_64,
+                vec![4, 64],
+                rep.padded_rows,
+                Some(0),
+                &[
+                    ("bitplanes", bytemuck::cast_slice(&rep.bitplanes)),
+                    ("scales", bytemuck::cast_slice(&rep.scales)),
+                ],
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        assert!(UmaShardFile::is_uma_shard(&path));
+        let reader = UmaShardFile::open(&path).unwrap();
+        assert_eq!(reader.header.arch, "minimax-m3");
+        assert_eq!(reader.header.rank, 0);
+        assert_eq!(reader.header.world_size, 2);
+        let entry = reader.tensor("blk.3.ffn_gate_exps.weight").unwrap();
+        assert_eq!(entry.dtype, DType::U3_TMAC_64);
+        assert_eq!(entry.shard_axis, Some(0));
+        assert_eq!(
+            reader.plane_u32_vec(entry, "bitplanes").unwrap(),
+            rep.bitplanes
+        );
+        assert_eq!(reader.plane_u32_vec(entry, "scales").unwrap(), rep.scales);
+        let _ = std::fs::remove_file(&path);
+    }
+}

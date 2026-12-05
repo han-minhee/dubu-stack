@@ -1,0 +1,25 @@
+[package]
+name = "uma-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+cubecl.workspace = true
+futures-core = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uma-core.workspace = true
+uma-engine.workspace = true
+uma-kernels.workspace = true
+uma-kv.workspace = true
+uma-models.workspace = true
+uma-tokenizer.workspace = true
+
+[dev-dependencies]
+bytemuck.workspace = true
+uma-gguf.workspace = true

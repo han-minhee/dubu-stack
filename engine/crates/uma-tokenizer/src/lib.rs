@@ -1,0 +1,831 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uma_gguf::GgufMetadata;
+
+#[derive(Debug, Error)]
+pub enum TokenizerError {
+    #[error("missing tokenizer metadata: {0}")]
+    MissingMetadata(String),
+    #[error("invalid tokenizer state: {0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, TokenizerError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenizerKind {
+    ByteLevelBpe,
+    SentencePiece,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// JSON-serializable snapshot of [`Tokenizer`] embedded inside `.uma-shard` headers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerializableTokenizer {
+    pub kind: TokenizerKind,
+    pub tokens: Vec<String>,
+    pub merges: Vec<String>,
+    pub scores: Vec<f32>,
+    pub special_tokens: Vec<(String, u32)>,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_id: u32,
+    pub eot_token_id: Option<u32>,
+    pub add_bos_token: bool,
+    pub chat_template: Option<String>,
+}
+
+/// Pure-Rust tokenizer initialized directly from GGUF metadata or HF `tokenizer.json`.
+#[derive(Debug, Clone)]
+pub struct Tokenizer {
+    pub kind: TokenizerKind,
+    pub tokens: Vec<String>,
+    pub token_to_id: HashMap<String, u32>,
+    pub merges: HashMap<(String, String), usize>,
+    pub scores: Vec<f32>,
+    pub special_tokens: Vec<(String, u32)>,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_id: u32,
+    pub eot_token_id: Option<u32>,
+    pub add_bos_token: bool,
+    pub chat_template: Option<String>,
+    byte_encoder: [char; 256],
+    byte_decoder: HashMap<char, u8>,
+}
+
+impl Tokenizer {
+    pub fn from_gguf(meta: &GgufMetadata) -> Result<Self> {
+        let tokens = meta
+            .get_str_array("tokenizer.ggml.tokens")
+            .ok_or_else(|| TokenizerError::MissingMetadata("tokenizer.ggml.tokens".into()))?;
+        let model_kind = meta.get_str("tokenizer.ggml.model").unwrap_or("gpt2");
+        let kind = match model_kind {
+            "llama" | "spm" | "gemma" | "gemma4" => TokenizerKind::SentencePiece,
+            _ => TokenizerKind::ByteLevelBpe,
+        };
+
+        let token_types = meta
+            .get_u32_array("tokenizer.ggml.token_type")
+            .unwrap_or_default();
+        let scores = meta
+            .get_f32_array("tokenizer.ggml.scores")
+            .unwrap_or_else(|| vec![0.0; tokens.len()]);
+
+        let mut token_to_id = HashMap::with_capacity(tokens.len());
+        let mut special_tokens = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            let id = idx as u32;
+            token_to_id.insert(tok.clone(), id);
+            let ttype = token_types.get(idx).copied().unwrap_or(1);
+            // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
+            if ttype == 3 || ttype == 4 || (tok.starts_with("<|") && tok.ends_with("|>")) {
+                special_tokens.push((tok.clone(), id));
+            }
+        }
+        // Longest special tokens first for greedy matching.
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+        let mut merges = HashMap::new();
+        if let Some(raw_merges) = meta.get_str_array("tokenizer.ggml.merges") {
+            for (rank, entry) in raw_merges.iter().enumerate() {
+                if let Some((a, b)) = entry.split_once(' ') {
+                    merges.insert((a.to_owned(), b.to_owned()), rank);
+                }
+            }
+        }
+
+        let bos_token_id = meta.get_u32("tokenizer.ggml.bos_token_id");
+        let eos_token_id = meta
+            .get_u32("tokenizer.ggml.eos_token_id")
+            .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<|eot_id|>").copied())
+            .or_else(|| token_to_id.get("</s>").copied())
+            .unwrap_or(0);
+        let eot_token_id = meta
+            .get_u32("tokenizer.ggml.eot_token_id")
+            .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<|eot_id|>").copied());
+        let add_bos_token = meta
+            .get_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(false);
+        let chat_template = meta
+            .get_str("tokenizer.chat_template")
+            .map(ToOwned::to_owned);
+
+        let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
+
+        Ok(Self {
+            kind,
+            tokens,
+            token_to_id,
+            merges,
+            scores,
+            special_tokens,
+            bos_token_id,
+            eos_token_id,
+            eot_token_id,
+            add_bos_token,
+            chat_template,
+            byte_encoder,
+            byte_decoder,
+        })
+    }
+
+    /// Export this tokenizer into a compact JSON-serializable snapshot.
+    pub fn to_serializable(&self) -> SerializableTokenizer {
+        let mut merge_entries: Vec<((&str, &str), usize)> = self
+            .merges
+            .iter()
+            .map(|((a, b), &rank)| ((a.as_str(), b.as_str()), rank))
+            .collect();
+        merge_entries.sort_by_key(|(_, rank)| *rank);
+        let merges = merge_entries
+            .into_iter()
+            .map(|((a, b), _)| format!("{a} {b}"))
+            .collect();
+        SerializableTokenizer {
+            kind: self.kind,
+            tokens: self.tokens.clone(),
+            merges,
+            scores: self.scores.clone(),
+            special_tokens: self.special_tokens.clone(),
+            bos_token_id: self.bos_token_id,
+            eos_token_id: self.eos_token_id,
+            eot_token_id: self.eot_token_id,
+            add_bos_token: self.add_bos_token,
+            chat_template: self.chat_template.clone(),
+        }
+    }
+
+    /// Reconstruct a `Tokenizer` from a serialized `.uma-shard` snapshot.
+    pub fn from_serializable(snap: SerializableTokenizer) -> Self {
+        let mut token_to_id = HashMap::with_capacity(snap.tokens.len());
+        for (idx, tok) in snap.tokens.iter().enumerate() {
+            if !tok.is_empty() {
+                token_to_id.insert(tok.clone(), idx as u32);
+            }
+        }
+        for (tok, id) in &snap.special_tokens {
+            token_to_id.insert(tok.clone(), *id);
+        }
+        let mut merges = HashMap::with_capacity(snap.merges.len());
+        for (rank, entry) in snap.merges.iter().enumerate() {
+            if let Some((a, b)) = entry.split_once(' ') {
+                merges.insert((a.to_owned(), b.to_owned()), rank);
+            }
+        }
+        let mut special_tokens = snap.special_tokens;
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
+        Self {
+            kind: snap.kind,
+            tokens: snap.tokens,
+            token_to_id,
+            merges,
+            scores: snap.scores,
+            special_tokens,
+            bos_token_id: snap.bos_token_id,
+            eos_token_id: snap.eos_token_id,
+            eot_token_id: snap.eot_token_id,
+            add_bos_token: snap.add_bos_token,
+            chat_template: snap.chat_template,
+            byte_encoder,
+            byte_decoder,
+        }
+    }
+
+    /// Initialize directly from a HuggingFace model directory containing `tokenizer.json`.
+    pub fn from_hf_dir(dir: &Path) -> Result<Self> {
+        let tok_path = dir.join("tokenizer.json");
+        let raw = std::fs::read(&tok_path).map_err(|e| {
+            TokenizerError::Invalid(format!("failed to read {}: {e}", tok_path.display()))
+        })?;
+        let root: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| TokenizerError::Invalid(format!("invalid tokenizer.json: {e}")))?;
+        let model = root.get("model").ok_or_else(|| {
+            TokenizerError::MissingMetadata("tokenizer.json missing model".into())
+        })?;
+        let kind = match model.get("type").and_then(|v| v.as_str()).unwrap_or("BPE") {
+            "Unigram" => TokenizerKind::SentencePiece,
+            _ => TokenizerKind::ByteLevelBpe,
+        };
+        let vocab_obj = model
+            .get("vocab")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                TokenizerError::MissingMetadata("tokenizer.json missing model.vocab".into())
+            })?;
+
+        let mut max_id = 0usize;
+        for v in vocab_obj.values() {
+            if let Some(id) = v.as_u64() {
+                max_id = max_id.max(id as usize);
+            }
+        }
+        if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
+            for item in added {
+                if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                    max_id = max_id.max(id as usize);
+                }
+            }
+        }
+        let mut tokens = vec![String::new(); max_id + 1];
+        for (tok, v) in vocab_obj {
+            if let Some(id) = v.as_u64() {
+                tokens[id as usize] = tok.clone();
+            }
+        }
+        let mut special_tokens = Vec::new();
+        if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
+            for item in added {
+                if let (Some(content), Some(id)) = (
+                    item.get("content").and_then(|v| v.as_str()),
+                    item.get("id").and_then(|v| v.as_u64()),
+                ) {
+                    tokens[id as usize] = content.to_owned();
+                    let is_spec = item
+                        .get("special")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if is_spec {
+                        special_tokens.push((content.to_owned(), id as u32));
+                    }
+                }
+            }
+        }
+        let mut token_to_id = HashMap::with_capacity(tokens.len());
+        for (idx, tok) in tokens.iter().enumerate() {
+            if !tok.is_empty() {
+                token_to_id.insert(tok.clone(), idx as u32);
+            }
+        }
+        let mut merges = HashMap::new();
+        if let Some(raw_merges) = model.get("merges").and_then(|v| v.as_array()) {
+            for (rank, entry) in raw_merges.iter().enumerate() {
+                if let Some(s) = entry.as_str() {
+                    if let Some((a, b)) = s.split_once(' ') {
+                        merges.insert((a.to_owned(), b.to_owned()), rank);
+                    }
+                } else if let Some(pair) = entry.as_array()
+                    && pair.len() == 2
+                    && let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str())
+                {
+                    merges.insert((a.to_owned(), b.to_owned()), rank);
+                }
+            }
+        }
+
+        let mut bos_token_id = None;
+        let mut eos_token_id = None;
+        let mut eot_token_id = None;
+        let mut add_bos_token = false;
+        let mut chat_template = None;
+
+        let tok_cfg_path = dir.join("tokenizer_config.json");
+        if let Ok(cfg_bytes) = std::fs::read(&tok_cfg_path)
+            && let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes)
+        {
+            let resolve_tok = |val: Option<&serde_json::Value>| -> Option<u32> {
+                let s = val.and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("content").and_then(|c| c.as_str()))
+                })?;
+                token_to_id.get(s).copied()
+            };
+            bos_token_id = resolve_tok(cfg.get("bos_token"));
+            eos_token_id = resolve_tok(cfg.get("eos_token"));
+            eot_token_id = resolve_tok(cfg.get("eot_token"));
+            add_bos_token = cfg
+                .get("add_bos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            chat_template = cfg
+                .get("chat_template")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+        }
+        if chat_template.is_none() {
+            let jinja_path = dir.join("chat_template.jinja");
+            if let Ok(s) = std::fs::read_to_string(&jinja_path) {
+                chat_template = Some(s);
+            }
+        }
+
+        let eos_token_id = eos_token_id
+            .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("[e~[").copied())
+            .or_else(|| token_to_id.get("</s>").copied())
+            .unwrap_or(0);
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        let scores = vec![0.0; tokens.len()];
+        let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
+
+        Ok(Self {
+            kind,
+            tokens,
+            token_to_id,
+            merges,
+            scores,
+            special_tokens,
+            bos_token_id,
+            eos_token_id,
+            eot_token_id,
+            add_bos_token,
+            chat_template,
+            byte_encoder,
+            byte_decoder,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn is_stop_token(&self, id: u32) -> bool {
+        id == self.eos_token_id || self.eot_token_id == Some(id)
+    }
+
+    /// Encode text into token IDs (handling special tokens and BPE/SentencePiece).
+    pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if add_bos && let Some(bos) = self.bos_token_id {
+            ids.push(bos);
+        }
+
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            if let Some((sym, id)) = self
+                .special_tokens
+                .iter()
+                .find(|(s, _)| !s.is_empty() && rest.starts_with(s.as_str()))
+            {
+                ids.push(*id);
+                cursor += sym.len();
+                continue;
+            }
+
+            // Find next special token occurrence to bound plain text span.
+            let mut next_special = text.len();
+            for (sym, _) in &self.special_tokens {
+                if !sym.is_empty()
+                    && let Some(pos) = rest.find(sym.as_str())
+                {
+                    next_special = next_special.min(cursor + pos);
+                }
+            }
+            let span = &text[cursor..next_special];
+            match self.kind {
+                TokenizerKind::ByteLevelBpe => self.encode_byte_bpe(span, &mut ids),
+                TokenizerKind::SentencePiece => self.encode_spm(span, &mut ids),
+            }
+            cursor = next_special;
+        }
+        ids
+    }
+
+    fn encode_byte_bpe(&self, text: &str, out: &mut Vec<u32>) {
+        // Simple GPT-2/Qwen pre-tokenization: split whitespace boundaries while preserving leading spaces.
+        for chunk in split_pre_tokens(text) {
+            let mapped: String = chunk
+                .as_bytes()
+                .iter()
+                .map(|&b| self.byte_encoder[b as usize])
+                .collect();
+            let mut symbols: Vec<String> = mapped.chars().map(|c| c.to_string()).collect();
+            if symbols.is_empty() {
+                continue;
+            }
+
+            if !self.merges.is_empty() {
+                loop {
+                    let mut best_rank = usize::MAX;
+                    let mut best_idx = None;
+                    for i in 0..symbols.len().saturating_sub(1) {
+                        if let Some(&rank) = self
+                            .merges
+                            .get(&(symbols[i].clone(), symbols[i + 1].clone()))
+                            && rank < best_rank
+                        {
+                            best_rank = rank;
+                            best_idx = Some(i);
+                        }
+                    }
+                    let Some(idx) = best_idx else { break };
+                    let merged = format!("{}{}", symbols[idx], symbols[idx + 1]);
+                    symbols.splice(idx..=idx + 1, std::iter::once(merged));
+                }
+            }
+
+            for sym in symbols {
+                if let Some(&id) = self.token_to_id.get(&sym) {
+                    out.push(id);
+                } else {
+                    for b in sym.as_bytes() {
+                        let ch_str = self.byte_encoder[*b as usize].to_string();
+                        if let Some(&id) = self.token_to_id.get(&ch_str) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_spm(&self, text: &str, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        let replaced = text.replace(' ', "\u{2581}");
+        let mut symbols: Vec<String> = replaced.chars().map(|c| c.to_string()).collect();
+
+        if !self.merges.is_empty() {
+            loop {
+                let mut best_rank = usize::MAX;
+                let mut best_idx = None;
+                for i in 0..symbols.len().saturating_sub(1) {
+                    if let Some(&rank) = self
+                        .merges
+                        .get(&(symbols[i].clone(), symbols[i + 1].clone()))
+                        && rank < best_rank
+                    {
+                        best_rank = rank;
+                        best_idx = Some(i);
+                    }
+                }
+                let Some(idx) = best_idx else { break };
+                let merged = format!("{}{}", symbols[idx], symbols[idx + 1]);
+                symbols.splice(idx..=idx + 1, std::iter::once(merged));
+            }
+        } else {
+            loop {
+                let mut best_score = f32::NEG_INFINITY;
+                let mut best_idx = None;
+                for i in 0..symbols.len().saturating_sub(1) {
+                    let candidate = format!("{}{}", symbols[i], symbols[i + 1]);
+                    if let Some(&id) = self.token_to_id.get(&candidate) {
+                        let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
+                        if score > best_score {
+                            best_score = score;
+                            best_idx = Some(i);
+                        }
+                    }
+                }
+                let Some(idx) = best_idx else { break };
+                let merged = format!("{}{}", symbols[idx], symbols[idx + 1]);
+                symbols.splice(idx..=idx + 1, std::iter::once(merged));
+            }
+        }
+
+        for sym in symbols {
+            if let Some(&id) = self.token_to_id.get(&sym) {
+                out.push(id);
+            } else {
+                for b in sym.as_bytes() {
+                    let hex = format!("<0x{b:02X}>");
+                    if let Some(&id) = self.token_to_id.get(&hex) {
+                        out.push(id);
+                    } else if let Some(&unk) = self.token_to_id.get("<unk>") {
+                        out.push(unk);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decode token IDs back into UTF-8 text.
+    pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
+        let mut raw_bytes = Vec::new();
+        let mut text_out = String::new();
+        let special_set: BTreeMap<u32, &str> = self
+            .special_tokens
+            .iter()
+            .map(|(s, id)| (*id, s.as_str()))
+            .collect();
+
+        for &id in ids {
+            if skip_special && special_set.contains_key(&id) {
+                continue;
+            }
+            let Some(tok) = self.tokens.get(id as usize) else {
+                continue;
+            };
+            if special_set.contains_key(&id) {
+                if !raw_bytes.is_empty() {
+                    text_out.push_str(&String::from_utf8_lossy(&raw_bytes));
+                    raw_bytes.clear();
+                }
+                text_out.push_str(tok);
+                continue;
+            }
+
+            match self.kind {
+                TokenizerKind::ByteLevelBpe => {
+                    for ch in tok.chars() {
+                        if let Some(&b) = self.byte_decoder.get(&ch) {
+                            raw_bytes.push(b);
+                        } else {
+                            if !raw_bytes.is_empty() {
+                                text_out.push_str(&String::from_utf8_lossy(&raw_bytes));
+                                raw_bytes.clear();
+                            }
+                            text_out.push(ch);
+                        }
+                    }
+                }
+                TokenizerKind::SentencePiece => {
+                    if tok.starts_with("<0x")
+                        && tok.ends_with('>')
+                        && tok.len() == 6
+                        && let Ok(byte) = u8::from_str_radix(&tok[3..5], 16)
+                    {
+                        raw_bytes.push(byte);
+                        continue;
+                    }
+                    if !raw_bytes.is_empty() {
+                        text_out.push_str(&String::from_utf8_lossy(&raw_bytes));
+                        raw_bytes.clear();
+                    }
+                    text_out.push_str(&tok.replace('\u{2581}', " "));
+                }
+            }
+        }
+        if !raw_bytes.is_empty() {
+            text_out.push_str(&String::from_utf8_lossy(&raw_bytes));
+        }
+        text_out
+    }
+
+    /// Format OpenAI chat messages using MiniMax M3, Llama-3, or ChatML templates.
+    pub fn apply_chat_template(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+    ) -> String {
+        let is_minimax_m3 = self.token_to_id.contains_key("]~b]")
+            || self
+                .chat_template
+                .as_deref()
+                .is_some_and(|t| t.contains("]~b]"));
+        let is_llama3 = !is_minimax_m3
+            && (self.token_to_id.contains_key("<|start_header_id|>")
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("start_header_id")));
+
+        let mut out = String::new();
+        if is_minimax_m3 {
+            out.push_str("]~!b[");
+            for msg in messages {
+                out.push_str("]~b]");
+                match msg.role.as_str() {
+                    "assistant" | "ai" => {
+                        out.push_str("ai\n</mm:think>");
+                        out.push_str(&msg.content);
+                        out.push_str("[e~[\n");
+                    }
+                    role => {
+                        out.push_str(role);
+                        out.push('\n');
+                        out.push_str(&msg.content);
+                        out.push_str("[e~[\n");
+                    }
+                }
+            }
+            if add_generation_prompt {
+                out.push_str("]~b]ai\n</mm:think>");
+            }
+        } else if is_llama3 {
+            if self.token_to_id.contains_key("<|begin_of_text|>") {
+                out.push_str("<|begin_of_text|>");
+            }
+            for msg in messages {
+                out.push_str("<|start_header_id|>");
+                out.push_str(&msg.role);
+                out.push_str("<|end_header_id|>\n\n");
+                out.push_str(&msg.content);
+                out.push_str("<|eot_id|>");
+            }
+            if add_generation_prompt {
+                out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            }
+        } else {
+            // ChatML (Qwen2 / Qwen2.5 / Qwen3 / Yi / Hermes)
+            for msg in messages {
+                out.push_str("<|im_start|>");
+                out.push_str(&msg.role);
+                out.push('\n');
+                out.push_str(&msg.content);
+                out.push_str("<|im_end|>\n");
+            }
+            if add_generation_prompt {
+                out.push_str("<|im_start|>assistant\n");
+            }
+        }
+        out
+    }
+}
+
+fn split_pre_tokens(text: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i > start
+            && ((bytes[i].is_ascii_whitespace() && !bytes[i - 1].is_ascii_whitespace())
+                || bytes[i - 1] == b'\n')
+        {
+            chunks.push(&text[start..i]);
+            start = i;
+        }
+        i += 1;
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
+}
+
+fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
+    let mut bs: Vec<u32> = (b'!' as u32..=b'~' as u32)
+        .chain(0xA1u32..=0xACu32)
+        .chain(0xAEu32..=0xFFu32)
+        .collect();
+    let mut cs = bs.clone();
+    let mut n = 0u32;
+    for b in 0u32..=255 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut enc = ['\0'; 256];
+    let mut dec = HashMap::with_capacity(256);
+    for (&b, &c) in bs.iter().zip(cs.iter()) {
+        let ch = char::from_u32(c).unwrap_or('?');
+        enc[b as usize] = ch;
+        dec.insert(ch, b as u8);
+    }
+    (enc, dec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uma_gguf::GgufValue;
+
+    #[test]
+    fn bpe_encode_decode_roundtrip() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<|im_start|>".into()),
+                GgufValue::String("<|im_end|>".into()),
+                GgufValue::String("h".into()),
+                GgufValue::String("e".into()),
+                GgufValue::String("l".into()),
+                GgufValue::String("o".into()),
+                GgufValue::String("he".into()),
+                GgufValue::String("ll".into()),
+                GgufValue::String("hello".into()),
+                GgufValue::String("\u{0120}w".into()),
+                GgufValue::String("r".into()),
+                GgufValue::String("d".into()),
+                GgufValue::String("\u{0120}world".into()),
+            ]),
+        );
+        kv.insert(
+            "tokenizer.ggml.merges".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("h e".into()),
+                GgufValue::String("l l".into()),
+                GgufValue::String("he ll".into()),
+                GgufValue::String("hell o".into()),
+            ]),
+        );
+        kv.insert("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(1));
+
+        let meta = GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        };
+        let tok = Tokenizer::from_gguf(&meta).unwrap();
+        let ids = tok.encode("<|im_start|>helo", false);
+        assert_eq!(ids[0], 0);
+        let decoded = tok.decode(&ids, true);
+        assert_eq!(decoded, "helo");
+    }
+
+    #[test]
+    fn gemma4_spm_bpe_merges_and_decode() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gemma4".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<bos>".into()),
+                GgufValue::String("<eos>".into()),
+                GgufValue::String("The".into()),
+                GgufValue::String("\u{2581}Memory".into()),
+                GgufValue::String("T".into()),
+                GgufValue::String("h".into()),
+                GgufValue::String("e".into()),
+                GgufValue::String("Th".into()),
+                GgufValue::String("\u{2581}".into()),
+                GgufValue::String("M".into()),
+                GgufValue::String("em".into()),
+                GgufValue::String("ory".into()),
+                GgufValue::String("\u{2581}M".into()),
+                GgufValue::String("\u{2581}Mem".into()),
+            ]),
+        );
+        kv.insert(
+            "tokenizer.ggml.merges".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("T h".into()),
+                GgufValue::String("Th e".into()),
+                GgufValue::String("\u{2581} M".into()),
+                GgufValue::String("e m".into()),
+                GgufValue::String("\u{2581}M em".into()),
+                GgufValue::String("o r".into()),
+                GgufValue::String("or y".into()),
+                GgufValue::String("\u{2581}Mem ory".into()),
+            ]),
+        );
+        kv.insert("tokenizer.ggml.bos_token_id".into(), GgufValue::U32(0));
+        kv.insert("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(1));
+        kv.insert("tokenizer.ggml.add_bos_token".into(), GgufValue::Bool(true));
+
+        let meta = GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        };
+        let tok = Tokenizer::from_gguf(&meta).unwrap();
+        assert_eq!(tok.kind, TokenizerKind::SentencePiece);
+        let ids = tok.encode("The Memory", true);
+        assert_eq!(ids, vec![0, 2, 3]);
+        assert_eq!(tok.decode(&ids, false), "<bos>The Memory");
+    }
+
+    #[test]
+    fn minimax_m3_chat_template_formats_turns() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("]~!b[".into()),
+                GgufValue::String("]~b]".into()),
+                GgufValue::String("[e~[".into()),
+                GgufValue::String("</mm:think>".into()),
+                GgufValue::String("hello".into()),
+            ]),
+        );
+        let meta = GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        };
+        let tok = Tokenizer::from_gguf(&meta).unwrap();
+        let prompt = tok.apply_chat_template(
+            &[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "Be concise.".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Hi".into(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            prompt,
+            "]~!b[]~b]system\nBe concise.[e~[\n]~b]user\nHi[e~[\n]~b]ai\n</mm:think>"
+        );
+    }
+}
