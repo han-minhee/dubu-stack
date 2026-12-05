@@ -1,0 +1,32 @@
+[package]
+name = "dubu-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+half.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+dubu-core.workspace = true
+dubu-dist.workspace = true
+dubu-engine.workspace = true
+dubu-gguf.workspace = true
+dubu-kernels.workspace = true
+dubu-kv.workspace = true
+dubu-models.workspace = true
+dubu-tokenizer.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

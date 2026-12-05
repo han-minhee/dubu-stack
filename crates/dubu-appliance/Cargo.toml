@@ -1,0 +1,31 @@
+[package]
+name = "dubu-appliance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+dubu-media.workspace = true
+futures-util.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "stream"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hex.workspace = true
+libc.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,142 @@
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use dubu_media::models::load_lock;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogReport {
+    pub ok: bool,
+    pub recipes_checked: usize,
+    pub profiles_checked: usize,
+    pub media_lock_models: usize,
+    pub heretic_config_present: bool,
+    pub errors: Vec<String>,
+}
+
+fn is_hex64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
+    let catalog_dir = root.join("catalog");
+    let mut errors = Vec::new();
+    let mut recipes_checked = 0usize;
+    let mut profiles_checked = 0usize;
+
+    let recipes_dir = catalog_dir.join("recipes");
+    if recipes_dir.is_dir() {
+        for entry in fs::read_dir(&recipes_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            match fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(Into::into))
+            {
+                Ok(val) if val.is_object() => recipes_checked += 1,
+                Ok(_) => errors.push(format!("{}: expected JSON object", path.display())),
+                Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+    } else {
+        errors.push(format!(
+            "missing recipes directory {}",
+            recipes_dir.display()
+        ));
+    }
+
+    let profiles_dir = catalog_dir.join("profiles");
+    if profiles_dir.is_dir() {
+        for entry in fs::read_dir(&profiles_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            match fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(Into::into))
+            {
+                Ok(val) => {
+                    if let Some(obj) = val.as_object() {
+                        if let Some(schema) = obj.get("schema").and_then(Value::as_u64)
+                            && schema != 1
+                        {
+                            errors.push(format!("{}: unsupported schema {schema}", path.display()));
+                        }
+                        if obj.contains_key("models")
+                            && !obj["models"].as_array().is_some_and(|a| !a.is_empty())
+                        {
+                            errors.push(format!(
+                                "{}: models must be a non-empty array",
+                                path.display()
+                            ));
+                        }
+                        profiles_checked += 1;
+                    } else {
+                        errors.push(format!("{}: expected JSON object", path.display()));
+                    }
+                }
+                Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+    } else {
+        errors.push(format!(
+            "missing profiles directory {}",
+            profiles_dir.display()
+        ));
+    }
+
+    let lock_path = catalog_dir.join("media").join("lock.json");
+    let mut media_lock_models = 0usize;
+    match load_lock(&lock_path) {
+        Ok(lock) => {
+            media_lock_models = lock.models.len();
+            if media_lock_models == 0 {
+                errors.push(format!("{}: no models declared", lock_path.display()));
+            }
+            for (model_id, entry) in &lock.models {
+                for f in &entry.files {
+                    if !is_hex64(&f.sha256) || f.size == 0 {
+                        errors.push(format!(
+                            "{}: invalid file digest or size for {model_id}/{}",
+                            lock_path.display(),
+                            f.target
+                        ));
+                    }
+                }
+                for (lora_id, l) in &entry.loras {
+                    if !is_hex64(&l.sha256) || l.size == 0 {
+                        errors.push(format!(
+                            "{}: invalid lora digest or size for {model_id}/{lora_id}",
+                            lock_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Err(err) => errors.push(format!("{}: {err}", lock_path.display())),
+    }
+
+    let heretic_cfg = catalog_dir.join("heretic").join("config.toml");
+    let heretic_config_present = heretic_cfg.is_file()
+        && fs::read_to_string(&heretic_cfg).is_ok_and(|s| !s.trim().is_empty());
+    if !heretic_config_present {
+        errors.push(format!("missing or empty {}", heretic_cfg.display()));
+    }
+
+    Ok(CatalogReport {
+        ok: errors.is_empty(),
+        recipes_checked,
+        profiles_checked,
+        media_lock_models,
+        heretic_config_present,
+        errors,
+    })
+}

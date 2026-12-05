@@ -1,3 +1,0 @@
-^(token_embd|output)\.weight$=q8_0
-^blk\.[0-9]+\.attn_(q|k|v|output)\.weight$=q8_0
-^blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight$=q3_k

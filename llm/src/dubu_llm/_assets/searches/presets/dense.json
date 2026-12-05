@@ -1,5 +1,0 @@
-{
-  "schema": 1,
-  "note": "Dense transformers: name-based taxonomy, with output and token_embd allowed above the palette.",
-  "global_types": {"output": ["q6_k", "q8_0", "bf16"], "token_embd": ["q6_k", "q8_0", "bf16"]}
-}

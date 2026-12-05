@@ -1,0 +1,21 @@
+[package]
+name = "dubu-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cubecl.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+dubu-core.workspace = true
+dubu-dist.workspace = true
+dubu-gguf.workspace = true
+dubu-kernels.workspace = true
+dubu-kv.workspace = true
+dubu-models.workspace = true
+dubu-tokenizer.workspace = true

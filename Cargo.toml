@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dubu-appliance",
+    "crates/dubu-bench",
+    "crates/dubu-cli",
+    "crates/dubu-core",
+    "crates/dubu-dist",
+    "crates/dubu-engine",
+    "crates/dubu-gguf",
+    "crates/dubu-kernels",
+    "crates/dubu-kv",
+    "crates/dubu-media",
+    "crates/dubu-models",
+    "crates/dubu-ops",
+    "crates/dubu-server",
+    "crates/dubu-tokenizer",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+bytemuck = { version = "1.16", features = ["derive"] }
+bytes = "1"
+clap = { version = "4.5", features = ["derive"] }
+cubecl = "0.11.4"
+futures-util = "0.3"
+half = { version = "2.5", features = ["bytemuck", "serde"] }
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+memmap2 = "0.9"
+rayon = "1.10"
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+
+dubu-bench = { path = "crates/dubu-bench" }
+dubu-core = { path = "crates/dubu-core" }
+dubu-dist = { path = "crates/dubu-dist" }
+dubu-engine = { path = "crates/dubu-engine" }
+dubu-gguf = { path = "crates/dubu-gguf" }
+dubu-kernels = { path = "crates/dubu-kernels" }
+dubu-kv = { path = "crates/dubu-kv" }
+dubu-media = { path = "crates/dubu-media" }
+dubu-models = { path = "crates/dubu-models" }
+dubu-ops = { path = "crates/dubu-ops" }
+dubu-server = { path = "crates/dubu-server" }
+dubu-tokenizer = { path = "crates/dubu-tokenizer" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
