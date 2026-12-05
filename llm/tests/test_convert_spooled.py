@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "catalog"))
-from convert_spooled import SpooledTensor, spool_nvfp4
+from dubu_llm.catalog.convert_spooled import SpooledTensor, spool_nvfp4
 
 
 class PackedArray:

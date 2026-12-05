@@ -9,8 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
-from check_sdk import DEFAULT_EMBEDDING, EMBEDDING_DIMENSIONS, UNKNOWN_EMBEDDING
-from verify_release import verify
+from dubu_llm.evidence.check_sdk import DEFAULT_EMBEDDING, EMBEDDING_DIMENSIONS, UNKNOWN_EMBEDDING
+from dubu_llm.evidence.verify_release import verify
 
 
 IMAGE = "sha256:" + "a" * 64
@@ -185,7 +185,7 @@ elif command == "config":
     assert digest(ref) == runtime
     write({"config": {"Labels": {
         "org.opencontainers.image.revision": "f" * 40 if scenario == "wrong_source" else source,
-        "org.opencontainers.image.source": "https://github.com/han-minhee/dubu-llm",
+        "org.opencontainers.image.source": "https://github.com/han-minhee/dubu",
     }}})
 elif command == "manifest" and target:
     if state.exists() or scenario in {"different_tag", "same_tag"}:

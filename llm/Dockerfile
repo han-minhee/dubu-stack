@@ -135,15 +135,7 @@ RUN --mount=type=cache,id=dubu-llm-tools-pip-amd64,target=/var/cache/dubu-build/
 COPY --from=converter-source --chown=10001:10001 /src/llama /opt/llama.cpp
 COPY --from=qwen4-converter-source --chown=10001:10001 /src/converters /opt/dubu/converters
 COPY pyproject.toml README.md LICENSE /src/dubu/
-COPY dubu_llm /src/dubu/dubu_llm
-COPY src/behavior_pipeline /src/dubu/src/behavior_pipeline
-COPY benchmarks/overrefusal-v1.json /src/dubu/benchmarks/overrefusal-v1.json
-COPY benchmarks/quality-gate.py /src/dubu/benchmarks/quality-gate.py
-COPY catalog /src/dubu/catalog
-COPY recipes /src/dubu/recipes
-COPY searches /src/dubu/searches
-COPY configs /src/dubu/configs
-COPY bin /src/dubu/bin
+COPY src /src/dubu/src
 RUN --mount=type=cache,id=dubu-llm-tools-pip-amd64,target=/var/cache/dubu-build/pip,sharing=locked \
     pip install --cache-dir /var/cache/dubu-build/pip --timeout 120 \
         '/src/dubu[hub,qualification,quant]' -r /opt/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt && \

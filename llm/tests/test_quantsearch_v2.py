@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quant_sim  # noqa: E402
 import test_quantsearch as base  # noqa: E402
 
+from dubu_llm.common import ASSETS
 from dubu_llm import model  # noqa: E402
 from dubu_llm.common import identity  # noqa: E402
 from dubu_llm.quantsearch import allocator, corpora, evaluate, pareto, promote, search, spec as specs  # noqa: E402
@@ -320,7 +321,7 @@ class ScreenTest(unittest.TestCase):
             (checkout / "catalog").mkdir(parents=True)
             (checkout / "recipes").mkdir()
             (checkout / "recipes" / "gemma-4-31b.json").write_text(
-                Path("recipes/gemma-4-31b.json").read_text(encoding="utf-8"), encoding="utf-8")
+                (ASSETS / "recipes/gemma-4-31b.json").read_text(encoding="utf-8"), encoding="utf-8")
             promoted = promote.promote(Namespace(store=harness.store, trial=winner, tier=[1], rules_name=None,
                                                  checkout=checkout, allow_screen=False, imatrix_output=None))
             variant = json.loads((checkout / "recipes" / "gemma-4-31b.json").read_text())["variants"]["1"]

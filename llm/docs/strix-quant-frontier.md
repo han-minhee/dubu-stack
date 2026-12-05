@@ -317,7 +317,7 @@ tokens respectively. MiniMax uses pooled profiles.
 
 ### MiniMax two-node control
 
-The [UD-IQ3_S profile](../configs/profiles/minimax-m3-1-flash-ud-iq3-s.json)
+The [UD-IQ3_S profile](../src/dubu_llm/_assets/configs/profiles/minimax-m3-1-flash-ud-iq3-s.json)
 pins 175,450,454,084 weight bytes across five shards. All five headers
 meet the Q3 floor. The profile uses one 32,768-token slot and Q4_0 for K
 and V. The model's main and indexer caches total 1.31 GiB at Q4_0 and
@@ -343,7 +343,7 @@ The active payload estimate counts four of 128 experts per tensor. [Unsloth Mini
 | UD-IQ3_S | 156 | 12 | 3 | 5.12 |
 | UD-Q3_K_XL | 112 | 56 | 3 | 5.61 |
 
-The [local K3 rule](../catalog/minimax-m3-1-flash-q3-k.types) assigns
+The [local K3 rule](../src/dubu_llm/_assets/catalog/minimax-m3-1-flash-q3-k.types) assigns
 Q3_K to all 171 routed gate, up, and down tensors. Two dry runs on
 the same packed reference and importance matrix with `b425fb9ac`
 changed those 171 types from IQ3_XXS to Q3_K and matched every other
@@ -466,7 +466,7 @@ native dry run estimated 84,791.36 MiB of tensor payloads. One four-column
 convolution tensor falls back to F16. The stock IQ3_XXS recipe attempted to
 compress an output hyperconnection tensor absent from the calibration matrix.
 
-The pooled [Q4_K probe rules](../catalog/qwen3-8-flash-next-2node-q4-k.types)
+The pooled [Q4_K probe rules](../src/dubu_llm/_assets/catalog/qwen3-8-flash-next-2node-q4-k.types)
 use Q4_K for the routed gate and up tensors and IQ4_NL for the 640-column
 routed down tensors. Q4_K and IQ4_NL take the same space for supported row
 shapes. The native dry runs used the same publisher conversion, importance
@@ -494,10 +494,10 @@ are NVFP4, so compressing them further is a requantization trial.
 
 ### Hy4 Flash candidate profiles
 
-The [Hy4 Flash recipe](../recipes/hy4-flash.json) uses a Q3_K_M base with
+The [Hy4 Flash recipe](../src/dubu_llm/_assets/recipes/hy4-flash.json) uses a Q3_K_M base with
 a Q4_0 lazy Engram lookup on one node and a Q4_K_M base with a pooled Q8_0
 lookup on two nodes. Both target a single 32K slot with Q8_0 cache. The
-[search specification](../searches/hy4-flash.json) uses the publisher-linked
+[search specification](../src/dubu_llm/_assets/searches/hy4-flash.json) uses the publisher-linked
 Q4_K_M conversion for calibration and scoring during candidate selection.
 For `dubu-llm model build hy4-flash`, pass the first local AngelSlim shard
 as `--calibration-reference` and use `--calibration tcp` or `usb4` with the

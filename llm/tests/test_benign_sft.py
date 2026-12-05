@@ -11,7 +11,7 @@ from dubu_llm import benign_sft as sft
 from dubu_llm.benign_examples import exchange, message, training_examples
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-import check_overrefusal as gate
+from dubu_llm.evidence import check_overrefusal as gate
 
 
 class Tokenizer:

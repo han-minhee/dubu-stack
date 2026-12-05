@@ -448,8 +448,14 @@ mod tests {
         let configs = tempfile::tempdir()?;
         let one = configs.path().join("1-node.json");
         let two = configs.path().join("2-node.json");
-        fs::write(&one, include_bytes!("../../configs/1-node.json"))?;
-        fs::write(&two, include_bytes!("../../configs/2-node.json"))?;
+        fs::write(
+            &one,
+            include_bytes!("../../src/dubu_llm/_assets/configs/1-node.json"),
+        )?;
+        fs::write(
+            &two,
+            include_bytes!("../../src/dubu_llm/_assets/configs/2-node.json"),
+        )?;
         let hub = Hub {
             repo: "",
             revision: "",

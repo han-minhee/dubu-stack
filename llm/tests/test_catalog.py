@@ -6,7 +6,8 @@ import struct
 import tempfile
 import unittest
 
-from catalog.gguf import (GGUF, LAZY_TABLE, aligned, digest_file, inspect_model,
+from dubu_llm.common import ASSETS
+from dubu_llm.catalog.gguf import (GGUF, LAZY_TABLE, aligned, digest_file, inspect_model,
                           kv_bytes, resident_model_bytes, row_size, select_models, validate)
 
 
@@ -31,7 +32,7 @@ def tensor_file(tensor="weight", offset=0, architecture="llama", *, tensor_type=
 
 
 def candidate():
-    return json.loads(Path("configs/1-node.json").read_text())
+    return json.loads((ASSETS / "configs/1-node.json").read_text())
 
 
 class CatalogTest(unittest.TestCase):
@@ -48,7 +49,7 @@ class CatalogTest(unittest.TestCase):
         self.assertIsNone(parsed.fields["hy_v4_flash.engram.token_map"])
 
     def test_manifest_binds_generation_tuning_to_valid_placement(self):
-        manifest = json.loads(Path("configs/2-node.json").read_text())
+        manifest = json.loads((ASSETS / "configs/2-node.json").read_text())
         profile = manifest["models"][0]
         profile.update(microbatch=128, tensor_split=[30, 31], placement="pooled")
         self.assertEqual(validate(manifest, 2, allow_candidate=True), manifest)
@@ -94,14 +95,14 @@ class CatalogTest(unittest.TestCase):
 
     def test_tier_requires_qualification(self):
         for count in (1, 2, 4):
-            manifest = json.loads(Path(f"configs/{count}-node.json").read_text())
+            manifest = json.loads((ASSETS / f"configs/{count}-node.json").read_text())
             self.assertEqual(validate(manifest, count, allow_candidate=True), manifest)
             with self.assertRaisesRegex(ValueError, "not qualified"):
                 validate(manifest, count)
 
     def test_strix_tier_rosters_automatically_bind_single_optimized_quant(self):
-        one = validate(json.loads(Path("configs/1-node.json").read_text()), 1, allow_candidate=True)
-        two = validate(json.loads(Path("configs/2-node.json").read_text()), 2, allow_candidate=True)
+        one = validate(json.loads((ASSETS / "configs/1-node.json").read_text()), 1, allow_candidate=True)
+        two = validate(json.loads((ASSETS / "configs/2-node.json").read_text()), 2, allow_candidate=True)
         one_gens = [m for m in one["models"] if m["kind"] == "generation"]
         two_gens = [m for m in two["models"] if m["kind"] == "generation"]
         self.assertEqual([m["id"] for m in one_gens],

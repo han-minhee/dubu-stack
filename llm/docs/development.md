@@ -1,11 +1,12 @@
 # Development
 
-Use Linux amd64, Rust 1.100.0, Python 3.12+, and Docker BuildKit.
+Use Linux amd64, Rust 1.100.0, Python 3.12+, and Docker BuildKit. Run these commands from `llm/` in the Dubu checkout.
 
 ```sh
 cargo fmt --manifest-path appliance/Cargo.toml --check
 cargo +1.100.0 clippy --manifest-path appliance/Cargo.toml --locked --all-targets -- -D warnings
 cargo +1.100.0 test --manifest-path appliance/Cargo.toml --locked
+python3 -m pip install -e .
 python3 -m unittest discover -s tests -p 'test_*.py'
 shellcheck -x bin/*.sh appliance/*.sh tests/*.sh
 actionlint

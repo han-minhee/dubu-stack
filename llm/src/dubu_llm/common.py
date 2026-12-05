@@ -9,14 +9,10 @@ import sys
 import tempfile
 
 
-WHEEL_ASSETS = Path(__file__).with_name("_assets")
-IN_WHEEL = WHEEL_ASSETS.is_dir()
-ASSETS = WHEEL_ASSETS if IN_WHEEL else Path(__file__).resolve().parent.parent
+from .catalog.gguf import digest_file, require
 
-if IN_WHEEL:
-    from ._assets.catalog.gguf import digest_file, require
-else:
-    from catalog.gguf import digest_file, require
+PACKAGE = Path(__file__).resolve().parent
+ASSETS = PACKAGE / "_assets"
 
 
 def read_json(path):
@@ -50,8 +46,31 @@ def object_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def _script_module(relative):
+    directory, _, filename = relative.rpartition("/")
+    name = Path(filename).stem
+    if relative == "benchmarks/quality-gate.py":
+        return "dubu_llm.evidence.quality_gate"
+    if relative == "bin/dubu_publish.py":
+        return "dubu_llm.catalog.publish"
+    if directory in {"catalog", "bin"} and filename == f"{name}.py" and name.isidentifier():
+        group = "catalog" if directory == "catalog" else "evidence"
+        return f"dubu_llm.{group}.{name}"
+    raise ValueError(f"unknown packaged tool: {relative}")
+
+
+def script_path(relative):
+    if relative == "bin/calibrate.sh":
+        return ASSETS / relative
+    return PACKAGE.joinpath(*_script_module(relative).split(".")[1:]).with_suffix(".py")
+
+
+def script_command(relative):
+    return [sys.executable, "-m", _script_module(relative)]
+
+
 def run_script(relative, *args, env=None, capture=False):
-    command = [sys.executable, str(ASSETS / relative), *map(str, args)]
+    command = [*script_command(relative), *map(str, args)]
     return subprocess.run(command, env=env, check=True, text=True, encoding="utf-8",
                           stdout=subprocess.PIPE if capture else None)
 

@@ -572,9 +572,18 @@ mod tests {
     #[test]
     fn checked_in_tiers_select_gemma_and_default_embedding() -> Result<()> {
         for (nodes, raw) in [
-            (1, include_bytes!("../../configs/1-node.json").as_slice()),
-            (2, include_bytes!("../../configs/2-node.json").as_slice()),
-            (4, include_bytes!("../../configs/4-node.json").as_slice()),
+            (
+                1,
+                include_bytes!("../../src/dubu_llm/_assets/configs/1-node.json").as_slice(),
+            ),
+            (
+                2,
+                include_bytes!("../../src/dubu_llm/_assets/configs/2-node.json").as_slice(),
+            ),
+            (
+                4,
+                include_bytes!("../../src/dubu_llm/_assets/configs/4-node.json").as_slice(),
+            ),
         ] {
             assert!(Manifest::parse(raw, nodes, false).is_err());
             let mut manifest = Manifest::parse(raw, nodes, true)?;
@@ -593,8 +602,9 @@ mod tests {
 
     #[test]
     fn selection_explains_a_model_available_on_a_larger_tier() -> Result<()> {
-        let mut value: serde_json::Value =
-            serde_json::from_slice(include_bytes!("../../configs/1-node.json"))?;
+        let mut value: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../src/dubu_llm/_assets/configs/1-node.json"
+        ))?;
         value["minimum_nodes"] = serde_json::json!({"pair-model": 2});
         let mut manifest = Manifest::parse(&serde_json::to_vec(&value)?, 1, true)?;
         let error = manifest.select("pair-model", "", "").unwrap_err();

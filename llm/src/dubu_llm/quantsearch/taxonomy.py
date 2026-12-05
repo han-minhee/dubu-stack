@@ -9,13 +9,10 @@ heuristic here is a fallback for planning before a reference exists.
 from dataclasses import dataclass, field
 import re
 
-from ..common import IN_WHEEL, require
+from ..common import require
 from . import ggml
 
-if IN_WHEEL:
-    from .._assets.catalog.gguf import GGUF, SHARD
-else:
-    from catalog.gguf import GGUF, SHARD
+from ..catalog.gguf import GGUF, SHARD
 
 LAYER = re.compile(r"blk\.(\d+)\.(.+)\.weight")
 # Fallback only: the native skip list grows with llama.cpp. Prefer dry-run data.

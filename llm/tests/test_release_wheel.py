@@ -10,72 +10,96 @@ from dubu_llm.release import verify_wheel
 COMMIT = "a" * 40
 GIT = ["git", "-C", "checkout"]
 VERSION = "v0.1.0"
-ENTRY_POINTS = "dubu_llm-0.1.0.dist-info/entry_points.txt"
-BEHAVIOR_MODULE = "behavior_pipeline/cli.py"
-SOURCES = {
-    "pyproject.toml": b"""
+
+
+def source_fixture(component):
+    package = f"dubu_{component}"
+    prefix = f"{component}/src/"
+    scripts = {f"dubu-{component}": f"{package}.cli:main"}
+    if component == "llm":
+        scripts["behavior-pipeline"] = "behavior_pipeline.cli:main"
+    pyproject = f"""
+[project]
+name = "dubu-{component}"
+version = "0.1.0"
 [project.scripts]
-dubu-llm = "dubu_llm.cli:main"
-behavior-pipeline = "behavior_pipeline.cli:main"
-
+{chr(10).join(f'{name} = "{target}"' for name, target in scripts.items())}
 [tool.setuptools]
-packages = ["dubu_llm", "dubu_llm._assets", "behavior_pipeline"]
-package-dir = {"dubu_llm._assets" = ".", behavior_pipeline = "src/behavior_pipeline"}
-
+package-dir = {{"" = "src"}}
+include-package-data = false
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
 [tool.setuptools.package-data]
-"dubu_llm._assets" = ["benchmarks/*.json"]
-""",
-    "dubu_llm/cli.py": b"def main(): return 0\n",
-    "src/behavior_pipeline/cli.py": b"def main(): return 1\n",
-    "benchmarks/overrefusal-v1.json": b"{}\n",
-    "tests/test_behavior_pipeline.py": b"# source-only fixture\n",
-}
-WHEEL_MEMBERS = {
-    "dubu_llm/cli.py": SOURCES["dubu_llm/cli.py"],
-    BEHAVIOR_MODULE: SOURCES["src/behavior_pipeline/cli.py"],
-    "dubu_llm/_assets/benchmarks/overrefusal-v1.json": SOURCES["benchmarks/overrefusal-v1.json"],
-    ENTRY_POINTS: b"""[console_scripts]
-behavior-pipeline = behavior_pipeline.cli:main
-dubu-llm = dubu_llm.cli:main
-""",
-}
+{package} = ["_assets/*.json"]
+"""
+    modules = {
+        f"{package}/__init__.py": b"",
+        f"{package}/cli.py": b"def main(): return 0\n",
+        f"{package}/_assets/default.json": b"{}\n",
+    }
+    if component == "llm":
+        modules.update({"behavior_pipeline/__init__.py": b"", "behavior_pipeline/cli.py": b"def main(): return 1\n"})
+    sources = {prefix + name: data for name, data in modules.items()}
+    sources[f"{component}/pyproject.toml"] = pyproject.encode()
+    sources[f"{component}/tests/test_cli.py"] = b"# source-only fixture\n"
+    info = f"{package}-0.1.0.dist-info"
+    wheels = modules | {
+        f"{info}/entry_points.txt": ("[console_scripts]\n" +
+            "".join(f"{name} = {target}\n" for name, target in scripts.items())).encode(),
+        f"{info}/METADATA": f"Name: dubu-{component}\nVersion: 0.1.0\n".encode(),
+    }
+    return sources, wheels
 
 
 class VerifyWheelTest(unittest.TestCase):
-    def git_output(self, argv, *, text=False):
-        self.assertEqual(argv[:len(GIT)], GIT)
-        args = argv[len(GIT):]
-        if text:
-            self.assertEqual(args, ["ls-tree", "-r", "--name-only", COMMIT])
-            return "\n".join(SOURCES) + "\n"
-        self.assertEqual(args[0], "show")
-        commit, path = args[1].split(":", 1)
-        self.assertEqual(commit, COMMIT)
-        return SOURCES[path]
+    def verify_fixture(self, component, members):
+        sources, _ = source_fixture(component)
 
-    def verify_fixture(self, members):
+        def git_output(argv):
+            self.assertEqual(argv[:len(GIT)], GIT)
+            args = argv[len(GIT):]
+            if args[0] == "ls-tree":
+                self.assertEqual(args, ["ls-tree", "-r", "-z", "--name-only", COMMIT, "--", component])
+                return ("\0".join(sources) + "\0").encode()
+            self.assertEqual(args[0], "show")
+            commit, path = args[1].split(":", 1)
+            self.assertEqual(commit, COMMIT)
+            return sources[path]
+
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "dubu_llm-0.1.0-py3-none-any.whl"
+            path = Path(directory) / f"dubu_{component}-0.1.0-py3-none-any.whl"
             with ZipFile(path, "w") as wheel:
                 for name, content in members.items():
                     wheel.writestr(name, content)
-            with patch("dubu_llm.release.subprocess.check_output", side_effect=self.git_output):
-                verify_wheel(path, VERSION, GIT, COMMIT)
+            with patch("dubu_llm.release.subprocess.check_output", side_effect=git_output):
+                verify_wheel(path, VERSION, GIT, COMMIT, component=component)
 
-    def test_accepts_behavior_package_and_both_console_scripts(self):
-        self.verify_fixture(WHEEL_MEMBERS)
+    def test_accepts_both_component_wheels(self):
+        for component in ("llm", "image"):
+            with self.subTest(component=component):
+                self.verify_fixture(component, source_fixture(component)[1])
 
     def test_rejects_modified_behavior_module(self):
-        members = WHEEL_MEMBERS | {BEHAVIOR_MODULE: b"def main(): return 2\n"}
-        with self.assertRaisesRegex(ValueError, "wheel content differs.*src/behavior_pipeline/cli.py"):
-            self.verify_fixture(members)
+        members = source_fixture("llm")[1] | {"behavior_pipeline/cli.py": b"def main(): return 2\n"}
+        with self.assertRaisesRegex(ValueError, "wheel content differs.*llm/src/behavior_pipeline/cli.py"):
+            self.verify_fixture("llm", members)
 
     def test_rejects_modified_or_missing_behavior_entry_point(self):
-        entries = WHEEL_MEMBERS[ENTRY_POINTS]
+        members = source_fixture("llm")[1]
+        name = "dubu_llm-0.1.0.dist-info/entry_points.txt"
         for modified in (
-            entries.replace(b"behavior_pipeline.cli:main", b"dubu_llm.cli:main"),
-            entries.replace(b"behavior-pipeline = behavior_pipeline.cli:main\n", b""),
+            members[name].replace(b"behavior_pipeline.cli:main", b"dubu_llm.cli:main"),
+            members[name].replace(b"behavior-pipeline = behavior_pipeline.cli:main\n", b""),
         ):
             with self.subTest(entries=modified):
                 with self.assertRaisesRegex(ValueError, "wheel entry points differ"):
-                    self.verify_fixture(WHEEL_MEMBERS | {ENTRY_POINTS: modified})
+                    self.verify_fixture("llm", members | {name: modified})
+
+    def test_rejects_missing_image_asset_and_mismatched_version(self):
+        members = source_fixture("image")[1]
+        missing = {name: data for name, data in members.items() if not name.endswith("default.json")}
+        with self.assertRaisesRegex(ValueError, "wheel payload does not match"):
+            self.verify_fixture("image", missing)
+        with self.assertRaisesRegex(ValueError, "wheel metadata differs"):
+            self.verify_fixture("image", members | {"dubu_image-0.1.0.dist-info/METADATA": b"Name: dubu-image\nVersion: 0.1.1\n"})

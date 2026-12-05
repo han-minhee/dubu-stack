@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 
 from . import hub, images, model, qualification
-from .common import ASSETS, object_digest, require, save_json
+from .common import ASSETS, object_digest, require, save_json, script_command
 
 
 def bounded(minimum, maximum):
@@ -150,7 +150,7 @@ def quant_commands(parser):
     promote_parser.add_argument("trial")
     promote_parser.add_argument("--tier", type=int, choices=model.TIERS, action="append")
     promote_parser.add_argument("--rules-name", help="catalog rules file name (default: derived from the contents)")
-    promote_parser.add_argument("--checkout", type=Path, default=ASSETS, help="dubu-llm checkout to update")
+    promote_parser.add_argument("--checkout", type=Path, default=Path.cwd(), help="Dubu checkout root or its llm directory to update")
     promote_parser.add_argument("--allow-screen", action="store_true")
     promote_parser.add_argument("--imatrix-output", type=Path,
                                 help="directory outside Git for the pinned importance matrix (default: STORE/promoted)")
@@ -238,7 +238,8 @@ def publisher_commands(parser):
     github = command(group, "github", "Publish a signed-tag GitHub release after anonymous readback checks.", release.github)
     github.add_argument("descriptor", type=Path)
     archive_args(github)
-    github.add_argument("--wheel", type=Path, required=True)
+    github.add_argument("--wheel", type=Path, required=True, help="Dubu LLM wheel")
+    github.add_argument("--image-wheel", type=Path, required=True, help="Dubu Image wheel")
     github.add_argument("--checkout", type=Path, default=Path.cwd())
 
 
@@ -321,7 +322,7 @@ def main(argv=None):
     evidence_commands(group.add_parser("evidence", help="run authenticated API, benchmark, and transport evidence tools"))
     if len(argv) >= 2 and argv[0] == "evidence" and not argv[1].startswith("-"):
         args = parser.parse_args(argv[:2])
-        return subprocess.run([sys.executable, str(ASSETS / args.script), *argv[2:]]).returncode
+        return subprocess.run([*script_command(args.script), *argv[2:]]).returncode
     args = parser.parse_args(argv)
     if getattr(args, "run_behavior", False):
         if behavior_cli is None:

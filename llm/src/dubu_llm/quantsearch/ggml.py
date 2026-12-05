@@ -1,11 +1,8 @@
 """GGML tensor type names, IDs and storage cost."""
 
-from ..common import IN_WHEEL, require
+from ..common import require
 
-if IN_WHEEL:
-    from .._assets.catalog.gguf import BLOCKS, SUB_Q3_TYPES
-else:
-    from catalog.gguf import BLOCKS, SUB_Q3_TYPES
+from ..catalog.gguf import BLOCKS, SUB_Q3_TYPES
 
 # Names as llama-quantize accepts them in --tensor-type rules.
 TYPES = {

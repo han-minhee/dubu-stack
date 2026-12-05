@@ -11,11 +11,11 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-import bench_api
-import bench_matrix
-from check_sdk import DEFAULT_EMBEDDING, EMBEDDING_DIMENSIONS, UNKNOWN_EMBEDDING, check_embedding
-from collect_qualification import collect
-from verify_release import IDENTITIES, verify
+from dubu_llm.evidence import bench_api
+from dubu_llm.evidence import bench_matrix
+from dubu_llm.evidence.check_sdk import DEFAULT_EMBEDDING, EMBEDDING_DIMENSIONS, UNKNOWN_EMBEDDING, check_embedding
+from dubu_llm.evidence.collect_qualification import collect
+from dubu_llm.evidence.verify_release import IDENTITIES, verify
 
 
 class QualificationTest(unittest.TestCase):

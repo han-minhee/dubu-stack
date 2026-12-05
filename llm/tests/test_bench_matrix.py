@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-import bench_matrix
+from dubu_llm.evidence import bench_matrix
 
 
 def sample(activation_retries=0):
