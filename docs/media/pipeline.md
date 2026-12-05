@@ -12,12 +12,8 @@ dubu media models-verify --root /path/to/dubu-image-models --lock catalog/media/
 
 ## 2. Start ComfyUI & Gateway
 
-Build the ROCm ComfyUI worker container and start the `media` or `full` Compose profile:
-
-```sh
-docker build -t dubu-image-comfy:gfx1151 -f deploy/docker/media-comfy.Dockerfile .
-docker compose -f deploy/compose/compose.yaml --profile full up -d
-```
+Follow [the deployment guide](../deployment.md#add-comfyui) to build the
+ComfyUI image, set the model and state paths, and start the media service.
 
 Or run the Rust media gateway directly against a local ComfyUI instance:
 

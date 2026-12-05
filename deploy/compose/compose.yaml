@@ -94,7 +94,7 @@ services:
     restart: "no"
     init: true
     user: "${DUBU_IMAGE_UID:-1000}:${DUBU_IMAGE_GID:-1000}"
-    group_add: ["${DUBU_IMAGE_RENDER_GID:?Set live /dev/dri/renderD128 GID}"]
+    group_add: ["${DUBU_IMAGE_RENDER_GID:-${RENDER_GID:?Set the numeric host render group}}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -139,14 +139,14 @@ services:
       - "${DUBU_IMAGE_RESERVE_VRAM_GB:-84}"
     volumes:
       - type: bind
-        source: ${DUBU_IMAGE_MODELS:?Set verified ComfyUI model root}
+        source: ${DUBU_IMAGE_MODELS:-./media-models}
         target: /opt/comfy/models
         read_only: true
         bind:
           create_host_path: false
           selinux: z
       - type: bind
-        source: ${DUBU_IMAGE_STATE:?Set private state directory}/comfy
+        source: ${DUBU_IMAGE_STATE:-./media-state}/comfy
         target: /state
         bind:
           create_host_path: false

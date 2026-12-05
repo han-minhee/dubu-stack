@@ -7,7 +7,7 @@ Dubu's text engine uses CubeCL. Start with `dubu info` to check the adapter and 
 | AMD Strix Halo (`gfx1151`) | Linux | HIP | Primary target for text, the appliance, and ComfyUI |
 | AMD Gorgon Halo (`gfx1151`) | Linux | HIP | Engine target |
 | Apple Silicon | macOS | Metal | Engine target. Use native Metal or the WGPU build |
-| Snapdragon X / X2 | Windows Arm64 | WGPU | Engine target. Adreno X2-90 has Q4_K Qwen3 test coverage |
+| Snapdragon X / X2 | Windows Arm64 | WGPU | Engine target. The Qwen3-0.6B Q8_0 quickstart ran on Adreno X2-90 |
 
 The table lists intended workloads. See [benchmark results](../../benchmarks/README.md) for the devices, models, and runtimes used in each measurement.
 
