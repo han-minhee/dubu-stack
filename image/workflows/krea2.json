@@ -1,0 +1,143 @@
+{
+  "prompt": {
+    "unet": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "krea2_turbo_bf16.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "clip": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_4b_bf16.safetensors",
+        "type": "krea2",
+        "device": "default"
+      }
+    },
+    "vae": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_vae.safetensors"
+      }
+    },
+    "positive": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": [
+          "clip",
+          0
+        ]
+      }
+    },
+    "negative": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": [
+          "positive",
+          0
+        ]
+      }
+    },
+    "latent": {
+      "class_type": "EmptyLatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    "sampler": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 0,
+        "steps": 8,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "unet",
+          0
+        ],
+        "positive": [
+          "positive",
+          0
+        ],
+        "negative": [
+          "negative",
+          0
+        ],
+        "latent_image": [
+          "latent",
+          0
+        ]
+      }
+    },
+    "decode": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "sampler",
+          0
+        ],
+        "vae": [
+          "vae",
+          0
+        ]
+      }
+    },
+    "save": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "krea2",
+        "images": [
+          "decode",
+          0
+        ]
+      }
+    }
+  },
+  "styles": {
+    "fd955cdb0109004819b3fde7f7dff7239522703c1bc4437a108e942b9caac52c": {
+      "id": "flowy-cover"
+    },
+    "6affcae3c9a952f8ee1cce7f34bfa514cbc935a5b67b63776f3577c47e972d79": {
+      "id": "retro-anime",
+      "lora": "krea2_retroanime.safetensors",
+      "scale": 1.0,
+      "sha256": "ca42107783d9e517c5d62cb9a9db9ab2ba4887d90e9dad97a9d1a7fe6ff14c56"
+    },
+    "58012c89926213a0847b0ec3a950088dc29d4f2f4830c4c8d10e271bff32b596": {
+      "id": "felt-miniature",
+      "lora": "felt-craft-miniature-comfy.safetensors",
+      "scale": 1.2,
+      "sha256": "e58f062611134b62987b78c6a34b8cd2c43d63e5b57f7f164666a48b188e8ea9"
+    },
+    "e605d58cf111cde348b5f488875440f7963fae202de1b8b5ec1d28b9e778bd77": {
+      "id": "warm-editorial",
+      "lora": "warm-tonal-editorial.safetensors",
+      "scale": 1.0,
+      "sha256": "d774a955a999926ae1daaf9187f87241ad5eee88d20c35baa1fde3340702226c"
+    },
+    "7fa0a777607a3d2ee005a2839817fe5c6d5f071ec1c933c9724d52a77fc150a9": {
+      "id": "risograph",
+      "lora": "cyan-pink-risograph-comfy.safetensors",
+      "scale": 1.0,
+      "sha256": "57e90215820fdcab5c48af5f16b840ba6475f3ed269e65ccf5327ed340badfd8"
+    },
+    "0bcd66d20e4e2bdf4aeef0d8e4ac78b57e083f631cf395a081783ec31ff373f2": {
+      "id": "gouache",
+      "lora": "airy-gouache-minimalist-comfy.safetensors",
+      "scale": 1.0,
+      "sha256": "09b4fc0948161505d6aa8545d74f81f87623eee8f733475e30893d1a745eb4d9"
+    },
+    "cdae7858c15d2fecd9bd2f03f34de133d92f175d476ebef956dc5e12374b5efb": {
+      "id": "chibi-watercolor-pastel-anime",
+      "lora": "chibi-watercolor-pastel-anime-comfy.safetensors",
+      "scale": 1.0,
+      "sha256": "1bd31c6d8aaa57fcedb5cc6109fb22047555dfae3f3ba912283c850e027b497d"
+    }
+  }
+}
