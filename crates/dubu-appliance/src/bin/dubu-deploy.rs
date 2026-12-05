@@ -141,6 +141,9 @@ mod host {
             };
         let transport = Transport::parse(transport.as_deref().unwrap_or_default())?;
         command.env("DUBU_RPC_TRANSPORT", transport.name());
+        if transport != Transport::Local {
+            command.arg("-f").arg(root.join("compose.cluster.yaml"));
+        }
         if transport == Transport::Usb4 {
             command.arg("-f").arg(root.join("compose.usb4.yaml"));
             if let Some(level) = level.filter(|value| !value.is_empty()) {

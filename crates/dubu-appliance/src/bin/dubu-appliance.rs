@@ -3,6 +3,8 @@ mod appliance {
     use std::collections::BTreeMap;
     use std::env;
     use std::fs;
+    use std::io;
+    use std::net::SocketAddrV4;
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
@@ -21,11 +23,13 @@ mod appliance {
         pingap_config_with_timeout, router_with_options,
     };
     use dubu_appliance::linux::{
-        Transport, peers, private_address, render_path, require_device_access,
-        sample_memory_snapshot, setting, uid, validate_device_capacity, worker_arguments,
+        Transport, private_address, render_path, require_device_access, sample_memory_snapshot,
+        setting, uid, validate_device_capacity,
     };
-    use dubu_appliance::profile::write_preset;
+    use dubu_appliance::profile::native_model;
     use dubu_appliance::staging::{Hub, VerifyMode, stage};
+    use dubu_kv::KvDType;
+    use sha2::{Digest, Sha256};
     use tokio::net::TcpListener;
     use tokio::process::{Child, Command};
     use tokio::signal::unix::{SignalKind, signal};
@@ -45,47 +49,120 @@ mod appliance {
         }
     }
 
-    fn strip_llama_env(command: &mut Exec) {
-        for (name, _) in
-            env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("LLAMA_ARG_"))
-        {
-            command.env_remove(name);
+    struct Cluster {
+        bootstrap: SocketAddrV4,
+        layer_split: [usize; 2],
+        context: usize,
+        kv: KvDType,
+        sha256: String,
+    }
+
+    impl Cluster {
+        fn from_env() -> Result<Self> {
+            let bootstrap: SocketAddrV4 = setting("DUBU_CLUSTER_BOOTSTRAP", "").parse().context(
+                "set DUBU_CLUSTER_BOOTSTRAP to the head's private IPv4 address and port",
+            )?;
+            private_address(&bootstrap.ip().to_string())?;
+            ensure!(
+                !bootstrap.ip().is_loopback() && bootstrap.port() > 0,
+                "cluster bootstrap requires a non-loopback private address and nonzero port"
+            );
+            let layer_split: [usize; 2] = setting("DUBU_CLUSTER_LAYER_SPLIT", "")
+                .split(',')
+                .map(str::parse)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("set DUBU_CLUSTER_LAYER_SPLIT to two comma-separated layer counts")?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("the cluster requires exactly two layer counts"))?;
+            ensure!(
+                layer_split.iter().all(|&count| count > 0),
+                "layer counts must be positive"
+            );
+            let context = setting("DUBU_CLUSTER_CONTEXT", "")
+                .parse()
+                .context("set DUBU_CLUSTER_CONTEXT to the catalog context length")?;
+            ensure!(context >= 64, "cluster context must be at least 64 tokens");
+            let kv = match setting("DUBU_CLUSTER_KV", "").as_str() {
+                "f16" => KvDType::F16,
+                "q8_0" => KvDType::Q8_0,
+                _ => bail!("DUBU_CLUSTER_KV must be f16 or q8_0"),
+            };
+            let sha256 = setting("DUBU_CLUSTER_SHA256", "");
+            ensure!(
+                sha256.len() == 64 && sha256.bytes().all(|c| c.is_ascii_hexdigit()),
+                "set DUBU_CLUSTER_SHA256 to the model SHA-256"
+            );
+            Ok(Self {
+                bootstrap,
+                layer_split,
+                context,
+                kv,
+                sha256: sha256.to_ascii_lowercase(),
+            })
+        }
+
+        fn kv_name(&self) -> &'static str {
+            match self.kv {
+                KvDType::F16 => "f16",
+                KvDType::Q8_0 => "q8_0",
+                KvDType::Q4H => unreachable!("invalid appliance cluster cache format"),
+            }
+        }
+
+        fn args(&self, transport: Transport, rank: &str) -> Vec<String> {
+            let [head, worker] = self.layer_split;
+            vec![
+                "--dist-mode".into(),
+                "pp".into(),
+                "--world-size".into(),
+                "2".into(),
+                "--rank".into(),
+                rank.into(),
+                "--transport".into(),
+                transport.name().into(),
+                "--bootstrap".into(),
+                self.bootstrap.to_string(),
+                "--layer-split".into(),
+                format!("{head},{worker}"),
+            ]
         }
     }
 
-    fn transport_env(command: &mut Exec, transport: Transport) -> &mut Exec {
-        command.env("DUBU_RPC_TRANSPORT", transport.name()).env(
-            "GGML_RPC_USB4",
-            if transport == Transport::Usb4 {
-                "1"
-            } else {
-                "0"
-            },
-        )
-    }
-
     fn worker(transport: Transport) -> Result<()> {
-        let source = private_address(&setting("DUBU_RPC_ALLOWED_PEER", "127.0.0.1"))?;
-        let args = worker_arguments(
-            &setting("RPC_LISTEN_IP", "127.0.0.1"),
-            &setting("RPC_PORT", "50052"),
-            transport,
-        )?;
-        Err(transport_env(&mut Exec::new(DUBU_BIN), transport)
-            .env("DUBU_RPC_ALLOWED_PEER", source.to_string())
-            .arg("worker")
-            .args(args)
+        ensure!(transport != Transport::Local, "workers require tcp or usb4");
+        let cluster = Cluster::from_env()?;
+        let path = PathBuf::from(setting("DUBU_WORKER_MODEL_PATH", ""));
+        ensure!(
+            path.is_absolute() && path.is_file(),
+            "set DUBU_WORKER_MODEL_PATH to a staged model file"
+        );
+        let mut file = fs::File::open(&path)?;
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        ensure!(
+            hex::encode(hash.finalize()) == cluster.sha256,
+            "worker model SHA-256 differs from the cluster pin"
+        );
+        Err(Exec::new(DUBU_BIN)
+            .args(["--backend", "hip", "worker", "--model"])
+            .arg(path)
+            .args([
+                "--ctx",
+                &cluster.context.to_string(),
+                "--kv-dtype",
+                cluster.kv_name(),
+            ])
+            .args(cluster.args(transport, "1"))
             .exec()
             .into())
     }
 
     fn head(capacity: u64, transport: Transport, render: PathBuf) -> Result<()> {
         let run = Path::new(RUN);
-        let peers = peers(&setting("RPC_PEERS", ""))?;
-        ensure!(
-            peers.is_empty() == (transport == Transport::Local),
-            "select local for a single node or tcp/usb4 with RPC_PEERS"
-        );
+        let cluster = (transport != Transport::Local)
+            .then(Cluster::from_env)
+            .transpose()?;
+        let expected_nodes = if cluster.is_some() { 2 } else { 1 };
         let declared = setting("NODE_GIB_LIST", "");
         let nodes = if declared.is_empty() {
             vec![capacity]
@@ -97,11 +174,11 @@ mod appliance {
                 .context("invalid node capacity")?
         };
         ensure!(
-            nodes.len() == 1 + peers.len()
+            nodes.len() == expected_nodes
                 && !nodes.contains(&0)
                 && nodes[0] <= capacity
                 && nodes.iter().all(|&size| size <= nodes[0]),
-            "NODE_GIB_LIST must be head-first, measured and match peer count"
+            "NODE_GIB_LIST must be head-first and match the transport's measured node count"
         );
 
         let repo = setting("HF_REPO", "");
@@ -130,6 +207,16 @@ mod appliance {
             &setting("DUBU_GENERATION_MODELS", ""),
             &setting("DUBU_OPTIONAL_EMBEDDINGS", ""),
         )?;
+        if let Some(cluster) = &cluster {
+            ensure!(
+                manifest.models.len() == 1
+                    && manifest.models[0].kind == Kind::Generation
+                    && manifest.models[0].placement == dubu_appliance::catalog::Placement::Pooled
+                    && manifest.models[0].files.len() == 1
+                    && manifest.models[0].files[0].sha256 == cluster.sha256,
+                "cluster requires one pooled generation GGUF with the configured SHA-256"
+            );
+        }
 
         let locked = manifest
             .models
@@ -161,7 +248,10 @@ mod appliance {
         fs::write(
             &pingap_path,
             pingap_config_with_timeout(
-                "0.0.0.0:8000",
+                &setting("DUBU_API_LISTEN", "0.0.0.0:8000")
+                    .parse::<SocketAddrV4>()
+                    .context("DUBU_API_LISTEN must be an IPv4 socket address")?
+                    .to_string(),
                 ROUTER_ADDRESS,
                 tls,
                 generation_timeouts
@@ -187,30 +277,27 @@ mod appliance {
         let budgets = generation_budget(&manifest, &nodes, &measured)?;
         println!("UMA capacity (GiB): {nodes:?}. Generation split: {budgets:?}.");
 
-        let native_logs = env_flag("DUBU_NATIVE_LOGS", "0")?;
-        let mut presets = String::new();
+        let mut specs = Vec::new();
         let mut routes = Models::new();
         for (model, staged) in manifest.models.iter().zip(staged) {
             let runtime_model = staged.runtime_model(run, model)?;
-            write_preset(
-                &mut presets,
-                &runtime_model,
-                model,
-                &peers,
-                &budgets,
-                native_logs,
-            )?;
+            let spec = native_model(model, runtime_model)?;
+            if let Some(cluster) = &cluster {
+                ensure!(
+                    spec.max_context_len == cluster.context && spec.kv_dtype == cluster.kv,
+                    "cluster context and KV type must match the selected model"
+                );
+            }
+            specs.push(spec);
             routes.insert(model.id.clone(), model.kind);
         }
-        let preset = run.join("llama-models.ini");
-        fs::write(&preset, presets)?;
+        let catalog = run.join("native-models.json");
+        fs::write(&catalog, serde_json::to_vec(&specs)?)?;
         let embeddings = routes
             .iter()
             .filter(|(_, kind)| **kind == Kind::Embedding)
             .map(|(model, _)| model.clone())
             .collect::<Vec<_>>();
-        let cache = run.join("llama-cache");
-        fs::create_dir_all(&cache)?;
         let reserve_gib = setting("DUBU_OS_RESERVE_GIB", "16")
             .parse::<u64>()
             .context("invalid DUBU_OS_RESERVE_GIB")?;
@@ -365,8 +452,8 @@ mod appliance {
                     },
                 )?;
                 let process = Head {
-                    preset,
-                    cache,
+                    catalog,
+                    cluster,
                     transport,
                     backend,
                     routes,
@@ -382,8 +469,8 @@ mod appliance {
     }
 
     struct Head {
-        preset: PathBuf,
-        cache: PathBuf,
+        catalog: PathBuf,
+        cluster: Option<Cluster>,
         transport: Transport,
         backend: Backend,
         routes: Models,
@@ -423,13 +510,21 @@ mod appliance {
 
         async fn spawn_and_ready_backend(&self) -> Result<(i32, Child)> {
             let mut native = Exec::new(DUBU_BIN);
-            strip_llama_env(&mut native);
-            transport_env(&mut native, self.transport)
-                .env("DUBU_CACHE", &self.cache)
-                .args(["serve", "--host", "127.0.0.1", "--port", "13305", "--model"])
-                .arg(&self.default)
-                .arg("--preset-file")
-                .arg(&self.preset);
+            native
+                .args([
+                    "--backend",
+                    "hip",
+                    "serve",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "13305",
+                    "--catalog",
+                ])
+                .arg(&self.catalog);
+            if let Some(cluster) = &self.cluster {
+                native.args(cluster.args(self.transport, "0"));
+            }
             let mut child = spawn(native)?;
             let deadline = Instant::now() + Duration::from_secs(45);
             loop {

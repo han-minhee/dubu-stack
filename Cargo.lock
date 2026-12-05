@@ -1606,7 +1606,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "dubu-kv",
  "dubu-media",
+ "dubu-server",
  "futures-util",
  "hex",
  "libc",
