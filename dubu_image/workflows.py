@@ -8,9 +8,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .models import DEFAULT_LOCK_PATH, load_lock
+from .models import ASSETS_DIR, DEFAULT_LOCK_PATH, load_lock
 
-DEFAULT_WORKFLOWS_DIR = Path(__file__).resolve().parents[1] / "workflows"
+DEFAULT_WORKFLOWS_DIR = ASSETS_DIR / "workflows"
 
 WAN22_ALLOWED_SIZES = {
     "1280x704": (1280, 704),

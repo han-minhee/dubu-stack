@@ -12,7 +12,11 @@ import subprocess
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-DEFAULT_LOCK_PATH = Path(__file__).resolve().parents[1] / "models" / "lock.json"
+PACKAGE_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = PACKAGE_DIR / "_assets"
+if not ASSETS_DIR.is_dir():
+    ASSETS_DIR = PACKAGE_DIR.parent
+DEFAULT_LOCK_PATH = ASSETS_DIR / "models" / "lock.json"
 
 
 @dataclass(frozen=True)
