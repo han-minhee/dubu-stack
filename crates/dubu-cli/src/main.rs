@@ -144,9 +144,17 @@ enum Commands {
     },
     /// Launch dubu-llm / OpenAI compatible HTTP server
     Serve {
-        #[arg(short = 'm', long)]
-        model: PathBuf,
-        #[arg(long)]
+        #[arg(
+            short = 'm',
+            long,
+            required_unless_present = "catalog",
+            conflicts_with = "catalog"
+        )]
+        model: Option<PathBuf>,
+        /// JSON array of staged model entries used by the appliance
+        #[arg(long, conflicts_with_all = ["model_id", "lazy"])]
+        catalog: Option<PathBuf>,
+        #[arg(long, requires = "model")]
         model_id: Option<String>,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -224,6 +232,95 @@ fn parse_kv_dtype(s: &str) -> Result<KvDType> {
         "q8" | "q8_0" => Ok(KvDType::Q8_0),
         "q4h" | "q4_h" => Ok(KvDType::Q4H),
         other => anyhow::bail!("unsupported kv-dtype '{other}' (expected f16, q8_0, or q4_h)"),
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
+        let common = [
+            "--dist-mode",
+            "pp",
+            "--world-size",
+            "2",
+            "--transport",
+            "usb4",
+            "--bootstrap",
+            "10.1.0.1:42100",
+            "--layer-split",
+            "14,14",
+        ];
+        let direct = Cli::try_parse_from(["dubu", "serve", "--model", "fixture.gguf", "--lazy"])?;
+        assert!(matches!(
+            direct.command,
+            Commands::Serve {
+                model: Some(_),
+                lazy: true,
+                ..
+            }
+        ));
+        let head = Cli::try_parse_from(
+            [
+                "dubu",
+                "--backend",
+                "hip",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "13305",
+                "--catalog",
+                "native-models.json",
+                "--rank",
+                "0",
+            ]
+            .into_iter()
+            .chain(common),
+        )?;
+        let Commands::Serve {
+            dist,
+            catalog: Some(_),
+            model: None,
+            ..
+        } = head.command
+        else {
+            anyhow::bail!("head did not select the native catalog");
+        };
+        assert_eq!(dist.to_config()?.layer_split, Some(vec![14, 14]));
+        let worker = Cli::try_parse_from(
+            [
+                "dubu",
+                "--backend",
+                "hip",
+                "worker",
+                "--model",
+                "fixture.gguf",
+                "--ctx",
+                "2048",
+                "--kv-dtype",
+                "q8_0",
+                "--rank",
+                "1",
+            ]
+            .into_iter()
+            .chain(common),
+        )?;
+        assert!(matches!(
+            worker.command,
+            Commands::Worker {
+                dist: DistArgs { rank: 1, .. },
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["dubu", "serve"]).is_err());
+        assert!(
+            Cli::try_parse_from(["dubu", "serve", "--catalog", "a.json", "--model", "a.gguf"])
+                .is_err()
+        );
+        Ok(())
     }
 }
 
@@ -346,6 +443,7 @@ async fn async_main() -> Result<()> {
         Commands::Repack { model } => cmd_repack(dev, model),
         Commands::Serve {
             model,
+            catalog,
             model_id,
             host,
             port,
@@ -355,6 +453,59 @@ async fn async_main() -> Result<()> {
             lazy,
             dist,
         } => {
+            let dist_cfg = dist.to_config()?;
+            if let Some(catalog) = catalog {
+                let specs: Vec<CatalogModel> =
+                    serde_json::from_reader(std::fs::File::open(&catalog)?)
+                        .with_context(|| format!("read server catalog {}", catalog.display()))?;
+                let mut ids = std::collections::BTreeSet::new();
+                anyhow::ensure!(
+                    !specs.is_empty()
+                        && specs.iter().all(|spec| {
+                            !spec.id.is_empty()
+                                && ids.insert(&spec.id)
+                                && spec.path.is_file()
+                                && spec.max_context_len >= 64
+                        }),
+                    "server catalog requires unique IDs, staged files and context of at least 64"
+                );
+                let state = if dist_cfg.mode == ParallelMode::None {
+                    anyhow::ensure!(
+                        dist_cfg.world_size == 1 && dist_cfg.rank == 0,
+                        "local serving requires one rank"
+                    );
+                    ServerState::new(dev, specs)
+                } else {
+                    anyhow::ensure!(
+                        dist_cfg.mode == ParallelMode::PipelineParallel
+                            && dist_cfg.world_size == 2
+                            && dist_cfg.rank == 0
+                            && specs.len() == 1,
+                        "distributed appliance serving requires rank 0 of a two-rank pipeline and one model"
+                    );
+                    let spec = specs
+                        .into_iter()
+                        .next()
+                        .context("missing distributed model")?;
+                    let engine = Engine::load_dist(
+                        dev.clone(),
+                        &spec.path,
+                        EngineConfig {
+                            load_options: LoadOptions {
+                                repack_soa: spec.repack_soa,
+                                use_cache: true,
+                            },
+                            max_context_len: spec.max_context_len,
+                            kv_dtype: spec.kv_dtype,
+                            max_batch: 64,
+                        },
+                        &dist_cfg,
+                    )?;
+                    ServerState::with_fixed_engine(dev, spec, Arc::new(engine))
+                };
+                return dubu_server::serve(Arc::new(state), &format!("{host}:{port}")).await;
+            }
+            let model = model.context("provide --model or --catalog")?;
             let id = model_id.unwrap_or_else(|| {
                 model
                     .file_stem()
@@ -363,8 +514,11 @@ async fn async_main() -> Result<()> {
                     .to_owned()
             });
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
-            let dist_cfg = dist.to_config()?;
             let state = if lazy {
+                anyhow::ensure!(
+                    dist_cfg.mode == ParallelMode::None && dist_cfg.world_size == 1,
+                    "--lazy requires local serving"
+                );
                 Arc::new(ServerState::new(
                     dev,
                     vec![CatalogModel {

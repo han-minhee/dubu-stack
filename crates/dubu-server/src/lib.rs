@@ -49,6 +49,7 @@ pub struct ServerState {
     pub dev: UmaDevice,
     slots: Mutex<BTreeMap<String, ModelSlot>>,
     load_lock: AsyncMutex<()>,
+    fixed_model: bool,
 }
 
 impl ServerState {
@@ -69,6 +70,7 @@ impl ServerState {
             dev,
             slots: Mutex::new(slots),
             load_lock: AsyncMutex::new(()),
+            fixed_model: false,
         }
     }
 
@@ -99,6 +101,25 @@ impl ServerState {
             dev,
             slots: Mutex::new(slots),
             load_lock: AsyncMutex::new(()),
+            fixed_model: false,
+        }
+    }
+
+    /// Keep the distributed engine resident for the lifetime of its workers.
+    pub fn with_fixed_engine(dev: UmaDevice, spec: CatalogModel, engine: Arc<Engine>) -> Self {
+        Self {
+            dev,
+            slots: Mutex::new(BTreeMap::from([(
+                spec.id.clone(),
+                ModelSlot {
+                    spec,
+                    state: ModelLoadState::Loaded,
+                    failed: false,
+                    engine: Some(engine),
+                },
+            )])),
+            load_lock: AsyncMutex::new(()),
+            fixed_model: true,
         }
     }
 
@@ -158,6 +179,10 @@ impl ServerState {
     }
 
     pub fn unload_model(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.fixed_model,
+            "restart all ranks to unload the distributed model"
+        );
         let mut slots = self
             .slots
             .lock()

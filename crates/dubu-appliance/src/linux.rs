@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -245,57 +245,15 @@ pub fn private_address(value: &str) -> Result<Ipv4Addr> {
     Ok(address)
 }
 
-pub fn peers(value: &str) -> Result<Vec<String>> {
-    if value.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut peers = Vec::new();
-    for peer in value.split(',') {
-        let address = peer.parse::<SocketAddrV4>().context("invalid RPC peer")?;
-        private_address(&address.ip().to_string())?;
-        let peer = address.to_string();
-        ensure!(
-            address.port() > 0 && peers.len() < 3 && !peers.contains(&peer),
-            "invalid or duplicate RPC peers"
-        );
-        peers.push(peer);
-    }
-    Ok(peers)
-}
-
-pub fn worker_arguments(bind: &str, port: &str, transport: Transport) -> Result<Vec<String>> {
-    ensure!(
-        transport != Transport::Local,
-        "workers require an explicit cluster transport"
-    );
-    let bind = private_address(bind)?.to_string();
-    let port = port.parse::<u16>().context("invalid worker port")?;
-    ensure!(port > 0, "invalid worker port");
-    Ok(vec![
-        "--host".into(),
-        bind,
-        "--port".into(),
-        port.to_string(),
-        "--device".into(),
-        "ROCm0".into(),
-        "-c".into(),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn private_rpc_workers_only() -> Result<()> {
-        assert!(worker_arguments("10.2.0.2", "50052", Transport::Local).is_err());
-        assert!(worker_arguments("8.8.8.8", "50052", Transport::Tcp).is_err());
-        assert!(worker_arguments("10.2.0.2", "0", Transport::Usb4).is_err());
-        assert_eq!(
-            worker_arguments("10.2.0.2", "50052", Transport::Usb4)?[5],
-            "ROCm0"
-        );
-        assert!(peers("10.0.0.1:42,10.0.0.1:42").is_err());
+    fn cluster_addresses_are_private() -> Result<()> {
+        assert_eq!(private_address("10.2.0.2")?.octets(), [10, 2, 0, 2]);
+        assert!(private_address("8.8.8.8").is_err());
+        assert!(private_address("0.0.0.0").is_err());
         Ok(())
     }
 

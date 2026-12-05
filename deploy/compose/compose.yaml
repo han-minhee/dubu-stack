@@ -1,4 +1,10 @@
 name: dubu
+x-cluster-settings: &cluster-settings
+  DUBU_CLUSTER_BOOTSTRAP: ${DUBU_CLUSTER_BOOTSTRAP:-}
+  DUBU_CLUSTER_LAYER_SPLIT: ${DUBU_CLUSTER_LAYER_SPLIT:-}
+  DUBU_CLUSTER_CONTEXT: ${DUBU_CLUSTER_CONTEXT:-}
+  DUBU_CLUSTER_KV: ${DUBU_CLUSTER_KV:-}
+  DUBU_CLUSTER_SHA256: ${DUBU_CLUSTER_SHA256:-}
 x-runtime: &runtime
   image: ${DUBU_IMAGE:?Set DUBU_IMAGE to the deployment digest or a local test image}
   user: "${DUBU_UID:-10001}:${DUBU_GID:-10001}"
@@ -29,9 +35,9 @@ services:
     <<: *runtime
     profiles: [head, full]
     environment:
+      <<: *cluster-settings
       NODE_ROLE: head
       DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-local}
-      RPC_PEERS: ${RPC_PEERS:-}
       NODE_GIB_LIST: ${NODE_GIB_LIST:-}
       HF_REPO: ${HF_REPO:-han-minhee/dubu-catalog}
       HF_REVISION: ${HF_REVISION:-}
@@ -42,7 +48,6 @@ services:
       DUBU_GENERATION_MODELS: ${DUBU_GENERATION_MODELS:-}
       DUBU_OPTIONAL_EMBEDDINGS: ${DUBU_OPTIONAL_EMBEDDINGS:-}
       DUBU_OFFLINE: ${DUBU_OFFLINE:-0}
-      DUBU_NATIVE_LOGS: ${DUBU_NATIVE_LOGS:-0}
       DUBU_CACHE_VERIFY_MODE: ${DUBU_CACHE_VERIFY_MODE:-buffered}
       DUBU_TLS: ${DUBU_TLS:-1}
       DUBU_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
@@ -66,15 +71,21 @@ services:
     profiles: [worker]
     network_mode: host
     environment:
+      <<: *cluster-settings
       NODE_ROLE: worker
       DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-local}
-      RPC_LISTEN_IP: ${RPC_LISTEN_IP:-127.0.0.1}
-      DUBU_RPC_ALLOWED_PEER: ${DUBU_RPC_ALLOWED_PEER:-127.0.0.1}
-      RPC_PORT: ${RPC_PORT:-50052}
+      DUBU_WORKER_MODEL_PATH: ${DUBU_WORKER_MODEL_PATH:-}
       DUBU_RENDER_DEVICE: ${RENDER_DEVICE:-/dev/dri/renderD128}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     volumes:
       - ${WORKER_CACHE_DIR:-./worker-cache}:/var/cache/dubu:Z
+      - type: bind
+        source: ${DUBU_WORKER_MODELS_DIR:-./worker-models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: Z
 
   comfy:
     image: ${DUBU_IMAGE_COMFY_IMAGE:-dubu-image-comfy:gfx1151}
