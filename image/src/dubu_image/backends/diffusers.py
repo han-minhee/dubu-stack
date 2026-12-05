@@ -7,11 +7,8 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
-from .admission import AdmissionGovernor
-
-
-class JobCancelledError(Exception):
-    """Raised when a job is cancelled at a denoising step boundary."""
+from ..admission import AdmissionGovernor
+from ..errors import JobCancelledError
 
 
 class StepPermitController:

@@ -1,39 +1,25 @@
-"""Bounded authenticated HTTP gateway over ComfyUI for Flowy and Glancey."""
+"""Model catalog, request validation, and media execution orchestration."""
 
 from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
 import hashlib
-import hmac
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
-import ssl
-from threading import Event, Lock, Thread
+from threading import Lock
 import time
 from typing import Any, Callable
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .admission import AdmissionGovernor, AdmissionPolicy
-from .diffusers_worker import JobCancelledError, PhasedDiffusersRunner
-from .jobs import (
-    CANCELLED,
-    DENOISING,
-    ENCODING,
-    FAILED,
-    JobConflictError,
-    MediaJobStore,
-    SCHEDULED,
-    SUCCEEDED,
-    TRANSCODING,
-    VAE_DECODE,
-)
+from .backends.comfyui import ComfyClient
+from .backends.diffusers import PhasedDiffusersRunner
+from .errors import GatewayError
+from .job_runner import MediaJobRunner
+from .jobs import JobConflictError, MediaJobStore, SUCCEEDED
 from .models import DEFAULT_LOCK_PATH, load_lock
 from .video import transcode_to_mp4_atomic
 from .workflows import (
@@ -47,7 +33,6 @@ from .workflows import (
 )
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-MAX_BODY_BYTES = 32 * 1024 * 1024  # allow portrait reference_b64 payloads
 
 KREA_ALLOWED_SIZES = {
     "1536x1024": (1536, 1024),
@@ -69,14 +54,6 @@ H3_ALLOWED_SIZES = {
 }
 
 
-class GatewayError(Exception):
-    def __init__(self, status: int, code: str, message: str = "") -> None:
-        super().__init__(message or code)
-        self.status = status
-        self.code = code
-        self.message = message or code
-
-
 def canonical_digest(value: Any) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
@@ -96,135 +73,6 @@ def atomic_write_json(path: Path, value: Any) -> None:
         path,
         (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
     )
-
-
-class ComfyClient:
-    """Minimal stdlib HTTP client for a local ComfyUI server."""
-
-    def __init__(self, base_url: str, *, poll_interval_s: float = 1.0, timeout_s: float = 900.0) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.poll_interval_s = poll_interval_s
-        self.timeout_s = timeout_s
-
-    def _json_request(
-        self,
-        path: str,
-        payload: dict[str, Any] | None = None,
-        *,
-        timeout: float = 30.0,
-    ) -> dict[str, Any]:
-        data = None if payload is None else json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json"} if payload is not None else {}
-        req = Request(self.base_url + path, data=data, headers=headers)
-        with urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-
-    def queue_idle(self) -> bool:
-        queue = self._json_request("/queue", timeout=15.0)
-        return not (queue.get("queue_running") or queue.get("queue_pending"))
-
-    def upload_image(self, filename: str, raw_bytes: bytes) -> str:
-        boundary = uuid4().hex
-        suffix = Path(filename).suffix.lower()
-        if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
-            suffix = ".png"
-        safe_name = f"{uuid4().hex}{suffix}"
-        header = (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="image"; filename="{safe_name}"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode("utf-8")
-        body = header + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-        req = Request(
-            self.base_url + "/upload/image",
-            data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        )
-        with urlopen(req, timeout=60.0) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-        returned = result.get("name")
-        if not returned or result.get("subfolder"):
-            raise GatewayError(502, "comfy_upload_failed", "Unexpected ComfyUI upload response")
-        return str(returned)
-
-    def interrupt(self) -> None:
-        try:
-            self._json_request("/interrupt", {}, timeout=5.0)
-        except Exception:
-            pass
-
-    def cancel_queued(self, prompt_id: str) -> None:
-        try:
-            self._json_request("/queue", {"delete": [prompt_id]}, timeout=5.0)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _mime_for_filename(filename: str) -> str:
-        suffix = Path(filename).suffix.lower()
-        return {
-            ".png": "image/png",
-            ".webp": "image/webp",
-            ".mp4": "video/mp4",
-            ".gif": "image/gif",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-        }.get(suffix, "application/octet-stream")
-
-    def render_media(
-        self,
-        prompt_id: str,
-        graph: dict[str, Any],
-        *,
-        cancel_check: Callable[[], bool] | None = None,
-    ) -> tuple[bytes, str, str]:
-        reply = self._json_request(
-            "/prompt",
-            {"prompt_id": prompt_id, "prompt": graph},
-            timeout=30.0,
-        )
-        if reply.get("prompt_id") not in (None, prompt_id):
-            raise GatewayError(409, "prompt_id_mismatch")
-        deadline = time.monotonic() + self.timeout_s
-        while time.monotonic() < deadline:
-            if cancel_check is not None and cancel_check():
-                self.cancel_queued(prompt_id)
-                self.interrupt()
-                raise GatewayError(499, "job_cancelled", f"Cancelled {prompt_id}")
-            history = self._json_request(f"/history/{prompt_id}", timeout=30.0)
-            entry = history.get(prompt_id)
-            if entry:
-                status = (entry.get("status") or {}).get("status_str")
-                if status != "success":
-                    raise GatewayError(502, "comfy_render_failed", f"ComfyUI status={status}")
-                outputs = entry.get("outputs") or {}
-                media_info = None
-                for node_out in outputs.values():
-                    for key in ("images", "videos", "gifs"):
-                        items = node_out.get(key) or []
-                        if items:
-                            media_info = items[0]
-                            break
-                    if media_info:
-                        break
-                if not media_info:
-                    raise GatewayError(502, "comfy_missing_output", "No output media in history")
-                filename = str(media_info["filename"])
-                query = urlencode(
-                    {
-                        "filename": filename,
-                        "subfolder": media_info.get("subfolder", ""),
-                        "type": media_info.get("type", "output"),
-                    }
-                )
-                with urlopen(self.base_url + "/view?" + query, timeout=60.0) as resp:
-                    return resp.read(), filename, self._mime_for_filename(filename)
-            time.sleep(self.poll_interval_s)
-        raise GatewayError(504, "comfy_render_timeout", f"Timed out waiting for {prompt_id}")
-
-    def render_graph(self, prompt_id: str, graph: dict[str, Any]) -> bytes:
-        raw, _, _ = self.render_media(prompt_id, graph)
-        return raw
 
 
 @dataclass
@@ -286,18 +134,22 @@ class ImageGatewayEngine:
         self._render_lock = Lock()
         self.job_store = MediaJobStore(config.state_dir)
         self.job_store.recover_incomplete_jobs()
-        self._stop_event = Event()
-        self._worker_wake = Event()
-        self._worker_thread: Thread | None = None
+        self._runner = MediaJobRunner(
+            job_store=self.job_store,
+            governor=self.governor,
+            comfy=self.comfy,
+            diffusers_runner=self._diffusers_runner,
+            backend=config.backend,
+            render_device=config.render_device,
+            render_lock=self._render_lock,
+            build_graph=self._build_media_job_graph,
+            transcoder=self._transcoder,
+        )
         if config.start_job_worker:
-            self._worker_thread = Thread(target=self._job_worker_loop, daemon=True)
-            self._worker_thread.start()
+            self._runner.start()
 
     def shutdown(self) -> None:
-        self._stop_event.set()
-        self._worker_wake.set()
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=5.0)
+        self._runner.shutdown()
         self.job_store.close()
 
     def _ensure_model_enabled(self, model: str) -> None:
@@ -685,7 +537,7 @@ class ImageGatewayEngine:
             raise GatewayError(409, "media_job_conflict", str(exc)) from exc
         except ValueError as exc:
             raise GatewayError(400, "invalid_media_job", str(exc)) from exc
-        self._worker_wake.set()
+        self._runner.wake()
         return self._public_job(job), created
 
     def get_media_job(self, job_id: str) -> dict[str, Any]:
@@ -701,7 +553,7 @@ class ImageGatewayEngine:
         job = self.job_store.request_cancel(job_id)
         if job is None:
             raise GatewayError(404, "job_not_found")
-        self._worker_wake.set()
+        self._runner.wake()
         return self._public_job(job)
 
     def get_media_artifact(self, job_id: str) -> tuple[bytes, str, str]:
@@ -747,324 +599,3 @@ class ImageGatewayEngine:
 
         prompt_id, graph, _, _ = self._prepare_request(payload)
         return prompt_id, graph
-
-    def _job_worker_loop(self) -> None:
-        while not self._stop_event.is_set():
-            job = self.job_store.claim_next_queued()
-            if job is None:
-                self._worker_wake.wait(timeout=0.2)
-                self._worker_wake.clear()
-                continue
-            self._execute_media_job(job)
-
-    def _execute_media_job(self, job: dict[str, Any]) -> None:
-        job_id = job["job_id"]
-        model = job["model"]
-        priority = job["priority"]
-        payload = json.loads(job["payload_json"])
-        retries = int(job.get("retries") or 0)
-        stage = SCHEDULED
-
-        try:
-            wait_start = time.monotonic()
-            while self.governor.should_yield_to_llm(priority, time.monotonic() - wait_start):
-                if self._stop_event.is_set() or self.job_store.is_cancel_requested(job_id):
-                    break
-                time.sleep(0.1)
-
-            if self.job_store.is_cancel_requested(job_id):
-                self.job_store.transition(job_id, CANCELLED)
-                return
-
-            admitted, reason, snap = self.governor.check_admission(model)
-            if not admitted:
-                self.job_store.transition(
-                    job_id,
-                    FAILED,
-                    error_code=reason.upper(),
-                    error_message=f"Admission denied before start: {reason}",
-                    peak_gtt_bytes=(
-                        int(snap["gtt_used_bytes"] * (1024**3))
-                        if snap.get("gtt_used_bytes") is not None
-                        else None
-                    ),
-                )
-                return
-
-            if self.config.backend == "diffusers" and self._diffusers_runner is not None:
-                def on_phase(new_phase: str) -> None:
-                    nonlocal stage
-                    stage = new_phase
-                    self.job_store.transition(job_id, new_phase)
-
-                def on_progress(step_idx: int, _total: int) -> None:
-                    self.job_store.transition(job_id, DENOISING, step_current=step_idx)
-
-                with self._render_lock:
-                    raw_bytes, filename, mime = self._diffusers_runner.run(
-                        model,
-                        payload,
-                        priority=priority,
-                        cancel_check=lambda: self._stop_event.is_set()
-                        or self.job_store.is_cancel_requested(job_id),
-                        phase_cb=on_phase,
-                        progress_cb=on_progress,
-                    )
-            else:
-                stage = ENCODING
-                self.job_store.transition(job_id, ENCODING)
-                prompt_id, graph = self._build_media_job_graph(job_id, payload)
-
-                if self.job_store.is_cancel_requested(job_id):
-                    self.job_store.transition(job_id, CANCELLED)
-                    return
-
-                stage = DENOISING
-                self.job_store.transition(job_id, DENOISING, step_current=0)
-                with self._render_lock:
-                    raw_bytes, filename, mime = self.comfy.render_media(
-                        prompt_id,
-                        graph,
-                        cancel_check=lambda: self._stop_event.is_set()
-                        or self.job_store.is_cancel_requested(job_id),
-                    )
-
-                if self.job_store.is_cancel_requested(job_id):
-                    self.job_store.transition(job_id, CANCELLED)
-                    return
-
-                stage = VAE_DECODE
-                self.job_store.transition(
-                    job_id,
-                    VAE_DECODE,
-                    step_current=int(job.get("step_total") or 0),
-                )
-
-            if job["media_type"] == "video":
-                stage = TRANSCODING
-                self.job_store.transition(job_id, TRANSCODING)
-                scratch = self.job_store.scratch_dir(job_id)
-                raw_ext = Path(filename).suffix or ".webp"
-                raw_path = scratch / f"raw{raw_ext}"
-                raw_path.write_bytes(raw_bytes)
-                final_mp4 = self.job_store.artifacts_root / f"{job_id}.mp4"
-                transcoded = self._transcoder(
-                    raw_path,
-                    scratch,
-                    final_mp4,
-                    render_device=self.config.render_device,
-                    fps=int(payload.get("fps", 24)),
-                )
-                self.job_store.transition(
-                    job_id,
-                    SUCCEEDED,
-                    artifact_path=str(final_mp4),
-                    artifact_sha256=transcoded["sha256"],
-                    artifact_mime="video/mp4",
-                )
-                self.job_store.purge_scratch(job_id)
-            else:
-                ext = Path(filename).suffix or ".png"
-                final_path, digest = self.job_store.commit_artifact(job_id, raw_bytes, ext, mime)
-                self.job_store.transition(
-                    job_id,
-                    SUCCEEDED,
-                    artifact_path=str(final_path),
-                    artifact_sha256=digest,
-                    artifact_mime=mime,
-                )
-        except JobCancelledError:
-            self.job_store.transition(job_id, CANCELLED)
-            return
-        except GatewayError as exc:
-            if exc.code == "job_cancelled":
-                self.job_store.transition(job_id, CANCELLED)
-                return
-            if stage in {ENCODING, TRANSCODING} and retries < 2:
-                self.job_store.requeue_for_retry(
-                    job_id,
-                    retries=retries + 1,
-                    error_message=exc.message,
-                )
-                self._worker_wake.set()
-            else:
-                self.job_store.transition(
-                    job_id,
-                    FAILED,
-                    error_code=exc.code.upper(),
-                    error_message=exc.message,
-                )
-        except Exception as exc:
-            if stage in {ENCODING, TRANSCODING} and retries < 2:
-                self.job_store.requeue_for_retry(
-                    job_id,
-                    retries=retries + 1,
-                    error_message=str(exc),
-                )
-                self._worker_wake.set()
-            else:
-                self.job_store.transition(
-                    job_id,
-                    FAILED,
-                    error_code="MEDIA_JOB_FAILED",
-                    error_message=str(exc),
-                )
-
-
-def create_http_server(
-    host: str,
-    port: int,
-    engine: ImageGatewayEngine,
-    *,
-    tls_cert: Path | None = None,
-    tls_key: Path | None = None,
-) -> ThreadingHTTPServer:
-    if not engine.config.bearer_token:
-        if not (engine.config.allow_unauthenticated_loopback and host in {"127.0.0.1", "localhost", "::1"}):
-            raise ValueError("Gateway requires a bearer token unless allow_unauthenticated_loopback=True on loopback")
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, format: str, *args: Any) -> None:  # pragma: no cover - quiet server logs
-            return
-
-        def _send_json(self, status: int, payload: Any) -> None:
-            raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _send_bytes(self, status: int, raw: bytes, content_type: str, etag: str = "") -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(raw)))
-            if etag:
-                self.send_header("ETag", f'"{etag}"')
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _read_json_body(self) -> dict[str, Any] | None:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(400, {"error": "invalid_content_length"})
-                return None
-            if length <= 0 or length > MAX_BODY_BYTES:
-                self._send_json(400, {"error": "invalid_body_size"})
-                return None
-            try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-            except Exception:
-                self._send_json(400, {"error": "invalid_json"})
-                return None
-            if not isinstance(body, dict):
-                self._send_json(400, {"error": "invalid_json"})
-                return None
-            return body
-
-        def _authorized(self) -> bool:
-            token = engine.config.bearer_token
-            if not token:
-                return True
-            header = self.headers.get("Authorization") or ""
-            if not header.startswith("Bearer "):
-                return False
-            supplied = header[7:].strip()
-            return hmac.compare_digest(supplied, token)
-
-        def _norm_path(self) -> str:
-            path = self.path.split("?", 1)[0]
-            if path.startswith("/v1/"):
-                return path[3:]
-            return path
-
-        def do_GET(self) -> None:
-            path = self._norm_path()
-            if path == "/health":
-                health = engine.health()
-                self._send_json(200 if health["comfy_reachable"] else 503, health)
-                return
-            if not self._authorized():
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
-                return
-            if path == "/models":
-                self._send_json(200, {"object": "list", "data": engine.models_status()})
-                return
-            if path == "/loras":
-                self._send_json(200, engine.loras_status())
-                return
-            if path == "/media/jobs":
-                self._send_json(200, {"object": "list", "data": engine.list_media_jobs()})
-                return
-            if path.startswith("/media/jobs/"):
-                rest = path[len("/media/jobs/") :]
-                try:
-                    if rest.endswith("/artifact"):
-                        job_id = rest[: -len("/artifact")]
-                        if not job_id or "/" in job_id:
-                            self._send_json(404, {"error": "not_found"})
-                            return
-                        raw, mime, sha = engine.get_media_artifact(job_id)
-                        self._send_bytes(200, raw, mime, sha)
-                        return
-                    if "/" in rest or not rest:
-                        self._send_json(404, {"error": "not_found"})
-                        return
-                    self._send_json(200, engine.get_media_job(rest))
-                except GatewayError as exc:
-                    self._send_json(exc.status, {"error": exc.code, "message": exc.message})
-                return
-            self._send_json(404, {"error": "not_found"})
-
-        def do_POST(self) -> None:
-            if not self._authorized():
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
-                return
-            path = self._norm_path()
-            if path not in {"/images/generations", "/media/jobs"}:
-                self._send_json(404, {"error": "not_found"})
-                return
-            body = self._read_json_body()
-            if body is None:
-                return
-            try:
-                if path == "/images/generations":
-                    result = engine.generate(body)
-                    self._send_json(200, result)
-                else:
-                    job, created = engine.submit_media_job(body)
-                    self._send_json(202 if created else 200, job)
-            except GatewayError as exc:
-                self._send_json(exc.status, {"error": exc.code, "message": exc.message})
-            except Exception as exc:  # pragma: no cover
-                self._send_json(502, {"error": "upstream_error", "message": str(exc)})
-
-        def do_DELETE(self) -> None:
-            if not self._authorized():
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
-                return
-            path = self._norm_path()
-            if path.startswith("/media/jobs/"):
-                job_id = path[len("/media/jobs/") :]
-                if job_id and "/" not in job_id:
-                    try:
-                        self._send_json(200, engine.cancel_media_job(job_id))
-                    except GatewayError as exc:
-                        self._send_json(exc.status, {"error": exc.code, "message": exc.message})
-                    return
-            self._send_json(404, {"error": "not_found"})
-
-    server = ThreadingHTTPServer((host, port), Handler)
-    if tls_cert or tls_key:
-        if not (tls_cert and tls_key):
-            raise ValueError("Both tls_cert and tls_key are required for TLS")
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
-        server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    return server

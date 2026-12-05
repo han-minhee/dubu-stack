@@ -4,11 +4,11 @@ This stack (`dubu-image` and its `dubu-video` workload under `Dubu`) focuses on 
 
 ## Model Lock and Licensing Audit
 
-`models/lock.json` pins 12 verified image artifacts across two base models:
+`src/dubu_image/_assets/models/lock.json` pins 12 verified image artifacts across two base models:
 
-- **`krea-2-turbo-bf16`** (`Comfy-Org/Krea-2`, `krea-2-community-license`): Drop-in ComfyUI Krea 2 workflow (`workflows/krea2.json`) with 6 Glancey style LoRAs. Note this is `Comfy-Org/Krea-2`, not `FLUX.1-Krea-dev`.
-- **`minimax-h3-image`** (`MiniMaxAI/MiniMax-H3-Image`, `MiniMax-H3-Image Community License Agreement`): Subject to territorial exclusions (including the United States, the European Union, the United Kingdom, and South Korea) and revenue thresholds. In excluded territories, disable local inference via `DUBU_IMAGE_DISABLED_MODELS=minimax-h3-image` (or `--disable-model minimax-h3-image`), which returns HTTP `403 model_disabled_by_policy` while keeping `models/lock.json` checksums intact.
-- **`wan2.2-ti2v-5b`** (`workflows/wan22_ti2v_5b.json`, Apache 2.0): Selected first `dubu-video` workload (`1280x704` or `832x480` fast tier, up to 121 frames at 24 fps, tiled 3D VAE decode) paired with FFmpeg VA-API VCN muxing (`hevc_vaapi`, falling back to `av1_vaapi`, `h264_vaapi`, or `libx265`).
+- **`krea-2-turbo-bf16`** (`Comfy-Org/Krea-2`, `krea-2-community-license`): Drop-in ComfyUI Krea 2 workflow (`src/dubu_image/_assets/workflows/krea2.json`) with 6 Glancey style LoRAs. Note this is `Comfy-Org/Krea-2`, not `FLUX.1-Krea-dev`.
+- **`minimax-h3-image`** (`MiniMaxAI/MiniMax-H3-Image`, `MiniMax-H3-Image Community License Agreement`): Subject to territorial exclusions (including the United States, the European Union, the United Kingdom, and South Korea) and revenue thresholds. In excluded territories, disable local inference via `DUBU_IMAGE_DISABLED_MODELS=minimax-h3-image` (or `--disable-model minimax-h3-image`), which returns HTTP `403 model_disabled_by_policy` while keeping `src/dubu_image/_assets/models/lock.json` checksums intact.
+- **`wan2.2-ti2v-5b`** (`src/dubu_image/_assets/workflows/wan22_ti2v_5b.json`, Apache 2.0): Selected first `dubu-video` workload (`1280x704` or `832x480` fast tier, up to 121 frames at 24 fps, tiled 3D VAE decode) paired with FFmpeg VA-API VCN muxing (`hevc_vaapi`, falling back to `av1_vaapi`, `h264_vaapi`, or `libx265`).
 
 ## ROCm 10.2.0 and Attention Pinning
 
