@@ -54,4 +54,25 @@ mod tests {
         assert!(native_model(&model, path).is_err());
         Ok(())
     }
+
+    #[test]
+    fn documented_smoke_catalogs_pin_the_same_model() -> Result<()> {
+        let local = Manifest::parse(
+            include_bytes!("../../../deploy/examples/qwen3-1-node.json"),
+            1,
+            true,
+        )?;
+        let cluster = Manifest::parse(
+            include_bytes!("../../../deploy/examples/qwen3-2-node.json"),
+            2,
+            true,
+        )?;
+        let (local, cluster) = (&local.models[0], &cluster.models[0]);
+        assert_eq!(local.id, cluster.id);
+        assert_eq!(local.files[0].sha256, cluster.files[0].sha256);
+        assert_eq!(local.context, cluster.context);
+        assert_eq!(local.cache, cluster.cache);
+        assert_eq!(cluster.placement, crate::catalog::Placement::Pooled);
+        Ok(())
+    }
 }
