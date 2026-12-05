@@ -276,15 +276,24 @@ pub fn q8_0_row_strides(cols: usize, pad_pow2: bool) -> (usize, usize) {
     }
 }
 
+/// Return `(qs_total_bytes, scales_total_bytes)` for `Q8_0` SoA byte repack of `total_rows` rows.
+pub fn q8_0_repack_byte_sizes(total_rows: usize, cols: usize, pad_pow2: bool) -> (usize, usize) {
+    let (qs_row_stride_u32, scales_per_row_u32) = q8_0_row_strides(cols, pad_pow2);
+    (
+        total_rows * qs_row_stride_u32 * 4,
+        total_rows * scales_per_row_u32 * 4,
+    )
+}
+
 /// Parallel-repack one or more vertically stacked GGML `Q8_0` slices `(&[u8], rows)` directly
-/// into uninitialized page-fault-free `Vec<u8>` buffers suitable for `Bytes::from_bytes_vec`.
-pub fn repack_q8_0_multi_bytes(
+/// into `qs_buf` and `sc_buf`, reusing existing capacity when large enough.
+pub fn repack_q8_0_multi_into(
     parts: &[(&[u8], usize)],
     cols: usize,
     pad_pow2: bool,
+    mut qs_buf: Vec<u8>,
+    mut sc_buf: Vec<u8>,
 ) -> Result<RepackedQ8_0Bytes> {
-    use std::mem::{ManuallyDrop, MaybeUninit};
-
     let row_bytes = DType::Q8_0.row_bytes(cols)?;
     let mut total_rows = 0usize;
     for &(raw, rows) in parts {
@@ -307,94 +316,94 @@ pub fn repack_q8_0_multi_bytes(
 
     let qs_total_bytes = total_rows * qs_stride_bytes;
     let sc_total_bytes = total_rows * sc_stride_bytes;
-    let mut qs_uninit: Vec<MaybeUninit<u8>> = Vec::with_capacity(qs_total_bytes);
-    let mut sc_uninit: Vec<MaybeUninit<u8>> = Vec::with_capacity(sc_total_bytes);
-    // SAFETY: `MaybeUninit<u8>` requires no initialization before setting len to capacity.
-    unsafe {
-        qs_uninit.set_len(qs_total_bytes);
-        sc_uninit.set_len(sc_total_bytes);
+    qs_buf.clear();
+    if qs_buf.capacity() < qs_total_bytes {
+        qs_buf.reserve_exact(qs_total_bytes);
+    }
+    sc_buf.clear();
+    if sc_buf.capacity() < sc_total_bytes {
+        sc_buf.reserve_exact(sc_total_bytes);
     }
 
-    let mut qs_rest = &mut qs_uninit[..];
-    let mut sc_rest = &mut sc_uninit[..];
-    for &(raw, rows) in parts {
-        if rows == 0 {
-            continue;
-        }
-        let expected = rows * row_bytes;
-        let (qs_part, qs_tail) = qs_rest.split_at_mut(rows * qs_stride_bytes);
-        let (sc_part, sc_tail) = sc_rest.split_at_mut(rows * sc_stride_bytes);
-        qs_rest = qs_tail;
-        sc_rest = sc_tail;
+    {
+        let mut qs_rest = &mut qs_buf.spare_capacity_mut()[..qs_total_bytes];
+        let mut sc_rest = &mut sc_buf.spare_capacity_mut()[..sc_total_bytes];
+        for &(raw, rows) in parts {
+            if rows == 0 {
+                continue;
+            }
+            let expected = rows * row_bytes;
+            let (qs_part, qs_tail) = qs_rest.split_at_mut(rows * qs_stride_bytes);
+            let (sc_part, sc_tail) = sc_rest.split_at_mut(rows * sc_stride_bytes);
+            qs_rest = qs_tail;
+            sc_rest = sc_tail;
 
-        qs_part
-            .par_chunks_exact_mut(qs_stride_bytes)
-            .zip(sc_part.par_chunks_exact_mut(sc_stride_bytes))
-            .zip(raw[..expected].par_chunks_exact(row_bytes))
-            .for_each(|((row_qs, row_sc), row_raw)| {
-                for b in 0..blocks_per_row {
-                    let off = b * 34;
-                    #[cfg(target_endian = "little")]
-                    // SAFETY: source and destination are valid, non-overlapping byte ranges inside each row.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            row_raw.as_ptr().add(off),
-                            row_sc.as_mut_ptr().add(b * 2) as *mut u8,
-                            2,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            row_raw.as_ptr().add(off + 2),
-                            row_qs.as_mut_ptr().add(b * 32) as *mut u8,
-                            32,
-                        );
-                    }
-                    #[cfg(not(target_endian = "little"))]
-                    {
-                        let d_bits = u16::from_le_bytes([row_raw[off], row_raw[off + 1]]);
-                        let d_bytes = d_bits.to_ne_bytes();
-                        row_sc[b * 2].write(d_bytes[0]);
-                        row_sc[b * 2 + 1].write(d_bytes[1]);
-                        for i in 0..32 {
-                            row_qs[b * 32 + i].write(row_raw[off + 2 + i]);
+            qs_part
+                .par_chunks_exact_mut(qs_stride_bytes)
+                .zip(sc_part.par_chunks_exact_mut(sc_stride_bytes))
+                .zip(raw[..expected].par_chunks_exact(row_bytes))
+                .for_each(|((row_qs, row_sc), row_raw)| {
+                    for b in 0..blocks_per_row {
+                        let off = b * 34;
+                        #[cfg(target_endian = "little")]
+                        // SAFETY: source and destination are valid, non-overlapping byte ranges inside each row.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                row_raw.as_ptr().add(off),
+                                row_sc.as_mut_ptr().add(b * 2) as *mut u8,
+                                2,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                row_raw.as_ptr().add(off + 2),
+                                row_qs.as_mut_ptr().add(b * 32) as *mut u8,
+                                32,
+                            );
+                        }
+                        #[cfg(not(target_endian = "little"))]
+                        {
+                            let d_bits = u16::from_le_bytes([row_raw[off], row_raw[off + 1]]);
+                            let d_bytes = d_bits.to_ne_bytes();
+                            row_sc[b * 2].write(d_bytes[0]);
+                            row_sc[b * 2 + 1].write(d_bytes[1]);
+                            for i in 0..32 {
+                                row_qs[b * 32 + i].write(row_raw[off + 2 + i]);
+                            }
                         }
                     }
-                }
-                for slot in &mut row_qs[qs_used_bytes..] {
-                    slot.write(0);
-                }
-                for slot in &mut row_sc[sc_used_bytes..] {
-                    slot.write(0);
-                }
-            });
+                    for slot in &mut row_qs[qs_used_bytes..] {
+                        slot.write(0);
+                    }
+                    for slot in &mut row_sc[sc_used_bytes..] {
+                        slot.write(0);
+                    }
+                });
+        }
     }
 
-    let mut qs_uninit = ManuallyDrop::new(qs_uninit);
-    let mut sc_uninit = ManuallyDrop::new(sc_uninit);
-    // SAFETY: every byte of `qs_uninit` and `sc_uninit` was initialized above.
-    let qs = unsafe {
-        Vec::from_raw_parts(
-            qs_uninit.as_mut_ptr() as *mut u8,
-            qs_total_bytes,
-            qs_uninit.capacity(),
-        )
-    };
-    // SAFETY: every byte of `sc_uninit` was initialized above.
-    let scales = unsafe {
-        Vec::from_raw_parts(
-            sc_uninit.as_mut_ptr() as *mut u8,
-            sc_total_bytes,
-            sc_uninit.capacity(),
-        )
-    };
+    // SAFETY: every byte in `..qs_total_bytes` and `..sc_total_bytes` was initialized above.
+    unsafe {
+        qs_buf.set_len(qs_total_bytes);
+        sc_buf.set_len(sc_total_bytes);
+    }
 
     Ok(RepackedQ8_0Bytes {
         rows: total_rows,
         cols,
-        qs,
-        scales,
+        qs: qs_buf,
+        scales: sc_buf,
         qs_row_stride_u32,
         scales_per_row_u32,
     })
+}
+
+/// Parallel-repack one or more vertically stacked GGML `Q8_0` slices `(&[u8], rows)` directly
+/// into uninitialized page-fault-free `Vec<u8>` buffers suitable for `Bytes::from_bytes_vec`.
+pub fn repack_q8_0_multi_bytes(
+    parts: &[(&[u8], usize)],
+    cols: usize,
+    pad_pow2: bool,
+) -> Result<RepackedQ8_0Bytes> {
+    repack_q8_0_multi_into(parts, cols, pad_pow2, Vec::new(), Vec::new())
 }
 
 /// Repack a single GGML `Q8_0` matrix `[rows, cols]` into zero-copy byte buffers.

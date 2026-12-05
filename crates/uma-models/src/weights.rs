@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use half::{bf16, f16};
 use rayon::prelude::*;
 use uma_core::{
-    DType, UmaCacheFile, UmaCacheTensorData, f32_to_f16_bits, repack_q4_0, repack_q4_k,
-    repack_q8_0_bytes, repack_q8_0_multi_bytes, write_uma_cache,
+    DType, UmaCacheFile, UmaCacheTensorData, UmaShardFile, f32_to_f16_bits, q8_0_repack_byte_sizes,
+    repack_q4_0, repack_q4_k, repack_q8_0_multi_into, write_uma_cache,
 };
 use uma_gguf::{GgmlType, GgufFile};
 use uma_kernels::{GpuBuffer, UmaDevice};
@@ -117,7 +117,7 @@ mod linux_alloc {
         pub fn enter() -> Self {
             if GUARD_DEPTH.fetch_add(1, Ordering::SeqCst) == 0 {
                 unsafe {
-                    let _ = mallopt(M_MMAP_THRESHOLD, 512 << 20);
+                    let _ = mallopt(M_MMAP_THRESHOLD, 0x7FFF_0000);
                     let _ = mallopt(M_TRIM_THRESHOLD, -1);
                 }
             }
@@ -148,16 +148,472 @@ mod linux_alloc {
     }
 }
 
+pub(crate) fn load_shard_vec(
+    dev: &UmaDevice,
+    shard: &UmaShardFile,
+    name: &str,
+    bytes_out: &mut u64,
+) -> Result<GpuBuffer> {
+    let entry = shard.tensor(name)?;
+    let raw = shard.plane_bytes(entry, "data")?;
+    let buf = match entry.dtype {
+        DType::F32 => dev.create_u32_from_bytes(raw),
+        DType::BF16 => {
+            let f32s: Vec<f32> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16::from_le_bytes(*c).to_f32())
+                .collect();
+            dev.create_f32(&f32s)
+        }
+        DType::F16 => {
+            let f32s: Vec<f32> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16::from_le_bytes(*c).to_f32())
+                .collect();
+            dev.create_f32(&f32s)
+        }
+        other => {
+            return Err(ModelError::Unsupported(format!(
+                "unsupported 1D uma-shard dtype {other:?} for {name}"
+            )));
+        }
+    };
+    *bytes_out += buf.byte_len() as u64;
+    Ok(buf)
+}
+
+pub(crate) fn load_shard_opt_vec(
+    dev: &UmaDevice,
+    shard: &UmaShardFile,
+    name: &str,
+    bytes_out: &mut u64,
+) -> Result<Option<GpuBuffer>> {
+    if shard.has_tensor(name) {
+        Ok(Some(load_shard_vec(dev, shard, name, bytes_out)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn load_shard_matrix(
+    dev: &UmaDevice,
+    shard: &UmaShardFile,
+    name: &str,
+    bytes_out: &mut u64,
+) -> Result<WeightMatrix> {
+    let entry = shard.tensor(name)?;
+    if entry.shape.len() != 2 {
+        return Err(ModelError::Unsupported(format!(
+            "expected 2D shape for uma-shard matrix {name}, got {:?}",
+            entry.shape
+        )));
+    }
+    let rows = entry.shape[0];
+    let cols = entry.shape[1];
+    let padded_rows = entry.padded_rows;
+    let wm = match entry.dtype {
+        DType::F32 => {
+            let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
+            WeightMatrix::F32 { buf, rows, cols }
+        }
+        DType::F16 => {
+            let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
+            WeightMatrix::F16Packed { buf, rows, cols }
+        }
+        DType::BF16 => {
+            let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
+            WeightMatrix::Bf16Packed { buf, rows, cols }
+        }
+        DType::UQ4_BF => {
+            let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
+            let scales_mins = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales_mins")?);
+            WeightMatrix::Uq4Bf {
+                qs,
+                scales_mins,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U_PROG24 => {
+            let plane_hi = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_hi")?);
+            let plane_lo = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_lo")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U3_TMAC => {
+            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::U3Tmac {
+                bitplanes,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U3_TMAC_64 => {
+            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::U3Tmac64 {
+                bitplanes,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U2_TMAC => {
+            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::U2Tmac {
+                bitplanes,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        other => {
+            return Err(ModelError::Unsupported(format!(
+                "unsupported 2D uma-shard dtype {other:?} for {name}"
+            )));
+        }
+    };
+    *bytes_out += wm.gpu_bytes();
+    Ok(wm)
+}
+
+pub(crate) fn load_shard_opt_matrix(
+    dev: &UmaDevice,
+    shard: &UmaShardFile,
+    name: &str,
+    bytes_out: &mut u64,
+) -> Result<Option<WeightMatrix>> {
+    if shard.has_tensor(name) {
+        Ok(Some(load_shard_matrix(dev, shard, name, bytes_out)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn load_shard_packed_moe(
+    dev: &UmaDevice,
+    shard: &UmaShardFile,
+    name: &str,
+    bytes_out: &mut u64,
+) -> Result<crate::arch::PackedMoeProj> {
+    let entry = shard.tensor(name)?;
+    if entry.shape.len() != 3 {
+        return Err(ModelError::Unsupported(format!(
+            "expected 3D shape [n_experts, rows, cols] for uma-shard MoE {name}, got {:?}",
+            entry.shape
+        )));
+    }
+    let n_experts = entry.shape[0];
+    let rows_per_expert = entry.shape[1];
+    let cols = entry.shape[2];
+    let padded_rows = entry.padded_rows;
+    let proj = match entry.dtype {
+        DType::U3_TMAC_64 => {
+            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            crate::arch::PackedMoeProj::U3Tmac64 {
+                bitplanes,
+                scales,
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U2_TMAC => {
+            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            crate::arch::PackedMoeProj::U2Tmac {
+                bitplanes,
+                scales,
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::F32 => {
+            let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
+            crate::arch::PackedMoeProj::F32 {
+                buf,
+                n_experts,
+                rows_per_expert,
+                cols,
+            }
+        }
+        other => {
+            return Err(ModelError::Unsupported(format!(
+                "unsupported 3D MoE uma-shard dtype {other:?} for {name}"
+            )));
+        }
+    };
+    *bytes_out += proj.byte_size();
+    Ok(proj)
+}
+
 impl TransformerWeights {
+    pub fn load_uma_shard_dist(
+        dev: &UmaDevice,
+        shard: &UmaShardFile,
+        cfg: &ModelConfig,
+        _opts: &LoadOptions,
+        dist: Option<&crate::dist::DistContext>,
+    ) -> Result<Self> {
+        let _alloc_guard = linux_alloc::LinuxLoadAllocGuard::enter();
+        if let Some(d) = dist {
+            if shard.header.rank != d.rank() || shard.header.world_size != d.world_size() {
+                return Err(ModelError::Unsupported(format!(
+                    "uma-shard rank/world ({}/{}) mismatches distributed topology ({}/{})",
+                    shard.header.rank,
+                    shard.header.world_size,
+                    d.rank(),
+                    d.world_size()
+                )));
+            }
+        } else if shard.header.world_size != 1 {
+            return Err(ModelError::Unsupported(format!(
+                "uma-shard has world_size={} but engine was loaded without distributed comm",
+                shard.header.world_size
+            )));
+        }
+
+        let mut total_gpu_bytes = 0u64;
+        let (token_embd, output) = dev.with_persistent_allocations(|| -> Result<_> {
+            let token_embd =
+                load_shard_matrix(dev, shard, "token_embd.weight", &mut total_gpu_bytes)?;
+            let output = if cfg.tie_word_embeddings || !shard.has_tensor("output.weight") {
+                None
+            } else {
+                Some(load_shard_matrix(
+                    dev,
+                    shard,
+                    "output.weight",
+                    &mut total_gpu_bytes,
+                )?)
+            };
+            Ok((token_embd, output))
+        })?;
+
+        let output_norm = if shard.has_tensor("output_norm.weight") {
+            load_shard_vec(dev, shard, "output_norm.weight", &mut total_gpu_bytes)?
+        } else {
+            dev.zeros_f32(cfg.hidden_size)
+        };
+
+        if cfg.arch == ModelArch::MiniMaxM3 {
+            let variant = ModelWeightsVariant::MiniMaxM3(Box::new(
+                crate::arch::minimax_m3::load_minimax_m3_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
+            return Ok(Self {
+                token_embd,
+                layers: Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+            });
+        }
+
+        if cfg.arch.is_frontier() {
+            return Err(ModelError::Unsupported(format!(
+                ".uma-shard v2 runtime loader does not yet support arch {:?}",
+                cfg.arch
+            )));
+        }
+
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        dev.with_persistent_allocations(|| -> Result<()> {
+            for l in 0..cfg.n_layers {
+                let attn_norm = load_shard_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_norm.weight"),
+                    &mut total_gpu_bytes,
+                )?;
+                let q_proj = load_shard_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_q.weight"),
+                    &mut total_gpu_bytes,
+                )?;
+                let k_proj = load_shard_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_k.weight"),
+                    &mut total_gpu_bytes,
+                )?;
+                let v_proj = load_shard_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_v.weight"),
+                    &mut total_gpu_bytes,
+                )?;
+                let o_proj = load_shard_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_output.weight"),
+                    &mut total_gpu_bytes,
+                )?;
+                let ffn_norm = load_shard_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.ffn_norm.weight"),
+                    &mut total_gpu_bytes,
+                )?;
+                let q_bias = load_shard_opt_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_q.bias"),
+                    &mut total_gpu_bytes,
+                )?;
+                let k_bias = load_shard_opt_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_k.bias"),
+                    &mut total_gpu_bytes,
+                )?;
+                let v_bias = load_shard_opt_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_v.bias"),
+                    &mut total_gpu_bytes,
+                )?;
+                let q_norm = load_shard_opt_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_q_norm.weight"),
+                    &mut total_gpu_bytes,
+                )?;
+                let k_norm = load_shard_opt_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_k_norm.weight"),
+                    &mut total_gpu_bytes,
+                )?;
+                let ffn = if cfg.n_experts > 0 {
+                    let router = load_shard_matrix(
+                        dev,
+                        shard,
+                        &format!("blk.{l}.ffn_gate_inp.weight"),
+                        &mut total_gpu_bytes,
+                    )?;
+                    let mut experts = Vec::with_capacity(cfg.n_experts);
+                    for e in 0..cfg.n_experts {
+                        experts.push(ExpertWeights {
+                            gate: load_shard_matrix(
+                                dev,
+                                shard,
+                                &format!("blk.{l}.ffn_gate.{e}.weight"),
+                                &mut total_gpu_bytes,
+                            )?,
+                            up: load_shard_matrix(
+                                dev,
+                                shard,
+                                &format!("blk.{l}.ffn_up.{e}.weight"),
+                                &mut total_gpu_bytes,
+                            )?,
+                            down: load_shard_matrix(
+                                dev,
+                                shard,
+                                &format!("blk.{l}.ffn_down.{e}.weight"),
+                                &mut total_gpu_bytes,
+                            )?,
+                        });
+                    }
+                    FfnWeights::Moe { router, experts }
+                } else {
+                    FfnWeights::Dense {
+                        gate: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("blk.{l}.ffn_gate.weight"),
+                            &mut total_gpu_bytes,
+                        )?,
+                        up: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("blk.{l}.ffn_up.weight"),
+                            &mut total_gpu_bytes,
+                        )?,
+                        down: load_shard_matrix(
+                            dev,
+                            shard,
+                            &format!("blk.{l}.ffn_down.weight"),
+                            &mut total_gpu_bytes,
+                        )?,
+                    }
+                };
+                layers.push(LayerWeights {
+                    attn_norm,
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    q_bias,
+                    k_bias,
+                    v_bias,
+                    q_norm,
+                    k_norm,
+                    o_proj,
+                    ffn_norm,
+                    ffn,
+                });
+            }
+            Ok(())
+        })?;
+
+        Ok(Self {
+            token_embd,
+            layers,
+            output_norm,
+            output,
+            total_gpu_bytes,
+            variant: ModelWeightsVariant::Standard,
+        })
+    }
+
     pub fn load(
         dev: &UmaDevice,
         gguf: &GgufFile,
         cfg: &ModelConfig,
         opts: &LoadOptions,
     ) -> Result<Self> {
+        Self::load_dist(dev, gguf, cfg, opts, None)
+    }
+
+    pub fn load_dist(
+        dev: &UmaDevice,
+        gguf: &GgufFile,
+        cfg: &ModelConfig,
+        opts: &LoadOptions,
+        dist: Option<&crate::dist::DistContext>,
+    ) -> Result<Self> {
         let _alloc_guard = linux_alloc::LinuxLoadAllocGuard::enter();
         if cfg.arch.is_frontier() {
-            return Self::load_frontier(dev, gguf, cfg, opts);
+            return Self::load_frontier_dist(dev, gguf, cfg, opts, dist);
         }
         let cache_path = cache_path_for(gguf);
         let cache = if opts.repack_soa && opts.use_cache && cache_path.exists() {
@@ -386,32 +842,75 @@ impl TransformerWeights {
         })
     }
 
-    fn load_frontier(
+    fn load_frontier_dist(
         dev: &UmaDevice,
         gguf: &GgufFile,
         cfg: &ModelConfig,
         opts: &LoadOptions,
+        dist: Option<&crate::dist::DistContext>,
     ) -> Result<Self> {
         let _alloc_guard = linux_alloc::LinuxLoadAllocGuard::enter();
         let mut total_gpu_bytes = 0u64;
         let (token_embd, output) = dev.with_persistent_allocations(|| -> Result<_> {
-            let token_embd = crate::arch::load_matrix(
-                dev,
-                gguf,
-                "token_embd.weight",
-                opts,
-                &mut total_gpu_bytes,
-            )?;
+            let token_embd = if let Some(d) = dist
+                && d.vocab_sharded
+                && cfg.arch == ModelArch::MiniMaxM3
+            {
+                let info = gguf.tensor_info("token_embd.weight")?;
+                let (rows, cols) = info.matrix_shape()?;
+                let dt = info.ggml_type.to_dtype()?;
+                let raw = gguf.tensor_bytes("token_embd.weight")?;
+                let rb = dt.row_bytes(cols)?;
+                assert!(d.vocab_offset + d.local_vocab <= rows);
+                let mut bf_bytes = Vec::with_capacity(d.local_vocab * cols * 2);
+                let mut tmp = vec![0.0f32; cols];
+                for r in d.vocab_offset..d.vocab_offset + d.local_vocab {
+                    uma_core::dequantize_row(dt, &raw[r * rb..(r + 1) * rb], &mut tmp)?;
+                    for &v in &tmp {
+                        bf_bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+                    }
+                }
+                let buf = dev.create_u32_from_vec_u8(bf_bytes);
+                let m = WeightMatrix::Bf16Packed {
+                    buf,
+                    rows: d.local_vocab,
+                    cols,
+                };
+                total_gpu_bytes += m.gpu_bytes();
+                m
+            } else {
+                crate::arch::load_matrix(
+                    dev,
+                    gguf,
+                    "token_embd.weight",
+                    opts,
+                    &mut total_gpu_bytes,
+                )?
+            };
             let output = if cfg.tie_word_embeddings {
                 None
             } else {
-                Some(crate::arch::load_matrix(
-                    dev,
-                    gguf,
-                    "output.weight",
-                    opts,
-                    &mut total_gpu_bytes,
-                )?)
+                let out_p = if let Some(d) = dist
+                    && d.vocab_sharded
+                    && cfg.arch == ModelArch::MiniMaxM3
+                {
+                    slice_prepared_rows(
+                        gguf,
+                        "output.weight",
+                        d.vocab_offset,
+                        d.local_vocab,
+                        opts.repack_soa,
+                    )?
+                } else {
+                    crate::weights::prepare_matrix_from_gguf(
+                        gguf,
+                        "output.weight",
+                        opts.repack_soa,
+                    )?
+                };
+                let out_m = crate::weights::upload_matrix(dev, out_p);
+                total_gpu_bytes += out_m.gpu_bytes();
+                Some(out_m)
             };
             Ok((token_embd, output))
         })?;
@@ -458,6 +957,7 @@ impl TransformerWeights {
                     gguf,
                     cfg,
                     opts,
+                    dist,
                     &mut total_gpu_bytes,
                 )?,
             )),
@@ -515,15 +1015,134 @@ pub(crate) fn read_f32_vector(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+fn q8_0_pad_pow2() -> bool {
+    static PAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PAD.get_or_init(|| {
+        !matches!(
+            std::env::var("UMA_Q8_PAD_POW2")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0") | Some("false") | Some("no")
+        )
+    })
+}
+
+pub(crate) fn matrix_q8_0_repack_byte_sizes(gguf: &GgufFile, name: &str) -> (usize, usize) {
+    let Ok(info) = gguf.tensor_info(name) else {
+        return (0, 0);
+    };
+    if info.ggml_type != GgmlType::Q8_0 {
+        return (0, 0);
+    }
+    let Ok((rows, cols)) = info.matrix_shape() else {
+        return (0, 0);
+    };
+    q8_0_repack_byte_sizes(rows, cols, q8_0_pad_pow2())
+}
+
+pub(crate) fn qkv_q8_0_repack_byte_sizes(
+    gguf: &GgufFile,
+    q_name: &str,
+    k_name: Option<&str>,
+    v_name: Option<&str>,
+    repack_soa: bool,
+) -> (usize, usize) {
+    let Ok(q_info) = gguf.tensor_info(q_name) else {
+        return (0, 0);
+    };
+    if q_info.ggml_type != GgmlType::Q8_0 {
+        return (0, 0);
+    }
+    let Ok((q_rows, q_cols)) = q_info.matrix_shape() else {
+        return (0, 0);
+    };
+    let Some(kn) = k_name.filter(|n| gguf.tensors.contains_key(*n)) else {
+        return q8_0_repack_byte_sizes(q_rows, q_cols, q8_0_pad_pow2());
+    };
+    if !repack_soa {
+        return (0, 0);
+    }
+    let Ok(k_info) = gguf.tensor_info(kn) else {
+        return (0, 0);
+    };
+    let Ok((k_rows, k_cols)) = k_info.matrix_shape() else {
+        return (0, 0);
+    };
+    if k_info.ggml_type != GgmlType::Q8_0 || k_cols != q_cols {
+        return (0, 0);
+    }
+    let mut total_rows = q_rows + k_rows;
+    if let Some(vn) = v_name.filter(|n| gguf.tensors.contains_key(*n)) {
+        let Ok(v_info) = gguf.tensor_info(vn) else {
+            return (0, 0);
+        };
+        let Ok((v_rows, v_cols)) = v_info.matrix_shape() else {
+            return (0, 0);
+        };
+        if v_info.ggml_type != GgmlType::Q8_0 || v_cols != q_cols {
+            return (0, 0);
+        }
+        total_rows += v_rows;
+    }
+    q8_0_repack_byte_sizes(total_rows, q_cols, q8_0_pad_pow2())
+}
+
+pub(crate) fn prepare_matrix_into(
+    gguf: &GgufFile,
+    name: &str,
+    repack_soa: bool,
+    qs_buf: Vec<u8>,
+    sc_buf: Vec<u8>,
+) -> Result<PreparedTensor> {
+    let info = gguf.tensor_info(name)?;
+    let (rows, cols) = info.matrix_shape()?;
+    let raw = gguf.tensor_bytes(name)?;
+    prepare_raw_slice_into(
+        name,
+        info.ggml_type,
+        rows,
+        cols,
+        raw,
+        repack_soa,
+        qs_buf,
+        sc_buf,
+    )
+}
+
+fn slice_prepared_rows(
+    gguf: &GgufFile,
+    name: &str,
+    row_offset: usize,
+    n_rows: usize,
+    repack_soa: bool,
+) -> Result<PreparedTensor> {
+    let info = gguf.tensor_info(name)?;
+    let (rows, cols) = info.matrix_shape()?;
+    if row_offset + n_rows > rows {
+        return Err(ModelError::Unsupported(format!(
+            "slice_prepared_rows out of bounds for {name}: {row_offset}+{n_rows} > {rows}"
+        )));
+    }
+    let dt = info.ggml_type.to_dtype()?;
+    let rb = dt.row_bytes(cols)?;
+    let raw = gguf.tensor_bytes(name)?;
+    prepare_raw_slice(
+        name,
+        info.ggml_type,
+        n_rows,
+        cols,
+        &raw[row_offset * rb..(row_offset + n_rows) * rb],
+        repack_soa,
+    )
+}
+
 pub(crate) fn prepare_matrix_from_gguf(
     gguf: &GgufFile,
     name: &str,
     repack_soa: bool,
 ) -> Result<PreparedTensor> {
-    let info = gguf.tensor_info(name)?;
-    let (rows, cols) = info.matrix_shape()?;
-    let raw = gguf.tensor_bytes(name)?;
-    prepare_raw_slice(name, info.ggml_type, rows, cols, raw, repack_soa)
+    prepare_matrix_into(gguf, name, repack_soa, Vec::new(), Vec::new())
 }
 
 pub(crate) fn prepare_raw_slice(
@@ -533,6 +1152,29 @@ pub(crate) fn prepare_raw_slice(
     cols: usize,
     raw: &[u8],
     repack_soa: bool,
+) -> Result<PreparedTensor> {
+    prepare_raw_slice_into(
+        name,
+        ggml_type,
+        rows,
+        cols,
+        raw,
+        repack_soa,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_raw_slice_into(
+    name: &str,
+    ggml_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    raw: &[u8],
+    repack_soa: bool,
+    qs_buf: Vec<u8>,
+    sc_buf: Vec<u8>,
 ) -> Result<PreparedTensor> {
     let dtype = ggml_type.to_dtype()?;
 
@@ -641,7 +1283,8 @@ pub(crate) fn prepare_raw_slice(
             })
         }
         DType::Q8_0 => {
-            let rep = repack_q8_0_bytes(raw, rows, cols, true)?;
+            let rep =
+                repack_q8_0_multi_into(&[(raw, rows)], cols, q8_0_pad_pow2(), qs_buf, sc_buf)?;
             Ok(PreparedTensor {
                 name: name.to_owned(),
                 dtype: DType::Q8_0,
@@ -695,13 +1338,14 @@ pub(crate) fn prepare_raw_slice(
                 })
             }
         }
-        DType::Q6_K => {
-            // Dequantize Q6_K to packed F16 for clean execution (typically only lm_head or small tensors).
-            let row_bytes = DType::Q6_K.row_bytes(cols)?;
+        DType::Q3_K | DType::Q5_K | DType::Q6_K | DType::NVFP4 | DType::MXFP4 => {
+            // Dequantize GGML formats without direct GPU kernels to packed F16.
+            let row_bytes = dtype.row_bytes(cols)?;
             let mut f32_row = vec![0.0f32; cols];
             let mut words = Vec::with_capacity((rows * cols) / 2);
             for r in 0..rows {
-                uma_core::dequantize_q6_k_row(
+                uma_core::dequantize_row(
+                    dtype,
                     &raw[r * row_bytes..(r + 1) * row_bytes],
                     &mut f32_row,
                 )?;
@@ -725,6 +1369,14 @@ pub(crate) fn prepare_raw_slice(
                 is_direct_q4k: false,
             })
         }
+        other @ (DType::UQ4_BF
+        | DType::U_PROG24
+        | DType::U_SPQ3
+        | DType::U3_TMAC
+        | DType::U3_TMAC_64
+        | DType::U2_TMAC) => Err(ModelError::Unsupported(format!(
+            "packed UMA dtype {other:?} in {name} must be loaded via .uma-shard"
+        ))),
     }
 }
 
@@ -785,11 +1437,19 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
                 }
             }
         }
-        DType::BF16 | DType::Q6_K => unreachable!("converted during prepare_matrix_from_gguf"),
+        DType::BF16 | DType::Q3_K | DType::Q5_K | DType::Q6_K | DType::NVFP4 | DType::MXFP4 => {
+            unreachable!("converted during prepare_matrix_from_gguf")
+        }
+        other @ (DType::UQ4_BF
+        | DType::U_PROG24
+        | DType::U_SPQ3
+        | DType::U3_TMAC
+        | DType::U3_TMAC_64
+        | DType::U2_TMAC) => unreachable!("packed UMA dtype {other:?} handled by shard loader"),
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(dead_code, clippy::type_complexity)]
 pub(crate) fn prepare_qkv_or_merge(
     gguf: &GgufFile,
     q_name: &str,
@@ -803,17 +1463,38 @@ pub(crate) fn prepare_qkv_or_merge(
     Option<PreparedTensor>,
     bool,
 )> {
+    prepare_qkv_or_merge_into(gguf, q_name, k_name, v_name, opts, Vec::new(), Vec::new())
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn prepare_qkv_or_merge_into(
+    gguf: &GgufFile,
+    q_name: &str,
+    k_name: Option<&str>,
+    v_name: Option<&str>,
+    opts: &LoadOptions,
+    qs_buf: Vec<u8>,
+    sc_buf: Vec<u8>,
+) -> Result<(
+    Option<PreparedTensor>,
+    Option<PreparedTensor>,
+    Option<PreparedTensor>,
+    Option<PreparedTensor>,
+    bool,
+)> {
     let q_info = gguf.tensor_info(q_name)?;
     let (q_rows, q_cols) = q_info.matrix_shape()?;
     let Some(kn) = k_name.filter(|n| gguf.tensors.contains_key(*n)) else {
         let q_raw = gguf.tensor_bytes(q_name)?;
-        let q_prep = prepare_raw_slice(
+        let q_prep = prepare_raw_slice_into(
             q_name,
             q_info.ggml_type,
             q_rows,
             q_cols,
             q_raw,
             opts.repack_soa,
+            qs_buf,
+            sc_buf,
         )?;
         return Ok((None, Some(q_prep), None, None, true));
     };
@@ -845,7 +1526,7 @@ pub(crate) fn prepare_qkv_or_merge(
         if let Some((vn, _, vr, _)) = v_meta {
             parts.push((gguf.tensor_bytes(vn)?, vr));
         }
-        let rep = repack_q8_0_multi_bytes(&parts, q_cols, true)?;
+        let rep = repack_q8_0_multi_into(&parts, q_cols, q8_0_pad_pow2(), qs_buf, sc_buf)?;
         let merged = PreparedTensor {
             name: format!("{q_name}+qkv"),
             dtype: DType::Q8_0,

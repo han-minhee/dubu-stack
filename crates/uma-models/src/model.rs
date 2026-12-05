@@ -1,10 +1,18 @@
 #![allow(clippy::assign_op_pattern, clippy::unnecessary_cast)]
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use cubecl::prelude::*;
+use uma_dist::{CommBackend, ParallelMode};
 use uma_kernels::{GpuBuffer, UmaDevice, activation, attention, norm, rope, sampling};
 use uma_kv::{PagedKvCache, SequenceKv};
 
 use crate::config::{ModelConfig, Result};
+use crate::dist::DistContext;
+use crate::scope::{
+    LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedRunControl,
+};
 use crate::scratch::ExecutionScratch;
 use crate::weights::{FfnWeights, LoadOptions, ModelWeightsVariant, TransformerWeights};
 
@@ -86,7 +94,12 @@ pub struct TransformerModel {
     pub dev: UmaDevice,
     pub config: ModelConfig,
     pub weights: TransformerWeights,
+    pub dist: Option<DistContext>,
+    pub original_n_layers: usize,
 }
+
+/// Optional `(comm, parallel_mode, layer_split)` configuration for distributed loading.
+pub type DistLoadSpec = (Arc<dyn CommBackend>, ParallelMode, Option<Vec<usize>>);
 
 impl TransformerModel {
     pub fn from_gguf(
@@ -94,13 +107,267 @@ impl TransformerModel {
         gguf: &uma_gguf::GgufFile,
         opts: &LoadOptions,
     ) -> Result<Self> {
-        let config = ModelConfig::from_gguf(gguf)?;
-        let weights = TransformerWeights::load(&dev, gguf, &config, opts)?;
+        Self::from_gguf_dist(dev, gguf, opts, None)
+    }
+
+    pub fn from_gguf_dist(
+        dev: UmaDevice,
+        gguf: &uma_gguf::GgufFile,
+        opts: &LoadOptions,
+        dist_cfg: Option<DistLoadSpec>,
+    ) -> Result<Self> {
+        Self::from_gguf_scoped(dev, gguf, opts, dist_cfg, None)
+    }
+
+    pub fn from_gguf_scoped(
+        dev: UmaDevice,
+        gguf: &uma_gguf::GgufFile,
+        opts: &LoadOptions,
+        dist_cfg: Option<DistLoadSpec>,
+        max_layers: Option<usize>,
+    ) -> Result<Self> {
+        let mut config = ModelConfig::from_gguf(gguf)?;
+        let original_n_layers = max_layers.map_or(config.n_layers, |k| config.truncate_layers(k));
+        let dist = match dist_cfg {
+            Some((comm, mode, split)) if comm.world_size() > 1 && mode != ParallelMode::None => {
+                Some(DistContext::new(comm, mode, &config, split.as_deref())?)
+            }
+            _ => None,
+        };
+        let weights = TransformerWeights::load_dist(&dev, gguf, &config, opts, dist.as_ref())?;
         Ok(Self {
             dev,
             config,
             weights,
+            dist,
+            original_n_layers,
         })
+    }
+
+    pub fn from_uma_shard_dist(
+        dev: UmaDevice,
+        shard: &uma_core::UmaShardFile,
+        opts: &LoadOptions,
+        dist_cfg: Option<DistLoadSpec>,
+    ) -> Result<Self> {
+        Self::from_uma_shard_scoped(dev, shard, opts, dist_cfg, None)
+    }
+
+    pub fn from_uma_shard_scoped(
+        dev: UmaDevice,
+        shard: &uma_core::UmaShardFile,
+        opts: &LoadOptions,
+        dist_cfg: Option<DistLoadSpec>,
+        max_layers: Option<usize>,
+    ) -> Result<Self> {
+        let cfg_val = shard.header.metadata_json.get("config").ok_or_else(|| {
+            crate::config::ModelError::Unsupported("uma-shard missing metadata config".into())
+        })?;
+        let mut config: ModelConfig = serde_json::from_value(cfg_val.clone()).map_err(|e| {
+            crate::config::ModelError::Unsupported(format!("invalid uma-shard config json: {e}"))
+        })?;
+        let original_n_layers = max_layers.map_or(config.n_layers, |k| config.truncate_layers(k));
+        let dist = match dist_cfg {
+            Some((comm, mode, split)) if comm.world_size() > 1 && mode != ParallelMode::None => {
+                Some(DistContext::new(comm, mode, &config, split.as_deref())?)
+            }
+            _ => None,
+        };
+        let weights =
+            TransformerWeights::load_uma_shard_dist(&dev, shard, &config, opts, dist.as_ref())?;
+        Ok(Self {
+            dev,
+            config,
+            weights,
+            dist,
+            original_n_layers,
+        })
+    }
+
+    /// Structural & weight-footprint metadata for every loaded layer.
+    pub fn layer_specs(&self) -> Vec<LayerSpec> {
+        match &self.weights.variant {
+            ModelWeightsVariant::Standard => self
+                .weights
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let attn_b = l.q_proj.gpu_bytes()
+                        + l.k_proj.gpu_bytes()
+                        + l.v_proj.gpu_bytes()
+                        + l.o_proj.gpu_bytes();
+                    let (kind, ffn_w, ffn_a) = match &l.ffn {
+                        FfnWeights::Dense { gate, up, down } => {
+                            let b = gate.gpu_bytes() + up.gpu_bytes() + down.gpu_bytes();
+                            ("standard-dense".to_owned(), b, b)
+                        }
+                        FfnWeights::Moe { router, experts } => {
+                            let total_exp: u64 = experts
+                                .iter()
+                                .map(|ex| {
+                                    ex.gate.gpu_bytes() + ex.up.gpu_bytes() + ex.down.gpu_bytes()
+                                })
+                                .sum();
+                            let active_exp = experts.first().map_or(0, |ex| {
+                                (ex.gate.gpu_bytes() + ex.up.gpu_bytes() + ex.down.gpu_bytes())
+                                    * (self.config.n_experts_used as u64)
+                            });
+                            (
+                                "standard-moe".to_owned(),
+                                router.gpu_bytes() + total_exp,
+                                router.gpu_bytes() + active_exp,
+                            )
+                        }
+                    };
+                    LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: kind,
+                        weight_bytes: attn_b + ffn_w,
+                        active_decode_bytes: attn_b + ffn_a,
+                    }
+                })
+                .collect(),
+            ModelWeightsVariant::MiniMaxM3(w) => w
+                .layers
+                .iter()
+                .map(|l| {
+                    let attn_b = l.wq.gpu_bytes()
+                        + l.wk.gpu_bytes()
+                        + l.wv.gpu_bytes()
+                        + l.wo.gpu_bytes()
+                        + l.index_q_proj.as_ref().map_or(0, |m| m.gpu_bytes())
+                        + l.index_k_proj.as_ref().map_or(0, |m| m.gpu_bytes());
+                    let active_b = attn_b + l.ffn.gpu_bytes(self.config.n_experts_used);
+                    let kind = match (&l.ffn, l.is_msa) {
+                        (crate::arch::minimax_m3::MiniMaxM3FfnWeights::Dense { .. }, _) => {
+                            "minimax-dense"
+                        }
+                        (_, true) => "minimax-moe-msa",
+                        (_, false) => "minimax-moe",
+                    };
+                    LayerSpec {
+                        layer_idx: l.global_layer_idx,
+                        layer_kind: kind.to_owned(),
+                        weight_bytes: active_b,
+                        active_decode_bytes: active_b,
+                    }
+                })
+                .collect(),
+            ModelWeightsVariant::Qwen4(w) => w
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let is_qsa =
+                        matches!(&l.attn, crate::arch::qwen4::Qwen4AttnWeights::Qsa { .. });
+                    let b = l.gpu_bytes(self.config.n_experts_used);
+                    LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: if is_qsa {
+                            "qwen4-qsa".to_owned()
+                        } else {
+                            "qwen4-deltanet".to_owned()
+                        },
+                        weight_bytes: b,
+                        active_decode_bytes: b,
+                    }
+                })
+                .collect(),
+            ModelWeightsVariant::Gemma4(w) => w
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let b = crate::arch::gemma4::gemma4_layer_active_bytes(
+                        l,
+                        self.config.n_experts_used,
+                    );
+                    let kind = if !l.has_kv_write {
+                        "gemma4-shared-kv"
+                    } else if l.is_swa {
+                        "gemma4-swa"
+                    } else {
+                        "gemma4-global"
+                    };
+                    LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: kind.to_owned(),
+                        weight_bytes: b,
+                        active_decode_bytes: b,
+                    }
+                })
+                .collect(),
+            ModelWeightsVariant::DeepSeekV41(w) => {
+                let n = self.config.n_layers.max(1);
+                let per = w.gpu_bytes(self.config.n_experts_used) / n as u64;
+                (0..self.config.n_layers)
+                    .map(|idx| LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: "deepseek41".to_owned(),
+                        weight_bytes: per,
+                        active_decode_bytes: per,
+                    })
+                    .collect()
+            }
+            ModelWeightsVariant::Inkling2(w) => {
+                let n = self.config.n_layers.max(1);
+                let per = w.gpu_bytes(self.config.n_experts_used) / n as u64;
+                (0..self.config.n_layers)
+                    .map(|idx| LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: "inkling2".to_owned(),
+                        weight_bytes: per,
+                        active_decode_bytes: per,
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Seed `scratch.residual` from token embeddings (used before isolated single-layer loops).
+    pub fn seed_residual_from_tokens(
+        &self,
+        tokens: &[u32],
+        scratch: &mut ExecutionScratch,
+    ) -> Result<()> {
+        let batch = tokens.len();
+        let h = self.config.hidden_size;
+        let tok_buf = self.dev.create_u32(tokens);
+        match &self.weights.variant {
+            ModelWeightsVariant::Qwen4(_) => {
+                let hc = self.config.frontier.qwen4.hc_mult.max(1);
+                self.weights
+                    .token_embd
+                    .embed_gather(&self.dev, &tok_buf, &scratch.x, batch);
+                uma_kernels::hyperconn::hc_expand_init(
+                    &self.dev,
+                    &scratch.x,
+                    &scratch.residual,
+                    batch,
+                    hc,
+                    h,
+                );
+            }
+            ModelWeightsVariant::Gemma4(_) => {
+                self.weights
+                    .token_embd
+                    .embed_gather(&self.dev, &tok_buf, &scratch.residual, batch);
+                activation::scale_inplace(
+                    &self.dev,
+                    &scratch.residual,
+                    batch * h,
+                    self.config.frontier.gemma4.embed_scale,
+                );
+            }
+            _ => {
+                self.weights
+                    .token_embd
+                    .embed_gather(&self.dev, &tok_buf, &scratch.residual, batch);
+            }
+        }
+        self.dev.sync()?;
+        Ok(())
     }
 
     /// Approximate bytes streamed from UMA RAM per generated token (for bandwidth telemetry).
@@ -428,7 +695,7 @@ impl TransformerModel {
         match &self.weights.variant {
             ModelWeightsVariant::Standard => {}
             ModelWeightsVariant::Qwen4(w) => {
-                let (logits, _) = crate::arch::qwen4::gpu_forward_qwen4(
+                crate::arch::qwen4::gpu_forward_qwen4_into_scratch(
                     &self.dev,
                     &self.config,
                     w,
@@ -439,9 +706,8 @@ impl TransformerModel {
                     seq,
                     start_pos,
                     scratch,
+                    None,
                 )?;
-                let up = self.dev.create_f32(&logits);
-                crate::arch::copy_slice(&self.dev, &up, &scratch.logits, 0, 0, logits.len());
                 return Ok(());
             }
             ModelWeightsVariant::Gemma4(w) => {
@@ -498,7 +764,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::MiniMaxM3(w) => {
-                let logits = crate::arch::minimax_m3::gpu_forward_minimax_m3(
+                crate::arch::minimax_m3::gpu_forward_minimax_m3_into_scratch(
                     &self.dev,
                     &self.config,
                     w,
@@ -510,9 +776,9 @@ impl TransformerModel {
                     seq,
                     start_pos,
                     scratch,
+                    self.dist.as_ref(),
+                    None,
                 )?;
-                let up = self.dev.create_f32(&logits);
-                crate::arch::copy_slice(&self.dev, &up, &scratch.logits, 0, 0, logits.len());
                 return Ok(());
             }
         }
@@ -563,6 +829,515 @@ impl TransformerModel {
             &scratch.partial_scratch,
             1,
         );
+        Ok(())
+    }
+
+    /// Execute a scoped forward pass over a single layer, partial layer subset, or full model,
+    /// optionally returning operator-level breakdowns and per-layer hidden activations.
+    pub fn forward_scoped(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+        opts: &ScopedForwardOptions,
+    ) -> Result<ScopedForwardOutput> {
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let mut ctrl = ScopedRunControl::new(opts);
+
+        match &self.weights.variant {
+            ModelWeightsVariant::Standard => {
+                self.forward_standard_scoped(tokens, kv, seq, start_pos, scratch, &mut ctrl)?;
+            }
+            ModelWeightsVariant::MiniMaxM3(w) => {
+                crate::arch::minimax_m3::gpu_forward_minimax_m3_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    &mut ctrl,
+                )?;
+            }
+            ModelWeightsVariant::Qwen4(w) => {
+                crate::arch::qwen4::gpu_forward_qwen4_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    &mut ctrl,
+                )?;
+            }
+            ModelWeightsVariant::Gemma4(w) => {
+                crate::arch::gemma4::gpu_forward_gemma4_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    &mut ctrl,
+                )?;
+            }
+            ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Inkling2(_) => {
+                if opts.layer_indices.is_some()
+                    || !opts.run_embed
+                    || !opts.run_lm_head
+                    || opts.capture_layer_hidden
+                {
+                    return Err(crate::config::ModelError::Unsupported(format!(
+                        "per-layer slicing and hidden capture are not yet supported for {:?}",
+                        self.config.arch
+                    )));
+                }
+                let t0 = Instant::now();
+                let l0 = self.dev.launch_count();
+                self.forward_logits_gpu(tokens, kv, seq, start_pos, scratch)?;
+                if opts.sync_profile {
+                    self.dev.sync()?;
+                }
+                ctrl.profile.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                ctrl.profile.total_kernel_launches = self.dev.launch_count().saturating_sub(l0);
+                ctrl.profile.active_bytes = self.bytes_per_decode_token();
+            }
+        }
+
+        Ok(ScopedForwardOutput {
+            profile: ctrl.profile,
+            layer_hidden: ctrl.layer_hidden,
+        })
+    }
+
+    fn forward_standard_scoped(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+        ctrl: &mut ScopedRunControl<'_>,
+    ) -> Result<()> {
+        let batch = tokens.len();
+        assert!(batch > 0 && batch <= scratch.max_batch);
+        let t_total = Instant::now();
+        let launches_start = self.dev.launch_count();
+        let sync_prof = ctrl.opts.sync_profile;
+        kv.ensure_capacity(&self.dev, seq, start_pos + batch)?;
+
+        if ctrl.opts.run_embed {
+            let t_e = Instant::now();
+            let token_buf = self.dev.create_u32(tokens);
+            self.weights
+                .token_embd
+                .embed_gather(&self.dev, &token_buf, &scratch.residual, batch);
+            ctrl.profile.active_bytes += self.weights.token_embd.gpu_bytes();
+            if sync_prof {
+                self.dev.sync()?;
+                ctrl.profile.embed_ms = t_e.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        let h = self.config.hidden_size;
+        let eps = self.config.rms_norm_eps;
+        let q_dim = self.config.q_dim();
+        let kv_dim = self.config.kv_dim();
+        let kv_q8 = kv.config.dtype.is_q8();
+        let block_size = kv.config.block_size;
+        let row_stride_u32 = kv.row_stride_u32;
+
+        for (l_idx, layer) in self.weights.layers.iter().enumerate() {
+            if !ctrl.should_run_layer(l_idx) {
+                continue;
+            }
+            let layer_t0 = Instant::now();
+            let layer_l0 = self.dev.launch_count();
+
+            let t_qkv = Instant::now();
+            norm::rms_norm(
+                &self.dev,
+                &scratch.residual,
+                &layer.attn_norm,
+                &scratch.normed,
+                batch,
+                h,
+                eps,
+            );
+            layer.q_proj.linear(
+                &self.dev,
+                &scratch.normed,
+                &scratch.q,
+                &scratch.partial_scratch,
+                batch,
+            );
+            layer.k_proj.linear(
+                &self.dev,
+                &scratch.normed,
+                &scratch.k,
+                &scratch.partial_scratch,
+                batch,
+            );
+            layer.v_proj.linear(
+                &self.dev,
+                &scratch.normed,
+                &scratch.v,
+                &scratch.partial_scratch,
+                batch,
+            );
+            if let Some(qb) = &layer.q_bias {
+                add_bias_rows(&self.dev, &scratch.q, qb, batch, q_dim);
+            }
+            if let Some(kb) = &layer.k_bias {
+                add_bias_rows(&self.dev, &scratch.k, kb, batch, kv_dim);
+            }
+            if let Some(vb) = &layer.v_bias {
+                add_bias_rows(&self.dev, &scratch.v, vb, batch, kv_dim);
+            }
+            let qkv_ms = if sync_prof {
+                self.dev.sync()?;
+                t_qkv.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+
+            let t_rope = Instant::now();
+            rope::fused_rope_kv_write(
+                &self.dev,
+                &scratch.q,
+                &scratch.k,
+                &scratch.v,
+                layer.q_norm.as_ref(),
+                layer.k_norm.as_ref(),
+                &seq.gpu_table,
+                &kv.k_layers[l_idx],
+                &kv.v_layers[l_idx],
+                start_pos,
+                batch,
+                self.config.n_heads,
+                self.config.n_kv_heads,
+                self.config.head_dim,
+                block_size,
+                row_stride_u32,
+                self.config.rope_theta,
+                eps,
+                self.config.rope_neox,
+                kv_q8,
+            );
+            let rope_ms = if sync_prof {
+                self.dev.sync()?;
+                t_rope.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+
+            let t_attn = Instant::now();
+            attention::flash_attention(
+                &self.dev,
+                &scratch.q,
+                &seq.gpu_table,
+                &kv.k_layers[l_idx],
+                &kv.v_layers[l_idx],
+                &scratch.attn_out,
+                start_pos,
+                batch,
+                self.config.n_heads,
+                self.config.n_kv_heads,
+                self.config.head_dim,
+                block_size,
+                row_stride_u32,
+                kv_q8,
+            );
+            let attn_ms = if sync_prof {
+                self.dev.sync()?;
+                t_attn.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+
+            let t_o = Instant::now();
+            layer.o_proj.linear(
+                &self.dev,
+                &scratch.attn_out,
+                &scratch.x,
+                &scratch.partial_scratch,
+                batch,
+            );
+            norm::fused_add_rms_norm(
+                &self.dev,
+                &scratch.residual,
+                &scratch.x,
+                &layer.ffn_norm,
+                &scratch.normed,
+                batch,
+                h,
+                eps,
+            );
+            let o_ms = if sync_prof {
+                self.dev.sync()?;
+                t_o.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+
+            let t_ffn = Instant::now();
+            let (kind, ffn_active) = match &layer.ffn {
+                FfnWeights::Dense { gate, up, down } => {
+                    gate.linear(
+                        &self.dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                    up.linear(
+                        &self.dev,
+                        &scratch.normed,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                    activation::fused_swiglu(
+                        &self.dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        batch * self.config.intermediate_size,
+                    );
+                    down.linear(
+                        &self.dev,
+                        &scratch.gate,
+                        &scratch.ffn_out,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                    add_residual(&self.dev, &scratch.residual, &scratch.ffn_out, batch * h);
+                    (
+                        "standard-dense",
+                        gate.gpu_bytes() + up.gpu_bytes() + down.gpu_bytes(),
+                    )
+                }
+                FfnWeights::Moe { router, experts } => {
+                    for t in 0..batch {
+                        let tok_norm = if batch == 1 {
+                            scratch.normed.clone()
+                        } else {
+                            let tmp = self.dev.empty_f32(h);
+                            unsafe {
+                                slice_last_row_kernel::launch_unchecked(
+                                    &self.dev.client,
+                                    CubeCount::Static((h as u32).div_ceil(256), 1, 1),
+                                    CubeDim::new_1d(256),
+                                    scratch.normed.as_arg(),
+                                    tmp.as_arg(),
+                                    t as u32,
+                                    h as u32,
+                                );
+                            }
+                            tmp
+                        };
+                        router.linear(
+                            &self.dev,
+                            &tok_norm,
+                            &scratch.moe_router_logits,
+                            &scratch.partial_scratch,
+                            1,
+                        );
+                        activation::softmax_rows(
+                            &self.dev,
+                            &scratch.moe_router_logits,
+                            &scratch.moe_probs,
+                            1,
+                            experts.len(),
+                        );
+                        let probs = self.dev.read_f32(&scratch.moe_probs)?;
+                        let mut indexed: Vec<(usize, f32)> =
+                            probs.into_iter().enumerate().collect();
+                        indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        let k = self.config.n_experts_used.min(experts.len()).max(1);
+                        let weight_sum: f32 =
+                            indexed[..k].iter().map(|(_, w)| *w).sum::<f32>().max(1e-9);
+
+                        sampling::zero_f32(&self.dev, &scratch.moe_accum, h);
+                        for &(ex_id, raw_w) in &indexed[..k] {
+                            let w = raw_w / weight_sum;
+                            let ex = &experts[ex_id];
+                            ex.gate.linear(
+                                &self.dev,
+                                &tok_norm,
+                                &scratch.gate,
+                                &scratch.partial_scratch,
+                                1,
+                            );
+                            ex.up.linear(
+                                &self.dev,
+                                &tok_norm,
+                                &scratch.up,
+                                &scratch.partial_scratch,
+                                1,
+                            );
+                            activation::fused_swiglu(
+                                &self.dev,
+                                &scratch.gate,
+                                &scratch.up,
+                                &scratch.gate,
+                                self.config.expert_intermediate_size,
+                            );
+                            ex.down.linear(
+                                &self.dev,
+                                &scratch.gate,
+                                &scratch.ffn_out,
+                                &scratch.partial_scratch,
+                                1,
+                            );
+                            sampling::scale_add_f32(
+                                &self.dev,
+                                &scratch.moe_accum,
+                                &scratch.ffn_out,
+                                w,
+                                h,
+                            );
+                        }
+                        if batch == 1 {
+                            add_residual(&self.dev, &scratch.residual, &scratch.moe_accum, h);
+                        } else {
+                            let mut res_host = self.dev.read_f32(&scratch.residual)?;
+                            let acc_host = self.dev.read_f32(&scratch.moe_accum)?;
+                            for i in 0..h {
+                                res_host[t * h + i] += acc_host[i];
+                            }
+                            scratch.residual = self.dev.create_f32(&res_host);
+                        }
+                    }
+                    let exp_b = experts.first().map_or(0, |ex| {
+                        (ex.gate.gpu_bytes() + ex.up.gpu_bytes() + ex.down.gpu_bytes())
+                            * (self.config.n_experts_used as u64)
+                    });
+                    ("standard-moe", router.gpu_bytes() + exp_b)
+                }
+            };
+            let ffn_ms = if sync_prof {
+                self.dev.sync()?;
+                t_ffn.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+
+            let layer_active = layer.q_proj.gpu_bytes()
+                + layer.k_proj.gpu_bytes()
+                + layer.v_proj.gpu_bytes()
+                + layer.o_proj.gpu_bytes()
+                + ffn_active;
+            ctrl.profile.active_bytes += layer_active;
+            if sync_prof {
+                let layer_total = layer_t0.elapsed().as_secs_f64() * 1000.0;
+                ctrl.profile.layers.push(LayerOpBreakdown {
+                    layer_idx: l_idx,
+                    layer_kind: kind.to_owned(),
+                    total_ms: layer_total,
+                    attn_norm_qkv_ms: qkv_ms,
+                    rope_kv_ms: rope_ms,
+                    indexer_ms: 0.0,
+                    attn_ms,
+                    o_proj_ms: o_ms,
+                    ffn_norm_ms: 0.0,
+                    ffn_or_moe_ms: ffn_ms,
+                    comm_ms: 0.0,
+                    other_ms: 0.0,
+                    kernel_launches: self.dev.launch_count().saturating_sub(layer_l0),
+                    active_bytes: layer_active,
+                });
+            }
+            if ctrl.opts.capture_layer_hidden {
+                let full = self.dev.read_f32(&scratch.residual)?;
+                let start = (batch - 1) * h;
+                ctrl.layer_hidden
+                    .push((l_idx, full[start..start + h].to_vec()));
+            }
+        }
+
+        seq.seq_len = start_pos + batch;
+
+        if ctrl.opts.run_lm_head {
+            let t_lm = Instant::now();
+            let lm_head = self
+                .weights
+                .output
+                .as_ref()
+                .unwrap_or(&self.weights.token_embd);
+            if batch == 1 {
+                norm::rms_norm(
+                    &self.dev,
+                    &scratch.residual,
+                    &self.weights.output_norm,
+                    &scratch.normed,
+                    1,
+                    h,
+                    eps,
+                );
+            } else {
+                unsafe {
+                    slice_last_row_kernel::launch_unchecked(
+                        &self.dev.client,
+                        CubeCount::Static((h as u32).div_ceil(256), 1, 1),
+                        CubeDim::new_1d(256),
+                        scratch.residual.as_arg(),
+                        scratch.x.as_arg(),
+                        (batch - 1) as u32,
+                        h as u32,
+                    );
+                }
+                self.dev.record_launch();
+                norm::rms_norm(
+                    &self.dev,
+                    &scratch.x,
+                    &self.weights.output_norm,
+                    &scratch.normed,
+                    1,
+                    h,
+                    eps,
+                );
+            }
+            lm_head.linear(
+                &self.dev,
+                &scratch.normed,
+                &scratch.logits,
+                &scratch.partial_scratch,
+                1,
+            );
+            ctrl.profile.active_bytes += lm_head.gpu_bytes();
+            if sync_prof {
+                self.dev.sync()?;
+                ctrl.profile.lm_head_ms = t_lm.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        if sync_prof {
+            self.dev.sync()?;
+        }
+        ctrl.profile.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        ctrl.profile.total_kernel_launches = self.dev.launch_count().saturating_sub(launches_start);
         Ok(())
     }
 
@@ -634,8 +1409,46 @@ impl TransformerModel {
         )
     }
 
-    /// Greedy next token ID via GPU argmax (only 4 bytes transferred back from UMA!).
+    /// Greedy next token ID via GPU argmax (only 4-8 bytes transferred back from UMA!).
     pub fn argmax_next_token(&self, scratch: &ExecutionScratch) -> Result<u32> {
+        if let Some(d) = &self.dist {
+            if d.is_pp() {
+                let last_rank = d.world_size() - 1;
+                let mut tok_bytes = if d.rank() == last_rank {
+                    sampling::argmax_f32(
+                        &self.dev,
+                        &scratch.logits,
+                        &scratch.argmax_out,
+                        self.config.vocab_size,
+                    );
+                    let id = self.dev.read_u32(&scratch.argmax_out)?;
+                    id[0].to_le_bytes()
+                } else {
+                    [0u8; 4]
+                };
+                d.comm
+                    .broadcast_bytes(last_rank, &mut tok_bytes)
+                    .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+                return Ok(u32::from_le_bytes(tok_bytes));
+            }
+            if d.vocab_sharded {
+                sampling::argmax_f32_val_idx(
+                    &self.dev,
+                    &scratch.logits,
+                    &scratch.argmax_out,
+                    d.local_vocab,
+                    d.vocab_offset,
+                );
+                let pair = self.dev.read_u32(&scratch.argmax_out)?;
+                let local_val = f32::from_bits(pair[0]);
+                let local_idx = pair[1];
+                let (_best_v, best_idx) = d
+                    .comm
+                    .all_reduce_argmax(local_val, local_idx)
+                    .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+                return Ok(best_idx);
+            }
+        }
         sampling::argmax_f32(
             &self.dev,
             &scratch.logits,
@@ -647,6 +1460,30 @@ impl TransformerModel {
     }
 
     pub fn read_logits(&self, scratch: &ExecutionScratch) -> Result<Vec<f32>> {
+        if let Some(d) = &self.dist {
+            if d.is_pp() {
+                let last_rank = d.world_size() - 1;
+                let mut buf = if d.rank() == last_rank {
+                    let v = self.dev.read_f32(&scratch.logits)?;
+                    bytemuck::cast_slice(&v[..self.config.vocab_size]).to_vec()
+                } else {
+                    vec![0u8; self.config.vocab_size * 4]
+                };
+                d.comm
+                    .broadcast_bytes(last_rank, &mut buf)
+                    .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+                return Ok(bytemuck::cast_slice(&buf).to_vec());
+            }
+            if d.vocab_sharded {
+                let local = self.dev.read_f32(&scratch.logits)?;
+                let mut full = vec![0.0f32; d.local_vocab * d.world_size()];
+                d.comm
+                    .all_gather_f32(&local[..d.local_vocab], &mut full)
+                    .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+                full.truncate(self.config.vocab_size);
+                return Ok(full);
+            }
+        }
         Ok(self.dev.read_f32(&scratch.logits)?)
     }
 
@@ -693,6 +1530,100 @@ impl TransformerModel {
         scratch: &mut ExecutionScratch,
     ) -> Result<Option<crate::arch::gemma4::Gemma4DecodeProfile>> {
         self.profile_gemma4_batch(&[token], kv, seq, start_pos, scratch)
+    }
+
+    /// Synchronized per-operator GPU batch profile for Qwen 4 (`qwen4exp`).
+    pub fn profile_qwen4_batch(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::arch::qwen4::Qwen4DecodeProfile>> {
+        let ModelWeightsVariant::Qwen4(w) = &self.weights.variant else {
+            return Ok(None);
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let mut prof = crate::arch::qwen4::Qwen4DecodeProfile::default();
+        crate::arch::qwen4::gpu_forward_qwen4_into_scratch(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            lm_head,
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+            Some(&mut prof),
+        )?;
+        Ok(Some(prof))
+    }
+
+    /// Synchronized per-operator decode profile for Qwen 4 (`qwen4exp`).
+    pub fn profile_qwen4_decode(
+        &self,
+        token: u32,
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::arch::qwen4::Qwen4DecodeProfile>> {
+        self.profile_qwen4_batch(&[token], kv, seq, start_pos, scratch)
+    }
+
+    /// Synchronized per-operator GPU batch profile for MiniMax M3 (`minimax-m3`).
+    pub fn profile_minimax_m3_batch(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::arch::minimax_m3::MiniMaxM3DecodeProfile>> {
+        let ModelWeightsVariant::MiniMaxM3(w) = &self.weights.variant else {
+            return Ok(None);
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let mut prof = crate::arch::minimax_m3::MiniMaxM3DecodeProfile::default();
+        crate::arch::minimax_m3::gpu_forward_minimax_m3_into_scratch(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            &self.weights.output_norm,
+            lm_head,
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+            self.dist.as_ref(),
+            Some(&mut prof),
+        )?;
+        Ok(Some(prof))
+    }
+
+    /// Synchronized per-operator decode profile for MiniMax M3 (`minimax-m3`).
+    pub fn profile_minimax_m3_decode(
+        &self,
+        token: u32,
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::arch::minimax_m3::MiniMaxM3DecodeProfile>> {
+        self.profile_minimax_m3_batch(&[token], kv, seq, start_pos, scratch)
     }
 
     /// Compute L2-normalized mean-pooled embedding for `/v1/embeddings`.

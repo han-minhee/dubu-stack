@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use half::bf16;
+use rayon::prelude::*;
 
 use crate::dtype::{CoreError, Result};
 
@@ -667,6 +668,474 @@ pub fn dequantize_u3_tmac_row(q: &RepackedU3Bp, row: usize, dst: &mut [f32]) -> 
                 -1.0f32
             };
             *dst_v = scale * (2.0 * s2 + s1 + 0.5 * s0);
+        }
+        fwht_block32_inplace(out);
+    }
+    Ok(())
+}
+
+#[inline]
+fn encode_u3_tmac_block32(buf: &[f32; 32], scale: f32) -> (u32, u32, u32) {
+    let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    let mut bp2 = 0u32;
+    let mut bp1 = 0u32;
+    let mut bp0 = 0u32;
+    for (i, &v) in buf.iter().enumerate() {
+        let q = (v * inv_s + 3.5).round().clamp(0.0, 7.0) as u32;
+        bp2 |= ((q >> 2) & 1) << i;
+        bp1 |= ((q >> 1) & 1) << i;
+        bp0 |= (q & 1) << i;
+    }
+    (bp2, bp1, bp0)
+}
+
+#[inline]
+fn block32_u3_tmac_err(orig: &[f32], fwht_buf: &[f32; 32], scale: f32, imp: Option<&[f32]>) -> f32 {
+    let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    if let Some(imp32) = imp {
+        let mut rec = [0.0f32; 32];
+        for i in 0..32 {
+            let q = (fwht_buf[i] * inv_s + 3.5).round().clamp(0.0, 7.0) - 3.5;
+            rec[i] = q * scale;
+        }
+        fwht_block32_inplace(&mut rec);
+        let mut err = 0.0f32;
+        for i in 0..32 {
+            let d = rec[i] - orig[i];
+            err += imp32[i] * d * d;
+        }
+        err
+    } else {
+        // Orthogonal FWHT preserves unweighted L2 error exactly without inverse transform.
+        let mut err = 0.0f32;
+        for &v in fwht_buf.iter() {
+            let q = (v * inv_s + 3.5).round().clamp(0.0, 7.0) - 3.5;
+            let d = q * scale - v;
+            err += d * d;
+        }
+        err
+    }
+}
+
+#[inline]
+fn search_best_ue5m3_byte<F: Fn(f32) -> f32>(rms_scale: f32, amax_scale: f32, eval_err: F) -> u8 {
+    let center = f32_to_ue5m3(rms_scale);
+    let max_b = f32_to_ue5m3(amax_scale);
+    if center == 0 && max_b == 0 {
+        return 0;
+    }
+    let lo = center.min(max_b).max(8) as i16;
+    let hi = center.max(max_b).max(8) as i16;
+    // Sample 5 points spanning the MSE-optimal RMS scale up to the unclipped amax scale.
+    let cands = [
+        (lo - 2).clamp(8, 255) as u8,
+        lo.clamp(8, 255) as u8,
+        ((lo + hi) / 2).clamp(8, 255) as u8,
+        hi.clamp(8, 255) as u8,
+        (hi + 2).clamp(8, 255) as u8,
+    ];
+    let mut best_byte = cands[0];
+    let mut best_err = f32::INFINITY;
+    for (idx, &cand) in cands.iter().enumerate() {
+        if cands[..idx].contains(&cand) {
+            continue;
+        }
+        let err = eval_err(ue5m3_to_f32(cand));
+        if err < best_err {
+            best_err = err;
+            best_byte = cand;
+        }
+    }
+    best_byte
+}
+
+/// Quantize into `U3_TMAC` (`3.25 bpw`) using 5-point UE5M3 scale search and optional imatrix weighting.
+pub fn quantize_u3_tmac_with_imatrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    imp: Option<&[f32]>,
+) -> Result<RepackedU3Bp> {
+    if !cols.is_multiple_of(32) {
+        return Err(CoreError::ShapeMismatch(format!(
+            "u3_tmac cols {cols} must be divisible by 32"
+        )));
+    }
+    if weights.len() != rows * cols {
+        return Err(CoreError::ShapeMismatch(
+            "u3_tmac weights length mismatch".into(),
+        ));
+    }
+    if let Some(im) = imp
+        && im.len() != cols
+    {
+        return Err(CoreError::ShapeMismatch(format!(
+            "u3_tmac imatrix length {} != cols {cols}",
+            im.len()
+        )));
+    }
+    let padded_rows = rows.div_ceil(4) * 4;
+    let blocks_per_row = cols / 32;
+    let mut bitplanes = vec![0u32; padded_rows * blocks_per_row * 3];
+    let mut raw_scales = vec![0u8; rows * blocks_per_row];
+
+    bitplanes[..rows * blocks_per_row * 3]
+        .par_chunks_mut(blocks_per_row * 3)
+        .zip(raw_scales.par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(row, (bp_row, sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut buf = [0.0f32; 32];
+            for b in 0..blocks_per_row {
+                let orig = &src_row[b * 32..(b + 1) * 32];
+                buf.copy_from_slice(orig);
+                fwht_block32_inplace(&mut buf);
+                let mut sum_sq = 0.0f32;
+                let mut amax = 0.0f32;
+                for &v in &buf {
+                    sum_sq += v * v;
+                    amax = amax.max(v.abs());
+                }
+                let rms = (sum_sq / 32.0).sqrt();
+                let imp_blk = imp.map(|im| &im[b * 32..(b + 1) * 32]);
+                let s_byte = search_best_ue5m3_byte(rms * 0.586, amax / 3.5, |s| {
+                    block32_u3_tmac_err(orig, &buf, s, imp_blk)
+                });
+                let s_eff = ue5m3_to_f32(s_byte);
+                sc_row[b] = s_byte;
+                let (bp2, bp1, bp0) = encode_u3_tmac_block32(&buf, s_eff);
+                let base = b * 3;
+                bp_row[base] = bp2;
+                bp_row[base + 1] = bp1;
+                bp_row[base + 2] = bp0;
+            }
+        });
+
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, blocks_per_row);
+    Ok(RepackedU3Bp {
+        rows,
+        cols,
+        padded_rows,
+        bitplanes,
+        scales,
+    })
+}
+
+// ============================================================================
+// U3_TMAC_64 (64-weight paired FWHT-32 T-MAC with shared UE5M3 scale, 3.125 bpw)
+// ============================================================================
+
+/// Per 64-weight block (2 consecutive 32-weight FWHT blocks sharing one UE5M3 scale):
+/// - 6 `u32` bitplanes `[bp2_lo, bp1_lo, bp0_lo, bp2_hi, bp1_hi, bp0_hi]` = 24 bytes
+/// - 1 UE5M3 block scale (Row-Quad packed) = 1 byte
+///   Total = 25 bytes / 64 weights = **3.125 bpw**.
+#[derive(Debug, Clone)]
+pub struct RepackedU3Tmac64 {
+    pub rows: usize,
+    pub cols: usize,
+    pub padded_rows: usize,
+    pub bitplanes: Vec<u32>,
+    pub scales: Vec<u32>,
+}
+
+impl RepackedU3Tmac64 {
+    pub fn bits_per_weight(&self) -> f64 {
+        let bytes = (self.bitplanes.len() + self.scales.len()) * 4;
+        (bytes as f64 * 8.0) / (self.rows * self.cols) as f64
+    }
+
+    pub fn byte_len(&self) -> usize {
+        (self.bitplanes.len() + self.scales.len()) * 4
+    }
+}
+
+pub fn quantize_u3_tmac_64(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedU3Tmac64> {
+    quantize_u3_tmac_64_with_imatrix(weights, rows, cols, None)
+}
+
+pub fn quantize_u3_tmac_64_with_imatrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    imp: Option<&[f32]>,
+) -> Result<RepackedU3Tmac64> {
+    if !cols.is_multiple_of(64) {
+        return Err(CoreError::ShapeMismatch(format!(
+            "u3_tmac_64 cols {cols} must be divisible by 64"
+        )));
+    }
+    if weights.len() != rows * cols {
+        return Err(CoreError::ShapeMismatch(
+            "u3_tmac_64 weights length mismatch".into(),
+        ));
+    }
+    if let Some(im) = imp
+        && im.len() != cols
+    {
+        return Err(CoreError::ShapeMismatch(format!(
+            "u3_tmac_64 imatrix length {} != cols {cols}",
+            im.len()
+        )));
+    }
+    let padded_rows = rows.div_ceil(4) * 4;
+    let blocks_per_row = cols / 64;
+    let mut bitplanes = vec![0u32; padded_rows * blocks_per_row * 6];
+    let mut raw_scales = vec![0u8; rows * blocks_per_row];
+
+    bitplanes[..rows * blocks_per_row * 6]
+        .par_chunks_mut(blocks_per_row * 6)
+        .zip(raw_scales.par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(row, (bp_row, sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut buf_lo = [0.0f32; 32];
+            let mut buf_hi = [0.0f32; 32];
+            for b in 0..blocks_per_row {
+                let orig_lo = &src_row[b * 64..b * 64 + 32];
+                let orig_hi = &src_row[b * 64 + 32..(b + 1) * 64];
+                buf_lo.copy_from_slice(orig_lo);
+                buf_hi.copy_from_slice(orig_hi);
+                fwht_block32_inplace(&mut buf_lo);
+                fwht_block32_inplace(&mut buf_hi);
+
+                let mut sum_sq = 0.0f32;
+                let mut amax = 0.0f32;
+                for &v in buf_lo.iter().chain(buf_hi.iter()) {
+                    sum_sq += v * v;
+                    amax = amax.max(v.abs());
+                }
+                let rms = (sum_sq / 64.0).sqrt();
+                let imp_lo = imp.map(|im| &im[b * 64..b * 64 + 32]);
+                let imp_hi = imp.map(|im| &im[b * 64 + 32..(b + 1) * 64]);
+                let s_byte = search_best_ue5m3_byte(rms * 0.586, amax / 3.5, |s| {
+                    block32_u3_tmac_err(orig_lo, &buf_lo, s, imp_lo)
+                        + block32_u3_tmac_err(orig_hi, &buf_hi, s, imp_hi)
+                });
+                let s_eff = ue5m3_to_f32(s_byte);
+                sc_row[b] = s_byte;
+
+                let (bp2_lo, bp1_lo, bp0_lo) = encode_u3_tmac_block32(&buf_lo, s_eff);
+                let (bp2_hi, bp1_hi, bp0_hi) = encode_u3_tmac_block32(&buf_hi, s_eff);
+                let base = b * 6;
+                bp_row[base] = bp2_lo;
+                bp_row[base + 1] = bp1_lo;
+                bp_row[base + 2] = bp0_lo;
+                bp_row[base + 3] = bp2_hi;
+                bp_row[base + 4] = bp1_hi;
+                bp_row[base + 5] = bp0_hi;
+            }
+        });
+
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, blocks_per_row);
+    Ok(RepackedU3Tmac64 {
+        rows,
+        cols,
+        padded_rows,
+        bitplanes,
+        scales,
+    })
+}
+
+pub fn dequantize_u3_tmac_64_row(q: &RepackedU3Tmac64, row: usize, dst: &mut [f32]) -> Result<()> {
+    if row >= q.rows || dst.len() != q.cols {
+        return Err(CoreError::ShapeMismatch(
+            "u3_tmac_64 row/col mismatch".into(),
+        ));
+    }
+    let blocks_per_row = q.cols / 64;
+    for b in 0..blocks_per_row {
+        let scale = unpack_rowquad_ue5m3(&q.scales, blocks_per_row, row, b);
+        let base = (row * blocks_per_row + b) * 6;
+        for half in 0..2 {
+            let bp2 = q.bitplanes[base + half * 3];
+            let bp1 = q.bitplanes[base + half * 3 + 1];
+            let bp0 = q.bitplanes[base + half * 3 + 2];
+            let out = &mut dst[b * 64 + half * 32..b * 64 + (half + 1) * 32];
+            for (i, dst_v) in out.iter_mut().enumerate() {
+                let s2 = if ((bp2 >> i) & 1) != 0 {
+                    1.0f32
+                } else {
+                    -1.0f32
+                };
+                let s1 = if ((bp1 >> i) & 1) != 0 {
+                    1.0f32
+                } else {
+                    -1.0f32
+                };
+                let s0 = if ((bp0 >> i) & 1) != 0 {
+                    1.0f32
+                } else {
+                    -1.0f32
+                };
+                *dst_v = scale * (2.0 * s2 + s1 + 0.5 * s0);
+            }
+            fwht_block32_inplace(out);
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// U2_TMAC (32-weight FWHT Gaussian 2-bit bitplanes + UE5M3 scale, 2.25 bpw)
+// ============================================================================
+
+/// Optimal 2-bit symmetric Gaussian Lloyd-Max magnitudes for `N(0, 1)`.
+pub const GAUSS_2BIT_MAGS: [f32; 2] = [0.4528, 1.5104];
+/// Decision boundary between `GAUSS_2BIT_MAGS[0]` and `GAUSS_2BIT_MAGS[1]`.
+pub const GAUSS_2BIT_THRESH: f32 = 0.9816;
+
+/// Per 32-weight block:
+/// - 2 `u32` bitplanes `[bp_sign, bp_mag]` = 8 bytes
+/// - 1 UE5M3 block scale (Row-Quad packed) = 1 byte
+///   Total = 9 bytes / 32 weights = **2.25 bpw**.
+#[derive(Debug, Clone)]
+pub struct RepackedU2Tmac {
+    pub rows: usize,
+    pub cols: usize,
+    pub padded_rows: usize,
+    pub bitplanes: Vec<u32>,
+    pub scales: Vec<u32>,
+}
+
+impl RepackedU2Tmac {
+    pub fn bits_per_weight(&self) -> f64 {
+        let bytes = (self.bitplanes.len() + self.scales.len()) * 4;
+        (bytes as f64 * 8.0) / (self.rows * self.cols) as f64
+    }
+
+    pub fn byte_len(&self) -> usize {
+        (self.bitplanes.len() + self.scales.len()) * 4
+    }
+}
+
+#[inline]
+fn block32_u2_tmac_err(orig: &[f32], fwht_buf: &[f32; 32], scale: f32, imp: Option<&[f32]>) -> f32 {
+    let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    if let Some(imp32) = imp {
+        let mut rec = [0.0f32; 32];
+        for i in 0..32 {
+            let v = fwht_buf[i];
+            let m = GAUSS_2BIT_MAGS[usize::from(v.abs() * inv_s >= GAUSS_2BIT_THRESH)] * scale;
+            rec[i] = if v < 0.0 { -m } else { m };
+        }
+        fwht_block32_inplace(&mut rec);
+        let mut err = 0.0f32;
+        for i in 0..32 {
+            let d = rec[i] - orig[i];
+            err += imp32[i] * d * d;
+        }
+        err
+    } else {
+        let mut err = 0.0f32;
+        for &v in fwht_buf.iter() {
+            let m = GAUSS_2BIT_MAGS[usize::from(v.abs() * inv_s >= GAUSS_2BIT_THRESH)] * scale;
+            let qv = if v < 0.0 { -m } else { m };
+            let d = qv - v;
+            err += d * d;
+        }
+        err
+    }
+}
+
+pub fn quantize_u2_tmac(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedU2Tmac> {
+    quantize_u2_tmac_with_imatrix(weights, rows, cols, None)
+}
+
+pub fn quantize_u2_tmac_with_imatrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    imp: Option<&[f32]>,
+) -> Result<RepackedU2Tmac> {
+    if !cols.is_multiple_of(32) {
+        return Err(CoreError::ShapeMismatch(format!(
+            "u2_tmac cols {cols} must be divisible by 32"
+        )));
+    }
+    if weights.len() != rows * cols {
+        return Err(CoreError::ShapeMismatch(
+            "u2_tmac weights length mismatch".into(),
+        ));
+    }
+    if let Some(im) = imp
+        && im.len() != cols
+    {
+        return Err(CoreError::ShapeMismatch(format!(
+            "u2_tmac imatrix length {} != cols {cols}",
+            im.len()
+        )));
+    }
+    let padded_rows = rows.div_ceil(4) * 4;
+    let blocks_per_row = cols / 32;
+    let mut bitplanes = vec![0u32; padded_rows * blocks_per_row * 2];
+    let mut raw_scales = vec![0u8; rows * blocks_per_row];
+
+    bitplanes[..rows * blocks_per_row * 2]
+        .par_chunks_mut(blocks_per_row * 2)
+        .zip(raw_scales.par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(row, (bp_row, sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut buf = [0.0f32; 32];
+            for b in 0..blocks_per_row {
+                let orig = &src_row[b * 32..(b + 1) * 32];
+                buf.copy_from_slice(orig);
+                fwht_block32_inplace(&mut buf);
+                let mut sum_sq = 0.0f32;
+                let mut amax = 0.0f32;
+                for &v in &buf {
+                    sum_sq += v * v;
+                    amax = amax.max(v.abs());
+                }
+                let rms = (sum_sq / 32.0).sqrt();
+                let imp_blk = imp.map(|im| &im[b * 32..(b + 1) * 32]);
+                let s_byte = search_best_ue5m3_byte(rms, amax / GAUSS_2BIT_MAGS[1], |s| {
+                    block32_u2_tmac_err(orig, &buf, s, imp_blk)
+                });
+                let s_eff = ue5m3_to_f32(s_byte);
+                sc_row[b] = s_byte;
+
+                let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+                let mut bp_sign = 0u32;
+                let mut bp_mag = 0u32;
+                for (i, &v) in buf.iter().enumerate() {
+                    if v < 0.0 {
+                        bp_sign |= 1u32 << i;
+                    }
+                    if v.abs() * inv_s >= GAUSS_2BIT_THRESH {
+                        bp_mag |= 1u32 << i;
+                    }
+                }
+                let base = b * 2;
+                bp_row[base] = bp_sign;
+                bp_row[base + 1] = bp_mag;
+            }
+        });
+
+    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, blocks_per_row);
+    Ok(RepackedU2Tmac {
+        rows,
+        cols,
+        padded_rows,
+        bitplanes,
+        scales,
+    })
+}
+
+pub fn dequantize_u2_tmac_row(q: &RepackedU2Tmac, row: usize, dst: &mut [f32]) -> Result<()> {
+    if row >= q.rows || dst.len() != q.cols {
+        return Err(CoreError::ShapeMismatch("u2_tmac row/col mismatch".into()));
+    }
+    let blocks_per_row = q.cols / 32;
+    for b in 0..blocks_per_row {
+        let scale = unpack_rowquad_ue5m3(&q.scales, blocks_per_row, row, b);
+        let base = (row * blocks_per_row + b) * 2;
+        let bp_sign = q.bitplanes[base];
+        let bp_mag = q.bitplanes[base + 1];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for (i, dst_v) in out.iter_mut().enumerate() {
+            let mag = GAUSS_2BIT_MAGS[((bp_mag >> i) & 1) as usize] * scale;
+            *dst_v = if ((bp_sign >> i) & 1) != 0 { -mag } else { mag };
         }
         fwht_block32_inplace(out);
     }
@@ -1710,6 +2179,34 @@ mod tests {
             dequantize_u3_bp_row(&u3, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
         }
         check_fmt("u3_bp", &rec, 0.975);
+
+        let u3t = quantize_u3_tmac_with_imatrix(&w, rows, cols, None).unwrap();
+        assert!((u3t.bits_per_weight() - 3.25).abs() < 1e-6);
+        for r in 0..rows {
+            dequantize_u3_tmac_row(&u3t, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+        }
+        check_fmt("u3_tmac_5pt", &rec, 0.975);
+
+        let u3t64 = quantize_u3_tmac_64_with_imatrix(&w, rows, cols, None).unwrap();
+        assert!((u3t64.bits_per_weight() - 3.125).abs() < 1e-6);
+        for r in 0..rows {
+            dequantize_u3_tmac_64_row(&u3t64, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+        }
+        check_fmt("u3_tmac_64", &rec, 0.97);
+
+        let imp: Vec<f32> = (0..cols).map(|c| 1.0 + (c % 17) as f32).collect();
+        let u3t64_imp = quantize_u3_tmac_64_with_imatrix(&w, rows, cols, Some(&imp)).unwrap();
+        for r in 0..rows {
+            dequantize_u3_tmac_64_row(&u3t64_imp, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+        }
+        check_fmt("u3_tmac_64_imatrix", &rec, 0.965);
+
+        let u2t = quantize_u2_tmac(&w, rows, cols).unwrap();
+        assert!((u2t.bits_per_weight() - 2.25).abs() < 1e-6);
+        for r in 0..rows {
+            dequantize_u2_tmac_row(&u2t, r, &mut rec[r * cols..(r + 1) * cols]).unwrap();
+        }
+        check_fmt("u2_tmac", &rec, 0.90);
 
         let u4d = quantize_u4d_lat(&w, rows, cols).unwrap();
         for r in 0..rows {

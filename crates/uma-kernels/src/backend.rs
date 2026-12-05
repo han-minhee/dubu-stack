@@ -331,6 +331,23 @@ impl UmaDevice {
         Ok(u32::from_bytes(&bytes)[..buf.len].to_vec())
     }
 
+    pub fn read_bytes(&self, buf: &GpuBuffer) -> Result<cubecl::bytes::Bytes> {
+        self.client
+            .read_one(buf.handle.clone())
+            .map_err(|e| KernelError::Server(format!("{e:?}")))
+    }
+
+    pub fn read_bytes_into(&self, buf: &GpuBuffer, n_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
+        let bytes = self
+            .client
+            .read_one(buf.handle.clone())
+            .map_err(|e| KernelError::Server(format!("{e:?}")))?;
+        let copy_len = n_bytes.min(bytes.len());
+        out.clear();
+        out.extend_from_slice(&bytes[..copy_len]);
+        Ok(())
+    }
+
     pub fn sync(&self) -> Result<()> {
         let _ = self
             .client

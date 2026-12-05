@@ -39,7 +39,11 @@ pub enum GgmlType {
     Q5_K = 13,
     Q6_K = 14,
     Q8_K = 15,
+    IQ3_XXS = 18,
+    IQ4_XS = 23,
     BF16 = 30,
+    MXFP4 = 39,
+    NVFP4 = 40,
 }
 
 impl GgmlType {
@@ -59,7 +63,11 @@ impl GgmlType {
             13 => Ok(Self::Q5_K),
             14 => Ok(Self::Q6_K),
             15 => Ok(Self::Q8_K),
+            18 => Ok(Self::IQ3_XXS),
+            23 => Ok(Self::IQ4_XS),
             30 => Ok(Self::BF16),
+            39 => Ok(Self::MXFP4),
+            40 => Ok(Self::NVFP4),
             other => Err(GgufError::Unsupported(format!("ggml_type={other}"))),
         }
     }
@@ -71,23 +79,34 @@ impl GgmlType {
             Self::BF16 => Ok(DType::BF16),
             Self::Q4_0 => Ok(DType::Q4_0),
             Self::Q8_0 => Ok(DType::Q8_0),
+            Self::Q3_K => Ok(DType::Q3_K),
             Self::Q4_K => Ok(DType::Q4_K),
+            Self::Q5_K => Ok(DType::Q5_K),
             Self::Q6_K => Ok(DType::Q6_K),
+            Self::MXFP4 => Ok(DType::MXFP4),
+            Self::NVFP4 => Ok(DType::NVFP4),
             other => Err(GgufError::Unsupported(format!(
                 "ggml_type {other:?} is not yet mapped to uma-core DType"
             ))),
         }
     }
 
-    pub fn from_dtype(dt: DType) -> Self {
+    pub fn from_dtype(dt: DType) -> Result<Self> {
         match dt {
-            DType::F32 => Self::F32,
-            DType::F16 => Self::F16,
-            DType::BF16 => Self::BF16,
-            DType::Q4_0 => Self::Q4_0,
-            DType::Q8_0 => Self::Q8_0,
-            DType::Q4_K => Self::Q4_K,
-            DType::Q6_K => Self::Q6_K,
+            DType::F32 => Ok(Self::F32),
+            DType::F16 => Ok(Self::F16),
+            DType::BF16 => Ok(Self::BF16),
+            DType::Q4_0 => Ok(Self::Q4_0),
+            DType::Q8_0 => Ok(Self::Q8_0),
+            DType::Q3_K => Ok(Self::Q3_K),
+            DType::Q4_K => Ok(Self::Q4_K),
+            DType::Q5_K => Ok(Self::Q5_K),
+            DType::Q6_K => Ok(Self::Q6_K),
+            DType::MXFP4 => Ok(Self::MXFP4),
+            DType::NVFP4 => Ok(Self::NVFP4),
+            other => Err(GgufError::Unsupported(format!(
+                "DType {other:?} has no GgmlType representation"
+            ))),
         }
     }
 }

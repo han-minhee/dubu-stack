@@ -22,7 +22,8 @@ Designed from the ground up to outperform `llama.cpp` on shared-memory SoCs by e
 - [`uma-models`](crates/uma-models/src/lib.rs): Llama, Qwen 2.5/3/MoE, and 5 frontier model families (**Qwen 4** [`qwen4exp`/`qwen4`], **Gemma 4 / Gemini 4** [`gemma4`/`gemini4`], **DeepSeek V4.1 Flash** [`deepseek41`], **Inkling 2 / Loop** [`inkling2`/`inkling2_loop`], and **MiniMax M3.1 Flash** [`minimax-m3`]) with zero-alloc `ExecutionScratch`, zero mid-layer GPU-CPU drains, and exact CPU reference parity suites.
 - [`uma-engine`](crates/uma-engine/src/lib.rs): High-level inference engine with streaming token events, n-gram speculative drafting, embeddings, and live memory-bandwidth telemetry.
 - [`uma-server`](crates/uma-server/src/lib.rs): Drop-in `uma-llm` appliance + OpenAI HTTP server (`/health`, `/models`, `/models/load`, `/models/unload`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/completion`).
-- [`uma-cli`](crates/uma-cli/src/main.rs): `uma` CLI (`info`, `run`, `bench`, `repack`, `serve`).
+- [`uma-bench`](crates/uma-bench/src/lib.rs): 4-tier performance, quantization fidelity (`.uma-logits` KLD/JSD/Flip-Rate/greedy agreement), RULER + behavioral canary, external harness ingestion, Pareto frontier, and promotion-gate pipeline.
+- [`uma-cli`](crates/uma-cli/src/main.rs): `uma` CLI (`info`, `run`, `bench`, `eval`, `repack`, `quantize`, `serve`).
 
 ## Quick Start
 
@@ -41,4 +42,4 @@ cargo run --release -p uma-cli -- run -m /path/to/model-Q4_K_M.gguf -p "Explain 
 cargo run --release -p uma-cli -- serve -m /path/to/model-Q4_K_M.gguf --port 8080
 ```
 
-See [Architecture](docs/architecture.md) and [UMA Targets](docs/uma-targets.md) for design details and platform build flags.
+See [Architecture](docs/architecture.md), [UMA Targets](docs/uma-targets.md), and [Benchmark Pipeline](docs/benchmark-pipeline.md) for design details, evaluation gates, and platform build flags.

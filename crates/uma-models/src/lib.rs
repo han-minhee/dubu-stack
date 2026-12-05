@@ -1,14 +1,22 @@
 pub mod arch;
 pub mod config;
 pub mod cpu_ref;
+pub mod dist;
 pub mod model;
+pub mod scope;
 pub mod scratch;
 pub mod weights;
 
 pub use arch::gemma4::Gemma4DecodeProfile;
+pub use arch::minimax_m3::MiniMaxM3DecodeProfile;
+pub use arch::qwen4::Qwen4DecodeProfile;
 pub use config::{FfnActivation, FrontierConfig, ModelArch, ModelConfig, ModelError, Result};
 pub use cpu_ref::CpuReferenceModel;
+pub use dist::DistContext;
 pub use model::TransformerModel;
+pub use scope::{
+    LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedForwardProfile,
+};
 pub use scratch::{ExecutionScratch, WeightMatrix};
 pub use weights::{
     ExpertWeights, FfnWeights, LayerWeights, LoadOptions, ModelWeightsVariant, TransformerWeights,

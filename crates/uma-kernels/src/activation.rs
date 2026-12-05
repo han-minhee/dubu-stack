@@ -352,6 +352,134 @@ pub fn sigmoid_mul(
     dev.record_launch();
 }
 
+/// Fused `out = x * sigmoid(gate)` + Q8_1 block quantization (`CubeDim::new_1d(256)`, `cols % 32 == 0`).
+#[cube(launch_unchecked)]
+fn sigmoid_mul_q8_1_kernel(
+    x: &[f32],
+    gate: &[f32],
+    out: &mut [f32],
+    x_q8_qs: &mut [u32],
+    x_q8_scales: &mut [f32],
+    cols: u32,
+    #[comptime] write_f32: bool,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+
+    let blocks_per_row = cols_usize / 32usize;
+    let n_iters = blocks_per_row.div_ceil(8usize);
+    let blk_group = tid / 32usize;
+    let blk_lane = tid % 32usize;
+    let mut sh_vals = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_max = Shared::<[f32]>::new_slice(64usize);
+
+    for it in 0..n_iters {
+        let b = it * 8usize + blk_group;
+        let active = b < blocks_per_row;
+        let c_off = b * 32usize + blk_lane;
+        let val = if active {
+            let g = gate[row_off + c_off];
+            let s = 1.0f32 / (1.0f32 + f32::exp(-g));
+            let v = x[row_off + c_off] * s;
+            if write_f32 {
+                out[row_off + c_off] = v;
+            }
+            v
+        } else {
+            0.0f32
+        };
+        sh_vals[tid] = val;
+        sync_cube();
+
+        if blk_lane < 8usize {
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let m0 = f32::abs(sh_vals[base]);
+            let m1 = f32::abs(sh_vals[base + 1usize]);
+            let m2 = f32::abs(sh_vals[base + 2usize]);
+            let m3 = f32::abs(sh_vals[base + 3usize]);
+            sh_max[blk_group * 8usize + blk_lane] = f32::max(f32::max(m0, m1), f32::max(m2, m3));
+        }
+        sync_cube();
+
+        if active && blk_lane < 8usize {
+            let mbase = blk_group * 8usize;
+            let mut amax = sh_max[mbase];
+            #[unroll]
+            for j in 1usize..8usize {
+                amax = f32::max(amax, sh_max[mbase + j]);
+            }
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            if blk_lane == 0usize {
+                x_q8_scales[row * blocks_per_row + b] = d;
+            }
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let q0 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q1 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 1usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q2 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 2usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q3 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 3usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let packed = (u32::reinterpret(q0) & 0xFFu32)
+                | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+                | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+                | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+            x_q8_qs[(row * blocks_per_row + b) * 8usize + blk_lane] = packed;
+        }
+        sync_cube();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sigmoid_mul_q8_1(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    gate: &GpuBuffer,
+    out_opt: Option<&GpuBuffer>,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) {
+    assert!(
+        cols.is_multiple_of(32),
+        "sigmoid_mul_q8_1 requires cols % 32 == 0"
+    );
+    let write_f32 = out_opt.is_some();
+    let out = out_opt.unwrap_or(x);
+    unsafe {
+        sigmoid_mul_q8_1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(256),
+            x.as_arg(),
+            gate.as_arg(),
+            out.as_arg(),
+            x_q8_qs.as_arg(),
+            x_q8_scales.as_arg(),
+            cols as u32,
+            write_f32,
+        );
+    }
+    dev.record_launch();
+}
+
 pub fn gelu_tanh_mul(
     dev: &UmaDevice,
     x: &GpuBuffer,

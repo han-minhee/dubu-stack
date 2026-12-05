@@ -1,13 +1,17 @@
+mod eval;
+mod quantize;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use uma_core::{
     DType, TargetFamily, UmaMemoryBudget, dequantize_q4_k_row, dequantize_q8_0_row,
     quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
 };
+use uma_dist::{DistConfig, ParallelMode, TransportKind, WireDType};
 use uma_engine::{Engine, EngineConfig, GenerateParams};
 use uma_gguf::GgufFile;
 use uma_kernels::{
@@ -32,6 +36,59 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Clone, Debug)]
+struct DistArgs {
+    /// Distributed mode: none, tp, pp
+    #[arg(long, default_value = "none")]
+    dist_mode: String,
+    /// Total distributed ranks
+    #[arg(long, default_value_t = 1)]
+    world_size: usize,
+    /// This node's rank (0..world_size)
+    #[arg(long, default_value_t = 0)]
+    rank: usize,
+    /// Transport: usb4, tcp
+    #[arg(long, default_value = "usb4")]
+    transport: String,
+    /// Path to usb4-rdma daemon Unix socket
+    #[arg(long)]
+    usb4_socket: Option<String>,
+    /// TCP bootstrap coordinator address (e.g. <host>:<port>)
+    #[arg(long, default_value = "127.0.0.1:42100")]
+    bootstrap: String,
+    /// Collective wire dtype: bf16 or f32
+    #[arg(long, default_value = "bf16")]
+    wire_dtype: String,
+    /// Comma-separated pipeline layer counts per rank (e.g. 30,30)
+    #[arg(long)]
+    layer_split: Option<String>,
+}
+
+impl DistArgs {
+    fn to_config(&self) -> Result<DistConfig> {
+        let split = self
+            .layer_split
+            .as_ref()
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().parse::<usize>())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .transpose()
+            .context("invalid --layer-split")?;
+        Ok(DistConfig {
+            mode: ParallelMode::parse(&self.dist_mode)?,
+            transport: TransportKind::parse(&self.transport)?,
+            wire_dtype: WireDType::parse(&self.wire_dtype)?,
+            rank: self.rank,
+            world_size: self.world_size,
+            bootstrap_addr: self.bootstrap.clone(),
+            usb4_socket: self.usb4_socket.clone(),
+            layer_split: split,
+        })
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Print detected UMA device, CubeCL properties, and hardware tuning profile
@@ -54,6 +111,8 @@ enum Commands {
         no_repack: bool,
         #[arg(long, default_value_t = false)]
         speculative_ngram: bool,
+        #[command(flatten)]
+        dist: DistArgs,
     },
     /// Run UMA roofline microbenchmarks (--synthetic) or end-to-end GGUF benchmarks (-m)
     Bench {
@@ -73,6 +132,8 @@ enum Commands {
         ctx: usize,
         #[arg(long, default_value = "q8_0")]
         kv_dtype: String,
+        #[command(flatten)]
+        dist: DistArgs,
     },
     /// Ahead-of-time repack GGUF weights into a zero-copy .uma-cache file
     Repack {
@@ -98,6 +159,50 @@ enum Commands {
         /// Start with model unloaded until /models/load is called
         #[arg(long, default_value_t = false)]
         lazy: bool,
+        #[command(flatten)]
+        dist: DistArgs,
+    },
+    /// Run lockstep distributed worker node (rank > 0)
+    Worker {
+        #[arg(short = 'm', long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+        #[arg(long, default_value = "q8_0")]
+        kv_dtype: String,
+        #[arg(long, default_value_t = false)]
+        no_repack: bool,
+        #[command(flatten)]
+        dist: DistArgs,
+    },
+    /// Benchmark collective AllReduce latency and bandwidth over usb4-rdma vs tcp
+    RdmaBench {
+        #[arg(long, default_value_t = 100)]
+        iters: usize,
+        #[command(flatten)]
+        dist: DistArgs,
+    },
+    /// Quantize and shard a GGUF or HF safetensors model into .uma-shard v2 files
+    Quantize {
+        #[arg(short = 'i', long)]
+        input: PathBuf,
+        #[arg(long)]
+        imatrix: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        tp: usize,
+        #[arg(long, default_value = "m31-maxctx")]
+        recipe: String,
+        #[arg(short = 'o', long, default_value = ".")]
+        output_dir: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        #[arg(long, default_value_t = false)]
+        analyze: bool,
+    },
+    /// 4-tier performance, quantization fidelity, behavioral & Pareto benchmark pipeline
+    Eval {
+        #[command(subcommand)]
+        action: Box<eval::EvalAction>,
     },
 }
 
@@ -105,7 +210,8 @@ fn parse_kv_dtype(s: &str) -> Result<KvDType> {
     match s.to_ascii_lowercase().as_str() {
         "f16" | "fp16" => Ok(KvDType::F16),
         "q8" | "q8_0" => Ok(KvDType::Q8_0),
-        other => anyhow::bail!("unsupported kv-dtype '{other}' (expected f16 or q8_0)"),
+        "q4h" | "q4_h" => Ok(KvDType::Q4H),
+        other => anyhow::bail!("unsupported kv-dtype '{other}' (expected f16, q8_0, or q4_h)"),
     }
 }
 
@@ -116,10 +222,42 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    match cli.command {
+        Commands::Quantize {
+            input,
+            imatrix,
+            tp,
+            recipe,
+            output_dir,
+            threads,
+            analyze,
+        } => {
+            return quantize::run_quantize(quantize::QuantizeArgs {
+                input,
+                imatrix,
+                tp,
+                recipe,
+                output_dir,
+                threads,
+                analyze,
+            });
+        }
+        Commands::RdmaBench { iters, dist } => {
+            return cmd_rdma_bench(iters, dist.to_config()?);
+        }
+        Commands::Eval { action } => {
+            return eval::run_eval_command(*action, &cli.backend);
+        }
+        _ => {}
+    }
+
     let pref = BackendPreference::parse(&cli.backend)?;
     let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
 
     match cli.command {
+        Commands::Quantize { .. } | Commands::RdmaBench { .. } | Commands::Eval { .. } => {
+            unreachable!()
+        }
         Commands::Info => cmd_info(&dev),
         Commands::Run {
             model,
@@ -130,6 +268,7 @@ async fn main() -> Result<()> {
             kv_dtype,
             no_repack,
             speculative_ngram,
+            dist,
         } => cmd_run(
             dev,
             model,
@@ -140,6 +279,7 @@ async fn main() -> Result<()> {
             parse_kv_dtype(&kv_dtype)?,
             !no_repack,
             speculative_ngram,
+            dist.to_config()?,
         ),
         Commands::Bench {
             model,
@@ -150,6 +290,7 @@ async fn main() -> Result<()> {
             iters,
             ctx,
             kv_dtype,
+            dist,
         } => cmd_bench(
             dev,
             model,
@@ -160,6 +301,7 @@ async fn main() -> Result<()> {
             iters,
             ctx,
             parse_kv_dtype(&kv_dtype)?,
+            dist.to_config()?,
         ),
         Commands::Repack { model } => cmd_repack(dev, model),
         Commands::Serve {
@@ -171,6 +313,7 @@ async fn main() -> Result<()> {
             kv_dtype,
             no_repack,
             lazy,
+            dist,
         } => {
             let id = model_id.unwrap_or_else(|| {
                 model
@@ -180,6 +323,7 @@ async fn main() -> Result<()> {
                     .to_owned()
             });
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let dist_cfg = dist.to_config()?;
             let state = if lazy {
                 Arc::new(ServerState::new(
                     dev,
@@ -192,7 +336,7 @@ async fn main() -> Result<()> {
                     }],
                 ))
             } else {
-                let engine = Engine::load(
+                let engine = Engine::load_dist(
                     dev.clone(),
                     &model,
                     EngineConfig {
@@ -202,9 +346,30 @@ async fn main() -> Result<()> {
                         },
                         max_context_len: ctx,
                         kv_dtype: kv_dt,
-                        max_batch: 128,
+                        max_batch: if dev.profile.family == TargetFamily::AmdRdnaUma {
+                            1536
+                        } else {
+                            128
+                        },
                     },
+                    &dist_cfg,
                 )?;
+                if engine.model.config.arch == uma_models::ModelArch::MiniMaxM3 {
+                    let warmup_params = GenerateParams {
+                        max_tokens: 2,
+                        temperature: 0.0,
+                        stop_tokens: vec![],
+                        ..GenerateParams::default()
+                    };
+                    let _ = engine.generate_tokens(&vec![1u32; 128], &warmup_params, None);
+                    let warmup_p304 = GenerateParams {
+                        max_tokens: 1,
+                        temperature: 0.0,
+                        stop_tokens: vec![],
+                        ..GenerateParams::default()
+                    };
+                    let _ = engine.generate_tokens(&vec![1u32; 304], &warmup_p304, None);
+                }
                 Arc::new(ServerState::with_loaded_engine(
                     dev,
                     id,
@@ -214,6 +379,20 @@ async fn main() -> Result<()> {
             };
             uma_server::serve(state, &format!("{host}:{port}")).await
         }
+        Commands::Worker {
+            model,
+            ctx,
+            kv_dtype,
+            no_repack,
+            dist,
+        } => cmd_worker(
+            dev,
+            model,
+            ctx,
+            parse_kv_dtype(&kv_dtype)?,
+            !no_repack,
+            dist.to_config()?,
+        ),
     }
 }
 
@@ -267,9 +446,15 @@ fn cmd_run(
     kv_dtype: KvDType,
     repack_soa: bool,
     speculative_ngram: bool,
+    dist_cfg: DistConfig,
 ) -> Result<()> {
     let t_load = Instant::now();
-    let engine = Engine::load(
+    let max_batch = if dev.profile.family == TargetFamily::AmdRdnaUma {
+        1536
+    } else {
+        128
+    };
+    let engine = Engine::load_dist(
         dev,
         &model_path,
         EngineConfig {
@@ -279,8 +464,9 @@ fn cmd_run(
             },
             max_context_len: ctx,
             kv_dtype,
-            max_batch: 128,
+            max_batch,
         },
+        &dist_cfg,
     )?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
@@ -291,6 +477,7 @@ fn cmd_run(
         ..GenerateParams::default()
     };
     let (text, _ids, stats) = engine.generate_text(prompt, &params)?;
+    let _ = engine.shutdown_workers();
     println!("{text}");
     eprintln!(
         "\n--- uma-engine stats (load {:.1} ms) ---\nprompt: {} tok (reused {}), prefill: {:.2} tok/s (TTFT {:.1} ms)\ndecode: {} tok, {:.2} tok/s | eff BW: {:.2} GB/s ({:.1}% peak) | launches: {}",
@@ -305,6 +492,74 @@ fn cmd_run(
         stats.peak_bandwidth_pct,
         stats.kernel_launches
     );
+    if stats.allreduce_calls > 0 || stats.comm_ms > 0.0 {
+        eprintln!(
+            "dist comm: {:.2} ms | allreduce: {} | rdma tx/rx: {:.2} / {:.2} MiB",
+            stats.comm_ms,
+            stats.allreduce_calls,
+            stats.rdma_tx_bytes as f64 / (1024.0 * 1024.0),
+            stats.rdma_rx_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok(())
+}
+
+fn cmd_worker(
+    dev: UmaDevice,
+    model_path: PathBuf,
+    ctx: usize,
+    kv_dtype: KvDType,
+    repack_soa: bool,
+    dist_cfg: DistConfig,
+) -> Result<()> {
+    let is_amd_uma = dev.profile.family == TargetFamily::AmdRdnaUma;
+    let engine = Engine::load_dist(
+        dev,
+        &model_path,
+        EngineConfig {
+            load_options: LoadOptions {
+                repack_soa,
+                use_cache: true,
+            },
+            max_context_len: ctx,
+            kv_dtype,
+            max_batch: if is_amd_uma { 1536 } else { 128 },
+        },
+        &dist_cfg,
+    )?;
+    eprintln!(
+        "uma worker rank {}/{} ready (GPU resident: {:.2} MiB)",
+        dist_cfg.rank,
+        dist_cfg.world_size,
+        engine.model.weights.total_gpu_bytes as f64 / (1024.0 * 1024.0),
+    );
+    engine.run_worker_loop()?;
+    Ok(())
+}
+
+fn cmd_rdma_bench(iters: usize, dist_cfg: DistConfig) -> Result<()> {
+    let comm = uma_dist::init_comm(&dist_cfg)?
+        .context("rdma-bench requires --world-size >= 2 and --dist-mode tp|pp")?;
+    let rows = uma_dist::bench_allreduce(
+        &*comm,
+        &[3072, 6144, 32768, 262144, 1_572_864, 4_194_304],
+        iters,
+    )?;
+    if comm.rank() == 0 {
+        println!(
+            "=== AllReduce Benchmark (transport={}, wire={:?}, world={}) ===",
+            comm.transport_name(),
+            comm.wire_dtype(),
+            comm.world_size()
+        );
+        for r in rows {
+            println!(
+                "  elems={:<8} wire={:>9} B | p50={:8.1} us | p95={:8.1} us | bw={:6.2} GB/s",
+                r.elems, r.wire_bytes, r.p50_us, r.p95_us, r.bw_gbs
+            );
+        }
+    }
+    comm.barrier()?;
     Ok(())
 }
 
@@ -342,6 +597,7 @@ fn cmd_bench(
     iters: usize,
     ctx: usize,
     kv_dtype: KvDType,
+    dist_cfg: DistConfig,
 ) -> Result<()> {
     cmd_info(&dev)?;
     println!();
@@ -361,7 +617,7 @@ fn cmd_bench(
         );
         let is_amd_uma = dev.profile.family == TargetFamily::AmdRdnaUma;
         let t_load = Instant::now();
-        let engine = Engine::load(
+        let engine = Engine::load_dist(
             dev,
             &model_path,
             EngineConfig {
@@ -371,8 +627,9 @@ fn cmd_bench(
                 },
                 max_context_len: ctx,
                 kv_dtype,
-                max_batch: if is_amd_uma { 512 } else { 128 },
+                max_batch: if is_amd_uma { 1536 } else { 128 },
             },
+            &dist_cfg,
         )?;
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         println!(
@@ -383,7 +640,10 @@ fn cmd_bench(
 
         let vocab = engine.tokenizer.vocab_size().max(1);
         // Warmup shader pipelines & allocator (> dense_gemv_max_batch) before timing pp64 / pp128.
-        let warmup_ids: Vec<u32> = (0..16).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+        let warmup_len = if is_amd_uma { 64 } else { 16 };
+        let warmup_ids: Vec<u32> = (0..warmup_len)
+            .map(|i| ((i * 5 + 3) % vocab) as u32)
+            .collect();
         let _ = engine.generate_tokens(
             &warmup_ids,
             &GenerateParams {
@@ -413,72 +673,229 @@ fn cmd_bench(
             };
             let (_out, stats) = engine.generate_tokens(&prompt_ids, &params, None)?;
             println!(
-                "pp{pp}: {:.2} tok/s (TTFT {:.1} ms) | tg{tg}: {:.2} tok/s | eff BW: {:.2} GB/s ({:.1}% peak) | launches: {}",
+                "pp{pp}: {:.2} tok/s (TTFT {:.1} ms) | tg{tg}: {:.2} tok/s | eff BW: {:.2} GB/s ({:.1}% peak) | launches: {} | comm: {:.1} ms ({} AR)",
                 stats.prefill_tok_s,
                 stats.ttft_ms,
                 stats.decode_tok_s,
                 stats.effective_bandwidth_gbs,
                 stats.peak_bandwidth_pct,
                 stats.kernel_launches,
+                stats.comm_ms,
+                stats.allreduce_calls,
             );
         }
 
         if profile {
-            let print_profile = |title: &str, p: uma_models::Gemma4DecodeProfile| {
-                println!("\n--- {title} ---");
-                println!(
-                    "  Embed + PLE init : {:7.2} ms ({:5.1}%)",
-                    p.embed_and_ple_init_ms,
-                    100.0 * p.embed_and_ple_init_ms / p.total_ms.max(1e-6)
-                );
-                println!(
-                    "  Q/K/V proj       : {:7.2} ms ({:5.1}%)",
-                    p.qkv_proj_ms,
-                    100.0 * p.qkv_proj_ms / p.total_ms.max(1e-6)
-                );
-                println!(
-                    "  RoPE + KV write  : {:7.2} ms ({:5.1}%)",
-                    p.rope_kv_ms,
-                    100.0 * p.rope_kv_ms / p.total_ms.max(1e-6)
-                );
-                println!(
-                    "  FlashAttention   : {:7.2} ms ({:5.1}%)",
-                    p.flash_attn_ms,
-                    100.0 * p.flash_attn_ms / p.total_ms.max(1e-6)
-                );
-                println!(
-                    "  O proj + post    : {:7.2} ms ({:5.1}%)",
-                    p.o_proj_ms,
-                    100.0 * p.o_proj_ms / p.total_ms.max(1e-6)
-                );
-                println!(
-                    "  FFN GeGLU + post : {:7.2} ms ({:5.1}%)",
-                    p.ffn_ms,
-                    100.0 * p.ffn_ms / p.total_ms.max(1e-6)
-                );
-                println!(
-                    "  PLE gate + proj  : {:7.2} ms ({:5.1}%)",
-                    p.ple_layer_ms,
-                    100.0 * p.ple_layer_ms / p.total_ms.max(1e-6)
-                );
-                println!(
-                    "  LM head [V={}] : {:7.2} ms ({:5.1}%)",
-                    engine.model.config.vocab_size,
-                    p.lm_head_ms,
-                    100.0 * p.lm_head_ms / p.total_ms.max(1e-6)
-                );
-                println!(
-                    "  Synced total     : {:7.2} ms ({} kernel launches)",
-                    p.total_ms, p.kernel_launches
-                );
-            };
-            if let Some(p) = engine.profile_decode()? {
-                print_profile("Synced Decode Operator Profile (1 tok)", p);
-            }
-            if let Some(p) = engine.profile_prefill(64)? {
-                print_profile("Synced Prefill Operator Profile (64 tok)", p);
+            if engine.model.config.arch == uma_models::ModelArch::MiniMaxM3 {
+                let print_m3_profile = |title: &str, p: uma_models::MiniMaxM3DecodeProfile| {
+                    println!("\n--- {title} ---");
+                    let pct = |v: f64| 100.0 * v / p.total_ms.max(1e-6);
+                    println!(
+                        "  Embed / PP recv  : {:7.2} ms ({:5.1}%)",
+                        p.embed_ms,
+                        pct(p.embed_ms)
+                    );
+                    println!(
+                        "  Attn norm + QKV  : {:7.2} ms ({:5.1}%)",
+                        p.attn_norm_qkv_ms,
+                        pct(p.attn_norm_qkv_ms)
+                    );
+                    println!(
+                        "  RoPE + KV_Q4_H   : {:7.2} ms ({:5.1}%)",
+                        p.rope_kv_write_ms,
+                        pct(p.rope_kv_write_ms)
+                    );
+                    println!(
+                        "  MSA Indexer      : {:7.2} ms ({:5.1}%)",
+                        p.indexer_ms,
+                        pct(p.indexer_ms)
+                    );
+                    println!(
+                        "  FlashAttention   : {:7.2} ms ({:5.1}%)",
+                        p.attn_ms,
+                        pct(p.attn_ms)
+                    );
+                    println!(
+                        "  O proj           : {:7.2} ms ({:5.1}%)",
+                        p.o_proj_ms,
+                        pct(p.o_proj_ms)
+                    );
+                    println!(
+                        "  RDMA AllRed Attn : {:7.2} ms ({:5.1}%)",
+                        p.comm_attn_ms,
+                        pct(p.comm_attn_ms)
+                    );
+                    println!(
+                        "  FFN norm + FWHT  : {:7.2} ms ({:5.1}%)",
+                        p.ffn_norm_ms,
+                        pct(p.ffn_norm_ms)
+                    );
+                    println!(
+                        "  Dense / Shared   : {:7.2} ms ({:5.1}%)",
+                        p.shared_ffn_ms,
+                        pct(p.shared_ffn_ms)
+                    );
+                    println!(
+                        "  MoE router+topK  : {:7.2} ms ({:5.1}%)",
+                        p.moe_router_ms,
+                        pct(p.moe_router_ms)
+                    );
+                    println!(
+                        "  MoE experts      : {:7.2} ms ({:5.1}%)",
+                        p.moe_experts_ms,
+                        pct(p.moe_experts_ms)
+                    );
+                    println!(
+                        "  RDMA AllRed FFN  : {:7.2} ms ({:5.1}%)",
+                        p.comm_ffn_ms,
+                        pct(p.comm_ffn_ms)
+                    );
+                    println!(
+                        "  LM head [V={}] : {:7.2} ms ({:5.1}%)",
+                        engine.model.config.vocab_size,
+                        p.lm_head_ms,
+                        pct(p.lm_head_ms)
+                    );
+                    println!(
+                        "  Synced total     : {:7.2} ms ({} kernel launches, {:.2} MiB comm)",
+                        p.total_ms,
+                        p.kernel_launches,
+                        p.comm_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                };
+                if let Some(p) = engine.profile_minimax_m3_decode()? {
+                    print_m3_profile("Synced Decode Operator Profile (1 tok)", p);
+                }
+                if let Some(p) = engine.profile_minimax_m3_prefill(64)? {
+                    print_m3_profile("Synced Prefill Operator Profile (64 tok)", p);
+                }
+                if is_amd_uma && let Some(p) = engine.profile_minimax_m3_prefill(512)? {
+                    print_m3_profile("Synced Prefill Operator Profile (512 tok)", p);
+                }
+            } else if engine.model.config.arch == uma_models::ModelArch::Qwen4 {
+                let print_q4_profile = |title: &str, p: uma_models::Qwen4DecodeProfile| {
+                    println!("\n--- {title} ---");
+                    println!(
+                        "  Embed            : {:7.2} ms ({:5.1}%)",
+                        p.embed_ms,
+                        100.0 * p.embed_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  PLE              : {:7.2} ms ({:5.1}%)",
+                        p.ple_ms,
+                        100.0 * p.ple_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  HC mix/inject    : {:7.2} ms ({:5.1}%)",
+                        p.hc_ms,
+                        100.0 * p.hc_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  DeltaNet         : {:7.2} ms ({:5.1}%)",
+                        p.deltanet_ms,
+                        100.0 * p.deltanet_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  QSA              : {:7.2} ms ({:5.1}%)",
+                        p.qsa_ms,
+                        100.0 * p.qsa_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  MoE router       : {:7.2} ms ({:5.1}%)",
+                        p.moe_router_ms,
+                        100.0 * p.moe_router_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  MoE shared       : {:7.2} ms ({:5.1}%)",
+                        p.moe_shared_ms,
+                        100.0 * p.moe_shared_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  MoE experts      : {:7.2} ms ({:5.1}%)",
+                        p.moe_experts_ms,
+                        100.0 * p.moe_experts_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  LM head [V={}] : {:7.2} ms ({:5.1}%)",
+                        engine.model.config.vocab_size,
+                        p.lm_head_ms,
+                        100.0 * p.lm_head_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  Synced total     : {:7.2} ms ({} kernel launches)",
+                        p.total_ms, p.kernel_launches
+                    );
+                };
+                if let Some(p) = engine.profile_qwen4_decode()? {
+                    print_q4_profile("Synced Decode Operator Profile (1 tok)", p);
+                }
+                if let Some(p) = engine.profile_qwen4_prefill(64)? {
+                    print_q4_profile("Synced Prefill Operator Profile (64 tok)", p);
+                }
+                if is_amd_uma && let Some(p) = engine.profile_qwen4_prefill(512)? {
+                    print_q4_profile("Synced Prefill Operator Profile (512 tok)", p);
+                }
+            } else {
+                let print_profile = |title: &str, p: uma_models::Gemma4DecodeProfile| {
+                    println!("\n--- {title} ---");
+                    println!(
+                        "  Embed + PLE init : {:7.2} ms ({:5.1}%)",
+                        p.embed_and_ple_init_ms,
+                        100.0 * p.embed_and_ple_init_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  Q/K/V proj       : {:7.2} ms ({:5.1}%)",
+                        p.qkv_proj_ms,
+                        100.0 * p.qkv_proj_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  RoPE + KV write  : {:7.2} ms ({:5.1}%)",
+                        p.rope_kv_ms,
+                        100.0 * p.rope_kv_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  FlashAttention   : {:7.2} ms ({:5.1}%)",
+                        p.flash_attn_ms,
+                        100.0 * p.flash_attn_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  O proj + post    : {:7.2} ms ({:5.1}%)",
+                        p.o_proj_ms,
+                        100.0 * p.o_proj_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  FFN GeGLU + post : {:7.2} ms ({:5.1}%)",
+                        p.ffn_ms,
+                        100.0 * p.ffn_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  PLE gate + proj  : {:7.2} ms ({:5.1}%)",
+                        p.ple_layer_ms,
+                        100.0 * p.ple_layer_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  LM head [V={}] : {:7.2} ms ({:5.1}%)",
+                        engine.model.config.vocab_size,
+                        p.lm_head_ms,
+                        100.0 * p.lm_head_ms / p.total_ms.max(1e-6)
+                    );
+                    println!(
+                        "  Synced total     : {:7.2} ms ({} kernel launches)",
+                        p.total_ms, p.kernel_launches
+                    );
+                };
+                if let Some(p) = engine.profile_decode()? {
+                    print_profile("Synced Decode Operator Profile (1 tok)", p);
+                }
+                if let Some(p) = engine.profile_prefill(64)? {
+                    print_profile("Synced Prefill Operator Profile (64 tok)", p);
+                }
+                if is_amd_uma && let Some(p) = engine.profile_prefill(512)? {
+                    print_profile("Synced Prefill Operator Profile (512 tok)", p);
+                }
             }
         }
+        let _ = engine.shutdown_workers();
     }
     Ok(())
 }
@@ -946,6 +1363,32 @@ fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
 
         println!(
             "SparseAttn & Indexer         | SparseAttn k={top_k}: {sparse_ms:6.3} ms | QSA Indexer ({n_pools} pools): {idx_ms:6.3} ms"
+        );
+        // Also measure U_PROG24_full [12288x6144] B=128 (shared/dense/attn prefill proxy)
+        let pr = 12288usize;
+        let pc = 6144usize;
+        let p_u32 = (pr.div_ceil(2) * 2) * (pc / 32) * 2;
+        let p_sc_u32 = pr.div_ceil(2) * (pc / 32);
+        let p_hi = dev.empty_u32(p_u32);
+        let p_lo = dev.empty_u32(p_u32);
+        let p_sc = dev.empty_u32(p_sc_u32);
+        let p_gx = dev.empty_f32(128 * pc);
+        let p_go = dev.empty_f32(128 * pr);
+        uma_quant_kernels::gemm_uprog24_full(dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc);
+        dev.sync()?;
+        let tp = Instant::now();
+        for _ in 0..iters {
+            uma_quant_kernels::gemm_uprog24_full(
+                dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
+            );
+        }
+        dev.sync()?;
+        let tp_ms = tp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let tp_bytes = ((p_u32 * 2 + p_sc_u32) * 4) as f64;
+        println!(
+            "  uprog24_full [12288x6144] B=128 | {tp_ms:6.3} ms | eff_bw={:6.1} GB/s ({:5.1} tok/s eq)",
+            (tp_bytes / (tp_ms / 1000.0)) / 1e9,
+            128.0 / (tp_ms / 1000.0)
         );
     }
 
@@ -1748,6 +2191,152 @@ fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
             "  ctx={ctx_len:<4} KV_Q4_H (16-spl) | {ms_sp:6.3} ms | {:6.2} MiB KV | {gbs_sp:6.1} GB/s ({:.2}x vs F16)",
             kv_bytes / (1024.0 * 1024.0),
             f16_ms / ms_sp
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Part E: MiniMax M3.1-Flash TP=2 MoE U3_TMAC_64 Baseline/Opt Roofline
+    // ------------------------------------------------------------------------
+    {
+        let h = 6144usize;
+        let d_ff = 1536usize;
+        let n_exp = 128usize;
+        let k_used = 4usize;
+        let gu_bp_stride = d_ff * (h / 64) * 6;
+        let gu_sc_stride = (d_ff / 4) * (h / 64);
+        let dn_bp_stride = h * (d_ff / 64) * 6;
+        let dn_sc_stride = (h / 4) * (d_ff / 64);
+        let g_bp = dev.empty_u32(n_exp * gu_bp_stride);
+        let g_sc = dev.empty_u32(n_exp * gu_sc_stride);
+        let u_bp = dev.empty_u32(n_exp * gu_bp_stride);
+        let u_sc = dev.empty_u32(n_exp * gu_sc_stride);
+        let d_bp = dev.empty_u32(n_exp * dn_bp_stride);
+        let d_sc = dev.empty_u32(n_exp * dn_sc_stride);
+
+        let active_bytes_per_tok = (k_used
+            * (2 * (gu_bp_stride + gu_sc_stride) + (dn_bp_stride + dn_sc_stride))
+            * 4) as f64;
+        println!(
+            "\n--- Part E: MiniMax M3.1-Flash TP=2 MoE U3_TMAC_64 (h={h}, d_ff={d_ff}, E={n_exp}, k={k_used}) ---"
+        );
+        for batch in [1usize, 32usize, 128usize, 256usize] {
+            let mut tids = Vec::with_capacity(batch * k_used);
+            let mut tw = Vec::with_capacity(batch * k_used);
+            for t in 0..batch {
+                for s in 0..k_used {
+                    tids.push(((t * 17 + s * 31) % n_exp) as u32);
+                    tw.push(0.5f32);
+                }
+            }
+            let x_rot = dev.empty_f32(batch * h);
+            let top_idx = dev.create_u32(&tids);
+            let top_w = dev.create_f32(&tw);
+            let act_sc = dev.empty_f32(batch * k_used * d_ff);
+            let act_rot = dev.empty_f32(batch * k_used * d_ff);
+            let out = dev.empty_f32(batch * h);
+            let sh_out = dev.empty_f32(batch * h);
+
+            uma_kernels::moe::moe_forward_u3_tmac_64(
+                dev,
+                &g_bp,
+                &g_sc,
+                &u_bp,
+                &u_sc,
+                &d_bp,
+                &d_sc,
+                &x_rot,
+                &top_idx,
+                &top_w,
+                &act_sc,
+                &act_rot,
+                Some(&sh_out),
+                &out,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                1.702,
+                7.0,
+            );
+            dev.sync()?;
+            let tm = Instant::now();
+            for _ in 0..iters {
+                uma_kernels::moe::moe_forward_u3_tmac_64(
+                    dev,
+                    &g_bp,
+                    &g_sc,
+                    &u_bp,
+                    &u_sc,
+                    &d_bp,
+                    &d_sc,
+                    &x_rot,
+                    &top_idx,
+                    &top_w,
+                    &act_sc,
+                    &act_rot,
+                    Some(&sh_out),
+                    &out,
+                    batch,
+                    h,
+                    d_ff,
+                    k_used,
+                    1.702,
+                    7.0,
+                );
+            }
+            dev.sync()?;
+            let ms = tm.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let eff_bytes = active_bytes_per_tok * (batch as f64);
+            let gbs = (eff_bytes / (ms / 1000.0)) / 1e9;
+            let est_57l_ms = ms * 57.0;
+            let eff_tps = (batch as f64) / (est_57l_ms / 1000.0);
+            println!(
+                "  moe_u3_tmac_64 B={batch:<3} | {ms:6.3} ms | {gbs:6.1} GB/s ({:5.1}%) | 57L est={est_57l_ms:6.2} ms ({eff_tps:5.1} tok/s)",
+                (gbs / peak_bw) * 100.0,
+            );
+        }
+
+        // Also standalone gemm_u3_tmac_64 at [1536 x 6144] B=1, B=32
+        let gx = dev.empty_f32(32 * h);
+        let gout = dev.empty_f32(32 * d_ff);
+        for batch in [1usize, 32usize] {
+            uma_quant_kernels::gemm_u3_tmac_64(dev, &g_bp, &g_sc, &gx, &gout, batch, d_ff, h);
+            dev.sync()?;
+            let tg = Instant::now();
+            for _ in 0..iters {
+                uma_quant_kernels::gemm_u3_tmac_64(dev, &g_bp, &g_sc, &gx, &gout, batch, d_ff, h);
+            }
+            dev.sync()?;
+            let ms = tg.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let bytes = ((gu_bp_stride + gu_sc_stride) * 4 + batch * (h + d_ff) * 4) as f64;
+            let gbs = (bytes / (ms / 1000.0)) / 1e9;
+            println!("  gemm_u3_tmac_64 [1536x6144] B={batch:<2} | {ms:6.3} ms | {gbs:6.1} GB/s");
+        }
+        // Also measure U_PROG24_full [12288x6144] B=128 (shared/dense/attn prefill proxy)
+        let pr = 12288usize;
+        let pc = 6144usize;
+        let p_u32 = (pr.div_ceil(2) * 2) * (pc / 32) * 2;
+        let p_sc_u32 = pr.div_ceil(2) * (pc / 32);
+        let p_hi = dev.empty_u32(p_u32);
+        let p_lo = dev.empty_u32(p_u32);
+        let p_sc = dev.empty_u32(p_sc_u32);
+        let p_gx = dev.empty_f32(128 * pc);
+        let p_go = dev.empty_f32(128 * pr);
+        uma_quant_kernels::gemm_uprog24_full(dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc);
+        dev.sync()?;
+        let tp = Instant::now();
+        for _ in 0..iters {
+            uma_quant_kernels::gemm_uprog24_full(
+                dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
+            );
+        }
+        dev.sync()?;
+        let tp_ms = tp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let tp_bytes = ((p_u32 * 2 + p_sc_u32) * 4) as f64;
+        println!(
+            "  uprog24_full [12288x6144] B=128 | {tp_ms:6.3} ms | eff_bw={:6.1} GB/s ({:5.1} tok/s eq)",
+            (tp_bytes / (tp_ms / 1000.0)) / 1e9,
+            128.0 / (tp_ms / 1000.0)
         );
     }
 

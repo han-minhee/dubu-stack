@@ -171,6 +171,70 @@ pub fn embedding_f16_packed(
     dev.record_launch();
 }
 
+#[cube(launch_unchecked)]
+fn embedding_bf16_sharded_kernel(
+    table: &[u32],
+    token_ids: &[u32],
+    out: &mut [f32],
+    cols: u32,
+    vocab_offset: u32,
+    local_vocab: u32,
+) {
+    let b = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let cols_u = cols as usize;
+    let half_cols = cols_u / 2usize;
+    let tok = token_ids[b];
+    let dst_off = b * cols_u;
+
+    if tok >= vocab_offset && tok < vocab_offset + local_vocab {
+        let local_id = (tok - vocab_offset) as usize;
+        let src_off = local_id * half_cols;
+        let mut p = tid;
+        while p < half_cols {
+            let word = table[src_off + p];
+            out[dst_off + p * 2usize] = crate::uma_quant_kernels::unpack_bf16_lo(word);
+            out[dst_off + p * 2usize + 1usize] = crate::uma_quant_kernels::unpack_bf16_hi(word);
+            p += cdim;
+        }
+    } else {
+        let mut c = tid;
+        while c < cols_u {
+            out[dst_off + c] = 0.0f32;
+            c += cdim;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn embedding_bf16_sharded(
+    dev: &UmaDevice,
+    table: &GpuBuffer,
+    token_ids: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    hidden: usize,
+    vocab_offset: usize,
+    local_vocab: usize,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        embedding_bf16_sharded_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            table.as_arg(),
+            token_ids.as_arg(),
+            out.as_arg(),
+            hidden as u32,
+            vocab_offset as u32,
+            local_vocab as u32,
+        );
+    }
+    dev.record_launch();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_q8_0_soa_strided(
     dev: &UmaDevice,

@@ -1,0 +1,320 @@
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+
+use crate::dtype::{CoreError, DType, Result, align_up};
+
+pub const SHARD_MAGIC: &[u8; 4] = b"UMAS";
+pub const SHARD_FORMAT_VERSION: u32 = 2;
+pub const SHARD_ALIGN: usize = 64;
+const PREAMBLE_BYTES: usize = 64;
+
+/// A named sub-buffer (plane) within a quantized or dense tensor stored in a `.uma-shard` file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UmaShardPlane {
+    pub plane_name: String,
+    pub offset: u64,
+    pub byte_len: u64,
+}
+
+/// Metadata descriptor for one tensor inside a `.uma-shard` v2 file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UmaShardTensorEntry {
+    pub name: String,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    pub padded_rows: usize,
+    /// `None` = replicated on all ranks, `Some(0)` = sharded on rows/dim 0, `Some(1)` = sharded on cols/dim 1.
+    pub shard_axis: Option<u8>,
+    pub planes: Vec<UmaShardPlane>,
+}
+
+impl UmaShardTensorEntry {
+    pub fn total_bytes(&self) -> u64 {
+        self.planes.iter().map(|p| p.byte_len).sum()
+    }
+}
+
+/// Self-contained JSON header embedded at `header_offset` in `.uma-shard` v2 files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UmaShardHeader {
+    pub format_version: u32,
+    pub arch: String,
+    pub rank: usize,
+    pub world_size: usize,
+    pub parallel_mode: String,
+    pub recipe: String,
+    pub metadata_json: serde_json::Value,
+    pub tensors: Vec<UmaShardTensorEntry>,
+}
+
+fn cache_err(e: impl std::fmt::Display) -> CoreError {
+    CoreError::CacheError(e.to_string())
+}
+
+/// Streaming `.uma-shard` v2 writer (64B-aligned payloads starting at offset 64, header appended at EOF).
+pub struct UmaShardWriter {
+    writer: BufWriter<File>,
+    cursor: u64,
+    header: UmaShardHeader,
+}
+
+impl UmaShardWriter {
+    pub fn create<P: AsRef<Path>>(
+        path: P,
+        arch: impl Into<String>,
+        rank: usize,
+        world_size: usize,
+        parallel_mode: impl Into<String>,
+        recipe: impl Into<String>,
+        metadata_json: serde_json::Value,
+    ) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(cache_err)?;
+        let mut writer = BufWriter::with_capacity(4 << 20, file);
+        let mut preamble = [0u8; PREAMBLE_BYTES];
+        preamble[0..4].copy_from_slice(SHARD_MAGIC);
+        preamble[4..8].copy_from_slice(&SHARD_FORMAT_VERSION.to_le_bytes());
+        writer.write_all(&preamble).map_err(cache_err)?;
+        Ok(Self {
+            writer,
+            cursor: PREAMBLE_BYTES as u64,
+            header: UmaShardHeader {
+                format_version: SHARD_FORMAT_VERSION,
+                arch: arch.into(),
+                rank,
+                world_size,
+                parallel_mode: parallel_mode.into(),
+                recipe: recipe.into(),
+                metadata_json,
+                tensors: Vec::new(),
+            },
+        })
+    }
+
+    pub fn header_mut(&mut self) -> &mut UmaShardHeader {
+        &mut self.header
+    }
+
+    /// Append one tensor with 64-byte aligned plane buffers directly to disk.
+    pub fn add_tensor(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Vec<usize>,
+        padded_rows: usize,
+        shard_axis: Option<u8>,
+        planes: &[(&str, &[u8])],
+    ) -> Result<()> {
+        let mut recorded_planes = Vec::with_capacity(planes.len());
+        for &(plane_name, bytes) in planes {
+            let aligned = align_up(self.cursor as usize, SHARD_ALIGN) as u64;
+            if aligned > self.cursor {
+                let pad = (aligned - self.cursor) as usize;
+                let zeros = [0u8; SHARD_ALIGN];
+                self.writer.write_all(&zeros[..pad]).map_err(cache_err)?;
+                self.cursor = aligned;
+            }
+            let offset = self.cursor;
+            self.writer.write_all(bytes).map_err(cache_err)?;
+            self.cursor += bytes.len() as u64;
+            recorded_planes.push(UmaShardPlane {
+                plane_name: plane_name.to_owned(),
+                offset,
+                byte_len: bytes.len() as u64,
+            });
+        }
+        self.header.tensors.push(UmaShardTensorEntry {
+            name: name.into(),
+            dtype,
+            shape,
+            padded_rows,
+            shard_axis,
+            planes: recorded_planes,
+        });
+        Ok(())
+    }
+
+    /// Flush payloads, append JSON header, and patch preamble pointers at bytes `8..24`.
+    pub fn finish(mut self) -> Result<UmaShardHeader> {
+        let aligned = align_up(self.cursor as usize, SHARD_ALIGN) as u64;
+        if aligned > self.cursor {
+            let pad = (aligned - self.cursor) as usize;
+            let zeros = [0u8; SHARD_ALIGN];
+            self.writer.write_all(&zeros[..pad]).map_err(cache_err)?;
+            self.cursor = aligned;
+        }
+        let header_offset = self.cursor;
+        let json = serde_json::to_vec(&self.header).map_err(cache_err)?;
+        let header_len = json.len() as u64;
+        self.writer.write_all(&json).map_err(cache_err)?;
+        self.writer.flush().map_err(cache_err)?;
+
+        let mut file = self
+            .writer
+            .into_inner()
+            .map_err(|e| cache_err(e.into_error()))?;
+        file.seek(SeekFrom::Start(8)).map_err(cache_err)?;
+        file.write_all(&header_offset.to_le_bytes())
+            .map_err(cache_err)?;
+        file.write_all(&header_len.to_le_bytes())
+            .map_err(cache_err)?;
+        file.flush().map_err(cache_err)?;
+        Ok(self.header)
+    }
+}
+
+/// Zero-copy memory-mapped `.uma-shard` v2 reader.
+pub struct UmaShardFile {
+    mmap: Mmap,
+    pub header: UmaShardHeader,
+    index: HashMap<String, usize>,
+}
+
+impl UmaShardFile {
+    pub fn is_uma_shard<P: AsRef<Path>>(path: P) -> bool {
+        let Ok(mut f) = File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 4];
+        std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == SHARD_MAGIC
+    }
+
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let file = File::open(path).map_err(cache_err)?;
+        let mmap = unsafe { Mmap::map(&file).map_err(cache_err)? };
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Sequential);
+        if mmap.len() < PREAMBLE_BYTES {
+            return Err(CoreError::CacheError("uma-shard file truncated".into()));
+        }
+        if &mmap[0..4] != SHARD_MAGIC {
+            return Err(CoreError::CacheError("invalid uma-shard magic".into()));
+        }
+        let version = u32::from_le_bytes(mmap[4..8].try_into().unwrap());
+        if version != SHARD_FORMAT_VERSION {
+            return Err(CoreError::CacheError(format!(
+                "unsupported uma-shard version {version}"
+            )));
+        }
+        let header_offset = u64::from_le_bytes(mmap[8..16].try_into().unwrap()) as usize;
+        let header_len = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
+        let header_end = header_offset
+            .checked_add(header_len)
+            .ok_or_else(|| CoreError::CacheError("uma-shard header overflow".into()))?;
+        if header_end > mmap.len() {
+            return Err(CoreError::CacheError(
+                "uma-shard header extends beyond EOF".into(),
+            ));
+        }
+        let header: UmaShardHeader = serde_json::from_slice(&mmap[header_offset..header_end])
+            .map_err(|e| CoreError::CacheError(format!("invalid uma-shard header json: {e}")))?;
+        let mut index = HashMap::with_capacity(header.tensors.len());
+        for (i, t) in header.tensors.iter().enumerate() {
+            index.insert(t.name.clone(), i);
+        }
+        Ok(Self {
+            mmap,
+            header,
+            index,
+        })
+    }
+
+    pub fn tensor(&self, name: &str) -> Result<&UmaShardTensorEntry> {
+        let &idx = self.index.get(name).ok_or_else(|| {
+            CoreError::CacheError(format!("missing tensor '{name}' in uma-shard"))
+        })?;
+        Ok(&self.header.tensors[idx])
+    }
+
+    pub fn has_tensor(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    /// Lowest file byte offset across all planes of `name`, or `u64::MAX` if absent.
+    pub fn tensor_start_offset(&self, name: &str) -> u64 {
+        self.index
+            .get(name)
+            .and_then(|&idx| self.header.tensors[idx].planes.iter().map(|p| p.offset).min())
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Hint the OS page cache to drop interior pages of a finished tensor's planes.
+    pub fn advise_dontneed_tensor(&self, name: &str) {
+        #[cfg(unix)]
+        if let Some(&idx) = self.index.get(name) {
+            const PAGE: usize = 4096;
+            for plane in &self.header.tensors[idx].planes {
+                let start = plane.offset as usize;
+                let end = start.saturating_add(plane.byte_len as usize).min(self.mmap.len());
+                let aligned_start = start.next_multiple_of(PAGE);
+                let aligned_end = end & !(PAGE - 1);
+                if aligned_end > aligned_start {
+                    // SAFETY: File-backed read-only mmap; DontNeed only discards clean interior pages
+                    // after GPU upload completes, leaving surrounding tensor boundary pages untouched.
+                    let _ = unsafe {
+                        self.mmap.unchecked_advise_range(
+                            memmap2::UncheckedAdvice::DontNeed,
+                            aligned_start,
+                            aligned_end - aligned_start,
+                        )
+                    };
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = name;
+    }
+
+    pub fn plane_bytes(&self, entry: &UmaShardTensorEntry, plane_name: &str) -> Result<&[u8]> {
+        let plane = entry
+            .planes
+            .iter()
+            .find(|p| p.plane_name == plane_name)
+            .ok_or_else(|| {
+                CoreError::CacheError(format!(
+                    "tensor '{}' missing plane '{plane_name}'",
+                    entry.name
+                ))
+            })?;
+        let start = plane.offset as usize;
+        let len = plane.byte_len as usize;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| CoreError::CacheError("uma-shard plane offset overflow".into()))?;
+        if end > self.mmap.len() {
+            return Err(CoreError::CacheError(format!(
+                "tensor '{}' plane '{plane_name}' out of bounds",
+                entry.name
+            )));
+        }
+        Ok(&self.mmap[start..end])
+    }
+
+    pub fn plane_u32_vec(&self, entry: &UmaShardTensorEntry, plane_name: &str) -> Result<Vec<u32>> {
+        let bytes = self.plane_bytes(entry, plane_name)?;
+        if !bytes.len().is_multiple_of(4) {
+            return Err(CoreError::CacheError(format!(
+                "tensor '{}' plane '{plane_name}' len {} not multiple of 4",
+                entry.name,
+                bytes.len()
+            )));
+        }
+        let mut out = vec![0u32; bytes.len() / 4];
+        bytemuck::cast_slice_mut::<u32, u8>(&mut out).copy_from_slice(bytes);
+        Ok(out)
+    }
+
+    pub fn total_payload_bytes(&self) -> u64 {
+        self.header.tensors.iter().map(|t| t.total_bytes()).sum()
+    }
+}

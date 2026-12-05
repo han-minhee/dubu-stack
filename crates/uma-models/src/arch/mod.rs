@@ -15,7 +15,7 @@ mod tests;
 use cubecl::prelude::*;
 use half::{bf16, f16};
 use uma_core::{DType, dequantize_row};
-use uma_gguf::GgufFile;
+use uma_gguf::{GgufFile, MappedTensorView};
 use uma_kernels::{GpuBuffer, UmaDevice, activation, sampling};
 
 use crate::config::{FfnActivation, ModelConfig, Result};
@@ -1531,4 +1531,249 @@ pub fn cpu_rope_ex(
         slice[i0] = x0 * cos_a - x1 * sin_a;
         slice[i1] = x0 * sin_a + x1 * cos_a;
     }
+}
+
+/// Host-resident zero-copy mmap embedding table for huge PLE tables (`per_layer_token_embd.weight`)
+/// that exceed iGPU single-buffer limits (`> 1 GiB` on WGPU) and only need `batch` row gathers/step.
+pub struct HostEmbeddingTable {
+    view: MappedTensorView,
+    dtype: DType,
+    row_bytes: usize,
+}
+
+impl HostEmbeddingTable {
+    pub fn load_opt_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Self>> {
+        for &name in names {
+            if gguf.tensors.contains_key(name) {
+                let view = gguf.mapped_tensor_view(name)?;
+                let dtype = view.ggml_type.to_dtype()?;
+                let row_bytes = dtype.row_bytes(view.cols)?;
+                return Ok(Some(Self {
+                    view,
+                    dtype,
+                    row_bytes,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn lookup_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let cols = self.view.cols;
+        let raw = self.view.bytes();
+        let mut out = Vec::with_capacity(tokens.len() * cols);
+        for &tok in tokens {
+            let r = (tok as usize).min(self.view.rows.saturating_sub(1));
+            let slice = &raw[r * self.row_bytes..(r + 1) * self.row_bytes];
+            out.extend_from_slice(&cpu_dequant_slice(self.dtype, slice, 1, cols)?);
+        }
+        Ok(out)
+    }
+}
+
+/// 3D packed MoE projection tensor (`[n_experts, rows_per_expert, cols]`) stored in a single GPU allocation.
+#[allow(clippy::large_enum_variant)]
+pub enum PackedMoeProj {
+    Q8_0SoA {
+        qs: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        qs_row_stride_u32: usize,
+        scales_per_row_u32: usize,
+    },
+    F32 {
+        buf: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+    },
+    U3Tmac64 {
+        bitplanes: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+    U2Tmac {
+        bitplanes: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+}
+
+impl PackedMoeProj {
+    pub fn n_experts(&self) -> usize {
+        match self {
+            Self::Q8_0SoA { n_experts, .. }
+            | Self::F32 { n_experts, .. }
+            | Self::U3Tmac64 { n_experts, .. }
+            | Self::U2Tmac { n_experts, .. } => *n_experts,
+        }
+    }
+
+    pub fn rows_per_expert(&self) -> usize {
+        match self {
+            Self::Q8_0SoA {
+                rows_per_expert, ..
+            }
+            | Self::F32 {
+                rows_per_expert, ..
+            }
+            | Self::U3Tmac64 {
+                rows_per_expert, ..
+            }
+            | Self::U2Tmac {
+                rows_per_expert, ..
+            } => *rows_per_expert,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Q8_0SoA { cols, .. }
+            | Self::F32 { cols, .. }
+            | Self::U3Tmac64 { cols, .. }
+            | Self::U2Tmac { cols, .. } => *cols,
+        }
+    }
+
+    pub fn byte_size(&self) -> u64 {
+        match self {
+            Self::Q8_0SoA { qs, scales, .. }
+            | Self::U3Tmac64 {
+                bitplanes: qs,
+                scales,
+                ..
+            }
+            | Self::U2Tmac {
+                bitplanes: qs,
+                scales,
+                ..
+            } => (qs.byte_len() + scales.byte_len()) as u64,
+            Self::F32 { buf, .. } => buf.byte_len() as u64,
+        }
+    }
+
+    pub fn active_gpu_bytes(&self, k_used: usize) -> u64 {
+        let ne = self.n_experts().max(1) as u64;
+        (self.byte_size() / ne) * (k_used as u64)
+    }
+}
+
+pub fn load_packed_moe_proj(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    packed_name: &str,
+    per_exp_prefix: &str,
+    n_experts: usize,
+    bytes_out: &mut u64,
+) -> Result<PackedMoeProj> {
+    if gguf.tensors.contains_key(packed_name) {
+        let info = gguf.tensor_info(packed_name)?;
+        let raw = gguf.tensor_bytes(packed_name)?;
+        let dims = &info.dims;
+        let (cols, rows_per_expert, actual_exp) = match dims.len() {
+            3 => (dims[0] as usize, dims[1] as usize, dims[2] as usize),
+            2 => (dims[0] as usize, dims[1] as usize, 1usize),
+            _ => {
+                return Err(crate::config::ModelError::Unsupported(format!(
+                    "expected 2D or 3D expert tensor {packed_name}, got {}D",
+                    dims.len()
+                )));
+            }
+        };
+        let dtype = info.ggml_type.to_dtype()?;
+        if dev.supports_f16 && dtype == DType::Q8_0 && cols.is_multiple_of(32) {
+            let rep = uma_core::repack::repack_q8_0_multi_into(
+                &[(raw, actual_exp * rows_per_expert)],
+                cols,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )?;
+            let b = (rep.qs.len() + rep.scales.len()) as u64;
+            *bytes_out += b;
+            let qs = dev.create_u32_from_vec_u8(rep.qs);
+            let scales = dev.create_u32_from_vec_u8(rep.scales);
+            return Ok(PackedMoeProj::Q8_0SoA {
+                qs,
+                scales,
+                n_experts: actual_exp,
+                rows_per_expert,
+                cols,
+                qs_row_stride_u32: rep.qs_row_stride_u32,
+                scales_per_row_u32: rep.scales_per_row_u32,
+            });
+        }
+        let data = cpu_dequant_slice(dtype, raw, actual_exp * rows_per_expert, cols)?;
+        *bytes_out += (data.len() * 4) as u64;
+        return Ok(PackedMoeProj::F32 {
+            buf: dev.create_f32(&data),
+            n_experts: actual_exp,
+            rows_per_expert,
+            cols,
+        });
+    }
+
+    // Per-expert fallback (`blk.{l}.ffn_{gate,up,down}.{e}.weight`).
+    let mut views = Vec::with_capacity(n_experts);
+    let mut cols = 0usize;
+    let mut rows_per_expert = 0usize;
+    let mut first_dtype = None;
+    for e in 0..n_experts {
+        let name = format!("{per_exp_prefix}.{e}.weight");
+        let info = gguf.tensor_info(&name)?;
+        let raw = gguf.tensor_bytes(&name)?;
+        let (r, c) = info.matrix_shape()?;
+        let dt = info.ggml_type.to_dtype()?;
+        if e == 0 {
+            cols = c;
+            rows_per_expert = r;
+            first_dtype = Some(dt);
+        }
+        views.push((raw, dt));
+    }
+    if dev.supports_f16
+        && first_dtype == Some(DType::Q8_0)
+        && cols.is_multiple_of(32)
+        && views.iter().all(|(_, dt)| *dt == DType::Q8_0)
+    {
+        let parts: Vec<(&[u8], usize)> = views
+            .iter()
+            .map(|&(raw, _)| (raw, rows_per_expert))
+            .collect();
+        let rep =
+            uma_core::repack::repack_q8_0_multi_into(&parts, cols, false, Vec::new(), Vec::new())?;
+        let b = (rep.qs.len() + rep.scales.len()) as u64;
+        *bytes_out += b;
+        let qs = dev.create_u32_from_vec_u8(rep.qs);
+        let scales = dev.create_u32_from_vec_u8(rep.scales);
+        return Ok(PackedMoeProj::Q8_0SoA {
+            qs,
+            scales,
+            n_experts,
+            rows_per_expert,
+            cols,
+            qs_row_stride_u32: rep.qs_row_stride_u32,
+            scales_per_row_u32: rep.scales_per_row_u32,
+        });
+    }
+
+    let mut f32_all = Vec::with_capacity(n_experts * rows_per_expert * cols);
+    for &(raw, dt) in &views {
+        f32_all.extend_from_slice(&cpu_dequant_slice(dt, raw, rows_per_expert, cols)?);
+    }
+    *bytes_out += (f32_all.len() * 4) as u64;
+    Ok(PackedMoeProj::F32 {
+        buf: dev.create_f32(&f32_all),
+        n_experts,
+        rows_per_expert,
+        cols,
+    })
 }

@@ -21,6 +21,8 @@ pub enum KvDType {
     F16,
     /// Per-32-element Q8_0 blocks (9 `u32` words per 32 elements: 1 scale + 8 i8x4).
     Q8_0,
+    /// Block-32 Hadamard 4-bit + UE5M3 scales (`17 u32` = `68 B` per 128 elements).
+    Q4H,
 }
 
 impl KvDType {
@@ -28,10 +30,18 @@ impl KvDType {
         matches!(self, Self::Q8_0)
     }
 
+    pub const fn is_q4h(self) -> bool {
+        matches!(self, Self::Q4H)
+    }
+
     pub const fn min_words_per_head(self, head_dim: usize) -> usize {
         match self {
             Self::F16 => head_dim / 2,
             Self::Q8_0 => (head_dim / 32) * 9,
+            Self::Q4H => {
+                let nb = head_dim.div_ceil(32);
+                nb.div_ceil(4) + nb * 4
+            }
         }
     }
 }
@@ -49,6 +59,9 @@ pub struct LayerKvSpec {
     pub is_recurrent: bool,
     /// `0` = full causal, `> 0` = sliding window size.
     pub window_size: usize,
+    /// Optional MSA indexer key dimension (`0` = no `IK_Q4_H` cache; e.g. `128` for MiniMax M3).
+    #[serde(default)]
+    pub indexer_k_dim: usize,
 }
 
 impl LayerKvSpec {
@@ -60,7 +73,13 @@ impl LayerKvSpec {
             kv_tied_k_v: false,
             is_recurrent: false,
             window_size: 0,
+            indexer_k_dim: 0,
         }
+    }
+
+    pub const fn with_indexer_k(mut self, indexer_k_dim: usize) -> Self {
+        self.indexer_k_dim = indexer_k_dim;
+        self
     }
 }
 
@@ -114,7 +133,7 @@ impl KvCacheConfig {
             let hd = spec.head_dim;
             let valid_hd = match dtype {
                 KvDType::F16 => (8..=512).contains(&hd) && hd.is_multiple_of(8),
-                KvDType::Q8_0 => (32..=512).contains(&hd) && hd.is_multiple_of(32),
+                KvDType::Q8_0 | KvDType::Q4H => (32..=512).contains(&hd) && hd.is_multiple_of(32),
             };
             if !valid_hd {
                 return Err(KvError::InvalidConfig(format!(
@@ -149,11 +168,24 @@ impl KvCacheConfig {
 
     pub fn row_stride_u32_for(&self, head_dim: usize) -> usize {
         let raw = self.dtype.min_words_per_head(head_dim).max(1);
+        // Q4H stays tightly packed (68B per 128 elements) so 1M-token context fits without padding bloat.
+        if self.dtype == KvDType::Q4H {
+            return raw;
+        }
         let pad_words = (self.row_pad_bytes / 4).max(1);
         if pad_words > 1 {
             align_up(raw, pad_words)
         } else {
             raw
+        }
+    }
+
+    pub fn indexer_row_stride_u32(&self, layer_idx: usize) -> usize {
+        let dim = self.layer_specs[layer_idx].indexer_k_dim;
+        if dim == 0 {
+            0
+        } else {
+            KvDType::Q4H.min_words_per_head(dim)
         }
     }
 
@@ -190,6 +222,11 @@ impl KvCacheConfig {
             let per_layer_words = (self.max_blocks * self.layer_block_words(idx)) as u64;
             let n_bufs = if spec.kv_tied_k_v { 1u64 } else { 2u64 };
             total += n_bufs * per_layer_words * 4;
+            if spec.indexer_k_dim > 0 {
+                let ik_words =
+                    (self.max_blocks * self.block_size * self.indexer_row_stride_u32(idx)) as u64;
+                total += ik_words * 4;
+            }
         }
         total
     }
@@ -257,6 +294,8 @@ pub struct PagedKvCache {
     pub layer_row_strides: Vec<usize>,
     pub k_layers: Vec<GpuBuffer>,
     pub v_layers: Vec<GpuBuffer>,
+    pub indexer_k_layers: Vec<GpuBuffer>,
+    pub indexer_row_strides: Vec<usize>,
     free_blocks: Vec<u32>,
     ref_counts: Vec<usize>,
     prefix_map: HashMap<u64, u32>,
@@ -268,6 +307,8 @@ impl PagedKvCache {
         let mut layer_row_strides = Vec::with_capacity(config.n_layers);
         let mut k_layers = Vec::with_capacity(config.n_layers);
         let mut v_layers = Vec::with_capacity(config.n_layers);
+        let mut indexer_k_layers = Vec::with_capacity(config.n_layers);
+        let mut indexer_row_strides = Vec::with_capacity(config.n_layers);
 
         for idx in 0..config.n_layers {
             let spec = &config.layer_specs[idx];
@@ -275,10 +316,14 @@ impl PagedKvCache {
                 layer_row_strides.push(1);
                 k_layers.push(dev.empty_u32(1));
                 v_layers.push(dev.empty_u32(1));
+                indexer_row_strides.push(0);
+                indexer_k_layers.push(dev.empty_u32(1));
             } else if let Some(src) = spec.shared_source {
                 layer_row_strides.push(layer_row_strides[src]);
                 k_layers.push(k_layers[src].clone());
                 v_layers.push(v_layers[src].clone());
+                indexer_row_strides.push(0);
+                indexer_k_layers.push(dev.empty_u32(1));
             } else {
                 let stride = config.layer_row_stride_u32(idx);
                 let per_layer_words = config.max_blocks * config.layer_block_words(idx);
@@ -291,6 +336,14 @@ impl PagedKvCache {
                 };
                 k_layers.push(k_buf);
                 v_layers.push(v_buf);
+                let ik_stride = config.indexer_row_stride_u32(idx);
+                indexer_row_strides.push(ik_stride);
+                if ik_stride > 0 {
+                    let ik_words = config.max_blocks * config.block_size * ik_stride;
+                    indexer_k_layers.push(dev.empty_u32(ik_words));
+                } else {
+                    indexer_k_layers.push(dev.empty_u32(1));
+                }
             }
         }
 
@@ -302,6 +355,8 @@ impl PagedKvCache {
             layer_row_strides,
             k_layers,
             v_layers,
+            indexer_k_layers,
+            indexer_row_strides,
             free_blocks,
             ref_counts,
             prefix_map: HashMap::new(),
@@ -505,6 +560,7 @@ mod tests {
                 kv_tied_k_v: false,
                 is_recurrent: true, // DeltaNet layer: zero KV allocation
                 window_size: 0,
+                indexer_k_dim: 0,
             },
             LayerKvSpec {
                 n_kv_heads: 2,
@@ -513,6 +569,7 @@ mod tests {
                 kv_tied_k_v: true, // MLA / K==V tied: 1 buffer instead of 2
                 is_recurrent: false,
                 window_size: 64,
+                indexer_k_dim: 0,
             },
             LayerKvSpec {
                 n_kv_heads: 2,
@@ -521,6 +578,7 @@ mod tests {
                 kv_tied_k_v: true,
                 is_recurrent: false,
                 window_size: 64,
+                indexer_k_dim: 0,
             },
         ];
         let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::F16).unwrap();
@@ -531,5 +589,17 @@ mod tests {
         assert_eq!(cache.k_layers[2].len, cache.k_layers[1].len);
         assert_eq!(cache.k_layers[1].len, cache.v_layers[1].len);
         assert_eq!(cache.k_layers[0].len, 1);
+    }
+
+    #[test]
+    fn kv_q4h_and_ik_q4h_1m_ctx_footprint_is_exact() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let specs = vec![LayerKvSpec::standard(2, 128).with_indexer_k(128); 60];
+        let cfg =
+            KvCacheConfig::heterogeneous(&dev.profile, specs, 1_048_576, KvDType::Q4H).unwrap();
+        assert_eq!(cfg.row_stride_u32(), 17);
+        assert_eq!(cfg.indexer_row_stride_u32(0), 17);
+        let expected = 60u64 * 1_048_576 * (2 * 2 * 68 + 68);
+        assert_eq!(cfg.total_bytes(), expected);
     }
 }

@@ -117,7 +117,10 @@ pub enum FfnActivation {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Qwen4Config {
     pub hc_mult: usize,
+    pub hc_low_rank: usize,
     pub full_attention_interval: usize,
+    pub recurrent_layers: Vec<bool>,
+    pub compress_ratios: Vec<usize>,
     pub ssm_d_conv: usize,
     pub ssm_k_heads: usize,
     pub ssm_v_heads: usize,
@@ -135,8 +138,37 @@ pub struct Qwen4Config {
     pub ple_vocab_sizes: Vec<u64>,
     pub ple_offsets: Vec<u64>,
     pub ple_eos_token: u32,
+    pub ple_image_token: u32,
     pub ple_conv_kernel: usize,
     pub has_mtp: bool,
+}
+
+impl Qwen4Config {
+    pub fn is_recurrent_layer(&self, il: usize) -> bool {
+        if let Some(&r) = self.recurrent_layers.get(il) {
+            r
+        } else {
+            let interval = self.full_attention_interval.max(1);
+            !(il + 1).is_multiple_of(interval)
+        }
+    }
+
+    pub fn compress_ratio_for_layer(&self, il: usize) -> usize {
+        self.compress_ratios
+            .get(il)
+            .copied()
+            .filter(|&r| r > 0)
+            .unwrap_or(self.qsa_compress_ratio)
+            .max(1)
+    }
+
+    pub fn ple_pad_token(&self) -> u32 {
+        if self.ple_eos_token != 0 {
+            self.ple_eos_token
+        } else {
+            self.ple_image_token
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -205,13 +237,32 @@ pub struct Inkling2Config {
     pub vocab_unpadded: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_one_usize() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MiniMaxM3Config {
+    #[serde(default = "default_one_usize")]
+    pub msa_indexer_heads: usize,
     pub msa_indexer_dim: usize,
     pub msa_block_size: usize,
     pub msa_local_blocks: usize,
     pub msa_top_k: usize,
     pub msa_full_pattern: Vec<bool>,
+}
+
+impl Default for MiniMaxM3Config {
+    fn default() -> Self {
+        Self {
+            msa_indexer_heads: 1,
+            msa_indexer_dim: 0,
+            msa_block_size: 0,
+            msa_local_blocks: 0,
+            msa_top_k: 0,
+            msa_full_pattern: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -272,10 +323,30 @@ impl ModelConfig {
         let arch = ModelArch::from_gguf_arch(arch_str, n_experts > 0)?;
         let p = arch_str;
 
-        let n_layers = meta
+        let raw_block_count = meta
             .get_u32(&format!("{p}.block_count"))
             .ok_or_else(|| ModelError::Unsupported(format!("missing {p}.block_count")))?
             as usize;
+        let qwen4_nextn_layers = meta
+            .get_u32(&format!("{p}.nextn_predict_layers"))
+            .unwrap_or(0) as usize;
+        let qwen4_mtp_at_raw = matches!(arch, ModelArch::Qwen4)
+            && gguf
+                .tensors
+                .contains_key(&format!("blk.{raw_block_count}.nextn.eh_proj.weight"));
+        let qwen4_mtp_inside = matches!(arch, ModelArch::Qwen4)
+            && !qwen4_mtp_at_raw
+            && qwen4_nextn_layers > 0
+            && raw_block_count > qwen4_nextn_layers
+            && gguf.tensors.contains_key(&format!(
+                "blk.{}.nextn.eh_proj.weight",
+                raw_block_count - qwen4_nextn_layers
+            ));
+        let n_layers = if qwen4_mtp_inside {
+            raw_block_count - qwen4_nextn_layers
+        } else {
+            raw_block_count
+        };
         let hidden_size = meta
             .get_u32(&format!("{p}.embedding_length"))
             .ok_or_else(|| ModelError::Unsupported(format!("missing {p}.embedding_length")))?
@@ -398,7 +469,13 @@ impl ModelConfig {
 
         match arch {
             ModelArch::Qwen4 => {
-                let hc_mult = meta.get_u32(&format!("{p}.dsv4.hc_mult")).unwrap_or(4) as usize;
+                let hc_mult = meta
+                    .get_u32(&format!("{p}.hyper_connection.count"))
+                    .or_else(|| meta.get_u32(&format!("{p}.dsv4.hc_mult")))
+                    .unwrap_or(4) as usize;
+                let hc_low_rank = meta
+                    .get_u32(&format!("{p}.hyper_connection.low_rank"))
+                    .unwrap_or(256) as usize;
                 let ssm_k_heads =
                     meta.get_u32(&format!("{p}.ssm.group_count")).unwrap_or(2) as usize;
                 let ssm_v_heads = meta
@@ -413,15 +490,47 @@ impl ModelConfig {
                     .into_iter()
                     .map(|v| v as usize)
                     .collect();
-                let qsa_ratio = meta
-                    .get_u32(&format!("{p}.attention.indexer.kpool"))
-                    .or_else(|| meta.get_u32(&format!("{p}.qsa.compress_ratio")))
-                    .unwrap_or(4) as usize;
+                let recurrent_layers: Vec<bool> = meta
+                    .get_bool_array(&format!("{p}.attention.recurrent_layers"))
+                    .or_else(|| {
+                        meta.get_u32_array(&format!("{p}.attention.recurrent_layers"))
+                            .map(|arr| arr.into_iter().map(|v| v != 0).collect())
+                    })
+                    .unwrap_or_default();
+                let compress_ratios: Vec<usize> = meta
+                    .get_u32_array(&format!("{p}.attention.compress_ratios"))
+                    .map(|arr| arr.into_iter().map(|v| v as usize).collect())
+                    .unwrap_or_default();
+                let qsa_ratio = compress_ratios
+                    .iter()
+                    .copied()
+                    .find(|&v| v > 0)
+                    .or_else(|| {
+                        meta.get_u32(&format!("{p}.attention.indexer.kpool"))
+                            .map(|v| v as usize)
+                    })
+                    .or_else(|| {
+                        meta.get_u32(&format!("{p}.qsa.compress_ratio"))
+                            .map(|v| v as usize)
+                    })
+                    .unwrap_or(4);
+                let ple_ngram_size =
+                    meta.get_u32(&format!("{p}.ple.ngram_size")).unwrap_or(2) as usize;
+                let ple_heads_per_ngram = meta
+                    .get_u32(&format!("{p}.ple.heads_per_ngram"))
+                    .unwrap_or(2) as usize;
+                let ple_n_heads = meta
+                    .get_u32(&format!("{p}.ple.n_heads"))
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| ple_ngram_size.saturating_sub(1) * ple_heads_per_ngram);
                 frontier.qwen4 = Qwen4Config {
                     hc_mult,
+                    hc_low_rank,
                     full_attention_interval: meta
                         .get_u32(&format!("{p}.full_attention_interval"))
                         .unwrap_or(4) as usize,
+                    recurrent_layers,
+                    compress_ratios,
                     ssm_d_conv: meta.get_u32(&format!("{p}.ssm.conv_kernel")).unwrap_or(4) as usize,
                     ssm_k_heads,
                     ssm_v_heads,
@@ -438,12 +547,9 @@ impl ModelConfig {
                         .get_u32(&format!("{p}.attention.indexer.top_k"))
                         .unwrap_or(16) as usize,
                     ple_layers,
-                    ple_ngram_size: meta.get_u32(&format!("{p}.ple.ngram_size")).unwrap_or(2)
-                        as usize,
-                    ple_n_heads: meta.get_u32(&format!("{p}.ple.n_heads")).unwrap_or(2) as usize,
-                    ple_heads_per_ngram: meta
-                        .get_u32(&format!("{p}.ple.heads_per_ngram"))
-                        .unwrap_or(2) as usize,
+                    ple_ngram_size,
+                    ple_n_heads,
+                    ple_heads_per_ngram,
                     ple_multipliers: meta
                         .get_u64_array(&format!("{p}.ple.layer_multipliers"))
                         .unwrap_or_else(|| vec![13, 97, 193, 389]),
@@ -454,15 +560,12 @@ impl ModelConfig {
                         .get_u64_array(&format!("{p}.ple.head_offsets"))
                         .unwrap_or_default(),
                     ple_eos_token: meta.get_u32(&format!("{p}.ple.eos_token_id")).unwrap_or(0),
+                    ple_image_token: meta
+                        .get_u32(&format!("{p}.ple.image_token_id"))
+                        .unwrap_or(0),
                     ple_conv_kernel: meta.get_u32(&format!("{p}.ple.conv_kernel")).unwrap_or(2)
                         as usize,
-                    has_mtp: meta
-                        .get_u32(&format!("{p}.nextn_predict_layers"))
-                        .unwrap_or(0)
-                        > 0
-                        || gguf
-                            .tensors
-                            .contains_key(&format!("blk.{n_layers}.nextn.eh_proj.weight")),
+                    has_mtp: qwen4_mtp_at_raw || qwen4_mtp_inside || qwen4_nextn_layers > 0,
                 };
             }
             ModelArch::Gemma4 => {
@@ -687,6 +790,9 @@ impl ModelConfig {
                     .get_bool_array(&format!("{p}.attention.indexer.types"))
                     .unwrap_or_else(|| vec![true; n_layers]);
                 frontier.minimax_m3 = MiniMaxM3Config {
+                    msa_indexer_heads: meta
+                        .get_u32(&format!("{p}.attention.indexer.head_count"))
+                        .unwrap_or(1) as usize,
                     msa_indexer_dim: meta
                         .get_u32(&format!("{p}.attention.indexer.key_length"))
                         .unwrap_or(16) as usize,
@@ -728,6 +834,133 @@ impl ModelConfig {
         })
     }
 
+    pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self> {
+        let cfg_path = dir.join("config.json");
+        let raw = std::fs::read(&cfg_path).map_err(|e| {
+            ModelError::Unsupported(format!("failed to read {}: {e}", cfg_path.display()))
+        })?;
+        let root: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| ModelError::Unsupported(format!("invalid {}: {e}", cfg_path.display())))?;
+        let tc = root.get("text_config").unwrap_or(&root);
+        let arch_name = tc
+            .get("architectures")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                root.get("architectures")
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("");
+        if !arch_name.to_ascii_lowercase().contains("minimaxm3")
+            && tc.get("sparse_attention_config").is_none()
+        {
+            return Err(ModelError::Unsupported(format!(
+                "HF config.json architecture '{arch_name}' is not supported by from_hf_dir"
+            )));
+        }
+
+        let u = |key: &str, default: usize| -> usize {
+            tc.get(key)
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(default)
+        };
+        let f = |key: &str, default: f32| -> f32 {
+            tc.get(key)
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32)
+                .unwrap_or(default)
+        };
+        let b = |key: &str, default: bool| -> bool {
+            tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+        };
+
+        let n_layers = u("num_hidden_layers", 60);
+        let moe_freq: Vec<usize> = tc
+            .get("moe_layer_freq")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|x| x.as_u64().unwrap_or(1) as usize)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let n_dense_lead = moe_freq.iter().take_while(|&&v| v == 0).count();
+        let shared_inter = u("shared_intermediate_size", u("intermediate_size", 3072));
+        let sac = tc.get("sparse_attention_config");
+        let sac_u = |key: &str, default: usize| -> usize {
+            sac.and_then(|o| o.get(key))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(default)
+        };
+        let msa_full_pattern = sac
+            .and_then(|o| o.get("sparse_attention_freq"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().map(|x| x.as_u64().unwrap_or(1) != 0).collect())
+            .unwrap_or_else(|| vec![true; n_layers]);
+
+        let rope_dim = tc
+            .get("rotary_dim")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or_else(|| {
+                let hd = u("head_dim", 128);
+                let factor = f("partial_rotary_factor", 0.5);
+                ((hd as f32) * factor).round() as usize
+            });
+
+        Ok(Self {
+            arch: ModelArch::MiniMaxM3,
+            n_layers,
+            hidden_size: u("hidden_size", 6144),
+            intermediate_size: u("dense_intermediate_size", 12288),
+            expert_intermediate_size: u("intermediate_size", 3072),
+            n_heads: u("num_attention_heads", 64),
+            n_kv_heads: u("num_key_value_heads", 4),
+            head_dim: u("head_dim", 128),
+            vocab_size: u("vocab_size", 200064),
+            max_context_len: u("max_position_embeddings", 1_048_576),
+            rms_norm_eps: f("rms_norm_eps", 1e-6),
+            rope_theta: f("rope_theta", 10_000_000.0),
+            rope_neox: true,
+            tie_word_embeddings: b("tie_word_embeddings", false),
+            has_qkv_bias: false,
+            has_qk_norm: b("use_qk_norm", true),
+            n_experts: u("num_local_experts", 128),
+            n_experts_used: u("num_experts_per_tok", 4),
+            frontier: FrontierConfig {
+                rope_dim,
+                n_layer_dense_lead: n_dense_lead,
+                shared_intermediate_size: shared_inter,
+                expert_gating_sigmoid: tc
+                    .get("scoring_func")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sigmoid")
+                    == "sigmoid",
+                expert_weights_scale: f("routed_scaling_factor", 2.0),
+                expert_weights_norm: true,
+                has_shared_expert: u("n_shared_experts", 1) > 0,
+                shared_expert_gated: false,
+                ffn_activation: FfnActivation::SwiGluOai,
+                swiglu_oai_alpha: f("swiglu_alpha", 1.702),
+                swiglu_oai_limit: f("swiglu_limit", 7.0),
+                minimax_m3: MiniMaxM3Config {
+                    msa_indexer_heads: sac_u("sparse_num_index_heads", 4),
+                    msa_indexer_dim: sac_u("sparse_index_dim", 128),
+                    msa_block_size: sac_u("sparse_block_size", 128),
+                    msa_local_blocks: sac_u("sparse_local_block", 1),
+                    msa_top_k: sac_u("sparse_topk_blocks", 16),
+                    msa_full_pattern,
+                },
+                ..Default::default()
+            },
+        })
+    }
+
     pub fn q_dim(&self) -> usize {
         self.n_heads * self.head_dim
     }
@@ -743,12 +976,25 @@ impl ModelConfig {
         max_seq_len: usize,
         dtype: KvDType,
     ) -> uma_kv::Result<KvCacheConfig> {
+        self.kv_cache_config_dist(profile, max_seq_len, dtype, None)
+    }
+
+    /// Build distributed-aware KV cache configuration (per-rank `n_kv_heads` for TP, per-rank layers for PP).
+    pub fn kv_cache_config_dist(
+        &self,
+        profile: &DeviceProfile,
+        max_seq_len: usize,
+        dtype: KvDType,
+        dist: Option<&crate::dist::DistContext>,
+    ) -> uma_kv::Result<KvCacheConfig> {
         let mut specs = Vec::new();
+        let tp_ws = dist.filter(|d| d.is_tp()).map_or(1, |d| d.world_size());
+        let local_n_kv = (self.n_kv_heads / tp_ws).max(1);
         match self.arch {
             ModelArch::Qwen4 => {
-                let interval = self.frontier.qwen4.full_attention_interval.max(1);
+                let q4 = &self.frontier.qwen4;
                 for il in 0..self.n_layers {
-                    let is_recr = (il + 1) % interval != 0;
+                    let is_recr = q4.is_recurrent_layer(il);
                     specs.push(LayerKvSpec {
                         n_kv_heads: self.n_kv_heads,
                         head_dim: self.head_dim,
@@ -756,9 +1002,10 @@ impl ModelConfig {
                         kv_tied_k_v: false,
                         is_recurrent: is_recr,
                         window_size: 0,
+                        indexer_k_dim: 0,
                     });
                 }
-                if self.frontier.qwen4.has_mtp {
+                if q4.has_mtp {
                     specs.push(LayerKvSpec::standard(self.n_kv_heads, self.head_dim));
                 }
             }
@@ -809,6 +1056,7 @@ impl ModelConfig {
                         } else {
                             0
                         },
+                        indexer_k_dim: 0,
                     });
                 }
             }
@@ -833,6 +1081,7 @@ impl ModelConfig {
                         } else {
                             0
                         },
+                        indexer_k_dim: 0,
                     });
                 }
             }
@@ -858,6 +1107,7 @@ impl ModelConfig {
                         } else {
                             0
                         },
+                        indexer_k_dim: 0,
                     });
                 }
             }
@@ -869,22 +1119,47 @@ impl ModelConfig {
                         .get(il)
                         .copied()
                         .unwrap_or(false);
+                    let owned_layer = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.layer_range.contains(&il));
+                    let ik_dim = if owned_layer && self.arch == ModelArch::MiniMaxM3 {
+                        self.frontier.minimax_m3.msa_indexer_dim
+                    } else {
+                        0
+                    };
                     specs.push(LayerKvSpec {
-                        n_kv_heads: self.n_kv_heads,
+                        n_kv_heads: local_n_kv,
                         head_dim: self.head_dim,
                         shared_source: None,
                         kv_tied_k_v: false,
-                        is_recurrent: false,
+                        is_recurrent: !owned_layer,
                         window_size: if is_swa {
                             self.frontier.sliding_window
                         } else {
                             0
                         },
+                        indexer_k_dim: ik_dim,
                     });
                 }
             }
         }
         KvCacheConfig::heterogeneous(profile, specs, max_seq_len, dtype)
+    }
+
+    /// Truncate `n_layers` (for fast partial-model loading) while clamping per-architecture layer
+    /// metadata so partial loaders and KV geometry stay valid. Returns the original layer count.
+    pub fn truncate_layers(&mut self, max_layers: usize) -> usize {
+        let original = self.n_layers;
+        if max_layers == 0 || max_layers >= self.n_layers {
+            return original;
+        }
+        self.n_layers = max_layers;
+        self.frontier.n_layer_dense_lead = self.frontier.n_layer_dense_lead.min(max_layers);
+        self.frontier.gemma4.n_kv_shared_layers = 0;
+        self.frontier.qwen4.recurrent_layers.truncate(max_layers);
+        self.frontier.qwen4.compress_ratios.truncate(max_layers);
+        self.frontier.qwen4.ple_layers.retain(|&l| l < max_layers);
+        original
     }
 }
 

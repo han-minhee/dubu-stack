@@ -1,16 +1,19 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use uma_core::{DeviceProfile, UmaMemoryBudget};
+use uma_dist::{CommBackend, DistConfig, ParallelMode, WorkerCommand};
 use uma_gguf::GgufFile;
 use uma_kernels::UmaDevice;
 use uma_kv::{KvDType, PagedKvCache};
 use uma_models::{
-    ExecutionScratch, Gemma4DecodeProfile, LoadOptions, ModelConfig, TransformerModel,
+    ExecutionScratch, Gemma4DecodeProfile, LayerSpec, LoadOptions, MiniMaxM3DecodeProfile,
+    ModelArch, Qwen4DecodeProfile, ScopedForwardOptions, ScopedForwardOutput, ScopedForwardProfile,
+    TransformerModel,
 };
 use uma_tokenizer::{ChatMessage, Tokenizer};
 
@@ -18,6 +21,8 @@ use uma_tokenizer::{ChatMessage, Tokenizer};
 pub enum EngineError {
     #[error("core error: {0}")]
     Core(#[from] uma_core::CoreError),
+    #[error("distributed error: {0}")]
+    Dist(#[from] uma_dist::DistError),
     #[error("GGUF error: {0}")]
     Gguf(#[from] uma_gguf::GgufError),
     #[error("tokenizer error: {0}")]
@@ -63,6 +68,10 @@ pub struct GenerationStats {
     pub prefix_reused_tokens: usize,
     pub generated_tokens: usize,
     pub ttft_ms: f64,
+    #[serde(default)]
+    pub tpot_ms: f64,
+    #[serde(default)]
+    pub itl_ms: Vec<f64>,
     pub prefill_tok_s: f64,
     pub decode_tok_s: f64,
     pub effective_bandwidth_gbs: f64,
@@ -70,6 +79,10 @@ pub struct GenerationStats {
     pub kernel_launches: u64,
     pub draft_accepted_tokens: usize,
     pub draft_proposed_tokens: usize,
+    pub comm_ms: f64,
+    pub rdma_tx_bytes: u64,
+    pub rdma_rx_bytes: u64,
+    pub allreduce_calls: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +110,28 @@ impl Default for EngineConfig {
     }
 }
 
+fn resolve_model_path(path: &Path, rank: usize) -> std::path::PathBuf {
+    if path.is_dir() {
+        let cand = path.join(format!("rank{rank}.uma-shard"));
+        if cand.is_file() {
+            return cand;
+        }
+        let rank0 = path.join("rank0.uma-shard");
+        if rank0.is_file() {
+            return rank0;
+        }
+    } else if rank > 0
+        && let Some(fname) = path.file_name().and_then(|s| s.to_str())
+        && fname == "rank0.uma-shard"
+    {
+        let sibling = path.with_file_name(format!("rank{rank}.uma-shard"));
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Thread-safe UMA inference engine owning the loaded model, paged KV cache,
 /// pre-allocated scratch buffers, and tokenizer.
 pub struct Engine {
@@ -110,13 +145,105 @@ pub struct Engine {
 
 impl Engine {
     pub fn load(dev: UmaDevice, gguf_path: impl AsRef<Path>, cfg: EngineConfig) -> Result<Self> {
-        let gguf = GgufFile::open(gguf_path)?;
-        let tokenizer = Tokenizer::from_gguf(&gguf.metadata)?;
-        let model_cfg = ModelConfig::from_gguf(&gguf)?;
-        let ctx_len = cfg.max_context_len.min(model_cfg.max_context_len).max(64);
-        let kv_cfg = model_cfg.kv_cache_config(&dev.profile, ctx_len, cfg.kv_dtype)?;
+        Self::load_with_comm(dev, gguf_path, cfg, None, ParallelMode::None, None)
+    }
 
-        let model = TransformerModel::from_gguf(dev.clone(), &gguf, &cfg.load_options)?;
+    pub fn load_dist(
+        dev: UmaDevice,
+        model_path: impl AsRef<Path>,
+        cfg: EngineConfig,
+        dist_cfg: &DistConfig,
+    ) -> Result<Self> {
+        Self::load_dist_scoped(dev, model_path, cfg, dist_cfg, None)
+    }
+
+    pub fn load_dist_scoped(
+        dev: UmaDevice,
+        model_path: impl AsRef<Path>,
+        cfg: EngineConfig,
+        dist_cfg: &DistConfig,
+        max_layers: Option<usize>,
+    ) -> Result<Self> {
+        let comm = uma_dist::init_comm(dist_cfg)?;
+        Self::load_with_comm_scoped(
+            dev,
+            model_path,
+            cfg,
+            comm,
+            dist_cfg.mode,
+            dist_cfg.layer_split.clone(),
+            max_layers,
+        )
+    }
+
+    pub fn load_with_comm(
+        dev: UmaDevice,
+        model_path: impl AsRef<Path>,
+        cfg: EngineConfig,
+        comm: Option<Arc<dyn CommBackend>>,
+        parallel_mode: ParallelMode,
+        layer_split: Option<Vec<usize>>,
+    ) -> Result<Self> {
+        Self::load_with_comm_scoped(dev, model_path, cfg, comm, parallel_mode, layer_split, None)
+    }
+
+    pub fn load_with_comm_scoped(
+        dev: UmaDevice,
+        model_path: impl AsRef<Path>,
+        cfg: EngineConfig,
+        comm: Option<Arc<dyn CommBackend>>,
+        parallel_mode: ParallelMode,
+        layer_split: Option<Vec<usize>>,
+        max_layers: Option<usize>,
+    ) -> Result<Self> {
+        let rank = comm.as_ref().map_or(0, |c| c.rank());
+        let resolved_path = resolve_model_path(model_path.as_ref(), rank);
+        let (tokenizer, model) = if uma_core::UmaShardFile::is_uma_shard(&resolved_path) {
+            let shard = uma_core::UmaShardFile::open(&resolved_path)?;
+            let tok_val = shard.header.metadata_json.get("tokenizer").ok_or_else(|| {
+                EngineError::Model(uma_models::ModelError::Unsupported(
+                    "uma-shard missing embedded tokenizer metadata".into(),
+                ))
+            })?;
+            let snap: uma_tokenizer::SerializableTokenizer =
+                serde_json::from_value(tok_val.clone()).map_err(|e| {
+                    EngineError::Model(uma_models::ModelError::Unsupported(format!(
+                        "invalid uma-shard tokenizer json: {e}"
+                    )))
+                })?;
+            let tokenizer = Tokenizer::from_serializable(snap);
+            let dist_arg = comm.map(|c| (c, parallel_mode, layer_split));
+            let model = TransformerModel::from_uma_shard_scoped(
+                dev.clone(),
+                &shard,
+                &cfg.load_options,
+                dist_arg,
+                max_layers,
+            )?;
+            (tokenizer, model)
+        } else {
+            let gguf = GgufFile::open(&resolved_path)?;
+            let tokenizer = Tokenizer::from_gguf(&gguf.metadata)?;
+            let dist_arg = comm.map(|c| (c, parallel_mode, layer_split));
+            let model = TransformerModel::from_gguf_scoped(
+                dev.clone(),
+                &gguf,
+                &cfg.load_options,
+                dist_arg,
+                max_layers,
+            )?;
+            (tokenizer, model)
+        };
+        let ctx_len = cfg
+            .max_context_len
+            .min(model.config.max_context_len)
+            .max(64);
+        let kv_cfg = model.config.kv_cache_config_dist(
+            &dev.profile,
+            ctx_len,
+            cfg.kv_dtype,
+            model.dist.as_ref(),
+        )?;
         let scratch = ExecutionScratch::new(&dev, &model.config, cfg.max_batch);
 
         let mut budget =
@@ -136,6 +263,131 @@ impl Engine {
             kv: Mutex::new(kv),
             scratch: Mutex::new(scratch),
         })
+    }
+
+    fn broadcast_cmd(&self, cmd: &WorkerCommand) -> Result<()> {
+        if let Some(d) = &self.model.dist
+            && d.rank() == 0
+        {
+            d.comm.broadcast_vec(0, cmd.encode())?;
+        }
+        Ok(())
+    }
+
+    /// Lockstep worker loop for `rank > 0` nodes receiving `WorkerCommand`s from rank 0.
+    pub fn run_worker_loop(&self) -> Result<()> {
+        let Some(d) = self.model.dist.as_ref() else {
+            return Err(EngineError::Dist(uma_dist::DistError::InvalidArg(
+                "run_worker_loop requires distributed Engine".into(),
+            )));
+        };
+        let comm = d.comm.clone();
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+
+        loop {
+            let raw = comm.broadcast_vec(0, Vec::new())?;
+            match WorkerCommand::decode(&raw)? {
+                WorkerCommand::Forward {
+                    tokens,
+                    start_pos,
+                    need_logits,
+                    need_argmax,
+                } => {
+                    self.model.forward_logits_gpu(
+                        &tokens,
+                        &mut kv,
+                        &mut seq,
+                        start_pos,
+                        &mut scratch,
+                    )?;
+                    if need_argmax {
+                        let _ = self.model.argmax_next_token(&scratch)?;
+                    } else if need_logits {
+                        let _ = self.model.read_logits(&scratch)?;
+                    }
+                }
+                WorkerCommand::ProfileDecode { token, start_pos } => match self.model.config.arch {
+                    ModelArch::MiniMaxM3 => {
+                        let _ = self.model.profile_minimax_m3_decode(
+                            token,
+                            &mut kv,
+                            &mut seq,
+                            start_pos,
+                            &mut scratch,
+                        )?;
+                    }
+                    ModelArch::Qwen4 => {
+                        let _ = self.model.profile_qwen4_decode(
+                            token,
+                            &mut kv,
+                            &mut seq,
+                            start_pos,
+                            &mut scratch,
+                        )?;
+                    }
+                    _ => {
+                        let _ = self.model.profile_gemma4_decode(
+                            token,
+                            &mut kv,
+                            &mut seq,
+                            start_pos,
+                            &mut scratch,
+                        )?;
+                    }
+                },
+                WorkerCommand::ProfilePrefill { tokens, start_pos } => match self.model.config.arch
+                {
+                    ModelArch::MiniMaxM3 => {
+                        let _ = self.model.profile_minimax_m3_batch(
+                            &tokens,
+                            &mut kv,
+                            &mut seq,
+                            start_pos,
+                            &mut scratch,
+                        )?;
+                    }
+                    ModelArch::Qwen4 => {
+                        let _ = self.model.profile_qwen4_batch(
+                            &tokens,
+                            &mut kv,
+                            &mut seq,
+                            start_pos,
+                            &mut scratch,
+                        )?;
+                    }
+                    _ => {
+                        let _ = self.model.profile_gemma4_batch(
+                            &tokens,
+                            &mut kv,
+                            &mut seq,
+                            start_pos,
+                            &mut scratch,
+                        )?;
+                    }
+                },
+                WorkerCommand::ResetKv => {
+                    kv.free_sequence(&mut seq);
+                    seq = kv.new_sequence(&self.dev);
+                }
+                WorkerCommand::Shutdown => {
+                    kv.free_sequence(&mut seq);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shutdown_workers(&self) -> Result<()> {
+        self.broadcast_cmd(&WorkerCommand::Shutdown)
     }
 
     pub fn profile(&self) -> &DeviceProfile {
@@ -163,6 +415,26 @@ impl Engine {
         params: &GenerateParams,
         stream_tx: Option<mpsc::UnboundedSender<TokenEvent>>,
     ) -> Result<(Vec<u32>, GenerationStats)> {
+        self.generate_tokens_inner(prompt_ids, params, stream_tx, true)
+    }
+
+    /// Generate tokens without reading or pinning blocks in the cross-request prefix cache.
+    pub fn generate_tokens_isolated(
+        &self,
+        prompt_ids: &[u32],
+        params: &GenerateParams,
+        stream_tx: Option<mpsc::UnboundedSender<TokenEvent>>,
+    ) -> Result<(Vec<u32>, GenerationStats)> {
+        self.generate_tokens_inner(prompt_ids, params, stream_tx, false)
+    }
+
+    fn generate_tokens_inner(
+        &self,
+        prompt_ids: &[u32],
+        params: &GenerateParams,
+        stream_tx: Option<mpsc::UnboundedSender<TokenEvent>>,
+        use_prefix_cache: bool,
+    ) -> Result<(Vec<u32>, GenerationStats)> {
         let mut kv = self
             .kv
             .lock()
@@ -174,12 +446,21 @@ impl Engine {
 
         let mut seq = kv.new_sequence(&self.dev);
         let prompt_len = prompt_ids.len().max(1);
-        let reused = if prompt_ids.is_empty() {
+        let is_dist = self.model.dist.is_some();
+        let reused = if !use_prefix_cache
+            || prompt_ids.is_empty()
+            || is_dist
+            || self.model.config.arch == ModelArch::Qwen4
+        {
+            kv.ensure_capacity(&self.dev, &mut seq, prompt_len)?;
             0
         } else {
             kv.prepare_for_tokens(&self.dev, &mut seq, prompt_ids)?
         };
 
+        if let Some(d) = &self.model.dist {
+            d.comm.reset_stats();
+        }
         self.dev.reset_launch_count();
         let t_start = Instant::now();
 
@@ -189,10 +470,18 @@ impl Engine {
             prompt_ids.to_vec()
         };
 
+        let greedy = params.temperature <= 0.0;
         // Chunked prefill for uncached prompt tail.
         let mut pos = reused;
         while pos < all_tokens.len() {
             let chunk_end = (pos + scratch.max_batch).min(all_tokens.len());
+            let is_last_chunk = chunk_end == all_tokens.len();
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: all_tokens[pos..chunk_end].to_vec(),
+                start_pos: pos,
+                need_logits: is_last_chunk && !greedy,
+                need_argmax: is_last_chunk && greedy,
+            })?;
             self.model.forward_logits_gpu(
                 &all_tokens[pos..chunk_end],
                 &mut kv,
@@ -210,6 +499,7 @@ impl Engine {
         let prefill_tok_s = (prefill_tokens as f64) / (ttft_ms / 1000.0).max(1e-6);
 
         let mut generated = Vec::new();
+        let mut itl_ms = Vec::with_capacity(params.max_tokens.saturating_sub(1));
         let mut draft_proposed = 0usize;
         let mut draft_accepted = 0usize;
         let decode_start = Instant::now();
@@ -228,8 +518,10 @@ impl Engine {
             }
             if !stop_now {
                 while generated.len() < params.max_tokens {
+                    let step_t0 = Instant::now();
                     let cur_pos = all_tokens.len() - 1;
-                    if params.speculative_ngram
+                    if !is_dist
+                        && params.speculative_ngram
                         && params.temperature == 0.0
                         && generated.len() + 3 <= params.max_tokens
                         && let Some(draft) = ngram_draft(&all_tokens, 3, 3)
@@ -252,6 +544,7 @@ impl Engine {
                             draft_accepted += 1;
                             generated.push(next_tok);
                             all_tokens.push(next_tok);
+                            itl_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
                             continue;
                         } else {
                             kv.rollback(&mut seq, checkpoint);
@@ -259,6 +552,12 @@ impl Engine {
                     }
 
                     let last_tok = *all_tokens.last().unwrap();
+                    self.broadcast_cmd(&WorkerCommand::Forward {
+                        tokens: vec![last_tok],
+                        start_pos: cur_pos,
+                        need_logits: !greedy,
+                        need_argmax: greedy,
+                    })?;
                     self.model.forward_logits_gpu(
                         &[last_tok],
                         &mut kv,
@@ -267,6 +566,7 @@ impl Engine {
                         &mut scratch,
                     )?;
                     let next_tok = self.sample_next(&scratch, params, &mut rng)?;
+                    itl_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
                     let is_stop = self.tokenizer.is_stop_token(next_tok)
                         || params.stop_tokens.contains(&next_tok);
                     generated.push(next_tok);
@@ -288,18 +588,35 @@ impl Engine {
 
         let decode_secs = decode_start.elapsed().as_secs_f64();
         let decode_count = generated.len().saturating_sub(1);
+        let tpot_ms = if decode_count > 0 && decode_secs > 0.0 {
+            (decode_secs * 1000.0) / decode_count as f64
+        } else {
+            0.0
+        };
         let decode_tok_s = if decode_count > 0 && decode_secs > 0.0 {
             decode_count as f64 / decode_secs
         } else {
             0.0
         };
         let bytes_per_tok = self.model.bytes_per_decode_token() as f64;
+        let world_sz = self.model.dist.as_ref().map_or(1, |d| d.world_size()) as f64;
         let effective_bandwidth_gbs = (decode_tok_s * bytes_per_tok) / 1.0e9;
-        let peak_bandwidth_pct =
-            (effective_bandwidth_gbs / self.dev.profile.estimated_bandwidth_gbs.max(1.0)) * 100.0;
+        let peak_bandwidth_pct = (effective_bandwidth_gbs
+            / (self.dev.profile.estimated_bandwidth_gbs * world_sz).max(1.0))
+            * 100.0;
 
-        kv.commit_prefix_blocks(&mut seq, &all_tokens);
+        if use_prefix_cache && !is_dist && self.model.config.arch != ModelArch::Qwen4 {
+            kv.commit_prefix_blocks(&mut seq, &all_tokens);
+        }
         kv.free_sequence(&mut seq);
+        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
+
+        let comm_stats = self
+            .model
+            .dist
+            .as_ref()
+            .map(|d| d.comm.stats())
+            .unwrap_or_default();
 
         Ok((
             generated.clone(),
@@ -308,6 +625,8 @@ impl Engine {
                 prefix_reused_tokens: reused,
                 generated_tokens: generated.len(),
                 ttft_ms,
+                tpot_ms,
+                itl_ms,
                 prefill_tok_s,
                 decode_tok_s,
                 effective_bandwidth_gbs,
@@ -315,8 +634,262 @@ impl Engine {
                 kernel_launches: self.dev.launch_count(),
                 draft_accepted_tokens: draft_accepted,
                 draft_proposed_tokens: draft_proposed,
+                comm_ms: comm_stats.total_comm_us as f64 / 1000.0,
+                rdma_tx_bytes: comm_stats.tx_bytes,
+                rdma_rx_bytes: comm_stats.rx_bytes,
+                allreduce_calls: comm_stats.allreduce_calls,
             },
         ))
+    }
+
+    /// Evaluate exact next-token logit distributions for positions `eval_start..(tokens.len() - 1)`.
+    ///
+    /// Prefix tokens `0..eval_start` are prefilled in chunks without reading back logits; each
+    /// scored step runs at `batch == 1` through the decode path so all architectures and quantized
+    /// KV formats produce exact reference/candidate logits.
+    pub fn eval_chunk_logits<F>(
+        &self,
+        tokens: &[u32],
+        eval_start: usize,
+        mut on_step: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, u32, &[f32]),
+    {
+        if tokens.len() < 2 || eval_start >= tokens.len() - 1 {
+            return Ok(());
+        }
+
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+
+        let eval_res = (|| -> Result<()> {
+            kv.ensure_capacity(&self.dev, &mut seq, tokens.len())?;
+
+            let mut pos = 0usize;
+            while pos < eval_start {
+                let chunk_end = (pos + scratch.max_batch).min(eval_start);
+                let chunk = &tokens[pos..chunk_end];
+                self.broadcast_cmd(&WorkerCommand::Forward {
+                    tokens: chunk.to_vec(),
+                    start_pos: pos,
+                    need_logits: false,
+                    need_argmax: false,
+                })?;
+                self.model
+                    .forward_logits_gpu(chunk, &mut kv, &mut seq, pos, &mut scratch)?;
+                pos = chunk_end;
+            }
+
+            for step_pos in eval_start..(tokens.len() - 1) {
+                let tok = tokens[step_pos];
+                let target = tokens[step_pos + 1];
+                self.broadcast_cmd(&WorkerCommand::Forward {
+                    tokens: vec![tok],
+                    start_pos: step_pos,
+                    need_logits: true,
+                    need_argmax: false,
+                })?;
+                self.model
+                    .forward_logits_gpu(&[tok], &mut kv, &mut seq, step_pos, &mut scratch)?;
+                let logits = self.model.read_logits(&scratch)?;
+                on_step(step_pos, target, &logits);
+            }
+            Ok(())
+        })();
+
+        kv.free_sequence(&mut seq);
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        eval_res?;
+        reset_res
+    }
+
+    pub fn kv_cache_bytes(&self) -> u64 {
+        let kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kv.config.total_bytes()
+    }
+
+    pub fn kv_dtype(&self) -> KvDType {
+        let kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kv.config.dtype
+    }
+
+    pub fn max_context_len(&self) -> usize {
+        let kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kv.config.max_blocks * kv.config.block_size
+    }
+
+    pub fn scratch_bytes(&self) -> u64 {
+        let scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scratch.byte_len()
+    }
+
+    pub fn max_batch(&self) -> usize {
+        let scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scratch.max_batch
+    }
+
+    pub fn layer_specs(&self) -> Vec<LayerSpec> {
+        self.model.layer_specs()
+    }
+
+    pub fn original_n_layers(&self) -> usize {
+        self.model.original_n_layers
+    }
+
+    pub fn loaded_n_layers(&self) -> usize {
+        self.model.config.n_layers
+    }
+
+    /// Benchmark a scoped forward pass (`layer`, `partial`, or `full`) at context depth `kv_pos`.
+    /// Returns `(pipelined_latency_samples_ms, synced_operator_profile)`.
+    pub fn bench_scoped_forward(
+        &self,
+        tokens: &[u32],
+        kv_pos: usize,
+        opts: &ScopedForwardOptions,
+        warmup_iters: usize,
+        iters: usize,
+    ) -> Result<(Vec<f64>, ScopedForwardProfile)> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+
+        let res = (|| -> Result<(Vec<f64>, ScopedForwardProfile)> {
+            kv.ensure_capacity(&self.dev, &mut seq, kv_pos + tokens.len())?;
+            let vocab = self.tokenizer.vocab_size().max(1);
+            let mut pos = 0usize;
+            while pos < kv_pos {
+                let chunk_end = (pos + scratch.max_batch).min(kv_pos);
+                let chunk: Vec<u32> = (pos..chunk_end)
+                    .map(|i| ((i * 7 + 3) % vocab) as u32)
+                    .collect();
+                self.model
+                    .forward_logits_gpu(&chunk, &mut kv, &mut seq, pos, &mut scratch)?;
+                pos = chunk_end;
+            }
+            self.dev.sync()?;
+
+            if !opts.run_embed {
+                self.model.seed_residual_from_tokens(tokens, &mut scratch)?;
+            }
+
+            let pipe_opts = ScopedForwardOptions {
+                layer_indices: opts.layer_indices.clone(),
+                run_embed: opts.run_embed,
+                run_lm_head: opts.run_lm_head,
+                sync_profile: false,
+                capture_layer_hidden: false,
+            };
+
+            for _ in 0..warmup_iters {
+                self.model.forward_scoped(
+                    tokens,
+                    &mut kv,
+                    &mut seq,
+                    kv_pos,
+                    &mut scratch,
+                    &pipe_opts,
+                )?;
+                self.dev.sync()?;
+                kv.rollback(&mut seq, kv_pos);
+            }
+
+            let mut samples = Vec::with_capacity(iters.max(1));
+            for _ in 0..iters.max(1) {
+                self.dev.sync()?;
+                let t0 = Instant::now();
+                self.model.forward_scoped(
+                    tokens,
+                    &mut kv,
+                    &mut seq,
+                    kv_pos,
+                    &mut scratch,
+                    &pipe_opts,
+                )?;
+                self.dev.sync()?;
+                samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                kv.rollback(&mut seq, kv_pos);
+            }
+
+            let sync_opts = ScopedForwardOptions {
+                layer_indices: opts.layer_indices.clone(),
+                run_embed: opts.run_embed,
+                run_lm_head: opts.run_lm_head,
+                sync_profile: true,
+                capture_layer_hidden: false,
+            };
+            self.dev.reset_launch_count();
+            let out = self.model.forward_scoped(
+                tokens,
+                &mut kv,
+                &mut seq,
+                kv_pos,
+                &mut scratch,
+                &sync_opts,
+            )?;
+            Ok((samples, out.profile))
+        })();
+
+        kv.free_sequence(&mut seq);
+        res
+    }
+
+    /// Capture per-layer hidden activations for `tokens` across the requested scope.
+    pub fn capture_scoped_activations(
+        &self,
+        tokens: &[u32],
+        opts: &ScopedForwardOptions,
+    ) -> Result<ScopedForwardOutput> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        let cap_opts = ScopedForwardOptions {
+            layer_indices: opts.layer_indices.clone(),
+            run_embed: opts.run_embed,
+            run_lm_head: opts.run_lm_head,
+            sync_profile: false,
+            capture_layer_hidden: true,
+        };
+        let res = self
+            .model
+            .forward_scoped(tokens, &mut kv, &mut seq, 0, &mut scratch, &cap_opts);
+        kv.free_sequence(&mut seq);
+        Ok(res?)
     }
 
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
@@ -380,6 +953,103 @@ impl Engine {
             .model
             .profile_gemma4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
         kv.free_sequence(&mut seq);
+        Ok(prof)
+    }
+
+    pub fn profile_qwen4_decode(&self) -> Result<Option<Qwen4DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        self.model
+            .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+        let prof = self
+            .model
+            .profile_qwen4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?;
+        kv.free_sequence(&mut seq);
+        Ok(prof)
+    }
+
+    pub fn profile_qwen4_prefill(&self, n_tokens: usize) -> Result<Option<Qwen4DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = n_tokens.max(1).min(scratch.max_batch);
+        let mut seq = kv.new_sequence(&self.dev);
+        let vocab = self.tokenizer.vocab_size().max(1);
+        let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+        let prof = self
+            .model
+            .profile_qwen4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
+        kv.free_sequence(&mut seq);
+        Ok(prof)
+    }
+
+    pub fn profile_minimax_m3_decode(&self) -> Result<Option<MiniMaxM3DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        self.broadcast_cmd(&WorkerCommand::Forward {
+            tokens: vec![1u32],
+            start_pos: 0,
+            need_logits: false,
+            need_argmax: false,
+        })?;
+        self.model
+            .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+        self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+            token: 2u32,
+            start_pos: 1,
+        })?;
+        let prof =
+            self.model
+                .profile_minimax_m3_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?;
+        kv.free_sequence(&mut seq);
+        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
+        Ok(prof)
+    }
+
+    pub fn profile_minimax_m3_prefill(
+        &self,
+        n_tokens: usize,
+    ) -> Result<Option<MiniMaxM3DecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = n_tokens.max(1).min(scratch.max_batch);
+        let mut seq = kv.new_sequence(&self.dev);
+        let vocab = self.tokenizer.vocab_size().max(1);
+        let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+        self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+            tokens: tokens.clone(),
+            start_pos: 0,
+        })?;
+        let prof =
+            self.model
+                .profile_minimax_m3_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
+        kv.free_sequence(&mut seq);
+        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
         Ok(prof)
     }
 
