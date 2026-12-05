@@ -8,9 +8,12 @@ use crate::dtype::{CoreError, Result};
 pub struct UmaMemoryBudget {
     /// Total physical system / UMA memory in bytes.
     pub total_system_bytes: u64,
-    /// Safety reserve kept free for OS / compositor / runtime (default: 10%).
+    /// Safety reserve kept free for OS / compositor / runtime.
     pub reserve_bytes: u64,
     pub weights_bytes: u64,
+    /// Host-resident UMA weight tables (e.g. Gemma 4 / Qwen 4 per-layer embeddings).
+    #[serde(default)]
+    pub host_weights_bytes: u64,
     pub kv_cache_bytes: u64,
     pub scratch_bytes: u64,
 }
@@ -24,6 +27,32 @@ impl UmaMemoryBudget {
             total_system_bytes,
             reserve_bytes,
             weights_bytes: 0,
+            host_weights_bytes: 0,
+            kv_cache_bytes: 0,
+            scratch_bytes: 0,
+        }
+    }
+
+    /// Construct a single-device UMA budget tuned for the host's physical memory tier.
+    ///
+    /// On <=24 GiB UMA devices (such as 24 GiB Apple Silicon Macs) or macOS desktops,
+    /// reserves at least 15% (min 3.5 GiB, capped at 50%) for the OS/compositor/Metal driver
+    /// to avoid swap thrashing; larger compute nodes keep the 10% reserve.
+    pub fn for_system_uma(total_system_bytes: u64) -> Self {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let is_compact_or_macos = cfg!(target_os = "macos") || total_system_bytes <= 24 * GIB;
+        let reserve_bytes = if is_compact_or_macos {
+            let frac = ((total_system_bytes as f64) * 0.15) as u64;
+            let floor = (7 * GIB) / 2; // 3.5 GiB
+            frac.max(floor).min(total_system_bytes / 2)
+        } else {
+            ((total_system_bytes as f64) * 0.10) as u64
+        };
+        Self {
+            total_system_bytes,
+            reserve_bytes,
+            weights_bytes: 0,
+            host_weights_bytes: 0,
             kv_cache_bytes: 0,
             scratch_bytes: 0,
         }
@@ -31,6 +60,35 @@ impl UmaMemoryBudget {
 
     /// Query host physical RAM using OS APIs when available, falling back to 16 GiB.
     pub fn detect_system_ram() -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn sysctlbyname(
+                    name: *const core::ffi::c_char,
+                    oldp: *mut core::ffi::c_void,
+                    oldlenp: *mut usize,
+                    newp: *const core::ffi::c_void,
+                    newlen: usize,
+                ) -> core::ffi::c_int;
+            }
+            let mut memsize: u64 = 0;
+            let mut size = std::mem::size_of::<u64>();
+            // SAFETY: `c"hw.memsize"` is NUL-terminated and `memsize` is a writable `u64`.
+            if unsafe {
+                sysctlbyname(
+                    c"hw.memsize".as_ptr(),
+                    (&raw mut memsize).cast(),
+                    &raw mut size,
+                    core::ptr::null(),
+                    0,
+                )
+            } == 0
+                && size == std::mem::size_of::<u64>()
+                && memsize > 0
+            {
+                return memsize;
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             #[repr(C)]
@@ -85,7 +143,7 @@ impl UmaMemoryBudget {
     }
 
     pub fn allocated_bytes(&self) -> u64 {
-        self.weights_bytes + self.kv_cache_bytes + self.scratch_bytes
+        self.weights_bytes + self.host_weights_bytes + self.kv_cache_bytes + self.scratch_bytes
     }
 
     pub fn remaining_bytes(&self) -> u64 {
@@ -94,12 +152,23 @@ impl UmaMemoryBudget {
     }
 
     pub fn admit(&mut self, weights: u64, kv_cache: u64, scratch: u64) -> Result<()> {
-        let needed = weights + kv_cache + scratch;
+        self.admit_with_host(weights, 0, kv_cache, scratch)
+    }
+
+    pub fn admit_with_host(
+        &mut self,
+        gpu_weights: u64,
+        host_weights: u64,
+        kv_cache: u64,
+        scratch: u64,
+    ) -> Result<()> {
+        let needed = gpu_weights + host_weights + kv_cache + scratch;
         if needed > self.allocatable_bytes() {
             return Err(CoreError::OutOfUmaMemory(format!(
-                "requested {:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, scratch={:.2} GiB) exceeds UMA allocatable {:.2} GiB (total {:.2} GiB, reserve {:.2} GiB)",
+                "requested {:.2} GiB (gpu_weights={:.2} GiB, host_weights={:.2} GiB, kv={:.2} GiB, scratch={:.2} GiB) exceeds UMA allocatable {:.2} GiB (total {:.2} GiB, reserve {:.2} GiB)",
                 needed as f64 / (1024.0 * 1024.0 * 1024.0),
-                weights as f64 / (1024.0 * 1024.0 * 1024.0),
+                gpu_weights as f64 / (1024.0 * 1024.0 * 1024.0),
+                host_weights as f64 / (1024.0 * 1024.0 * 1024.0),
                 kv_cache as f64 / (1024.0 * 1024.0 * 1024.0),
                 scratch as f64 / (1024.0 * 1024.0 * 1024.0),
                 self.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -107,9 +176,48 @@ impl UmaMemoryBudget {
                 self.reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             )));
         }
-        self.weights_bytes = weights;
+        self.weights_bytes = gpu_weights;
+        self.host_weights_bytes = host_weights;
         self.kv_cache_bytes = kv_cache;
         self.scratch_bytes = scratch;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn uma_budget_24gb_reserves_os_headroom_and_counts_host_weights() {
+        let mut budget = UmaMemoryBudget::for_system_uma(24 * GIB);
+        // 15% of 24 GiB = 3.6 GiB (>= 3.5 GiB floor) -> ~20.4 GiB allocatable
+        assert!(budget.reserve_bytes >= (7 * GIB) / 2);
+        let allocatable = budget.allocatable_bytes();
+        assert!(allocatable > 20 * GIB && allocatable < 21 * GIB);
+
+        // GPU weights (10 GiB) + host weights (8 GiB) + KV (1 GiB) + scratch (1 GiB) = 20 GiB -> fits
+        budget
+            .admit_with_host(10 * GIB, 8 * GIB, GIB, GIB)
+            .expect("20 GiB total fits within ~20.4 GiB allocatable");
+        assert_eq!(budget.allocated_bytes(), 20 * GIB);
+
+        // Exceeding allocatable via combined GPU + host weights is rejected
+        let err = budget
+            .admit_with_host(12 * GIB, 8 * GIB, GIB, 0)
+            .expect_err("21 GiB total must exceed ~20.4 GiB allocatable");
+        assert!(matches!(err, CoreError::OutOfUmaMemory(_)));
+    }
+
+    #[test]
+    fn uma_budget_tier_reserve_scales_for_large_uma() {
+        let budget_128 = UmaMemoryBudget::for_system_uma(128 * GIB);
+        if cfg!(target_os = "macos") {
+            assert_eq!(budget_128.reserve_bytes, ((128 * GIB) as f64 * 0.15) as u64);
+        } else {
+            assert_eq!(budget_128.reserve_bytes, ((128 * GIB) as f64 * 0.10) as u64);
+        }
     }
 }

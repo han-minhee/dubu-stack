@@ -18,10 +18,11 @@ pub use quant::{
     quantize_q4_k_row, quantize_q8_0_row, ue4m3_to_f32,
 };
 pub use repack::{
-    DubuCacheFile, DubuCacheHeader, DubuCacheTensorData, DubuCacheTensorEntry, RepackedQ4_0,
-    RepackedQ4K, RepackedQ8_0, RepackedQ8_0Bytes, dequantize_repacked_q4_k_row,
-    q8_0_repack_byte_sizes, q8_0_row_strides, repack_q4_0, repack_q4_k, repack_q8_0,
-    repack_q8_0_bytes, repack_q8_0_multi_bytes, repack_q8_0_multi_into, write_dubu_cache,
+    DubuCacheFile, DubuCacheHeader, DubuCacheStreamWriter, DubuCacheTensorData,
+    DubuCacheTensorEntry, DubuCacheTensorSpec, RepackedQ4_0, RepackedQ4K, RepackedQ8_0,
+    RepackedQ8_0Bytes, dequantize_repacked_q4_k_row, q8_0_repack_byte_sizes, q8_0_row_strides,
+    repack_q4_0, repack_q4_k, repack_q8_0, repack_q8_0_bytes, repack_q8_0_multi_bytes,
+    repack_q8_0_multi_into, write_dubu_cache,
 };
 pub use shard::{
     DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardTensorEntry, DubuShardWriter,

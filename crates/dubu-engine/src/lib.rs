@@ -234,25 +234,85 @@ impl Engine {
             )?;
             (tokenizer, model)
         };
-        let ctx_len = cfg
+        let mut budget =
+            UmaMemoryBudget::for_system_uma(UmaMemoryBudget::detect_system_ram().max(8 << 30));
+        let host_weights = model.weights.host_resident_bytes();
+        let gpu_weights = model.weights.total_gpu_bytes;
+
+        let is_compact_uma = budget.total_system_bytes <= 24 * (1u64 << 30);
+        let mut eff_batch = if is_compact_uma {
+            cfg.max_batch.clamp(1, 64)
+        } else {
+            cfg.max_batch.max(1)
+        };
+        let mut ctx_len = cfg
             .max_context_len
             .min(model.config.max_context_len)
             .max(64);
-        let kv_cfg = model.config.kv_cache_config_dist(
+        let mut kv_cfg = model.config.kv_cache_config_dist(
             &dev.profile,
             ctx_len,
             cfg.kv_dtype,
             model.dist.as_ref(),
         )?;
-        let scratch = ExecutionScratch::new(&dev, &model.config, cfg.max_batch);
+        let mut scratch = ExecutionScratch::new(&dev, &model.config, eff_batch);
 
-        let mut budget =
-            UmaMemoryBudget::new(UmaMemoryBudget::detect_system_ram().max(8 << 30), 0.10);
-        let _ = budget.admit(
-            model.weights.total_gpu_bytes,
-            kv_cfg.total_bytes(),
-            scratch.byte_len(),
-        );
+        if budget
+            .admit_with_host(
+                gpu_weights,
+                host_weights,
+                kv_cfg.total_bytes(),
+                scratch.byte_len(),
+            )
+            .is_err()
+        {
+            if is_compact_uma && eff_batch > 32 {
+                eff_batch = 32;
+                scratch = ExecutionScratch::new(&dev, &model.config, eff_batch);
+            }
+            let fixed = gpu_weights + host_weights + scratch.byte_len();
+            if fixed < budget.allocatable_bytes() && ctx_len > 256 {
+                let mut lo = 64usize;
+                let mut hi = ctx_len;
+                let mut best = None;
+                while lo <= hi {
+                    let mid = (lo + hi) / 2;
+                    let cand = model.config.kv_cache_config_dist(
+                        &dev.profile,
+                        mid,
+                        cfg.kv_dtype,
+                        model.dist.as_ref(),
+                    )?;
+                    if fixed + cand.total_bytes() <= budget.allocatable_bytes() {
+                        best = Some((mid, cand));
+                        lo = mid + 1;
+                    } else {
+                        hi = mid.saturating_sub(1);
+                        if mid == 0 {
+                            break;
+                        }
+                    }
+                }
+                if let Some((fitted_ctx, fitted_kv)) = best {
+                    tracing::warn!(
+                        requested_ctx = ctx_len,
+                        fitted_ctx,
+                        allocatable_gib =
+                            budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                        "clamping context length to fit single-device UMA memory budget"
+                    );
+                    ctx_len = fitted_ctx;
+                    kv_cfg = fitted_kv;
+                }
+            }
+            let _ = ctx_len;
+            budget.admit_with_host(
+                gpu_weights,
+                host_weights,
+                kv_cfg.total_bytes(),
+                scratch.byte_len(),
+            )?;
+        }
 
         let kv = PagedKvCache::new(&dev, kv_cfg)?;
         Ok(Self {

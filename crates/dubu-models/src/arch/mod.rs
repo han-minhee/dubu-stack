@@ -1558,6 +1558,10 @@ impl HostEmbeddingTable {
         Ok(None)
     }
 
+    pub fn byte_len(&self) -> u64 {
+        self.view.bytes().len() as u64
+    }
+
     pub fn lookup_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
         let cols = self.view.cols;
         let raw = self.view.bytes();
