@@ -23,3 +23,16 @@ bash scripts/check_release.sh "$RUNTIME_REF@sha256:$DIGEST"
 
 1. Quantize/repack and evaluate candidate models using `dubu quantize`, `dubu repack`, and `dubu eval` (with `benchmarks/llama-cpp/run-compare.sh` when comparing against an upstream `llama-server` baseline).
 2. Sign and push the release tag (`git tag -s "v$VERSION" -m "Dubu v$VERSION"`) and publish the signed GHCR digests and release artifacts.
+
+## Publish the project site
+
+Run the [quickstart](quickstart.md) from a fresh checkout. Record separate
+results for the text appliance, a ComfyUI job through artifact download, and
+a two-host run over physical USB4 and TCP. Record the source commit, model
+hash, image digests, hardware, and backend. Use the [benchmark guide](../benchmarks/README.md)
+for any comparison published with the release.
+
+Review the published branch history, Actions logs, docs, and links before a
+visibility change. After approval and integration, select **GitHub Actions**
+as the Pages source and run **GitHub Pages** on `main`. Open the repository,
+the site, and the linked guides as a signed-out visitor.

@@ -1,16 +1,9 @@
-# Contributing to Dubu LLM
+# Contributing to DUBU
 
-Open a focused issue for changes to recipe formats, catalog or API behavior,
-the build pipeline, or hardware support. In a pull request, include the
-commands you ran and identify the source commit, catalog revision, and
-image digest where relevant.
+Open a focused issue or pull request. Include the command you ran, the result you expected, and the result you saw. For runtime and performance reports, include the source commit, hardware, backend, and model hash.
 
-On a Linux amd64 development host, run the source and Compose checks in
-[development](docs/development.md). For changes affecting an image, use
-the exact-image smoke procedure in the [release runbook](docs/release.md).
-Record source tests, emulation, authenticated API tests, physical ROCm
-runs, and physical USB4 runs separately.
+Run `bash scripts/check.sh` before submitting. For container changes, follow the [release checks](docs/release.md). Report source checks, emulation, and physical GPU or USB4 runs as separate evidence.
 
-Keep weights, generated binaries, authentication material, raw host state
-and private evidence outside Git. Include the upstream license and source
-pin for any recipe contribution.
+Write documentation for a task a reader can do. Start with the result or command. Use one claim per sentence, give measured claims a source, and keep the explanation where the code or process is maintained.
+
+Keep weights, generated binaries, credentials, and private deployment details out of Git. For security reports, see [Security](SECURITY.md).
