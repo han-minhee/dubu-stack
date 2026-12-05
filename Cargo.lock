@@ -5532,7 +5532,7 @@ dependencies = [
 [[package]]
 name = "usb4-proto"
 version = "0.1.0"
-source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=73b143f25c5d0b038e94d1d30d9e874a37f4336e#73b143f25c5d0b038e94d1d30d9e874a37f4336e"
+source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=9c71d8bfc41f23312be7ca5f4060fbfba84cabcb#9c71d8bfc41f23312be7ca5f4060fbfba84cabcb"
 dependencies = [
  "crc32fast",
  "thiserror 2.0.21",
@@ -5542,7 +5542,7 @@ dependencies = [
 [[package]]
 name = "usb4-rdma-core"
 version = "0.1.0"
-source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=73b143f25c5d0b038e94d1d30d9e874a37f4336e#73b143f25c5d0b038e94d1d30d9e874a37f4336e"
+source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=9c71d8bfc41f23312be7ca5f4060fbfba84cabcb#9c71d8bfc41f23312be7ca5f4060fbfba84cabcb"
 dependencies = [
  "libc",
  "serde",
@@ -5555,7 +5555,7 @@ dependencies = [
 [[package]]
 name = "usb4-stream-hal"
 version = "0.1.0"
-source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=73b143f25c5d0b038e94d1d30d9e874a37f4336e#73b143f25c5d0b038e94d1d30d9e874a37f4336e"
+source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=9c71d8bfc41f23312be7ca5f4060fbfba84cabcb#9c71d8bfc41f23312be7ca5f4060fbfba84cabcb"
 dependencies = [
  "libc",
  "serde",

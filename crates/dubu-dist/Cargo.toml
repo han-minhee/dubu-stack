@@ -14,4 +14,4 @@ serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-usb4-rdma-core = { git = "https://github.com/han-minhee/usb4-rdma.git", rev = "73b143f25c5d0b038e94d1d30d9e874a37f4336e", optional = true }
+usb4-rdma-core = { git = "https://github.com/han-minhee/usb4-rdma.git", rev = "9c71d8bfc41f23312be7ca5f4060fbfba84cabcb", optional = true }
