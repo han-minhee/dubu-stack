@@ -1,6 +1,6 @@
-# uma-image
+# dubu-image
 
-Part of the `uma-inference` stack focused on Unified Memory Architecture (UMA) devices (including `uma-video` workloads, validated on AMD Strix Halo `gfx1151`). Use the installed shared rules from agent-rules. Run `agent-workflow start`
+Part of the `Dubu` stack focused on Unified Memory Architecture (UMA) devices (including `dubu-video` workloads, validated on AMD Strix Halo `gfx1151`). Use the installed shared rules from agent-rules. Run `agent-workflow start`
 for applicable guidance and `agent-workflow check` for repository checks.
 
 Read `README.md` and `docs/pipeline.md` before making changes. Keep model

@@ -430,7 +430,7 @@ class ImageGatewayEngine:
             cfg = float(body.get("cfg", 1.0))
             lora_file, lora_strength = self._resolve_krea_lora(body)
             prompt_id = str(
-                uuid5(NAMESPACE_URL, f"uma-image:krea2:{request_id or payload_hash}")
+                uuid5(NAMESPACE_URL, f"dubu-image:krea2:{request_id or payload_hash}")
             )
             graph = build_krea2_workflow(
                 prompt,
@@ -441,7 +441,7 @@ class ImageGatewayEngine:
                 cfg=cfg,
                 lora_file=lora_file,
                 lora_strength=lora_strength,
-                filename_prefix=f"uma/krea2/{prompt_id}",
+                filename_prefix=f"dubu/krea2/{prompt_id}",
                 workflows_dir=self.config.workflows_dir,
             )
             meta = {"model": model, "size": size_str, "seed": seed, "prompt_id": prompt_id}
@@ -460,7 +460,7 @@ class ImageGatewayEngine:
             if isinstance(seed, bool) or not isinstance(seed, int):
                 raise GatewayError(400, "invalid_seed")
             prompt_id = str(
-                uuid5(NAMESPACE_URL, f"uma-image:h3:{request_id or payload_hash}")
+                uuid5(NAMESPACE_URL, f"dubu-image:h3:{request_id or payload_hash}")
             )
             ref_uploaded: str | None = None
             if kind == "portrait":
@@ -729,7 +729,7 @@ class ImageGatewayEngine:
                 ref_bytes = base64.b64decode(payload["reference_b64"], validate=True)
                 ref_name = str(payload.get("reference_filename") or "reference.png")
                 ref_uploaded = self.comfy.upload_image(ref_name, ref_bytes)
-            prompt_id = str(uuid5(NAMESPACE_URL, f"uma-video:wan22:{job_id}"))
+            prompt_id = str(uuid5(NAMESPACE_URL, f"dubu-video:wan22:{job_id}"))
             graph = build_wan22_ti2v_workflow(
                 payload["prompt"],
                 width=dims[0],
@@ -740,7 +740,7 @@ class ImageGatewayEngine:
                 cfg=float(payload.get("cfg", 5.0)),
                 seed=int(payload.get("seed", 42)),
                 reference_image=ref_uploaded,
-                filename_prefix=f"uma/wan22/{job_id}",
+                filename_prefix=f"dubu/wan22/{job_id}",
                 workflows_dir=self.config.workflows_dir,
             )
             return prompt_id, graph

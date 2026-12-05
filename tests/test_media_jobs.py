@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from uma_image.jobs import (
+from dubu_image.jobs import (
     CANCELLED,
     DENOISING,
     ENCODING,

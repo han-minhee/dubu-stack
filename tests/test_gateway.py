@@ -14,10 +14,10 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
-from uma_image.admission import AdmissionGovernor, AdmissionPolicy
-from uma_image.gateway import GatewayConfig, ImageGatewayEngine, create_http_server
-from uma_image.models import load_lock
-from uma_image.workflows import krea2_workflow_sha256
+from dubu_image.admission import AdmissionGovernor, AdmissionPolicy
+from dubu_image.gateway import GatewayConfig, ImageGatewayEngine, create_http_server
+from dubu_image.models import load_lock
+from dubu_image.workflows import krea2_workflow_sha256
 
 
 def _fake_png(width: int, height: int, tag: bytes = b"test") -> bytes:

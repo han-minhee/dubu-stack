@@ -6,16 +6,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates python3 python3-venv ffmpeg mesa-va-drivers libva-drm2 vainfo \
     && rm -rf /var/lib/apt/lists/* \
-    && python3 -m venv /opt/uma-image-venv \
-    && (id -u 1000 >/dev/null 2>&1 || (groupadd -g 1000 uma && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin uma))
+    && python3 -m venv /opt/dubu-image-venv \
+    && (id -u 1000 >/dev/null 2>&1 || (groupadd -g 1000 dubu && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin dubu))
 
-ENV PATH=/opt/uma-image-venv/bin:${PATH}
+ENV PATH=/opt/dubu-image-venv/bin:${PATH}
 
 COPY pyproject.toml README.md LICENSE ./
 COPY models/lock.json ./models/lock.json
 COPY workflows ./workflows
-COPY uma_image ./uma_image
+COPY dubu_image ./dubu_image
 RUN pip install --no-cache-dir .
 
 USER 1000:1000
-ENTRYPOINT ["uma-image"]
+ENTRYPOINT ["dubu-image"]

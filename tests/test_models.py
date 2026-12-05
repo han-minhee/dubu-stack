@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from uma_image.models import (
+from dubu_image.models import (
     assemble_comfy_root,
     iter_locked_artifacts,
     load_lock,

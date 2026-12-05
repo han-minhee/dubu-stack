@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "uma-image"
+name = "dubu-image"
 version = "0.1.0"
 description = "UMA-focused ROCm image and video generation service and model lock tooling (validated on AMD Strix Halo)"
 readme = "README.md"
@@ -14,18 +14,18 @@ license = "MIT"
 image = ["pillow>=10.0"]
 
 [project.scripts]
-uma-image = "uma_image.cli:main"
+dubu-image = "dubu_image.cli:main"
 
 [project.urls]
-Repository = "https://github.com/han-minhee/uma-image"
+Repository = "https://github.com/han-minhee/dubu-image"
 
 [tool.setuptools]
-packages = ["uma_image", "uma_image._assets"]
-package-dir = {"uma_image._assets" = "."}
+packages = ["dubu_image", "dubu_image._assets"]
+package-dir = {"dubu_image._assets" = "."}
 include-package-data = false
 
 [tool.setuptools.package-data]
-"uma_image._assets" = [
+"dubu_image._assets" = [
     "models/lock.json",
     "workflows/*.json",
 ]
