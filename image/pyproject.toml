@@ -17,15 +17,15 @@ image = ["pillow>=10.0"]
 dubu-image = "dubu_image.cli:main"
 
 [project.urls]
-Repository = "https://github.com/han-minhee/dubu-image"
+Repository = "https://github.com/han-minhee/dubu/tree/main/image"
 
 [tool.setuptools]
-packages = ["dubu_image", "dubu_image._assets"]
-package-dir = {"dubu_image._assets" = "."}
+package-dir = {"" = "src"}
 include-package-data = false
 
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
 [tool.setuptools.package-data]
-"dubu_image._assets" = [
-    "models/lock.json",
-    "workflows/*.json",
-]
+dubu_image = ["_assets/models/lock.json", "_assets/workflows/*.json"]

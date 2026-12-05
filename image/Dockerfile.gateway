@@ -12,9 +12,7 @@ RUN apt-get update \
 ENV PATH=/opt/dubu-image-venv/bin:${PATH}
 
 COPY pyproject.toml README.md LICENSE ./
-COPY models/lock.json ./models/lock.json
-COPY workflows ./workflows
-COPY dubu_image ./dubu_image
+COPY src ./src
 RUN pip install --no-cache-dir .
 
 USER 1000:1000
