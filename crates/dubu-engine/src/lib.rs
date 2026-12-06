@@ -2,11 +2,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use dubu_core::{DeviceProfile, UmaMemoryBudget};
+use dubu_core::{DeviceProfile, SsdOffloadStats, UmaMemoryBudget};
 use dubu_dist::{CommBackend, DistConfig, ParallelMode, WorkerCommand};
 use dubu_gguf::GgufFile;
 use dubu_kernels::UmaDevice;
-use dubu_kv::{KvDType, PagedKvCache};
+use dubu_kv::{KvDType, KvOffloadStats, PagedKvCache};
 use dubu_models::{
     ExecutionScratch, Gemma4DecodeProfile, LayerSpec, LoadOptions, MiniMaxM3DecodeProfile,
     ModelArch, Qwen4DecodeProfile, ScopedForwardOptions, ScopedForwardOutput, ScopedForwardProfile,
@@ -237,6 +237,7 @@ impl Engine {
         let mut budget =
             UmaMemoryBudget::for_system_uma(UmaMemoryBudget::detect_system_ram().max(8 << 30));
         let host_weights = model.weights.host_resident_bytes();
+        let ssd_offload = model.weights.ssd_offload_bytes();
         let gpu_weights = model.weights.total_gpu_bytes;
 
         let is_compact_uma = budget.total_system_bytes <= 24 * (1u64 << 30);
@@ -258,9 +259,10 @@ impl Engine {
         let mut scratch = ExecutionScratch::new(&dev, &model.config, eff_batch);
 
         if budget
-            .admit_with_host(
+            .admit_with_offload(
                 gpu_weights,
                 host_weights,
+                ssd_offload,
                 kv_cfg.total_bytes(),
                 scratch.byte_len(),
             )
@@ -306,15 +308,27 @@ impl Engine {
                 }
             }
             let _ = ctx_len;
-            budget.admit_with_host(
+            budget.admit_with_offload(
                 gpu_weights,
                 host_weights,
+                ssd_offload,
                 kv_cfg.total_bytes(),
                 scratch.byte_len(),
             )?;
         }
 
-        let kv = PagedKvCache::new(&dev, kv_cfg)?;
+        let kv = if let Some(dir) = &cfg.load_options.ssd_offload.kv_spill_dir
+            && cfg.load_options.ssd_offload.kv_spill_max_bytes > 0
+        {
+            PagedKvCache::with_ssd_spill(
+                &dev,
+                kv_cfg,
+                dir,
+                cfg.load_options.ssd_offload.kv_spill_max_bytes,
+            )?
+        } else {
+            PagedKvCache::new(&dev, kv_cfg)?
+        };
         Ok(Self {
             dev,
             model,
@@ -1113,6 +1127,17 @@ impl Engine {
         Ok(prof)
     }
 
+    pub fn ssd_offload_stats(&self) -> Option<SsdOffloadStats> {
+        self.model.weights.ssd_offload_stats()
+    }
+
+    pub fn kv_offload_stats(&self) -> KvOffloadStats {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offload_stats()
+    }
+
     fn sample_next(
         &self,
         scratch: &ExecutionScratch,
@@ -1300,6 +1325,7 @@ mod tests {
             load_options: LoadOptions {
                 repack_soa: true,
                 use_cache: false,
+                ..LoadOptions::default()
             },
             max_context_len: 32,
             kv_dtype: KvDType::F16,

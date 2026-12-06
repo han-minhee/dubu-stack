@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail, ensure};
 use dubu_kv::KvDType;
-use dubu_server::CatalogModel;
+use dubu_server::{CatalogModel, SsdOffloadConfig, SsdOffloadMode};
 
 use crate::catalog::{Cache, Model};
 
@@ -20,12 +20,17 @@ pub fn native_model(model: &Model, path: PathBuf) -> Result<CatalogModel> {
         "{} requires at least 64 context tokens",
         model.id
     );
+    let mut ssd_offload = SsdOffloadConfig::default();
+    if model.lazy_table {
+        ssd_offload.mode = SsdOffloadMode::ForceSsd;
+    }
     Ok(CatalogModel {
         id: model.id.clone(),
         path,
         max_context_len: usize::try_from(model.context)?,
         kv_dtype,
         repack_soa: true,
+        ssd_offload,
     })
 }
 
@@ -52,6 +57,25 @@ mod tests {
 
         model.cache = Cache::Q4_0;
         assert!(native_model(&model, path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_catalog_enables_force_ssd_when_lazy_table_is_set() -> Result<()> {
+        let mut manifest = Manifest::parse(
+            include_bytes!("../../../catalog/profiles/2-node.json"),
+            2,
+            true,
+        )?;
+        let model = &mut manifest.models[0];
+        model.cache = Cache::Q8_0;
+        let path = PathBuf::from("/weights/hy4.gguf");
+        model.lazy_table = true;
+        let forced = native_model(model, path.clone())?;
+        assert_eq!(forced.ssd_offload.mode, SsdOffloadMode::ForceSsd);
+        model.lazy_table = false;
+        let auto = native_model(model, path)?;
+        assert_eq!(auto.ssd_offload.mode, SsdOffloadMode::Auto);
         Ok(())
     }
 

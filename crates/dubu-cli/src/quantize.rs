@@ -70,7 +70,7 @@ impl QuantRecipe {
         {
             return DType::F32;
         }
-        if name == "per_layer_token_embd.weight" {
+        if name == "per_layer_token_embd.weight" || name == "per_layer_tok_embd.weight" {
             return DType::Q8_0;
         }
         if name.contains(".indexer.q_proj")
@@ -1358,7 +1358,10 @@ fn quantize_gguf_model(
             let cols = info.dims[0];
             let rows = info.dims[1];
             let target_dt = recipe.tensor_dtype(name, layer_idx);
-            if name == "per_layer_token_embd.weight" || rows * cols > 50_000_000 {
+            if name == "per_layer_token_embd.weight"
+                || name == "per_layer_tok_embd.weight"
+                || rows * cols > 50_000_000
+            {
                 write_streaming_host_2d(writers, gguf, name, rows, cols, target_dt)?;
                 continue;
             }

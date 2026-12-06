@@ -8,13 +8,16 @@ pub mod deepseek41;
 pub mod gemma4;
 pub mod inkling2;
 pub mod minimax_m3;
+pub mod offload_table;
 pub mod qwen4;
 #[cfg(test)]
 mod tests;
 
+pub use offload_table::{HostEmbeddingTable, RowPrefetchHandle};
+
 use cubecl::prelude::*;
-use dubu_core::{DType, DubuShardFile, DubuShardPlaneView, dequantize_row};
-use dubu_gguf::{GgufFile, MappedTensorView};
+use dubu_core::{DType, dequantize_row};
+use dubu_gguf::GgufFile;
 use dubu_kernels::{GpuBuffer, UmaDevice, activation, sampling};
 use half::{bf16, f16};
 
@@ -1530,170 +1533,6 @@ pub fn cpu_rope_ex(
         let x1 = slice[i1];
         slice[i0] = x0 * cos_a - x1 * sin_a;
         slice[i1] = x0 * sin_a + x1 * cos_a;
-    }
-}
-
-enum HostEmbeddingBacking {
-    Gguf {
-        view: MappedTensorView,
-        dtype: DType,
-        row_bytes: usize,
-    },
-    ShardData {
-        view: DubuShardPlaneView,
-        dtype: DType,
-        rows: usize,
-        cols: usize,
-        row_bytes: usize,
-    },
-    ShardQ8SoA {
-        qs: DubuShardPlaneView,
-        scales: DubuShardPlaneView,
-        rows: usize,
-        cols: usize,
-        qs_row_bytes: usize,
-        scales_row_bytes: usize,
-    },
-}
-
-/// Host-resident zero-copy mmap embedding table for huge PLE tables (`per_layer_token_embd.weight`)
-/// that exceed iGPU single-buffer limits (`> 1 GiB` on WGPU) and only need `batch` row gathers/step.
-pub struct HostEmbeddingTable {
-    backing: HostEmbeddingBacking,
-}
-
-impl HostEmbeddingTable {
-    pub fn load_opt_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Self>> {
-        for &name in names {
-            if gguf.tensors.contains_key(name) {
-                let view = gguf.mapped_tensor_view(name)?;
-                let dtype = view.ggml_type.to_dtype()?;
-                let row_bytes = dtype.row_bytes(view.cols)?;
-                return Ok(Some(Self {
-                    backing: HostEmbeddingBacking::Gguf {
-                        view,
-                        dtype,
-                        row_bytes,
-                    },
-                }));
-            }
-        }
-        Ok(None)
-    }
-
-    pub fn load_shard_opt_any(shard: &DubuShardFile, names: &[&str]) -> Result<Option<Self>> {
-        for &name in names {
-            if shard.has_tensor(name) {
-                let entry = shard.tensor(name)?;
-                if entry.shape.len() != 2 {
-                    return Err(crate::config::ModelError::Unsupported(format!(
-                        "expected 2D shape for HostEmbeddingTable {name}, got {:?}",
-                        entry.shape
-                    )));
-                }
-                let rows = entry.shape[0];
-                let cols = entry.shape[1];
-                if entry.dtype == DType::Q8_0 && entry.planes.iter().any(|p| p.plane_name == "qs") {
-                    let qs = shard.plane_view(entry, "qs")?;
-                    let scales = shard.plane_view(entry, "scales")?;
-                    let (qs_u32, sc_u32) = dubu_core::repack::q8_0_row_strides(cols, false);
-                    return Ok(Some(Self {
-                        backing: HostEmbeddingBacking::ShardQ8SoA {
-                            qs,
-                            scales,
-                            rows,
-                            cols,
-                            qs_row_bytes: qs_u32 * 4,
-                            scales_row_bytes: sc_u32 * 4,
-                        },
-                    }));
-                }
-                let view = shard.plane_view(entry, "data")?;
-                let row_bytes = entry.dtype.row_bytes(cols)?;
-                return Ok(Some(Self {
-                    backing: HostEmbeddingBacking::ShardData {
-                        view,
-                        dtype: entry.dtype,
-                        rows,
-                        cols,
-                        row_bytes,
-                    },
-                }));
-            }
-        }
-        Ok(None)
-    }
-
-    pub fn byte_len(&self) -> u64 {
-        match &self.backing {
-            HostEmbeddingBacking::Gguf { view, .. } => view.bytes().len() as u64,
-            HostEmbeddingBacking::ShardData { view, .. } => view.bytes().len() as u64,
-            HostEmbeddingBacking::ShardQ8SoA { qs, scales, .. } => {
-                (qs.bytes().len() + scales.bytes().len()) as u64
-            }
-        }
-    }
-
-    pub fn lookup_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        match &self.backing {
-            HostEmbeddingBacking::Gguf {
-                view,
-                dtype,
-                row_bytes,
-            } => {
-                let cols = view.cols;
-                let raw = view.bytes();
-                let mut out = Vec::with_capacity(tokens.len() * cols);
-                for &tok in tokens {
-                    let r = (tok as usize).min(view.rows.saturating_sub(1));
-                    let slice = &raw[r * *row_bytes..(r + 1) * *row_bytes];
-                    out.extend_from_slice(&cpu_dequant_slice(*dtype, slice, 1, cols)?);
-                }
-                Ok(out)
-            }
-            HostEmbeddingBacking::ShardData {
-                view,
-                dtype,
-                rows,
-                cols,
-                row_bytes,
-            } => {
-                let raw = view.bytes();
-                let mut out = Vec::with_capacity(tokens.len() * *cols);
-                for &tok in tokens {
-                    let r = (tok as usize).min(rows.saturating_sub(1));
-                    let slice = &raw[r * *row_bytes..(r + 1) * *row_bytes];
-                    out.extend_from_slice(&cpu_dequant_slice(*dtype, slice, 1, *cols)?);
-                }
-                Ok(out)
-            }
-            HostEmbeddingBacking::ShardQ8SoA {
-                qs,
-                scales,
-                rows,
-                cols,
-                qs_row_bytes,
-                scales_row_bytes,
-            } => {
-                let qs_raw = qs.bytes();
-                let sc_raw = scales.bytes();
-                let n_blocks = *cols / 32;
-                let mut out = Vec::with_capacity(tokens.len() * *cols);
-                for &tok in tokens {
-                    let r = (tok as usize).min(rows.saturating_sub(1));
-                    let q_row = &qs_raw[r * *qs_row_bytes..(r + 1) * *qs_row_bytes];
-                    let s_row = &sc_raw[r * *scales_row_bytes..(r + 1) * *scales_row_bytes];
-                    for b in 0..n_blocks {
-                        let d = f16::from_le_bytes([s_row[b * 2], s_row[b * 2 + 1]]).to_f32();
-                        let qb = &q_row[b * 32..(b + 1) * 32];
-                        for &byte in qb {
-                            out.push((byte as i8) as f32 * d);
-                        }
-                    }
-                }
-                Ok(out)
-            }
-        }
     }
 }
 

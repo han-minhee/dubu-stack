@@ -1,0 +1,895 @@
+#[cfg(target_os = "linux")]
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "linux")]
+use crate::dtype::align_up;
+use crate::dtype::{CoreError, Result};
+
+#[cfg(target_os = "linux")]
+const PAGE_BYTES: usize = 4096;
+const CACHE_SHARDS: usize = 16;
+const CACHE_WAYS: usize = 4;
+
+/// Offloading strategy for large host/Engram/PLE lookup tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SsdOffloadMode {
+    /// Offload tables >= `auto_threshold_bytes` to SSD + DRAM hot cache; smaller tables use `MADV_RANDOM` mmap.
+    #[default]
+    Auto,
+    /// Always use direct/positional SSD reads + bounded DRAM hot cache regardless of table size.
+    ForceSsd,
+    /// Always keep tables as OS-backed `mmap` with `MADV_RANDOM` hints (never spawn SSD I/O reader).
+    HostMmap,
+    /// Keep tables resident (GPU-resident for Engram, host-mmap for oversized PLE tables).
+    Resident,
+}
+
+impl SsdOffloadMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ssd" | "force-ssd" | "force_ssd" => Ok(Self::ForceSsd),
+            "mmap" | "host-mmap" | "host_mmap" => Ok(Self::HostMmap),
+            "resident" => Ok(Self::Resident),
+            other => Err(CoreError::CacheError(format!(
+                "unsupported ssd-offload mode '{other}' (expected auto, ssd, mmap, or resident)"
+            ))),
+        }
+    }
+}
+
+/// Configuration for tiered SSD offloading, bounded DRAM hot caching, and optional KV prefix spilling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsdOffloadConfig {
+    pub mode: SsdOffloadMode,
+    /// Minimum table byte size to trigger SSD offloading in `SsdOffloadMode::Auto` (default: 512 MiB).
+    pub auto_threshold_bytes: u64,
+    /// Hard DRAM ceiling for the user-space hot-row cache per offloaded table (default: 256 MiB).
+    pub dram_cache_bytes: u64,
+    /// Worker threads for parallel positional SSD reads & async prefetching (clamped `1..=16`).
+    pub io_threads: usize,
+    /// Maximum byte gap between nearby missed rows to merge into a single coalesced NVMe read.
+    pub coalesce_gap_bytes: usize,
+    /// Maximum span of a single coalesced NVMe read.
+    pub max_coalesced_read_bytes: usize,
+    /// Attempt `O_DIRECT` on Linux (automatically falls back to `pread` + `POSIX_FADV_DONTNEED` on `EINVAL`).
+    pub use_direct_io: bool,
+    /// Optional directory for spilling cold paged KV prefix blocks to SSD.
+    pub kv_spill_dir: Option<PathBuf>,
+    /// Maximum SSD capacity for KV prefix block spilling (default: 4 GiB when `kv_spill_dir` is set).
+    pub kv_spill_max_bytes: u64,
+}
+
+impl Default for SsdOffloadConfig {
+    fn default() -> Self {
+        Self {
+            mode: SsdOffloadMode::Auto,
+            auto_threshold_bytes: 512 * 1024 * 1024,
+            dram_cache_bytes: 256 * 1024 * 1024,
+            io_threads: 4,
+            coalesce_gap_bytes: 16 * 1024,
+            max_coalesced_read_bytes: 256 * 1024,
+            use_direct_io: true,
+            kv_spill_dir: None,
+            kv_spill_max_bytes: 4 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl SsdOffloadConfig {
+    pub fn should_offload_table(&self, table_bytes: u64) -> bool {
+        match self.mode {
+            SsdOffloadMode::Auto => table_bytes >= self.auto_threshold_bytes,
+            SsdOffloadMode::ForceSsd => true,
+            SsdOffloadMode::HostMmap | SsdOffloadMode::Resident => false,
+        }
+    }
+
+    pub fn effective_io_threads(&self) -> usize {
+        self.io_threads.clamp(1, 16)
+    }
+}
+
+/// Snapshot of runtime SSD offloading and hot-cache telemetry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SsdOffloadStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub batch_dedup_hits: u64,
+    pub ssd_reads: u64,
+    pub ssd_coalesced_reads: u64,
+    pub ssd_bytes_read: u64,
+    pub prefetch_calls: u64,
+    pub prefetch_wait_us: u64,
+    pub direct_io_active: bool,
+    pub dram_cache_bytes: u64,
+    pub ssd_table_bytes: u64,
+}
+
+impl SsdOffloadStats {
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.cache_hits + self.cache_misses;
+        if total == 0 {
+            0.0
+        } else {
+            self.cache_hits as f64 / total as f64
+        }
+    }
+}
+
+/// Thread-safe atomic counters shared across table lookups and async prefetch workers.
+#[derive(Debug, Default)]
+pub struct SsdOffloadCounters {
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
+    pub batch_dedup_hits: AtomicU64,
+    pub ssd_reads: AtomicU64,
+    pub ssd_coalesced_reads: AtomicU64,
+    pub ssd_bytes_read: AtomicU64,
+    pub prefetch_calls: AtomicU64,
+    pub prefetch_wait_us: AtomicU64,
+}
+
+impl SsdOffloadCounters {
+    pub fn snapshot(
+        &self,
+        direct_io_active: bool,
+        dram_cache_bytes: u64,
+        ssd_table_bytes: u64,
+    ) -> SsdOffloadStats {
+        SsdOffloadStats {
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            batch_dedup_hits: self.batch_dedup_hits.load(Ordering::Relaxed),
+            ssd_reads: self.ssd_reads.load(Ordering::Relaxed),
+            ssd_coalesced_reads: self.ssd_coalesced_reads.load(Ordering::Relaxed),
+            ssd_bytes_read: self.ssd_bytes_read.load(Ordering::Relaxed),
+            prefetch_calls: self.prefetch_calls.load(Ordering::Relaxed),
+            prefetch_wait_us: self.prefetch_wait_us.load(Ordering::Relaxed),
+            direct_io_active,
+            dram_cache_bytes,
+            ssd_table_bytes,
+        }
+    }
+}
+
+/// RAII 4 KiB-aligned buffer for `O_DIRECT` block reads.
+#[cfg(target_os = "linux")]
+struct AlignedBuf {
+    ptr: NonNull<u8>,
+    layout: Layout,
+    cap: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl AlignedBuf {
+    fn new(cap: usize) -> Self {
+        if cap == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                layout: Layout::new::<u8>(),
+                cap: 0,
+            };
+        }
+        let layout = Layout::from_size_align(cap, PAGE_BYTES).expect("valid 4KiB layout");
+        // SAFETY: `cap > 0` and alignment is a power of two (`PAGE_BYTES`).
+        let raw = unsafe { alloc(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            handle_alloc_error(layout);
+        };
+        Self { ptr, layout, cap }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.cap == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self.ptr` is non-null, properly aligned, and valid for `self.cap` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.cap) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            // SAFETY: `self.ptr` was allocated with `self.layout` and `self.cap > 0`.
+            unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        }
+    }
+}
+
+/// Cross-platform positional exact read (`pread` / `SeekRead`).
+pub fn pread_exact(file: &File, mut offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
+    while !dst.is_empty() {
+        let n = pread_once(file, offset, dst)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during positional read",
+            ));
+        }
+        offset += n as u64;
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
+/// Cross-platform positional exact write (`pwrite` / `SeekWrite`).
+pub fn pwrite_all(file: &File, mut offset: u64, mut src: &[u8]) -> io::Result<()> {
+    while !src.is_empty() {
+        let n = pwrite_once(file, offset, src)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte write during positional write",
+            ));
+        }
+        offset += n as u64;
+        src = &src[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn pread_once(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(dst, offset)
+}
+
+#[cfg(windows)]
+fn pread_once(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(dst, offset)
+}
+
+#[cfg(unix)]
+fn pwrite_once(file: &File, offset: u64, src: &[u8]) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(src, offset)
+}
+
+#[cfg(windows)]
+fn pwrite_once(file: &File, offset: u64, src: &[u8]) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(src, offset)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_advise_dontneed(file: &File, offset: u64, len: usize) {
+    use std::os::fd::AsRawFd;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
+    let end = offset.saturating_add(len as u64);
+    let aligned_len = align_up(end.saturating_sub(aligned_off) as usize, PAGE_BYTES);
+    if aligned_len > 0 {
+        // SAFETY: Valid read-only fd; POSIX_FADV_DONTNEED advises kernel to drop clean page cache.
+        unsafe {
+            let _ = posix_fadvise(
+                file.as_raw_fd(),
+                aligned_off as i64,
+                aligned_len as i64,
+                POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_advise_dontneed(_file: &File, _offset: u64, _len: usize) {}
+
+#[cfg(target_os = "linux")]
+fn linux_o_direct_flag() -> i32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        0o40000
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        0o200000
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        0
+    }
+}
+
+/// Positional SSD reader with Linux `O_DIRECT` + automatic fallback to `pread` + `POSIX_FADV_DONTNEED`.
+pub struct DirectFileReader {
+    buffered: Arc<File>,
+    #[cfg(target_os = "linux")]
+    direct: Option<Arc<File>>,
+    direct_active: AtomicBool,
+    file_len: u64,
+    advise_dontneed: bool,
+}
+
+impl DirectFileReader {
+    pub fn open(path: &Path, use_direct_io: bool) -> io::Result<Self> {
+        let buffered = Arc::new(OpenOptions::new().read(true).open(path)?);
+        let file_len = buffered.metadata()?.len();
+        #[cfg(target_os = "linux")]
+        let (direct, direct_active) = if use_direct_io && linux_o_direct_flag() != 0 {
+            use std::os::unix::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(linux_o_direct_flag())
+                .open(path)
+            {
+                Ok(f) => (Some(Arc::new(f)), true),
+                Err(_) => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let direct_active = {
+            let _ = use_direct_io;
+            false
+        };
+
+        Ok(Self {
+            buffered,
+            #[cfg(target_os = "linux")]
+            direct,
+            direct_active: AtomicBool::new(direct_active),
+            file_len,
+            advise_dontneed: true,
+        })
+    }
+
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn is_direct_io(&self) -> bool {
+        self.direct_active.load(Ordering::Relaxed)
+    }
+
+    pub fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
+        if end > self.file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "read [{offset}..{end}] exceeds file length {}",
+                    self.file_len
+                ),
+            ));
+        }
+
+        #[cfg(target_os = "linux")]
+        if self.direct_active.load(Ordering::Relaxed)
+            && let Some(direct_file) = &self.direct
+        {
+            match self.read_direct_aligned(direct_file, offset, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(22) => {
+                    // `EINVAL`: filesystem/device rejected O_DIRECT; fall back permanently.
+                    self.direct_active.store(false, Ordering::Relaxed);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        pread_exact(&self.buffered, offset, dst)?;
+        if self.advise_dontneed {
+            linux_advise_dontneed(&self.buffered, offset, dst.len());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_direct_aligned(&self, file: &File, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
+        let head_pad = (offset - aligned_off) as usize;
+        let needed_end = head_pad + dst.len();
+        let aligned_len = align_up(needed_end, PAGE_BYTES);
+        let mut scratch = AlignedBuf::new(aligned_len);
+        let buf = scratch.as_mut_slice();
+        let mut filled = 0usize;
+        while filled < needed_end {
+            let n = file.read_at(&mut buf[filled..], aligned_off + filled as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during O_DIRECT read",
+                ));
+            }
+            filled += n;
+        }
+        dst.copy_from_slice(&buf[head_pad..head_pad + dst.len()]);
+        Ok(())
+    }
+}
+
+/// One requested byte range tagged with its caller index.
+#[derive(Debug, Clone, Copy)]
+pub struct CoalescedSlice {
+    pub req_idx: usize,
+    pub rel_offset: usize,
+    pub byte_len: usize,
+}
+
+/// A merged physical read span covering one or more requested slices.
+#[derive(Debug, Clone)]
+pub struct CoalescedGroup {
+    pub file_offset: u64,
+    pub span_len: usize,
+    pub slices: Vec<CoalescedSlice>,
+}
+
+/// Sort requested `(req_idx, file_offset, byte_len)` ranges and coalesce nearby reads.
+pub fn plan_coalesced_reads(
+    reqs: &[(usize, u64, usize)],
+    max_gap: usize,
+    max_span: usize,
+) -> Vec<CoalescedGroup> {
+    if reqs.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(usize, u64, usize)> = reqs.to_vec();
+    sorted.sort_unstable_by_key(|&(_, off, _)| off);
+
+    let eff_span = max_span.max(1);
+    let mut groups: Vec<CoalescedGroup> = Vec::with_capacity(sorted.len());
+
+    for (req_idx, off, len) in sorted {
+        let req_end = off + len as u64;
+        let can_merge = if let Some(last) = groups.last() {
+            let last_end = last.file_offset + last.span_len as u64;
+            let new_end = last_end.max(req_end);
+            off <= last_end.saturating_add(max_gap as u64)
+                && (new_end - last.file_offset) <= eff_span as u64
+        } else {
+            false
+        };
+
+        if can_merge {
+            let last = groups.last_mut().expect("checked");
+            let new_end = (last.file_offset + last.span_len as u64).max(req_end);
+            last.span_len = (new_end - last.file_offset) as usize;
+            last.slices.push(CoalescedSlice {
+                req_idx,
+                rel_offset: (off - last.file_offset) as usize,
+                byte_len: len,
+            });
+        } else {
+            groups.push(CoalescedGroup {
+                file_offset: off,
+                span_len: len,
+                slices: vec![CoalescedSlice {
+                    req_idx,
+                    rel_offset: 0,
+                    byte_len: len,
+                }],
+            });
+        }
+    }
+    groups
+}
+
+/// One-shot async job handle returned by `SsdIoPool::spawn_job`.
+pub struct PrefetchHandle<T> {
+    slot: Arc<(Mutex<Option<T>>, Condvar)>,
+}
+
+impl<T> PrefetchHandle<T> {
+    pub fn wait(self) -> T {
+        let (lock, cv) = &*self.slot;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.is_none() {
+            guard = cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.take().expect("value verified present")
+    }
+}
+
+type IoJob = Box<dyn FnOnce() + Send>;
+
+struct IoPoolShared {
+    queue: Mutex<(VecDeque<IoJob>, bool)>,
+    cv: Condvar,
+}
+
+/// Bounded persistent worker pool for parallel SSD reads and background lookahead prefetching.
+pub struct SsdIoPool {
+    shared: Arc<IoPoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl SsdIoPool {
+    pub fn new(num_threads: usize) -> Self {
+        let n = num_threads.clamp(1, 16);
+        let shared = Arc::new(IoPoolShared {
+            queue: Mutex::new((VecDeque::new(), false)),
+            cv: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(n);
+        for idx in 0..n {
+            let st = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("dubu-ssd-io-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut guard = st
+                                .queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            while guard.0.is_empty() && !guard.1 {
+                                guard = st
+                                    .cv
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            if guard.1 && guard.0.is_empty() {
+                                return;
+                            }
+                            guard.0.pop_front()
+                        };
+                        if let Some(f) = job {
+                            f();
+                        }
+                    }
+                })
+                .expect("spawn dubu-ssd-io worker");
+            workers.push(handle);
+        }
+        Self { shared, workers }
+    }
+
+    pub fn spawn_job<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> PrefetchHandle<T> {
+        let slot = Arc::new((Mutex::new(None), Condvar::new()));
+        let slot_w = Arc::clone(&slot);
+        let task: IoJob = Box::new(move || {
+            let val = f();
+            let (lock, cv) = &*slot_w;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(val);
+            cv.notify_one();
+        });
+        {
+            let mut guard = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.0.push_back(task);
+        }
+        self.shared.cv.notify_one();
+        PrefetchHandle { slot }
+    }
+
+    /// Execute `jobs` across the pool in parallel; runs `jobs[0]` on caller to avoid self-deadlock.
+    pub fn execute_parallel<T: Send + 'static>(
+        &self,
+        mut jobs: Vec<Box<dyn FnOnce() -> T + Send>>,
+    ) -> Vec<T> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        if jobs.len() == 1 {
+            let job = jobs.pop().expect("len == 1");
+            return vec![job()];
+        }
+        let first = jobs.remove(0);
+        let handles: Vec<PrefetchHandle<T>> =
+            jobs.into_iter().map(|job| self.spawn_job(job)).collect();
+        let mut out = Vec::with_capacity(1 + handles.len());
+        out.push(first());
+        for h in handles {
+            out.push(h.wait());
+        }
+        out
+    }
+}
+
+impl Drop for SsdIoPool {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.1 = true;
+        }
+        self.shared.cv.notify_all();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CacheMeta {
+    tag: u32,
+    score: u8,
+}
+
+struct CacheShard {
+    n_sets: usize,
+    row_bytes: usize,
+    hands: Vec<u8>,
+    meta: Vec<CacheMeta>,
+    slab: Vec<u8>,
+}
+
+impl CacheShard {
+    fn new(n_sets: usize, row_bytes: usize) -> Self {
+        let slots = n_sets * CACHE_WAYS;
+        Self {
+            n_sets,
+            row_bytes,
+            hands: vec![0u8; n_sets],
+            meta: vec![
+                CacheMeta {
+                    tag: u32::MAX,
+                    score: 0,
+                };
+                slots
+            ],
+            slab: vec![0u8; slots * row_bytes],
+        }
+    }
+
+    fn get_into(&mut self, row_idx: u32, set_idx: usize, dst: &mut [u8]) -> bool {
+        let base = set_idx * CACHE_WAYS;
+        for w in 0..CACHE_WAYS {
+            let m = &mut self.meta[base + w];
+            if m.tag == row_idx {
+                m.score = m.score.saturating_add(1).min(3);
+                let off = (base + w) * self.row_bytes;
+                dst.copy_from_slice(&self.slab[off..off + self.row_bytes]);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, row_idx: u32, set_idx: usize, src: &[u8]) {
+        let base = set_idx * CACHE_WAYS;
+        // 1. Update in-place or fill an empty slot first.
+        for w in 0..CACHE_WAYS {
+            let m = &mut self.meta[base + w];
+            if m.tag == row_idx || m.tag == u32::MAX {
+                m.tag = row_idx;
+                m.score = 1;
+                let off = (base + w) * self.row_bytes;
+                self.slab[off..off + self.row_bytes].copy_from_slice(src);
+                return;
+            }
+        }
+        // 2. Scan-resistant Clock-LFU eviction.
+        let mut hand = self.hands[set_idx] as usize % CACHE_WAYS;
+        loop {
+            let m = &mut self.meta[base + hand];
+            if m.score == 0 {
+                m.tag = row_idx;
+                m.score = 1;
+                let off = (base + hand) * self.row_bytes;
+                self.slab[off..off + self.row_bytes].copy_from_slice(src);
+                self.hands[set_idx] = ((hand + 1) % CACHE_WAYS) as u8;
+                return;
+            }
+            m.score -= 1;
+            hand = (hand + 1) % CACHE_WAYS;
+        }
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        (self.slab.len() + self.meta.len() * size_of::<CacheMeta>() + self.hands.len()) as u64
+    }
+}
+
+/// Bounded, sharded 4-way set-associative Clock-LFU DRAM cache over a flat byte slab.
+pub struct RowHotCache {
+    row_bytes: usize,
+    shards: Vec<Mutex<CacheShard>>,
+    allocated: u64,
+}
+
+impl RowHotCache {
+    pub fn new(dram_budget_bytes: u64, row_bytes: usize, max_rows: usize) -> Self {
+        if row_bytes == 0 || max_rows == 0 || dram_budget_bytes < (CACHE_WAYS * row_bytes) as u64 {
+            return Self {
+                row_bytes,
+                shards: Vec::new(),
+                allocated: 0,
+            };
+        }
+        let max_slots_by_budget = (dram_budget_bytes as usize) / row_bytes;
+        let target_slots = max_slots_by_budget.min(max_rows);
+        let total_sets = (target_slots / CACHE_WAYS).max(1);
+        let n_shards = CACHE_SHARDS.min(total_sets).max(1);
+        let sets_per_shard = (total_sets / n_shards).max(1);
+        let mut shards = Vec::with_capacity(n_shards);
+        let mut allocated = 0u64;
+        for _ in 0..n_shards {
+            let sh = CacheShard::new(sets_per_shard, row_bytes);
+            allocated += sh.allocated_bytes();
+            shards.push(Mutex::new(sh));
+        }
+        Self {
+            row_bytes,
+            shards,
+            allocated,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.shards.is_empty()
+    }
+
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated
+    }
+
+    #[inline]
+    fn route(&self, row_idx: u32) -> (usize, usize) {
+        let mut h = (row_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        let shard_idx = (h as usize) % self.shards.len();
+        let set_mix = (h >> 16) as usize;
+        (shard_idx, set_mix)
+    }
+
+    pub fn get_into(&self, row_idx: u32, dst: &mut [u8]) -> bool {
+        if self.shards.is_empty() || dst.len() != self.row_bytes {
+            return false;
+        }
+        let (shard_idx, set_mix) = self.route(row_idx);
+        let mut guard = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let set_idx = set_mix % guard.n_sets;
+        guard.get_into(row_idx, set_idx, dst)
+    }
+
+    pub fn insert(&self, row_idx: u32, src: &[u8]) {
+        if self.shards.is_empty() || src.len() != self.row_bytes {
+            return;
+        }
+        let (shard_idx, set_mix) = self.route(row_idx);
+        let mut guard = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let set_idx = set_mix % guard.n_sets;
+        guard.insert(row_idx, set_idx, src);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn direct_reader_exact_unaligned_and_eof_bounds() {
+        let path =
+            std::env::temp_dir().join(format!("dubu_core_ssd_test_{}.bin", std::process::id()));
+        let payload: Vec<u8> = (0..(32 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&payload).unwrap();
+            f.flush().unwrap();
+        }
+
+        let reader = DirectFileReader::open(&path, true).unwrap();
+        assert_eq!(reader.file_len(), payload.len() as u64);
+
+        for &(off, len) in &[
+            (0usize, 13usize),
+            (4095, 17),
+            (4096, 4096),
+            (8193, 9001),
+            (payload.len() - 37, 37),
+        ] {
+            let mut got = vec![0u8; len];
+            reader.read_exact_at(off as u64, &mut got).unwrap();
+            assert_eq!(&got[..], &payload[off..off + len]);
+        }
+
+        let mut oob = [0u8; 8];
+        assert!(
+            reader
+                .read_exact_at(payload.len() as u64 - 4, &mut oob)
+                .is_err()
+        );
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn coalesced_reads_merge_gaps_and_respect_max_span() {
+        let reqs = vec![
+            (0, 10_000u64, 512usize),
+            (1, 1024, 512),
+            (2, 2000, 512),
+            (3, 12_000, 1024),
+            (4, 100_000, 4096),
+        ];
+        let groups = plan_coalesced_reads(&reqs, 4096, 8192);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].file_offset, 1024);
+        assert_eq!(groups[0].span_len, 2512 - 1024);
+        assert_eq!(groups[0].slices.len(), 2);
+        assert_eq!(groups[1].file_offset, 10_000);
+        assert_eq!(groups[1].span_len, 13_024 - 10_000);
+        assert_eq!(groups[2].file_offset, 100_000);
+    }
+
+    #[test]
+    fn row_hot_cache_is_scan_resistant_and_bounded() {
+        let row_bytes = 64;
+        // Budget for 32 slots (8 sets x 4 ways across 1 shard or fewer sets across shards).
+        let cache = RowHotCache::new(32 * row_bytes as u64, row_bytes, 10_000);
+        assert!(cache.is_enabled());
+        assert!(cache.allocated_bytes() <= (32 * (row_bytes + 16)) as u64);
+
+        let hot_row = vec![0xAAu8; row_bytes];
+        cache.insert(7, &hot_row);
+        let mut probe = vec![0u8; row_bytes];
+        // Pump score of row 7 up to 3.
+        assert!(cache.get_into(7, &mut probe));
+        assert!(cache.get_into(7, &mut probe));
+        assert!(cache.get_into(7, &mut probe));
+        assert_eq!(probe, hot_row);
+
+        // Stream unique cold rows through the cache; hot row 7 must survive initial scan pressure
+        // when at least one way has lower score.
+        let mut cold_row = vec![0u8; row_bytes];
+        for r in 100u32..112 {
+            cold_row.fill((r & 0xFF) as u8);
+            cache.insert(r, &cold_row);
+        }
+        assert!(cache.get_into(7, &mut probe));
+        assert_eq!(probe, hot_row);
+    }
+
+    #[test]
+    fn ssd_io_pool_runs_parallel_jobs_and_prefetch_handles() {
+        let pool = SsdIoPool::new(2);
+        let pf = pool.spawn_job(|| 21usize * 2);
+        assert_eq!(pf.wait(), 42);
+
+        let jobs: Vec<Box<dyn FnOnce() -> usize + Send>> =
+            (0..8usize).map(|i| Box::new(move || i * i) as _).collect();
+        let res = pool.execute_parallel(jobs);
+        assert_eq!(res, vec![0, 1, 4, 9, 16, 25, 36, 49]);
+    }
+}

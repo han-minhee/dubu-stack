@@ -124,8 +124,22 @@ impl<'a> Cursor<'a> {
 }
 
 struct MappedShard {
+    path: PathBuf,
+    file_len: u64,
     mmap: Arc<Mmap>,
     data_offset: usize,
+}
+
+/// File-backed byte region descriptor for positional/direct SSD reads of a GGUF tensor.
+#[derive(Debug, Clone)]
+pub struct FileTensorRegion {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub byte_len: u64,
+    pub file_len: u64,
+    pub ggml_type: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
 }
 
 /// Owned zero-copy view into a memory-mapped GGUF tensor payload (used for host-resident lazy PLE tables).
@@ -142,6 +156,24 @@ pub struct MappedTensorView {
 impl MappedTensorView {
     pub fn bytes(&self) -> &[u8] {
         &self.mmap[self.start..self.start + self.byte_len]
+    }
+
+    pub fn advise_random(&self) {
+        #[cfg(unix)]
+        {
+            const PAGE: usize = 4096;
+            let aligned_start = self.start & !(PAGE - 1);
+            let end = self
+                .start
+                .saturating_add(self.byte_len)
+                .min(self.mmap.len());
+            let aligned_len = end.saturating_sub(aligned_start);
+            if aligned_len > 0 {
+                let _ = self
+                    .mmap
+                    .advise_range(memmap2::Advice::Random, aligned_start, aligned_len);
+            }
+        }
     }
 }
 
@@ -166,6 +198,7 @@ impl GgufFile {
 
         for (shard_idx, shard_path) in shard_paths.iter().enumerate() {
             let file = File::open(shard_path)?;
+            let file_len = file.metadata()?.len();
             // Safety: model files are read-only while mapped for inference.
             let mmap = Arc::new(unsafe { Mmap::map(&file)? });
             #[cfg(unix)]
@@ -179,7 +212,12 @@ impl GgufFile {
             for t in shard_tensors {
                 tensors.insert(t.name.clone(), t);
             }
-            shards.push(MappedShard { mmap, data_offset });
+            shards.push(MappedShard {
+                path: shard_path.clone(),
+                file_len,
+                mmap,
+                data_offset,
+            });
         }
 
         Ok(Self {
@@ -238,6 +276,33 @@ impl GgufFile {
             mmap: Arc::clone(&shard.mmap),
             start,
             byte_len: info.byte_len,
+            ggml_type: info.ggml_type,
+            rows,
+            cols,
+        })
+    }
+
+    /// Return file path and exact byte offset/length for positional/direct SSD reads of a 2D tensor.
+    pub fn file_tensor_region(&self, name: &str) -> Result<FileTensorRegion> {
+        let info = self.tensor_info(name)?;
+        let (rows, cols) = info.matrix_shape()?;
+        let shard = self
+            .shards
+            .get(info.shard_index)
+            .ok_or_else(|| GgufError::InvalidFormat("bad shard index".into()))?;
+        let start = shard.data_offset + info.offset;
+        let end = start + info.byte_len;
+        if end > shard.mmap.len() {
+            return Err(GgufError::InvalidFormat(format!(
+                "tensor {name} [{start}..{end}] exceeds shard length {}",
+                shard.mmap.len()
+            )));
+        }
+        Ok(FileTensorRegion {
+            path: shard.path.clone(),
+            offset: start as u64,
+            byte_len: info.byte_len as u64,
+            file_len: shard.file_len,
             ggml_type: info.ggml_type,
             rows,
             cols,

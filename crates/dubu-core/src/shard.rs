@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use memmap2::Mmap;
@@ -174,6 +174,15 @@ impl DubuShardWriter {
     }
 }
 
+/// File-backed byte region for one plane of a `.dubu-shard` v2 tensor.
+#[derive(Debug, Clone)]
+pub struct DubuShardPlaneRegion {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub byte_len: u64,
+    pub file_len: u64,
+}
+
 /// Zero-copy mmap slice view into one plane of a `.dubu-shard` v2 tensor.
 pub struct DubuShardPlaneView {
     mmap: Arc<Mmap>,
@@ -185,10 +194,27 @@ impl DubuShardPlaneView {
     pub fn bytes(&self) -> &[u8] {
         &self.mmap[self.start..self.start + self.len]
     }
+
+    pub fn advise_random(&self) {
+        #[cfg(unix)]
+        {
+            const PAGE: usize = 4096;
+            let aligned_start = self.start & !(PAGE - 1);
+            let end = self.start.saturating_add(self.len).min(self.mmap.len());
+            let aligned_len = end.saturating_sub(aligned_start);
+            if aligned_len > 0 {
+                let _ = self
+                    .mmap
+                    .advise_range(memmap2::Advice::Random, aligned_start, aligned_len);
+            }
+        }
+    }
 }
 
 /// Zero-copy memory-mapped `.dubu-shard` v2 reader.
 pub struct DubuShardFile {
+    path: PathBuf,
+    file_len: u64,
     mmap: Arc<Mmap>,
     pub header: DubuShardHeader,
     index: HashMap<String, usize>,
@@ -204,7 +230,9 @@ impl DubuShardFile {
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let file = File::open(path).map_err(cache_err)?;
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf).map_err(cache_err)?;
+        let file_len = file.metadata().map_err(cache_err)?.len();
         let mmap = Arc::new(unsafe { Mmap::map(&file).map_err(cache_err)? });
         #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::Sequential);
@@ -237,6 +265,8 @@ impl DubuShardFile {
             index.insert(t.name.clone(), i);
         }
         Ok(Self {
+            path: path_buf,
+            file_len,
             mmap,
             header,
             index,
@@ -340,6 +370,20 @@ impl DubuShardFile {
             mmap: Arc::clone(&self.mmap),
             start,
             len,
+        })
+    }
+
+    pub fn plane_region(
+        &self,
+        entry: &DubuShardTensorEntry,
+        plane_name: &str,
+    ) -> Result<DubuShardPlaneRegion> {
+        let (start, len) = self.plane_range(entry, plane_name)?;
+        Ok(DubuShardPlaneRegion {
+            path: self.path.clone(),
+            offset: start as u64,
+            byte_len: len as u64,
+            file_len: self.file_len,
         })
     }
 

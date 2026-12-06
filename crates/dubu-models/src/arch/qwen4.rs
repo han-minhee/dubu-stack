@@ -769,8 +769,11 @@ pub fn load_qwen4_weights(
         });
     }
 
-    let per_layer_tok_embd =
-        HostEmbeddingTable::load_opt_any(gguf, &["per_layer_token_embd.weight"])?;
+    let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_opts(
+        gguf,
+        &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
+        &opts.ssd_offload,
+    )?;
     let per_layer_tok_embd_scale = if gguf.tensors.contains_key("per_layer_token_embd.scale") {
         read_f32_vector(gguf, "per_layer_token_embd.scale")?
             .into_iter()
@@ -1231,6 +1234,7 @@ pub fn load_qwen4_weights_shard(
     dev: &UmaDevice,
     shard: &DubuShardFile,
     cfg: &ModelConfig,
+    opts: &LoadOptions,
     bytes: &mut u64,
 ) -> Result<Qwen4Weights> {
     dev.with_persistent_allocations(|| -> Result<Qwen4Weights> {
@@ -1388,8 +1392,11 @@ pub fn load_qwen4_weights_shard(
             });
         }
 
-        let per_layer_tok_embd =
-            HostEmbeddingTable::load_shard_opt_any(shard, &["per_layer_token_embd.weight"])?;
+        let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_opts(
+            shard,
+            &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
+            &opts.ssd_offload,
+        )?;
         let per_layer_tok_embd_scale = if shard.has_tensor("per_layer_token_embd.scale") {
             read_shard_f32_vec(shard, "per_layer_token_embd.scale")?
                 .into_iter()
@@ -2861,6 +2868,33 @@ fn gpu_forward_qwen4_core(
         &seq.token_history[..]
     };
 
+    // Start async SSD/host PLE lookup before GPU token_embd + hc_expand_init so I/O overlaps.
+    let mut ple_prefetch = if let Some(ple_tbl) = &weights.per_layer_tok_embd {
+        let any_ple_layer = weights.layers.iter().enumerate().any(|(il, l)| {
+            l.ple.is_some() && scoped.as_ref().is_none_or(|s| s.should_run_layer(il))
+        });
+        if any_ple_layer {
+            let pad_tok = q4.ple_pad_token();
+            let idx = compute_ngram_hash_indices(
+                hist_slice,
+                tokens,
+                None,
+                q4.ple_ngram_size,
+                q4.ple_n_heads,
+                q4.ple_heads_per_ngram,
+                &q4.ple_multipliers,
+                &q4.ple_vocab_sizes,
+                &q4.ple_offsets,
+                pad_tok,
+            );
+            Some(ple_tbl.prefetch_rows_async(idx, weights.per_layer_tok_embd_scale))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if run_embed {
         let t_emb = profile.as_ref().map(|_| Instant::now());
         let g_tok = dev.create_u32(tokens);
@@ -2875,33 +2909,12 @@ fn gpu_forward_qwen4_core(
         }
     }
 
-    let ple_emb_gpu = if let Some(ple_tbl) = &weights.per_layer_tok_embd {
-        let pad_tok = q4.ple_pad_token();
-        let idx = compute_ngram_hash_indices(
-            hist_slice,
-            tokens,
-            None,
-            q4.ple_ngram_size,
-            q4.ple_n_heads,
-            q4.ple_heads_per_ngram,
-            &q4.ple_multipliers,
-            &q4.ple_vocab_sizes,
-            &q4.ple_offsets,
-            pad_tok,
-        );
-        let mut gathered = ple_tbl.lookup_rows(&idx)?;
-        if (weights.per_layer_tok_embd_scale - 1.0).abs() > 1e-7 {
-            for v in &mut gathered {
-                *v *= weights.per_layer_tok_embd_scale;
-            }
-        }
-        Some(dev.create_f32(&gathered))
-    } else {
-        None
-    };
+    let mut ple_emb_gpu: Option<GpuBuffer> = None;
 
     let layer_has_ple = |idx: usize| -> bool {
-        idx < weights.layers.len() && weights.layers[idx].ple.is_some() && ple_emb_gpu.is_some()
+        idx < weights.layers.len()
+            && weights.layers[idx].ple.is_some()
+            && weights.per_layer_tok_embd.is_some()
     };
 
     let mut xn_ready = false;
@@ -2912,6 +2925,13 @@ fn gpu_forward_qwen4_core(
         {
             xn_ready = false;
             continue;
+        }
+        if layer.ple.is_some()
+            && ple_emb_gpu.is_none()
+            && let Some(pf) = ple_prefetch.take()
+        {
+            let gathered = pf.wait()?;
+            ple_emb_gpu = Some(dev.create_f32(&gathered));
         }
         let layer_prof_before = profile.as_deref().cloned();
         let layer_launches_before = dev.launch_count();
@@ -4358,6 +4378,10 @@ impl CpuQwen4Model {
             let info = gguf.tensor_info("per_layer_token_embd.weight")?;
             let (_, cols) = info.matrix_shape()?;
             Some((cpu_load_matrix(gguf, "per_layer_token_embd.weight")?, cols))
+        } else if gguf.tensors.contains_key("per_layer_tok_embd.weight") {
+            let info = gguf.tensor_info("per_layer_tok_embd.weight")?;
+            let (_, cols) = info.matrix_shape()?;
+            Some((cpu_load_matrix(gguf, "per_layer_tok_embd.weight")?, cols))
         } else {
             None
         };

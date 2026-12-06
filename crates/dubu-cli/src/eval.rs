@@ -542,6 +542,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str) -> Result<()> {
                 load_options: LoadOptions {
                     repack_soa: !args.no_repack,
                     use_cache: true,
+                    ..LoadOptions::default()
                 },
                 max_context_len: args.ctx,
                 kv_dtype,
@@ -620,6 +621,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str) -> Result<()> {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
                 use_cache: true,
+                ..LoadOptions::default()
             },
             max_context_len: args.ctx,
             kv_dtype,
@@ -709,6 +711,7 @@ fn cmd_snapshot_acts(dev: UmaDevice, args: SnapshotActsArgs) -> Result<()> {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
                 use_cache: true,
+                ..LoadOptions::default()
             },
             max_context_len: args.ctx,
             kv_dtype,
@@ -776,6 +779,7 @@ fn cmd_snapshot_logits(dev: UmaDevice, args: SnapshotLogitsArgs) -> Result<()> {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
                 use_cache: true,
+                ..LoadOptions::default()
             },
             max_context_len: args.ctx,
             kv_dtype,

@@ -99,6 +99,14 @@ fn zero_f32_kernel(dst: &mut [f32], len: u32) {
     }
 }
 
+#[cube(launch_unchecked)]
+fn copy_u32_range_kernel(src: &[u32], dst: &mut [u32], src_off: u32, dst_off: u32, len: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (len as usize) {
+        dst[(dst_off as usize) + idx] = src[(src_off as usize) + idx];
+    }
+}
+
 pub fn argmax_f32(dev: &UmaDevice, logits: &GpuBuffer, out_idx: &GpuBuffer, len: usize) {
     let cube_dim = dev.cube_dim_1d(256);
     unsafe {
@@ -162,6 +170,34 @@ pub fn zero_f32(dev: &UmaDevice, dst: &GpuBuffer, len: usize) {
             CubeCount::Static(cubes, 1, 1),
             CubeDim::new_1d(cube_dim),
             dst.as_arg(),
+            len as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn copy_u32_range(
+    dev: &UmaDevice,
+    src: &GpuBuffer,
+    dst: &GpuBuffer,
+    src_off: usize,
+    dst_off: usize,
+    len: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let cube_dim = 256u32;
+    let cubes = (len as u32).div_ceil(cube_dim);
+    unsafe {
+        copy_u32_range_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            src.as_arg(),
+            dst.as_arg(),
+            src_off as u32,
+            dst_off as u32,
             len as u32,
         );
     }

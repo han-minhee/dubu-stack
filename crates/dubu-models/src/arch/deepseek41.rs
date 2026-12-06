@@ -1,13 +1,15 @@
+use dubu_core::{SsdOffloadMode, SsdOffloadStats};
 use dubu_gguf::GgufFile;
 use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, norm, rope};
 use dubu_kv::{PagedKvCache, SequenceKv};
 
 use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, compute_ngram_hash_indices, copy_slice, cpu_forward_ffn,
-    cpu_load_3d_slices, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, extract_strided_cols,
-    load_3d_matrix_slices, load_frontier_ffn_weights, load_matrix, load_opt_matrix, load_opt_vec,
-    load_vec, mean_cols, scatter_strided_cols, signed_sqrt_dot_gate,
+    CpuFrontierFfn, FrontierFfnWeights, HostEmbeddingTable, RowPrefetchHandle,
+    compute_ngram_hash_indices, copy_slice, cpu_forward_ffn, cpu_load_3d_slices,
+    cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
+    cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, extract_strided_cols, load_3d_matrix_slices,
+    load_frontier_ffn_weights, load_matrix, load_opt_matrix, load_opt_vec, load_vec, mean_cols,
+    scatter_strided_cols, signed_sqrt_dot_gate,
 };
 use crate::config::{ModelConfig, Result};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
@@ -48,15 +50,44 @@ pub struct DeepSeekLayerWeights {
     pub ffn: FrontierFfnWeights,
 }
 
+pub enum EngramTable {
+    Gpu(Box<WeightMatrix>),
+    Offloaded(HostEmbeddingTable),
+}
+
+impl EngramTable {
+    pub fn resident_ram_bytes(&self) -> u64 {
+        match self {
+            Self::Gpu(_) => 0,
+            Self::Offloaded(t) => t.resident_ram_bytes(),
+        }
+    }
+
+    pub fn ssd_offload_bytes(&self) -> u64 {
+        match self {
+            Self::Gpu(_) => 0,
+            Self::Offloaded(t) => t.ssd_offload_bytes(),
+        }
+    }
+
+    pub fn stats(&self) -> Option<SsdOffloadStats> {
+        match self {
+            Self::Gpu(_) => None,
+            Self::Offloaded(t) => t.stats(),
+        }
+    }
+}
+
 pub struct DeepSeekV41Weights {
-    pub per_layer_tok_embd: Option<WeightMatrix>,
+    pub per_layer_tok_embd: Option<EngramTable>,
+    pub per_layer_tok_embd_scale: f32,
     pub layers: Vec<DeepSeekLayerWeights>,
 }
 
 impl DeepSeekV41Weights {
     pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
         let mut total = 0u64;
-        if let Some(m) = &self.per_layer_tok_embd {
+        if let Some(EngramTable::Gpu(m)) = &self.per_layer_tok_embd {
             total += m.gpu_bytes();
         }
         for l in &self.layers {
@@ -115,7 +146,33 @@ pub fn load_deepseek41_weights(
     bytes: &mut u64,
 ) -> Result<DeepSeekV41Weights> {
     let ds = &cfg.frontier.deepseek41;
-    let per_layer_tok_embd = load_opt_matrix(dev, gguf, "per_layer_tok_embd.weight", opts, bytes)?;
+    let engram_names = ["per_layer_token_embd.weight", "per_layer_tok_embd.weight"];
+    let per_layer_tok_embd = if opts.ssd_offload.mode == SsdOffloadMode::Resident {
+        let mut found = None;
+        for name in engram_names {
+            if let Some(m) = load_opt_matrix(dev, gguf, name, opts, bytes)? {
+                found = Some(EngramTable::Gpu(Box::new(m)));
+                break;
+            }
+        }
+        found
+    } else {
+        HostEmbeddingTable::load_opt_any_with_opts(gguf, &engram_names, &opts.ssd_offload)?
+            .map(EngramTable::Offloaded)
+    };
+    let per_layer_tok_embd_scale = if gguf.tensors.contains_key("per_layer_token_embd.scale") {
+        read_f32_vector(gguf, "per_layer_token_embd.scale")?
+            .into_iter()
+            .next()
+            .unwrap_or(1.0)
+    } else if gguf.tensors.contains_key("per_layer_tok_embd.scale") {
+        read_f32_vector(gguf, "per_layer_tok_embd.scale")?
+            .into_iter()
+            .next()
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
     let mut layers = Vec::with_capacity(cfg.n_layers);
 
     for l in 0..cfg.n_layers {
@@ -212,6 +269,7 @@ pub fn load_deepseek41_weights(
 
     Ok(DeepSeekV41Weights {
         per_layer_tok_embd,
+        per_layer_tok_embd_scale,
         layers,
     })
 }
@@ -279,13 +337,11 @@ pub fn gpu_forward_deepseek41(
     seq.clear_step_caches();
 
     let prev_hist = seq.token_history.clone();
-    let tok_buf = dev.create_u32(tokens);
-    let base_emb = dev.empty_f32(batch * h);
-    token_embd.embed_gather(dev, &tok_buf, &base_emb, batch);
-    hyperconn::hc_expand_init(dev, &base_emb, &scratch.residual, batch, hc, h);
 
-    // Precompute Engram n-gram table gather once
-    let engram_emb_opt = if !ds.engram_layers.is_empty()
+    // Start async SSD lookahead prefetch for Engram rows BEFORE token_embd GPU work so I/O overlaps!
+    let mut engram_prefetch: Option<RowPrefetchHandle> = None;
+    let mut engram_emb_gpu: Option<GpuBuffer> = None;
+    if !ds.engram_layers.is_empty()
         && let Some(eg_table) = &weights.per_layer_tok_embd
     {
         let idx = compute_ngram_hash_indices(
@@ -304,14 +360,33 @@ pub fn gpu_forward_deepseek41(
             &ds.engram_offsets,
             ds.engram_eos_token,
         );
-        let row_dim = eg_table.cols();
-        let g_idx = dev.create_u32(&idx);
-        let gathered = dev.empty_f32(batch * ds.engram_n_heads * row_dim);
-        eg_table.embed_gather(dev, &g_idx, &gathered, batch * ds.engram_n_heads);
-        Some(gathered)
-    } else {
-        None
-    };
+        match eg_table {
+            EngramTable::Offloaded(tbl) => {
+                engram_prefetch =
+                    Some(tbl.prefetch_rows_async(idx, weights.per_layer_tok_embd_scale));
+            }
+            EngramTable::Gpu(mat) => {
+                let row_dim = mat.cols();
+                let g_idx = dev.create_u32(&idx);
+                let gathered = dev.empty_f32(batch * ds.engram_n_heads * row_dim);
+                mat.embed_gather(dev, &g_idx, &gathered, batch * ds.engram_n_heads);
+                if (weights.per_layer_tok_embd_scale - 1.0).abs() > 1e-7 {
+                    activation::scale_inplace(
+                        dev,
+                        &gathered,
+                        batch * ds.engram_n_heads * row_dim,
+                        weights.per_layer_tok_embd_scale,
+                    );
+                }
+                engram_emb_gpu = Some(gathered);
+            }
+        }
+    }
+
+    let tok_buf = dev.create_u32(tokens);
+    let base_emb = dev.empty_f32(batch * h);
+    token_embd.embed_gather(dev, &tok_buf, &base_emb, batch);
+    hyperconn::hc_expand_init(dev, &base_emb, &scratch.residual, batch, hc, h);
 
     let mut pre_prev: Option<GpuBuffer> = None;
     let cur = dev.empty_f32(batch * h);
@@ -321,8 +396,17 @@ pub fn gpu_forward_deepseek41(
     let local_win = cfg.frontier.sliding_window;
 
     for (l_idx, layer) in weights.layers.iter().enumerate() {
-        // Optional Engram conditional memory — 100% GPU resident
-        if let (Some(eg_w), Some(eg_rows)) = (&layer.engram, &engram_emb_opt) {
+        // Materialize prefetched Engram rows lazily at the first Engram layer.
+        if layer.engram.is_some()
+            && engram_emb_gpu.is_none()
+            && let Some(pf) = engram_prefetch.take()
+        {
+            let gathered = pf.wait()?;
+            engram_emb_gpu = Some(dev.create_f32(&gathered));
+        }
+
+        // Optional Engram conditional memory
+        if let (Some(eg_w), Some(eg_rows)) = (&layer.engram, &engram_emb_gpu) {
             let eg_kv = dev.empty_f32(batch * (hc + 1) * h);
             eg_w.engram_kv
                 .linear(dev, eg_rows, &eg_kv, &scratch.partial_scratch, batch);
@@ -852,7 +936,12 @@ impl CpuDeepSeekV41Model {
         } else {
             cpu_load_matrix(gguf, "output.weight")?
         };
-        let per_layer_tok_embd = if gguf.tensors.contains_key("per_layer_tok_embd.weight") {
+        let per_layer_tok_embd = if gguf.tensors.contains_key("per_layer_token_embd.weight") {
+            let (_, c) = gguf
+                .tensor_info("per_layer_token_embd.weight")?
+                .matrix_shape()?;
+            Some((cpu_load_matrix(gguf, "per_layer_token_embd.weight")?, c))
+        } else if gguf.tensors.contains_key("per_layer_tok_embd.weight") {
             let (_, c) = gguf
                 .tensor_info("per_layer_tok_embd.weight")?
                 .matrix_shape()?;
