@@ -904,15 +904,30 @@ impl WeightMatrix {
                     ..
                 } => {
                     if batch == 1 {
-                        uma_quant_kernels::gemv_uq4_bf_rowquad(
-                            dev,
-                            qs,
-                            scales_mins,
-                            x,
-                            out,
-                            *rows,
-                            *cols,
-                        );
+                        if rows.is_multiple_of(4)
+                            && cols.is_multiple_of(64)
+                            && qs.len.is_multiple_of(4)
+                        {
+                            uma_quant_kernels::gemv_uq4_bf_vec4(
+                                dev,
+                                qs,
+                                scales_mins,
+                                x,
+                                out,
+                                *rows,
+                                *cols,
+                            );
+                        } else {
+                            uma_quant_kernels::gemv_uq4_bf_rowquad(
+                                dev,
+                                qs,
+                                scales_mins,
+                                x,
+                                out,
+                                *rows,
+                                *cols,
+                            );
+                        }
                     } else {
                         uma_quant_kernels::gemm_uq4_bf(
                             dev,

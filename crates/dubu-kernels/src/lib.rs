@@ -1222,6 +1222,107 @@ mod tests {
             }
         }
 
+        // 2b. Sparse FlashAttention (head_dim=256 plane64 wave path, Q8_0 KV)
+        {
+            let hd256 = 256usize;
+            let n_h2 = 4usize;
+            let n_kv2 = 2usize;
+            let seq2 = 6usize;
+            let q2: Vec<f32> = (0..n_h2 * hd256)
+                .map(|i| ((i as f32) * 0.037).sin() * 0.5)
+                .collect();
+            let k2: Vec<f32> = (0..seq2 * n_kv2 * hd256)
+                .map(|i| ((i as f32) * 0.053).cos() * 0.6)
+                .collect();
+            let v2: Vec<f32> = (0..seq2 * n_kv2 * hd256)
+                .map(|i| ((i as f32) * 0.071).sin() * 0.4)
+                .collect();
+            let pack_q8 = |src: &[f32]| -> Vec<u32> {
+                let mut words = Vec::with_capacity((src.len() / 32) * 9);
+                for blk in src.as_chunks::<32>().0 {
+                    let amax = blk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                    let d = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                    let f16d = half::f16::from_f32(d);
+                    let d_rt = f16d.to_f32();
+                    words.push(f16d.to_bits() as u32);
+                    for g in 0..8 {
+                        let mut w = 0u32;
+                        for b in 0..4 {
+                            let qv = (blk[g * 4 + b] / d_rt).round().clamp(-127.0, 127.0) as i8;
+                            w |= ((qv as u8) as u32) << (b * 8);
+                        }
+                        words.push(w);
+                    }
+                }
+                words
+            };
+            let k2_q8 = pack_q8(&k2);
+            let v2_q8 = pack_q8(&v2);
+            let rs2 = (hd256 / 32) * 9;
+            let gq2 = dev.create_f32(&q2);
+            let gkc2 = dev.create_u32(&k2_q8);
+            let gvc2 = dev.create_u32(&v2_q8);
+            let gbt2 = dev.create_u32(&[0u32]);
+            let gsel2 = dev.create_u32(&[0, 1, 3, 5]);
+            let gcnt2 = dev.create_u32(&[4]);
+            let gsout2 = dev.empty_f32(n_h2 * hd256);
+            attention::sparse_flash_attention(
+                &dev,
+                &gq2,
+                &gbt2,
+                &gkc2,
+                &gvc2,
+                &gsel2,
+                &gcnt2,
+                &gsout2,
+                1,
+                n_h2,
+                n_kv2,
+                1,
+                hd256,
+                16,
+                rs2,
+                4,
+                true,
+                attention::AttnConfig::standard(hd256),
+            );
+            let got2 = dev.read_f32(&gsout2).unwrap();
+            let s2 = 1.0 / (hd256 as f32).sqrt();
+            let gqa2 = n_h2 / n_kv2;
+            for h in 0..n_h2 {
+                let kvh = h / gqa2;
+                let qh = &q2[h * hd256..(h + 1) * hd256];
+                let sel = [0usize, 1, 3, 5];
+                let sc: Vec<f32> = sel
+                    .iter()
+                    .map(|&t| {
+                        let kh = &k2[(t * n_kv2 + kvh) * hd256..];
+                        qh.iter()
+                            .zip(kh.iter())
+                            .take(hd256)
+                            .map(|(a, c)| a * c)
+                            .sum::<f32>()
+                            * s2
+                    })
+                    .collect();
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = sc.iter().map(|v| (v - mx).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for d in 0..hd256 {
+                    let expected: f32 = sel
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &t)| (exps[i] / sum) * v2[(t * n_kv2 + kvh) * hd256 + d])
+                        .sum();
+                    assert!(
+                        (got2[h * hd256 + d] - expected).abs() < 2e-2,
+                        "sparse hd256 mismatch at h={h} d={d}: got={} expected={expected}",
+                        got2[h * hd256 + d]
+                    );
+                }
+            }
+        }
+
         // 3. RelPos FlashAttention (NoPE + relative-position bias + zero sink)
         let n_rel = 4usize;
         let rel_extent = 5usize; // rel_bias rows = 4 (distances 0..4)
