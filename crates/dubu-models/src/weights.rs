@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use dubu_core::{
     DType, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
-    f32_to_f16_bits, q8_0_repack_byte_sizes, repack_q4_0, repack_q4_k, repack_q8_0_multi_into,
+    SsdOffloadConfig, SsdOffloadStats, f32_to_f16_bits, q8_0_repack_byte_sizes, repack_q4_0,
+    repack_q4_k, repack_q8_0_multi_into,
 };
 use dubu_gguf::{GgmlType, GgufFile};
 use dubu_kernels::{GpuBuffer, UmaDevice};
@@ -18,6 +19,8 @@ pub struct LoadOptions {
     pub repack_soa: bool,
     /// Save/load `.dubu-cache` file next to the GGUF so subsequent loads are zero-repack mmap.
     pub use_cache: bool,
+    /// Tiered SSD offloading and bounded DRAM hot-cache configuration for Engram / PLE tables.
+    pub ssd_offload: SsdOffloadConfig,
 }
 
 impl Default for LoadOptions {
@@ -25,6 +28,7 @@ impl Default for LoadOptions {
         Self {
             repack_soa: true,
             use_cache: true,
+            ssd_offload: SsdOffloadConfig::default(),
         }
     }
 }
@@ -82,16 +86,52 @@ pub struct TransformerWeights {
 }
 
 impl TransformerWeights {
-    /// Bytes held in host-resident mmap/RAM tables on UMA devices (e.g. Gemma 4 / Qwen 4 PLE).
+    /// Bytes held in host-resident mmap/RAM tables (or bounded DRAM hot cache when SSD-offloaded).
     pub fn host_resident_bytes(&self) -> u64 {
         match &self.variant {
-            ModelWeightsVariant::Gemma4(g) => {
-                g.per_layer_tok_embd.as_ref().map_or(0, |t| t.byte_len())
-            }
-            ModelWeightsVariant::Qwen4(q) => {
-                q.per_layer_tok_embd.as_ref().map_or(0, |t| t.byte_len())
-            }
+            ModelWeightsVariant::Gemma4(g) => g
+                .per_layer_tok_embd
+                .as_ref()
+                .map_or(0, |t| t.resident_ram_bytes()),
+            ModelWeightsVariant::Qwen4(q) => q
+                .per_layer_tok_embd
+                .as_ref()
+                .map_or(0, |t| t.resident_ram_bytes()),
+            ModelWeightsVariant::DeepSeekV41(d) => d
+                .per_layer_tok_embd
+                .as_ref()
+                .map_or(0, |t| t.resident_ram_bytes()),
             _ => 0,
+        }
+    }
+
+    /// Bytes kept offloaded on SSD (excluded from physical RAM admission).
+    pub fn ssd_offload_bytes(&self) -> u64 {
+        match &self.variant {
+            ModelWeightsVariant::Gemma4(g) => g
+                .per_layer_tok_embd
+                .as_ref()
+                .map_or(0, |t| t.ssd_offload_bytes()),
+            ModelWeightsVariant::Qwen4(q) => q
+                .per_layer_tok_embd
+                .as_ref()
+                .map_or(0, |t| t.ssd_offload_bytes()),
+            ModelWeightsVariant::DeepSeekV41(d) => d
+                .per_layer_tok_embd
+                .as_ref()
+                .map_or(0, |t| t.ssd_offload_bytes()),
+            _ => 0,
+        }
+    }
+
+    pub fn ssd_offload_stats(&self) -> Option<SsdOffloadStats> {
+        match &self.variant {
+            ModelWeightsVariant::Gemma4(g) => g.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
+            ModelWeightsVariant::Qwen4(q) => q.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
+            ModelWeightsVariant::DeepSeekV41(d) => {
+                d.per_layer_tok_embd.as_ref().and_then(|t| t.stats())
+            }
+            _ => None,
         }
     }
 }
@@ -432,7 +472,7 @@ impl TransformerWeights {
         dev: &UmaDevice,
         shard: &DubuShardFile,
         cfg: &ModelConfig,
-        _opts: &LoadOptions,
+        opts: &LoadOptions,
         dist: Option<&crate::dist::DistContext>,
     ) -> Result<Self> {
         let _alloc_guard = linux_alloc::LinuxLoadAllocGuard::enter();
@@ -502,6 +542,7 @@ impl TransformerWeights {
                     dev,
                     shard,
                     cfg,
+                    opts,
                     &mut total_gpu_bytes,
                 )?));
             return Ok(Self {

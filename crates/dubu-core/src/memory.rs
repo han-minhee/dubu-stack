@@ -11,9 +11,12 @@ pub struct UmaMemoryBudget {
     /// Safety reserve kept free for OS / compositor / runtime.
     pub reserve_bytes: u64,
     pub weights_bytes: u64,
-    /// Host-resident UMA weight tables (e.g. Gemma 4 / Qwen 4 per-layer embeddings).
+    /// Host-resident UMA weight tables (e.g. Gemma 4 / Qwen 4 per-layer embeddings or bounded DRAM cache).
     #[serde(default)]
     pub host_weights_bytes: u64,
+    /// Weights kept offloaded on SSD (excluded from physical RAM admission budget).
+    #[serde(default)]
+    pub ssd_offload_bytes: u64,
     pub kv_cache_bytes: u64,
     pub scratch_bytes: u64,
 }
@@ -28,6 +31,7 @@ impl UmaMemoryBudget {
             reserve_bytes,
             weights_bytes: 0,
             host_weights_bytes: 0,
+            ssd_offload_bytes: 0,
             kv_cache_bytes: 0,
             scratch_bytes: 0,
         }
@@ -53,6 +57,7 @@ impl UmaMemoryBudget {
             reserve_bytes,
             weights_bytes: 0,
             host_weights_bytes: 0,
+            ssd_offload_bytes: 0,
             kv_cache_bytes: 0,
             scratch_bytes: 0,
         }
@@ -162,15 +167,27 @@ impl UmaMemoryBudget {
         kv_cache: u64,
         scratch: u64,
     ) -> Result<()> {
+        self.admit_with_offload(gpu_weights, host_weights, 0, kv_cache, scratch)
+    }
+
+    pub fn admit_with_offload(
+        &mut self,
+        gpu_weights: u64,
+        host_weights: u64,
+        ssd_offload: u64,
+        kv_cache: u64,
+        scratch: u64,
+    ) -> Result<()> {
         let needed = gpu_weights + host_weights + kv_cache + scratch;
         if needed > self.allocatable_bytes() {
             return Err(CoreError::OutOfUmaMemory(format!(
-                "requested {:.2} GiB (gpu_weights={:.2} GiB, host_weights={:.2} GiB, kv={:.2} GiB, scratch={:.2} GiB) exceeds UMA allocatable {:.2} GiB (total {:.2} GiB, reserve {:.2} GiB)",
+                "requested {:.2} GiB (gpu_weights={:.2} GiB, host_weights={:.2} GiB, kv={:.2} GiB, scratch={:.2} GiB; ssd_offload={:.2} GiB) exceeds UMA allocatable {:.2} GiB (total {:.2} GiB, reserve {:.2} GiB)",
                 needed as f64 / (1024.0 * 1024.0 * 1024.0),
                 gpu_weights as f64 / (1024.0 * 1024.0 * 1024.0),
                 host_weights as f64 / (1024.0 * 1024.0 * 1024.0),
                 kv_cache as f64 / (1024.0 * 1024.0 * 1024.0),
                 scratch as f64 / (1024.0 * 1024.0 * 1024.0),
+                ssd_offload as f64 / (1024.0 * 1024.0 * 1024.0),
                 self.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 self.total_system_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 self.reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -178,6 +195,7 @@ impl UmaMemoryBudget {
         }
         self.weights_bytes = gpu_weights;
         self.host_weights_bytes = host_weights;
+        self.ssd_offload_bytes = ssd_offload;
         self.kv_cache_bytes = kv_cache;
         self.scratch_bytes = scratch;
         Ok(())
@@ -219,5 +237,22 @@ mod tests {
         } else {
             assert_eq!(budget_128.reserve_bytes, ((128 * GIB) as f64 * 0.10) as u64);
         }
+    }
+
+    #[test]
+    fn uma_budget_excludes_ssd_offload_from_ram_admission() {
+        let mut budget = UmaMemoryBudget::for_system_uma(24 * GIB);
+        // 36 GiB SSD-offloaded Engram table + 256 MiB DRAM hot cache fits easily in 24 GiB UMA.
+        budget
+            .admit_with_offload(
+                14 * GIB,
+                256 * 1024 * 1024,
+                36 * GIB,
+                2 * GIB,
+                512 * 1024 * 1024,
+            )
+            .expect("36 GiB SSD offload must not count against UMA RAM");
+        assert_eq!(budget.ssd_offload_bytes, 36 * GIB);
+        assert!(budget.allocated_bytes() < 17 * GIB);
     }
 }

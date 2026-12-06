@@ -488,6 +488,33 @@ fn synthetic_qwen4_hybrid_deltanet_qsa_hc_ple_moe_mtp_parity() {
     let gpu_dec = gpu.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
     let (cpu_dec, _) = cpu.forward_with_mtp(&[1, 2, 3, 4], None);
     assert_logits_close("qwen4 decode", &gpu_dec, &cpu_dec, 5e-2);
+
+    // SSD-offloaded PLE + async prefetch parity
+    let gpu_ssd = TransformerModel::from_gguf(
+        dev.clone(),
+        &gguf,
+        &LoadOptions {
+            ssd_offload: dubu_core::SsdOffloadConfig {
+                mode: dubu_core::SsdOffloadMode::ForceSsd,
+                dram_cache_bytes: 128,
+                io_threads: 2,
+                ..dubu_core::SsdOffloadConfig::default()
+            },
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(gpu_ssd.weights.ssd_offload_bytes() > 0);
+    let mut seq3 = kv.new_sequence(&dev);
+    gpu_ssd
+        .forward_logits_gpu(&prompt, &mut kv, &mut seq3, 0, &mut scratch)
+        .unwrap();
+    gpu_ssd
+        .forward_logits_gpu(&[4u32], &mut kv, &mut seq3, prompt.len(), &mut scratch)
+        .unwrap();
+    let ssd_dec = gpu_ssd.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+    assert_logits_close("qwen4 ssd decode", &ssd_dec, &cpu_dec, 5e-2);
+    assert!(gpu_ssd.weights.ssd_offload_stats().unwrap().ssd_reads > 0);
 }
 
 #[test]
@@ -1004,10 +1031,37 @@ fn synthetic_gemma4_swa_shared_kv_ple_moe_softcap_parity() {
     let gpu_dec = gpu.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
     let cpu_dec = cpu.forward(&[2, 5, 1, 7]);
     assert_logits_close("gemma4/gemini4 decode", &gpu_dec, &cpu_dec, 5e-2);
+
+    // SSD-offloaded PLE + overlapped model_proj parity
+    let gpu_ssd = TransformerModel::from_gguf(
+        dev.clone(),
+        &gguf,
+        &LoadOptions {
+            ssd_offload: dubu_core::SsdOffloadConfig {
+                mode: dubu_core::SsdOffloadMode::ForceSsd,
+                dram_cache_bytes: 256,
+                io_threads: 2,
+                ..dubu_core::SsdOffloadConfig::default()
+            },
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(gpu_ssd.weights.ssd_offload_bytes() > 0);
+    let mut seq_ssd = kv.new_sequence(&dev);
+    gpu_ssd
+        .forward_logits_gpu(&prompt, &mut kv, &mut seq_ssd, 0, &mut scratch)
+        .unwrap();
+    let ssd_prefill = gpu_ssd.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+    assert_logits_close("gemma4 ssd prefill", &ssd_prefill, &cpu_prefill, 5e-2);
+    assert!(gpu_ssd.weights.ssd_offload_stats().unwrap().ssd_reads > 0);
 }
 
-#[test]
-fn synthetic_deepseek41_mhc_csa2_mla_engram_moe_parity() {
+fn build_synthetic_deepseek41_gguf(
+    engram_layer: usize,
+    engram_tensor_name: &str,
+    tag: &str,
+) -> (TempGguf, GgufFile) {
     let mut rng = Rng::new(4003);
     let h = 16usize;
     let vocab = 24usize;
@@ -1059,7 +1113,7 @@ fn synthetic_deepseek41_mhc_csa2_mla_engram_moe_parity() {
     w.add_u32_array("deepseek41.attention.indexer.kpool", &[2]);
     w.add_i32_array("deepseek41.attention.kv_source_layers", &[-1, 0]);
     w.add_i32_array("deepseek41.attention.indexer.source_layers", &[-1, 0]);
-    w.add_u32_array("deepseek41.ple.layers", &[0]);
+    w.add_u32_array("deepseek41.ple.layers", &[engram_layer as u32]);
     w.add_i32_array(
         "deepseek41.engram.token_map",
         &(0..vocab as i32).collect::<Vec<_>>(),
@@ -1076,7 +1130,7 @@ fn synthetic_deepseek41_mhc_csa2_mla_engram_moe_parity() {
     w.add_mat("token_embd.weight", h, vocab, &mut rng, 0.25);
     w.add_mat("output.weight", h, vocab, &mut rng, 0.25);
     w.add_vec("output_norm.weight", &rng.norm_vec(h));
-    w.add_mat("per_layer_tok_embd.weight", p_dim, p_vocab, &mut rng, 0.2);
+    w.add_mat(engram_tensor_name, p_dim, p_vocab, &mut rng, 0.2);
 
     let mhc_out = (2 + hc) * hc;
     for l in 0..n_layers {
@@ -1129,14 +1183,19 @@ fn synthetic_deepseek41_mhc_csa2_mla_engram_moe_parity() {
             w.add_mat("blk.0.attn_comp_wgate.weight", h, 4, &mut rng, 0.2);
             w.add_mat("blk.0.indexer_attn_k.weight", hd, idim, &mut rng, 0.2);
             w.add_vec("blk.0.indexer_k_norm.weight", &rng.norm_vec(idim));
+        }
+        if l == engram_layer {
             w.add_mat(
-                "blk.0.engram_kv.weight",
+                &format!("blk.{l}.engram_kv.weight"),
                 p_heads * p_dim,
                 (hc + 1) * h,
                 &mut rng,
                 0.15,
             );
-            w.add_vec("blk.0.engram_gate.weight", &rng.norm_vec(hc * h));
+            w.add_vec(
+                &format!("blk.{l}.engram_gate.weight"),
+                &rng.norm_vec(hc * h),
+            );
         }
         w.add_mat(
             &format!("blk.{l}.indexer_attn_q_b.weight"),
@@ -1212,7 +1271,13 @@ fn synthetic_deepseek41_mhc_csa2_mla_engram_moe_parity() {
         );
     }
 
-    let (_guard, gguf) = w.open("deepseek41");
+    w.open(tag)
+}
+
+#[test]
+fn synthetic_deepseek41_mhc_csa2_mla_engram_moe_parity() {
+    let (_guard, gguf) =
+        build_synthetic_deepseek41_gguf(0, "per_layer_tok_embd.weight", "deepseek41");
     let cfg = ModelConfig::from_gguf(&gguf).unwrap();
     assert_eq!(cfg.arch, ModelArch::DeepSeekV41);
 
@@ -1237,6 +1302,72 @@ fn synthetic_deepseek41_mhc_csa2_mla_engram_moe_parity() {
     let gpu_dec = gpu.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
     let cpu_dec = cpu.forward(&[1, 3, 5, 2, 6]);
     assert_logits_close("deepseek41 decode", &gpu_dec, &cpu_dec, 5e-2);
+}
+
+#[test]
+fn synthetic_deepseek41_engram_ssd_offload_and_prefetch_parity() {
+    use dubu_core::{SsdOffloadConfig, SsdOffloadMode};
+
+    let (_guard, gguf) =
+        build_synthetic_deepseek41_gguf(1, "per_layer_token_embd.weight", "deepseek41_ssd");
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    let cpu = CpuDeepSeekV41Model::from_gguf(&gguf, cfg.clone()).unwrap();
+    let dev = gpu_device();
+
+    let resident = TransformerModel::from_gguf(
+        dev.clone(),
+        &gguf,
+        &LoadOptions {
+            ssd_offload: SsdOffloadConfig {
+                mode: SsdOffloadMode::Resident,
+                ..SsdOffloadConfig::default()
+            },
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    let offloaded = TransformerModel::from_gguf(
+        dev.clone(),
+        &gguf,
+        &LoadOptions {
+            ssd_offload: SsdOffloadConfig {
+                mode: SsdOffloadMode::ForceSsd,
+                dram_cache_bytes: 128, // 4 slots x 32 B -> forces evictions across 16 rows
+                io_threads: 2,
+                ..SsdOffloadConfig::default()
+            },
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert!(offloaded.weights.total_gpu_bytes < resident.weights.total_gpu_bytes);
+    assert!(offloaded.weights.ssd_offload_bytes() > 0);
+    assert!(offloaded.weights.host_resident_bytes() < offloaded.weights.ssd_offload_bytes());
+
+    let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, KvDType::F16).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut seq = kv.new_sequence(&dev);
+    let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
+
+    let prompt = [1u32, 3, 5, 2];
+    offloaded
+        .forward_logits_gpu(&prompt, &mut kv, &mut seq, 0, &mut scratch)
+        .unwrap();
+    let gpu_prefill = offloaded.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+    let cpu_prefill = cpu.forward(&prompt);
+    assert_logits_close("deepseek41 ssd prefill", &gpu_prefill, &cpu_prefill, 5e-2);
+
+    offloaded
+        .forward_logits_gpu(&[6u32], &mut kv, &mut seq, prompt.len(), &mut scratch)
+        .unwrap();
+    let gpu_dec = offloaded.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+    let cpu_dec = cpu.forward(&[1, 3, 5, 2, 6]);
+    assert_logits_close("deepseek41 ssd decode", &gpu_dec, &cpu_dec, 5e-2);
+
+    let st = offloaded.weights.ssd_offload_stats().unwrap();
+    assert!(st.ssd_reads > 0);
+    assert!(st.prefetch_calls >= 2);
 }
 
 #[test]

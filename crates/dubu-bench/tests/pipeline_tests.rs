@@ -709,6 +709,7 @@ async fn native_engine_end_to_end_pipeline() {
         load_options: LoadOptions {
             repack_soa: true,
             use_cache: false,
+            ..LoadOptions::default()
         },
         max_context_len: 512,
         kv_dtype: KvDType::F16,
@@ -1031,6 +1032,7 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
         load_options: LoadOptions {
             repack_soa: true,
             use_cache: false,
+            ..LoadOptions::default()
         },
         max_context_len: 128,
         kv_dtype: KvDType::F16,

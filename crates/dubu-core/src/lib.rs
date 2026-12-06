@@ -5,6 +5,7 @@ pub mod profile;
 pub mod quant;
 pub mod repack;
 pub mod shard;
+pub mod ssd;
 pub mod uma_quant;
 
 pub use dtype::{CoreError, DType, Result, align_up};
@@ -25,8 +26,13 @@ pub use repack::{
     repack_q8_0_multi_into, write_dubu_cache,
 };
 pub use shard::{
-    DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneView, DubuShardTensorEntry,
-    DubuShardWriter, SHARD_FORMAT_VERSION, SHARD_MAGIC,
+    DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneRegion, DubuShardPlaneView,
+    DubuShardTensorEntry, DubuShardWriter, SHARD_FORMAT_VERSION, SHARD_MAGIC,
+};
+pub use ssd::{
+    CoalescedGroup, CoalescedSlice, DirectFileReader, PrefetchHandle, RowHotCache, SsdIoPool,
+    SsdOffloadConfig, SsdOffloadCounters, SsdOffloadMode, SsdOffloadStats, plan_coalesced_reads,
+    pread_exact, pwrite_all,
 };
 pub use uma_quant::*;
 

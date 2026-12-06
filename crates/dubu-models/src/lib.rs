@@ -186,6 +186,7 @@ mod tests {
             &LoadOptions {
                 repack_soa: true,
                 use_cache: false,
+                ..LoadOptions::default()
             },
         )
         .unwrap();

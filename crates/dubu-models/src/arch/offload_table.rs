@@ -1,0 +1,856 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use dubu_core::{
+    DType, DirectFileReader, DubuShardFile, DubuShardPlaneView, PrefetchHandle, RowHotCache,
+    SsdIoPool, SsdOffloadConfig, SsdOffloadCounters, SsdOffloadStats, plan_coalesced_reads,
+};
+use dubu_gguf::{GgufFile, MappedTensorView};
+use half::f16;
+use rayon::prelude::*;
+
+use crate::arch::cpu_dequant_slice;
+use crate::config::{ModelError, Result};
+
+#[derive(Clone, Copy)]
+enum SsdTableFormat {
+    Raw {
+        dtype: DType,
+        offset: u64,
+        row_bytes: usize,
+    },
+    ShardQ8SoA {
+        qs_offset: u64,
+        scales_offset: u64,
+        qs_row_bytes: usize,
+        scales_row_bytes: usize,
+    },
+}
+
+pub(crate) struct SsdTableInner {
+    format: SsdTableFormat,
+    rows: usize,
+    cols: usize,
+    slot_bytes: usize,
+    table_bytes: u64,
+    reader: Arc<DirectFileReader>,
+    cache: RowHotCache,
+    io_pool: Arc<SsdIoPool>,
+    prefetch_pool: Arc<SsdIoPool>,
+    counters: Arc<SsdOffloadCounters>,
+    coalesce_gap: usize,
+    max_coalesced_read: usize,
+}
+
+enum HostEmbeddingBacking {
+    GgufMmap {
+        view: MappedTensorView,
+        dtype: DType,
+        row_bytes: usize,
+    },
+    ShardDataMmap {
+        view: DubuShardPlaneView,
+        dtype: DType,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    },
+    ShardQ8SoAMmap {
+        qs: DubuShardPlaneView,
+        scales: DubuShardPlaneView,
+        rows: usize,
+        cols: usize,
+        qs_row_bytes: usize,
+        scales_row_bytes: usize,
+    },
+    Ssd(Arc<SsdTableInner>),
+}
+
+/// Async lookahead handle for pre-fetching Engram / PLE rows ahead of layer execution.
+pub enum RowPrefetchHandle {
+    Async {
+        handle: PrefetchHandle<Result<Vec<f32>>>,
+        counters: Arc<SsdOffloadCounters>,
+    },
+    Immediate(Result<Vec<f32>>),
+}
+
+impl RowPrefetchHandle {
+    pub fn wait(self) -> Result<Vec<f32>> {
+        match self {
+            Self::Async { handle, counters } => {
+                let t0 = Instant::now();
+                let res = handle.wait();
+                counters
+                    .prefetch_wait_us
+                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                res
+            }
+            Self::Immediate(res) => res,
+        }
+    }
+}
+
+/// Tiered host/SSD embedding table for huge Engram & PLE tables (`per_layer_token_embd.weight`).
+///
+/// Uses direct/positional SSD reads + sharded 4-way Clock-LFU DRAM hot caching + read coalescing
+/// + async lookahead prefetching when offloaded, or `MADV_RANDOM` mmap when host-mapped.
+pub struct HostEmbeddingTable {
+    backing: HostEmbeddingBacking,
+}
+
+impl HostEmbeddingTable {
+    pub fn load_opt_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Self>> {
+        Self::load_opt_any_with_opts(gguf, names, &SsdOffloadConfig::default())
+    }
+
+    pub fn load_opt_any_with_opts(
+        gguf: &GgufFile,
+        names: &[&str],
+        cfg: &SsdOffloadConfig,
+    ) -> Result<Option<Self>> {
+        for &name in names {
+            if gguf.tensors.contains_key(name) {
+                let view = gguf.mapped_tensor_view(name)?;
+                let dtype = view.ggml_type.to_dtype()?;
+                let row_bytes = dtype.row_bytes(view.cols)?;
+                let table_bytes = view.bytes().len() as u64;
+
+                if cfg.should_offload_table(table_bytes) {
+                    let region = gguf.file_tensor_region(name)?;
+                    let reader =
+                        DirectFileReader::open(&region.path, cfg.use_direct_io).map_err(|e| {
+                            ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                        })?;
+                    let cache = RowHotCache::new(cfg.dram_cache_bytes, row_bytes, region.rows);
+                    let inner = Arc::new(SsdTableInner {
+                        format: SsdTableFormat::Raw {
+                            dtype,
+                            offset: region.offset,
+                            row_bytes,
+                        },
+                        rows: region.rows,
+                        cols: region.cols,
+                        slot_bytes: row_bytes,
+                        table_bytes,
+                        reader: Arc::new(reader),
+                        cache,
+                        io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
+                        prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                        counters: Arc::new(SsdOffloadCounters::default()),
+                        coalesce_gap: cfg.coalesce_gap_bytes,
+                        max_coalesced_read: cfg.max_coalesced_read_bytes,
+                    });
+                    return Ok(Some(Self {
+                        backing: HostEmbeddingBacking::Ssd(inner),
+                    }));
+                }
+
+                view.advise_random();
+                return Ok(Some(Self {
+                    backing: HostEmbeddingBacking::GgufMmap {
+                        view,
+                        dtype,
+                        row_bytes,
+                    },
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn load_shard_opt_any(shard: &DubuShardFile, names: &[&str]) -> Result<Option<Self>> {
+        Self::load_shard_opt_any_with_opts(shard, names, &SsdOffloadConfig::default())
+    }
+
+    pub fn load_shard_opt_any_with_opts(
+        shard: &DubuShardFile,
+        names: &[&str],
+        cfg: &SsdOffloadConfig,
+    ) -> Result<Option<Self>> {
+        for &name in names {
+            if shard.has_tensor(name) {
+                let entry = shard.tensor(name)?;
+                if entry.shape.len() != 2 {
+                    return Err(ModelError::Unsupported(format!(
+                        "expected 2D shape for HostEmbeddingTable {name}, got {:?}",
+                        entry.shape
+                    )));
+                }
+                let rows = entry.shape[0];
+                let cols = entry.shape[1];
+                if entry.dtype == DType::Q8_0 && entry.planes.iter().any(|p| p.plane_name == "qs") {
+                    let qs_region = shard.plane_region(entry, "qs")?;
+                    let sc_region = shard.plane_region(entry, "scales")?;
+                    let (qs_u32, sc_u32) = dubu_core::repack::q8_0_row_strides(cols, false);
+                    let qs_row_bytes = qs_u32 * 4;
+                    let scales_row_bytes = sc_u32 * 4;
+                    let table_bytes = qs_region.byte_len + sc_region.byte_len;
+
+                    if cfg.should_offload_table(table_bytes) {
+                        let slot_bytes = qs_row_bytes + scales_row_bytes;
+                        let reader = DirectFileReader::open(&qs_region.path, cfg.use_direct_io)
+                            .map_err(|e| {
+                                ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                            })?;
+                        let cache = RowHotCache::new(cfg.dram_cache_bytes, slot_bytes, rows);
+                        let inner = Arc::new(SsdTableInner {
+                            format: SsdTableFormat::ShardQ8SoA {
+                                qs_offset: qs_region.offset,
+                                scales_offset: sc_region.offset,
+                                qs_row_bytes,
+                                scales_row_bytes,
+                            },
+                            rows,
+                            cols,
+                            slot_bytes,
+                            table_bytes,
+                            reader: Arc::new(reader),
+                            cache,
+                            io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
+                            prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                            counters: Arc::new(SsdOffloadCounters::default()),
+                            coalesce_gap: cfg.coalesce_gap_bytes,
+                            max_coalesced_read: cfg.max_coalesced_read_bytes,
+                        });
+                        return Ok(Some(Self {
+                            backing: HostEmbeddingBacking::Ssd(inner),
+                        }));
+                    }
+
+                    let qs = shard.plane_view(entry, "qs")?;
+                    let scales = shard.plane_view(entry, "scales")?;
+                    qs.advise_random();
+                    scales.advise_random();
+                    return Ok(Some(Self {
+                        backing: HostEmbeddingBacking::ShardQ8SoAMmap {
+                            qs,
+                            scales,
+                            rows,
+                            cols,
+                            qs_row_bytes,
+                            scales_row_bytes,
+                        },
+                    }));
+                }
+
+                let region = shard.plane_region(entry, "data")?;
+                let row_bytes = entry.dtype.row_bytes(cols)?;
+                let table_bytes = region.byte_len;
+                if cfg.should_offload_table(table_bytes) {
+                    let reader =
+                        DirectFileReader::open(&region.path, cfg.use_direct_io).map_err(|e| {
+                            ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                        })?;
+                    let cache = RowHotCache::new(cfg.dram_cache_bytes, row_bytes, rows);
+                    let inner = Arc::new(SsdTableInner {
+                        format: SsdTableFormat::Raw {
+                            dtype: entry.dtype,
+                            offset: region.offset,
+                            row_bytes,
+                        },
+                        rows,
+                        cols,
+                        slot_bytes: row_bytes,
+                        table_bytes,
+                        reader: Arc::new(reader),
+                        cache,
+                        io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
+                        prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                        counters: Arc::new(SsdOffloadCounters::default()),
+                        coalesce_gap: cfg.coalesce_gap_bytes,
+                        max_coalesced_read: cfg.max_coalesced_read_bytes,
+                    });
+                    return Ok(Some(Self {
+                        backing: HostEmbeddingBacking::Ssd(inner),
+                    }));
+                }
+
+                let view = shard.plane_view(entry, "data")?;
+                view.advise_random();
+                return Ok(Some(Self {
+                    backing: HostEmbeddingBacking::ShardDataMmap {
+                        view,
+                        dtype: entry.dtype,
+                        rows,
+                        cols,
+                        row_bytes,
+                    },
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn rows(&self) -> usize {
+        match &self.backing {
+            HostEmbeddingBacking::GgufMmap { view, .. } => view.rows,
+            HostEmbeddingBacking::ShardDataMmap { rows, .. }
+            | HostEmbeddingBacking::ShardQ8SoAMmap { rows, .. } => *rows,
+            HostEmbeddingBacking::Ssd(inner) => inner.rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match &self.backing {
+            HostEmbeddingBacking::GgufMmap { view, .. } => view.cols,
+            HostEmbeddingBacking::ShardDataMmap { cols, .. }
+            | HostEmbeddingBacking::ShardQ8SoAMmap { cols, .. } => *cols,
+            HostEmbeddingBacking::Ssd(inner) => inner.cols,
+        }
+    }
+
+    /// Total on-disk payload bytes of the table.
+    pub fn byte_len(&self) -> u64 {
+        match &self.backing {
+            HostEmbeddingBacking::GgufMmap { view, .. } => view.bytes().len() as u64,
+            HostEmbeddingBacking::ShardDataMmap { view, .. } => view.bytes().len() as u64,
+            HostEmbeddingBacking::ShardQ8SoAMmap { qs, scales, .. } => {
+                (qs.bytes().len() + scales.bytes().len()) as u64
+            }
+            HostEmbeddingBacking::Ssd(inner) => inner.table_bytes,
+        }
+    }
+
+    /// Physical RAM footprint accounted for in `UmaMemoryBudget`:
+    /// bounded DRAM hot cache for SSD-offloaded tables, full table size for mmap tables.
+    pub fn resident_ram_bytes(&self) -> u64 {
+        match &self.backing {
+            HostEmbeddingBacking::Ssd(inner) => inner.cache.allocated_bytes(),
+            _ => self.byte_len(),
+        }
+    }
+
+    /// On-disk bytes excluded from UMA RAM admission when SSD offloading is active.
+    pub fn ssd_offload_bytes(&self) -> u64 {
+        match &self.backing {
+            HostEmbeddingBacking::Ssd(inner) => inner.table_bytes,
+            _ => 0,
+        }
+    }
+
+    pub fn is_ssd_offloaded(&self) -> bool {
+        matches!(self.backing, HostEmbeddingBacking::Ssd(_))
+    }
+
+    pub fn stats(&self) -> Option<SsdOffloadStats> {
+        match &self.backing {
+            HostEmbeddingBacking::Ssd(inner) => Some(inner.counters.snapshot(
+                inner.reader.is_direct_io(),
+                inner.cache.allocated_bytes(),
+                inner.table_bytes,
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn lookup_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.lookup_rows_scaled(tokens, 1.0)
+    }
+
+    pub fn lookup_rows_scaled(&self, tokens: &[u32], scale: f32) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.backing {
+            HostEmbeddingBacking::Ssd(inner) => lookup_ssd_inner(inner, tokens, scale),
+            HostEmbeddingBacking::GgufMmap {
+                view,
+                dtype,
+                row_bytes,
+            } => lookup_mmap_raw(
+                view.bytes(),
+                view.rows,
+                view.cols,
+                *dtype,
+                *row_bytes,
+                tokens,
+                scale,
+            ),
+            HostEmbeddingBacking::ShardDataMmap {
+                view,
+                dtype,
+                rows,
+                cols,
+                row_bytes,
+            } => lookup_mmap_raw(
+                view.bytes(),
+                *rows,
+                *cols,
+                *dtype,
+                *row_bytes,
+                tokens,
+                scale,
+            ),
+            HostEmbeddingBacking::ShardQ8SoAMmap {
+                qs,
+                scales,
+                rows,
+                cols,
+                qs_row_bytes,
+                scales_row_bytes,
+            } => lookup_mmap_q8_soa(
+                qs.bytes(),
+                scales.bytes(),
+                *rows,
+                *cols,
+                *qs_row_bytes,
+                *scales_row_bytes,
+                tokens,
+                scale,
+            ),
+        }
+    }
+
+    /// Launch an asynchronous SSD lookup + dequant + scale job ahead of the layer that consumes it.
+    pub fn prefetch_rows_async(&self, tokens: Vec<u32>, scale: f32) -> RowPrefetchHandle {
+        match &self.backing {
+            HostEmbeddingBacking::Ssd(inner) => {
+                inner
+                    .counters
+                    .prefetch_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                let inner_c = Arc::clone(inner);
+                let counters = Arc::clone(&inner.counters);
+                let handle = inner
+                    .prefetch_pool
+                    .spawn_job(move || lookup_ssd_inner(&inner_c, &tokens, scale));
+                RowPrefetchHandle::Async { handle, counters }
+            }
+            _ => RowPrefetchHandle::Immediate(self.lookup_rows_scaled(&tokens, scale)),
+        }
+    }
+}
+
+fn deduplicate_rows(tokens: &[u32], rows: usize) -> (Vec<u32>, Vec<usize>) {
+    let max_row = rows.saturating_sub(1);
+    if tokens.len() == 1 {
+        let r = (tokens[0] as usize).min(max_row) as u32;
+        return (vec![r], vec![0]);
+    }
+    let mut seen: HashMap<u32, usize> = HashMap::with_capacity(tokens.len());
+    let mut unique = Vec::with_capacity(tokens.len());
+    let mut map = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        let r = (tok as usize).min(max_row) as u32;
+        let slot = match seen.get(&r) {
+            Some(&idx) => idx,
+            None => {
+                let idx = unique.len();
+                unique.push(r);
+                seen.insert(r, idx);
+                idx
+            }
+        };
+        map.push(slot);
+    }
+    (unique, map)
+}
+
+fn dequant_ssd_slot(format: SsdTableFormat, cols: usize, slot: &[u8]) -> Result<Vec<f32>> {
+    match format {
+        SsdTableFormat::Raw { dtype, .. } => cpu_dequant_slice(dtype, slot, 1, cols),
+        SsdTableFormat::ShardQ8SoA { qs_row_bytes, .. } => {
+            let q_row = &slot[..qs_row_bytes];
+            let s_row = &slot[qs_row_bytes..];
+            Ok(dequant_q8_soa_row(q_row, s_row, cols))
+        }
+    }
+}
+
+fn dequant_q8_soa_row(q_row: &[u8], s_row: &[u8], cols: usize) -> Vec<f32> {
+    let n_blocks = cols / 32;
+    let mut out = Vec::with_capacity(cols);
+    for b in 0..n_blocks {
+        let d = f16::from_le_bytes([s_row[b * 2], s_row[b * 2 + 1]]).to_f32();
+        let qb = &q_row[b * 32..(b + 1) * 32];
+        for &byte in qb {
+            out.push((byte as i8) as f32 * d);
+        }
+    }
+    out
+}
+
+fn scatter_scaled_rows(
+    unique_f32: &[f32],
+    slot_map: &[usize],
+    cols: usize,
+    scale: f32,
+) -> Vec<f32> {
+    if slot_map.len() == 1 && (scale - 1.0).abs() <= 1e-7 {
+        return unique_f32[..cols].to_vec();
+    }
+    let mut out = Vec::with_capacity(slot_map.len() * cols);
+    let apply_scale = (scale - 1.0).abs() > 1e-7;
+    for &u_idx in slot_map {
+        let src = &unique_f32[u_idx * cols..(u_idx + 1) * cols];
+        if apply_scale {
+            out.extend(src.iter().map(|&v| v * scale));
+        } else {
+            out.extend_from_slice(src);
+        }
+    }
+    out
+}
+
+fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result<Vec<f32>> {
+    let (unique_rows, slot_map) = deduplicate_rows(tokens, inner.rows);
+    let dedup_saved = tokens.len().saturating_sub(unique_rows.len());
+    if dedup_saved > 0 {
+        inner
+            .counters
+            .batch_dedup_hits
+            .fetch_add(dedup_saved as u64, Ordering::Relaxed);
+    }
+
+    let n_unique = unique_rows.len();
+    let slot_bytes = inner.slot_bytes;
+    let mut raw_buf = vec![0u8; n_unique * slot_bytes];
+    let mut misses: Vec<(usize, u32)> = Vec::new();
+
+    for (u_idx, &row_idx) in unique_rows.iter().enumerate() {
+        let dst = &mut raw_buf[u_idx * slot_bytes..(u_idx + 1) * slot_bytes];
+        if inner.cache.get_into(row_idx, dst) {
+            inner.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            inner.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
+            misses.push((u_idx, row_idx));
+        }
+    }
+
+    if !misses.is_empty() {
+        let reqs: Vec<(usize, u64, usize)> = match inner.format {
+            SsdTableFormat::Raw {
+                offset, row_bytes, ..
+            } => misses
+                .iter()
+                .enumerate()
+                .map(|(m_idx, &(_, row_idx))| {
+                    (
+                        m_idx,
+                        offset + (row_idx as u64) * (row_bytes as u64),
+                        row_bytes,
+                    )
+                })
+                .collect(),
+            SsdTableFormat::ShardQ8SoA {
+                qs_offset,
+                scales_offset,
+                qs_row_bytes,
+                scales_row_bytes,
+            } => {
+                let mut v = Vec::with_capacity(misses.len() * 2);
+                for (m_idx, &(_, row_idx)) in misses.iter().enumerate() {
+                    v.push((
+                        m_idx * 2,
+                        qs_offset + (row_idx as u64) * (qs_row_bytes as u64),
+                        qs_row_bytes,
+                    ));
+                    v.push((
+                        m_idx * 2 + 1,
+                        scales_offset + (row_idx as u64) * (scales_row_bytes as u64),
+                        scales_row_bytes,
+                    ));
+                }
+                v
+            }
+        };
+
+        let groups = plan_coalesced_reads(&reqs, inner.coalesce_gap, inner.max_coalesced_read);
+        let total_span_bytes: u64 = groups.iter().map(|g| g.span_len as u64).sum();
+        inner
+            .counters
+            .ssd_reads
+            .fetch_add(groups.len() as u64, Ordering::Relaxed);
+        inner
+            .counters
+            .ssd_coalesced_reads
+            .fetch_add(reqs.len() as u64, Ordering::Relaxed);
+        inner
+            .counters
+            .ssd_bytes_read
+            .fetch_add(total_span_bytes, Ordering::Relaxed);
+
+        type ReadSpanJob = Box<dyn FnOnce() -> Result<(dubu_core::CoalescedGroup, Vec<u8>)> + Send>;
+        let jobs: Vec<ReadSpanJob> = groups
+            .into_iter()
+            .map(|g| {
+                let reader = Arc::clone(&inner.reader);
+                Box::new(move || {
+                    let mut span = vec![0u8; g.span_len];
+                    reader
+                        .read_exact_at(g.file_offset, &mut span)
+                        .map_err(|e| {
+                            ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                        })?;
+                    Ok((g, span))
+                }) as _
+            })
+            .collect();
+
+        let completed = inner.io_pool.execute_parallel(jobs);
+        for res in completed {
+            let (group, span) = res?;
+            for sl in &group.slices {
+                let src = &span[sl.rel_offset..sl.rel_offset + sl.byte_len];
+                match inner.format {
+                    SsdTableFormat::Raw { .. } => {
+                        let (u_idx, _) = misses[sl.req_idx];
+                        raw_buf[u_idx * slot_bytes..(u_idx + 1) * slot_bytes].copy_from_slice(src);
+                    }
+                    SsdTableFormat::ShardQ8SoA { qs_row_bytes, .. } => {
+                        let m_idx = sl.req_idx / 2;
+                        let is_scale = (sl.req_idx & 1) == 1;
+                        let (u_idx, _) = misses[m_idx];
+                        let base = u_idx * slot_bytes;
+                        if is_scale {
+                            raw_buf[base + qs_row_bytes..base + slot_bytes].copy_from_slice(src);
+                        } else {
+                            raw_buf[base..base + qs_row_bytes].copy_from_slice(src);
+                        }
+                    }
+                }
+            }
+        }
+
+        for &(u_idx, row_idx) in &misses {
+            inner.cache.insert(
+                row_idx,
+                &raw_buf[u_idx * slot_bytes..(u_idx + 1) * slot_bytes],
+            );
+        }
+    }
+
+    let cols = inner.cols;
+    let format = inner.format;
+    let unique_f32: Vec<f32> = if n_unique >= 32 {
+        let rows_deq: Vec<Vec<f32>> = (0..n_unique)
+            .into_par_iter()
+            .map(|u_idx| {
+                let slot = &raw_buf[u_idx * slot_bytes..(u_idx + 1) * slot_bytes];
+                dequant_ssd_slot(format, cols, slot)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rows_deq.into_iter().flatten().collect()
+    } else {
+        let mut flat = Vec::with_capacity(n_unique * cols);
+        for u_idx in 0..n_unique {
+            let slot = &raw_buf[u_idx * slot_bytes..(u_idx + 1) * slot_bytes];
+            flat.extend_from_slice(&dequant_ssd_slot(format, cols, slot)?);
+        }
+        flat
+    };
+
+    Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
+}
+
+fn lookup_mmap_raw(
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    dtype: DType,
+    row_bytes: usize,
+    tokens: &[u32],
+    scale: f32,
+) -> Result<Vec<f32>> {
+    let (unique_rows, slot_map) = deduplicate_rows(tokens, rows);
+    let mut unique_f32 = Vec::with_capacity(unique_rows.len() * cols);
+    for &r in &unique_rows {
+        let ru = r as usize;
+        let slice = &raw[ru * row_bytes..(ru + 1) * row_bytes];
+        unique_f32.extend_from_slice(&cpu_dequant_slice(dtype, slice, 1, cols)?);
+    }
+    Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_mmap_q8_soa(
+    qs_raw: &[u8],
+    sc_raw: &[u8],
+    rows: usize,
+    cols: usize,
+    qs_row_bytes: usize,
+    scales_row_bytes: usize,
+    tokens: &[u32],
+    scale: f32,
+) -> Result<Vec<f32>> {
+    let (unique_rows, slot_map) = deduplicate_rows(tokens, rows);
+    let mut unique_f32 = Vec::with_capacity(unique_rows.len() * cols);
+    for &r in &unique_rows {
+        let ru = r as usize;
+        let q_row = &qs_raw[ru * qs_row_bytes..(ru + 1) * qs_row_bytes];
+        let s_row = &sc_raw[ru * scales_row_bytes..(ru + 1) * scales_row_bytes];
+        unique_f32.extend_from_slice(&dequant_q8_soa_row(q_row, s_row, cols));
+    }
+    Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dubu_core::{DubuShardWriter, SsdOffloadMode, quantize_q8_0_row, repack_q8_0_multi_bytes};
+    use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
+
+    #[test]
+    fn ssd_offload_gguf_q8_0_matches_mmap_with_cache_eviction_and_prefetch() {
+        let rows = 64usize;
+        let cols = 64usize;
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            let row: Vec<f32> = (0..cols)
+                .map(|c| ((r * cols + c) as f32 * 0.037).sin() * 1.25)
+                .collect();
+            raw.extend_from_slice(&quantize_q8_0_row(&row).unwrap());
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "dubu_models_offload_gguf_test_{}.gguf",
+            std::process::id()
+        ));
+        let mut writer = GgufWriter::new();
+        writer.add_kv("general.architecture", GgufValue::String("llama".into()));
+        writer.add_tensor(
+            "per_layer_token_embd.weight",
+            vec![cols, rows],
+            GgmlType::Q8_0,
+            &raw,
+        );
+        writer.write_to(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let mmap_tbl = HostEmbeddingTable::load_opt_any_with_opts(
+            &gguf,
+            &["per_layer_token_embd.weight"],
+            &SsdOffloadConfig {
+                mode: SsdOffloadMode::HostMmap,
+                ..SsdOffloadConfig::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!mmap_tbl.is_ssd_offloaded());
+
+        // Tiny DRAM cache (8 rows) forces frequent misses & Clock-LFU evictions across 64 rows.
+        let row_bytes = DType::Q8_0.row_bytes(cols).unwrap();
+        let ssd_cfg = SsdOffloadConfig {
+            mode: SsdOffloadMode::ForceSsd,
+            dram_cache_bytes: (8 * row_bytes) as u64,
+            io_threads: 2,
+            ..SsdOffloadConfig::default()
+        };
+        let ssd_tbl = HostEmbeddingTable::load_opt_any_with_opts(
+            &gguf,
+            &["per_layer_token_embd.weight"],
+            &ssd_cfg,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(ssd_tbl.is_ssd_offloaded());
+        assert_eq!(ssd_tbl.ssd_offload_bytes(), ssd_tbl.byte_len());
+        assert!(ssd_tbl.resident_ram_bytes() < ssd_tbl.byte_len());
+
+        // Include duplicate tokens + out-of-range clamp test + scale.
+        let batch = vec![0u32, 3, 17, 3, 63, 999, 12, 0, 41, 29, 55, 17];
+        let expected = mmap_tbl.lookup_rows_scaled(&batch, 0.75).unwrap();
+        let got_sync = ssd_tbl.lookup_rows_scaled(&batch, 0.75).unwrap();
+        assert_eq!(got_sync, expected);
+
+        let got_pf = ssd_tbl
+            .prefetch_rows_async(batch.clone(), 0.75)
+            .wait()
+            .unwrap();
+        assert_eq!(got_pf, expected);
+
+        let st = ssd_tbl.stats().unwrap();
+        assert!(st.ssd_reads > 0);
+        assert!(st.batch_dedup_hits >= 4);
+        assert!(st.cache_hits > 0);
+        assert!(st.prefetch_calls == 1);
+
+        drop(mmap_tbl);
+        drop(ssd_tbl);
+        drop(gguf);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ssd_offload_dubu_shard_q8_soa_matches_mmap() {
+        let rows = 32usize;
+        let cols = 64usize;
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            let row: Vec<f32> = (0..cols)
+                .map(|c| ((r * cols + c) as f32 * 0.029).cos() * 0.9)
+                .collect();
+            raw.extend_from_slice(&quantize_q8_0_row(&row).unwrap());
+        }
+        let rep = repack_q8_0_multi_bytes(&[(&raw, rows)], cols, false).unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "dubu_models_offload_shard_test_{}.dubu-shard",
+            std::process::id()
+        ));
+        let mut w = DubuShardWriter::create(
+            &path,
+            "qwen4exp",
+            0,
+            1,
+            "none",
+            "qwen4-q8",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        w.add_tensor(
+            "per_layer_token_embd.weight",
+            DType::Q8_0,
+            vec![rows, cols],
+            rows,
+            None,
+            &[
+                ("qs", bytemuck::cast_slice(&rep.qs)),
+                ("scales", bytemuck::cast_slice(&rep.scales)),
+            ],
+        )
+        .unwrap();
+        w.finish().unwrap();
+
+        let shard = DubuShardFile::open(&path).unwrap();
+        let mmap_tbl = HostEmbeddingTable::load_shard_opt_any_with_opts(
+            &shard,
+            &["per_layer_token_embd.weight"],
+            &SsdOffloadConfig {
+                mode: SsdOffloadMode::HostMmap,
+                ..SsdOffloadConfig::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let ssd_tbl = HostEmbeddingTable::load_shard_opt_any_with_opts(
+            &shard,
+            &["per_layer_token_embd.weight"],
+            &SsdOffloadConfig {
+                mode: SsdOffloadMode::ForceSsd,
+                dram_cache_bytes: 2048,
+                io_threads: 2,
+                ..SsdOffloadConfig::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let tokens = vec![1u32, 15, 31, 1, 8, 24];
+        assert_eq!(
+            ssd_tbl.lookup_rows_scaled(&tokens, 1.25).unwrap(),
+            mmap_tbl.lookup_rows_scaled(&tokens, 1.25).unwrap()
+        );
+        let st = ssd_tbl.stats().unwrap();
+        assert!(st.ssd_reads > 0);
+
+        drop(mmap_tbl);
+        drop(ssd_tbl);
+        drop(shard);
+        let _ = std::fs::remove_file(&path);
+    }
+}

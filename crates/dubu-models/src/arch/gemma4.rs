@@ -181,9 +181,10 @@ pub fn load_gemma4_weights(
     let g4 = &cfg.frontier.gemma4;
     let swa_start_shared = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
     let rope_freqs = load_opt_vec(dev, gguf, "rope_freqs.weight", bytes)?;
-    let per_layer_tok_embd = HostEmbeddingTable::load_opt_any(
+    let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_opts(
         gguf,
         &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
+        &opts.ssd_offload,
     )?;
     let per_layer_model_proj =
         load_opt_matrix(dev, gguf, "per_layer_model_proj.weight", opts, bytes)?;
@@ -866,6 +867,17 @@ fn gpu_forward_gemma4_core(
     let g4 = &cfg.frontier.gemma4;
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
+    let ple_prefetch = if let (Some(tok_ple), Some(_), Some(_)) = (
+        &weights.per_layer_tok_embd,
+        &weights.per_layer_model_proj,
+        &weights.per_layer_proj_norm,
+    ) {
+        let ple_scale = (g4.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
+        Some(tok_ple.prefetch_rows_async(tokens.to_vec(), ple_scale))
+    } else {
+        None
+    };
+
     let t_emb = Instant::now();
     if run_embed {
         let tok_buf = dev.create_u32(tokens);
@@ -877,22 +889,12 @@ fn gpu_forward_gemma4_core(
     }
 
     // Precompute PLE projected per-layer inputs directly on GPU: `[batch, n_layers * ple_dim]`
-    let ple_per_layer = if let (Some(tok_ple), Some(model_proj), Some(proj_norm)) = (
-        &weights.per_layer_tok_embd,
+    let ple_per_layer = if let (Some(pf), Some(model_proj), Some(proj_norm)) = (
+        ple_prefetch,
         &weights.per_layer_model_proj,
         &weights.per_layer_proj_norm,
     ) {
         let pdim = g4.ple_dim;
-        let tot_p = cfg.n_layers * pdim;
-        let ple_raw = tok_ple.lookup_rows(tokens)?;
-        let ple_tok = dev.create_f32(&ple_raw);
-        activation::scale_inplace(
-            dev,
-            &ple_tok,
-            batch * tot_p,
-            (pdim as f32).sqrt() / std::f32::consts::SQRT_2,
-        );
-
         model_proj.linear(
             dev,
             &scratch.residual,
@@ -900,6 +902,8 @@ fn gpu_forward_gemma4_core(
             &scratch.partial_scratch,
             batch,
         );
+        let ple_raw = pf.wait()?;
+        let ple_tok = dev.create_f32(&ple_raw);
         let proj_scale = 1.0f32 / (h as f32).sqrt();
         let proj_eps = eps / (proj_scale * proj_scale);
         norm::rms_norm_scaled_add_residual(
@@ -1779,25 +1783,27 @@ pub fn gpu_profile_gemma4_batch(
     dev.sync()?;
     let t_total = Instant::now();
 
-    let t0 = Instant::now();
-    let tok_buf = dev.create_u32(tokens);
-    token_embd.embed_gather(dev, &tok_buf, &scratch.residual, batch);
-    activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
-    let ple_per_layer = if let (Some(tok_ple), Some(model_proj), Some(proj_norm)) = (
+    let ple_prefetch = if let (Some(tok_ple), Some(_), Some(_)) = (
         &weights.per_layer_tok_embd,
         &weights.per_layer_model_proj,
         &weights.per_layer_proj_norm,
     ) {
+        let ple_scale = (g4.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
+        Some(tok_ple.prefetch_rows_async(tokens.to_vec(), ple_scale))
+    } else {
+        None
+    };
+
+    let t0 = Instant::now();
+    let tok_buf = dev.create_u32(tokens);
+    token_embd.embed_gather(dev, &tok_buf, &scratch.residual, batch);
+    activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
+    let ple_per_layer = if let (Some(pf), Some(model_proj), Some(proj_norm)) = (
+        ple_prefetch,
+        &weights.per_layer_model_proj,
+        &weights.per_layer_proj_norm,
+    ) {
         let pdim = g4.ple_dim;
-        let tot_p = cfg.n_layers * pdim;
-        let ple_raw = tok_ple.lookup_rows(tokens)?;
-        let ple_tok = dev.create_f32(&ple_raw);
-        activation::scale_inplace(
-            dev,
-            &ple_tok,
-            batch * tot_p,
-            (pdim as f32).sqrt() / std::f32::consts::SQRT_2,
-        );
         model_proj.linear(
             dev,
             &scratch.residual,
@@ -1805,6 +1811,8 @@ pub fn gpu_profile_gemma4_batch(
             &scratch.partial_scratch,
             batch,
         );
+        let ple_raw = pf.wait()?;
+        let ple_tok = dev.create_f32(&ple_raw);
         let proj_scale = 1.0f32 / (h as f32).sqrt();
         let proj_eps = eps / (proj_scale * proj_scale);
         norm::rms_norm_scaled_add_residual(

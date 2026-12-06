@@ -4,7 +4,7 @@ pub mod types;
 pub mod writer;
 
 pub use imatrix::ImatrixFile;
-pub use reader::{GgufFile, MappedTensorView};
+pub use reader::{FileTensorRegion, GgufFile, MappedTensorView};
 pub use types::{GgmlType, GgufError, GgufMetadata, GgufTensorInfo, GgufValue, Result};
 pub use writer::GgufWriter;
 

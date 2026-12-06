@@ -10,8 +10,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dubu_core::{
-    DType, TargetFamily, UmaMemoryBudget, dequantize_q4_k_row, dequantize_q8_0_row,
-    quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
+    DType, SsdOffloadConfig, SsdOffloadMode, TargetFamily, UmaMemoryBudget, dequantize_q4_k_row,
+    dequantize_q8_0_row, quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
 };
 use dubu_dist::{DistConfig, ParallelMode, TransportKind, WireDType};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
@@ -91,6 +91,42 @@ impl DistArgs {
     }
 }
 
+#[derive(Args, Clone, Debug)]
+struct SsdOffloadArgs {
+    /// Engram/PLE SSD offload mode: auto, ssd, mmap, resident
+    #[arg(long, default_value = "auto")]
+    ssd_offload: String,
+    /// DRAM hot-row cache budget in MiB for each SSD-offloaded table
+    #[arg(long, default_value_t = 256)]
+    ssd_cache_mb: u64,
+    /// Parallel worker threads for positional SSD reads and prefetching
+    #[arg(long, default_value_t = 4)]
+    ssd_io_threads: usize,
+    /// Disable Linux O_DIRECT and use buffered pread + POSIX_FADV_DONTNEED
+    #[arg(long, default_value_t = false)]
+    no_direct_io: bool,
+    /// Optional directory for spilling cold paged KV prefix blocks to SSD
+    #[arg(long)]
+    kv_spill_dir: Option<PathBuf>,
+    /// Maximum SSD spill capacity in MiB for cold paged KV prefix blocks
+    #[arg(long, default_value_t = 4096)]
+    kv_spill_max_mb: u64,
+}
+
+impl SsdOffloadArgs {
+    fn to_config(&self) -> Result<SsdOffloadConfig> {
+        Ok(SsdOffloadConfig {
+            mode: SsdOffloadMode::parse(&self.ssd_offload)?,
+            dram_cache_bytes: self.ssd_cache_mb.saturating_mul(1024 * 1024),
+            io_threads: self.ssd_io_threads.clamp(1, 16),
+            use_direct_io: !self.no_direct_io,
+            kv_spill_dir: self.kv_spill_dir.clone(),
+            kv_spill_max_bytes: self.kv_spill_max_mb.saturating_mul(1024 * 1024),
+            ..SsdOffloadConfig::default()
+        })
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Print detected UMA device, CubeCL properties, and hardware tuning profile
@@ -115,6 +151,8 @@ enum Commands {
         speculative_ngram: bool,
         #[command(flatten)]
         dist: DistArgs,
+        #[command(flatten)]
+        ssd: SsdOffloadArgs,
     },
     /// Run UMA roofline microbenchmarks (--synthetic) or end-to-end GGUF benchmarks (-m)
     Bench {
@@ -136,6 +174,8 @@ enum Commands {
         kv_dtype: String,
         #[command(flatten)]
         dist: DistArgs,
+        #[command(flatten)]
+        ssd: SsdOffloadArgs,
     },
     /// Ahead-of-time repack GGUF weights into a zero-copy .dubu-cache file
     Repack {
@@ -171,6 +211,8 @@ enum Commands {
         lazy: bool,
         #[command(flatten)]
         dist: DistArgs,
+        #[command(flatten)]
+        ssd: SsdOffloadArgs,
     },
     /// Run lockstep distributed worker node (rank > 0)
     Worker {
@@ -184,6 +226,8 @@ enum Commands {
         no_repack: bool,
         #[command(flatten)]
         dist: DistArgs,
+        #[command(flatten)]
+        ssd: SsdOffloadArgs,
     },
     /// Benchmark collective AllReduce latency and bandwidth over usb4-rdma vs tcp
     RdmaBench {
@@ -317,6 +361,7 @@ async fn async_main() -> Result<()> {
             no_repack,
             speculative_ngram,
             dist,
+            ssd,
         } => cmd_run(
             dev,
             model,
@@ -328,6 +373,7 @@ async fn async_main() -> Result<()> {
             !no_repack,
             speculative_ngram,
             dist.to_config()?,
+            ssd.to_config()?,
         ),
         Commands::Bench {
             model,
@@ -339,6 +385,7 @@ async fn async_main() -> Result<()> {
             ctx,
             kv_dtype,
             dist,
+            ssd,
         } => cmd_bench(
             dev,
             model,
@@ -350,6 +397,7 @@ async fn async_main() -> Result<()> {
             ctx,
             parse_kv_dtype(&kv_dtype)?,
             dist.to_config()?,
+            ssd.to_config()?,
         ),
         Commands::Repack { model } => cmd_repack(dev, model),
         Commands::Serve {
@@ -363,8 +411,10 @@ async fn async_main() -> Result<()> {
             no_repack,
             lazy,
             dist,
+            ssd,
         } => {
             let dist_cfg = dist.to_config()?;
+            let ssd_cfg = ssd.to_config()?;
             if let Some(catalog) = catalog {
                 let specs: Vec<CatalogModel> =
                     serde_json::from_reader(std::fs::File::open(&catalog)?)
@@ -405,6 +455,7 @@ async fn async_main() -> Result<()> {
                             load_options: LoadOptions {
                                 repack_soa: spec.repack_soa,
                                 use_cache: true,
+                                ssd_offload: spec.ssd_offload.clone(),
                             },
                             max_context_len: spec.max_context_len,
                             kv_dtype: spec.kv_dtype,
@@ -438,6 +489,7 @@ async fn async_main() -> Result<()> {
                         max_context_len: ctx,
                         kv_dtype: kv_dt,
                         repack_soa: !no_repack,
+                        ssd_offload: ssd_cfg,
                     }],
                 ))
             } else {
@@ -448,6 +500,7 @@ async fn async_main() -> Result<()> {
                         load_options: LoadOptions {
                             repack_soa: !no_repack,
                             use_cache: true,
+                            ssd_offload: ssd_cfg,
                         },
                         max_context_len: ctx,
                         kv_dtype: kv_dt,
@@ -486,6 +539,7 @@ async fn async_main() -> Result<()> {
             kv_dtype,
             no_repack,
             dist,
+            ssd,
         } => cmd_worker(
             dev,
             model,
@@ -493,6 +547,7 @@ async fn async_main() -> Result<()> {
             parse_kv_dtype(&kv_dtype)?,
             !no_repack,
             dist.to_config()?,
+            ssd.to_config()?,
         ),
     }
 }
@@ -561,6 +616,7 @@ fn cmd_run(
     repack_soa: bool,
     speculative_ngram: bool,
     dist_cfg: DistConfig,
+    ssd_offload: SsdOffloadConfig,
 ) -> Result<()> {
     let t_load = Instant::now();
     let max_batch = default_max_batch(&dev);
@@ -571,6 +627,7 @@ fn cmd_run(
             load_options: LoadOptions {
                 repack_soa,
                 use_cache: true,
+                ssd_offload,
             },
             max_context_len: ctx,
             kv_dtype,
@@ -602,6 +659,31 @@ fn cmd_run(
         stats.peak_bandwidth_pct,
         stats.kernel_launches
     );
+    if let Some(st) = engine.ssd_offload_stats() {
+        eprintln!(
+            "ssd offload: table {:.2} GiB, dram cache {:.1} MiB, hit {:.1}% (hits={}, misses={}, dedup={}), reads={} ({:.2} MiB), direct_io={}",
+            st.ssd_table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            st.dram_cache_bytes as f64 / (1024.0 * 1024.0),
+            st.hit_rate() * 100.0,
+            st.cache_hits,
+            st.cache_misses,
+            st.batch_dedup_hits,
+            st.ssd_reads,
+            st.ssd_bytes_read as f64 / (1024.0 * 1024.0),
+            st.direct_io_active,
+        );
+    }
+    let kv_st = engine.kv_offload_stats();
+    if kv_st.ssd_spills > 0 || kv_st.ssd_restores > 0 {
+        eprintln!(
+            "kv spill: evictions={}, spills={} ({:.2} MiB), restores={} ({:.2} MiB)",
+            kv_st.prefix_evictions,
+            kv_st.ssd_spills,
+            kv_st.ssd_bytes_written as f64 / (1024.0 * 1024.0),
+            kv_st.ssd_restores,
+            kv_st.ssd_bytes_read as f64 / (1024.0 * 1024.0),
+        );
+    }
     if stats.allreduce_calls > 0 || stats.comm_ms > 0.0 {
         eprintln!(
             "dist comm: {:.2} ms | allreduce: {} | rdma tx/rx: {:.2} / {:.2} MiB",
@@ -621,6 +703,7 @@ fn cmd_worker(
     kv_dtype: KvDType,
     repack_soa: bool,
     dist_cfg: DistConfig,
+    ssd_offload: SsdOffloadConfig,
 ) -> Result<()> {
     let engine = Engine::load_dist(
         dev.clone(),
@@ -629,6 +712,7 @@ fn cmd_worker(
             load_options: LoadOptions {
                 repack_soa,
                 use_cache: true,
+                ssd_offload,
             },
             max_context_len: ctx,
             kv_dtype,
@@ -683,6 +767,7 @@ fn cmd_repack(dev: UmaDevice, model_path: PathBuf) -> Result<()> {
         &LoadOptions {
             repack_soa: true,
             use_cache: true,
+            ..LoadOptions::default()
         },
     )?;
     println!(
@@ -707,6 +792,7 @@ fn cmd_bench(
     ctx: usize,
     kv_dtype: KvDType,
     dist_cfg: DistConfig,
+    ssd_offload: SsdOffloadConfig,
 ) -> Result<()> {
     cmd_info(&dev)?;
     println!();
@@ -734,6 +820,7 @@ fn cmd_bench(
                 load_options: LoadOptions {
                     repack_soa,
                     use_cache: true,
+                    ssd_offload,
                 },
                 max_context_len: ctx,
                 kv_dtype,
@@ -744,9 +831,10 @@ fn cmd_bench(
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         let gib = 1024.0 * 1024.0 * 1024.0;
         println!(
-            "load: {load_ms:.1} ms | GPU resident: {:.2} MiB | host PLE: {:.2} MiB | KV: {:.2} MiB | scratch: {:.2} MiB | UMA: {:.2}/{:.2} GiB | arch: {:?}",
+            "load: {load_ms:.1} ms | GPU resident: {:.2} MiB | host PLE: {:.2} MiB | SSD offload: {:.2} GiB | KV: {:.2} MiB | scratch: {:.2} MiB | UMA: {:.2}/{:.2} GiB | arch: {:?}",
             engine.model.weights.total_gpu_bytes as f64 / (1024.0 * 1024.0),
             engine.budget.host_weights_bytes as f64 / (1024.0 * 1024.0),
+            engine.budget.ssd_offload_bytes as f64 / gib,
             engine.budget.kv_cache_bytes as f64 / (1024.0 * 1024.0),
             engine.budget.scratch_bytes as f64 / (1024.0 * 1024.0),
             engine.budget.allocated_bytes() as f64 / gib,
@@ -1010,6 +1098,31 @@ fn cmd_bench(
                     print_profile("Synced Prefill Operator Profile (512 tok)", p);
                 }
             }
+        }
+        if let Some(st) = engine.ssd_offload_stats() {
+            println!(
+                "ssd offload: table {:.2} GiB | dram cache {:.1} MiB | hit {:.1}% (hits={}, misses={}, dedup={}) | reads={} ({:.2} MiB) | direct_io={}",
+                st.ssd_table_bytes as f64 / gib,
+                st.dram_cache_bytes as f64 / (1024.0 * 1024.0),
+                st.hit_rate() * 100.0,
+                st.cache_hits,
+                st.cache_misses,
+                st.batch_dedup_hits,
+                st.ssd_reads,
+                st.ssd_bytes_read as f64 / (1024.0 * 1024.0),
+                st.direct_io_active,
+            );
+        }
+        let kv_st = engine.kv_offload_stats();
+        if kv_st.ssd_spills > 0 || kv_st.ssd_restores > 0 {
+            println!(
+                "kv spill: evictions={} | spills={} ({:.2} MiB) | restores={} ({:.2} MiB)",
+                kv_st.prefix_evictions,
+                kv_st.ssd_spills,
+                kv_st.ssd_bytes_written as f64 / (1024.0 * 1024.0),
+                kv_st.ssd_restores,
+                kv_st.ssd_bytes_read as f64 / (1024.0 * 1024.0),
+            );
         }
         let _ = engine.shutdown_workers();
     }
@@ -2549,6 +2662,35 @@ mod launch_tests {
             Cli::try_parse_from(["dubu", "serve", "--catalog", "a.json", "--model", "a.gguf"])
                 .is_err()
         );
+        let ssd_cli = Cli::try_parse_from([
+            "dubu",
+            "run",
+            "--model",
+            "fixture.gguf",
+            "--prompt",
+            "hi",
+            "--ssd-offload",
+            "ssd",
+            "--ssd-cache-mb",
+            "512",
+            "--ssd-io-threads",
+            "8",
+            "--no-direct-io",
+            "--kv-spill-dir",
+            "/tmp/kv",
+            "--kv-spill-max-mb",
+            "2048",
+        ])?;
+        let Commands::Run { ssd, .. } = ssd_cli.command else {
+            anyhow::bail!("expected Run command");
+        };
+        let cfg = ssd.to_config()?;
+        assert_eq!(cfg.mode, SsdOffloadMode::ForceSsd);
+        assert_eq!(cfg.dram_cache_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.io_threads, 8);
+        assert!(!cfg.use_direct_io);
+        assert_eq!(cfg.kv_spill_dir, Some(PathBuf::from("/tmp/kv")));
+        assert_eq!(cfg.kv_spill_max_bytes, 2048 * 1024 * 1024);
         Ok(())
     }
 }

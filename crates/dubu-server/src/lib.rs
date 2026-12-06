@@ -11,6 +11,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+pub use dubu_core::{SsdOffloadConfig, SsdOffloadMode};
 use dubu_engine::{Engine, EngineConfig, GenerateParams, TokenEvent};
 use dubu_kernels::UmaDevice;
 use dubu_kv::KvDType;
@@ -27,6 +28,8 @@ pub struct CatalogModel {
     pub max_context_len: usize,
     pub kv_dtype: KvDType,
     pub repack_soa: bool,
+    #[serde(default)]
+    pub ssd_offload: SsdOffloadConfig,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +94,7 @@ impl ServerState {
                     max_context_len: engine.model.config.max_context_len,
                     kv_dtype: KvDType::Q8_0,
                     repack_soa: true,
+                    ssd_offload: SsdOffloadConfig::default(),
                 },
                 state: ModelLoadState::Loaded,
                 failed: false,
@@ -148,6 +152,7 @@ impl ServerState {
                     load_options: LoadOptions {
                         repack_soa: spec.repack_soa,
                         use_cache: true,
+                        ssd_offload: spec.ssd_offload,
                     },
                     max_context_len: spec.max_context_len,
                     kv_dtype: spec.kv_dtype,
@@ -823,6 +828,7 @@ mod tests {
                 max_context_len: 256,
                 kv_dtype: KvDType::Q8_0,
                 repack_soa: true,
+                ssd_offload: SsdOffloadConfig::default(),
             }],
         ));
 
