@@ -2179,6 +2179,114 @@ pub fn flash_attention(
     );
 }
 
+/// Barrier-free wave-64 sparse FlashAttention (`head_dim = 256`, 4 planes per WG, 4 dims/lane).
+/// Avoids shared memory and workgroup barriers by reducing QK dot products with `plane_sum`.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn sparse_flash_attention_plane256_kernel(
+    q: &[f32],
+    block_table: &[u32],
+    k_cache: &[u32],
+    v_cache: &[u32],
+    sinks: &[f32],
+    selected_pos: &[u32],
+    selected_counts: &[u32],
+    out: &mut [f32],
+    n_heads: u32,
+    n_kv_heads: u32,
+    n_idx_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    row_stride_u32: u32,
+    max_selected: u32,
+    scale: f32,
+    batch: u32,
+    #[comptime] has_sinks: bool,
+    #[comptime] kv_q8: bool,
+) {
+    let n_planes = (CUBE_DIM_X as usize) / 64usize;
+    let pair_idx = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
+    let nh = n_heads as usize;
+    let total_pairs = (batch as usize) * nh;
+    let valid = pair_idx < total_pairs;
+
+    let b = if valid { pair_idx / nh } else { 0usize };
+    let h = if valid { pair_idx % nh } else { 0usize };
+    let lane = UNIT_POS_PLANE as usize;
+    let hd = head_dim as usize;
+    let nkv = n_kv_heads as usize;
+    let gqa_group = nh / nkv;
+    let kv_h = h / gqa_group;
+    let idx_h = if (n_idx_heads as usize) == 1usize {
+        0usize
+    } else {
+        kv_h
+    };
+    let count_idx = b * (n_idx_heads as usize) + idx_h;
+    let count = if valid {
+        selected_counts[count_idx] as usize
+    } else {
+        0usize
+    };
+    let sel_base = count_idx * (max_selected as usize);
+
+    let d0 = lane;
+    let d1 = lane + 64usize;
+    let d2 = lane + 128usize;
+    let d3 = lane + 192usize;
+
+    let q_base = (b * nh + h) * hd;
+    let q0 = if valid { q[q_base + d0] } else { 0.0f32 };
+    let q1 = if valid { q[q_base + d1] } else { 0.0f32 };
+    let q2 = if valid { q[q_base + d2] } else { 0.0f32 };
+    let q3 = if valid { q[q_base + d3] } else { 0.0f32 };
+
+    let mut m_i = f32::new(-1.0e30_f32);
+    let mut l_i = f32::new(0.0f32);
+    if has_sinks && valid {
+        m_i = sinks[h];
+        l_i = f32::new(1.0f32);
+    }
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+
+    for s in 0..count {
+        let t = selected_pos[sel_base + s] as usize;
+        let blk_idx = t / (block_size as usize);
+        let slot = t % (block_size as usize);
+        let phys_blk = block_table[blk_idx] as usize;
+        let row_base =
+            ((phys_blk * (block_size as usize) + slot) * nkv + kv_h) * (row_stride_u32 as usize);
+
+        let local_dot = q0 * read_kv_elem(k_cache, row_base, d0, kv_q8)
+            + q1 * read_kv_elem(k_cache, row_base, d1, kv_q8)
+            + q2 * read_kv_elem(k_cache, row_base, d2, kv_q8)
+            + q3 * read_kv_elem(k_cache, row_base, d3, kv_q8);
+        let dot = plane_sum(local_dot);
+        let score = dot * scale;
+        let m_new = f32::max(m_i, score);
+        let alpha = f32::exp(m_i - m_new);
+        let p = f32::exp(score - m_new);
+
+        acc0 = acc0 * alpha + p * read_kv_elem(v_cache, row_base, d0, kv_q8);
+        acc1 = acc1 * alpha + p * read_kv_elem(v_cache, row_base, d1, kv_q8);
+        acc2 = acc2 * alpha + p * read_kv_elem(v_cache, row_base, d2, kv_q8);
+        acc3 = acc3 * alpha + p * read_kv_elem(v_cache, row_base, d3, kv_q8);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+    }
+
+    if valid {
+        let inv_l = select(l_i > 0.0f32, 1.0f32 / l_i, 0.0f32);
+        out[q_base + d0] = acc0 * inv_l;
+        out[q_base + d1] = acc1 * inv_l;
+        out[q_base + d2] = acc2 * inv_l;
+        out[q_base + d3] = acc3 * inv_l;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_flash_attention(
     dev: &UmaDevice,
@@ -2200,9 +2308,41 @@ pub fn sparse_flash_attention(
     kv_q8: bool,
     cfg: AttnConfig<'_>,
 ) {
-    let cube_dim = (head_dim as u32).max(dev.profile.plane_dim).min(256);
     let has_sinks = cfg.sinks.is_some();
     let sinks_buf = cfg.sinks.unwrap_or(q);
+    if head_dim == 256 && dev.profile.plane_dim == 64 && dev.max_units_per_cube >= 256 {
+        let total_pairs = batch * n_heads;
+        let cubes_x = total_pairs.div_ceil(4).max(1) as u32;
+        unsafe {
+            sparse_flash_attention_plane256_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, 1, 1),
+                CubeDim::new_1d(256),
+                q.as_arg(),
+                block_table.as_arg(),
+                k_cache.as_arg(),
+                v_cache.as_arg(),
+                sinks_buf.as_arg(),
+                selected_pos.as_arg(),
+                selected_counts.as_arg(),
+                out.as_arg(),
+                n_heads as u32,
+                n_kv_heads as u32,
+                n_idx_heads as u32,
+                head_dim as u32,
+                block_size as u32,
+                row_stride_u32 as u32,
+                max_selected as u32,
+                cfg.scale,
+                batch as u32,
+                has_sinks,
+                kv_q8,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    let cube_dim = (head_dim as u32).max(dev.profile.plane_dim).min(256);
     unsafe {
         sparse_flash_attention_kernel::launch_unchecked(
             &dev.client,
