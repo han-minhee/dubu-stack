@@ -239,8 +239,7 @@ fn gpu_device() -> UmaDevice {
     UmaDevice::init(BackendPreference::Auto).expect("GPU device required for frontier parity tests")
 }
 
-#[test]
-fn synthetic_qwen4_hybrid_deltanet_qsa_hc_ple_moe_mtp_parity() {
+fn build_synthetic_qwen4_hybrid_gguf(tag: &str) -> (TempGguf, GgufFile) {
     let mut rng = Rng::new(4001);
     let h = 16usize;
     let vocab = 24usize;
@@ -452,7 +451,12 @@ fn synthetic_qwen4_hybrid_deltanet_qsa_hc_ple_moe_mtp_parity() {
     add_hc(&mut w, "blk.2.hc_ffn", &mut rng);
     add_moe(&mut w, 2, &mut rng);
 
-    let (_guard, gguf) = w.open("qwen4");
+    w.open(tag)
+}
+
+#[test]
+fn synthetic_qwen4_hybrid_deltanet_qsa_hc_ple_moe_mtp_parity() {
+    let (_guard, gguf) = build_synthetic_qwen4_hybrid_gguf("qwen4");
     let cfg = ModelConfig::from_gguf(&gguf).unwrap();
     assert_eq!(cfg.arch, ModelArch::Qwen4);
 
@@ -3640,8 +3644,19 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
         up_exps: pack_uprog(&uu_f32),
         down_exps: down_q8_proj,
         shared: None,
+        router_has_shared_gate: false,
     };
-    gpu_run_qwen4_ffn_into_scratch(&dev, &cfg, &ffn_uprog_q8, batch, false, None, &scratch);
+    gpu_run_qwen4_ffn_into_scratch(
+        &dev,
+        &cfg,
+        &ffn_uprog_q8,
+        batch,
+        false,
+        None,
+        &scratch,
+        0,
+        None,
+    );
     let top_idx = dev.read_u32(&scratch.q4_moe_top_idx).unwrap();
     let top_w = dev.read_f32(&scratch.q4_moe_top_w).unwrap();
     let got_mixed = dev.read_f32(&scratch.q4_block_out).unwrap();
@@ -3742,8 +3757,9 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
         up_exps: ggml_up,
         down_exps: ggml_down,
         shared: None,
+        router_has_shared_gate: false,
     };
-    gpu_run_qwen4_ffn_into_scratch(&dev, &cfg, &ffn_ggml, batch, false, None, &scratch);
+    gpu_run_qwen4_ffn_into_scratch(&dev, &cfg, &ffn_ggml, batch, false, None, &scratch, 0, None);
     let got_ggml = dev.read_f32(&scratch.q4_block_out).unwrap();
     let ref_ggml = cpu_moe_ref(&q5k_gate_f32, &q5k_up_f32, &q6k_down_f32);
     let mad = got_ggml[..batch * h]
@@ -3752,4 +3768,267 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(mad < 5e-2, "qwen4 ggml_raw Q5_K+Q6_K MoE mad={mad}");
+}
+
+#[test]
+fn synthetic_qwen4_batched_decode_and_multi_lora_parity() {
+    use crate::lora::{
+        LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
+        generate_synthetic_lora_gguf,
+    };
+
+    let (guard, gguf) = build_synthetic_qwen4_hybrid_gguf("qwen4_batch_lora");
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    let dev = gpu_device();
+    let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
+    assert!(gpu.supports_decode_batch());
+
+    let kv_cfg = cfg.kv_cache_config(&dev.profile, 64, KvDType::F16).unwrap();
+    let prompts: [Vec<u32>; 4] = [
+        vec![1, 2, 3],
+        vec![4, 5, 6, 7, 8],
+        vec![9, 10],
+        vec![11, 12, 13, 14, 15, 16, 17],
+    ];
+    let step1 = [18u32, 19, 20, 21];
+    let step2 = [22u32, 23, 1, 2];
+    let vocab = cfg.vocab_size;
+
+    // 1. Base B=4 batched decode parity across 2 steps vs 4 independent B=1 decodes.
+    let mut base_ref_s1 = Vec::new();
+    let mut base_ref_s2 = Vec::new();
+    {
+        let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
+        let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
+        for b in 0..4 {
+            let mut seq = kv.new_sequence(&dev);
+            gpu.forward_logits_gpu(&prompts[b], &mut kv, &mut seq, 0, &mut scratch)
+                .unwrap();
+            gpu.forward_logits_gpu(
+                &[step1[b]],
+                &mut kv,
+                &mut seq,
+                prompts[b].len(),
+                &mut scratch,
+            )
+            .unwrap();
+            base_ref_s1.push(gpu.read_logits(&scratch).unwrap()[..vocab].to_vec());
+            gpu.forward_logits_gpu(
+                &[step2[b]],
+                &mut kv,
+                &mut seq,
+                prompts[b].len() + 1,
+                &mut scratch,
+            )
+            .unwrap();
+            base_ref_s2.push(gpu.read_logits(&scratch).unwrap()[..vocab].to_vec());
+        }
+    }
+
+    {
+        let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
+        let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
+        let mut s0 = kv.new_sequence(&dev);
+        let mut s1 = kv.new_sequence(&dev);
+        let mut s2 = kv.new_sequence(&dev);
+        let mut s3 = kv.new_sequence(&dev);
+        {
+            let seqs_mut = [&mut s0, &mut s1, &mut s2, &mut s3];
+            for (b, seq) in seqs_mut.into_iter().enumerate() {
+                gpu.forward_logits_gpu(&prompts[b], &mut kv, seq, 0, &mut scratch)
+                    .unwrap();
+            }
+        }
+
+        let mut seqs_ref = [&mut s0, &mut s1, &mut s2, &mut s3];
+        gpu.forward_decode_batch_logits_gpu_with_lora(
+            &step1,
+            &mut kv,
+            &mut seqs_ref,
+            &mut scratch,
+            None,
+        )
+        .unwrap();
+        let got_s1 = gpu.read_batch_logits(&scratch, 4).unwrap();
+        let argmax_s1 = gpu.argmax_batch_logits(&scratch, 4).unwrap();
+        for b in 0..4 {
+            let row = &got_s1[b * vocab..(b + 1) * vocab];
+            assert_logits_close(
+                &format!("qwen4_b4_base_s1_slot{b}"),
+                row,
+                &base_ref_s1[b],
+                1e-3,
+            );
+            assert_eq!(argmax_s1[b] as usize, argmax(&base_ref_s1[b]));
+        }
+
+        gpu.forward_decode_batch_logits_gpu_with_lora(
+            &step2,
+            &mut kv,
+            &mut seqs_ref,
+            &mut scratch,
+            None,
+        )
+        .unwrap();
+        let got_s2 = gpu.read_batch_logits(&scratch, 4).unwrap();
+        let argmax_s2 = gpu.argmax_batch_logits(&scratch, 4).unwrap();
+        for b in 0..4 {
+            let row = &got_s2[b * vocab..(b + 1) * vocab];
+            assert_logits_close(
+                &format!("qwen4_b4_base_s2_slot{b}"),
+                row,
+                &base_ref_s2[b],
+                1e-3,
+            );
+            assert_eq!(argmax_s2[b] as usize, argmax(&base_ref_s2[b]));
+        }
+    }
+
+    // 2. Heterogeneous MultiLoraBgmv parity across B=4 mixed lengths & adapters.
+    let pid = std::process::id();
+    let lora_a_path = std::env::temp_dir().join(format!("uma_qwen4_batch_lora_a_{pid}.gguf"));
+    let lora_b_path = std::env::temp_dir().join(format!("uma_qwen4_batch_lora_b_{pid}.gguf"));
+    generate_synthetic_lora_gguf(
+        Some(&guard.0),
+        Some(&gpu.config),
+        &lora_a_path,
+        4,
+        8.0,
+        LoraDtype::Bf16,
+        LoraTargetPreset::AttnDnShared,
+        0.25,
+        11,
+        None,
+    )
+    .unwrap();
+    generate_synthetic_lora_gguf(
+        Some(&guard.0),
+        Some(&gpu.config),
+        &lora_b_path,
+        4,
+        8.0,
+        LoraDtype::Bf16,
+        LoraTargetPreset::Attn,
+        0.25,
+        22,
+        None,
+    )
+    .unwrap();
+
+    let adapter_a = LoraAdapter::from_gguf(
+        &dev,
+        &lora_a_path,
+        "a".into(),
+        1.0,
+        LoraExecMode::FusedWave32,
+        Some(LoraDtype::Bf16),
+    )
+    .unwrap();
+    let adapter_b = LoraAdapter::from_gguf(
+        &dev,
+        &lora_b_path,
+        "b".into(),
+        1.0,
+        LoraExecMode::FusedWave32,
+        Some(LoraDtype::Bf16),
+    )
+    .unwrap();
+    let mut reg = LoraRegistry::new();
+    reg.insert(&dev, adapter_a).unwrap();
+    reg.insert(&dev, adapter_b).unwrap();
+
+    let slot_names: [Option<String>; 4] =
+        [None, Some("a".into()), Some("b".into()), Some("a".into())];
+    let mut lora_ref = Vec::new();
+    {
+        let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
+        let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
+        for b in 0..4 {
+            let mut seq = kv.new_sequence(&dev);
+            let ctx = slot_names[b]
+                .as_deref()
+                .and_then(|n| reg.get(n))
+                .map(LoraRuntimeContext::Single);
+            gpu.forward_tokens_gpu_with_lora(
+                &prompts[b],
+                &mut kv,
+                &mut seq,
+                0,
+                &mut scratch,
+                true,
+                ctx,
+            )
+            .unwrap();
+            gpu.forward_tokens_gpu_with_lora(
+                &[step1[b]],
+                &mut kv,
+                &mut seq,
+                prompts[b].len(),
+                &mut scratch,
+                true,
+                ctx,
+            )
+            .unwrap();
+            lora_ref.push(gpu.read_logits(&scratch).unwrap()[..vocab].to_vec());
+        }
+    }
+
+    let delta_vs_base: f32 = lora_ref[1]
+        .iter()
+        .zip(base_ref_s1[1].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        delta_vs_base > 1e-3,
+        "expected synthetic LoRA to measurably alter logits, got max_diff={delta_vs_base}"
+    );
+
+    {
+        let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+        let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
+        let mut s0 = kv.new_sequence(&dev);
+        let mut s1 = kv.new_sequence(&dev);
+        let mut s2 = kv.new_sequence(&dev);
+        let mut s3 = kv.new_sequence(&dev);
+        {
+            let seqs_mut = [&mut s0, &mut s1, &mut s2, &mut s3];
+            for (b, seq) in seqs_mut.into_iter().enumerate() {
+                let ctx = slot_names[b]
+                    .as_deref()
+                    .and_then(|n| reg.get(n))
+                    .map(LoraRuntimeContext::Single);
+                gpu.forward_tokens_gpu_with_lora(
+                    &prompts[b],
+                    &mut kv,
+                    seq,
+                    0,
+                    &mut scratch,
+                    true,
+                    ctx,
+                )
+                .unwrap();
+            }
+        }
+        let mut seqs_ref = [&mut s0, &mut s1, &mut s2, &mut s3];
+        let ctx = LoraRuntimeContext::BatchBgmv {
+            registry: &reg,
+            slot_adapters: &slot_names,
+        };
+        gpu.forward_decode_batch_logits_gpu_with_lora(
+            &step1,
+            &mut kv,
+            &mut seqs_ref,
+            &mut scratch,
+            Some(ctx),
+        )
+        .unwrap();
+        let got = gpu.read_batch_logits(&scratch, 4).unwrap();
+        for b in 0..4 {
+            let row = &got[b * vocab..(b + 1) * vocab];
+            assert_logits_close(&format!("qwen4_b4_bgmv_slot{b}"), row, &lora_ref[b], 1e-3);
+        }
+    }
+
+    let _ = std::fs::remove_file(lora_a_path);
+    let _ = std::fs::remove_file(lora_b_path);
 }

@@ -10,6 +10,7 @@ use dubu_kv::{PagedKvCache, SequenceKv};
 
 use crate::config::{ModelConfig, Result};
 use crate::dist::DistContext;
+use crate::lora::{LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext};
 use crate::scope::{
     LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedRunControl,
 };
@@ -96,6 +97,7 @@ pub struct TransformerModel {
     pub weights: TransformerWeights,
     pub dist: Option<DistContext>,
     pub original_n_layers: usize,
+    pub lora: LoraRegistry,
 }
 
 /// Optional `(comm, parallel_mode, layer_split)` configuration for distributed loading.
@@ -141,6 +143,7 @@ impl TransformerModel {
             weights,
             dist,
             original_n_layers,
+            lora: LoraRegistry::new(),
         })
     }
 
@@ -181,6 +184,7 @@ impl TransformerModel {
             weights,
             dist,
             original_n_layers,
+            lora: LoraRegistry::new(),
         })
     }
 
@@ -702,11 +706,72 @@ impl TransformerModel {
         start_pos: usize,
         scratch: &mut ExecutionScratch,
     ) -> Result<()> {
-        self.forward_tokens_gpu(tokens, kv, seq, start_pos, scratch, true)
+        let lora_ctx = self
+            .lora
+            .active_default
+            .as_deref()
+            .and_then(|n| self.lora.get(n))
+            .filter(|a| !a.exec_mode.is_merged())
+            .map(LoraRuntimeContext::Single);
+        self.forward_tokens_gpu_with_lora(tokens, kv, seq, start_pos, scratch, true, lora_ctx)
     }
 
-    /// Run transformer forward pass, skipping final `output_norm` + `lm_head` when
-    /// `compute_logits` is `false` (e.g., intermediate prefill chunks).
+    pub fn load_lora(
+        &mut self,
+        path: &std::path::Path,
+        name: Option<String>,
+        user_scale: f32,
+        mode: LoraExecMode,
+        dtype: Option<LoraDtype>,
+    ) -> Result<String> {
+        let adapter = LoraAdapter::load(&self.dev, path, name, user_scale, mode, dtype)?;
+        let adapter_name = adapter.name.clone();
+        if mode.is_merged()
+            && let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant
+        {
+            w.merge_lora(&self.dev, &adapter, mode)?;
+        }
+        self.lora.insert(&self.dev, adapter)?;
+        self.lora.active_default = Some(adapter_name.clone());
+        Ok(adapter_name)
+    }
+
+    pub fn unload_lora(&mut self, name: &str) -> Result<bool> {
+        if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant
+            && w.merged_lora_name.as_deref() == Some(name)
+        {
+            w.unmerge_lora();
+        }
+        Ok(self.lora.remove(&self.dev, name)?.is_some())
+    }
+
+    pub fn set_active_lora(
+        &mut self,
+        name: Option<String>,
+        mode: Option<LoraExecMode>,
+    ) -> Result<()> {
+        if let Some(n) = &name {
+            let m = mode
+                .unwrap_or_else(|| self.lora.get(n).map_or(LoraExecMode::Auto, |a| a.exec_mode));
+            if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant {
+                if m.is_merged() {
+                    if let Some(ad) = self.lora.get(n) {
+                        w.merge_lora(&self.dev, ad, m)?;
+                    }
+                } else {
+                    w.unmerge_lora();
+                }
+            }
+            if let Some(ad) = self.lora.adapters.get_mut(n) {
+                ad.exec_mode = m;
+            }
+        } else if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant {
+            w.unmerge_lora();
+        }
+        self.lora.active_default = name;
+        Ok(())
+    }
+
     pub fn forward_tokens_gpu(
         &self,
         tokens: &[u32],
@@ -715,6 +780,36 @@ impl TransformerModel {
         start_pos: usize,
         scratch: &mut ExecutionScratch,
         compute_logits: bool,
+    ) -> Result<()> {
+        let lora_ctx = self
+            .lora
+            .active_default
+            .as_deref()
+            .and_then(|n| self.lora.get(n))
+            .filter(|a| !a.exec_mode.is_merged())
+            .map(LoraRuntimeContext::Single);
+        self.forward_tokens_gpu_with_lora(
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+            compute_logits,
+            lora_ctx,
+        )
+    }
+
+    /// Run transformer forward pass with optional explicit [`LoraRuntimeContext`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_gpu_with_lora(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+        compute_logits: bool,
+        lora: Option<LoraRuntimeContext<'_>>,
     ) -> Result<()> {
         if !compute_logits
             && matches!(
@@ -725,6 +820,30 @@ impl TransformerModel {
                     | ModelWeightsVariant::MiniMaxM3(_)
             )
         {
+            if let ModelWeightsVariant::Qwen4(w) = &self.weights.variant
+                && lora.is_some()
+            {
+                let lm_head = self
+                    .weights
+                    .output
+                    .as_ref()
+                    .unwrap_or(&self.weights.token_embd);
+                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    None,
+                    lora,
+                )?;
+                return Ok(());
+            }
             let opts = ScopedForwardOptions {
                 run_lm_head: false,
                 ..ScopedForwardOptions::default()
@@ -741,7 +860,7 @@ impl TransformerModel {
         match &self.weights.variant {
             ModelWeightsVariant::Standard => {}
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_into_scratch(
+                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora(
                     &self.dev,
                     &self.config,
                     w,
@@ -753,6 +872,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     None,
+                    lora,
                 )?;
                 return Ok(());
             }
@@ -1748,19 +1868,30 @@ impl TransformerModel {
         )
     }
 
-    /// Multi-slot batched greedy decode step (`1..=MAX_SPEC_VERIFY_K` concurrent sequences),
-    /// returning one greedy next-token ID per sequence slot.
-    pub fn forward_decode_batch_gpu(
+    /// Whether continuous batched decode (`1..=MAX_SPEC_VERIFY_K`) with logits readout is supported.
+    pub fn supports_decode_batch(&self) -> bool {
+        self.dist.is_none()
+            && matches!(
+                self.weights.variant,
+                ModelWeightsVariant::Qwen4(_) | ModelWeightsVariant::Standard
+            )
+    }
+
+    /// Multi-slot batched decode logits step (`1..=MAX_SPEC_VERIFY_K` concurrent sequences).
+    /// Writes `[batch, vocab_size]` logits into `scratch.logits` (`batch == 1`) or
+    /// `scratch.verify_logits` (`batch > 1`) and advances each `seqs[b]`.
+    pub fn forward_decode_batch_logits_gpu_with_lora(
         &self,
         tokens: &[u32],
         kv: &mut PagedKvCache,
         seqs: &mut [&mut SequenceKv],
         scratch: &mut ExecutionScratch,
-    ) -> Result<Vec<u32>> {
+        lora: Option<LoraRuntimeContext<'_>>,
+    ) -> Result<()> {
         let batch = tokens.len();
         if batch != seqs.len() || !(1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&batch) {
             return Err(crate::config::ModelError::Unsupported(format!(
-                "forward_decode_batch_gpu requires matching batch in 1..={}",
+                "forward_decode_batch_logits_gpu_with_lora requires matching batch in 1..={}",
                 crate::scratch::MAX_SPEC_VERIFY_K
             )));
         }
@@ -1770,18 +1901,20 @@ impl TransformerModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
-            ModelWeightsVariant::Gemma4(w) => crate::arch::gemma4::gpu_forward_gemma4_decode_batch(
-                &self.dev,
-                &self.config,
-                w,
-                &self.weights.token_embd,
-                &self.weights.output_norm,
-                lm_head,
-                tokens,
-                kv,
-                seqs,
-                scratch,
-            ),
+            ModelWeightsVariant::Qwen4(w) => {
+                crate::arch::qwen4::gpu_forward_qwen4_decode_batch_logits_with_lora(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seqs,
+                    scratch,
+                    lora,
+                )
+            }
             ModelWeightsVariant::Standard => {
                 let mut positions = Vec::with_capacity(batch);
                 let mut seq_lens = Vec::with_capacity(batch);
@@ -1823,22 +1956,99 @@ impl TransformerModel {
                     s.seq_len += 1;
                     s.token_history.push(tokens[b]);
                 }
-                let logits_buf = if batch == 1 {
-                    &scratch.logits
-                } else {
-                    &scratch.verify_logits
-                };
-                sampling::argmax_f32_batch_with_scratch(
-                    &self.dev,
-                    logits_buf,
-                    &scratch.argmax_stage1_vals,
-                    &scratch.argmax_stage1_idxs,
-                    &scratch.batch_argmax_out,
-                    batch,
-                    self.config.vocab_size,
-                );
-                let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
-                Ok(ids[..batch].to_vec())
+                Ok(())
+            }
+            _ => Err(crate::config::ModelError::Unsupported(format!(
+                "forward_decode_batch_logits_gpu_with_lora not yet supported for {:?}",
+                self.config.arch
+            ))),
+        }
+    }
+
+    /// Greedy argmax over the batched decode logits buffer (`batch` rows of `vocab_size`).
+    pub fn argmax_batch_logits(
+        &self,
+        scratch: &ExecutionScratch,
+        batch: usize,
+    ) -> Result<Vec<u32>> {
+        let logits_buf = if batch == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        sampling::argmax_f32_batch_with_scratch(
+            &self.dev,
+            logits_buf,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.batch_argmax_out,
+            batch,
+            self.config.vocab_size,
+        );
+        let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
+        Ok(ids[..batch].to_vec())
+    }
+
+    /// Read back `[batch * vocab_size]` logits written by `forward_decode_batch_logits_gpu_with_lora`.
+    pub fn read_batch_logits(&self, scratch: &ExecutionScratch, batch: usize) -> Result<Vec<f32>> {
+        let logits_buf = if batch == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        let v = self.dev.read_f32(logits_buf)?;
+        Ok(v[..batch * self.config.vocab_size].to_vec())
+    }
+
+    /// Multi-slot batched greedy decode step (`1..=MAX_SPEC_VERIFY_K` concurrent sequences),
+    /// returning one greedy next-token ID per sequence slot.
+    pub fn forward_decode_batch_gpu(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seqs: &mut [&mut SequenceKv],
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Vec<u32>> {
+        let batch = tokens.len();
+        if batch != seqs.len() || !(1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&batch) {
+            return Err(crate::config::ModelError::Unsupported(format!(
+                "forward_decode_batch_gpu requires matching batch in 1..={}",
+                crate::scratch::MAX_SPEC_VERIFY_K
+            )));
+        }
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        match &self.weights.variant {
+            ModelWeightsVariant::Gemma4(w) => crate::arch::gemma4::gpu_forward_gemma4_decode_batch(
+                &self.dev,
+                &self.config,
+                w,
+                &self.weights.token_embd,
+                &self.weights.output_norm,
+                lm_head,
+                tokens,
+                kv,
+                seqs,
+                scratch,
+            ),
+            ModelWeightsVariant::Qwen4(_) | ModelWeightsVariant::Standard => {
+                let default_lora = self
+                    .lora
+                    .active_default
+                    .as_deref()
+                    .and_then(|n| self.lora.get(n))
+                    .map(LoraRuntimeContext::Single);
+                self.forward_decode_batch_logits_gpu_with_lora(
+                    tokens,
+                    kv,
+                    seqs,
+                    scratch,
+                    default_lora,
+                )?;
+                self.argmax_batch_logits(scratch, batch)
             }
             _ => Err(crate::config::ModelError::Unsupported(format!(
                 "forward_decode_batch_gpu not yet supported for {:?}",

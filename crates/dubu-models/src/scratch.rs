@@ -44,6 +44,7 @@ pub struct ExecutionScratch {
     pub moe_router_logits: GpuBuffer,
     pub moe_probs: GpuBuffer,
     pub moe_accum: GpuBuffer,
+    pub lora_h: GpuBuffer,
     // Qwen 4 persistent zero-alloc scratch
     pub q4_xn: GpuBuffer,
     pub q4_hc_lo_inj: GpuBuffer,
@@ -142,7 +143,7 @@ impl ExecutionScratch {
         let max_q_dim = (cfg.n_heads * max_head_dim * 2)
             .max(
                 f.qwen4.ssm_k_heads * f.qwen4.ssm_d_k * 2
-                    + f.qwen4.ssm_v_heads * f.qwen4.ssm_d_v * 2,
+                    + f.qwen4.ssm_v_heads * (f.qwen4.ssm_d_v * 2 + 2),
             )
             .max(f.deepseek41.q_lora_rank)
             .max(f.deepseek41.o_groups * f.deepseek41.o_group_rank)
@@ -227,9 +228,10 @@ impl ExecutionScratch {
             x_q8_scales: dev.empty_f32(q8_blocks),
             x_q8_qs_alt: dev.empty_u32(q8_words),
             x_q8_scales_alt: dev.empty_f32(q8_blocks),
-            moe_router_logits: dev.empty_f32(max_batch * cfg.n_experts.max(1)),
+            moe_router_logits: dev.empty_f32(max_batch * (cfg.n_experts.max(1) + 1)),
             moe_probs: dev.empty_f32(max_batch * cfg.n_experts.max(1)),
             moe_accum: dev.empty_f32(max_batch * cfg.hidden_size),
+            lora_h: dev.empty_f32((max_batch * 256).max(256)),
             q4_xn: dev.empty_f32(q4_len(max_batch * stream_hidden)),
             q4_hc_lo_inj: dev.empty_f32(q4_len(max_batch * (hc_lr + hc_mult).max(stream_hidden))),
             q4_hc_lo: dev.empty_f32(q4_len(max_batch * hc_lr)),
@@ -436,6 +438,7 @@ impl ExecutionScratch {
             + self.moe_router_logits.byte_len()
             + self.moe_probs.byte_len()
             + self.moe_accum.byte_len()
+            + self.lora_h.byte_len()
             + self.q4_xn.byte_len()
             + self.q4_hc_lo_inj.byte_len()
             + self.q4_hc_lo.byte_len()
@@ -1050,7 +1053,7 @@ impl WeightMatrix {
                     gemv::gemv_f16_packed(dev, buf, x, out, *rows, *cols, batch);
                 }
                 Self::Bf16Packed { buf, rows, cols } => {
-                    uma_quant_kernels::gemm_bf16(dev, buf, x, out, batch, *rows, *cols);
+                    gemv::gemv_bf16_packed(dev, buf, x, out, *rows, *cols, batch);
                 }
                 Self::Uq4Bf {
                     qs,
@@ -1203,7 +1206,7 @@ impl WeightMatrix {
                     gemm::gemm_f16_packed(dev, buf, x, out, batch, *rows, *cols);
                 }
                 Self::Bf16Packed { buf, rows, cols } => {
-                    uma_quant_kernels::gemm_bf16(dev, buf, x, out, batch, *rows, *cols);
+                    gemm::gemm_bf16_packed(dev, buf, x, out, batch, *rows, *cols);
                 }
                 Self::Uq4Bf {
                     qs,
