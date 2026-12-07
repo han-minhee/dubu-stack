@@ -283,6 +283,12 @@ pub struct SequenceKv {
 }
 
 impl SequenceKv {
+    pub fn has_recurrent_states(&self) -> bool {
+        !self.conv_states.is_empty()
+            || !self.ssm_states.is_empty()
+            || !self.comp_blocks_done.is_empty()
+    }
+
     pub fn clear_step_caches(&mut self) {
         self.shared_sparse_sel.clear();
     }
@@ -699,12 +705,33 @@ impl PagedKvCache {
         seq: &mut SequenceKv,
         all_tokens: &[u32],
     ) -> Result<usize> {
+        self.prepare_for_tokens_inner(dev, seq, all_tokens, false)
+    }
+
+    /// Variant permitting KV prefix matching on recurrent (DeltaNet / Qwen4) models when the caller
+    /// separately snapshots and restores recurrent conv/SSM/indexer state for matched prefixes.
+    pub fn prepare_for_tokens_with_recurrent(
+        &mut self,
+        dev: &UmaDevice,
+        seq: &mut SequenceKv,
+        all_tokens: &[u32],
+    ) -> Result<usize> {
+        self.prepare_for_tokens_inner(dev, seq, all_tokens, true)
+    }
+
+    fn prepare_for_tokens_inner(
+        &mut self,
+        dev: &UmaDevice,
+        seq: &mut SequenceKv,
+        all_tokens: &[u32],
+        allow_recurrent: bool,
+    ) -> Result<usize> {
         let bs = self.config.block_size;
         let mut reused_tokens = 0usize;
 
-        // Prefix reuse only applies to stateless attention models (models without recurrent conv/SSM states).
+        // Prefix reuse only applies to stateless attention models unless the caller snapshots recurrent states.
         let has_recurrent = self.config.layer_specs.iter().any(|s| s.is_recurrent);
-        if !has_recurrent && seq.seq_len == 0 && all_tokens.len() > bs {
+        if (allow_recurrent || !has_recurrent) && seq.seq_len == 0 && all_tokens.len() > bs {
             let full_blocks = (all_tokens.len() - 1) / bs;
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             for b in 0..full_blocks {
@@ -786,7 +813,10 @@ impl PagedKvCache {
             seq.token_history = all_tokens[..reused_tokens].to_vec();
         }
 
-        self.ensure_capacity(dev, seq, all_tokens.len())?;
+        if let Err(err) = self.ensure_capacity(dev, seq, all_tokens.len()) {
+            self.rollback(seq, 0);
+            return Err(err);
+        }
         Ok(reused_tokens)
     }
 
@@ -820,7 +850,16 @@ impl PagedKvCache {
                 }
             }
             seq.block_table.extend_from_slice(&allocated);
-            seq.gpu_table = dev.create_u32(&seq.block_table);
+            if seq.gpu_table.len >= seq.block_table.len() {
+                if allocated.len() == 1 {
+                    sampling::write_u32_at(dev, &seq.gpu_table, old_len, allocated[0]);
+                } else {
+                    let patch = dev.create_u32(&allocated);
+                    sampling::copy_u32_range(dev, &patch, &seq.gpu_table, 0, old_len, add);
+                }
+            } else {
+                seq.gpu_table = dev.create_u32(&seq.block_table);
+            }
         }
         Ok(())
     }
@@ -851,12 +890,14 @@ impl PagedKvCache {
 
     /// Rollback sequence length to `checkpoint_len` (for speculative decoding draft rejection).
     pub fn rollback(&mut self, seq: &mut SequenceKv, checkpoint_len: usize) {
-        if checkpoint_len >= seq.seq_len {
+        let keep_blocks = checkpoint_len.div_ceil(self.config.block_size);
+        if checkpoint_len >= seq.seq_len && seq.block_table.len() <= keep_blocks {
             return;
         }
-        seq.seq_len = checkpoint_len;
-        seq.token_history.truncate(checkpoint_len);
-        let keep_blocks = checkpoint_len.div_ceil(self.config.block_size);
+        if checkpoint_len < seq.seq_len {
+            seq.seq_len = checkpoint_len;
+            seq.token_history.truncate(checkpoint_len);
+        }
         while seq.block_table.len() > keep_blocks {
             if let Some(blk) = seq.block_table.pop() {
                 let rc = &mut self.ref_counts[blk as usize];
@@ -1137,5 +1178,45 @@ mod tests {
         cache.free_sequence(&mut s3);
         drop(cache);
         let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn rollback_and_error_cleanup_do_not_leak_blocks_when_seq_len_zero() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8_0).unwrap();
+        assert_eq!(cfg.max_blocks, 4);
+        let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
+
+        // Sequence commits 2 prefix blocks (`ref_counts == 1` in `prefix_map`).
+        let p1: Vec<u32> = (0..32).collect();
+        let mut s1 = cache.new_sequence(&dev);
+        assert_eq!(cache.prepare_for_tokens(&dev, &mut s1, &p1).unwrap(), 0);
+        s1.seq_len = p1.len();
+        cache.commit_prefix_blocks(&mut s1, &p1);
+        cache.free_sequence(&mut s1);
+        assert_eq!(cache.free_block_count(), 2);
+
+        // Request 5 blocks (> 4 max_blocks) reusing p1: `ensure_capacity` must roll back `s2` so
+        // the reused prefix blocks do not stay pinned at `ref_counts == 2`.
+        let p_too_long: Vec<u32> = (0..80).collect();
+        let mut s2 = cache.new_sequence(&dev);
+        assert!(
+            cache
+                .prepare_for_tokens(&dev, &mut s2, &p_too_long)
+                .is_err()
+        );
+        assert_eq!(cache.free_block_count(), 2);
+
+        // Allocate 3 blocks for `s3` (`seq.seq_len == 0`), then `free_sequence` without ever advancing `seq_len`.
+        let mut s3 = cache.new_sequence(&dev);
+        cache.ensure_capacity(&dev, &mut s3, 48).unwrap();
+        assert_eq!(s3.seq_len, 0);
+        cache.free_sequence(&mut s3);
+
+        // All 4 blocks must still be evictable/allocatable for a subsequent 4-block sequence.
+        let p_full: Vec<u32> = (1000..1064).collect();
+        let mut s4 = cache.new_sequence(&dev);
+        assert_eq!(cache.prepare_for_tokens(&dev, &mut s4, &p_full).unwrap(), 0);
+        cache.free_sequence(&mut s4);
     }
 }
