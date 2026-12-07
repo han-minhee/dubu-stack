@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -132,6 +133,17 @@ fn resolve_model_path(path: &Path, rank: usize) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+struct Qwen4PrefixSnapshot {
+    prefix_hashes: Vec<u64>,
+    prefix_tokens: usize,
+    pinned: bool,
+    conv_states: Vec<(usize, Vec<f32>)>,
+    ssm_states: Vec<(usize, Vec<f32>)>,
+    indexer_k_raw: Vec<(usize, Vec<f32>)>,
+    indexer_k_pool: Vec<(usize, Vec<f32>)>,
+    indexer_k_pooled_blocks: Vec<(usize, usize)>,
+}
+
 /// Thread-safe UMA inference engine owning the loaded model, paged KV cache,
 /// pre-allocated scratch buffers, and tokenizer.
 pub struct Engine {
@@ -141,6 +153,7 @@ pub struct Engine {
     pub budget: UmaMemoryBudget,
     kv: Mutex<PagedKvCache>,
     scratch: Mutex<ExecutionScratch>,
+    qwen4_prefix_cache: Mutex<VecDeque<Qwen4PrefixSnapshot>>,
 }
 
 impl Engine {
@@ -336,6 +349,7 @@ impl Engine {
             budget,
             kv: Mutex::new(kv),
             scratch: Mutex::new(scratch),
+            qwen4_prefix_cache: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -519,201 +533,414 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let mut seq = kv.new_sequence(&self.dev);
-        let prompt_len = prompt_ids.len().max(1);
-        let is_dist = self.model.dist.is_some();
-        let reused = if !use_prefix_cache
-            || prompt_ids.is_empty()
-            || is_dist
-            || self.model.config.arch == ModelArch::Qwen4
-        {
-            kv.ensure_capacity(&self.dev, &mut seq, prompt_len)?;
-            0
-        } else {
-            kv.prepare_for_tokens(&self.dev, &mut seq, prompt_ids)?
-        };
+        let result = (|| -> Result<(Vec<u32>, GenerationStats)> {
+            let prompt_len = prompt_ids.len().max(1);
+            let is_dist = self.model.dist.is_some();
+            let is_qwen4 = self.model.config.arch == ModelArch::Qwen4;
+            let reused = if !use_prefix_cache || prompt_ids.is_empty() || is_dist {
+                kv.ensure_capacity(&self.dev, &mut seq, prompt_len)?;
+                0
+            } else if is_qwen4 {
+                let kv_reused =
+                    kv.prepare_for_tokens_with_recurrent(&self.dev, &mut seq, prompt_ids)?;
+                let matched = if kv_reused > 0 {
+                    let mut cache = self
+                        .qwen4_prefix_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let best_pos = cache
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, snap)| {
+                            snap.prefix_tokens < prompt_ids.len()
+                                && snap.prefix_hashes.len() <= seq.prefix_hashes.len()
+                                && seq.prefix_hashes[..snap.prefix_hashes.len()]
+                                    == snap.prefix_hashes[..]
+                        })
+                        .max_by_key(|(_, snap)| snap.prefix_tokens)
+                        .map(|(i, _)| i);
+                    best_pos.map(|idx| {
+                        let snap = cache.remove(idx).expect("checked index");
+                        let blocks = snap.prefix_tokens;
+                        if blocks < kv_reused {
+                            kv.rollback(&mut seq, blocks);
+                        }
+                        for &(k, ref data) in &snap.conv_states {
+                            seq.conv_states.insert(k, self.dev.create_f32(data));
+                        }
+                        for &(k, ref data) in &snap.ssm_states {
+                            seq.ssm_states.insert(k, self.dev.create_f32(data));
+                        }
+                        for &(k, ref data) in &snap.indexer_k_raw {
+                            seq.indexer_k_raw.insert(k, self.dev.create_f32(data));
+                        }
+                        for &(k, ref data) in &snap.indexer_k_pool {
+                            seq.indexer_k_pool.insert(k, self.dev.create_f32(data));
+                        }
+                        for &(k, v) in &snap.indexer_k_pooled_blocks {
+                            seq.indexer_k_pooled_blocks.insert(k, v);
+                        }
+                        cache.push_back(snap);
+                        blocks
+                    })
+                } else {
+                    None
+                };
+                match matched {
+                    Some(tokens) => tokens,
+                    None => {
+                        if kv_reused > 0 {
+                            kv.rollback(&mut seq, 0);
+                        }
+                        kv.ensure_capacity(&self.dev, &mut seq, prompt_len)?;
+                        0
+                    }
+                }
+            } else {
+                kv.prepare_for_tokens(&self.dev, &mut seq, prompt_ids)?
+            };
 
-        if let Some(d) = &self.model.dist {
-            d.comm.reset_stats();
-        }
-        self.dev.reset_launch_count();
-        let t_start = Instant::now();
-
-        let mut all_tokens = if prompt_ids.is_empty() {
-            vec![self.tokenizer.bos_token_id.unwrap_or(0)]
-        } else {
-            prompt_ids.to_vec()
-        };
-
-        let greedy = params.temperature <= 0.0;
-        // Chunked prefill for uncached prompt tail.
-        let mut pos = reused;
-        while pos < all_tokens.len() {
-            let chunk_end = (pos + scratch.max_batch).min(all_tokens.len());
-            let is_last_chunk = chunk_end == all_tokens.len();
-            self.broadcast_cmd(&WorkerCommand::Forward {
-                tokens: all_tokens[pos..chunk_end].to_vec(),
-                start_pos: pos,
-                need_logits: is_last_chunk && !greedy,
-                need_argmax: is_last_chunk && greedy,
-            })?;
-            self.model.forward_logits_gpu(
-                &all_tokens[pos..chunk_end],
-                &mut kv,
-                &mut seq,
-                pos,
-                &mut scratch,
-            )?;
-            pos = chunk_end;
-        }
-
-        let mut rng = LcgRng::new(params.seed);
-        let first_tok = self.sample_next(&scratch, params, &mut rng)?;
-        let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-        let prefill_tokens = all_tokens.len().saturating_sub(reused).max(1);
-        let prefill_tok_s = (prefill_tokens as f64) / (ttft_ms / 1000.0).max(1e-6);
-
-        let mut generated = Vec::new();
-        let mut itl_ms = Vec::with_capacity(params.max_tokens.saturating_sub(1));
-        let mut draft_proposed = 0usize;
-        let mut draft_accepted = 0usize;
-        let decode_start = Instant::now();
-
-        if params.max_tokens > 0 {
-            let stop_now =
-                self.tokenizer.is_stop_token(first_tok) || params.stop_tokens.contains(&first_tok);
-            generated.push(first_tok);
-            all_tokens.push(first_tok);
-            if let Some(ref tx) = stream_tx {
-                let _ = tx.send(TokenEvent {
-                    token_id: first_tok,
-                    text: self.tokenizer.decode(&[first_tok], true),
-                    finished: stop_now || params.max_tokens == 1,
-                });
+            if let Some(d) = &self.model.dist {
+                d.comm.reset_stats();
             }
-            if !stop_now {
-                while generated.len() < params.max_tokens {
-                    let step_t0 = Instant::now();
-                    let cur_pos = all_tokens.len() - 1;
-                    if !is_dist
-                        && params.speculative_ngram
-                        && params.temperature == 0.0
-                        && generated.len() + 3 <= params.max_tokens
-                        && let Some(draft) = ngram_draft(&all_tokens, 3, 3)
+            self.dev.reset_launch_count();
+            let t_start = Instant::now();
+
+            let mut all_tokens = if prompt_ids.is_empty() {
+                vec![self.tokenizer.bos_token_id.unwrap_or(0)]
+            } else {
+                prompt_ids.to_vec()
+            };
+
+            let greedy = params.temperature <= 0.0;
+            let q4_commit_pos =
+                if is_qwen4 && use_prefix_cache && !is_dist && !prompt_ids.is_empty() {
+                    let bs = kv.config.block_size.max(1);
+                    (prompt_ids.len() / bs) * bs
+                } else {
+                    0
+                };
+            let q4_base_pos =
+                if is_qwen4 && use_prefix_cache && !is_dist && reused == 0 && q4_commit_pos >= 2560
+                {
+                    let bs = kv.config.block_size.max(1);
+                    (2048 / bs) * bs
+                } else {
+                    0
+                };
+            let client_closed = || {
+                stream_tx
+                    .as_ref()
+                    .is_some_and(mpsc::UnboundedSender::is_closed)
+            };
+            // Chunked prefill for uncached prompt tail.
+            let mut pos = reused;
+            let mut cancelled_in_prefill = false;
+            while pos < all_tokens.len() {
+                if client_closed() {
+                    cancelled_in_prefill = true;
+                    break;
+                }
+                let mut chunk_end = (pos + scratch.max_batch).min(all_tokens.len());
+                if q4_base_pos > pos && chunk_end > q4_base_pos {
+                    chunk_end = q4_base_pos;
+                }
+                if q4_commit_pos > pos && chunk_end > q4_commit_pos {
+                    chunk_end = q4_commit_pos;
+                }
+                let is_last_chunk = chunk_end == all_tokens.len();
+                self.broadcast_cmd(&WorkerCommand::Forward {
+                    tokens: all_tokens[pos..chunk_end].to_vec(),
+                    start_pos: pos,
+                    need_logits: is_last_chunk && !greedy,
+                    need_argmax: is_last_chunk && greedy,
+                })?;
+                self.model.forward_logits_gpu(
+                    &all_tokens[pos..chunk_end],
+                    &mut kv,
+                    &mut seq,
+                    pos,
+                    &mut scratch,
+                )?;
+                pos = chunk_end;
+                let save_q4_snap = |kv_ref: &mut PagedKvCache,
+                                    seq_ref: &mut dubu_kv::SequenceKv,
+                                    snap_tokens: usize,
+                                    pinned: bool|
+                 -> Result<()> {
+                    kv_ref.commit_prefix_blocks(seq_ref, &all_tokens[..snap_tokens]);
+                    let snap_bufs = |map: &std::collections::HashMap<
+                        usize,
+                        dubu_kernels::GpuBuffer,
+                    >|
+                     -> Result<Vec<(usize, Vec<f32>)>> {
+                        let mut out = Vec::with_capacity(map.len());
+                        for (&k, buf) in map {
+                            out.push((k, self.dev.read_f32(buf)?));
+                        }
+                        Ok(out)
+                    };
+                    let pooled_blocks: Vec<(usize, usize)> = seq_ref
+                        .indexer_k_pooled_blocks
+                        .iter()
+                        .map(|(&k, &v)| (k, v))
+                        .collect();
+                    let snap = Qwen4PrefixSnapshot {
+                        prefix_hashes: seq_ref.prefix_hashes.clone(),
+                        prefix_tokens: snap_tokens,
+                        pinned,
+                        conv_states: snap_bufs(&seq_ref.conv_states)?,
+                        ssm_states: snap_bufs(&seq_ref.ssm_states)?,
+                        indexer_k_raw: snap_bufs(&seq_ref.indexer_k_raw)?,
+                        indexer_k_pool: snap_bufs(&seq_ref.indexer_k_pool)?,
+                        indexer_k_pooled_blocks: pooled_blocks,
+                    };
+                    let mut cache = self
+                        .qwen4_prefix_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(existing) = cache
+                        .iter()
+                        .position(|s| s.prefix_hashes == snap.prefix_hashes)
                     {
-                        draft_proposed += draft.len();
-                        let checkpoint = seq.seq_len;
-                        let mut verify_seq = Vec::with_capacity(1 + draft.len());
-                        verify_seq.push(*all_tokens.last().unwrap());
-                        verify_seq.extend_from_slice(&draft);
+                        cache.remove(existing);
+                    }
+                    while cache.len() >= 3 {
+                        if let Some(evict_idx) = cache.iter().position(|s| !s.pinned) {
+                            cache.remove(evict_idx);
+                        } else {
+                            cache.pop_front();
+                        }
+                    }
+                    cache.push_back(snap);
+                    Ok(())
+                };
+                if is_qwen4
+                    && use_prefix_cache
+                    && !is_dist
+                    && q4_base_pos > reused
+                    && pos == q4_base_pos
+                {
+                    save_q4_snap(&mut kv, &mut seq, q4_base_pos, true)?;
+                }
+                if is_qwen4
+                    && use_prefix_cache
+                    && !is_dist
+                    && q4_commit_pos > reused
+                    && pos == q4_commit_pos
+                {
+                    save_q4_snap(&mut kv, &mut seq, q4_commit_pos, false)?;
+                }
+            }
+
+            let mut rng = LcgRng::new(params.seed);
+            let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            let prefill_tokens = all_tokens.len().saturating_sub(reused).max(1);
+            let prefill_tok_s = (prefill_tokens as f64) / (ttft_ms / 1000.0).max(1e-6);
+
+            let mut generated = Vec::new();
+            let mut itl_ms = Vec::with_capacity(params.max_tokens.saturating_sub(1));
+            let mut draft_proposed = 0usize;
+            let mut draft_accepted = 0usize;
+            let decode_start = Instant::now();
+
+            if !cancelled_in_prefill && params.max_tokens > 0 {
+                let first_tok = self.sample_next(&scratch, params, &mut rng)?;
+                let stop_now = self.tokenizer.is_stop_token(first_tok)
+                    || params.stop_tokens.contains(&first_tok);
+                generated.push(first_tok);
+                all_tokens.push(first_tok);
+                if let Some(ref tx) = stream_tx {
+                    let _ = tx.send(TokenEvent {
+                        token_id: first_tok,
+                        text: self.tokenizer.decode(&[first_tok], true),
+                        finished: stop_now || params.max_tokens == 1,
+                    });
+                }
+                if !stop_now {
+                    while generated.len() < params.max_tokens {
+                        if client_closed() {
+                            break;
+                        }
+                        let step_t0 = Instant::now();
+                        let cur_pos = all_tokens.len() - 1;
+                        if !is_dist
+                            && params.speculative_ngram
+                            && greedy
+                            && !seq.has_recurrent_states()
+                            && generated.len() + 2 <= params.max_tokens
+                            && let Some(draft) = ngram_draft(
+                                &all_tokens,
+                                3,
+                                (params.max_tokens - generated.len() - 1).min(4),
+                            )
+                        {
+                            draft_proposed += draft.len();
+                            let checkpoint = seq.seq_len;
+                            let mut verify_seq = Vec::with_capacity(1 + draft.len());
+                            verify_seq.push(*all_tokens.last().unwrap());
+                            verify_seq.extend_from_slice(&draft);
+                            match self.model.forward_logits_last_k_gpu(
+                                &verify_seq,
+                                &mut kv,
+                                &mut seq,
+                                cur_pos,
+                                &mut scratch,
+                                verify_seq.len(),
+                            ) {
+                                Ok(preds) if preds.len() == verify_seq.len() => {
+                                    let accepted = draft
+                                        .iter()
+                                        .zip(&preds[..draft.len()])
+                                        .take_while(|(d, p)| d == p)
+                                        .count();
+                                    draft_accepted += accepted;
+                                    if accepted < draft.len() {
+                                        kv.rollback(&mut seq, checkpoint + 1 + accepted);
+                                    }
+                                    let elapsed_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                                    let per_tok_ms = elapsed_ms / (accepted + 1) as f64;
+                                    let mut hit_stop = false;
+                                    for tok in draft[..accepted]
+                                        .iter()
+                                        .copied()
+                                        .chain(std::iter::once(preds[accepted]))
+                                    {
+                                        itl_ms.push(per_tok_ms);
+                                        let is_stop = self.tokenizer.is_stop_token(tok)
+                                            || params.stop_tokens.contains(&tok);
+                                        generated.push(tok);
+                                        all_tokens.push(tok);
+                                        let finished =
+                                            is_stop || generated.len() >= params.max_tokens;
+                                        if let Some(ref tx) = stream_tx {
+                                            let _ = tx.send(TokenEvent {
+                                                token_id: tok,
+                                                text: self.tokenizer.decode(&[tok], true),
+                                                finished,
+                                            });
+                                        }
+                                        if is_stop || generated.len() >= params.max_tokens {
+                                            if seq.seq_len > all_tokens.len().saturating_sub(1) {
+                                                kv.rollback(
+                                                    &mut seq,
+                                                    all_tokens.len().saturating_sub(1),
+                                                );
+                                            }
+                                            hit_stop = is_stop;
+                                            break;
+                                        }
+                                    }
+                                    if hit_stop || generated.len() >= params.max_tokens {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Ok(_) | Err(dubu_models::ModelError::Unsupported(_)) => {
+                                    kv.rollback(&mut seq, checkpoint);
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+
+                        let last_tok = *all_tokens.last().unwrap();
+                        self.broadcast_cmd(&WorkerCommand::Forward {
+                            tokens: vec![last_tok],
+                            start_pos: cur_pos,
+                            need_logits: !greedy,
+                            need_argmax: greedy,
+                        })?;
                         self.model.forward_logits_gpu(
-                            &verify_seq,
+                            &[last_tok],
                             &mut kv,
                             &mut seq,
                             cur_pos,
                             &mut scratch,
                         )?;
-                        let next_tok = self.model.argmax_next_token(&scratch)?;
-                        // Simple prompt-lookup rollback safety: verify at least 1st token matches or rollback.
-                        if draft.len() == 1 && next_tok == draft[0] {
-                            draft_accepted += 1;
-                            generated.push(next_tok);
-                            all_tokens.push(next_tok);
-                            itl_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-                            continue;
-                        } else {
-                            kv.rollback(&mut seq, checkpoint);
+                        let next_tok = self.sample_next(&scratch, params, &mut rng)?;
+                        itl_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+                        let is_stop = self.tokenizer.is_stop_token(next_tok)
+                            || params.stop_tokens.contains(&next_tok);
+                        generated.push(next_tok);
+                        all_tokens.push(next_tok);
+                        let finished = is_stop || generated.len() >= params.max_tokens;
+                        if let Some(ref tx) = stream_tx {
+                            let _ = tx.send(TokenEvent {
+                                token_id: next_tok,
+                                text: self.tokenizer.decode(&[next_tok], true),
+                                finished,
+                            });
                         }
-                    }
-
-                    let last_tok = *all_tokens.last().unwrap();
-                    self.broadcast_cmd(&WorkerCommand::Forward {
-                        tokens: vec![last_tok],
-                        start_pos: cur_pos,
-                        need_logits: !greedy,
-                        need_argmax: greedy,
-                    })?;
-                    self.model.forward_logits_gpu(
-                        &[last_tok],
-                        &mut kv,
-                        &mut seq,
-                        cur_pos,
-                        &mut scratch,
-                    )?;
-                    let next_tok = self.sample_next(&scratch, params, &mut rng)?;
-                    itl_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-                    let is_stop = self.tokenizer.is_stop_token(next_tok)
-                        || params.stop_tokens.contains(&next_tok);
-                    generated.push(next_tok);
-                    all_tokens.push(next_tok);
-                    let finished = is_stop || generated.len() >= params.max_tokens;
-                    if let Some(ref tx) = stream_tx {
-                        let _ = tx.send(TokenEvent {
-                            token_id: next_tok,
-                            text: self.tokenizer.decode(&[next_tok], true),
-                            finished,
-                        });
-                    }
-                    if is_stop {
-                        break;
+                        if is_stop {
+                            break;
+                        }
                     }
                 }
             }
-        }
 
-        let decode_secs = decode_start.elapsed().as_secs_f64();
-        let decode_count = generated.len().saturating_sub(1);
-        let tpot_ms = if decode_count > 0 && decode_secs > 0.0 {
-            (decode_secs * 1000.0) / decode_count as f64
-        } else {
-            0.0
-        };
-        let decode_tok_s = if decode_count > 0 && decode_secs > 0.0 {
-            decode_count as f64 / decode_secs
-        } else {
-            0.0
-        };
-        let bytes_per_tok = self.model.bytes_per_decode_token() as f64;
-        let world_sz = self.model.dist.as_ref().map_or(1, |d| d.world_size()) as f64;
-        let effective_bandwidth_gbs = (decode_tok_s * bytes_per_tok) / 1.0e9;
-        let peak_bandwidth_pct = (effective_bandwidth_gbs
-            / (self.dev.profile.estimated_bandwidth_gbs * world_sz).max(1.0))
-            * 100.0;
+            let decode_secs = decode_start.elapsed().as_secs_f64();
+            let decode_count = generated.len().saturating_sub(1);
+            let tpot_ms = if decode_count > 0 && decode_secs > 0.0 {
+                (decode_secs * 1000.0) / decode_count as f64
+            } else {
+                0.0
+            };
+            let decode_tok_s = if decode_count > 0 && decode_secs > 0.0 {
+                decode_count as f64 / decode_secs
+            } else {
+                0.0
+            };
+            let bytes_per_tok = self.model.bytes_per_decode_token() as f64;
+            let world_sz = self.model.dist.as_ref().map_or(1, |d| d.world_size()) as f64;
+            let effective_bandwidth_gbs = (decode_tok_s * bytes_per_tok) / 1.0e9;
+            let peak_bandwidth_pct = (effective_bandwidth_gbs
+                / (self.dev.profile.estimated_bandwidth_gbs * world_sz).max(1.0))
+                * 100.0;
 
-        if use_prefix_cache && !is_dist && self.model.config.arch != ModelArch::Qwen4 {
-            kv.commit_prefix_blocks(&mut seq, &all_tokens);
-        }
+            if use_prefix_cache && !is_dist && self.model.config.arch != ModelArch::Qwen4 {
+                kv.commit_prefix_blocks(&mut seq, &all_tokens);
+            }
+
+            let comm_stats = self
+                .model
+                .dist
+                .as_ref()
+                .map(|d| d.comm.stats())
+                .unwrap_or_default();
+
+            Ok((
+                generated.clone(),
+                GenerationStats {
+                    prompt_tokens: prompt_len,
+                    prefix_reused_tokens: reused,
+                    generated_tokens: generated.len(),
+                    ttft_ms,
+                    tpot_ms,
+                    itl_ms,
+                    prefill_tok_s,
+                    decode_tok_s,
+                    effective_bandwidth_gbs,
+                    peak_bandwidth_pct,
+                    kernel_launches: self.dev.launch_count(),
+                    draft_accepted_tokens: draft_accepted,
+                    draft_proposed_tokens: draft_proposed,
+                    comm_ms: comm_stats.total_comm_us as f64 / 1000.0,
+                    rdma_tx_bytes: comm_stats.tx_bytes,
+                    rdma_rx_bytes: comm_stats.rx_bytes,
+                    allreduce_calls: comm_stats.allreduce_calls,
+                },
+            ))
+        })();
+
         kv.free_sequence(&mut seq);
-        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
-
-        let comm_stats = self
-            .model
-            .dist
-            .as_ref()
-            .map(|d| d.comm.stats())
-            .unwrap_or_default();
-
-        Ok((
-            generated.clone(),
-            GenerationStats {
-                prompt_tokens: prompt_len,
-                prefix_reused_tokens: reused,
-                generated_tokens: generated.len(),
-                ttft_ms,
-                tpot_ms,
-                itl_ms,
-                prefill_tok_s,
-                decode_tok_s,
-                effective_bandwidth_gbs,
-                peak_bandwidth_pct,
-                kernel_launches: self.dev.launch_count(),
-                draft_accepted_tokens: draft_accepted,
-                draft_proposed_tokens: draft_proposed,
-                comm_ms: comm_stats.total_comm_us as f64 / 1000.0,
-                rdma_tx_bytes: comm_stats.tx_bytes,
-                rdma_rx_bytes: comm_stats.rx_bytes,
-                allreduce_calls: comm_stats.allreduce_calls,
-            },
-        ))
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match result {
+            Ok(out) => {
+                reset_res?;
+                Ok(out)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Evaluate exact next-token logit distributions for positions `eval_start..(tokens.len() - 1)`.
@@ -1147,6 +1374,26 @@ impl Engine {
         if params.temperature <= 0.0 {
             return Ok(self.model.argmax_next_token(scratch)?);
         }
+        if params.top_k == 0
+            && params.top_p >= 1.0
+            && let Some(tok) =
+                self.model
+                    .sample_gumbel_next_token(scratch, params.temperature, rng.next_u32())?
+        {
+            return Ok(tok);
+        }
+        let window = 16.0 * params.temperature.max(1e-5);
+        if let Some(mut pairs) = self.model.filter_top_candidates(scratch, window)?
+            && (params.top_k == 0 || pairs.len() >= params.top_k)
+        {
+            return Ok(sample_top_k_p_pairs(
+                &mut pairs,
+                params.temperature,
+                params.top_k,
+                params.top_p,
+                rng,
+            ));
+        }
         let logits = self.model.read_logits(scratch)?;
         Ok(sample_top_k_p(
             &logits,
@@ -1185,23 +1432,31 @@ impl LcgRng {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
         ((self.0 >> 40) as f32) / ((1u32 << 24) as f32)
     }
+
+    fn next_u32(&mut self) -> u32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (self.0 >> 32) as u32
+    }
 }
 
-fn sample_top_k_p(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut LcgRng) -> u32 {
-    let mut pairs: Vec<(u32, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (i as u32, v / temp.max(1e-5)))
-        .collect();
-    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if top_k > 0 && pairs.len() > top_k {
+fn sample_top_k_p_pairs(
+    pairs: &mut Vec<(u32, f32)>,
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut LcgRng,
+) -> u32 {
+    let inv_t = 1.0 / temp.max(1e-5);
+    for (_, v) in pairs.iter_mut() {
+        *v *= inv_t;
+    }
+    if top_k > 0 && top_k < pairs.len() {
+        pairs.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
         pairs.truncate(top_k);
     }
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mx = pairs[0].1;
-    let mut probs: Vec<(u32, f32)> = pairs
-        .into_iter()
-        .map(|(i, v)| (i, (v - mx).exp()))
-        .collect();
+    let mut probs: Vec<(u32, f32)> = pairs.iter().map(|&(i, v)| (i, (v - mx).exp())).collect();
     let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
     for (_, p) in &mut probs {
         *p /= sum;
@@ -1226,6 +1481,15 @@ fn sample_top_k_p(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut
         }
     }
     probs[0].0
+}
+
+fn sample_top_k_p(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut LcgRng) -> u32 {
+    let mut pairs: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i as u32, v))
+        .collect();
+    sample_top_k_p_pairs(&mut pairs, temp, top_k, top_p, rng)
 }
 
 #[cfg(test)]
@@ -1352,5 +1616,32 @@ mod tests {
 
         assert!(!tokens.is_empty());
         assert_eq!(stats.prompt_tokens, 3);
+
+        // Multi-token n-gram speculative decode must match greedy non-speculative tokens identically
+        let (base_toks, _) = engine
+            .generate_tokens(
+                &[0, 1, 2, 0, 1, 2],
+                &GenerateParams {
+                    max_tokens: 16,
+                    temperature: 0.0,
+                    speculative_ngram: false,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+        let (spec_toks, _) = engine
+            .generate_tokens(
+                &[0, 1, 2, 0, 1, 2],
+                &GenerateParams {
+                    max_tokens: 16,
+                    temperature: 0.0,
+                    speculative_ngram: true,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(spec_toks, base_toks);
     }
 }

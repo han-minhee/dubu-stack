@@ -91,7 +91,7 @@ impl ServerState {
                 spec: CatalogModel {
                     id,
                     path,
-                    max_context_len: engine.model.config.max_context_len,
+                    max_context_len: engine.max_context_len(),
                     kv_dtype: KvDType::Q8_0,
                     repack_soa: true,
                     ssd_offload: SsdOffloadConfig::default(),
@@ -264,6 +264,8 @@ async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
             json!({
                 "id": s.spec.id,
                 "object": "model",
+                "max_model_len": s.spec.max_context_len,
+                "context_length": s.spec.max_context_len,
                 "status": {
                     "value": s.state,
                     "failed": s.failed,
@@ -351,10 +353,16 @@ async fn chat_completions(
         return stream_chat_sse(engine, model_id, prompt, params).into_response();
     }
 
+    let max_tokens = params.max_tokens;
     let res = tokio::task::spawn_blocking(move || engine.generate_text(&prompt, &params)).await;
     match res {
         Ok(Ok((text, _ids, stats))) => {
             let now = epoch_secs();
+            let finish_reason = if stats.generated_tokens >= max_tokens {
+                "length"
+            } else {
+                "stop"
+            };
             Json(json!({
                 "id": format!("chatcmpl-dubu-{now}"),
                 "object": "chat.completion",
@@ -366,12 +374,15 @@ async fn chat_completions(
                         "role": "assistant",
                         "content": text,
                     },
-                    "finish_reason": "stop",
+                    "finish_reason": finish_reason,
                 }],
                 "usage": {
                     "prompt_tokens": stats.prompt_tokens,
                     "completion_tokens": stats.generated_tokens,
                     "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": stats.prefix_reused_tokens,
+                    },
                 },
                 "dubu_stats": stats,
             }))
@@ -397,15 +408,19 @@ fn stream_chat_sse(
     params: GenerateParams,
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
+    let (stats_tx, stats_rx) = tokio::sync::oneshot::channel();
     let (ev_tx, ev_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     let now = epoch_secs();
     let req_id = format!("chatcmpl-dubu-{now}");
+    let max_tokens = params.max_tokens;
 
     tokio::task::spawn_blocking(move || {
         let ids = engine
             .tokenizer
             .encode(&prompt, engine.tokenizer.add_bos_token);
-        let _ = engine.generate_tokens(&ids, &params, Some(tx));
+        if let Ok((_, stats)) = engine.generate_tokens(&ids, &params, Some(tx)) {
+            let _ = stats_tx.send(stats);
+        }
     });
 
     tokio::spawn(async move {
@@ -418,7 +433,7 @@ fn stream_chat_sse(
                 "choices": [{
                     "index": 0,
                     "delta": {"content": ev.text},
-                    "finish_reason": if ev.finished { json!("stop") } else { Value::Null },
+                    "finish_reason": Value::Null,
                 }]
             });
             if ev_tx
@@ -432,7 +447,52 @@ fn stream_chat_sse(
                 break;
             }
         }
-        let _ = ev_tx.send(Ok(Event::default().data("[DONE]"))).await;
+        let final_chunk = match stats_rx.await {
+            Ok(stats) => {
+                let finish_reason = if stats.generated_tokens >= max_tokens {
+                    "length"
+                } else {
+                    "stop"
+                };
+                json!({
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": now,
+                    "model": model_id,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": finish_reason,
+                    }],
+                    "usage": {
+                        "prompt_tokens": stats.prompt_tokens,
+                        "completion_tokens": stats.generated_tokens,
+                        "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                        "prompt_tokens_details": {
+                            "cached_tokens": stats.prefix_reused_tokens,
+                        },
+                    }
+                })
+            }
+            Err(_) => json!({
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": now,
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop",
+                }]
+            }),
+        };
+        if ev_tx
+            .send(Ok(Event::default().data(final_chunk.to_string())))
+            .await
+            .is_ok()
+        {
+            let _ = ev_tx.send(Ok(Event::default().data("[DONE]"))).await;
+        }
     });
 
     Sse::new(ReceiverStream(ev_rx)).keep_alive(KeepAlive::default())
@@ -855,7 +915,12 @@ mod tests {
         assert!(load_resp.contains("\"success\":true"));
 
         let models_after = http_req(addr, "GET", "/models", None).await;
-        assert!(models_after.contains("loaded"));
+        assert!(
+            models_after.contains("loaded")
+                && models_after.contains("\"max_model_len\":256")
+                && models_after.contains("\"context_length\":256"),
+            "models_after={models_after}"
+        );
 
         let chat_resp = http_req(
             addr,
@@ -865,7 +930,7 @@ mod tests {
         )
         .await;
         assert!(
-            chat_resp.contains("chat.completion"),
+            chat_resp.contains("chat.completion") && chat_resp.contains("\"cached_tokens\":"),
             "chat_resp={chat_resp}"
         );
 
@@ -876,7 +941,10 @@ mod tests {
             Some(r#"{"model":"test-qwen3","messages":[{"role":"user","content":"t2"}],"max_tokens":3,"stream":true}"#),
         )
         .await;
-        assert!(sse_resp.contains("data: [DONE]"), "sse_resp={sse_resp}");
+        assert!(
+            sse_resp.contains("data: [DONE]") && sse_resp.contains("\"cached_tokens\":"),
+            "sse_resp={sse_resp}"
+        );
 
         let comp_resp = http_req(
             addr,
