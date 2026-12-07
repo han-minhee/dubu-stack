@@ -17,7 +17,7 @@ pub use model::TransformerModel;
 pub use scope::{
     LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedForwardProfile,
 };
-pub use scratch::{ExecutionScratch, WeightMatrix};
+pub use scratch::{ExecutionScratch, MAX_SPEC_VERIFY_K, WeightMatrix};
 pub use weights::{
     ExpertWeights, FfnWeights, LayerWeights, LoadOptions, ModelWeightsVariant, TransformerWeights,
 };

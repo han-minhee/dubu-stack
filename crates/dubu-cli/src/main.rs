@@ -149,6 +149,10 @@ enum Commands {
         no_repack: bool,
         #[arg(long, default_value_t = false)]
         speculative_ngram: bool,
+        #[arg(long, default_value_t = false)]
+        speculative_mtp: bool,
+        #[arg(long, default_value_t = 0)]
+        speculative_k: usize,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -172,6 +176,8 @@ enum Commands {
         ctx: usize,
         #[arg(long, default_value = "q8_0")]
         kv_dtype: String,
+        #[arg(long, default_value_t = 1)]
+        batch_decode: usize,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -360,6 +366,8 @@ async fn async_main() -> Result<()> {
             kv_dtype,
             no_repack,
             speculative_ngram,
+            speculative_mtp,
+            speculative_k,
             dist,
             ssd,
         } => cmd_run(
@@ -372,6 +380,8 @@ async fn async_main() -> Result<()> {
             parse_kv_dtype(&kv_dtype)?,
             !no_repack,
             speculative_ngram,
+            speculative_mtp,
+            speculative_k,
             dist.to_config()?,
             ssd.to_config()?,
         ),
@@ -384,6 +394,7 @@ async fn async_main() -> Result<()> {
             iters,
             ctx,
             kv_dtype,
+            batch_decode,
             dist,
             ssd,
         } => cmd_bench(
@@ -396,6 +407,7 @@ async fn async_main() -> Result<()> {
             iters,
             ctx,
             parse_kv_dtype(&kv_dtype)?,
+            batch_decode,
             dist.to_config()?,
             ssd.to_config()?,
         ),
@@ -615,6 +627,8 @@ fn cmd_run(
     kv_dtype: KvDType,
     repack_soa: bool,
     speculative_ngram: bool,
+    speculative_mtp: bool,
+    speculative_k: usize,
     dist_cfg: DistConfig,
     ssd_offload: SsdOffloadConfig,
 ) -> Result<()> {
@@ -641,6 +655,8 @@ fn cmd_run(
         max_tokens,
         temperature,
         speculative_ngram,
+        speculative_mtp,
+        speculative_draft_k: speculative_k,
         ..GenerateParams::default()
     };
     let (text, _ids, stats) = engine.generate_text(prompt, &params)?;
@@ -659,6 +675,14 @@ fn cmd_run(
         stats.peak_bandwidth_pct,
         stats.kernel_launches
     );
+    if stats.draft_proposed_tokens > 0 {
+        eprintln!(
+            "speculative: accepted {}/{} draft tokens ({:.1}% accept)",
+            stats.draft_accepted_tokens,
+            stats.draft_proposed_tokens,
+            (stats.draft_accepted_tokens as f64 / stats.draft_proposed_tokens as f64) * 100.0,
+        );
+    }
     if let Some(st) = engine.ssd_offload_stats() {
         eprintln!(
             "ssd offload: table {:.2} GiB, dram cache {:.1} MiB, hit {:.1}% (hits={}, misses={}, dedup={}), reads={} ({:.2} MiB), direct_io={}",
@@ -791,6 +815,7 @@ fn cmd_bench(
     iters: usize,
     ctx: usize,
     kv_dtype: KvDType,
+    batch_decode: usize,
     dist_cfg: DistConfig,
     ssd_offload: SsdOffloadConfig,
 ) -> Result<()> {
@@ -875,7 +900,7 @@ fn cmd_bench(
                 stop_tokens: vec![],
                 ..GenerateParams::default()
             };
-            let (_out, stats) = engine.generate_tokens(&prompt_ids, &params, None)?;
+            let (_out, stats) = engine.generate_tokens_isolated(&prompt_ids, &params, None)?;
             println!(
                 "pp{pp}: {:.2} tok/s (TTFT {:.1} ms) | tg{tg}: {:.2} tok/s | eff BW: {:.2} GB/s ({:.1}% peak) | launches: {} | comm: {:.1} ms ({} AR)",
                 stats.prefill_tok_s,
@@ -886,6 +911,27 @@ fn cmd_bench(
                 stats.kernel_launches,
                 stats.comm_ms,
                 stats.allreduce_calls,
+            );
+        }
+
+        if batch_decode > 1 {
+            let b_slots = batch_decode.min(dubu_models::MAX_SPEC_VERIFY_K);
+            let b_prompts: Vec<Vec<u32>> = (0..b_slots)
+                .map(|slot| {
+                    (0..64 + slot * 7)
+                        .map(|i| ((i * 11 + slot * 97 + 5) % vocab) as u32)
+                        .collect()
+                })
+                .collect();
+            let (_outs, bst) = engine.generate_batch_greedy(&b_prompts, 32)?;
+            println!(
+                "batch-decode B={}: {} total decode tok | agg_decode: {:.2} tok/s ({:.2} tok/s/slot) | agg_eff BW: {:.2} GB/s | prefill: {:.2} tok/s",
+                bst.slots,
+                bst.total_decode_tokens,
+                bst.aggregate_decode_tok_s,
+                bst.per_slot_decode_tok_s,
+                bst.effective_bandwidth_gbs,
+                bst.prefill_tok_s,
             );
         }
 

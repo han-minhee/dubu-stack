@@ -248,7 +248,7 @@ impl NativeEngineTarget {
             top_p: req.top_p,
             seed: req.seed,
             stop_tokens: req.stop_tokens.clone(),
-            speculative_ngram: false,
+            ..GenerateParams::default()
         };
         let t0 = Instant::now();
         let (token_ids, text, stats) = if let Some(ids) = &req.token_ids {

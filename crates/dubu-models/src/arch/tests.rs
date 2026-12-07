@@ -460,7 +460,7 @@ fn synthetic_qwen4_hybrid_deltanet_qsa_hc_ple_moe_mtp_parity() {
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, KvDType::F16).unwrap();
-    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut seq = kv.new_sequence(&dev);
     let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
 
@@ -478,6 +478,31 @@ fn synthetic_qwen4_hybrid_deltanet_qsa_hc_ple_moe_mtp_parity() {
         .unwrap();
     let (_, cpu_mtp) = cpu.forward_with_mtp(&prompt, Some(next_tok));
     assert_logits_close("qwen4 mtp", &gpu_mtp, &cpu_mtp.unwrap(), 5e-2);
+
+    // Wave 3 zero-alloc GPU MTP token parity & verify_last_k parity
+    {
+        let mut kv_v = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
+        let mut seq_v = kv_v.new_sequence(&dev);
+        let mut scratch_v = ExecutionScratch::new(&dev, &cfg, 8);
+        let ids_v = gpu
+            .forward_verify_last_k(&prompt, &mut kv_v, &mut seq_v, 0, &mut scratch_v)
+            .unwrap();
+        assert_eq!(ids_v.len(), prompt.len());
+        assert_eq!(
+            ids_v[prompt.len() - 1],
+            next_tok,
+            "qwen4 verify_last_k final argmax mismatch"
+        );
+        gpu.copy_qwen4_hc_stream_to_mtp(&scratch_v, prompt.len() - 1);
+        let draft0 = gpu
+            .forward_mtp_token_gpu(next_tok, &mut kv_v, &mut seq_v, 0, &mut scratch_v)
+            .unwrap();
+        assert_eq!(
+            draft0,
+            argmax(&gpu_mtp) as u32,
+            "qwen4 zero-alloc mtp token mismatch"
+        );
+    }
 
     // Next-token decode parity on a fresh sequence: prefill [1, 2, 3] then step [4]
     let mut seq2 = kv.new_sequence(&dev);
@@ -774,7 +799,7 @@ fn synthetic_qwen4_real_layout_q8_0_moe_parity() {
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let kv_cfg = cfg.kv_cache_config(&dev.profile, 64, KvDType::F16).unwrap();
-    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut scratch = ExecutionScratch::new(&dev, &cfg, 24);
 
     // 1. Short dense prefill (total_len = 6 <= top_k = 8) + decode + MTP
@@ -1015,7 +1040,7 @@ fn synthetic_gemma4_swa_shared_kv_ple_moe_softcap_parity() {
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, KvDType::F16).unwrap();
-    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut seq = kv.new_sequence(&dev);
     let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
 
@@ -1031,6 +1056,47 @@ fn synthetic_gemma4_swa_shared_kv_ple_moe_softcap_parity() {
     let gpu_dec = gpu.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
     let cpu_dec = cpu.forward(&[2, 5, 1, 7]);
     assert_logits_close("gemma4/gemini4 decode", &gpu_dec, &cpu_dec, 5e-2);
+    kv.free_sequence(&mut seq);
+
+    // Wave 3: batched multi-slot Gemma4 decode (`B = 3` varying lengths) & verify_last_k parity
+    {
+        let mut s0 = kv.new_sequence(&dev);
+        let mut s1 = kv.new_sequence(&dev);
+        let mut s2 = kv.new_sequence(&dev);
+        let p0 = [2u32, 5];
+        let p1 = [1u32, 7, 3];
+        let p2 = [6u32, 2, 4, 8];
+        gpu.forward_logits_gpu(&p0, &mut kv, &mut s0, 0, &mut scratch)
+            .unwrap();
+        gpu.forward_logits_gpu(&p1, &mut kv, &mut s1, 0, &mut scratch)
+            .unwrap();
+        gpu.forward_logits_gpu(&p2, &mut kv, &mut s2, 0, &mut scratch)
+            .unwrap();
+        let next_toks = [1u32, 4, 0];
+        let mut slot_refs = [&mut s0, &mut s1, &mut s2];
+        let got = gpu
+            .forward_decode_batch_gpu(&next_toks, &mut kv, &mut slot_refs, &mut scratch)
+            .unwrap();
+        let exp0 = argmax(&cpu.forward(&[2, 5, 1])) as u32;
+        let exp1 = argmax(&cpu.forward(&[1, 7, 3, 4])) as u32;
+        let exp2 = argmax(&cpu.forward(&[6, 2, 4, 8, 0])) as u32;
+        assert_eq!(
+            got,
+            vec![exp0, exp1, exp2],
+            "gemma4 batched decode mismatch"
+        );
+        kv.free_sequence(&mut s0);
+        kv.free_sequence(&mut s1);
+        kv.free_sequence(&mut s2);
+
+        let mut sv = kv.new_sequence(&dev);
+        let vtoks = [2u32, 5, 1, 7];
+        let vgot = gpu
+            .forward_verify_last_k(&vtoks, &mut kv, &mut sv, 0, &mut scratch)
+            .unwrap();
+        assert_eq!(vgot[3], argmax(&cpu_dec) as u32);
+        kv.free_sequence(&mut sv);
+    }
 
     // SSD-offloaded PLE + overlapped model_proj parity
     let gpu_ssd = TransformerModel::from_gguf(
@@ -1285,7 +1351,7 @@ fn synthetic_deepseek41_mhc_csa2_mla_engram_moe_parity() {
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, KvDType::F16).unwrap();
-    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut seq = kv.new_sequence(&dev);
     let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
 
@@ -1346,7 +1412,7 @@ fn synthetic_deepseek41_engram_ssd_offload_and_prefetch_parity() {
     assert!(offloaded.weights.host_resident_bytes() < offloaded.weights.ssd_offload_bytes());
 
     let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, KvDType::F16).unwrap();
-    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut seq = kv.new_sequence(&dev);
     let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
 
@@ -1574,7 +1640,7 @@ fn synthetic_inkling2_loop_attnres_relpos_shortconv_situ_moe_parity() {
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, KvDType::F16).unwrap();
-    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut seq = kv.new_sequence(&dev);
     let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
 
@@ -1717,7 +1783,7 @@ fn synthetic_minimax_m3_msa_partial_rope_swiglu_oai_moe_parity() {
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, KvDType::F16).unwrap();
-    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut seq = kv.new_sequence(&dev);
     let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
 
@@ -1868,7 +1934,7 @@ fn synthetic_minimax_m3_q4h_indexer_dense_and_sparse_parity() {
 
     for kv_dt in [KvDType::F16, KvDType::Q4H] {
         let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, kv_dt).unwrap();
-        let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+        let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
         let mut seq = kv.new_sequence(&dev);
         let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
 
@@ -3363,7 +3429,7 @@ fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
         .config
         .kv_cache_config(&dev.profile, 64, KvDType::F16)
         .unwrap();
-    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut scratch = ExecutionScratch::new(&dev, &gpu.config, 24);
 
     let mut seq = kv.new_sequence(&dev);

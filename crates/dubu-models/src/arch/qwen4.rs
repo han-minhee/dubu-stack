@@ -1634,6 +1634,52 @@ fn gpu_q4_hc_mix_from_xn(
             let _ = hc_dim;
             return;
         }
+        if use_b1_q8
+            && mix.full_channel_gate
+            && h.is_multiple_of(32)
+            && hc_lr.is_multiple_of(32)
+            && dev.profile.plane_dim >= 32
+            && let WeightMatrix::Q8_0SoA {
+                qs: up_qs,
+                scales: up_scales,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+                ..
+            } = &mix.up
+            && up_qs.len.is_multiple_of(4)
+            && qs_row_stride_u32.is_multiple_of(4)
+        {
+            gemv::gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
+                dev,
+                up_qs,
+                up_scales,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.q4_xn,
+                if write_f32_cur || !can_q8_cur {
+                    Some(&scratch.q4_cur)
+                } else {
+                    None
+                },
+                if can_q8_cur {
+                    Some(&scratch.x_q8_qs)
+                } else {
+                    None
+                },
+                if can_q8_cur {
+                    Some(&scratch.x_q8_scales)
+                } else {
+                    None
+                },
+                hc,
+                h,
+                hc_lr,
+                *qs_row_stride_u32,
+                *scales_per_row_u32,
+            );
+            let _ = hc_dim;
+            return;
+        }
         if use_b1_q8 {
             mix.up.linear_prequantized_q8_1(
                 dev,
@@ -2111,7 +2157,6 @@ fn gpu_run_qsa_layer_into_scratch(
             ratio,
             max_sel,
         );
-
         attention::sparse_flash_attention(
             dev,
             &scratch.q,
@@ -2919,6 +2964,67 @@ pub fn gpu_forward_qwen4_verify_last_k_into_scratch(
     )
 }
 
+/// Zero-allocation Qwen 4 verification forward: runs `tokens` (`1..=MAX_SPEC_VERIFY_K`),
+/// computes logits + greedy argmax for every token in `tokens`, and preserves each token's
+/// final pre-head HC stream in `scratch.residual[i * hc_dim..(i + 1) * hc_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_verify_last_k(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+) -> Result<Vec<u32>> {
+    let k = tokens.len();
+    assert!(
+        (1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&k),
+        "qwen4 verify_last_k batch {k} exceeds MAX_SPEC_VERIFY_K"
+    );
+    gpu_forward_qwen4_core(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, k, None, None,
+    )?;
+    let logits_buf = if k == 1 {
+        &scratch.logits
+    } else {
+        &scratch.verify_logits
+    };
+    sampling::argmax_f32_batch_with_scratch(
+        dev,
+        logits_buf,
+        &scratch.argmax_stage1_vals,
+        &scratch.argmax_stage1_idxs,
+        &scratch.batch_argmax_out,
+        k,
+        cfg.vocab_size,
+    );
+    let ids = dev.read_u32(&scratch.batch_argmax_out)?;
+    Ok(ids[..k].to_vec())
+}
+
+/// Copy Qwen 4 pre-head HC stream for token `tok_idx` (`scratch.residual[tok_idx * hc_dim..]`)
+/// into `scratch.q4_mtp_prev_hc` entirely on GPU.
+pub fn copy_qwen4_hc_stream_to_mtp(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    scratch: &ExecutionScratch,
+    tok_idx: usize,
+) {
+    let hc_dim = cfg.frontier.qwen4.hc_mult.max(1) * cfg.hidden_size;
+    copy_slice(
+        dev,
+        &scratch.residual,
+        &scratch.q4_mtp_prev_hc,
+        tok_idx * hc_dim,
+        0,
+        hc_dim,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_qwen4_scoped(
     dev: &UmaDevice,
@@ -3027,9 +3133,11 @@ fn gpu_forward_qwen4_core(
     };
 
     if run_embed {
+        if profile.is_some() {
+            let _ = dev.sync();
+        }
         let t_emb = profile.as_ref().map(|_| Instant::now());
-        let g_tok = scratch.upload_tokens(dev, tokens);
-        token_embd.embed_gather(dev, &g_tok, &scratch.x, batch);
+        token_embd.embed_gather_tokens(dev, tokens, &scratch.x);
         hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
         if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_emb) {
             let _ = dev.sync();
@@ -3416,10 +3524,35 @@ fn gpu_forward_qwen4_core(
                 let q_scale = 1.0 / (dk as f32).sqrt();
                 if beta_alpha.is_some()
                     && dk == 128
+                    && batch == 1
+                    && dv.is_multiple_of(8)
+                    && (dev.profile.plane_dim == 64
+                        || (dev.profile.plane_dim == 32
+                            && scratch.q4_dn_q.len.is_multiple_of(4)
+                            && scratch.q4_dn_k.len.is_multiple_of(4)
+                            && sstate.len.is_multiple_of(4)))
+                {
+                    deltanet::gated_delta_rule_step_fused_gates(
+                        dev,
+                        &scratch.q4_dn_q,
+                        &scratch.q4_dn_k,
+                        &scratch.q4_dn_v,
+                        &scratch.q4_ba,
+                        ssm_dt,
+                        ssm_a,
+                        sstate,
+                        &scratch.q4_dn_out,
+                        batch,
+                        nkh,
+                        nvh,
+                        dk,
+                        dv,
+                        q_scale,
+                    );
+                } else if beta_alpha.is_some()
+                    && dk == 128
                     && ((batch > 1 && dv.is_multiple_of(16) && dev.profile.plane_dim == 64)
-                        || (dv.is_multiple_of(32)
-                            && dev.profile.plane_dim >= 8
-                            && (batch > 1 || dev.profile.plane_dim != 64)))
+                        || (dv.is_multiple_of(32) && dev.profile.plane_dim >= 8 && batch > 1))
                 {
                     deltanet::gated_delta_rule_prefill_4col(
                         dev,
@@ -4271,6 +4404,273 @@ pub fn gpu_forward_qwen4_mtp(
     );
     let logits = dev.read_f32(&scratch.logits)?;
     Ok((logits, out_streams))
+}
+
+/// Zero-allocation GPU-resident Qwen 4 MTP forward step: reads `scratch.q4_mtp_prev_hc`,
+/// writes the updated HC streams back to `scratch.q4_mtp_prev_hc` on GPU, and returns
+/// the greedy draft token ID via a 4-byte `argmax_out` readback.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_mtp_token_gpu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    next_token: u32,
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    pos: usize,
+    scratch: &mut ExecutionScratch,
+) -> Result<u32> {
+    let mtp = weights
+        .mtp
+        .as_ref()
+        .ok_or_else(|| ModelError::Unsupported("qwen4 model has no MTP head".into()))?;
+    let h = cfg.hidden_size;
+    let hc = cfg.frontier.qwen4.hc_mult.max(1);
+    let hc_dim = hc * h;
+    let eps = cfg.rms_norm_eps;
+
+    kv.ensure_capacity(dev, seq, pos + 1)?;
+    token_embd.embed_gather_tokens(dev, &[next_token], &scratch.q4_mtp_te);
+    norm::rms_norm(
+        dev,
+        &scratch.q4_mtp_te,
+        &mtp.enorm,
+        &scratch.q4_mtp_te_n,
+        1,
+        h,
+        eps,
+    );
+
+    hyperconn::grouped_rms_norm_q8_1(
+        dev,
+        &scratch.q4_mtp_prev_hc,
+        &mtp.hnorm,
+        Some(&scratch.q4_mtp_hs_n),
+        None,
+        None,
+        1,
+        hc,
+        h,
+        eps,
+    );
+
+    hyperconn::hc_expand_init(dev, &scratch.q4_mtp_te_n, &scratch.q4_mtp_te_rep, 1, hc, h);
+    crate::arch::interleave_pair(
+        dev,
+        &scratch.q4_mtp_te_rep,
+        &scratch.q4_mtp_hs_n,
+        &scratch.q4_mtp_eh_in,
+        hc,
+        h,
+    );
+    mtp.eh_proj.linear_with_q8_1(
+        dev,
+        &scratch.q4_mtp_eh_in,
+        &scratch.residual,
+        &scratch.partial_scratch,
+        &scratch.x_q8_qs_alt,
+        &scratch.x_q8_scales_alt,
+        hc,
+    );
+
+    gpu_q4_hc_mix_into(
+        dev,
+        &mtp.attn_hc,
+        1,
+        hc,
+        h,
+        eps,
+        true,
+        false,
+        scratch,
+        true,
+        true,
+    );
+    let qsa_layer = cfg.n_layers;
+    gpu_run_qsa_layer_into_scratch(
+        dev, cfg, &mtp.attn, qsa_layer, 1, kv, seq, pos, true, scratch,
+    );
+    hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
+        dev,
+        &scratch.residual,
+        &scratch.q4_block_out,
+        &scratch.q4_hc_inj,
+        &mtp.ffn_hc.norm,
+        Some(&scratch.q4_xn),
+        if dev.supports_f16 && h.is_multiple_of(32) {
+            Some(&scratch.x_q8_qs)
+        } else {
+            None
+        },
+        if dev.supports_f16 && h.is_multiple_of(32) {
+            Some(&scratch.x_q8_scales)
+        } else {
+            None
+        },
+        1,
+        hc,
+        h,
+        eps,
+    );
+    gpu_q4_hc_mix_from_xn(dev, &mtp.ffn_hc, 1, hc, h, true, scratch, true, true);
+    gpu_run_qwen4_ffn_into_scratch(dev, cfg, &mtp.ffn, 1, h.is_multiple_of(32), None, scratch);
+    hyperconn::qwen4_hc_inject(
+        dev,
+        &scratch.residual,
+        &scratch.q4_block_out,
+        &scratch.q4_hc_inj,
+        1,
+        hc,
+        h,
+    );
+
+    // Update GPU-resident `q4_mtp_prev_hc` in place for chained multi-step MTP drafting.
+    copy_slice(
+        dev,
+        &scratch.residual,
+        &scratch.q4_mtp_prev_hc,
+        0,
+        0,
+        hc_dim,
+    );
+
+    let head_norm = mtp.hc_head_norm.as_ref().unwrap_or(&weights.hc_head_norm);
+    let head_down = mtp.hc_head_down.as_ref().unwrap_or(&weights.hc_head_down);
+    let head_up = mtp.hc_head_up.as_ref().unwrap_or(&weights.hc_head_up);
+    let head_quant = dev.supports_f16 && h.is_multiple_of(32);
+    hyperconn::grouped_rms_norm_q8_1(
+        dev,
+        &scratch.residual,
+        head_norm,
+        Some(&scratch.q4_xn),
+        if head_quant {
+            Some(&scratch.x_q8_qs)
+        } else {
+            None
+        },
+        if head_quant {
+            Some(&scratch.x_q8_scales)
+        } else {
+            None
+        },
+        1,
+        hc,
+        h,
+        eps,
+    );
+    if head_quant && head_down.can_gemv_q8_0_b1() {
+        head_down.linear_prequantized_q8_1(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.q4_hc_lo,
+        );
+    } else {
+        head_down.linear_with_q8_1(
+            dev,
+            &scratch.q4_xn,
+            &scratch.q4_hc_lo,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            1,
+        );
+    }
+    let need_up_q8 = dev.supports_f16 && head_up.can_gemv_q8_0_b1();
+    hyperconn::qwen4_hc_silu_scale_q8_1(
+        dev,
+        &scratch.q4_hc_lo,
+        if need_up_q8 {
+            None
+        } else {
+            Some(&scratch.q4_hc_lo_inj)
+        },
+        &scratch.q4_hc_inj,
+        if need_up_q8 {
+            Some(&scratch.x_q8_qs_alt)
+        } else {
+            None
+        },
+        if need_up_q8 {
+            Some(&scratch.x_q8_scales_alt)
+        } else {
+            None
+        },
+        1,
+        head_down.rows(),
+        0,
+        hc,
+    );
+    if need_up_q8 {
+        head_up.linear_prequantized_q8_1(
+            dev,
+            &scratch.x_q8_qs_alt,
+            &scratch.x_q8_scales_alt,
+            &scratch.q4_hc_gate,
+        );
+    } else {
+        head_up.linear_with_q8_1(
+            dev,
+            &scratch.q4_hc_lo_inj,
+            &scratch.q4_hc_gate,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs_alt,
+            &scratch.x_q8_scales_alt,
+            1,
+        );
+    }
+    let can_q8_lm = dev.supports_f16 && lm_head.can_gemv_q8_0_b1() && h.is_multiple_of(32);
+    hyperconn::qwen4_hc_collapse_gated_q8_1(
+        dev,
+        &scratch.q4_xn,
+        &scratch.q4_hc_gate,
+        Some(&scratch.q4_cur),
+        if can_q8_lm {
+            Some(&scratch.x_q8_qs)
+        } else {
+            None
+        },
+        if can_q8_lm {
+            Some(&scratch.x_q8_scales)
+        } else {
+            None
+        },
+        1,
+        hc,
+        h,
+        head_up.rows() == hc_dim,
+    );
+    if can_q8_lm {
+        lm_head.linear_prequantized_q8_1(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.logits,
+        );
+    } else {
+        lm_head.linear_with_q8_1(
+            dev,
+            &scratch.q4_cur,
+            &scratch.logits,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            1,
+        );
+    }
+    sampling::argmax_f32_batch_with_scratch(
+        dev,
+        &scratch.logits,
+        &scratch.argmax_stage1_vals,
+        &scratch.argmax_stage1_idxs,
+        &scratch.argmax_out,
+        1,
+        cfg.vocab_size,
+    );
+    let id = dev.read_u32(&scratch.argmax_out)?;
+    Ok(id[0])
 }
 
 // ---------- CPU Reference (Exact Parity Check) ----------
