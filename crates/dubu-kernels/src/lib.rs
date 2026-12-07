@@ -891,6 +891,57 @@ mod tests {
         sampling::argmax_f32(&dev, &g_logits, &g_idx, logits.len());
         let idx = dev.read_u32(&g_idx).unwrap();
         assert_eq!(idx[0], 777);
+
+        // Two-stage parallel batched argmax over large vocab rows
+        let v_len = 65_537usize;
+        let batch_n = 3usize;
+        let mut b_logits = vec![-5.0f32; batch_n * v_len];
+        let expected_ids = [12_345u32, 65_536u32, 3u32];
+        for (r, &eid) in expected_ids.iter().enumerate() {
+            b_logits[r * v_len + (eid as usize)] = 12.5;
+        }
+        let g_blogits = dev.create_f32(&b_logits);
+        let s1_v = dev.empty_f32(batch_n * sampling::ARGMAX_MAX_STAGE1_CUBES);
+        let s1_i = dev.empty_u32(batch_n * sampling::ARGMAX_MAX_STAGE1_CUBES);
+        let g_bout = dev.empty_u32(batch_n);
+        sampling::argmax_f32_batch_with_scratch(
+            &dev, &g_blogits, &s1_v, &s1_i, &g_bout, batch_n, v_len,
+        );
+        assert_eq!(dev.read_u32(&g_bout).unwrap(), expected_ids);
+
+        // GPU Gumbel-max sampling should concentrate heavily on dominant logit
+        let mut sharp = vec![-30.0f32; v_len];
+        sharp[42_000] = 20.0;
+        let g_sharp = dev.create_f32(&sharp);
+        let g_out1 = dev.empty_u32(1);
+        sampling::sample_gumbel_argmax_f32(
+            &dev, &g_sharp, &s1_v, &s1_i, &g_out1, v_len, 0.8, 12345,
+        );
+        assert_eq!(dev.read_u32(&g_out1).unwrap()[0], 42_000);
+
+        // Atomic-free candidate filter extracts exact subset >= max_logit - window
+        let mut sparse = vec![-40.0f32; v_len];
+        sparse[17] = 10.0;
+        sparse[32_001] = 8.0;
+        sparse[65_500] = 5.0;
+        let g_sparse = dev.create_f32(&sparse);
+        let max_pair = dev.empty_u32(2);
+        let wg_c = dev.empty_u32(64);
+        let wg_o = dev.empty_u32(64);
+        let c_tot = dev.empty_u32(1);
+        let c_ids = dev.empty_u32(128);
+        let c_vals = dev.empty_f32(128);
+        let cnt = sampling::filter_top_candidates_f32(
+            &dev, &g_sparse, &s1_v, &s1_i, &max_pair, &wg_c, &wg_o, &c_tot, &c_ids, &c_vals, v_len,
+            6.0,
+        )
+        .unwrap()
+        .expect("should fit in 128 cands");
+        assert_eq!(cnt, 3);
+        let got_ids = dev.read_u32(&c_ids).unwrap();
+        let mut sorted_ids = got_ids[..cnt].to_vec();
+        sorted_ids.sort_unstable();
+        assert_eq!(sorted_ids, vec![17, 32_001, 65_500]);
     }
 
     #[test]
@@ -1671,6 +1722,53 @@ mod tests {
         for p in 0..n_pools {
             assert!(scores[5 * n_pools + p] >= 0.0);
         }
+
+        // Verify 100% GPU qsa_select_topk_blocks matches CPU select_top_k_indices + tail expansion
+        let n_top_pools = 2usize;
+        let max_sel = (n_top_pools * ratio + ratio).min(seq_len);
+        let g_sel_pos = dev.empty_u32(seq_len * max_sel);
+        let g_sel_cnt = dev.empty_u32(seq_len);
+        indexer::qsa_select_topk_blocks(
+            &dev,
+            &gscores,
+            &g_sel_pos,
+            &g_sel_cnt,
+            seq_len,
+            0,
+            n_pools,
+            n_top_pools,
+            ratio,
+            max_sel,
+        );
+        let got_pos = dev.read_u32(&g_sel_pos).unwrap();
+        let got_cnt = dev.read_u32(&g_sel_cnt).unwrap();
+        let tail_start = n_pools * ratio;
+        for t in 0..seq_len {
+            let row_scores = &scores[t * n_pools..(t + 1) * n_pools];
+            let mut expected = Vec::new();
+            for p in indexer::select_top_k_indices(row_scores, n_top_pools) {
+                for r in 0..ratio {
+                    let p_idx = p * ratio + r;
+                    if p_idx <= t {
+                        expected.push(p_idx as u32);
+                    }
+                }
+            }
+            for p_idx in tail_start..=t {
+                if !expected.contains(&(p_idx as u32)) {
+                    expected.push(p_idx as u32);
+                }
+            }
+            expected.sort_unstable();
+            expected.dedup();
+            let c = got_cnt[t] as usize;
+            let mut actual = got_pos[t * max_sel..t * max_sel + c].to_vec();
+            actual.sort_unstable();
+            assert_eq!(
+                actual, expected,
+                "qsa_select_topk_blocks mismatch at token {t}"
+            );
+        }
     }
 
     #[test]
@@ -2333,7 +2431,7 @@ mod tests {
             let sp_bs = 16usize;
             let n_blk = sp_kv_len.div_ceil(sp_bs);
             let sp_bt = dev.create_u32(&(0..n_blk as u32).collect::<Vec<u32>>());
-            for &d_head in &[256usize, 512usize] {
+            for &d_head in &[64usize, 128usize, 256usize, 512usize] {
                 let nh_s = 4usize;
                 let nkv_s = 2usize;
                 let rs_u32 = (d_head / 32) * 9;
@@ -2414,6 +2512,64 @@ mod tests {
                             .map(|t| (exps[t] / se) * v_ref[(t * nkv_s + kh) * d_head + d])
                             .sum();
                         assert!((got_sp[h_i * d_head + d] - rv).abs() < 5e-3);
+                    }
+                }
+                // Also verify tiled prefill (`batch = 18`) for `d_head`
+                let p_batch = 18usize;
+                let p_start = sp_kv_len - p_batch;
+                let q_prefill: Vec<f32> = (0..p_batch * nh_s * d_head)
+                    .map(|i| ((i as f32) * 0.021).cos())
+                    .collect();
+                let go_pf = dev.empty_f32(p_batch * nh_s * d_head);
+                attention::flash_attention_ex_with_split(
+                    &dev,
+                    &dev.create_f32(&q_prefill),
+                    &sp_bt,
+                    &dev.create_u32(&kc),
+                    &dev.create_u32(&vc),
+                    &go_pf,
+                    None,
+                    p_start,
+                    p_batch,
+                    nh_s,
+                    nkv_s,
+                    d_head,
+                    sp_bs,
+                    rs_u32,
+                    true,
+                    attention::AttnConfig {
+                        scale: sc,
+                        window_size: 0,
+                        sinks: None,
+                    },
+                );
+                let got_pf = dev.read_f32(&go_pf).unwrap();
+                for b_i in 0..p_batch {
+                    let kv_len_b = p_start + b_i + 1;
+                    for h_i in 0..nh_s {
+                        let kh = h_i / (nh_s / nkv_s);
+                        let qh = &q_prefill
+                            [(b_i * nh_s + h_i) * d_head..(b_i * nh_s + h_i + 1) * d_head];
+                        let mut scores = Vec::with_capacity(kv_len_b);
+                        let mut mx = f32::NEG_INFINITY;
+                        for t in 0..kv_len_b {
+                            let kr =
+                                &k_ref[(t * nkv_s + kh) * d_head..(t * nkv_s + kh + 1) * d_head];
+                            let s = qh.iter().zip(kr.iter()).map(|(a, b)| a * b).sum::<f32>() * sc;
+                            mx = mx.max(s);
+                            scores.push(s);
+                        }
+                        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                        let se: f32 = exps.iter().sum();
+                        for d in 0..d_head {
+                            let rv: f32 = (0..kv_len_b)
+                                .map(|t| (exps[t] / se) * v_ref[(t * nkv_s + kh) * d_head + d])
+                                .sum();
+                            assert!(
+                                (got_pf[(b_i * nh_s + h_i) * d_head + d] - rv).abs() < 5e-3,
+                                "prefill d_head={d_head} b={b_i} h={h_i} d={d}"
+                            );
+                        }
                     }
                 }
             }
@@ -6099,6 +6255,334 @@ mod tests {
                 assert!(
                     mad < 1e-1 && cos > 0.9999,
                     "moe_forward_u3_tmac_64 tile32_k128 w256 mismatch at t={t}: mad={mad}, cos={cos}"
+                );
+            }
+        }
+
+        // Strata MoE route tail skipping parity: ratio=0.0 matches base, ratio=0.5 zeroes low tail & renormalizes
+        let ts_logits = vec![3.0f32, 2.5, 0.1, -1.0, -2.0, -3.0];
+        let g_ts_logits = dev.create_f32(&ts_logits);
+        let g_ts_idx0 = dev.empty_u32(4);
+        let g_ts_w0 = dev.empty_f32(4);
+        moe::moe_topk_softmax(&dev, &g_ts_logits, &g_ts_idx0, &g_ts_w0, 1, 6, 4, true, 1.0);
+        let g_ts_idx_s0 = dev.empty_u32(4);
+        let g_ts_w_s0 = dev.empty_f32(4);
+        moe::moe_topk_softmax_with_skip(
+            &dev,
+            &g_ts_logits,
+            &g_ts_idx_s0,
+            &g_ts_w_s0,
+            1,
+            6,
+            4,
+            true,
+            1.0,
+            0.0,
+        );
+        assert_eq!(
+            dev.read_u32(&g_ts_idx0).unwrap(),
+            dev.read_u32(&g_ts_idx_s0).unwrap()
+        );
+        assert_eq!(
+            dev.read_f32(&g_ts_w0).unwrap(),
+            dev.read_f32(&g_ts_w_s0).unwrap()
+        );
+
+        let g_ts_idx_s5 = dev.empty_u32(4);
+        let g_ts_w_s5 = dev.empty_f32(4);
+        moe::moe_topk_softmax_with_skip(
+            &dev,
+            &g_ts_logits,
+            &g_ts_idx_s5,
+            &g_ts_w_s5,
+            1,
+            6,
+            4,
+            true,
+            1.0,
+            0.5,
+        );
+        let skipped_w = dev.read_f32(&g_ts_w_s5).unwrap();
+        assert!(skipped_w[0] > 0.0 && skipped_w[1] > 0.0);
+        assert_eq!(skipped_w[2], 0.0);
+        assert_eq!(skipped_w[3], 0.0);
+        let sum_w: f32 = skipped_w.iter().sum();
+        assert!(
+            (sum_w - 1.0).abs() < 1e-4,
+            "renormalized weights sum={sum_w}"
+        );
+
+        // Portable Q8_0SoA f32 MoE Stage1+Stage2 parity + tail-skip zero check
+        let q8_h = 256usize;
+        let q8_dff = 256usize;
+        let q8_exp = 3usize;
+        let q8_k = 2usize;
+        let q8_b = 2usize;
+        let make_q8_proj = |rows_per_exp: usize, cols: usize, seed: usize| {
+            let mut raw = Vec::with_capacity(q8_exp * rows_per_exp * (cols / 32) * 34);
+            let mut f32_all = vec![0.0f32; q8_exp * rows_per_exp * cols];
+            for e in 0..q8_exp {
+                for r in 0..rows_per_exp {
+                    let row_vals: Vec<f32> = (0..cols)
+                        .map(|c| (((e * 17 + r * 5 + c + seed) % 19) as f32 - 9.0) * 0.04)
+                        .collect();
+                    let qb = dubu_core::quantize_q8_0_row(&row_vals).unwrap();
+                    let base = (e * rows_per_exp + r) * cols;
+                    dubu_core::dequantize_row(
+                        dubu_core::DType::Q8_0,
+                        &qb,
+                        &mut f32_all[base..base + cols],
+                    )
+                    .unwrap();
+                    raw.extend_from_slice(&qb);
+                }
+            }
+            let rep = dubu_core::repack_q8_0_multi_into(
+                &[(&raw, q8_exp * rows_per_exp)],
+                cols,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            (
+                dev.create_u32_from_vec_u8(rep.qs),
+                dev.create_u32_from_vec_u8(rep.scales),
+                rep.qs_row_stride_u32,
+                rep.scales_per_row_u32,
+                f32_all,
+            )
+        };
+        let (gq, gs, gqs, gss, gf) = make_q8_proj(q8_dff, q8_h, 1);
+        let (uq, us, _, _, uf) = make_q8_proj(q8_dff, q8_h, 2);
+        let (dq, ds, dqs, dss, df) = make_q8_proj(q8_h, q8_dff, 3);
+        let m_x: Vec<f32> = (0..q8_b * q8_h)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let m_idx = vec![0u32, 2u32, 1u32, 0u32];
+        let m_w = vec![0.75f32, 0.25, 1.0, 0.0];
+        let g_mx = dev.create_f32(&m_x);
+        let g_midx = dev.create_u32(&m_idx);
+        let g_mw = dev.create_f32(&m_w);
+        let g_mact = dev.empty_f32(q8_b * q8_k * q8_dff);
+        let g_mout = dev.empty_f32(q8_b * q8_h);
+        moe::moe_stage1_q8_0_soa_f32(
+            &dev, &gq, &gs, &uq, &us, &g_mx, &g_midx, &g_mact, q8_b, q8_h, q8_dff, q8_k, gqs, gss,
+        );
+        moe::moe_stage2_q8_0_soa_f32(
+            &dev, &dq, &ds, &g_mact, &g_midx, &g_mw, &g_mout, q8_b, q8_h, q8_dff, q8_k, dqs, dss,
+        );
+        let got_q8 = dev.read_f32(&g_mout).unwrap();
+        for t in 0..q8_b {
+            let xr = &m_x[t * q8_h..(t + 1) * q8_h];
+            let mut ref_out = vec![0.0f32; q8_h];
+            for s in 0..q8_k {
+                let w = m_w[t * q8_k + s];
+                if w == 0.0 {
+                    continue;
+                }
+                let e = m_idx[t * q8_k + s] as usize;
+                let gv = dubu_core::cpu_matvec_f32(
+                    &gf[e * q8_dff * q8_h..(e + 1) * q8_dff * q8_h],
+                    xr,
+                    q8_dff,
+                    q8_h,
+                    1,
+                );
+                let uv = dubu_core::cpu_matvec_f32(
+                    &uf[e * q8_dff * q8_h..(e + 1) * q8_dff * q8_h],
+                    xr,
+                    q8_dff,
+                    q8_h,
+                    1,
+                );
+                let act: Vec<f32> = gv
+                    .iter()
+                    .zip(uv.iter())
+                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                    .collect();
+                let dv = dubu_core::cpu_matvec_f32(
+                    &df[e * q8_h * q8_dff..(e + 1) * q8_h * q8_dff],
+                    &act,
+                    q8_h,
+                    q8_dff,
+                    1,
+                );
+                for r in 0..q8_h {
+                    ref_out[r] += w * dv[r];
+                }
+            }
+            let mad = max_abs_diff(&got_q8[t * q8_h..(t + 1) * q8_h], &ref_out);
+            assert!(mad < 1e-2, "moe_q8_0_soa_f32 mismatch at t={t}: mad={mad}");
+        }
+
+        // Direct GGML Q4_K / Q5_K / Q6_K / Q5_0 MoE Stage1+Stage2 parity
+        for (gate_dt, up_dt, down_dt) in [
+            (
+                dubu_core::DType::Q4_K,
+                dubu_core::DType::Q4_K,
+                dubu_core::DType::Q4_K,
+            ),
+            (
+                dubu_core::DType::Q5_K,
+                dubu_core::DType::Q5_K,
+                dubu_core::DType::Q5_0,
+            ),
+            (
+                dubu_core::DType::Q4_K,
+                dubu_core::DType::Q4_K,
+                dubu_core::DType::Q6_K,
+            ),
+        ] {
+            let make_raw_proj =
+                |dt: dubu_core::DType, rows_per_exp: usize, cols: usize, seed: u8| {
+                    let row_b = dt.row_bytes(cols).unwrap();
+                    let total_rows = q8_exp * rows_per_exp;
+                    let mut raw = vec![0u8; total_rows * row_b];
+                    let mut f32_all = vec![0.0f32; total_rows * cols];
+                    let bs = dt.block_bytes();
+                    let nb = cols / dt.block_size();
+                    for r in 0..total_rows {
+                        for b in 0..nb {
+                            let off = r * row_b + b * bs;
+                            for k in 0..bs {
+                                raw[off + k] = ((r as u8).wrapping_mul(13)
+                                    ^ (b as u8).wrapping_mul(7)
+                                    ^ (k as u8).wrapping_mul(3)
+                                    ^ seed)
+                                    | 0x01;
+                            }
+                            let s_bits =
+                                half::f16::from_f32(0.002 + (((r + b) % 5) as f32) * 0.0005)
+                                    .to_le_bytes();
+                            match dt {
+                                dubu_core::DType::Q6_K => {
+                                    raw[off + 208] = s_bits[0];
+                                    raw[off + 209] = s_bits[1];
+                                }
+                                dubu_core::DType::Q4_K | dubu_core::DType::Q5_K => {
+                                    raw[off] = s_bits[0];
+                                    raw[off + 1] = s_bits[1];
+                                    raw[off + 2] = s_bits[0];
+                                    raw[off + 3] = s_bits[1];
+                                }
+                                dubu_core::DType::Q5_0 => {
+                                    raw[off] = s_bits[0];
+                                    raw[off + 1] = s_bits[1];
+                                }
+                                _ => {}
+                            }
+                        }
+                        dubu_core::dequantize_row(
+                            dt,
+                            &raw[r * row_b..(r + 1) * row_b],
+                            &mut f32_all[r * cols..(r + 1) * cols],
+                        )
+                        .unwrap();
+                    }
+                    (dev.create_u32_from_bytes(&raw), f32_all)
+                };
+            let (gg, gf2) = make_raw_proj(gate_dt, q8_dff, q8_h, 11);
+            let (ug, uf2) = make_raw_proj(up_dt, q8_dff, q8_h, 23);
+            let (dg, df2) = make_raw_proj(down_dt, q8_h, q8_dff, 37);
+            moe::moe_stage1_ggml_raw(
+                &dev, &gg, gate_dt, &ug, up_dt, &g_mx, &g_midx, &g_mact, q8_b, q8_h, q8_dff, q8_k,
+            );
+            let got_act = dev.read_f32(&g_mact).unwrap();
+            for t in 0..q8_b {
+                let xr = &m_x[t * q8_h..(t + 1) * q8_h];
+                for s in 0..q8_k {
+                    let e = m_idx[t * q8_k + s] as usize;
+                    let gv = dubu_core::cpu_matvec_f32(
+                        &gf2[e * q8_dff * q8_h..(e + 1) * q8_dff * q8_h],
+                        xr,
+                        q8_dff,
+                        q8_h,
+                        1,
+                    );
+                    let uv = dubu_core::cpu_matvec_f32(
+                        &uf2[e * q8_dff * q8_h..(e + 1) * q8_dff * q8_h],
+                        xr,
+                        q8_dff,
+                        q8_h,
+                        1,
+                    );
+                    let ref_act: Vec<f32> = gv
+                        .iter()
+                        .zip(uv.iter())
+                        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                        .collect();
+                    let off = (t * q8_k + s) * q8_dff;
+                    let mad = max_abs_diff(&got_act[off..off + q8_dff], &ref_act);
+                    assert!(
+                        mad < 5e-2,
+                        "stage1 ({gate_dt:?}/{up_dt:?}) mismatch at t={t} s={s}: mad={mad} got0={} ref0={}",
+                        got_act[off],
+                        ref_act[0]
+                    );
+                }
+            }
+            moe::moe_stage2_ggml_raw(
+                &dev, &dg, down_dt, &g_mact, &g_midx, &g_mw, &g_mout, q8_b, q8_h, q8_dff, q8_k,
+            );
+            let got_raw = dev.read_f32(&g_mout).unwrap();
+            for t in 0..q8_b {
+                let xr = &m_x[t * q8_h..(t + 1) * q8_h];
+                let mut ref_out = vec![0.0f32; q8_h];
+                for s in 0..q8_k {
+                    let w = m_w[t * q8_k + s];
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let e = m_idx[t * q8_k + s] as usize;
+                    let gv = dubu_core::cpu_matvec_f32(
+                        &gf2[e * q8_dff * q8_h..(e + 1) * q8_dff * q8_h],
+                        xr,
+                        q8_dff,
+                        q8_h,
+                        1,
+                    );
+                    let uv = dubu_core::cpu_matvec_f32(
+                        &uf2[e * q8_dff * q8_h..(e + 1) * q8_dff * q8_h],
+                        xr,
+                        q8_dff,
+                        q8_h,
+                        1,
+                    );
+                    let act: Vec<f32> = gv
+                        .iter()
+                        .zip(uv.iter())
+                        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                        .collect();
+                    let dv = dubu_core::cpu_matvec_f32(
+                        &df2[e * q8_h * q8_dff..(e + 1) * q8_h * q8_dff],
+                        &act,
+                        q8_h,
+                        q8_dff,
+                        1,
+                    );
+                    for r in 0..q8_h {
+                        ref_out[r] += w * dv[r];
+                    }
+                }
+                let mad = max_abs_diff(&got_raw[t * q8_h..(t + 1) * q8_h], &ref_out);
+                let (worst_r, _) = got_raw[t * q8_h..(t + 1) * q8_h]
+                    .iter()
+                    .zip(ref_out.iter())
+                    .enumerate()
+                    .max_by(|(_, (a, b)), (_, (c, d))| (*a - *b).abs().total_cmp(&(*c - *d).abs()))
+                    .unwrap();
+                assert!(
+                    mad < 5e-2,
+                    "moe_ggml_raw ({gate_dt:?}/{up_dt:?}/{down_dt:?}) mismatch at t={t}: mad={mad} worst_r={worst_r} got={} ref={} | r0=({},{}) r1=({},{}) r2=({},{})",
+                    got_raw[t * q8_h + worst_r],
+                    ref_out[worst_r],
+                    got_raw[t * q8_h],
+                    ref_out[0],
+                    got_raw[t * q8_h + 1],
+                    ref_out[1],
+                    got_raw[t * q8_h + 2],
+                    ref_out[2],
                 );
             }
         }

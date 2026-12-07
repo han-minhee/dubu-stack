@@ -1587,7 +1587,10 @@ fn gpu_q4_hc_mix_from_xn(
             && h.is_multiple_of(128)
             && hc_lr.is_multiple_of(64)
             && dev.profile.plane_dim == 64
-            && dev.profile.family == TargetFamily::AmdRdnaUma
+            && matches!(
+                dev.profile.family,
+                TargetFamily::AmdRdnaUma | TargetFamily::QualcommAdreno
+            )
             && dev.supports_cmma_i8_i32
             && let WeightMatrix::Q8_0SoA {
                 qs: up_qs,
@@ -1807,7 +1810,7 @@ fn gpu_run_qsa_layer_into_scratch(
     seq: &mut SequenceKv,
     start_pos: usize,
     cur_already_q8_1: bool,
-    scratch: &ExecutionScratch,
+    scratch: &mut ExecutionScratch,
 ) {
     let Qwen4AttnWeights::Qsa {
         wq,
@@ -2078,14 +2081,16 @@ fn gpu_run_qsa_layer_into_scratch(
         );
 
         let n_pools = total_len / ratio;
+        let n_top_pools = (q4.qsa_top_k / ratio).max(1);
+        let max_sel = (n_top_pools * ratio + ratio).min(total_len);
+        scratch.ensure_q4_qsa(dev, batch, n_pools.max(1), max_sel);
         let ik_pool = seq.indexer_k_pool.get(&layer_idx).unwrap();
-        let scores = if n_pools > 0 {
-            let sbuf = dev.empty_f32(batch * n_pools);
+        if n_pools > 0 {
             indexer::qsa_score_blocks(
                 dev,
                 &scratch.q4_idx_q,
                 ik_pool,
-                &sbuf,
+                &scratch.q4_qsa_scores,
                 batch,
                 start_pos,
                 n_idx_h,
@@ -2093,52 +2098,28 @@ fn gpu_run_qsa_layer_into_scratch(
                 n_pools,
                 ratio,
             );
-            dev.read_f32(&sbuf).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let n_top_pools = (q4.qsa_top_k / ratio).max(1);
-        let tail_start = n_pools * ratio;
-        let max_sel = (n_top_pools * ratio + ratio).min(total_len);
-        let mut sel_pos = vec![0u32; batch * max_sel];
-        let mut sel_cnt = vec![0u32; batch];
-        for t in 0..batch {
-            let pos_q = start_pos + t;
-            let mut chosen = Vec::with_capacity(max_sel);
-            if n_pools > 0 {
-                let row_scores = &scores[t * n_pools..(t + 1) * n_pools];
-                for p in indexer::select_top_k_indices(row_scores, n_top_pools) {
-                    for r in 0..ratio {
-                        let p_idx = p * ratio + r;
-                        if p_idx <= pos_q {
-                            chosen.push(p_idx as u32);
-                        }
-                    }
-                }
-            }
-            for p_idx in tail_start..=pos_q {
-                if !chosen.contains(&(p_idx as u32)) {
-                    chosen.push(p_idx as u32);
-                }
-            }
-            chosen.sort_unstable();
-            chosen.dedup();
-            let c = chosen.len().min(max_sel);
-            sel_cnt[t] = c as u32;
-            sel_pos[t * max_sel..t * max_sel + c].copy_from_slice(&chosen[..c]);
         }
+        indexer::qsa_select_topk_blocks(
+            dev,
+            &scratch.q4_qsa_scores,
+            &scratch.q4_qsa_sel_pos,
+            &scratch.q4_qsa_sel_cnt,
+            batch,
+            start_pos,
+            n_pools,
+            n_top_pools,
+            ratio,
+            max_sel,
+        );
 
-        let g_sel = dev.create_u32(&sel_pos);
-        let g_cnt = dev.create_u32(&sel_cnt);
         attention::sparse_flash_attention(
             dev,
             &scratch.q,
             &seq.gpu_table,
             &kv.k_layers[layer_idx],
             &kv.v_layers[layer_idx],
-            &g_sel,
-            &g_cnt,
+            &scratch.q4_qsa_sel_pos,
+            &scratch.q4_qsa_sel_cnt,
             &scratch.attn_out,
             batch,
             nh,
@@ -2242,8 +2223,19 @@ fn gpu_run_qsa_layer_into_scratch(
     let _ = kvdim;
 }
 
+fn qwen4_moe_tail_skip_ratio() -> f32 {
+    static RATIO: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *RATIO.get_or_init(|| {
+        std::env::var("DUBU_MOE_TAIL_SKIP_RATIO")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|v| v.clamp(0.0, 0.95))
+            .unwrap_or(0.0)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn gpu_run_qwen4_ffn_into_scratch(
+pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
     dev: &UmaDevice,
     cfg: &ModelConfig,
     ffn: &Qwen4FfnWeights,
@@ -2282,7 +2274,7 @@ fn gpu_run_qwen4_ffn_into_scratch(
             batch,
         );
     }
-    moe::moe_topk_softmax(
+    moe::moe_topk_softmax_with_skip(
         dev,
         &scratch.moe_router_logits,
         &scratch.q4_moe_top_idx,
@@ -2292,6 +2284,7 @@ fn gpu_run_qwen4_ffn_into_scratch(
         k_used,
         renorm,
         scale,
+        qwen4_moe_tail_skip_ratio(),
     );
     if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_rt) {
         let _ = dev.sync();
@@ -2587,18 +2580,48 @@ fn gpu_run_qwen4_ffn_into_scratch(
             }
         }
         (
-            PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. },
-            PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. },
-            PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. },
-        ) if h.is_multiple_of(32) && d_ff.is_multiple_of(32) => {
+            PackedMoeProj::F32 { buf: g_buf, .. },
+            PackedMoeProj::F32 { buf: u_buf, .. },
+            PackedMoeProj::F32 { buf: d_buf, .. },
+        ) => {
+            moe::moe_forward_f32_packed(
+                dev,
+                g_buf,
+                u_buf,
+                d_buf,
+                &scratch.q4_cur,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                &scratch.gate,
+                shared_opt,
+                &scratch.q4_block_out,
+                batch,
+                h,
+                d_ff,
+                k_used,
+            );
+        }
+        _ => {
+            let needs_x_rot = matches!(
+                &ffn.gate_exps,
+                PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. }
+            ) || matches!(
+                &ffn.up_exps,
+                PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. }
+            );
             let x_rot_tmp;
-            let x_rot = if scratch.partial_scratch.len >= batch * h {
-                &scratch.partial_scratch
+            let x_rot = if needs_x_rot {
+                let buf = if scratch.partial_scratch.len >= batch * h {
+                    &scratch.partial_scratch
+                } else {
+                    x_rot_tmp = dev.empty_f32(batch * h);
+                    &x_rot_tmp
+                };
+                uma_quant_kernels::fwht_rows_block32(dev, &scratch.q4_cur, buf, batch * h);
+                Some(buf)
             } else {
-                x_rot_tmp = dev.empty_f32(batch * h);
-                &x_rot_tmp
+                None
             };
-            uma_quant_kernels::fwht_rows_block32(dev, &scratch.q4_cur, x_rot, batch * h);
             match (&ffn.gate_exps, &ffn.up_exps) {
                 (
                     PackedMoeProj::UProg24 {
@@ -2622,7 +2645,7 @@ fn gpu_run_qwen4_ffn_into_scratch(
                         u_hi,
                         u_lo,
                         u_sc,
-                        x_rot,
+                        x_rot.expect("uprog24 requires FWHT input"),
                         &scratch.q4_moe_top_idx,
                         &scratch.q4_moe_act,
                         batch,
@@ -2652,7 +2675,7 @@ fn gpu_run_qwen4_ffn_into_scratch(
                         g_sc,
                         u_bp,
                         u_sc,
-                        x_rot,
+                        x_rot.expect("u3_tmac_64 requires FWHT input"),
                         &scratch.q4_moe_top_idx,
                         &scratch.q4_moe_act,
                         batch,
@@ -2664,14 +2687,78 @@ fn gpu_run_qwen4_ffn_into_scratch(
                         0.0,
                     );
                 }
-                _ => panic!("mismatched gate/up PackedMoeProj in Qwen4"),
+                (
+                    PackedMoeProj::Q8_0SoA {
+                        qs: g_qs,
+                        scales: g_sc,
+                        qs_row_stride_u32,
+                        scales_per_row_u32,
+                        ..
+                    },
+                    PackedMoeProj::Q8_0SoA {
+                        qs: u_qs,
+                        scales: u_sc,
+                        ..
+                    },
+                ) => {
+                    moe::moe_stage1_q8_0_soa_f32(
+                        dev,
+                        g_qs,
+                        g_sc,
+                        u_qs,
+                        u_sc,
+                        &scratch.q4_cur,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_act,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                    );
+                }
+                (
+                    PackedMoeProj::GgmlRaw {
+                        raw_u32: g_raw,
+                        dtype: g_dt,
+                        ..
+                    },
+                    PackedMoeProj::GgmlRaw {
+                        raw_u32: u_raw,
+                        dtype: u_dt,
+                        ..
+                    },
+                ) => {
+                    moe::moe_stage1_ggml_raw(
+                        dev,
+                        g_raw,
+                        *g_dt,
+                        u_raw,
+                        *u_dt,
+                        &scratch.q4_cur,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_act,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                    );
+                }
+                _ => panic!("mismatched or unsupported gate/up PackedMoeProj in Qwen4"),
             }
-            uma_quant_kernels::fwht_rows_block32(
-                dev,
-                &scratch.q4_moe_act,
-                &scratch.q4_moe_act_rot,
-                batch * k_used * d_ff,
-            );
+
+            if matches!(
+                &ffn.down_exps,
+                PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. }
+            ) {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k_used * d_ff,
+                );
+            }
             match &ffn.down_exps {
                 PackedMoeProj::UProg24 {
                     plane_hi: d_hi,
@@ -2715,7 +2802,49 @@ fn gpu_run_qwen4_ffn_into_scratch(
                         k_used,
                     );
                 }
-                _ => unreachable!(),
+                PackedMoeProj::Q8_0SoA {
+                    qs: d_qs,
+                    scales: d_sc,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                    ..
+                } => {
+                    moe::moe_stage2_q8_0_soa_f32(
+                        dev,
+                        d_qs,
+                        d_sc,
+                        &scratch.q4_moe_act,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        &scratch.q4_block_out,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                    );
+                }
+                PackedMoeProj::GgmlRaw {
+                    raw_u32: d_raw,
+                    dtype: d_dt,
+                    ..
+                } => {
+                    moe::moe_stage2_ggml_raw(
+                        dev,
+                        d_raw,
+                        *d_dt,
+                        &scratch.q4_moe_act,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        &scratch.q4_block_out,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                    );
+                }
+                _ => panic!("unsupported down_exps PackedMoeProj in Qwen4"),
             }
             if let Some((sh_out, sh_gate)) = shared_opt {
                 moe::add_sigmoid_gated_inplace(
@@ -2728,29 +2857,6 @@ fn gpu_run_qwen4_ffn_into_scratch(
                 );
             }
         }
-        (
-            PackedMoeProj::F32 { buf: g_buf, .. },
-            PackedMoeProj::F32 { buf: u_buf, .. },
-            PackedMoeProj::F32 { buf: d_buf, .. },
-        ) => {
-            moe::moe_forward_f32_packed(
-                dev,
-                g_buf,
-                u_buf,
-                d_buf,
-                &scratch.q4_cur,
-                &scratch.q4_moe_top_idx,
-                &scratch.q4_moe_top_w,
-                &scratch.gate,
-                shared_opt,
-                &scratch.q4_block_out,
-                batch,
-                h,
-                d_ff,
-                k_used,
-            );
-        }
-        _ => panic!("mismatched or unsupported PackedMoeProj variant in Qwen4"),
     }
 
     // If shared expert had no gate_inp (rare legacy test), add un-gated shared_out.
@@ -2787,7 +2893,29 @@ pub fn gpu_forward_qwen4_into_scratch(
     profile: Option<&mut Qwen4DecodeProfile>,
 ) -> Result<()> {
     gpu_forward_qwen4_core(
-        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, profile, None,
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, 1, profile,
+        None,
+    )
+}
+
+/// Multi-position verified Qwen 4 GPU forward writing last `verify_k` logits into `scratch.verify_logits`.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_verify_last_k_into_scratch(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    verify_k: usize,
+) -> Result<()> {
+    gpu_forward_qwen4_core(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, verify_k,
+        None, None,
     )
 }
 
@@ -2816,6 +2944,7 @@ pub fn gpu_forward_qwen4_scoped(
         seq,
         start_pos,
         scratch,
+        1,
         None,
         Some(scoped),
     )
@@ -2833,10 +2962,12 @@ fn gpu_forward_qwen4_core(
     seq: &mut SequenceKv,
     start_pos: usize,
     scratch: &mut ExecutionScratch,
+    verify_k: usize,
     mut profile: Option<&mut Qwen4DecodeProfile>,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
 ) -> Result<()> {
     let batch = tokens.len();
+    let verify_k = verify_k.clamp(1, batch);
     let h = cfg.hidden_size;
     let q4 = &cfg.frontier.qwen4;
     let hc = q4.hc_mult.max(1);
@@ -2897,7 +3028,7 @@ fn gpu_forward_qwen4_core(
 
     if run_embed {
         let t_emb = profile.as_ref().map(|_| Instant::now());
-        let g_tok = dev.create_u32(tokens);
+        let g_tok = scratch.upload_tokens(dev, tokens);
         token_embd.embed_gather(dev, &g_tok, &scratch.x, batch);
         hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
         if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_emb) {
@@ -3669,34 +3800,120 @@ fn gpu_forward_qwen4_core(
         }
     }
 
-    // Output HC Head + LM Head on final token
+    // Output HC Head + LM Head on final `verify_k` token(s)
     if run_lm_head {
         let t_lm = profile.as_ref().map(|_| Instant::now());
-
-        if !xn_ready {
-            if batch > 1 {
-                copy_slice(
+        if verify_k == 1 {
+            if !xn_ready {
+                if batch > 1 {
+                    copy_slice(
+                        dev,
+                        &scratch.residual,
+                        &scratch.x,
+                        (batch - 1) * hc_dim,
+                        0,
+                        hc_dim,
+                    );
+                    copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, hc_dim);
+                }
+                let head_quant = dev.supports_f16 && h.is_multiple_of(32);
+                hyperconn::grouped_rms_norm_q8_1(
                     dev,
                     &scratch.residual,
-                    &scratch.x,
-                    (batch - 1) * hc_dim,
-                    0,
-                    hc_dim,
+                    &weights.hc_head_norm,
+                    Some(&scratch.q4_xn),
+                    if head_quant {
+                        Some(&scratch.x_q8_qs)
+                    } else {
+                        None
+                    },
+                    if head_quant {
+                        Some(&scratch.x_q8_scales)
+                    } else {
+                        None
+                    },
+                    1,
+                    hc,
+                    h,
+                    eps,
                 );
-                copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, hc_dim);
             }
-            let head_quant = dev.supports_f16 && h.is_multiple_of(32);
-            hyperconn::grouped_rms_norm_q8_1(
+
+            let head_lr = weights.hc_head_down.rows();
+            if dev.supports_f16 && weights.hc_head_down.can_gemv_q8_0_b1() {
+                weights.hc_head_down.linear_prequantized_q8_1(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.q4_hc_lo,
+                );
+            } else {
+                weights.hc_head_down.linear_with_q8_1(
+                    dev,
+                    &scratch.q4_xn,
+                    &scratch.q4_hc_lo,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                );
+            }
+            let need_up_q8 = dev.supports_f16 && weights.hc_head_up.can_gemv_q8_0_b1();
+            hyperconn::qwen4_hc_silu_scale_q8_1(
                 dev,
-                &scratch.residual,
-                &weights.hc_head_norm,
-                Some(&scratch.q4_xn),
-                if head_quant {
+                &scratch.q4_hc_lo,
+                if need_up_q8 {
+                    None
+                } else {
+                    Some(&scratch.q4_hc_lo_inj)
+                },
+                &scratch.q4_hc_inj,
+                if need_up_q8 {
+                    Some(&scratch.x_q8_qs_alt)
+                } else {
+                    None
+                },
+                if need_up_q8 {
+                    Some(&scratch.x_q8_scales_alt)
+                } else {
+                    None
+                },
+                1,
+                head_lr,
+                0,
+                hc,
+            );
+            if need_up_q8 {
+                weights.hc_head_up.linear_prequantized_q8_1(
+                    dev,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.q4_hc_gate,
+                );
+            } else {
+                weights.hc_head_up.linear_with_q8_1(
+                    dev,
+                    &scratch.q4_hc_lo_inj,
+                    &scratch.q4_hc_gate,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    1,
+                );
+            }
+
+            let can_q8_lm = dev.supports_f16 && lm_head.can_gemv_q8_0_b1() && h.is_multiple_of(32);
+            hyperconn::qwen4_hc_collapse_gated_q8_1(
+                dev,
+                &scratch.q4_xn,
+                &scratch.q4_hc_gate,
+                Some(&scratch.q4_cur),
+                if can_q8_lm {
                     Some(&scratch.x_q8_qs)
                 } else {
                     None
                 },
-                if head_quant {
+                if can_q8_lm {
                     Some(&scratch.x_q8_scales)
                 } else {
                     None
@@ -3704,19 +3921,64 @@ fn gpu_forward_qwen4_core(
                 1,
                 hc,
                 h,
-                eps,
+                weights.hc_head_up.rows() == hc_dim,
             );
-        }
 
-        let head_lr = weights.hc_head_down.rows();
-        if dev.supports_f16 && weights.hc_head_down.can_gemv_q8_0_b1() {
-            weights.hc_head_down.linear_prequantized_q8_1(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.q4_hc_lo,
-            );
+            if can_q8_lm {
+                lm_head.linear_prequantized_q8_1(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.logits,
+                );
+            } else {
+                lm_head.linear_with_q8_1(
+                    dev,
+                    &scratch.q4_cur,
+                    &scratch.logits,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                );
+            }
         } else {
+            if batch > verify_k {
+                copy_slice(
+                    dev,
+                    &scratch.residual,
+                    &scratch.x,
+                    (batch - verify_k) * hc_dim,
+                    0,
+                    verify_k * hc_dim,
+                );
+                hyperconn::grouped_rms_norm_q8_1(
+                    dev,
+                    &scratch.x,
+                    &weights.hc_head_norm,
+                    Some(&scratch.q4_xn),
+                    None,
+                    None,
+                    verify_k,
+                    hc,
+                    h,
+                    eps,
+                );
+            } else {
+                hyperconn::grouped_rms_norm_q8_1(
+                    dev,
+                    &scratch.residual,
+                    &weights.hc_head_norm,
+                    Some(&scratch.q4_xn),
+                    None,
+                    None,
+                    verify_k,
+                    hc,
+                    h,
+                    eps,
+                );
+            }
+            let head_lr = weights.hc_head_down.rows();
             weights.hc_head_down.linear_with_q8_1(
                 dev,
                 &scratch.q4_xn,
@@ -3724,42 +3986,20 @@ fn gpu_forward_qwen4_core(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
-                1,
+                verify_k,
             );
-        }
-        let need_up_q8 = dev.supports_f16 && weights.hc_head_up.can_gemv_q8_0_b1();
-        hyperconn::qwen4_hc_silu_scale_q8_1(
-            dev,
-            &scratch.q4_hc_lo,
-            if need_up_q8 {
-                None
-            } else {
-                Some(&scratch.q4_hc_lo_inj)
-            },
-            &scratch.q4_hc_inj,
-            if need_up_q8 {
-                Some(&scratch.x_q8_qs_alt)
-            } else {
-                None
-            },
-            if need_up_q8 {
-                Some(&scratch.x_q8_scales_alt)
-            } else {
-                None
-            },
-            1,
-            head_lr,
-            0,
-            hc,
-        );
-        if need_up_q8 {
-            weights.hc_head_up.linear_prequantized_q8_1(
+            hyperconn::qwen4_hc_silu_scale_q8_1(
                 dev,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                &scratch.q4_hc_gate,
+                &scratch.q4_hc_lo,
+                Some(&scratch.q4_hc_lo_inj),
+                &scratch.q4_hc_inj,
+                None,
+                None,
+                verify_k,
+                head_lr,
+                0,
+                hc,
             );
-        } else {
             weights.hc_head_up.linear_with_q8_1(
                 dev,
                 &scratch.q4_hc_lo_inj,
@@ -3767,48 +4007,29 @@ fn gpu_forward_qwen4_core(
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
                 &scratch.x_q8_scales_alt,
-                1,
+                verify_k,
             );
-        }
-
-        let can_q8_lm = dev.supports_f16 && lm_head.can_gemv_q8_0_b1() && h.is_multiple_of(32);
-        hyperconn::qwen4_hc_collapse_gated_q8_1(
-            dev,
-            &scratch.q4_xn,
-            &scratch.q4_hc_gate,
-            Some(&scratch.q4_cur),
-            if can_q8_lm {
-                Some(&scratch.x_q8_qs)
-            } else {
-                None
-            },
-            if can_q8_lm {
-                Some(&scratch.x_q8_scales)
-            } else {
-                None
-            },
-            1,
-            hc,
-            h,
-            weights.hc_head_up.rows() == hc_dim,
-        );
-
-        if can_q8_lm {
-            lm_head.linear_prequantized_q8_1(
+            hyperconn::qwen4_hc_collapse_gated_q8_1(
                 dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.logits,
+                &scratch.q4_xn,
+                &scratch.q4_hc_gate,
+                Some(&scratch.q4_cur),
+                None,
+                None,
+                verify_k,
+                hc,
+                h,
+                weights.hc_head_up.rows() == hc_dim,
             );
-        } else {
+            scratch.ensure_verify_logits(dev, verify_k, cfg.vocab_size);
             lm_head.linear_with_q8_1(
                 dev,
                 &scratch.q4_cur,
-                &scratch.logits,
+                &scratch.verify_logits,
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
-                1,
+                verify_k,
             );
         }
         if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_lm) {
@@ -3899,19 +4120,16 @@ pub fn gpu_forward_qwen4_mtp(
     let eps = cfg.rms_norm_eps;
 
     kv.ensure_capacity(dev, seq, pos + 1)?;
-    let g_nt = dev.create_u32(&[next_token]);
-    let te = dev.empty_f32(h);
-    token_embd.embed_gather(dev, &g_nt, &te, 1);
-    let te_n = dev.empty_f32(h);
-    norm::rms_norm(dev, &te, &mtp.enorm, &te_n, 1, h, eps);
+    scratch.upload_tokens(dev, &[next_token]);
+    token_embd.embed_gather(dev, &scratch.token_ids_buf, &scratch.x, 1);
+    norm::rms_norm(dev, &scratch.x, &mtp.enorm, &scratch.normed, 1, h, eps);
 
     let g_hs = dev.create_f32(prev_hc_streams);
-    let hs_n = dev.empty_f32(hc_dim);
     hyperconn::grouped_rms_norm_q8_1(
         dev,
         &g_hs,
         &mtp.hnorm,
-        Some(&hs_n),
+        Some(&scratch.q4_xn),
         None,
         None,
         1,
@@ -3920,10 +4138,9 @@ pub fn gpu_forward_qwen4_mtp(
         eps,
     );
 
-    let te_rep = dev.empty_f32(hc_dim);
-    hyperconn::hc_expand_init(dev, &te_n, &te_rep, 1, hc, h);
+    hyperconn::hc_expand_init(dev, &scratch.normed, &scratch.q4_hc_gate, 1, hc, h);
     let eh_in = dev.empty_f32(hc * 2 * h);
-    crate::arch::interleave_pair(dev, &te_rep, &hs_n, &eh_in, hc, h);
+    crate::arch::interleave_pair(dev, &scratch.q4_hc_gate, &scratch.q4_xn, &eh_in, hc, h);
     mtp.eh_proj.linear_with_q8_1(
         dev,
         &eh_in,

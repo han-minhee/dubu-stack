@@ -1579,6 +1579,13 @@ pub enum PackedMoeProj {
         cols: usize,
         padded_rows: usize,
     },
+    GgmlRaw {
+        raw_u32: GpuBuffer,
+        dtype: DType,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+    },
 }
 
 impl PackedMoeProj {
@@ -1588,7 +1595,8 @@ impl PackedMoeProj {
             | Self::F32 { n_experts, .. }
             | Self::UProg24 { n_experts, .. }
             | Self::U3Tmac64 { n_experts, .. }
-            | Self::U2Tmac { n_experts, .. } => *n_experts,
+            | Self::U2Tmac { n_experts, .. }
+            | Self::GgmlRaw { n_experts, .. } => *n_experts,
         }
     }
 
@@ -1608,6 +1616,9 @@ impl PackedMoeProj {
             }
             | Self::U2Tmac {
                 rows_per_expert, ..
+            }
+            | Self::GgmlRaw {
+                rows_per_expert, ..
             } => *rows_per_expert,
         }
     }
@@ -1618,7 +1629,8 @@ impl PackedMoeProj {
             | Self::F32 { cols, .. }
             | Self::UProg24 { cols, .. }
             | Self::U3Tmac64 { cols, .. }
-            | Self::U2Tmac { cols, .. } => *cols,
+            | Self::U2Tmac { cols, .. }
+            | Self::GgmlRaw { cols, .. } => *cols,
         }
     }
 
@@ -1641,7 +1653,7 @@ impl PackedMoeProj {
                 scales,
                 ..
             } => (plane_hi.byte_len() + plane_lo.byte_len() + scales.byte_len()) as u64,
-            Self::F32 { buf, .. } => buf.byte_len() as u64,
+            Self::F32 { buf, .. } | Self::GgmlRaw { raw_u32: buf, .. } => buf.byte_len() as u64,
         }
     }
 
@@ -1649,6 +1661,58 @@ impl PackedMoeProj {
         let ne = self.n_experts().max(1) as u64;
         (self.byte_size() / ne) * (k_used as u64)
     }
+}
+
+fn upload_q8_0_soa_moe(
+    dev: &UmaDevice,
+    parts: &[(&[u8], usize)],
+    n_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    bytes_out: &mut u64,
+) -> Result<PackedMoeProj> {
+    let rep =
+        dubu_core::repack::repack_q8_0_multi_into(parts, cols, false, Vec::new(), Vec::new())?;
+    let b = (rep.qs.len() + rep.scales.len()) as u64;
+    *bytes_out += b;
+    Ok(PackedMoeProj::Q8_0SoA {
+        qs: dev.create_u32_from_vec_u8(rep.qs),
+        scales: dev.create_u32_from_vec_u8(rep.scales),
+        n_experts,
+        rows_per_expert,
+        cols,
+        qs_row_stride_u32: rep.qs_row_stride_u32,
+        scales_per_row_u32: rep.scales_per_row_u32,
+    })
+}
+
+fn requant_views_to_q8_0_soa_moe(
+    dev: &UmaDevice,
+    views: &[(&[u8], DType)],
+    n_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    bytes_out: &mut u64,
+) -> Result<PackedMoeProj> {
+    let q8_rb = DType::Q8_0.row_bytes(cols)?;
+    let total_rows = n_experts * rows_per_expert;
+    let mut q8_all = Vec::with_capacity(total_rows * q8_rb);
+    for &(raw, dt) in views {
+        let f32_rows = cpu_dequant_slice(dt, raw, rows_per_expert, cols)?;
+        for r in 0..rows_per_expert {
+            q8_all.extend_from_slice(&dubu_core::quantize_q8_0_row(
+                &f32_rows[r * cols..(r + 1) * cols],
+            )?);
+        }
+    }
+    upload_q8_0_soa_moe(
+        dev,
+        &[(&q8_all, total_rows)],
+        n_experts,
+        rows_per_expert,
+        cols,
+        bytes_out,
+    )
 }
 
 pub fn load_packed_moe_proj(
@@ -1674,26 +1738,54 @@ pub fn load_packed_moe_proj(
             }
         };
         let dtype = info.ggml_type.to_dtype()?;
-        if dev.supports_f16 && dtype == DType::Q8_0 && cols.is_multiple_of(32) {
-            let rep = dubu_core::repack::repack_q8_0_multi_into(
+        if dtype == DType::Q8_0 && cols.is_multiple_of(32) {
+            return upload_q8_0_soa_moe(
+                dev,
                 &[(raw, actual_exp * rows_per_expert)],
+                actual_exp,
+                rows_per_expert,
                 cols,
-                false,
-                Vec::new(),
-                Vec::new(),
-            )?;
-            let b = (rep.qs.len() + rep.scales.len()) as u64;
-            *bytes_out += b;
-            let qs = dev.create_u32_from_vec_u8(rep.qs);
-            let scales = dev.create_u32_from_vec_u8(rep.scales);
-            return Ok(PackedMoeProj::Q8_0SoA {
-                qs,
-                scales,
+                bytes_out,
+            );
+        }
+        if matches!(dtype, DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0)
+            && cols.is_multiple_of(dtype.block_size())
+        {
+            *bytes_out += raw.len() as u64;
+            return Ok(PackedMoeProj::GgmlRaw {
+                raw_u32: dev.create_u32_from_bytes(raw),
+                dtype,
                 n_experts: actual_exp,
                 rows_per_expert,
                 cols,
-                qs_row_stride_u32: rep.qs_row_stride_u32,
-                scales_per_row_u32: rep.scales_per_row_u32,
+            });
+        }
+        if matches!(dtype, DType::Q4_0 | DType::Q3_K) && cols.is_multiple_of(32) {
+            return requant_views_to_q8_0_soa_moe(
+                dev,
+                &[(raw, dtype)],
+                1,
+                actual_exp * rows_per_expert,
+                cols,
+                bytes_out,
+            )
+            .map(|p| match p {
+                PackedMoeProj::Q8_0SoA {
+                    qs,
+                    scales,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                    ..
+                } => PackedMoeProj::Q8_0SoA {
+                    qs,
+                    scales,
+                    n_experts: actual_exp,
+                    rows_per_expert,
+                    cols,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                },
+                other => other,
             });
         }
         let data = cpu_dequant_slice(dtype, raw, actual_exp * rows_per_expert, cols)?;
@@ -1724,8 +1816,7 @@ pub fn load_packed_moe_proj(
         }
         views.push((raw, dt));
     }
-    if dev.supports_f16
-        && first_dtype == Some(DType::Q8_0)
+    if first_dtype == Some(DType::Q8_0)
         && cols.is_multiple_of(32)
         && views.iter().all(|(_, dt)| *dt == DType::Q8_0)
     {
@@ -1733,21 +1824,40 @@ pub fn load_packed_moe_proj(
             .iter()
             .map(|&(raw, _)| (raw, rows_per_expert))
             .collect();
-        let rep =
-            dubu_core::repack::repack_q8_0_multi_into(&parts, cols, false, Vec::new(), Vec::new())?;
-        let b = (rep.qs.len() + rep.scales.len()) as u64;
-        *bytes_out += b;
-        let qs = dev.create_u32_from_vec_u8(rep.qs);
-        let scales = dev.create_u32_from_vec_u8(rep.scales);
-        return Ok(PackedMoeProj::Q8_0SoA {
-            qs,
-            scales,
+        return upload_q8_0_soa_moe(dev, &parts, n_experts, rows_per_expert, cols, bytes_out);
+    }
+    if let Some(dt) = first_dtype
+        && matches!(dt, DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0)
+        && cols.is_multiple_of(dt.block_size())
+        && views.iter().all(|(_, d)| *d == dt)
+    {
+        let total_b: usize = views.iter().map(|(raw, _)| raw.len()).sum();
+        let mut cat = Vec::with_capacity(total_b);
+        for &(raw, _) in &views {
+            cat.extend_from_slice(raw);
+        }
+        *bytes_out += cat.len() as u64;
+        return Ok(PackedMoeProj::GgmlRaw {
+            raw_u32: dev.create_u32_from_vec_u8(cat),
+            dtype: dt,
             n_experts,
             rows_per_expert,
             cols,
-            qs_row_stride_u32: rep.qs_row_stride_u32,
-            scales_per_row_u32: rep.scales_per_row_u32,
         });
+    }
+    if let Some(dt) = first_dtype
+        && matches!(dt, DType::Q4_0 | DType::Q3_K)
+        && cols.is_multiple_of(32)
+        && views.iter().all(|(_, d)| *d == dt)
+    {
+        return requant_views_to_q8_0_soa_moe(
+            dev,
+            &views,
+            n_experts,
+            rows_per_expert,
+            cols,
+            bytes_out,
+        );
     }
 
     let mut f32_all = Vec::with_capacity(n_experts * rows_per_expert * cols);

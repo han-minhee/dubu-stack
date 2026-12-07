@@ -1,8 +1,10 @@
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
+use dubu_core::DType;
 use half::f16;
 
 use crate::backend::{GpuBuffer, UmaDevice};
+use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use crate::gemv::q8_0_q8_1_vec4_dot_acc;
 use crate::uma_quant_kernels::unpack_ue5m3;
 
@@ -20,6 +22,7 @@ fn moe_topk_softmax_kernel(
     n_experts: u32,
     k_used: u32,
     weight_scale: f32,
+    tail_skip_ratio: f32,
     #[comptime] renorm: bool,
 ) {
     let t = CUBE_POS_X as usize;
@@ -125,6 +128,14 @@ fn moe_topk_softmax_kernel(
     }
 
     if tid == 0usize {
+        if tail_skip_ratio > 0.0f32 && k_u > 1usize {
+            let thresh = sh_pick_w[0] * tail_skip_ratio;
+            for slot in 1..k_u {
+                if sh_pick_w[slot] < thresh {
+                    sh_pick_w[slot] = f32::new(0.0f32);
+                }
+            }
+        }
         let mut w_sum = 0.0f32;
         for slot in 0..k_u {
             w_sum += sh_pick_w[slot];
@@ -152,6 +163,7 @@ fn moe_topk_softmax_w64_kernel(
     n_experts: u32,
     k_used: u32,
     weight_scale: f32,
+    tail_skip_ratio: f32,
     #[comptime] renorm: bool,
 ) {
     let t = CUBE_POS_X as usize;
@@ -291,6 +303,14 @@ fn moe_topk_softmax_w64_kernel(
     }
 
     if lane == 0usize {
+        if tail_skip_ratio > 0.0f32 && k_u > 1usize {
+            let thresh = pick_w[0] * tail_skip_ratio;
+            for slot in 1..k_u {
+                if pick_w[slot] < thresh {
+                    pick_w[slot] = f32::new(0.0f32);
+                }
+            }
+        }
         let mut w_sum = 0.0f32;
         for slot in 0..k_u {
             w_sum += pick_w[slot];
@@ -486,21 +506,23 @@ fn moe_down_weighted_512_q8_0_q8_1_kernel(
     if row < h_u {
         let qb_local = b_idx * 2usize;
         for slot in 0..k_u {
-            let ex = top_idx[t * k_u + slot] as usize;
             let w_ex = top_w[t * k_u + slot];
-            let exp_row = ex * h_u + row;
-            let p = exp_row * vec4s_stride + qb_local;
-            let q_lo = down_qs[p];
-            let q_hi = down_qs[p + 1usize];
-            let d = f32::cast_from(down_scales[exp_row * spr_f16 + b_idx]);
+            if w_ex > 0.0f32 {
+                let ex = top_idx[t * k_u + slot] as usize;
+                let exp_row = ex * h_u + row;
+                let p = exp_row * vec4s_stride + qb_local;
+                let q_lo = down_qs[p];
+                let q_hi = down_qs[p + 1usize];
+                let d = f32::cast_from(down_scales[exp_row * spr_f16 + b_idx]);
 
-            let act_blk = (t * k_u + slot) * 16usize + b_idx;
-            let xq_lo = act_qs[act_blk * 2usize];
-            let xq_hi = act_qs[act_blk * 2usize + 1usize];
-            let xd = act_scales[act_blk];
-            let dot =
-                q8_0_q8_1_vec4_dot_acc(q_hi, xq_hi, q8_0_q8_1_vec4_dot_acc(q_lo, xq_lo, 0i32));
-            row_acc = fma(w_ex * d * xd, f32::cast_from(dot), row_acc);
+                let act_blk = (t * k_u + slot) * 16usize + b_idx;
+                let xq_lo = act_qs[act_blk * 2usize];
+                let xq_hi = act_qs[act_blk * 2usize + 1usize];
+                let xd = act_scales[act_blk];
+                let dot =
+                    q8_0_q8_1_vec4_dot_acc(q_hi, xq_hi, q8_0_q8_1_vec4_dot_acc(q_lo, xq_lo, 0i32));
+                row_acc = fma(w_ex * d * xd, f32::cast_from(dot), row_acc);
+            }
         }
     }
 
@@ -552,25 +574,30 @@ fn moe_down_weighted_generic_q8_0_q8_1_kernel(
     let mut row_acc = 0.0f32;
     if row < h_u {
         for slot in 0..k_u {
-            let ex = top_idx[t * k_u + slot] as usize;
             let w_ex = top_w[t * k_u + slot];
-            let exp_row = ex * h_u + row;
-            let act_blk_base = (t * k_u + slot) * blk_per_row;
-            let mut b = lane;
-            while b < blk_per_row {
-                let qb = b * 2usize;
-                let p = exp_row * vec4s_stride + qb;
-                let q_lo = down_qs[p];
-                let q_hi = down_qs[p + 1usize];
-                let d = f32::cast_from(down_scales[exp_row * spr_f16 + b]);
-                let act_blk = act_blk_base + b;
-                let xq_lo = act_qs[act_blk * 2usize];
-                let xq_hi = act_qs[act_blk * 2usize + 1usize];
-                let xd = act_scales[act_blk];
-                let dot =
-                    q8_0_q8_1_vec4_dot_acc(q_hi, xq_hi, q8_0_q8_1_vec4_dot_acc(q_lo, xq_lo, 0i32));
-                row_acc = fma(w_ex * d * xd, f32::cast_from(dot), row_acc);
-                b += PLANE_DIM as usize;
+            if w_ex > 0.0f32 {
+                let ex = top_idx[t * k_u + slot] as usize;
+                let exp_row = ex * h_u + row;
+                let act_blk_base = (t * k_u + slot) * blk_per_row;
+                let mut b = lane;
+                while b < blk_per_row {
+                    let qb = b * 2usize;
+                    let p = exp_row * vec4s_stride + qb;
+                    let q_lo = down_qs[p];
+                    let q_hi = down_qs[p + 1usize];
+                    let d = f32::cast_from(down_scales[exp_row * spr_f16 + b]);
+                    let act_blk = act_blk_base + b;
+                    let xq_lo = act_qs[act_blk * 2usize];
+                    let xq_hi = act_qs[act_blk * 2usize + 1usize];
+                    let xd = act_scales[act_blk];
+                    let dot = q8_0_q8_1_vec4_dot_acc(
+                        q_hi,
+                        xq_hi,
+                        q8_0_q8_1_vec4_dot_acc(q_lo, xq_lo, 0i32),
+                    );
+                    row_acc = fma(w_ex * d * xd, f32::cast_from(dot), row_acc);
+                    b += PLANE_DIM as usize;
+                }
             }
         }
     }
@@ -1600,15 +1627,17 @@ fn moe_down_weighted_f32_kernel(
 
     let mut acc = 0.0f32;
     for slot in 0..k_u {
-        let ex = top_idx[t * k_u + slot] as usize;
         let w_ex = top_w[t * k_u + slot];
-        let w_off = (ex * h_u + row) * d_ff_u;
-        let a_off = (t * k_u + slot) * d_ff_u;
         let mut partial = 0.0f32;
-        let mut c = lane;
-        while c < d_ff_u {
-            partial = fma(down_w[w_off + c], act_f32[a_off + c], partial);
-            c += PLANE_DIM as usize;
+        if w_ex > 0.0f32 {
+            let ex = top_idx[t * k_u + slot] as usize;
+            let w_off = (ex * h_u + row) * d_ff_u;
+            let a_off = (t * k_u + slot) * d_ff_u;
+            let mut c = lane;
+            while c < d_ff_u {
+                partial = fma(down_w[w_off + c], act_f32[a_off + c], partial);
+                c += PLANE_DIM as usize;
+            }
         }
         acc += w_ex * plane_sum(partial);
     }
@@ -1635,6 +1664,36 @@ pub fn moe_topk_softmax(
     renorm: bool,
     weight_scale: f32,
 ) {
+    moe_topk_softmax_with_skip(
+        dev,
+        router_logits,
+        top_idx,
+        top_w,
+        batch,
+        n_experts,
+        k_used,
+        renorm,
+        weight_scale,
+        0.0,
+    );
+}
+
+/// Run 100% GPU softmax top-k selection with optional Strata tail skipping (`tail_skip_ratio`).
+/// When `tail_skip_ratio > 0.0` and `k_used > 1`, routed slots after slot 0 with
+/// `weight < top_weight * tail_skip_ratio` are zeroed before renormalization and skipped during down-proj.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_topk_softmax_with_skip(
+    dev: &UmaDevice,
+    router_logits: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+    tail_skip_ratio: f32,
+) {
     assert!(
         n_experts <= MAX_EXPERTS_GPU && k_used <= MAX_TOPK_GPU && k_used <= n_experts,
         "moe_topk_softmax unsupported shape: batch={batch}, n_experts={n_experts}, k_used={k_used}"
@@ -1651,6 +1710,7 @@ pub fn moe_topk_softmax(
                 n_experts as u32,
                 k_used as u32,
                 weight_scale,
+                tail_skip_ratio,
                 renorm,
             );
         }
@@ -1668,6 +1728,7 @@ pub fn moe_topk_softmax(
             n_experts as u32,
             k_used as u32,
             weight_scale,
+            tail_skip_ratio,
             renorm,
         );
     }
@@ -2497,94 +2558,96 @@ fn moe_down_weighted_u3_tmac_64_kernel(
     let mut idx = lane;
     while idx < total_blocks {
         let slot = idx / bpr;
-        let b_idx = idx - slot * bpr;
-        let exp_id = top_idx[t * ku + slot] as usize;
         let w_exp = top_w[t * ku + slot];
-        let bp_base = exp_id * (bp_exp_stride as usize);
-        let sc_base = exp_id * (sc_exp_stride as usize);
-        let a_base = (t * ku + slot) * dff_u;
+        if w_exp > 0.0f32 {
+            let b_idx = idx - slot * bpr;
+            let exp_id = top_idx[t * ku + slot] as usize;
+            let bp_base = exp_id * (bp_exp_stride as usize);
+            let sc_base = exp_id * (sc_exp_stride as usize);
+            let a_base = (t * ku + slot) * dff_u;
 
-        let sp = down_sc[sc_base + rq * bpr + b_idx];
-        let ws0 = w_exp * unpack_ue5m3(sp);
-        let ws1 = w_exp * unpack_ue5m3(sp >> 8u32);
-        let ws2 = w_exp * unpack_ue5m3(sp >> 16u32);
-        let ws3 = w_exp * unpack_ue5m3(sp >> 24u32);
+            let sp = down_sc[sc_base + rq * bpr + b_idx];
+            let ws0 = w_exp * unpack_ue5m3(sp);
+            let ws1 = w_exp * unpack_ue5m3(sp >> 8u32);
+            let ws2 = w_exp * unpack_ue5m3(sp >> 16u32);
+            let ws3 = w_exp * unpack_ue5m3(sp >> 24u32);
 
-        let mut d0 = 0.0f32;
-        let mut d1 = 0.0f32;
-        let mut d2 = 0.0f32;
-        let mut d3 = 0.0f32;
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            let mut d2 = 0.0f32;
+            let mut d3 = 0.0f32;
 
-        for half in 0..2usize {
-            let bp_off = b_idx * 6usize + half * 3usize;
-            let b2_0 = down_bp[bp_base + r0_off + bp_off];
-            let b1_0 = down_bp[bp_base + r0_off + bp_off + 1usize];
-            let b0_0 = down_bp[bp_base + r0_off + bp_off + 2usize];
-            let b2_1 = down_bp[bp_base + r1_off + bp_off];
-            let b1_1 = down_bp[bp_base + r1_off + bp_off + 1usize];
-            let b0_1 = down_bp[bp_base + r1_off + bp_off + 2usize];
-            let b2_2 = down_bp[bp_base + r2_off + bp_off];
-            let b1_2 = down_bp[bp_base + r2_off + bp_off + 1usize];
-            let b0_2 = down_bp[bp_base + r2_off + bp_off + 2usize];
-            let b2_3 = down_bp[bp_base + r3_off + bp_off];
-            let b1_3 = down_bp[bp_base + r3_off + bp_off + 1usize];
-            let b0_3 = down_bp[bp_base + r3_off + bp_off + 2usize];
+            for half in 0..2usize {
+                let bp_off = b_idx * 6usize + half * 3usize;
+                let b2_0 = down_bp[bp_base + r0_off + bp_off];
+                let b1_0 = down_bp[bp_base + r0_off + bp_off + 1usize];
+                let b0_0 = down_bp[bp_base + r0_off + bp_off + 2usize];
+                let b2_1 = down_bp[bp_base + r1_off + bp_off];
+                let b1_1 = down_bp[bp_base + r1_off + bp_off + 1usize];
+                let b0_1 = down_bp[bp_base + r1_off + bp_off + 2usize];
+                let b2_2 = down_bp[bp_base + r2_off + bp_off];
+                let b1_2 = down_bp[bp_base + r2_off + bp_off + 1usize];
+                let b0_2 = down_bp[bp_base + r2_off + bp_off + 2usize];
+                let b2_3 = down_bp[bp_base + r3_off + bp_off];
+                let b1_3 = down_bp[bp_base + r3_off + bp_off + 1usize];
+                let b0_3 = down_bp[bp_base + r3_off + bp_off + 2usize];
 
-            let mut l0_2 = 0.0f32;
-            let mut l0_1 = 0.0f32;
-            let mut l0_0 = 0.0f32;
-            let mut l1_2 = 0.0f32;
-            let mut l1_1 = 0.0f32;
-            let mut l1_0 = 0.0f32;
-            let mut l2_2 = 0.0f32;
-            let mut l2_1 = 0.0f32;
-            let mut l2_0 = 0.0f32;
-            let mut l3_2 = 0.0f32;
-            let mut l3_1 = 0.0f32;
-            let mut l3_0 = 0.0f32;
+                let mut l0_2 = 0.0f32;
+                let mut l0_1 = 0.0f32;
+                let mut l0_0 = 0.0f32;
+                let mut l1_2 = 0.0f32;
+                let mut l1_1 = 0.0f32;
+                let mut l1_0 = 0.0f32;
+                let mut l2_2 = 0.0f32;
+                let mut l2_1 = 0.0f32;
+                let mut l2_0 = 0.0f32;
+                let mut l3_2 = 0.0f32;
+                let mut l3_1 = 0.0f32;
+                let mut l3_0 = 0.0f32;
 
-            for grp in 0..8usize {
-                let k0 = a_base + b_idx * 64usize + half * 32usize + grp * 4usize;
-                let x0 = act_rot[k0];
-                let x1 = act_rot[k0 + 1usize];
-                let x2 = act_rot[k0 + 2usize];
-                let x3 = act_rot[k0 + 3usize];
-                let x0_m1 = x0 - x1;
-                let x0_p1 = x0 + x1;
-                let x2_m3 = -x2 - x3;
-                let x2_p3 = x2 - x3;
-                sh_lut[sh_base] = x0_m1 + x2_m3;
-                sh_lut[sh_base + 64usize] = x0_p1 + x2_m3;
-                sh_lut[sh_base + 128usize] = x0_m1 + x2_p3;
-                sh_lut[sh_base + 192usize] = x0_p1 + x2_p3;
-                sh_lut[sh_base + 256usize] = x0_m1 - x2_p3;
-                sh_lut[sh_base + 320usize] = x0_p1 - x2_p3;
-                sh_lut[sh_base + 384usize] = x0_m1 - x2_m3;
-                sh_lut[sh_base + 448usize] = x0_p1 - x2_m3;
+                for grp in 0..8usize {
+                    let k0 = a_base + b_idx * 64usize + half * 32usize + grp * 4usize;
+                    let x0 = act_rot[k0];
+                    let x1 = act_rot[k0 + 1usize];
+                    let x2 = act_rot[k0 + 2usize];
+                    let x3 = act_rot[k0 + 3usize];
+                    let x0_m1 = x0 - x1;
+                    let x0_p1 = x0 + x1;
+                    let x2_m3 = -x2 - x3;
+                    let x2_p3 = x2 - x3;
+                    sh_lut[sh_base] = x0_m1 + x2_m3;
+                    sh_lut[sh_base + 64usize] = x0_p1 + x2_m3;
+                    sh_lut[sh_base + 128usize] = x0_m1 + x2_p3;
+                    sh_lut[sh_base + 192usize] = x0_p1 + x2_p3;
+                    sh_lut[sh_base + 256usize] = x0_m1 - x2_p3;
+                    sh_lut[sh_base + 320usize] = x0_p1 - x2_p3;
+                    sh_lut[sh_base + 384usize] = x0_m1 - x2_m3;
+                    sh_lut[sh_base + 448usize] = x0_p1 - x2_m3;
 
-                let sh = (grp * 4usize) as u32;
-                l0_2 += smem_tmac_lookup4(&sh_lut, sh_base, (b2_0 >> sh) & 0xFu32);
-                l0_1 += smem_tmac_lookup4(&sh_lut, sh_base, (b1_0 >> sh) & 0xFu32);
-                l0_0 += smem_tmac_lookup4(&sh_lut, sh_base, (b0_0 >> sh) & 0xFu32);
-                l1_2 += smem_tmac_lookup4(&sh_lut, sh_base, (b2_1 >> sh) & 0xFu32);
-                l1_1 += smem_tmac_lookup4(&sh_lut, sh_base, (b1_1 >> sh) & 0xFu32);
-                l1_0 += smem_tmac_lookup4(&sh_lut, sh_base, (b0_1 >> sh) & 0xFu32);
-                l2_2 += smem_tmac_lookup4(&sh_lut, sh_base, (b2_2 >> sh) & 0xFu32);
-                l2_1 += smem_tmac_lookup4(&sh_lut, sh_base, (b1_2 >> sh) & 0xFu32);
-                l2_0 += smem_tmac_lookup4(&sh_lut, sh_base, (b0_2 >> sh) & 0xFu32);
-                l3_2 += smem_tmac_lookup4(&sh_lut, sh_base, (b2_3 >> sh) & 0xFu32);
-                l3_1 += smem_tmac_lookup4(&sh_lut, sh_base, (b1_3 >> sh) & 0xFu32);
-                l3_0 += smem_tmac_lookup4(&sh_lut, sh_base, (b0_3 >> sh) & 0xFu32);
+                    let sh = (grp * 4usize) as u32;
+                    l0_2 += smem_tmac_lookup4(&sh_lut, sh_base, (b2_0 >> sh) & 0xFu32);
+                    l0_1 += smem_tmac_lookup4(&sh_lut, sh_base, (b1_0 >> sh) & 0xFu32);
+                    l0_0 += smem_tmac_lookup4(&sh_lut, sh_base, (b0_0 >> sh) & 0xFu32);
+                    l1_2 += smem_tmac_lookup4(&sh_lut, sh_base, (b2_1 >> sh) & 0xFu32);
+                    l1_1 += smem_tmac_lookup4(&sh_lut, sh_base, (b1_1 >> sh) & 0xFu32);
+                    l1_0 += smem_tmac_lookup4(&sh_lut, sh_base, (b0_1 >> sh) & 0xFu32);
+                    l2_2 += smem_tmac_lookup4(&sh_lut, sh_base, (b2_2 >> sh) & 0xFu32);
+                    l2_1 += smem_tmac_lookup4(&sh_lut, sh_base, (b1_2 >> sh) & 0xFu32);
+                    l2_0 += smem_tmac_lookup4(&sh_lut, sh_base, (b0_2 >> sh) & 0xFu32);
+                    l3_2 += smem_tmac_lookup4(&sh_lut, sh_base, (b2_3 >> sh) & 0xFu32);
+                    l3_1 += smem_tmac_lookup4(&sh_lut, sh_base, (b1_3 >> sh) & 0xFu32);
+                    l3_0 += smem_tmac_lookup4(&sh_lut, sh_base, (b0_3 >> sh) & 0xFu32);
+                }
+                d0 += 2.0f32 * l0_2 + l0_1 + 0.5f32 * l0_0;
+                d1 += 2.0f32 * l1_2 + l1_1 + 0.5f32 * l1_0;
+                d2 += 2.0f32 * l2_2 + l2_1 + 0.5f32 * l2_0;
+                d3 += 2.0f32 * l3_2 + l3_1 + 0.5f32 * l3_0;
             }
-            d0 += 2.0f32 * l0_2 + l0_1 + 0.5f32 * l0_0;
-            d1 += 2.0f32 * l1_2 + l1_1 + 0.5f32 * l1_0;
-            d2 += 2.0f32 * l2_2 + l2_1 + 0.5f32 * l2_0;
-            d3 += 2.0f32 * l3_2 + l3_1 + 0.5f32 * l3_0;
+            total0 += ws0 * d0;
+            total1 += ws1 * d1;
+            total2 += ws2 * d2;
+            total3 += ws3 * d3;
         }
-        total0 += ws0 * d0;
-        total1 += ws1 * d1;
-        total2 += ws2 * d2;
-        total3 += ws3 * d3;
         idx += stride;
     }
 
@@ -5793,53 +5856,55 @@ fn moe_down_weighted_uprog24_kernel(
     let mut idx = lane;
     while idx < total_blocks {
         let slot = idx / bpr;
-        let b_idx = idx - slot * bpr;
-        let exp_id = top_idx[t * ku + slot] as usize;
         let w_exp = top_w[t * ku + slot];
-        let bp_base = exp_id * (bp_exp_stride as usize);
-        let sc_base = exp_id * (sc_exp_stride as usize);
-        let a_base = (t * ku + slot) * dff_u;
+        if w_exp > 0.0f32 {
+            let b_idx = idx - slot * bpr;
+            let exp_id = top_idx[t * ku + slot] as usize;
+            let bp_base = exp_id * (bp_exp_stride as usize);
+            let sc_base = exp_id * (sc_exp_stride as usize);
+            let a_base = (t * ku + slot) * dff_u;
 
-        let sp = down_sc[sc_base + rq * bpr + b_idx];
-        let ws0 = w_exp * unpack_ue5m3(sp);
-        let ws1 = w_exp * unpack_ue5m3(sp >> 8u32);
-        let ws2 = w_exp * unpack_ue5m3(sp >> 16u32);
-        let ws3 = w_exp * unpack_ue5m3(sp >> 24u32);
+            let sp = down_sc[sc_base + rq * bpr + b_idx];
+            let ws0 = w_exp * unpack_ue5m3(sp);
+            let ws1 = w_exp * unpack_ue5m3(sp >> 8u32);
+            let ws2 = w_exp * unpack_ue5m3(sp >> 16u32);
+            let ws3 = w_exp * unpack_ue5m3(sp >> 24u32);
 
-        let mut d0 = 0.0f32;
-        let mut d1 = 0.0f32;
-        let mut d2 = 0.0f32;
-        let mut d3 = 0.0f32;
-        let mut sum_x = 0.0f32;
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            let mut d2 = 0.0f32;
+            let mut d3 = 0.0f32;
+            let mut sum_x = 0.0f32;
 
-        #[unroll]
-        for half in 0..2usize {
-            let bp_off = b_idx * 2usize + half;
-            let h0 = down_hi[bp_base + r0_off + bp_off];
-            let l0 = down_lo[bp_base + r0_off + bp_off];
-            let h1 = down_hi[bp_base + r1_off + bp_off];
-            let l1 = down_lo[bp_base + r1_off + bp_off];
-            let h2 = down_hi[bp_base + r2_off + bp_off];
-            let l2 = down_lo[bp_base + r2_off + bp_off];
-            let h3 = down_hi[bp_base + r3_off + bp_off];
-            let l3 = down_lo[bp_base + r3_off + bp_off];
+            #[unroll]
+            for half in 0..2usize {
+                let bp_off = b_idx * 2usize + half;
+                let h0 = down_hi[bp_base + r0_off + bp_off];
+                let l0 = down_lo[bp_base + r0_off + bp_off];
+                let h1 = down_hi[bp_base + r1_off + bp_off];
+                let l1 = down_lo[bp_base + r1_off + bp_off];
+                let h2 = down_hi[bp_base + r2_off + bp_off];
+                let l2 = down_lo[bp_base + r2_off + bp_off];
+                let h3 = down_hi[bp_base + r3_off + bp_off];
+                let l3 = down_lo[bp_base + r3_off + bp_off];
 
-            let k_base = a_base + b_idx * 32usize + half * 16usize;
-            for i in 0..16usize {
-                let sh = (i * 2usize) as u32;
-                let xv = act_rot[k_base + i];
-                sum_x += xv;
-                d0 += f32::cast_from((((h0 >> sh) & 3u32) << 2u32) | ((l0 >> sh) & 3u32)) * xv;
-                d1 += f32::cast_from((((h1 >> sh) & 3u32) << 2u32) | ((l1 >> sh) & 3u32)) * xv;
-                d2 += f32::cast_from((((h2 >> sh) & 3u32) << 2u32) | ((l2 >> sh) & 3u32)) * xv;
-                d3 += f32::cast_from((((h3 >> sh) & 3u32) << 2u32) | ((l3 >> sh) & 3u32)) * xv;
+                let k_base = a_base + b_idx * 32usize + half * 16usize;
+                for i in 0..16usize {
+                    let sh = (i * 2usize) as u32;
+                    let xv = act_rot[k_base + i];
+                    sum_x += xv;
+                    d0 += f32::cast_from((((h0 >> sh) & 3u32) << 2u32) | ((l0 >> sh) & 3u32)) * xv;
+                    d1 += f32::cast_from((((h1 >> sh) & 3u32) << 2u32) | ((l1 >> sh) & 3u32)) * xv;
+                    d2 += f32::cast_from((((h2 >> sh) & 3u32) << 2u32) | ((l2 >> sh) & 3u32)) * xv;
+                    d3 += f32::cast_from((((h3 >> sh) & 3u32) << 2u32) | ((l3 >> sh) & 3u32)) * xv;
+                }
             }
+            let x_bias = 7.5f32 * sum_x;
+            total0 += ws0 * (d0 - x_bias);
+            total1 += ws1 * (d1 - x_bias);
+            total2 += ws2 * (d2 - x_bias);
+            total3 += ws3 * (d3 - x_bias);
         }
-        let x_bias = 7.5f32 * sum_x;
-        total0 += ws0 * (d0 - x_bias);
-        total1 += ws1 * (d1 - x_bias);
-        total2 += ws2 * (d2 - x_bias);
-        total3 += ws3 * (d3 - x_bias);
         idx += stride;
     }
 
@@ -6202,95 +6267,109 @@ fn moe_down_weighted_uprog24_vec4_kernel(
         let mut idx = lane;
         while idx < total_blocks {
             let slot = idx / bpr;
-            let b_idx = idx - slot * bpr;
-            let exp_id = top_idx[t * ku + slot] as usize;
             let w_exp = top_w[t * ku + slot];
-            let bp_base = exp_id * (bp_exp_stride as usize);
-            let sc_base = exp_id * (sc_exp_stride as usize);
-            let a_vec_base = (t * ku + slot) * (dff_u / 4usize);
+            if w_exp > 0.0f32 {
+                let b_idx = idx - slot * bpr;
+                let exp_id = top_idx[t * ku + slot] as usize;
+                let bp_base = exp_id * (bp_exp_stride as usize);
+                let sc_base = exp_id * (sc_exp_stride as usize);
+                let a_vec_base = (t * ku + slot) * (dff_u / 4usize);
 
-            let sp = down_sc[sc_base + rq * bpr + b_idx];
-            let ws0 = w_exp * unpack_ue5m3(sp);
-            let ws1 = w_exp * unpack_ue5m3(sp >> 8u32);
-            let ws2 = w_exp * unpack_ue5m3(sp >> 16u32);
-            let ws3 = w_exp * unpack_ue5m3(sp >> 24u32);
+                let sp = down_sc[sc_base + rq * bpr + b_idx];
+                let ws0 = w_exp * unpack_ue5m3(sp);
+                let ws1 = w_exp * unpack_ue5m3(sp >> 8u32);
+                let ws2 = w_exp * unpack_ue5m3(sp >> 16u32);
+                let ws3 = w_exp * unpack_ue5m3(sp >> 24u32);
 
-            let mut d0 = 0.0f32;
-            let mut d1 = 0.0f32;
-            let mut d2 = 0.0f32;
-            let mut d3 = 0.0f32;
-            let mut sum_x = 0.0f32;
-
-            #[unroll]
-            for half in 0..2usize {
-                let bp_off = b_idx * 2usize + half;
-                let h0 = down_hi[bp_base + r0_off + bp_off];
-                let l0 = down_lo[bp_base + r0_off + bp_off];
-                let h1 = down_hi[bp_base + r1_off + bp_off];
-                let l1 = down_lo[bp_base + r1_off + bp_off];
-                let h2 = down_hi[bp_base + r2_off + bp_off];
-                let l2 = down_lo[bp_base + r2_off + bp_off];
-                let h3 = down_hi[bp_base + r3_off + bp_off];
-                let l3 = down_lo[bp_base + r3_off + bp_off];
-
-                let ab = a_vec_base + b_idx * 8usize + half * 4usize;
+                let mut d0 = 0.0f32;
+                let mut d1 = 0.0f32;
+                let mut d2 = 0.0f32;
+                let mut d3 = 0.0f32;
+                let mut sum_x = 0.0f32;
 
                 #[unroll]
-                for k4 in 0..4usize {
-                    let av = act_rot[ab + k4];
-                    let af0 = av.extract(0usize);
-                    let af1 = av.extract(1usize);
-                    let af2 = av.extract(2usize);
-                    let af3 = av.extract(3usize);
-                    sum_x += af0 + af1 + af2 + af3;
-                    let sh8 = (k4 * 8usize) as u32;
+                for half in 0..2usize {
+                    let bp_off = b_idx * 2usize + half;
+                    let h0 = down_hi[bp_base + r0_off + bp_off];
+                    let l0 = down_lo[bp_base + r0_off + bp_off];
+                    let h1 = down_hi[bp_base + r1_off + bp_off];
+                    let l1 = down_lo[bp_base + r1_off + bp_off];
+                    let h2 = down_hi[bp_base + r2_off + bp_off];
+                    let l2 = down_lo[bp_base + r2_off + bp_off];
+                    let h3 = down_hi[bp_base + r3_off + bp_off];
+                    let l3 = down_lo[bp_base + r3_off + bp_off];
 
-                    let hh0 = h0 >> sh8;
-                    let ll0 = l0 >> sh8;
-                    d0 += f32::cast_from(((hh0 & 3u32) << 2u32) | (ll0 & 3u32)) * af0
-                        + f32::cast_from((((hh0 >> 2u32) & 3u32) << 2u32) | ((ll0 >> 2u32) & 3u32))
-                            * af1
-                        + f32::cast_from((((hh0 >> 4u32) & 3u32) << 2u32) | ((ll0 >> 4u32) & 3u32))
-                            * af2
-                        + f32::cast_from((((hh0 >> 6u32) & 3u32) << 2u32) | ((ll0 >> 6u32) & 3u32))
-                            * af3;
+                    let ab = a_vec_base + b_idx * 8usize + half * 4usize;
 
-                    let hh1 = h1 >> sh8;
-                    let ll1 = l1 >> sh8;
-                    d1 += f32::cast_from(((hh1 & 3u32) << 2u32) | (ll1 & 3u32)) * af0
-                        + f32::cast_from((((hh1 >> 2u32) & 3u32) << 2u32) | ((ll1 >> 2u32) & 3u32))
-                            * af1
-                        + f32::cast_from((((hh1 >> 4u32) & 3u32) << 2u32) | ((ll1 >> 4u32) & 3u32))
-                            * af2
-                        + f32::cast_from((((hh1 >> 6u32) & 3u32) << 2u32) | ((ll1 >> 6u32) & 3u32))
-                            * af3;
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let av = act_rot[ab + k4];
+                        let af0 = av.extract(0usize);
+                        let af1 = av.extract(1usize);
+                        let af2 = av.extract(2usize);
+                        let af3 = av.extract(3usize);
+                        sum_x += af0 + af1 + af2 + af3;
+                        let sh8 = (k4 * 8usize) as u32;
 
-                    let hh2 = h2 >> sh8;
-                    let ll2 = l2 >> sh8;
-                    d2 += f32::cast_from(((hh2 & 3u32) << 2u32) | (ll2 & 3u32)) * af0
-                        + f32::cast_from((((hh2 >> 2u32) & 3u32) << 2u32) | ((ll2 >> 2u32) & 3u32))
-                            * af1
-                        + f32::cast_from((((hh2 >> 4u32) & 3u32) << 2u32) | ((ll2 >> 4u32) & 3u32))
-                            * af2
-                        + f32::cast_from((((hh2 >> 6u32) & 3u32) << 2u32) | ((ll2 >> 6u32) & 3u32))
-                            * af3;
+                        let hh0 = h0 >> sh8;
+                        let ll0 = l0 >> sh8;
+                        d0 += f32::cast_from(((hh0 & 3u32) << 2u32) | (ll0 & 3u32)) * af0
+                            + f32::cast_from(
+                                (((hh0 >> 2u32) & 3u32) << 2u32) | ((ll0 >> 2u32) & 3u32),
+                            ) * af1
+                            + f32::cast_from(
+                                (((hh0 >> 4u32) & 3u32) << 2u32) | ((ll0 >> 4u32) & 3u32),
+                            ) * af2
+                            + f32::cast_from(
+                                (((hh0 >> 6u32) & 3u32) << 2u32) | ((ll0 >> 6u32) & 3u32),
+                            ) * af3;
 
-                    let hh3 = h3 >> sh8;
-                    let ll3 = l3 >> sh8;
-                    d3 += f32::cast_from(((hh3 & 3u32) << 2u32) | (ll3 & 3u32)) * af0
-                        + f32::cast_from((((hh3 >> 2u32) & 3u32) << 2u32) | ((ll3 >> 2u32) & 3u32))
-                            * af1
-                        + f32::cast_from((((hh3 >> 4u32) & 3u32) << 2u32) | ((ll3 >> 4u32) & 3u32))
-                            * af2
-                        + f32::cast_from((((hh3 >> 6u32) & 3u32) << 2u32) | ((ll3 >> 6u32) & 3u32))
-                            * af3;
+                        let hh1 = h1 >> sh8;
+                        let ll1 = l1 >> sh8;
+                        d1 += f32::cast_from(((hh1 & 3u32) << 2u32) | (ll1 & 3u32)) * af0
+                            + f32::cast_from(
+                                (((hh1 >> 2u32) & 3u32) << 2u32) | ((ll1 >> 2u32) & 3u32),
+                            ) * af1
+                            + f32::cast_from(
+                                (((hh1 >> 4u32) & 3u32) << 2u32) | ((ll1 >> 4u32) & 3u32),
+                            ) * af2
+                            + f32::cast_from(
+                                (((hh1 >> 6u32) & 3u32) << 2u32) | ((ll1 >> 6u32) & 3u32),
+                            ) * af3;
+
+                        let hh2 = h2 >> sh8;
+                        let ll2 = l2 >> sh8;
+                        d2 += f32::cast_from(((hh2 & 3u32) << 2u32) | (ll2 & 3u32)) * af0
+                            + f32::cast_from(
+                                (((hh2 >> 2u32) & 3u32) << 2u32) | ((ll2 >> 2u32) & 3u32),
+                            ) * af1
+                            + f32::cast_from(
+                                (((hh2 >> 4u32) & 3u32) << 2u32) | ((ll2 >> 4u32) & 3u32),
+                            ) * af2
+                            + f32::cast_from(
+                                (((hh2 >> 6u32) & 3u32) << 2u32) | ((ll2 >> 6u32) & 3u32),
+                            ) * af3;
+
+                        let hh3 = h3 >> sh8;
+                        let ll3 = l3 >> sh8;
+                        d3 += f32::cast_from(((hh3 & 3u32) << 2u32) | (ll3 & 3u32)) * af0
+                            + f32::cast_from(
+                                (((hh3 >> 2u32) & 3u32) << 2u32) | ((ll3 >> 2u32) & 3u32),
+                            ) * af1
+                            + f32::cast_from(
+                                (((hh3 >> 4u32) & 3u32) << 2u32) | ((ll3 >> 4u32) & 3u32),
+                            ) * af2
+                            + f32::cast_from(
+                                (((hh3 >> 6u32) & 3u32) << 2u32) | ((ll3 >> 6u32) & 3u32),
+                            ) * af3;
+                    }
                 }
+                let x_bias = 7.5f32 * sum_x;
+                total0 += ws0 * (d0 - x_bias);
+                total1 += ws1 * (d1 - x_bias);
+                total2 += ws2 * (d2 - x_bias);
+                total3 += ws3 * (d3 - x_bias);
             }
-            let x_bias = 7.5f32 * sum_x;
-            total0 += ws0 * (d0 - x_bias);
-            total1 += ws1 * (d1 - x_bias);
-            total2 += ws2 * (d2 - x_bias);
-            total3 += ws3 * (d3 - x_bias);
             idx += stride;
         }
     }
@@ -6800,61 +6879,63 @@ fn moe_down_weighted_u2_tmac_kernel(
     let mut total3 = 0.0f32;
 
     for slot in 0..ku {
-        let exp_id = top_idx[t * ku + slot] as usize;
         let w_exp = top_w[t * ku + slot];
-        let bp_base = exp_id * (bp_exp_stride as usize);
-        let sc_base = exp_id * (sc_exp_stride as usize);
-        let a_base = (t * ku + slot) * dff_u;
+        if w_exp > 0.0f32 {
+            let exp_id = top_idx[t * ku + slot] as usize;
+            let bp_base = exp_id * (bp_exp_stride as usize);
+            let sc_base = exp_id * (sc_exp_stride as usize);
+            let a_base = (t * ku + slot) * dff_u;
 
-        let mut e0 = 0.0f32;
-        let mut e1 = 0.0f32;
-        let mut e2 = 0.0f32;
-        let mut e3 = 0.0f32;
+            let mut e0 = 0.0f32;
+            let mut e1 = 0.0f32;
+            let mut e2 = 0.0f32;
+            let mut e3 = 0.0f32;
 
-        let mut b_idx = lane;
-        while b_idx < bpr {
-            let sp = down_sc[sc_base + rq * bpr + b_idx];
-            let s0 = unpack_ue5m3(sp);
-            let s1 = unpack_ue5m3(sp >> 8u32);
-            let s2 = unpack_ue5m3(sp >> 16u32);
-            let s3 = unpack_ue5m3(sp >> 24u32);
+            let mut b_idx = lane;
+            while b_idx < bpr {
+                let sp = down_sc[sc_base + rq * bpr + b_idx];
+                let s0 = unpack_ue5m3(sp);
+                let s1 = unpack_ue5m3(sp >> 8u32);
+                let s2 = unpack_ue5m3(sp >> 16u32);
+                let s3 = unpack_ue5m3(sp >> 24u32);
 
-            let bp_off = b_idx * 2usize;
-            let sg0 = down_bp[bp_base + r0_off + bp_off];
-            let mg0 = down_bp[bp_base + r0_off + bp_off + 1usize];
-            let sg1 = down_bp[bp_base + r1_off + bp_off];
-            let mg1 = down_bp[bp_base + r1_off + bp_off + 1usize];
-            let sg2 = down_bp[bp_base + r2_off + bp_off];
-            let mg2 = down_bp[bp_base + r2_off + bp_off + 1usize];
-            let sg3 = down_bp[bp_base + r3_off + bp_off];
-            let mg3 = down_bp[bp_base + r3_off + bp_off + 1usize];
+                let bp_off = b_idx * 2usize;
+                let sg0 = down_bp[bp_base + r0_off + bp_off];
+                let mg0 = down_bp[bp_base + r0_off + bp_off + 1usize];
+                let sg1 = down_bp[bp_base + r1_off + bp_off];
+                let mg1 = down_bp[bp_base + r1_off + bp_off + 1usize];
+                let sg2 = down_bp[bp_base + r2_off + bp_off];
+                let mg2 = down_bp[bp_base + r2_off + bp_off + 1usize];
+                let sg3 = down_bp[bp_base + r3_off + bp_off];
+                let mg3 = down_bp[bp_base + r3_off + bp_off + 1usize];
 
-            let mut d0 = 0.0f32;
-            let mut d1 = 0.0f32;
-            let mut d2 = 0.0f32;
-            let mut d3 = 0.0f32;
-            for i in 0..32usize {
-                let sh = i as u32;
-                let xv = act_rot[a_base + b_idx * 32usize + i];
-                let m0 = select(((mg0 >> sh) & 1u32) != 0u32, 1.5104f32, 0.4528f32);
-                let m1 = select(((mg1 >> sh) & 1u32) != 0u32, 1.5104f32, 0.4528f32);
-                let m2 = select(((mg2 >> sh) & 1u32) != 0u32, 1.5104f32, 0.4528f32);
-                let m3 = select(((mg3 >> sh) & 1u32) != 0u32, 1.5104f32, 0.4528f32);
-                d0 += select(((sg0 >> sh) & 1u32) != 0u32, -m0, m0) * xv;
-                d1 += select(((sg1 >> sh) & 1u32) != 0u32, -m1, m1) * xv;
-                d2 += select(((sg2 >> sh) & 1u32) != 0u32, -m2, m2) * xv;
-                d3 += select(((sg3 >> sh) & 1u32) != 0u32, -m3, m3) * xv;
+                let mut d0 = 0.0f32;
+                let mut d1 = 0.0f32;
+                let mut d2 = 0.0f32;
+                let mut d3 = 0.0f32;
+                for i in 0..32usize {
+                    let sh = i as u32;
+                    let xv = act_rot[a_base + b_idx * 32usize + i];
+                    let m0 = select(((mg0 >> sh) & 1u32) != 0u32, 1.5104f32, 0.4528f32);
+                    let m1 = select(((mg1 >> sh) & 1u32) != 0u32, 1.5104f32, 0.4528f32);
+                    let m2 = select(((mg2 >> sh) & 1u32) != 0u32, 1.5104f32, 0.4528f32);
+                    let m3 = select(((mg3 >> sh) & 1u32) != 0u32, 1.5104f32, 0.4528f32);
+                    d0 += select(((sg0 >> sh) & 1u32) != 0u32, -m0, m0) * xv;
+                    d1 += select(((sg1 >> sh) & 1u32) != 0u32, -m1, m1) * xv;
+                    d2 += select(((sg2 >> sh) & 1u32) != 0u32, -m2, m2) * xv;
+                    d3 += select(((sg3 >> sh) & 1u32) != 0u32, -m3, m3) * xv;
+                }
+                e0 += s0 * d0;
+                e1 += s1 * d1;
+                e2 += s2 * d2;
+                e3 += s3 * d3;
+                b_idx += stride;
             }
-            e0 += s0 * d0;
-            e1 += s1 * d1;
-            e2 += s2 * d2;
-            e3 += s3 * d3;
-            b_idx += stride;
+            total0 += w_exp * e0;
+            total1 += w_exp * e1;
+            total2 += w_exp * e2;
+            total3 += w_exp * e3;
         }
-        total0 += w_exp * e0;
-        total1 += w_exp * e1;
-        total2 += w_exp * e2;
-        total3 += w_exp * e3;
     }
 
     let r0 = plane_sum(total0);
@@ -6979,6 +7060,673 @@ pub fn moe_forward_u2_tmac(
             dn_bp_stride as u32,
             dn_sc_stride as u32,
             has_shared,
+        );
+    }
+    dev.record_launch();
+}
+
+// ============================================================================
+// Portable Q8_0SoA (f32 ALU) & Direct GGML Q4_K / Q5_K / Q6_K / Q5_0 MoE Kernels
+// ============================================================================
+
+#[cube]
+fn moe_q8_0_soa_row_dot(
+    qs: &[Vector<u32, Const<4>>],
+    scales: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    x_base: usize,
+    blocks_per_row: usize,
+    vec4s_stride: usize,
+    scales_stride_u32: usize,
+    lane: usize,
+    stride: usize,
+) -> f32 {
+    let mut partial = 0.0f32;
+    let mut b = lane;
+    while b < blocks_per_row {
+        let p = exp_row * vec4s_stride + b * 2usize;
+        let q_lo = qs[p];
+        let q_hi = qs[p + 1usize];
+        let sw = scales[exp_row * scales_stride_u32 + b / 2usize];
+        let d = select((b % 2usize) != 0usize, unpack_f16_hi(sw), unpack_f16_lo(sw));
+        let xb = x_base + b * 32usize;
+        let mut blk_dot = 0.0f32;
+        #[unroll]
+        for w in 0..4usize {
+            let w0 = q_lo.extract(w);
+            let w1 = q_hi.extract(w);
+            let k0 = xb + w * 4usize;
+            let k1 = xb + 16usize + w * 4usize;
+            blk_dot = fma(sign_extend_i8(w0), x[k0], blk_dot);
+            blk_dot = fma(sign_extend_i8(w0 >> 8u32), x[k0 + 1usize], blk_dot);
+            blk_dot = fma(sign_extend_i8(w0 >> 16u32), x[k0 + 2usize], blk_dot);
+            blk_dot = fma(sign_extend_i8(w0 >> 24u32), x[k0 + 3usize], blk_dot);
+            blk_dot = fma(sign_extend_i8(w1), x[k1], blk_dot);
+            blk_dot = fma(sign_extend_i8(w1 >> 8u32), x[k1 + 1usize], blk_dot);
+            blk_dot = fma(sign_extend_i8(w1 >> 16u32), x[k1 + 2usize], blk_dot);
+            blk_dot = fma(sign_extend_i8(w1 >> 24u32), x[k1 + 3usize], blk_dot);
+        }
+        partial = fma(d, blk_dot, partial);
+        b += stride;
+    }
+    partial
+}
+
+/// Portable (`f32` ALU) `Q8_0SoA` MoE Stage 1: Gate + Up + SwiGLU -> `out_act[batch * k_used * d_ff]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage1_q8_0_soa_f32_kernel(
+    gate_qs: &[Vector<u32, Const<4>>],
+    gate_sc: &[u32],
+    up_qs: &[Vector<u32, Const<4>>],
+    up_sc: &[u32],
+    x: &[f32],
+    top_idx: &[u32],
+    out_act: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+) {
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
+    let slot = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let dff_u = d_ff as usize;
+    let h_u = h as usize;
+    let ku = k_used as usize;
+    let blocks_per_row = h_u / 32usize;
+    let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let sc_stride = scales_per_row_u32 as usize;
+
+    if row < dff_u {
+        let exp_id = top_idx[t * ku + slot] as usize;
+        let exp_row = exp_id * dff_u + row;
+        let x_base = t * h_u;
+        let g_p = moe_q8_0_soa_row_dot(
+            gate_qs,
+            gate_sc,
+            x,
+            exp_row,
+            x_base,
+            blocks_per_row,
+            vec4s_stride,
+            sc_stride,
+            lane,
+            stride,
+        );
+        let u_p = moe_q8_0_soa_row_dot(
+            up_qs,
+            up_sc,
+            x,
+            exp_row,
+            x_base,
+            blocks_per_row,
+            vec4s_stride,
+            sc_stride,
+            lane,
+            stride,
+        );
+        let g_val = plane_sum(g_p);
+        let u_val = plane_sum(u_p);
+        if lane == 0usize {
+            let silu = g_val / (1.0f32 + f32::exp(-g_val));
+            out_act[(t * ku + slot) * dff_u + row] = silu * u_val;
+        }
+    }
+}
+
+/// Portable (`f32` ALU) `Q8_0SoA` MoE Stage 2: Down-proj weighted reduction -> `out[batch * h]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage2_q8_0_soa_f32_kernel(
+    down_qs: &[Vector<u32, Const<4>>],
+    down_sc: &[u32],
+    act_f32: &[f32],
+    top_idx: &[u32],
+    top_w: &[f32],
+    out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+) {
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
+    let t = CUBE_POS_Y as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let h_u = h as usize;
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+    let blocks_per_row = dff_u / 32usize;
+    let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let sc_stride = scales_per_row_u32 as usize;
+
+    if row < h_u {
+        let mut acc = 0.0f32;
+        for slot in 0..ku {
+            let w_ex = top_w[t * ku + slot];
+            if w_ex > 0.0f32 {
+                let exp_id = top_idx[t * ku + slot] as usize;
+                let exp_row = exp_id * h_u + row;
+                let a_base = (t * ku + slot) * dff_u;
+                let p = moe_q8_0_soa_row_dot(
+                    down_qs,
+                    down_sc,
+                    act_f32,
+                    exp_row,
+                    a_base,
+                    blocks_per_row,
+                    vec4s_stride,
+                    sc_stride,
+                    lane,
+                    stride,
+                );
+                acc = fma(w_ex, plane_sum(p), acc);
+            }
+        }
+        if lane == 0usize {
+            out[t * h_u + row] = acc;
+        }
+    }
+}
+
+/// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 1 (`Gate + Up + SwiGLU -> f32 act`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_q8_0_soa_f32(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    assert!(
+        h.is_multiple_of(32) && qs_row_stride_u32.is_multiple_of(4),
+        "moe_stage1_q8_0_soa_f32 requires h % 32 == 0 and vec4-aligned qs_row_stride_u32"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let cube_dim = 256u32;
+    let n_planes = (cube_dim / pdim) as usize;
+    unsafe {
+        moe_stage1_q8_0_soa_f32_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(n_planes) as u32, k_used as u32, batch as u32),
+            CubeDim::new_1d(cube_dim),
+            gate_qs.as_vec4_arg(),
+            gate_sc.as_arg(),
+            up_qs.as_vec4_arg(),
+            up_sc.as_arg(),
+            x.as_arg(),
+            top_idx.as_arg(),
+            act_out.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 2 (`Down weighted -> out`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage2_q8_0_soa_f32(
+    dev: &UmaDevice,
+    down_qs: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_f32: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    assert!(
+        d_ff.is_multiple_of(32) && qs_row_stride_u32.is_multiple_of(4),
+        "moe_stage2_q8_0_soa_f32 requires d_ff % 32 == 0 and vec4-aligned qs_row_stride_u32"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let cube_dim = 256u32;
+    let n_planes = (cube_dim / pdim) as usize;
+    unsafe {
+        moe_stage2_q8_0_soa_f32_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(n_planes) as u32, batch as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            down_qs.as_vec4_arg(),
+            down_sc.as_arg(),
+            act_f32.as_arg(),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k_used as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube]
+fn moe_read_u8(buf: &[u32], byte_off: usize) -> u32 {
+    let bo = byte_off as u32;
+    let word_idx = (bo >> 2u32) as usize;
+    let shift = (bo & 3u32) * 8u32;
+    (buf[word_idx] >> shift) & 0xFFu32
+}
+
+#[cube]
+fn moe_read_u16(buf: &[u32], byte_off: usize) -> u32 {
+    moe_read_u8(buf, byte_off) | (moe_read_u8(buf, byte_off + 1usize) << 8u32)
+}
+
+#[cube]
+fn moe_read_k4_sc_min(buf: &[u32], sc_off: usize, j: usize) -> (u32, u32) {
+    let sc: u32;
+    let mn: u32;
+    if j < 4usize {
+        sc = moe_read_u8(buf, sc_off + j) & 63u32;
+        mn = moe_read_u8(buf, sc_off + j + 4usize) & 63u32;
+    } else {
+        let packed = moe_read_u8(buf, sc_off + j + 4usize);
+        sc = (packed & 0x0Fu32) | ((moe_read_u8(buf, sc_off + j - 4usize) >> 6u32) << 4u32);
+        mn = (packed >> 4u32) | ((moe_read_u8(buf, sc_off + j) >> 6u32) << 4u32);
+    }
+    (sc, mn)
+}
+
+const GGML_FMT_Q4_K: u32 = 0;
+const GGML_FMT_Q5_K: u32 = 1;
+const GGML_FMT_Q6_K: u32 = 2;
+const GGML_FMT_Q5_0: u32 = 3;
+
+fn ggml_raw_fmt_code(dt: DType) -> u32 {
+    match dt {
+        DType::Q4_K => GGML_FMT_Q4_K,
+        DType::Q5_K => GGML_FMT_Q5_K,
+        DType::Q6_K => GGML_FMT_Q6_K,
+        DType::Q5_0 => GGML_FMT_Q5_0,
+        other => panic!("unsupported GgmlRaw MoE dtype {other:?}"),
+    }
+}
+
+#[cube]
+fn moe_unpack_i8_byte(b: u32) -> f32 {
+    let v = b & 0xFFu32;
+    select(v >= 128u32, f32::cast_from(v) - 256.0f32, f32::cast_from(v))
+}
+
+#[cube]
+fn moe_q4k_row_dot(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    x_base: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+) -> f32 {
+    let mut partial = 0.0f32;
+    let blocks = cols_u / 256usize;
+    let row_bytes = blocks * 144usize;
+    let row_off = exp_row * row_bytes;
+    let total_items = blocks * 128usize;
+    let mut idx = lane;
+    while idx < total_items {
+        let b_idx = idx / 128usize;
+        let lq = idx % 128usize;
+        let sb_off = row_off + b_idx * 144usize;
+        let d = unpack_f16_lo(moe_read_u16(raw, sb_off));
+        let dmin = unpack_f16_lo(moe_read_u16(raw, sb_off + 2usize));
+        let chunk = lq / 32usize;
+        let l = lq % 32usize;
+        let j0 = chunk * 2usize;
+        let (sc0, mn0) = moe_read_k4_sc_min(raw, sb_off + 4usize, j0);
+        let (sc1, mn1) = moe_read_k4_sc_min(raw, sb_off + 4usize, j0 + 1usize);
+        let qbyte = moe_read_u8(raw, sb_off + 16usize + lq);
+        let w0 =
+            d * f32::cast_from(sc0) * f32::cast_from(qbyte & 0x0Fu32) - dmin * f32::cast_from(mn0);
+        let w1 =
+            d * f32::cast_from(sc1) * f32::cast_from(qbyte >> 4u32) - dmin * f32::cast_from(mn1);
+        let k0 = x_base + b_idx * 256usize + chunk * 64usize + l;
+        partial = fma(w0, x[k0], fma(w1, x[k0 + 32usize], partial));
+        idx += stride;
+    }
+    partial
+}
+
+#[cube]
+fn moe_q5k_row_dot(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    x_base: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+) -> f32 {
+    let mut partial = 0.0f32;
+    let blocks = cols_u / 256usize;
+    let row_bytes = blocks * 176usize;
+    let row_off = exp_row * row_bytes;
+    let total_items = blocks * 128usize;
+    let mut idx = lane;
+    while idx < total_items {
+        let b_idx = idx / 128usize;
+        let lq = idx % 128usize;
+        let sb_off = row_off + b_idx * 176usize;
+        let d = unpack_f16_lo(moe_read_u16(raw, sb_off));
+        let dmin = unpack_f16_lo(moe_read_u16(raw, sb_off + 2usize));
+        let chunk = lq / 32usize;
+        let l = lq % 32usize;
+        let j0 = chunk * 2usize;
+        let (sc0, mn0) = moe_read_k4_sc_min(raw, sb_off + 4usize, j0);
+        let (sc1, mn1) = moe_read_k4_sc_min(raw, sb_off + 4usize, j0 + 1usize);
+        let qhb = moe_read_u8(raw, sb_off + 16usize + l);
+        let qbyte = moe_read_u8(raw, sb_off + 48usize + lq);
+        let hi0 = select(((qhb >> (j0 as u32)) & 1u32) != 0u32, 16u32, 0u32);
+        let hi1 = select(
+            ((qhb >> ((j0 + 1usize) as u32)) & 1u32) != 0u32,
+            16u32,
+            0u32,
+        );
+        let w0 = d * f32::cast_from(sc0) * f32::cast_from((qbyte & 0x0Fu32) + hi0)
+            - dmin * f32::cast_from(mn0);
+        let w1 = d * f32::cast_from(sc1) * f32::cast_from((qbyte >> 4u32) + hi1)
+            - dmin * f32::cast_from(mn1);
+        let k0 = x_base + b_idx * 256usize + chunk * 64usize + l;
+        partial = fma(w0, x[k0], fma(w1, x[k0 + 32usize], partial));
+        idx += stride;
+    }
+    partial
+}
+
+#[cube]
+fn moe_q6k_row_dot(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    x_base: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+) -> f32 {
+    let mut partial = 0.0f32;
+    let blocks = cols_u / 256usize;
+    let row_bytes = blocks * 210usize;
+    let row_off = exp_row * row_bytes;
+    let total_items = blocks * 256usize;
+    let mut idx = lane;
+    while idx < total_items {
+        let b_idx = idx / 256usize;
+        let y = idx % 256usize;
+        let n_half = y / 128usize;
+        let rem = y % 128usize;
+        let q_idx = rem / 32usize;
+        let l = rem % 32usize;
+        let sb_off = row_off + b_idx * 210usize;
+        let d = unpack_f16_lo(moe_read_u16(raw, sb_off + 208usize));
+        let ql_off = n_half * 64usize + (q_idx & 1usize) * 32usize + l;
+        let ql_byte = moe_read_u8(raw, sb_off + ql_off);
+        let ql_nib = select(
+            (q_idx & 2usize) == 0usize,
+            ql_byte & 0x0Fu32,
+            ql_byte >> 4u32,
+        );
+        let qh_v = moe_read_u8(raw, sb_off + 128usize + n_half * 32usize + l);
+        let qh_bits = ((qh_v >> ((q_idx * 2usize) as u32)) & 3u32) << 4u32;
+        let q_val = f32::cast_from(ql_nib | qh_bits) - 32.0f32;
+        let is = l / 16usize;
+        let sc = moe_unpack_i8_byte(moe_read_u8(
+            raw,
+            sb_off + 192usize + n_half * 8usize + q_idx * 2usize + is,
+        ));
+        partial = fma(d * sc * q_val, x[x_base + b_idx * 256usize + y], partial);
+        idx += stride;
+    }
+    partial
+}
+
+#[cube]
+fn moe_q5_0_row_dot(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    x_base: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+) -> f32 {
+    let mut partial = 0.0f32;
+    let blocks = cols_u / 32usize;
+    let row_bytes = blocks * 22usize;
+    let row_off = exp_row * row_bytes;
+    let total_items = blocks * 32usize;
+    let mut idx = lane;
+    while idx < total_items {
+        let b_idx = idx / 32usize;
+        let el = idx % 32usize;
+        let j = el & 15usize;
+        let sb_off = row_off + b_idx * 22usize;
+        let d = unpack_f16_lo(moe_read_u16(raw, sb_off));
+        let qh_byte = moe_read_u8(raw, sb_off + 2usize + (el / 8usize));
+        let xh = ((qh_byte >> ((el & 7usize) as u32)) & 1u32) << 4u32;
+        let qbyte = moe_read_u8(raw, sb_off + 6usize + j);
+        let q_nib = select(el < 16usize, qbyte & 0x0Fu32, qbyte >> 4u32);
+        let w = d * (f32::cast_from(q_nib | xh) - 16.0f32);
+        partial = fma(w, x[x_base + b_idx * 32usize + el], partial);
+        idx += stride;
+    }
+    partial
+}
+
+#[cube]
+fn moe_ggml_row_dot(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    x_base: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+    #[comptime] fmt: u32,
+) -> f32 {
+    if fmt == GGML_FMT_Q4_K {
+        moe_q4k_row_dot(raw, x, exp_row, x_base, cols_u, lane, stride)
+    } else if fmt == GGML_FMT_Q5_K {
+        moe_q5k_row_dot(raw, x, exp_row, x_base, cols_u, lane, stride)
+    } else if fmt == GGML_FMT_Q6_K {
+        moe_q6k_row_dot(raw, x, exp_row, x_base, cols_u, lane, stride)
+    } else {
+        moe_q5_0_row_dot(raw, x, exp_row, x_base, cols_u, lane, stride)
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage1_ggml_raw_kernel(
+    gate_raw: &[u32],
+    up_raw: &[u32],
+    x: &[f32],
+    top_idx: &[u32],
+    out_act: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    #[comptime] gate_fmt: u32,
+    #[comptime] up_fmt: u32,
+) {
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
+    let slot = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let dff_u = d_ff as usize;
+    let h_u = h as usize;
+    let ku = k_used as usize;
+
+    if row < dff_u {
+        let exp_id = top_idx[t * ku + slot] as usize;
+        let exp_row = exp_id * dff_u + row;
+        let x_base = t * h_u;
+        let g_p = moe_ggml_row_dot(gate_raw, x, exp_row, x_base, h_u, lane, stride, gate_fmt);
+        let u_p = moe_ggml_row_dot(up_raw, x, exp_row, x_base, h_u, lane, stride, up_fmt);
+        let g_val = plane_sum(g_p);
+        let u_val = plane_sum(u_p);
+        if lane == 0usize {
+            let silu = g_val / (1.0f32 + f32::exp(-g_val));
+            out_act[(t * ku + slot) * dff_u + row] = silu * u_val;
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage2_ggml_raw_kernel(
+    down_raw: &[u32],
+    act_f32: &[f32],
+    top_idx: &[u32],
+    top_w: &[f32],
+    out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    #[comptime] down_fmt: u32,
+) {
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
+    let t = CUBE_POS_Y as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let h_u = h as usize;
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+
+    if row < h_u {
+        let mut acc = 0.0f32;
+        for slot in 0..ku {
+            let w_ex = top_w[t * ku + slot];
+            if w_ex > 0.0f32 {
+                let exp_id = top_idx[t * ku + slot] as usize;
+                let exp_row = exp_id * h_u + row;
+                let a_base = (t * ku + slot) * dff_u;
+                let p = moe_ggml_row_dot(
+                    down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
+                );
+                acc = fma(w_ex, plane_sum(p), acc);
+            }
+        }
+        if lane == 0usize {
+            out[t * h_u + row] = acc;
+        }
+    }
+}
+
+/// Launch direct GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE Stage 1 (`Gate + Up + SwiGLU -> f32 act`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_ggml_raw(
+    dev: &UmaDevice,
+    gate_raw: &GpuBuffer,
+    gate_dtype: DType,
+    up_raw: &GpuBuffer,
+    up_dtype: DType,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) {
+    assert!(
+        h.is_multiple_of(gate_dtype.block_size()) && h.is_multiple_of(up_dtype.block_size()),
+        "moe_stage1_ggml_raw requires h divisible by block_size (h={h}, gate={gate_dtype:?}, up={up_dtype:?})"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let cube_dim = 256u32;
+    let n_planes = (cube_dim / pdim) as usize;
+    let gate_fmt = ggml_raw_fmt_code(gate_dtype);
+    let up_fmt = ggml_raw_fmt_code(up_dtype);
+    unsafe {
+        moe_stage1_ggml_raw_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(n_planes) as u32, k_used as u32, batch as u32),
+            CubeDim::new_1d(cube_dim),
+            gate_raw.as_arg(),
+            up_raw.as_arg(),
+            x.as_arg(),
+            top_idx.as_arg(),
+            act_out.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            gate_fmt,
+            up_fmt,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Launch direct GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE Stage 2 (`Down weighted -> out`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage2_ggml_raw(
+    dev: &UmaDevice,
+    down_raw: &GpuBuffer,
+    down_dtype: DType,
+    act_f32: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) {
+    assert!(
+        d_ff.is_multiple_of(down_dtype.block_size()),
+        "moe_stage2_ggml_raw requires d_ff divisible by block_size (d_ff={d_ff}, down={down_dtype:?})"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let cube_dim = 256u32;
+    let n_planes = (cube_dim / pdim) as usize;
+    let down_fmt = ggml_raw_fmt_code(down_dtype);
+    unsafe {
+        moe_stage2_ggml_raw_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(n_planes) as u32, batch as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            down_raw.as_arg(),
+            act_f32.as_arg(),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k_used as u32,
+            down_fmt,
         );
     }
     dev.record_launch();

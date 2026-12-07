@@ -774,6 +774,141 @@ fn msa_topk_blocks_gpu_kernel(
     }
 }
 
+/// 100% GPU Qwen4 QSA top-K block selector + causal tail expansion:
+/// selects top `n_top_pools` from `scores[t * n_pools .. (t+1) * n_pools]` (modifying `scores` in-place),
+/// expands each chosen pool `p` to `p*ratio..min(p*ratio+ratio, pos_q+1)`, appends tail `n_pools*ratio..=pos_q`,
+/// and writes `(sel_pos, sel_cnt)`. Eliminates per-layer GPU->CPU syncs.
+#[cube(launch_unchecked)]
+fn qsa_select_topk_blocks_kernel(
+    scores: &mut [f32],
+    sel_pos: &mut [u32],
+    sel_cnt: &mut [u32],
+    start_pos: u32,
+    n_pools: u32,
+    n_top_pools: u32,
+    ratio: u32,
+    max_sel: u32,
+) {
+    let t = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let np = n_pools as usize;
+    let n_top = n_top_pools as usize;
+    let rat = ratio as usize;
+    let ms = max_sel as usize;
+    let pos_q = (start_pos as usize) + t;
+    let tail_start = np * rat;
+    let row_off = t * np;
+    let out_off = t * ms;
+
+    let mut sh_val = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_idx = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_cnt = Shared::<[u32]>::new_slice(1usize);
+    if tid == 0usize {
+        sh_cnt[0usize] = 0u32;
+    }
+    sync_cube();
+
+    if np > 0usize {
+        for _slot in 0..n_top {
+            let mut best_v = f32::new(-1.0e20_f32);
+            let mut best_i = 0xFFFF_FFFFu32;
+            let mut p = tid;
+            while p < np {
+                let v = scores[row_off + p];
+                let pi = p as u32;
+                if v > best_v || (v == best_v && pi < best_i) {
+                    best_v = v;
+                    best_i = pi;
+                }
+                p += cdim;
+            }
+            sh_val[tid] = best_v;
+            sh_idx[tid] = best_i;
+            sync_cube();
+
+            let mut stride = cdim / 2usize;
+            while stride > 0usize {
+                if tid < stride {
+                    let rv = sh_val[tid + stride];
+                    let lv = sh_val[tid];
+                    let ri = sh_idx[tid + stride];
+                    let li = sh_idx[tid];
+                    if rv > lv || (rv == lv && ri < li) {
+                        sh_val[tid] = rv;
+                        sh_idx[tid] = ri;
+                    }
+                }
+                sync_cube();
+                stride /= 2usize;
+            }
+
+            if tid == 0usize {
+                let win_p = sh_idx[0usize];
+                if win_p != 0xFFFF_FFFFu32 {
+                    scores[row_off + (win_p as usize)] = f32::new(-1.0e30_f32);
+                    let mut cnt = sh_cnt[0usize] as usize;
+                    let base_pos = (win_p as usize) * rat;
+                    for r in 0..rat {
+                        let p_idx = base_pos + r;
+                        if p_idx <= pos_q && cnt < ms {
+                            sel_pos[out_off + cnt] = p_idx as u32;
+                            cnt += 1usize;
+                        }
+                    }
+                    sh_cnt[0usize] = cnt as u32;
+                }
+            }
+            sync_cube();
+        }
+    }
+
+    if tid == 0usize {
+        let mut cnt = sh_cnt[0usize] as usize;
+        let mut p_idx = tail_start;
+        while p_idx <= pos_q && cnt < ms {
+            sel_pos[out_off + cnt] = p_idx as u32;
+            cnt += 1usize;
+            p_idx += 1usize;
+        }
+        sel_cnt[t] = cnt as u32;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select_topk_blocks(
+    dev: &UmaDevice,
+    scores_scratch: &GpuBuffer,
+    sel_pos_out: &GpuBuffer,
+    sel_cnt_out: &GpuBuffer,
+    batch: usize,
+    start_pos: usize,
+    n_pools: usize,
+    n_top_pools: usize,
+    ratio: usize,
+    max_sel: usize,
+) {
+    if batch == 0 || max_sel == 0 {
+        return;
+    }
+    unsafe {
+        qsa_select_topk_blocks_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(256),
+            scores_scratch.as_arg(),
+            sel_pos_out.as_arg(),
+            sel_cnt_out.as_arg(),
+            start_pos as u32,
+            n_pools as u32,
+            n_top_pools as u32,
+            ratio as u32,
+            max_sel as u32,
+        );
+    }
+    dev.record_launch();
+}
+
 pub fn msa_topk_blocks_gpu(
     dev: &UmaDevice,
     scores_scratch: &GpuBuffer,
