@@ -4614,13 +4614,14 @@ pub fn gemv_q4_0_soa(
             return;
         }
         let is_apple = dev.profile.family == TargetFamily::AppleSilicon;
-        let vec4_ok = if is_apple {
-            cols >= 1024 && qs.len.is_multiple_of(4)
+        let is_adreno = dev.profile.family == TargetFamily::QualcommAdreno;
+        let vec4_ok = if is_apple || is_adreno {
+            cols >= 1024 && cols.is_multiple_of(32) && qs.len.is_multiple_of(4)
         } else {
             cols >= 2048 && (cols / 32).is_multiple_of(64) && qs.len.is_multiple_of(4)
         };
         if vec4_ok {
-            let desired_cdim = if is_apple { 128 } else { 256 };
+            let desired_cdim = if is_apple || rows <= 512 { 128 } else { 256 };
             let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 4);
             unsafe {
                 gemv_q4_0_soa_row_quad_vec4_b1_kernel::launch_unchecked(

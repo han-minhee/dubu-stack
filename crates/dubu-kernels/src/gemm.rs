@@ -6060,11 +6060,15 @@ fn launch_wmma_q8_0<F: Float + CubeElement>(
     inv_x_scale: f32,
 ) {
     let is_w32_hip = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
-    let is_w64_rdna = dev.profile.plane_dim == 64 && dev.profile.family == TargetFamily::AmdRdnaUma;
+    let is_w64_uma = dev.profile.plane_dim == 64
+        && matches!(
+            dev.profile.family,
+            TargetFamily::AmdRdnaUma | TargetFamily::QualcommAdreno
+        );
     let use_128 = if is_w32_hip {
         batch >= 192
     } else {
-        batch >= 65 && is_w64_rdna
+        batch >= 65 && is_w64_uma
     };
     let tile_m = if use_128 { 128 } else { 64 };
     let use_bk64 = !use_128 && is_w32_hip && cols.is_multiple_of(64);
@@ -6144,7 +6148,7 @@ fn launch_wmma_q8_0<F: Float + CubeElement>(
                     inv_x_scale,
                 );
             }
-        } else if is_w64_rdna {
+        } else if is_w64_uma {
             if use_128 {
                 gemm_q8_0_wmma_128x128_w64_kernel::launch_unchecked::<F>(
                     &dev.client,
@@ -6244,7 +6248,10 @@ fn try_cmma_i8_gemm(
             crate::gemv::quantize_f32_to_q8_1(dev, x, xqs, xsc, batch, cols);
         }
         let use_w64_bk64 = dev.profile.plane_dim == 64
-            && dev.profile.family == TargetFamily::AmdRdnaUma
+            && matches!(
+                dev.profile.family,
+                TargetFamily::AmdRdnaUma | TargetFamily::QualcommAdreno
+            )
             && cols.is_multiple_of(64)
             && qs.len.is_multiple_of(4)
             && xqs.len.is_multiple_of(4)

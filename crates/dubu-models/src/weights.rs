@@ -1511,36 +1511,83 @@ fn prepare_raw_slice_into(
                 })
             }
         }
-        DType::Q3_K | DType::Q5_K | DType::Q6_K | DType::NVFP4 | DType::MXFP4 => {
-            // Dequantize GGML formats without direct GPU kernels to packed F16.
-            let row_bytes = dtype.row_bytes(cols)?;
-            let mut f32_row = vec![0.0f32; cols];
-            let mut words = Vec::with_capacity((rows * cols) / 2);
-            for r in 0..rows {
-                dubu_core::dequantize_row(
-                    dtype,
-                    &raw[r * row_bytes..(r + 1) * row_bytes],
-                    &mut f32_row,
-                )?;
-                for pair in f32_row.as_chunks::<2>().0 {
-                    let packed = (f32_to_f16_bits(pair[0]) as u32)
-                        | ((f32_to_f16_bits(pair[1]) as u32) << 16);
-                    words.push(packed);
+        DType::Q3_K
+        | DType::Q5_0
+        | DType::Q5_1
+        | DType::Q5_K
+        | DType::Q6_K
+        | DType::NVFP4
+        | DType::MXFP4 => {
+            if matches!(
+                dtype,
+                DType::Q3_K | DType::Q5_0 | DType::Q5_1 | DType::Q5_K | DType::Q6_K
+            ) && cols.is_multiple_of(32)
+            {
+                // Repack non-Q4_K GGML matrices into Q8_0SoA (~8.5 bpw vs 16 bpw F16) to preserve quality
+                // and fit 24/32 GB VRAM while using native Q8_0SoA GPU kernels.
+                let row_bytes = dtype.row_bytes(cols)?;
+                let q8_row_bytes = (cols / 32) * 34;
+                let mut f32_row = vec![0.0f32; cols];
+                let mut q8_raw = Vec::with_capacity(rows * q8_row_bytes);
+                for r in 0..rows {
+                    dubu_core::dequantize_row(
+                        dtype,
+                        &raw[r * row_bytes..(r + 1) * row_bytes],
+                        &mut f32_row,
+                    )?;
+                    let q8_r = dubu_core::quantize_q8_0_row(&f32_row)?;
+                    q8_raw.extend_from_slice(&q8_r);
                 }
+                let rep = repack_q8_0_multi_into(
+                    &[(&q8_raw, rows)],
+                    cols,
+                    q8_0_pad_pow2(),
+                    qs_buf,
+                    sc_buf,
+                )?;
+                Ok(PreparedTensor {
+                    name: name.to_owned(),
+                    dtype: DType::Q8_0,
+                    rows,
+                    cols,
+                    words_a: Vec::new(),
+                    words_b: Vec::new(),
+                    bytes_a: rep.qs,
+                    bytes_b: rep.scales,
+                    qs_row_stride_u32: rep.qs_row_stride_u32,
+                    scales_per_row_u32: rep.scales_per_row_u32,
+                    is_direct_q4k: false,
+                })
+            } else {
+                let row_bytes = dtype.row_bytes(cols)?;
+                let mut f32_row = vec![0.0f32; cols];
+                let mut words = Vec::with_capacity((rows * cols) / 2);
+                for r in 0..rows {
+                    dubu_core::dequantize_row(
+                        dtype,
+                        &raw[r * row_bytes..(r + 1) * row_bytes],
+                        &mut f32_row,
+                    )?;
+                    for pair in f32_row.as_chunks::<2>().0 {
+                        let packed = (f32_to_f16_bits(pair[0]) as u32)
+                            | ((f32_to_f16_bits(pair[1]) as u32) << 16);
+                        words.push(packed);
+                    }
+                }
+                Ok(PreparedTensor {
+                    name: name.to_owned(),
+                    dtype: DType::F16,
+                    rows,
+                    cols,
+                    words_a: words,
+                    words_b: Vec::new(),
+                    bytes_a: Vec::new(),
+                    bytes_b: Vec::new(),
+                    qs_row_stride_u32: 0,
+                    scales_per_row_u32: 0,
+                    is_direct_q4k: false,
+                })
             }
-            Ok(PreparedTensor {
-                name: name.to_owned(),
-                dtype: DType::F16,
-                rows,
-                cols,
-                words_a: words,
-                words_b: Vec::new(),
-                bytes_a: Vec::new(),
-                bytes_b: Vec::new(),
-                qs_row_stride_u32: 0,
-                scales_per_row_u32: 0,
-                is_direct_q4k: false,
-            })
         }
         other @ (DType::UQ4_BF
         | DType::U_PROG24
@@ -1610,7 +1657,14 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
                 }
             }
         }
-        DType::BF16 | DType::Q3_K | DType::Q5_K | DType::Q6_K | DType::NVFP4 | DType::MXFP4 => {
+        DType::BF16
+        | DType::Q3_K
+        | DType::Q5_0
+        | DType::Q5_1
+        | DType::Q5_K
+        | DType::Q6_K
+        | DType::NVFP4
+        | DType::MXFP4 => {
             unreachable!("converted during prepare_matrix_from_gguf")
         }
         other @ (DType::UQ4_BF

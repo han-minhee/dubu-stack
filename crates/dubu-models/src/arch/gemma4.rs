@@ -804,6 +804,39 @@ pub fn gpu_forward_gemma4_into_scratch(
         seq,
         start_pos,
         scratch,
+        1,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_verify_last_k_into_scratch(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    verify_k: usize,
+) -> Result<()> {
+    gpu_forward_gemma4_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        verify_k,
         None,
     )
 }
@@ -835,6 +868,7 @@ pub fn gpu_forward_gemma4_scoped(
         seq,
         start_pos,
         scratch,
+        1,
         Some(scoped),
     )
 }
@@ -852,6 +886,7 @@ fn gpu_forward_gemma4_core(
     seq: &mut SequenceKv,
     start_pos: usize,
     scratch: &mut ExecutionScratch,
+    verify_k: usize,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
 ) -> Result<()> {
     let t_total = Instant::now();
@@ -880,7 +915,7 @@ fn gpu_forward_gemma4_core(
 
     let t_emb = Instant::now();
     if run_embed {
-        let tok_buf = dev.create_u32(tokens);
+        let tok_buf = scratch.upload_tokens(dev, tokens);
         token_embd.embed_gather(dev, &tok_buf, &scratch.residual, batch);
         activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
         if let Some(sc) = scoped.as_mut() {
@@ -930,9 +965,12 @@ fn gpu_forward_gemma4_core(
     // During prefill (batch > 1), layers at and after `shared_start` only read earlier KV caches
     // and only the last token's hidden state feeds the output logits.
     let shared_start = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
-    let can_prune_shared = scoped.as_ref().is_none_or(|s| {
-        s.opts.layer_indices.is_none() && !s.opts.capture_layer_hidden && s.opts.run_lm_head
-    }) && batch > 1
+    let verify_k = verify_k.clamp(1, batch);
+    let can_prune_shared = verify_k == 1
+        && scoped.as_ref().is_none_or(|s| {
+            s.opts.layer_indices.is_none() && !s.opts.capture_layer_hidden && s.opts.run_lm_head
+        })
+        && batch > 1
         && g4.n_kv_shared_layers > 0
         && shared_start < cfg.n_layers
         && weights.layers[shared_start..]
@@ -1639,58 +1677,108 @@ fn gpu_forward_gemma4_core(
         }
     }
 
-    // Extract last token (already at offset 0 when cur_batch == 1), output_norm, lm_head, softcap
+    // Extract last `verify_k` token rows, output_norm, lm_head, softcap
     if run_lm_head {
         let t_lm = Instant::now();
-        if cur_batch == 1 {
-            if !pre_normed_ready && !pre_q8_1_ready {
+        if verify_k == 1 {
+            if cur_batch == 1 {
+                if !pre_normed_ready && !pre_q8_1_ready {
+                    norm::rms_norm(
+                        dev,
+                        &scratch.residual,
+                        output_norm,
+                        &scratch.normed,
+                        1,
+                        h,
+                        eps,
+                    );
+                }
+            } else {
+                copy_slice(
+                    dev,
+                    &scratch.residual,
+                    &scratch.x,
+                    (cur_batch - 1) * h,
+                    0,
+                    h,
+                );
+                norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, 1, h, eps);
+            }
+            if !(cur_batch == 1
+                && pre_q8_1_ready
+                && output_head.linear_prequantized_q8_1(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.logits,
+                ))
+            {
+                output_head.linear_with_q8_1(
+                    dev,
+                    &scratch.normed,
+                    &scratch.logits,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                );
+            }
+            if cfg.frontier.final_logit_softcap > 0.0 {
+                activation::softcap_tanh(
+                    dev,
+                    &scratch.logits,
+                    cfg.vocab_size,
+                    cfg.frontier.final_logit_softcap,
+                );
+            }
+        } else {
+            if cur_batch == verify_k {
                 norm::rms_norm(
                     dev,
                     &scratch.residual,
                     output_norm,
                     &scratch.normed,
-                    1,
+                    verify_k,
+                    h,
+                    eps,
+                );
+            } else {
+                copy_slice(
+                    dev,
+                    &scratch.residual,
+                    &scratch.x,
+                    (cur_batch - verify_k) * h,
+                    0,
+                    verify_k * h,
+                );
+                norm::rms_norm(
+                    dev,
+                    &scratch.x,
+                    output_norm,
+                    &scratch.normed,
+                    verify_k,
                     h,
                     eps,
                 );
             }
-        } else {
-            copy_slice(
-                dev,
-                &scratch.residual,
-                &scratch.x,
-                (cur_batch - 1) * h,
-                0,
-                h,
-            );
-            norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, 1, h, eps);
-        }
-        if !(cur_batch == 1
-            && pre_q8_1_ready
-            && output_head.linear_prequantized_q8_1(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.logits,
-            ))
-        {
+            scratch.ensure_verify_logits(dev, verify_k, cfg.vocab_size);
             output_head.linear_with_q8_1(
                 dev,
                 &scratch.normed,
-                &scratch.logits,
+                &scratch.verify_logits,
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs,
                 &scratch.x_q8_scales,
-                1,
+                verify_k,
             );
-        }
-        if cfg.frontier.final_logit_softcap > 0.0 {
-            activation::softcap_tanh(
-                dev,
-                &scratch.logits,
-                cfg.vocab_size,
-                cfg.frontier.final_logit_softcap,
-            );
+            if cfg.frontier.final_logit_softcap > 0.0 {
+                activation::softcap_tanh(
+                    dev,
+                    &scratch.verify_logits,
+                    verify_k * cfg.vocab_size,
+                    cfg.frontier.final_logit_softcap,
+                );
+            }
         }
         if let Some(sc) = scoped.as_mut() {
             sc.profile.active_bytes += output_head.gpu_bytes();
@@ -1795,7 +1883,7 @@ pub fn gpu_profile_gemma4_batch(
     };
 
     let t0 = Instant::now();
-    let tok_buf = dev.create_u32(tokens);
+    let tok_buf = scratch.upload_tokens(dev, tokens);
     token_embd.embed_gather(dev, &tok_buf, &scratch.residual, batch);
     activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
     let ple_per_layer = if let (Some(pf), Some(model_proj), Some(proj_norm)) = (

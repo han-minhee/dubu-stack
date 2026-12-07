@@ -333,7 +333,7 @@ impl TransformerModel {
     ) -> Result<()> {
         let batch = tokens.len();
         let h = self.config.hidden_size;
-        let tok_buf = self.dev.create_u32(tokens);
+        let tok_buf = scratch.upload_tokens(&self.dev, tokens);
         match &self.weights.variant {
             ModelWeightsVariant::Qwen4(_) => {
                 let hc = self.config.frontier.qwen4.hc_mult.max(1);
@@ -423,7 +423,7 @@ impl TransformerModel {
         assert!(batch > 0 && batch <= scratch.max_batch);
         kv.ensure_capacity(&self.dev, seq, start_pos + batch)?;
 
-        let token_buf = self.dev.create_u32(tokens);
+        let token_buf = scratch.upload_tokens(&self.dev, tokens);
         self.weights
             .token_embd
             .embed_gather(&self.dev, &token_buf, &scratch.residual, batch);
@@ -435,18 +435,22 @@ impl TransformerModel {
         let kv_q8 = kv.config.dtype.is_q8();
         let block_size = kv.config.block_size;
         let row_stride_u32 = kv.row_stride_u32;
+        let mut attn_norm_ready = false;
 
         for (l_idx, layer) in self.weights.layers.iter().enumerate() {
-            // 1. Attention RMSNorm
-            norm::rms_norm(
-                &self.dev,
-                &scratch.residual,
-                &layer.attn_norm,
-                &scratch.normed,
-                batch,
-                h,
-                eps,
-            );
+            // 1. Attention RMSNorm (skipped when fused with previous layer's post-FFN residual add)
+            if !attn_norm_ready {
+                norm::rms_norm(
+                    &self.dev,
+                    &scratch.residual,
+                    &layer.attn_norm,
+                    &scratch.normed,
+                    batch,
+                    h,
+                    eps,
+                );
+            }
+            attn_norm_ready = false;
 
             // 2. Q, K, V projections
             layer.q_proj.linear(
@@ -573,7 +577,21 @@ impl TransformerModel {
                         &scratch.partial_scratch,
                         batch,
                     );
-                    add_residual(&self.dev, &scratch.residual, &scratch.ffn_out, batch * h);
+                    if let Some(next_layer) = self.weights.layers.get(l_idx + 1) {
+                        norm::fused_add_rms_norm(
+                            &self.dev,
+                            &scratch.residual,
+                            &scratch.ffn_out,
+                            &next_layer.attn_norm,
+                            &scratch.normed,
+                            batch,
+                            h,
+                            eps,
+                        );
+                        attn_norm_ready = true;
+                    } else {
+                        add_residual(&self.dev, &scratch.residual, &scratch.ffn_out, batch * h);
+                    }
                 }
                 FfnWeights::Moe { router, experts } => {
                     // Process MoE token-by-token using top-k routed experts.
@@ -832,6 +850,142 @@ impl TransformerModel {
         Ok(())
     }
 
+    /// Returns whether the loaded model includes an embedded Qwen4 Multi-Token Prediction (MTP) head.
+    pub fn has_mtp(&self) -> bool {
+        matches!(
+            &self.weights.variant,
+            ModelWeightsVariant::Qwen4(w) if w.mtp.is_some()
+        )
+    }
+
+    /// Forward pass returning greedy argmax token IDs for the last `verify_k` positions
+    /// (`1..=MAX_SPEC_VERIFY.min(tokens.len())`) for batched speculative verification.
+    pub fn forward_logits_last_k_gpu(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+        verify_k: usize,
+    ) -> Result<Vec<u32>> {
+        let batch = tokens.len();
+        let verify_k = verify_k
+            .clamp(1, batch)
+            .min(crate::scratch::MAX_SPEC_VERIFY);
+        if verify_k == 1 || self.dist.is_some() {
+            if verify_k == 1 {
+                self.forward_logits_gpu(tokens, kv, seq, start_pos, scratch)?;
+                return Ok(vec![self.argmax_next_token(scratch)?]);
+            }
+            return Err(crate::config::ModelError::Unsupported(
+                "multi-position speculative verification requires single-rank execution".into(),
+            ));
+        }
+
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let vocab = self.config.vocab_size;
+
+        match &self.weights.variant {
+            ModelWeightsVariant::Standard => {
+                self.run_layers(tokens, kv, seq, start_pos, scratch)?;
+                let h = self.config.hidden_size;
+                if batch == verify_k {
+                    norm::rms_norm(
+                        &self.dev,
+                        &scratch.residual,
+                        &self.weights.output_norm,
+                        &scratch.normed,
+                        verify_k,
+                        h,
+                        self.config.rms_norm_eps,
+                    );
+                } else {
+                    crate::arch::copy_slice(
+                        &self.dev,
+                        &scratch.residual,
+                        &scratch.x,
+                        (batch - verify_k) * h,
+                        0,
+                        verify_k * h,
+                    );
+                    norm::rms_norm(
+                        &self.dev,
+                        &scratch.x,
+                        &self.weights.output_norm,
+                        &scratch.normed,
+                        verify_k,
+                        h,
+                        self.config.rms_norm_eps,
+                    );
+                }
+                scratch.ensure_verify_logits(&self.dev, verify_k, vocab);
+                lm_head.linear(
+                    &self.dev,
+                    &scratch.normed,
+                    &scratch.verify_logits,
+                    &scratch.partial_scratch,
+                    verify_k,
+                );
+            }
+            ModelWeightsVariant::Gemma4(w) => {
+                crate::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    verify_k,
+                )?;
+            }
+            ModelWeightsVariant::Qwen4(w) => {
+                crate::arch::qwen4::gpu_forward_qwen4_verify_last_k_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    verify_k,
+                )?;
+            }
+            ModelWeightsVariant::MiniMaxM3(_)
+            | ModelWeightsVariant::DeepSeekV41(_)
+            | ModelWeightsVariant::Inkling2(_) => {
+                return Err(crate::config::ModelError::Unsupported(
+                    "multi-position speculative verification not implemented for this architecture"
+                        .into(),
+                ));
+            }
+        }
+
+        sampling::argmax_f32_batch_with_scratch(
+            &self.dev,
+            &scratch.verify_logits,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.batch_argmax_out,
+            verify_k,
+            vocab,
+        );
+        let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
+        Ok(ids[..verify_k].to_vec())
+    }
+
     /// Execute a scoped forward pass over a single layer, partial layer subset, or full model,
     /// optionally returning operator-level breakdowns and per-layer hidden activations.
     pub fn forward_scoped(
@@ -949,7 +1103,7 @@ impl TransformerModel {
 
         if ctrl.opts.run_embed {
             let t_e = Instant::now();
-            let token_buf = self.dev.create_u32(tokens);
+            let token_buf = scratch.upload_tokens(&self.dev, tokens);
             self.weights
                 .token_embd
                 .embed_gather(&self.dev, &token_buf, &scratch.residual, batch);
@@ -967,24 +1121,29 @@ impl TransformerModel {
         let kv_q8 = kv.config.dtype.is_q8();
         let block_size = kv.config.block_size;
         let row_stride_u32 = kv.row_stride_u32;
+        let mut attn_norm_ready = false;
 
         for (l_idx, layer) in self.weights.layers.iter().enumerate() {
             if !ctrl.should_run_layer(l_idx) {
+                attn_norm_ready = false;
                 continue;
             }
             let layer_t0 = Instant::now();
             let layer_l0 = self.dev.launch_count();
 
             let t_qkv = Instant::now();
-            norm::rms_norm(
-                &self.dev,
-                &scratch.residual,
-                &layer.attn_norm,
-                &scratch.normed,
-                batch,
-                h,
-                eps,
-            );
+            if !attn_norm_ready {
+                norm::rms_norm(
+                    &self.dev,
+                    &scratch.residual,
+                    &layer.attn_norm,
+                    &scratch.normed,
+                    batch,
+                    h,
+                    eps,
+                );
+            }
+            attn_norm_ready = false;
             layer.q_proj.linear(
                 &self.dev,
                 &scratch.normed,
@@ -1132,7 +1291,23 @@ impl TransformerModel {
                         &scratch.partial_scratch,
                         batch,
                     );
-                    add_residual(&self.dev, &scratch.residual, &scratch.ffn_out, batch * h);
+                    let next_runs =
+                        l_idx + 1 < self.weights.layers.len() && ctrl.should_run_layer(l_idx + 1);
+                    if next_runs && !ctrl.opts.capture_layer_hidden {
+                        norm::fused_add_rms_norm(
+                            &self.dev,
+                            &scratch.residual,
+                            &scratch.ffn_out,
+                            &self.weights.layers[l_idx + 1].attn_norm,
+                            &scratch.normed,
+                            batch,
+                            h,
+                            eps,
+                        );
+                        attn_norm_ready = true;
+                    } else {
+                        add_residual(&self.dev, &scratch.residual, &scratch.ffn_out, batch * h);
+                    }
                     (
                         "standard-dense",
                         gate.gpu_bytes() + up.gpu_bytes() + down.gpu_bytes(),
@@ -1415,10 +1590,13 @@ impl TransformerModel {
             if d.is_pp() {
                 let last_rank = d.world_size() - 1;
                 let mut tok_bytes = if d.rank() == last_rank {
-                    sampling::argmax_f32(
+                    sampling::argmax_f32_batch_with_scratch(
                         &self.dev,
                         &scratch.logits,
+                        &scratch.argmax_stage1_vals,
+                        &scratch.argmax_stage1_idxs,
                         &scratch.argmax_out,
+                        1,
                         self.config.vocab_size,
                     );
                     let id = self.dev.read_u32(&scratch.argmax_out)?;
@@ -1449,14 +1627,78 @@ impl TransformerModel {
                 return Ok(best_idx);
             }
         }
-        sampling::argmax_f32(
+        sampling::argmax_f32_batch_with_scratch(
             &self.dev,
             &scratch.logits,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
             &scratch.argmax_out,
+            1,
             self.config.vocab_size,
         );
         let id = self.dev.read_u32(&scratch.argmax_out)?;
         Ok(id[0])
+    }
+
+    /// GPU-side temperature + Gumbel-max sampling when `top_k == 0 && top_p >= 1.0`.
+    pub fn sample_gumbel_next_token(
+        &self,
+        scratch: &ExecutionScratch,
+        temperature: f32,
+        seed: u32,
+    ) -> Result<Option<u32>> {
+        if self.dist.is_some() {
+            return Ok(None);
+        }
+        sampling::sample_gumbel_argmax_f32(
+            &self.dev,
+            &scratch.logits,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.argmax_out,
+            self.config.vocab_size,
+            temperature,
+            seed,
+        );
+        let id = self.dev.read_u32(&scratch.argmax_out)?;
+        Ok(Some(id[0]))
+    }
+
+    /// GPU-side candidate pre-filtering (`logits >= max_logit - window`) for fast top-k/top-p sampling.
+    pub fn filter_top_candidates(
+        &self,
+        scratch: &ExecutionScratch,
+        window: f32,
+    ) -> Result<Option<Vec<(u32, f32)>>> {
+        if self.dist.is_some() {
+            return Ok(None);
+        }
+        let Some(count) = sampling::filter_top_candidates_f32(
+            &self.dev,
+            &scratch.logits,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.argmax_out,
+            &scratch.cand_wg_counts,
+            &scratch.cand_wg_offsets,
+            &scratch.cand_total,
+            &scratch.cand_ids,
+            &scratch.cand_vals,
+            self.config.vocab_size,
+            window,
+        )?
+        else {
+            return Ok(None);
+        };
+        let ids = self.dev.read_u32(&scratch.cand_ids)?;
+        let vals = self.dev.read_f32(&scratch.cand_vals)?;
+        Ok(Some(
+            ids[..count]
+                .iter()
+                .copied()
+                .zip(vals[..count].iter().copied())
+                .collect(),
+        ))
     }
 
     pub fn read_logits(&self, scratch: &ExecutionScratch) -> Result<Vec<f32>> {

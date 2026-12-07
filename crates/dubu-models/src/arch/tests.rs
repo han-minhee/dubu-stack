@@ -3400,3 +3400,290 @@ fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
 
     let _ = std::fs::remove_file(&shard_path);
 }
+
+#[test]
+fn qwen4_mixed_moe_and_ggml_raw_parity() {
+    use super::qwen4::{Qwen4FfnWeights, gpu_run_qwen4_ffn_into_scratch};
+    use super::{PackedMoeProj, copy_slice, load_matrix, load_packed_moe_proj};
+    use dubu_core::{DType, cpu_matvec_f32, dequantize_row, quantize_uprog24};
+
+    let h = 256usize;
+    let d_ff = 256usize;
+    let n_exp = 4usize;
+    let k_used = 2usize;
+    let batch = 2usize;
+
+    let mut rng = Rng::new(0x51E4_0042u64);
+    let mut wb = GgufBuilder::new();
+    wb.add_str("general.architecture", "qwen4exp");
+    wb.add_u32("qwen4exp.block_count", 1);
+    wb.add_u32("qwen4exp.embedding_length", h as u32);
+    wb.add_u32("qwen4exp.feed_forward_length", d_ff as u32);
+    wb.add_u32("qwen4exp.expert_feed_forward_length", d_ff as u32);
+    wb.add_u32("qwen4exp.expert_count", n_exp as u32);
+    wb.add_u32("qwen4exp.expert_used_count", k_used as u32);
+    wb.add_u32("qwen4exp.attention.head_count", 4);
+    wb.add_u32("qwen4exp.attention.head_count_kv", 2);
+    wb.add_u32("qwen4exp.attention.key_length", 64);
+
+    // Deterministic GGML helper filling raw blocks + dequantizing CPU f32 matrix [n_exp, rows, cols]
+    let make_raw_3d = |dt: DType,
+                       ggml_t: GgmlType,
+                       name: &str,
+                       rows: usize,
+                       cols: usize,
+                       seed: u8,
+                       b: &mut GgufBuilder| {
+        let row_b = dt.row_bytes(cols).unwrap();
+        let total_rows = n_exp * rows;
+        let mut raw = vec![0u8; total_rows * row_b];
+        let mut f32_all = vec![0.0f32; total_rows * cols];
+        let bs = dt.block_bytes();
+        let nb = cols / dt.block_size();
+        for r in 0..total_rows {
+            for blk in 0..nb {
+                let off = r * row_b + blk * bs;
+                for k in 0..bs {
+                    raw[off + k] = ((r as u8).wrapping_mul(11)
+                        ^ (blk as u8).wrapping_mul(7)
+                        ^ (k as u8).wrapping_mul(5)
+                        ^ seed)
+                        | 0x01;
+                }
+                let s_bits =
+                    half::f16::from_f32(0.002 + (((r + blk) % 5) as f32) * 0.0005).to_le_bytes();
+                match dt {
+                    DType::Q6_K => {
+                        raw[off + 208] = s_bits[0];
+                        raw[off + 209] = s_bits[1];
+                    }
+                    DType::Q4_K | DType::Q5_K => {
+                        raw[off] = s_bits[0];
+                        raw[off + 1] = s_bits[1];
+                        raw[off + 2] = s_bits[0];
+                        raw[off + 3] = s_bits[1];
+                    }
+                    _ => {}
+                }
+            }
+            dequantize_row(
+                dt,
+                &raw[r * row_b..(r + 1) * row_b],
+                &mut f32_all[r * cols..(r + 1) * cols],
+            )
+            .unwrap();
+        }
+        b.tensors
+            .push((name.to_owned(), vec![cols, rows, n_exp], ggml_t, raw));
+        f32_all
+    };
+
+    wb.add_mat_q8("token_embd.weight", h, 32, &mut rng, 0.1);
+    wb.add_mat("blk.0.ffn_gate_inp.weight", h, n_exp, &mut rng, 0.2);
+    wb.add_3d_q8("blk.0.ffn_down_exps.weight", d_ff, h, n_exp, &mut rng, 0.05);
+    let q5k_gate_f32 = make_raw_3d(
+        DType::Q5_K,
+        GgmlType::Q5_K,
+        "blk.1.ffn_gate_exps.weight",
+        d_ff,
+        h,
+        13,
+        &mut wb,
+    );
+    let q5k_up_f32 = make_raw_3d(
+        DType::Q5_K,
+        GgmlType::Q5_K,
+        "blk.1.ffn_up_exps.weight",
+        d_ff,
+        h,
+        29,
+        &mut wb,
+    );
+    let q6k_down_f32 = make_raw_3d(
+        DType::Q6_K,
+        GgmlType::Q6_K,
+        "blk.1.ffn_down_exps.weight",
+        h,
+        d_ff,
+        41,
+        &mut wb,
+    );
+
+    let (_guard, gguf) = wb.open("qwen4_mixed_moe");
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    let dev = gpu_device();
+    let scratch = ExecutionScratch::new(&dev, &cfg, batch);
+
+    let x_host = rng.vec(batch * h, 0.35);
+    let x_gpu = dev.create_f32(&x_host);
+    copy_slice(&dev, &x_gpu, &scratch.q4_cur, 0, 0, batch * h);
+
+    let mut bytes_out = 0u64;
+    let router = load_matrix(
+        &dev,
+        &gguf,
+        "blk.0.ffn_gate_inp.weight",
+        &LoadOptions::default(),
+        &mut bytes_out,
+    )
+    .unwrap();
+
+    // Case 1: U_PROG24 gate/up + Q8_0SoA down
+    let gu_f32: Vec<f32> = rng.vec(n_exp * d_ff * h, 0.15);
+    let uu_f32: Vec<f32> = rng.vec(n_exp * d_ff * h, 0.15);
+    let pack_uprog = |src: &[f32]| -> PackedMoeProj {
+        let mut phi = Vec::new();
+        let mut plo = Vec::new();
+        let mut psc = Vec::new();
+        let mut padded = 0usize;
+        for e in 0..n_exp {
+            let rep = quantize_uprog24(&src[e * d_ff * h..(e + 1) * d_ff * h], d_ff, h).unwrap();
+            padded = rep.padded_rows;
+            phi.extend_from_slice(&rep.plane_hi);
+            plo.extend_from_slice(&rep.plane_lo);
+            psc.extend_from_slice(&rep.scales);
+        }
+        PackedMoeProj::UProg24 {
+            plane_hi: dev.create_u32(&phi),
+            plane_lo: dev.create_u32(&plo),
+            scales: dev.create_u32(&psc),
+            n_experts: n_exp,
+            rows_per_expert: d_ff,
+            cols: h,
+            padded_rows: padded,
+        }
+    };
+    let down_q8_proj = load_packed_moe_proj(
+        &dev,
+        &gguf,
+        "blk.0.ffn_down_exps.weight",
+        "blk.0.ffn_down",
+        n_exp,
+        &mut bytes_out,
+    )
+    .unwrap();
+    assert!(matches!(down_q8_proj, PackedMoeProj::Q8_0SoA { .. }));
+    let down_q8_f32 = {
+        let slices = super::cpu_load_3d_slices(&gguf, "blk.0.ffn_down_exps.weight").unwrap();
+        slices.concat()
+    };
+
+    let ffn_uprog_q8 = Qwen4FfnWeights {
+        router,
+        gate_exps: pack_uprog(&gu_f32),
+        up_exps: pack_uprog(&uu_f32),
+        down_exps: down_q8_proj,
+        shared: None,
+    };
+    gpu_run_qwen4_ffn_into_scratch(&dev, &cfg, &ffn_uprog_q8, batch, false, None, &scratch);
+    let top_idx = dev.read_u32(&scratch.q4_moe_top_idx).unwrap();
+    let top_w = dev.read_f32(&scratch.q4_moe_top_w).unwrap();
+    let got_mixed = dev.read_f32(&scratch.q4_block_out).unwrap();
+
+    let cpu_moe_ref = |gf: &[f32], uf: &[f32], df: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0f32; batch * h];
+        for t in 0..batch {
+            let xr = &x_host[t * h..(t + 1) * h];
+            for s in 0..k_used {
+                let w = top_w[t * k_used + s];
+                if w == 0.0 {
+                    continue;
+                }
+                let e = top_idx[t * k_used + s] as usize;
+                let gv = cpu_matvec_f32(&gf[e * d_ff * h..(e + 1) * d_ff * h], xr, d_ff, h, 1);
+                let uv = cpu_matvec_f32(&uf[e * d_ff * h..(e + 1) * d_ff * h], xr, d_ff, h, 1);
+                let act: Vec<f32> = gv
+                    .iter()
+                    .zip(uv.iter())
+                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                    .collect();
+                let dv = cpu_matvec_f32(&df[e * h * d_ff..(e + 1) * h * d_ff], &act, h, d_ff, 1);
+                for r in 0..h {
+                    out[t * h + r] += w * dv[r];
+                }
+            }
+        }
+        out
+    };
+    let ref_mixed = cpu_moe_ref(&gu_f32, &uu_f32, &down_q8_f32);
+    let dot1: f32 = got_mixed[..batch * h]
+        .iter()
+        .zip(ref_mixed.iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    let n1: f32 = got_mixed[..batch * h]
+        .iter()
+        .map(|v| v * v)
+        .sum::<f32>()
+        .sqrt();
+    let n2: f32 = ref_mixed.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let cos1 = dot1 / (n1 * n2).max(1e-6);
+    assert!(cos1 > 0.96, "uprog24+q8_0_soa mixed MoE cos={cos1}");
+
+    // Case 2: GgmlRaw Q5_K gate/up + Q6_K down loaded directly from GGUF
+    let ggml_gate = load_packed_moe_proj(
+        &dev,
+        &gguf,
+        "blk.1.ffn_gate_exps.weight",
+        "blk.1.ffn_gate",
+        n_exp,
+        &mut bytes_out,
+    )
+    .unwrap();
+    let ggml_up = load_packed_moe_proj(
+        &dev,
+        &gguf,
+        "blk.1.ffn_up_exps.weight",
+        "blk.1.ffn_up",
+        n_exp,
+        &mut bytes_out,
+    )
+    .unwrap();
+    let ggml_down = load_packed_moe_proj(
+        &dev,
+        &gguf,
+        "blk.1.ffn_down_exps.weight",
+        "blk.1.ffn_down",
+        n_exp,
+        &mut bytes_out,
+    )
+    .unwrap();
+    assert!(matches!(
+        ggml_gate,
+        PackedMoeProj::GgmlRaw {
+            dtype: DType::Q5_K,
+            ..
+        }
+    ));
+    assert!(matches!(
+        ggml_down,
+        PackedMoeProj::GgmlRaw {
+            dtype: DType::Q6_K,
+            ..
+        }
+    ));
+    let router2 = load_matrix(
+        &dev,
+        &gguf,
+        "blk.0.ffn_gate_inp.weight",
+        &LoadOptions::default(),
+        &mut bytes_out,
+    )
+    .unwrap();
+    let ffn_ggml = Qwen4FfnWeights {
+        router: router2,
+        gate_exps: ggml_gate,
+        up_exps: ggml_up,
+        down_exps: ggml_down,
+        shared: None,
+    };
+    gpu_run_qwen4_ffn_into_scratch(&dev, &cfg, &ffn_ggml, batch, false, None, &scratch);
+    let got_ggml = dev.read_f32(&scratch.q4_block_out).unwrap();
+    let ref_ggml = cpu_moe_ref(&q5k_gate_f32, &q5k_up_f32, &q6k_down_f32);
+    let mad = got_ggml[..batch * h]
+        .iter()
+        .zip(ref_ggml.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(mad < 5e-2, "qwen4 ggml_raw Q5_K+Q6_K MoE mad={mad}");
+}

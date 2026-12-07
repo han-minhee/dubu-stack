@@ -1,7 +1,11 @@
 use dubu_core::DType;
-use dubu_kernels::{GpuBuffer, UmaDevice, embedding, gemm, gemv, uma_quant_kernels};
+use dubu_kernels::{GpuBuffer, UmaDevice, embedding, gemm, gemv, sampling, uma_quant_kernels};
 
 use crate::config::ModelConfig;
+
+pub const SAMPLE_MAX_CANDIDATES: usize = 4096;
+pub const SAMPLE_MAX_FILTER_CUBES: usize = 64;
+pub const MAX_SPEC_VERIFY: usize = 8;
 
 /// Pre-allocated GPU activation scratch buffers: zero heap/VRAM allocations per generated token!
 pub struct ExecutionScratch {
@@ -19,7 +23,17 @@ pub struct ExecutionScratch {
     pub up: GpuBuffer,
     pub ffn_out: GpuBuffer,
     pub logits: GpuBuffer,
+    pub verify_logits: GpuBuffer,
+    pub token_ids_buf: GpuBuffer,
     pub argmax_out: GpuBuffer,
+    pub argmax_stage1_vals: GpuBuffer,
+    pub argmax_stage1_idxs: GpuBuffer,
+    pub batch_argmax_out: GpuBuffer,
+    pub cand_wg_counts: GpuBuffer,
+    pub cand_wg_offsets: GpuBuffer,
+    pub cand_total: GpuBuffer,
+    pub cand_ids: GpuBuffer,
+    pub cand_vals: GpuBuffer,
     pub partial_scratch: GpuBuffer,
     pub x_q8_qs: GpuBuffer,
     pub x_q8_scales: GpuBuffer,
@@ -46,6 +60,9 @@ pub struct ExecutionScratch {
     pub q4_q_gate: GpuBuffer,
     pub q4_idx_q: GpuBuffer,
     pub q4_idx_k: GpuBuffer,
+    pub q4_qsa_scores: GpuBuffer,
+    pub q4_qsa_sel_pos: GpuBuffer,
+    pub q4_qsa_sel_cnt: GpuBuffer,
     pub q4_moe_top_idx: GpuBuffer,
     pub q4_moe_top_w: GpuBuffer,
     pub q4_moe_act_qs: GpuBuffer,
@@ -142,6 +159,9 @@ impl ExecutionScratch {
         let q4_s_nvh = f.qwen4.ssm_v_heads.max(1);
         let q4_idx_h = f.qwen4.qsa_indexer_heads.max(1);
         let q4_idx_d = f.qwen4.qsa_indexer_dim.max(1);
+        let q4_qsa_ratio = f.qwen4.qsa_compress_ratio.max(1);
+        let q4_max_pools = cfg.max_context_len.div_ceil(q4_qsa_ratio).max(1);
+        let q4_max_sel = (f.qwen4.qsa_top_k + q4_qsa_ratio).max(1);
         let q4_ple_v_dim = (f.qwen4.ple_n_heads * cfg.head_dim).max(stream_hidden);
         let q4_len = |n: usize| if is_qwen4 { n.max(1) } else { 1 };
         let q4_ple_len = |n: usize| {
@@ -170,12 +190,22 @@ impl ExecutionScratch {
             k: dev.empty_f32(max_batch * max_kv_dim),
             v: dev.empty_f32(max_batch * max_kv_dim),
             attn_out: dev.empty_f32(max_batch * max_q_dim),
-            attn_split_out: dev.empty_f32((8 * cfg.n_heads.max(1) * (max_head_dim + 2)).max(1)),
+            attn_split_out: dev.empty_f32((32 * cfg.n_heads.max(1) * (max_head_dim + 2)).max(1)),
             gate: dev.empty_f32(max_batch * max_inter),
             up: dev.empty_f32(max_batch * max_inter),
             ffn_out: dev.empty_f32(max_batch * stream_hidden),
             logits: dev.empty_f32(cfg.vocab_size),
+            verify_logits: dev.empty_f32(1),
+            token_ids_buf: dev.empty_u32(max_batch),
             argmax_out: dev.empty_u32(2),
+            argmax_stage1_vals: dev.empty_f32(MAX_SPEC_VERIFY * sampling::ARGMAX_MAX_STAGE1_CUBES),
+            argmax_stage1_idxs: dev.empty_u32(MAX_SPEC_VERIFY * sampling::ARGMAX_MAX_STAGE1_CUBES),
+            batch_argmax_out: dev.empty_u32(MAX_SPEC_VERIFY),
+            cand_wg_counts: dev.empty_u32(SAMPLE_MAX_FILTER_CUBES),
+            cand_wg_offsets: dev.empty_u32(SAMPLE_MAX_FILTER_CUBES),
+            cand_total: dev.empty_u32(1),
+            cand_ids: dev.empty_u32(SAMPLE_MAX_CANDIDATES),
+            cand_vals: dev.empty_f32(SAMPLE_MAX_CANDIDATES),
             partial_scratch: dev
                 .empty_f32((max_batch * max_batch_proj).max(cfg.vocab_size) * (ksplit as usize)),
             x_q8_qs: dev.empty_u32(q8_words),
@@ -202,6 +232,9 @@ impl ExecutionScratch {
             q4_q_gate: dev.empty_f32(q4_len(max_batch * cfg.n_heads.max(1) * max_head_dim)),
             q4_idx_q: dev.empty_f32(q4_len(max_batch * q4_idx_h * q4_idx_d)),
             q4_idx_k: dev.empty_f32(q4_len(max_batch * q4_idx_d)),
+            q4_qsa_scores: dev.empty_f32(q4_len(max_batch * q4_max_pools)),
+            q4_qsa_sel_pos: dev.empty_u32(q4_len(max_batch * q4_max_sel)),
+            q4_qsa_sel_cnt: dev.empty_u32(q4_len(max_batch)),
             q4_moe_top_idx: dev.empty_u32(q4_len(max_batch * q4_k_used)),
             q4_moe_top_w: dev.empty_f32(q4_len(max_batch * q4_k_used)),
             q4_moe_act_qs: dev.empty_u32(q4_len(
@@ -273,6 +306,44 @@ impl ExecutionScratch {
         }
     }
 
+    pub fn upload_tokens(&self, dev: &UmaDevice, tokens: &[u32]) -> GpuBuffer {
+        if tokens.len() == 1 && self.token_ids_buf.len >= 1 {
+            sampling::write_u32_at(dev, &self.token_ids_buf, 0, tokens[0]);
+            self.token_ids_buf.clone()
+        } else {
+            dev.create_u32(tokens)
+        }
+    }
+
+    pub fn ensure_verify_logits(&mut self, dev: &UmaDevice, k: usize, vocab_size: usize) {
+        let needed = (k * vocab_size).max(1);
+        if self.verify_logits.len < needed {
+            self.verify_logits = dev.empty_f32(needed);
+        }
+        let stage1_needed = k * sampling::ARGMAX_MAX_STAGE1_CUBES;
+        if self.argmax_stage1_vals.len < stage1_needed {
+            self.argmax_stage1_vals = dev.empty_f32(stage1_needed);
+            self.argmax_stage1_idxs = dev.empty_u32(stage1_needed);
+        }
+        if self.batch_argmax_out.len < k {
+            self.batch_argmax_out = dev.empty_u32(k);
+        }
+    }
+
+    pub fn ensure_q4_qsa(&mut self, dev: &UmaDevice, batch: usize, n_pools: usize, max_sel: usize) {
+        let needed_scores = (batch * n_pools).max(1);
+        if self.q4_qsa_scores.len < needed_scores {
+            self.q4_qsa_scores = dev.empty_f32(needed_scores.next_power_of_two());
+        }
+        let needed_sel = (batch * max_sel).max(1);
+        if self.q4_qsa_sel_pos.len < needed_sel {
+            self.q4_qsa_sel_pos = dev.empty_u32(needed_sel.next_power_of_two());
+        }
+        if self.q4_qsa_sel_cnt.len < batch {
+            self.q4_qsa_sel_cnt = dev.empty_u32(batch.next_power_of_two());
+        }
+    }
+
     pub fn ensure_mm_moe_slot_out(&mut self, dev: &UmaDevice, needed: usize) {
         if self.mm_moe_slot_out.len < needed {
             self.mm_moe_slot_out = dev.empty_f32(needed);
@@ -318,7 +389,17 @@ impl ExecutionScratch {
             + self.up.byte_len()
             + self.ffn_out.byte_len()
             + self.logits.byte_len()
+            + self.verify_logits.byte_len()
+            + self.token_ids_buf.byte_len()
             + self.argmax_out.byte_len()
+            + self.argmax_stage1_vals.byte_len()
+            + self.argmax_stage1_idxs.byte_len()
+            + self.batch_argmax_out.byte_len()
+            + self.cand_wg_counts.byte_len()
+            + self.cand_wg_offsets.byte_len()
+            + self.cand_total.byte_len()
+            + self.cand_ids.byte_len()
+            + self.cand_vals.byte_len()
             + self.partial_scratch.byte_len()
             + self.x_q8_qs.byte_len()
             + self.x_q8_scales.byte_len()
@@ -344,6 +425,9 @@ impl ExecutionScratch {
             + self.q4_q_gate.byte_len()
             + self.q4_idx_q.byte_len()
             + self.q4_idx_k.byte_len()
+            + self.q4_qsa_scores.byte_len()
+            + self.q4_qsa_sel_pos.byte_len()
+            + self.q4_qsa_sel_cnt.byte_len()
             + self.q4_moe_top_idx.byte_len()
             + self.q4_moe_top_w.byte_len()
             + self.q4_moe_act_qs.byte_len()
