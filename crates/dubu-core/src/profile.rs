@@ -143,7 +143,7 @@ impl DeviceProfile {
             supports_cmma,
             unified_memory: true,
             dense_gemv_max_batch: 8,
-            q4k_ksplit: 2,
+            q4k_ksplit: 1,
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 128,
             prefer_q8_kv: true,

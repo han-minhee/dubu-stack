@@ -159,6 +159,7 @@ fn rms_norm_rope_inplace_kernel(
     buf: &mut [f32],
     norm_w: &[f32],
     custom_freqs: &[f32],
+    positions: &[u32],
     pos_start: u32,
     pos_stride: u32,
     n_heads: u32,
@@ -170,6 +171,7 @@ fn rms_norm_rope_inplace_kernel(
     #[comptime] neox: bool,
     #[comptime] inverse: bool,
     #[comptime] has_custom_freqs: bool,
+    #[comptime] batched_seqs: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -177,7 +179,11 @@ fn rms_norm_rope_inplace_kernel(
     let cdim = CUBE_DIM_X as usize;
     let hd = head_dim as usize;
     let nh = n_heads as usize;
-    let pos = pos_start + (b as u32) * pos_stride;
+    let pos = if batched_seqs {
+        positions[b]
+    } else {
+        pos_start + (b as u32) * pos_stride
+    };
     let base = (b * nh + h) * hd;
 
     let mut sh = Shared::<[f32]>::new_slice(MAX_HD);
@@ -242,6 +248,7 @@ fn fused_rope_kv_write_ex_kernel(
     k_norm_w: &[f32],
     custom_freqs: &[f32],
     block_table: &[u32],
+    positions: &[u32],
     k_cache: &mut [u32],
     v_cache: &mut [u32],
     pos_start: u32,
@@ -252,6 +259,7 @@ fn fused_rope_kv_write_ex_kernel(
     rope_offset: u32,
     block_size: u32,
     row_stride_u32: u32,
+    bt_stride: u32,
     rope_theta: f32,
     rms_eps: f32,
     #[comptime] neox: bool,
@@ -262,6 +270,7 @@ fn fused_rope_kv_write_ex_kernel(
     #[comptime] tie_k_v: bool,
     #[comptime] write_kv: bool,
     #[comptime] kv_q8: bool,
+    #[comptime] batched_seqs: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -270,7 +279,11 @@ fn fused_rope_kv_write_ex_kernel(
     let hd = head_dim as usize;
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
-    let pos = pos_start + (b as u32);
+    let pos = if batched_seqs {
+        positions[b]
+    } else {
+        pos_start + (b as u32)
+    };
 
     let mut sh_q = Shared::<[f32]>::new_slice(MAX_HD);
     let mut sh_k = Shared::<[f32]>::new_slice(MAX_HD);
@@ -457,7 +470,12 @@ fn fused_rope_kv_write_ex_kernel(
         if h < nkv {
             let blk_idx = (pos / block_size) as usize;
             let slot = (pos % block_size) as usize;
-            let phys_blk = block_table[blk_idx] as usize;
+            let bt_base = if batched_seqs {
+                b * (bt_stride as usize)
+            } else {
+                usize::new(0i64)
+            };
+            let phys_blk = block_table[bt_base + blk_idx] as usize;
             let cache_base =
                 ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
 
@@ -526,6 +544,7 @@ fn fused_rope_kv_write_packed_qkv_kernel(
     k_norm_w: &[f32],
     custom_freqs: &[f32],
     block_table: &[u32],
+    positions: &[u32],
     k_cache: &mut [u32],
     v_cache: &mut [u32],
     pos_start: u32,
@@ -537,6 +556,7 @@ fn fused_rope_kv_write_packed_qkv_kernel(
     block_size: u32,
     row_stride_u32: u32,
     qkv_stride: u32,
+    bt_stride: u32,
     rope_theta: f32,
     rms_eps: f32,
     #[comptime] neox: bool,
@@ -547,6 +567,7 @@ fn fused_rope_kv_write_packed_qkv_kernel(
     #[comptime] tie_k_v: bool,
     #[comptime] write_kv: bool,
     #[comptime] kv_q8: bool,
+    #[comptime] batched_seqs: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -555,7 +576,11 @@ fn fused_rope_kv_write_packed_qkv_kernel(
     let hd = head_dim as usize;
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
-    let pos = pos_start + (b as u32);
+    let pos = if batched_seqs {
+        positions[b]
+    } else {
+        pos_start + (b as u32)
+    };
     let row_qkv = b * (qkv_stride as usize);
 
     let mut sh_q = Shared::<[f32]>::new_slice(MAX_HD);
@@ -735,7 +760,12 @@ fn fused_rope_kv_write_packed_qkv_kernel(
         if h < nkv {
             let blk_idx = (pos / block_size) as usize;
             let slot = (pos % block_size) as usize;
-            let phys_blk = block_table[blk_idx] as usize;
+            let bt_base = if batched_seqs {
+                b * (bt_stride as usize)
+            } else {
+                usize::new(0i64)
+            };
+            let phys_blk = block_table[bt_base + blk_idx] as usize;
             let cache_base =
                 ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
 
@@ -929,6 +959,7 @@ pub fn rms_norm_rope_inplace(
             buf.as_arg(),
             norm_w.as_arg(),
             freqs.as_arg(),
+            norm_w.as_arg(),
             pos_start as u32,
             1u32,
             n_heads as u32,
@@ -940,6 +971,48 @@ pub fn rms_norm_rope_inplace(
             cfg.neox,
             cfg.inverse,
             has_custom,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_rope_inplace_batched(
+    dev: &UmaDevice,
+    buf: &GpuBuffer,
+    norm_w: &GpuBuffer,
+    positions: &GpuBuffer,
+    batch: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rms_eps: f32,
+    cfg: RopeConfig<'_>,
+) {
+    let has_custom = cfg.custom_freqs.is_some();
+    let freqs = cfg.custom_freqs.unwrap_or(norm_w);
+    let cube_dim = aligned_rope_cube_dim(dev, head_dim);
+    unsafe {
+        rms_norm_rope_inplace_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, n_heads as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            buf.as_arg(),
+            norm_w.as_arg(),
+            freqs.as_arg(),
+            positions.as_arg(),
+            0u32,
+            1u32,
+            n_heads as u32,
+            head_dim as u32,
+            cfg.rot_dim as u32,
+            cfg.rope_offset as u32,
+            cfg.theta,
+            rms_eps,
+            cfg.neox,
+            cfg.inverse,
+            has_custom,
+            true,
         );
     }
     dev.record_launch();
@@ -990,6 +1063,7 @@ pub fn fused_rope_kv_write_packed_qkv(
             kn.as_arg(),
             freqs.as_arg(),
             block_table.as_arg(),
+            block_table.as_arg(),
             k_cache.as_arg(),
             v_cache.as_arg(),
             pos_start as u32,
@@ -1001,6 +1075,7 @@ pub fn fused_rope_kv_write_packed_qkv(
             block_size as u32,
             row_stride_u32 as u32,
             qkv_stride as u32,
+            0u32,
             cfg.theta,
             rms_eps,
             cfg.neox,
@@ -1011,6 +1086,82 @@ pub fn fused_rope_kv_write_packed_qkv(
             cfg.tie_k_v,
             cfg.write_kv,
             kv_q8,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rope_kv_write_packed_qkv_batched(
+    dev: &UmaDevice,
+    qkv: &GpuBuffer,
+    q_out: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    block_tables: &GpuBuffer,
+    positions: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    batch: usize,
+    max_blocks: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    rms_eps: f32,
+    kv_q8: bool,
+    cfg: RopeConfig<'_>,
+) {
+    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let qn = q_norm_w.unwrap_or(qkv);
+    let kn = k_norm_w.unwrap_or(qkv);
+    let has_custom = cfg.custom_freqs.is_some();
+    let freqs = cfg.custom_freqs.unwrap_or(qkv);
+    let qkv_stride = if cfg.tie_k_v {
+        (n_heads + n_kv_heads) * head_dim
+    } else {
+        (n_heads + 2 * n_kv_heads) * head_dim
+    };
+    let max_heads = n_heads.max(n_kv_heads) as u32;
+    let cube_dim = aligned_rope_cube_dim(dev, head_dim);
+
+    unsafe {
+        fused_rope_kv_write_packed_qkv_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, max_heads, 1),
+            CubeDim::new_1d(cube_dim),
+            qkv.as_arg(),
+            q_out.as_arg(),
+            qn.as_arg(),
+            kn.as_arg(),
+            freqs.as_arg(),
+            block_tables.as_arg(),
+            positions.as_arg(),
+            k_cache.as_arg(),
+            v_cache.as_arg(),
+            0u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            cfg.rot_dim as u32,
+            cfg.rope_offset as u32,
+            block_size as u32,
+            row_stride_u32 as u32,
+            qkv_stride as u32,
+            max_blocks as u32,
+            cfg.theta,
+            rms_eps,
+            cfg.neox,
+            cfg.inverse,
+            has_custom,
+            has_qk_norm,
+            cfg.v_rms_norm,
+            cfg.tie_k_v,
+            cfg.write_kv,
+            kv_q8,
+            true,
         );
     }
     dev.record_launch();
@@ -1058,6 +1209,7 @@ pub fn fused_rope_kv_write_ex(
             kn.as_arg(),
             freqs.as_arg(),
             block_table.as_arg(),
+            block_table.as_arg(),
             k_cache.as_arg(),
             v_cache.as_arg(),
             pos_start as u32,
@@ -1068,6 +1220,7 @@ pub fn fused_rope_kv_write_ex(
             cfg.rope_offset as u32,
             block_size as u32,
             row_stride_u32 as u32,
+            0u32,
             cfg.theta,
             rms_eps,
             cfg.neox,
@@ -1078,6 +1231,78 @@ pub fn fused_rope_kv_write_ex(
             cfg.tie_k_v,
             cfg.write_kv,
             kv_q8,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rope_kv_write_ex_batched(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    block_tables: &GpuBuffer,
+    positions: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    batch: usize,
+    max_blocks: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    rms_eps: f32,
+    kv_q8: bool,
+    cfg: RopeConfig<'_>,
+) {
+    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let qn = q_norm_w.unwrap_or(v);
+    let kn = k_norm_w.unwrap_or(v);
+    let has_custom = cfg.custom_freqs.is_some();
+    let freqs = cfg.custom_freqs.unwrap_or(v);
+    let max_heads = n_heads.max(n_kv_heads) as u32;
+    let cube_dim = aligned_rope_cube_dim(dev, head_dim);
+
+    unsafe {
+        fused_rope_kv_write_ex_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, max_heads, 1),
+            CubeDim::new_1d(cube_dim),
+            q.as_arg(),
+            k.as_arg(),
+            v.as_arg(),
+            qn.as_arg(),
+            kn.as_arg(),
+            freqs.as_arg(),
+            block_tables.as_arg(),
+            positions.as_arg(),
+            k_cache.as_arg(),
+            v_cache.as_arg(),
+            0u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            cfg.rot_dim as u32,
+            cfg.rope_offset as u32,
+            block_size as u32,
+            row_stride_u32 as u32,
+            max_blocks as u32,
+            cfg.theta,
+            rms_eps,
+            cfg.neox,
+            cfg.inverse,
+            has_custom,
+            has_qk_norm,
+            cfg.v_rms_norm,
+            cfg.tie_k_v,
+            cfg.write_kv,
+            kv_q8,
+            true,
         );
     }
     dev.record_launch();
@@ -1880,6 +2105,640 @@ pub fn fused_msa_ik_rope_q4h_write(
             false,
             neox,
             false,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Fused QK-RMSNorm + V-RMSNorm + frontier RoPE + block-32 FWHT + `KV_Q4_H` paged cache write.
+/// Updates `q` in-place with Hadamard-rotated `Q_rot` for `flash_attention_kv_q4h_ex`.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn fused_rope_fwht_kv_q4h_write_ex_kernel(
+    q: &mut [f32],
+    k: &[f32],
+    v: &[f32],
+    q_norm_w: &[f32],
+    k_norm_w: &[f32],
+    custom_freqs: &[f32],
+    block_table: &[u32],
+    k_cache: &mut [u32],
+    v_cache: &mut [u32],
+    pos_start: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rot_dim: u32,
+    rope_offset: u32,
+    block_size: u32,
+    row_stride_u32: u32,
+    rope_theta: f32,
+    rms_eps: f32,
+    #[comptime] neox: bool,
+    #[comptime] inverse: bool,
+    #[comptime] has_custom_freqs: bool,
+    #[comptime] has_q_norm: bool,
+    #[comptime] has_k_norm: bool,
+    #[comptime] v_rms_norm: bool,
+    #[comptime] tie_k_v: bool,
+    #[comptime] write_kv: bool,
+) {
+    let b = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let hd = head_dim as usize;
+    let nh = n_heads as usize;
+    let nkv = n_kv_heads as usize;
+    let pos = pos_start + (b as u32);
+
+    let mut sh_q = Shared::<[f32]>::new_slice(MAX_HD);
+    let mut sh_k = Shared::<[f32]>::new_slice(MAX_HD);
+    let mut sh_v = Shared::<[f32]>::new_slice(MAX_HD);
+
+    let mut i = tid;
+    while i < hd {
+        sh_q[i] = if h < nh {
+            q[(b * nh + h) * hd + i]
+        } else {
+            0.0f32
+        };
+        sh_k[i] = if h < nkv {
+            k[(b * nkv + h) * hd + i]
+        } else {
+            0.0f32
+        };
+        sh_v[i] = if h < nkv {
+            if tie_k_v {
+                sh_k[i]
+            } else {
+                v[(b * nkv + h) * hd + i]
+            }
+        } else {
+            0.0f32
+        };
+        i += cdim;
+    }
+    sync_cube();
+
+    if has_q_norm {
+        let mut local_q = 0.0f32;
+        let mut j = tid;
+        while j < hd {
+            let qv = sh_q[j];
+            local_q += qv * qv;
+            j += cdim;
+        }
+        let plane_q = plane_sum(local_q);
+        let mut red_q = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+        if UNIT_POS_PLANE == 0u32 {
+            red_q[PLANE_POS as usize] = plane_q;
+        }
+        sync_cube();
+        let n_planes = cdim / (PLANE_DIM as usize);
+        let mut ss_q = 0.0f32;
+        for p in 0..n_planes {
+            ss_q += red_q[p];
+        }
+        let inv_q = 1.0f32 / f32::sqrt(ss_q / f32::cast_from(head_dim) + rms_eps);
+        let mut j2 = tid;
+        while j2 < hd {
+            sh_q[j2] = sh_q[j2] * inv_q * q_norm_w[j2];
+            j2 += cdim;
+        }
+        sync_cube();
+    }
+
+    if has_k_norm {
+        let mut local_k = 0.0f32;
+        let mut j = tid;
+        while j < hd {
+            let kv = sh_k[j];
+            local_k += kv * kv;
+            j += cdim;
+        }
+        let plane_k = plane_sum(local_k);
+        let mut red_k = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+        if UNIT_POS_PLANE == 0u32 {
+            red_k[PLANE_POS as usize] = plane_k;
+        }
+        sync_cube();
+        let n_planes = cdim / (PLANE_DIM as usize);
+        let mut ss_k = 0.0f32;
+        for p in 0..n_planes {
+            ss_k += red_k[p];
+        }
+        let inv_k = 1.0f32 / f32::sqrt(ss_k / f32::cast_from(head_dim) + rms_eps);
+        let mut j2 = tid;
+        while j2 < hd {
+            sh_k[j2] = sh_k[j2] * inv_k * k_norm_w[j2];
+            j2 += cdim;
+        }
+        sync_cube();
+    }
+
+    if v_rms_norm {
+        let mut local_v = 0.0f32;
+        let mut j = tid;
+        while j < hd {
+            let vv = sh_v[j];
+            local_v += vv * vv;
+            j += cdim;
+        }
+        let plane_v = plane_sum(local_v);
+        let mut red_v = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+        if UNIT_POS_PLANE == 0u32 {
+            red_v[PLANE_POS as usize] = plane_v;
+        }
+        sync_cube();
+        let n_planes = cdim / (PLANE_DIM as usize);
+        let mut ss_v = 0.0f32;
+        for p in 0..n_planes {
+            ss_v += red_v[p];
+        }
+        let inv_v = 1.0f32 / f32::sqrt(ss_v / f32::cast_from(head_dim) + rms_eps);
+        let mut j2 = tid;
+        while j2 < hd {
+            sh_v[j2] = sh_v[j2] * inv_v;
+            j2 += cdim;
+        }
+        sync_cube();
+    }
+
+    let d1 = tid + cdim;
+    let has_hi = d1 < hd;
+    let mut qr0 = 0.0f32;
+    let mut qr1 = 0.0f32;
+    let mut kr0 = 0.0f32;
+    let mut kr1 = 0.0f32;
+    if tid < hd {
+        qr0 = apply_rope_elem(
+            tid,
+            sh_q[tid],
+            &sh_q,
+            pos,
+            rot_dim,
+            rope_offset,
+            rope_theta,
+            custom_freqs,
+            neox,
+            inverse,
+            has_custom_freqs,
+        );
+        kr0 = apply_rope_elem(
+            tid,
+            sh_k[tid],
+            &sh_k,
+            pos,
+            rot_dim,
+            rope_offset,
+            rope_theta,
+            custom_freqs,
+            neox,
+            inverse,
+            has_custom_freqs,
+        );
+    }
+    if has_hi {
+        qr1 = apply_rope_elem(
+            d1,
+            sh_q[d1],
+            &sh_q,
+            pos,
+            rot_dim,
+            rope_offset,
+            rope_theta,
+            custom_freqs,
+            neox,
+            inverse,
+            has_custom_freqs,
+        );
+        kr1 = apply_rope_elem(
+            d1,
+            sh_k[d1],
+            &sh_k,
+            pos,
+            rot_dim,
+            rope_offset,
+            rope_theta,
+            custom_freqs,
+            neox,
+            inverse,
+            has_custom_freqs,
+        );
+    }
+    sync_cube();
+    if tid < hd {
+        sh_q[tid] = qr0;
+        sh_k[tid] = kr0;
+    }
+    if has_hi {
+        sh_q[d1] = qr1;
+        sh_k[d1] = kr1;
+    }
+    sync_cube();
+
+    if h < nh {
+        shmem_fwht_block32(&mut sh_q, hd, tid, cdim);
+        let mut j = tid;
+        while j < hd {
+            q[(b * nh + h) * hd + j] = sh_q[j];
+            j += cdim;
+        }
+    }
+    if write_kv && h < nkv {
+        shmem_fwht_block32(&mut sh_k, hd, tid, cdim);
+        shmem_fwht_block32(&mut sh_v, hd, tid, cdim);
+        let blk_idx = (pos / block_size) as usize;
+        let slot = (pos % block_size) as usize;
+        let phys_blk = block_table[blk_idx] as usize;
+        let cache_base =
+            ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
+        write_q4h_from_shmem(&sh_k, k_cache, cache_base, hd, tid, cdim);
+        write_q4h_from_shmem(&sh_v, v_cache, cache_base, hd, tid, cdim);
+    }
+}
+
+/// Fused QK-RMSNorm + V-RMSNorm + frontier RoPE + block-32 FWHT + `KV_Q4_H` write from packed `qkv`.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn fused_rope_fwht_kv_q4h_write_packed_qkv_kernel(
+    qkv: &[f32],
+    q_out_rot: &mut [f32],
+    q_norm_w: &[f32],
+    k_norm_w: &[f32],
+    custom_freqs: &[f32],
+    block_table: &[u32],
+    k_cache: &mut [u32],
+    v_cache: &mut [u32],
+    pos_start: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rot_dim: u32,
+    rope_offset: u32,
+    block_size: u32,
+    row_stride_u32: u32,
+    qkv_stride: u32,
+    rope_theta: f32,
+    rms_eps: f32,
+    #[comptime] neox: bool,
+    #[comptime] inverse: bool,
+    #[comptime] has_custom_freqs: bool,
+    #[comptime] has_q_norm: bool,
+    #[comptime] has_k_norm: bool,
+    #[comptime] v_rms_norm: bool,
+    #[comptime] tie_k_v: bool,
+    #[comptime] write_kv: bool,
+) {
+    let b = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let hd = head_dim as usize;
+    let nh = n_heads as usize;
+    let nkv = n_kv_heads as usize;
+    let pos = pos_start + (b as u32);
+    let row_qkv = b * (qkv_stride as usize);
+
+    let mut sh_q = Shared::<[f32]>::new_slice(MAX_HD);
+    let mut sh_k = Shared::<[f32]>::new_slice(MAX_HD);
+    let mut sh_v = Shared::<[f32]>::new_slice(MAX_HD);
+
+    let mut i = tid;
+    while i < hd {
+        sh_q[i] = if h < nh {
+            qkv[row_qkv + h * hd + i]
+        } else {
+            0.0f32
+        };
+        sh_k[i] = if h < nkv {
+            qkv[row_qkv + nh * hd + h * hd + i]
+        } else {
+            0.0f32
+        };
+        sh_v[i] = if h < nkv {
+            if tie_k_v {
+                sh_k[i]
+            } else {
+                qkv[row_qkv + (nh + nkv) * hd + h * hd + i]
+            }
+        } else {
+            0.0f32
+        };
+        i += cdim;
+    }
+    sync_cube();
+
+    if has_q_norm {
+        let mut local_q = 0.0f32;
+        let mut j = tid;
+        while j < hd {
+            let qv = sh_q[j];
+            local_q += qv * qv;
+            j += cdim;
+        }
+        let plane_q = plane_sum(local_q);
+        let mut red_q = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+        if UNIT_POS_PLANE == 0u32 {
+            red_q[PLANE_POS as usize] = plane_q;
+        }
+        sync_cube();
+        let n_planes = cdim / (PLANE_DIM as usize);
+        let mut ss_q = 0.0f32;
+        for p in 0..n_planes {
+            ss_q += red_q[p];
+        }
+        let inv_q = 1.0f32 / f32::sqrt(ss_q / f32::cast_from(head_dim) + rms_eps);
+        let mut j2 = tid;
+        while j2 < hd {
+            sh_q[j2] = sh_q[j2] * inv_q * q_norm_w[j2];
+            j2 += cdim;
+        }
+        sync_cube();
+    }
+
+    if has_k_norm {
+        let mut local_k = 0.0f32;
+        let mut j = tid;
+        while j < hd {
+            let kv = sh_k[j];
+            local_k += kv * kv;
+            j += cdim;
+        }
+        let plane_k = plane_sum(local_k);
+        let mut red_k = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+        if UNIT_POS_PLANE == 0u32 {
+            red_k[PLANE_POS as usize] = plane_k;
+        }
+        sync_cube();
+        let n_planes = cdim / (PLANE_DIM as usize);
+        let mut ss_k = 0.0f32;
+        for p in 0..n_planes {
+            ss_k += red_k[p];
+        }
+        let inv_k = 1.0f32 / f32::sqrt(ss_k / f32::cast_from(head_dim) + rms_eps);
+        let mut j2 = tid;
+        while j2 < hd {
+            sh_k[j2] = sh_k[j2] * inv_k * k_norm_w[j2];
+            j2 += cdim;
+        }
+        sync_cube();
+    }
+
+    if v_rms_norm {
+        let mut local_v = 0.0f32;
+        let mut j = tid;
+        while j < hd {
+            let vv = sh_v[j];
+            local_v += vv * vv;
+            j += cdim;
+        }
+        let plane_v = plane_sum(local_v);
+        let mut red_v = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+        if UNIT_POS_PLANE == 0u32 {
+            red_v[PLANE_POS as usize] = plane_v;
+        }
+        sync_cube();
+        let n_planes = cdim / (PLANE_DIM as usize);
+        let mut ss_v = 0.0f32;
+        for p in 0..n_planes {
+            ss_v += red_v[p];
+        }
+        let inv_v = 1.0f32 / f32::sqrt(ss_v / f32::cast_from(head_dim) + rms_eps);
+        let mut j2 = tid;
+        while j2 < hd {
+            sh_v[j2] = sh_v[j2] * inv_v;
+            j2 += cdim;
+        }
+        sync_cube();
+    }
+
+    let d1 = tid + cdim;
+    let has_hi = d1 < hd;
+    let mut qr0 = 0.0f32;
+    let mut qr1 = 0.0f32;
+    let mut kr0 = 0.0f32;
+    let mut kr1 = 0.0f32;
+    if tid < hd {
+        qr0 = apply_rope_elem(
+            tid,
+            sh_q[tid],
+            &sh_q,
+            pos,
+            rot_dim,
+            rope_offset,
+            rope_theta,
+            custom_freqs,
+            neox,
+            inverse,
+            has_custom_freqs,
+        );
+        kr0 = apply_rope_elem(
+            tid,
+            sh_k[tid],
+            &sh_k,
+            pos,
+            rot_dim,
+            rope_offset,
+            rope_theta,
+            custom_freqs,
+            neox,
+            inverse,
+            has_custom_freqs,
+        );
+    }
+    if has_hi {
+        qr1 = apply_rope_elem(
+            d1,
+            sh_q[d1],
+            &sh_q,
+            pos,
+            rot_dim,
+            rope_offset,
+            rope_theta,
+            custom_freqs,
+            neox,
+            inverse,
+            has_custom_freqs,
+        );
+        kr1 = apply_rope_elem(
+            d1,
+            sh_k[d1],
+            &sh_k,
+            pos,
+            rot_dim,
+            rope_offset,
+            rope_theta,
+            custom_freqs,
+            neox,
+            inverse,
+            has_custom_freqs,
+        );
+    }
+    sync_cube();
+    if tid < hd {
+        sh_q[tid] = qr0;
+        sh_k[tid] = kr0;
+    }
+    if has_hi {
+        sh_q[d1] = qr1;
+        sh_k[d1] = kr1;
+    }
+    sync_cube();
+
+    if h < nh {
+        shmem_fwht_block32(&mut sh_q, hd, tid, cdim);
+        let mut j = tid;
+        while j < hd {
+            q_out_rot[(b * nh + h) * hd + j] = sh_q[j];
+            j += cdim;
+        }
+    }
+    if write_kv && h < nkv {
+        shmem_fwht_block32(&mut sh_k, hd, tid, cdim);
+        shmem_fwht_block32(&mut sh_v, hd, tid, cdim);
+        let blk_idx = (pos / block_size) as usize;
+        let slot = (pos % block_size) as usize;
+        let phys_blk = block_table[blk_idx] as usize;
+        let cache_base =
+            ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
+        write_q4h_from_shmem(&sh_k, k_cache, cache_base, hd, tid, cdim);
+        write_q4h_from_shmem(&sh_v, v_cache, cache_base, hd, tid, cdim);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rope_fwht_kv_q4h_write_ex(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    block_table: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    pos_start: usize,
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    rms_eps: f32,
+    cfg: RopeConfig<'_>,
+) {
+    let has_q_norm = q_norm_w.is_some();
+    let has_k_norm = k_norm_w.is_some();
+    let qn = q_norm_w.unwrap_or(q);
+    let kn = k_norm_w.unwrap_or(q);
+    let has_custom = cfg.custom_freqs.is_some();
+    let freqs = cfg.custom_freqs.unwrap_or(q);
+    let max_heads = n_heads.max(n_kv_heads) as u32;
+    let cube_dim = aligned_rope_cube_dim(dev, head_dim);
+    unsafe {
+        fused_rope_fwht_kv_q4h_write_ex_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, max_heads, 1),
+            CubeDim::new_1d(cube_dim),
+            q.as_arg(),
+            k.as_arg(),
+            v.as_arg(),
+            qn.as_arg(),
+            kn.as_arg(),
+            freqs.as_arg(),
+            block_table.as_arg(),
+            k_cache.as_arg(),
+            v_cache.as_arg(),
+            pos_start as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            cfg.rot_dim as u32,
+            cfg.rope_offset as u32,
+            block_size as u32,
+            row_stride_u32 as u32,
+            cfg.theta,
+            rms_eps,
+            cfg.neox,
+            cfg.inverse,
+            has_custom,
+            has_q_norm,
+            has_k_norm,
+            cfg.v_rms_norm,
+            cfg.tie_k_v,
+            cfg.write_kv,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rope_fwht_kv_q4h_write_packed_qkv(
+    dev: &UmaDevice,
+    qkv: &GpuBuffer,
+    q_out_rot: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    block_table: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    pos_start: usize,
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    rms_eps: f32,
+    cfg: RopeConfig<'_>,
+) {
+    let has_q_norm = q_norm_w.is_some();
+    let has_k_norm = k_norm_w.is_some();
+    let qn = q_norm_w.unwrap_or(qkv);
+    let kn = k_norm_w.unwrap_or(qkv);
+    let has_custom = cfg.custom_freqs.is_some();
+    let freqs = cfg.custom_freqs.unwrap_or(qkv);
+    let qkv_stride = if cfg.tie_k_v {
+        (n_heads + n_kv_heads) * head_dim
+    } else {
+        (n_heads + 2 * n_kv_heads) * head_dim
+    };
+    let max_heads = n_heads.max(n_kv_heads) as u32;
+    let cube_dim = aligned_rope_cube_dim(dev, head_dim);
+    unsafe {
+        fused_rope_fwht_kv_q4h_write_packed_qkv_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, max_heads, 1),
+            CubeDim::new_1d(cube_dim),
+            qkv.as_arg(),
+            q_out_rot.as_arg(),
+            qn.as_arg(),
+            kn.as_arg(),
+            freqs.as_arg(),
+            block_table.as_arg(),
+            k_cache.as_arg(),
+            v_cache.as_arg(),
+            pos_start as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            cfg.rot_dim as u32,
+            cfg.rope_offset as u32,
+            block_size as u32,
+            row_stride_u32 as u32,
+            qkv_stride as u32,
+            cfg.theta,
+            rms_eps,
+            cfg.neox,
+            cfg.inverse,
+            has_custom,
+            has_q_norm,
+            has_k_norm,
+            cfg.v_rms_norm,
+            cfg.tie_k_v,
+            cfg.write_kv,
         );
     }
     dev.record_launch();

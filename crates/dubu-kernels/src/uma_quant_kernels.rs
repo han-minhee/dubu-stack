@@ -705,6 +705,13 @@ pub fn gemv_umx4_h_rowquad(
     cols: usize,
     use_arith: bool,
 ) {
+    let eff_arith = if std::env::var_os("UMA_UMX4_ARITH").is_some() {
+        use_arith
+    } else if dev.profile.family == dubu_core::TargetFamily::AmdRdnaUma {
+        false
+    } else {
+        use_arith
+    };
     let row_quads = rows.div_ceil(4);
     let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
     unsafe {
@@ -719,7 +726,7 @@ pub fn gemv_umx4_h_rowquad(
             rows as u32,
             cols as u32,
             cubes_x,
-            use_arith,
+            eff_arith,
         );
     }
     dev.record_launch();
@@ -1354,10 +1361,16 @@ fn gemv_uprog24_verify_kernel(
     let cols_u = cols as usize;
     let rows_u = rows as usize;
     let blocks_per_row = cols_u / 32usize;
-    let batch_u = batch as usize;
+    let _batch_u = batch as usize;
 
-    let mut acc0 = Array::<f32>::new(MAX_VERIFY_BATCH);
-    let mut acc1 = Array::<f32>::new(MAX_VERIFY_BATCH);
+    let mut a00 = 0.0f32;
+    let mut a01 = 0.0f32;
+    let mut a02 = 0.0f32;
+    let mut a03 = 0.0f32;
+    let mut a10 = 0.0f32;
+    let mut a11 = 0.0f32;
+    let mut a12 = 0.0f32;
+    let mut a13 = 0.0f32;
 
     if row0 < rows_u {
         let r0_off = row0 * blocks_per_row * 2usize;
@@ -1372,9 +1385,18 @@ fn gemv_uprog24_verify_kernel(
             let s1 = unpack_ue5m3(s_packed >> (((r_in_q + 1usize) * 8usize) as u32));
 
             let off = b_idx * 2usize;
-            let mut d0 = Array::<f32>::new(MAX_VERIFY_BATCH);
-            let mut d1 = Array::<f32>::new(MAX_VERIFY_BATCH);
-            let mut sum_x = Array::<f32>::new(MAX_VERIFY_BATCH);
+            let mut d00 = 0.0f32;
+            let mut d01 = 0.0f32;
+            let mut d02 = 0.0f32;
+            let mut d03 = 0.0f32;
+            let mut d10 = 0.0f32;
+            let mut d11 = 0.0f32;
+            let mut d12 = 0.0f32;
+            let mut d13 = 0.0f32;
+            let mut sx0 = 0.0f32;
+            let mut sx1 = 0.0f32;
+            let mut sx2 = 0.0f32;
+            let mut sx3 = 0.0f32;
 
             // Half 0 (elements 0..16)
             {
@@ -1387,12 +1409,27 @@ fn gemv_uprog24_verify_kernel(
                     let sh = (i * 2usize) as u32;
                     let q0 = f32::cast_from((((h0 >> sh) & 3u32) << 2u32) | ((l0 >> sh) & 3u32));
                     let q1 = f32::cast_from((((h1 >> sh) & 3u32) << 2u32) | ((l1 >> sh) & 3u32));
-                    #[unroll]
-                    for b in 0..batch_u {
-                        let xv = x_rot[b * cols_u + k_base + i];
-                        sum_x[b] = sum_x[b] + xv;
-                        d0[b] = d0[b] + q0 * xv;
-                        d1[b] = d1[b] + q1 * xv;
+                    let x0 = x_rot[k_base + i];
+                    sx0 += x0;
+                    d00 = fma(q0, x0, d00);
+                    d10 = fma(q1, x0, d10);
+                    if batch >= 2u32 {
+                        let x1 = x_rot[cols_u + k_base + i];
+                        sx1 += x1;
+                        d01 = fma(q0, x1, d01);
+                        d11 = fma(q1, x1, d11);
+                    }
+                    if batch >= 3u32 {
+                        let x2 = x_rot[2usize * cols_u + k_base + i];
+                        sx2 += x2;
+                        d02 = fma(q0, x2, d02);
+                        d12 = fma(q1, x2, d12);
+                    }
+                    if batch >= 4u32 {
+                        let x3 = x_rot[3usize * cols_u + k_base + i];
+                        sx3 += x3;
+                        d03 = fma(q0, x3, d03);
+                        d13 = fma(q1, x3, d13);
                     }
                 }
             }
@@ -1408,36 +1445,95 @@ fn gemv_uprog24_verify_kernel(
                     let sh = (i * 2usize) as u32;
                     let q0 = f32::cast_from((((h0 >> sh) & 3u32) << 2u32) | ((l0 >> sh) & 3u32));
                     let q1 = f32::cast_from((((h1 >> sh) & 3u32) << 2u32) | ((l1 >> sh) & 3u32));
-                    #[unroll]
-                    for b in 0..batch_u {
-                        let xv = x_rot[b * cols_u + k_base + i];
-                        sum_x[b] = sum_x[b] + xv;
-                        d0[b] = d0[b] + q0 * xv;
-                        d1[b] = d1[b] + q1 * xv;
+                    let x0 = x_rot[k_base + i];
+                    sx0 += x0;
+                    d00 = fma(q0, x0, d00);
+                    d10 = fma(q1, x0, d10);
+                    if batch >= 2u32 {
+                        let x1 = x_rot[cols_u + k_base + i];
+                        sx1 += x1;
+                        d01 = fma(q0, x1, d01);
+                        d11 = fma(q1, x1, d11);
+                    }
+                    if batch >= 3u32 {
+                        let x2 = x_rot[2usize * cols_u + k_base + i];
+                        sx2 += x2;
+                        d02 = fma(q0, x2, d02);
+                        d12 = fma(q1, x2, d12);
+                    }
+                    if batch >= 4u32 {
+                        let x3 = x_rot[3usize * cols_u + k_base + i];
+                        sx3 += x3;
+                        d03 = fma(q0, x3, d03);
+                        d13 = fma(q1, x3, d13);
                     }
                 }
             }
 
-            #[unroll]
-            for b in 0..batch_u {
-                acc0[b] = acc0[b] + s0 * (d0[b] - 7.5f32 * sum_x[b]);
-                acc1[b] = acc1[b] + s1 * (d1[b] - 7.5f32 * sum_x[b]);
+            a00 = fma(s0, d00 - 7.5f32 * sx0, a00);
+            a10 = fma(s1, d10 - 7.5f32 * sx0, a10);
+            if batch >= 2u32 {
+                a01 = fma(s0, d01 - 7.5f32 * sx1, a01);
+                a11 = fma(s1, d11 - 7.5f32 * sx1, a11);
+            }
+            if batch >= 3u32 {
+                a02 = fma(s0, d02 - 7.5f32 * sx2, a02);
+                a12 = fma(s1, d12 - 7.5f32 * sx2, a12);
+            }
+            if batch >= 4u32 {
+                a03 = fma(s0, d03 - 7.5f32 * sx3, a03);
+                a13 = fma(s1, d13 - 7.5f32 * sx3, a13);
             }
             b_idx += stride;
         }
     }
 
-    #[unroll]
-    for b in 0..batch_u {
-        let r0 = plane_sum(acc0[b]);
-        let r1 = plane_sum(acc1[b]);
+    let r00 = plane_sum(a00);
+    let r10 = plane_sum(a10);
+    if UNIT_POS_PLANE == 0u32 {
+        if row0 < rows_u {
+            out[row0] = r00;
+        }
+        if row1 < rows_u {
+            out[row1] = r10;
+        }
+    }
+    if batch >= 2u32 {
+        let r01 = plane_sum(a01);
+        let r11 = plane_sum(a11);
         if UNIT_POS_PLANE == 0u32 {
-            let ob = b * rows_u + row0;
+            let ob = rows_u + row0;
             if row0 < rows_u {
-                out[ob] = r0;
+                out[ob] = r01;
             }
             if row1 < rows_u {
-                out[ob + 1usize] = r1;
+                out[ob + 1usize] = r11;
+            }
+        }
+    }
+    if batch >= 3u32 {
+        let r02 = plane_sum(a02);
+        let r12 = plane_sum(a12);
+        if UNIT_POS_PLANE == 0u32 {
+            let ob = 2usize * rows_u + row0;
+            if row0 < rows_u {
+                out[ob] = r02;
+            }
+            if row1 < rows_u {
+                out[ob + 1usize] = r12;
+            }
+        }
+    }
+    if batch >= 4u32 {
+        let r03 = plane_sum(a03);
+        let r13 = plane_sum(a13);
+        if UNIT_POS_PLANE == 0u32 {
+            let ob = 3usize * rows_u + row0;
+            if row0 < rows_u {
+                out[ob] = r03;
+            }
+            if row1 < rows_u {
+                out[ob + 1usize] = r13;
             }
         }
     }
@@ -2128,14 +2224,17 @@ fn read_kv_q4h_elem(cache: &[u32], row_base: usize, scale_words: usize, d: usize
 /// Barrier-free single-plane online-softmax FlashAttention decode over `KV_Q4_H` (4-bit UE5M3 Hadamard).
 ///
 /// Uses `CubeDim::new_1d(plane_dim)` (1 plane per `(batch, head)` -> ZERO `sync_cube()` barriers!).
+/// Supports `head_dim` multiples of 32 up to 512, optional sliding window, and optional attention sinks.
 /// Expects `q_rot` already Hadamard-rotated per 32 elements; writes rotated output to `out`
 /// (caller runs `fwht_block32` once on `out` or absorbs inverse FWHT into `O_proj`).
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn flash_attention_kv_q4h_kernel(
     q_rot: &[f32],
     block_table: &[u32],
     k_cache: &[u32],
     v_cache: &[u32],
+    sinks: &[f32],
     out: &mut [f32],
     pos_start: u32,
     n_heads: u32,
@@ -2143,7 +2242,9 @@ fn flash_attention_kv_q4h_kernel(
     head_dim: u32,
     block_size: u32,
     row_stride_u32: u32,
+    window_size: u32,
     scale: f32,
+    #[comptime] has_sinks: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -2154,30 +2255,31 @@ fn flash_attention_kv_q4h_kernel(
     let nkv = n_kv_heads as usize;
     let kv_h = h / (nh / nkv);
     let kv_len = (pos_start as usize) + b + 1usize;
+    let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
+        kv_len - (window_size as usize)
+    } else {
+        0usize
+    };
     let scale_words = (hd / 32usize).div_ceil(4usize);
 
     let q_base = (b * nh + h) * hd;
-    let d1 = tid + pdim;
-    let d2 = tid + pdim * 2usize;
-    let d3 = tid + pdim * 3usize;
-
-    let q0 = if tid < hd {
-        q_rot[q_base + tid]
-    } else {
-        0.0f32
-    };
-    let q1 = if d1 < hd { q_rot[q_base + d1] } else { 0.0f32 };
-    let q2 = if d2 < hd { q_rot[q_base + d2] } else { 0.0f32 };
-    let q3 = if d3 < hd { q_rot[q_base + d3] } else { 0.0f32 };
+    let mut sh_q = Shared::<[f32]>::new_slice(512usize);
+    let mut sh_acc = Shared::<[f32]>::new_slice(512usize);
+    let mut d = tid;
+    while d < hd {
+        sh_q[d] = q_rot[q_base + d];
+        sh_acc[d] = 0.0f32;
+        d += pdim;
+    }
 
     let mut m_i = f32::new(-1.0e30_f32);
     let mut l_i = f32::new(0.0f32);
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
+    if has_sinks {
+        m_i = sinks[h];
+        l_i = f32::new(1.0f32);
+    }
 
-    for t in 0..kv_len {
+    for t in t_start..kv_len {
         let blk_idx = t / (block_size as usize);
         let slot = t % (block_size as usize);
         let phys_blk = block_table[blk_idx] as usize;
@@ -2185,63 +2287,357 @@ fn flash_attention_kv_q4h_kernel(
             ((phys_blk * (block_size as usize) + slot) * nkv + kv_h) * (row_stride_u32 as usize);
 
         let mut local_dot = 0.0f32;
-        if tid < hd {
-            local_dot += q0 * read_kv_q4h_elem(k_cache, row_base, scale_words, tid);
-        }
-        if d1 < hd {
-            local_dot += q1 * read_kv_q4h_elem(k_cache, row_base, scale_words, d1);
-        }
-        if d2 < hd {
-            local_dot += q2 * read_kv_q4h_elem(k_cache, row_base, scale_words, d2);
-        }
-        if d3 < hd {
-            local_dot += q3 * read_kv_q4h_elem(k_cache, row_base, scale_words, d3);
+        let mut dk = tid;
+        while dk < hd {
+            local_dot += sh_q[dk] * read_kv_q4h_elem(k_cache, row_base, scale_words, dk);
+            dk += pdim;
         }
 
-        // Single subgroup instruction — zero shared memory, zero cube barriers!
         let score = plane_sum(local_dot) * scale;
         let m_new = f32::max(m_i, score);
         let alpha = f32::exp(m_i - m_new);
         let p = f32::exp(score - m_new);
 
-        if tid < hd {
-            acc0 = acc0 * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, tid);
-        }
-        if d1 < hd {
-            acc1 = acc1 * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, d1);
-        }
-        if d2 < hd {
-            acc2 = acc2 * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, d2);
-        }
-        if d3 < hd {
-            acc3 = acc3 * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, d3);
+        let mut dv = tid;
+        while dv < hd {
+            sh_acc[dv] =
+                sh_acc[dv] * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, dv);
+            dv += pdim;
         }
         l_i = l_i * alpha + p;
         m_i = m_new;
     }
 
-    if tid < hd {
-        out[q_base + tid] = acc0 / l_i;
+    let inv_l = 1.0f32 / l_i;
+    let mut dw = tid;
+    while dw < hd {
+        out[q_base + dw] = sh_acc[dw] * inv_l;
+        dw += pdim;
     }
-    if d1 < hd {
-        out[q_base + d1] = acc1 / l_i;
+}
+
+/// Fast register-only GQA-grouped `KV_Q4_H` Split-K Flash-Decoding for `head_dim == 128` on Wave32:
+/// loads packed scale word (`1` u32 for all 4 blocks) and packed nibble words ONCE per KV row,
+/// sharing across `gqa_grp` (`1, 2, or 4`) query heads with ZERO LDS barriers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
+fn flash_attention_kv_q4h_split_hd128_gqa_kernel(
+    q_rot: &[f32],
+    block_table: &[u32],
+    k_cache: &[u32],
+    v_cache: &[u32],
+    sinks: &[f32],
+    partial_out: &mut [f32],
+    partial_ml: &mut [f32],
+    pos_start: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    block_size: u32,
+    row_stride_u32: u32,
+    window_size: u32,
+    scale: f32,
+    n_splits: u32,
+    #[comptime] gqa_grp: usize,
+    #[comptime] has_sinks: bool,
+) {
+    let b = CUBE_POS_X as usize;
+    let h0 = (CUBE_POS_Y as usize) * gqa_grp;
+    let sp = CUBE_POS_Z as usize;
+    let tid = UNIT_POS_X as usize;
+    let nh = n_heads as usize;
+    let nkv = n_kv_heads as usize;
+    let kv_h = h0 / (nh / nkv);
+    let kv_len = (pos_start as usize) + b + 1usize;
+    let win = window_size as usize;
+    let t_min = if win > 0usize && kv_len > win {
+        kv_len - win
+    } else {
+        0usize
+    };
+    let span = kv_len - t_min;
+    let splits_u = n_splits as usize;
+    let chunk = span.div_ceil(splits_u);
+    let t_start = t_min + sp * chunk;
+    let t_end = (t_start + chunk).min(kv_len);
+
+    let h1 = h0 + 1usize;
+    let h2 = h0 + 2usize;
+    let h3 = h0 + 3usize;
+    let qb0 = (b * nh + h0) * 128usize + tid;
+    let qb1 = (b * nh + h1) * 128usize + tid;
+    let qb2 = (b * nh + h2) * 128usize + tid;
+    let qb3 = (b * nh + h3) * 128usize + tid;
+
+    let q0_0 = q_rot[qb0];
+    let q0_1 = q_rot[qb0 + 32usize];
+    let q0_2 = q_rot[qb0 + 64usize];
+    let q0_3 = q_rot[qb0 + 96usize];
+
+    let q1_0 = if gqa_grp >= 2usize {
+        q_rot[qb1]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q1_1 = if gqa_grp >= 2usize {
+        q_rot[qb1 + 32usize]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q1_2 = if gqa_grp >= 2usize {
+        q_rot[qb1 + 64usize]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q1_3 = if gqa_grp >= 2usize {
+        q_rot[qb1 + 96usize]
+    } else {
+        f32::new(0.0f32)
+    };
+
+    let q2_0 = if gqa_grp >= 4usize {
+        q_rot[qb2]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q2_1 = if gqa_grp >= 4usize {
+        q_rot[qb2 + 32usize]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q2_2 = if gqa_grp >= 4usize {
+        q_rot[qb2 + 64usize]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q2_3 = if gqa_grp >= 4usize {
+        q_rot[qb2 + 96usize]
+    } else {
+        f32::new(0.0f32)
+    };
+
+    let q3_0 = if gqa_grp >= 4usize {
+        q_rot[qb3]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q3_1 = if gqa_grp >= 4usize {
+        q_rot[qb3 + 32usize]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q3_2 = if gqa_grp >= 4usize {
+        q_rot[qb3 + 64usize]
+    } else {
+        f32::new(0.0f32)
+    };
+    let q3_3 = if gqa_grp >= 4usize {
+        q_rot[qb3 + 96usize]
+    } else {
+        f32::new(0.0f32)
+    };
+
+    let mut m0 = f32::new(-1.0e30_f32);
+    let mut l0 = 0.0f32;
+    let mut m1 = f32::new(-1.0e30_f32);
+    let mut l1 = 0.0f32;
+    let mut m2 = f32::new(-1.0e30_f32);
+    let mut l2 = 0.0f32;
+    let mut m3 = f32::new(-1.0e30_f32);
+    let mut l3 = 0.0f32;
+    if has_sinks && sp == 0usize {
+        m0 = sinks[h0];
+        l0 = 1.0f32;
+        if gqa_grp >= 2usize {
+            m1 = sinks[h1];
+            l1 = 1.0f32;
+        }
+        if gqa_grp >= 4usize {
+            m2 = sinks[h2];
+            l2 = 1.0f32;
+            m3 = sinks[h3];
+            l3 = 1.0f32;
+        }
     }
-    if d2 < hd {
-        out[q_base + d2] = acc2 / l_i;
+
+    let mut a0_0 = 0.0f32;
+    let mut a0_1 = 0.0f32;
+    let mut a0_2 = 0.0f32;
+    let mut a0_3 = 0.0f32;
+    let mut a1_0 = 0.0f32;
+    let mut a1_1 = 0.0f32;
+    let mut a1_2 = 0.0f32;
+    let mut a1_3 = 0.0f32;
+    let mut a2_0 = 0.0f32;
+    let mut a2_1 = 0.0f32;
+    let mut a2_2 = 0.0f32;
+    let mut a2_3 = 0.0f32;
+    let mut a3_0 = 0.0f32;
+    let mut a3_1 = 0.0f32;
+    let mut a3_2 = 0.0f32;
+    let mut a3_3 = 0.0f32;
+
+    let byte_idx = tid % 16usize;
+    let w_off = 1usize + (byte_idx / 4usize);
+    let byte_sh = ((byte_idx % 4usize) * 8usize) as u32;
+    let is_lo = tid < 16usize;
+
+    for t in t_start..t_end {
+        let blk_idx = t / (block_size as usize);
+        let slot = t % (block_size as usize);
+        let phys_blk = block_table[blk_idx] as usize;
+        let row_base =
+            ((phys_blk * (block_size as usize) + slot) * nkv + kv_h) * (row_stride_u32 as usize);
+
+        let ksw = k_cache[row_base];
+        let ks0 = unpack_ue5m3(ksw);
+        let ks1 = unpack_ue5m3(ksw >> 8u32);
+        let ks2 = unpack_ue5m3(ksw >> 16u32);
+        let ks3 = unpack_ue5m3(ksw >> 24u32);
+
+        let kb0 = (k_cache[row_base + w_off] >> byte_sh) & 0xFFu32;
+        let kb1 = (k_cache[row_base + w_off + 4usize] >> byte_sh) & 0xFFu32;
+        let kb2 = (k_cache[row_base + w_off + 8usize] >> byte_sh) & 0xFFu32;
+        let kb3 = (k_cache[row_base + w_off + 12usize] >> byte_sh) & 0xFFu32;
+
+        let kf0 = ks0 * (u4_to_f32_magic(select(is_lo, kb0 & 0xFu32, kb0 >> 4u32)) - 8.0f32);
+        let kf1 = ks1 * (u4_to_f32_magic(select(is_lo, kb1 & 0xFu32, kb1 >> 4u32)) - 8.0f32);
+        let kf2 = ks2 * (u4_to_f32_magic(select(is_lo, kb2 & 0xFu32, kb2 >> 4u32)) - 8.0f32);
+        let kf3 = ks3 * (u4_to_f32_magic(select(is_lo, kb3 & 0xFu32, kb3 >> 4u32)) - 8.0f32);
+
+        let sc0 = plane_sum(fma(q0_0, kf0, fma(q0_1, kf1, fma(q0_2, kf2, q0_3 * kf3)))) * scale;
+        let sc1 = if gqa_grp >= 2usize {
+            plane_sum(fma(q1_0, kf0, fma(q1_1, kf1, fma(q1_2, kf2, q1_3 * kf3)))) * scale
+        } else {
+            f32::new(0.0f32)
+        };
+        let sc2 = if gqa_grp >= 4usize {
+            plane_sum(fma(q2_0, kf0, fma(q2_1, kf1, fma(q2_2, kf2, q2_3 * kf3)))) * scale
+        } else {
+            f32::new(0.0f32)
+        };
+        let sc3 = if gqa_grp >= 4usize {
+            plane_sum(fma(q3_0, kf0, fma(q3_1, kf1, fma(q3_2, kf2, q3_3 * kf3)))) * scale
+        } else {
+            f32::new(0.0f32)
+        };
+
+        let m0n = f32::max(m0, sc0);
+        let al0 = f32::exp(m0 - m0n);
+        let p0 = f32::exp(sc0 - m0n);
+
+        let m1n = f32::max(m1, sc1);
+        let al1 = f32::exp(m1 - m1n);
+        let p1 = f32::exp(sc1 - m1n);
+
+        let m2n = f32::max(m2, sc2);
+        let al2 = f32::exp(m2 - m2n);
+        let p2 = f32::exp(sc2 - m2n);
+
+        let m3n = f32::max(m3, sc3);
+        let al3 = f32::exp(m3 - m3n);
+        let p3 = f32::exp(sc3 - m3n);
+
+        let vsw = v_cache[row_base];
+        let vs0 = unpack_ue5m3(vsw);
+        let vs1 = unpack_ue5m3(vsw >> 8u32);
+        let vs2 = unpack_ue5m3(vsw >> 16u32);
+        let vs3 = unpack_ue5m3(vsw >> 24u32);
+
+        let vb0 = (v_cache[row_base + w_off] >> byte_sh) & 0xFFu32;
+        let vb1 = (v_cache[row_base + w_off + 4usize] >> byte_sh) & 0xFFu32;
+        let vb2 = (v_cache[row_base + w_off + 8usize] >> byte_sh) & 0xFFu32;
+        let vb3 = (v_cache[row_base + w_off + 12usize] >> byte_sh) & 0xFFu32;
+
+        let vf0 = vs0 * (u4_to_f32_magic(select(is_lo, vb0 & 0xFu32, vb0 >> 4u32)) - 8.0f32);
+        let vf1 = vs1 * (u4_to_f32_magic(select(is_lo, vb1 & 0xFu32, vb1 >> 4u32)) - 8.0f32);
+        let vf2 = vs2 * (u4_to_f32_magic(select(is_lo, vb2 & 0xFu32, vb2 >> 4u32)) - 8.0f32);
+        let vf3 = vs3 * (u4_to_f32_magic(select(is_lo, vb3 & 0xFu32, vb3 >> 4u32)) - 8.0f32);
+
+        a0_0 = fma(p0, vf0, a0_0 * al0);
+        a0_1 = fma(p0, vf1, a0_1 * al0);
+        a0_2 = fma(p0, vf2, a0_2 * al0);
+        a0_3 = fma(p0, vf3, a0_3 * al0);
+        l0 = l0 * al0 + p0;
+        m0 = m0n;
+
+        if gqa_grp >= 2usize {
+            a1_0 = fma(p1, vf0, a1_0 * al1);
+            a1_1 = fma(p1, vf1, a1_1 * al1);
+            a1_2 = fma(p1, vf2, a1_2 * al1);
+            a1_3 = fma(p1, vf3, a1_3 * al1);
+            l1 = l1 * al1 + p1;
+            m1 = m1n;
+        }
+        if gqa_grp >= 4usize {
+            a2_0 = fma(p2, vf0, a2_0 * al2);
+            a2_1 = fma(p2, vf1, a2_1 * al2);
+            a2_2 = fma(p2, vf2, a2_2 * al2);
+            a2_3 = fma(p2, vf3, a2_3 * al2);
+            l2 = l2 * al2 + p2;
+            m2 = m2n;
+            a3_0 = fma(p3, vf0, a3_0 * al3);
+            a3_1 = fma(p3, vf1, a3_1 * al3);
+            a3_2 = fma(p3, vf2, a3_2 * al3);
+            a3_3 = fma(p3, vf3, a3_3 * al3);
+            l3 = l3 * al3 + p3;
+            m3 = m3n;
+        }
     }
-    if d3 < hd {
-        out[q_base + d3] = acc3 / l_i;
+
+    let out_b0 = ((b * nh + h0) * splits_u + sp) * 128usize + tid;
+    partial_out[out_b0] = a0_0;
+    partial_out[out_b0 + 32usize] = a0_1;
+    partial_out[out_b0 + 64usize] = a0_2;
+    partial_out[out_b0 + 96usize] = a0_3;
+    if tid == 0usize {
+        let ml = ((b * nh + h0) * splits_u + sp) * 2usize;
+        partial_ml[ml] = m0;
+        partial_ml[ml + 1usize] = l0;
+    }
+    if gqa_grp >= 2usize {
+        let out_b1 = ((b * nh + h1) * splits_u + sp) * 128usize + tid;
+        partial_out[out_b1] = a1_0;
+        partial_out[out_b1 + 32usize] = a1_1;
+        partial_out[out_b1 + 64usize] = a1_2;
+        partial_out[out_b1 + 96usize] = a1_3;
+        if tid == 0usize {
+            let ml = ((b * nh + h1) * splits_u + sp) * 2usize;
+            partial_ml[ml] = m1;
+            partial_ml[ml + 1usize] = l1;
+        }
+    }
+    if gqa_grp >= 4usize {
+        let out_b2 = ((b * nh + h2) * splits_u + sp) * 128usize + tid;
+        partial_out[out_b2] = a2_0;
+        partial_out[out_b2 + 32usize] = a2_1;
+        partial_out[out_b2 + 64usize] = a2_2;
+        partial_out[out_b2 + 96usize] = a2_3;
+        let out_b3 = ((b * nh + h3) * splits_u + sp) * 128usize + tid;
+        partial_out[out_b3] = a3_0;
+        partial_out[out_b3 + 32usize] = a3_1;
+        partial_out[out_b3 + 64usize] = a3_2;
+        partial_out[out_b3 + 96usize] = a3_3;
+        if tid == 0usize {
+            let ml2 = ((b * nh + h2) * splits_u + sp) * 2usize;
+            partial_ml[ml2] = m2;
+            partial_ml[ml2 + 1usize] = l2;
+            let ml3 = ((b * nh + h3) * splits_u + sp) * 2usize;
+            partial_ml[ml3] = m3;
+            partial_ml[ml3 + 1usize] = l3;
+        }
     }
 }
 
 /// Flash-Decoding Split-K partial pass over `KV_Q4_H` (`CubeCount(batch, n_heads, n_splits)`).
-#[allow(clippy::too_many_arguments)]
+/// Supports `head_dim` multiples of 32 up to 512, optional sliding window, and optional attention sinks.
+#[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
 #[cube(launch_unchecked)]
 fn flash_attention_kv_q4h_split_kernel(
     q_rot: &[f32],
     block_table: &[u32],
     k_cache: &[u32],
     v_cache: &[u32],
+    sinks: &[f32],
     partial_out: &mut [f32],
     partial_ml: &mut [f32],
     pos_start: u32,
@@ -2250,8 +2646,10 @@ fn flash_attention_kv_q4h_split_kernel(
     head_dim: u32,
     block_size: u32,
     row_stride_u32: u32,
+    window_size: u32,
     scale: f32,
     n_splits: u32,
+    #[comptime] has_sinks: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -2263,33 +2661,35 @@ fn flash_attention_kv_q4h_split_kernel(
     let nkv = n_kv_heads as usize;
     let kv_h = h / (nh / nkv);
     let kv_len = (pos_start as usize) + b + 1usize;
+    let t_win_start = if window_size > 0u32 && kv_len > (window_size as usize) {
+        kv_len - (window_size as usize)
+    } else {
+        0usize
+    };
+    let win_len = kv_len - t_win_start;
     let splits_u = n_splits as usize;
     let scale_words = (hd / 32usize).div_ceil(4usize);
 
-    let chunk = kv_len.div_ceil(splits_u);
-    let t_start = sp * chunk;
+    let chunk = win_len.div_ceil(splits_u);
+    let t_start = (t_win_start + sp * chunk).min(kv_len);
     let t_end = (t_start + chunk).min(kv_len);
 
     let q_base = (b * nh + h) * hd;
-    let d1 = tid + pdim;
-    let d2 = tid + pdim * 2usize;
-    let d3 = tid + pdim * 3usize;
-
-    let q0 = if tid < hd {
-        q_rot[q_base + tid]
-    } else {
-        0.0f32
-    };
-    let q1 = if d1 < hd { q_rot[q_base + d1] } else { 0.0f32 };
-    let q2 = if d2 < hd { q_rot[q_base + d2] } else { 0.0f32 };
-    let q3 = if d3 < hd { q_rot[q_base + d3] } else { 0.0f32 };
+    let mut sh_q = Shared::<[f32]>::new_slice(512usize);
+    let mut sh_acc = Shared::<[f32]>::new_slice(512usize);
+    let mut d = tid;
+    while d < hd {
+        sh_q[d] = q_rot[q_base + d];
+        sh_acc[d] = 0.0f32;
+        d += pdim;
+    }
 
     let mut m_i = f32::new(-1.0e30_f32);
     let mut l_i = f32::new(0.0f32);
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
+    if has_sinks && sp == 0usize {
+        m_i = sinks[h];
+        l_i = f32::new(1.0f32);
+    }
 
     for t in t_start..t_end {
         let blk_idx = t / (block_size as usize);
@@ -2299,17 +2699,10 @@ fn flash_attention_kv_q4h_split_kernel(
             ((phys_blk * (block_size as usize) + slot) * nkv + kv_h) * (row_stride_u32 as usize);
 
         let mut local_dot = 0.0f32;
-        if tid < hd {
-            local_dot += q0 * read_kv_q4h_elem(k_cache, row_base, scale_words, tid);
-        }
-        if d1 < hd {
-            local_dot += q1 * read_kv_q4h_elem(k_cache, row_base, scale_words, d1);
-        }
-        if d2 < hd {
-            local_dot += q2 * read_kv_q4h_elem(k_cache, row_base, scale_words, d2);
-        }
-        if d3 < hd {
-            local_dot += q3 * read_kv_q4h_elem(k_cache, row_base, scale_words, d3);
+        let mut dk = tid;
+        while dk < hd {
+            local_dot += sh_q[dk] * read_kv_q4h_elem(k_cache, row_base, scale_words, dk);
+            dk += pdim;
         }
 
         let score = plane_sum(local_dot) * scale;
@@ -2317,17 +2710,11 @@ fn flash_attention_kv_q4h_split_kernel(
         let alpha = f32::exp(m_i - m_new);
         let p = f32::exp(score - m_new);
 
-        if tid < hd {
-            acc0 = acc0 * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, tid);
-        }
-        if d1 < hd {
-            acc1 = acc1 * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, d1);
-        }
-        if d2 < hd {
-            acc2 = acc2 * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, d2);
-        }
-        if d3 < hd {
-            acc3 = acc3 * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, d3);
+        let mut dv = tid;
+        while dv < hd {
+            sh_acc[dv] =
+                sh_acc[dv] * alpha + p * read_kv_q4h_elem(v_cache, row_base, scale_words, dv);
+            dv += pdim;
         }
         l_i = l_i * alpha + p;
         m_i = m_new;
@@ -2335,17 +2722,10 @@ fn flash_attention_kv_q4h_split_kernel(
 
     let bh = b * nh + h;
     let out_base = (bh * splits_u + sp) * hd;
-    if tid < hd {
-        partial_out[out_base + tid] = acc0;
-    }
-    if d1 < hd {
-        partial_out[out_base + d1] = acc1;
-    }
-    if d2 < hd {
-        partial_out[out_base + d2] = acc2;
-    }
-    if d3 < hd {
-        partial_out[out_base + d3] = acc3;
+    let mut dw = tid;
+    while dw < hd {
+        partial_out[out_base + dw] = sh_acc[dw];
+        dw += pdim;
     }
     if tid == 0usize {
         let ml_base = (bh * splits_u + sp) * 2usize;
@@ -2354,7 +2734,7 @@ fn flash_attention_kv_q4h_split_kernel(
     }
 }
 
-/// Flash-Decoding reduction across `n_splits` partials.
+/// Flash-Decoding reduction across `n_splits` partials (supports `head_dim` up to 512).
 #[cube(launch_unchecked)]
 fn flash_attention_kv_q4h_reduce_kernel(
     partial_out: &[f32],
@@ -2382,49 +2762,33 @@ fn flash_attention_kv_q4h_reduce_kernel(
         }
     }
 
-    let d1 = tid + pdim;
-    let d2 = tid + pdim * 2usize;
-    let d3 = tid + pdim * 3usize;
     let mut sum_l = 0.0f32;
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
     for sp in 0..splits_u {
         let ml_base = (bh * splits_u + sp) * 2usize;
         let m_sp = partial_ml[ml_base];
         let l_sp = partial_ml[ml_base + 1usize];
         if l_sp > 0.0f32 {
-            let w = f32::exp(m_sp - m_max);
-            sum_l += w * l_sp;
-            let p_base = (bh * splits_u + sp) * hd;
-            if tid < hd {
-                acc0 += w * partial_out[p_base + tid];
-            }
-            if d1 < hd {
-                acc1 += w * partial_out[p_base + d1];
-            }
-            if d2 < hd {
-                acc2 += w * partial_out[p_base + d2];
-            }
-            if d3 < hd {
-                acc3 += w * partial_out[p_base + d3];
-            }
+            sum_l += f32::exp(m_sp - m_max) * l_sp;
         }
     }
 
     let o_base = bh * hd;
-    if tid < hd {
-        out[o_base + tid] = acc0 / sum_l;
-    }
-    if d1 < hd {
-        out[o_base + d1] = acc1 / sum_l;
-    }
-    if d2 < hd {
-        out[o_base + d2] = acc2 / sum_l;
-    }
-    if d3 < hd {
-        out[o_base + d3] = acc3 / sum_l;
+    let inv_l = 1.0f32 / sum_l;
+    let mut d = tid;
+    while d < hd {
+        let mut acc = 0.0f32;
+        for sp in 0..splits_u {
+            let ml_base = (bh * splits_u + sp) * 2usize;
+            let m_sp = partial_ml[ml_base];
+            let l_sp = partial_ml[ml_base + 1usize];
+            if l_sp > 0.0f32 {
+                let w = f32::exp(m_sp - m_max);
+                let p_base = (bh * splits_u + sp) * hd;
+                acc += w * partial_out[p_base + d];
+            }
+        }
+        out[o_base + d] = acc * inv_l;
+        d += pdim;
     }
 }
 
@@ -2449,6 +2813,54 @@ pub fn flash_attention_kv_q4h_split(
     n_splits: usize,
 ) {
     let cube_dim = dev.profile.plane_dim.max(32);
+    if head_dim == 128 && cube_dim == 32 && n_heads.is_multiple_of(n_kv_heads) {
+        let gqa = n_heads / n_kv_heads;
+        let gqa_grp = if gqa.is_multiple_of(4) {
+            4usize
+        } else if gqa.is_multiple_of(2) {
+            2usize
+        } else {
+            1usize
+        };
+        unsafe {
+            flash_attention_kv_q4h_split_hd128_gqa_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(batch as u32, (n_heads / gqa_grp) as u32, n_splits as u32),
+                CubeDim::new_1d(cube_dim),
+                q_rot.as_arg(),
+                block_table.as_arg(),
+                k_cache.as_arg(),
+                v_cache.as_arg(),
+                q_rot.as_arg(),
+                partial_out.as_arg(),
+                partial_ml.as_arg(),
+                pos_start as u32,
+                n_heads as u32,
+                n_kv_heads as u32,
+                block_size as u32,
+                row_stride_u32 as u32,
+                0u32,
+                scale,
+                n_splits as u32,
+                gqa_grp,
+                false,
+            );
+            flash_attention_kv_q4h_reduce_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(batch as u32, n_heads as u32, 1),
+                CubeDim::new_1d(cube_dim),
+                partial_out.as_arg(),
+                partial_ml.as_arg(),
+                out_rot.as_arg(),
+                n_heads as u32,
+                head_dim as u32,
+                n_splits as u32,
+            );
+        }
+        dev.record_launch();
+        dev.record_launch();
+        return;
+    }
     unsafe {
         flash_attention_kv_q4h_split_kernel::launch_unchecked(
             &dev.client,
@@ -2458,6 +2870,7 @@ pub fn flash_attention_kv_q4h_split(
             block_table.as_arg(),
             k_cache.as_arg(),
             v_cache.as_arg(),
+            q_rot.as_arg(),
             partial_out.as_arg(),
             partial_ml.as_arg(),
             pos_start as u32,
@@ -2466,8 +2879,10 @@ pub fn flash_attention_kv_q4h_split(
             head_dim as u32,
             block_size as u32,
             row_stride_u32 as u32,
+            0u32,
             scale,
             n_splits as u32,
+            false,
         );
         flash_attention_kv_q4h_reduce_kernel::launch_unchecked(
             &dev.client,
@@ -2831,7 +3246,59 @@ pub fn flash_attention_kv_q4h(
     row_stride_u32: usize,
     scale: f32,
 ) {
-    if batch >= 16 && head_dim == 128 && dev.supports_cmma_f16_f32 && dev.profile.plane_dim == 32 {
+    flash_attention_kv_q4h_ex(
+        dev,
+        q_rot,
+        block_table,
+        k_cache,
+        v_cache,
+        out_rot,
+        None,
+        None,
+        batch,
+        pos_start,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        scale,
+        0,
+        None,
+    );
+}
+
+/// Extended `KV_Q4_H` FlashAttention dispatch supporting sliding window (`window_size`),
+/// attention `sinks`, all `head_dim` multiples of 32 up to 512, WMMA prefill (`head_dim == 128`),
+/// and zero-allocation Split-K Flash-Decoding when `partial_out` + `partial_ml` scratch buffers are supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_kv_q4h_ex(
+    dev: &UmaDevice,
+    q_rot: &GpuBuffer,
+    block_table: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    out_rot: &GpuBuffer,
+    partial_out: Option<&GpuBuffer>,
+    partial_ml: Option<&GpuBuffer>,
+    batch: usize,
+    pos_start: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    scale: f32,
+    window_size: usize,
+    sinks: Option<&GpuBuffer>,
+) {
+    if batch >= 16
+        && head_dim == 128
+        && window_size == 0
+        && sinks.is_none()
+        && dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+    {
         unsafe {
             flash_attention_kv_q4h_prefill_wmma_kernel::launch_unchecked(
                 &dev.client,
@@ -2854,7 +3321,125 @@ pub fn flash_attention_kv_q4h(
         dev.record_launch();
         return;
     }
+
     let cube_dim = dev.profile.plane_dim.max(32);
+    let win_len = if window_size > 0 {
+        (pos_start + 1).min(window_size)
+    } else {
+        pos_start + 1
+    };
+    if batch == 1
+        && win_len >= 128
+        && let (Some(p_out), Some(p_ml)) = (partial_out, partial_ml)
+    {
+        let out_per_split = n_heads * head_dim;
+        let ml_per_split = n_heads * 2;
+        if out_per_split > 0 && ml_per_split > 0 {
+            let max_out_splits = p_out.len / out_per_split;
+            let max_ml_splits = p_ml.len / ml_per_split;
+            let n_splits = (win_len / 64)
+                .min(16)
+                .min(max_out_splits)
+                .min(max_ml_splits);
+            if n_splits >= 2 {
+                let sink_buf = sinks.unwrap_or(q_rot);
+                let has_sinks = sinks.is_some();
+                if head_dim == 128 && cube_dim == 32 && n_heads.is_multiple_of(n_kv_heads) {
+                    let gqa = n_heads / n_kv_heads;
+                    let gqa_grp = if gqa.is_multiple_of(4) {
+                        4usize
+                    } else if gqa.is_multiple_of(2) {
+                        2usize
+                    } else {
+                        1usize
+                    };
+                    unsafe {
+                        flash_attention_kv_q4h_split_hd128_gqa_kernel::launch_unchecked(
+                            &dev.client,
+                            CubeCount::Static(
+                                batch as u32,
+                                (n_heads / gqa_grp) as u32,
+                                n_splits as u32,
+                            ),
+                            CubeDim::new_1d(cube_dim),
+                            q_rot.as_arg(),
+                            block_table.as_arg(),
+                            k_cache.as_arg(),
+                            v_cache.as_arg(),
+                            sink_buf.as_arg(),
+                            p_out.as_arg(),
+                            p_ml.as_arg(),
+                            pos_start as u32,
+                            n_heads as u32,
+                            n_kv_heads as u32,
+                            block_size as u32,
+                            row_stride_u32 as u32,
+                            window_size as u32,
+                            scale,
+                            n_splits as u32,
+                            gqa_grp,
+                            has_sinks,
+                        );
+                        flash_attention_kv_q4h_reduce_kernel::launch_unchecked(
+                            &dev.client,
+                            CubeCount::Static(batch as u32, n_heads as u32, 1),
+                            CubeDim::new_1d(cube_dim),
+                            p_out.as_arg(),
+                            p_ml.as_arg(),
+                            out_rot.as_arg(),
+                            n_heads as u32,
+                            head_dim as u32,
+                            n_splits as u32,
+                        );
+                    }
+                    dev.record_launch();
+                    dev.record_launch();
+                    return;
+                }
+                unsafe {
+                    flash_attention_kv_q4h_split_kernel::launch_unchecked(
+                        &dev.client,
+                        CubeCount::Static(batch as u32, n_heads as u32, n_splits as u32),
+                        CubeDim::new_1d(cube_dim),
+                        q_rot.as_arg(),
+                        block_table.as_arg(),
+                        k_cache.as_arg(),
+                        v_cache.as_arg(),
+                        sink_buf.as_arg(),
+                        p_out.as_arg(),
+                        p_ml.as_arg(),
+                        pos_start as u32,
+                        n_heads as u32,
+                        n_kv_heads as u32,
+                        head_dim as u32,
+                        block_size as u32,
+                        row_stride_u32 as u32,
+                        window_size as u32,
+                        scale,
+                        n_splits as u32,
+                        has_sinks,
+                    );
+                    flash_attention_kv_q4h_reduce_kernel::launch_unchecked(
+                        &dev.client,
+                        CubeCount::Static(batch as u32, n_heads as u32, 1),
+                        CubeDim::new_1d(cube_dim),
+                        p_out.as_arg(),
+                        p_ml.as_arg(),
+                        out_rot.as_arg(),
+                        n_heads as u32,
+                        head_dim as u32,
+                        n_splits as u32,
+                    );
+                }
+                dev.record_launch();
+                dev.record_launch();
+                return;
+            }
+        }
+    }
+
+    let sink_buf = sinks.unwrap_or(q_rot);
+    let has_sinks = sinks.is_some();
     unsafe {
         flash_attention_kv_q4h_kernel::launch_unchecked(
             &dev.client,
@@ -2864,6 +3449,7 @@ pub fn flash_attention_kv_q4h(
             block_table.as_arg(),
             k_cache.as_arg(),
             v_cache.as_arg(),
+            sink_buf.as_arg(),
             out_rot.as_arg(),
             pos_start as u32,
             n_heads as u32,
@@ -2871,7 +3457,9 @@ pub fn flash_attention_kv_q4h(
             head_dim as u32,
             block_size as u32,
             row_stride_u32 as u32,
+            window_size as u32,
             scale,
+            has_sinks,
         );
     }
     dev.record_launch();
@@ -6051,6 +6639,167 @@ fn gemm_uq4_bf_tile4_kernel(
     }
 }
 
+/// Wave32 `64x128x32` WMMA **UQ4_BF (4.50 bpw)** GEMM (`f16 -> f32` tensor cores).
+/// Each 64-element block yields two `BK = 32` steps: low nibbles (`k = 0..32`) then high nibbles (`k = 32..64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_uq4_bf_wmma_64x128_w32_kernel(
+    qs: &[u32],
+    scales_mins: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 128usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let blocks_per_row = cols_u / 64usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(5120usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(2048usize);
+
+    let wm = p / 4usize;
+    let wn = p % 4usize;
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let w_u32 = tid % 8usize;
+    let w_r0 = tid / 8usize;
+    for b_idx in 0..blocks_per_row {
+        #[unroll]
+        for sub in 0..2usize {
+            let k_blk = b_idx * 2usize + sub;
+            crate::gemm::wmma_64x128_load_x_bk32(
+                x, &mut sh_x, tid, k_blk, b_base, batch_u, vec4_cols,
+            );
+            let use_hi = sub == 1usize;
+            #[unroll]
+            for pass in 0..4usize {
+                let lr = pass * 32usize + w_r0;
+                let gr = r_base + lr;
+                let sm = if gr < rows_u {
+                    scales_mins[gr * blocks_per_row + b_idx]
+                } else {
+                    0u32
+                };
+                let sc = unpack_bf16_lo(sm);
+                let mn = unpack_bf16_hi(sm);
+                let qw = if gr < rows_u {
+                    qs[(gr * blocks_per_row + b_idx) * 8usize + w_u32]
+                } else {
+                    0u32
+                };
+                let sh_row = lr * 40usize + w_u32 * 4usize;
+                #[unroll]
+                for byte_i in 0..4usize {
+                    let b = (qw >> ((byte_i * 8usize) as u32)) & 0xFFu32;
+                    let nib = select(use_hi, b >> 4u32, b & 0x0Fu32);
+                    sh_w[sh_row + byte_i] = f16::cast_from(sc * u4_to_f32_magic(nib) - mn);
+                }
+            }
+            sync_cube();
+            crate::gemm::wmma_64x128_step_w32(&sh_x, &sh_w, &c00, &c01, &c10, &c11, wm, wn);
+            sync_cube();
+        }
+    }
+
+    let b_warp = b_base + wm * 32usize;
+    let r_warp = r_base + wn * 32usize;
+    crate::gemm::store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c00,
+        p,
+        lane,
+        b_warp,
+        r_warp,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    crate::gemm::store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c01,
+        p,
+        lane,
+        b_warp,
+        r_warp + 16usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    crate::gemm::store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c10,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    crate::gemm::store_wmma_tile_f32(
+        &mut sh_out,
+        out,
+        &c11,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp + 16usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uq4_bf(
     dev: &UmaDevice,
@@ -6067,6 +6816,30 @@ pub fn gemm_uq4_bf(
     }
     if batch == 1 {
         gemv_uq4_bf_rowquad(dev, qs, scales_mins, x, out, rows, cols);
+        return;
+    }
+    if dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && batch >= 16
+        && cols.is_multiple_of(64)
+        && x.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_uq4_bf_wmma_64x128_w32_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                qs.as_arg(),
+                scales_mins.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
         return;
     }
     let row_quads = rows.div_ceil(4);
