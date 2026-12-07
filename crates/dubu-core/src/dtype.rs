@@ -39,6 +39,8 @@ pub enum DType {
     U3_TMAC = 14,
     U3_TMAC_64 = 15,
     U2_TMAC = 16,
+    Q5_0 = 17,
+    Q5_1 = 18,
 }
 
 impl DType {
@@ -47,6 +49,8 @@ impl DType {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0
+            | Self::Q5_0
+            | Self::Q5_1
             | Self::Q8_0
             | Self::MXFP4
             | Self::U_PROG24
@@ -64,6 +68,8 @@ impl DType {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
             Self::Q4_0 => 18,       // 2B f16 scale + 16B nibbles
+            Self::Q5_0 => 22,       // 2B f16 scale + 4B qh + 16B nibbles
+            Self::Q5_1 => 24,       // 2B f16 scale + 2B f16 min + 4B qh + 16B nibbles
             Self::Q8_0 => 34,       // 2B f16 scale + 32B i8
             Self::Q3_K => 110,      // 32B hmask + 64B qs + 12B scales + 2B f16 d
             Self::Q4_K => 144,      // 2B d + 2B dmin + 12B scales + 128B qs
@@ -115,6 +121,8 @@ impl DType {
             Self::F16 | Self::BF16 => cols * 2,
             // Q4_0 SoA: 16B qs + 2B scale (padded to 4B pairs across row)
             Self::Q4_0 => n_blocks * 16 + n_blocks.div_ceil(2) * 4,
+            Self::Q5_0 => n_blocks * 22,
+            Self::Q5_1 => n_blocks * 24,
             // Q8_0 SoA: 32B qs + 2B scale (padded to 4B pairs across row)
             Self::Q8_0 => n_blocks * 32 + n_blocks.div_ceil(2) * 4,
             Self::Q3_K => n_blocks * 110,
@@ -143,6 +151,8 @@ impl DType {
             Self::F16 => "f16",
             Self::BF16 => "bf16",
             Self::Q4_0 => "q4_0",
+            Self::Q5_0 => "q5_0",
+            Self::Q5_1 => "q5_1",
             Self::Q8_0 => "q8_0",
             Self::Q3_K => "q3_k",
             Self::Q4_K => "q4_k",
@@ -178,6 +188,8 @@ impl DType {
             14 => Ok(Self::U3_TMAC),
             15 => Ok(Self::U3_TMAC_64),
             16 => Ok(Self::U2_TMAC),
+            17 => Ok(Self::Q5_0),
+            18 => Ok(Self::Q5_1),
             other => Err(CoreError::UnsupportedDType(format!("dtype id {other}"))),
         }
     }

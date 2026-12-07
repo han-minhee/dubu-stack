@@ -11,6 +11,25 @@ pub struct BlockQ4_0 {
     pub qs: [u8; 16],
 }
 
+/// GGML `Q5_0` block (32 elements, 22 bytes).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BlockQ5_0 {
+    pub d: u16,
+    pub qh: [u8; 4],
+    pub qs: [u8; 16],
+}
+
+/// GGML `Q5_1` block (32 elements, 24 bytes).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BlockQ5_1 {
+    pub d: u16,
+    pub m: u16,
+    pub qh: [u8; 4],
+    pub qs: [u8; 16],
+}
+
 /// GGML `Q8_0` block (32 elements, 34 bytes).
 #[repr(C, packed)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -77,6 +96,8 @@ pub struct BlockMxfp4 {
 }
 
 const _: () = assert!(size_of::<BlockQ4_0>() == 18);
+const _: () = assert!(size_of::<BlockQ5_0>() == 22);
+const _: () = assert!(size_of::<BlockQ5_1>() == 24);
 const _: () = assert!(size_of::<BlockQ8_0>() == 34);
 const _: () = assert!(size_of::<BlockQ3K>() == 110);
 const _: () = assert!(size_of::<BlockQ4K>() == 144);
@@ -158,6 +179,63 @@ pub fn dequantize_q4_0_row(src: &[u8], dst: &mut [f32]) -> Result<()> {
             let hi = (byte >> 4) as i32 - 8;
             out[i] = lo as f32 * d;
             out[i + 16] = hi as f32 * d;
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_q5_0_row(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let cols = dst.len();
+    let expected = DType::Q5_0.row_bytes(cols)?;
+    if src.len() < expected {
+        return Err(CoreError::ShapeMismatch(format!(
+            "q5_0 row needs {expected} bytes, got {}",
+            src.len()
+        )));
+    }
+    let blocks = cols / 32;
+    for b in 0..blocks {
+        let off = b * 22;
+        let d = f16_bits_to_f32(u16::from_le_bytes([src[off], src[off + 1]]));
+        let qh = u32::from_le_bytes([src[off + 2], src[off + 3], src[off + 4], src[off + 5]]);
+        let qs = &src[off + 6..off + 22];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for (j, &byte) in qs.iter().enumerate() {
+            let xh_0 = ((qh >> j) & 1) << 4;
+            let xh_1 = ((qh >> (j + 16)) & 1) << 4;
+            let x0 = (((byte & 0x0F) as u32) | xh_0) as i32 - 16;
+            let x1 = (((byte >> 4) as u32) | xh_1) as i32 - 16;
+            out[j] = x0 as f32 * d;
+            out[j + 16] = x1 as f32 * d;
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_q5_1_row(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let cols = dst.len();
+    let expected = DType::Q5_1.row_bytes(cols)?;
+    if src.len() < expected {
+        return Err(CoreError::ShapeMismatch(format!(
+            "q5_1 row needs {expected} bytes, got {}",
+            src.len()
+        )));
+    }
+    let blocks = cols / 32;
+    for b in 0..blocks {
+        let off = b * 24;
+        let d = f16_bits_to_f32(u16::from_le_bytes([src[off], src[off + 1]]));
+        let m = f16_bits_to_f32(u16::from_le_bytes([src[off + 2], src[off + 3]]));
+        let qh = u32::from_le_bytes([src[off + 4], src[off + 5], src[off + 6], src[off + 7]]);
+        let qs = &src[off + 8..off + 24];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for (j, &byte) in qs.iter().enumerate() {
+            let xh_0 = ((qh >> j) & 1) << 4;
+            let xh_1 = ((qh >> (j + 16)) & 1) << 4;
+            let x0 = ((byte & 0x0F) as u32) | xh_0;
+            let x1 = ((byte >> 4) as u32) | xh_1;
+            out[j] = (x0 as f32) * d + m;
+            out[j + 16] = (x1 as f32) * d + m;
         }
     }
     Ok(())
@@ -464,6 +542,8 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             Ok(())
         }
         DType::Q4_0 => dequantize_q4_0_row(src, dst),
+        DType::Q5_0 => dequantize_q5_0_row(src, dst),
+        DType::Q5_1 => dequantize_q5_1_row(src, dst),
         DType::Q8_0 => dequantize_q8_0_row(src, dst),
         DType::Q3_K => dequantize_q3_k_row(src, dst),
         DType::Q4_K => dequantize_q4_k_row(src, dst),

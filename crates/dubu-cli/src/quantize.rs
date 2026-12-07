@@ -26,6 +26,8 @@ pub enum QuantRecipe {
     Qwen4Q8,
     Qwen4UProg24Hq,
     Qwen4UProg24,
+    Qwen4_24Gb,
+    Qwen4_32Gb,
 }
 
 impl QuantRecipe {
@@ -38,9 +40,11 @@ impl QuantRecipe {
             "qwen4-q8" => Ok(Self::Qwen4Q8),
             "qwen4-uprog24-hq" => Ok(Self::Qwen4UProg24Hq),
             "qwen4-uprog24" => Ok(Self::Qwen4UProg24),
+            "qwen4-24gb" => Ok(Self::Qwen4_24Gb),
+            "qwen4-32gb" => Ok(Self::Qwen4_32Gb),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected auto, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24)"
+                    "unknown recipe '{other}' (expected auto, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-24gb, qwen4-32gb)"
                 )
             }
         }
@@ -55,6 +59,8 @@ impl QuantRecipe {
             Self::Qwen4Q8 => "qwen4-q8",
             Self::Qwen4UProg24Hq => "qwen4-uprog24-hq",
             Self::Qwen4UProg24 => "qwen4-uprog24",
+            Self::Qwen4_24Gb => "qwen4-24gb",
+            Self::Qwen4_32Gb => "qwen4-32gb",
         }
     }
 
@@ -81,7 +87,9 @@ impl QuantRecipe {
             || name.contains(".index_k_proj")
         {
             return match self {
-                Self::Qwen4Q8 | Self::Qwen4UProg24Hq => DType::Q8_0,
+                Self::Qwen4Q8 | Self::Qwen4UProg24Hq | Self::Qwen4_24Gb | Self::Qwen4_32Gb => {
+                    DType::Q8_0
+                }
                 _ => DType::BF16,
             };
         }
@@ -92,7 +100,9 @@ impl QuantRecipe {
                 | Self::M31U2
                 | Self::Qwen4Q8
                 | Self::Qwen4UProg24Hq
-                | Self::Qwen4UProg24 => DType::BF16,
+                | Self::Qwen4UProg24
+                | Self::Qwen4_32Gb => DType::BF16,
+                Self::Qwen4_24Gb => DType::Q8_0,
                 Self::M31U364 => DType::UQ4_BF,
             };
         }
@@ -102,7 +112,9 @@ impl QuantRecipe {
                     DType::UQ4_BF
                 }
                 Self::M31U364 => DType::U_PROG24,
-                Self::Qwen4Q8 | Self::Qwen4UProg24Hq => DType::Q8_0,
+                Self::Qwen4Q8 | Self::Qwen4UProg24Hq | Self::Qwen4_24Gb | Self::Qwen4_32Gb => {
+                    DType::Q8_0
+                }
             };
         }
         if name.contains(".ffn_") && name.contains("_exps.weight") {
@@ -130,6 +142,26 @@ impl QuantRecipe {
                 Self::M31MaxCtx | Self::M31U364 => DType::U3_TMAC_64,
                 Self::Qwen4Q8 => DType::Q8_0,
                 Self::Qwen4UProg24Hq | Self::Qwen4UProg24 => DType::U_PROG24,
+                Self::Qwen4_24Gb => {
+                    if layer_idx.is_some_and(|l| !(2..38).contains(&l))
+                        || (name.contains("ffn_down_exps")
+                            && layer_idx
+                                .is_some_and(|l| (2..4).contains(&l) || (36..38).contains(&l)))
+                    {
+                        DType::Q8_0
+                    } else {
+                        DType::U_PROG24
+                    }
+                }
+                Self::Qwen4_32Gb => {
+                    if name.contains("ffn_down_exps")
+                        || layer_idx.is_some_and(|l| !(4..36).contains(&l))
+                    {
+                        DType::Q8_0
+                    } else {
+                        DType::U_PROG24
+                    }
+                }
             };
         }
         if name.contains(".attn_")
@@ -143,7 +175,9 @@ impl QuantRecipe {
             || name.contains(".nextn.eh_proj")
         {
             return match self {
-                Self::Qwen4Q8 | Self::Qwen4UProg24Hq => DType::Q8_0,
+                Self::Qwen4Q8 | Self::Qwen4UProg24Hq | Self::Qwen4_24Gb | Self::Qwen4_32Gb => {
+                    DType::Q8_0
+                }
                 _ => DType::U_PROG24,
             };
         }
@@ -326,11 +360,14 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
                     + est_matrix_bytes(kv_dim / tp, h, attn_dt) * 2
                     + est_matrix_bytes(h, q_dim / tp, attn_dt);
             }
-            let moe_dt = recipe.tensor_dtype("blk.x.ffn_gate_exps.weight", Some(l));
+            let gate_dt = recipe.tensor_dtype(&format!("blk.{l}.ffn_gate_exps.weight"), Some(l));
+            let up_dt = recipe.tensor_dtype(&format!("blk.{l}.ffn_up_exps.weight"), Some(l));
+            let down_dt = recipe.tensor_dtype(&format!("blk.{l}.ffn_down_exps.weight"), Some(l));
             let ex_inter = config.expert_intermediate_size / tp;
             q4_moe += config.n_experts
-                * (est_matrix_bytes(ex_inter, h, moe_dt) * 2
-                    + est_matrix_bytes(h, ex_inter, moe_dt));
+                * (est_matrix_bytes(ex_inter, h, gate_dt)
+                    + est_matrix_bytes(ex_inter, h, up_dt)
+                    + est_matrix_bytes(h, ex_inter, down_dt));
             let sh = config.frontier.shared_intermediate_size / tp;
             q4_shared += est_matrix_bytes(sh, h, dense_dt) * 2 + est_matrix_bytes(h, sh, dense_dt);
         }
@@ -347,7 +384,7 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
             q4_moe as f64 / gib
         );
         println!(
-            "  Host PLE mmap ({:<6}) : ~{:.2} GiB (host RAM)",
+            "  Host/SSD PLE ({:<6})  : ~{:.2} GiB (SSD-offloaded via HostEmbeddingTable)",
             ple_dt.name(),
             host_ple_bytes as f64 / gib
         );

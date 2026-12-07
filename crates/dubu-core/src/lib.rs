@@ -13,10 +13,11 @@ pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::UmaMemoryBudget;
 pub use profile::{DeviceProfile, TargetFamily};
 pub use quant::{
-    BlockQ4_0, BlockQ4K, BlockQ6K, BlockQ8_0, KVALUES_FP4, dequantize_q4_0_row,
-    dequantize_q4_k_row, dequantize_q6_k_row, dequantize_q8_0_row, dequantize_row,
-    e8m0_to_f32_half, f16_bits_to_f32, f32_to_f16_bits, get_scale_min_k4, quantize_q4_0_row,
-    quantize_q4_k_row, quantize_q8_0_row, ue4m3_to_f32,
+    BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8_0, KVALUES_FP4,
+    dequantize_q4_0_row, dequantize_q4_k_row, dequantize_q5_0_row, dequantize_q5_1_row,
+    dequantize_q6_k_row, dequantize_q8_0_row, dequantize_row, e8m0_to_f32_half, f16_bits_to_f32,
+    f32_to_f16_bits, get_scale_min_k4, quantize_q4_0_row, quantize_q4_k_row, quantize_q8_0_row,
+    ue4m3_to_f32,
 };
 pub use repack::{
     DubuCacheFile, DubuCacheHeader, DubuCacheStreamWriter, DubuCacheTensorData,
@@ -207,6 +208,35 @@ mod tests {
         for &v in &out_q5 {
             assert!((v - 18.0).abs() < 1e-5, "q5_k expected 18.0, got {v}");
         }
+
+        // Q5_0: 1 block with d=1.0, qh=0x0001_0001 (elems 0 and 16 high bit set), qs[0]=0x23 (lo=3, hi=2)
+        // elem 0 => (3 | 16) - 16 = 3.0; elem 1 => 0 - 16 = -16.0; elem 16 => (2 | 16) - 16 = 2.0
+        assert_eq!(DType::Q5_0.block_size(), 32);
+        assert_eq!(DType::Q5_0.block_bytes(), 22);
+        let mut q5_0 = [0u8; 22];
+        q5_0[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        q5_0[2..6].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+        q5_0[6] = 0x23;
+        let mut out_q5_0 = [0.0f32; 32];
+        dequantize_row(DType::Q5_0, &q5_0, &mut out_q5_0).unwrap();
+        assert!((out_q5_0[0] - 3.0).abs() < 1e-5);
+        assert!((out_q5_0[1] - (-16.0)).abs() < 1e-5);
+        assert!((out_q5_0[16] - 2.0).abs() < 1e-5);
+
+        // Q5_1: 1 block with d=2.0, m=-1.5, qh=0x0001_0001, qs[0]=0x23 (lo=3, hi=2)
+        // elem 0 => (3 | 16)*2 - 1.5 = 36.5; elem 1 => 0*2 - 1.5 = -1.5; elem 16 => (2 | 16)*2 - 1.5 = 34.5
+        assert_eq!(DType::Q5_1.block_size(), 32);
+        assert_eq!(DType::Q5_1.block_bytes(), 24);
+        let mut q5_1 = [0u8; 24];
+        q5_1[0..2].copy_from_slice(&half::f16::from_f32(2.0).to_le_bytes());
+        q5_1[2..4].copy_from_slice(&half::f16::from_f32(-1.5).to_le_bytes());
+        q5_1[4..8].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+        q5_1[8] = 0x23;
+        let mut out_q5_1 = [0.0f32; 32];
+        dequantize_row(DType::Q5_1, &q5_1, &mut out_q5_1).unwrap();
+        assert!((out_q5_1[0] - 36.5).abs() < 1e-5);
+        assert!((out_q5_1[1] - (-1.5)).abs() < 1e-5);
+        assert!((out_q5_1[16] - 34.5).abs() < 1e-5);
     }
 
     #[test]
