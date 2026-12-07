@@ -106,7 +106,7 @@ fn load_w_tile_vec4_f32(
     let gm2 = gm0 + 2usize;
     let gm3 = gm0 + 3usize;
 
-    if weight_kind == 0u32 {
+    if weight_kind == 0u32 || weight_kind == 3u32 {
         let k_base = kc * 8usize;
         #[unroll]
         for j in 0..4usize {
@@ -132,50 +132,97 @@ fn load_w_tile_vec4_f32(
                 0u32
             };
             let kk = k_base + j * 2usize;
-            buf_w[kk * stride_mg + mg] = pack_f32_vec4(
-                if gm0 < rows_u {
-                    unpack_f16_lo(w0)
-                } else {
-                    0.0f32
-                },
-                if gm1 < rows_u {
-                    unpack_f16_lo(w1)
-                } else {
-                    0.0f32
-                },
-                if gm2 < rows_u {
-                    unpack_f16_lo(w2)
-                } else {
-                    0.0f32
-                },
-                if gm3 < rows_u {
-                    unpack_f16_lo(w3)
-                } else {
-                    0.0f32
-                },
-            );
-            buf_w[(kk + 1usize) * stride_mg + mg] = pack_f32_vec4(
-                if gm0 < rows_u {
-                    unpack_f16_hi(w0)
-                } else {
-                    0.0f32
-                },
-                if gm1 < rows_u {
-                    unpack_f16_hi(w1)
-                } else {
-                    0.0f32
-                },
-                if gm2 < rows_u {
-                    unpack_f16_hi(w2)
-                } else {
-                    0.0f32
-                },
-                if gm3 < rows_u {
-                    unpack_f16_hi(w3)
-                } else {
-                    0.0f32
-                },
-            );
+            if weight_kind == 0u32 {
+                buf_w[kk * stride_mg + mg] = pack_f32_vec4(
+                    if gm0 < rows_u {
+                        unpack_f16_lo(w0)
+                    } else {
+                        0.0f32
+                    },
+                    if gm1 < rows_u {
+                        unpack_f16_lo(w1)
+                    } else {
+                        0.0f32
+                    },
+                    if gm2 < rows_u {
+                        unpack_f16_lo(w2)
+                    } else {
+                        0.0f32
+                    },
+                    if gm3 < rows_u {
+                        unpack_f16_lo(w3)
+                    } else {
+                        0.0f32
+                    },
+                );
+                buf_w[(kk + 1usize) * stride_mg + mg] = pack_f32_vec4(
+                    if gm0 < rows_u {
+                        unpack_f16_hi(w0)
+                    } else {
+                        0.0f32
+                    },
+                    if gm1 < rows_u {
+                        unpack_f16_hi(w1)
+                    } else {
+                        0.0f32
+                    },
+                    if gm2 < rows_u {
+                        unpack_f16_hi(w2)
+                    } else {
+                        0.0f32
+                    },
+                    if gm3 < rows_u {
+                        unpack_f16_hi(w3)
+                    } else {
+                        0.0f32
+                    },
+                );
+            } else {
+                buf_w[kk * stride_mg + mg] = pack_f32_vec4(
+                    if gm0 < rows_u {
+                        crate::fp16_util::unpack_bf16_lo(w0)
+                    } else {
+                        0.0f32
+                    },
+                    if gm1 < rows_u {
+                        crate::fp16_util::unpack_bf16_lo(w1)
+                    } else {
+                        0.0f32
+                    },
+                    if gm2 < rows_u {
+                        crate::fp16_util::unpack_bf16_lo(w2)
+                    } else {
+                        0.0f32
+                    },
+                    if gm3 < rows_u {
+                        crate::fp16_util::unpack_bf16_lo(w3)
+                    } else {
+                        0.0f32
+                    },
+                );
+                buf_w[(kk + 1usize) * stride_mg + mg] = pack_f32_vec4(
+                    if gm0 < rows_u {
+                        crate::fp16_util::unpack_bf16_hi(w0)
+                    } else {
+                        0.0f32
+                    },
+                    if gm1 < rows_u {
+                        crate::fp16_util::unpack_bf16_hi(w1)
+                    } else {
+                        0.0f32
+                    },
+                    if gm2 < rows_u {
+                        crate::fp16_util::unpack_bf16_hi(w2)
+                    } else {
+                        0.0f32
+                    },
+                    if gm3 < rows_u {
+                        crate::fp16_util::unpack_bf16_hi(w3)
+                    } else {
+                        0.0f32
+                    },
+                );
+            }
         }
     } else {
         let s_col = blk / 2usize;
@@ -1483,6 +1530,62 @@ fn gemm_f16_packed_kernel(
     }
 }
 
+/// Shared-memory tiled BF16 prefill GEMM fallback when `cols` is not a multiple of 32.
+#[cube(launch_unchecked)]
+fn gemm_bf16_packed_kernel(
+    w_packed: &[u32],
+    x: &[f32],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let lx = UNIT_POS_X as usize;
+    let ly = UNIT_POS_Y as usize;
+    let b = (CUBE_POS_Y as usize) * TILE_M + ly;
+    let m = (CUBE_POS_X as usize) * TILE_N + lx;
+    let cols_u = cols as usize;
+    let words_per_row = cols_u / 2usize;
+    let rows_u = rows as usize;
+    let batch_u = batch as usize;
+
+    let mut tile_x = Shared::<[f32]>::new_slice(TILE_M * TILE_K);
+    let mut tile_w = Shared::<[f32]>::new_slice(TILE_N * TILE_K);
+
+    let mut acc = 0.0f32;
+    let n_tiles = cols_u.div_ceil(TILE_K);
+    for t in 0..n_tiles {
+        let k_x = t * TILE_K + lx;
+        let k_w = t * TILE_K + ly;
+        tile_x[ly * TILE_K + lx] = if b < batch_u && k_x < cols_u {
+            x[b * cols_u + k_x]
+        } else {
+            0.0f32
+        };
+        tile_w[lx * TILE_K + ly] = if m < rows_u && k_w < cols_u {
+            let word = w_packed[m * words_per_row + k_w / 2usize];
+            select(
+                (k_w % 2usize) == 0usize,
+                crate::fp16_util::unpack_bf16_lo(word),
+                crate::fp16_util::unpack_bf16_hi(word),
+            )
+        } else {
+            0.0f32
+        };
+        sync_cube();
+
+        #[unroll]
+        for k in 0..TILE_K {
+            acc += tile_x[ly * TILE_K + k] * tile_w[lx * TILE_K + k];
+        }
+        sync_cube();
+    }
+
+    if b < batch_u && m < rows_u {
+        out[b * rows_u + m] = acc;
+    }
+}
+
 /// Block-coalesced 64x64x32 (`TM=4, TN=8`, vectorized `Shared<[Vector<f32, Const<4>>]>` LDS + explicit `fma()`)
 /// prefill GEMM compiled at comptime for `weight_kind`: `0 = F16Packed`, `1 = Q8_0 SoA`, `2 = Q4_0 SoA`.
 #[cube(launch_unchecked)]
@@ -2504,6 +2607,49 @@ pub fn gemm_f16_packed(
     let (count, dim) = gemm_grid(batch, rows);
     unsafe {
         gemm_f16_packed_kernel::launch_unchecked(
+            &dev.client,
+            count,
+            dim,
+            w_packed.as_arg(),
+            x.as_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Prefill GEMM for `Bf16Packed` weights (`2 bf16` weights packed per `u32`).
+pub fn gemm_bf16_packed(
+    dev: &UmaDevice,
+    w_packed: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) {
+    if cols.is_multiple_of(32) && x.len.is_multiple_of(4) {
+        launch_gemm_f32_tiled(
+            dev,
+            w_packed,
+            w_packed,
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+            cols / 2,
+            0,
+            3,
+        );
+        return;
+    }
+    let (count, dim) = gemm_grid(batch, rows);
+    unsafe {
+        gemm_bf16_packed_kernel::launch_unchecked(
             &dev.client,
             count,
             dim,
@@ -6727,6 +6873,258 @@ fn gemm_q8_0_soa_with_scratch_inner(
     dev.record_launch();
 }
 
+/// Wave32 FP16 WMMA fused HC Up-Collapse (`batch x hc_lr` Q8_1 -> `[hc, h, hc_lr]` Q8_0 -> sigmoid gate collapse -> `cur` F32 and/or Q8_1).
+/// Grid: `(h / 32, batch.div_ceil(16), 1)`, `CubeDim::new_1d(128)` (`4` Wave32 warps, one stream `s in 0..4` per warp).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q8_0_wmma_hc_up_collapse_w32_kernel(
+    up_qs: &[Vector<u32, Const<4>>],
+    up_scales: &[f16],
+    lo_q8_qs: &[Vector<u32, Const<4>>],
+    lo_q8_scales: &[f32],
+    xn: &[f32],
+    cur: &mut [f32],
+    out_q8_qs: &mut [u32],
+    out_q8_scales: &mut [f32],
+    batch: u32,
+    hc: u32,
+    h: u32,
+    cols: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+    #[comptime] write_f32: bool,
+    #[comptime] write_q8_1: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let d_base = (CUBE_POS_X as usize) * 32usize;
+    let b_base = (CUBE_POS_Y as usize) * 16usize;
+    let batch_u = batch as usize;
+    let hc_u = hc as usize;
+    let h_u = h as usize;
+    let cols_u = cols as usize;
+    let vec4_w_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
+    let blocks_k = cols_u / 32usize;
+    let out_blocks_h = h_u / 32usize;
+    let blk_d = d_base / 32usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(16usize * 40usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(128usize * 40usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(4usize * 256usize);
+    let mut sh_cur = Shared::<[f32]>::new_slice(16usize * 32usize);
+
+    let c0 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c1 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let mut a_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+
+    for bk in 0..blocks_k {
+        if tid < 32usize {
+            let xm = tid / 2usize;
+            let xkv = tid % 2usize;
+            let gm = b_base + xm;
+            let sh_off = xm * 40usize + xkv * 16usize;
+            if gm < batch_u {
+                let xd = lo_q8_scales[gm * blocks_k + bk];
+                let xq = lo_q8_qs[(gm * blocks_k + bk) * 2usize + xkv];
+                #[unroll]
+                for wi in 0..4usize {
+                    let qw = xq.extract(wi);
+                    #[unroll]
+                    for c in 0..4usize {
+                        let q_f = sign_extend_i8((qw >> ((c as u32) * 8u32)) & 0xFFu32);
+                        sh_x[sh_off + wi * 4usize + c] = f16::cast_from(q_f * xd);
+                    }
+                }
+            } else {
+                let z = f16::new(0.0f32);
+                #[unroll]
+                for c in 0..16usize {
+                    sh_x[sh_off + c] = z;
+                }
+            }
+        }
+
+        let r64 = tid / 2usize;
+        let wkv = tid % 2usize;
+        #[unroll]
+        for pass in 0..2usize {
+            let lr = pass * 64usize + r64;
+            let s_w = lr / 32usize;
+            let d_loc = lr % 32usize;
+            let gr = s_w * h_u + d_base + d_loc;
+            let wd = f32::cast_from(up_scales[gr * spr_f16 + bk]);
+            let wq = up_qs[gr * vec4_w_stride + bk * 2usize + wkv];
+            let sh_off = lr * 40usize + wkv * 16usize;
+            #[unroll]
+            for wi in 0..4usize {
+                let qw = wq.extract(wi);
+                #[unroll]
+                for c in 0..4usize {
+                    let q_f = sign_extend_i8((qw >> ((c as u32) * 8u32)) & 0xFFu32);
+                    sh_w[sh_off + wi * 4usize + c] = f16::cast_from(q_f * wd);
+                }
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for k_sub in 0..2usize {
+            let k_off = k_sub * 16usize;
+            cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 40usize), 40u32);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice((p * 32usize) * 40usize + k_off, 128usize * 40usize),
+                40u32,
+            );
+            cmma::execute(&a_mat, &b_mat, &c0, &c0);
+            cmma::load(
+                &mut b_mat,
+                sh_w.slice(
+                    (p * 32usize + 16usize) * 40usize + k_off,
+                    128usize * 40usize,
+                ),
+                40u32,
+            );
+            cmma::execute(&a_mat, &b_mat, &c1, &c1);
+        }
+        sync_cube();
+    }
+
+    let inv_hc = 1.0f32 / f32::cast_from(hc_u);
+
+    cmma::store(
+        sh_out.slice_mut(p * 256usize, (p + 1usize) * 256usize),
+        &c0,
+        16u32,
+        MatrixLayout::RowMajor,
+    );
+    sync_cube();
+    #[unroll]
+    for e in 0..2usize {
+        let idx = tid + e * 128usize;
+        let t = idx / 16usize;
+        let d16 = idx % 16usize;
+        let gm = b_base + t;
+        if gm < batch_u {
+            let mut acc = 0.0f32;
+            #[unroll]
+            for s in 0..4usize {
+                let g_v = sh_out[s * 256usize + idx];
+                let sig = 1.0f32 / (1.0f32 + f32::exp(-g_v));
+                acc = fma(xn[(gm * hc_u + s) * h_u + d_base + d16], sig, acc);
+            }
+            sh_cur[t * 32usize + d16] = acc * inv_hc;
+        }
+    }
+    sync_cube();
+
+    cmma::store(
+        sh_out.slice_mut(p * 256usize, (p + 1usize) * 256usize),
+        &c1,
+        16u32,
+        MatrixLayout::RowMajor,
+    );
+    sync_cube();
+    #[unroll]
+    for e in 0..2usize {
+        let idx = tid + e * 128usize;
+        let t = idx / 16usize;
+        let d16 = idx % 16usize;
+        let gm = b_base + t;
+        if gm < batch_u {
+            let mut acc = 0.0f32;
+            #[unroll]
+            for s in 0..4usize {
+                let g_v = sh_out[s * 256usize + idx];
+                let sig = 1.0f32 / (1.0f32 + f32::exp(-g_v));
+                acc = fma(xn[(gm * hc_u + s) * h_u + d_base + 16usize + d16], sig, acc);
+            }
+            sh_cur[t * 32usize + 16usize + d16] = acc * inv_hc;
+        }
+    }
+    sync_cube();
+
+    if write_f32 {
+        #[unroll]
+        for e in 0..4usize {
+            let idx = tid + e * 128usize;
+            let t = idx / 32usize;
+            let d32 = idx % 32usize;
+            let gm = b_base + t;
+            if gm < batch_u {
+                cur[gm * h_u + d_base + d32] = sh_cur[idx];
+            }
+        }
+    }
+    if write_q8_1 {
+        let qm = tid / 8usize;
+        let ql = tid % 8usize;
+        let gm = b_base + qm;
+        if gm < batch_u {
+            let base4 = qm * 32usize + ql * 4usize;
+            let v0 = sh_cur[base4];
+            let v1 = sh_cur[base4 + 1usize];
+            let v2 = sh_cur[base4 + 2usize];
+            let v3 = sh_cur[base4 + 3usize];
+            let mut amax = f32::max(
+                f32::max(f32::abs(v0), f32::abs(v1)),
+                f32::max(f32::abs(v2), f32::abs(v3)),
+            );
+            amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+            amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+            amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+
+            let out_blk = gm * out_blocks_h + blk_d;
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            if ql == 0usize {
+                out_q8_scales[out_blk] = d;
+            }
+            let q0 = i32::cast_from(f32::clamp(f32::round(v0 * inv_d), -127.0f32, 127.0f32));
+            let q1 = i32::cast_from(f32::clamp(f32::round(v1 * inv_d), -127.0f32, 127.0f32));
+            let q2 = i32::cast_from(f32::clamp(f32::round(v2 * inv_d), -127.0f32, 127.0f32));
+            let q3 = i32::cast_from(f32::clamp(f32::round(v3 * inv_d), -127.0f32, 127.0f32));
+            let packed = (u32::reinterpret(q0) & 0xFFu32)
+                | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+                | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+                | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+            out_q8_qs[out_blk * 8usize + ql] = packed;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q8_0_q8_1_hc_up_collapse_q8_1(
     dev: &UmaDevice,
@@ -6745,15 +7143,48 @@ pub fn gemm_q8_0_q8_1_hc_up_collapse_q8_1(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) {
-    assert!(
-        h.is_multiple_of(128) && hc_lr.is_multiple_of(64),
-        "gemm_q8_0_q8_1_hc_up_collapse_q8_1 requires h%128==0 and hc_lr%64==0"
-    );
     let write_f32 = cur_opt.is_some();
     let write_q8_1 = out_q8_qs.is_some() && out_q8_scales.is_some();
     let cur = cur_opt.unwrap_or_else(|| out_q8_qs.expect("cur_opt or out_q8_qs required"));
     let qs_out = out_q8_qs.unwrap_or(cur);
     let sc_out = out_q8_scales.unwrap_or(cur);
+    if dev.profile.plane_dim == 32 && dev.supports_cmma_f16_f32 && hc == 4 {
+        assert!(
+            h.is_multiple_of(32) && hc_lr.is_multiple_of(32),
+            "gemm_q8_0_q8_1_hc_up_collapse_q8_1 Wave32 WMMA requires h%32==0 and hc_lr%32==0"
+        );
+        let n_tiles = (h / 32) as u32;
+        let m_tiles = batch.div_ceil(16) as u32;
+        unsafe {
+            gemm_q8_0_wmma_hc_up_collapse_w32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_tiles, m_tiles, 1),
+                CubeDim::new_1d(128),
+                up_qs.as_vec4_arg(),
+                up_scales.as_f16_arg(),
+                lo_q8_qs.as_vec4_arg(),
+                lo_q8_scales.as_arg(),
+                xn.as_arg(),
+                cur.as_arg(),
+                qs_out.as_arg(),
+                sc_out.as_arg(),
+                batch as u32,
+                hc as u32,
+                h as u32,
+                hc_lr as u32,
+                qs_row_stride_u32 as u32,
+                scales_per_row_u32 as u32,
+                write_f32,
+                write_q8_1,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    assert!(
+        h.is_multiple_of(128) && hc_lr.is_multiple_of(64),
+        "gemm_q8_0_q8_1_hc_up_collapse_q8_1 requires h%128==0 and hc_lr%64==0"
+    );
     let n_tiles = (h / 128) as u32;
     let m_tiles = batch.div_ceil(64) as u32;
     unsafe {

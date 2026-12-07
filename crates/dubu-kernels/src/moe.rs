@@ -8,6 +8,12 @@ use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use crate::gemv::q8_0_q8_1_vec4_dot_acc;
 use crate::uma_quant_kernels::unpack_ue5m3;
 
+fn use_wmma_grouped_moe() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("UMA_MOE_WMMA").ok().as_deref().map(str::trim) == Some("1"))
+}
+
 const MAX_EXPERTS_GPU: usize = 512;
 const MAX_TOPK_GPU: usize = 32;
 const MAX_PLANES: usize = 16;
@@ -19,18 +25,21 @@ fn moe_topk_softmax_kernel(
     logits: &[f32],
     top_idx: &mut [u32],
     top_w: &mut [f32],
+    shared_gate_out: &mut [f32],
     n_experts: u32,
+    logits_stride: u32,
     k_used: u32,
     weight_scale: f32,
     tail_skip_ratio: f32,
     #[comptime] renorm: bool,
+    #[comptime] write_shared_gate: bool,
 ) {
     let t = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
     let cdim = CUBE_DIM_X as usize;
     let n_exp = n_experts as usize;
     let k_u = k_used as usize;
-    let row_off = t * n_exp;
+    let row_off = t * (logits_stride as usize);
 
     let mut sh_probs = Shared::<[f32]>::new_slice(MAX_EXPERTS_GPU);
     let mut sh_red = Shared::<[f32]>::new_slice(MAX_PLANES);
@@ -150,6 +159,9 @@ fn moe_topk_softmax_kernel(
             top_idx[out_base + slot] = sh_pick_i[slot];
             top_w[out_base + slot] = sh_pick_w[slot] * scale;
         }
+        if write_shared_gate {
+            shared_gate_out[t] = logits[row_off + n_exp];
+        }
     }
 }
 
@@ -160,17 +172,20 @@ fn moe_topk_softmax_w32_kernel(
     logits: &[f32],
     top_idx: &mut [u32],
     top_w: &mut [f32],
+    shared_gate_out: &mut [f32],
     n_experts: u32,
+    logits_stride: u32,
     k_used: u32,
     weight_scale: f32,
     tail_skip_ratio: f32,
     #[comptime] renorm: bool,
+    #[comptime] write_shared_gate: bool,
 ) {
     let t = CUBE_POS_X as usize;
     let lane = UNIT_POS_PLANE as usize;
     let n_exp = n_experts as usize;
     let k_u = k_used as usize;
-    let row_off = t * n_exp;
+    let row_off = t * (logits_stride as usize);
 
     let i0 = lane;
     let i1 = lane + 32usize;
@@ -398,6 +413,9 @@ fn moe_topk_softmax_w32_kernel(
             top_idx[out_base + slot] = pick_i[slot];
             top_w[out_base + slot] = pick_w[slot] * scale;
         }
+        if write_shared_gate {
+            shared_gate_out[t] = logits[row_off + n_exp];
+        }
     }
 }
 
@@ -408,17 +426,20 @@ fn moe_topk_softmax_w64_kernel(
     logits: &[f32],
     top_idx: &mut [u32],
     top_w: &mut [f32],
+    shared_gate_out: &mut [f32],
     n_experts: u32,
+    logits_stride: u32,
     k_used: u32,
     weight_scale: f32,
     tail_skip_ratio: f32,
     #[comptime] renorm: bool,
+    #[comptime] write_shared_gate: bool,
 ) {
     let t = CUBE_POS_X as usize;
     let lane = UNIT_POS_PLANE as usize;
     let n_exp = n_experts as usize;
     let k_u = k_used as usize;
-    let row_off = t * n_exp;
+    let row_off = t * (logits_stride as usize);
 
     let i0 = lane;
     let i1 = lane + 64usize;
@@ -572,6 +593,9 @@ fn moe_topk_softmax_w64_kernel(
         for slot in 0..k_u {
             top_idx[out_base + slot] = pick_i[slot];
             top_w[out_base + slot] = pick_w[slot] * scale;
+        }
+        if write_shared_gate {
+            shared_gate_out[t] = logits[row_off + n_exp];
         }
     }
 }
@@ -1991,6 +2015,384 @@ fn moe_grouped_down_d512_w64_kernel(
     }
 }
 
+/// Wave32 FP16 WMMA (`16x16x16`) Grouped MoE Gate + Up + SwiGLU emitting quantized `Q8_1` activations.
+/// Grid: `(d_ff / 32, n_experts, 1)`, `CubeDim::new_1d(128)` (`4` Wave32 warps: 0..1=Gate, 2..3=Up).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_grouped_gate_up_swiglu_wmma_f16_w32_kernel(
+    gate_qs: &[Vector<u32, Const<4>>],
+    gate_scales: &[f16],
+    up_qs: &[Vector<u32, Const<4>>],
+    up_scales: &[f16],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    sorted_tok: &[u32],
+    expert_offsets: &[u32],
+    grouped_act_qs: &mut [u32],
+    grouped_act_scales: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+) {
+    let blk = CUBE_POS_X as usize;
+    let ex = CUBE_POS_Y as usize;
+    let start = expert_offsets[ex] as usize;
+    let end = expert_offsets[ex + 1usize] as usize;
+    if start >= end {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let d_ff_u = d_ff as usize;
+    let h_u = h as usize;
+    let blocks_h = h_u / 32usize;
+    let blocks_ff = d_ff_u / 32usize;
+    let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
+    let exp_row_base = ex * d_ff_u + blk * 32usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(16usize * 40usize);
+    let mut sh_g = Shared::<[f16]>::new_slice(32usize * 40usize);
+    let mut sh_u = Shared::<[f16]>::new_slice(32usize * 40usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(4usize * 256usize);
+    let mut sh_act = Shared::<[f32]>::new_slice(16usize * 32usize);
+    let mut sh_tok = Shared::<[u32]>::new_slice(16usize);
+
+    let mut a_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+
+    let mut m_base = start;
+    while m_base < end {
+        let rem = end - m_base;
+        let cnt = if rem >= 16usize { 16usize } else { rem };
+        if tid < cnt {
+            sh_tok[tid] = sorted_tok[m_base + tid];
+        }
+        sync_cube();
+
+        let c_mat = cmma::Matrix::<f32>::from_value(
+            MatrixIdent::Accumulator,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+
+        for bk in 0..blocks_h {
+            if tid < 32usize {
+                let xm = tid / 2usize;
+                let xkv = tid % 2usize;
+                let sh_off = xm * 40usize + xkv * 16usize;
+                if xm < cnt {
+                    let tok = sh_tok[xm] as usize;
+                    let xd = x_scales[tok * blocks_h + bk];
+                    let xq = x_qs[(tok * blocks_h + bk) * 2usize + xkv];
+                    #[unroll]
+                    for wi in 0..4usize {
+                        let qw = xq.extract(wi);
+                        #[unroll]
+                        for c in 0..4usize {
+                            let q_f = sign_extend_i8((qw >> ((c as u32) * 8u32)) & 0xFFu32);
+                            sh_x[sh_off + wi * 4usize + c] = f16::cast_from(q_f * xd);
+                        }
+                    }
+                } else {
+                    let z = f16::new(0.0f32);
+                    #[unroll]
+                    for c in 0..16usize {
+                        sh_x[sh_off + c] = z;
+                    }
+                }
+            }
+
+            let is_up = tid >= 64usize;
+            let w_loc = tid % 64usize;
+            let wr = w_loc / 2usize;
+            let wkv = w_loc % 2usize;
+            let gr = exp_row_base + wr;
+            let w_sh_off = wr * 40usize + wkv * 16usize;
+            if is_up {
+                let wq = up_qs[gr * vec4s_stride + bk * 2usize + wkv];
+                let wd = f32::cast_from(up_scales[gr * spr_f16 + bk]);
+                #[unroll]
+                for wi in 0..4usize {
+                    let qw = wq.extract(wi);
+                    #[unroll]
+                    for c in 0..4usize {
+                        let q_f = sign_extend_i8((qw >> ((c as u32) * 8u32)) & 0xFFu32);
+                        sh_u[w_sh_off + wi * 4usize + c] = f16::cast_from(q_f * wd);
+                    }
+                }
+            } else {
+                let wq = gate_qs[gr * vec4s_stride + bk * 2usize + wkv];
+                let wd = f32::cast_from(gate_scales[gr * spr_f16 + bk]);
+                #[unroll]
+                for wi in 0..4usize {
+                    let qw = wq.extract(wi);
+                    #[unroll]
+                    for c in 0..4usize {
+                        let q_f = sign_extend_i8((qw >> ((c as u32) * 8u32)) & 0xFFu32);
+                        sh_g[w_sh_off + wi * 4usize + c] = f16::cast_from(q_f * wd);
+                    }
+                }
+            }
+            sync_cube();
+
+            let r_tile = (p % 2usize) * 16usize;
+            #[unroll]
+            for k_sub in 0..2usize {
+                let k_off = k_sub * 16usize;
+                cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 40usize), 40u32);
+                if p < 2usize {
+                    cmma::load(
+                        &mut b_mat,
+                        sh_g.slice(r_tile * 40usize + k_off, 32usize * 40usize),
+                        40u32,
+                    );
+                } else {
+                    cmma::load(
+                        &mut b_mat,
+                        sh_u.slice(r_tile * 40usize + k_off, 32usize * 40usize),
+                        40u32,
+                    );
+                }
+                cmma::execute(&a_mat, &b_mat, &c_mat, &c_mat);
+            }
+            sync_cube();
+        }
+
+        cmma::store(
+            sh_out.slice_mut(p * 256usize, (p + 1usize) * 256usize),
+            &c_mat,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_cube();
+
+        #[unroll]
+        for e in 0..4usize {
+            let idx = tid + e * 128usize;
+            let m = idx / 32usize;
+            let col = idx % 32usize;
+            let tile = col / 16usize;
+            let cit = col % 16usize;
+            let gv = sh_out[tile * 256usize + m * 16usize + cit];
+            let uv = sh_out[(2usize + tile) * 256usize + m * 16usize + cit];
+            sh_act[idx] = (gv / (1.0f32 + f32::exp(-gv))) * uv;
+        }
+        sync_cube();
+
+        let qm = tid / 8usize;
+        let ql = tid % 8usize;
+        if qm < cnt {
+            let base4 = qm * 32usize + ql * 4usize;
+            let v0 = sh_act[base4];
+            let v1 = sh_act[base4 + 1usize];
+            let v2 = sh_act[base4 + 2usize];
+            let v3 = sh_act[base4 + 3usize];
+            let mut amax = f32::max(
+                f32::max(f32::abs(v0), f32::abs(v1)),
+                f32::max(f32::abs(v2), f32::abs(v3)),
+            );
+            amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+            amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+            amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+
+            let out_blk = (m_base + qm) * blocks_ff + blk;
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            if ql == 0usize {
+                grouped_act_scales[out_blk] = d;
+            }
+            let q0 = i32::cast_from(f32::clamp(f32::round(v0 * inv_d), -127.0f32, 127.0f32));
+            let q1 = i32::cast_from(f32::clamp(f32::round(v1 * inv_d), -127.0f32, 127.0f32));
+            let q2 = i32::cast_from(f32::clamp(f32::round(v2 * inv_d), -127.0f32, 127.0f32));
+            let q3 = i32::cast_from(f32::clamp(f32::round(v3 * inv_d), -127.0f32, 127.0f32));
+            let packed = (u32::reinterpret(q0) & 0xFFu32)
+                | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+                | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+                | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+            grouped_act_qs[out_blk * 8usize + ql] = packed;
+        }
+        sync_cube();
+        m_base += 16usize;
+    }
+}
+
+/// Wave32 FP16 WMMA (`16x16x16`) Grouped MoE Down projection + router-weight scaling.
+/// Grid: `(h / 64, n_experts, 1)`, `CubeDim::new_1d(128)` (`4` Wave32 warps).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_grouped_down_wmma_f16_w32_kernel(
+    down_qs: &[Vector<u32, Const<4>>],
+    down_scales: &[f16],
+    grouped_act_qs: &[Vector<u32, Const<4>>],
+    grouped_act_scales: &[f32],
+    expert_offsets: &[u32],
+    sorted_w: &[f32],
+    grouped_out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+) {
+    let tile_y = CUBE_POS_X as usize;
+    let ex = CUBE_POS_Y as usize;
+    let start = expert_offsets[ex] as usize;
+    let end = expert_offsets[ex + 1usize] as usize;
+    if start >= end {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let h_u = h as usize;
+    let blocks_ff = (d_ff as usize) / 32usize;
+    let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
+    let exp_row_base = ex * h_u + tile_y * 64usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(16usize * 40usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(64usize * 40usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(4usize * 256usize);
+
+    let mut a_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+
+    let mut m_base = start;
+    while m_base < end {
+        let rem = end - m_base;
+        let cnt = if rem >= 16usize { 16usize } else { rem };
+
+        let c_mat = cmma::Matrix::<f32>::from_value(
+            MatrixIdent::Accumulator,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+
+        for bk in 0..blocks_ff {
+            if tid < 32usize {
+                let xm = tid / 2usize;
+                let xkv = tid % 2usize;
+                let sh_off = xm * 40usize + xkv * 16usize;
+                if xm < cnt {
+                    let slot = m_base + xm;
+                    let xd = grouped_act_scales[slot * blocks_ff + bk];
+                    let xq = grouped_act_qs[(slot * blocks_ff + bk) * 2usize + xkv];
+                    #[unroll]
+                    for wi in 0..4usize {
+                        let qw = xq.extract(wi);
+                        #[unroll]
+                        for c in 0..4usize {
+                            let q_f = sign_extend_i8((qw >> ((c as u32) * 8u32)) & 0xFFu32);
+                            sh_x[sh_off + wi * 4usize + c] = f16::cast_from(q_f * xd);
+                        }
+                    }
+                } else {
+                    let z = f16::new(0.0f32);
+                    #[unroll]
+                    for c in 0..16usize {
+                        sh_x[sh_off + c] = z;
+                    }
+                }
+            }
+
+            let wr = tid / 2usize;
+            let wkv = tid % 2usize;
+            let gr = exp_row_base + wr;
+            let wd = f32::cast_from(down_scales[gr * spr_f16 + bk]);
+            let wq = down_qs[gr * vec4s_stride + bk * 2usize + wkv];
+            let w_sh_off = wr * 40usize + wkv * 16usize;
+            #[unroll]
+            for wi in 0..4usize {
+                let qw = wq.extract(wi);
+                #[unroll]
+                for c in 0..4usize {
+                    let q_f = sign_extend_i8((qw >> ((c as u32) * 8u32)) & 0xFFu32);
+                    sh_w[w_sh_off + wi * 4usize + c] = f16::cast_from(q_f * wd);
+                }
+            }
+            sync_cube();
+
+            let r_tile = p * 16usize;
+            #[unroll]
+            for k_sub in 0..2usize {
+                let k_off = k_sub * 16usize;
+                cmma::load(&mut a_mat, sh_x.slice(k_off, 16usize * 40usize), 40u32);
+                cmma::load(
+                    &mut b_mat,
+                    sh_w.slice(r_tile * 40usize + k_off, 64usize * 40usize),
+                    40u32,
+                );
+                cmma::execute(&a_mat, &b_mat, &c_mat, &c_mat);
+            }
+            sync_cube();
+        }
+
+        cmma::store(
+            sh_out.slice_mut(p * 256usize, (p + 1usize) * 256usize),
+            &c_mat,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_cube();
+
+        #[unroll]
+        for e in 0..8usize {
+            let idx = tid + e * 128usize;
+            let tm = idx / 64usize;
+            let tr = idx % 64usize;
+            if tm < cnt {
+                let warp = tr / 16usize;
+                let col = tr % 16usize;
+                let sw = sorted_w[m_base + tm];
+                grouped_out[(m_base + tm) * h_u + tile_y * 64usize + tr] =
+                    sh_out[warp * 256usize + tm * 16usize + col] * sw;
+            }
+        }
+        sync_cube();
+        m_base += 16usize;
+    }
+}
+
 /// Atomic-free scatter-reduce `[batch * k_used, h] -> [batch, h]` + optional shared expert gated add.
 #[cube(launch_unchecked)]
 fn moe_scatter_reduce_shared_kernel(
@@ -2159,6 +2561,71 @@ pub fn moe_topk_softmax_with_skip(
     weight_scale: f32,
     tail_skip_ratio: f32,
 ) {
+    moe_topk_softmax_dispatch(
+        dev,
+        router_logits,
+        top_idx,
+        top_w,
+        top_w,
+        batch,
+        n_experts,
+        n_experts,
+        k_used,
+        renorm,
+        weight_scale,
+        tail_skip_ratio,
+        false,
+    );
+}
+
+/// Run 100% GPU softmax top-k selection with strided router logits and fused shared gate copy.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_topk_softmax_with_skip_and_shared_gate(
+    dev: &UmaDevice,
+    router_logits: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_gate_out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+    tail_skip_ratio: f32,
+) {
+    moe_topk_softmax_dispatch(
+        dev,
+        router_logits,
+        top_idx,
+        top_w,
+        shared_gate_out,
+        batch,
+        n_experts,
+        n_experts + 1,
+        k_used,
+        renorm,
+        weight_scale,
+        tail_skip_ratio,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_topk_softmax_dispatch(
+    dev: &UmaDevice,
+    router_logits: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_gate_out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    logits_stride: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+    tail_skip_ratio: f32,
+    write_shared_gate: bool,
+) {
     assert!(
         n_experts <= MAX_EXPERTS_GPU && k_used <= MAX_TOPK_GPU && k_used <= n_experts,
         "moe_topk_softmax unsupported shape: batch={batch}, n_experts={n_experts}, k_used={k_used}"
@@ -2172,11 +2639,14 @@ pub fn moe_topk_softmax_with_skip(
                 router_logits.as_arg(),
                 top_idx.as_arg(),
                 top_w.as_arg(),
+                shared_gate_out.as_arg(),
                 n_experts as u32,
+                logits_stride as u32,
                 k_used as u32,
                 weight_scale,
                 tail_skip_ratio,
                 renorm,
+                write_shared_gate,
             );
         }
         dev.record_launch();
@@ -2191,11 +2661,14 @@ pub fn moe_topk_softmax_with_skip(
                 router_logits.as_arg(),
                 top_idx.as_arg(),
                 top_w.as_arg(),
+                shared_gate_out.as_arg(),
                 n_experts as u32,
+                logits_stride as u32,
                 k_used as u32,
                 weight_scale,
                 tail_skip_ratio,
                 renorm,
+                write_shared_gate,
             );
         }
         dev.record_launch();
@@ -2209,11 +2682,14 @@ pub fn moe_topk_softmax_with_skip(
             router_logits.as_arg(),
             top_idx.as_arg(),
             top_w.as_arg(),
+            shared_gate_out.as_arg(),
             n_experts as u32,
+            logits_stride as u32,
             k_used as u32,
             weight_scale,
             tail_skip_ratio,
             renorm,
+            write_shared_gate,
         );
     }
     dev.record_launch();
@@ -2367,6 +2843,147 @@ pub fn moe_forward_q8_0_grouped(
     down_qs_row_stride_u32: usize,
     down_scales_per_row_u32: usize,
 ) {
+    moe_forward_q8_0_grouped_impl(
+        dev,
+        gate_qs,
+        gate_scales,
+        up_qs,
+        up_scales,
+        down_qs,
+        down_scales,
+        x_qs,
+        x_scales,
+        top_idx,
+        top_w,
+        expert_offsets,
+        sorted_tok,
+        sorted_w,
+        slot_to_sorted,
+        grouped_x_qs,
+        grouped_x_scales,
+        grouped_act_qs,
+        grouped_act_scales,
+        grouped_out,
+        shared_out,
+        out,
+        batch,
+        n_experts,
+        h,
+        d_ff,
+        k_used,
+        gu_qs_row_stride_u32,
+        gu_scales_per_row_u32,
+        down_qs_row_stride_u32,
+        down_scales_per_row_u32,
+        use_wmma_grouped_moe(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_q8_0_grouped_force_wmma(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_scales: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_scales: &GpuBuffer,
+    down_qs: &GpuBuffer,
+    down_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    expert_offsets: &GpuBuffer,
+    sorted_tok: &GpuBuffer,
+    sorted_w: &GpuBuffer,
+    slot_to_sorted: &GpuBuffer,
+    grouped_x_qs: &GpuBuffer,
+    grouped_x_scales: &GpuBuffer,
+    grouped_act_qs: &GpuBuffer,
+    grouped_act_scales: &GpuBuffer,
+    grouped_out: &GpuBuffer,
+    shared_out: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    gu_qs_row_stride_u32: usize,
+    gu_scales_per_row_u32: usize,
+    down_qs_row_stride_u32: usize,
+    down_scales_per_row_u32: usize,
+) {
+    moe_forward_q8_0_grouped_impl(
+        dev,
+        gate_qs,
+        gate_scales,
+        up_qs,
+        up_scales,
+        down_qs,
+        down_scales,
+        x_qs,
+        x_scales,
+        top_idx,
+        top_w,
+        expert_offsets,
+        sorted_tok,
+        sorted_w,
+        slot_to_sorted,
+        grouped_x_qs,
+        grouped_x_scales,
+        grouped_act_qs,
+        grouped_act_scales,
+        grouped_out,
+        shared_out,
+        out,
+        batch,
+        n_experts,
+        h,
+        d_ff,
+        k_used,
+        gu_qs_row_stride_u32,
+        gu_scales_per_row_u32,
+        down_qs_row_stride_u32,
+        down_scales_per_row_u32,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_forward_q8_0_grouped_impl(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_scales: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_scales: &GpuBuffer,
+    down_qs: &GpuBuffer,
+    down_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    expert_offsets: &GpuBuffer,
+    sorted_tok: &GpuBuffer,
+    sorted_w: &GpuBuffer,
+    slot_to_sorted: &GpuBuffer,
+    grouped_x_qs: &GpuBuffer,
+    grouped_x_scales: &GpuBuffer,
+    grouped_act_qs: &GpuBuffer,
+    grouped_act_scales: &GpuBuffer,
+    grouped_out: &GpuBuffer,
+    shared_out: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    gu_qs_row_stride_u32: usize,
+    gu_scales_per_row_u32: usize,
+    down_qs_row_stride_u32: usize,
+    down_scales_per_row_u32: usize,
+    enable_wmma: bool,
+) {
     let total_slots = batch * k_used;
     unsafe {
         moe_bucket_sort_kernel::launch_unchecked(
@@ -2400,7 +3017,22 @@ pub fn moe_forward_q8_0_grouped(
         && grouped_act_qs.len.is_multiple_of(4)
         && down_qs_row_stride_u32.is_multiple_of(4);
 
-    if !use_h2048_fast {
+    let use_wmma_w32 = dev.profile.plane_dim == 32
+        && dev.supports_cmma_f16_f32
+        && enable_wmma
+        && h.is_multiple_of(32)
+        && d_ff.is_multiple_of(32)
+        && x_qs.len.is_multiple_of(4)
+        && gate_qs.len.is_multiple_of(4)
+        && up_qs.len.is_multiple_of(4)
+        && gu_qs_row_stride_u32.is_multiple_of(4);
+    let use_wmma_down_w32 = use_wmma_w32
+        && h.is_multiple_of(64)
+        && down_qs.len.is_multiple_of(4)
+        && grouped_act_qs.len.is_multiple_of(4)
+        && down_qs_row_stride_u32.is_multiple_of(4);
+
+    if !use_h2048_fast && !use_wmma_w32 {
         let blocks_h = (h / 32) as u32;
         unsafe {
             moe_gather_q8_1_kernel::launch_unchecked(
@@ -2419,7 +3051,29 @@ pub fn moe_forward_q8_0_grouped(
     }
 
     let blocks_ff = (d_ff / 32) as u32;
-    if use_h2048_fast {
+    if use_wmma_w32 {
+        unsafe {
+            moe_grouped_gate_up_swiglu_wmma_f16_w32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(blocks_ff, n_experts as u32, 1),
+                CubeDim::new_1d(128),
+                gate_qs.as_vec4_arg(),
+                gate_scales.as_f16_arg(),
+                up_qs.as_vec4_arg(),
+                up_scales.as_f16_arg(),
+                x_qs.as_vec4_arg(),
+                x_scales.as_arg(),
+                sorted_tok.as_arg(),
+                expert_offsets.as_arg(),
+                grouped_act_qs.as_arg(),
+                grouped_act_scales.as_arg(),
+                d_ff as u32,
+                h as u32,
+                gu_qs_row_stride_u32 as u32,
+                gu_scales_per_row_u32 as u32,
+            );
+        }
+    } else if use_h2048_fast {
         if dev.profile.plane_dim == 32 {
             unsafe {
                 moe_grouped_gate_up_swiglu_h2048_w32_kernel::launch_unchecked(
@@ -2489,7 +3143,27 @@ pub fn moe_forward_q8_0_grouped(
     }
     dev.record_launch();
 
-    if use_d512_fast {
+    if use_wmma_down_w32 {
+        let h_tiles64 = (h / 64) as u32;
+        unsafe {
+            moe_grouped_down_wmma_f16_w32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(h_tiles64, n_experts as u32, 1),
+                CubeDim::new_1d(128),
+                down_qs.as_vec4_arg(),
+                down_scales.as_f16_arg(),
+                grouped_act_qs.as_vec4_arg(),
+                grouped_act_scales.as_arg(),
+                expert_offsets.as_arg(),
+                sorted_w.as_arg(),
+                grouped_out.as_arg(),
+                h as u32,
+                d_ff as u32,
+                down_qs_row_stride_u32 as u32,
+                down_scales_per_row_u32 as u32,
+            );
+        }
+    } else if use_d512_fast {
         let h_tiles64 = (h / 64) as u32;
         unsafe {
             moe_grouped_down_d512_w64_kernel::launch_unchecked(
@@ -7633,11 +8307,13 @@ fn moe_stage1_q8_0_soa_f32_kernel(
     x: &[f32],
     top_idx: &[u32],
     out_act: &mut [f32],
+    out_up: &mut [f32],
     d_ff: u32,
     h: u32,
     k_used: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
+    #[comptime] split_gate_up: bool,
 ) {
     let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
     let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
@@ -7683,8 +8359,14 @@ fn moe_stage1_q8_0_soa_f32_kernel(
         let g_val = plane_sum(g_p);
         let u_val = plane_sum(u_p);
         if lane == 0usize {
-            let silu = g_val / (1.0f32 + f32::exp(-g_val));
-            out_act[(t * ku + slot) * dff_u + row] = silu * u_val;
+            let slot_off = (t * ku + slot) * dff_u + row;
+            if split_gate_up {
+                out_act[slot_off] = g_val;
+                out_up[slot_off] = u_val;
+            } else {
+                let silu = g_val / (1.0f32 + f32::exp(-g_val));
+                out_act[slot_off] = silu * u_val;
+            }
         }
     }
 }
@@ -7783,11 +8465,63 @@ pub fn moe_stage1_q8_0_soa_f32(
             x.as_arg(),
             top_idx.as_arg(),
             act_out.as_arg(),
+            act_out.as_arg(),
             d_ff as u32,
             h as u32,
             k_used as u32,
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 1 writing separate pre-SwiGLU `gate_out` and `up_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_split_q8_0_soa_f32(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    gate_out: &GpuBuffer,
+    up_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    assert!(
+        h.is_multiple_of(32) && qs_row_stride_u32.is_multiple_of(4),
+        "moe_stage1_split_q8_0_soa_f32 requires h % 32 == 0 and vec4-aligned qs_row_stride_u32"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let cube_dim = 256u32;
+    let n_planes = (cube_dim / pdim) as usize;
+    unsafe {
+        moe_stage1_q8_0_soa_f32_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(n_planes) as u32, k_used as u32, batch as u32),
+            CubeDim::new_1d(cube_dim),
+            gate_qs.as_vec4_arg(),
+            gate_sc.as_arg(),
+            up_qs.as_vec4_arg(),
+            up_sc.as_arg(),
+            x.as_arg(),
+            top_idx.as_arg(),
+            gate_out.as_arg(),
+            up_out.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+            true,
         );
     }
     dev.record_launch();

@@ -62,6 +62,18 @@ pub fn pack_f16_pair(lo: f32, hi: f32) -> u32 {
     f32_to_f16_bits(lo) | (f32_to_f16_bits(hi) << 16u32)
 }
 
+/// Decode the lower 16-bit `bf16` value stored in `word[15:0]` to `f32`.
+#[cube]
+pub fn unpack_bf16_lo(word: u32) -> f32 {
+    f32::reinterpret((word & 0xFFFFu32) << 16u32)
+}
+
+/// Decode the upper 16-bit `bf16` value stored in `word[31:16]` to `f32`.
+#[cube]
+pub fn unpack_bf16_hi(word: u32) -> f32 {
+    f32::reinterpret(word & 0xFFFF_0000u32)
+}
+
 /// Sign-extend an 8-bit signed integer stored in the low byte of a `u32` (branchless IEEE-754 magic constant).
 #[cube]
 pub fn sign_extend_i8(byte_val: u32) -> f32 {
