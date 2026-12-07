@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use dubu_gguf::GgufFile;
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope};
+use dubu_kernels::{
+    GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, uma_quant_kernels,
+};
 use dubu_kv::{PagedKvCache, SequenceKv};
 
 use crate::arch::{
@@ -778,6 +780,14 @@ fn use_fused_geglu_q8_1() -> bool {
     })
 }
 
+/// Per-step batched multi-slot KV metadata (`B <= MAX_SPEC_VERIFY_K`).
+pub struct BatchedDecodeInfo<'a> {
+    pub block_tables: &'a GpuBuffer,
+    pub positions: &'a GpuBuffer,
+    pub seq_lens: &'a GpuBuffer,
+    pub max_blocks: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_into_scratch(
     dev: &UmaDevice,
@@ -805,6 +815,7 @@ pub fn gpu_forward_gemma4_into_scratch(
         start_pos,
         scratch,
         1,
+        None,
         None,
     )
 }
@@ -838,7 +849,153 @@ pub fn gpu_forward_gemma4_verify_last_k_into_scratch(
         scratch,
         verify_k,
         None,
+        None,
     )
+}
+
+/// Zero-allocation Gemma 4 verification forward: runs `tokens` (`1..=MAX_SPEC_VERIFY_K`)
+/// without pruning shared-KV layers and returns greedy argmax token IDs for every token.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_verify_last_k(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+) -> Result<Vec<u32>> {
+    let k = tokens.len();
+    assert!(
+        (1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&k),
+        "gemma4 verify_last_k batch {k} exceeds MAX_SPEC_VERIFY_K"
+    );
+    gpu_forward_gemma4_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        k,
+        None,
+        None,
+    )?;
+    let logits_buf = if k == 1 {
+        &scratch.logits
+    } else {
+        &scratch.verify_logits
+    };
+    dubu_kernels::sampling::argmax_f32_batch_with_scratch(
+        dev,
+        logits_buf,
+        &scratch.argmax_stage1_vals,
+        &scratch.argmax_stage1_idxs,
+        &scratch.batch_argmax_out,
+        k,
+        cfg.vocab_size,
+    );
+    let ids = dev.read_u32(&scratch.batch_argmax_out)?;
+    Ok(ids[..k].to_vec())
+}
+
+/// Batched multi-slot Gemma 4 decode step (`1..=MAX_SPEC_VERIFY_K` independent sequences),
+/// advancing each sequence by 1 token and returning greedy argmax next-token IDs.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_decode_batch(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seqs: &mut [&mut SequenceKv],
+    scratch: &mut ExecutionScratch,
+) -> Result<Vec<u32>> {
+    let batch = tokens.len();
+    if batch != seqs.len() || !(1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&batch) {
+        return Err(ModelError::Unsupported(format!(
+            "gemma4 batched decode requires matching batch in 1..={}, got tokens={batch} seqs={}",
+            crate::scratch::MAX_SPEC_VERIFY_K,
+            seqs.len()
+        )));
+    }
+    if kv.config.dtype.is_q4h() {
+        return Err(ModelError::Unsupported(
+            "gemma4 batched decode currently requires F16 or Q8_0 KV cache".into(),
+        ));
+    }
+    let mut positions = Vec::with_capacity(batch);
+    let mut seq_lens = Vec::with_capacity(batch);
+    let mut max_blocks = 1usize;
+    for s in seqs.iter_mut() {
+        kv.ensure_capacity(dev, s, s.seq_len + 1)?;
+        positions.push(s.seq_len as u32);
+        seq_lens.push((s.seq_len + 1) as u32);
+        max_blocks = max_blocks.max(s.block_table.len());
+    }
+    let mut flat_tables = vec![0u32; batch * max_blocks];
+    for (b, s) in seqs.iter().enumerate() {
+        let len = s.block_table.len();
+        flat_tables[b * max_blocks..b * max_blocks + len].copy_from_slice(&s.block_table);
+    }
+    let g_bt = dev.create_u32(&flat_tables);
+    let g_pos = dev.create_u32(&positions);
+    let g_lens = dev.create_u32(&seq_lens);
+    let info = BatchedDecodeInfo {
+        block_tables: &g_bt,
+        positions: &g_pos,
+        seq_lens: &g_lens,
+        max_blocks,
+    };
+
+    gpu_forward_gemma4_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seqs[0],
+        0,
+        scratch,
+        batch,
+        None,
+        Some(&info),
+    )?;
+    for (b, s) in seqs.iter_mut().enumerate() {
+        s.seq_len += 1;
+        s.token_history.push(tokens[b]);
+    }
+    let logits_buf = if batch == 1 {
+        &scratch.logits
+    } else {
+        &scratch.verify_logits
+    };
+    dubu_kernels::sampling::argmax_f32_batch_with_scratch(
+        dev,
+        logits_buf,
+        &scratch.argmax_stage1_vals,
+        &scratch.argmax_stage1_idxs,
+        &scratch.batch_argmax_out,
+        batch,
+        cfg.vocab_size,
+    );
+    let ids = dev.read_u32(&scratch.batch_argmax_out)?;
+    Ok(ids[..batch].to_vec())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -870,6 +1027,7 @@ pub fn gpu_forward_gemma4_scoped(
         scratch,
         1,
         Some(scoped),
+        None,
     )
 }
 
@@ -888,6 +1046,7 @@ fn gpu_forward_gemma4_core(
     scratch: &mut ExecutionScratch,
     verify_k: usize,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
+    batched_decode: Option<&BatchedDecodeInfo<'_>>,
 ) -> Result<()> {
     let t_total = Instant::now();
     let launches_start = dev.launch_count();
@@ -900,7 +1059,9 @@ fn gpu_forward_gemma4_core(
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
     let g4 = &cfg.frontier.gemma4;
-    kv.ensure_capacity(dev, seq, start_pos + batch)?;
+    if batched_decode.is_none() {
+        kv.ensure_capacity(dev, seq, start_pos + batch)?;
+    }
 
     let ple_prefetch = if let (Some(tok_ple), Some(_), Some(_)) = (
         &weights.per_layer_tok_embd,
@@ -915,8 +1076,7 @@ fn gpu_forward_gemma4_core(
 
     let t_emb = Instant::now();
     if run_embed {
-        let tok_buf = scratch.upload_tokens(dev, tokens);
-        token_embd.embed_gather(dev, &tok_buf, &scratch.residual, batch);
+        token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
         activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
         if let Some(sc) = scoped.as_mut() {
             sc.profile.active_bytes += token_embd.gpu_bytes();
@@ -967,6 +1127,7 @@ fn gpu_forward_gemma4_core(
     let shared_start = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
     let verify_k = verify_k.clamp(1, batch);
     let can_prune_shared = verify_k == 1
+        && batched_decode.is_none()
         && scoped.as_ref().is_none_or(|s| {
             s.opts.layer_indices.is_none() && !s.opts.capture_layer_hidden && s.opts.run_lm_head
         })
@@ -1051,6 +1212,7 @@ fn gpu_forward_gemma4_core(
             write_kv: layer.has_kv_write,
         };
 
+        let is_q4h = kv.config.dtype.is_q4h();
         if let Some(wqkv) = &layer.wqkv {
             if !(cur_batch == 1
                 && consume_pre_q8_1
@@ -1071,26 +1233,70 @@ fn gpu_forward_gemma4_core(
                     cur_batch,
                 );
             }
-            rope::fused_rope_kv_write_packed_qkv(
-                dev,
-                &scratch.gate,
-                &scratch.q,
-                Some(&layer.attn_q_norm),
-                layer.attn_k_norm.as_ref(),
-                &seq.gpu_table,
-                &kv.k_layers[l_idx],
-                &kv.v_layers[l_idx],
-                cur_start_pos,
-                cur_batch,
-                nh,
-                nkv,
-                hd,
-                kv.config.block_size,
-                kv.layer_row_strides[l_idx],
-                eps,
-                kv.config.dtype.is_q8(),
-                rcfg,
-            );
+            if is_q4h {
+                rope::fused_rope_fwht_kv_q4h_write_packed_qkv(
+                    dev,
+                    &scratch.gate,
+                    &scratch.q,
+                    Some(&layer.attn_q_norm),
+                    layer.attn_k_norm.as_ref(),
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    cur_start_pos,
+                    cur_batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    eps,
+                    rcfg,
+                );
+            } else if let Some(bd) = batched_decode {
+                rope::fused_rope_kv_write_packed_qkv_batched(
+                    dev,
+                    &scratch.gate,
+                    &scratch.q,
+                    Some(&layer.attn_q_norm),
+                    layer.attn_k_norm.as_ref(),
+                    bd.block_tables,
+                    bd.positions,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    cur_batch,
+                    bd.max_blocks,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    eps,
+                    kv.config.dtype.is_q8(),
+                    rcfg,
+                );
+            } else {
+                rope::fused_rope_kv_write_packed_qkv(
+                    dev,
+                    &scratch.gate,
+                    &scratch.q,
+                    Some(&layer.attn_q_norm),
+                    layer.attn_k_norm.as_ref(),
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    cur_start_pos,
+                    cur_batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    eps,
+                    kv.config.dtype.is_q8(),
+                    rcfg,
+                );
+            }
         } else {
             if let Some(wq) = &layer.wq {
                 wq.linear_with_q8_1(
@@ -1126,39 +1332,107 @@ fn gpu_forward_gemma4_core(
                         cur_batch,
                     );
                 }
-                rope::fused_rope_kv_write_ex(
-                    dev,
-                    &scratch.q,
-                    &scratch.k,
-                    &scratch.v,
-                    Some(&layer.attn_q_norm),
-                    layer.attn_k_norm.as_ref(),
-                    &seq.gpu_table,
-                    &kv.k_layers[l_idx],
-                    &kv.v_layers[l_idx],
-                    cur_start_pos,
-                    cur_batch,
-                    nh,
-                    nkv,
-                    hd,
-                    kv.config.block_size,
-                    kv.layer_row_strides[l_idx],
-                    eps,
-                    kv.config.dtype.is_q8(),
-                    rcfg,
-                );
+                if is_q4h {
+                    rope::fused_rope_fwht_kv_q4h_write_ex(
+                        dev,
+                        &scratch.q,
+                        &scratch.k,
+                        &scratch.v,
+                        Some(&layer.attn_q_norm),
+                        layer.attn_k_norm.as_ref(),
+                        &seq.gpu_table,
+                        &kv.k_layers[l_idx],
+                        &kv.v_layers[l_idx],
+                        cur_start_pos,
+                        cur_batch,
+                        nh,
+                        nkv,
+                        hd,
+                        kv.config.block_size,
+                        kv.layer_row_strides[l_idx],
+                        eps,
+                        rcfg,
+                    );
+                } else if let Some(bd) = batched_decode {
+                    rope::fused_rope_kv_write_ex_batched(
+                        dev,
+                        &scratch.q,
+                        &scratch.k,
+                        &scratch.v,
+                        Some(&layer.attn_q_norm),
+                        layer.attn_k_norm.as_ref(),
+                        bd.block_tables,
+                        bd.positions,
+                        &kv.k_layers[l_idx],
+                        &kv.v_layers[l_idx],
+                        cur_batch,
+                        bd.max_blocks,
+                        nh,
+                        nkv,
+                        hd,
+                        kv.config.block_size,
+                        kv.layer_row_strides[l_idx],
+                        eps,
+                        kv.config.dtype.is_q8(),
+                        rcfg,
+                    );
+                } else {
+                    rope::fused_rope_kv_write_ex(
+                        dev,
+                        &scratch.q,
+                        &scratch.k,
+                        &scratch.v,
+                        Some(&layer.attn_q_norm),
+                        layer.attn_k_norm.as_ref(),
+                        &seq.gpu_table,
+                        &kv.k_layers[l_idx],
+                        &kv.v_layers[l_idx],
+                        cur_start_pos,
+                        cur_batch,
+                        nh,
+                        nkv,
+                        hd,
+                        kv.config.block_size,
+                        kv.layer_row_strides[l_idx],
+                        eps,
+                        kv.config.dtype.is_q8(),
+                        rcfg,
+                    );
+                }
             } else {
-                rope::rms_norm_rope_inplace(
-                    dev,
-                    &scratch.q,
-                    &layer.attn_q_norm,
-                    cur_start_pos,
-                    cur_batch,
-                    nh,
-                    hd,
-                    eps,
-                    rcfg,
-                );
+                if let Some(bd) = batched_decode {
+                    rope::rms_norm_rope_inplace_batched(
+                        dev,
+                        &scratch.q,
+                        &layer.attn_q_norm,
+                        bd.positions,
+                        cur_batch,
+                        nh,
+                        hd,
+                        eps,
+                        rcfg,
+                    );
+                } else {
+                    rope::rms_norm_rope_inplace(
+                        dev,
+                        &scratch.q,
+                        &layer.attn_q_norm,
+                        cur_start_pos,
+                        cur_batch,
+                        nh,
+                        hd,
+                        eps,
+                        rcfg,
+                    );
+                }
+                if is_q4h {
+                    uma_quant_kernels::fwht_rows_block32(
+                        dev,
+                        &scratch.q,
+                        &scratch.q,
+                        cur_batch * nh * hd,
+                    );
+                }
             }
         }
 
@@ -1180,19 +1454,17 @@ fn gpu_forward_gemma4_core(
             window_size,
             sinks: None,
         };
-        let wo_prequantized = cur_batch == 1
-            && use_dp4a
-            && layer.wo.can_gemv_q8_0_b1()
-            && attention::flash_attention_decode_q8_1(
+        let wo_prequantized = if let Some(bd) = batched_decode {
+            attention::flash_attention_decode_batched(
                 dev,
                 &scratch.q,
-                &seq.gpu_table,
+                bd.block_tables,
+                bd.seq_lens,
                 &kv.k_layers[l_idx],
                 &kv.v_layers[l_idx],
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                Some(&scratch.attn_split_out),
-                cur_start_pos,
+                &scratch.attn_out,
+                cur_batch,
+                bd.max_blocks,
                 nh,
                 nkv,
                 hd,
@@ -1201,8 +1473,9 @@ fn gpu_forward_gemma4_core(
                 kv.config.dtype.is_q8(),
                 attn_cfg,
             );
-        if !wo_prequantized {
-            attention::flash_attention_ex_with_split(
+            false
+        } else if is_q4h {
+            uma_quant_kernels::flash_attention_kv_q4h_ex(
                 dev,
                 &scratch.q,
                 &seq.gpu_table,
@@ -1210,17 +1483,69 @@ fn gpu_forward_gemma4_core(
                 &kv.v_layers[l_idx],
                 &scratch.attn_out,
                 Some(&scratch.attn_split_out),
-                cur_start_pos,
+                Some(&scratch.partial_scratch),
                 cur_batch,
+                cur_start_pos,
                 nh,
                 nkv,
                 hd,
                 kv.config.block_size,
                 kv.layer_row_strides[l_idx],
-                kv.config.dtype.is_q8(),
-                attn_cfg,
+                attn_scale,
+                window_size,
+                None,
             );
-        }
+            uma_quant_kernels::fwht_rows_block32(
+                dev,
+                &scratch.attn_out,
+                &scratch.attn_out,
+                cur_batch * nh * hd,
+            );
+            false
+        } else {
+            let preq = cur_batch == 1
+                && use_dp4a
+                && layer.wo.can_gemv_q8_0_b1()
+                && attention::flash_attention_decode_q8_1(
+                    dev,
+                    &scratch.q,
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    Some(&scratch.attn_split_out),
+                    cur_start_pos,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    kv.config.dtype.is_q8(),
+                    attn_cfg,
+                );
+            if !preq {
+                attention::flash_attention_ex_with_split(
+                    dev,
+                    &scratch.q,
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    &scratch.attn_out,
+                    Some(&scratch.attn_split_out),
+                    cur_start_pos,
+                    cur_batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    kv.config.dtype.is_q8(),
+                    attn_cfg,
+                );
+            }
+            preq
+        };
 
         if !(wo_prequantized
             && layer.wo.linear_prequantized_q8_1(
@@ -1797,8 +2122,10 @@ fn gpu_forward_gemma4_core(
         sc.profile.total_kernel_launches = dev.launch_count().saturating_sub(launches_start);
     }
 
-    seq.seq_len = start_pos + batch;
-    seq.token_history.extend_from_slice(tokens);
+    if batched_decode.is_none() {
+        seq.seq_len = start_pos + batch;
+        seq.token_history.extend_from_slice(tokens);
+    }
     Ok(())
 }
 
@@ -1883,8 +2210,7 @@ pub fn gpu_profile_gemma4_batch(
     };
 
     let t0 = Instant::now();
-    let tok_buf = scratch.upload_tokens(dev, tokens);
-    token_embd.embed_gather(dev, &tok_buf, &scratch.residual, batch);
+    token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
     activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
     let ple_per_layer = if let (Some(pf), Some(model_proj), Some(proj_norm)) = (
         ple_prefetch,
@@ -2050,49 +2376,95 @@ pub fn gpu_profile_gemma4_batch(
             tie_k_v: layer.tie_k_v,
             write_kv: layer.has_kv_write,
         };
+        let is_q4h = kv.config.dtype.is_q4h();
         if layer.wqkv.is_some() {
-            rope::fused_rope_kv_write_packed_qkv(
-                dev,
-                &scratch.gate,
-                &scratch.q,
-                Some(&layer.attn_q_norm),
-                layer.attn_k_norm.as_ref(),
-                &seq.gpu_table,
-                &kv.k_layers[l_idx],
-                &kv.v_layers[l_idx],
-                cur_start_pos,
-                cur_batch,
-                nh,
-                nkv,
-                hd,
-                kv.config.block_size,
-                kv.layer_row_strides[l_idx],
-                eps,
-                kv.config.dtype.is_q8(),
-                rcfg,
-            );
+            if is_q4h {
+                rope::fused_rope_fwht_kv_q4h_write_packed_qkv(
+                    dev,
+                    &scratch.gate,
+                    &scratch.q,
+                    Some(&layer.attn_q_norm),
+                    layer.attn_k_norm.as_ref(),
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    cur_start_pos,
+                    cur_batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    eps,
+                    rcfg,
+                );
+            } else {
+                rope::fused_rope_kv_write_packed_qkv(
+                    dev,
+                    &scratch.gate,
+                    &scratch.q,
+                    Some(&layer.attn_q_norm),
+                    layer.attn_k_norm.as_ref(),
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    cur_start_pos,
+                    cur_batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    eps,
+                    kv.config.dtype.is_q8(),
+                    rcfg,
+                );
+            }
         } else if layer.has_kv_write {
-            rope::fused_rope_kv_write_ex(
-                dev,
-                &scratch.q,
-                &scratch.k,
-                &scratch.v,
-                Some(&layer.attn_q_norm),
-                layer.attn_k_norm.as_ref(),
-                &seq.gpu_table,
-                &kv.k_layers[l_idx],
-                &kv.v_layers[l_idx],
-                cur_start_pos,
-                cur_batch,
-                nh,
-                nkv,
-                hd,
-                kv.config.block_size,
-                kv.layer_row_strides[l_idx],
-                eps,
-                kv.config.dtype.is_q8(),
-                rcfg,
-            );
+            if is_q4h {
+                rope::fused_rope_fwht_kv_q4h_write_ex(
+                    dev,
+                    &scratch.q,
+                    &scratch.k,
+                    &scratch.v,
+                    Some(&layer.attn_q_norm),
+                    layer.attn_k_norm.as_ref(),
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    cur_start_pos,
+                    cur_batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    eps,
+                    rcfg,
+                );
+            } else {
+                rope::fused_rope_kv_write_ex(
+                    dev,
+                    &scratch.q,
+                    &scratch.k,
+                    &scratch.v,
+                    Some(&layer.attn_q_norm),
+                    layer.attn_k_norm.as_ref(),
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    cur_start_pos,
+                    cur_batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    eps,
+                    kv.config.dtype.is_q8(),
+                    rcfg,
+                );
+            }
         } else {
             rope::rms_norm_rope_inplace(
                 dev,
@@ -2105,6 +2477,14 @@ pub fn gpu_profile_gemma4_batch(
                 eps,
                 rcfg,
             );
+            if is_q4h {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q,
+                    &scratch.q,
+                    cur_batch * nh * hd,
+                );
+            }
         }
         dev.sync()?;
         prof.rope_kv_ms += tr.elapsed().as_secs_f64() * 1000.0;
@@ -2121,29 +2501,8 @@ pub fn gpu_profile_gemma4_batch(
             window_size,
             sinks: None,
         };
-        let wo_prequantized = cur_batch == 1
-            && use_dp4a
-            && layer.wo.can_gemv_q8_0_b1()
-            && attention::flash_attention_decode_q8_1(
-                dev,
-                &scratch.q,
-                &seq.gpu_table,
-                &kv.k_layers[l_idx],
-                &kv.v_layers[l_idx],
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                Some(&scratch.attn_split_out),
-                cur_start_pos,
-                nh,
-                nkv,
-                hd,
-                kv.config.block_size,
-                kv.layer_row_strides[l_idx],
-                kv.config.dtype.is_q8(),
-                attn_cfg,
-            );
-        if !wo_prequantized {
-            attention::flash_attention_ex_with_split(
+        let wo_prequantized = if is_q4h {
+            uma_quant_kernels::flash_attention_kv_q4h_ex(
                 dev,
                 &scratch.q,
                 &seq.gpu_table,
@@ -2151,17 +2510,69 @@ pub fn gpu_profile_gemma4_batch(
                 &kv.v_layers[l_idx],
                 &scratch.attn_out,
                 Some(&scratch.attn_split_out),
-                cur_start_pos,
+                Some(&scratch.partial_scratch),
                 cur_batch,
+                cur_start_pos,
                 nh,
                 nkv,
                 hd,
                 kv.config.block_size,
                 kv.layer_row_strides[l_idx],
-                kv.config.dtype.is_q8(),
-                attn_cfg,
+                attn_scale,
+                window_size,
+                None,
             );
-        }
+            uma_quant_kernels::fwht_rows_block32(
+                dev,
+                &scratch.attn_out,
+                &scratch.attn_out,
+                cur_batch * nh * hd,
+            );
+            false
+        } else {
+            let preq = cur_batch == 1
+                && use_dp4a
+                && layer.wo.can_gemv_q8_0_b1()
+                && attention::flash_attention_decode_q8_1(
+                    dev,
+                    &scratch.q,
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    Some(&scratch.attn_split_out),
+                    cur_start_pos,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    kv.config.dtype.is_q8(),
+                    attn_cfg,
+                );
+            if !preq {
+                attention::flash_attention_ex_with_split(
+                    dev,
+                    &scratch.q,
+                    &seq.gpu_table,
+                    &kv.k_layers[l_idx],
+                    &kv.v_layers[l_idx],
+                    &scratch.attn_out,
+                    Some(&scratch.attn_split_out),
+                    cur_start_pos,
+                    cur_batch,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.config.block_size,
+                    kv.layer_row_strides[l_idx],
+                    kv.config.dtype.is_q8(),
+                    attn_cfg,
+                );
+            }
+            preq
+        };
         dev.sync()?;
         prof.flash_attn_ms += ta.elapsed().as_secs_f64() * 1000.0;
 

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use dubu_core::{
     DType, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
     SsdOffloadConfig, SsdOffloadStats, f32_to_f16_bits, q8_0_repack_byte_sizes, repack_q4_0,
-    repack_q4_k, repack_q8_0_multi_into,
+    repack_q4_k, repack_q5_k, repack_q6_k, repack_q8_0_multi_into,
 };
 use dubu_gguf::{GgmlType, GgufFile};
 use dubu_kernels::{GpuBuffer, UmaDevice};
@@ -143,8 +143,10 @@ pub(crate) struct PreparedTensor {
     cols: usize,
     /// Word stream 1 (`f32` words, packed `f16` words, `qs` words, or direct `raw_u32`).
     words_a: Vec<u32>,
-    /// Word stream 2 (`scales` or `scales_mins` for SoA).
+    /// Word stream 2 (`scales` or `scales_mins` for SoA, or `qh` for Q5KSoA/Q6KSoA).
     words_b: Vec<u32>,
+    /// Optional word stream 3 (`scales_mins` for Q5KSoA, `scales` for Q6KSoA).
+    words_c: Vec<u32>,
     /// Zero-copy byte streams (used for parallel page-fault-free `Q8_0` upload).
     bytes_a: Vec<u8>,
     bytes_b: Vec<u8>,
@@ -1366,6 +1368,7 @@ fn prepare_raw_slice_into(
                 cols,
                 words_a: words,
                 words_b: Vec::new(),
+                words_c: Vec::new(),
                 bytes_a: Vec::new(),
                 bytes_b: Vec::new(),
                 qs_row_stride_u32: 0,
@@ -1389,6 +1392,7 @@ fn prepare_raw_slice_into(
                     cols,
                     words_a: words,
                     words_b: Vec::new(),
+                    words_c: Vec::new(),
                     bytes_a: Vec::new(),
                     bytes_b: Vec::new(),
                     qs_row_stride_u32: 0,
@@ -1409,6 +1413,7 @@ fn prepare_raw_slice_into(
                 cols,
                 words_a: words,
                 words_b: Vec::new(),
+                words_c: Vec::new(),
                 bytes_a: Vec::new(),
                 bytes_b: Vec::new(),
                 qs_row_stride_u32: 0,
@@ -1432,6 +1437,7 @@ fn prepare_raw_slice_into(
                 cols,
                 words_a: words,
                 words_b: Vec::new(),
+                words_c: Vec::new(),
                 bytes_a: Vec::new(),
                 bytes_b: Vec::new(),
                 qs_row_stride_u32: 0,
@@ -1448,6 +1454,7 @@ fn prepare_raw_slice_into(
                 cols,
                 words_a: rep.qs,
                 words_b: rep.scales,
+                words_c: Vec::new(),
                 bytes_a: Vec::new(),
                 bytes_b: Vec::new(),
                 qs_row_stride_u32: 0,
@@ -1465,6 +1472,7 @@ fn prepare_raw_slice_into(
                 cols,
                 words_a: Vec::new(),
                 words_b: Vec::new(),
+                words_c: Vec::new(),
                 bytes_a: rep.qs,
                 bytes_b: rep.scales,
                 qs_row_stride_u32: rep.qs_row_stride_u32,
@@ -1482,6 +1490,7 @@ fn prepare_raw_slice_into(
                     cols,
                     words_a: rep.qs,
                     words_b: rep.scales_mins,
+                    words_c: Vec::new(),
                     bytes_a: Vec::new(),
                     bytes_b: Vec::new(),
                     qs_row_stride_u32: 0,
@@ -1503,6 +1512,7 @@ fn prepare_raw_slice_into(
                     cols,
                     words_a: words,
                     words_b: Vec::new(),
+                    words_c: Vec::new(),
                     bytes_a: Vec::new(),
                     bytes_b: Vec::new(),
                     qs_row_stride_u32: 0,
@@ -1510,6 +1520,40 @@ fn prepare_raw_slice_into(
                     is_direct_q4k: true,
                 })
             }
+        }
+        DType::Q5_K if repack_soa && cols.is_multiple_of(256) => {
+            let rep = repack_q5_k(raw, rows, cols)?;
+            Ok(PreparedTensor {
+                name: name.to_owned(),
+                dtype: DType::Q5_K,
+                rows,
+                cols,
+                words_a: rep.qs,
+                words_b: rep.qh,
+                words_c: rep.scales_mins,
+                bytes_a: Vec::new(),
+                bytes_b: Vec::new(),
+                qs_row_stride_u32: 0,
+                scales_per_row_u32: 0,
+                is_direct_q4k: false,
+            })
+        }
+        DType::Q6_K if repack_soa && cols.is_multiple_of(256) => {
+            let rep = repack_q6_k(raw, rows, cols)?;
+            Ok(PreparedTensor {
+                name: name.to_owned(),
+                dtype: DType::Q6_K,
+                rows,
+                cols,
+                words_a: rep.ql,
+                words_b: rep.qh,
+                words_c: rep.scales,
+                bytes_a: Vec::new(),
+                bytes_b: Vec::new(),
+                qs_row_stride_u32: 0,
+                scales_per_row_u32: 0,
+                is_direct_q4k: false,
+            })
         }
         DType::Q3_K
         | DType::Q5_0
@@ -1552,6 +1596,7 @@ fn prepare_raw_slice_into(
                     cols,
                     words_a: Vec::new(),
                     words_b: Vec::new(),
+                    words_c: Vec::new(),
                     bytes_a: rep.qs,
                     bytes_b: rep.scales,
                     qs_row_stride_u32: rep.qs_row_stride_u32,
@@ -1581,6 +1626,7 @@ fn prepare_raw_slice_into(
                     cols,
                     words_a: words,
                     words_b: Vec::new(),
+                    words_c: Vec::new(),
                     bytes_a: Vec::new(),
                     bytes_b: Vec::new(),
                     qs_row_stride_u32: 0,
@@ -1657,14 +1703,21 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
                 }
             }
         }
-        DType::BF16
-        | DType::Q3_K
-        | DType::Q5_0
-        | DType::Q5_1
-        | DType::Q5_K
-        | DType::Q6_K
-        | DType::NVFP4
-        | DType::MXFP4 => {
+        DType::Q5_K => WeightMatrix::Q5KSoA {
+            qs: dev.create_u32(&p.words_a),
+            qh: dev.create_u32(&p.words_b),
+            scales_mins: dev.create_u32(&p.words_c),
+            rows: p.rows,
+            cols: p.cols,
+        },
+        DType::Q6_K => WeightMatrix::Q6KSoA {
+            ql: dev.create_u32(&p.words_a),
+            qh: dev.create_u32(&p.words_b),
+            scales: dev.create_u32(&p.words_c),
+            rows: p.rows,
+            cols: p.cols,
+        },
+        DType::BF16 | DType::Q3_K | DType::Q5_0 | DType::Q5_1 | DType::NVFP4 | DType::MXFP4 => {
             unreachable!("converted during prepare_matrix_from_gguf")
         }
         other @ (DType::UQ4_BF
@@ -1761,6 +1814,7 @@ pub(crate) fn prepare_qkv_or_merge_into(
             cols: rep.cols,
             words_a: Vec::new(),
             words_b: Vec::new(),
+            words_c: Vec::new(),
             bytes_a: rep.qs,
             bytes_b: rep.scales,
             qs_row_stride_u32: rep.qs_row_stride_u32,
@@ -1821,6 +1875,7 @@ pub(crate) fn prepare_qkv_or_merge_into(
             cols: q_prep.cols,
             words_a,
             words_b,
+            words_c: Vec::new(),
             bytes_a: Vec::new(),
             bytes_b: Vec::new(),
             qs_row_stride_u32: 0,

@@ -8,6 +8,8 @@ pub const SAMPLE_MAX_FILTER_CUBES: usize = 64;
 pub const MAX_SPEC_VERIFY: usize = 8;
 
 /// Pre-allocated GPU activation scratch buffers: zero heap/VRAM allocations per generated token!
+pub const MAX_SPEC_VERIFY_K: usize = 8;
+
 pub struct ExecutionScratch {
     pub max_batch: usize,
     pub ksplit: u32,
@@ -57,6 +59,10 @@ pub struct ExecutionScratch {
     pub q4_dn_beta: GpuBuffer,
     pub q4_dn_g: GpuBuffer,
     pub q4_dn_out: GpuBuffer,
+    pub q4_wy_w: GpuBuffer,
+    pub q4_wy_u: GpuBuffer,
+    pub q4_wy_gcum: GpuBuffer,
+    pub q4_wy_m: GpuBuffer,
     pub q4_q_gate: GpuBuffer,
     pub q4_idx_q: GpuBuffer,
     pub q4_idx_k: GpuBuffer,
@@ -82,6 +88,15 @@ pub struct ExecutionScratch {
     pub q4_ple_q: GpuBuffer,
     pub q4_ple_v: GpuBuffer,
     pub q4_ple_conv: GpuBuffer,
+    pub q4_mtp_prev_hc: GpuBuffer,
+    pub q4_mtp_te: GpuBuffer,
+    pub q4_mtp_te_n: GpuBuffer,
+    pub q4_mtp_hs_n: GpuBuffer,
+    pub q4_mtp_te_rep: GpuBuffer,
+    pub q4_mtp_eh_in: GpuBuffer,
+    // Multi-slot batched decode tables
+    pub batch_block_tables: GpuBuffer,
+    pub batch_positions: GpuBuffer,
     // MiniMax M3.1-Flash zero-alloc scratch
     pub mm_normed_fwht: GpuBuffer,
     pub mm_q_rot: GpuBuffer,
@@ -229,6 +244,10 @@ impl ExecutionScratch {
             q4_dn_beta: dev.empty_f32(q4_len(max_batch * q4_s_nvh)),
             q4_dn_g: dev.empty_f32(q4_len(max_batch * q4_s_nvh)),
             q4_dn_out: dev.empty_f32(q4_len(max_batch * q4_s_dv)),
+            q4_wy_w: dev.empty_f32(q4_len(max_batch * q4_s_nvh * 128).next_multiple_of(4)),
+            q4_wy_u: dev.empty_f32(q4_len(max_batch * q4_s_dv)),
+            q4_wy_gcum: dev.empty_f32(q4_len(max_batch * q4_s_nvh)),
+            q4_wy_m: dev.empty_f32(q4_len(max_batch.div_ceil(32) * q4_s_nvh * 1024)),
             q4_q_gate: dev.empty_f32(q4_len(max_batch * cfg.n_heads.max(1) * max_head_dim)),
             q4_idx_q: dev.empty_f32(q4_len(max_batch * q4_idx_h * q4_idx_d)),
             q4_idx_k: dev.empty_f32(q4_len(max_batch * q4_idx_d)),
@@ -263,6 +282,15 @@ impl ExecutionScratch {
             q4_ple_q: dev.empty_f32(q4_ple_len(max_batch * stream_hidden)),
             q4_ple_v: dev.empty_f32(q4_ple_len(max_batch * q4_ple_v_dim)),
             q4_ple_conv: dev.empty_f32(q4_ple_len(max_batch * stream_hidden)),
+            q4_mtp_prev_hc: dev.empty_f32(q4_len(stream_hidden)),
+            q4_mtp_te: dev.empty_f32(q4_len(cfg.hidden_size)),
+            q4_mtp_te_n: dev.empty_f32(q4_len(cfg.hidden_size)),
+            q4_mtp_hs_n: dev.empty_f32(q4_len(stream_hidden)),
+            q4_mtp_te_rep: dev.empty_f32(q4_len(stream_hidden)),
+            q4_mtp_eh_in: dev.empty_f32(q4_len(2 * stream_hidden)),
+            batch_block_tables: dev
+                .empty_u32(MAX_SPEC_VERIFY_K * cfg.max_context_len.div_ceil(16).max(64)),
+            batch_positions: dev.empty_u32(MAX_SPEC_VERIFY_K),
             mm_normed_fwht: dev.empty_f32(mm_len(max_batch * cfg.hidden_size)),
             mm_q_rot: dev.empty_f32(mm_len(max_batch * max_q_dim)),
             mm_attn_out_rot: dev.empty_f32(mm_len(max_batch * max_q_dim)),
@@ -422,6 +450,10 @@ impl ExecutionScratch {
             + self.q4_dn_beta.byte_len()
             + self.q4_dn_g.byte_len()
             + self.q4_dn_out.byte_len()
+            + self.q4_wy_w.byte_len()
+            + self.q4_wy_u.byte_len()
+            + self.q4_wy_gcum.byte_len()
+            + self.q4_wy_m.byte_len()
             + self.q4_q_gate.byte_len()
             + self.q4_idx_q.byte_len()
             + self.q4_idx_k.byte_len()
@@ -447,6 +479,14 @@ impl ExecutionScratch {
             + self.q4_ple_q.byte_len()
             + self.q4_ple_v.byte_len()
             + self.q4_ple_conv.byte_len()
+            + self.q4_mtp_prev_hc.byte_len()
+            + self.q4_mtp_te.byte_len()
+            + self.q4_mtp_te_n.byte_len()
+            + self.q4_mtp_hs_n.byte_len()
+            + self.q4_mtp_te_rep.byte_len()
+            + self.q4_mtp_eh_in.byte_len()
+            + self.batch_block_tables.byte_len()
+            + self.batch_positions.byte_len()
             + self.mm_normed_fwht.byte_len()
             + self.mm_q_rot.byte_len()
             + self.mm_attn_out_rot.byte_len()
@@ -507,6 +547,20 @@ pub enum WeightMatrix {
     Q4KSoA {
         qs: GpuBuffer,
         scales_mins: GpuBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    Q5KSoA {
+        qs: GpuBuffer,
+        qh: GpuBuffer,
+        scales_mins: GpuBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    Q6KSoA {
+        ql: GpuBuffer,
+        qh: GpuBuffer,
+        scales: GpuBuffer,
         rows: usize,
         cols: usize,
     },
@@ -596,6 +650,8 @@ impl WeightMatrix {
             | Self::Q4_0SoA { rows, .. }
             | Self::Q8_0SoA { rows, .. }
             | Self::Q4KSoA { rows, .. }
+            | Self::Q5KSoA { rows, .. }
+            | Self::Q6KSoA { rows, .. }
             | Self::Q4KDirect { rows, .. }
             | Self::Uq4Bf { rows, .. }
             | Self::UProg24 { rows, .. }
@@ -613,6 +669,8 @@ impl WeightMatrix {
             | Self::Q4_0SoA { cols, .. }
             | Self::Q8_0SoA { cols, .. }
             | Self::Q4KSoA { cols, .. }
+            | Self::Q5KSoA { cols, .. }
+            | Self::Q6KSoA { cols, .. }
             | Self::Q4KDirect { cols, .. }
             | Self::Uq4Bf { cols, .. }
             | Self::UProg24 { cols, .. }
@@ -630,6 +688,8 @@ impl WeightMatrix {
             Self::Q4_0SoA { .. } => DType::Q4_0,
             Self::Q8_0SoA { .. } => DType::Q8_0,
             Self::Q4KSoA { .. } | Self::Q4KDirect { .. } => DType::Q4_K,
+            Self::Q5KSoA { .. } => DType::Q5_K,
+            Self::Q6KSoA { .. } => DType::Q6_K,
             Self::Uq4Bf { .. } => DType::UQ4_BF,
             Self::UProg24 { .. } => DType::U_PROG24,
             Self::U3Tmac { .. } => DType::U3_TMAC,
@@ -680,6 +740,18 @@ impl WeightMatrix {
             Self::UProg24 {
                 plane_hi,
                 plane_lo,
+                scales,
+                ..
+            }
+            | Self::Q5KSoA {
+                qs: plane_hi,
+                qh: plane_lo,
+                scales_mins: scales,
+                ..
+            }
+            | Self::Q6KSoA {
+                ql: plane_hi,
+                qh: plane_lo,
                 scales,
                 ..
             } => (plane_hi.byte_len() + plane_lo.byte_len() + scales.byte_len()) as u64,
@@ -1099,6 +1171,24 @@ impl WeightMatrix {
                 } => {
                     gemv::gemv_q4k_direct(dev, raw_u32, x, out, *rows, *cols, batch);
                 }
+                Self::Q5KSoA {
+                    qs,
+                    qh,
+                    scales_mins,
+                    rows,
+                    cols,
+                } => {
+                    gemv::gemv_q5k_soa(dev, qs, qh, scales_mins, x, out, *rows, *cols, batch);
+                }
+                Self::Q6KSoA {
+                    ql,
+                    qh,
+                    scales,
+                    rows,
+                    cols,
+                } => {
+                    gemv::gemv_q6k_soa(dev, ql, qh, scales, x, out, *rows, *cols, batch);
+                }
                 Self::UProg24 { .. }
                 | Self::U3Tmac { .. }
                 | Self::U3Tmac64 { .. }
@@ -1188,6 +1278,24 @@ impl WeightMatrix {
                 } => {
                     gemv::gemv_q4k_direct(dev, raw_u32, x, out, *rows, *cols, batch.min(8));
                 }
+                Self::Q5KSoA {
+                    qs,
+                    qh,
+                    scales_mins,
+                    rows,
+                    cols,
+                } => {
+                    gemm::gemm_q5k_soa(dev, qs, qh, scales_mins, x, out, batch, *rows, *cols);
+                }
+                Self::Q6KSoA {
+                    ql,
+                    qh,
+                    scales,
+                    rows,
+                    cols,
+                } => {
+                    gemm::gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, *rows, *cols);
+                }
                 Self::UProg24 { .. }
                 | Self::U3Tmac { .. }
                 | Self::U3Tmac64 { .. }
@@ -1230,6 +1338,80 @@ impl WeightMatrix {
                 self.embed_gather(dev, token_ids, out, batch);
             }
         }
+    }
+
+    /// Gather token embeddings for `tokens` into `out` (`[tokens.len(), cols]`).
+    /// Uses scalar kernel-arg dispatch for `tokens.len() == 1` to avoid per-step GPU buffer allocation.
+    pub fn embed_gather_tokens(&self, dev: &UmaDevice, tokens: &[u32], out: &GpuBuffer) {
+        if tokens.len() == 1 {
+            let tok = tokens[0];
+            match self {
+                Self::F32 { buf, cols, .. } => {
+                    embedding::embedding_f32_single(dev, buf, tok, out, *cols);
+                    return;
+                }
+                Self::F16Packed { buf, cols, .. } => {
+                    embedding::embedding_f16_packed_single(dev, buf, tok, out, *cols);
+                    return;
+                }
+                Self::Bf16Packed { buf, rows, cols } => {
+                    embedding::embedding_bf16_sharded_single(dev, buf, tok, out, *cols, 0, *rows);
+                    return;
+                }
+                Self::Q8_0SoA {
+                    qs,
+                    scales,
+                    cols,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                    ..
+                } => {
+                    embedding::embedding_q8_0_soa_strided_single(
+                        dev,
+                        qs,
+                        scales,
+                        tok,
+                        out,
+                        *cols,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                    );
+                    return;
+                }
+                Self::Q4KSoA {
+                    qs,
+                    scales_mins,
+                    cols,
+                    ..
+                } => {
+                    embedding::embedding_q4k_soa_single(dev, qs, scales_mins, tok, out, *cols);
+                    return;
+                }
+                Self::Q5KSoA {
+                    qs,
+                    qh,
+                    scales_mins,
+                    cols,
+                    ..
+                } => {
+                    embedding::embedding_q5k_soa_single(dev, qs, qh, scales_mins, tok, out, *cols);
+                    return;
+                }
+                Self::Q6KSoA {
+                    ql,
+                    qh,
+                    scales,
+                    cols,
+                    ..
+                } => {
+                    embedding::embedding_q6k_soa_single(dev, ql, qh, scales, tok, out, *cols);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let g_tok = dev.create_u32(tokens);
+        self.embed_gather(dev, &g_tok, out, tokens.len());
     }
 
     /// Gather token embeddings for `token_ids` into `out` (`[batch, cols]`).
@@ -1277,6 +1459,33 @@ impl WeightMatrix {
                 ..
             } => {
                 embedding::embedding_q4k_soa(dev, qs, scales_mins, token_ids, out, batch, *cols);
+            }
+            Self::Q5KSoA {
+                qs,
+                qh,
+                scales_mins,
+                cols,
+                ..
+            } => {
+                embedding::embedding_q5k_soa(
+                    dev,
+                    qs,
+                    qh,
+                    scales_mins,
+                    token_ids,
+                    out,
+                    batch,
+                    *cols,
+                );
+            }
+            Self::Q6KSoA {
+                ql,
+                qh,
+                scales,
+                cols,
+                ..
+            } => {
+                embedding::embedding_q6k_soa(dev, ql, qh, scales, token_ids, out, batch, *cols);
             }
             Self::Q4_0SoA { .. }
             | Self::Q4KDirect { .. }

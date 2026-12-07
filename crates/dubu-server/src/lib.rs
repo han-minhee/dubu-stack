@@ -345,8 +345,7 @@ async fn chat_completions(
         top_k: req.top_k.unwrap_or(40),
         top_p: req.top_p.unwrap_or(0.95),
         seed: req.seed.unwrap_or(42),
-        stop_tokens: Vec::new(),
-        speculative_ngram: false,
+        ..GenerateParams::default()
     };
 
     if req.stream {
@@ -410,6 +409,8 @@ fn stream_chat_sse(
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
     let (stats_tx, stats_rx) = tokio::sync::oneshot::channel();
     let (ev_tx, ev_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
     let now = epoch_secs();
     let req_id = format!("chatcmpl-dubu-{now}");
     let max_tokens = params.max_tokens;
@@ -418,33 +419,47 @@ fn stream_chat_sse(
         let ids = engine
             .tokenizer
             .encode(&prompt, engine.tokenizer.add_bos_token);
-        if let Ok((_, stats)) = engine.generate_tokens(&ids, &params, Some(tx)) {
+        if let Ok((_, stats)) =
+            engine.generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker))
+        {
             let _ = stats_tx.send(stats);
         }
     });
 
     tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            let chunk = json!({
-                "id": req_id,
-                "object": "chat.completion.chunk",
-                "created": now,
-                "model": model_id,
-                "choices": [{
-                    "index": 0,
-                    "delta": {"content": ev.text},
-                    "finish_reason": Value::Null,
-                }]
-            });
-            if ev_tx
-                .send(Ok(Event::default().data(chunk.to_string())))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            if ev.finished {
-                break;
+        loop {
+            tokio::select! {
+                _ = ev_tx.closed() => {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                maybe = rx.recv() => {
+                    let Some(ev) = maybe else {
+                        break;
+                    };
+                    let chunk = json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": now,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"content": ev.text},
+                            "finish_reason": Value::Null,
+                        }]
+                    });
+                    if ev_tx
+                        .send(Ok(Event::default().data(chunk.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    if ev.finished {
+                        break;
+                    }
+                }
             }
         }
         let final_chunk = match stats_rx.await {
