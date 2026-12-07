@@ -152,7 +152,7 @@ fn grouped_rms_norm_kernel(
 /// Zero shared memory and zero `sync_cube()` barriers.
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn quantize_subblock32_q8_1(
+pub(crate) fn quantize_subblock32_q8_1(
     val: f32,
     active: bool,
     blk_lane: usize,

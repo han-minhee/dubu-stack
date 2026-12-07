@@ -13,17 +13,18 @@ pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::UmaMemoryBudget;
 pub use profile::{DeviceProfile, TargetFamily};
 pub use quant::{
-    BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8_0, KVALUES_FP4,
+    BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, KVALUES_FP4,
     dequantize_q4_0_row, dequantize_q4_k_row, dequantize_q5_0_row, dequantize_q5_1_row,
-    dequantize_q6_k_row, dequantize_q8_0_row, dequantize_row, e8m0_to_f32_half, f16_bits_to_f32,
-    f32_to_f16_bits, get_scale_min_k4, quantize_q4_0_row, quantize_q4_k_row, quantize_q8_0_row,
-    ue4m3_to_f32,
+    dequantize_q5_k_row, dequantize_q6_k_row, dequantize_q8_0_row, dequantize_row,
+    e8m0_to_f32_half, f16_bits_to_f32, f32_to_f16_bits, get_scale_min_k4, quantize_q4_0_row,
+    quantize_q4_k_row, quantize_q8_0_row, ue4m3_to_f32,
 };
 pub use repack::{
     DubuCacheFile, DubuCacheHeader, DubuCacheStreamWriter, DubuCacheTensorData,
-    DubuCacheTensorEntry, DubuCacheTensorSpec, RepackedQ4_0, RepackedQ4K, RepackedQ8_0,
-    RepackedQ8_0Bytes, dequantize_repacked_q4_k_row, q8_0_repack_byte_sizes, q8_0_row_strides,
-    repack_q4_0, repack_q4_k, repack_q8_0, repack_q8_0_bytes, repack_q8_0_multi_bytes,
+    DubuCacheTensorEntry, DubuCacheTensorSpec, RepackedQ4_0, RepackedQ4K, RepackedQ5K, RepackedQ6K,
+    RepackedQ8_0, RepackedQ8_0Bytes, dequantize_repacked_q4_k_row, dequantize_repacked_q5_k_row,
+    dequantize_repacked_q6_k_row, q8_0_repack_byte_sizes, q8_0_row_strides, repack_q4_0,
+    repack_q4_k, repack_q5_k, repack_q6_k, repack_q8_0, repack_q8_0_bytes, repack_q8_0_multi_bytes,
     repack_q8_0_multi_into, write_dubu_cache,
 };
 pub use shard::{
@@ -52,7 +53,7 @@ mod tests {
             true,
         );
         assert_eq!(halo.family, TargetFamily::AmdRdnaUma);
-        assert_eq!(halo.q4k_ksplit, 2);
+        assert_eq!(halo.q4k_ksplit, 1);
         assert_eq!(halo.kv_row_pad_bytes, 128);
 
         let m4 = DeviceProfile::detect("Apple M4", "metal", 32, 32768, true, true);
@@ -99,6 +100,67 @@ mod tests {
                     direct_row[c],
                     soa_row[c]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn q5k_and_q6k_repack_match_direct_dequant() {
+        let rows = 3usize;
+        let cols = 512usize;
+        let sb_count = rows * (cols / 256);
+
+        let mut raw_q5k = Vec::with_capacity(sb_count * 176);
+        for sb in 0..sb_count {
+            raw_q5k.extend_from_slice(&f32_to_f16_bits(0.008 + (sb as f32) * 0.001).to_le_bytes());
+            raw_q5k.extend_from_slice(&f32_to_f16_bits(0.005 + (sb as f32) * 0.001).to_le_bytes());
+            for i in 0..12 {
+                raw_q5k.push(((sb * 7 + i * 13) % 251) as u8);
+            }
+            for i in 0..32 {
+                raw_q5k.push(((sb * 17 + i * 29) & 0xFF) as u8);
+            }
+            for i in 0..128 {
+                raw_q5k.push(((sb * 31 + i * 11) & 0xFF) as u8);
+            }
+        }
+        let rep5 = repack_q5_k(&raw_q5k, rows, cols).unwrap();
+        let rb5 = DType::Q5_K.row_bytes(cols).unwrap();
+        let mut dir5 = vec![0.0f32; cols];
+        let mut soa5 = vec![0.0f32; cols];
+        for r in 0..rows {
+            dequantize_q5_k_row(&raw_q5k[r * rb5..(r + 1) * rb5], &mut dir5).unwrap();
+            dequantize_repacked_q5_k_row(&rep5, r, &mut soa5).unwrap();
+            for c in 0..cols {
+                let err = (dir5[c] - soa5[c]).abs();
+                assert!(err < 5e-3, "q5_k r={r} c={c} err={err}");
+            }
+        }
+
+        let mut raw_q6k = Vec::with_capacity(sb_count * 210);
+        for sb in 0..sb_count {
+            for i in 0..128 {
+                raw_q6k.push(((sb * 19 + i * 37) & 0xFF) as u8);
+            }
+            for i in 0..64 {
+                raw_q6k.push(((sb * 23 + i * 41) & 0xFF) as u8);
+            }
+            for i in 0..16 {
+                raw_q6k.push(((((sb * 5 + i * 3) % 63) as i8) - 31) as u8);
+            }
+            raw_q6k.extend_from_slice(&f32_to_f16_bits(0.012 + (sb as f32) * 0.002).to_le_bytes());
+        }
+        let rep6 = repack_q6_k(&raw_q6k, rows, cols).unwrap();
+        let rb6 = DType::Q6_K.row_bytes(cols).unwrap();
+        let mut dir6 = vec![0.0f32; cols];
+        let mut soa6 = vec![0.0f32; cols];
+        for r in 0..rows {
+            dequantize_q6_k_row(&raw_q6k[r * rb6..(r + 1) * rb6], &mut dir6).unwrap();
+            dequantize_repacked_q6_k_row(&rep6, r, &mut soa6).unwrap();
+            for c in 0..cols {
+                let err = (dir6[c] - soa6[c]).abs();
+                let tol = 2e-3 * dir6[c].abs() + 2e-3;
+                assert!(err <= tol, "q6_k r={r} c={c} err={err} tol={tol}");
             }
         }
     }

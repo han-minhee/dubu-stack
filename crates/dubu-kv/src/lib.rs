@@ -95,6 +95,18 @@ impl LayerKvSpec {
         }
     }
 
+    pub const fn recurrent() -> Self {
+        Self {
+            n_kv_heads: 0,
+            head_dim: 0,
+            shared_source: None,
+            kv_tied_k_v: false,
+            is_recurrent: true,
+            window_size: 0,
+            indexer_k_dim: 0,
+        }
+    }
+
     pub const fn with_indexer_k(mut self, indexer_k_dim: usize) -> Self {
         self.indexer_k_dim = indexer_k_dim;
         self
@@ -280,6 +292,10 @@ pub struct SequenceKv {
     pub comp_blocks_done: HashMap<usize, usize>,
     /// Transient per-step selected sparse indices shared across DeepSeek V4.1 `topk_src` consumers.
     pub shared_sparse_sel: HashMap<usize, (GpuBuffer, GpuBuffer, usize)>,
+    /// Reusable GPU scratch buffers for zero-sync Qwen4 QSA block scoring & selection.
+    pub qsa_scores: Option<GpuBuffer>,
+    pub qsa_sel_pos: Option<GpuBuffer>,
+    pub qsa_sel_cnt: Option<GpuBuffer>,
 }
 
 impl SequenceKv {
@@ -287,6 +303,33 @@ impl SequenceKv {
         !self.conv_states.is_empty()
             || !self.ssm_states.is_empty()
             || !self.comp_blocks_done.is_empty()
+    }
+
+    pub fn ensure_qsa_buffers(
+        &mut self,
+        dev: &UmaDevice,
+        scores_len: usize,
+        sel_pos_len: usize,
+        batch: usize,
+    ) -> (&GpuBuffer, &GpuBuffer, &GpuBuffer) {
+        if self.qsa_scores.as_ref().is_none_or(|b| b.len < scores_len) {
+            self.qsa_scores = Some(dev.empty_f32(scores_len.next_power_of_two().max(64)));
+        }
+        if self
+            .qsa_sel_pos
+            .as_ref()
+            .is_none_or(|b| b.len < sel_pos_len)
+        {
+            self.qsa_sel_pos = Some(dev.empty_u32(sel_pos_len.next_power_of_two().max(64)));
+        }
+        if self.qsa_sel_cnt.as_ref().is_none_or(|b| b.len < batch) {
+            self.qsa_sel_cnt = Some(dev.empty_u32(batch.next_power_of_two().max(16)));
+        }
+        (
+            self.qsa_scores.as_ref().unwrap(),
+            self.qsa_sel_pos.as_ref().unwrap(),
+            self.qsa_sel_cnt.as_ref().unwrap(),
+        )
     }
 
     pub fn clear_step_caches(&mut self) {
@@ -307,6 +350,93 @@ impl SequenceKv {
         self.comp_staging_gates.clear();
         self.comp_blocks_done.clear();
         self.shared_sparse_sel.clear();
+    }
+
+    /// Snapshot all recurrent GPU states (`conv_states`, `ssm_states`) via device-to-device copies,
+    /// reusing preallocated buffers in `dst` when lengths match.
+    pub fn snapshot_recurrent_states(&self, dev: &UmaDevice, dst: &mut RecurrentStateSnapshot) {
+        clone_gpu_state_map(dev, &self.conv_states, &mut dst.conv_states);
+        clone_gpu_state_map(dev, &self.ssm_states, &mut dst.ssm_states);
+    }
+
+    /// Restore all recurrent GPU states (`conv_states`, `ssm_states`) from `src` via device-to-device copies.
+    pub fn restore_recurrent_states(&mut self, dev: &UmaDevice, src: &RecurrentStateSnapshot) {
+        clone_gpu_state_map(dev, &src.conv_states, &mut self.conv_states);
+        clone_gpu_state_map(dev, &src.ssm_states, &mut self.ssm_states);
+    }
+}
+
+/// Snapshot of all GPU recurrent buffers (`conv_states` + `ssm_states`) for a sequence prefix or rollback point.
+#[derive(Default)]
+pub struct RecurrentStateSnapshot {
+    pub conv_states: HashMap<usize, GpuBuffer>,
+    pub ssm_states: HashMap<usize, GpuBuffer>,
+}
+
+fn clone_gpu_state_map(
+    dev: &UmaDevice,
+    src: &HashMap<usize, GpuBuffer>,
+    dst: &mut HashMap<usize, GpuBuffer>,
+) {
+    dst.retain(|k, _| src.contains_key(k));
+    for (&k, v) in src {
+        let needs_alloc = dst.get(&k).is_none_or(|b| b.len != v.len);
+        if needs_alloc {
+            dst.insert(k, dev.empty_f32(v.len));
+        }
+        let target = dst.get(&k).expect("inserted");
+        sampling::copy_u32_range(dev, v, target, 0, 0, v.len);
+    }
+}
+
+/// Amortized O(1) generation-stamped LRU index keyed by `u64` prefix hash.
+#[derive(Default)]
+struct LruIndex {
+    seq: u64,
+    gen_map: HashMap<u64, u64>,
+    queue: VecDeque<(u64, u64)>,
+}
+
+impl LruIndex {
+    fn touch(&mut self, key: u64) {
+        self.seq = self.seq.wrapping_add(1);
+        self.gen_map.insert(key, self.seq);
+        self.queue.push_back((key, self.seq));
+        if self.queue.len() > self.gen_map.len().saturating_mul(4).saturating_add(256) {
+            let gen_map = &self.gen_map;
+            self.queue.retain(|(k, g)| gen_map.get(k) == Some(g));
+        }
+    }
+
+    fn remove(&mut self, key: u64) {
+        self.gen_map.remove(&key);
+    }
+
+    fn pop_oldest_matching<F>(&mut self, mut pred: F) -> Option<u64>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        let mut skipped_live = Vec::new();
+        let mut chosen = None;
+        while let Some((k, g)) = self.queue.pop_front() {
+            if self.gen_map.get(&k) != Some(&g) {
+                continue;
+            }
+            if pred(k) {
+                self.gen_map.remove(&k);
+                chosen = Some(k);
+                break;
+            }
+            skipped_live.push((k, g));
+        }
+        for item in skipped_live.into_iter().rev() {
+            self.queue.push_front(item);
+        }
+        chosen
+    }
+
+    fn len(&self) -> usize {
+        self.gen_map.len()
     }
 }
 
@@ -480,7 +610,10 @@ pub struct PagedKvCache {
     ref_counts: Vec<usize>,
     prefix_map: HashMap<u64, u32>,
     prefix_phys_to_hash: HashMap<u32, u64>,
-    prefix_lru: VecDeque<u64>,
+    prefix_lru: LruIndex,
+    recurrent_checkpoints: HashMap<u64, RecurrentStateSnapshot>,
+    recurrent_lru: LruIndex,
+    max_recurrent_checkpoints: usize,
     ssd_spill: Option<KvSsdSpillStore>,
     offload_stats: KvOffloadStats,
 }
@@ -561,6 +694,8 @@ impl PagedKvCache {
             )?),
             _ => None,
         };
+        let has_recurrent = config.layer_specs.iter().any(|s| s.is_recurrent);
+        let max_recurrent_checkpoints = if has_recurrent { 4 } else { 0 };
         Ok(Self {
             config,
             row_stride_u32,
@@ -573,7 +708,10 @@ impl PagedKvCache {
             ref_counts,
             prefix_map: HashMap::new(),
             prefix_phys_to_hash: HashMap::new(),
-            prefix_lru: VecDeque::new(),
+            prefix_lru: LruIndex::default(),
+            recurrent_checkpoints: HashMap::new(),
+            recurrent_lru: LruIndex::default(),
+            max_recurrent_checkpoints,
             ssd_spill,
             offload_stats: KvOffloadStats::default(),
         })
@@ -586,24 +724,30 @@ impl PagedKvCache {
     }
 
     fn touch_prefix(&mut self, hash: u64) {
-        self.prefix_lru.retain(|&h| h != hash);
-        self.prefix_lru.push_back(hash);
+        self.prefix_lru.touch(hash);
     }
 
     fn evict_one_prefix_block(&mut self, dev: &UmaDevice) -> Result<Option<u32>> {
-        let victim = self.prefix_lru.iter().enumerate().find_map(|(pos, &h)| {
-            let &phys = self.prefix_map.get(&h)?;
-            (self.ref_counts[phys as usize] == 1).then_some((pos, h, phys))
-        });
-        let Some((pos, hash, phys)) = victim else {
+        let ref_counts = &self.ref_counts;
+        let prefix_map = &self.prefix_map;
+        let Some(hash) = self.prefix_lru.pop_oldest_matching(|h| {
+            prefix_map
+                .get(&h)
+                .is_some_and(|&phys| ref_counts[phys as usize] == 1)
+        }) else {
             return Ok(None);
         };
-
-        self.prefix_lru.remove(pos);
-        self.prefix_map.remove(&hash);
+        let phys = self
+            .prefix_map
+            .remove(&hash)
+            .expect("matched in prefix_map");
         self.prefix_phys_to_hash.remove(&phys);
         self.ref_counts[phys as usize] = 0;
         self.offload_stats.prefix_evictions += 1;
+        if self.ssd_spill.is_none() {
+            self.recurrent_checkpoints.remove(&hash);
+            self.recurrent_lru.remove(hash);
+        }
 
         if let Some(store) = &mut self.ssd_spill
             && store.max_slots > 0
@@ -694,6 +838,9 @@ impl PagedKvCache {
             comp_staging_gates: HashMap::new(),
             comp_blocks_done: HashMap::new(),
             shared_sparse_sel: HashMap::new(),
+            qsa_scores: None,
+            qsa_sel_pos: None,
+            qsa_sel_cnt: None,
         }
     }
 
@@ -729,14 +876,47 @@ impl PagedKvCache {
         let bs = self.config.block_size;
         let mut reused_tokens = 0usize;
 
-        // Prefix reuse only applies to stateless attention models unless the caller snapshots recurrent states.
+        // Prefix reuse applies to stateless attention models, callers managing external recurrent
+        // snapshots (`allow_recurrent`), or built-in hybrid recurrent checkpoints.
         let has_recurrent = self.config.layer_specs.iter().any(|s| s.is_recurrent);
-        if (allow_recurrent || !has_recurrent) && seq.seq_len == 0 && all_tokens.len() > bs {
+        let use_internal_ckpt = has_recurrent && !allow_recurrent;
+        if seq.seq_len == 0
+            && all_tokens.len() > bs
+            && (allow_recurrent || !has_recurrent || self.max_recurrent_checkpoints > 0)
+        {
             let full_blocks = (all_tokens.len() - 1) / bs;
+            let mut candidate_hashes = Vec::with_capacity(full_blocks);
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             for b in 0..full_blocks {
                 let chunk = &all_tokens[b * bs..(b + 1) * bs];
                 h = hash_block(h, chunk);
+                let in_ram = self.prefix_map.contains_key(&h);
+                let in_ssd = self
+                    .ssd_spill
+                    .as_ref()
+                    .is_some_and(|s| s.map.contains_key(&h));
+                if in_ram || in_ssd {
+                    candidate_hashes.push(h);
+                } else {
+                    break;
+                }
+            }
+            if use_internal_ckpt {
+                while let Some(&last_h) = candidate_hashes.last() {
+                    if self.recurrent_checkpoints.contains_key(&last_h) {
+                        break;
+                    }
+                    candidate_hashes.pop();
+                }
+            }
+
+            let target_ckpt_hash = if use_internal_ckpt {
+                candidate_hashes.last().copied()
+            } else {
+                None
+            };
+
+            for h in candidate_hashes {
                 if let Some(&phys) = self.prefix_map.get(&h) {
                     self.ref_counts[phys as usize] += 1;
                     self.touch_prefix(h);
@@ -808,6 +988,21 @@ impl PagedKvCache {
                 } else {
                     break;
                 }
+            }
+            if reused_tokens > 0
+                && let Some(ckpt_h) = target_ckpt_hash
+                && seq.block_table.len() * bs == reused_tokens
+            {
+                if let Some(ckpt) = self.recurrent_checkpoints.get(&ckpt_h) {
+                    seq.restore_recurrent_states(dev, ckpt);
+                    self.recurrent_lru.touch(ckpt_h);
+                }
+            } else if has_recurrent
+                && target_ckpt_hash.is_some()
+                && seq.block_table.len() * bs != reused_tokens
+            {
+                self.rollback(seq, 0);
+                reused_tokens = 0;
             }
             seq.seq_len = reused_tokens;
             seq.token_history = all_tokens[..reused_tokens].to_vec();
@@ -888,6 +1083,43 @@ impl PagedKvCache {
         }
     }
 
+    /// Pin full KV blocks up to `tokens` and snapshot GPU recurrent states (`ssm_states` + `conv_states`)
+    /// at the final block boundary (`tokens.len() % block_size == 0`) for hybrid GDN/SSM prefix reuse.
+    pub fn save_recurrent_checkpoint(
+        &mut self,
+        dev: &UmaDevice,
+        seq: &mut SequenceKv,
+        tokens: &[u32],
+    ) {
+        if self.max_recurrent_checkpoints == 0
+            || tokens.is_empty()
+            || !tokens.len().is_multiple_of(self.config.block_size)
+        {
+            return;
+        }
+        self.commit_prefix_blocks(seq, tokens);
+        let target_blocks = tokens.len() / self.config.block_size;
+        let Some(&last_h) = seq.prefix_hashes.get(target_blocks - 1) else {
+            return;
+        };
+        if self.recurrent_checkpoints.contains_key(&last_h) {
+            self.recurrent_lru.touch(last_h);
+            return;
+        }
+        let mut snap = if self.recurrent_lru.len() >= self.max_recurrent_checkpoints
+            && let Some(evict_h) = self.recurrent_lru.pop_oldest_matching(|_| true)
+        {
+            self.recurrent_checkpoints
+                .remove(&evict_h)
+                .unwrap_or_default()
+        } else {
+            RecurrentStateSnapshot::default()
+        };
+        seq.snapshot_recurrent_states(dev, &mut snap);
+        self.recurrent_checkpoints.insert(last_h, snap);
+        self.recurrent_lru.touch(last_h);
+    }
+
     /// Rollback sequence length to `checkpoint_len` (for speculative decoding draft rejection).
     pub fn rollback(&mut self, seq: &mut SequenceKv, checkpoint_len: usize) {
         let keep_blocks = checkpoint_len.div_ceil(self.config.block_size);
@@ -897,7 +1129,12 @@ impl PagedKvCache {
         if checkpoint_len < seq.seq_len {
             seq.seq_len = checkpoint_len;
             seq.token_history.truncate(checkpoint_len);
+            seq.indexer_k_pooled_blocks.clear();
         }
+        self.truncate_blocks(seq, keep_blocks);
+    }
+
+    fn truncate_blocks(&mut self, seq: &mut SequenceKv, keep_blocks: usize) {
         while seq.block_table.len() > keep_blocks {
             if let Some(blk) = seq.block_table.pop() {
                 let rc = &mut self.ref_counts[blk as usize];
@@ -914,8 +1151,18 @@ impl PagedKvCache {
 
     /// Release all blocks owned by a finished sequence.
     pub fn free_sequence(&mut self, seq: &mut SequenceKv) {
-        self.rollback(seq, 0);
+        seq.seq_len = 0;
+        seq.token_history.clear();
+        seq.indexer_k_pooled_blocks.clear();
+        self.truncate_blocks(seq, 0);
         seq.clear_recurrent_states();
+    }
+
+    /// Number of currently allocated KV blocks across active sequences and prefix cache.
+    pub fn used_blocks(&self) -> usize {
+        self.config
+            .max_blocks
+            .saturating_sub(self.free_blocks.len())
     }
 }
 
@@ -1218,5 +1465,45 @@ mod tests {
         let mut s4 = cache.new_sequence(&dev);
         assert_eq!(cache.prepare_for_tokens(&dev, &mut s4, &p_full).unwrap(), 0);
         cache.free_sequence(&mut s4);
+    }
+
+    #[test]
+    fn paged_kv_hybrid_recurrent_checkpoint_and_o1_lru() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let specs = vec![LayerKvSpec::recurrent(), LayerKvSpec::standard(1, 32)];
+        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8_0).unwrap();
+        let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
+
+        let p1: Vec<u32> = (1..=20).collect();
+        let mut s1 = cache.new_sequence(&dev);
+        assert_eq!(cache.prepare_for_tokens(&dev, &mut s1, &p1).unwrap(), 0);
+        let c_pat: Vec<f32> = (0..64).map(|i| i as f32 * 0.25 + 1.0).collect();
+        let s_pat: Vec<f32> = (0..128).map(|i| (i as f32) * 0.5 - 3.0).collect();
+        s1.conv_states.insert(0, dev.create_f32(&c_pat));
+        s1.ssm_states.insert(0, dev.create_f32(&s_pat));
+        s1.seq_len = 16;
+        cache.save_recurrent_checkpoint(&dev, &mut s1, &p1[..16]);
+        dev.sync().unwrap();
+        cache.free_sequence(&mut s1);
+
+        // Turn 2 shares the first 16 tokens plus new tokens -> must restore block + GPU recurrent buffers bit-for-bit.
+        let mut p2 = p1[..16].to_vec();
+        p2.extend_from_slice(&[99, 100, 101, 102]);
+        let mut s2 = cache.new_sequence(&dev);
+        let reused = cache.prepare_for_tokens(&dev, &mut s2, &p2).unwrap();
+        assert_eq!(reused, 16);
+        assert_eq!(s2.seq_len, 16);
+        assert_eq!(dev.read_f32(&s2.conv_states[&0]).unwrap(), c_pat);
+        assert_eq!(dev.read_f32(&s2.ssm_states[&0]).unwrap(), s_pat);
+        cache.free_sequence(&mut s2);
+
+        // O(1) LruIndex touch updates recency cleanly
+        let mut lru = LruIndex::default();
+        lru.touch(10);
+        lru.touch(20);
+        lru.touch(10); // moves 10 after 20
+        assert_eq!(lru.pop_oldest_matching(|_| true), Some(20));
+        assert_eq!(lru.pop_oldest_matching(|_| true), Some(10));
+        assert_eq!(lru.pop_oldest_matching(|_| true), None);
     }
 }

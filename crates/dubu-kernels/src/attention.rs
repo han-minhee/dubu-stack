@@ -1,4 +1,6 @@
+use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
+use half::f16;
 
 use crate::backend::{GpuBuffer, UmaDevice};
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
@@ -114,11 +116,417 @@ fn read_kv_elem(cache: &[u32], row_base: usize, d: usize, #[comptime] kv_q8: boo
     }
 }
 
+/// Tiled hardware WMMA (`16x16x16` `f16 -> f32`) causal online-softmax prefill FlashAttention
+/// supporting `F16` and `Q8_0` paged KV cache, sliding-window (`window_size`), attention sinks,
+/// and `head_dim` in `{128, 256, 512}` on Wave32 `cmma` targets (`Br = 16, Bc = 32, CubeDim = 128`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
+fn flash_attention_prefill_wmma_w32_kernel(
+    q: &[f32],
+    block_table: &[u32],
+    k_cache: &[u32],
+    v_cache: &[u32],
+    sinks: &[f32],
+    out: &mut [f32],
+    pos_start: u32,
+    batch: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    block_size: u32,
+    row_stride_u32: u32,
+    window_size: u32,
+    scale: f32,
+    #[comptime] has_sinks: bool,
+    #[comptime] kv_q8: bool,
+    #[comptime] hd_c: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = tid / 32usize;
+    let lane = tid % 32usize;
+    let b_base = (CUBE_POS_X as usize) * 16usize;
+    let h = CUBE_POS_Y as usize;
+
+    let nh = n_heads as usize;
+    let nkv = n_kv_heads as usize;
+    let kv_h = h / (nh / nkv);
+    let bs = block_size as usize;
+    let rstride = row_stride_u32 as usize;
+    let batch_u = batch as usize;
+    let pos_s = pos_start as usize;
+    let win = window_size as usize;
+    let q_stride = comptime!(hd_c + 8usize);
+    let n_slabs = comptime!(hd_c / 64usize);
+
+    let mut sh_q = Shared::<[f16]>::new_slice(comptime!(16usize * (hd_c + 8usize)));
+    // Reused as K[32 x 72] during Q@K^T and V^T[64 x 36] during P@V per 64-col slab.
+    let mut sh_kv = Shared::<[f16]>::new_slice(64usize * 36usize);
+    let mut sh_o = Shared::<[f32]>::new_slice(comptime!(16usize * hd_c));
+    let mut sh_s = Shared::<[f32]>::new_slice(16usize * 32usize);
+    let mut sh_p = Shared::<[f16]>::new_slice(16usize * 32usize);
+    let mut sh_tmp = Shared::<[f32]>::new_slice(4usize * 256usize);
+    let mut sh_m = Shared::<[f32]>::new_slice(16usize);
+    let mut sh_l = Shared::<[f32]>::new_slice(16usize);
+    let mut sh_alpha = Shared::<[f32]>::new_slice(16usize);
+
+    // Cooperatively load Q[16 x hd_c] -> sh_q (f16) and zero sh_o.
+    let q_iters = comptime!((16usize * hd_c) / 128usize);
+    #[unroll]
+    for e in 0..q_iters {
+        let idx = e * 128usize + tid;
+        let qr = idx / hd_c;
+        let qd = idx % hd_c;
+        let gb = b_base + qr;
+        sh_q[qr * q_stride + qd] = if gb < batch_u {
+            f16::cast_from(q[(gb * nh + h) * hd_c + qd])
+        } else {
+            f16::new(0.0f32)
+        };
+        sh_o[idx] = 0.0f32;
+    }
+    if tid < 16usize {
+        if has_sinks {
+            sh_m[tid] = sinks[h];
+            sh_l[tid] = 1.0f32;
+        } else {
+            sh_m[tid] = f32::new(-1.0e30_f32);
+            sh_l[tid] = 0.0f32;
+        }
+    }
+    sync_cube();
+
+    let b_last = select(
+        b_base + 15usize < batch_u,
+        b_base + 15usize,
+        batch_u - 1usize,
+    );
+    let max_kv = pos_s + b_last + 1usize;
+    let first_kv_len = pos_s + b_base + 1usize;
+    let t_min = if win > 0usize && first_kv_len > win {
+        first_kv_len - win
+    } else {
+        0usize
+    };
+
+    let mut a_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+
+    // Thread mapping to load [32 rows x 64 cols] in 1 pass (16 elems/thread):
+    let tk = tid / 4usize;
+    let sub_in_slab = (tid % 4usize) / 2usize;
+    let half_sub = tid % 2usize;
+    let d_loc = sub_in_slab * 32usize + half_sub * 16usize;
+
+    let mut t_base = t_min;
+    while t_base < max_kv {
+        let c_s0 = cmma::Matrix::<f32>::from_value(
+            MatrixIdent::Accumulator,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+        let c_s1 = cmma::Matrix::<f32>::from_value(
+            MatrixIdent::Accumulator,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+
+        let kv_pos = t_base + tk;
+        let k_valid = kv_pos < max_kv;
+        let row_base = if k_valid {
+            let blk_idx = kv_pos / bs;
+            let slot = kv_pos % bs;
+            let phys_blk = block_table[blk_idx] as usize;
+            ((phys_blk * bs + slot) * nkv + kv_h) * rstride
+        } else {
+            0usize
+        };
+
+        // 1. Slabbed K load + Q @ K^T accumulation across all 4 waves (16 cols/wave/slab).
+        #[unroll]
+        for slab in 0..n_slabs {
+            if k_valid {
+                if kv_q8 {
+                    let q8_sub = slab * 2usize + sub_in_slab;
+                    let sub_off = row_base + q8_sub * 9usize;
+                    let sc = unpack_f16_lo(k_cache[sub_off]);
+                    let q_w_base = sub_off + 1usize + half_sub * 4usize;
+                    #[unroll]
+                    for wi in 0..4usize {
+                        let word = k_cache[q_w_base + wi];
+                        #[unroll]
+                        for bi in 0..4usize {
+                            let qv = sign_extend_i8(word >> ((bi * 8usize) as u32));
+                            sh_kv[tk * 72usize + d_loc + wi * 4usize + bi] =
+                                f16::cast_from(sc * qv);
+                        }
+                    }
+                } else {
+                    let w_base = row_base + (slab * 64usize + d_loc) / 2usize;
+                    #[unroll]
+                    for wi in 0..8usize {
+                        let word = k_cache[w_base + wi];
+                        sh_kv[tk * 72usize + d_loc + wi * 2usize] =
+                            f16::cast_from(unpack_f16_lo(word));
+                        sh_kv[tk * 72usize + d_loc + wi * 2usize + 1usize] =
+                            f16::cast_from(unpack_f16_hi(word));
+                    }
+                }
+            } else {
+                let z = f16::new(0.0f32);
+                #[unroll]
+                for ei in 0..16usize {
+                    sh_kv[tk * 72usize + d_loc + ei] = z;
+                }
+            }
+            sync_cube();
+
+            let d_global = slab * 64usize + p * 16usize;
+            cmma::load(
+                &mut a_mat,
+                sh_q.slice(d_global, comptime!(16usize * (hd_c + 8usize))),
+                q_stride as u32,
+            );
+            cmma::load(
+                &mut b_mat,
+                sh_kv.slice(p * 16usize, 64usize * 36usize),
+                72u32,
+            );
+            cmma::execute(&a_mat, &b_mat, &c_s0, &c_s0);
+            cmma::load(
+                &mut b_mat,
+                sh_kv.slice(16usize * 72usize + p * 16usize, 64usize * 36usize),
+                72u32,
+            );
+            cmma::execute(&a_mat, &b_mat, &c_s1, &c_s1);
+            sync_cube();
+        }
+
+        // Reduce partial scores across 4 waves into sh_s[16 x 32].
+        let tmp_base = p * 256usize;
+        cmma::store(
+            sh_tmp.slice_mut(tmp_base, tmp_base + 256usize),
+            &c_s0,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_cube();
+        #[unroll]
+        for e in 0..2usize {
+            let idx = tid + e * 128usize;
+            let sum = sh_tmp[idx]
+                + sh_tmp[idx + 256usize]
+                + sh_tmp[idx + 512usize]
+                + sh_tmp[idx + 768usize];
+            sh_s[(idx / 16usize) * 32usize + (idx % 16usize)] = sum * scale;
+        }
+        sync_cube();
+
+        cmma::store(
+            sh_tmp.slice_mut(tmp_base, tmp_base + 256usize),
+            &c_s1,
+            16u32,
+            MatrixLayout::RowMajor,
+        );
+        sync_cube();
+        #[unroll]
+        for e in 0..2usize {
+            let idx = tid + e * 128usize;
+            let sum = sh_tmp[idx]
+                + sh_tmp[idx + 256usize]
+                + sh_tmp[idx + 512usize]
+                + sh_tmp[idx + 768usize];
+            sh_s[(idx / 16usize) * 32usize + 16usize + (idx % 16usize)] = sum * scale;
+        }
+        sync_cube();
+
+        // 2. Parallel 8-lane-per-row online softmax across 16 query rows.
+        {
+            let row = tid / 8usize;
+            let c_g = tid % 8usize;
+            let j_base = c_g * 4usize;
+            let gb = b_base + row;
+            let row_valid = gb < batch_u;
+            let pos_q = pos_s + gb;
+            let t_lo = if win > 0usize && pos_q + 1usize > win {
+                pos_q + 1usize - win
+            } else {
+                0usize
+            };
+
+            let s_row = row * 32usize + j_base;
+            let k0 = t_base + j_base;
+            let k1 = k0 + 1usize;
+            let k2 = k0 + 2usize;
+            let k3 = k0 + 3usize;
+            let ok0 = row_valid && (k0 < max_kv) && (k0 <= pos_q) && (k0 >= t_lo);
+            let ok1 = row_valid && (k1 < max_kv) && (k1 <= pos_q) && (k1 >= t_lo);
+            let ok2 = row_valid && (k2 < max_kv) && (k2 <= pos_q) && (k2 >= t_lo);
+            let ok3 = row_valid && (k3 < max_kv) && (k3 <= pos_q) && (k3 >= t_lo);
+            let v0 = select(ok0, sh_s[s_row], f32::new(-1.0e30_f32));
+            let v1 = select(ok1, sh_s[s_row + 1usize], f32::new(-1.0e30_f32));
+            let v2 = select(ok2, sh_s[s_row + 2usize], f32::new(-1.0e30_f32));
+            let v3 = select(ok3, sh_s[s_row + 3usize], f32::new(-1.0e30_f32));
+            let mut m_loc = f32::max(f32::max(v0, v1), f32::max(v2, v3));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 4u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 2u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 1u32));
+
+            let m_old = sh_m[row];
+            let m_new = f32::max(m_old, m_loc);
+            let old_valid = m_old > -1.0e29_f32;
+            let alpha = select(old_valid, f32::exp(m_old - m_new), 0.0f32);
+            let m_new_valid = m_new > -1.0e29_f32;
+
+            let p0 = select(ok0 && m_new_valid, f32::exp(v0 - m_new), 0.0f32);
+            let p1 = select(ok1 && m_new_valid, f32::exp(v1 - m_new), 0.0f32);
+            let p2 = select(ok2 && m_new_valid, f32::exp(v2 - m_new), 0.0f32);
+            let p3 = select(ok3 && m_new_valid, f32::exp(v3 - m_new), 0.0f32);
+            sh_p[s_row] = f16::cast_from(p0);
+            sh_p[s_row + 1usize] = f16::cast_from(p1);
+            sh_p[s_row + 2usize] = f16::cast_from(p2);
+            sh_p[s_row + 3usize] = f16::cast_from(p3);
+
+            let mut l_tile = (p0 + p1) + (p2 + p3);
+            l_tile += plane_shuffle_xor(l_tile, 4u32);
+            l_tile += plane_shuffle_xor(l_tile, 2u32);
+            l_tile += plane_shuffle_xor(l_tile, 1u32);
+
+            if c_g == 0usize {
+                sh_alpha[row] = alpha;
+                sh_m[row] = m_new;
+                sh_l[row] = sh_l[row] * alpha + l_tile;
+            }
+        }
+        sync_cube();
+
+        // 3. Rescale sh_o by row alpha.
+        #[unroll]
+        for e in 0..q_iters {
+            let idx = e * 128usize + tid;
+            let qr = idx / hd_c;
+            sh_o[idx] = sh_o[idx] * sh_alpha[qr];
+        }
+        sync_cube();
+
+        // 4. Slabbed V^T load + O += P[16 x 32] @ V[32 x hd_c] (each wave owns 16 cols per slab).
+        #[unroll]
+        for slab in 0..n_slabs {
+            if k_valid {
+                if kv_q8 {
+                    let q8_sub = slab * 2usize + sub_in_slab;
+                    let sub_off = row_base + q8_sub * 9usize;
+                    let sc = unpack_f16_lo(v_cache[sub_off]);
+                    let q_w_base = sub_off + 1usize + half_sub * 4usize;
+                    #[unroll]
+                    for wi in 0..4usize {
+                        let word = v_cache[q_w_base + wi];
+                        #[unroll]
+                        for bi in 0..4usize {
+                            let qv = sign_extend_i8(word >> ((bi * 8usize) as u32));
+                            sh_kv[(d_loc + wi * 4usize + bi) * 36usize + tk] =
+                                f16::cast_from(sc * qv);
+                        }
+                    }
+                } else {
+                    let w_base = row_base + (slab * 64usize + d_loc) / 2usize;
+                    #[unroll]
+                    for wi in 0..8usize {
+                        let word = v_cache[w_base + wi];
+                        sh_kv[(d_loc + wi * 2usize) * 36usize + tk] =
+                            f16::cast_from(unpack_f16_lo(word));
+                        sh_kv[(d_loc + wi * 2usize + 1usize) * 36usize + tk] =
+                            f16::cast_from(unpack_f16_hi(word));
+                    }
+                }
+            } else {
+                let z = f16::new(0.0f32);
+                #[unroll]
+                for ei in 0..16usize {
+                    sh_kv[(d_loc + ei) * 36usize + tk] = z;
+                }
+            }
+            sync_cube();
+
+            let c_o = cmma::Matrix::<f32>::from_value(
+                MatrixIdent::Accumulator,
+                16usize,
+                16usize,
+                16usize,
+                MatrixLayout::Undefined,
+                0.0f32,
+            );
+            #[unroll]
+            for k_sub in 0..2usize {
+                let k_off = k_sub * 16usize;
+                cmma::load(&mut a_mat, sh_p.slice(k_off, 16usize * 32usize), 32u32);
+                cmma::load(
+                    &mut b_mat,
+                    sh_kv.slice((p * 16usize) * 36usize + k_off, 64usize * 36usize),
+                    36u32,
+                );
+                cmma::execute(&a_mat, &b_mat, &c_o, &c_o);
+            }
+            cmma::store(
+                sh_tmp.slice_mut(tmp_base, tmp_base + 256usize),
+                &c_o,
+                16u32,
+                MatrixLayout::RowMajor,
+            );
+            sync_plane();
+            #[unroll]
+            for e in 0..8usize {
+                let idx = lane + e * 32usize;
+                let orow = idx / 16usize;
+                let ocol = slab * 64usize + p * 16usize + (idx % 16usize);
+                sh_o[orow * hd_c + ocol] += sh_tmp[tmp_base + idx];
+            }
+            sync_cube();
+        }
+
+        t_base += 32usize;
+    }
+
+    // Final normalization and store to global out[batch, n_heads, hd_c].
+    #[unroll]
+    for e in 0..q_iters {
+        let idx = e * 128usize + tid;
+        let qr = idx / hd_c;
+        let qd = idx % hd_c;
+        let gb = b_base + qr;
+        if gb < batch_u {
+            let l_val = sh_l[qr];
+            out[(gb * nh + h) * hd_c + qd] = select(l_val > 0.0f32, sh_o[idx] / l_val, 0.0f32);
+        }
+    }
+}
+
 /// Extended GQA Online-Softmax FlashAttention (`F16` / `Q8_0`, SWA, custom scale, attention sinks, `head_dim <= 512`).
 #[cube(launch_unchecked)]
 fn flash_attention_ex_kernel(
     q: &[f32],
     block_table: &[u32],
+    seq_lens: &[u32],
     k_cache: &[u32],
     v_cache: &[u32],
     sinks: &[f32],
@@ -129,10 +537,12 @@ fn flash_attention_ex_kernel(
     head_dim: u32,
     block_size: u32,
     row_stride_u32: u32,
+    bt_stride: u32,
     window_size: u32,
     scale: f32,
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
+    #[comptime] batched_seqs: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -143,7 +553,16 @@ fn flash_attention_ex_kernel(
     let nkv = n_kv_heads as usize;
     let gqa_group = nh / nkv;
     let kv_h = h / gqa_group;
-    let kv_len = (pos_start as usize) + b + 1usize;
+    let kv_len = if batched_seqs {
+        seq_lens[b] as usize
+    } else {
+        (pos_start as usize) + b + 1usize
+    };
+    let bt_base = if batched_seqs {
+        b * (bt_stride as usize)
+    } else {
+        usize::new(0i64)
+    };
     let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
         kv_len - (window_size as usize)
     } else {
@@ -169,7 +588,7 @@ fn flash_attention_ex_kernel(
     for t in t_start..kv_len {
         let blk_idx = t / (block_size as usize);
         let slot = t % (block_size as usize);
-        let phys_blk = block_table[blk_idx] as usize;
+        let phys_blk = block_table[bt_base + blk_idx] as usize;
         let row_base =
             ((phys_blk * (block_size as usize) + slot) * nkv + kv_h) * (row_stride_u32 as usize);
 
@@ -213,6 +632,7 @@ fn flash_attention_ex_kernel(
 fn flash_attention_plane_kernel(
     q: &[f32],
     block_table: &[u32],
+    seq_lens: &[u32],
     k_cache: &[u32],
     v_cache: &[u32],
     sinks: &[f32],
@@ -223,11 +643,13 @@ fn flash_attention_plane_kernel(
     head_dim: u32,
     block_size: u32,
     row_stride_u32: u32,
+    bt_stride: u32,
     window_size: u32,
     scale: f32,
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
     #[comptime] words_per_lane: u32,
+    #[comptime] batched_seqs: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -237,7 +659,16 @@ fn flash_attention_plane_kernel(
     let nkv = n_kv_heads as usize;
     let gqa_group = nh / nkv;
     let kv_h = h / gqa_group;
-    let kv_len = (pos_start as usize) + b + 1usize;
+    let kv_len = if batched_seqs {
+        seq_lens[b] as usize
+    } else {
+        (pos_start as usize) + b + 1usize
+    };
+    let bt_base = if batched_seqs {
+        b * (bt_stride as usize)
+    } else {
+        usize::new(0i64)
+    };
     let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
         kv_len - (window_size as usize)
     } else {
@@ -303,7 +734,7 @@ fn flash_attention_plane_kernel(
     for t in t_start..kv_len {
         let blk_idx = t / (block_size as usize);
         let slot = t % (block_size as usize);
-        let phys_blk = block_table[blk_idx] as usize;
+        let phys_blk = block_table[bt_base + blk_idx] as usize;
         let row_base =
             ((phys_blk * (block_size as usize) + slot) * nkv + kv_h) * (row_stride_u32 as usize);
 
@@ -626,6 +1057,14 @@ fn write_out_vec4(out: &mut [f32], off: usize, v: Vector<f32, Const<4>>) {
     out[off + 1usize] = v.extract(1usize);
     out[off + 2usize] = v.extract(2usize);
     out[off + 3usize] = v.extract(3usize);
+}
+
+#[cube]
+fn store_sh_vec4(buf: &mut [f32], off: usize, v: Vector<f32, Const<4>>) {
+    buf[off] = v.extract(0usize);
+    buf[off + 1usize] = v.extract(1usize);
+    buf[off + 2usize] = v.extract(2usize);
+    buf[off + 3usize] = v.extract(3usize);
 }
 
 #[cube]
@@ -1214,6 +1653,277 @@ fn flash_attention_split_reduce_kernel(
     }
 }
 
+/// 4-head GQA Split-KV Flash-Decoding (`words_per_lane <= 4`, i.e., `head_dim <= 512` on Wave32):
+/// loads K and V once per KV row and shares them across 4 query heads (4x DRAM KV BW reduction).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
+fn flash_attention_split_kv_gqa4_kernel(
+    q: &[f32],
+    block_table: &[u32],
+    k_cache: &[u32],
+    v_cache: &[u32],
+    sinks: &[f32],
+    split_buf: &mut [f32],
+    pos_start: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    row_stride_u32: u32,
+    window_size: u32,
+    scale: f32,
+    #[comptime] has_sinks: bool,
+    #[comptime] kv_q8: bool,
+    #[comptime] words_per_lane: u32,
+    #[comptime] split_kv: u32,
+) {
+    let n_splits = split_kv as usize;
+    let h0 = (CUBE_POS_X as usize) * 4usize;
+    let h1 = h0 + 1usize;
+    let h2 = h0 + 2usize;
+    let h3 = h0 + 3usize;
+    let split_id = CUBE_POS_Y as usize;
+    let lane = UNIT_POS_X as usize;
+    let hd = head_dim as usize;
+    let nh = n_heads as usize;
+    let nkv = n_kv_heads as usize;
+    let kv_h = h0 / (nh / nkv);
+    let kv_len = (pos_start as usize) + 1usize;
+    let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
+        kv_len - (window_size as usize)
+    } else {
+        0usize
+    };
+    let total_len = kv_len - t_start;
+    let chunk = total_len.div_ceil(n_splits);
+    let s_start = t_start + split_id * chunk;
+    let s_end_raw = s_start + chunk;
+    let s_end = select(s_end_raw < kv_len, s_end_raw, kv_len);
+
+    let pd = CUBE_DIM_X as usize;
+    let d0 = lane * 4usize;
+    let d1 = (lane + pd) * 4usize;
+    let d2 = (lane + pd * 2usize) * 4usize;
+    let d3 = (lane + pd * 3usize) * 4usize;
+
+    let q_b0 = h0 * hd;
+    let q_b1 = h1 * hd;
+    let q_b2 = h2 * hd;
+    let q_b3 = h3 * hd;
+
+    let q0_0 = load_sh_vec4(q, q_b0 + d0);
+    let q1_0 = load_sh_vec4(q, q_b1 + d0);
+    let q2_0 = load_sh_vec4(q, q_b2 + d0);
+    let q3_0 = load_sh_vec4(q, q_b3 + d0);
+    let mut q0_1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q1_1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q2_1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q3_1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q0_2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q1_2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q2_2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q3_2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q0_3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q1_3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q2_3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut q3_3 = Vector::<f32, Const<4>>::new(0.0f32);
+    if words_per_lane >= 2u32 {
+        q0_1 = load_sh_vec4(q, q_b0 + d1);
+        q1_1 = load_sh_vec4(q, q_b1 + d1);
+        q2_1 = load_sh_vec4(q, q_b2 + d1);
+        q3_1 = load_sh_vec4(q, q_b3 + d1);
+    }
+    if words_per_lane == 4u32 {
+        q0_2 = load_sh_vec4(q, q_b0 + d2);
+        q1_2 = load_sh_vec4(q, q_b1 + d2);
+        q2_2 = load_sh_vec4(q, q_b2 + d2);
+        q3_2 = load_sh_vec4(q, q_b3 + d2);
+        q0_3 = load_sh_vec4(q, q_b0 + d3);
+        q1_3 = load_sh_vec4(q, q_b1 + d3);
+        q2_3 = load_sh_vec4(q, q_b2 + d3);
+        q3_3 = load_sh_vec4(q, q_b3 + d3);
+    }
+
+    let mut m0 = f32::new(-1.0e30_f32);
+    let mut l0 = f32::new(0.0f32);
+    let mut m1 = f32::new(-1.0e30_f32);
+    let mut l1 = f32::new(0.0f32);
+    let mut m2 = f32::new(-1.0e30_f32);
+    let mut l2 = f32::new(0.0f32);
+    let mut m3 = f32::new(-1.0e30_f32);
+    let mut l3 = f32::new(0.0f32);
+    if has_sinks && split_id == 0usize {
+        m0 = sinks[h0];
+        l0 = f32::new(1.0f32);
+        m1 = sinks[h1];
+        l1 = f32::new(1.0f32);
+        m2 = sinks[h2];
+        l2 = f32::new(1.0f32);
+        m3 = sinks[h3];
+        l3 = f32::new(1.0f32);
+    }
+
+    let mut a0_0 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a1_0 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a2_0 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a3_0 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a0_1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a1_1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a2_1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a3_1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a0_2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a1_2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a2_2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a3_2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a0_3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a1_3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a2_3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut a3_3 = Vector::<f32, Const<4>>::new(0.0f32);
+
+    let sub0 = d0 / 32usize;
+    let in_sub_w0 = (d0 % 32usize) / 4usize;
+    let q8_off0 = sub0 * 9usize;
+    let sub1 = d1 / 32usize;
+    let in_sub_w1 = (d1 % 32usize) / 4usize;
+    let q8_off1 = sub1 * 9usize;
+    let sub2 = d2 / 32usize;
+    let in_sub_w2 = (d2 % 32usize) / 4usize;
+    let q8_off2 = sub2 * 9usize;
+    let sub3 = d3 / 32usize;
+    let in_sub_w3 = (d3 % 32usize) / 4usize;
+    let q8_off3 = sub3 * 9usize;
+
+    if s_start < s_end {
+        for t in s_start..s_end {
+            let blk_idx = t / (block_size as usize);
+            let slot = t % (block_size as usize);
+            let phys_blk = block_table[blk_idx] as usize;
+            let row_base = ((phys_blk * (block_size as usize) + slot) * nkv + kv_h)
+                * (row_stride_u32 as usize);
+
+            let k0 = read_kv_vec4(k_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
+            let mut dot0 = vec4_dot(q0_0, k0);
+            let mut dot1 = vec4_dot(q1_0, k0);
+            let mut dot2 = vec4_dot(q2_0, k0);
+            let mut dot3 = vec4_dot(q3_0, k0);
+            if words_per_lane >= 2u32 {
+                let k1 = read_kv_vec4(k_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
+                dot0 += vec4_dot(q0_1, k1);
+                dot1 += vec4_dot(q1_1, k1);
+                dot2 += vec4_dot(q2_1, k1);
+                dot3 += vec4_dot(q3_1, k1);
+            }
+            if words_per_lane == 4u32 {
+                let k2 = read_kv_vec4(k_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
+                let k3 = read_kv_vec4(k_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
+                dot0 += vec4_dot(q0_2, k2) + vec4_dot(q0_3, k3);
+                dot1 += vec4_dot(q1_2, k2) + vec4_dot(q1_3, k3);
+                dot2 += vec4_dot(q2_2, k2) + vec4_dot(q2_3, k3);
+                dot3 += vec4_dot(q3_2, k2) + vec4_dot(q3_3, k3);
+            }
+
+            let sc0 = plane_sum(dot0) * scale;
+            let sc1 = plane_sum(dot1) * scale;
+            let sc2 = plane_sum(dot2) * scale;
+            let sc3 = plane_sum(dot3) * scale;
+
+            let m0n = f32::max(m0, sc0);
+            let al0 = f32::exp(m0 - m0n);
+            let p0 = f32::exp(sc0 - m0n);
+            let va0 = Vector::new(al0);
+            let vp0 = Vector::new(p0);
+
+            let m1n = f32::max(m1, sc1);
+            let al1 = f32::exp(m1 - m1n);
+            let p1 = f32::exp(sc1 - m1n);
+            let va1 = Vector::new(al1);
+            let vp1 = Vector::new(p1);
+
+            let m2n = f32::max(m2, sc2);
+            let al2 = f32::exp(m2 - m2n);
+            let p2 = f32::exp(sc2 - m2n);
+            let va2 = Vector::new(al2);
+            let vp2 = Vector::new(p2);
+
+            let m3n = f32::max(m3, sc3);
+            let al3 = f32::exp(m3 - m3n);
+            let p3 = f32::exp(sc3 - m3n);
+            let va3 = Vector::new(al3);
+            let vp3 = Vector::new(p3);
+
+            let v0 = read_kv_vec4(v_cache, row_base, d0, q8_off0, in_sub_w0, kv_q8);
+            a0_0 = fma(vp0, v0, a0_0 * va0);
+            a1_0 = fma(vp1, v0, a1_0 * va1);
+            a2_0 = fma(vp2, v0, a2_0 * va2);
+            a3_0 = fma(vp3, v0, a3_0 * va3);
+            if words_per_lane >= 2u32 {
+                let v1 = read_kv_vec4(v_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
+                a0_1 = fma(vp0, v1, a0_1 * va0);
+                a1_1 = fma(vp1, v1, a1_1 * va1);
+                a2_1 = fma(vp2, v1, a2_1 * va2);
+                a3_1 = fma(vp3, v1, a3_1 * va3);
+            }
+            if words_per_lane == 4u32 {
+                let v2 = read_kv_vec4(v_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
+                let v3 = read_kv_vec4(v_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
+                a0_2 = fma(vp0, v2, a0_2 * va0);
+                a1_2 = fma(vp1, v2, a1_2 * va1);
+                a2_2 = fma(vp2, v2, a2_2 * va2);
+                a3_2 = fma(vp3, v2, a3_2 * va3);
+                a0_3 = fma(vp0, v3, a0_3 * va0);
+                a1_3 = fma(vp1, v3, a1_3 * va1);
+                a2_3 = fma(vp2, v3, a2_3 * va2);
+                a3_3 = fma(vp3, v3, a3_3 * va3);
+            }
+            l0 = l0 * al0 + p0;
+            m0 = m0n;
+            l1 = l1 * al1 + p1;
+            m1 = m1n;
+            l2 = l2 * al2 + p2;
+            m2 = m2n;
+            l3 = l3 * al3 + p3;
+            m3 = m3n;
+        }
+    }
+
+    let split_stride = hd + 2usize;
+    let sl0 = (h0 * n_splits + split_id) * split_stride;
+    let sl1 = (h1 * n_splits + split_id) * split_stride;
+    let sl2 = (h2 * n_splits + split_id) * split_stride;
+    let sl3 = (h3 * n_splits + split_id) * split_stride;
+
+    store_sh_vec4(split_buf, sl0 + d0, a0_0);
+    store_sh_vec4(split_buf, sl1 + d0, a1_0);
+    store_sh_vec4(split_buf, sl2 + d0, a2_0);
+    store_sh_vec4(split_buf, sl3 + d0, a3_0);
+    if words_per_lane >= 2u32 {
+        store_sh_vec4(split_buf, sl0 + d1, a0_1);
+        store_sh_vec4(split_buf, sl1 + d1, a1_1);
+        store_sh_vec4(split_buf, sl2 + d1, a2_1);
+        store_sh_vec4(split_buf, sl3 + d1, a3_1);
+    }
+    if words_per_lane == 4u32 {
+        store_sh_vec4(split_buf, sl0 + d2, a0_2);
+        store_sh_vec4(split_buf, sl1 + d2, a1_2);
+        store_sh_vec4(split_buf, sl2 + d2, a2_2);
+        store_sh_vec4(split_buf, sl3 + d2, a3_2);
+        store_sh_vec4(split_buf, sl0 + d3, a0_3);
+        store_sh_vec4(split_buf, sl1 + d3, a1_3);
+        store_sh_vec4(split_buf, sl2 + d3, a2_3);
+        store_sh_vec4(split_buf, sl3 + d3, a3_3);
+    }
+    if lane == 0usize {
+        split_buf[sl0 + hd] = m0;
+        split_buf[sl0 + hd + 1usize] = l0;
+        split_buf[sl1 + hd] = m1;
+        split_buf[sl1 + hd + 1usize] = l1;
+        split_buf[sl2 + hd] = m2;
+        split_buf[sl2 + hd + 1usize] = l2;
+        split_buf[sl3 + hd] = m3;
+        split_buf[sl3 + hd + 1usize] = l3;
+    }
+}
+
 /// Pass 1 of Split-KV FlashDecoding (`batch == 1`) pairing 2 GQA heads sharing one `kv_h`.
 #[cube(launch_unchecked)]
 fn flash_attention_split_kv_pair_kernel(
@@ -1273,8 +1983,14 @@ fn flash_attention_split_kv_pair_kernel(
     qvb0.insert(3usize, q[qb_base + d0 + 3usize]);
 
     let d1 = (lane + pd) * 4usize;
+    let d2 = (lane + pd * 2usize) * 4usize;
+    let d3 = (lane + pd * 3usize) * 4usize;
     let mut qva1 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut qvb1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut qva2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut qvb2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut qva3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut qvb3 = Vector::<f32, Const<4>>::new(0.0f32);
     if words_per_lane >= 2u32 {
         qva1.insert(0usize, q[qa_base + d1]);
         qva1.insert(1usize, q[qa_base + d1 + 1usize]);
@@ -1284,6 +2000,24 @@ fn flash_attention_split_kv_pair_kernel(
         qvb1.insert(1usize, q[qb_base + d1 + 1usize]);
         qvb1.insert(2usize, q[qb_base + d1 + 2usize]);
         qvb1.insert(3usize, q[qb_base + d1 + 3usize]);
+    }
+    if words_per_lane == 4u32 {
+        qva2.insert(0usize, q[qa_base + d2]);
+        qva2.insert(1usize, q[qa_base + d2 + 1usize]);
+        qva2.insert(2usize, q[qa_base + d2 + 2usize]);
+        qva2.insert(3usize, q[qa_base + d2 + 3usize]);
+        qvb2.insert(0usize, q[qb_base + d2]);
+        qvb2.insert(1usize, q[qb_base + d2 + 1usize]);
+        qvb2.insert(2usize, q[qb_base + d2 + 2usize]);
+        qvb2.insert(3usize, q[qb_base + d2 + 3usize]);
+        qva3.insert(0usize, q[qa_base + d3]);
+        qva3.insert(1usize, q[qa_base + d3 + 1usize]);
+        qva3.insert(2usize, q[qa_base + d3 + 2usize]);
+        qva3.insert(3usize, q[qa_base + d3 + 3usize]);
+        qvb3.insert(0usize, q[qb_base + d3]);
+        qvb3.insert(1usize, q[qb_base + d3 + 1usize]);
+        qvb3.insert(2usize, q[qb_base + d3 + 2usize]);
+        qvb3.insert(3usize, q[qb_base + d3 + 3usize]);
     }
 
     let mut ma = f32::new(-1.0e30_f32);
@@ -1298,8 +2032,12 @@ fn flash_attention_split_kv_pair_kernel(
     }
     let mut acca0 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut acca1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut acca2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut acca3 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut accb0 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut accb1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut accb2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut accb3 = Vector::<f32, Const<4>>::new(0.0f32);
 
     let sub0 = d0 / 32usize;
     let in_sub_w0 = (d0 % 32usize) / 4usize;
@@ -1307,6 +2045,12 @@ fn flash_attention_split_kv_pair_kernel(
     let sub1 = d1 / 32usize;
     let in_sub_w1 = (d1 % 32usize) / 4usize;
     let q8_off1 = sub1 * 9usize;
+    let sub2 = d2 / 32usize;
+    let in_sub_w2 = (d2 % 32usize) / 4usize;
+    let q8_off2 = sub2 * 9usize;
+    let sub3 = d3 / 32usize;
+    let in_sub_w3 = (d3 % 32usize) / 4usize;
+    let q8_off3 = sub3 * 9usize;
 
     if s_start < s_end {
         for t in s_start..s_end {
@@ -1340,6 +2084,30 @@ fn flash_attention_split_kv_pair_kernel(
                     + kdb1.extract(2usize)
                     + kdb1.extract(3usize);
             }
+            if words_per_lane == 4u32 {
+                let k2 = read_kv_vec4(k_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
+                let k3 = read_kv_vec4(k_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
+                let kda2 = qva2 * k2;
+                let kda3 = qva3 * k3;
+                let kdb2 = qvb2 * k2;
+                let kdb3 = qvb3 * k3;
+                dot_a += kda2.extract(0usize)
+                    + kda2.extract(1usize)
+                    + kda2.extract(2usize)
+                    + kda2.extract(3usize)
+                    + kda3.extract(0usize)
+                    + kda3.extract(1usize)
+                    + kda3.extract(2usize)
+                    + kda3.extract(3usize);
+                dot_b += kdb2.extract(0usize)
+                    + kdb2.extract(1usize)
+                    + kdb2.extract(2usize)
+                    + kdb2.extract(3usize)
+                    + kdb3.extract(0usize)
+                    + kdb3.extract(1usize)
+                    + kdb3.extract(2usize)
+                    + kdb3.extract(3usize);
+            }
 
             let score_a = plane_sum(dot_a) * scale;
             let score_b = plane_sum(dot_b) * scale;
@@ -1363,6 +2131,14 @@ fn flash_attention_split_kv_pair_kernel(
                 let v1 = read_kv_vec4(v_cache, row_base, d1, q8_off1, in_sub_w1, kv_q8);
                 acca1 = fma(vpa, v1, acca1 * vaa);
                 accb1 = fma(vpb, v1, accb1 * vab);
+            }
+            if words_per_lane == 4u32 {
+                let v2 = read_kv_vec4(v_cache, row_base, d2, q8_off2, in_sub_w2, kv_q8);
+                let v3 = read_kv_vec4(v_cache, row_base, d3, q8_off3, in_sub_w3, kv_q8);
+                acca2 = fma(vpa, v2, acca2 * vaa);
+                accb2 = fma(vpb, v2, accb2 * vab);
+                acca3 = fma(vpa, v3, acca3 * vaa);
+                accb3 = fma(vpb, v3, accb3 * vab);
             }
             la = la * alpha_a + p_a;
             ma = ma_new;
@@ -1391,6 +2167,24 @@ fn flash_attention_split_kv_pair_kernel(
         split_buf[slot_b + d1 + 1usize] = accb1.extract(1usize);
         split_buf[slot_b + d1 + 2usize] = accb1.extract(2usize);
         split_buf[slot_b + d1 + 3usize] = accb1.extract(3usize);
+    }
+    if words_per_lane == 4u32 {
+        split_buf[slot_a + d2] = acca2.extract(0usize);
+        split_buf[slot_a + d2 + 1usize] = acca2.extract(1usize);
+        split_buf[slot_a + d2 + 2usize] = acca2.extract(2usize);
+        split_buf[slot_a + d2 + 3usize] = acca2.extract(3usize);
+        split_buf[slot_b + d2] = accb2.extract(0usize);
+        split_buf[slot_b + d2 + 1usize] = accb2.extract(1usize);
+        split_buf[slot_b + d2 + 2usize] = accb2.extract(2usize);
+        split_buf[slot_b + d2 + 3usize] = accb2.extract(3usize);
+        split_buf[slot_a + d3] = acca3.extract(0usize);
+        split_buf[slot_a + d3 + 1usize] = acca3.extract(1usize);
+        split_buf[slot_a + d3 + 2usize] = acca3.extract(2usize);
+        split_buf[slot_a + d3 + 3usize] = acca3.extract(3usize);
+        split_buf[slot_b + d3] = accb3.extract(0usize);
+        split_buf[slot_b + d3 + 1usize] = accb3.extract(1usize);
+        split_buf[slot_b + d3 + 2usize] = accb3.extract(2usize);
+        split_buf[slot_b + d3 + 3usize] = accb3.extract(3usize);
     }
     if lane == 0usize {
         split_buf[slot_a + hd] = ma;
@@ -2370,6 +3164,35 @@ fn launch_split_kv_pass1(
     split_kv: u32,
 ) {
     if n_heads.is_multiple_of(n_kv_heads)
+        && (n_heads / n_kv_heads).is_multiple_of(4)
+        && words_per_lane <= 4
+    {
+        unsafe {
+            flash_attention_split_kv_gqa4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static((n_heads / 4) as u32, split_kv, 1),
+                CubeDim::new_1d(dev.plane_size_min),
+                q.as_arg(),
+                block_table.as_arg(),
+                k_cache.as_arg(),
+                v_cache.as_arg(),
+                sinks_buf.as_arg(),
+                sb.as_arg(),
+                pos_start as u32,
+                n_heads as u32,
+                n_kv_heads as u32,
+                head_dim as u32,
+                block_size as u32,
+                row_stride_u32 as u32,
+                cfg.window_size as u32,
+                cfg.scale,
+                has_sinks,
+                kv_q8,
+                words_per_lane,
+                split_kv,
+            );
+        }
+    } else if n_heads.is_multiple_of(n_kv_heads)
         && (n_heads / n_kv_heads).is_multiple_of(2)
         && words_per_lane <= 2
     {
@@ -2450,6 +3273,40 @@ pub fn flash_attention_ex_with_split(
     let has_sinks = cfg.sinks.is_some();
     let sinks_buf = cfg.sinks.unwrap_or(q);
     let prof_plane_dim = dev.profile.plane_dim as usize;
+    if prof_plane_dim == 32
+        && dev.supports_cmma_f16_f32
+        && batch >= 16
+        && (head_dim == 128 || head_dim == 256 || head_dim == 512)
+        && n_heads.is_multiple_of(n_kv_heads)
+    {
+        let x_cubes = batch.div_ceil(16) as u32;
+        unsafe {
+            flash_attention_prefill_wmma_w32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(x_cubes, n_heads as u32, 1),
+                CubeDim::new_1d(128),
+                q.as_arg(),
+                block_table.as_arg(),
+                k_cache.as_arg(),
+                v_cache.as_arg(),
+                sinks_buf.as_arg(),
+                out.as_arg(),
+                pos_start as u32,
+                batch as u32,
+                n_heads as u32,
+                n_kv_heads as u32,
+                block_size as u32,
+                row_stride_u32 as u32,
+                cfg.window_size as u32,
+                cfg.scale,
+                has_sinks,
+                kv_q8,
+                head_dim,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if batch >= 16
         && (head_dim == 256 || head_dim == 512)
         && dev.max_units_per_cube >= 256
@@ -2581,6 +3438,7 @@ pub fn flash_attention_ex_with_split(
                 CubeDim::new_1d(dev.plane_size_min),
                 q.as_arg(),
                 block_table.as_arg(),
+                block_table.as_arg(),
                 k_cache.as_arg(),
                 v_cache.as_arg(),
                 sinks_buf.as_arg(),
@@ -2591,11 +3449,13 @@ pub fn flash_attention_ex_with_split(
                 head_dim as u32,
                 block_size as u32,
                 row_stride_u32 as u32,
+                0u32,
                 cfg.window_size as u32,
                 cfg.scale,
                 has_sinks,
                 kv_q8,
                 words_per_lane,
+                false,
             );
         }
         dev.record_launch();
@@ -2682,6 +3542,7 @@ pub fn flash_attention_ex_with_split(
             CubeDim::new_1d(cube_dim),
             q.as_arg(),
             block_table.as_arg(),
+            block_table.as_arg(),
             k_cache.as_arg(),
             v_cache.as_arg(),
             sinks_buf.as_arg(),
@@ -2692,10 +3553,100 @@ pub fn flash_attention_ex_with_split(
             head_dim as u32,
             block_size as u32,
             row_stride_u32 as u32,
+            0u32,
             cfg.window_size as u32,
             cfg.scale,
             has_sinks,
             kv_q8,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Multi-slot batched decode attention (`B <= MAX_SPEC_VERIFY_K`) reading per-slot `block_tables`
+/// and `seq_lens`. Supports `F16`/`Q8_0` KV cache, sliding window, sinks, and `head_dim <= 512`.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_decode_batched(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    block_tables: &GpuBuffer,
+    seq_lens: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    max_blocks: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    kv_q8: bool,
+    cfg: AttnConfig<'_>,
+) {
+    let has_sinks = cfg.sinks.is_some();
+    let sinks_buf = cfg.sinks.unwrap_or(q);
+    let plane_dim = dev.plane_size_min as usize;
+    if plane_dim >= 8
+        && (head_dim == 4 * plane_dim || head_dim == 8 * plane_dim || head_dim == 16 * plane_dim)
+    {
+        let words_per_lane = (head_dim / (4 * plane_dim)) as u32;
+        unsafe {
+            flash_attention_plane_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(batch as u32, n_heads as u32, 1),
+                CubeDim::new_1d(dev.plane_size_min),
+                q.as_arg(),
+                block_tables.as_arg(),
+                seq_lens.as_arg(),
+                k_cache.as_arg(),
+                v_cache.as_arg(),
+                sinks_buf.as_arg(),
+                out.as_arg(),
+                0u32,
+                n_heads as u32,
+                n_kv_heads as u32,
+                head_dim as u32,
+                block_size as u32,
+                row_stride_u32 as u32,
+                max_blocks as u32,
+                cfg.window_size as u32,
+                cfg.scale,
+                has_sinks,
+                kv_q8,
+                words_per_lane,
+                true,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    let cube_dim = (head_dim as u32).max(dev.profile.plane_dim).min(256);
+    unsafe {
+        flash_attention_ex_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, n_heads as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            q.as_arg(),
+            block_tables.as_arg(),
+            seq_lens.as_arg(),
+            k_cache.as_arg(),
+            v_cache.as_arg(),
+            sinks_buf.as_arg(),
+            out.as_arg(),
+            0u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            block_size as u32,
+            row_stride_u32 as u32,
+            max_blocks as u32,
+            cfg.window_size as u32,
+            cfg.scale,
+            has_sinks,
+            kv_q8,
+            true,
         );
     }
     dev.record_launch();
