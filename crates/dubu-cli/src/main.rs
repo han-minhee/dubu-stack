@@ -594,6 +594,9 @@ async fn async_main() -> Result<()> {
                     },
                     &dist_cfg,
                 )?;
+                if tokio::task::block_in_place(|| run_if_worker_rank(&engine, &dist_cfg))? {
+                    return Ok(());
+                }
                 if engine.model.config.arch == dubu_models::ModelArch::MiniMaxM3 {
                     let warmup_params = GenerateParams {
                         max_tokens: 2,
@@ -731,6 +734,9 @@ fn cmd_run(
         },
         &dist_cfg,
     )?;
+    if run_if_worker_rank(&engine, &dist_cfg)? {
+        return Ok(());
+    }
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let params = GenerateParams {
@@ -801,6 +807,20 @@ fn cmd_run(
         );
     }
     Ok(())
+}
+
+pub(crate) fn run_if_worker_rank(engine: &Engine, dist_cfg: &DistConfig) -> Result<bool> {
+    if dist_cfg.mode != ParallelMode::None && dist_cfg.world_size > 1 && dist_cfg.rank > 0 {
+        eprintln!(
+            "uma worker rank {}/{} ready (GPU resident: {:.2} MiB)",
+            dist_cfg.rank,
+            dist_cfg.world_size,
+            engine.model.weights.total_gpu_bytes as f64 / (1024.0 * 1024.0),
+        );
+        engine.run_worker_loop()?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn cmd_worker(
@@ -945,6 +965,9 @@ fn cmd_bench(
             },
             &dist_cfg,
         )?;
+        if run_if_worker_rank(&engine, &dist_cfg)? {
+            return Ok(());
+        }
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         let gib = 1024.0 * 1024.0 * 1024.0;
         println!(

@@ -579,7 +579,19 @@ impl Engine {
         Ok(self.model.set_active_lora(name, mode)?)
     }
 
+    fn ensure_coordinator_rank(&self) -> Result<()> {
+        if let Some(d) = &self.model.dist
+            && d.rank() > 0
+        {
+            return Err(EngineError::Dist(dubu_dist::DistError::InvalidArg(
+                "distributed worker ranks (rank > 0) must run run_worker_loop()".into(),
+            )));
+        }
+        Ok(())
+    }
+
     fn broadcast_cmd(&self, cmd: &WorkerCommand) -> Result<()> {
+        self.ensure_coordinator_rank()?;
         if let Some(d) = &self.model.dist
             && d.rank() == 0
         {
@@ -870,6 +882,7 @@ impl Engine {
         use_prefix_cache: bool,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<(Vec<u32>, GenerationStats)> {
+        self.ensure_coordinator_rank()?;
         let resolved_lora = self.resolve_lora(params.lora_adapter.as_deref())?;
         let lora_ctx = resolved_lora.context();
         let use_prefix_cache = use_prefix_cache && lora_ctx.is_none();
@@ -3739,6 +3752,11 @@ mod tests {
                 None,
             )
             .unwrap();
+            assert!(
+                eng1.generate_tokens(&[1u32], &GenerateParams::default(), None)
+                    .is_err(),
+                "rank > 0 coordinator call must be rejected"
+            );
             eng1.run_worker_loop().unwrap();
         });
 
