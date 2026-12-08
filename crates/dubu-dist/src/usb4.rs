@@ -350,7 +350,7 @@ impl CommBackend for Usb4Comm {
                 )
                 .map_err(map_rdma_err)?;
 
-                Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+                Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
                 let rmr = self.recv_mr_slice(remote_off, nbytes)?;
                 add_wire_floats(rmr, self.wire, chunk);
                 tx += nbytes as u64;
@@ -385,7 +385,7 @@ impl CommBackend for Usb4Comm {
                         wr_send,
                     )
                     .map_err(map_rdma_err)?;
-                    Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+                    Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
                     let rmr = self.recv_mr_slice(remote_off, nbytes)?;
                     add_wire_floats(rmr, self.wire, &mut acc);
                     tx += nbytes as u64;
@@ -437,7 +437,7 @@ impl CommBackend for Usb4Comm {
                 wr_send,
             )
             .map_err(map_rdma_err)?;
-            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
             let rmr = self.recv_mr_slice(remote_off, 8)?;
             let pv = f32::from_le_bytes(rmr[0..4].try_into().unwrap());
             let pi = u32::from_le_bytes(rmr[4..8].try_into().unwrap());
@@ -514,7 +514,7 @@ impl CommBackend for Usb4Comm {
                 wr_send,
             )
             .map_err(map_rdma_err)?;
-            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
             let rmr = self.recv_mr_slice(remote_off, nbytes)?;
             for i in 0..n {
                 let pv = f32::from_le_bytes(rmr[i * 8..i * 8 + 4].try_into().unwrap());
@@ -583,7 +583,7 @@ impl CommBackend for Usb4Comm {
                 wr_send,
             )
             .map_err(map_rdma_err)?;
-            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
             let rmr = self.recv_mr_slice(remote_off, nbytes)?;
             unpack_wire_floats(
                 rmr,
@@ -697,7 +697,7 @@ impl CommBackend for Usb4Comm {
                 wr_send,
             )
             .map_err(map_rdma_err)?;
-            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
             let rmr = self.recv_mr_slice(remote_off, nbytes)?;
             recv[off..off + nbytes].copy_from_slice(rmr);
             off += nbytes;
@@ -752,7 +752,7 @@ impl CommBackend for Usb4Comm {
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+        Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(600))?;
         let rmr = self.recv_mr_slice(remote_off, nbytes)?;
         self.stats.record(
             true,
