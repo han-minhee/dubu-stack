@@ -3165,114 +3165,51 @@ pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
 
     // 1. Router logits -> 100% GPU top-k softmax
     let t_rt = profile.as_ref().map(|_| Instant::now());
-    let router_sg = if ffn.router_has_shared_gate {
-        Some(&scratch.q4_moe_sh_gate)
-    } else {
-        None
-    };
-    if batch == 1
-        && n_exp <= 512
-        && k_used <= 32
-        && cur_already_q8_1
-        && dev.supports_f16
-        && ffn.router.can_gemv_q8_0_b1()
-        && let WeightMatrix::Q8_0SoA {
-            qs: r_qs,
-            scales: r_sc,
-            cols: r_cols,
-            qs_row_stride_u32: r_qstride,
-            scales_per_row_u32: r_sstride,
-            ..
-        } = &ffn.router
-    {
-        moe::moe_router_topk_softmax_b1_q8_0(
+    if cur_already_q8_1 && batch == 1 && dev.supports_f16 && ffn.router.can_gemv_q8_0_b1() {
+        ffn.router.linear_prequantized_q8_1(
             dev,
-            r_qs,
-            r_sc,
             &scratch.x_q8_qs,
             &scratch.x_q8_scales,
-            &scratch.q4_moe_top_idx,
-            &scratch.q4_moe_top_w,
-            router_sg,
-            n_exp,
-            *r_cols,
-            *r_qstride,
-            *r_sstride,
-            k_used,
-            renorm,
-            scale,
-            qwen4_moe_tail_skip_ratio(),
+            &scratch.moe_router_logits,
         );
-    } else if batch == 1
-        && n_exp <= 512
-        && k_used <= 32
-        && let WeightMatrix::F32 {
-            buf: r_buf,
-            cols: r_cols,
-            ..
-        } = &ffn.router
-    {
-        moe::moe_router_topk_softmax_b1_f32(
+    } else {
+        ffn.router.linear_with_q8_1(
             dev,
-            r_buf,
             &scratch.q4_cur,
+            &scratch.moe_router_logits,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs_alt,
+            &scratch.x_q8_scales_alt,
+            batch,
+        );
+    }
+    if ffn.router_has_shared_gate {
+        moe::moe_topk_softmax_with_skip_and_shared_gate(
+            dev,
+            &scratch.moe_router_logits,
             &scratch.q4_moe_top_idx,
             &scratch.q4_moe_top_w,
-            router_sg,
+            &scratch.q4_moe_sh_gate,
+            batch,
             n_exp,
-            *r_cols,
             k_used,
             renorm,
             scale,
             qwen4_moe_tail_skip_ratio(),
         );
     } else {
-        if cur_already_q8_1 && batch == 1 && dev.supports_f16 && ffn.router.can_gemv_q8_0_b1() {
-            ffn.router.linear_prequantized_q8_1(
-                dev,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.moe_router_logits,
-            );
-        } else {
-            ffn.router.linear_with_q8_1(
-                dev,
-                &scratch.q4_cur,
-                &scratch.moe_router_logits,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                batch,
-            );
-        }
-        if ffn.router_has_shared_gate {
-            moe::moe_topk_softmax_with_skip_and_shared_gate(
-                dev,
-                &scratch.moe_router_logits,
-                &scratch.q4_moe_top_idx,
-                &scratch.q4_moe_top_w,
-                &scratch.q4_moe_sh_gate,
-                batch,
-                n_exp,
-                k_used,
-                renorm,
-                scale,
-                qwen4_moe_tail_skip_ratio(),
-            );
-        } else {
-            moe::moe_topk_softmax_with_skip(
-                dev,
-                &scratch.moe_router_logits,
-                &scratch.q4_moe_top_idx,
-                &scratch.q4_moe_top_w,
-                batch,
-                n_exp,
-                k_used,
-                renorm,
-                scale,
-                qwen4_moe_tail_skip_ratio(),
-            );
-        }
+        moe::moe_topk_softmax_with_skip(
+            dev,
+            &scratch.moe_router_logits,
+            &scratch.q4_moe_top_idx,
+            &scratch.q4_moe_top_w,
+            batch,
+            n_exp,
+            k_used,
+            renorm,
+            scale,
+            qwen4_moe_tail_skip_ratio(),
+        );
     }
     if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_rt) {
         let _ = dev.sync();
@@ -5351,39 +5288,6 @@ fn gpu_forward_qwen4_core(
                             ba_buf,
                             ssm_dt,
                             ssm_a,
-                            sstate,
-                            &scratch.q4_dn_out,
-                            batch,
-                            nkh,
-                            nvh,
-                            dk,
-                            dv,
-                            q_scale,
-                            ba_off,
-                            ba_str,
-                        );
-                    } else if has_ba
-                        && dk == 128
-                        && batch >= 32
-                        && dv.is_multiple_of(8)
-                        && dev.profile.plane_dim == 32
-                        && scratch.q4_dn_q.len.is_multiple_of(4)
-                        && scratch.q4_dn_k.len.is_multiple_of(4)
-                        && scratch.q4_wy_w.len.is_multiple_of(4)
-                        && sstate.len.is_multiple_of(4)
-                    {
-                        deltanet::gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
-                            dev,
-                            &scratch.q4_dn_q,
-                            &scratch.q4_dn_k,
-                            &scratch.q4_dn_v,
-                            ba_buf,
-                            ssm_dt,
-                            ssm_a,
-                            &scratch.q4_wy_w,
-                            &scratch.q4_wy_u,
-                            &scratch.q4_wy_gcum,
-                            &scratch.q4_wy_m,
                             sstate,
                             &scratch.q4_dn_out,
                             batch,
