@@ -1997,6 +1997,56 @@ fn synthetic_minimax_m3_q4h_indexer_dense_and_sparse_parity() {
             }
         }
     }
+
+    // Regression test: Q4H MSA prefix-cache reuse + multi-token batch prefill tail
+    // (ensures `seq.gpu_table` prefix slots are synced before `msa_score_blocks_q4h_kernel`).
+    {
+        let kv_cfg = cfg
+            .kv_cache_config(&dev.profile, 128, KvDType::Q4H)
+            .unwrap();
+        let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+        let mut scratch = ExecutionScratch::new(&dev, &cfg, 32);
+        let cold: Vec<u32> = (0..20)
+            .map(|i| ((i * 7 + 3) % cfg.vocab_size) as u32)
+            .collect();
+        let mut seq_cold = kv.new_sequence(&dev);
+        kv.prepare_for_tokens(&dev, &mut seq_cold, &cold).unwrap();
+        gpu.forward_logits_gpu(&cold, &mut kv, &mut seq_cold, 0, &mut scratch)
+            .unwrap();
+        kv.commit_prefix_blocks(&mut seq_cold, &cold);
+        kv.free_sequence(&mut seq_cold);
+
+        let mut warm = cold[..16].to_vec();
+        warm.extend_from_slice(&[5u32, 6, 7, 1]);
+        let mut seq_warm = kv.new_sequence(&dev);
+        let reused = kv.prepare_for_tokens(&dev, &mut seq_warm, &warm).unwrap();
+        assert_eq!(reused, 16);
+        gpu.forward_logits_gpu(
+            &warm[reused..],
+            &mut kv,
+            &mut seq_warm,
+            reused,
+            &mut scratch,
+        )
+        .unwrap();
+        let gpu_warm = gpu.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+        kv.free_sequence(&mut seq_warm);
+
+        // Compare against uncached GPU full-prompt run (identical Q4H quantization path).
+        let mut seq_nocache = kv.new_sequence(&dev);
+        kv.ensure_capacity(&dev, &mut seq_nocache, warm.len())
+            .unwrap();
+        gpu.forward_logits_gpu(&warm, &mut kv, &mut seq_nocache, 0, &mut scratch)
+            .unwrap();
+        let gpu_nocache = gpu.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+        assert_logits_close(
+            "Q4H prefix reuse vs uncached",
+            &gpu_warm,
+            &gpu_nocache,
+            1e-3,
+        );
+        kv.free_sequence(&mut seq_nocache);
+    }
 }
 
 #[test]
