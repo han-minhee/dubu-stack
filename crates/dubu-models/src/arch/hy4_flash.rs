@@ -1436,13 +1436,11 @@ fn gpu_forward_hy4_mla(
             ..RopeConfig::standard(rope_dim, theta_l, false)
         },
     );
-    rope::kv_write_only(
+    rope::kv_write_tied_only(
         dev,
-        &scratch.k,
         &scratch.k,
         &seq.gpu_table,
         &kv.k_layers[kv_layer],
-        &kv.v_layers[kv_layer],
         pos_start,
         batch,
         1,
@@ -2485,6 +2483,7 @@ fn gpu_forward_hy4_flash_core(
     let eps = cfg.rms_norm_eps;
     let launches_start = dev.launch_count();
     let t_total = Instant::now();
+    kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
     let run_embed = scoped.as_ref().is_none_or(|s| s.opts.run_embed);
     let run_lm_head = scoped.as_ref().is_none_or(|s| s.opts.run_lm_head);
@@ -2875,6 +2874,7 @@ pub fn gpu_forward_hy4_flash_mtp_token_gpu(
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
     let kv_layer = cfg.n_layers;
+    kv.ensure_capacity(dev, seq, pos + 1)?;
 
     hy4_embed_tokens_into_cur(dev, cfg, token_embd, &[next_token], scratch, tp_dist)?;
     norm::rms_norm(dev, &scratch.hy4_cur, &mtp.enorm, &scratch.q, 1, h, eps);
@@ -3069,12 +3069,15 @@ pub struct CpuHy4Mtp {
     pub swiglu_clamp: f32,
 }
 
+/// Output tuple from [`CpuHy4FlashModel::forward_sequence_traced`]: `(logits, last_hidden, per_layer_hidden)`.
+pub type Hy4TracedForward = (Vec<f32>, Vec<f32>, Vec<(usize, Vec<f32>)>);
+
 pub struct CpuHy4FlashModel {
     pub cfg: ModelConfig,
     pub token_embd: Vec<f32>,
     pub output_norm: Vec<f32>,
     pub output: Vec<f32>,
-    pub per_layer_tok_embd: Option<Vec<f32>>,
+    pub per_layer_tok_embd: Option<HostEmbeddingTable>,
     pub hc_head_fn: Vec<f32>,
     pub hc_head_base: Vec<f32>,
     pub hc_head_scale: Vec<f32>,
@@ -3172,8 +3175,10 @@ impl CpuHy4FlashModel {
         let output_norm = read_f32_vector(gguf, "output_norm.weight")?;
         let output =
             cpu_load_opt_matrix(gguf, "output.weight")?.unwrap_or_else(|| token_embd.clone());
-        let per_layer_tok_embd = cpu_load_opt_matrix(gguf, "per_layer_token_embd.weight")?
-            .or(cpu_load_opt_matrix(gguf, "per_layer_tok_embd.weight")?);
+        let per_layer_tok_embd = HostEmbeddingTable::load_opt_any(
+            gguf,
+            &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
+        )?;
         let hc_head_fn = cpu_load_opt_matrix(gguf, "output_hc_fn.weight")?
             .or(cpu_load_opt_matrix(gguf, "hc_head_fn.weight")?)
             .ok_or_else(|| ModelError::Unsupported("missing output_hc_fn.weight".into()))?;
@@ -3576,6 +3581,11 @@ impl CpuHy4FlashModel {
     }
 
     pub fn forward_sequence(&self, tokens: &[u32]) -> (Vec<f32>, Vec<f32>) {
+        let (logits, h, _) = self.forward_sequence_traced(tokens);
+        (logits, h)
+    }
+
+    pub fn forward_sequence_traced(&self, tokens: &[u32]) -> Hy4TracedForward {
         let h = self.cfg.hidden_size;
         let hy = &self.cfg.frontier.hy4;
         let hc = hy.hc_mult.max(1);
@@ -3584,6 +3594,7 @@ impl CpuHy4FlashModel {
         let mut idx_hists = vec![Vec::new(); self.layers.len()];
         let mut last_h_nextn = vec![0.0f32; h];
         let mut last_logits = Vec::new();
+        let mut layer_traces = Vec::new();
 
         for (pos, &tok) in tokens.iter().enumerate() {
             let emb = &self.token_embd[tok as usize * h..(tok as usize + 1) * h];
@@ -3599,9 +3610,10 @@ impl CpuHy4FlashModel {
                             hy4_engram_hash(&self.cfg, e_idx, &tokens[..pos], &[tok], pos);
                         let n_cols = ids.len();
                         let pdim = hy.engram_ple_dim;
+                        let ple_rows = ple_tbl.lookup_rows(&ids).unwrap();
                         let mut normed_rows = vec![0.0f32; n_cols * pdim];
                         for c in 0..n_cols {
-                            let r = &ple_tbl[ids[c] as usize * pdim..(ids[c] as usize + 1) * pdim];
+                            let r = &ple_rows[c * pdim..(c + 1) * pdim];
                             let nrm = cpu_rms_norm(
                                 r,
                                 &eng.lookup_norm[c * pdim..(c + 1) * pdim],
@@ -3697,6 +3709,9 @@ impl CpuHy4FlashModel {
                         streams[s * h + d] += post_f[s] * fout[d];
                     }
                 }
+                if pos + 1 == tokens.len() {
+                    layer_traces.push((l, streams[..h].to_vec()));
+                }
             }
 
             let flat_h = cpu_rms_norm_no_weight(&streams, eps);
@@ -3714,7 +3729,7 @@ impl CpuHy4FlashModel {
                 last_logits = cpu_matmul(&last_h_nextn, &self.output, 1, self.cfg.vocab_size, h);
             }
         }
-        (last_logits, last_h_nextn)
+        (last_logits, last_h_nextn, layer_traces)
     }
 
     pub fn mtp_step(

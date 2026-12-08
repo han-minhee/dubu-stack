@@ -4,7 +4,7 @@ use crate::backend::{GpuBuffer, UmaDevice};
 use crate::fp16_util::{f32_to_f16_bits, pack_f16_pair};
 use crate::uma_quant_kernels::pack_ue5m3;
 
-const MAX_HD: usize = 512;
+const MAX_HD: usize = 1024;
 const MAX_PLANES_PER_CUBE: usize = 32;
 
 fn aligned_rope_cube_dim(dev: &UmaDevice, head_dim: usize) -> u32 {
@@ -1468,6 +1468,117 @@ pub fn kv_write_only(
         );
     }
     dev.record_launch();
+}
+
+/// Tied `K == V` KV-cache write without aliasing two mutable buffers (used by MLA/HY4).
+#[allow(clippy::too_many_arguments)]
+pub fn kv_write_tied_only(
+    dev: &UmaDevice,
+    k: &GpuBuffer,
+    block_table: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    pos_start: usize,
+    batch: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    kv_q8: bool,
+) {
+    let cube_dim = (head_dim as u32).max(dev.profile.plane_dim).min(256);
+    unsafe {
+        kv_write_tied_only_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, n_kv_heads as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            k.as_arg(),
+            block_table.as_arg(),
+            k_cache.as_arg(),
+            pos_start as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            block_size as u32,
+            row_stride_u32 as u32,
+            kv_q8,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn kv_write_tied_only_kernel(
+    k: &[f32],
+    block_table: &[u32],
+    k_cache: &mut [u32],
+    pos_start: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    row_stride_u32: u32,
+    #[comptime] kv_q8: bool,
+) {
+    let b = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let hd = head_dim as usize;
+    let nkv = n_kv_heads as usize;
+    let pos = pos_start + (b as u32);
+    let src_base = (b * nkv + h) * hd;
+
+    let mut sh_k = Shared::<[f32]>::new_slice(MAX_HD);
+    let mut i = tid;
+    while i < hd {
+        sh_k[i] = k[src_base + i];
+        i += cdim;
+    }
+    sync_cube();
+
+    let blk_idx = (pos / block_size) as usize;
+    let slot = (pos % block_size) as usize;
+    let phys_blk = block_table[blk_idx] as usize;
+    let cache_base =
+        ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
+
+    if !kv_q8 {
+        let half_d = hd / 2usize;
+        let mut w_idx = tid;
+        while w_idx < half_d {
+            let d0 = w_idx * 2usize;
+            k_cache[cache_base + w_idx] = pack_f16_pair(sh_k[d0], sh_k[d0 + 1usize]);
+            w_idx += cdim;
+        }
+    } else {
+        let n_sub = hd / 32usize;
+        let mut sub_idx = tid;
+        while sub_idx < n_sub {
+            let sub_base = sub_idx * 32usize;
+            let mut k_max = 0.0f32;
+            for si in 0..32usize {
+                k_max = f32::max(k_max, f32::abs(sh_k[sub_base + si]));
+            }
+            let kd = select(k_max > 0.0f32, k_max / 127.0f32, 0.0f32);
+            let ikd = select(kd > 0.0f32, 1.0f32 / kd, 0.0f32);
+
+            let dst_sub = cache_base + sub_idx * 9usize;
+            k_cache[dst_sub] = f32_to_f16_bits(kd);
+
+            for w in 0..8usize {
+                let mut kw = 0u32;
+                #[unroll]
+                for bi in 0..4usize {
+                    let kq_f = f32::round(sh_k[sub_base + w * 4usize + bi] * ikd);
+                    let kq_c = f32::min(f32::max(kq_f, -127.0f32), 127.0f32);
+                    let k_u8 =
+                        u32::cast_from(select(kq_c < 0.0f32, kq_c + 256.0f32, kq_c)) & 0xFFu32;
+                    kw = kw | (k_u8 << ((bi * 8usize) as u32));
+                }
+                k_cache[dst_sub + 1usize + w] = kw;
+            }
+            sub_idx += cdim;
+        }
+    }
 }
 
 #[cube(launch_unchecked)]
