@@ -5,14 +5,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 pub use dubu_core::{SsdOffloadConfig, SsdOffloadMode};
-use dubu_engine::{Engine, EngineConfig, GenerateParams, TokenEvent};
+use dubu_engine::{
+    ContinuousBatcher, Engine, EngineConfig, GenerateParams, GenerationStats, LoraDtype,
+    LoraExecMode, TokenEvent,
+};
 use dubu_kernels::UmaDevice;
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
@@ -41,11 +44,45 @@ pub enum ModelLoadState {
     Sleeping,
 }
 
+type HttpError = (StatusCode, Json<Value>);
+type ResolvedSlot = (String, Arc<Engine>, Option<Arc<ContinuousBatcher>>);
+type ResolvedEngineAndLora = (
+    String,
+    Arc<Engine>,
+    Option<Arc<ContinuousBatcher>>,
+    Option<String>,
+);
+
 struct ModelSlot {
     spec: CatalogModel,
     state: ModelLoadState,
     failed: bool,
     engine: Option<Arc<Engine>>,
+    batcher: Option<Arc<ContinuousBatcher>>,
+}
+
+fn batcher_for_engine(engine: &Arc<Engine>) -> Option<Arc<ContinuousBatcher>> {
+    if engine.model.supports_decode_batch() {
+        Some(Arc::new(ContinuousBatcher::new(Arc::clone(engine), 8)))
+    } else {
+        None
+    }
+}
+
+async fn run_text_generation(
+    engine: Arc<Engine>,
+    batcher: Option<Arc<ContinuousBatcher>>,
+    prompt: String,
+    params: GenerateParams,
+) -> Result<(String, Vec<u32>, GenerationStats)> {
+    if let Some(ref b) = batcher
+        && !params.speculative_ngram
+        && !params.speculative_mtp
+        && !params.speculative_self_draft
+    {
+        return Ok(b.generate_text(&prompt, &params).await?);
+    }
+    Ok(tokio::task::spawn_blocking(move || engine.generate_text(&prompt, &params)).await??)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,6 +116,7 @@ impl ServerState {
                     state: ModelLoadState::Unloaded,
                     failed: false,
                     engine: None,
+                    batcher: None,
                 },
             );
         }
@@ -99,6 +137,7 @@ impl ServerState {
     ) -> Self {
         let id = id.into();
         let mut slots = BTreeMap::new();
+        let batcher = batcher_for_engine(&engine);
         slots.insert(
             id.clone(),
             ModelSlot {
@@ -113,6 +152,7 @@ impl ServerState {
                 state: ModelLoadState::Loaded,
                 failed: false,
                 engine: Some(engine),
+                batcher,
             },
         );
         Self {
@@ -126,6 +166,7 @@ impl ServerState {
 
     /// Keep the distributed engine resident for the lifetime of its workers.
     pub fn with_fixed_engine(dev: UmaDevice, spec: CatalogModel, engine: Arc<Engine>) -> Self {
+        let batcher = batcher_for_engine(&engine);
         Self {
             dev,
             slots: Mutex::new(BTreeMap::from([(
@@ -135,6 +176,7 @@ impl ServerState {
                     state: ModelLoadState::Loaded,
                     failed: false,
                     engine: Some(engine),
+                    batcher,
                 },
             )])),
             load_lock: AsyncMutex::new(()),
@@ -173,6 +215,7 @@ impl ServerState {
                     max_context_len: spec.max_context_len,
                     kv_dtype: spec.kv_dtype,
                     max_batch: 64,
+                    ..EngineConfig::default()
                 },
             )
         })
@@ -185,13 +228,16 @@ impl ServerState {
         let slot = slots.get_mut(id).context("unknown model")?;
         match res {
             Ok(engine) => {
-                slot.engine = Some(Arc::new(engine));
+                let engine = Arc::new(engine);
+                slot.batcher = batcher_for_engine(&engine);
+                slot.engine = Some(engine);
                 slot.state = ModelLoadState::Loaded;
                 slot.failed = false;
                 Ok(())
             }
             Err(err) => {
                 slot.engine = None;
+                slot.batcher = None;
                 slot.state = ModelLoadState::Unloaded;
                 slot.failed = true;
                 Err(err.into())
@@ -210,15 +256,13 @@ impl ServerState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = slots.get_mut(id).context("unknown model")?;
         slot.engine = None;
+        slot.batcher = None;
         slot.state = ModelLoadState::Unloaded;
         slot.failed = false;
         Ok(())
     }
 
-    fn resolve_engine(
-        &self,
-        model: Option<&str>,
-    ) -> std::result::Result<(String, Arc<Engine>), (StatusCode, Json<Value>)> {
+    fn resolve_slot(&self, model: Option<&str>) -> std::result::Result<ResolvedSlot, HttpError> {
         let slots = self
             .slots
             .lock()
@@ -227,12 +271,12 @@ impl ServerState {
             && let Some(slot) = slots.get(id)
             && let Some(ref eng) = slot.engine
         {
-            return Ok((id.to_owned(), eng.clone()));
+            return Ok((id.to_owned(), eng.clone(), slot.batcher.clone()));
         }
         // Fallback to first loaded model if caller omitted or sent alias.
         for (id, slot) in slots.iter() {
             if let Some(ref eng) = slot.engine {
-                return Ok((id.clone(), eng.clone()));
+                return Ok((id.clone(), eng.clone(), slot.batcher.clone()));
             }
         }
         Err((
@@ -241,6 +285,40 @@ impl ServerState {
                 json!({"error": {"message": "no model is currently loaded", "type": "server_error"}}),
             ),
         ))
+    }
+
+    fn resolve_engine(
+        &self,
+        model: Option<&str>,
+    ) -> std::result::Result<(String, Arc<Engine>), HttpError> {
+        let (id, eng, _) = self.resolve_slot(model)?;
+        Ok((id, eng))
+    }
+
+    fn resolve_engine_and_lora(
+        &self,
+        model: Option<&str>,
+        explicit_lora: Option<&str>,
+    ) -> std::result::Result<ResolvedEngineAndLora, HttpError> {
+        let (base_model, colon_adapter) = match model {
+            Some(m) => {
+                let slots = self
+                    .slots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slots.contains_key(m) {
+                    (Some(m), None)
+                } else if let Some((base, ad)) = m.split_once(':') {
+                    (Some(base), Some(ad.to_owned()))
+                } else {
+                    (Some(m), None)
+                }
+            }
+            None => (None, None),
+        };
+        let (model_id, engine, batcher) = self.resolve_slot(base_model)?;
+        let lora_adapter = explicit_lora.map(str::to_owned).or(colon_adapter);
+        Ok((model_id, engine, batcher, lora_adapter))
     }
 }
 
@@ -251,6 +329,9 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/models/load", post(load_model_handler))
         .route("/models/unload", post(unload_model_handler))
+        .route("/v1/lora", get(list_loras_handler))
+        .route("/v1/lora/load", post(load_lora_handler))
+        .route("/v1/lora/unload", post(unload_lora_handler))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(openai_completions))
         .route("/v1/embeddings", post(embeddings))
@@ -323,6 +404,138 @@ async fn unload_model_handler(
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"success": false, "error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct LoraListQuery {
+    model: Option<String>,
+}
+
+async fn list_loras_handler(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<LoraListQuery>,
+) -> Response {
+    let (model_id, engine) = match state.resolve_engine(q.model.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let data = engine.list_loras();
+    Json(json!({
+        "object": "list",
+        "model": model_id,
+        "data": data,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LoadLoraReq {
+    model: Option<String>,
+    path: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default = "default_lora_scale")]
+    scale: f32,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    dtype: Option<String>,
+}
+
+fn default_lora_scale() -> f32 {
+    1.0
+}
+
+async fn load_lora_handler(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<LoadLoraReq>,
+) -> Response {
+    let (model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let mode: LoraExecMode = match req.mode.as_deref() {
+        Some(s) => match s.parse() {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"success": false, "error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        },
+        None => LoraExecMode::Auto,
+    };
+    let dtype: Option<LoraDtype> = match req.dtype.as_deref() {
+        Some(s) => match s.parse() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"success": false, "error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    let path = PathBuf::from(&req.path);
+    let name = req.name;
+    let scale = req.scale;
+    let res = tokio::task::spawn_blocking(move || {
+        engine.load_lora_runtime(&path, name, scale, mode, dtype)
+    })
+    .await;
+    match res {
+        Ok(Ok(adapter_name)) => (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "model": model_id,
+                "name": adapter_name,
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success": false, "error": e.to_string()})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"success": false, "error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UnloadLoraReq {
+    model: Option<String>,
+    name: String,
+}
+
+async fn unload_lora_handler(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<UnloadLoraReq>,
+) -> Response {
+    let (_model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match engine.unload_lora_runtime(&req.name) {
+        Ok(removed) => (
+            StatusCode::OK,
+            Json(json!({"success": true, "removed": removed})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success": false, "error": e.to_string()})),
         )
             .into_response(),
     }
@@ -604,16 +817,19 @@ struct ChatCompletionReq {
     stream: bool,
     #[serde(default)]
     stop: Option<StopParam>,
+    #[serde(default)]
+    lora_adapter: Option<String>,
 }
 
 async fn chat_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ChatCompletionReq>,
 ) -> Response {
-    let (model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
+    let (model_id, engine, batcher, lora_adapter) =
+        match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return e.into_response(),
+        };
     let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let prompt = engine.format_chat(&req.messages);
     let params = GenerateParams {
@@ -625,17 +841,18 @@ async fn chat_completions(
         speculative_ngram: state.defaults.speculative_ngram,
         speculative_self_draft: state.defaults.speculative_self_draft,
         speculative_draft_k: state.defaults.speculative_draft_k,
+        lora_adapter,
         ..GenerateParams::default()
     };
 
     if req.stream {
-        return stream_chat_sse(engine, model_id, prompt, params, stops).into_response();
+        return stream_chat_sse(engine, batcher, model_id, prompt, params, stops).into_response();
     }
 
     let max_tokens = params.max_tokens;
-    let res = tokio::task::spawn_blocking(move || engine.generate_text(&prompt, &params)).await;
+    let res = run_text_generation(engine, batcher, prompt, params).await;
     match res {
-        Ok(Ok((raw_text, _ids, stats))) => {
+        Ok((raw_text, _ids, stats)) => {
             let now = epoch_secs();
             let (trimmed, hit_stop) = apply_stop_strings(&raw_text, &stops);
             let parsed = parse_minimax_output(&trimmed);
@@ -678,11 +895,6 @@ async fn chat_completions(
             }))
             .into_response()
         }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -693,6 +905,7 @@ async fn chat_completions(
 
 fn stream_chat_sse(
     engine: Arc<Engine>,
+    batcher: Option<Arc<ContinuousBatcher>>,
     model_id: String,
     prompt: String,
     params: GenerateParams,
@@ -707,16 +920,32 @@ fn stream_chat_sse(
     let req_id = format!("chatcmpl-dubu-{now}");
     let max_tokens = params.max_tokens;
 
-    tokio::task::spawn_blocking(move || {
+    if let Some(batcher) = batcher
+        && !params.speculative_ngram
+        && !params.speculative_mtp
+        && !params.speculative_self_draft
+    {
         let ids = engine
             .tokenizer
             .encode(&prompt, engine.tokenizer.add_bos_token);
-        if let Ok((_, stats)) =
-            engine.generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker))
-        {
-            let _ = stats_tx.send(stats);
-        }
-    });
+        let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
+        tokio::spawn(async move {
+            if let Ok(Ok((_, stats))) = reply_rx.await {
+                let _ = stats_tx.send(stats);
+            }
+        });
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let ids = engine
+                .tokenizer
+                .encode(&prompt, engine.tokenizer.add_bos_token);
+            if let Ok((_, stats)) =
+                engine.generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker))
+            {
+                let _ = stats_tx.send(stats);
+            }
+        });
+    }
 
     tokio::spawn(async move {
         let mut parser = SseStreamParser::new(stops);
@@ -856,16 +1085,19 @@ struct CompletionReq {
     seed: Option<u64>,
     #[serde(default)]
     stop: Option<StopParam>,
+    #[serde(default)]
+    lora_adapter: Option<String>,
 }
 
 async fn openai_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CompletionReq>,
 ) -> Response {
-    let (model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
+    let (model_id, engine, batcher, lora_adapter) =
+        match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return e.into_response(),
+        };
     let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let params = GenerateParams {
         max_tokens: req.max_tokens.unwrap_or(128),
@@ -874,11 +1106,12 @@ async fn openai_completions(
         speculative_ngram: state.defaults.speculative_ngram,
         speculative_self_draft: state.defaults.speculative_self_draft,
         speculative_draft_k: state.defaults.speculative_draft_k,
+        lora_adapter,
         ..GenerateParams::default()
     };
-    let res = tokio::task::spawn_blocking(move || engine.generate_text(&req.prompt, &params)).await;
+    let res = run_text_generation(engine, batcher, req.prompt, params).await;
     match res {
-        Ok(Ok((raw_text, _ids, stats))) => {
+        Ok((raw_text, _ids, stats)) => {
             let now = epoch_secs();
             let (text, _hit_stop) = apply_stop_strings(&raw_text, &stops);
             Json(json!({
@@ -902,11 +1135,6 @@ async fn openai_completions(
             }))
             .into_response()
         }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -927,6 +1155,8 @@ struct LlamaCompletionReq {
     seed: Option<u64>,
     #[serde(default)]
     return_tokens: bool,
+    #[serde(default)]
+    lora_adapter: Option<String>,
 }
 
 /// llama.cpp `/completion` parity endpoint (supports `return_tokens: true` for greedy parity checks).
@@ -934,10 +1164,11 @@ async fn llama_completion(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<LlamaCompletionReq>,
 ) -> Response {
-    let (_model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
+    let (_model_id, engine, batcher, lora_adapter) =
+        match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return e.into_response(),
+        };
     let params = GenerateParams {
         max_tokens: req.n_predict.unwrap_or(128),
         temperature: req.temperature.unwrap_or(0.0),
@@ -945,11 +1176,12 @@ async fn llama_completion(
         speculative_ngram: state.defaults.speculative_ngram,
         speculative_self_draft: state.defaults.speculative_self_draft,
         speculative_draft_k: state.defaults.speculative_draft_k,
+        lora_adapter,
         ..GenerateParams::default()
     };
-    let res = tokio::task::spawn_blocking(move || engine.generate_text(&req.prompt, &params)).await;
+    let res = run_text_generation(engine, batcher, req.prompt, params).await;
     match res {
-        Ok(Ok((text, ids, stats))) => {
+        Ok((text, ids, stats)) => {
             let mut body = json!({
                 "content": text,
                 "stop": true,
@@ -965,11 +1197,6 @@ async fn llama_completion(
             }
             Json(body).into_response()
         }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -1322,6 +1549,64 @@ mod tests {
         )
         .await;
         assert!(emb_resp.contains("\"embedding\":"), "emb_resp={emb_resp}");
+
+        let lora_path = std::env::temp_dir().join("dubu_server_test_lora.gguf");
+        dubu_models::generate_synthetic_lora_gguf(
+            Some(&gguf_path),
+            None,
+            &lora_path,
+            4,
+            8.0,
+            LoraDtype::F16,
+            dubu_models::LoraTargetPreset::Attn,
+            0.05,
+            7,
+            None,
+        )
+        .unwrap();
+        let load_lora_body = json!({
+            "model": "test-qwen3",
+            "path": lora_path.display().to_string(),
+            "name": "syn",
+            "scale": 1.0,
+            "mode": "fused",
+        })
+        .to_string();
+        let lora_load_resp = http_req(addr, "POST", "/v1/lora/load", Some(&load_lora_body)).await;
+        assert!(
+            lora_load_resp.contains("\"success\":true")
+                && lora_load_resp.contains("\"name\":\"syn\""),
+            "lora_load_resp={lora_load_resp}"
+        );
+        let lora_list_resp = http_req(addr, "GET", "/v1/lora?model=test-qwen3", None).await;
+        assert!(
+            lora_list_resp.contains("\"name\":\"syn\""),
+            "lora_list_resp={lora_list_resp}"
+        );
+        let lora_chat_resp = http_req(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"test-qwen3:syn","messages":[{"role":"user","content":"t2"}],"max_tokens":4,"temperature":0.0}"#),
+        )
+        .await;
+        assert!(
+            lora_chat_resp.contains("chat.completion"),
+            "lora_chat_resp={lora_chat_resp}"
+        );
+        let lora_unload_resp = http_req(
+            addr,
+            "POST",
+            "/v1/lora/unload",
+            Some(r#"{"model":"test-qwen3","name":"syn"}"#),
+        )
+        .await;
+        assert!(
+            lora_unload_resp.contains("\"success\":true")
+                && lora_unload_resp.contains("\"removed\":true"),
+            "lora_unload_resp={lora_unload_resp}"
+        );
+        let _ = std::fs::remove_file(&lora_path);
 
         let unload_resp = http_req(
             addr,

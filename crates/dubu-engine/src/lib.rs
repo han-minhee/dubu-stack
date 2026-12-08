@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use dubu_core::{DeviceProfile, SsdOffloadStats, UmaMemoryBudget};
@@ -14,10 +14,16 @@ use dubu_models::{
     MiniMaxM3DecodeProfile, ModelArch, Qwen4DecodeProfile, ScopedForwardOptions,
     ScopedForwardOutput, ScopedForwardProfile, TransformerModel,
 };
+pub use dubu_models::{
+    LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
+};
 use dubu_tokenizer::{ChatMessage, Tokenizer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
+
+mod batcher;
+pub use batcher::ContinuousBatcher;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -51,6 +57,8 @@ pub struct GenerateParams {
     pub speculative_mtp: bool,
     pub speculative_self_draft: bool,
     pub speculative_draft_k: usize,
+    #[serde(default)]
+    pub lora_adapter: Option<String>,
 }
 
 impl Default for GenerateParams {
@@ -66,6 +74,7 @@ impl Default for GenerateParams {
             speculative_mtp: false,
             speculative_self_draft: false,
             speculative_draft_k: 0,
+            lora_adapter: None,
         }
     }
 }
@@ -111,11 +120,34 @@ pub struct TokenEvent {
     pub finished: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct LoraLoadSpec {
+    pub path: PathBuf,
+    pub name: Option<String>,
+    pub scale: f32,
+    pub mode: LoraExecMode,
+    pub dtype: Option<LoraDtype>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoraAdapterInfo {
+    pub name: String,
+    pub source: String,
+    pub mode: String,
+    pub dtype: String,
+    pub scale: f32,
+    pub n_targets: usize,
+    pub total_bytes: usize,
+    pub is_merged: bool,
+    pub is_default: bool,
+}
+
 pub struct EngineConfig {
     pub load_options: LoadOptions,
     pub max_context_len: usize,
     pub kv_dtype: KvDType,
     pub max_batch: usize,
+    pub loras: Vec<LoraLoadSpec>,
 }
 
 impl Default for EngineConfig {
@@ -125,6 +157,7 @@ impl Default for EngineConfig {
             max_context_len: 4096,
             kv_dtype: KvDType::Q8_0,
             max_batch: 128,
+            loras: Vec::new(),
         }
     }
 }
@@ -162,6 +195,22 @@ struct Qwen4PrefixSnapshot {
     indexer_k_pooled_blocks: Vec<(usize, usize)>,
 }
 
+enum ResolvedLora<'a> {
+    None,
+    Dyn(RwLockReadGuard<'a, LoraRegistry>, String),
+    Model(&'a LoraAdapter),
+}
+
+impl<'a> ResolvedLora<'a> {
+    fn context(&self) -> Option<LoraRuntimeContext<'_>> {
+        match self {
+            Self::None => None,
+            Self::Dyn(reg, name) => reg.get(name).map(LoraRuntimeContext::Single),
+            Self::Model(ad) => Some(LoraRuntimeContext::Single(ad)),
+        }
+    }
+}
+
 /// Thread-safe UMA inference engine owning the loaded model, paged KV cache,
 /// pre-allocated scratch buffers, and tokenizer.
 pub struct Engine {
@@ -172,6 +221,7 @@ pub struct Engine {
     kv: Mutex<PagedKvCache>,
     scratch: Mutex<ExecutionScratch>,
     qwen4_prefix_cache: Mutex<VecDeque<Qwen4PrefixSnapshot>>,
+    dynamic_lora: RwLock<LoraRegistry>,
 }
 
 impl Engine {
@@ -229,7 +279,7 @@ impl Engine {
     ) -> Result<Self> {
         let rank = comm.as_ref().map_or(0, |c| c.rank());
         let resolved_path = resolve_model_path(model_path.as_ref(), rank);
-        let (tokenizer, model) = if dubu_core::DubuShardFile::is_dubu_shard(&resolved_path) {
+        let (tokenizer, mut model) = if dubu_core::DubuShardFile::is_dubu_shard(&resolved_path) {
             let shard = dubu_core::DubuShardFile::open(&resolved_path)?;
             let tok_val = shard.header.metadata_json.get("tokenizer").ok_or_else(|| {
                 EngineError::Model(dubu_models::ModelError::Unsupported(
@@ -265,6 +315,15 @@ impl Engine {
             )?;
             (tokenizer, model)
         };
+        for spec in &cfg.loras {
+            model.load_lora(
+                &spec.path,
+                spec.name.clone(),
+                spec.scale,
+                spec.mode,
+                spec.dtype,
+            )?;
+        }
         let mut budget =
             UmaMemoryBudget::for_system_uma(UmaMemoryBudget::detect_system_ram().max(8 << 30));
         let host_weights = model.weights.host_resident_bytes();
@@ -368,7 +427,153 @@ impl Engine {
             kv: Mutex::new(kv),
             scratch: Mutex::new(scratch),
             qwen4_prefix_cache: Mutex::new(VecDeque::new()),
+            dynamic_lora: RwLock::new(LoraRegistry::new()),
         })
+    }
+
+    fn resolve_lora(&self, requested: Option<&str>) -> Result<ResolvedLora<'_>> {
+        let dyn_guard = self
+            .dynamic_lora
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(name) = requested {
+            if name.is_empty() || name.eq_ignore_ascii_case("base") {
+                return Ok(ResolvedLora::None);
+            }
+            if let Some(ad) = dyn_guard.get(name) {
+                if ad.exec_mode.is_merged() {
+                    return Ok(ResolvedLora::None);
+                }
+                return Ok(ResolvedLora::Dyn(dyn_guard, name.to_owned()));
+            }
+            if let Some(ad) = self.model.lora.get(name) {
+                if ad.exec_mode.is_merged() {
+                    return Ok(ResolvedLora::None);
+                }
+                return Ok(ResolvedLora::Model(ad));
+            }
+            return Err(EngineError::Model(dubu_models::ModelError::Unsupported(
+                format!("unknown LoRA adapter '{name}'"),
+            )));
+        }
+        if let Some(def_name) = dyn_guard.active_default.clone()
+            && let Some(ad) = dyn_guard.get(&def_name)
+        {
+            if ad.exec_mode.is_merged() {
+                return Ok(ResolvedLora::None);
+            }
+            return Ok(ResolvedLora::Dyn(dyn_guard, def_name));
+        }
+        if let Some(def_name) = self.model.lora.active_default.as_deref()
+            && let Some(ad) = self.model.lora.get(def_name)
+            && !ad.exec_mode.is_merged()
+        {
+            return Ok(ResolvedLora::Model(ad));
+        }
+        Ok(ResolvedLora::None)
+    }
+
+    /// Load a runtime (unmerged) LoRA adapter dynamically into a live shared [`Engine`].
+    pub fn load_lora_runtime(
+        &self,
+        path: &Path,
+        name: Option<String>,
+        scale: f32,
+        mode: LoraExecMode,
+        dtype: Option<LoraDtype>,
+    ) -> Result<String> {
+        if mode.is_merged() {
+            return Err(EngineError::Model(dubu_models::ModelError::Unsupported(
+                "merged LoRA modes (merged-q8 / merged-bf16) cannot be dynamically loaded onto a shared Engine; pass --lora at load time or use an unmerged mode".into(),
+            )));
+        }
+        let adapter = LoraAdapter::load(&self.dev, path, name, scale, mode, dtype)?;
+        let out_name = adapter.name.clone();
+        let mut reg = self
+            .dynamic_lora
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.insert(&self.dev, adapter)?;
+        Ok(out_name)
+    }
+
+    /// Unload a dynamically loaded runtime LoRA adapter.
+    pub fn unload_lora_runtime(&self, name: &str) -> Result<bool> {
+        let mut reg = self
+            .dynamic_lora
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(reg.remove(&self.dev, name)?.is_some())
+    }
+
+    /// Set or clear the default dynamically loaded runtime LoRA adapter.
+    pub fn set_default_lora_runtime(&self, name: Option<String>) -> Result<()> {
+        let mut reg = self
+            .dynamic_lora
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref n) = name
+            && reg.get(n).is_none()
+            && self.model.lora.get(n).is_none()
+        {
+            return Err(EngineError::Model(dubu_models::ModelError::Unsupported(
+                format!("unknown LoRA adapter '{n}'"),
+            )));
+        }
+        reg.active_default = name;
+        Ok(())
+    }
+
+    /// List all LoRA adapters loaded at startup (`model.lora`) and dynamically (`dynamic_lora`).
+    pub fn list_loras(&self) -> Vec<LoraAdapterInfo> {
+        let dyn_guard = self
+            .dynamic_lora
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let push_adapter = |out: &mut Vec<LoraAdapterInfo>, ad: &LoraAdapter, is_def: bool| {
+            out.push(LoraAdapterInfo {
+                name: ad.name.clone(),
+                source: ad.source.display().to_string(),
+                mode: ad.exec_mode.as_str().to_owned(),
+                dtype: format!("{:?}", ad.dtype).to_ascii_lowercase(),
+                scale: ad.user_scale,
+                n_targets: ad.pairs.len(),
+                total_bytes: ad.total_bytes(),
+                is_merged: ad.exec_mode.is_merged(),
+                is_default: is_def,
+            });
+        };
+        let mut out = Vec::new();
+        for ad in self.model.lora.adapters.values() {
+            let is_def = self.model.lora.active_default.as_deref() == Some(ad.name.as_str())
+                && dyn_guard.active_default.is_none();
+            push_adapter(&mut out, ad, is_def);
+        }
+        for ad in dyn_guard.adapters.values() {
+            let is_def = dyn_guard.active_default.as_deref() == Some(ad.name.as_str());
+            push_adapter(&mut out, ad, is_def);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn load_lora_mut(
+        &mut self,
+        path: &Path,
+        name: Option<String>,
+        scale: f32,
+        mode: LoraExecMode,
+        dtype: Option<LoraDtype>,
+    ) -> Result<String> {
+        Ok(self.model.load_lora(path, name, scale, mode, dtype)?)
+    }
+
+    pub fn set_active_lora_mut(
+        &mut self,
+        name: Option<String>,
+        mode: Option<LoraExecMode>,
+    ) -> Result<()> {
+        Ok(self.model.set_active_lora(name, mode)?)
     }
 
     fn broadcast_cmd(&self, cmd: &WorkerCommand) -> Result<()> {
@@ -607,6 +812,10 @@ impl Engine {
         use_prefix_cache: bool,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<(Vec<u32>, GenerationStats)> {
+        let resolved_lora = self.resolve_lora(params.lora_adapter.as_deref())?;
+        let lora_ctx = resolved_lora.context();
+        let use_prefix_cache = use_prefix_cache && lora_ctx.is_none();
+
         let mut kv = self
             .kv
             .lock()
@@ -753,13 +962,14 @@ impl Engine {
                     need_logits: is_last_chunk && !greedy,
                     need_argmax: is_last_chunk && greedy,
                 })?;
-                self.model.forward_tokens_gpu(
+                self.model.forward_tokens_gpu_with_lora(
                     &all_tokens[pos..chunk_end],
                     &mut kv,
                     &mut seq,
                     pos,
                     &mut scratch,
                     is_last_chunk,
+                    lora_ctx,
                 )?;
                 pos = chunk_end;
                 let save_q4_snap = |kv_ref: &mut PagedKvCache,
@@ -1082,12 +1292,14 @@ impl Engine {
                                 need_logits: !greedy,
                                 need_argmax: greedy,
                             })?;
-                            self.model.forward_logits_gpu(
+                            self.model.forward_tokens_gpu_with_lora(
                                 &[last_tok],
                                 &mut kv,
                                 &mut seq,
                                 cur_pos,
                                 &mut scratch,
+                                true,
+                                lora_ctx,
                             )?;
                             let next_tok = self.sample_next(&scratch, params, &mut rng)?;
                             itl_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
@@ -1343,10 +1555,18 @@ impl Engine {
     /// Prefix tokens `0..eval_start` are prefilled in chunks without reading back logits; each
     /// scored step runs at `batch == 1` through the decode path so all architectures and quantized
     /// KV formats produce exact reference/candidate logits.
-    pub fn eval_chunk_logits<F>(
+    pub fn eval_chunk_logits<F>(&self, tokens: &[u32], eval_start: usize, on_step: F) -> Result<()>
+    where
+        F: FnMut(usize, u32, &[f32]),
+    {
+        self.eval_chunk_logits_with_lora(tokens, eval_start, None, on_step)
+    }
+
+    pub fn eval_chunk_logits_with_lora<F>(
         &self,
         tokens: &[u32],
         eval_start: usize,
+        lora_adapter: Option<&str>,
         mut on_step: F,
     ) -> Result<()>
     where
@@ -1355,6 +1575,9 @@ impl Engine {
         if tokens.len() < 2 || eval_start >= tokens.len() - 1 {
             return Ok(());
         }
+
+        let resolved_lora = self.resolve_lora(lora_adapter)?;
+        let lora_ctx = resolved_lora.context();
 
         let mut kv = self
             .kv
@@ -1379,13 +1602,14 @@ impl Engine {
                     need_logits: false,
                     need_argmax: false,
                 })?;
-                self.model.forward_tokens_gpu(
+                self.model.forward_tokens_gpu_with_lora(
                     chunk,
                     &mut kv,
                     &mut seq,
                     pos,
                     &mut scratch,
                     false,
+                    lora_ctx,
                 )?;
                 pos = chunk_end;
             }
@@ -1399,8 +1623,15 @@ impl Engine {
                     need_logits: true,
                     need_argmax: false,
                 })?;
-                self.model
-                    .forward_logits_gpu(&[tok], &mut kv, &mut seq, step_pos, &mut scratch)?;
+                self.model.forward_tokens_gpu_with_lora(
+                    &[tok],
+                    &mut kv,
+                    &mut seq,
+                    step_pos,
+                    &mut scratch,
+                    true,
+                    lora_ctx,
+                )?;
                 let logits = self.model.read_logits(&scratch)?;
                 on_step(step_pos, target, &logits);
             }
@@ -2012,6 +2243,7 @@ mod tests {
             max_context_len: 32,
             kv_dtype: KvDType::F16,
             max_batch: 8,
+            ..EngineConfig::default()
         };
         let engine = Engine::load(dev, &path, cfg).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -2030,6 +2262,7 @@ mod tests {
                     speculative_mtp: false,
                     speculative_self_draft: false,
                     speculative_draft_k: 0,
+                    ..GenerateParams::default()
                 },
                 None,
             )
@@ -2475,6 +2708,7 @@ mod tests {
             max_context_len: 128,
             kv_dtype: KvDType::F16,
             max_batch: 16,
+            ..EngineConfig::default()
         };
         let engine = Engine::load(dev, &path, cfg).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -2672,6 +2906,7 @@ mod tests {
             max_context_len: 128,
             kv_dtype: KvDType::F16,
             max_batch: 16,
+            ..EngineConfig::default()
         };
         let engine = Engine::load(dev, &path, cfg).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -2824,6 +3059,7 @@ mod tests {
             max_context_len: 128,
             kv_dtype: KvDType::Q4H,
             max_batch: 16,
+            ..EngineConfig::default()
         };
         let path_w = path.clone();
         let worker_handle = std::thread::spawn(move || {

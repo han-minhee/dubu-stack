@@ -15,6 +15,7 @@ pub mod gemm;
 pub mod gemv;
 pub mod hyperconn;
 pub mod indexer;
+pub mod lora;
 pub mod moe;
 pub mod norm;
 pub mod rope;
@@ -478,6 +479,35 @@ mod tests {
         gemm::gemm_f16_packed(&dev, &gf16, &gx3, &go_f16, b3, r3, c3);
         let f16_diff = max_abs_diff(&dev.read_f32(&go_f16).unwrap(), &cpu_f16);
         assert!(f16_diff < 1e-1, "gemm_f16_packed max_abs_diff={f16_diff}");
+
+        // gemm_bf16_packed parity (both tiled %32==0 path and fallback cols=48 path)
+        for &(bb, rr, cc) in &[(20usize, 64usize, 64usize), (20usize, 64usize, 48usize)] {
+            let wb: Vec<f32> = (0..rr * cc)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+                .collect();
+            let xb: Vec<f32> = (0..bb * cc)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.5)
+                .collect();
+            let mut packed_bf16 = Vec::with_capacity(rr * (cc / 2));
+            let mut wb_q = vec![0.0f32; rr * cc];
+            for i in 0..(rr * cc / 2) {
+                let h0 = half::bf16::from_f32(wb[i * 2]);
+                let h1 = half::bf16::from_f32(wb[i * 2 + 1]);
+                packed_bf16.push((h0.to_bits() as u32) | ((h1.to_bits() as u32) << 16));
+                wb_q[i * 2] = h0.to_f32();
+                wb_q[i * 2 + 1] = h1.to_f32();
+            }
+            let cpu_bf = dubu_core::cpu_matvec_f32(&wb_q, &xb, rr, cc, bb);
+            let gwb = dev.create_u32(&packed_bf16);
+            let gxb = dev.create_f32(&xb);
+            let gob = dev.empty_f32(bb * rr);
+            gemm::gemm_bf16_packed(&dev, &gwb, &gxb, &gob, bb, rr, cc);
+            let bf_diff = max_abs_diff(&dev.read_f32(&gob).unwrap(), &cpu_bf);
+            assert!(
+                bf_diff < 1e-1,
+                "gemm_bf16_packed b={bb} r={rr} c={cc} diff={bf_diff}"
+            );
+        }
     }
 
     #[test]
@@ -8369,6 +8399,849 @@ mod tests {
                     max_abs_diff(&gpu_dr, &acc_dr)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gpu_qwen4_trial_a2_kernels_parity() {
+        let dev = test_device();
+
+        // 1. gemv_bf16_packed parity vs CPU F32
+        {
+            let rows = 64usize;
+            let cols = 256usize;
+            let w_f32: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 19 + 5) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let mut packed = Vec::with_capacity(rows * cols / 2);
+            let mut w_round = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for p in 0..(cols / 2) {
+                    let b0 = half::bf16::from_f32(w_f32[r * cols + 2 * p]);
+                    let b1 = half::bf16::from_f32(w_f32[r * cols + 2 * p + 1]);
+                    w_round[r * cols + 2 * p] = b0.to_f32();
+                    w_round[r * cols + 2 * p + 1] = b1.to_f32();
+                    let lo = b0.to_bits() as u32;
+                    let hi = b1.to_bits() as u32;
+                    packed.push(lo | (hi << 16));
+                }
+            }
+            let gw = dev.create_u32(&packed);
+            for &batch in &[1usize, 4usize] {
+                let x: Vec<f32> = (0..batch * cols)
+                    .map(|i| ((i as f32) * 0.031).sin() * 0.4)
+                    .collect();
+                let gx = dev.create_f32(&x);
+                let gout = dev.empty_f32(batch * rows);
+                gemv::gemv_bf16_packed(&dev, &gw, &gx, &gout, rows, cols, batch);
+                let got = dev.read_f32(&gout).unwrap();
+                let cpu = dubu_core::cpu_matvec_f32(&w_round, &x, rows, cols, batch);
+                let err = max_abs_diff(&got, &cpu);
+                assert!(err < 1e-2, "gemv_bf16_packed batch={batch} err={err}");
+            }
+        }
+
+        // 2. hc_up_collapse_q8_1_b1 cols=256 specialized Wave32 path parity
+        if dev.supports_f16 && dev.profile.plane_dim >= 32 {
+            let hc = 4usize;
+            let h = 128usize;
+            let cols = 256usize;
+            let up_rows = hc * h;
+            let x: Vec<f32> = (0..cols)
+                .map(|i| (((i * 17 + 3) % 71) as f32 - 35.0) * 0.04)
+                .collect();
+            let gx = dev.create_f32(&x);
+            let g_x_qs = dev.empty_u32((cols / 4).max(4));
+            let g_x_sc = dev.empty_f32((cols / 32).max(1));
+            gemv::quantize_f32_to_q8_1(&dev, &gx, &g_x_qs, &g_x_sc, 1, cols);
+
+            let wu: Vec<f32> = (0..up_rows * cols)
+                .map(|i| (((i * 23 + 3) % 79) as f32 - 39.0) * 0.015)
+                .collect();
+            let xn: Vec<f32> = (0..hc * h)
+                .map(|i| (((i * 31 + 1) % 67) as f32 - 33.0) * 0.03)
+                .collect();
+            let mut u_q8 = Vec::new();
+            let mut u_deq = vec![0.0f32; up_rows * cols];
+            for r in 0..up_rows {
+                let rb = quantize_q8_0_row(&wu[r * cols..(r + 1) * cols]).unwrap();
+                dequantize_row(DType::Q8_0, &rb, &mut u_deq[r * cols..(r + 1) * cols]).unwrap();
+                u_q8.extend_from_slice(&rb);
+            }
+            let u_rep = dubu_core::repack_q8_0_bytes(&u_q8, up_rows, cols, true).unwrap();
+            let gu_qs = dev.create_u32_from_vec_u8(u_rep.qs);
+            let gu_sc = dev.create_u32_from_vec_u8(u_rep.scales);
+            let g_xn = dev.create_f32(&xn);
+            let g_cur = dev.empty_f32(h);
+            let g_oqs = dev.empty_u32(h / 4);
+            let g_osc = dev.empty_f32(h / 32);
+            gemv::gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
+                &dev,
+                &gu_qs,
+                &gu_sc,
+                &g_x_qs,
+                &g_x_sc,
+                &g_xn,
+                Some(&g_cur),
+                Some(&g_oqs),
+                Some(&g_osc),
+                hc,
+                h,
+                cols,
+                u_rep.qs_row_stride_u32,
+                u_rep.scales_per_row_u32,
+            );
+            let got_cur = dev.read_f32(&g_cur).unwrap();
+            let gate_cpu = dubu_core::cpu_matvec_f32(&u_deq, &x, up_rows, cols, 1);
+            let mut cur_cpu = vec![0.0f32; h];
+            for d in 0..h {
+                let mut acc = 0.0f32;
+                for s in 0..hc {
+                    let gl = gate_cpu[s * h + d];
+                    let sig = 1.0 / (1.0 + (-gl).exp());
+                    acc += xn[s * h + d] * sig;
+                }
+                cur_cpu[d] = acc / (hc as f32);
+            }
+            let err_cur = max_abs_diff(&got_cur, &cur_cpu);
+            assert!(err_cur < 8e-2, "hc_up_collapse cols=256 err={err_cur}");
+        }
+
+        // 3. Strided DeltaNet fused gates (decode step + 4col prefill) parity
+        if dev.profile.plane_dim == 32 || dev.profile.plane_dim == 64 {
+            let nkh = 2usize;
+            let nvh = 4usize;
+            let dk = 128usize;
+            let dv = 32usize;
+            let q_scale = 1.0f32 / (dk as f32).sqrt();
+            let ba_offset = 20usize;
+            let ba_stride = 48usize;
+            for &batch in &[1usize, 4usize] {
+                let q: Vec<f32> = (0..batch * nkh * dk)
+                    .map(|i| ((i as f32) * 0.017).sin() * 0.2)
+                    .collect();
+                let k: Vec<f32> = (0..batch * nkh * dk)
+                    .map(|i| ((i as f32) * 0.021).cos() * 0.2)
+                    .collect();
+                let v: Vec<f32> = (0..batch * nvh * dv)
+                    .map(|i| ((i as f32) * 0.029).sin() * 0.4)
+                    .collect();
+                let ba: Vec<f32> = (0..batch * 2 * nvh)
+                    .map(|i| ((i as f32) * 0.09).cos() * 0.5)
+                    .collect();
+                let mut ba_packed = vec![123.0f32; batch * ba_stride];
+                for t in 0..batch {
+                    for j in 0..(2 * nvh) {
+                        ba_packed[t * ba_stride + ba_offset + j] = ba[t * 2 * nvh + j];
+                    }
+                }
+                let dt: Vec<f32> = (0..nvh).map(|i| (i as f32) * 0.1 - 0.15).collect();
+                let ssm_a: Vec<f32> = (0..nvh).map(|i| -0.05 - (i as f32) * 0.02).collect();
+                let g_q = dev.create_f32(&q);
+                let g_k = dev.create_f32(&k);
+                let g_v = dev.create_f32(&v);
+                let g_ba = dev.create_f32(&ba);
+                let g_ba_str = dev.create_f32(&ba_packed);
+                let g_dt = dev.create_f32(&dt);
+                let g_sa = dev.create_f32(&ssm_a);
+                let s_ref = dev.zeros_f32(nvh * dk * dv);
+                let s_str = dev.zeros_f32(nvh * dk * dv);
+                let o_ref = dev.empty_f32(batch * nvh * dv);
+                let o_str = dev.empty_f32(batch * nvh * dv);
+                if batch == 1 {
+                    deltanet::gated_delta_rule_step_fused_gates(
+                        &dev, &g_q, &g_k, &g_v, &g_ba, &g_dt, &g_sa, &s_ref, &o_ref, batch, nkh,
+                        nvh, dk, dv, q_scale,
+                    );
+                    deltanet::gated_delta_rule_step_fused_gates_strided(
+                        &dev, &g_q, &g_k, &g_v, &g_ba_str, &g_dt, &g_sa, &s_str, &o_str, batch,
+                        nkh, nvh, dk, dv, q_scale, ba_offset, ba_stride,
+                    );
+                } else {
+                    let b_tmp = dev.empty_f32(batch * nvh);
+                    let g_tmp = dev.empty_f32(batch * nvh);
+                    deltanet::gated_delta_rule_prefill_4col(
+                        &dev, &g_q, &g_k, &g_v, &g_ba, &g_dt, &g_sa, &b_tmp, &g_tmp, &s_ref,
+                        &o_ref, batch, nkh, nvh, dk, dv, q_scale,
+                    );
+                    deltanet::gated_delta_rule_prefill_4col_strided(
+                        &dev, &g_q, &g_k, &g_v, &g_ba_str, &g_dt, &g_sa, &b_tmp, &g_tmp, &s_str,
+                        &o_str, batch, nkh, nvh, dk, dv, q_scale, ba_offset, ba_stride,
+                    );
+                }
+                assert!(
+                    max_abs_diff(
+                        &dev.read_f32(&o_ref).unwrap(),
+                        &dev.read_f32(&o_str).unwrap()
+                    ) < 1e-5,
+                    "strided deltanet out batch={batch}"
+                );
+                assert!(
+                    max_abs_diff(
+                        &dev.read_f32(&s_ref).unwrap(),
+                        &dev.read_f32(&s_str).unwrap()
+                    ) < 1e-5,
+                    "strided deltanet state batch={batch}"
+                );
+            }
+        }
+
+        // 4. moe_topk_softmax_with_skip_and_shared_gate parity
+        {
+            let batch = 3usize;
+            let n_exp = 8usize;
+            let k_used = 2usize;
+            let mut logits_base = Vec::with_capacity(batch * n_exp);
+            let mut logits_fused = Vec::with_capacity(batch * (n_exp + 1));
+            let mut sh_expected = Vec::with_capacity(batch);
+            for t in 0..batch {
+                for e in 0..n_exp {
+                    let v = ((t * 13 + e * 7) as f32 * 0.37).sin() * 3.0;
+                    logits_base.push(v);
+                    logits_fused.push(v);
+                }
+                let sg = -0.45 + (t as f32) * 0.85;
+                logits_fused.push(sg);
+                sh_expected.push(sg);
+            }
+            let g_base = dev.create_f32(&logits_base);
+            let g_fused = dev.create_f32(&logits_fused);
+            let i_ref = dev.empty_u32(batch * k_used);
+            let w_ref = dev.empty_f32(batch * k_used);
+            let i_str = dev.empty_u32(batch * k_used);
+            let w_str = dev.empty_f32(batch * k_used);
+            let sh_out = dev.empty_f32(batch);
+            moe::moe_topk_softmax_with_skip(
+                &dev, &g_base, &i_ref, &w_ref, batch, n_exp, k_used, true, 1.0, 0.0,
+            );
+            moe::moe_topk_softmax_with_skip_and_shared_gate(
+                &dev, &g_fused, &i_str, &w_str, &sh_out, batch, n_exp, k_used, true, 1.0, 0.0,
+            );
+            assert_eq!(dev.read_u32(&i_ref).unwrap(), dev.read_u32(&i_str).unwrap());
+            assert_eq!(dev.read_f32(&w_ref).unwrap(), dev.read_f32(&w_str).unwrap());
+            assert_eq!(dev.read_f32(&sh_out).unwrap(), sh_expected);
+        }
+    }
+
+    #[test]
+    fn gpu_qwen4_trial_a3_wmma_parity() {
+        let dev = test_device();
+        if dev.profile.plane_dim != 32 || !dev.supports_cmma_f16_f32 {
+            return;
+        }
+
+        // 1. Wave32 FP16 WMMA HC Up-Collapse (f32 + q8_1 out)
+        {
+            let batch = 20usize;
+            let hc = 4usize;
+            let h = 256usize;
+            let hc_lr = 64usize;
+            let x_f32: Vec<f32> = (0..batch * hc_lr)
+                .map(|i| (((i * 19 + 3) % 83) as f32 - 41.0) * 0.03)
+                .collect();
+            let gx = dev.create_f32(&x_f32);
+            let gx_qs = dev.empty_u32((batch * hc_lr / 4).max(4));
+            let gx_sc = dev.empty_f32((batch * hc_lr / 32).max(1));
+            gemv::quantize_f32_to_q8_1(&dev, &gx, &gx_qs, &gx_sc, batch, hc_lr);
+
+            let up_rows = hc * h;
+            let w_f32: Vec<f32> = (0..up_rows * hc_lr)
+                .map(|i| (((i * 29 + 7) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+            let mut u_q8 = Vec::new();
+            let mut u_deq = vec![0.0f32; up_rows * hc_lr];
+            for r in 0..up_rows {
+                let rb = quantize_q8_0_row(&w_f32[r * hc_lr..(r + 1) * hc_lr]).unwrap();
+                dequantize_row(DType::Q8_0, &rb, &mut u_deq[r * hc_lr..(r + 1) * hc_lr]).unwrap();
+                u_q8.extend_from_slice(&rb);
+            }
+            let rep = dubu_core::repack_q8_0_bytes(&u_q8, up_rows, hc_lr, true).unwrap();
+            let g_u_qs = dev.create_u32_from_vec_u8(rep.qs);
+            let g_u_sc = dev.create_u32_from_vec_u8(rep.scales);
+
+            let xn: Vec<f32> = (0..batch * hc * h)
+                .map(|i| (((i * 31 + 11) % 73) as f32 - 36.0) * 0.035)
+                .collect();
+            let g_xn = dev.create_f32(&xn);
+            let g_cur = dev.empty_f32(batch * h);
+            let g_o_qs = dev.empty_u32((batch * h / 4).max(4));
+            let g_o_sc = dev.empty_f32((batch * h / 32).max(1));
+
+            gemm::gemm_q8_0_q8_1_hc_up_collapse_q8_1(
+                &dev,
+                &g_u_qs,
+                &g_u_sc,
+                &gx_qs,
+                &gx_sc,
+                &g_xn,
+                Some(&g_cur),
+                Some(&g_o_qs),
+                Some(&g_o_sc),
+                batch,
+                hc,
+                h,
+                hc_lr,
+                rep.qs_row_stride_u32,
+                rep.scales_per_row_u32,
+            );
+            let got_cur = dev.read_f32(&g_cur).unwrap();
+            let gates_cpu = dubu_core::cpu_matvec_f32(&u_deq, &x_f32, up_rows, hc_lr, batch);
+            let mut ref_cur = vec![0.0f32; batch * h];
+            for t in 0..batch {
+                for d in 0..h {
+                    let mut acc = 0.0f32;
+                    for s in 0..hc {
+                        let g = gates_cpu[t * up_rows + s * h + d];
+                        let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                        acc += xn[(t * hc + s) * h + d] * sig;
+                    }
+                    ref_cur[t * h + d] = acc / (hc as f32);
+                }
+            }
+            let diff = max_abs_diff(&got_cur, &ref_cur);
+            assert!(diff < 2e-2, "wmma w32 hc_up_collapse f32 diff={diff}");
+        }
+
+        // 2. Wave32 FP16 WMMA Grouped MoE GateUp+SwiGLU + Down
+        {
+            let batch = 20usize;
+            let n_exp = 4usize;
+            let h = 128usize;
+            let d_ff = 64usize;
+            let k_used = 2usize;
+
+            let x: Vec<f32> = (0..batch * h)
+                .map(|i| (((i * 17 + 5) % 67) as f32 - 33.0) * 0.03)
+                .collect();
+            let gx = dev.create_f32(&x);
+            let gx_qs = dev.empty_u32((batch * h / 4).max(4));
+            let gx_sc = dev.empty_f32((batch * h / 32).max(1));
+            gemv::quantize_f32_to_q8_1(&dev, &gx, &gx_qs, &gx_sc, batch, h);
+
+            let make_proj = |rows_per_exp: usize, cols: usize, seed: usize| {
+                let total_rows = n_exp * rows_per_exp;
+                let wf: Vec<f32> = (0..total_rows * cols)
+                    .map(|i| (((i * (13 + seed) + seed * 7) % 83) as f32 - 41.0) * 0.005)
+                    .collect();
+                let mut raw = Vec::new();
+                let mut deq = vec![0.0f32; total_rows * cols];
+                for r in 0..total_rows {
+                    let rb = quantize_q8_0_row(&wf[r * cols..(r + 1) * cols]).unwrap();
+                    dequantize_row(DType::Q8_0, &rb, &mut deq[r * cols..(r + 1) * cols]).unwrap();
+                    raw.extend_from_slice(&rb);
+                }
+                let rep = dubu_core::repack_q8_0_bytes(&raw, total_rows, cols, true).unwrap();
+                let qs = dev.create_u32_from_vec_u8(rep.qs);
+                let sc = dev.create_u32_from_vec_u8(rep.scales);
+                (qs, sc, rep.qs_row_stride_u32, rep.scales_per_row_u32, deq)
+            };
+            let (g_qs, g_sc, gu_qstr, gu_sstr, g_deq) = make_proj(d_ff, h, 1);
+            let (u_qs, u_sc, _, _, u_deq) = make_proj(d_ff, h, 3);
+            let (d_qs, d_sc, dn_qstr, dn_sstr, d_deq) = make_proj(h, d_ff, 5);
+
+            let mut top_idx_h = vec![0u32; batch * k_used];
+            let mut top_w_h = vec![0.0f32; batch * k_used];
+            for t in 0..batch {
+                top_idx_h[t * k_used] = (t % n_exp) as u32;
+                top_idx_h[t * k_used + 1] = ((t + 1) % n_exp) as u32;
+                top_w_h[t * k_used] = 0.65;
+                top_w_h[t * k_used + 1] = 0.35;
+            }
+            let g_idx = dev.create_u32(&top_idx_h);
+            let g_w = dev.create_f32(&top_w_h);
+            let total_slots = batch * k_used;
+            let expert_offsets = dev.empty_u32(n_exp + 1);
+            let sorted_tok = dev.empty_u32(total_slots);
+            let sorted_w = dev.empty_f32(total_slots);
+            let slot_to_sorted = dev.empty_u32(total_slots);
+            let grouped_x_qs = dev.empty_u32((total_slots * h / 4).max(4));
+            let grouped_x_sc = dev.empty_f32((total_slots * h / 32).max(1));
+            let grouped_act_qs = dev.empty_u32((total_slots * d_ff / 4).max(4));
+            let grouped_act_sc = dev.empty_f32((total_slots * d_ff / 32).max(1));
+            let grouped_out = dev.empty_f32(total_slots * h);
+            let out = dev.empty_f32(batch * h);
+
+            moe::moe_forward_q8_0_grouped_force_wmma(
+                &dev,
+                &g_qs,
+                &g_sc,
+                &u_qs,
+                &u_sc,
+                &d_qs,
+                &d_sc,
+                &gx_qs,
+                &gx_sc,
+                &g_idx,
+                &g_w,
+                &expert_offsets,
+                &sorted_tok,
+                &sorted_w,
+                &slot_to_sorted,
+                &grouped_x_qs,
+                &grouped_x_sc,
+                &grouped_act_qs,
+                &grouped_act_sc,
+                &grouped_out,
+                None,
+                &out,
+                batch,
+                n_exp,
+                h,
+                d_ff,
+                k_used,
+                gu_qstr as usize,
+                gu_sstr as usize,
+                dn_qstr as usize,
+                dn_sstr as usize,
+            );
+            let got = dev.read_f32(&out).unwrap();
+            let mut ref_out = vec![0.0f32; batch * h];
+            for t in 0..batch {
+                let xr = &x[t * h..(t + 1) * h];
+                for s in 0..k_used {
+                    let e = top_idx_h[t * k_used + s] as usize;
+                    let w = top_w_h[t * k_used + s];
+                    let gv = dubu_core::cpu_matvec_f32(
+                        &g_deq[e * d_ff * h..(e + 1) * d_ff * h],
+                        xr,
+                        d_ff,
+                        h,
+                        1,
+                    );
+                    let uv = dubu_core::cpu_matvec_f32(
+                        &u_deq[e * d_ff * h..(e + 1) * d_ff * h],
+                        xr,
+                        d_ff,
+                        h,
+                        1,
+                    );
+                    let act: Vec<f32> = gv
+                        .iter()
+                        .zip(uv.iter())
+                        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                        .collect();
+                    let dv = dubu_core::cpu_matvec_f32(
+                        &d_deq[e * h * d_ff..(e + 1) * h * d_ff],
+                        &act,
+                        h,
+                        d_ff,
+                        1,
+                    );
+                    for c in 0..h {
+                        ref_out[t * h + c] += w * dv[c];
+                    }
+                }
+            }
+            let diff = max_abs_diff(&got, &ref_out);
+            let ref_max = ref_out.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+            let rel_diff = diff / ref_max.max(1e-6);
+            assert!(
+                diff < 5e-2 && rel_diff < 2e-2,
+                "wmma w32 grouped moe diff={diff} rel={rel_diff} ref_max={ref_max}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_lora_all_kernels_parity() {
+        let dev = test_device();
+        let pack_lora_words = |data: &[f32], dt: lora::LoraGpuDtype| -> (GpuBuffer, Vec<f32>) {
+            match dt {
+                lora::LoraGpuDtype::F32 => (dev.create_f32(data), data.to_vec()),
+                lora::LoraGpuDtype::F16 => {
+                    let mut words = vec![0u32; data.len().div_ceil(2)];
+                    let mut rounded = vec![0.0f32; data.len()];
+                    for (i, &v) in data.iter().enumerate() {
+                        let h = half::f16::from_f32(v);
+                        rounded[i] = h.to_f32();
+                        let b = h.to_bits() as u32;
+                        if (i & 1) == 0 {
+                            words[i / 2] |= b;
+                        } else {
+                            words[i / 2] |= b << 16;
+                        }
+                    }
+                    (dev.create_u32(&words), rounded)
+                }
+                lora::LoraGpuDtype::Bf16 => {
+                    let mut words = vec![0u32; data.len().div_ceil(2)];
+                    let mut rounded = vec![0.0f32; data.len()];
+                    for (i, &v) in data.iter().enumerate() {
+                        let h = half::bf16::from_f32(v);
+                        rounded[i] = h.to_f32();
+                        let b = h.to_bits() as u32;
+                        if (i & 1) == 0 {
+                            words[i / 2] |= b;
+                        } else {
+                            words[i / 2] |= b << 16;
+                        }
+                    }
+                    (dev.create_u32(&words), rounded)
+                }
+            }
+        };
+
+        // 1. Naive vs ScaleFolded vs FusedWave32 across F32 / F16 / Bf16 and odd rank
+        for &(dt, tol) in &[
+            (lora::LoraGpuDtype::F32, 1e-4f32),
+            (lora::LoraGpuDtype::F16, 2e-2f32),
+            (lora::LoraGpuDtype::Bf16, 5e-2f32),
+        ] {
+            let in_dim = 256usize;
+            let out_dim = 300usize;
+            let r = 15usize;
+            let scale = 1.5f32;
+            let a_h: Vec<f32> = (0..r * in_dim)
+                .map(|i| (((i * 17 + 3) % 79) as f32 - 39.0) * 0.015)
+                .collect();
+            let b_h: Vec<f32> = (0..out_dim * r)
+                .map(|i| (((i * 29 + 5) % 83) as f32 - 41.0) * 0.02)
+                .collect();
+            let (ga, a_r) = pack_lora_words(&a_h, dt);
+            let (gb, b_r) = pack_lora_words(&b_h, dt);
+            let b_scaled: Vec<f32> = b_h.iter().map(|v| v * scale).collect();
+            let (gb_sc, _) = pack_lora_words(&b_scaled, dt);
+
+            for &batch in &[1usize, 4usize] {
+                let x_h: Vec<f32> = (0..batch * in_dim)
+                    .map(|i| ((i as f32) * 0.031).sin() * 0.6)
+                    .collect();
+                let y_init: Vec<f32> = (0..batch * out_dim)
+                    .map(|i| ((i as f32) * 0.013).cos() * 0.5)
+                    .collect();
+                let mut ref_y = y_init.clone();
+                let h_cpu = dubu_core::cpu_matvec_f32(&a_r, &x_h, r, in_dim, batch);
+                let d_cpu = dubu_core::cpu_matvec_f32(&b_r, &h_cpu, out_dim, r, batch);
+                for i in 0..ref_y.len() {
+                    ref_y[i] += d_cpu[i] * scale;
+                }
+
+                let gx = dev.create_f32(&x_h);
+                let gh = dev.empty_f32(batch * r);
+
+                // Naive
+                let gy_naive = dev.create_f32(&y_init);
+                lora::lora_shrink(&dev, &ga, dt, &gx, &gh, batch, r, in_dim);
+                lora::lora_expand_add(&dev, &gb, dt, &gh, &gy_naive, batch, out_dim, r, scale);
+                assert!(
+                    max_abs_diff(&dev.read_f32(&gy_naive).unwrap(), &ref_y) < tol,
+                    "lora naive dt={dt:?} batch={batch}"
+                );
+
+                // ScaleFolded
+                let gy_sf = dev.create_f32(&y_init);
+                lora::lora_shrink(&dev, &ga, dt, &gx, &gh, batch, r, in_dim);
+                lora::lora_expand_add(&dev, &gb_sc, dt, &gh, &gy_sf, batch, out_dim, r, 1.0);
+                assert!(
+                    max_abs_diff(&dev.read_f32(&gy_sf).unwrap(), &ref_y) < tol,
+                    "lora scale_folded dt={dt:?} batch={batch}"
+                );
+
+                // FusedWave32
+                let gy_fused = dev.create_f32(&y_init);
+                lora::lora_fused_apply(
+                    &dev, &ga, dt, &gb, dt, &gx, &gh, &gy_fused, batch, in_dim, out_dim, r, scale,
+                );
+                assert!(
+                    max_abs_diff(&dev.read_f32(&gy_fused).unwrap(), &ref_y) < tol,
+                    "lora fused dt={dt:?} batch={batch}"
+                );
+            }
+        }
+
+        // 2. Packed 3-target (QKV style) + Heterogeneous BGMV + Top-k MoE LoRA
+        let dt = lora::LoraGpuDtype::F16;
+        let in_dim = 128usize;
+        let batch = 4usize;
+        let r0 = 8usize;
+        let r1 = 16usize;
+        let r2 = 8usize;
+        let o0 = 192usize;
+        let o1 = 128usize;
+        let o2 = 256usize;
+        let a0: Vec<f32> = (0..r0 * in_dim)
+            .map(|i| (i as f32 * 0.011).sin() * 0.2)
+            .collect();
+        let a1: Vec<f32> = (0..r1 * in_dim)
+            .map(|i| (i as f32 * 0.017).cos() * 0.2)
+            .collect();
+        let a2: Vec<f32> = (0..r2 * in_dim)
+            .map(|i| (i as f32 * 0.023).sin() * 0.2)
+            .collect();
+        let mut a_packed = a0.clone();
+        a_packed.extend_from_slice(&a1);
+        a_packed.extend_from_slice(&a2);
+        let b0: Vec<f32> = (0..o0 * r0)
+            .map(|i| (i as f32 * 0.013).cos() * 0.2)
+            .collect();
+        let b1: Vec<f32> = (0..o1 * r1)
+            .map(|i| (i as f32 * 0.019).sin() * 0.2)
+            .collect();
+        let b2: Vec<f32> = (0..o2 * r2)
+            .map(|i| (i as f32 * 0.029).cos() * 0.2)
+            .collect();
+        let x: Vec<f32> = (0..batch * in_dim)
+            .map(|i| (i as f32 * 0.031).sin() * 0.5)
+            .collect();
+
+        let (g_ap, ap_r) = pack_lora_words(&a_packed, dt);
+        let (g_b0, b0_r) = pack_lora_words(&b0, dt);
+        let (g_b1, b1_r) = pack_lora_words(&b1, dt);
+        let (g_b2, b2_r) = pack_lora_words(&b2, dt);
+        let gx = dev.create_f32(&x);
+        let gh_p = dev.empty_f32(batch * (r0 + r1 + r2));
+        let gy0 = dev.zeros_f32(batch * o0);
+        let gy1 = dev.zeros_f32(batch * o1);
+        let gy2 = dev.zeros_f32(batch * o2);
+        lora::lora_shrink(&dev, &g_ap, dt, &gx, &gh_p, batch, r0 + r1 + r2, in_dim);
+        lora::lora_packed_expand_3(
+            &dev, &g_b0, &g_b1, &g_b2, dt, &gh_p, &gy0, &gy1, &gy2, batch, o0, o1, o2, r0, r1, r2,
+            1.25, 0.75, 0.5,
+        );
+        let a0_r = &ap_r[0..r0 * in_dim];
+        let a1_r = &ap_r[r0 * in_dim..(r0 + r1) * in_dim];
+        let a2_r = &ap_r[(r0 + r1) * in_dim..];
+        let ref_y0: Vec<f32> = dubu_core::cpu_matvec_f32(
+            &b0_r,
+            &dubu_core::cpu_matvec_f32(a0_r, &x, r0, in_dim, batch),
+            o0,
+            r0,
+            batch,
+        )
+        .into_iter()
+        .map(|v| v * 1.25)
+        .collect();
+        let ref_y1: Vec<f32> = dubu_core::cpu_matvec_f32(
+            &b1_r,
+            &dubu_core::cpu_matvec_f32(a1_r, &x, r1, in_dim, batch),
+            o1,
+            r1,
+            batch,
+        )
+        .into_iter()
+        .map(|v| v * 0.75)
+        .collect();
+        let ref_y2: Vec<f32> = dubu_core::cpu_matvec_f32(
+            &b2_r,
+            &dubu_core::cpu_matvec_f32(a2_r, &x, r2, in_dim, batch),
+            o2,
+            r2,
+            batch,
+        )
+        .into_iter()
+        .map(|v| v * 0.5)
+        .collect();
+        assert!(max_abs_diff(&dev.read_f32(&gy0).unwrap(), &ref_y0) < 2e-2);
+        assert!(max_abs_diff(&dev.read_f32(&gy1).unwrap(), &ref_y1) < 2e-2);
+        assert!(max_abs_diff(&dev.read_f32(&gy2).unwrap(), &ref_y2) < 2e-2);
+
+        // 3. Heterogeneous Punica BGMV across 4 slots (adapter0, base-only, adapter1, adapter0)
+        let b0_bgm: Vec<f32> = (0..o1 * r0)
+            .map(|i| (i as f32 * 0.015).cos() * 0.2)
+            .collect();
+        let (g_b0_bgm, b0_bgm_r) = pack_lora_words(&b0_bgm, dt);
+        let _ = g_b0_bgm;
+        let mut pool_a_raw = a0.clone();
+        pool_a_raw.extend_from_slice(&a1);
+        let mut pool_b_raw = b0_bgm.clone();
+        pool_b_raw.extend_from_slice(&b1);
+        let (g_pool_a, _) = pack_lora_words(&pool_a_raw, dt);
+        let (g_pool_b, _) = pack_lora_words(&pool_b_raw, dt);
+        let g_a_off = dev.create_u32(&[0, 0, (r0 * in_dim) as u32, 0]);
+        let g_b_off = dev.create_u32(&[0, 0, (o1 * r0) as u32, 0]);
+        let g_sr = dev.create_u32(&[r0 as u32, 0, r1 as u32, r0 as u32]);
+        let g_sc = dev.create_f32(&[1.0, 0.0, 2.0, 0.5]);
+        let gy_bgm = dev.zeros_f32(batch * o1);
+        lora::lora_bgmv_batch(
+            &dev, &g_pool_a, dt, &g_pool_b, dt, &gx, &gy_bgm, &g_a_off, &g_b_off, &g_sr, &g_sc,
+            batch, in_dim, o1,
+        );
+        let got_bgm = dev.read_f32(&gy_bgm).unwrap();
+        let r_s0 = dubu_core::cpu_matvec_f32(
+            &b0_bgm_r,
+            &dubu_core::cpu_matvec_f32(a0_r, &x[..in_dim], r0, in_dim, 1),
+            o1,
+            r0,
+            1,
+        );
+        let r_s2: Vec<f32> = dubu_core::cpu_matvec_f32(
+            &b1_r,
+            &dubu_core::cpu_matvec_f32(a1_r, &x[2 * in_dim..3 * in_dim], r1, in_dim, 1),
+            o1,
+            r1,
+            1,
+        )
+        .into_iter()
+        .map(|v| v * 2.0)
+        .collect();
+        let r_s3: Vec<f32> = dubu_core::cpu_matvec_f32(
+            &b0_bgm_r,
+            &dubu_core::cpu_matvec_f32(a0_r, &x[3 * in_dim..4 * in_dim], r0, in_dim, 1),
+            o1,
+            r0,
+            1,
+        )
+        .into_iter()
+        .map(|v| v * 0.5)
+        .collect();
+        assert!(max_abs_diff(&got_bgm[..o1], &r_s0) < 2e-2);
+        assert!(max_abs_diff(&got_bgm[o1..2 * o1], &vec![0.0; o1]) < 1e-6);
+        assert!(max_abs_diff(&got_bgm[2 * o1..3 * o1], &r_s2) < 2e-2);
+        assert!(max_abs_diff(&got_bgm[3 * o1..4 * o1], &r_s3) < 2e-2);
+
+        // 4. MoE routed top-k fused LoRA (sum_weighted_out = true)
+        let n_exp = 4usize;
+        let k_used = 2usize;
+        let r_m = 8usize;
+        let moe_in = 64usize;
+        let moe_out = 128usize;
+        let a3d: Vec<f32> = (0..n_exp * r_m * moe_in)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.2)
+            .collect();
+        let b3d: Vec<f32> = (0..n_exp * moe_out * r_m)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.2)
+            .collect();
+        let (ga3, a3_r) = pack_lora_words(&a3d, dt);
+        let (gb3, b3_r) = pack_lora_words(&b3d, dt);
+        let x_m: Vec<f32> = (0..2 * moe_in)
+            .map(|i| ((i as f32) * 0.04).sin() * 0.5)
+            .collect();
+        let t_idx = vec![1u32, 3, 0, 2];
+        let t_w = vec![0.7f32, 0.3, 0.8, 0.2];
+        let gx_m = dev.create_f32(&x_m);
+        let gt_idx = dev.create_u32(&t_idx);
+        let gt_w = dev.create_f32(&t_w);
+        let gy_m = dev.zeros_f32(2 * moe_out);
+        lora::lora_moe_topk_fused(
+            &dev, &ga3, dt, &gb3, dt, &gx_m, &gt_idx, &gt_w, &gy_m, 2, moe_in, moe_out, r_m,
+            k_used, 1.5, false, true,
+        );
+        let got_m = dev.read_f32(&gy_m).unwrap();
+        let mut ref_m = vec![0.0f32; 2 * moe_out];
+        for t in 0..2usize {
+            for s in 0..k_used {
+                let ex = t_idx[t * k_used + s] as usize;
+                let w = t_w[t * k_used + s] * 1.5;
+                let h_c = dubu_core::cpu_matvec_f32(
+                    &a3_r[ex * r_m * moe_in..(ex + 1) * r_m * moe_in],
+                    &x_m[t * moe_in..(t + 1) * moe_in],
+                    r_m,
+                    moe_in,
+                    1,
+                );
+                let y_c = dubu_core::cpu_matvec_f32(
+                    &b3_r[ex * moe_out * r_m..(ex + 1) * moe_out * r_m],
+                    &h_c,
+                    moe_out,
+                    r_m,
+                    1,
+                );
+                for c in 0..moe_out {
+                    ref_m[t * moe_out + c] += y_c[c] * w;
+                }
+            }
+        }
+        assert!(max_abs_diff(&got_m, &ref_m) < 2e-2);
+
+        // 5. Qwen4-35B dimension parity: Naive vs FusedWave32 vs BGMV
+        for &(in_d, out_d, y_str) in &[
+            (2048usize, 2048usize, 2048usize),
+            (2048usize, 12288usize, 12352usize),
+        ] {
+            let r_q = 16usize;
+            let a_q: Vec<f32> = (0..r_q * in_d)
+                .map(|i| (((i * 13 + 7) % 101) as f32 - 50.0) * 0.004)
+                .collect();
+            let b_q: Vec<f32> = (0..out_d * r_q)
+                .map(|i| (((i * 19 + 3) % 97) as f32 - 48.0) * 0.004)
+                .collect();
+            let x_q: Vec<f32> = (0..in_d)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.8)
+                .collect();
+            let y_base: Vec<f32> = (0..y_str)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.3)
+                .collect();
+            let (ga_q, _) = pack_lora_words(&a_q, lora::LoraGpuDtype::F16);
+            let (gb_q, _) = pack_lora_words(&b_q, lora::LoraGpuDtype::F16);
+            let gx_q = dev.create_f32(&x_q);
+            let gh_q = dev.empty_f32(r_q);
+
+            let gy_naive = dev.create_f32(&y_base);
+            lora::lora_shrink(
+                &dev,
+                &ga_q,
+                lora::LoraGpuDtype::F16,
+                &gx_q,
+                &gh_q,
+                1,
+                r_q,
+                in_d,
+            );
+            lora::lora_expand_add_strided(
+                &dev,
+                &gb_q,
+                lora::LoraGpuDtype::F16,
+                &gh_q,
+                &gy_naive,
+                1,
+                out_d,
+                y_str,
+                r_q,
+                0,
+                r_q,
+                2.0,
+            );
+            let ref_naive = dev.read_f32(&gy_naive).unwrap();
+
+            let gy_fused = dev.create_f32(&y_base);
+            lora::lora_fused_apply_y_strided(
+                &dev,
+                &ga_q,
+                lora::LoraGpuDtype::F16,
+                &gb_q,
+                lora::LoraGpuDtype::F16,
+                &gx_q,
+                &gh_q,
+                &gy_fused,
+                1,
+                in_d,
+                out_d,
+                y_str,
+                r_q,
+                2.0,
+            );
+            let diff_fused = max_abs_diff(&dev.read_f32(&gy_fused).unwrap(), &ref_naive);
+            assert!(
+                diff_fused < 1e-4,
+                "qwen4 dims naive vs fused in={in_d} out={out_d}: diff={diff_fused}"
+            );
+
+            let gy_bgm = dev.create_f32(&y_base);
+            let g0 = dev.create_u32(&[0u32]);
+            let gr_q = dev.create_u32(&[r_q as u32]);
+            let gs_q = dev.create_f32(&[2.0f32]);
+            lora::lora_bgmv_batch_y_strided(
+                &dev,
+                &ga_q,
+                lora::LoraGpuDtype::F16,
+                &gb_q,
+                lora::LoraGpuDtype::F16,
+                &gx_q,
+                &gy_bgm,
+                &g0,
+                &g0,
+                &gr_q,
+                &gs_q,
+                1,
+                in_d,
+                out_d,
+                y_str,
+            );
+            let diff_bgm = max_abs_diff(&dev.read_f32(&gy_bgm).unwrap(), &ref_naive);
+            assert!(
+                diff_bgm < 1e-4,
+                "qwen4 dims naive vs bgmv in={in_d} out={out_d}: diff={diff_bgm}"
+            );
         }
     }
 }

@@ -23,6 +23,7 @@ fn ssm_conv1d_kernel(
     conv_weight: &[f32],
     out: &mut [f32],
     batch: u32,
+    row_offset: u32,
     x_stride: u32,
     channels: u32,
     kernel_size: u32,
@@ -37,6 +38,7 @@ fn ssm_conv1d_kernel(
     let dil = dilation as usize;
     let hist = (ksize - 1usize) * dil;
     let batch_u = batch as usize;
+    let roff = row_offset as usize;
 
     let mut sh_state = Shared::<[f32]>::new_slice(MAX_CHANNELS_PER_CUBE * MAX_CONV_HIST);
     if c < ch {
@@ -53,14 +55,14 @@ fn ssm_conv1d_kernel(
                 let xv = if src_pos < hist {
                     sh_state[tid * MAX_CONV_HIST + src_pos]
                 } else {
-                    x[(src_pos - hist) * xs + c]
+                    x[(roff + src_pos - hist) * xs + c]
                 };
                 acc += xv * conv_weight[c * ksize + k];
             }
             if apply_silu {
                 acc = acc / (1.0f32 + f32::exp(-acc));
             }
-            out[t * ch + c] = acc;
+            out[(roff + t) * ch + c] = acc;
         }
 
         for s in 0..hist {
@@ -68,7 +70,7 @@ fn ssm_conv1d_kernel(
             let val = if next_pos < hist {
                 sh_state[tid * MAX_CONV_HIST + next_pos]
             } else {
-                x[(next_pos - hist) * xs + c]
+                x[(roff + next_pos - hist) * xs + c]
             };
             conv_state[s * ch + c] = val;
         }
@@ -79,6 +81,7 @@ fn ssm_conv1d_kernel(
 /// Generic fallback for arbitrary `(d_k, d_v)`. Internal `ssm_state` layout is `[n_v_heads, d_v, d_k]`
 /// (`state_base + j * dk + i`, contiguous along `d_k`) so Wave64 lanes access coalesced memory.
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn gated_delta_rule_step_kernel(
     q: &[f32],
     k: &[f32],
@@ -88,6 +91,7 @@ fn gated_delta_rule_step_kernel(
     ssm_state: &mut [f32],
     out: &mut [f32],
     batch: u32,
+    row_offset: u32,
     n_k_heads: u32,
     n_v_heads: u32,
     d_k: u32,
@@ -102,14 +106,16 @@ fn gated_delta_rule_step_kernel(
     let kh = vh % nkh;
     let nvh = n_v_heads as usize;
     let batch_u = batch as usize;
+    let roff = row_offset as usize;
     let state_base = vh * dk * dv;
 
     for t in 0..batch_u {
-        let q_row = (t * nkh + kh) * dk;
-        let k_row = (t * nkh + kh) * dk;
-        let v_row = (t * nvh + vh) * dv;
-        let g_val = f32::exp(g[t * nvh + vh]);
-        let b_val = beta[t * nvh + vh];
+        let r = roff + t;
+        let q_row = (r * nkh + kh) * dk;
+        let k_row = (r * nkh + kh) * dk;
+        let v_row = (r * nvh + vh) * dv;
+        let g_val = f32::exp(g[r * nvh + vh]);
+        let b_val = beta[r * nvh + vh];
 
         if j < dv {
             let row_s = state_base + j * dk;
@@ -150,10 +156,13 @@ fn gated_delta_rule_step_128_kernel(
     ssm_state: &mut [f32],
     out: &mut [f32],
     batch: u32,
+    row_offset: u32,
     n_k_heads: u32,
     n_v_heads: u32,
     d_v: u32,
     q_scale: f32,
+    ba_offset: u32,
+    ba_stride: u32,
     #[comptime] fused_gates: bool,
 ) {
     let tile_id = CUBE_POS_X as usize;
@@ -168,6 +177,7 @@ fn gated_delta_rule_step_128_kernel(
     let j0 = (tile_id % n_tiles_v) * 8usize + wave * 2usize;
     let j1 = j0 + 1usize;
     let batch_u = batch as usize;
+    let roff = row_offset as usize;
 
     let state_base = vh * 128usize * dv;
     let p0 = state_base + j0 * 128usize;
@@ -177,25 +187,27 @@ fn gated_delta_rule_step_128_kernel(
     let mut s0_b = ssm_state[p1 + lane];
     let mut s1_b = ssm_state[p1 + lane + 64usize];
 
-    let ba_stride = 2usize * nvh;
+    let ba_off = ba_offset as usize;
+    let ba_str = ba_stride as usize;
     for t in 0..batch_u {
-        let q_row = (t * nkh + kh) * 128usize;
-        let k_row = (t * nkh + kh) * 128usize;
-        let v_row = (t * nvh + vh) * dv;
+        let r = roff + t;
+        let q_row = (r * nkh + kh) * 128usize;
+        let k_row = (r * nkh + kh) * 128usize;
+        let v_row = (r * nvh + vh) * dv;
 
         let b_val = if fused_gates {
-            let b_raw = beta_in[t * ba_stride + vh];
+            let b_raw = beta_in[r * ba_str + ba_off + vh];
             1.0f32 / (1.0f32 + f32::exp(-b_raw))
         } else {
-            beta_in[t * nvh + vh]
+            beta_in[r * nvh + vh]
         };
         let g_val = if fused_gates {
-            let a_raw = beta_in[t * ba_stride + nvh + vh];
+            let a_raw = beta_in[r * ba_str + ba_off + nvh + vh];
             let a_in = a_raw + g_or_dt[vh];
             let sp = f32::max(a_in, 0.0f32) + f32::ln(1.0f32 + f32::exp(-f32::abs(a_in)));
             f32::exp(sp * ssm_a[vh])
         } else {
-            f32::exp(g_or_dt[t * nvh + vh])
+            f32::exp(g_or_dt[r * nvh + vh])
         };
 
         let k0 = k[k_row + lane];
@@ -466,10 +478,13 @@ fn gated_delta_rule_step_128_w32_vec4_kernel(
     ssm_state: &mut [Vector<f32, Const<4>>],
     out: &mut [f32],
     batch: u32,
+    row_offset: u32,
     n_k_heads: u32,
     n_v_heads: u32,
     d_v: u32,
     q_scale: f32,
+    ba_offset: u32,
+    ba_stride: u32,
     #[comptime] fused_gates: bool,
 ) {
     let tile_id = CUBE_POS_X as usize;
@@ -484,30 +499,33 @@ fn gated_delta_rule_step_128_w32_vec4_kernel(
     let j0 = (tile_id % n_tiles_v) * 8usize + wave * 2usize;
     let j1 = j0 + 1usize;
     let batch_u = batch as usize;
+    let roff = row_offset as usize;
 
     let p0 = (vh * dv + j0) * 32usize + lane;
     let p1 = (vh * dv + j1) * 32usize + lane;
     let mut s_a = ssm_state[p0];
     let mut s_b = ssm_state[p1];
 
-    let ba_stride = 2usize * nvh;
+    let ba_off = ba_offset as usize;
+    let ba_str = ba_stride as usize;
     for t in 0..batch_u {
-        let qk_idx = (t * nkh + kh) * 32usize + lane;
-        let v_row = (t * nvh + vh) * dv;
+        let r = roff + t;
+        let qk_idx = (r * nkh + kh) * 32usize + lane;
+        let v_row = (r * nvh + vh) * dv;
 
         let b_val = if fused_gates {
-            let b_raw = beta_in[t * ba_stride + vh];
+            let b_raw = beta_in[r * ba_str + ba_off + vh];
             1.0f32 / (1.0f32 + f32::exp(-b_raw))
         } else {
-            beta_in[t * nvh + vh]
+            beta_in[r * nvh + vh]
         };
         let g_val = if fused_gates {
-            let a_raw = beta_in[t * ba_stride + nvh + vh];
+            let a_raw = beta_in[r * ba_str + ba_off + nvh + vh];
             let a_in = a_raw + g_or_dt[vh];
             let sp = f32::max(a_in, 0.0f32) + f32::ln(1.0f32 + f32::exp(-f32::abs(a_in)));
             f32::exp(sp * ssm_a[vh])
         } else {
-            f32::exp(g_or_dt[t * nvh + vh])
+            f32::exp(g_or_dt[r * nvh + vh])
         };
         let gv = Vector::<f32, Const<4>>::new(g_val);
 
@@ -553,6 +571,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
     k_out: &mut [f32],
     v_out: &mut [f32],
     batch: u32,
+    row_offset: u32,
     x_stride: u32,
     conv_ch: u32,
     n_k_heads: u32,
@@ -574,6 +593,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
     let ksize = kernel_size as usize;
     let hist = ksize - 1usize;
     let batch_u = batch as usize;
+    let roff = row_offset as usize;
 
     let is_q = h_idx < nkh;
     let is_k = !is_q && (h_idx < 2usize * nkh);
@@ -639,7 +659,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
                 let xv = if src_pos < hist {
                     sh_hist[c0_local * MAX_CONV_HIST + src_pos]
                 } else {
-                    x[(src_pos - hist) * xs + c0]
+                    x[(roff + src_pos - hist) * xs + c0]
                 };
                 acc0 += xv * conv_weight[c0 * ksize + k];
             }
@@ -651,7 +671,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
                 let xv = if src_pos < hist {
                     sh_hist[c1_local * MAX_CONV_HIST + src_pos]
                 } else {
-                    x[(src_pos - hist) * xs + c1]
+                    x[(roff + src_pos - hist) * xs + c1]
                 };
                 acc1 += xv * conv_weight[c1 * ksize + k];
             }
@@ -663,7 +683,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
                 let xv = if src_pos < hist {
                     sh_hist[c2_local * MAX_CONV_HIST + src_pos]
                 } else {
-                    x[(src_pos - hist) * xs + c2]
+                    x[(roff + src_pos - hist) * xs + c2]
                 };
                 acc2 += xv * conv_weight[c2 * ksize + k];
             }
@@ -675,7 +695,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
                 let xv = if src_pos < hist {
                     sh_hist[c3_local * MAX_CONV_HIST + src_pos]
                 } else {
-                    x[(src_pos - hist) * xs + c3]
+                    x[(roff + src_pos - hist) * xs + c3]
                 };
                 acc3 += xv * conv_weight[c3 * ksize + k];
             }
@@ -689,7 +709,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
                 fma(acc1, acc1, fma(acc2, acc2, acc3 * acc3)),
             ));
             let inv = 1.0f32 / f32::sqrt(ss + eps);
-            let out_base = (t * nkh + head_local) * dk;
+            let out_base = ((roff + t) * nkh + head_local) * dk;
             if act0 {
                 q_out[out_base + c0_local] = acc0 * inv;
             }
@@ -709,7 +729,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
                 fma(acc1, acc1, fma(acc2, acc2, acc3 * acc3)),
             ));
             let inv = 1.0f32 / f32::sqrt(ss + eps);
-            let out_base = (t * nkh + head_local) * dk;
+            let out_base = ((roff + t) * nkh + head_local) * dk;
             if act0 {
                 k_out[out_base + c0_local] = acc0 * inv;
             }
@@ -723,7 +743,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
                 k_out[out_base + c3_local] = acc3 * inv;
             }
         } else {
-            let out_base = (t * nvh + head_local) * dv;
+            let out_base = ((roff + t) * nvh + head_local) * dv;
             if act0 {
                 v_out[out_base + c0_local] = acc0;
             }
@@ -745,7 +765,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
             let val = if next_pos < hist {
                 sh_hist[c0_local * MAX_CONV_HIST + next_pos]
             } else {
-                x[(next_pos - hist) * xs + c0]
+                x[(roff + next_pos - hist) * xs + c0]
             };
             conv_state[s * ch + c0] = val;
         }
@@ -756,7 +776,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
             let val = if next_pos < hist {
                 sh_hist[c1_local * MAX_CONV_HIST + next_pos]
             } else {
-                x[(next_pos - hist) * xs + c1]
+                x[(roff + next_pos - hist) * xs + c1]
             };
             conv_state[s * ch + c1] = val;
         }
@@ -767,7 +787,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
             let val = if next_pos < hist {
                 sh_hist[c2_local * MAX_CONV_HIST + next_pos]
             } else {
-                x[(next_pos - hist) * xs + c2]
+                x[(roff + next_pos - hist) * xs + c2]
             };
             conv_state[s * ch + c2] = val;
         }
@@ -778,7 +798,7 @@ fn deltanet_conv1d_split_l2norm_kernel(
             let val = if next_pos < hist {
                 sh_hist[c3_local * MAX_CONV_HIST + next_pos]
             } else {
-                x[(next_pos - hist) * xs + c3]
+                x[(roff + next_pos - hist) * xs + c3]
             };
             conv_state[s * ch + c3] = val;
         }
@@ -1240,13 +1260,15 @@ fn deltanet_ba_exp_gates_kernel(
     g_exp_out: &mut [f32],
     total: u32,
     n_v_heads: u32,
+    ba_offset: u32,
+    ba_stride: u32,
 ) {
     let idx = ABSOLUTE_POS as usize;
     let nvh = n_v_heads as usize;
     if idx < (total as usize) {
         let t = idx / nvh;
         let vh = idx % nvh;
-        let base = t * 2usize * nvh;
+        let base = t * (ba_stride as usize) + (ba_offset as usize);
         let b_raw = beta_alpha[base + vh];
         beta_out[idx] = 1.0f32 / (1.0f32 + f32::exp(-b_raw));
         let a_in = beta_alpha[base + nvh + vh] + dt_bias[vh];
@@ -1269,6 +1291,68 @@ pub fn ssm_conv1d_strided(
     dilation: usize,
     apply_silu: bool,
 ) {
+    ssm_conv1d_strided_row(
+        dev,
+        x,
+        conv_state,
+        conv_weight,
+        out,
+        batch,
+        0,
+        x_stride,
+        channels,
+        kernel_size,
+        dilation,
+        apply_silu,
+    );
+}
+
+/// Update one sequence's `conv_state` for slot `slot_idx` inside a batched `x [B, x_stride]`.
+#[allow(clippy::too_many_arguments)]
+pub fn ssm_conv1d_slot(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    conv_state: &GpuBuffer,
+    conv_weight: &GpuBuffer,
+    out: &GpuBuffer,
+    slot_idx: usize,
+    x_stride: usize,
+    channels: usize,
+    kernel_size: usize,
+    dilation: usize,
+    apply_silu: bool,
+) {
+    ssm_conv1d_strided_row(
+        dev,
+        x,
+        conv_state,
+        conv_weight,
+        out,
+        1,
+        slot_idx,
+        x_stride,
+        channels,
+        kernel_size,
+        dilation,
+        apply_silu,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ssm_conv1d_strided_row(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    conv_state: &GpuBuffer,
+    conv_weight: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    row_offset: usize,
+    x_stride: usize,
+    channels: usize,
+    kernel_size: usize,
+    dilation: usize,
+    apply_silu: bool,
+) {
     let hist = (kernel_size - 1) * dilation;
     assert!(
         hist <= MAX_CONV_HIST,
@@ -1285,6 +1369,7 @@ pub fn ssm_conv1d_strided(
             conv_weight.as_arg(),
             out.as_arg(),
             batch as u32,
+            row_offset as u32,
             x_stride as u32,
             channels as u32,
             kernel_size as u32,
@@ -1357,10 +1442,13 @@ pub fn gated_delta_rule_step(
                 ssm_state.as_arg(),
                 out.as_arg(),
                 batch as u32,
+                0u32,
                 n_k_heads as u32,
                 n_v_heads as u32,
                 d_v as u32,
                 q_scale,
+                0,
+                0,
                 false,
             );
         }
@@ -1391,10 +1479,13 @@ pub fn gated_delta_rule_step(
                 ssm_state.as_vec4_arg(),
                 out.as_arg(),
                 batch as u32,
+                0u32,
                 n_k_heads as u32,
                 n_v_heads as u32,
                 d_v as u32,
                 q_scale,
+                0,
+                0,
                 false,
             );
         }
@@ -1416,6 +1507,50 @@ pub fn gated_delta_rule_step(
             ssm_state.as_arg(),
             out.as_arg(),
             batch as u32,
+            0u32,
+            n_k_heads as u32,
+            n_v_heads as u32,
+            d_k as u32,
+            d_v as u32,
+            q_scale,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Slot-indexed [`gated_delta_rule_step`] updating one sequence's `ssm_state` for `slot_idx`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_step_slot(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta: &GpuBuffer,
+    g: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    out: &GpuBuffer,
+    slot_idx: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+) {
+    let cube_dim = (d_v as u32).max(dev.profile.plane_dim).min(256);
+    unsafe {
+        gated_delta_rule_step_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(n_v_heads as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            q.as_arg(),
+            k.as_arg(),
+            v.as_arg(),
+            beta.as_arg(),
+            g.as_arg(),
+            ssm_state.as_arg(),
+            out.as_arg(),
+            1u32,
+            slot_idx as u32,
             n_k_heads as u32,
             n_v_heads as u32,
             d_k as u32,
@@ -1445,6 +1580,102 @@ pub fn gated_delta_rule_step_fused_gates(
     d_v: usize,
     q_scale: f32,
 ) {
+    gated_delta_rule_step_fused_gates_strided(
+        dev,
+        q,
+        k,
+        v,
+        beta_alpha,
+        dt_bias,
+        ssm_a,
+        ssm_state,
+        out,
+        batch,
+        n_k_heads,
+        n_v_heads,
+        d_k,
+        d_v,
+        q_scale,
+        0,
+        2 * n_v_heads,
+    );
+}
+
+/// Fast path fusing `[beta_raw, alpha_raw]` gate calculation from a strided projection buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_step_fused_gates_strided(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    ba_stride: usize,
+) {
+    gated_delta_rule_step_fused_gates_inner(
+        dev, q, k, v, beta_alpha, dt_bias, ssm_a, ssm_state, out, batch, 0, n_k_heads, n_v_heads,
+        d_k, d_v, q_scale, ba_offset, ba_stride,
+    );
+}
+
+/// Slot-indexed [`gated_delta_rule_step_fused_gates_strided`] updating one sequence's `ssm_state`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_step_fused_gates_slot(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    out: &GpuBuffer,
+    slot_idx: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    ba_stride: usize,
+) {
+    gated_delta_rule_step_fused_gates_inner(
+        dev, q, k, v, beta_alpha, dt_bias, ssm_a, ssm_state, out, 1, slot_idx, n_k_heads,
+        n_v_heads, d_k, d_v, q_scale, ba_offset, ba_stride,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_rule_step_fused_gates_inner(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    row_offset: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    ba_stride: usize,
+) {
     let can_w32_vec4 = d_k == 128
         && d_v.is_multiple_of(8)
         && dev.profile.plane_dim == 32
@@ -1472,10 +1703,13 @@ pub fn gated_delta_rule_step_fused_gates(
                 ssm_state.as_vec4_arg(),
                 out.as_arg(),
                 batch as u32,
+                row_offset as u32,
                 n_k_heads as u32,
                 n_v_heads as u32,
                 d_v as u32,
                 q_scale,
+                ba_offset as u32,
+                ba_stride as u32,
                 true,
             );
         }
@@ -1496,10 +1730,13 @@ pub fn gated_delta_rule_step_fused_gates(
             ssm_state.as_arg(),
             out.as_arg(),
             batch as u32,
+            row_offset as u32,
             n_k_heads as u32,
             n_v_heads as u32,
             d_v as u32,
             q_scale,
+            ba_offset as u32,
+            ba_stride as u32,
             true,
         );
     }
@@ -1593,6 +1830,55 @@ pub fn deltanet_conv1d_split_l2norm(
             k_out.as_arg(),
             v_out.as_arg(),
             batch as u32,
+            0u32,
+            x_stride as u32,
+            conv_ch as u32,
+            n_k_heads as u32,
+            n_v_heads as u32,
+            d_k as u32,
+            d_v as u32,
+            kernel_size as u32,
+            eps,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Slot-indexed [`deltanet_conv1d_split_l2norm`] updating one sequence's `conv_state` for `slot_idx`.
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_conv1d_split_l2norm_slot(
+    dev: &UmaDevice,
+    qkv_gate: &GpuBuffer,
+    conv_state: &GpuBuffer,
+    conv_weight: &GpuBuffer,
+    q_out: &GpuBuffer,
+    k_out: &GpuBuffer,
+    v_out: &GpuBuffer,
+    slot_idx: usize,
+    x_stride: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    kernel_size: usize,
+    eps: f32,
+) {
+    let pdim = dev.profile.plane_dim as usize;
+    let conv_ch = 2 * n_k_heads * d_k + n_v_heads * d_v;
+    let total_heads = (2 * n_k_heads + n_v_heads) as u32;
+    unsafe {
+        deltanet_conv1d_split_l2norm_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(total_heads, 1, 1),
+            CubeDim::new_1d(pdim as u32),
+            qkv_gate.as_arg(),
+            conv_state.as_arg(),
+            conv_weight.as_arg(),
+            q_out.as_arg(),
+            k_out.as_arg(),
+            v_out.as_arg(),
+            1u32,
+            slot_idx as u32,
             x_stride as u32,
             conv_ch as u32,
             n_k_heads as u32,
@@ -2621,6 +2907,52 @@ pub fn gated_delta_rule_prefill_4col(
     d_v: usize,
     q_scale: f32,
 ) {
+    gated_delta_rule_prefill_4col_strided(
+        dev,
+        q,
+        k,
+        v,
+        beta_alpha,
+        dt_bias,
+        ssm_a,
+        beta_tmp,
+        g_exp_tmp,
+        ssm_state,
+        out,
+        batch,
+        n_k_heads,
+        n_v_heads,
+        d_k,
+        d_v,
+        q_scale,
+        0,
+        2 * n_v_heads,
+    );
+}
+
+/// Fast 4-column Wave64 prefill DeltaNet recurrence from a strided projection buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_prefill_4col_strided(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    beta_tmp: &GpuBuffer,
+    g_exp_tmp: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    ba_stride: usize,
+) {
     let can_sub8 = d_v.is_multiple_of(32)
         && q.len.is_multiple_of(4)
         && k.len.is_multiple_of(4)
@@ -2644,6 +2976,8 @@ pub fn gated_delta_rule_prefill_4col(
             g_exp_tmp.as_arg(),
             total_gates as u32,
             n_v_heads as u32,
+            ba_offset as u32,
+            ba_stride as u32,
         );
     }
     dev.record_launch();

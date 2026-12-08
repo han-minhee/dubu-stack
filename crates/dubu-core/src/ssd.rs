@@ -98,6 +98,30 @@ impl SsdOffloadConfig {
         }
     }
 
+    /// Decide whether to SSD-offload a table given already-allocated UMA resident bytes
+    /// and total allocatable UMA budget. In `Auto` mode, keeps the table host-mapped
+    /// in RAM if `other_resident_bytes + table_bytes <= 85%` of `allocatable_uma_bytes`.
+    pub fn should_offload_table_with_headroom(
+        &self,
+        table_bytes: u64,
+        other_resident_bytes: u64,
+        allocatable_uma_bytes: u64,
+    ) -> bool {
+        match self.mode {
+            SsdOffloadMode::Auto => {
+                if allocatable_uma_bytes > 0 {
+                    let ceiling = (allocatable_uma_bytes / 100).saturating_mul(85);
+                    if other_resident_bytes.saturating_add(table_bytes) <= ceiling {
+                        return false;
+                    }
+                }
+                table_bytes >= self.auto_threshold_bytes
+            }
+            SsdOffloadMode::ForceSsd => true,
+            SsdOffloadMode::HostMmap | SsdOffloadMode::Resident => false,
+        }
+    }
+
     pub fn effective_io_threads(&self) -> usize {
         self.io_threads.clamp(1, 16)
     }
