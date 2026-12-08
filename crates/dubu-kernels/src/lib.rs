@@ -10125,6 +10125,322 @@ mod tests {
                     );
                 }
             }
+
+            // 4b. GQA4 direct_out prefill path (batch = 6) dense + sparse
+            let batch_pf = 6usize;
+            let q_pf: Vec<f32> = (0..batch_pf * nh * kd)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.25)
+                .collect();
+            let g_q_pf = dev.create_f32(&q_pf);
+            let g_out_pf = dev.empty_f32(batch_pf * nh * vd);
+            attention::flash_attention_mla_absorbed(
+                &dev,
+                &g_q_pf,
+                &g_bt,
+                &g_k,
+                &g_out_pf,
+                None,
+                seq_len - batch_pf,
+                batch_pf,
+                nh,
+                kd,
+                vd,
+                16,
+                kd / 2,
+                false,
+                attention::AttnConfig {
+                    scale,
+                    window_size: 0,
+                    sinks: Some(&g_sinks),
+                },
+            );
+            let got_pf = dev.read_f32(&g_out_pf).unwrap();
+            for t in 0..batch_pf {
+                let pq = seq_len - batch_pf + t;
+                for h in 0..nh {
+                    let qh = &q_pf[(t * nh + h) * kd..(t * nh + h + 1) * kd];
+                    let mut mx = sinks[h];
+                    let mut scores = Vec::with_capacity(pq + 1);
+                    for kv_t in 0..=pq {
+                        let s: f32 = qh
+                            .iter()
+                            .zip(&k[kv_t * kd..(kv_t + 1) * kd])
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>()
+                            * scale;
+                        mx = mx.max(s);
+                        scores.push(s);
+                    }
+                    let mut l = (sinks[h] - mx).exp();
+                    let mut acc = vec![0.0f32; vd];
+                    for kv_t in 0..=pq {
+                        let p = (scores[kv_t] - mx).exp();
+                        l += p;
+                        for d in 0..vd {
+                            acc[d] += p * k[kv_t * kd + d];
+                        }
+                    }
+                    for d in (0..vd).step_by(31) {
+                        let ref_v = acc[d] / l;
+                        assert!(
+                            (got_pf[(t * nh + h) * vd + d] - ref_v).abs() < 2e-3,
+                            "mla_576 prefill direct_out t={t} h={h} d={d}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. batched_head_gemv_q8_0 (batch=1 multi-row f32 & batch=10 tile8)
+        {
+            let nh = 4usize;
+            let rph = 19usize;
+            let cph = 192usize;
+            let total_rows = nh * rph;
+            let wf: Vec<f32> = (0..total_rows * cph)
+                .map(|i| (((i * 19 + 7) % 73) as f32 - 36.0) * 0.025)
+                .collect();
+            let mut raw = Vec::new();
+            let mut w_deq = vec![0.0f32; total_rows * cph];
+            for r in 0..total_rows {
+                let rb = quantize_q8_0_row(&wf[r * cph..(r + 1) * cph]).unwrap();
+                dequantize_row(DType::Q8_0, &rb, &mut w_deq[r * cph..(r + 1) * cph]).unwrap();
+                raw.extend_from_slice(&rb);
+            }
+            let rep = repack_q8_0(&raw, total_rows, cph).unwrap();
+            let g_qs = dev.create_u32(&rep.qs);
+            let g_sc = dev.create_u32(&rep.scales);
+            for batch in [1usize, 10usize] {
+                let x: Vec<f32> = (0..batch * nh * cph)
+                    .map(|i| (((i * 29 + 3) % 61) as f32 - 30.0) * 0.03)
+                    .collect();
+                let gx = dev.create_f32(&x);
+                let g_xq = dev.empty_u32((batch * nh * (cph / 4)).next_multiple_of(4));
+                let g_xs = dev.empty_f32(batch * nh * (cph / 32));
+                let gout = dev.empty_f32(batch * nh * rph);
+                gemv::batched_head_gemv_q8_0(
+                    &dev,
+                    &g_qs,
+                    &g_sc,
+                    &gx,
+                    &g_xq,
+                    &g_xs,
+                    &gout,
+                    batch,
+                    nh,
+                    rph,
+                    cph,
+                    rph,
+                    cph / 4,
+                    rep.scales_per_row_u32,
+                );
+                let got = dev.read_f32(&gout).unwrap();
+                for t in 0..batch {
+                    for h in 0..nh {
+                        for r in 0..rph {
+                            let wr = &w_deq[(h * rph + r) * cph..(h * rph + r + 1) * cph];
+                            let xr = &x[(t * nh + h) * cph..(t * nh + h + 1) * cph];
+                            let exp: f32 = wr.iter().zip(xr).map(|(a, b)| a * b).sum();
+                            let diff = (got[(t * nh + h) * rph + r] - exp).abs();
+                            let tol = if batch == 1 { 1e-3 } else { 5e-2 };
+                            assert!(
+                                diff < tol,
+                                "batched_head_gemv b={batch} t={t} h={h} r={r} diff={diff}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. GgmlRaw Q4_K / Q6_K vectorized decode + split-slot Stage 2 + 8-token grouped prefill
+        {
+            let h = 512usize;
+            let d_ff = 512usize;
+            let n_exp = 32usize;
+            let k_used = 16usize;
+            let clamp_limit = 10.0f32;
+            let bytes_to_u32 = |b: &[u8]| -> Vec<u32> {
+                b.chunks(4)
+                    .map(|c| {
+                        let mut a = [0u8; 4];
+                        a[..c.len()].copy_from_slice(c);
+                        u32::from_le_bytes(a)
+                    })
+                    .collect()
+            };
+            let mut g_bytes = Vec::new();
+            let mut u_bytes = Vec::new();
+            let mut g_deq = vec![0.0f32; n_exp * d_ff * h];
+            let mut u_deq = vec![0.0f32; n_exp * d_ff * h];
+            for r in 0..(n_exp * d_ff) {
+                let vg: Vec<f32> = (0..h)
+                    .map(|c| ((((r * 13 + c * 7) % 89) as f32) - 44.0) * 0.015)
+                    .collect();
+                let vu: Vec<f32> = (0..h)
+                    .map(|c| ((((r * 17 + c * 11) % 79) as f32) - 39.0) * 0.015)
+                    .collect();
+                let rg = quantize_q4_k_row(&vg).unwrap();
+                let ru = quantize_q4_k_row(&vu).unwrap();
+                dequantize_row(DType::Q4_K, &rg, &mut g_deq[r * h..(r + 1) * h]).unwrap();
+                dequantize_row(DType::Q4_K, &ru, &mut u_deq[r * h..(r + 1) * h]).unwrap();
+                g_bytes.extend_from_slice(&rg);
+                u_bytes.extend_from_slice(&ru);
+            }
+            // Build deterministic Q6_K down tensor (210B/block -> 420B/row, u32-aligned when blocks=2).
+            let blk6 = DType::Q6_K.block_bytes();
+            let d_blocks = d_ff / 256;
+            let mut d_bytes = vec![0u8; n_exp * h * d_blocks * blk6];
+            let d_scale_bits = f32_to_f16_bits(0.02);
+            for ex in 0..n_exp {
+                for row in 0..h {
+                    for b in 0..d_blocks {
+                        let off = ((ex * h + row) * d_blocks + b) * blk6;
+                        for i in 0..192 {
+                            d_bytes[off + i] = ((ex * 31 + row * 7 + b * 19 + i * 3) & 0xFF) as u8;
+                        }
+                        for i in 0..16 {
+                            let s = (((ex + row + b + i) % 13) as i8) - 6;
+                            d_bytes[off + 192 + i] = s as u8;
+                        }
+                        d_bytes[off + 208..off + 210].copy_from_slice(&d_scale_bits.to_le_bytes());
+                    }
+                }
+            }
+            let d_row_bytes = d_blocks * blk6;
+            let mut d_deq = vec![0.0f32; n_exp * h * d_ff];
+            for r in 0..(n_exp * h) {
+                dequantize_row(
+                    DType::Q6_K,
+                    &d_bytes[r * d_row_bytes..(r + 1) * d_row_bytes],
+                    &mut d_deq[r * d_ff..(r + 1) * d_ff],
+                )
+                .unwrap();
+            }
+
+            let gg_raw = dev.create_u32(&bytes_to_u32(&g_bytes));
+            let gu_raw = dev.create_u32(&bytes_to_u32(&u_bytes));
+            let gd_raw = dev.create_u32(&bytes_to_u32(&d_bytes));
+
+            for batch in [1usize, 12usize] {
+                let x: Vec<f32> = (0..batch * h)
+                    .map(|i| (((i * 23 + 5) % 67) as f32 - 33.0) * 0.04)
+                    .collect();
+                let mut top_idx = Vec::with_capacity(batch * k_used);
+                let mut top_w = Vec::with_capacity(batch * k_used);
+                for t in 0..batch {
+                    for s in 0..k_used {
+                        top_idx.push(((t * 3 + s * 2) % n_exp) as u32);
+                        top_w.push(0.05 + 0.01 * (s as f32));
+                    }
+                }
+                let gx = dev.create_f32(&x);
+                let gti = dev.create_u32(&top_idx);
+                let gtw = dev.create_f32(&top_w);
+                let gout = dev.empty_f32(batch * h);
+
+                if batch == 1 {
+                    let gact = dev.empty_f32(batch * k_used * d_ff);
+                    let gslot = dev.empty_f32(batch * k_used * h);
+                    moe::moe_stage1_ggml_raw_clamped(
+                        &dev,
+                        &gg_raw,
+                        DType::Q4_K,
+                        &gu_raw,
+                        DType::Q4_K,
+                        &gx,
+                        &gti,
+                        &gact,
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                        clamp_limit,
+                    );
+                    moe::moe_stage2_ggml_raw_with_scratch(
+                        &dev,
+                        &gd_raw,
+                        DType::Q6_K,
+                        &gact,
+                        &gti,
+                        &gtw,
+                        &gout,
+                        Some(&gslot),
+                        batch,
+                        h,
+                        d_ff,
+                        k_used,
+                    );
+                } else {
+                    let g_off = dev.empty_u32(n_exp + 1);
+                    let g_st = dev.empty_u32(batch * k_used);
+                    let g_sw = dev.empty_f32(batch * k_used);
+                    let g_sts = dev.empty_u32(batch * k_used);
+                    let g_act = dev.empty_f32(batch * k_used * d_ff);
+                    let g_go = dev.empty_f32(batch * k_used * h);
+                    moe::moe_forward_ggml_raw_grouped_clamped(
+                        &dev,
+                        &gg_raw,
+                        DType::Q4_K,
+                        &gu_raw,
+                        DType::Q4_K,
+                        &gd_raw,
+                        DType::Q6_K,
+                        &gx,
+                        &gti,
+                        &gtw,
+                        &g_off,
+                        &g_st,
+                        &g_sw,
+                        &g_sts,
+                        &g_act,
+                        &g_go,
+                        &gout,
+                        batch,
+                        n_exp,
+                        h,
+                        d_ff,
+                        k_used,
+                        clamp_limit,
+                    );
+                }
+
+                let got = dev.read_f32(&gout).unwrap();
+                for t in 0..batch {
+                    let xt = &x[t * h..(t + 1) * h];
+                    let mut exp = vec![0.0f32; h];
+                    for s in 0..k_used {
+                        let ex = top_idx[t * k_used + s] as usize;
+                        let w = top_w[t * k_used + s];
+                        let mut act = vec![0.0f32; d_ff];
+                        for r in 0..d_ff {
+                            let gr: f32 = g_deq[(ex * d_ff + r) * h..(ex * d_ff + r + 1) * h]
+                                .iter()
+                                .zip(xt)
+                                .map(|(a, b)| a * b)
+                                .sum();
+                            let ur: f32 = u_deq[(ex * d_ff + r) * h..(ex * d_ff + r + 1) * h]
+                                .iter()
+                                .zip(xt)
+                                .map(|(a, b)| a * b)
+                                .sum();
+                            let gv = gr.min(clamp_limit);
+                            let uv = ur.clamp(-clamp_limit, clamp_limit);
+                            act[r] = (gv / (1.0 + (-gv).exp())) * uv;
+                        }
+                        for r in 0..h {
+                            let dr: f32 = d_deq[(ex * h + r) * d_ff..(ex * h + r + 1) * d_ff]
+                                .iter()
+                                .zip(&act)
+                                .map(|(a, b)| a * b)
+                                .sum();
+                            exp[r] += w * dr;
+                        }
+                    }
+                    let diff = max_abs_diff(&got[t * h..(t + 1) * h], &exp);
+                    assert!(diff < 2e-3, "ggml_raw moe b={batch} t={t} diff={diff}");
+                }
+            }
         }
     }
 }

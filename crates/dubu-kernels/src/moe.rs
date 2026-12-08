@@ -10280,6 +10280,138 @@ fn moe_unpack_i8_byte(b: u32) -> f32 {
 }
 
 #[cube]
+fn moe_read_u16_u16aligned(buf: &[u32], half_off: usize) -> u32 {
+    let w = buf[half_off >> 1usize];
+    select((half_off & 1usize) != 0usize, w >> 16u32, w & 0xFFFFu32)
+}
+
+#[cube]
+fn moe_read_u32_u16aligned(buf: &[u32], half_off: usize) -> u32 {
+    let wi = half_off >> 1usize;
+    let w0 = buf[wi];
+    if (half_off & 1usize) != 0usize {
+        (w0 >> 16u32) | (buf[wi + 1usize] << 16u32)
+    } else {
+        w0
+    }
+}
+
+#[cube]
+fn moe_read_u8_u16aligned(buf: &[u32], half_sb: usize, byte_in_blk: usize) -> u32 {
+    let h_off = half_sb + (byte_in_blk >> 1usize);
+    let u16v = moe_read_u16_u16aligned(buf, h_off);
+    select(
+        (byte_in_blk & 1usize) != 0usize,
+        u16v >> 8u32,
+        u16v & 0xFFu32,
+    )
+}
+
+#[cube]
+fn moe_k4_sc_min_chunk(sw0: u32, sw1: u32, sw2: u32, chunk: usize) -> (u32, u32, u32, u32) {
+    if chunk == 0usize {
+        (
+            sw0 & 63u32,
+            sw1 & 63u32,
+            (sw0 >> 8u32) & 63u32,
+            (sw1 >> 8u32) & 63u32,
+        )
+    } else if chunk == 1usize {
+        (
+            (sw0 >> 16u32) & 63u32,
+            (sw1 >> 16u32) & 63u32,
+            (sw0 >> 24u32) & 63u32,
+            (sw1 >> 24u32) & 63u32,
+        )
+    } else if chunk == 2usize {
+        (
+            (sw2 & 0x0Fu32) | (((sw0 >> 6u32) & 3u32) << 4u32),
+            ((sw2 >> 4u32) & 0x0Fu32) | (((sw1 >> 6u32) & 3u32) << 4u32),
+            ((sw2 >> 8u32) & 0x0Fu32) | (((sw0 >> 14u32) & 3u32) << 4u32),
+            ((sw2 >> 12u32) & 0x0Fu32) | (((sw1 >> 14u32) & 3u32) << 4u32),
+        )
+    } else {
+        (
+            ((sw2 >> 16u32) & 0x0Fu32) | (((sw0 >> 22u32) & 3u32) << 4u32),
+            ((sw2 >> 20u32) & 0x0Fu32) | (((sw1 >> 22u32) & 3u32) << 4u32),
+            ((sw2 >> 24u32) & 0x0Fu32) | (((sw0 >> 30u32) & 3u32) << 4u32),
+            ((sw2 >> 28u32) & 0x0Fu32) | (((sw1 >> 30u32) & 3u32) << 4u32),
+        )
+    }
+}
+
+#[cube]
+fn moe_q4k_lane_weights(
+    raw: &[u32],
+    sb_u32: usize,
+    b_idx: usize,
+    lane_32: usize,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>, usize) {
+    let hdr = raw[sb_u32];
+    let d = unpack_f16_lo(hdr);
+    let dmin = unpack_f16_hi(hdr);
+    let sw0 = raw[sb_u32 + 1usize];
+    let sw1 = raw[sb_u32 + 2usize];
+    let sw2 = raw[sb_u32 + 3usize];
+    let chunk = lane_32 / 8usize;
+    let ic = lane_32 % 8usize;
+    let (sc0, mn0, sc1, mn1) = moe_k4_sc_min_chunk(sw0, sw1, sw2, chunk);
+    let dsc0 = d * f32::cast_from(sc0);
+    let dmn0 = dmin * f32::cast_from(mn0);
+    let dsc1 = d * f32::cast_from(sc1);
+    let dmn1 = dmin * f32::cast_from(mn1);
+    let qw = raw[sb_u32 + 4usize + lane_32];
+
+    let mut w_lo = Vector::<f32, Const<4>>::new(0.0f32);
+    w_lo.insert(0usize, dsc0 * f32::cast_from(qw & 0x0Fu32) - dmn0);
+    w_lo.insert(1usize, dsc0 * f32::cast_from((qw >> 8u32) & 0x0Fu32) - dmn0);
+    w_lo.insert(
+        2usize,
+        dsc0 * f32::cast_from((qw >> 16u32) & 0x0Fu32) - dmn0,
+    );
+    w_lo.insert(
+        3usize,
+        dsc0 * f32::cast_from((qw >> 24u32) & 0x0Fu32) - dmn0,
+    );
+
+    let mut w_hi = Vector::<f32, Const<4>>::new(0.0f32);
+    w_hi.insert(0usize, dsc1 * f32::cast_from((qw >> 4u32) & 0x0Fu32) - dmn1);
+    w_hi.insert(
+        1usize,
+        dsc1 * f32::cast_from((qw >> 12u32) & 0x0Fu32) - dmn1,
+    );
+    w_hi.insert(
+        2usize,
+        dsc1 * f32::cast_from((qw >> 20u32) & 0x0Fu32) - dmn1,
+    );
+    w_hi.insert(3usize, dsc1 * f32::cast_from(qw >> 28u32) - dmn1);
+
+    let k0 = b_idx * 256usize + chunk * 64usize + ic * 4usize;
+    (w_lo, w_hi, k0)
+}
+
+#[cube]
+fn moe_q4k_token_dot(
+    x: &[f32],
+    x_base: usize,
+    k0: usize,
+    w_lo: Vector<f32, Const<4>>,
+    w_hi: Vector<f32, Const<4>>,
+    acc: f32,
+) -> f32 {
+    let p0 = x_base + k0;
+    let mut a = fma(w_lo.extract(0usize), x[p0], acc);
+    a = fma(w_lo.extract(1usize), x[p0 + 1usize], a);
+    a = fma(w_lo.extract(2usize), x[p0 + 2usize], a);
+    a = fma(w_lo.extract(3usize), x[p0 + 3usize], a);
+    let p1 = p0 + 32usize;
+    a = fma(w_hi.extract(0usize), x[p1], a);
+    a = fma(w_hi.extract(1usize), x[p1 + 1usize], a);
+    a = fma(w_hi.extract(2usize), x[p1 + 2usize], a);
+    fma(w_hi.extract(3usize), x[p1 + 3usize], a)
+}
+
+#[cube]
 fn moe_q4k_row_dot(
     raw: &[u32],
     x: &[f32],
@@ -10291,31 +10423,105 @@ fn moe_q4k_row_dot(
 ) -> f32 {
     let mut partial = 0.0f32;
     let blocks = cols_u / 256usize;
-    let row_bytes = blocks * 144usize;
-    let row_off = exp_row * row_bytes;
-    let total_items = blocks * 128usize;
-    let mut idx = lane;
-    while idx < total_items {
-        let b_idx = idx / 128usize;
-        let lq = idx % 128usize;
-        let sb_off = row_off + b_idx * 144usize;
-        let d = unpack_f16_lo(moe_read_u16(raw, sb_off));
-        let dmin = unpack_f16_lo(moe_read_u16(raw, sb_off + 2usize));
-        let chunk = lq / 32usize;
-        let l = lq % 32usize;
-        let j0 = chunk * 2usize;
-        let (sc0, mn0) = moe_read_k4_sc_min(raw, sb_off + 4usize, j0);
-        let (sc1, mn1) = moe_read_k4_sc_min(raw, sb_off + 4usize, j0 + 1usize);
-        let qbyte = moe_read_u8(raw, sb_off + 16usize + lq);
-        let w0 =
-            d * f32::cast_from(sc0) * f32::cast_from(qbyte & 0x0Fu32) - dmin * f32::cast_from(mn0);
-        let w1 =
-            d * f32::cast_from(sc1) * f32::cast_from(qbyte >> 4u32) - dmin * f32::cast_from(mn1);
-        let k0 = x_base + b_idx * 256usize + chunk * 64usize + l;
-        partial = fma(w0, x[k0], fma(w1, x[k0 + 32usize], partial));
-        idx += stride;
+    let row_u32 = exp_row * blocks * 36usize;
+    let lane_32 = lane % 32usize;
+    let n_sub = if stride >= 64usize {
+        stride / 32usize
+    } else {
+        1usize
+    };
+    let mut b_idx = lane / 32usize;
+    while b_idx < blocks {
+        let sb_u32 = row_u32 + b_idx * 36usize;
+        let (w_lo, w_hi, k0) = moe_q4k_lane_weights(raw, sb_u32, b_idx, lane_32);
+        partial = moe_q4k_token_dot(x, x_base, k0, w_lo, w_hi, partial);
+        b_idx += n_sub;
     }
     partial
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn moe_q4k_row_dot_tile8(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    xb4: usize,
+    xb5: usize,
+    xb6: usize,
+    xb7: usize,
+    cnt: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
+    let mut lo = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
+    let blocks = cols_u / 256usize;
+    let row_u32 = exp_row * blocks * 36usize;
+    let lane_32 = lane % 32usize;
+    let n_sub = if stride >= 64usize {
+        stride / 32usize
+    } else {
+        1usize
+    };
+    let mut b_idx = lane / 32usize;
+    while b_idx < blocks {
+        let sb_u32 = row_u32 + b_idx * 36usize;
+        let (w_lo, w_hi, k0) = moe_q4k_lane_weights(raw, sb_u32, b_idx, lane_32);
+        lo.insert(
+            0usize,
+            moe_q4k_token_dot(x, xb0, k0, w_lo, w_hi, lo.extract(0usize)),
+        );
+        if cnt > 1usize {
+            lo.insert(
+                1usize,
+                moe_q4k_token_dot(x, xb1, k0, w_lo, w_hi, lo.extract(1usize)),
+            );
+        }
+        if cnt > 2usize {
+            lo.insert(
+                2usize,
+                moe_q4k_token_dot(x, xb2, k0, w_lo, w_hi, lo.extract(2usize)),
+            );
+        }
+        if cnt > 3usize {
+            lo.insert(
+                3usize,
+                moe_q4k_token_dot(x, xb3, k0, w_lo, w_hi, lo.extract(3usize)),
+            );
+        }
+        if cnt > 4usize {
+            hi.insert(
+                0usize,
+                moe_q4k_token_dot(x, xb4, k0, w_lo, w_hi, hi.extract(0usize)),
+            );
+        }
+        if cnt > 5usize {
+            hi.insert(
+                1usize,
+                moe_q4k_token_dot(x, xb5, k0, w_lo, w_hi, hi.extract(1usize)),
+            );
+        }
+        if cnt > 6usize {
+            hi.insert(
+                2usize,
+                moe_q4k_token_dot(x, xb6, k0, w_lo, w_hi, hi.extract(2usize)),
+            );
+        }
+        if cnt > 7usize {
+            hi.insert(
+                3usize,
+                moe_q4k_token_dot(x, xb7, k0, w_lo, w_hi, hi.extract(3usize)),
+            );
+        }
+        b_idx += n_sub;
+    }
+    (lo, hi)
 }
 
 #[cube]
@@ -10365,6 +10571,93 @@ fn moe_q5k_row_dot(
 }
 
 #[cube]
+fn moe_q6k_lane_weights(
+    raw: &[u32],
+    half_sb: usize,
+    l: usize,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
+    let d = unpack_f16_lo(moe_read_u16_u16aligned(raw, half_sb + 104usize));
+    let shift_is = ((l / 16usize) * 8usize) as u32;
+    let sc_w0 = moe_read_u32_u16aligned(raw, half_sb + 96usize) >> shift_is;
+    let sc_w1 = moe_read_u32_u16aligned(raw, half_sb + 98usize) >> shift_is;
+    let sc_w2 = moe_read_u32_u16aligned(raw, half_sb + 100usize) >> shift_is;
+    let sc_w3 = moe_read_u32_u16aligned(raw, half_sb + 102usize) >> shift_is;
+
+    let ql0 = moe_read_u8_u16aligned(raw, half_sb, l);
+    let ql1 = moe_read_u8_u16aligned(raw, half_sb, 32usize + l);
+    let ql2 = moe_read_u8_u16aligned(raw, half_sb, 64usize + l);
+    let ql3 = moe_read_u8_u16aligned(raw, half_sb, 96usize + l);
+    let qh0 = moe_read_u8_u16aligned(raw, half_sb, 128usize + l);
+    let qh1 = moe_read_u8_u16aligned(raw, half_sb, 160usize + l);
+
+    let mut w_n0 = Vector::<f32, Const<4>>::new(0.0f32);
+    w_n0.insert(
+        0usize,
+        d * moe_unpack_i8_byte(sc_w0 & 0xFFu32)
+            * (f32::cast_from((ql0 & 0x0Fu32) | ((qh0 & 3u32) << 4u32)) - 32.0f32),
+    );
+    w_n0.insert(
+        1usize,
+        d * moe_unpack_i8_byte((sc_w0 >> 16u32) & 0xFFu32)
+            * (f32::cast_from((ql1 & 0x0Fu32) | (((qh0 >> 2u32) & 3u32) << 4u32)) - 32.0f32),
+    );
+    w_n0.insert(
+        2usize,
+        d * moe_unpack_i8_byte(sc_w1 & 0xFFu32)
+            * (f32::cast_from((ql0 >> 4u32) | (((qh0 >> 4u32) & 3u32) << 4u32)) - 32.0f32),
+    );
+    w_n0.insert(
+        3usize,
+        d * moe_unpack_i8_byte((sc_w1 >> 16u32) & 0xFFu32)
+            * (f32::cast_from((ql1 >> 4u32) | (((qh0 >> 6u32) & 3u32) << 4u32)) - 32.0f32),
+    );
+
+    let mut w_n1 = Vector::<f32, Const<4>>::new(0.0f32);
+    w_n1.insert(
+        0usize,
+        d * moe_unpack_i8_byte(sc_w2 & 0xFFu32)
+            * (f32::cast_from((ql2 & 0x0Fu32) | ((qh1 & 3u32) << 4u32)) - 32.0f32),
+    );
+    w_n1.insert(
+        1usize,
+        d * moe_unpack_i8_byte((sc_w2 >> 16u32) & 0xFFu32)
+            * (f32::cast_from((ql3 & 0x0Fu32) | (((qh1 >> 2u32) & 3u32) << 4u32)) - 32.0f32),
+    );
+    w_n1.insert(
+        2usize,
+        d * moe_unpack_i8_byte(sc_w3 & 0xFFu32)
+            * (f32::cast_from((ql2 >> 4u32) | (((qh1 >> 4u32) & 3u32) << 4u32)) - 32.0f32),
+    );
+    w_n1.insert(
+        3usize,
+        d * moe_unpack_i8_byte((sc_w3 >> 16u32) & 0xFFu32)
+            * (f32::cast_from((ql3 >> 4u32) | (((qh1 >> 6u32) & 3u32) << 4u32)) - 32.0f32),
+    );
+
+    (w_n0, w_n1)
+}
+
+#[cube]
+fn moe_q6k_token_dot(
+    x: &[f32],
+    x_base: usize,
+    b_l: usize,
+    w_n0: Vector<f32, Const<4>>,
+    w_n1: Vector<f32, Const<4>>,
+    acc: f32,
+) -> f32 {
+    let p = x_base + b_l;
+    let mut a = fma(w_n0.extract(0usize), x[p], acc);
+    a = fma(w_n0.extract(1usize), x[p + 32usize], a);
+    a = fma(w_n0.extract(2usize), x[p + 64usize], a);
+    a = fma(w_n0.extract(3usize), x[p + 96usize], a);
+    a = fma(w_n1.extract(0usize), x[p + 128usize], a);
+    a = fma(w_n1.extract(1usize), x[p + 160usize], a);
+    a = fma(w_n1.extract(2usize), x[p + 192usize], a);
+    fma(w_n1.extract(3usize), x[p + 224usize], a)
+}
+
+#[cube]
 fn moe_q6k_row_dot(
     raw: &[u32],
     x: &[f32],
@@ -10376,38 +10669,106 @@ fn moe_q6k_row_dot(
 ) -> f32 {
     let mut partial = 0.0f32;
     let blocks = cols_u / 256usize;
-    let row_bytes = blocks * 210usize;
-    let row_off = exp_row * row_bytes;
-    let total_items = blocks * 256usize;
-    let mut idx = lane;
-    while idx < total_items {
-        let b_idx = idx / 256usize;
-        let y = idx % 256usize;
-        let n_half = y / 128usize;
-        let rem = y % 128usize;
-        let q_idx = rem / 32usize;
-        let l = rem % 32usize;
-        let sb_off = row_off + b_idx * 210usize;
-        let d = unpack_f16_lo(moe_read_u16(raw, sb_off + 208usize));
-        let ql_off = n_half * 64usize + (q_idx & 1usize) * 32usize + l;
-        let ql_byte = moe_read_u8(raw, sb_off + ql_off);
-        let ql_nib = select(
-            (q_idx & 2usize) == 0usize,
-            ql_byte & 0x0Fu32,
-            ql_byte >> 4u32,
-        );
-        let qh_v = moe_read_u8(raw, sb_off + 128usize + n_half * 32usize + l);
-        let qh_bits = ((qh_v >> ((q_idx * 2usize) as u32)) & 3u32) << 4u32;
-        let q_val = f32::cast_from(ql_nib | qh_bits) - 32.0f32;
-        let is = l / 16usize;
-        let sc = moe_unpack_i8_byte(moe_read_u8(
-            raw,
-            sb_off + 192usize + n_half * 8usize + q_idx * 2usize + is,
-        ));
-        partial = fma(d * sc * q_val, x[x_base + b_idx * 256usize + y], partial);
-        idx += stride;
+    let row_halves = exp_row * blocks * 105usize;
+    let l = lane % 32usize;
+    let n_sub = if stride >= 64usize {
+        stride / 32usize
+    } else {
+        1usize
+    };
+    let mut b_idx = lane / 32usize;
+    while b_idx < blocks {
+        let half_sb = row_halves + b_idx * 105usize;
+        let (w_n0, w_n1) = moe_q6k_lane_weights(raw, half_sb, l);
+        partial = moe_q6k_token_dot(x, x_base, b_idx * 256usize + l, w_n0, w_n1, partial);
+        b_idx += n_sub;
     }
     partial
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn moe_q6k_row_dot_tile8(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    xb4: usize,
+    xb5: usize,
+    xb6: usize,
+    xb7: usize,
+    cnt: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
+    let mut lo = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
+    let blocks = cols_u / 256usize;
+    let row_halves = exp_row * blocks * 105usize;
+    let l = lane % 32usize;
+    let n_sub = if stride >= 64usize {
+        stride / 32usize
+    } else {
+        1usize
+    };
+    let mut b_idx = lane / 32usize;
+    while b_idx < blocks {
+        let half_sb = row_halves + b_idx * 105usize;
+        let (w_n0, w_n1) = moe_q6k_lane_weights(raw, half_sb, l);
+        let b_l = b_idx * 256usize + l;
+        lo.insert(
+            0usize,
+            moe_q6k_token_dot(x, xb0, b_l, w_n0, w_n1, lo.extract(0usize)),
+        );
+        if cnt > 1usize {
+            lo.insert(
+                1usize,
+                moe_q6k_token_dot(x, xb1, b_l, w_n0, w_n1, lo.extract(1usize)),
+            );
+        }
+        if cnt > 2usize {
+            lo.insert(
+                2usize,
+                moe_q6k_token_dot(x, xb2, b_l, w_n0, w_n1, lo.extract(2usize)),
+            );
+        }
+        if cnt > 3usize {
+            lo.insert(
+                3usize,
+                moe_q6k_token_dot(x, xb3, b_l, w_n0, w_n1, lo.extract(3usize)),
+            );
+        }
+        if cnt > 4usize {
+            hi.insert(
+                0usize,
+                moe_q6k_token_dot(x, xb4, b_l, w_n0, w_n1, hi.extract(0usize)),
+            );
+        }
+        if cnt > 5usize {
+            hi.insert(
+                1usize,
+                moe_q6k_token_dot(x, xb5, b_l, w_n0, w_n1, hi.extract(1usize)),
+            );
+        }
+        if cnt > 6usize {
+            hi.insert(
+                2usize,
+                moe_q6k_token_dot(x, xb6, b_l, w_n0, w_n1, hi.extract(2usize)),
+            );
+        }
+        if cnt > 7usize {
+            hi.insert(
+                3usize,
+                moe_q6k_token_dot(x, xb7, b_l, w_n0, w_n1, hi.extract(3usize)),
+            );
+        }
+        b_idx += n_sub;
+    }
+    (lo, hi)
 }
 
 #[cube]
@@ -10462,6 +10823,87 @@ fn moe_ggml_row_dot(
         moe_q6k_row_dot(raw, x, exp_row, x_base, cols_u, lane, stride)
     } else {
         moe_q5_0_row_dot(raw, x, exp_row, x_base, cols_u, lane, stride)
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn moe_ggml_row_dot_tile8(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    xb4: usize,
+    xb5: usize,
+    xb6: usize,
+    xb7: usize,
+    cnt: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+    #[comptime] fmt: u32,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
+    if fmt == GGML_FMT_Q4_K {
+        moe_q4k_row_dot_tile8(
+            raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, cols_u, lane, stride,
+        )
+    } else if fmt == GGML_FMT_Q6_K {
+        moe_q6k_row_dot_tile8(
+            raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, cols_u, lane, stride,
+        )
+    } else {
+        let mut lo = Vector::<f32, Const<4>>::new(0.0f32);
+        let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
+        lo.insert(
+            0usize,
+            moe_ggml_row_dot(raw, x, exp_row, xb0, cols_u, lane, stride, fmt),
+        );
+        if cnt > 1usize {
+            lo.insert(
+                1usize,
+                moe_ggml_row_dot(raw, x, exp_row, xb1, cols_u, lane, stride, fmt),
+            );
+        }
+        if cnt > 2usize {
+            lo.insert(
+                2usize,
+                moe_ggml_row_dot(raw, x, exp_row, xb2, cols_u, lane, stride, fmt),
+            );
+        }
+        if cnt > 3usize {
+            lo.insert(
+                3usize,
+                moe_ggml_row_dot(raw, x, exp_row, xb3, cols_u, lane, stride, fmt),
+            );
+        }
+        if cnt > 4usize {
+            hi.insert(
+                0usize,
+                moe_ggml_row_dot(raw, x, exp_row, xb4, cols_u, lane, stride, fmt),
+            );
+        }
+        if cnt > 5usize {
+            hi.insert(
+                1usize,
+                moe_ggml_row_dot(raw, x, exp_row, xb5, cols_u, lane, stride, fmt),
+            );
+        }
+        if cnt > 6usize {
+            hi.insert(
+                2usize,
+                moe_ggml_row_dot(raw, x, exp_row, xb6, cols_u, lane, stride, fmt),
+            );
+        }
+        if cnt > 7usize {
+            hi.insert(
+                3usize,
+                moe_ggml_row_dot(raw, x, exp_row, xb7, cols_u, lane, stride, fmt),
+            );
+        }
+        (lo, hi)
     }
 }
 
@@ -10553,6 +10995,300 @@ fn moe_stage2_ggml_raw_kernel(
     }
 }
 
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage2_ggml_raw_split_kernel(
+    down_raw: &[u32],
+    act_f32: &[f32],
+    top_idx: &[u32],
+    top_w: &[f32],
+    slot_out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    #[comptime] down_fmt: u32,
+) {
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
+    let slot = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let h_u = h as usize;
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+
+    if row < h_u {
+        let idx = t * ku + slot;
+        let w_ex = top_w[idx];
+        let mut p = 0.0f32;
+        if w_ex > 0.0f32 {
+            let exp_id = top_idx[idx] as usize;
+            let exp_row = exp_id * h_u + row;
+            let a_base = idx * dff_u;
+            p = moe_ggml_row_dot(
+                down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
+            );
+        }
+        let s = plane_sum(p);
+        if lane == 0usize {
+            slot_out[idx * h_u + row] = w_ex * s;
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
+fn moe_reduce_slots_kernel(slot_out: &[f32], out: &mut [f32], batch: u32, h: u32, k_used: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    let h_u = h as usize;
+    let total = (batch as usize) * h_u;
+    if idx < total {
+        let t = idx / h_u;
+        let d = idx % h_u;
+        let ku = k_used as usize;
+        let mut acc = 0.0f32;
+        for s in 0..ku {
+            acc += slot_out[(t * ku + s) * h_u + d];
+        }
+        out[idx] = acc;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage1_ggml_raw_grouped_kernel(
+    gate_raw: &[u32],
+    up_raw: &[u32],
+    x: &[f32],
+    sorted_tok: &[u32],
+    expert_offsets: &[u32],
+    grouped_act: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    clamp_limit: f32,
+    #[comptime] gate_fmt: u32,
+    #[comptime] up_fmt: u32,
+) {
+    let ex = CUBE_POS_Y as usize;
+    let start = expert_offsets[ex] as usize;
+    let end = expert_offsets[ex + 1usize] as usize;
+    if start >= end {
+        terminate!();
+    }
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
+    let dff_u = d_ff as usize;
+    if row >= dff_u {
+        terminate!();
+    }
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let h_u = h as usize;
+    let exp_row = ex * dff_u + row;
+
+    let mut m_base = start;
+    while m_base < end {
+        let rem = end - m_base;
+        let cnt = if rem >= 8usize { 8usize } else { rem };
+        let xb0 = (sorted_tok[m_base] as usize) * h_u;
+        let xb1 = if cnt > 1usize {
+            (sorted_tok[m_base + 1usize] as usize) * h_u
+        } else {
+            0usize
+        };
+        let xb2 = if cnt > 2usize {
+            (sorted_tok[m_base + 2usize] as usize) * h_u
+        } else {
+            0usize
+        };
+        let xb3 = if cnt > 3usize {
+            (sorted_tok[m_base + 3usize] as usize) * h_u
+        } else {
+            0usize
+        };
+        let xb4 = if cnt > 4usize {
+            (sorted_tok[m_base + 4usize] as usize) * h_u
+        } else {
+            0usize
+        };
+        let xb5 = if cnt > 5usize {
+            (sorted_tok[m_base + 5usize] as usize) * h_u
+        } else {
+            0usize
+        };
+        let xb6 = if cnt > 6usize {
+            (sorted_tok[m_base + 6usize] as usize) * h_u
+        } else {
+            0usize
+        };
+        let xb7 = if cnt > 7usize {
+            (sorted_tok[m_base + 7usize] as usize) * h_u
+        } else {
+            0usize
+        };
+
+        let (gp_lo, gp_hi) = moe_ggml_row_dot_tile8(
+            gate_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane, stride,
+            gate_fmt,
+        );
+        let (up_lo, up_hi) = moe_ggml_row_dot_tile8(
+            up_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane, stride,
+            up_fmt,
+        );
+
+        let g0 = plane_sum(gp_lo.extract(0usize));
+        let g1 = plane_sum(gp_lo.extract(1usize));
+        let g2 = plane_sum(gp_lo.extract(2usize));
+        let g3 = plane_sum(gp_lo.extract(3usize));
+        let g4 = plane_sum(gp_hi.extract(0usize));
+        let g5 = plane_sum(gp_hi.extract(1usize));
+        let g6 = plane_sum(gp_hi.extract(2usize));
+        let g7 = plane_sum(gp_hi.extract(3usize));
+
+        let u0 = plane_sum(up_lo.extract(0usize));
+        let u1 = plane_sum(up_lo.extract(1usize));
+        let u2 = plane_sum(up_lo.extract(2usize));
+        let u3 = plane_sum(up_lo.extract(3usize));
+        let u4 = plane_sum(up_hi.extract(0usize));
+        let u5 = plane_sum(up_hi.extract(1usize));
+        let u6 = plane_sum(up_hi.extract(2usize));
+        let u7 = plane_sum(up_hi.extract(3usize));
+
+        if lane == 0usize {
+            for k in 0..cnt {
+                let g_raw = select(
+                    k < 4usize,
+                    select(
+                        k == 0usize,
+                        g0,
+                        select(k == 1usize, g1, select(k == 2usize, g2, g3)),
+                    ),
+                    select(
+                        k == 4usize,
+                        g4,
+                        select(k == 5usize, g5, select(k == 6usize, g6, g7)),
+                    ),
+                );
+                let u_raw = select(
+                    k < 4usize,
+                    select(
+                        k == 0usize,
+                        u0,
+                        select(k == 1usize, u1, select(k == 2usize, u2, u3)),
+                    ),
+                    select(
+                        k == 4usize,
+                        u4,
+                        select(k == 5usize, u5, select(k == 6usize, u6, u7)),
+                    ),
+                );
+                let g_val = select(clamp_limit > 0.0f32, f32::min(g_raw, clamp_limit), g_raw);
+                let u_val = select(
+                    clamp_limit > 0.0f32,
+                    f32::clamp(u_raw, -clamp_limit, clamp_limit),
+                    u_raw,
+                );
+                let silu = g_val / (1.0f32 + f32::exp(-g_val));
+                grouped_act[(m_base + k) * dff_u + row] = silu * u_val;
+            }
+        }
+        m_base += cnt;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage2_ggml_raw_grouped_kernel(
+    down_raw: &[u32],
+    grouped_act: &[f32],
+    sorted_w: &[f32],
+    expert_offsets: &[u32],
+    grouped_out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    #[comptime] down_fmt: u32,
+) {
+    let ex = CUBE_POS_Y as usize;
+    let start = expert_offsets[ex] as usize;
+    let end = expert_offsets[ex + 1usize] as usize;
+    if start >= end {
+        terminate!();
+    }
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
+    let h_u = h as usize;
+    if row >= h_u {
+        terminate!();
+    }
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let dff_u = d_ff as usize;
+    let exp_row = ex * h_u + row;
+
+    let mut m_base = start;
+    while m_base < end {
+        let rem = end - m_base;
+        let cnt = if rem >= 8usize { 8usize } else { rem };
+        let ab0 = m_base * dff_u;
+        let ab1 = (m_base + 1usize) * dff_u;
+        let ab2 = (m_base + 2usize) * dff_u;
+        let ab3 = (m_base + 3usize) * dff_u;
+        let ab4 = (m_base + 4usize) * dff_u;
+        let ab5 = (m_base + 5usize) * dff_u;
+        let ab6 = (m_base + 6usize) * dff_u;
+        let ab7 = (m_base + 7usize) * dff_u;
+
+        let (p_lo, p_hi) = moe_ggml_row_dot_tile8(
+            down_raw,
+            grouped_act,
+            exp_row,
+            ab0,
+            ab1,
+            ab2,
+            ab3,
+            ab4,
+            ab5,
+            ab6,
+            ab7,
+            cnt,
+            dff_u,
+            lane,
+            stride,
+            down_fmt,
+        );
+
+        let d0 = plane_sum(p_lo.extract(0usize));
+        let d1 = plane_sum(p_lo.extract(1usize));
+        let d2 = plane_sum(p_lo.extract(2usize));
+        let d3 = plane_sum(p_lo.extract(3usize));
+        let d4 = plane_sum(p_hi.extract(0usize));
+        let d5 = plane_sum(p_hi.extract(1usize));
+        let d6 = plane_sum(p_hi.extract(2usize));
+        let d7 = plane_sum(p_hi.extract(3usize));
+
+        if lane == 0usize {
+            for k in 0..cnt {
+                let d_val = select(
+                    k < 4usize,
+                    select(
+                        k == 0usize,
+                        d0,
+                        select(k == 1usize, d1, select(k == 2usize, d2, d3)),
+                    ),
+                    select(
+                        k == 4usize,
+                        d4,
+                        select(k == 5usize, d5, select(k == 6usize, d6, d7)),
+                    ),
+                );
+                let sp = m_base + k;
+                grouped_out[sp * h_u + row] = d_val * sorted_w[sp];
+            }
+        }
+        m_base += cnt;
+    }
+}
+
 /// Launch direct GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE Stage 1 (`Gate + Up + SwiGLU -> f32 act`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_ggml_raw(
@@ -10638,6 +11374,27 @@ pub fn moe_stage2_ggml_raw(
     d_ff: usize,
     k_used: usize,
 ) {
+    moe_stage2_ggml_raw_with_scratch(
+        dev, down_raw, down_dtype, act_f32, top_idx, top_w, out, None, batch, h, d_ff, k_used,
+    );
+}
+
+/// Launch direct GGML Stage 2 using split-slot parallelism when `slot_scratch` is supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage2_ggml_raw_with_scratch(
+    dev: &UmaDevice,
+    down_raw: &GpuBuffer,
+    down_dtype: DType,
+    act_f32: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    out: &GpuBuffer,
+    slot_scratch: Option<&GpuBuffer>,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) {
     assert!(
         d_ff.is_multiple_of(down_dtype.block_size()),
         "moe_stage2_ggml_raw requires d_ff divisible by block_size (d_ff={d_ff}, down={down_dtype:?})"
@@ -10646,6 +11403,42 @@ pub fn moe_stage2_ggml_raw(
     let cube_dim = 256u32;
     let n_planes = (cube_dim / pdim) as usize;
     let down_fmt = ggml_raw_fmt_code(down_dtype);
+    let needed_slot = batch * k_used * h;
+    if let Some(ss) = slot_scratch
+        && batch <= 4
+        && k_used >= 8
+        && ss.len >= needed_slot
+    {
+        unsafe {
+            moe_stage2_ggml_raw_split_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(h.div_ceil(n_planes) as u32, k_used as u32, batch as u32),
+                CubeDim::new_1d(cube_dim),
+                down_raw.as_arg(),
+                act_f32.as_arg(),
+                top_idx.as_arg(),
+                top_w.as_arg(),
+                ss.as_arg(),
+                h as u32,
+                d_ff as u32,
+                k_used as u32,
+                down_fmt,
+            );
+            moe_reduce_slots_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static((batch * h).div_ceil(256) as u32, 1, 1),
+                CubeDim::new_1d(256),
+                ss.as_arg(),
+                out.as_arg(),
+                batch as u32,
+                h as u32,
+                k_used as u32,
+            );
+        }
+        dev.record_launch();
+        dev.record_launch();
+        return;
+    }
     unsafe {
         moe_stage2_ggml_raw_kernel::launch_unchecked(
             &dev.client,
@@ -10662,5 +11455,115 @@ pub fn moe_stage2_ggml_raw(
             down_fmt,
         );
     }
+    dev.record_launch();
+}
+
+/// Bucket-sorted, 8-token register-tiled GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE prefill forward.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_ggml_raw_grouped_clamped(
+    dev: &UmaDevice,
+    gate_raw: &GpuBuffer,
+    gate_dtype: DType,
+    up_raw: &GpuBuffer,
+    up_dtype: DType,
+    down_raw: &GpuBuffer,
+    down_dtype: DType,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    expert_offsets: &GpuBuffer,
+    sorted_tok: &GpuBuffer,
+    sorted_w: &GpuBuffer,
+    slot_to_sorted: &GpuBuffer,
+    grouped_act: &GpuBuffer,
+    grouped_out: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    clamp_limit: f32,
+) {
+    assert!(
+        n_experts <= MAX_EXPERTS_GPU && k_used <= MAX_TOPK_GPU && k_used <= n_experts,
+        "moe_forward_ggml_raw_grouped_clamped: invalid config n_experts={n_experts}, k_used={k_used}"
+    );
+    assert!(
+        h.is_multiple_of(gate_dtype.block_size())
+            && h.is_multiple_of(up_dtype.block_size())
+            && d_ff.is_multiple_of(down_dtype.block_size()),
+        "moe_forward_ggml_raw_grouped_clamped: dimensions must align to GGML block sizes"
+    );
+    let total_slots = batch * k_used;
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let cube_dim = 256u32;
+    let n_planes = (cube_dim / pdim) as usize;
+    let gate_fmt = ggml_raw_fmt_code(gate_dtype);
+    let up_fmt = ggml_raw_fmt_code(up_dtype);
+    let down_fmt = ggml_raw_fmt_code(down_dtype);
+
+    unsafe {
+        moe_bucket_sort_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(256),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            expert_offsets.as_arg(),
+            sorted_tok.as_arg(),
+            sorted_w.as_arg(),
+            slot_to_sorted.as_arg(),
+            total_slots as u32,
+            n_experts as u32,
+            k_used as u32,
+        );
+        moe_stage1_ggml_raw_grouped_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(n_planes) as u32, n_experts as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            gate_raw.as_arg(),
+            up_raw.as_arg(),
+            x.as_arg(),
+            sorted_tok.as_arg(),
+            expert_offsets.as_arg(),
+            grouped_act.as_arg(),
+            d_ff as u32,
+            h as u32,
+            clamp_limit,
+            gate_fmt,
+            up_fmt,
+        );
+        moe_stage2_ggml_raw_grouped_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(n_planes) as u32, n_experts as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            down_raw.as_arg(),
+            grouped_act.as_arg(),
+            sorted_w.as_arg(),
+            expert_offsets.as_arg(),
+            grouped_out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            down_fmt,
+        );
+        moe_scatter_reduce_shared_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static((batch * h).div_ceil(256) as u32, 1, 1),
+            CubeDim::new_1d(256),
+            grouped_out.as_arg(),
+            slot_to_sorted.as_arg(),
+            grouped_out.as_arg(),
+            grouped_out.as_arg(),
+            out.as_arg(),
+            batch as u32,
+            h as u32,
+            k_used as u32,
+            false,
+        );
+    }
+    dev.record_launch();
+    dev.record_launch();
+    dev.record_launch();
     dev.record_launch();
 }

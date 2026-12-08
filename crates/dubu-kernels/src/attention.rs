@@ -4639,6 +4639,7 @@ fn mla_flash_attention_576_split_kv_gqa4_kernel(
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
     #[comptime] split_kv: u32,
+    #[comptime] direct_out: bool,
 ) {
     let n_splits = split_kv as usize;
     let h0 = (CUBE_POS_X as usize) * 4usize;
@@ -4854,37 +4855,68 @@ fn mla_flash_attention_576_split_kv_gqa4_kernel(
         }
     }
 
-    let split_stride = v_dim + 2usize;
-    let sl0 = ((b * nh + h0) * n_splits + split_id) * split_stride;
-    let sl1 = ((b * nh + h1) * n_splits + split_id) * split_stride;
-    let sl2 = ((b * nh + h2) * n_splits + split_id) * split_stride;
-    let sl3 = ((b * nh + h3) * n_splits + split_id) * split_stride;
+    if direct_out {
+        let inv_l0 = select(l0 > 0.0f32, 1.0f32 / l0, 0.0f32);
+        let inv_l1 = select(l1 > 0.0f32, 1.0f32 / l1, 0.0f32);
+        let inv_l2 = select(l2 > 0.0f32, 1.0f32 / l2, 0.0f32);
+        let inv_l3 = select(l3 > 0.0f32, 1.0f32 / l3, 0.0f32);
+        let ob0 = (b * nh + h0) * v_dim;
+        let ob1 = (b * nh + h1) * v_dim;
+        let ob2 = (b * nh + h2) * v_dim;
+        let ob3 = (b * nh + h3) * v_dim;
+        let v_inv0 = Vector::<f32, Const<4>>::new(inv_l0);
+        let v_inv1 = Vector::<f32, Const<4>>::new(inv_l1);
+        let v_inv2 = Vector::<f32, Const<4>>::new(inv_l2);
+        let v_inv3 = Vector::<f32, Const<4>>::new(inv_l3);
+        store_sh_vec4(split_buf, ob0 + d0, a0_0 * v_inv0);
+        store_sh_vec4(split_buf, ob0 + d1, a0_1 * v_inv0);
+        store_sh_vec4(split_buf, ob0 + d2, a0_2 * v_inv0);
+        store_sh_vec4(split_buf, ob0 + d3, a0_3 * v_inv0);
+        store_sh_vec4(split_buf, ob1 + d0, a1_0 * v_inv1);
+        store_sh_vec4(split_buf, ob1 + d1, a1_1 * v_inv1);
+        store_sh_vec4(split_buf, ob1 + d2, a1_2 * v_inv1);
+        store_sh_vec4(split_buf, ob1 + d3, a1_3 * v_inv1);
+        store_sh_vec4(split_buf, ob2 + d0, a2_0 * v_inv2);
+        store_sh_vec4(split_buf, ob2 + d1, a2_1 * v_inv2);
+        store_sh_vec4(split_buf, ob2 + d2, a2_2 * v_inv2);
+        store_sh_vec4(split_buf, ob2 + d3, a2_3 * v_inv2);
+        store_sh_vec4(split_buf, ob3 + d0, a3_0 * v_inv3);
+        store_sh_vec4(split_buf, ob3 + d1, a3_1 * v_inv3);
+        store_sh_vec4(split_buf, ob3 + d2, a3_2 * v_inv3);
+        store_sh_vec4(split_buf, ob3 + d3, a3_3 * v_inv3);
+    } else {
+        let split_stride = v_dim + 2usize;
+        let sl0 = ((b * nh + h0) * n_splits + split_id) * split_stride;
+        let sl1 = ((b * nh + h1) * n_splits + split_id) * split_stride;
+        let sl2 = ((b * nh + h2) * n_splits + split_id) * split_stride;
+        let sl3 = ((b * nh + h3) * n_splits + split_id) * split_stride;
 
-    store_sh_vec4(split_buf, sl0 + d0, a0_0);
-    store_sh_vec4(split_buf, sl0 + d1, a0_1);
-    store_sh_vec4(split_buf, sl0 + d2, a0_2);
-    store_sh_vec4(split_buf, sl0 + d3, a0_3);
-    store_sh_vec4(split_buf, sl1 + d0, a1_0);
-    store_sh_vec4(split_buf, sl1 + d1, a1_1);
-    store_sh_vec4(split_buf, sl1 + d2, a1_2);
-    store_sh_vec4(split_buf, sl1 + d3, a1_3);
-    store_sh_vec4(split_buf, sl2 + d0, a2_0);
-    store_sh_vec4(split_buf, sl2 + d1, a2_1);
-    store_sh_vec4(split_buf, sl2 + d2, a2_2);
-    store_sh_vec4(split_buf, sl2 + d3, a2_3);
-    store_sh_vec4(split_buf, sl3 + d0, a3_0);
-    store_sh_vec4(split_buf, sl3 + d1, a3_1);
-    store_sh_vec4(split_buf, sl3 + d2, a3_2);
-    store_sh_vec4(split_buf, sl3 + d3, a3_3);
-    if lane == 0usize {
-        split_buf[sl0 + v_dim] = m0;
-        split_buf[sl0 + v_dim + 1usize] = l0;
-        split_buf[sl1 + v_dim] = m1;
-        split_buf[sl1 + v_dim + 1usize] = l1;
-        split_buf[sl2 + v_dim] = m2;
-        split_buf[sl2 + v_dim + 1usize] = l2;
-        split_buf[sl3 + v_dim] = m3;
-        split_buf[sl3 + v_dim + 1usize] = l3;
+        store_sh_vec4(split_buf, sl0 + d0, a0_0);
+        store_sh_vec4(split_buf, sl0 + d1, a0_1);
+        store_sh_vec4(split_buf, sl0 + d2, a0_2);
+        store_sh_vec4(split_buf, sl0 + d3, a0_3);
+        store_sh_vec4(split_buf, sl1 + d0, a1_0);
+        store_sh_vec4(split_buf, sl1 + d1, a1_1);
+        store_sh_vec4(split_buf, sl1 + d2, a1_2);
+        store_sh_vec4(split_buf, sl1 + d3, a1_3);
+        store_sh_vec4(split_buf, sl2 + d0, a2_0);
+        store_sh_vec4(split_buf, sl2 + d1, a2_1);
+        store_sh_vec4(split_buf, sl2 + d2, a2_2);
+        store_sh_vec4(split_buf, sl2 + d3, a2_3);
+        store_sh_vec4(split_buf, sl3 + d0, a3_0);
+        store_sh_vec4(split_buf, sl3 + d1, a3_1);
+        store_sh_vec4(split_buf, sl3 + d2, a3_2);
+        store_sh_vec4(split_buf, sl3 + d3, a3_3);
+        if lane == 0usize {
+            split_buf[sl0 + v_dim] = m0;
+            split_buf[sl0 + v_dim + 1usize] = l0;
+            split_buf[sl1 + v_dim] = m1;
+            split_buf[sl1 + v_dim + 1usize] = l1;
+            split_buf[sl2 + v_dim] = m2;
+            split_buf[sl2 + v_dim + 1usize] = l2;
+            split_buf[sl3 + v_dim] = m3;
+            split_buf[sl3 + v_dim + 1usize] = l3;
+        }
     }
 }
 
@@ -4907,6 +4939,7 @@ fn mla_sparse_flash_attention_576_split_kv_gqa4_kernel(
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
     #[comptime] split_kv: u32,
+    #[comptime] direct_out: bool,
 ) {
     let n_splits = split_kv as usize;
     let h0 = (CUBE_POS_X as usize) * 4usize;
@@ -5117,37 +5150,68 @@ fn mla_sparse_flash_attention_576_split_kv_gqa4_kernel(
         }
     }
 
-    let split_stride = v_dim + 2usize;
-    let sl0 = ((b * nh + h0) * n_splits + split_id) * split_stride;
-    let sl1 = ((b * nh + h1) * n_splits + split_id) * split_stride;
-    let sl2 = ((b * nh + h2) * n_splits + split_id) * split_stride;
-    let sl3 = ((b * nh + h3) * n_splits + split_id) * split_stride;
+    if direct_out {
+        let inv_l0 = select(l0 > 0.0f32, 1.0f32 / l0, 0.0f32);
+        let inv_l1 = select(l1 > 0.0f32, 1.0f32 / l1, 0.0f32);
+        let inv_l2 = select(l2 > 0.0f32, 1.0f32 / l2, 0.0f32);
+        let inv_l3 = select(l3 > 0.0f32, 1.0f32 / l3, 0.0f32);
+        let ob0 = (b * nh + h0) * v_dim;
+        let ob1 = (b * nh + h1) * v_dim;
+        let ob2 = (b * nh + h2) * v_dim;
+        let ob3 = (b * nh + h3) * v_dim;
+        let v_inv0 = Vector::<f32, Const<4>>::new(inv_l0);
+        let v_inv1 = Vector::<f32, Const<4>>::new(inv_l1);
+        let v_inv2 = Vector::<f32, Const<4>>::new(inv_l2);
+        let v_inv3 = Vector::<f32, Const<4>>::new(inv_l3);
+        store_sh_vec4(split_buf, ob0 + d0, a0_0 * v_inv0);
+        store_sh_vec4(split_buf, ob0 + d1, a0_1 * v_inv0);
+        store_sh_vec4(split_buf, ob0 + d2, a0_2 * v_inv0);
+        store_sh_vec4(split_buf, ob0 + d3, a0_3 * v_inv0);
+        store_sh_vec4(split_buf, ob1 + d0, a1_0 * v_inv1);
+        store_sh_vec4(split_buf, ob1 + d1, a1_1 * v_inv1);
+        store_sh_vec4(split_buf, ob1 + d2, a1_2 * v_inv1);
+        store_sh_vec4(split_buf, ob1 + d3, a1_3 * v_inv1);
+        store_sh_vec4(split_buf, ob2 + d0, a2_0 * v_inv2);
+        store_sh_vec4(split_buf, ob2 + d1, a2_1 * v_inv2);
+        store_sh_vec4(split_buf, ob2 + d2, a2_2 * v_inv2);
+        store_sh_vec4(split_buf, ob2 + d3, a2_3 * v_inv2);
+        store_sh_vec4(split_buf, ob3 + d0, a3_0 * v_inv3);
+        store_sh_vec4(split_buf, ob3 + d1, a3_1 * v_inv3);
+        store_sh_vec4(split_buf, ob3 + d2, a3_2 * v_inv3);
+        store_sh_vec4(split_buf, ob3 + d3, a3_3 * v_inv3);
+    } else {
+        let split_stride = v_dim + 2usize;
+        let sl0 = ((b * nh + h0) * n_splits + split_id) * split_stride;
+        let sl1 = ((b * nh + h1) * n_splits + split_id) * split_stride;
+        let sl2 = ((b * nh + h2) * n_splits + split_id) * split_stride;
+        let sl3 = ((b * nh + h3) * n_splits + split_id) * split_stride;
 
-    store_sh_vec4(split_buf, sl0 + d0, a0_0);
-    store_sh_vec4(split_buf, sl0 + d1, a0_1);
-    store_sh_vec4(split_buf, sl0 + d2, a0_2);
-    store_sh_vec4(split_buf, sl0 + d3, a0_3);
-    store_sh_vec4(split_buf, sl1 + d0, a1_0);
-    store_sh_vec4(split_buf, sl1 + d1, a1_1);
-    store_sh_vec4(split_buf, sl1 + d2, a1_2);
-    store_sh_vec4(split_buf, sl1 + d3, a1_3);
-    store_sh_vec4(split_buf, sl2 + d0, a2_0);
-    store_sh_vec4(split_buf, sl2 + d1, a2_1);
-    store_sh_vec4(split_buf, sl2 + d2, a2_2);
-    store_sh_vec4(split_buf, sl2 + d3, a2_3);
-    store_sh_vec4(split_buf, sl3 + d0, a3_0);
-    store_sh_vec4(split_buf, sl3 + d1, a3_1);
-    store_sh_vec4(split_buf, sl3 + d2, a3_2);
-    store_sh_vec4(split_buf, sl3 + d3, a3_3);
-    if lane == 0usize {
-        split_buf[sl0 + v_dim] = m0;
-        split_buf[sl0 + v_dim + 1usize] = l0;
-        split_buf[sl1 + v_dim] = m1;
-        split_buf[sl1 + v_dim + 1usize] = l1;
-        split_buf[sl2 + v_dim] = m2;
-        split_buf[sl2 + v_dim + 1usize] = l2;
-        split_buf[sl3 + v_dim] = m3;
-        split_buf[sl3 + v_dim + 1usize] = l3;
+        store_sh_vec4(split_buf, sl0 + d0, a0_0);
+        store_sh_vec4(split_buf, sl0 + d1, a0_1);
+        store_sh_vec4(split_buf, sl0 + d2, a0_2);
+        store_sh_vec4(split_buf, sl0 + d3, a0_3);
+        store_sh_vec4(split_buf, sl1 + d0, a1_0);
+        store_sh_vec4(split_buf, sl1 + d1, a1_1);
+        store_sh_vec4(split_buf, sl1 + d2, a1_2);
+        store_sh_vec4(split_buf, sl1 + d3, a1_3);
+        store_sh_vec4(split_buf, sl2 + d0, a2_0);
+        store_sh_vec4(split_buf, sl2 + d1, a2_1);
+        store_sh_vec4(split_buf, sl2 + d2, a2_2);
+        store_sh_vec4(split_buf, sl2 + d3, a2_3);
+        store_sh_vec4(split_buf, sl3 + d0, a3_0);
+        store_sh_vec4(split_buf, sl3 + d1, a3_1);
+        store_sh_vec4(split_buf, sl3 + d2, a3_2);
+        store_sh_vec4(split_buf, sl3 + d3, a3_3);
+        if lane == 0usize {
+            split_buf[sl0 + v_dim] = m0;
+            split_buf[sl0 + v_dim + 1usize] = l0;
+            split_buf[sl1 + v_dim] = m1;
+            split_buf[sl1 + v_dim + 1usize] = l1;
+            split_buf[sl2 + v_dim] = m2;
+            split_buf[sl2 + v_dim + 1usize] = l2;
+            split_buf[sl3 + v_dim] = m3;
+            split_buf[sl3 + v_dim + 1usize] = l3;
+        }
     }
 }
 
@@ -5379,57 +5443,79 @@ pub fn flash_attention_mla_absorbed(
     } else {
         pos_start + batch
     };
-    if (1..=4).contains(&batch)
-        && dev.profile.plane_dim == 32
-        && k_dim == 576
-        && v_dim == 512
-        && n_heads.is_multiple_of(4)
-        && max_vis >= 64
-    {
-        let split_kv = 16usize;
-        let needed = batch * n_heads * split_kv * (v_dim + 2);
-        let owned;
-        let split_buf = match split_scratch {
-            Some(sb) if sb.len >= needed => sb,
-            _ => {
-                owned = dev.empty_f32(needed);
-                &owned
+    if dev.profile.plane_dim == 32 && k_dim == 576 && v_dim == 512 && n_heads.is_multiple_of(4) {
+        let use_split = (1..=4).contains(&batch) && max_vis >= 64;
+        if use_split {
+            let split_kv = 16usize;
+            let needed = batch * n_heads * split_kv * (v_dim + 2);
+            let owned;
+            let split_buf = match split_scratch {
+                Some(sb) if sb.len >= needed => sb,
+                _ => {
+                    owned = dev.empty_f32(needed);
+                    &owned
+                }
+            };
+            unsafe {
+                mla_flash_attention_576_split_kv_gqa4_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static((n_heads / 4) as u32, split_kv as u32, batch as u32),
+                    CubeDim::new_1d(32),
+                    q.as_arg(),
+                    block_table.as_arg(),
+                    k_cache.as_arg(),
+                    sinks_buf.as_arg(),
+                    split_buf.as_arg(),
+                    pos_start as u32,
+                    n_heads as u32,
+                    block_size as u32,
+                    row_stride_u32 as u32,
+                    cfg.window_size as u32,
+                    cfg.scale,
+                    has_sinks,
+                    kv_q8,
+                    split_kv as u32,
+                    false,
+                );
+                flash_attention_split_reduce_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(n_heads as u32, batch as u32, 1),
+                    CubeDim::new_1d(32),
+                    split_buf.as_arg(),
+                    out.as_arg(),
+                    n_heads as u32,
+                    v_dim as u32,
+                    4,
+                    split_kv as u32,
+                );
             }
-        };
-        unsafe {
-            mla_flash_attention_576_split_kv_gqa4_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static((n_heads / 4) as u32, split_kv as u32, batch as u32),
-                CubeDim::new_1d(32),
-                q.as_arg(),
-                block_table.as_arg(),
-                k_cache.as_arg(),
-                sinks_buf.as_arg(),
-                split_buf.as_arg(),
-                pos_start as u32,
-                n_heads as u32,
-                block_size as u32,
-                row_stride_u32 as u32,
-                cfg.window_size as u32,
-                cfg.scale,
-                has_sinks,
-                kv_q8,
-                split_kv as u32,
-            );
-            flash_attention_split_reduce_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(n_heads as u32, batch as u32, 1),
-                CubeDim::new_1d(32),
-                split_buf.as_arg(),
-                out.as_arg(),
-                n_heads as u32,
-                v_dim as u32,
-                4,
-                split_kv as u32,
-            );
+            dev.record_launch();
+            dev.record_launch();
+        } else {
+            unsafe {
+                mla_flash_attention_576_split_kv_gqa4_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static((n_heads / 4) as u32, 1, batch as u32),
+                    CubeDim::new_1d(32),
+                    q.as_arg(),
+                    block_table.as_arg(),
+                    k_cache.as_arg(),
+                    sinks_buf.as_arg(),
+                    out.as_arg(),
+                    pos_start as u32,
+                    n_heads as u32,
+                    block_size as u32,
+                    row_stride_u32 as u32,
+                    cfg.window_size as u32,
+                    cfg.scale,
+                    has_sinks,
+                    kv_q8,
+                    1,
+                    true,
+                );
+            }
+            dev.record_launch();
         }
-        dev.record_launch();
-        dev.record_launch();
         return;
     }
 
@@ -5484,58 +5570,81 @@ pub fn sparse_flash_attention_mla_absorbed(
 ) {
     let has_sinks = cfg.sinks.is_some();
     let sinks_buf = cfg.sinks.unwrap_or(q);
-    if (1..=4).contains(&batch)
-        && dev.profile.plane_dim == 32
-        && k_dim == 576
-        && v_dim == 512
-        && n_heads.is_multiple_of(4)
-        && max_selected >= 64
-    {
-        let split_kv = 16usize;
-        let needed = batch * n_heads * split_kv * (v_dim + 2);
-        let owned;
-        let split_buf = match split_scratch {
-            Some(sb) if sb.len >= needed => sb,
-            _ => {
-                owned = dev.empty_f32(needed);
-                &owned
+    if dev.profile.plane_dim == 32 && k_dim == 576 && v_dim == 512 && n_heads.is_multiple_of(4) {
+        let use_split = (1..=4).contains(&batch) && max_selected >= 64;
+        if use_split {
+            let split_kv = 16usize;
+            let needed = batch * n_heads * split_kv * (v_dim + 2);
+            let owned;
+            let split_buf = match split_scratch {
+                Some(sb) if sb.len >= needed => sb,
+                _ => {
+                    owned = dev.empty_f32(needed);
+                    &owned
+                }
+            };
+            unsafe {
+                mla_sparse_flash_attention_576_split_kv_gqa4_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static((n_heads / 4) as u32, split_kv as u32, batch as u32),
+                    CubeDim::new_1d(32),
+                    q.as_arg(),
+                    block_table.as_arg(),
+                    k_cache.as_arg(),
+                    sinks_buf.as_arg(),
+                    selected_pos.as_arg(),
+                    selected_counts.as_arg(),
+                    split_buf.as_arg(),
+                    n_heads as u32,
+                    block_size as u32,
+                    row_stride_u32 as u32,
+                    max_selected as u32,
+                    cfg.scale,
+                    has_sinks,
+                    kv_q8,
+                    split_kv as u32,
+                    false,
+                );
+                flash_attention_split_reduce_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(n_heads as u32, batch as u32, 1),
+                    CubeDim::new_1d(32),
+                    split_buf.as_arg(),
+                    out.as_arg(),
+                    n_heads as u32,
+                    v_dim as u32,
+                    4,
+                    split_kv as u32,
+                );
             }
-        };
-        unsafe {
-            mla_sparse_flash_attention_576_split_kv_gqa4_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static((n_heads / 4) as u32, split_kv as u32, batch as u32),
-                CubeDim::new_1d(32),
-                q.as_arg(),
-                block_table.as_arg(),
-                k_cache.as_arg(),
-                sinks_buf.as_arg(),
-                selected_pos.as_arg(),
-                selected_counts.as_arg(),
-                split_buf.as_arg(),
-                n_heads as u32,
-                block_size as u32,
-                row_stride_u32 as u32,
-                max_selected as u32,
-                cfg.scale,
-                has_sinks,
-                kv_q8,
-                split_kv as u32,
-            );
-            flash_attention_split_reduce_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(n_heads as u32, batch as u32, 1),
-                CubeDim::new_1d(32),
-                split_buf.as_arg(),
-                out.as_arg(),
-                n_heads as u32,
-                v_dim as u32,
-                4,
-                split_kv as u32,
-            );
+            dev.record_launch();
+            dev.record_launch();
+        } else {
+            unsafe {
+                mla_sparse_flash_attention_576_split_kv_gqa4_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static((n_heads / 4) as u32, 1, batch as u32),
+                    CubeDim::new_1d(32),
+                    q.as_arg(),
+                    block_table.as_arg(),
+                    k_cache.as_arg(),
+                    sinks_buf.as_arg(),
+                    selected_pos.as_arg(),
+                    selected_counts.as_arg(),
+                    out.as_arg(),
+                    n_heads as u32,
+                    block_size as u32,
+                    row_stride_u32 as u32,
+                    max_selected as u32,
+                    cfg.scale,
+                    has_sinks,
+                    kv_q8,
+                    1,
+                    true,
+                );
+            }
+            dev.record_launch();
         }
-        dev.record_launch();
-        dev.record_launch();
         return;
     }
 
