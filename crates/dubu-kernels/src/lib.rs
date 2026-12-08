@@ -7598,6 +7598,35 @@ mod tests {
                 };
                 assert!(out_diff < tol, "chunked_wy dv={dv} out_diff={out_diff}");
                 assert!(st_diff < tol, "chunked_wy dv={dv} state_diff={st_diff}");
+
+                // Strided `beta_alpha` (`ba_offset > 0`, `ba_stride > 2 * nvh`) parity check.
+                let ba_off = 5usize;
+                let ba_str = ba_off + 2 * nvh + 7usize;
+                let mut ba_strided = vec![0.0f32; batch * ba_str];
+                for t in 0..batch {
+                    for i in 0..2 * nvh {
+                        ba_strided[t * ba_str + ba_off + i] = ba[t * 2 * nvh + i];
+                    }
+                }
+                let gba_str = dev.create_f32(&ba_strided);
+                let gs_str = dev.create_f32(&state_init);
+                let go_str = dev.empty_f32(batch * nvh * dv);
+                deltanet::gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
+                    &dev, &gq, &gk, &gv, &gba_str, &gdt, &ga, &gwy_w, &gwy_u, &gwy_g, &gwy_m,
+                    &gs_str, &go_str, batch, nkh, nvh, dk, dv, q_scale, ba_off, ba_str,
+                );
+                let str_out = dev.read_f32(&go_str).unwrap();
+                let str_state = dev.read_f32(&gs_str).unwrap();
+                let str_out_diff = max_abs_diff(&str_out, &wy_out);
+                let str_st_diff = max_abs_diff(&str_state, &wy_state);
+                assert!(
+                    str_out_diff < 1e-6,
+                    "chunked_wy strided dv={dv} out_diff={str_out_diff}"
+                );
+                assert!(
+                    str_st_diff < 1e-6,
+                    "chunked_wy strided dv={dv} state_diff={str_st_diff}"
+                );
             }
         }
     }
@@ -9427,6 +9456,170 @@ mod tests {
                 .collect();
             let diff = max_abs_diff(&got, &exp);
             assert!(diff < 1e-4, "fused q8_0 gate+up+swiglu_oai diff={diff}");
+        }
+    }
+
+    #[test]
+    fn gpu_qsa_radix_topk_and_sparse_attn_split_parity() {
+        let dev = test_device();
+        let ratio = 4usize;
+        let n_top = 512usize;
+
+        for np in [513usize, 1100usize] {
+            let batch = 2usize;
+            let start_pos = np * ratio;
+            let max_sel = n_top * ratio + ratio + 8;
+            let mut scores = vec![-1.0e30f32; batch * np];
+            for b in 0..batch {
+                for p in 0..np {
+                    if b == 0 && p + 3 >= np {
+                        continue;
+                    }
+                    let v = match p % 17 {
+                        0 => 0.0f32,
+                        1 => -0.0f32,
+                        2 => -1.5f32,
+                        3 => 3.25f32, // force ties
+                        _ => (((p * 37 + b * 13) % 251) as f32 - 120.0) * 0.05,
+                    };
+                    scores[b * np + p] = v;
+                }
+            }
+            let g_scores = dev.create_f32(&scores);
+            let g_pos = dev.empty_u32(batch * max_sel);
+            let g_cnt = dev.empty_u32(batch);
+            indexer::qsa_select_topk_blocks(
+                &dev, &g_scores, &g_pos, &g_cnt, batch, start_pos, np, n_top, ratio, max_sel,
+            );
+            let got_pos = dev.read_u32(&g_pos).unwrap();
+            let got_cnt = dev.read_u32(&g_cnt).unwrap();
+            let tail_start = np * ratio;
+            for b in 0..batch {
+                let pos_q = start_pos + b;
+                let row_sc = &scores[b * np..(b + 1) * np];
+                let mut exp = Vec::new();
+                for p in indexer::select_top_k_indices(row_sc, n_top) {
+                    for r in 0..ratio {
+                        let pi = p * ratio + r;
+                        if pi <= pos_q {
+                            exp.push(pi as u32);
+                        }
+                    }
+                }
+                for pi in tail_start..=pos_q {
+                    if !exp.contains(&(pi as u32)) {
+                        exp.push(pi as u32);
+                    }
+                }
+                exp.truncate(max_sel);
+                exp.sort_unstable();
+                let c = got_cnt[b] as usize;
+                let mut act = got_pos[b * max_sel..b * max_sel + c].to_vec();
+                act.sort_unstable();
+                assert_eq!(act, exp, "radix topk mismatch np={np} batch={b}");
+            }
+        }
+
+        // Wave32 split-K GQA4 sparse_flash_attention_with_split at hd=256, max_sel >= 128
+        let nh = 16usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let seq_len = 256usize;
+        let count = 200usize;
+        let rs = (hd / 32) * 9;
+        let q: Vec<f32> = (0..nh * hd)
+            .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.04)
+            .collect();
+        let k: Vec<f32> = (0..seq_len * nkv * hd)
+            .map(|i| (((i * 23 + 3) % 47) as f32 - 23.0) * 0.03)
+            .collect();
+        let v: Vec<f32> = (0..seq_len * nkv * hd)
+            .map(|i| (((i * 29 + 11) % 53) as f32 - 26.0) * 0.03)
+            .collect();
+        let pack_q8 = |src: &[f32]| -> Vec<u32> {
+            let total_rows = src.len() / hd;
+            let mut out = vec![0u32; total_rows * rs];
+            for r in 0..total_rows {
+                let row_in = &src[r * hd..(r + 1) * hd];
+                let row_out = &mut out[r * rs..(r + 1) * rs];
+                for sub in 0..(hd / 32) {
+                    let s = &row_in[sub * 32..(sub + 1) * 32];
+                    let mx = s.iter().copied().fold(0.0f32, |a, b| a.max(b.abs()));
+                    let d = mx / 127.0;
+                    let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                    row_out[sub * 9] = half::f16::from_f32(d).to_bits() as u32;
+                    for w in 0..8 {
+                        let b0 = ((s[w * 4] * inv).round().clamp(-127.0, 127.0) as i32 as i8) as u8;
+                        let b1 =
+                            ((s[w * 4 + 1] * inv).round().clamp(-127.0, 127.0) as i32 as i8) as u8;
+                        let b2 =
+                            ((s[w * 4 + 2] * inv).round().clamp(-127.0, 127.0) as i32 as i8) as u8;
+                        let b3 =
+                            ((s[w * 4 + 3] * inv).round().clamp(-127.0, 127.0) as i32 as i8) as u8;
+                        row_out[sub * 9 + 1 + w] = u32::from_le_bytes([b0, b1, b2, b3]);
+                    }
+                }
+            }
+            out
+        };
+        let bt: Vec<u32> = (0..(seq_len / 16) as u32).collect();
+        let sel: Vec<u32> = (0..count).map(|i| ((i * 37) % seq_len) as u32).collect();
+        let gq = dev.create_f32(&q);
+        let gk = dev.create_u32(&pack_q8(&k));
+        let gv = dev.create_u32(&pack_q8(&v));
+        let gbt = dev.create_u32(&bt);
+        let gsel = dev.create_u32(&sel);
+        let gcnt = dev.create_u32(&[count as u32]);
+        let gsplit = dev.empty_f32(nh * 16 * (hd + 2));
+        let gout = dev.empty_f32(nh * hd);
+        attention::sparse_flash_attention_with_split(
+            &dev,
+            &gq,
+            &gbt,
+            &gk,
+            &gv,
+            &gsel,
+            &gcnt,
+            &gout,
+            Some(&gsplit),
+            1,
+            nh,
+            nkv,
+            1,
+            hd,
+            16,
+            rs,
+            count,
+            true,
+            attention::AttnConfig::standard(hd),
+        );
+        let got = dev.read_f32(&gout).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let gqa = nh / nkv;
+        for h in 0..nh {
+            let kvh = h / gqa;
+            let qh = &q[h * hd..(h + 1) * hd];
+            let mut sc = Vec::with_capacity(count);
+            for &t in &sel {
+                let kh = &k[(t as usize * nkv + kvh) * hd..];
+                let d: f32 = qh.iter().zip(kh.iter()).take(hd).map(|(a, b)| a * b).sum();
+                sc.push(d * scale);
+            }
+            let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let ex: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+            let sum_e: f32 = ex.iter().sum();
+            for d in 0..hd {
+                let mut acc = 0.0f32;
+                for (i, &t) in sel.iter().enumerate() {
+                    acc += ex[i] * v[(t as usize * nkv + kvh) * hd + d];
+                }
+                let ref_v = acc / sum_e;
+                let diff = (got[h * hd + d] - ref_v).abs();
+                assert!(
+                    diff < 0.08,
+                    "split sparse attn mismatch h={h} d={d} diff={diff}"
+                );
+            }
         }
     }
 }

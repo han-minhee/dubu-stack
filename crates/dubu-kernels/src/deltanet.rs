@@ -557,6 +557,120 @@ fn gated_delta_rule_step_128_w32_vec4_kernel(
     ssm_state[p1] = s_b;
 }
 
+/// Fused Wave32 `B=1` Gated DeltaNet step + per-head RMSNorm * sigmoid(z) + `Q8_1` quantization
+/// (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`). One WG per value head (`CubeDim::new_1d(256)`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel(
+    q: &[Vector<f32, Const<4>>],
+    k: &[Vector<f32, Const<4>>],
+    v: &[f32],
+    beta_in: &[f32],
+    dt_bias: &[f32],
+    ssm_a: &[f32],
+    ssm_state: &mut [Vector<f32, Const<4>>],
+    norm_w: &[f32],
+    z: &[f32],
+    x_q8_qs: &mut [u32],
+    x_q8_scales: &mut [f32],
+    n_k_heads: u32,
+    n_v_heads: u32,
+    d_v: u32,
+    q_scale: f32,
+    ba_offset: u32,
+    z_offset: u32,
+    eps: f32,
+) {
+    let vh = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let wave = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let nkh = n_k_heads as usize;
+    let nvh = n_v_heads as usize;
+    let kh = vh % nkh;
+    let dv = d_v as usize;
+
+    let ba_off = ba_offset as usize;
+    let b_raw = beta_in[ba_off + vh];
+    let b_val = 1.0f32 / (1.0f32 + f32::exp(-b_raw));
+    let a_in = beta_in[ba_off + nvh + vh] + dt_bias[vh];
+    let sp = f32::max(a_in, 0.0f32) + f32::ln(1.0f32 + f32::exp(-f32::abs(a_in)));
+    let gv = Vector::<f32, Const<4>>::new(f32::exp(sp * ssm_a[vh]));
+
+    let qk_idx = kh * 32usize + lane;
+    let k0 = k[qk_idx];
+    let q0 = q[qk_idx];
+    let v_row = vh * dv;
+
+    let mut sh_o = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_red = Shared::<[f32]>::new_slice(8usize);
+
+    let cols_per_wave = dv / 8usize;
+    let n_passes = cols_per_wave / 2usize;
+    let w_base = wave * cols_per_wave;
+    for pass in 0..n_passes {
+        let j0 = w_base + pass * 2usize;
+        let j1 = j0 + 1usize;
+        let p0 = (vh * dv + j0) * 32usize + lane;
+        let p1 = (vh * dv + j1) * 32usize + lane;
+        let mut s_a = ssm_state[p0] * gv;
+        let mut s_b = ssm_state[p1] * gv;
+
+        let pred_a = plane_sum(dn_vec4_dot(s_a, k0));
+        let pred_b = plane_sum(dn_vec4_dot(s_b, k0));
+        let da = b_val * (v[v_row + j0] - pred_a);
+        let db = b_val * (v[v_row + j1] - pred_b);
+
+        s_a = fma(k0, Vector::<f32, Const<4>>::new(da), s_a);
+        s_b = fma(k0, Vector::<f32, Const<4>>::new(db), s_b);
+        ssm_state[p0] = s_a;
+        ssm_state[p1] = s_b;
+
+        let y_a = plane_sum(dn_vec4_dot(s_a, q0)) * q_scale;
+        let y_b = plane_sum(dn_vec4_dot(s_b, q0)) * q_scale;
+        if lane == 0usize {
+            sh_o[j0] = y_a;
+            sh_o[j1] = y_b;
+        }
+    }
+    sync_cube();
+
+    let v_elem = if tid < dv { sh_o[tid] } else { 0.0f32 };
+    let p_ss = plane_sum(v_elem * v_elem);
+    if lane == 0usize {
+        sh_red[wave] = p_ss;
+    }
+    sync_cube();
+
+    let mut total_ss = 0.0f32;
+    #[unroll]
+    for p in 0..8usize {
+        total_ss += sh_red[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(d_v) + eps);
+
+    let blocks_per_head = dv / 32usize;
+    let active = wave < blocks_per_head;
+    let c_off = wave * 32usize + lane;
+    let val = if active {
+        let zv = z[(z_offset as usize) + v_row + c_off];
+        let sig_z = 1.0f32 / (1.0f32 + f32::exp(-zv));
+        sh_o[c_off] * inv_rms * norm_w[c_off] * sig_z
+    } else {
+        0.0f32
+    };
+    crate::hyperconn::quantize_subblock32_q8_1(
+        val,
+        active,
+        lane,
+        vh * blocks_per_head + wave,
+        0usize,
+        nvh * blocks_per_head,
+        x_q8_qs,
+        x_q8_scales,
+    );
+}
+
 /// Fused DeltaNet Conv1D + SiLU + Q/K/V split + head L2-normalization.
 /// Reads `[0..conv_ch]` from strided `qkv_gate [batch, x_stride]`, applies depthwise causal conv1d
 /// (`hist = d_conv - 1`) with SiLU using and updating `conv_state [hist, conv_ch]`, then normalizes
@@ -1628,6 +1742,69 @@ pub fn gated_delta_rule_step_fused_gates_strided(
     );
 }
 
+/// Fused Wave32 `B=1` Gated DeltaNet step + per-head RMSNorm * sigmoid(z) + `Q8_1` quantization
+/// (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`).
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    norm_w: &GpuBuffer,
+    z: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    z_offset: usize,
+    eps: f32,
+) {
+    assert!(
+        d_k == 128
+            && d_v.is_multiple_of(32)
+            && d_v <= 256
+            && dev.profile.plane_dim == 32
+            && q.len.is_multiple_of(4)
+            && k.len.is_multiple_of(4)
+            && ssm_state.len.is_multiple_of(4),
+        "gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1 requires dk=128, dv%32==0, dv<=256, plane_dim=32, vec4 alignment"
+    );
+    unsafe {
+        gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(n_v_heads as u32, 1, 1),
+            CubeDim::new_1d(256),
+            q.as_vec4_arg(),
+            k.as_vec4_arg(),
+            v.as_arg(),
+            beta_alpha.as_arg(),
+            dt_bias.as_arg(),
+            ssm_a.as_arg(),
+            ssm_state.as_vec4_arg(),
+            norm_w.as_arg(),
+            z.as_arg(),
+            x_q8_qs.as_arg(),
+            x_q8_scales.as_arg(),
+            n_k_heads as u32,
+            n_v_heads as u32,
+            d_v as u32,
+            q_scale,
+            ba_offset as u32,
+            z_offset as u32,
+            eps,
+        );
+    }
+    dev.record_launch();
+}
+
 /// Slot-indexed [`gated_delta_rule_step_fused_gates_strided`] updating one sequence's `ssm_state`.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_step_fused_gates_slot(
@@ -1946,6 +2123,8 @@ fn deltanet_wy_chunk_prep_kernel(
     n_v_heads: u32,
     d_v: u32,
     q_scale: f32,
+    ba_off: u32,
+    ba_str: u32,
     #[comptime] fused_gates: bool,
     #[comptime] write_m_wmma: bool,
 ) {
@@ -1989,9 +2168,10 @@ fn deltanet_wy_chunk_prep_kernel(
         if tid < len {
             let t = t_base + tid;
             if fused_gates {
-                let b_raw = beta_in[t * 2usize * nvh + vh];
+                let row = t * (ba_str as usize) + (ba_off as usize);
+                let b_raw = beta_in[row + vh];
                 sh_beta[tid] = 1.0f32 / (1.0f32 + f32::exp(-b_raw));
-                let a_in = beta_in[t * 2usize * nvh + nvh + vh] + g_or_dt[vh];
+                let a_in = beta_in[row + nvh + vh] + g_or_dt[vh];
                 let sp = f32::max(a_in, 0.0f32) + f32::ln(1.0f32 + f32::exp(-f32::abs(a_in)));
                 sh_gcum[tid] = sp * ssm_a[vh];
             } else {
@@ -2731,6 +2911,8 @@ pub fn gated_delta_rule_prefill_chunked_wy(
             n_v_heads as u32,
             d_v as u32,
             q_scale,
+            0u32,
+            (2 * n_v_heads) as u32,
             false,
             false,
         );
@@ -2781,6 +2963,58 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates(
     d_v: usize,
     q_scale: f32,
 ) {
+    gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
+        dev,
+        q,
+        k,
+        v,
+        beta_alpha,
+        dt_bias,
+        ssm_a,
+        wy_w,
+        wy_u,
+        wy_gcum,
+        wy_m,
+        ssm_state,
+        out,
+        batch,
+        n_k_heads,
+        n_v_heads,
+        d_k,
+        d_v,
+        q_scale,
+        0,
+        2 * n_v_heads,
+    );
+}
+
+/// Strided Chunked WY-Transform (`C = 32`) parallel Gated DeltaNet prefill from interleaved `beta_alpha`.
+/// Uses hardware WMMA (`16x16x16` `f16 -> f32`) when `supports_cmma_f16_f32 && d_v % 32 == 0`,
+/// else falls back to the register-vec4 recurrence kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    wy_w: &GpuBuffer,
+    wy_u: &GpuBuffer,
+    wy_gcum: &GpuBuffer,
+    wy_m: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    ba_stride: usize,
+) {
     assert!(
         d_k == 128
             && d_v.is_multiple_of(8)
@@ -2814,6 +3048,8 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates(
                 n_v_heads as u32,
                 d_v as u32,
                 q_scale,
+                ba_offset as u32,
+                ba_stride as u32,
                 true,
                 true,
             );
@@ -2855,12 +3091,14 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates(
             wy_w.as_arg(),
             wy_u.as_arg(),
             wy_gcum.as_arg(),
-            wy_u.as_arg(),
+            wy_m.as_arg(),
             batch as u32,
             n_k_heads as u32,
             n_v_heads as u32,
             d_v as u32,
             q_scale,
+            ba_offset as u32,
+            ba_stride as u32,
             true,
             false,
         );

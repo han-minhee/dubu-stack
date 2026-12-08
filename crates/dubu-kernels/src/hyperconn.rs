@@ -185,6 +185,272 @@ pub(crate) fn quantize_subblock32_q8_1(
     }
 }
 
+/// Fused Qwen4 PLE key/query RMSNorm + signed-sqrt dot gate * value + conv RMSNorm:
+/// Replaces 3x `grouped_rms_norm_q8_1` + `signed_sqrt_dot_gate` (4 launches -> 1 launch).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn qwen4_ple_gated_norm_conv_in_kernel(
+    ple_k: &[f32],
+    streams: &[f32],
+    ple_v: &[f32],
+    norm_key: &[f32],
+    norm_query: &[f32],
+    norm_conv: &[f32],
+    hc_gate_out: &mut [f32],
+    ple_conv_out: &mut [f32],
+    hc: u32,
+    h: u32,
+    eps: f32,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let h_u = h as usize;
+    let hc_u = hc as usize;
+    let t = row / hc_u;
+    let s = row % hc_u;
+    let row_off = row * h_u;
+    let w_off = s * h_u;
+    let v_base = t * h_u;
+
+    let mut local_k_ss = 0.0f32;
+    let mut local_q_ss = 0.0f32;
+    let mut local_dot_kq = 0.0f32;
+    let use_reg_cache = cube_dim == 256usize && h_u <= 2048usize;
+    let mut cached_v = Array::<f32>::new(8usize);
+
+    if use_reg_cache {
+        #[unroll]
+        for it in 0..8usize {
+            let c = it * 256usize + tid;
+            if c < h_u {
+                let kv = ple_k[row_off + c];
+                let qv = streams[row_off + c];
+                local_k_ss += kv * kv;
+                local_q_ss += qv * qv;
+                local_dot_kq += (kv * norm_key[w_off + c]) * (qv * norm_query[w_off + c]);
+                cached_v[it] = ple_v[v_base + c];
+            } else {
+                cached_v[it] = 0.0f32;
+            }
+        }
+    } else {
+        let mut c = tid;
+        while c < h_u {
+            let kv = ple_k[row_off + c];
+            let qv = streams[row_off + c];
+            local_k_ss += kv * kv;
+            local_q_ss += qv * qv;
+            local_dot_kq += (kv * norm_key[w_off + c]) * (qv * norm_query[w_off + c]);
+            c += cube_dim;
+        }
+    }
+
+    let pk = plane_sum(local_k_ss);
+    let pq = plane_sum(local_q_ss);
+    let pdot = plane_sum(local_dot_kq);
+    let mut sh_k = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_q = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_d = Shared::<[f32]>::new_slice(MAX_PLANES);
+    if UNIT_POS_PLANE == 0u32 {
+        let p = PLANE_POS as usize;
+        sh_k[p] = pk;
+        sh_q[p] = pq;
+        sh_d[p] = pdot;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut tot_k = 0.0f32;
+    let mut tot_q = 0.0f32;
+    let mut tot_d = 0.0f32;
+    for p in 0..n_planes {
+        tot_k += sh_k[p];
+        tot_q += sh_q[p];
+        tot_d += sh_d[p];
+    }
+    let inv_k = 1.0f32 / f32::sqrt(tot_k / f32::cast_from(h) + eps);
+    let inv_q = 1.0f32 / f32::sqrt(tot_q / f32::cast_from(h) + eps);
+    let dot = (tot_d * inv_k * inv_q) / f32::sqrt(f32::cast_from(h));
+    let mag = f32::sqrt(f32::max(f32::abs(dot), 1.0e-6_f32));
+    let signed_mag = select(dot < 0.0f32, -mag, mag);
+    let gate = 1.0f32 / (1.0f32 + f32::exp(-signed_mag));
+
+    let mut local_conv_ss = 0.0f32;
+    if use_reg_cache {
+        #[unroll]
+        for it in 0..8usize {
+            let c = it * 256usize + tid;
+            if c < h_u {
+                let gv = cached_v[it] * gate;
+                hc_gate_out[row_off + c] = gv;
+                local_conv_ss += gv * gv;
+                cached_v[it] = gv;
+            }
+        }
+    } else {
+        let mut c = tid;
+        while c < h_u {
+            let gv = ple_v[v_base + c] * gate;
+            hc_gate_out[row_off + c] = gv;
+            local_conv_ss += gv * gv;
+            c += cube_dim;
+        }
+    }
+
+    let pconv = plane_sum(local_conv_ss);
+    if UNIT_POS_PLANE == 0u32 {
+        sh_k[PLANE_POS as usize] = pconv;
+    }
+    sync_cube();
+
+    let mut tot_conv = 0.0f32;
+    for p in 0..n_planes {
+        tot_conv += sh_k[p];
+    }
+    let inv_conv = 1.0f32 / f32::sqrt(tot_conv / f32::cast_from(h) + eps);
+
+    if use_reg_cache {
+        #[unroll]
+        for it in 0..8usize {
+            let c = it * 256usize + tid;
+            if c < h_u {
+                ple_conv_out[row_off + c] = cached_v[it] * inv_conv * norm_conv[w_off + c];
+            }
+        }
+    } else {
+        let mut c = tid;
+        while c < h_u {
+            ple_conv_out[row_off + c] = hc_gate_out[row_off + c] * inv_conv * norm_conv[w_off + c];
+            c += cube_dim;
+        }
+    }
+}
+
+/// Fused Qwen4 PLE two-buffer residual accumulate + grouped RMSNorm (+ optional Q8_1 quantization):
+/// Replaces `add_inplace(streams, a)` + `add_inplace(streams, b)` + `grouped_rms_norm_q8_1(streams, w)`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn qwen4_hc_add2_and_grouped_rms_norm_kernel(
+    streams: &mut [f32],
+    add_a: &[f32],
+    add_b: &[f32],
+    weight: &[f32],
+    xn_out: &mut [f32],
+    x_q8_qs: &mut [u32],
+    x_q8_scales: &mut [f32],
+    hc: u32,
+    h: u32,
+    eps: f32,
+    #[comptime] write_f32: bool,
+    #[comptime] write_q8_1: bool,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let h_u = h as usize;
+    let hc_u = hc as usize;
+    let s = row % hc_u;
+    let row_off = row * h_u;
+    let w_off = s * h_u;
+
+    let mut local_ss = 0.0f32;
+    let use_reg_cache = cube_dim == 256usize && h_u <= 2048usize;
+    let mut cached = Array::<f32>::new(8usize);
+    if use_reg_cache {
+        #[unroll]
+        for it in 0..8usize {
+            let c = it * 256usize + tid;
+            let v = if c < h_u {
+                let updated = streams[row_off + c] + add_a[row_off + c] + add_b[row_off + c];
+                streams[row_off + c] = updated;
+                local_ss += updated * updated;
+                updated
+            } else {
+                0.0f32
+            };
+            cached[it] = v;
+        }
+    } else {
+        let mut c = tid;
+        while c < h_u {
+            let updated = streams[row_off + c] + add_a[row_off + c] + add_b[row_off + c];
+            streams[row_off + c] = updated;
+            local_ss += updated * updated;
+            c += cube_dim;
+        }
+    }
+
+    let plane_ss = plane_sum(local_ss);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += shared[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(h) + eps);
+
+    if write_f32 && !write_q8_1 {
+        if use_reg_cache {
+            #[unroll]
+            for it in 0..8usize {
+                let c2 = it * 256usize + tid;
+                if c2 < h_u {
+                    xn_out[row_off + c2] = cached[it] * inv_rms * weight[w_off + c2];
+                }
+            }
+        } else {
+            let mut c2 = tid;
+            while c2 < h_u {
+                xn_out[row_off + c2] = streams[row_off + c2] * inv_rms * weight[w_off + c2];
+                c2 += cube_dim;
+            }
+        }
+    }
+
+    if write_q8_1 {
+        let blocks_per_row = h_u / 32usize;
+        let n_iters = blocks_per_row.div_ceil(8usize);
+        let blk_group = tid / 32usize;
+        let blk_lane = tid % 32usize;
+
+        for it in 0..n_iters {
+            let b = it * 8usize + blk_group;
+            let active = b < blocks_per_row;
+            let c_off = b * 32usize + blk_lane;
+            let val = if active {
+                let src_v = if use_reg_cache {
+                    cached[it]
+                } else {
+                    streams[row_off + c_off]
+                };
+                let v = src_v * inv_rms * weight[w_off + c_off];
+                if write_f32 {
+                    xn_out[row_off + c_off] = v;
+                }
+                v
+            } else {
+                0.0f32
+            };
+            quantize_subblock32_q8_1(
+                val,
+                active,
+                blk_lane,
+                b,
+                row,
+                blocks_per_row,
+                x_q8_qs,
+                x_q8_scales,
+            );
+        }
+    }
+}
+
 /// Fused Qwen 4 HC inject + next block's grouped RMSNorm (+ optional Q8_1 quantization):
 /// 1. `streams[t, s, c] += block_out[t, c] * 2.0 * sigmoid(inject_logits[t, s])`
 /// 2. `xn_out[t, s, c] = rms_norm(streams[t, s, :], weight[s, :], eps)`
@@ -1080,6 +1346,97 @@ pub fn grouped_rms_norm_q8_1(
             CubeCount::Static(rows, 1, 1),
             CubeDim::new_1d(cube_dim),
             streams.as_arg(),
+            weight.as_arg(),
+            xn.as_arg(),
+            qs.as_arg(),
+            sc.as_arg(),
+            hc as u32,
+            h as u32,
+            eps,
+            write_f32,
+            write_q8_1,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_ple_gated_norm_conv_in(
+    dev: &UmaDevice,
+    ple_k: &GpuBuffer,
+    streams: &GpuBuffer,
+    ple_v: &GpuBuffer,
+    norm_key: &GpuBuffer,
+    norm_query: &GpuBuffer,
+    norm_conv: &GpuBuffer,
+    hc_gate_out: &GpuBuffer,
+    ple_conv_out: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    h: usize,
+    eps: f32,
+) {
+    let rows = (batch * hc) as u32;
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        qwen4_ple_gated_norm_conv_in_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            ple_k.as_arg(),
+            streams.as_arg(),
+            ple_v.as_arg(),
+            norm_key.as_arg(),
+            norm_query.as_arg(),
+            norm_conv.as_arg(),
+            hc_gate_out.as_arg(),
+            ple_conv_out.as_arg(),
+            hc as u32,
+            h as u32,
+            eps,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_hc_add2_and_grouped_rms_norm_q8_1(
+    dev: &UmaDevice,
+    streams: &GpuBuffer,
+    add_a: &GpuBuffer,
+    add_b: &GpuBuffer,
+    weight: &GpuBuffer,
+    xn_out: Option<&GpuBuffer>,
+    x_q8_qs: Option<&GpuBuffer>,
+    x_q8_scales: Option<&GpuBuffer>,
+    batch: usize,
+    hc: usize,
+    h: usize,
+    eps: f32,
+) {
+    let rows = (batch * hc) as u32;
+    let write_f32 = xn_out.is_some();
+    let write_q8_1 = x_q8_qs.is_some() && x_q8_scales.is_some();
+    let xn = xn_out.unwrap_or(streams);
+    let qs = x_q8_qs.unwrap_or(streams);
+    let sc = x_q8_scales.unwrap_or(streams);
+    let cube_dim = if write_q8_1 {
+        assert!(
+            h.is_multiple_of(32),
+            "qwen4_hc_add2_and_grouped_rms_norm_q8_1 requires h % 32 == 0"
+        );
+        256
+    } else {
+        dev.cube_dim_1d(256)
+    };
+    unsafe {
+        qwen4_hc_add2_and_grouped_rms_norm_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            streams.as_arg(),
+            add_a.as_arg(),
+            add_b.as_arg(),
             weight.as_arg(),
             xn.as_arg(),
             qs.as_arg(),

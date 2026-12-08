@@ -88,6 +88,7 @@ async fn run_text_generation(
 #[derive(Debug, Clone, Default)]
 pub struct ServerDefaults {
     pub speculative_ngram: bool,
+    pub speculative_mtp: bool,
     pub speculative_self_draft: bool,
     pub speculative_draft_k: usize,
 }
@@ -839,6 +840,7 @@ async fn chat_completions(
         top_p: req.top_p.unwrap_or(0.95),
         seed: req.seed.unwrap_or(42),
         speculative_ngram: state.defaults.speculative_ngram,
+        speculative_mtp: state.defaults.speculative_mtp,
         speculative_self_draft: state.defaults.speculative_self_draft,
         speculative_draft_k: state.defaults.speculative_draft_k,
         lora_adapter,
@@ -1104,6 +1106,7 @@ async fn openai_completions(
         temperature: req.temperature.unwrap_or(0.0),
         seed: req.seed.unwrap_or(42),
         speculative_ngram: state.defaults.speculative_ngram,
+        speculative_mtp: state.defaults.speculative_mtp,
         speculative_self_draft: state.defaults.speculative_self_draft,
         speculative_draft_k: state.defaults.speculative_draft_k,
         lora_adapter,
@@ -1174,6 +1177,7 @@ async fn llama_completion(
         temperature: req.temperature.unwrap_or(0.0),
         seed: req.seed.unwrap_or(42),
         speculative_ngram: state.defaults.speculative_ngram,
+        speculative_mtp: state.defaults.speculative_mtp,
         speculative_self_draft: state.defaults.speculative_self_draft,
         speculative_draft_k: state.defaults.speculative_draft_k,
         lora_adapter,

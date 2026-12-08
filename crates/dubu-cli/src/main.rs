@@ -190,6 +190,8 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         speculative_ngram: bool,
         #[arg(long, default_value_t = false)]
+        speculative_mtp: bool,
+        #[arg(long, default_value_t = false)]
         speculative_self_draft: bool,
         #[arg(long, default_value_t = 0)]
         speculative_k: usize,
@@ -234,6 +236,8 @@ enum Commands {
         lazy: bool,
         #[arg(long, default_value_t = false)]
         speculative_ngram: bool,
+        #[arg(long, default_value_t = false)]
+        speculative_mtp: bool,
         #[arg(long, default_value_t = false)]
         speculative_self_draft: bool,
         #[arg(long, default_value_t = 0)]
@@ -436,6 +440,7 @@ async fn async_main() -> Result<()> {
             prompt_len,
             gen_len,
             speculative_ngram,
+            speculative_mtp,
             speculative_self_draft,
             speculative_k,
             dist,
@@ -455,6 +460,7 @@ async fn async_main() -> Result<()> {
             prompt_len,
             gen_len,
             speculative_ngram,
+            speculative_mtp,
             speculative_self_draft,
             speculative_k,
             dist.to_config()?,
@@ -473,6 +479,7 @@ async fn async_main() -> Result<()> {
             no_repack,
             lazy,
             speculative_ngram,
+            speculative_mtp,
             speculative_self_draft,
             speculative_k,
             dist,
@@ -481,6 +488,7 @@ async fn async_main() -> Result<()> {
         } => {
             let server_defaults = ServerDefaults {
                 speculative_ngram,
+                speculative_mtp,
                 speculative_self_draft,
                 speculative_draft_k: speculative_k,
             };
@@ -895,6 +903,7 @@ fn cmd_bench(
     prompt_len: Option<usize>,
     gen_len: Option<usize>,
     speculative_ngram: bool,
+    speculative_mtp: bool,
     speculative_self_draft: bool,
     speculative_k: usize,
     dist_cfg: DistConfig,
@@ -986,6 +995,7 @@ fn cmd_bench(
                 temperature: 0.0,
                 stop_tokens: vec![],
                 speculative_ngram,
+                speculative_mtp,
                 speculative_self_draft,
                 speculative_draft_k: speculative_k,
                 ..GenerateParams::default()

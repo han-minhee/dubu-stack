@@ -5377,6 +5377,106 @@ pub fn gemv_q8_0_q8_1_b1_with_rpp(
     dev.record_launch();
 }
 
+/// Fused `B=1` `hc_down_inject` (`[hc_lr + hc, cols]`) `Q8_0 x Q8_1` GEMV + `SiLU(x/hc)` + `Q8_1` quantize.
+/// Blocks `0..hc_lr/32` compute 32 rows of `hc_lo`, apply `silu(v / hc)`, and quantize to `Q8_1`.
+/// Block `hc_lr/32` computes the remaining `hc` inject logit rows scaled by `1 / hc`.
+/// Grid: `(hc_lr / 32 + 1, 1, 1)`, `CubeDim: 256`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_q8_0_q8_1_hc_down_inject_q8_1_b1_kernel(
+    w_qs: &[Vector<u32, Const<4>>],
+    w_scales: &[f16],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    lo_out: &mut [f32],
+    inj_out: &mut [f32],
+    lo_q8_qs: &mut [u32],
+    lo_q8_scales: &mut [f32],
+    hc_lr: u32,
+    inj_dim: u32,
+    hc: u32,
+    cols: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+    #[comptime] write_f32: bool,
+    #[comptime] write_q8_1: bool,
+) {
+    let blk = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let lr = hc_lr as usize;
+    let inj = inj_dim as usize;
+    let inv_hc = 1.0f32 / f32::cast_from(hc);
+    let blocks_per_row = (cols as usize) / 32usize;
+    let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
+    let total_rows = lr + inj;
+    let is_inj_blk = blk * 32usize >= lr;
+
+    let sub_id = tid / 16usize;
+    let b_lane = tid % 16usize;
+    let mut sh_cur = Shared::<[f32]>::new_slice(32usize);
+
+    for pass in 0..2usize {
+        let c = pass * 16usize + sub_id;
+        let row = blk * 32usize + c;
+        if row < total_rows {
+            let row_base = row * vec4s_stride;
+            let sc_base = row * spr_f16;
+            let mut sum_g = 0.0f32;
+            let mut b_blk = b_lane;
+            while b_blk < blocks_per_row {
+                let qb = b_blk * 2usize;
+                let p = row_base + qb;
+                let q_lo = w_qs[p];
+                let q_hi = w_qs[p + 1usize];
+                let d_w = f32::cast_from(w_scales[sc_base + b_blk]);
+                let xq_lo = x_qs[qb];
+                let xq_hi = x_qs[qb + 1usize];
+                let xd = x_scales[b_blk];
+                let dot =
+                    q8_0_q8_1_vec4_dot_acc(q_hi, xq_hi, q8_0_q8_1_vec4_dot_acc(q_lo, xq_lo, 0i32));
+                sum_g = fma(d_w * xd, f32::cast_from(dot), sum_g);
+                b_blk += 16usize;
+            }
+            sum_g += plane_shuffle_xor(sum_g, 8u32);
+            sum_g += plane_shuffle_xor(sum_g, 4u32);
+            sum_g += plane_shuffle_xor(sum_g, 2u32);
+            sum_g += plane_shuffle_xor(sum_g, 1u32);
+            if b_lane == 0usize {
+                let v = sum_g * inv_hc;
+                if is_inj_blk {
+                    inj_out[row - lr] = v;
+                } else {
+                    sh_cur[c] = v / (1.0f32 + f32::exp(-v));
+                }
+            }
+        }
+    }
+    sync_cube();
+
+    if !is_inj_blk && PLANE_POS == 0u32 {
+        let lane = UNIT_POS_PLANE as usize;
+        let active = lane < 32usize;
+        let idx = select(active, lane, 0usize);
+        let val = select(active, sh_cur[idx], 0.0f32);
+        if write_f32 && active {
+            lo_out[blk * 32usize + idx] = val;
+        }
+        if write_q8_1 {
+            crate::hyperconn::quantize_subblock32_q8_1(
+                val,
+                active,
+                lane,
+                blk,
+                0usize,
+                lr / 32usize,
+                lo_q8_qs,
+                lo_q8_scales,
+            );
+        }
+    }
+}
+
 /// Host wrapper for fused `B=1` `hc_up` + sigmoid collapse + optional `Q8_1` quantization.
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
@@ -5448,6 +5548,69 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
             q8_sc.as_arg(),
             hc as u32,
             h as u32,
+            cols as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+            write_f32,
+            write_q8_1,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Fused `B=1` `hc_down_inject` (`[hc_lr + hc, cols]`) `Q8_0 x Q8_1` GEMV + `SiLU(x/hc)` + `Q8_1` quantize.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_0_q8_1_hc_down_inject_q8_1_b1(
+    dev: &UmaDevice,
+    w_qs: &GpuBuffer,
+    w_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    lo_out: Option<&GpuBuffer>,
+    inj_out: &GpuBuffer,
+    lo_q8_qs: Option<&GpuBuffer>,
+    lo_q8_scales: Option<&GpuBuffer>,
+    hc_lr: usize,
+    inj_dim: usize,
+    hc: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    assert!(
+        hc_lr.is_multiple_of(32)
+            && inj_dim <= 32
+            && cols.is_multiple_of(32)
+            && dev.profile.plane_dim >= 32,
+        "gemv_q8_0_q8_1_hc_down_inject_q8_1_b1 requires hc_lr%32==0, inj_dim<=32, cols%32==0, plane_dim>=32"
+    );
+    let write_f32 = lo_out.is_some();
+    let write_q8_1 = lo_q8_qs.is_some() && lo_q8_scales.is_some();
+    assert!(
+        write_f32 || write_q8_1,
+        "gemv_q8_0_q8_1_hc_down_inject_q8_1_b1 needs at least one lo output"
+    );
+    let lo_f32 = lo_out.unwrap_or(inj_out);
+    let q8_qs = lo_q8_qs.unwrap_or(x_qs);
+    let q8_sc = lo_q8_scales.unwrap_or(x_scales);
+    let blocks_lr = hc_lr / 32;
+    let grid_x = (blocks_lr + usize::from(inj_dim > 0)) as u32;
+    unsafe {
+        gemv_q8_0_q8_1_hc_down_inject_q8_1_b1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(grid_x, 1, 1),
+            CubeDim::new_1d(256),
+            w_qs.as_vec4_arg(),
+            w_scales.as_f16_arg(),
+            x_qs.as_vec4_arg(),
+            x_scales.as_arg(),
+            lo_f32.as_arg(),
+            inj_out.as_arg(),
+            q8_qs.as_arg(),
+            q8_sc.as_arg(),
+            hc_lr as u32,
+            inj_dim as u32,
+            hc as u32,
             cols as u32,
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,

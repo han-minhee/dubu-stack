@@ -1890,6 +1890,20 @@ impl TransformerModel {
         start_pos: usize,
         scratch: &mut ExecutionScratch,
     ) -> Result<Vec<u32>> {
+        self.forward_verify_last_k_with_ckpts(tokens, kv, seq, start_pos, scratch, None)
+    }
+
+    /// Speculative verification forward pass with optional per-step GPU D2D recurrent state
+    /// checkpoints (`verify_ckpts[0..draft_len]`) so partial rejections roll back without re-prefill.
+    pub fn forward_verify_last_k_with_ckpts(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+        verify_ckpts: Option<&mut [dubu_kv::RecurrentStateSnapshot]>,
+    ) -> Result<Vec<u32>> {
         let k = tokens.len();
         if !(1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&k) {
             return Err(crate::config::ModelError::Unsupported(format!(
@@ -1903,18 +1917,21 @@ impl TransformerModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
-            ModelWeightsVariant::Qwen4(w) => crate::arch::qwen4::gpu_forward_qwen4_verify_last_k(
-                &self.dev,
-                &self.config,
-                w,
-                &self.weights.token_embd,
-                lm_head,
-                tokens,
-                kv,
-                seq,
-                start_pos,
-                scratch,
-            ),
+            ModelWeightsVariant::Qwen4(w) => {
+                crate::arch::qwen4::gpu_forward_qwen4_verify_last_k_with_ckpts(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    verify_ckpts,
+                )
+            }
             ModelWeightsVariant::Gemma4(w) => {
                 crate::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch_dist(
                     &self.dev,
