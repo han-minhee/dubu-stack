@@ -10,8 +10,8 @@ use dubu_gguf::GgufFile;
 use dubu_kernels::UmaDevice;
 use dubu_kv::{KvDType, KvOffloadStats, PagedKvCache, RecurrentStateSnapshot};
 use dubu_models::{
-    ExecutionScratch, Gemma4DecodeProfile, LayerSpec, LoadOptions, MAX_SPEC_VERIFY_K,
-    MiniMaxM3DecodeProfile, ModelArch, Qwen4DecodeProfile, ScopedForwardOptions,
+    ExecutionScratch, Gemma4DecodeProfile, Hy4FlashDecodeProfile, LayerSpec, LoadOptions,
+    MAX_SPEC_VERIFY_K, MiniMaxM3DecodeProfile, ModelArch, Qwen4DecodeProfile, ScopedForwardOptions,
     ScopedForwardOutput, ScopedForwardProfile, TransformerModel,
 };
 pub use dubu_models::{
@@ -690,6 +690,15 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    ModelArch::Hy4Flash => {
+                        let _ = self.model.profile_hy4_flash_decode(
+                            token,
+                            &mut kv,
+                            &mut seq,
+                            start_pos,
+                            &mut scratch,
+                        )?;
+                    }
                     _ => {
                         let _ = self.model.profile_gemma4_decode(
                             token,
@@ -713,6 +722,15 @@ impl Engine {
                     }
                     ModelArch::Qwen4 => {
                         let _ = self.model.profile_qwen4_batch(
+                            &tokens,
+                            &mut kv,
+                            &mut seq,
+                            start_pos,
+                            &mut scratch,
+                        )?;
+                    }
+                    ModelArch::Hy4Flash => {
+                        let _ = self.model.profile_hy4_flash_batch(
                             &tokens,
                             &mut kv,
                             &mut seq,
@@ -2020,6 +2038,64 @@ impl Engine {
         let prof =
             self.model
                 .profile_minimax_m3_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
+        kv.free_sequence(&mut seq);
+        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
+        Ok(prof)
+    }
+
+    pub fn profile_hy4_flash_decode(&self) -> Result<Option<Hy4FlashDecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seq = kv.new_sequence(&self.dev);
+        self.broadcast_cmd(&WorkerCommand::Forward {
+            tokens: vec![1u32],
+            start_pos: 0,
+            need_logits: false,
+            need_argmax: false,
+        })?;
+        self.model
+            .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+        self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+            token: 2u32,
+            start_pos: 1,
+        })?;
+        let prof = self
+            .model
+            .profile_hy4_flash_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?;
+        kv.free_sequence(&mut seq);
+        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
+        Ok(prof)
+    }
+
+    pub fn profile_hy4_flash_prefill(
+        &self,
+        n_tokens: usize,
+    ) -> Result<Option<Hy4FlashDecodeProfile>> {
+        let mut kv = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = n_tokens.max(1).min(scratch.max_batch);
+        let mut seq = kv.new_sequence(&self.dev);
+        let vocab = self.tokenizer.vocab_size().max(1);
+        let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+        self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+            tokens: tokens.clone(),
+            start_pos: 0,
+        })?;
+        let prof =
+            self.model
+                .profile_hy4_flash_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
         kv.free_sequence(&mut seq);
         self.broadcast_cmd(&WorkerCommand::ResetKv)?;
         Ok(prof)

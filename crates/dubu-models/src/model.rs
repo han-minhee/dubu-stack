@@ -2714,6 +2714,54 @@ impl TransformerModel {
         self.profile_minimax_m3_batch(&[token], kv, seq, start_pos, scratch)
     }
 
+    /// Synchronized per-operator GPU batch profile for HY4-Flash (`hy_v4_flash`).
+    pub fn profile_hy4_flash_batch(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::arch::hy4_flash::Hy4FlashDecodeProfile>> {
+        let ModelWeightsVariant::Hy4Flash(w) = &self.weights.variant else {
+            return Ok(None);
+        };
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let mut prof = crate::arch::hy4_flash::Hy4FlashDecodeProfile::default();
+        crate::arch::hy4_flash::gpu_forward_hy4_flash_into_scratch_with_prof(
+            &self.dev,
+            &self.config,
+            w,
+            &self.weights.token_embd,
+            &self.weights.output_norm,
+            lm_head,
+            tokens,
+            kv,
+            seq,
+            start_pos,
+            scratch,
+            Some(&mut prof),
+            self.dist.as_ref(),
+        )?;
+        Ok(Some(prof))
+    }
+
+    /// Synchronized per-operator decode profile for HY4-Flash (`hy_v4_flash`).
+    pub fn profile_hy4_flash_decode(
+        &self,
+        token: u32,
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<Option<crate::arch::hy4_flash::Hy4FlashDecodeProfile>> {
+        self.profile_hy4_flash_batch(&[token], kv, seq, start_pos, scratch)
+    }
+
     /// Compute L2-normalized mean-pooled embedding for `/v1/embeddings`.
     pub fn forward_embeddings(
         &self,

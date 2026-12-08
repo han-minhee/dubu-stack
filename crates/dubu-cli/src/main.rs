@@ -1203,6 +1203,95 @@ fn cmd_bench(
                 if is_amd_uma && let Some(p) = engine.profile_qwen4_prefill(512)? {
                     print_q4_profile("Synced Prefill Operator Profile (512 tok)", p);
                 }
+            } else if engine.model.config.arch == dubu_models::ModelArch::Hy4Flash {
+                let print_hy4_profile = |title: &str, p: dubu_models::Hy4FlashDecodeProfile| {
+                    println!("\n--- {title} ---");
+                    let t = p.total_ms.max(1e-6);
+                    println!(
+                        "  Engram           : {:7.2} ms ({:5.1}%)",
+                        p.engram_ms,
+                        100.0 * p.engram_ms / t
+                    );
+                    println!(
+                        "  HC mix/pre/post  : {:7.2} ms ({:5.1}%)",
+                        p.hc_ms,
+                        100.0 * p.hc_ms / t
+                    );
+                    println!(
+                        "  MLA Q/KV proj    : {:7.2} ms ({:5.1}%)",
+                        p.mla_proj_ms,
+                        100.0 * p.mla_proj_ms / t
+                    );
+                    println!(
+                        "  RoPE + KV write  : {:7.2} ms ({:5.1}%)",
+                        p.rope_kv_ms,
+                        100.0 * p.rope_kv_ms / t
+                    );
+                    println!(
+                        "  Indexer (kpool)  : {:7.2} ms ({:5.1}%)",
+                        p.indexer_ms,
+                        100.0 * p.indexer_ms / t
+                    );
+                    println!(
+                        "  FlashMLA attn    : {:7.2} ms ({:5.1}%)",
+                        p.attn_ms,
+                        100.0 * p.attn_ms / t
+                    );
+                    println!(
+                        "  MLA O/gate/V_b   : {:7.2} ms ({:5.1}%)",
+                        p.attn_out_ms,
+                        100.0 * p.attn_out_ms / t
+                    );
+                    println!(
+                        "  MoE router       : {:7.2} ms ({:5.1}%)",
+                        p.moe_router_ms,
+                        100.0 * p.moe_router_ms / t
+                    );
+                    println!(
+                        "  MoE latent proj  : {:7.2} ms ({:5.1}%)",
+                        p.moe_latent_ms,
+                        100.0 * p.moe_latent_ms / t
+                    );
+                    println!(
+                        "  MoE experts      : {:7.2} ms ({:5.1}%)",
+                        p.moe_experts_ms,
+                        100.0 * p.moe_experts_ms / t
+                    );
+                    println!(
+                        "  MoE shared       : {:7.2} ms ({:5.1}%)",
+                        p.moe_shared_ms,
+                        100.0 * p.moe_shared_ms / t
+                    );
+                    println!(
+                        "  FFN dense+shared : {:7.2} ms ({:5.1}%)",
+                        p.ffn_ms,
+                        100.0 * p.ffn_ms / t
+                    );
+                    println!(
+                        "  TP AllReduce     : {:7.2} ms ({:5.1}%)",
+                        p.comm_ms,
+                        100.0 * p.comm_ms / t
+                    );
+                    println!(
+                        "  LM head [V={}] : {:7.2} ms ({:5.1}%)",
+                        engine.model.config.vocab_size,
+                        p.lm_head_ms,
+                        100.0 * p.lm_head_ms / t
+                    );
+                    println!(
+                        "  Synced total     : {:7.2} ms ({} kernel launches)",
+                        p.total_ms, p.launches
+                    );
+                };
+                if let Some(p) = engine.profile_hy4_flash_decode()? {
+                    print_hy4_profile("Synced Decode Operator Profile (1 tok)", p);
+                }
+                if let Some(p) = engine.profile_hy4_flash_prefill(64)? {
+                    print_hy4_profile("Synced Prefill Operator Profile (64 tok)", p);
+                }
+                if is_amd_uma && let Some(p) = engine.profile_hy4_flash_prefill(512)? {
+                    print_hy4_profile("Synced Prefill Operator Profile (512 tok)", p);
+                }
             } else {
                 let print_profile = |title: &str, p: dubu_models::Gemma4DecodeProfile| {
                     println!("\n--- {title} ---");
