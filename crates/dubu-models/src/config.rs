@@ -1127,6 +1127,7 @@ impl ModelConfig {
                     } else {
                         g4.n_kv_heads_global
                     };
+                    let n_kv = if tp_ws > 1 { n_kv / tp_ws } else { n_kv };
                     let hd = if is_swa {
                         g4.head_dim_swa
                     } else {

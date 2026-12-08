@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use dubu_dist::CommBackend;
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
     GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, uma_quant_kernels,
@@ -13,11 +14,12 @@ use crate::arch::{
     load_opt_vec, load_vec, mul_broadcast_row,
 };
 use crate::config::{ModelConfig, ModelError, Result};
+use crate::dist::DistContext;
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
 use crate::weights::{
-    LoadOptions, PreparedTensor, matrix_q8_0_repack_byte_sizes, prepare_matrix_into,
-    prepare_qkv_or_merge_into, qkv_q8_0_repack_byte_sizes, read_f32_vector, upload_matrix,
+    LoadOptions, PreparedTensor, matrix_q8_0_repack_byte_sizes_tp, prepare_matrix_tp_into,
+    prepare_qkv_or_merge_tp_into, qkv_q8_0_repack_byte_sizes_tp, read_f32_vector, upload_matrix,
 };
 
 fn load_vec_any(
@@ -180,7 +182,26 @@ pub fn load_gemma4_weights(
     opts: &LoadOptions,
     bytes: &mut u64,
 ) -> Result<Gemma4Weights> {
+    load_gemma4_weights_dist(dev, gguf, cfg, opts, None, bytes)
+}
+
+pub fn load_gemma4_weights_dist(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    opts: &LoadOptions,
+    dist: Option<&DistContext>,
+    bytes: &mut u64,
+) -> Result<Gemma4Weights> {
     let g4 = &cfg.frontier.gemma4;
+    let (tp_rank, tp_ws) = dist
+        .filter(|d| d.is_tp())
+        .map_or((0, 1), |d| (d.rank(), d.world_size()));
+    if tp_ws > 1 && g4.ple_dim > 0 {
+        return Err(ModelError::Unsupported(
+            "TP Gemma4 does not yet support PLE layers".into(),
+        ));
+    }
     let swa_start_shared = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
     let rope_freqs = load_opt_vec(dev, gguf, "rope_freqs.weight", bytes)?;
     let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_opts(
@@ -270,44 +291,58 @@ pub fn load_gemma4_weights(
                             let q_name = format!("blk.{layer}.attn_q.weight");
                             let k_name = format!("blk.{layer}.attn_k.weight");
                             let v_name = format!("blk.{layer}.attn_v.weight");
-                            prepare_qkv_or_merge_into(
+                            prepare_qkv_or_merge_tp_into(
                                 gguf,
                                 &q_name,
                                 has_kv_write.then_some(k_name.as_str()),
                                 has_kv_write.then_some(v_name.as_str()),
+                                tp_rank,
+                                tp_ws,
                                 opts,
                                 qs_buf,
                                 sc_buf,
                             )
                             .map(|qkv| PreparedGemma4Item::Qkv { layer, qkv })
                         }
-                        Gemma4TensorJob::Wo { layer } => prepare_matrix_into(
+                        Gemma4TensorJob::Wo { layer } => prepare_matrix_tp_into(
                             gguf,
                             &format!("blk.{layer}.attn_output.weight"),
+                            tp_rank,
+                            tp_ws,
+                            true,
                             opts.repack_soa,
                             qs_buf,
                             sc_buf,
                         )
                         .map(|tensor| PreparedGemma4Item::Wo { layer, tensor }),
-                        Gemma4TensorJob::FfnGate { layer } => prepare_matrix_into(
+                        Gemma4TensorJob::FfnGate { layer } => prepare_matrix_tp_into(
                             gguf,
                             &format!("blk.{layer}.ffn_gate.weight"),
+                            tp_rank,
+                            tp_ws,
+                            false,
                             opts.repack_soa,
                             qs_buf,
                             sc_buf,
                         )
                         .map(|tensor| PreparedGemma4Item::FfnGate { layer, tensor }),
-                        Gemma4TensorJob::FfnUp { layer } => prepare_matrix_into(
+                        Gemma4TensorJob::FfnUp { layer } => prepare_matrix_tp_into(
                             gguf,
                             &format!("blk.{layer}.ffn_up.weight"),
+                            tp_rank,
+                            tp_ws,
+                            false,
                             opts.repack_soa,
                             qs_buf,
                             sc_buf,
                         )
                         .map(|tensor| PreparedGemma4Item::FfnUp { layer, tensor }),
-                        Gemma4TensorJob::FfnDown { layer } => prepare_matrix_into(
+                        Gemma4TensorJob::FfnDown { layer } => prepare_matrix_tp_into(
                             gguf,
                             &format!("blk.{layer}.ffn_down.weight"),
+                            tp_rank,
+                            tp_ws,
+                            true,
                             opts.repack_soa,
                             qs_buf,
                             sc_buf,
@@ -332,27 +367,39 @@ pub fn load_gemma4_weights(
                         let q_name = format!("blk.{layer}.attn_q.weight");
                         let k_name = format!("blk.{layer}.attn_k.weight");
                         let v_name = format!("blk.{layer}.attn_v.weight");
-                        qkv_q8_0_repack_byte_sizes(
+                        qkv_q8_0_repack_byte_sizes_tp(
                             gguf,
                             &q_name,
                             has_kv_write.then_some(k_name.as_str()),
                             has_kv_write.then_some(v_name.as_str()),
+                            tp_ws,
                             opts.repack_soa,
                         )
                     }
-                    Gemma4TensorJob::Wo { layer } => matrix_q8_0_repack_byte_sizes(
+                    Gemma4TensorJob::Wo { layer } => matrix_q8_0_repack_byte_sizes_tp(
                         gguf,
                         &format!("blk.{layer}.attn_output.weight"),
+                        tp_ws,
+                        true,
                     ),
-                    Gemma4TensorJob::FfnGate { layer } => {
-                        matrix_q8_0_repack_byte_sizes(gguf, &format!("blk.{layer}.ffn_gate.weight"))
-                    }
-                    Gemma4TensorJob::FfnUp { layer } => {
-                        matrix_q8_0_repack_byte_sizes(gguf, &format!("blk.{layer}.ffn_up.weight"))
-                    }
-                    Gemma4TensorJob::FfnDown { layer } => {
-                        matrix_q8_0_repack_byte_sizes(gguf, &format!("blk.{layer}.ffn_down.weight"))
-                    }
+                    Gemma4TensorJob::FfnGate { layer } => matrix_q8_0_repack_byte_sizes_tp(
+                        gguf,
+                        &format!("blk.{layer}.ffn_gate.weight"),
+                        tp_ws,
+                        false,
+                    ),
+                    Gemma4TensorJob::FfnUp { layer } => matrix_q8_0_repack_byte_sizes_tp(
+                        gguf,
+                        &format!("blk.{layer}.ffn_up.weight"),
+                        tp_ws,
+                        false,
+                    ),
+                    Gemma4TensorJob::FfnDown { layer } => matrix_q8_0_repack_byte_sizes_tp(
+                        gguf,
+                        &format!("blk.{layer}.ffn_down.weight"),
+                        tp_ws,
+                        true,
+                    ),
                 };
                 // Allocate per-tensor repack buffers on the main thread so glibc places them in
                 // main_arena (brk) and reuses resident pages across tensors instead of mmap/munmap.
@@ -391,7 +438,7 @@ pub fn load_gemma4_weights(
                     g4.n_kv_heads_swa
                 } else {
                     g4.n_kv_heads_global
-                };
+                } / tp_ws;
                 let head_dim = if is_swa {
                     g4.head_dim_swa
                 } else {
@@ -460,6 +507,11 @@ pub fn load_gemma4_weights(
                     && gguf
                         .tensors
                         .contains_key(&format!("blk.{l}.ffn_gate_inp.weight"));
+                if is_moe && tp_ws > 1 {
+                    return Err(ModelError::Unsupported(
+                        "TP Gemma4 MoE is not supported yet".into(),
+                    ));
+                }
 
                 let ffn_dense_mlp = if dense_mlp {
                     let pg = match recv_next()? {
@@ -780,6 +832,46 @@ fn use_fused_geglu_q8_1() -> bool {
     })
 }
 
+fn tp_all_reduce_gpu_x_inplace(
+    dev: &UmaDevice,
+    comm: &dyn CommBackend,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if comm.world_size() == 2 && matches!(comm.wire_dtype(), dubu_dist::WireDType::Bf16) {
+        scratch.ensure_mm_comm_buf(dev, len);
+        uma_quant_kernels::pack_f32_to_bf16_u32(dev, &scratch.x, &scratch.mm_comm_bf16_tx, len);
+        let n_bytes = len * 2;
+        let tx_bytes = dev.read_bytes(&scratch.mm_comm_bf16_tx)?;
+        let mut peer_gpu_opt: Option<GpuBuffer> = None;
+        match comm.exchange_peer_bytes_in_place_recv(&tx_bytes[..n_bytes], &mut |rmr| {
+            peer_gpu_opt = Some(dev.create_u32_from_bytes(rmr));
+        }) {
+            Ok(()) => {
+                if let Some(peer_gpu) = peer_gpu_opt {
+                    uma_quant_kernels::add_f32_with_bf16_u32(
+                        dev, &scratch.x, &peer_gpu, &scratch.x, len,
+                    );
+                }
+                return Ok(());
+            }
+            Err(dubu_dist::DistError::Unsupported(_)) => {}
+            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
+        }
+    }
+    let vals = dev.read_f32(&scratch.x)?;
+    scratch.mm_comm_host.clear();
+    scratch.mm_comm_host.extend_from_slice(&vals[..len]);
+    comm.all_reduce_sum_f32(&mut scratch.mm_comm_host)
+        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+    let reduced = dev.create_f32(&scratch.mm_comm_host[..len]);
+    copy_slice(dev, &reduced, &scratch.x, 0, 0, len);
+    Ok(())
+}
+
 /// Per-step batched multi-slot KV metadata (`B <= MAX_SPEC_VERIFY_K`).
 pub struct BatchedDecodeInfo<'a> {
     pub block_tables: &'a GpuBuffer,
@@ -802,6 +894,37 @@ pub fn gpu_forward_gemma4_into_scratch(
     start_pos: usize,
     scratch: &mut ExecutionScratch,
 ) -> Result<()> {
+    gpu_forward_gemma4_into_scratch_dist(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_into_scratch_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+) -> Result<()> {
     gpu_forward_gemma4_core(
         dev,
         cfg,
@@ -817,6 +940,7 @@ pub fn gpu_forward_gemma4_into_scratch(
         1,
         None,
         None,
+        dist,
     )
 }
 
@@ -835,6 +959,39 @@ pub fn gpu_forward_gemma4_verify_last_k_into_scratch(
     scratch: &mut ExecutionScratch,
     verify_k: usize,
 ) -> Result<()> {
+    gpu_forward_gemma4_verify_last_k_into_scratch_dist(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        verify_k,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_verify_last_k_into_scratch_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    verify_k: usize,
+    dist: Option<&DistContext>,
+) -> Result<()> {
     gpu_forward_gemma4_core(
         dev,
         cfg,
@@ -850,6 +1007,7 @@ pub fn gpu_forward_gemma4_verify_last_k_into_scratch(
         verify_k,
         None,
         None,
+        dist,
     )
 }
 
@@ -889,6 +1047,7 @@ pub fn gpu_forward_gemma4_verify_last_k(
         k,
         None,
         None,
+        None,
     )?;
     let logits_buf = if k == 1 {
         &scratch.logits
@@ -908,10 +1067,9 @@ pub fn gpu_forward_gemma4_verify_last_k(
     Ok(ids[..k].to_vec())
 }
 
-/// Batched multi-slot Gemma 4 decode step (`1..=MAX_SPEC_VERIFY_K` independent sequences),
-/// advancing each sequence by 1 token and returning greedy argmax next-token IDs.
+/// Batched multi-slot Gemma 4 decode logits step (`1..=MAX_SPEC_VERIFY_K` independent sequences).
 #[allow(clippy::too_many_arguments)]
-pub fn gpu_forward_gemma4_decode_batch(
+pub fn gpu_forward_gemma4_decode_batch_logits(
     dev: &UmaDevice,
     cfg: &ModelConfig,
     weights: &Gemma4Weights,
@@ -922,7 +1080,8 @@ pub fn gpu_forward_gemma4_decode_batch(
     kv: &mut PagedKvCache,
     seqs: &mut [&mut SequenceKv],
     scratch: &mut ExecutionScratch,
-) -> Result<Vec<u32>> {
+    dist: Option<&DistContext>,
+) -> Result<()> {
     let batch = tokens.len();
     if batch != seqs.len() || !(1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&batch) {
         return Err(ModelError::Unsupported(format!(
@@ -975,11 +1134,44 @@ pub fn gpu_forward_gemma4_decode_batch(
         batch,
         None,
         Some(&info),
+        dist,
     )?;
     for (b, s) in seqs.iter_mut().enumerate() {
         s.seq_len += 1;
         s.token_history.push(tokens[b]);
     }
+    Ok(())
+}
+
+/// Batched multi-slot Gemma 4 decode step (`1..=MAX_SPEC_VERIFY_K` independent sequences),
+/// advancing each sequence by 1 token and returning greedy argmax next-token IDs.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_decode_batch(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seqs: &mut [&mut SequenceKv],
+    scratch: &mut ExecutionScratch,
+) -> Result<Vec<u32>> {
+    gpu_forward_gemma4_decode_batch_logits(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seqs,
+        scratch,
+        None,
+    )?;
+    let batch = tokens.len();
     let logits_buf = if batch == 1 {
         &scratch.logits
     } else {
@@ -1013,6 +1205,39 @@ pub fn gpu_forward_gemma4_scoped(
     scratch: &mut ExecutionScratch,
     scoped: &mut ScopedRunControl<'_>,
 ) -> Result<()> {
+    gpu_forward_gemma4_scoped_dist(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        scoped,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_gemma4_scoped_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    scoped: &mut ScopedRunControl<'_>,
+    dist: Option<&DistContext>,
+) -> Result<()> {
     gpu_forward_gemma4_core(
         dev,
         cfg,
@@ -1028,6 +1253,7 @@ pub fn gpu_forward_gemma4_scoped(
         1,
         Some(scoped),
         None,
+        dist,
     )
 }
 
@@ -1047,7 +1273,13 @@ fn gpu_forward_gemma4_core(
     verify_k: usize,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
     batched_decode: Option<&BatchedDecodeInfo<'_>>,
+    dist: Option<&DistContext>,
 ) -> Result<()> {
+    let tp_dist = dist.filter(|d| d.is_tp());
+    let tp_ws = tp_dist.map_or(1, DistContext::world_size);
+    let local_vocab = tp_dist
+        .filter(|d| d.vocab_sharded)
+        .map_or(cfg.vocab_size, |d| d.local_vocab);
     let t_total = Instant::now();
     let launches_start = dev.launch_count();
     let sync_prof = scoped.as_ref().is_some_and(|s| s.opts.sync_profile);
@@ -1166,7 +1398,7 @@ fn gpu_forward_gemma4_core(
         }
 
         let hd = layer.head_dim;
-        let nh = cfg.n_heads;
+        let nh = cfg.n_heads / tp_ws;
         let nkv = layer.n_kv_heads;
         let theta = if layer.is_swa {
             g4.rope_theta_swa
@@ -1565,6 +1797,9 @@ fn gpu_forward_gemma4_core(
                 cur_batch,
             );
         }
+        if let Some(d) = tp_dist {
+            tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
+        }
         let ffn_q8_1_ready =
             apply_attn_post_norm_and_chain_ffn(dev, layer, scratch, cur_batch, h, eps, use_dp4a);
 
@@ -1832,6 +2067,9 @@ fn gpu_forward_gemma4_core(
                     cur_batch,
                 );
             }
+            if let Some(d) = tp_dist {
+                tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
+            }
         }
 
         let has_ple = ple_per_layer.is_some()
@@ -2052,7 +2290,7 @@ fn gpu_forward_gemma4_core(
                 activation::softcap_tanh(
                     dev,
                     &scratch.logits,
-                    cfg.vocab_size,
+                    local_vocab,
                     cfg.frontier.final_logit_softcap,
                 );
             }
@@ -2086,7 +2324,7 @@ fn gpu_forward_gemma4_core(
                     eps,
                 );
             }
-            scratch.ensure_verify_logits(dev, verify_k, cfg.vocab_size);
+            scratch.ensure_verify_logits(dev, verify_k, local_vocab);
             output_head.linear_with_q8_1(
                 dev,
                 &scratch.normed,
@@ -2100,7 +2338,7 @@ fn gpu_forward_gemma4_core(
                 activation::softcap_tanh(
                     dev,
                     &scratch.verify_logits,
-                    verify_k * cfg.vocab_size,
+                    verify_k * local_vocab,
                     cfg.frontier.final_logit_softcap,
                 );
             }
@@ -2187,7 +2425,44 @@ pub fn gpu_profile_gemma4_batch(
     start_pos: usize,
     scratch: &mut ExecutionScratch,
 ) -> Result<Gemma4DecodeProfile> {
+    gpu_profile_gemma4_batch_dist(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        None,
+    )
+}
+
+/// Synchronized per-operator GPU profile for Gemma 4 with optional distributed TP context.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_profile_gemma4_batch_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Gemma4Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+) -> Result<Gemma4DecodeProfile> {
     use std::time::Instant;
+    let tp_dist = dist.filter(|d| d.is_tp());
+    let tp_ws = tp_dist.map_or(1, DistContext::world_size);
+    let local_vocab = tp_dist
+        .filter(|d| d.vocab_sharded)
+        .map_or(cfg.vocab_size, |d| d.local_vocab);
     let mut prof = Gemma4DecodeProfile::default();
     dev.reset_launch_count();
     let batch = tokens.len();
@@ -2271,7 +2546,7 @@ pub fn gpu_profile_gemma4_batch(
             pre_q8_1_ready = false;
         }
         let hd = layer.head_dim;
-        let nh = cfg.n_heads;
+        let nh = cfg.n_heads / tp_ws;
         let nkv = layer.n_kv_heads;
         let theta = if layer.is_swa {
             g4.rope_theta_swa
@@ -2595,6 +2870,9 @@ pub fn gpu_profile_gemma4_batch(
                 cur_batch,
             );
         }
+        if let Some(d) = tp_dist {
+            tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
+        }
         let ffn_q8_1_ready =
             apply_attn_post_norm_and_chain_ffn(dev, layer, scratch, cur_batch, h, eps, use_dp4a);
         dev.sync()?;
@@ -2774,6 +3052,9 @@ pub fn gpu_profile_gemma4_batch(
                     cur_batch,
                 );
             }
+            if let Some(d) = tp_dist {
+                tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
+            }
         }
         let has_ple = ple_per_layer.is_some()
             && layer.ple_inp_gate.is_some()
@@ -2951,7 +3232,7 @@ pub fn gpu_profile_gemma4_batch(
         activation::softcap_tanh(
             dev,
             &scratch.logits,
-            cfg.vocab_size,
+            local_vocab,
             cfg.frontier.final_logit_softcap,
         );
     }

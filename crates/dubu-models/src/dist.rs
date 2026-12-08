@@ -44,7 +44,20 @@ impl DistContext {
                         cfg.n_heads, cfg.n_kv_heads
                     )));
                 }
-                let vocab_sharded = !cfg.tie_word_embeddings && cfg.vocab_size.is_multiple_of(ws);
+                if cfg.arch == crate::config::ModelArch::Gemma4 {
+                    let g4 = &cfg.frontier.gemma4;
+                    if !g4.n_kv_heads_swa.is_multiple_of(ws)
+                        || !g4.n_kv_heads_global.is_multiple_of(ws)
+                    {
+                        return Err(ModelError::Unsupported(format!(
+                            "TP={ws} Gemma4 requires n_kv_heads_swa ({}) and n_kv_heads_global ({}) divisible by {ws}",
+                            g4.n_kv_heads_swa, g4.n_kv_heads_global
+                        )));
+                    }
+                }
+                let vocab_sharded = (!cfg.tie_word_embeddings
+                    || cfg.arch == crate::config::ModelArch::Gemma4)
+                    && cfg.vocab_size.is_multiple_of(ws);
                 let local_vocab = if vocab_sharded {
                     cfg.vocab_size / ws
                 } else {

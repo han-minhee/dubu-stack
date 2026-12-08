@@ -1063,7 +1063,23 @@ impl TransformerWeights {
                 )?
             };
             let output = if cfg.tie_word_embeddings {
-                None
+                if let Some(d) = dist
+                    && d.vocab_sharded
+                    && cfg.arch == ModelArch::Gemma4
+                {
+                    let out_p = slice_prepared_rows(
+                        gguf,
+                        "token_embd.weight",
+                        d.vocab_offset,
+                        d.local_vocab,
+                        opts.repack_soa,
+                    )?;
+                    let out_m = crate::weights::upload_matrix(dev, out_p);
+                    total_gpu_bytes += out_m.gpu_bytes();
+                    Some(out_m)
+                } else {
+                    None
+                }
             } else {
                 let out_p = if let Some(d) = dist
                     && d.vocab_sharded
@@ -1099,15 +1115,16 @@ impl TransformerWeights {
             ModelArch::Qwen4 => ModelWeightsVariant::Qwen4(Box::new(
                 crate::arch::qwen4::load_qwen4_weights(dev, gguf, cfg, opts, &mut total_gpu_bytes)?,
             )),
-            ModelArch::Gemma4 => {
-                ModelWeightsVariant::Gemma4(Box::new(crate::arch::gemma4::load_gemma4_weights(
+            ModelArch::Gemma4 => ModelWeightsVariant::Gemma4(Box::new(
+                crate::arch::gemma4::load_gemma4_weights_dist(
                     dev,
                     gguf,
                     cfg,
                     opts,
+                    dist,
                     &mut total_gpu_bytes,
-                )?))
-            }
+                )?,
+            )),
             ModelArch::DeepSeekV41 => ModelWeightsVariant::DeepSeekV41(Box::new(
                 crate::arch::deepseek41::load_deepseek41_weights(
                     dev,
@@ -1203,7 +1220,17 @@ fn q8_0_pad_pow2() -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn matrix_q8_0_repack_byte_sizes(gguf: &GgufFile, name: &str) -> (usize, usize) {
+    matrix_q8_0_repack_byte_sizes_tp(gguf, name, 1, false)
+}
+
+pub(crate) fn matrix_q8_0_repack_byte_sizes_tp(
+    gguf: &GgufFile,
+    name: &str,
+    tp_ws: usize,
+    col_split: bool,
+) -> (usize, usize) {
     let Ok(info) = gguf.tensor_info(name) else {
         return (0, 0);
     };
@@ -1213,14 +1240,32 @@ pub(crate) fn matrix_q8_0_repack_byte_sizes(gguf: &GgufFile, name: &str) -> (usi
     let Ok((rows, cols)) = info.matrix_shape() else {
         return (0, 0);
     };
-    q8_0_repack_byte_sizes(rows, cols, q8_0_pad_pow2())
+    let tp = tp_ws.max(1);
+    let (local_rows, local_cols) = if col_split {
+        (rows, cols / tp)
+    } else {
+        (rows / tp, cols)
+    };
+    q8_0_repack_byte_sizes(local_rows, local_cols, q8_0_pad_pow2())
 }
 
+#[allow(dead_code)]
 pub(crate) fn qkv_q8_0_repack_byte_sizes(
     gguf: &GgufFile,
     q_name: &str,
     k_name: Option<&str>,
     v_name: Option<&str>,
+    repack_soa: bool,
+) -> (usize, usize) {
+    qkv_q8_0_repack_byte_sizes_tp(gguf, q_name, k_name, v_name, 1, repack_soa)
+}
+
+pub(crate) fn qkv_q8_0_repack_byte_sizes_tp(
+    gguf: &GgufFile,
+    q_name: &str,
+    k_name: Option<&str>,
+    v_name: Option<&str>,
+    tp_ws: usize,
     repack_soa: bool,
 ) -> (usize, usize) {
     let Ok(q_info) = gguf.tensor_info(q_name) else {
@@ -1232,8 +1277,9 @@ pub(crate) fn qkv_q8_0_repack_byte_sizes(
     let Ok((q_rows, q_cols)) = q_info.matrix_shape() else {
         return (0, 0);
     };
+    let tp = tp_ws.max(1);
     let Some(kn) = k_name.filter(|n| gguf.tensors.contains_key(*n)) else {
-        return q8_0_repack_byte_sizes(q_rows, q_cols, q8_0_pad_pow2());
+        return q8_0_repack_byte_sizes(q_rows / tp, q_cols, q8_0_pad_pow2());
     };
     if !repack_soa {
         return (0, 0);
@@ -1247,7 +1293,7 @@ pub(crate) fn qkv_q8_0_repack_byte_sizes(
     if k_info.ggml_type != GgmlType::Q8_0 || k_cols != q_cols {
         return (0, 0);
     }
-    let mut total_rows = q_rows + k_rows;
+    let mut total_rows = (q_rows + k_rows) / tp;
     if let Some(vn) = v_name.filter(|n| gguf.tensors.contains_key(*n)) {
         let Ok(v_info) = gguf.tensor_info(vn) else {
             return (0, 0);
@@ -1258,7 +1304,7 @@ pub(crate) fn qkv_q8_0_repack_byte_sizes(
         if v_info.ggml_type != GgmlType::Q8_0 || v_cols != q_cols {
             return (0, 0);
         }
-        total_rows += v_rows;
+        total_rows += v_rows / tp;
     }
     q8_0_repack_byte_sizes(total_rows, q_cols, q8_0_pad_pow2())
 }
@@ -1270,15 +1316,83 @@ pub(crate) fn prepare_matrix_into(
     qs_buf: Vec<u8>,
     sc_buf: Vec<u8>,
 ) -> Result<PreparedTensor> {
+    prepare_matrix_tp_into(gguf, name, 0, 1, false, repack_soa, qs_buf, sc_buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_matrix_tp_into(
+    gguf: &GgufFile,
+    name: &str,
+    rank: usize,
+    tp_ws: usize,
+    col_split: bool,
+    repack_soa: bool,
+    qs_buf: Vec<u8>,
+    sc_buf: Vec<u8>,
+) -> Result<PreparedTensor> {
     let info = gguf.tensor_info(name)?;
     let (rows, cols) = info.matrix_shape()?;
     let raw = gguf.tensor_bytes(name)?;
+    if tp_ws <= 1 {
+        return prepare_raw_slice_into(
+            name,
+            info.ggml_type,
+            rows,
+            cols,
+            raw,
+            repack_soa,
+            qs_buf,
+            sc_buf,
+        );
+    }
+    let dt = info.ggml_type.to_dtype()?;
+    if !col_split {
+        if !rows.is_multiple_of(tp_ws) {
+            return Err(ModelError::Unsupported(format!(
+                "TP={tp_ws} column-parallel rows ({rows}) on {name} must be divisible by {tp_ws}"
+            )));
+        }
+        let local_rows = rows / tp_ws;
+        let row_off = rank * local_rows;
+        let rb = dt.row_bytes(cols)?;
+        return prepare_raw_slice_into(
+            name,
+            info.ggml_type,
+            local_rows,
+            cols,
+            &raw[row_off * rb..(row_off + local_rows) * rb],
+            repack_soa,
+            qs_buf,
+            sc_buf,
+        );
+    }
+    if !cols.is_multiple_of(tp_ws) {
+        return Err(ModelError::Unsupported(format!(
+            "TP={tp_ws} row-parallel cols ({cols}) on {name} must be divisible by {tp_ws}"
+        )));
+    }
+    let local_cols = cols / tp_ws;
+    let col_off = rank * local_cols;
+    let full_rb = dt.row_bytes(cols)?;
+    let bs = dt.block_size();
+    if !local_cols.is_multiple_of(bs) || !col_off.is_multiple_of(bs) {
+        return Err(ModelError::Unsupported(format!(
+            "TP={tp_ws} col slice ({col_off}+{local_cols}) on {name} must align to block size {bs}"
+        )));
+    }
+    let col_byte_off = (col_off / bs) * dt.block_bytes();
+    let local_rb = (local_cols / bs) * dt.block_bytes();
+    let mut sliced = Vec::with_capacity(rows * local_rb);
+    for r in 0..rows {
+        let base = r * full_rb + col_byte_off;
+        sliced.extend_from_slice(&raw[base..base + local_rb]);
+    }
     prepare_raw_slice_into(
         name,
         info.ggml_type,
         rows,
-        cols,
-        raw,
+        local_cols,
+        &sliced,
         repack_soa,
         qs_buf,
         sc_buf,
@@ -1762,14 +1876,54 @@ pub(crate) fn prepare_qkv_or_merge_into(
     Option<PreparedTensor>,
     bool,
 )> {
+    prepare_qkv_or_merge_tp_into(gguf, q_name, k_name, v_name, 0, 1, opts, qs_buf, sc_buf)
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub(crate) fn prepare_qkv_or_merge_tp_into(
+    gguf: &GgufFile,
+    q_name: &str,
+    k_name: Option<&str>,
+    v_name: Option<&str>,
+    rank: usize,
+    tp_ws: usize,
+    opts: &LoadOptions,
+    qs_buf: Vec<u8>,
+    sc_buf: Vec<u8>,
+) -> Result<(
+    Option<PreparedTensor>,
+    Option<PreparedTensor>,
+    Option<PreparedTensor>,
+    Option<PreparedTensor>,
+    bool,
+)> {
+    let tp = tp_ws.max(1);
+    let slice_rows_bytes =
+        |name: &str, rows: usize, cols: usize, dt: DType| -> Result<(usize, &[u8])> {
+            let raw = gguf.tensor_bytes(name)?;
+            if tp == 1 {
+                return Ok((rows, raw));
+            }
+            if !rows.is_multiple_of(tp) {
+                return Err(ModelError::Unsupported(format!(
+                    "TP={tp} QKV rows ({rows}) on {name} must be divisible by {tp}"
+                )));
+            }
+            let lr = rows / tp;
+            let off = rank * lr;
+            let rb = dt.row_bytes(cols)?;
+            Ok((lr, &raw[off * rb..(off + lr) * rb]))
+        };
+
     let q_info = gguf.tensor_info(q_name)?;
     let (q_rows, q_cols) = q_info.matrix_shape()?;
+    let (q_local_rows, q_raw) =
+        slice_rows_bytes(q_name, q_rows, q_cols, q_info.ggml_type.to_dtype()?)?;
     let Some(kn) = k_name.filter(|n| gguf.tensors.contains_key(*n)) else {
-        let q_raw = gguf.tensor_bytes(q_name)?;
         let q_prep = prepare_raw_slice_into(
             q_name,
             q_info.ggml_type,
-            q_rows,
+            q_local_rows,
             q_cols,
             q_raw,
             opts.repack_soa,
@@ -1781,10 +1935,12 @@ pub(crate) fn prepare_qkv_or_merge_into(
 
     let k_info = gguf.tensor_info(kn)?;
     let (k_rows, k_cols) = k_info.matrix_shape()?;
+    let (k_local_rows, k_raw) = slice_rows_bytes(kn, k_rows, k_cols, k_info.ggml_type.to_dtype()?)?;
     let v_meta = if let Some(vn) = v_name.filter(|n| gguf.tensors.contains_key(*n)) {
         let vi = gguf.tensor_info(vn)?;
         let (vr, vc) = vi.matrix_shape()?;
-        Some((vn, vi, vr, vc))
+        let (v_local_rows, v_raw) = slice_rows_bytes(vn, vr, vc, vi.ggml_type.to_dtype()?)?;
+        Some((vn, vi, v_local_rows, vc, v_raw))
     } else {
         None
     };
@@ -1796,15 +1952,13 @@ pub(crate) fn prepare_qkv_or_merge_into(
         && k_cols == q_cols
         && v_meta
             .as_ref()
-            .is_none_or(|(_, vi, _, vc)| vi.ggml_type == GgmlType::Q8_0 && *vc == q_cols)
+            .is_none_or(|(_, vi, _, vc, _)| vi.ggml_type == GgmlType::Q8_0 && *vc == q_cols)
     {
-        let q_raw = gguf.tensor_bytes(q_name)?;
-        let k_raw = gguf.tensor_bytes(kn)?;
         let mut parts = Vec::with_capacity(3);
-        parts.push((q_raw, q_rows));
-        parts.push((k_raw, k_rows));
-        if let Some((vn, _, vr, _)) = v_meta {
-            parts.push((gguf.tensor_bytes(vn)?, vr));
+        parts.push((q_raw, q_local_rows));
+        parts.push((k_raw, k_local_rows));
+        if let Some((_, _, vr, _, v_raw)) = v_meta {
+            parts.push((v_raw, vr));
         }
         let rep = repack_q8_0_multi_into(&parts, q_cols, q8_0_pad_pow2(), qs_buf, sc_buf)?;
         let merged = PreparedTensor {
@@ -1824,17 +1978,31 @@ pub(crate) fn prepare_qkv_or_merge_into(
         return Ok((Some(merged), None, None, None, tie_k_v));
     }
 
-    let load_prep = |name: &str| -> Result<PreparedTensor> {
-        let info = gguf.tensor_info(name)?;
-        let (rows, cols) = info.matrix_shape()?;
-        let raw = gguf.tensor_bytes(name)?;
-        prepare_raw_slice(name, info.ggml_type, rows, cols, raw, opts.repack_soa)
-    };
-
-    let q_prep = load_prep(q_name)?;
-    let k_prep = load_prep(kn)?;
-    let v_prep = if let Some((vn, _, _, _)) = v_meta {
-        Some(load_prep(vn)?)
+    let q_prep = prepare_raw_slice(
+        q_name,
+        q_info.ggml_type,
+        q_local_rows,
+        q_cols,
+        q_raw,
+        opts.repack_soa,
+    )?;
+    let k_prep = prepare_raw_slice(
+        kn,
+        k_info.ggml_type,
+        k_local_rows,
+        k_cols,
+        k_raw,
+        opts.repack_soa,
+    )?;
+    let v_prep = if let Some((vn, vi, vr, vc, v_raw)) = v_meta {
+        Some(prepare_raw_slice(
+            vn,
+            vi.ggml_type,
+            vr,
+            vc,
+            v_raw,
+            opts.repack_soa,
+        )?)
     } else {
         None
     };

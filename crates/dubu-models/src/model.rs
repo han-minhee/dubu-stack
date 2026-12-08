@@ -877,7 +877,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::Gemma4(w) => {
-                crate::arch::gemma4::gpu_forward_gemma4_into_scratch(
+                crate::arch::gemma4::gpu_forward_gemma4_into_scratch_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -889,6 +889,7 @@ impl TransformerModel {
                     seq,
                     start_pos,
                     scratch,
+                    self.dist.as_ref(),
                 )?;
                 return Ok(());
             }
@@ -1315,7 +1316,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::Gemma4(w) => {
-                crate::arch::gemma4::gpu_forward_gemma4_scoped(
+                crate::arch::gemma4::gpu_forward_gemma4_scoped_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -1328,6 +1329,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     &mut ctrl,
+                    self.dist.as_ref(),
                 )?;
             }
             ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Inkling2(_) => {
@@ -1914,7 +1916,7 @@ impl TransformerModel {
                 scratch,
             ),
             ModelWeightsVariant::Gemma4(w) => {
-                crate::arch::gemma4::gpu_forward_gemma4_verify_last_k(
+                crate::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -1926,7 +1928,15 @@ impl TransformerModel {
                     seq,
                     start_pos,
                     scratch,
-                )
+                    k,
+                    self.dist.as_ref(),
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
             }
             ModelWeightsVariant::MiniMaxM3(w) => {
                 crate::arch::minimax_m3::gpu_forward_minimax_m3_verify_last_k_into_scratch(
@@ -2010,7 +2020,9 @@ impl TransformerModel {
         self.dist.is_none()
             && matches!(
                 self.weights.variant,
-                ModelWeightsVariant::Qwen4(_) | ModelWeightsVariant::Standard
+                ModelWeightsVariant::Qwen4(_)
+                    | ModelWeightsVariant::Gemma4(_)
+                    | ModelWeightsVariant::Standard
             )
     }
 
@@ -2038,6 +2050,21 @@ impl TransformerModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
+            ModelWeightsVariant::Gemma4(w) => {
+                crate::arch::gemma4::gpu_forward_gemma4_decode_batch_logits(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seqs,
+                    scratch,
+                    self.dist.as_ref(),
+                )
+            }
             ModelWeightsVariant::Qwen4(w) => {
                 crate::arch::qwen4::gpu_forward_qwen4_decode_batch_logits_with_lora(
                     &self.dev,
@@ -2113,17 +2140,7 @@ impl TransformerModel {
         } else {
             &scratch.verify_logits
         };
-        sampling::argmax_f32_batch_with_scratch(
-            &self.dev,
-            logits_buf,
-            &scratch.argmax_stage1_vals,
-            &scratch.argmax_stage1_idxs,
-            &scratch.batch_argmax_out,
-            batch,
-            self.config.vocab_size,
-        );
-        let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
-        Ok(ids[..batch].to_vec())
+        self.resolve_verify_argmax(logits_buf, batch, scratch)
     }
 
     /// Read back `[batch * vocab_size]` logits written by `forward_decode_batch_logits_gpu_with_lora`.
@@ -2133,6 +2150,32 @@ impl TransformerModel {
         } else {
             &scratch.verify_logits
         };
+        if let Some(d) = &self.dist
+            && d.vocab_sharded
+        {
+            let local = self.dev.read_f32(logits_buf)?;
+            let lv = d.local_vocab;
+            let row_chunk = batch * lv;
+            let mut gathered = vec![0.0f32; row_chunk * d.world_size()];
+            d.comm
+                .all_gather_f32(&local[..row_chunk], &mut gathered)
+                .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+            let vocab = self.config.vocab_size;
+            let mut full = vec![0.0f32; batch * vocab];
+            for r in 0..d.world_size() {
+                let col_start = r * lv;
+                if col_start >= vocab {
+                    continue;
+                }
+                let copy_cols = lv.min(vocab - col_start);
+                for b in 0..batch {
+                    let src = r * row_chunk + b * lv;
+                    let dst = b * vocab + col_start;
+                    full[dst..dst + copy_cols].copy_from_slice(&gathered[src..src + copy_cols]);
+                }
+            }
+            return Ok(full);
+        }
         let v = self.dev.read_f32(logits_buf)?;
         Ok(v[..batch * self.config.vocab_size].to_vec())
     }
@@ -2153,25 +2196,10 @@ impl TransformerModel {
                 crate::scratch::MAX_SPEC_VERIFY_K
             )));
         }
-        let lm_head = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
-            ModelWeightsVariant::Gemma4(w) => crate::arch::gemma4::gpu_forward_gemma4_decode_batch(
-                &self.dev,
-                &self.config,
-                w,
-                &self.weights.token_embd,
-                &self.weights.output_norm,
-                lm_head,
-                tokens,
-                kv,
-                seqs,
-                scratch,
-            ),
-            ModelWeightsVariant::Qwen4(_) | ModelWeightsVariant::Standard => {
+            ModelWeightsVariant::Gemma4(_)
+            | ModelWeightsVariant::Qwen4(_)
+            | ModelWeightsVariant::Standard => {
                 let default_lora = self
                     .lora
                     .active_default
@@ -2424,7 +2452,7 @@ impl TransformerModel {
             .output
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
-        let prof = crate::arch::gemma4::gpu_profile_gemma4_batch(
+        let prof = crate::arch::gemma4::gpu_profile_gemma4_batch_dist(
             &self.dev,
             &self.config,
             w,
@@ -2436,6 +2464,7 @@ impl TransformerModel {
             seq,
             start_pos,
             scratch,
+            self.dist.as_ref(),
         )?;
         Ok(Some(prof))
     }
