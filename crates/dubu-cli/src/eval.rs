@@ -552,6 +552,9 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str) -> Result<()> {
             &dist_cfg,
             load_layers,
         )?);
+        if crate::run_if_worker_rank(&engine, &dist_cfg)? {
+            return Ok(());
+        }
         let nat = NativeEngineTarget::new(
             engine.clone(),
             label,
@@ -632,6 +635,9 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str) -> Result<()> {
         &dist_cfg,
         args.load_layers,
     )?);
+    if crate::run_if_worker_rank(&engine, &dist_cfg)? {
+        return Ok(());
+    }
     let nat = NativeEngineTarget::new(
         engine.clone(),
         label,
@@ -723,6 +729,9 @@ fn cmd_snapshot_acts(dev: UmaDevice, args: SnapshotActsArgs) -> Result<()> {
         &dist_cfg,
         args.load_layers,
     )?);
+    if crate::run_if_worker_rank(&engine, &dist_cfg)? {
+        return Ok(());
+    }
     let nat = NativeEngineTarget::new(
         engine.clone(),
         label,
@@ -791,6 +800,9 @@ fn cmd_snapshot_logits(dev: UmaDevice, args: SnapshotLogitsArgs) -> Result<()> {
         },
         &dist_cfg,
     )?);
+    if crate::run_if_worker_rank(&engine, &dist_cfg)? {
+        return Ok(());
+    }
     let nat = NativeEngineTarget::new(
         engine.clone(),
         label,
