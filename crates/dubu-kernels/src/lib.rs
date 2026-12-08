@@ -10442,5 +10442,56 @@ mod tests {
                 }
             }
         }
+
+        // 8. Offset RoPE on wide latent head_dim = 576 (> 512) with rope_offset = 512, rot_dim = 64.
+        {
+            let batch = 2usize;
+            let abs_dim = 576usize;
+            let kv_lora = 512usize;
+            let rot_dim = 64usize;
+            let theta = 1_000_000.0f32;
+            let pos_start = 7usize;
+            let inp: Vec<f32> = (0..batch * abs_dim)
+                .map(|i| ((i as f32) * 0.19).sin())
+                .collect();
+            let buf = dev.create_f32(&inp);
+            rope::rope_apply_inplace(
+                &dev,
+                &buf,
+                pos_start,
+                batch,
+                1,
+                abs_dim,
+                rope::RopeConfig {
+                    rope_offset: kv_lora,
+                    ..rope::RopeConfig::standard(rot_dim, theta, false)
+                },
+            );
+            let got = dev.read_f32(&buf).unwrap();
+            for t in 0..batch {
+                let row_in = &inp[t * abs_dim..(t + 1) * abs_dim];
+                let row_got = &got[t * abs_dim..(t + 1) * abs_dim];
+                for d in 0..kv_lora {
+                    assert!(
+                        (row_got[d] - row_in[d]).abs() < 1e-6,
+                        "wide rope nope prefix corrupted at t={t} d={d}"
+                    );
+                }
+                let pos = (pos_start + t) as f32;
+                for p in 0..(rot_dim / 2) {
+                    let freq = theta.powf(-2.0 * (p as f32) / (rot_dim as f32));
+                    let angle = pos * freq;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let d0 = kv_lora + p * 2;
+                    let d1 = d0 + 1;
+                    let r0 = row_in[d0] * cos_a - row_in[d1] * sin_a;
+                    let r1 = row_in[d1] * cos_a + row_in[d0] * sin_a;
+                    assert!(
+                        (row_got[d0] - r0).abs() < 1e-4 && (row_got[d1] - r1).abs() < 1e-4,
+                        "wide rope tail mismatch at t={t} p={p}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -290,6 +290,19 @@ pub enum WorkerCommand {
     CommitPrefix {
         tokens: Vec<u32>,
     },
+    CopyMtpHidden {
+        tok_idx: usize,
+    },
+    ForwardMtp {
+        prev_token: u32,
+        mtp_pos: usize,
+    },
+    ForwardScoped {
+        tokens: Vec<u32>,
+        layer_indices: Option<Vec<usize>>,
+        run_embed: bool,
+        run_lm_head: bool,
+    },
 }
 
 impl WorkerCommand {
@@ -372,6 +385,41 @@ impl WorkerCommand {
                 out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
                 for &t in tokens {
                     out.extend_from_slice(&t.to_le_bytes());
+                }
+            }
+            Self::CopyMtpHidden { tok_idx } => {
+                out.push(11);
+                out.extend_from_slice(&(*tok_idx as u64).to_le_bytes());
+            }
+            Self::ForwardMtp {
+                prev_token,
+                mtp_pos,
+            } => {
+                out.push(12);
+                out.extend_from_slice(&prev_token.to_le_bytes());
+                out.extend_from_slice(&(*mtp_pos as u64).to_le_bytes());
+            }
+            Self::ForwardScoped {
+                tokens,
+                layer_indices,
+                run_embed,
+                run_lm_head,
+            } => {
+                out.push(13);
+                out.push(u8::from(*run_embed));
+                out.push(u8::from(*run_lm_head));
+                out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+                for &t in tokens {
+                    out.extend_from_slice(&t.to_le_bytes());
+                }
+                match layer_indices {
+                    None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
+                    Some(layers) => {
+                        out.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+                        for &l in layers {
+                            out.extend_from_slice(&(l as u32).to_le_bytes());
+                        }
+                    }
                 }
             }
         }
@@ -507,6 +555,73 @@ impl WorkerCommand {
                     tokens.push(u32::from_le_bytes(*c));
                 }
                 Ok(Self::CommitPrefix { tokens })
+            }
+            11 => {
+                if bytes.len() != 9 {
+                    return Err(DistError::Protocol("invalid CopyMtpHidden command".into()));
+                }
+                let tok_idx = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                Ok(Self::CopyMtpHidden { tok_idx })
+            }
+            12 => {
+                if bytes.len() != 13 {
+                    return Err(DistError::Protocol("invalid ForwardMtp command".into()));
+                }
+                let prev_token = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+                let mtp_pos = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
+                Ok(Self::ForwardMtp {
+                    prev_token,
+                    mtp_pos,
+                })
+            }
+            13 => {
+                if bytes.len() < 11 {
+                    return Err(DistError::Protocol(
+                        "truncated ForwardScoped command".into(),
+                    ));
+                }
+                let run_embed = bytes[1] != 0;
+                let run_lm_head = bytes[2] != 0;
+                let n_tok = u32::from_le_bytes(bytes[3..7].try_into().unwrap()) as usize;
+                let layer_hdr_off = 7 + n_tok * 4;
+                if bytes.len() < layer_hdr_off + 4 {
+                    return Err(DistError::Protocol(
+                        "ForwardScoped token length mismatch".into(),
+                    ));
+                }
+                let mut tokens = Vec::with_capacity(n_tok);
+                for c in bytes[7..layer_hdr_off].as_chunks::<4>().0 {
+                    tokens.push(u32::from_le_bytes(*c));
+                }
+                let layer_cnt =
+                    u32::from_le_bytes(bytes[layer_hdr_off..layer_hdr_off + 4].try_into().unwrap());
+                let rest = &bytes[layer_hdr_off + 4..];
+                let layer_indices = if layer_cnt == u32::MAX {
+                    if !rest.is_empty() {
+                        return Err(DistError::Protocol(
+                            "ForwardScoped trailing bytes mismatch".into(),
+                        ));
+                    }
+                    None
+                } else {
+                    let cnt = layer_cnt as usize;
+                    if rest.len() != cnt * 4 {
+                        return Err(DistError::Protocol(
+                            "ForwardScoped layer list mismatch".into(),
+                        ));
+                    }
+                    let mut layers = Vec::with_capacity(cnt);
+                    for c in rest.as_chunks::<4>().0 {
+                        layers.push(u32::from_le_bytes(*c) as usize);
+                    }
+                    Some(layers)
+                };
+                Ok(Self::ForwardScoped {
+                    tokens,
+                    layer_indices,
+                    run_embed,
+                    run_lm_head,
+                })
             }
             other => Err(DistError::Protocol(format!(
                 "unknown worker command tag {other}"
@@ -725,6 +840,23 @@ mod tests {
             },
             WorkerCommand::CommitPrefix {
                 tokens: vec![1, 2, 3],
+            },
+            WorkerCommand::CopyMtpHidden { tok_idx: 2 },
+            WorkerCommand::ForwardMtp {
+                prev_token: 42,
+                mtp_pos: 17,
+            },
+            WorkerCommand::ForwardScoped {
+                tokens: vec![10, 20],
+                layer_indices: Some(vec![0, 1, 5]),
+                run_embed: true,
+                run_lm_head: false,
+            },
+            WorkerCommand::ForwardScoped {
+                tokens: vec![10],
+                layer_indices: None,
+                run_embed: false,
+                run_lm_head: true,
             },
         ];
         for c in cmds {

@@ -1502,9 +1502,11 @@ impl ModelConfig {
         self.frontier.qwen4.recurrent_layers.truncate(max_layers);
         self.frontier.qwen4.compress_ratios.truncate(max_layers);
         self.frontier.qwen4.ple_layers.retain(|&l| l < max_layers);
+        self.frontier.qwen4.has_mtp = false;
         self.frontier.hy4.head_counts.truncate(max_layers);
         self.frontier.hy4.indexer_types.truncate(max_layers);
         self.frontier.hy4.engram_layers.retain(|&l| l < max_layers);
+        self.frontier.hy4.has_mtp = false;
         self.frontier.sliding_window_pattern.truncate(max_layers);
         original
     }
