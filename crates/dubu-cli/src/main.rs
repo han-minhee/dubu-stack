@@ -960,17 +960,26 @@ fn cmd_bench(
         );
 
         let vocab = engine.tokenizer.vocab_size().max(1);
-        // Warmup shader pipelines & allocator (> dense_gemv_max_batch) before timing pp64 / pp128.
+        // Warmup shader pipelines & allocator (> dense_gemv_max_batch + speculative/verify kernels).
         let warmup_len = if is_amd_uma { 64 } else { 16 };
+        let warmup_gen = if speculative_mtp || speculative_ngram || speculative_self_draft {
+            speculative_k.max(2) + 4
+        } else {
+            2
+        };
         let warmup_ids: Vec<u32> = (0..warmup_len)
             .map(|i| ((i * 5 + 3) % vocab) as u32)
             .collect();
-        let _ = engine.generate_tokens(
+        let _ = engine.generate_tokens_isolated(
             &warmup_ids,
             &GenerateParams {
-                max_tokens: 2,
+                max_tokens: warmup_gen,
                 temperature: 0.0,
                 stop_tokens: vec![],
+                speculative_ngram,
+                speculative_mtp,
+                speculative_self_draft,
+                speculative_draft_k: speculative_k,
                 ..GenerateParams::default()
             },
             None,

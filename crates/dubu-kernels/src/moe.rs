@@ -1913,20 +1913,14 @@ fn moe_grouped_down_d512_w64_kernel(
     }
 
     let h_u = h as usize;
-    let tid = UNIT_POS_X as usize;
     let lane = UNIT_POS_PLANE as usize;
     let wave = PLANE_POS as usize;
     let sub_rows_per_wave = (PLANE_DIM as usize) / 16usize;
     let sub_row = lane / 16usize;
     let b_idx = lane % 16usize;
-    let row_in_tile = wave * (sub_rows_per_wave * 4usize) + sub_row * 4usize;
-    let base_row = tile_y * 64usize + row_in_tile;
+    let base_row = tile_y * 64usize + wave * (sub_rows_per_wave * 4usize) + sub_row * 4usize;
     let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
     let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
-
-    let mut sh_out = Shared::<[f32]>::new_slice(256usize);
-    let wt = tid / 64usize;
-    let wr = tid % 64usize;
 
     let er0 = ex * h_u + base_row;
     let er1 = er0 + 1usize;
@@ -1954,192 +1948,6 @@ fn moe_grouped_down_d512_w64_kernel(
     let d3 = f32::cast_from(down_scales[er3 * spr_f16 + b_idx]);
 
     let mut m = start;
-    while m + 4usize <= end {
-        let ab0 = m * 16usize + b_idx;
-        let ab1 = (m + 1usize) * 16usize + b_idx;
-        let ab2 = (m + 2usize) * 16usize + b_idx;
-        let ab3 = (m + 3usize) * 16usize + b_idx;
-
-        let xq0_lo = grouped_act_qs[ab0 * 2usize];
-        let xq0_hi = grouped_act_qs[ab0 * 2usize + 1usize];
-        let xd0 = grouped_act_scales[ab0];
-        let sw0 = sorted_w[m];
-
-        let xq1_lo = grouped_act_qs[ab1 * 2usize];
-        let xq1_hi = grouped_act_qs[ab1 * 2usize + 1usize];
-        let xd1 = grouped_act_scales[ab1];
-        let sw1 = sorted_w[m + 1usize];
-
-        let xq2_lo = grouped_act_qs[ab2 * 2usize];
-        let xq2_hi = grouped_act_qs[ab2 * 2usize + 1usize];
-        let xd2 = grouped_act_scales[ab2];
-        let sw2 = sorted_w[m + 2usize];
-
-        let xq3_lo = grouped_act_qs[ab3 * 2usize];
-        let xq3_hi = grouped_act_qs[ab3 * 2usize + 1usize];
-        let xd3 = grouped_act_scales[ab3];
-        let sw3 = sorted_w[m + 3usize];
-
-        let mut s00 = d0
-            * xd0
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q0_hi,
-                xq0_hi,
-                q8_0_q8_1_vec4_dot_acc(q0_lo, xq0_lo, 0i32),
-            ));
-        let mut s01 = d1
-            * xd0
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q1_hi,
-                xq0_hi,
-                q8_0_q8_1_vec4_dot_acc(q1_lo, xq0_lo, 0i32),
-            ));
-        let mut s02 = d2
-            * xd0
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q2_hi,
-                xq0_hi,
-                q8_0_q8_1_vec4_dot_acc(q2_lo, xq0_lo, 0i32),
-            ));
-        let mut s03 = d3
-            * xd0
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q3_hi,
-                xq0_hi,
-                q8_0_q8_1_vec4_dot_acc(q3_lo, xq0_lo, 0i32),
-            ));
-
-        let mut s10 = d0
-            * xd1
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q0_hi,
-                xq1_hi,
-                q8_0_q8_1_vec4_dot_acc(q0_lo, xq1_lo, 0i32),
-            ));
-        let mut s11 = d1
-            * xd1
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q1_hi,
-                xq1_hi,
-                q8_0_q8_1_vec4_dot_acc(q1_lo, xq1_lo, 0i32),
-            ));
-        let mut s12 = d2
-            * xd1
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q2_hi,
-                xq1_hi,
-                q8_0_q8_1_vec4_dot_acc(q2_lo, xq1_lo, 0i32),
-            ));
-        let mut s13 = d3
-            * xd1
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q3_hi,
-                xq1_hi,
-                q8_0_q8_1_vec4_dot_acc(q3_lo, xq1_lo, 0i32),
-            ));
-
-        let mut s20 = d0
-            * xd2
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q0_hi,
-                xq2_hi,
-                q8_0_q8_1_vec4_dot_acc(q0_lo, xq2_lo, 0i32),
-            ));
-        let mut s21 = d1
-            * xd2
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q1_hi,
-                xq2_hi,
-                q8_0_q8_1_vec4_dot_acc(q1_lo, xq2_lo, 0i32),
-            ));
-        let mut s22 = d2
-            * xd2
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q2_hi,
-                xq2_hi,
-                q8_0_q8_1_vec4_dot_acc(q2_lo, xq2_lo, 0i32),
-            ));
-        let mut s23 = d3
-            * xd2
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q3_hi,
-                xq2_hi,
-                q8_0_q8_1_vec4_dot_acc(q3_lo, xq2_lo, 0i32),
-            ));
-
-        let mut s30 = d0
-            * xd3
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q0_hi,
-                xq3_hi,
-                q8_0_q8_1_vec4_dot_acc(q0_lo, xq3_lo, 0i32),
-            ));
-        let mut s31 = d1
-            * xd3
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q1_hi,
-                xq3_hi,
-                q8_0_q8_1_vec4_dot_acc(q1_lo, xq3_lo, 0i32),
-            ));
-        let mut s32 = d2
-            * xd3
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q2_hi,
-                xq3_hi,
-                q8_0_q8_1_vec4_dot_acc(q2_lo, xq3_lo, 0i32),
-            ));
-        let mut s33 = d3
-            * xd3
-            * f32::cast_from(q8_0_q8_1_vec4_dot_acc(
-                q3_hi,
-                xq3_hi,
-                q8_0_q8_1_vec4_dot_acc(q3_lo, xq3_lo, 0i32),
-            ));
-
-        #[unroll]
-        for sh in [8u32, 4u32, 2u32, 1u32] {
-            s00 += plane_shuffle_xor(s00, sh);
-            s01 += plane_shuffle_xor(s01, sh);
-            s02 += plane_shuffle_xor(s02, sh);
-            s03 += plane_shuffle_xor(s03, sh);
-            s10 += plane_shuffle_xor(s10, sh);
-            s11 += plane_shuffle_xor(s11, sh);
-            s12 += plane_shuffle_xor(s12, sh);
-            s13 += plane_shuffle_xor(s13, sh);
-            s20 += plane_shuffle_xor(s20, sh);
-            s21 += plane_shuffle_xor(s21, sh);
-            s22 += plane_shuffle_xor(s22, sh);
-            s23 += plane_shuffle_xor(s23, sh);
-            s30 += plane_shuffle_xor(s30, sh);
-            s31 += plane_shuffle_xor(s31, sh);
-            s32 += plane_shuffle_xor(s32, sh);
-            s33 += plane_shuffle_xor(s33, sh);
-        }
-
-        if b_idx == 0usize {
-            sh_out[row_in_tile] = s00 * sw0;
-            sh_out[row_in_tile + 1usize] = s01 * sw0;
-            sh_out[row_in_tile + 2usize] = s02 * sw0;
-            sh_out[row_in_tile + 3usize] = s03 * sw0;
-            sh_out[64usize + row_in_tile] = s10 * sw1;
-            sh_out[64usize + row_in_tile + 1usize] = s11 * sw1;
-            sh_out[64usize + row_in_tile + 2usize] = s12 * sw1;
-            sh_out[64usize + row_in_tile + 3usize] = s13 * sw1;
-            sh_out[128usize + row_in_tile] = s20 * sw2;
-            sh_out[128usize + row_in_tile + 1usize] = s21 * sw2;
-            sh_out[128usize + row_in_tile + 2usize] = s22 * sw2;
-            sh_out[128usize + row_in_tile + 3usize] = s23 * sw2;
-            sh_out[192usize + row_in_tile] = s30 * sw3;
-            sh_out[192usize + row_in_tile + 1usize] = s31 * sw3;
-            sh_out[192usize + row_in_tile + 2usize] = s32 * sw3;
-            sh_out[192usize + row_in_tile + 3usize] = s33 * sw3;
-        }
-        sync_cube();
-        grouped_out[(m + wt) * h_u + tile_y * 64usize + wr] = sh_out[tid];
-        sync_cube();
-        m += 4usize;
-    }
-
     while m < end {
         let act_blk = m * 16usize + b_idx;
         let xq_lo = grouped_act_qs[act_blk * 2usize];

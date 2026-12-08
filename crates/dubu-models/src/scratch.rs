@@ -210,7 +210,7 @@ impl ExecutionScratch {
             k: dev.empty_f32(max_batch * max_kv_dim),
             v: dev.empty_f32(max_batch * max_kv_dim),
             attn_out: dev.empty_f32(max_batch * max_q_dim),
-            attn_split_out: dev.empty_f32((32 * cfg.n_heads.max(1) * (max_head_dim + 2)).max(1)),
+            attn_split_out: dev.empty_f32((64 * cfg.n_heads.max(1) * (max_head_dim + 2)).max(1)),
             gate: dev.empty_f32(max_batch * max_inter),
             up: dev.empty_f32(max_batch * max_inter),
             ffn_out: dev.empty_f32(max_batch * stream_hidden),
@@ -878,7 +878,7 @@ impl WeightMatrix {
             scales_per_row_u32,
         } = self
         {
-            if batch == 1
+            if (1..=4).contains(&batch)
                 && use_dp4a_unfused_gemv(dev)
                 && *rows >= 64
                 && cols.is_multiple_of(32)
@@ -886,19 +886,35 @@ impl WeightMatrix {
                 && qs.len.is_multiple_of(4)
                 && qs_row_stride_u32.is_multiple_of(4)
             {
-                gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, 1, *cols);
-                gemv::gemv_q8_0_q8_1_b1(
-                    dev,
-                    qs,
-                    scales,
-                    x_q8_qs,
-                    x_q8_scales,
-                    out,
-                    *rows,
-                    *cols,
-                    *qs_row_stride_u32,
-                    *scales_per_row_u32,
-                );
+                gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, batch, *cols);
+                if batch == 1 {
+                    gemv::gemv_q8_0_q8_1_b1(
+                        dev,
+                        qs,
+                        scales,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                    );
+                } else {
+                    gemv::gemv_q8_0_q8_1_small_batch(
+                        dev,
+                        qs,
+                        scales,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                        batch,
+                    );
+                }
                 return;
             }
             if batch > gemv_max {
@@ -937,32 +953,71 @@ impl WeightMatrix {
         batch: usize,
     ) {
         let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
-        if batch > gemv_max
-            && let Self::Q8_0SoA {
-                qs,
-                scales,
-                rows,
-                cols,
-                qs_row_stride_u32,
-                scales_per_row_u32,
-            } = self
+        if let Self::Q8_0SoA {
+            qs,
+            scales,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        } = self
         {
-            gemm::gemm_q8_0_soa_with_prequantized_scratch(
-                dev,
-                qs,
-                scales,
-                x,
-                out,
-                Some(partial_scratch),
-                Some(x_q8_qs),
-                Some(x_q8_scales),
-                batch,
-                *rows,
-                *cols,
-                *qs_row_stride_u32,
-                *scales_per_row_u32,
-            );
-            return;
+            if (1..=4).contains(&batch)
+                && use_dp4a_unfused_gemv(dev)
+                && *rows >= 64
+                && cols.is_multiple_of(32)
+                && qs.len.is_multiple_of(4)
+                && qs_row_stride_u32.is_multiple_of(4)
+                && x_q8_qs.len.is_multiple_of(4)
+            {
+                if batch == 1 {
+                    gemv::gemv_q8_0_q8_1_b1(
+                        dev,
+                        qs,
+                        scales,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                    );
+                } else {
+                    gemv::gemv_q8_0_q8_1_small_batch(
+                        dev,
+                        qs,
+                        scales,
+                        x_q8_qs,
+                        x_q8_scales,
+                        out,
+                        *rows,
+                        *cols,
+                        *qs_row_stride_u32,
+                        *scales_per_row_u32,
+                        batch,
+                    );
+                }
+                return;
+            }
+            if batch > gemv_max {
+                gemm::gemm_q8_0_soa_with_prequantized_scratch(
+                    dev,
+                    qs,
+                    scales,
+                    x,
+                    out,
+                    Some(partial_scratch),
+                    Some(x_q8_qs),
+                    Some(x_q8_scales),
+                    batch,
+                    *rows,
+                    *cols,
+                    *qs_row_stride_u32,
+                    *scales_per_row_u32,
+                );
+                return;
+            }
         }
         self.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
     }

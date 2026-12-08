@@ -2406,7 +2406,8 @@ fn gpu_run_qsa_layer_into_scratch(
     let kv_q8 = kv.config.dtype.is_q8();
 
     let h = cfg.hidden_size;
-    let reuse_q8 = cur_already_q8_1 || (batch == 1 && dev.supports_f16 && wq.can_gemv_q8_0_b1());
+    let reuse_q8 =
+        cur_already_q8_1 || ((1..=4).contains(&batch) && dev.supports_f16 && wq.can_gemv_q8_0_b1());
     if wq.expects_fwht_input()
         && wk.expects_fwht_input()
         && wv.expects_fwht_input()

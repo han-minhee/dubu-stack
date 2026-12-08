@@ -1558,12 +1558,15 @@ fn flash_attention_split_kv_kernel(
 fn flash_attention_split_reduce_kernel(
     split_buf: &[f32],
     out: &mut [f32],
+    n_heads: u32,
     head_dim: u32,
     #[comptime] words_per_lane: u32,
     #[comptime] split_kv: u32,
 ) {
     let split_kv_u = comptime!(split_kv as usize);
     let h = CUBE_POS_X as usize;
+    let b = CUBE_POS_Y as usize;
+    let bh = b * (n_heads as usize) + h;
     let lane = UNIT_POS_X as usize;
     let hd = head_dim as usize;
     let split_stride = hd + 2usize;
@@ -1576,7 +1579,7 @@ fn flash_attention_split_reduce_kernel(
     let mut m_global = f32::new(-1.0e30_f32);
     #[unroll]
     for s in 0..split_kv_u {
-        let slot_base = (h * split_kv_u + s) * split_stride;
+        let slot_base = (bh * split_kv_u + s) * split_stride;
         let ls = split_buf[slot_base + hd + 1usize];
         let ms = split_buf[slot_base + hd];
         m_global = select(ls > 0.0f32, f32::max(m_global, ms), m_global);
@@ -1589,7 +1592,7 @@ fn flash_attention_split_reduce_kernel(
     let mut o3 = Vector::<f32, Const<4>>::new(0.0f32);
     #[unroll]
     for s in 0..split_kv_u {
-        let slot_base = (h * split_kv_u + s) * split_stride;
+        let slot_base = (bh * split_kv_u + s) * split_stride;
         let ls = split_buf[slot_base + hd + 1usize];
         let ms = split_buf[slot_base + hd];
         let w_s = select(ls > 0.0f32, f32::exp(ms - m_global), 0.0f32);
@@ -1627,7 +1630,7 @@ fn flash_attention_split_reduce_kernel(
 
     let inv_l = Vector::new(select(l_global > 0.0f32, 1.0f32 / l_global, 0.0f32));
     let r0 = o0 * inv_l;
-    let out_base = h * hd;
+    let out_base = bh * hd;
     out[out_base + d0] = r0.extract(0usize);
     out[out_base + d0 + 1usize] = r0.extract(1usize);
     out[out_base + d0 + 2usize] = r0.extract(2usize);
@@ -3423,6 +3426,7 @@ pub fn flash_attention_ex_with_split(
                     CubeDim::new_1d(dev.plane_size_min),
                     sb.as_arg(),
                     out.as_arg(),
+                    n_heads as u32,
                     head_dim as u32,
                     words_per_lane,
                     split_kv,
@@ -3927,6 +3931,7 @@ fn sparse_flash_attention_split_kv_gqa4_kernel(
     let h2 = h0 + 2usize;
     let h3 = h0 + 3usize;
     let split_id = CUBE_POS_Y as usize;
+    let b = CUBE_POS_Z as usize;
     let lane = UNIT_POS_X as usize;
     let hd = head_dim as usize;
     let nh = n_heads as usize;
@@ -3937,8 +3942,9 @@ fn sparse_flash_attention_split_kv_gqa4_kernel(
     } else {
         kv_h
     };
-    let count = selected_counts[idx_h] as usize;
-    let sel_base = idx_h * (max_selected as usize);
+    let count_idx = b * (n_idx_heads as usize) + idx_h;
+    let count = selected_counts[count_idx] as usize;
+    let sel_base = count_idx * (max_selected as usize);
     let chunk = count.div_ceil(n_splits);
     let s_start = split_id * chunk;
     let s_end_raw = s_start + chunk;
@@ -3950,10 +3956,10 @@ fn sparse_flash_attention_split_kv_gqa4_kernel(
     let d2 = (lane + pd * 2usize) * 4usize;
     let d3 = (lane + pd * 3usize) * 4usize;
 
-    let q_b0 = h0 * hd;
-    let q_b1 = h1 * hd;
-    let q_b2 = h2 * hd;
-    let q_b3 = h3 * hd;
+    let q_b0 = (b * nh + h0) * hd;
+    let q_b1 = (b * nh + h1) * hd;
+    let q_b2 = (b * nh + h2) * hd;
+    let q_b3 = (b * nh + h3) * hd;
 
     let q0_0 = load_sh_vec4(q, q_b0 + d0);
     let q1_0 = load_sh_vec4(q, q_b1 + d0);
@@ -4132,10 +4138,10 @@ fn sparse_flash_attention_split_kv_gqa4_kernel(
     }
 
     let split_stride = hd + 2usize;
-    let sl0 = (h0 * n_splits + split_id) * split_stride;
-    let sl1 = (h1 * n_splits + split_id) * split_stride;
-    let sl2 = (h2 * n_splits + split_id) * split_stride;
-    let sl3 = (h3 * n_splits + split_id) * split_stride;
+    let sl0 = ((b * nh + h0) * n_splits + split_id) * split_stride;
+    let sl1 = ((b * nh + h1) * n_splits + split_id) * split_stride;
+    let sl2 = ((b * nh + h2) * n_splits + split_id) * split_stride;
+    let sl3 = ((b * nh + h3) * n_splits + split_id) * split_stride;
 
     store_sh_vec4(split_buf, sl0 + d0, a0_0);
     store_sh_vec4(split_buf, sl1 + d0, a1_0);
@@ -4352,7 +4358,7 @@ pub fn sparse_flash_attention_with_split(
     } else {
         0
     };
-    if batch == 1
+    if (1..=4).contains(&batch)
         && dev.profile.plane_dim == 32
         && max_selected >= 128
         && n_heads.is_multiple_of(4)
@@ -4360,7 +4366,7 @@ pub fn sparse_flash_attention_with_split(
         && (words_per_lane == 1 || words_per_lane == 2 || words_per_lane == 4)
     {
         let split_kv = 16usize;
-        let needed = n_heads * split_kv * (head_dim + 2);
+        let needed = batch * n_heads * split_kv * (head_dim + 2);
         let owned;
         let split_buf = match split_scratch {
             Some(sb) if sb.len >= needed => sb,
@@ -4372,7 +4378,7 @@ pub fn sparse_flash_attention_with_split(
         unsafe {
             sparse_flash_attention_split_kv_gqa4_kernel::launch_unchecked(
                 &dev.client,
-                CubeCount::Static((n_heads / 4) as u32, split_kv as u32, 1),
+                CubeCount::Static((n_heads / 4) as u32, split_kv as u32, batch as u32),
                 CubeDim::new_1d(32),
                 q.as_arg(),
                 block_table.as_arg(),
@@ -4397,10 +4403,11 @@ pub fn sparse_flash_attention_with_split(
             );
             flash_attention_split_reduce_kernel::launch_unchecked(
                 &dev.client,
-                CubeCount::Static(n_heads as u32, 1, 1),
+                CubeCount::Static(n_heads as u32, batch as u32, 1),
                 CubeDim::new_1d(32),
                 split_buf.as_arg(),
                 out.as_arg(),
+                n_heads as u32,
                 head_dim as u32,
                 words_per_lane as u32,
                 split_kv as u32,
