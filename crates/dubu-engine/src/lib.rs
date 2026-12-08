@@ -419,6 +419,9 @@ impl Engine {
         } else {
             PagedKvCache::new(&dev, kv_cfg)?
         };
+        if let Some(d) = &model.dist {
+            d.comm.barrier()?;
+        }
         Ok(Self {
             dev,
             model,
