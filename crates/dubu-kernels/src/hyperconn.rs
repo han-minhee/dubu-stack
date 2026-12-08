@@ -1606,3 +1606,372 @@ pub fn qwen4_hc_collapse_gated_q8_1(
     }
     dev.record_launch();
 }
+
+// ============================================================================
+// HY4-Flash Identity-Comb HyperConnections & DeepSeek-style Engram Kernels
+// ============================================================================
+
+const HY4_ENGRAM_EPS: f32 = 1.1920929e-7;
+const MAX_HY4_ENGRAM_H: usize = 4096;
+
+#[cube(launch_unchecked)]
+fn hy4_hc_mix_params_kernel(
+    mixes: &[f32],
+    hc_scale: &[f32],
+    hc_base: &[f32],
+    pre_out: &mut [f32],
+    post_out: &mut [f32],
+    hc: u32,
+    eps: f32,
+    magnitude: f32,
+    #[comptime] is_head: bool,
+) {
+    let t = CUBE_POS_X as usize;
+    let s = UNIT_POS_X as usize;
+    let hc_u = hc as usize;
+    if s >= hc_u {
+        terminate!();
+    }
+    let m_stride = if is_head { hc_u } else { hc_u * 2usize };
+    let pre_raw = mixes[t * m_stride + s] * hc_scale[0usize] + hc_base[s];
+    pre_out[t * hc_u + s] = 1.0f32 / (1.0f32 + f32::exp(-pre_raw)) + eps;
+    if !is_head {
+        let post_raw = mixes[t * m_stride + hc_u + s] * hc_scale[1usize] + hc_base[hc_u + s];
+        post_out[t * hc_u + s] = (1.0f32 / (1.0f32 + f32::exp(-post_raw))) * magnitude + eps;
+    }
+}
+
+/// HY4-Flash HC parameter activation (no Sinkhorn/comb):
+/// `pre = sigmoid(mix[..hc] * scale[0] + base[..hc]) + eps`,
+/// `post = sigmoid(mix[hc..] * scale[1] + base[hc..]) * magnitude + eps`.
+#[allow(clippy::too_many_arguments)]
+pub fn hy4_hc_mix_params(
+    dev: &UmaDevice,
+    mixes: &GpuBuffer,
+    hc_scale: &GpuBuffer,
+    hc_base: &GpuBuffer,
+    pre_out: &GpuBuffer,
+    post_out: Option<&GpuBuffer>,
+    batch: usize,
+    hc: usize,
+    eps: f32,
+    magnitude: f32,
+) {
+    let is_head = post_out.is_none();
+    let p_out = post_out.unwrap_or(pre_out);
+    unsafe {
+        hy4_hc_mix_params_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(hc.max(1) as u32),
+            mixes.as_arg(),
+            hc_scale.as_arg(),
+            hc_base.as_arg(),
+            pre_out.as_arg(),
+            p_out.as_arg(),
+            hc as u32,
+            eps,
+            magnitude,
+            is_head,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube(launch_unchecked)]
+fn hy4_hc_post_add_kernel(
+    block_out: &[f32],
+    post_w: &[f32],
+    streams: &mut [f32],
+    batch: u32,
+    hc: u32,
+    hidden: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    let b_u = batch as usize;
+    let hc_u = hc as usize;
+    let h_u = hidden as usize;
+    let total = b_u * hc_u * h_u;
+    if idx < total {
+        let d = idx % h_u;
+        let ts = idx / h_u;
+        let t = ts / hc_u;
+        streams[idx] += block_out[t * h_u + d] * post_w[ts];
+    }
+}
+
+/// In-place identity-comb HY4 HC post update: `streams[t, s, d] += block_out[t, d] * post[t, s]`.
+pub fn hy4_hc_post_add(
+    dev: &UmaDevice,
+    block_out: &GpuBuffer,
+    post_w: &GpuBuffer,
+    streams: &mut GpuBuffer,
+    batch: usize,
+    hc: usize,
+    hidden: usize,
+) {
+    let total = batch * hc * hidden;
+    let cubes = (total as u32).div_ceil(256).max(1);
+    unsafe {
+        hy4_hc_post_add_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            block_out.as_arg(),
+            post_w.as_arg(),
+            streams.as_arg(),
+            batch as u32,
+            hc as u32,
+            hidden as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube(launch_unchecked)]
+fn hy4_engram_norm_rows_kernel(
+    rows: &[f32],
+    lookup_norm: &[f32],
+    valid: &[f32],
+    out: &mut [f32],
+    n_cols: u32,
+    head_dim: u32,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let nc = n_cols as usize;
+    let hd = head_dim as usize;
+    let col = row % nc;
+    let row_off = row * hd;
+    let w_off = col * hd;
+    let v_mask = valid[row];
+
+    let mut local_ss = 0.0f32;
+    let mut d = tid;
+    while d < hd {
+        let x = rows[row_off + d];
+        local_ss += x * x;
+        d += cdim;
+    }
+    let plane_ss = plane_sum(local_ss);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+    let n_planes = cdim / (PLANE_DIM as usize);
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += shared[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(head_dim) + HY4_ENGRAM_EPS);
+
+    let mut d2 = tid;
+    while d2 < hd {
+        out[row_off + d2] = rows[row_off + d2] * inv_rms * lookup_norm[w_off + d2] * v_mask;
+        d2 += cdim;
+    }
+}
+
+/// Normalize looked-up Engram rows `[batch, n_cols, head_dim]` with `lookup_norm [n_cols, head_dim]`
+/// and mask with `valid [batch, n_cols]`, emitting `[batch, n_cols * head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn hy4_engram_norm_rows(
+    dev: &UmaDevice,
+    rows: &GpuBuffer,
+    lookup_norm: &GpuBuffer,
+    valid: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_cols: usize,
+    head_dim: usize,
+) {
+    let p = dev.profile.plane_dim.max(1);
+    let desired = (head_dim as u32).clamp(p, 256);
+    let cube_dim = desired.div_ceil(p).saturating_mul(p).clamp(p, 256);
+    unsafe {
+        hy4_engram_norm_rows_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static((batch * n_cols) as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            rows.as_arg(),
+            lookup_norm.as_arg(),
+            valid.as_arg(),
+            out.as_arg(),
+            n_cols as u32,
+            head_dim as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn hy4_engram_gate_delta_add_kernel(
+    streams: &mut [f32],
+    kv: &[f32],
+    kv_bias: &[f32],
+    egate: &[f32],
+    pre_gamma: &[f32],
+    hc_scale: &[f32],
+    valid: &[f32],
+    hc: u32,
+    h: u32,
+    n_cols: u32,
+) {
+    let t = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let hc_u = hc as usize;
+    let h_u = h as usize;
+    let nc = n_cols as usize;
+    let kv_stride = (hc_u + 1usize) * h_u;
+    let kv_base = t * kv_stride;
+    let val_off = kv_base + hc_u * h_u;
+    let vb_off = hc_u * h_u;
+
+    let mut sh_sig = Shared::<[f32]>::new_slice(MAX_HY4_ENGRAM_H);
+    let mut sh_red = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_red2 = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_red3 = Shared::<[f32]>::new_slice(MAX_PLANES);
+
+    let mut any_v = 0.0f32;
+    if tid == 0usize {
+        for c in 0..nc {
+            any_v += valid[t * nc + c];
+        }
+        sh_red3[0usize] = select(any_v > 0.0f32, 1.0f32, 0.0f32);
+    }
+    let mut val_ss = 0.0f32;
+    let mut d = tid;
+    while d < h_u {
+        let v = kv[val_off + d] + kv_bias[vb_off + d];
+        sh_sig[d] = v;
+        val_ss += v * v;
+        d += cdim;
+    }
+    let p_vss = plane_sum(val_ss);
+    if UNIT_POS_PLANE == 0u32 {
+        sh_red[PLANE_POS as usize] = p_vss;
+    }
+    sync_cube();
+    let n_planes = cdim / (PLANE_DIM as usize);
+    let mut tot_vss = 0.0f32;
+    for p in 0..n_planes {
+        tot_vss += sh_red[p];
+    }
+    let any_mask = sh_red3[0usize];
+    if any_mask == 0.0f32 {
+        terminate!();
+    }
+    let inv_rms_val = 1.0f32 / f32::sqrt(tot_vss / f32::cast_from(h) + HY4_ENGRAM_EPS);
+    let mut d2 = tid;
+    while d2 < h_u {
+        sh_sig[d2] = sh_sig[d2] * inv_rms_val * pre_gamma[d2];
+        d2 += cdim;
+    }
+    sync_cube();
+
+    let inv_sqrt_h = 1.0f32 / f32::sqrt(f32::cast_from(h));
+    for s in 0..hc_u {
+        let s_off = s * h_u;
+        let x_off = (t * hc_u + s) * h_u;
+        let k_off = kv_base + s_off;
+
+        let mut x_ss = 0.0f32;
+        let mut k_ss = 0.0f32;
+        let mut i = tid;
+        while i < h_u {
+            let xv = streams[x_off + i];
+            let kv_v = kv[k_off + i] + kv_bias[s_off + i];
+            x_ss += xv * xv;
+            k_ss += kv_v * kv_v;
+            i += cdim;
+        }
+        let px = plane_sum(x_ss);
+        let pk = plane_sum(k_ss);
+        if UNIT_POS_PLANE == 0u32 {
+            sh_red[PLANE_POS as usize] = px;
+            sh_red2[PLANE_POS as usize] = pk;
+        }
+        sync_cube();
+        let mut tx = 0.0f32;
+        let mut tk = 0.0f32;
+        for p in 0..n_planes {
+            tx += sh_red[p];
+            tk += sh_red2[p];
+        }
+        let inv_rx = 1.0f32 / f32::sqrt(tx / f32::cast_from(h) + HY4_ENGRAM_EPS);
+        let inv_rk = 1.0f32 / f32::sqrt(tk / f32::cast_from(h) + HY4_ENGRAM_EPS);
+
+        let mut local_dot = 0.0f32;
+        let mut i2 = tid;
+        while i2 < h_u {
+            let xn = streams[x_off + i2] * inv_rx;
+            let kn = (kv[k_off + i2] + kv_bias[s_off + i2]) * inv_rk;
+            local_dot += xn * kn * egate[s_off + i2];
+            i2 += cdim;
+        }
+        let pdot = plane_sum(local_dot);
+        if UNIT_POS_PLANE == 0u32 {
+            sh_red[PLANE_POS as usize] = pdot;
+        }
+        sync_cube();
+        let mut full_dot = 0.0f32;
+        for p in 0..n_planes {
+            full_dot += sh_red[p];
+        }
+        full_dot *= inv_sqrt_h;
+        let mag = f32::sqrt(f32::max(f32::abs(full_dot), 1.0e-6_f32));
+        let sgn = select(full_dot < 0.0f32, -1.0f32, 1.0f32);
+        let gate = 1.0f32 / (1.0f32 + f32::exp(-(mag * sgn)));
+
+        let mut i3 = tid;
+        while i3 < h_u {
+            streams[x_off + i3] += sh_sig[i3] * (gate + hc_scale[s_off + i3]);
+            i3 += cdim;
+        }
+        sync_cube();
+    }
+}
+
+/// Fused HY4 Engram gate + delta residual addition on GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn hy4_engram_gate_delta_add(
+    dev: &UmaDevice,
+    streams: &mut GpuBuffer,
+    kv: &GpuBuffer,
+    kv_bias: &GpuBuffer,
+    egate: &GpuBuffer,
+    pre_gamma: &GpuBuffer,
+    hc_scale: &GpuBuffer,
+    valid: &GpuBuffer,
+    batch: usize,
+    hc: usize,
+    h: usize,
+    n_cols: usize,
+) {
+    assert!(
+        h <= MAX_HY4_ENGRAM_H,
+        "hy4_engram_gate_delta_add requires h <= {MAX_HY4_ENGRAM_H}, got {h}"
+    );
+    unsafe {
+        hy4_engram_gate_delta_add_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(256),
+            streams.as_arg(),
+            kv.as_arg(),
+            kv_bias.as_arg(),
+            egate.as_arg(),
+            pre_gamma.as_arg(),
+            hc_scale.as_arg(),
+            valid.as_arg(),
+            hc as u32,
+            h as u32,
+            n_cols as u32,
+        );
+    }
+    dev.record_launch();
+}

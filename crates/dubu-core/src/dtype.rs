@@ -41,13 +41,14 @@ pub enum DType {
     U2_TMAC = 16,
     Q5_0 = 17,
     Q5_1 = 18,
+    F8_E4M3 = 19,
 }
 
 impl DType {
     /// Number of scalar elements per quantization block (1 for unquantized).
     pub const fn block_size(self) -> usize {
         match self {
-            Self::F32 | Self::F16 | Self::BF16 => 1,
+            Self::F32 | Self::F16 | Self::BF16 | Self::F8_E4M3 => 1,
             Self::Q4_0
             | Self::Q5_0
             | Self::Q5_1
@@ -67,6 +68,7 @@ impl DType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
+            Self::F8_E4M3 => 1,
             Self::Q4_0 => 18,       // 2B f16 scale + 16B nibbles
             Self::Q5_0 => 22,       // 2B f16 scale + 4B qh + 16B nibbles
             Self::Q5_1 => 24,       // 2B f16 scale + 2B f16 min + 4B qh + 16B nibbles
@@ -119,6 +121,7 @@ impl DType {
         Ok(match self {
             Self::F32 => cols * 4,
             Self::F16 | Self::BF16 => cols * 2,
+            Self::F8_E4M3 => cols,
             // Q4_0 SoA: 16B qs + 2B scale (padded to 4B pairs across row)
             Self::Q4_0 => n_blocks * 16 + n_blocks.div_ceil(2) * 4,
             Self::Q5_0 => n_blocks * 22,
@@ -150,6 +153,7 @@ impl DType {
             Self::F32 => "f32",
             Self::F16 => "f16",
             Self::BF16 => "bf16",
+            Self::F8_E4M3 => "f8_e4m3",
             Self::Q4_0 => "q4_0",
             Self::Q5_0 => "q5_0",
             Self::Q5_1 => "q5_1",
@@ -190,6 +194,7 @@ impl DType {
             16 => Ok(Self::U2_TMAC),
             17 => Ok(Self::Q5_0),
             18 => Ok(Self::Q5_1),
+            19 => Ok(Self::F8_E4M3),
             other => Err(CoreError::UnsupportedDType(format!("dtype id {other}"))),
         }
     }

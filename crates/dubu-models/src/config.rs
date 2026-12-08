@@ -33,6 +33,7 @@ pub enum ModelArch {
     Inkling2,
     Inkling2Loop,
     MiniMaxM3,
+    Hy4Flash,
 }
 
 impl ModelArch {
@@ -58,6 +59,7 @@ impl ModelArch {
             "inkling2" => Ok(Self::Inkling2),
             "inkling2_loop" | "inkling2-loop" => Ok(Self::Inkling2Loop),
             "minimax-m3" | "minimax_m3" | "minimaxm3" => Ok(Self::MiniMaxM3),
+            "hy_v4_flash" | "hy-v4-flash" | "hy4_flash" => Ok(Self::Hy4Flash),
             other => Err(ModelError::Unsupported(format!(
                 "architecture {other} is not supported yet"
             ))),
@@ -76,6 +78,7 @@ impl ModelArch {
             Self::Inkling2 => "inkling2",
             Self::Inkling2Loop => "inkling2_loop",
             Self::MiniMaxM3 => "minimax-m3",
+            Self::Hy4Flash => "hy_v4_flash",
         }
     }
 
@@ -101,6 +104,7 @@ impl ModelArch {
                 | Self::Inkling2
                 | Self::Inkling2Loop
                 | Self::MiniMaxM3
+                | Self::Hy4Flash
         )
     }
 }
@@ -266,6 +270,39 @@ impl Default for MiniMaxM3Config {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Hy4FlashConfig {
+    pub hc_mult: usize,
+    pub hc_eps: f32,
+    pub hc_magnitude: f32,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub key_length_mla: usize,
+    pub value_length_mla: usize,
+    pub rope_freq_base_swa: f32,
+    pub head_counts: Vec<usize>,
+    pub nextn_head_count: usize,
+    pub nextn_is_swa: bool,
+    pub indexer_heads: usize,
+    pub indexer_dim: usize,
+    pub indexer_top_k: usize,
+    pub indexer_kpool: usize,
+    pub indexer_kpool_select_tail: bool,
+    pub indexer_types: Vec<bool>,
+    pub expert_latent_length: usize,
+    pub swiglu_clamp_exp: Vec<f32>,
+    pub has_mtp: bool,
+    pub engram_layers: Vec<usize>,
+    pub engram_ngram_size: usize,
+    pub engram_heads_per_ngram: usize,
+    pub engram_ple_dim: usize,
+    pub engram_pad_token: u32,
+    pub engram_multipliers: Vec<u64>,
+    pub engram_offsets: Vec<u64>,
+    pub engram_vocab_sizes: Vec<u64>,
+    pub engram_token_map: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FrontierConfig {
     pub rope_dim: usize,
     pub rope_offset: usize,
@@ -288,6 +325,7 @@ pub struct FrontierConfig {
     pub deepseek41: DeepSeekV41Config,
     pub inkling2: Inkling2Config,
     pub minimax_m3: MiniMaxM3Config,
+    pub hy4: Hy4FlashConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,8 +380,25 @@ impl ModelConfig {
                 "blk.{}.nextn.eh_proj.weight",
                 raw_block_count - qwen4_nextn_layers
             ));
+        let hy4_indexer_types_raw = if matches!(arch, ModelArch::Hy4Flash) {
+            meta.get_bool_array(&format!("{p}.attention.indexer.types"))
+                .or_else(|| meta.get_bool_array(&format!("{p}.indexer.types")))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let hy4_has_mtp = matches!(arch, ModelArch::Hy4Flash)
+            && ((raw_block_count > 1 && hy4_indexer_types_raw.len() == raw_block_count - 1)
+                || gguf
+                    .tensors
+                    .contains_key(&format!("blk.{}.nextn.eh_proj.weight", raw_block_count - 1))
+                || gguf
+                    .tensors
+                    .contains_key(&format!("blk.{}.nextn_eh_proj.weight", raw_block_count - 1)));
         let n_layers = if qwen4_mtp_inside {
             raw_block_count - qwen4_nextn_layers
+        } else if hy4_has_mtp {
+            raw_block_count - 1
         } else {
             raw_block_count
         };
@@ -367,6 +422,10 @@ impl ModelConfig {
             .unwrap_or(intermediate_size as u32) as usize;
         let n_heads = meta
             .get_u32(&format!("{p}.attention.head_count"))
+            .or_else(|| {
+                meta.get_u32_array(&format!("{p}.attention.head_count"))
+                    .and_then(|v| v.into_iter().max())
+            })
             .ok_or_else(|| ModelError::Unsupported(format!("missing {p}.attention.head_count")))?
             as usize;
         let n_kv_heads = meta
@@ -410,6 +469,7 @@ impl ModelConfig {
             .unwrap_or_default();
         let sliding_window = meta
             .get_u32(&format!("{p}.attention.sliding_window"))
+            .or_else(|| meta.get_u32(&format!("{p}.sliding_window")))
             .unwrap_or(0) as usize;
         let final_logit_softcap = meta
             .get_f32(&format!("{p}.final_logit_softcapping"))
@@ -808,6 +868,147 @@ impl ModelConfig {
                     msa_full_pattern: full_pat,
                 };
             }
+            ModelArch::Hy4Flash => {
+                let hc_mult = meta
+                    .get_u32(&format!("{p}.hyper_connection.count"))
+                    .unwrap_or(4) as usize;
+                let hc_eps = meta
+                    .get_f32(&format!("{p}.hyper_connection.epsilon"))
+                    .unwrap_or(1e-6);
+                let hc_magnitude = meta
+                    .get_f32(&format!("{p}.hyper_connection.magnitude"))
+                    .unwrap_or(2.0);
+                let q_lora_rank = meta
+                    .get_u32(&format!("{p}.attention.q_lora_rank"))
+                    .unwrap_or(1024) as usize;
+                let kv_lora_rank = meta
+                    .get_u32(&format!("{p}.attention.kv_lora_rank"))
+                    .unwrap_or(512) as usize;
+                let key_length_mla = meta
+                    .get_u32(&format!("{p}.attention.key_length_mla"))
+                    .unwrap_or(256) as usize;
+                let value_length_mla =
+                    meta.get_u32(&format!("{p}.attention.value_length_mla"))
+                        .unwrap_or(key_length_mla as u32) as usize;
+                let rope_freq_base_swa = meta
+                    .get_f32(&format!("{p}.rope.freq_base_swa"))
+                    .unwrap_or(10000.0);
+                frontier.rope_offset = kv_lora_rank;
+                let raw_head_counts: Vec<usize> = meta
+                    .get_u32_array(&format!("{p}.attention.head_count"))
+                    .map(|v| v.into_iter().map(|x| x as usize).collect())
+                    .unwrap_or_else(|| vec![n_heads; raw_block_count]);
+                let nextn_head_count = if hy4_has_mtp {
+                    raw_head_counts.get(n_layers).copied().unwrap_or(32)
+                } else {
+                    0
+                };
+                let nextn_is_swa = if hy4_has_mtp {
+                    frontier
+                        .sliding_window_pattern
+                        .get(n_layers)
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                frontier.sliding_window_pattern.truncate(n_layers);
+                let mut head_counts = raw_head_counts;
+                head_counts.truncate(n_layers);
+                if head_counts.len() < n_layers {
+                    head_counts.resize(n_layers, n_heads);
+                }
+                let mut indexer_types = if hy4_indexer_types_raw.is_empty() {
+                    vec![false; n_layers]
+                } else {
+                    hy4_indexer_types_raw
+                };
+                indexer_types.truncate(n_layers);
+                if indexer_types.len() < n_layers {
+                    indexer_types.resize(n_layers, false);
+                }
+                let swiglu_clamp_exp = meta
+                    .get_f32_array(&format!("{p}.swiglu_clamp_exp"))
+                    .or_else(|| {
+                        meta.get_f32(&format!("{p}.swiglu_clamp_exp"))
+                            .map(|v| vec![v; raw_block_count])
+                    })
+                    .unwrap_or_else(|| vec![10.0; n_layers]);
+                frontier.hy4 = Hy4FlashConfig {
+                    hc_mult,
+                    hc_eps,
+                    hc_magnitude,
+                    q_lora_rank,
+                    kv_lora_rank,
+                    key_length_mla,
+                    value_length_mla,
+                    rope_freq_base_swa,
+                    head_counts,
+                    nextn_head_count,
+                    nextn_is_swa,
+                    indexer_heads: meta
+                        .get_u32(&format!("{p}.attention.indexer.head_count"))
+                        .or_else(|| meta.get_u32(&format!("{p}.indexer.head_count")))
+                        .unwrap_or(16) as usize,
+                    indexer_dim: meta
+                        .get_u32(&format!("{p}.attention.indexer.key_length"))
+                        .or_else(|| meta.get_u32(&format!("{p}.indexer.key_length")))
+                        .unwrap_or(128) as usize,
+                    indexer_top_k: meta
+                        .get_u32(&format!("{p}.attention.indexer.top_k"))
+                        .or_else(|| meta.get_u32(&format!("{p}.indexer.top_k")))
+                        .unwrap_or(2048) as usize,
+                    indexer_kpool: meta
+                        .get_u32(&format!("{p}.attention.indexer.kpool"))
+                        .or_else(|| meta.get_u32(&format!("{p}.indexer.kpool")))
+                        .unwrap_or(4) as usize,
+                    indexer_kpool_select_tail: meta
+                        .get_bool(&format!("{p}.attention.indexer.kpool_select_tail"))
+                        .or_else(|| meta.get_bool(&format!("{p}.indexer.kpool_select_tail")))
+                        .or_else(|| {
+                            meta.get_u32(&format!("{p}.attention.indexer.kpool_select_tail"))
+                                .or_else(|| meta.get_u32(&format!("{p}.indexer.kpool_select_tail")))
+                                .map(|v| v != 0)
+                        })
+                        .unwrap_or(true),
+                    indexer_types,
+                    expert_latent_length: meta
+                        .get_u32(&format!("{p}.expert_latent_length"))
+                        .unwrap_or(expert_intermediate_size as u32)
+                        as usize,
+                    swiglu_clamp_exp,
+                    has_mtp: hy4_has_mtp,
+                    engram_layers: meta
+                        .get_u32_array(&format!("{p}.ple.layers"))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    engram_ngram_size: meta.get_u32(&format!("{p}.ple.ngram_size")).unwrap_or(3)
+                        as usize,
+                    engram_heads_per_ngram: meta
+                        .get_u32(&format!("{p}.ple.heads_per_ngram"))
+                        .unwrap_or(8) as usize,
+                    engram_ple_dim: meta
+                        .get_u32(&format!("{p}.embedding_length_per_layer_input"))
+                        .unwrap_or(96) as usize,
+                    engram_pad_token: meta
+                        .get_u32(&format!("{p}.engram.pad_token_id"))
+                        .unwrap_or(0),
+                    engram_multipliers: meta
+                        .get_u64_array(&format!("{p}.ple.layer_multipliers"))
+                        .unwrap_or_default(),
+                    engram_offsets: meta
+                        .get_u64_array(&format!("{p}.ple.head_offsets"))
+                        .unwrap_or_default(),
+                    engram_vocab_sizes: meta
+                        .get_u64_array(&format!("{p}.ple.head_vocab_sizes"))
+                        .unwrap_or_default(),
+                    engram_token_map: meta
+                        .get_i32_array(&format!("{p}.engram.token_map"))
+                        .unwrap_or_default(),
+                };
+            }
             _ => {}
         }
 
@@ -1187,6 +1388,46 @@ impl ModelConfig {
                     });
                 }
             }
+            ModelArch::Hy4Flash => {
+                let hy = &self.frontier.hy4;
+                for il in 0..self.n_layers {
+                    let is_swa = self
+                        .frontier
+                        .sliding_window_pattern
+                        .get(il)
+                        .copied()
+                        .unwrap_or(false);
+                    let _has_indexer = hy.indexer_types.get(il).copied().unwrap_or(false);
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: 1,
+                        head_dim: self.head_dim,
+                        shared_source: None,
+                        kv_tied_k_v: true,
+                        is_recurrent: false,
+                        window_size: if is_swa {
+                            self.frontier.sliding_window
+                        } else {
+                            0
+                        },
+                        indexer_k_dim: 0,
+                    });
+                }
+                if hy.has_mtp {
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: 1,
+                        head_dim: self.head_dim,
+                        shared_source: None,
+                        kv_tied_k_v: true,
+                        is_recurrent: false,
+                        window_size: if hy.nextn_is_swa {
+                            self.frontier.sliding_window
+                        } else {
+                            0
+                        },
+                        indexer_k_dim: 0,
+                    });
+                }
+            }
             ModelArch::Inkling2Loop => {
                 let ink = &self.frontier.inkling2;
                 let total_visits = ink.total_visits(self.n_layers);
@@ -1261,6 +1502,10 @@ impl ModelConfig {
         self.frontier.qwen4.recurrent_layers.truncate(max_layers);
         self.frontier.qwen4.compress_ratios.truncate(max_layers);
         self.frontier.qwen4.ple_layers.retain(|&l| l < max_layers);
+        self.frontier.hy4.head_counts.truncate(max_layers);
+        self.frontier.hy4.indexer_types.truncate(max_layers);
+        self.frontier.hy4.engram_layers.retain(|&l| l < max_layers);
+        self.frontier.sliding_window_pattern.truncate(max_layers);
         original
     }
 }

@@ -9,6 +9,7 @@ pub mod scratch;
 pub mod weights;
 
 pub use arch::gemma4::Gemma4DecodeProfile;
+pub use arch::hy4_flash::Hy4FlashDecodeProfile;
 pub use arch::minimax_m3::MiniMaxM3DecodeProfile;
 pub use arch::qwen4::Qwen4DecodeProfile;
 pub use config::{FfnActivation, FrontierConfig, ModelArch, ModelConfig, ModelError, Result};

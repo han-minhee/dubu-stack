@@ -206,7 +206,7 @@ fn first_shard_key(shard: &DubuShardFile, candidates: &[String; 2]) -> Option<St
 }
 
 /// Load a 2D matrix from GGUF, optionally slicing rows (`axis=Some(0)`) or cols (`axis=Some(1)`) for TP.
-fn load_gguf_matrix_sharded(
+pub(super) fn load_gguf_matrix_sharded(
     dev: &UmaDevice,
     gguf: &GgufFile,
     name: &str,
@@ -671,7 +671,7 @@ fn exchange_mm_comm_peer_bf16(
     Ok(None)
 }
 
-fn all_reduce_mm_comm_inplace(
+pub(super) fn all_reduce_mm_comm_inplace(
     dev: &UmaDevice,
     comm: &dyn CommBackend,
     scratch: &mut ExecutionScratch,

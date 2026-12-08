@@ -127,6 +127,38 @@ pub struct ExecutionScratch {
     pub mm_moe_tile_meta: GpuBuffer,
     pub mm_moe_tile_count: GpuBuffer,
     pub mm_comm_host: Vec<f32>,
+    // HY4-Flash zero-alloc scratch
+    pub hy4_hc_mixes: GpuBuffer,
+    pub hy4_hc_pre: GpuBuffer,
+    pub hy4_hc_post: GpuBuffer,
+    pub hy4_cur: GpuBuffer,
+    pub hy4_block_out: GpuBuffer,
+    pub hy4_q_a: GpuBuffer,
+    pub hy4_q_nope: GpuBuffer,
+    pub hy4_q_pe: GpuBuffer,
+    pub hy4_q_abs: GpuBuffer,
+    pub hy4_q_gate: GpuBuffer,
+    pub hy4_idx_q: GpuBuffer,
+    pub hy4_idx_w: GpuBuffer,
+    pub hy4_idx_k: GpuBuffer,
+    pub hy4_idx_iv: GpuBuffer,
+    pub hy4_idx_ig: GpuBuffer,
+    pub hy4_idx_scores: GpuBuffer,
+    pub hy4_idx_sel_pos: GpuBuffer,
+    pub hy4_idx_sel_cnt: GpuBuffer,
+    pub hy4_moe_top_idx: GpuBuffer,
+    pub hy4_moe_top_w: GpuBuffer,
+    pub hy4_moe_act: GpuBuffer,
+    pub hy4_latent_in: GpuBuffer,
+    pub hy4_latent_out: GpuBuffer,
+    pub hy4_shexp_out: GpuBuffer,
+    pub hy4_engram_rows: GpuBuffer,
+    pub hy4_engram_valid: GpuBuffer,
+    pub hy4_engram_normed: GpuBuffer,
+    pub hy4_engram_kv: GpuBuffer,
+    pub hy4_engram_bias: GpuBuffer,
+    pub hy4_engram_gate: GpuBuffer,
+    pub hy4_mtp_h: GpuBuffer,
 }
 
 impl ExecutionScratch {
@@ -137,13 +169,15 @@ impl ExecutionScratch {
         let hc_mult = match cfg.arch {
             crate::config::ModelArch::Qwen4 => f.qwen4.hc_mult.max(1),
             crate::config::ModelArch::DeepSeekV41 => f.deepseek41.hc_mult.max(1),
+            crate::config::ModelArch::Hy4Flash => f.hy4.hc_mult.max(1),
             _ => 1,
         };
         let stream_hidden = cfg.hidden_size * hc_mult;
         let max_head_dim = cfg
             .head_dim
             .max(f.gemma4.head_dim_global)
-            .max(f.gemma4.head_dim_swa);
+            .max(f.gemma4.head_dim_swa)
+            .max(f.hy4.kv_lora_rank);
         let max_q_dim = (cfg.n_heads * max_head_dim * 2)
             .max(
                 f.qwen4.ssm_k_heads * f.qwen4.ssm_d_k * 2
@@ -151,6 +185,7 @@ impl ExecutionScratch {
             )
             .max(f.deepseek41.q_lora_rank)
             .max(f.deepseek41.o_groups * f.deepseek41.o_group_rank)
+            .max(cfg.n_heads * f.hy4.kv_lora_rank.max(max_head_dim))
             .max(cfg.q_dim());
         let max_kv_dim = (cfg.n_kv_heads * max_head_dim)
             .max(f.gemma4.n_kv_heads_global * max_head_dim)
@@ -192,6 +227,23 @@ impl ExecutionScratch {
             }
         };
         let is_mm = cfg.arch == crate::config::ModelArch::MiniMaxM3;
+        let is_hy4 = cfg.arch == crate::config::ModelArch::Hy4Flash;
+        let hy4_len = |n: usize| if is_hy4 { n.max(1) } else { 1 };
+        let hy4_idx_h = f.hy4.indexer_heads.max(1);
+        let hy4_idx_d = f.hy4.indexer_dim.max(1);
+        let hy4_kpool = f.hy4.indexer_kpool.max(1);
+        let hy4_init_pools = cfg.max_context_len.div_ceil(hy4_kpool).clamp(1, 8192);
+        let hy4_max_sel = (f.hy4.indexer_top_k + hy4_kpool).max(64);
+        let hy4_lat = f
+            .hy4
+            .expert_latent_length
+            .max(cfg.expert_intermediate_size)
+            .max(1);
+        let hy4_nope = f.hy4.key_length_mla.saturating_sub(f.rope_dim).max(1);
+        let hy4_eng_cols = (f.hy4.engram_ngram_size.saturating_sub(1).max(1)
+            * f.hy4.engram_heads_per_ngram.max(1))
+        .max(1);
+        let hy4_ple_dim = f.hy4.engram_ple_dim.max(1);
         let mm_len = |n: usize| if is_mm { n.max(1) } else { 1 };
         let mm_msa_k = f.minimax_m3.msa_top_k.max(1);
         let mm_msa_bsize = f.minimax_m3.msa_block_size.max(1);
@@ -321,14 +373,22 @@ impl ExecutionScratch {
             mm_moe_act_rot: dev.empty_f32(mm_len(max_batch * q4_k_used * q4_d_ff)),
             mm_shared_out: dev.empty_f32(mm_len(max_batch * cfg.hidden_size)),
             mm_dense_act_rot: dev.empty_f32(mm_len(max_batch * max_inter)),
-            mm_comm_buf: dev.empty_f32(mm_len(cfg.hidden_size)),
-            mm_comm_bf16_tx: dev.empty_u32(mm_len(cfg.hidden_size.div_ceil(2))),
-            mm_comm_bf16_tx_host: if is_mm {
+            mm_comm_buf: dev.empty_f32(if is_hy4 {
+                max_batch * cfg.hidden_size
+            } else {
+                mm_len(cfg.hidden_size)
+            }),
+            mm_comm_bf16_tx: dev.empty_u32(if is_hy4 {
+                (max_batch * cfg.hidden_size).div_ceil(2)
+            } else {
+                mm_len(cfg.hidden_size.div_ceil(2))
+            }),
+            mm_comm_bf16_tx_host: if is_mm || is_hy4 {
                 Vec::with_capacity(max_batch * cfg.hidden_size * 2)
             } else {
                 Vec::new()
             },
-            mm_comm_bf16_rx_host: if is_mm {
+            mm_comm_bf16_rx_host: if is_mm || is_hy4 {
                 Vec::with_capacity(max_batch * cfg.hidden_size * 2)
             } else {
                 Vec::new()
@@ -336,11 +396,44 @@ impl ExecutionScratch {
             mm_moe_slot_out: dev.empty_f32(1),
             mm_moe_tile_meta: dev.empty_u32(mm_len(512 * 34)),
             mm_moe_tile_count: dev.empty_u32(mm_len(1)),
-            mm_comm_host: if is_mm {
+            mm_comm_host: if is_mm || is_hy4 {
                 Vec::with_capacity(max_batch * cfg.hidden_size)
             } else {
                 Vec::new()
             },
+            hy4_hc_mixes: dev.empty_f32(hy4_len(max_batch * (hc_mult + 2) * hc_mult)),
+            hy4_hc_pre: dev.empty_f32(hy4_len(max_batch * hc_mult)),
+            hy4_hc_post: dev.empty_f32(hy4_len(max_batch * hc_mult)),
+            hy4_cur: dev.empty_f32(hy4_len(max_batch * cfg.hidden_size)),
+            hy4_block_out: dev.empty_f32(hy4_len(max_batch * cfg.hidden_size)),
+            hy4_q_a: dev.empty_f32(hy4_len(max_batch * f.hy4.q_lora_rank.max(1))),
+            hy4_q_nope: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * hy4_nope)),
+            hy4_q_pe: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * f.rope_dim.max(1))),
+            hy4_q_abs: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * max_head_dim)),
+            hy4_q_gate: dev.empty_f32(hy4_len(
+                max_batch * cfg.n_heads.max(1) * f.hy4.value_length_mla.max(1),
+            )),
+            hy4_idx_q: dev.empty_f32(hy4_len(max_batch * hy4_idx_h * hy4_idx_d)),
+            hy4_idx_w: dev.empty_f32(hy4_len(max_batch * hy4_idx_h)),
+            hy4_idx_k: dev.empty_f32(hy4_len(max_batch * hy4_idx_d)),
+            hy4_idx_iv: dev.empty_f32(hy4_len(max_batch * hy4_idx_d)),
+            hy4_idx_ig: dev.empty_f32(hy4_len(max_batch * hy4_idx_d)),
+            hy4_idx_scores: dev.empty_f32(hy4_len(max_batch * hy4_init_pools)),
+            hy4_idx_sel_pos: dev.empty_u32(hy4_len(max_batch * hy4_max_sel)),
+            hy4_idx_sel_cnt: dev.empty_u32(hy4_len(max_batch)),
+            hy4_moe_top_idx: dev.empty_u32(hy4_len(max_batch * q4_k_used)),
+            hy4_moe_top_w: dev.empty_f32(hy4_len(max_batch * q4_k_used)),
+            hy4_moe_act: dev.empty_f32(hy4_len(max_batch * q4_k_used * q4_d_ff)),
+            hy4_latent_in: dev.empty_f32(hy4_len(max_batch * hy4_lat)),
+            hy4_latent_out: dev.empty_f32(hy4_len(max_batch * hy4_lat)),
+            hy4_shexp_out: dev.empty_f32(hy4_len(max_batch * cfg.hidden_size)),
+            hy4_engram_rows: dev.empty_f32(hy4_len(max_batch * hy4_eng_cols * hy4_ple_dim)),
+            hy4_engram_valid: dev.empty_f32(hy4_len(max_batch * hy4_eng_cols)),
+            hy4_engram_normed: dev.empty_f32(hy4_len(max_batch * hy4_eng_cols * hy4_ple_dim)),
+            hy4_engram_kv: dev.empty_f32(hy4_len(max_batch * 5 * cfg.hidden_size)),
+            hy4_engram_bias: dev.empty_f32(hy4_len(max_batch * 5)),
+            hy4_engram_gate: dev.empty_f32(hy4_len(max_batch * hc_mult)),
+            hy4_mtp_h: dev.empty_f32(hy4_len(max_batch * cfg.hidden_size)),
         }
     }
 
@@ -423,10 +516,35 @@ impl ExecutionScratch {
         let exact = len.max(1);
         if self.mm_comm_buf.len != exact {
             self.mm_comm_buf = dev.empty_f32(exact);
+            self.mm_comm_bf16_tx = dev.empty_u32(exact.div_ceil(2));
         }
-        let pairs = exact.div_ceil(2).max(1);
-        if self.mm_comm_bf16_tx.len != pairs {
-            self.mm_comm_bf16_tx = dev.empty_u32(pairs);
+        if self.mm_comm_bf16_tx_host.capacity() < exact * 2 {
+            self.mm_comm_bf16_tx_host.reserve(exact * 2);
+            self.mm_comm_bf16_rx_host.reserve(exact * 2);
+        }
+        if self.mm_comm_host.capacity() < exact {
+            self.mm_comm_host.reserve(exact);
+        }
+    }
+
+    pub fn ensure_hy4_idx(
+        &mut self,
+        dev: &UmaDevice,
+        batch: usize,
+        n_pools: usize,
+        max_sel: usize,
+    ) {
+        let needed_scores = (batch * n_pools).max(1);
+        if self.hy4_idx_scores.len < needed_scores {
+            self.hy4_idx_scores =
+                dev.empty_f32(needed_scores.next_power_of_two().max(needed_scores));
+        }
+        let needed_sel = (batch * max_sel).max(1);
+        if self.hy4_idx_sel_pos.len < needed_sel {
+            self.hy4_idx_sel_pos = dev.empty_u32(needed_sel.next_power_of_two().max(needed_sel));
+        }
+        if self.hy4_idx_sel_cnt.len < batch {
+            self.hy4_idx_sel_cnt = dev.empty_u32(batch.next_power_of_two().max(batch));
         }
     }
 

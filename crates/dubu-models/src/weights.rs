@@ -74,6 +74,7 @@ pub enum ModelWeightsVariant {
     DeepSeekV41(Box<crate::arch::deepseek41::DeepSeekV41Weights>),
     Inkling2(Box<crate::arch::inkling2::Inkling2Weights>),
     MiniMaxM3(Box<crate::arch::minimax_m3::MiniMaxM3Weights>),
+    Hy4Flash(Box<crate::arch::hy4_flash::Hy4FlashWeights>),
 }
 
 pub struct TransformerWeights {
@@ -101,6 +102,7 @@ impl TransformerWeights {
                 .per_layer_tok_embd
                 .as_ref()
                 .map_or(0, |t| t.resident_ram_bytes()),
+            ModelWeightsVariant::Hy4Flash(h) => h.host_resident_bytes(),
             _ => 0,
         }
     }
@@ -120,6 +122,7 @@ impl TransformerWeights {
                 .per_layer_tok_embd
                 .as_ref()
                 .map_or(0, |t| t.ssd_offload_bytes()),
+            ModelWeightsVariant::Hy4Flash(h) => h.ssd_offload_bytes(),
             _ => 0,
         }
     }
@@ -130,6 +133,9 @@ impl TransformerWeights {
             ModelWeightsVariant::Qwen4(q) => q.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
             ModelWeightsVariant::DeepSeekV41(d) => {
                 d.per_layer_tok_embd.as_ref().and_then(|t| t.stats())
+            }
+            ModelWeightsVariant::Hy4Flash(h) => {
+                h.per_layer_tok_embd.as_ref().and_then(|t| t.stats())
             }
             _ => None,
         }
@@ -1029,7 +1035,7 @@ impl TransformerWeights {
         let (token_embd, output) = dev.with_persistent_allocations(|| -> Result<_> {
             let token_embd = if let Some(d) = dist
                 && d.vocab_sharded
-                && cfg.arch == ModelArch::MiniMaxM3
+                && matches!(cfg.arch, ModelArch::MiniMaxM3 | ModelArch::Hy4Flash)
             {
                 let info = gguf.tensor_info("token_embd.weight")?;
                 let (rows, cols) = info.matrix_shape()?;
@@ -1083,7 +1089,7 @@ impl TransformerWeights {
             } else {
                 let out_p = if let Some(d) = dist
                     && d.vocab_sharded
-                    && cfg.arch == ModelArch::MiniMaxM3
+                    && matches!(cfg.arch, ModelArch::MiniMaxM3 | ModelArch::Hy4Flash)
                 {
                     slice_prepared_rows(
                         gguf,
@@ -1151,6 +1157,16 @@ impl TransformerWeights {
                     opts,
                     dist,
                     &mut total_gpu_bytes,
+                )?,
+            )),
+            ModelArch::Hy4Flash => ModelWeightsVariant::Hy4Flash(Box::new(
+                crate::arch::hy4_flash::load_hy4_flash_weights_with_dist(
+                    dev,
+                    gguf,
+                    cfg,
+                    opts,
+                    &mut total_gpu_bytes,
+                    dist,
                 )?,
             )),
             _ => unreachable!(),
@@ -1675,7 +1691,8 @@ fn prepare_raw_slice_into(
         | DType::Q5_K
         | DType::Q6_K
         | DType::NVFP4
-        | DType::MXFP4 => {
+        | DType::MXFP4
+        | DType::F8_E4M3 => {
             if matches!(
                 dtype,
                 DType::Q3_K | DType::Q5_0 | DType::Q5_1 | DType::Q5_K | DType::Q6_K
@@ -1831,7 +1848,13 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
             rows: p.rows,
             cols: p.cols,
         },
-        DType::BF16 | DType::Q3_K | DType::Q5_0 | DType::Q5_1 | DType::NVFP4 | DType::MXFP4 => {
+        DType::BF16
+        | DType::Q3_K
+        | DType::Q5_0
+        | DType::Q5_1
+        | DType::NVFP4
+        | DType::MXFP4
+        | DType::F8_E4M3 => {
             unreachable!("converted during prepare_matrix_from_gguf")
         }
         other @ (DType::UQ4_BF

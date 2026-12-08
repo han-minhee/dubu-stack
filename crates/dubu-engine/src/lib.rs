@@ -1047,7 +1047,10 @@ impl Engine {
             let mut itl_ms = Vec::with_capacity(params.max_tokens.saturating_sub(1));
             let mut draft_proposed = 0usize;
             let mut draft_accepted = 0usize;
-            let use_mtp = !is_dist && greedy && params.speculative_mtp && self.model.has_mtp();
+            let use_mtp = (!is_dist || self.model.config.arch == ModelArch::Hy4Flash)
+                && greedy
+                && params.speculative_mtp
+                && self.model.has_mtp();
             let allow_dist_spec = !is_dist || !has_recurrent;
             let use_ngram = allow_dist_spec && greedy && params.speculative_ngram && !use_mtp;
             let use_self_draft = allow_dist_spec

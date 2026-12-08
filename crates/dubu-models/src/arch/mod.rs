@@ -6,6 +6,7 @@
 
 pub mod deepseek41;
 pub mod gemma4;
+pub mod hy4_flash;
 pub mod inkling2;
 pub mod minimax_m3;
 pub mod offload_table;
