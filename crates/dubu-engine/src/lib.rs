@@ -1056,6 +1056,7 @@ impl Engine {
                 && !use_mtp
                 && self.model.supports_self_draft();
             let mut spec_snap = RecurrentStateSnapshot::default();
+            let mut verify_ckpts: Vec<RecurrentStateSnapshot> = Vec::new();
             let mut mtp_pos = 0usize;
             let (ttft_ms, prefill_tok_s, decode_start) = if was_cancelled {
                 let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -1167,7 +1168,15 @@ impl Engine {
 
                                 if !draft.is_empty() {
                                     draft_proposed += draft.len();
-                                    if has_recurrent {
+                                    let use_qwen4_verify_ckpts = has_recurrent
+                                        && self.model.config.arch == dubu_models::ModelArch::Qwen4
+                                        && !is_dist;
+                                    if use_qwen4_verify_ckpts {
+                                        verify_ckpts.resize_with(
+                                            draft.len(),
+                                            RecurrentStateSnapshot::default,
+                                        );
+                                    } else if has_recurrent {
                                         seq.snapshot_recurrent_states(&self.dev, &mut spec_snap);
                                     }
                                     let mut verify_seq = Vec::with_capacity(1 + draft.len());
@@ -1179,13 +1188,25 @@ impl Engine {
                                         k_return: verify_seq.len(),
                                         need_logits: false,
                                     })?;
-                                    match self.model.forward_verify_last_k(
-                                        &verify_seq,
-                                        &mut kv,
-                                        &mut seq,
-                                        cur_pos,
-                                        &mut scratch,
-                                    ) {
+                                    let verify_res = if use_qwen4_verify_ckpts {
+                                        self.model.forward_verify_last_k_with_ckpts(
+                                            &verify_seq,
+                                            &mut kv,
+                                            &mut seq,
+                                            cur_pos,
+                                            &mut scratch,
+                                            Some(&mut verify_ckpts[..draft.len()]),
+                                        )
+                                    } else {
+                                        self.model.forward_verify_last_k(
+                                            &verify_seq,
+                                            &mut kv,
+                                            &mut seq,
+                                            cur_pos,
+                                            &mut scratch,
+                                        )
+                                    };
+                                    match verify_res {
                                         Ok(target_toks) => {
                                             let mut accepted = 0usize;
                                             while accepted < draft.len()
@@ -1197,7 +1218,16 @@ impl Engine {
                                             let bonus_tok = target_toks[accepted];
 
                                             if accepted < draft.len() {
-                                                if has_recurrent {
+                                                if use_qwen4_verify_ckpts {
+                                                    seq.restore_recurrent_states(
+                                                        &self.dev,
+                                                        &verify_ckpts[accepted],
+                                                    );
+                                                    kv.rollback(
+                                                        &mut seq,
+                                                        checkpoint + accepted + 1,
+                                                    );
+                                                } else if has_recurrent {
                                                     seq.restore_recurrent_states(
                                                         &self.dev, &spec_snap,
                                                     );

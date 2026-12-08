@@ -373,6 +373,34 @@ pub struct RecurrentStateSnapshot {
     pub ssm_states: HashMap<usize, GpuBuffer>,
 }
 
+impl RecurrentStateSnapshot {
+    /// Copy one layer/slot's `conv_state` buffer into this snapshot via GPU D2D transfer,
+    /// reusing preallocated buffers when lengths match.
+    pub fn copy_conv_entry(&mut self, dev: &UmaDevice, slot: usize, src: &GpuBuffer) {
+        copy_single_gpu_state(dev, slot, src, &mut self.conv_states);
+    }
+
+    /// Copy one layer's `ssm_state` buffer into this snapshot via GPU D2D transfer,
+    /// reusing preallocated buffers when lengths match.
+    pub fn copy_ssm_entry(&mut self, dev: &UmaDevice, layer: usize, src: &GpuBuffer) {
+        copy_single_gpu_state(dev, layer, src, &mut self.ssm_states);
+    }
+}
+
+fn copy_single_gpu_state(
+    dev: &UmaDevice,
+    key: usize,
+    src: &GpuBuffer,
+    dst: &mut HashMap<usize, GpuBuffer>,
+) {
+    let needs_alloc = dst.get(&key).is_none_or(|b| b.len != src.len);
+    if needs_alloc {
+        dst.insert(key, dev.empty_f32(src.len));
+    }
+    let target = dst.get(&key).expect("inserted");
+    sampling::copy_u32_range(dev, src, target, 0, 0, src.len);
+}
+
 fn clone_gpu_state_map(
     dev: &UmaDevice,
     src: &HashMap<usize, GpuBuffer>,

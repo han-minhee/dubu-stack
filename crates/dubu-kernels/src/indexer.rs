@@ -1029,11 +1029,21 @@ fn msa_topk_blocks_gpu_kernel(
     }
 }
 
-/// 100% GPU Qwen4 QSA top-K block selector + causal tail expansion:
-/// selects top `n_top_pools` from `scores[t * n_pools .. (t+1) * n_pools]` (modifying `scores` in-place),
-/// expands each chosen pool `p` to `p*ratio..min(p*ratio+ratio, pos_q+1)`, appends tail `n_pools*ratio..=pos_q`,
-/// and writes `(sel_pos, sel_cnt)`. Eliminates per-layer GPU->CPU syncs.
+#[cube]
+fn f32_to_ordered_u32(v: f32) -> u32 {
+    let bits = u32::reinterpret(v);
+    let xor_mask = select(
+        (bits & 0x8000_0000u32) != 0u32,
+        0xFFFF_FFFFu32,
+        0x8000_0000u32,
+    );
+    bits ^ xor_mask
+}
+
+/// 100% GPU Qwen4 QSA top-K block selector + causal tail expansion using an atomic-free
+/// 4-bit-per-pass MSB radix Top-K + parallel prefix emit (eliminating O(K*N) passes).
 #[cube(launch_unchecked)]
+#[allow(clippy::implicit_saturating_sub)]
 fn qsa_select_topk_blocks_kernel(
     scores: &mut [f32],
     sel_pos: &mut [u32],
@@ -1046,9 +1056,11 @@ fn qsa_select_topk_blocks_kernel(
 ) {
     let t = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
-    let cdim = CUBE_DIM_X as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let p_pos = PLANE_POS as usize;
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
     let np = n_pools as usize;
-    let n_top = n_top_pools as usize;
+    let n_top = n_top_pools;
     let rat = ratio as usize;
     let ms = max_sel as usize;
     let pos_q = (start_pos as usize) + t;
@@ -1056,77 +1068,218 @@ fn qsa_select_topk_blocks_kernel(
     let row_off = t * np;
     let out_off = t * ms;
 
-    let mut sh_val = Shared::<[f32]>::new_slice(256usize);
-    let mut sh_idx = Shared::<[u32]>::new_slice(256usize);
-    let mut sh_cnt = Shared::<[u32]>::new_slice(1usize);
+    let mut sh_hist = Shared::<[u32]>::new_slice(16usize * 256usize);
+    let mut sh_warp = Shared::<[u32]>::new_slice(MAX_PLANES * 16usize);
+    // [0]=cutoff, [1]=rem_eq (0xFFFF_FFFFu32 => take all >= cutoff), [2]=stop, [3]=out_cnt, [4]=eq_before
+    let mut sh_ctrl = Shared::<[u32]>::new_slice(8usize);
+    let mut sh_gt = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_eq = Shared::<[u32]>::new_slice(256usize);
+
     if tid == 0usize {
-        sh_cnt[0usize] = 0u32;
+        sh_ctrl[0usize] = 0u32;
+        sh_ctrl[1usize] = n_top;
+        sh_ctrl[2usize] = select(np == 0usize || n_top == 0u32, 1u32, 0u32);
+        sh_ctrl[3usize] = 0u32;
+        sh_ctrl[4usize] = 0u32;
     }
     sync_cube();
 
-    if np > 0usize {
-        for _slot in 0..n_top {
-            let mut best_v = f32::new(-1.0e20_f32);
-            let mut best_i = 0xFFFF_FFFFu32;
+    if np > 0usize && n_top > 0u32 {
+        for pass in 0..8usize {
+            if sh_ctrl[2usize] != 0u32 {
+                break;
+            }
+            let prefix = sh_ctrl[0usize];
+            let rem = sh_ctrl[1usize];
+            let shift = (28usize - pass * 4usize) as u32;
+            let hi_shift = shift + 4u32;
+
+            for b in 0..16usize {
+                sh_hist[b * 256usize + tid] = 0u32;
+            }
             let mut p = tid;
             while p < np {
                 let v = scores[row_off + p];
-                let pi = p as u32;
-                if v > best_v || (v == best_v && pi < best_i) {
-                    best_v = v;
-                    best_i = pi;
-                }
-                p += cdim;
-            }
-            sh_val[tid] = best_v;
-            sh_idx[tid] = best_i;
-            sync_cube();
-
-            let mut stride = cdim / 2usize;
-            while stride > 0usize {
-                if tid < stride {
-                    let rv = sh_val[tid + stride];
-                    let lv = sh_val[tid];
-                    let ri = sh_idx[tid + stride];
-                    let li = sh_idx[tid];
-                    if rv > lv || (rv == lv && ri < li) {
-                        sh_val[tid] = rv;
-                        sh_idx[tid] = ri;
+                if v > f32::new(-1.0e20_f32) {
+                    let key = f32_to_ordered_u32(v);
+                    let in_prefix = if pass == 0usize {
+                        true
+                    } else {
+                        (key >> hi_shift) == (prefix >> hi_shift)
+                    };
+                    if in_prefix {
+                        let nib = ((key >> shift) & 0xFu32) as usize;
+                        sh_hist[nib * 256usize + tid] += 1u32;
                     }
                 }
-                sync_cube();
-                stride /= 2usize;
+                p += 256usize;
             }
+            sync_cube();
+
+            for b in 0..16usize {
+                let s = plane_sum(sh_hist[b * 256usize + tid]);
+                if lane == 0usize {
+                    sh_warp[p_pos * 16usize + b] = s;
+                }
+            }
+            sync_cube();
 
             if tid == 0usize {
-                let win_p = sh_idx[0usize];
-                if win_p != 0xFFFF_FFFFu32 {
-                    scores[row_off + (win_p as usize)] = f32::new(-1.0e30_f32);
-                    let mut cnt = sh_cnt[0usize] as usize;
-                    let base_pos = (win_p as usize) * rat;
-                    for r in 0..rat {
-                        let p_idx = base_pos + r;
-                        if p_idx <= pos_q && cnt < ms {
-                            sel_pos[out_off + cnt] = p_idx as u32;
-                            cnt += 1usize;
-                        }
+                let mut total_cnt = 0u32;
+                for b in 0..16usize {
+                    let mut bc = 0u32;
+                    for pl in 0..n_planes {
+                        bc += sh_warp[pl * 16usize + b];
                     }
-                    sh_cnt[0usize] = cnt as u32;
+                    sh_warp[b] = bc;
+                    total_cnt += bc;
+                }
+                if pass == 0usize && total_cnt <= rem {
+                    sh_ctrl[0usize] = 0u32;
+                    sh_ctrl[1usize] = 0xFFFF_FFFFu32;
+                    sh_ctrl[2usize] = 1u32;
+                } else {
+                    let mut r = rem;
+                    let mut rev_b = 15usize;
+                    loop {
+                        let bc = sh_warp[rev_b];
+                        if bc > r {
+                            let new_pfx = prefix | ((rev_b as u32) << shift);
+                            sh_ctrl[0usize] = new_pfx;
+                            sh_ctrl[1usize] = r;
+                            if pass == 7usize {
+                                sh_ctrl[2usize] = 1u32;
+                            }
+                            break;
+                        } else if bc == r {
+                            sh_ctrl[0usize] = prefix | ((rev_b as u32) << shift);
+                            sh_ctrl[1usize] = 0xFFFF_FFFFu32;
+                            sh_ctrl[2usize] = 1u32;
+                            break;
+                        }
+                        r -= bc;
+                        if rev_b == 0usize {
+                            sh_ctrl[0usize] = prefix;
+                            sh_ctrl[1usize] = 0xFFFF_FFFFu32;
+                            sh_ctrl[2usize] = 1u32;
+                            break;
+                        }
+                        rev_b -= 1usize;
+                    }
                 }
             }
             sync_cube();
+        }
+
+        let cutoff = sh_ctrl[0usize];
+        let rem_eq = sh_ctrl[1usize];
+        let take_all = sh_ctrl[1usize] == 0xFFFF_FFFFu32;
+
+        let mut tile = 0usize;
+        while tile < np {
+            let p = tile + tid;
+            let mut is_gt = 0u32;
+            let mut is_eq = 0u32;
+            if p < np {
+                let v = scores[row_off + p];
+                if v > f32::new(-1.0e20_f32) {
+                    let key = f32_to_ordered_u32(v);
+                    if key > cutoff || (take_all && key == cutoff) {
+                        is_gt = 1u32;
+                    } else if !take_all && key == cutoff {
+                        is_eq = 1u32;
+                    }
+                }
+            }
+            sh_eq[tid] = is_eq;
+            sync_cube();
+
+            let mut off = 1usize;
+            while off < 256usize {
+                let add = if tid >= off { sh_eq[tid - off] } else { 0u32 };
+                sync_cube();
+                if tid >= off {
+                    sh_eq[tid] += add;
+                }
+                sync_cube();
+                off *= 2usize;
+            }
+
+            let eq_before = sh_ctrl[4usize];
+            let eq_incl = sh_eq[tid];
+            let eq_rank = eq_before + eq_incl - is_eq;
+            let tile_eq_total = sh_eq[255usize];
+            let take = (is_gt == 1u32) || (is_eq == 1u32 && eq_rank < rem_eq);
+
+            let mut emit_n = 0u32;
+            if take {
+                let p_base = p * rat;
+                if p_base <= pos_q {
+                    let avail = pos_q + 1usize - p_base;
+                    emit_n = if avail < rat { avail as u32 } else { ratio };
+                }
+            }
+            sh_gt[tid] = emit_n;
+            sync_cube();
+
+            let mut off2 = 1usize;
+            while off2 < 256usize {
+                let add = if tid >= off2 { sh_gt[tid - off2] } else { 0u32 };
+                sync_cube();
+                if tid >= off2 {
+                    sh_gt[tid] += add;
+                }
+                sync_cube();
+                off2 *= 2usize;
+            }
+
+            let out_cnt = sh_ctrl[3usize] as usize;
+            let emit_incl = sh_gt[tid] as usize;
+            let emit_excl = emit_incl - (emit_n as usize);
+            let p_base = p * rat;
+            if emit_n > 0u32 {
+                for r in 0..(emit_n as usize) {
+                    let dst_idx = out_cnt + emit_excl + r;
+                    if dst_idx < ms {
+                        sel_pos[out_off + dst_idx] = (p_base + r) as u32;
+                    }
+                }
+            }
+            let tile_emit_total = sh_gt[255usize] as usize;
+            sync_cube();
+            if tid == 0usize {
+                let next_cnt = out_cnt + tile_emit_total;
+                sh_ctrl[3usize] = if next_cnt < ms {
+                    next_cnt as u32
+                } else {
+                    max_sel
+                };
+                sh_ctrl[4usize] = eq_before + tile_eq_total;
+            }
+            sync_cube();
+            tile += 256usize;
         }
     }
 
+    let out_cnt = sh_ctrl[3usize] as usize;
+    let tail_avail = if tail_start <= pos_q {
+        pos_q + 1usize - tail_start
+    } else {
+        0usize
+    };
+    let tail_room = if out_cnt < ms { ms - out_cnt } else { 0usize };
+    let tail_cnt = if tail_avail < tail_room {
+        tail_avail
+    } else {
+        tail_room
+    };
+    let mut k = tid;
+    while k < tail_cnt {
+        sel_pos[out_off + out_cnt + k] = (tail_start + k) as u32;
+        k += 256usize;
+    }
     if tid == 0usize {
-        let mut cnt = sh_cnt[0usize] as usize;
-        let mut p_idx = tail_start;
-        while p_idx <= pos_q && cnt < ms {
-            sel_pos[out_off + cnt] = p_idx as u32;
-            cnt += 1usize;
-            p_idx += 1usize;
-        }
-        sel_cnt[t] = cnt as u32;
+        sel_cnt[t] = (out_cnt + tail_cnt) as u32;
     }
 }
 
