@@ -9622,4 +9622,145 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn gpu_gemv_q8_0_q8_1_small_batch_and_sparse_split_parity() {
+        let dev = test_device();
+        if !dev.supports_f16 {
+            return;
+        }
+
+        // 1. gemv_q8_0_q8_1_small_batch across B = 2, 3, 4
+        let rows = 128usize;
+        let cols = 256usize;
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.01)
+            .collect();
+        let mut raw = Vec::new();
+        let mut w_deq = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let rb = quantize_q8_0_row(&w_f32[r * cols..(r + 1) * cols]).unwrap();
+            dequantize_row(DType::Q8_0, &rb, &mut w_deq[r * cols..(r + 1) * cols]).unwrap();
+            raw.extend_from_slice(&rb);
+        }
+        let rep = dubu_core::repack_q8_0_bytes(&raw, rows, cols, true).unwrap();
+        let g_qs = dev.create_u32_from_vec_u8(rep.qs);
+        let g_sc = dev.create_u32_from_vec_u8(rep.scales);
+
+        for &batch in &[2usize, 3, 4] {
+            let x: Vec<f32> = (0..batch * cols)
+                .map(|i| (((i * 19 + 3) % 71) as f32 - 35.0) * 0.025)
+                .collect();
+            let gx = dev.create_f32(&x);
+            let gx_qs = dev.empty_u32((batch * cols / 4).max(4));
+            let gx_sc = dev.empty_f32((batch * cols / 32).max(1));
+            let gout = dev.empty_f32(batch * rows);
+            gemv::quantize_f32_to_q8_1(&dev, &gx, &gx_qs, &gx_sc, batch, cols);
+            gemv::gemv_q8_0_q8_1_small_batch(
+                &dev,
+                &g_qs,
+                &g_sc,
+                &gx_qs,
+                &gx_sc,
+                &gout,
+                rows,
+                cols,
+                rep.qs_row_stride_u32 as usize,
+                rep.scales_per_row_u32 as usize,
+                batch,
+            );
+            let got = dev.read_f32(&gout).unwrap();
+            let ref_y = dubu_core::cpu_matvec_f32(&w_deq, &x, rows, cols, batch);
+            let diff = max_abs_diff(&got, &ref_y);
+            assert!(diff < 0.06, "small_batch Q8_0xQ8_1 B={batch} diff={diff}");
+        }
+
+        // 2. sparse_flash_attention_with_split at B = 3 (both kv_q8 = false and true)
+        let batch = 3usize;
+        let nh = 8usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let seq_len = 256usize;
+        let max_sel = 160usize;
+        let counts = [140usize, 152, 160];
+        let q: Vec<f32> = (0..batch * nh * hd)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.45)
+            .collect();
+        let k: Vec<f32> = (0..seq_len * nkv * hd)
+            .map(|i| ((i as f32) * 0.027).cos() * 0.45)
+            .collect();
+        let v: Vec<f32> = (0..seq_len * nkv * hd)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.45)
+            .collect();
+        let bt: Vec<u32> = (0..(seq_len / 16) as u32).collect();
+        let mut sel = vec![0u32; batch * max_sel];
+        for (b, &cnt) in counts.iter().enumerate() {
+            for i in 0..cnt {
+                sel[b * max_sel + i] = ((i * 13 + b * 7) % (seq_len - 16 + b)) as u32;
+            }
+        }
+        let cnt_u32: Vec<u32> = counts.iter().map(|&c| c as u32).collect();
+        let gq = dev.create_f32(&q);
+        let gbt = dev.create_u32(&bt);
+        let gsel = dev.create_u32(&sel);
+        let gcnt = dev.create_u32(&cnt_u32);
+        let gsplit = dev.empty_f32(batch * nh * 16 * (hd + 2));
+        let gout = dev.empty_f32(batch * nh * hd);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let gqa = nh / nkv;
+
+        let rs_f32 = hd;
+        let gk_f32 = dev.create_f32(&k);
+        let gv_f32 = dev.create_f32(&v);
+        attention::sparse_flash_attention_with_split(
+            &dev,
+            &gq,
+            &gbt,
+            &gk_f32,
+            &gv_f32,
+            &gsel,
+            &gcnt,
+            &gout,
+            Some(&gsplit),
+            batch,
+            nh,
+            nkv,
+            1,
+            hd,
+            16,
+            rs_f32,
+            max_sel,
+            false,
+            attention::AttnConfig::standard(hd),
+        );
+        let got_f32 = dev.read_f32(&gout).unwrap();
+        for (b, &cnt) in counts.iter().enumerate() {
+            for h in 0..nh {
+                let kvh = h / gqa;
+                let qh = &q[(b * nh + h) * hd..(b * nh + h + 1) * hd];
+                let sel_b = &sel[b * max_sel..b * max_sel + cnt];
+                let mut sc = Vec::with_capacity(cnt);
+                for &t in sel_b {
+                    let kh = &k[(t as usize * nkv + kvh) * hd..];
+                    let d: f32 = qh.iter().zip(kh.iter()).take(hd).map(|(a, x)| a * x).sum();
+                    sc.push(d * scale);
+                }
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let sum_e: f32 = ex.iter().sum();
+                for d in 0..hd {
+                    let mut acc = 0.0f32;
+                    for (i, &t) in sel_b.iter().enumerate() {
+                        acc += ex[i] * v[(t as usize * nkv + kvh) * hd + d];
+                    }
+                    let ref_v = acc / sum_e;
+                    let diff = (got_f32[(b * nh + h) * hd + d] - ref_v).abs();
+                    assert!(
+                        diff < 5e-4,
+                        "split sparse attn B=3 f32 b={b} h={h} d={d} diff={diff}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -3130,6 +3130,125 @@ fn q8_1_single_step(
     fma(d0 * xd, f32::cast_from(dot0), acc)
 }
 
+/// Multi-token (`batch in 2..=4`) `Q8_0 x Q8_1` `dp4a` GEMV: loads each `Q8_0` weight block once
+/// and accumulates dot products for `batch_c` tokens simultaneously across each plane.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_q8_0_q8_1_small_batch_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    scales: &[f16],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+    cubes_x: u32,
+    #[comptime] batch_c: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let r0 = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 32usize;
+    let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
+    let bc = comptime!(batch_c as usize);
+
+    let v0 = r0 < rows_u;
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    if v0 {
+        let mut b = lane;
+        while b < blocks_per_row {
+            let qb = b * 2usize;
+            let p0 = r0 * vec4s_stride + qb;
+            let q0_lo = qs[p0];
+            let q0_hi = qs[p0 + 1usize];
+            let d0 = f32::cast_from(scales[r0 * spr_f16 + b]);
+
+            let xq0_lo = x_qs[qb];
+            let xq0_hi = x_qs[qb + 1usize];
+            let xd0 = x_scales[b];
+            acc0 = fma(
+                d0 * xd0,
+                f32::cast_from(q8_0_q8_1_vec4_dot_acc(
+                    q0_hi,
+                    xq0_hi,
+                    q8_0_q8_1_vec4_dot_acc(q0_lo, xq0_lo, 0i32),
+                )),
+                acc0,
+            );
+
+            let tb1 = blocks_per_row + b;
+            let xq1_lo = x_qs[tb1 * 2usize];
+            let xq1_hi = x_qs[tb1 * 2usize + 1usize];
+            let xd1 = x_scales[tb1];
+            acc1 = fma(
+                d0 * xd1,
+                f32::cast_from(q8_0_q8_1_vec4_dot_acc(
+                    q0_hi,
+                    xq1_hi,
+                    q8_0_q8_1_vec4_dot_acc(q0_lo, xq1_lo, 0i32),
+                )),
+                acc1,
+            );
+
+            if bc >= 3usize {
+                let tb2 = 2usize * blocks_per_row + b;
+                let xq2_lo = x_qs[tb2 * 2usize];
+                let xq2_hi = x_qs[tb2 * 2usize + 1usize];
+                let xd2 = x_scales[tb2];
+                acc2 = fma(
+                    d0 * xd2,
+                    f32::cast_from(q8_0_q8_1_vec4_dot_acc(
+                        q0_hi,
+                        xq2_hi,
+                        q8_0_q8_1_vec4_dot_acc(q0_lo, xq2_lo, 0i32),
+                    )),
+                    acc2,
+                );
+            }
+            if bc == 4usize {
+                let tb3 = 3usize * blocks_per_row + b;
+                let xq3_lo = x_qs[tb3 * 2usize];
+                let xq3_hi = x_qs[tb3 * 2usize + 1usize];
+                let xd3 = x_scales[tb3];
+                acc3 = fma(
+                    d0 * xd3,
+                    f32::cast_from(q8_0_q8_1_vec4_dot_acc(
+                        q0_hi,
+                        xq3_hi,
+                        q8_0_q8_1_vec4_dot_acc(q0_lo, xq3_lo, 0i32),
+                    )),
+                    acc3,
+                );
+            }
+            b += stride;
+        }
+    }
+
+    let s0 = plane_sum(acc0);
+    let s1 = plane_sum(acc1);
+    let s2 = plane_sum(acc2);
+    let s3 = plane_sum(acc3);
+    if UNIT_POS_PLANE == 0u32 && v0 {
+        out[r0] = s0;
+        out[rows_u + r0] = s1;
+        if bc >= 3usize {
+            out[2usize * rows_u + r0] = s2;
+        }
+        if bc == 4usize {
+            out[3usize * rows_u + r0] = s3;
+        }
+    }
+}
+
 /// 32B/lane 1-row `Q8_0 x Q8_1` `dp4a` GEMV (`batch == 1`, `f16` scales) with 2x K-unrolling.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -5373,6 +5492,52 @@ pub fn gemv_q8_0_q8_1_b1_with_rpp(
                 cubes_x,
             ),
         }
+    }
+    dev.record_launch();
+}
+
+/// Launch multi-token (`batch in 2..=4`) `Q8_0 x Q8_1` `dp4a` GEMV consuming pre-quantized `(x_qs, x_scales)`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_0_q8_1_small_batch(
+    dev: &UmaDevice,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    batch: usize,
+) {
+    assert!((2..=4).contains(&batch));
+    debug_assert!(
+        dev.supports_f16
+            && cols.is_multiple_of(32)
+            && qs.len.is_multiple_of(4)
+            && x_qs.len.is_multiple_of(4)
+            && qs_row_stride_u32.is_multiple_of(4)
+    );
+    let desired_cdim = (dev.profile.plane_dim.max(32) * 4).clamp(128, 256);
+    let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 1);
+    unsafe {
+        gemv_q8_0_q8_1_small_batch_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            qs.as_vec4_arg(),
+            scales.as_f16_arg(),
+            x_qs.as_vec4_arg(),
+            x_scales.as_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+            cubes_x,
+            batch as u32,
+        );
     }
     dev.record_launch();
 }
