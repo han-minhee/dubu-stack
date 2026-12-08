@@ -38,7 +38,19 @@ impl DistContext {
 
         match mode {
             ParallelMode::TensorParallel => {
-                if !cfg.n_heads.is_multiple_of(ws) || !cfg.n_kv_heads.is_multiple_of(ws) {
+                if cfg.arch == crate::config::ModelArch::Hy4Flash {
+                    let hy = &cfg.frontier.hy4;
+                    if !cfg.n_heads.is_multiple_of(ws)
+                        || hy.head_counts.iter().any(|&nh| !nh.is_multiple_of(ws))
+                        || (hy.has_mtp
+                            && hy.nextn_head_count > 0
+                            && !hy.nextn_head_count.is_multiple_of(ws))
+                    {
+                        return Err(ModelError::Unsupported(format!(
+                            "TP={ws} Hy4Flash requires all layer head counts divisible by {ws}"
+                        )));
+                    }
+                } else if !cfg.n_heads.is_multiple_of(ws) || !cfg.n_kv_heads.is_multiple_of(ws) {
                     return Err(ModelError::Unsupported(format!(
                         "TP={ws} requires n_heads ({}) and n_kv_heads ({}) divisible by {ws}",
                         cfg.n_heads, cfg.n_kv_heads

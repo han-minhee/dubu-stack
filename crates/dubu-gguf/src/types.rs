@@ -44,6 +44,7 @@ pub enum GgmlType {
     BF16 = 30,
     MXFP4 = 39,
     NVFP4 = 40,
+    F8_E4M3 = 43,
 }
 
 impl GgmlType {
@@ -68,6 +69,7 @@ impl GgmlType {
             30 => Ok(Self::BF16),
             39 => Ok(Self::MXFP4),
             40 => Ok(Self::NVFP4),
+            43 => Ok(Self::F8_E4M3),
             other => Err(GgufError::Unsupported(format!("ggml_type={other}"))),
         }
     }
@@ -87,6 +89,7 @@ impl GgmlType {
             Self::Q6_K => Ok(DType::Q6_K),
             Self::MXFP4 => Ok(DType::MXFP4),
             Self::NVFP4 => Ok(DType::NVFP4),
+            Self::F8_E4M3 => Ok(DType::F8_E4M3),
             other => Err(GgufError::Unsupported(format!(
                 "ggml_type {other:?} is not yet mapped to dubu-core DType"
             ))),
@@ -108,6 +111,7 @@ impl GgmlType {
             DType::Q6_K => Ok(Self::Q6_K),
             DType::MXFP4 => Ok(Self::MXFP4),
             DType::NVFP4 => Ok(Self::NVFP4),
+            DType::F8_E4M3 => Ok(Self::F8_E4M3),
             other => Err(GgufError::Unsupported(format!(
                 "DType {other:?} has no GgmlType representation"
             ))),
@@ -182,6 +186,7 @@ impl GgufValue {
             Self::Bool(b) => Some(b),
             Self::U8(v) => Some(v != 0),
             Self::U32(v) => Some(v != 0),
+            Self::I32(v) => Some(v != 0),
             _ => None,
         }
     }

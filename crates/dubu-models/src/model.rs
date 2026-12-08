@@ -258,6 +258,27 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            ModelWeightsVariant::Hy4Flash(w) => w
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let b = l.gpu_bytes();
+                    let kind = if l.mla.is_swa {
+                        "hy4-mla-swa"
+                    } else if l.mla.indexer.is_some() {
+                        "hy4-mla-kpool"
+                    } else {
+                        "hy4-mla"
+                    };
+                    LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: kind.to_owned(),
+                        weight_bytes: b,
+                        active_decode_bytes: b,
+                    }
+                })
+                .collect(),
             ModelWeightsVariant::Qwen4(w) => w
                 .layers
                 .iter()
@@ -404,6 +425,7 @@ impl TransformerModel {
             ModelWeightsVariant::DeepSeekV41(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::Inkling2(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::MiniMaxM3(w) => w.gpu_bytes(self.config.n_experts_used),
+            ModelWeightsVariant::Hy4Flash(w) => w.gpu_bytes(),
         };
         total += self
             .weights
@@ -818,6 +840,7 @@ impl TransformerModel {
                     | ModelWeightsVariant::Qwen4(_)
                     | ModelWeightsVariant::Gemma4(_)
                     | ModelWeightsVariant::MiniMaxM3(_)
+                    | ModelWeightsVariant::Hy4Flash(_)
             )
         {
             if let ModelWeightsVariant::Qwen4(w) = &self.weights.variant
@@ -948,6 +971,23 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            ModelWeightsVariant::Hy4Flash(w) => {
+                crate::arch::hy4_flash::gpu_forward_hy4_flash_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                )?;
+                return Ok(());
+            }
         }
 
         let batch = tokens.len();
@@ -1004,6 +1044,9 @@ impl TransformerModel {
         matches!(
             &self.weights.variant,
             ModelWeightsVariant::Qwen4(w) if w.mtp.is_some()
+        ) || matches!(
+            &self.weights.variant,
+            ModelWeightsVariant::Hy4Flash(w) if w.mtp.is_some()
         )
     }
 
@@ -1238,6 +1281,23 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
+            ModelWeightsVariant::Hy4Flash(w) => {
+                crate::arch::hy4_flash::gpu_forward_hy4_flash_verify_last_k(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    verify_k,
+                )?;
+            }
             ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Inkling2(_) => {
                 return Err(crate::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"
@@ -1285,6 +1345,23 @@ impl TransformerModel {
             }
             ModelWeightsVariant::MiniMaxM3(w) => {
                 crate::arch::minimax_m3::gpu_forward_minimax_m3_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    &mut ctrl,
+                )?;
+            }
+            ModelWeightsVariant::Hy4Flash(w) => {
+                crate::arch::hy4_flash::gpu_forward_hy4_flash_scoped(
                     &self.dev,
                     &self.config,
                     w,
@@ -1877,6 +1954,13 @@ impl TransformerModel {
                 scratch,
                 tok_idx,
             );
+        } else if matches!(self.weights.variant, ModelWeightsVariant::Hy4Flash(_)) {
+            crate::arch::hy4_flash::copy_hy4_hc_stream_to_mtp(
+                &self.dev,
+                &self.config,
+                scratch,
+                tok_idx,
+            );
         }
     }
 
@@ -1978,6 +2062,29 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            ModelWeightsVariant::Hy4Flash(w) => {
+                crate::arch::hy4_flash::gpu_forward_hy4_flash_verify_last_k(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
             ModelWeightsVariant::Standard => {
                 let opts = ScopedForwardOptions::default();
                 let mut ctrl = ScopedRunControl::new(&opts);
@@ -2008,28 +2115,43 @@ impl TransformerModel {
         pos: usize,
         scratch: &mut ExecutionScratch,
     ) -> Result<u32> {
-        let ModelWeightsVariant::Qwen4(w) = &self.weights.variant else {
-            return Err(crate::config::ModelError::Unsupported(
-                "forward_mtp_token_gpu requires a Qwen4 model".into(),
-            ));
-        };
         let lm_head = self
             .weights
             .output
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
-        crate::arch::qwen4::gpu_forward_qwen4_mtp_token_gpu(
-            &self.dev,
-            &self.config,
-            w,
-            &self.weights.token_embd,
-            lm_head,
-            next_token,
-            kv,
-            seq,
-            pos,
-            scratch,
-        )
+        match &self.weights.variant {
+            ModelWeightsVariant::Qwen4(w) => crate::arch::qwen4::gpu_forward_qwen4_mtp_token_gpu(
+                &self.dev,
+                &self.config,
+                w,
+                &self.weights.token_embd,
+                lm_head,
+                next_token,
+                kv,
+                seq,
+                pos,
+                scratch,
+            ),
+            ModelWeightsVariant::Hy4Flash(w) => {
+                crate::arch::hy4_flash::gpu_forward_hy4_flash_mtp_token_gpu(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    next_token,
+                    kv,
+                    seq,
+                    pos,
+                    scratch,
+                    self.dist.as_ref(),
+                )
+            }
+            _ => Err(crate::config::ModelError::Unsupported(
+                "forward_mtp_token_gpu requires a Qwen4 or Hy4Flash model".into(),
+            )),
+        }
     }
 
     /// Whether continuous batched decode (`1..=MAX_SPEC_VERIFY_K`) with logits readout is supported.

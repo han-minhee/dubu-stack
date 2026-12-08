@@ -162,8 +162,8 @@ impl KvCacheConfig {
             }
             let hd = spec.head_dim;
             let valid_hd = match dtype {
-                KvDType::F16 => (8..=512).contains(&hd) && hd.is_multiple_of(8),
-                KvDType::Q8_0 | KvDType::Q4H => (32..=512).contains(&hd) && hd.is_multiple_of(32),
+                KvDType::F16 => (8..=1024).contains(&hd) && hd.is_multiple_of(8),
+                KvDType::Q8_0 | KvDType::Q4H => (32..=1024).contains(&hd) && hd.is_multiple_of(32),
             };
             if !valid_hd {
                 return Err(KvError::InvalidConfig(format!(

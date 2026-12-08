@@ -6988,3 +6988,252 @@ pub fn gemv_q6k_soa(
     }
     dev.record_launch();
 }
+
+/// Batched per-head `Q8_0 x Q8_1` `dp4a` GEMV/GEMM (`[batch, n_heads, cols] * [n_heads, rows, cols]^T`),
+/// tiling up to 4 tokens per plane so prefill reuses weight loads and writing with configurable `out_head_stride`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_head_gemv_q8_0_q8_1_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    scales: &[u32],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    out: &mut [f32],
+    batch: u32,
+    n_heads: u32,
+    rows_per_head: u32,
+    cols_per_head: u32,
+    out_head_stride: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let r = (CUBE_POS_X * n_planes + PLANE_POS) as usize;
+    let h = CUBE_POS_Y as usize;
+    let t_base = (CUBE_POS_Z as usize) * 4usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let b_u = batch as usize;
+    let nh = n_heads as usize;
+    let rph = rows_per_head as usize;
+    let blocks_per_row = (cols_per_head as usize) / 32usize;
+    let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let spr_u = scales_per_row_u32 as usize;
+    let out_stride = out_head_stride as usize;
+
+    let valid_r = r < rph;
+    let w_row = h * rph + r;
+
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+
+    if valid_r {
+        let mut b = lane;
+        while b < blocks_per_row {
+            let qb = b * 2usize;
+            let p0 = w_row * vec4s_stride + qb;
+            let q_lo = qs[p0];
+            let q_hi = qs[p0 + 1usize];
+            let sw = scales[w_row * spr_u + b / 2usize];
+            let d0 = select((b % 2usize) != 0usize, unpack_f16_hi(sw), unpack_f16_lo(sw));
+
+            let tb0 = (t_base * nh + h) * blocks_per_row + b;
+            let xq0_lo = x_qs[tb0 * 2usize];
+            let xq0_hi = x_qs[tb0 * 2usize + 1usize];
+            acc0 = fma(
+                d0 * x_scales[tb0],
+                f32::cast_from(q8_0_q8_1_vec4_dot_acc(
+                    q_hi,
+                    xq0_hi,
+                    q8_0_q8_1_vec4_dot_acc(q_lo, xq0_lo, 0i32),
+                )),
+                acc0,
+            );
+            if t_base + 1usize < b_u {
+                let tb1 = ((t_base + 1usize) * nh + h) * blocks_per_row + b;
+                let xq1_lo = x_qs[tb1 * 2usize];
+                let xq1_hi = x_qs[tb1 * 2usize + 1usize];
+                acc1 = fma(
+                    d0 * x_scales[tb1],
+                    f32::cast_from(q8_0_q8_1_vec4_dot_acc(
+                        q_hi,
+                        xq1_hi,
+                        q8_0_q8_1_vec4_dot_acc(q_lo, xq1_lo, 0i32),
+                    )),
+                    acc1,
+                );
+            }
+            if t_base + 2usize < b_u {
+                let tb2 = ((t_base + 2usize) * nh + h) * blocks_per_row + b;
+                let xq2_lo = x_qs[tb2 * 2usize];
+                let xq2_hi = x_qs[tb2 * 2usize + 1usize];
+                acc2 = fma(
+                    d0 * x_scales[tb2],
+                    f32::cast_from(q8_0_q8_1_vec4_dot_acc(
+                        q_hi,
+                        xq2_hi,
+                        q8_0_q8_1_vec4_dot_acc(q_lo, xq2_lo, 0i32),
+                    )),
+                    acc2,
+                );
+            }
+            if t_base + 3usize < b_u {
+                let tb3 = ((t_base + 3usize) * nh + h) * blocks_per_row + b;
+                let xq3_lo = x_qs[tb3 * 2usize];
+                let xq3_hi = x_qs[tb3 * 2usize + 1usize];
+                acc3 = fma(
+                    d0 * x_scales[tb3],
+                    f32::cast_from(q8_0_q8_1_vec4_dot_acc(
+                        q_hi,
+                        xq3_hi,
+                        q8_0_q8_1_vec4_dot_acc(q_lo, xq3_lo, 0i32),
+                    )),
+                    acc3,
+                );
+            }
+            b += stride;
+        }
+    }
+
+    let s0 = plane_sum(acc0);
+    let s1 = plane_sum(acc1);
+    let s2 = plane_sum(acc2);
+    let s3 = plane_sum(acc3);
+    if UNIT_POS_PLANE == 0u32 && valid_r {
+        out[(t_base * nh + h) * out_stride + r] = s0;
+        if t_base + 1usize < b_u {
+            out[((t_base + 1usize) * nh + h) * out_stride + r] = s1;
+        }
+        if t_base + 2usize < b_u {
+            out[((t_base + 2usize) * nh + h) * out_stride + r] = s2;
+        }
+        if t_base + 3usize < b_u {
+            out[((t_base + 3usize) * nh + h) * out_stride + r] = s3;
+        }
+    }
+}
+
+/// Launch batched per-head `Q8_0 x Q8_1` projection (`[batch, n_heads, cols] -> [batch, n_heads, out_head_stride]`).
+#[allow(clippy::too_many_arguments)]
+pub fn batched_head_gemv_q8_0(
+    dev: &UmaDevice,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_heads: usize,
+    rows_per_head: usize,
+    cols_per_head: usize,
+    out_head_stride: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    if batch == 0 || n_heads == 0 || rows_per_head == 0 {
+        return;
+    }
+    quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, batch * n_heads, cols_per_head);
+    let pdim = dev.profile.plane_dim.max(32);
+    let cube_dim = (pdim * 4).clamp(128, 256);
+    let n_planes = cube_dim / pdim;
+    let cubes_x = (rows_per_head as u32).div_ceil(n_planes).max(1);
+    let cubes_z = batch.div_ceil(4).max(1) as u32;
+    unsafe {
+        batched_head_gemv_q8_0_q8_1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, n_heads as u32, cubes_z),
+            CubeDim::new_1d(cube_dim),
+            qs.as_vec4_arg(),
+            scales.as_arg(),
+            x_q8_qs.as_vec4_arg(),
+            x_q8_scales.as_arg(),
+            out.as_arg(),
+            batch as u32,
+            n_heads as u32,
+            rows_per_head as u32,
+            cols_per_head as u32,
+            out_head_stride as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_head_gemv_f32_kernel(
+    w: &[f32],
+    x: &[f32],
+    out: &mut [f32],
+    n_heads: u32,
+    rows_per_head: u32,
+    cols_per_head: u32,
+    out_head_stride: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let r = (CUBE_POS_X * n_planes + PLANE_POS) as usize;
+    let h = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let nh = n_heads as usize;
+    let rph = rows_per_head as usize;
+    let cph = cols_per_head as usize;
+    let w_off = (h * rph + r) * cph;
+    let x_off = (t * nh + h) * cph;
+
+    let mut acc = 0.0f32;
+    if r < rph {
+        let mut c = lane;
+        while c < cph {
+            acc = fma(w[w_off + c], x[x_off + c], acc);
+            c += stride;
+        }
+    }
+    let s = plane_sum(acc);
+    if UNIT_POS_PLANE == 0u32 && r < rph {
+        out[(t * nh + h) * (out_head_stride as usize) + r] = s;
+    }
+}
+
+/// Launch batched per-head `F32` projection (`[batch, n_heads, cols] -> [batch, n_heads, out_head_stride]`).
+#[allow(clippy::too_many_arguments)]
+pub fn batched_head_gemv_f32(
+    dev: &UmaDevice,
+    w: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_heads: usize,
+    rows_per_head: usize,
+    cols_per_head: usize,
+    out_head_stride: usize,
+) {
+    if batch == 0 || n_heads == 0 || rows_per_head == 0 {
+        return;
+    }
+    let pdim = dev.profile.plane_dim.max(32);
+    let cube_dim = (pdim * 4).clamp(128, 256);
+    let n_planes = cube_dim / pdim;
+    let cubes_x = (rows_per_head as u32).div_ceil(n_planes).max(1);
+    unsafe {
+        batched_head_gemv_f32_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, n_heads as u32, batch as u32),
+            CubeDim::new_1d(cube_dim),
+            w.as_arg(),
+            x.as_arg(),
+            out.as_arg(),
+            n_heads as u32,
+            rows_per_head as u32,
+            cols_per_head as u32,
+            out_head_stride as u32,
+        );
+    }
+    dev.record_launch();
+}

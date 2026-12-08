@@ -9925,6 +9925,7 @@ fn moe_stage1_q8_0_soa_f32_kernel(
     k_used: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
+    clamp_limit: f32,
     #[comptime] split_gate_up: bool,
 ) {
     let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
@@ -9975,6 +9976,11 @@ fn moe_stage1_q8_0_soa_f32_kernel(
             if split_gate_up {
                 out_act[slot_off] = g_val;
                 out_up[slot_off] = u_val;
+            } else if clamp_limit > 0.0f32 {
+                let gc = f32::min(g_val, clamp_limit);
+                let uc = f32::clamp(u_val, -clamp_limit, clamp_limit);
+                let silu = gc / (1.0f32 + f32::exp(-gc));
+                out_act[slot_off] = silu * uc;
             } else {
                 let silu = g_val / (1.0f32 + f32::exp(-g_val));
                 out_act[slot_off] = silu * u_val;
@@ -10058,6 +10064,44 @@ pub fn moe_stage1_q8_0_soa_f32(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) {
+    moe_stage1_q8_0_soa_f32_clamped(
+        dev,
+        gate_qs,
+        gate_sc,
+        up_qs,
+        up_sc,
+        x,
+        top_idx,
+        act_out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        0.0f32,
+    );
+}
+
+/// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 1 (`Gate + Up + clamped SwiGLU -> f32 act`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_q8_0_soa_f32_clamped(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    clamp_limit: f32,
+) {
     assert!(
         h.is_multiple_of(32) && qs_row_stride_u32.is_multiple_of(4),
         "moe_stage1_q8_0_soa_f32 requires h % 32 == 0 and vec4-aligned qs_row_stride_u32"
@@ -10083,6 +10127,7 @@ pub fn moe_stage1_q8_0_soa_f32(
             k_used as u32,
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,
+            clamp_limit,
             false,
         );
     }
@@ -10133,6 +10178,7 @@ pub fn moe_stage1_split_q8_0_soa_f32(
             k_used as u32,
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,
+            0.0f32,
             true,
         );
     }
@@ -10430,6 +10476,7 @@ fn moe_stage1_ggml_raw_kernel(
     d_ff: u32,
     h: u32,
     k_used: u32,
+    clamp_limit: f32,
     #[comptime] gate_fmt: u32,
     #[comptime] up_fmt: u32,
 ) {
@@ -10449,9 +10496,15 @@ fn moe_stage1_ggml_raw_kernel(
         let x_base = t * h_u;
         let g_p = moe_ggml_row_dot(gate_raw, x, exp_row, x_base, h_u, lane, stride, gate_fmt);
         let u_p = moe_ggml_row_dot(up_raw, x, exp_row, x_base, h_u, lane, stride, up_fmt);
-        let g_val = plane_sum(g_p);
-        let u_val = plane_sum(u_p);
+        let g_raw = plane_sum(g_p);
+        let u_raw = plane_sum(u_p);
         if lane == 0usize {
+            let g_val = select(clamp_limit > 0.0f32, f32::min(g_raw, clamp_limit), g_raw);
+            let u_val = select(
+                clamp_limit > 0.0f32,
+                f32::clamp(u_raw, -clamp_limit, clamp_limit),
+                u_raw,
+            );
             let silu = g_val / (1.0f32 + f32::exp(-g_val));
             out_act[(t * ku + slot) * dff_u + row] = silu * u_val;
         }
@@ -10516,6 +10569,30 @@ pub fn moe_stage1_ggml_raw(
     d_ff: usize,
     k_used: usize,
 ) {
+    moe_stage1_ggml_raw_clamped(
+        dev, gate_raw, gate_dtype, up_raw, up_dtype, x, top_idx, act_out, batch, h, d_ff, k_used,
+        0.0,
+    );
+}
+
+/// Launch direct GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE Stage 1 with optional SwiGLU clamping
+/// (`clamp_limit > 0.0`: `gate = min(gate, limit)`, `up = clamp(up, -limit, limit)`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_ggml_raw_clamped(
+    dev: &UmaDevice,
+    gate_raw: &GpuBuffer,
+    gate_dtype: DType,
+    up_raw: &GpuBuffer,
+    up_dtype: DType,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    clamp_limit: f32,
+) {
     assert!(
         h.is_multiple_of(gate_dtype.block_size()) && h.is_multiple_of(up_dtype.block_size()),
         "moe_stage1_ggml_raw requires h divisible by block_size (h={h}, gate={gate_dtype:?}, up={up_dtype:?})"
@@ -10538,6 +10615,7 @@ pub fn moe_stage1_ggml_raw(
             d_ff as u32,
             h as u32,
             k_used as u32,
+            clamp_limit,
             gate_fmt,
             up_fmt,
         );

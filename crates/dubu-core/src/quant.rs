@@ -511,6 +511,36 @@ pub fn dequantize_mxfp4_row(src: &[u8], dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// Decode a single OCP FP8 E4M3FN byte to `f32` (matches `ggml_fp8_to_fp32`).
+#[inline]
+pub fn dequantize_f8_e4m3_byte(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (b >> 3) & 0x0F;
+    let man = b & 0x07;
+    if exp == 15 && man == 7 {
+        f32::NAN
+    } else if exp == 0 {
+        sign * (man as f32) * (1.0f32 / 512.0f32)
+    } else {
+        sign * (1.0f32 + (man as f32) * 0.125f32) * 2.0f32.powi((exp as i32) - 7)
+    }
+}
+
+/// Dequantize a row of OCP FP8 E4M3FN bytes into `dst`.
+pub fn dequantize_f8_e4m3_row(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let cols = dst.len();
+    if src.len() < cols {
+        return Err(CoreError::ShapeMismatch(format!(
+            "f8_e4m3 row needs {cols} bytes, got {}",
+            src.len()
+        )));
+    }
+    for (out, &b) in dst.iter_mut().zip(src[..cols].iter()) {
+        *out = dequantize_f8_e4m3_byte(b);
+    }
+    Ok(())
+}
+
 /// Dequantize any supported GGML row buffer into `dst`.
 pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     match dtype {
@@ -551,6 +581,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::Q6_K => dequantize_q6_k_row(src, dst),
         DType::NVFP4 => dequantize_nvfp4_row(src, dst),
         DType::MXFP4 => dequantize_mxfp4_row(src, dst),
+        DType::F8_E4M3 => dequantize_f8_e4m3_row(src, dst),
         other => Err(CoreError::UnsupportedDType(format!(
             "dequantize_row does not support packed UMA dtype {other:?}; use Repacked* dequantizers"
         ))),

@@ -14,10 +14,10 @@ pub use memory::UmaMemoryBudget;
 pub use profile::{DeviceProfile, TargetFamily};
 pub use quant::{
     BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, KVALUES_FP4,
-    dequantize_q4_0_row, dequantize_q4_k_row, dequantize_q5_0_row, dequantize_q5_1_row,
-    dequantize_q5_k_row, dequantize_q6_k_row, dequantize_q8_0_row, dequantize_row,
-    e8m0_to_f32_half, f16_bits_to_f32, f32_to_f16_bits, get_scale_min_k4, quantize_q4_0_row,
-    quantize_q4_k_row, quantize_q8_0_row, ue4m3_to_f32,
+    dequantize_f8_e4m3_byte, dequantize_f8_e4m3_row, dequantize_q4_0_row, dequantize_q4_k_row,
+    dequantize_q5_0_row, dequantize_q5_1_row, dequantize_q5_k_row, dequantize_q6_k_row,
+    dequantize_q8_0_row, dequantize_row, e8m0_to_f32_half, f16_bits_to_f32, f32_to_f16_bits,
+    get_scale_min_k4, quantize_q4_0_row, quantize_q4_k_row, quantize_q8_0_row, ue4m3_to_f32,
 };
 pub use repack::{
     DubuCacheFile, DubuCacheHeader, DubuCacheStreamWriter, DubuCacheTensorData,
@@ -339,5 +339,18 @@ mod tests {
         );
         assert_eq!(reader.plane_u32_vec(entry, "scales").unwrap(), rep.scales);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn f8_e4m3_dequantize_exact() {
+        let bytes = [0x00u8, 0x38, 0x7e, 0xfe, 0x01, 0x7f];
+        let mut out = [0.0f32; 6];
+        dequantize_row(DType::F8_E4M3, &bytes, &mut out).unwrap();
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 1.0);
+        assert_eq!(out[2], 448.0);
+        assert_eq!(out[3], -448.0);
+        assert!((out[4] - (1.0f32 / 512.0f32)).abs() < 1e-8);
+        assert!(out[5].is_nan());
     }
 }

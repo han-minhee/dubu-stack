@@ -1053,19 +1053,26 @@ fn qsa_select_topk_blocks_kernel(
     n_top_pools: u32,
     ratio: u32,
     max_sel: u32,
+    #[comptime] tail_at_my_pool: bool,
 ) {
     let t = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
     let lane = UNIT_POS_PLANE as usize;
     let p_pos = PLANE_POS as usize;
     let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
-    let np = n_pools as usize;
+    let np_in = n_pools as usize;
     let n_top = n_top_pools;
     let rat = ratio as usize;
     let ms = max_sel as usize;
     let pos_q = (start_pos as usize) + t;
+    let np = if tail_at_my_pool {
+        let my_pool = pos_q / rat;
+        if my_pool < np_in { my_pool } else { np_in }
+    } else {
+        np_in
+    };
     let tail_start = np * rat;
-    let row_off = t * np;
+    let row_off = t * np_in;
     let out_off = t * ms;
 
     let mut sh_hist = Shared::<[u32]>::new_slice(16usize * 256usize);
@@ -1283,6 +1290,288 @@ fn qsa_select_topk_blocks_kernel(
     }
 }
 
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn hy4_kpool_finalize_kernel(
+    ik_raw: &[f32],
+    ape: &[f32],
+    norm_w: &[f32],
+    ik_pool: &mut [f32],
+    start_block: u32,
+    kpool: u32,
+    idx_dim: u32,
+    rot_dim: u32,
+    rope_offset: u32,
+    theta: f32,
+    eps: f32,
+    #[comptime] neox: bool,
+) {
+    let blk = (start_block as usize) + (CUBE_POS_X as usize);
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let dim = idx_dim as usize;
+    let kp = kpool as usize;
+    let raw_stride = 2usize * dim;
+
+    let mut sh = Shared::<[f32]>::new_slice(MAX_QSA_IDX_DIM);
+    let mut sh_ss = Shared::<[f32]>::new_slice(MAX_PLANES);
+
+    let mut local_ss = 0.0f32;
+    let mut d = tid;
+    while d < dim {
+        let mut mx = f32::new(-1.0e30_f32);
+        for m in 0..kp {
+            let pos = blk * kp + m;
+            let lg = ik_raw[pos * raw_stride + dim + d] + ape[m * dim + d];
+            mx = f32::max(mx, lg);
+        }
+        let mut ex_sum = 0.0f32;
+        let mut w_sum = 0.0f32;
+        for m in 0..kp {
+            let pos = blk * kp + m;
+            let lg = ik_raw[pos * raw_stride + dim + d] + ape[m * dim + d];
+            let ex = f32::exp(lg - mx);
+            ex_sum += ex;
+            w_sum += ex * ik_raw[pos * raw_stride + d];
+        }
+        let val = w_sum / f32::max(ex_sum, 1.0e-30_f32);
+        sh[d] = val;
+        local_ss += val * val;
+        d += cdim;
+    }
+
+    let plane_ss = plane_sum(local_ss);
+    if UNIT_POS_PLANE == 0u32 {
+        sh_ss[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+    let n_planes = cdim / (PLANE_DIM as usize);
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += sh_ss[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(idx_dim) + eps);
+    let mut d2 = tid;
+    while d2 < dim {
+        sh[d2] = sh[d2] * inv_rms * norm_w[d2];
+        d2 += cdim;
+    }
+    sync_cube();
+
+    let pos = (blk * kp) as u32;
+    let ro = rope_offset as usize;
+    let rdim = rot_dim as usize;
+    let half_r = rdim / 2usize;
+    let mut d3 = tid;
+    while d3 < dim {
+        let val = sh[d3];
+        let out = if d3 >= ro && d3 < ro + rdim {
+            let rd = d3 - ro;
+            let pair_idx = if neox {
+                select(rd < half_r, rd, rd - half_r)
+            } else {
+                rd / 2usize
+            };
+            let inv_freq = f32::powf(
+                theta,
+                -2.0f32 * f32::cast_from(pair_idx as u32) / f32::cast_from(rot_dim),
+            );
+            let angle = f32::cast_from(pos) * inv_freq;
+            let cos_a = f32::cos(angle);
+            let sin_a = f32::sin(angle);
+            let partner_rd = if neox {
+                select(rd < half_r, rd + half_r, rd - half_r)
+            } else {
+                select((rd % 2usize) == 0usize, rd + 1usize, rd - 1usize)
+            };
+            let is_first = if neox {
+                rd < half_r
+            } else {
+                (rd % 2usize) == 0usize
+            };
+            let vp = sh[ro + partner_rd];
+            select(is_first, val * cos_a - vp * sin_a, vp * sin_a + val * cos_a)
+        } else {
+            val
+        };
+        ik_pool[blk * dim + d3] = out;
+        d3 += cdim;
+    }
+}
+
+/// Fused HY4 pooled indexer finalizer across `n_new_blocks`:
+/// per-channel softmax(ig + ape) weighted sum of iv + RMSNorm + trailing RoPE at `blk * kpool`.
+#[allow(clippy::too_many_arguments)]
+pub fn hy4_kpool_finalize(
+    dev: &UmaDevice,
+    ik_raw: &GpuBuffer,
+    ape: &GpuBuffer,
+    norm_w: &GpuBuffer,
+    ik_pool: &GpuBuffer,
+    start_block: usize,
+    n_new_blocks: usize,
+    kpool: usize,
+    idx_dim: usize,
+    rot_dim: usize,
+    rope_offset: usize,
+    theta: f32,
+    eps: f32,
+    neox: bool,
+) {
+    if n_new_blocks == 0 {
+        return;
+    }
+    assert!(idx_dim <= MAX_QSA_IDX_DIM);
+    let p = dev.profile.plane_dim.max(1);
+    let desired = (idx_dim as u32).clamp(p, 256);
+    let cube_dim = desired.div_ceil(p).saturating_mul(p).clamp(p, 256);
+    unsafe {
+        hy4_kpool_finalize_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(n_new_blocks as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            ik_raw.as_arg(),
+            ape.as_arg(),
+            norm_w.as_arg(),
+            ik_pool.as_arg(),
+            start_block as u32,
+            kpool as u32,
+            idx_dim as u32,
+            rot_dim as u32,
+            rope_offset as u32,
+            theta,
+            eps,
+            neox,
+        );
+    }
+    dev.record_launch();
+}
+
+#[cube(launch_unchecked)]
+fn hy4_lightning_score_pools_kernel(
+    iq: &[f32],
+    ik_pool: &[f32],
+    head_weights: &[f32],
+    scores_out: &mut [f32],
+    pos_start: u32,
+    n_idx_heads: u32,
+    idx_dim: u32,
+    n_pools: u32,
+    kpool: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let t = CUBE_POS_X as usize;
+    let p = (CUBE_POS_Y * n_planes + PLANE_POS) as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let pdim = PLANE_DIM as usize;
+    let np = n_pools as usize;
+    let nh = n_idx_heads as usize;
+    let dim = idx_dim as usize;
+    let kp = kpool as usize;
+    let pos_q = (pos_start as usize) + t;
+    let my_pool = pos_q / kp;
+
+    if p < np {
+        if p < my_pool {
+            let k_off = p * dim;
+            let mut sum_h = 0.0f32;
+            for h in 0..nh {
+                let q_off = (t * nh + h) * dim;
+                let mut local_dot = 0.0f32;
+                let mut d = lane;
+                while d < dim {
+                    local_dot += iq[q_off + d] * ik_pool[k_off + d];
+                    d += pdim;
+                }
+                let dot = plane_sum(local_dot);
+                sum_h += head_weights[t * nh + h] * f32::max(dot, 0.0f32);
+            }
+            if UNIT_POS_PLANE == 0u32 {
+                scores_out[t * np + p] = sum_h;
+            }
+        } else if UNIT_POS_PLANE == 0u32 {
+            scores_out[t * np + p] = f32::new(-1.0e30_f32);
+        }
+    }
+}
+
+/// Score pooled HY4 indexer keys `p < pos_q / kpool` with `sum_h w[t,h] * max(0, dot(iq[t,h], ik_pool[p]))`.
+#[allow(clippy::too_many_arguments)]
+pub fn hy4_lightning_score_pools(
+    dev: &UmaDevice,
+    iq: &GpuBuffer,
+    ik_pool: &GpuBuffer,
+    head_weights: &GpuBuffer,
+    scores_out: &GpuBuffer,
+    batch: usize,
+    pos_start: usize,
+    n_idx_heads: usize,
+    idx_dim: usize,
+    n_pools: usize,
+    kpool: usize,
+) {
+    if batch == 0 || n_pools == 0 {
+        return;
+    }
+    let pdim = dev.profile.plane_dim.max(32);
+    let cube_dim = (pdim * 4).clamp(128, 256);
+    let n_planes = (cube_dim / pdim) as usize;
+    let cubes_y = n_pools.div_ceil(n_planes).max(1) as u32;
+    unsafe {
+        hy4_lightning_score_pools_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            iq.as_arg(),
+            ik_pool.as_arg(),
+            head_weights.as_arg(),
+            scores_out.as_arg(),
+            pos_start as u32,
+            n_idx_heads as u32,
+            idx_dim as u32,
+            n_pools as u32,
+            kpool as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Select top-K history pools (`0..pos_q/kpool`) and append the query token's own tail pool `(pos_q/kpool)*kpool..=pos_q`.
+#[allow(clippy::too_many_arguments)]
+pub fn hy4_select_topk_blocks(
+    dev: &UmaDevice,
+    scores_scratch: &GpuBuffer,
+    sel_pos_out: &GpuBuffer,
+    sel_cnt_out: &GpuBuffer,
+    batch: usize,
+    start_pos: usize,
+    n_pools: usize,
+    n_top_pools: usize,
+    ratio: usize,
+    max_sel: usize,
+) {
+    if batch == 0 || max_sel == 0 {
+        return;
+    }
+    unsafe {
+        qsa_select_topk_blocks_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(256),
+            scores_scratch.as_arg(),
+            sel_pos_out.as_arg(),
+            sel_cnt_out.as_arg(),
+            start_pos as u32,
+            n_pools as u32,
+            n_top_pools as u32,
+            ratio as u32,
+            max_sel as u32,
+            true,
+        );
+    }
+    dev.record_launch();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_select_topk_blocks(
     dev: &UmaDevice,
@@ -1312,6 +1601,7 @@ pub fn qsa_select_topk_blocks(
             n_top_pools as u32,
             ratio as u32,
             max_sel as u32,
+            false,
         );
     }
     dev.record_launch();
