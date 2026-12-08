@@ -892,6 +892,7 @@ impl PagedKvCache {
         allow_recurrent: bool,
         has_recurrent: bool,
     ) -> Result<usize> {
+        let old_len = seq.block_table.len();
         let bs = self.config.block_size;
         let use_internal_ckpt = has_recurrent && !allow_recurrent;
         if use_internal_ckpt {
@@ -997,8 +998,27 @@ impl PagedKvCache {
             self.rollback(seq, 0);
             reused_tokens = 0;
         }
+        Self::sync_gpu_table_range(dev, seq, old_len);
         seq.seq_len = reused_tokens;
         Ok(reused_tokens)
+    }
+
+    fn sync_gpu_table_range(dev: &UmaDevice, seq: &mut SequenceKv, start_idx: usize) {
+        let total = seq.block_table.len();
+        if start_idx >= total {
+            return;
+        }
+        let count = total - start_idx;
+        if seq.gpu_table.len >= total {
+            if count == 1 {
+                sampling::write_u32_at(dev, &seq.gpu_table, start_idx, seq.block_table[start_idx]);
+            } else {
+                let patch = dev.create_u32(&seq.block_table[start_idx..total]);
+                sampling::copy_u32_range(dev, &patch, &seq.gpu_table, 0, start_idx, count);
+            }
+        } else {
+            seq.gpu_table = dev.create_u32(&seq.block_table);
+        }
     }
 
     fn prepare_for_tokens_inner(
@@ -1082,16 +1102,7 @@ impl PagedKvCache {
                 }
             }
             seq.block_table.extend_from_slice(&allocated);
-            if seq.gpu_table.len >= seq.block_table.len() {
-                if allocated.len() == 1 {
-                    sampling::write_u32_at(dev, &seq.gpu_table, old_len, allocated[0]);
-                } else {
-                    let patch = dev.create_u32(&allocated);
-                    sampling::copy_u32_range(dev, &patch, &seq.gpu_table, 0, old_len, add);
-                }
-            } else {
-                seq.gpu_table = dev.create_u32(&seq.block_table);
-            }
+            Self::sync_gpu_table_range(dev, seq, old_len);
         }
         Ok(())
     }
@@ -1542,5 +1553,53 @@ mod tests {
         assert_eq!(lru.pop_oldest_matching(|_| true), Some(20));
         assert_eq!(lru.pop_oldest_matching(|_| true), Some(10));
         assert_eq!(lru.pop_oldest_matching(|_| true), None);
+    }
+
+    #[test]
+    fn prefix_reuse_and_prefix_hashes_sync_gpu_table() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let mut cfg = KvCacheConfig::for_model(&dev.profile, 1, 2, 128, 64, KvDType::Q4H).unwrap();
+        cfg.block_size = 16;
+        let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
+
+        let p1: Vec<u32> = (10..30).collect();
+        let mut s1 = cache.new_sequence(&dev);
+        assert_eq!(cache.prepare_for_tokens(&dev, &mut s1, &p1).unwrap(), 0);
+        cache.commit_prefix_blocks(&mut s1, &p1);
+
+        let mut p2 = p1[..16].to_vec();
+        p2.extend_from_slice(&[101, 102, 103, 104]);
+        let mut s2 = cache.new_sequence(&dev);
+        assert_eq!(cache.prepare_for_tokens(&dev, &mut s2, &p2).unwrap(), 16);
+        let gpu_bt2 = dev.read_u32(&s2.gpu_table).unwrap();
+        assert_eq!(gpu_bt2[..s2.block_table.len()], s2.block_table[..]);
+
+        // Simulate TP worker receiving hashes first, then ensure_capacity during Forward.
+        let hashes = s2.prefix_hashes.clone();
+        let mut s_worker = cache.new_sequence(&dev);
+        assert_eq!(
+            cache
+                .prepare_for_prefix_hashes(&dev, &mut s_worker, &hashes)
+                .unwrap(),
+            16
+        );
+        let gpu_w_pre = dev.read_u32(&s_worker.gpu_table).unwrap();
+        assert_eq!(
+            gpu_w_pre[..s_worker.block_table.len()],
+            s_worker.block_table[..]
+        );
+
+        cache
+            .ensure_capacity(&dev, &mut s_worker, p2.len())
+            .unwrap();
+        let gpu_w_post = dev.read_u32(&s_worker.gpu_table).unwrap();
+        assert_eq!(
+            gpu_w_post[..s_worker.block_table.len()],
+            s_worker.block_table[..]
+        );
+
+        cache.free_sequence(&mut s_worker);
+        cache.free_sequence(&mut s2);
+        cache.free_sequence(&mut s1);
     }
 }
