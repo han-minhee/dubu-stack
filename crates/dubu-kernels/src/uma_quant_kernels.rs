@@ -1337,6 +1337,141 @@ fn gemv_uprog24_draft_kernel(
     }
 }
 
+/// Vectorized Row-Quad `U_PROG24` decode GEMV (`batch = 1`):
+/// Processes 4 rows per Wave32 sharing one `scales[rq]` load and `Vector<f32, Const<4>>` input loads.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_uprog24_rowquad_vec4_kernel(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let rq = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let row0 = rq * 4usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 32usize;
+
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+
+    if row0 + 3usize < rows_u {
+        let r0_off = row0 * blocks_per_row * 2usize;
+        let r1_off = (row0 + 1usize) * blocks_per_row * 2usize;
+        let r2_off = (row0 + 2usize) * blocks_per_row * 2usize;
+        let r3_off = (row0 + 3usize) * blocks_per_row * 2usize;
+
+        let mut b_idx = lane;
+        while b_idx < blocks_per_row {
+            let s_packed = scales[rq * blocks_per_row + b_idx];
+            let s0 = unpack_ue5m3(s_packed);
+            let s1 = unpack_ue5m3(s_packed >> 8u32);
+            let s2 = unpack_ue5m3(s_packed >> 16u32);
+            let s3 = unpack_ue5m3(s_packed >> 24u32);
+
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            let mut d2 = 0.0f32;
+            let mut d3 = 0.0f32;
+            let mut sum_x = 0.0f32;
+
+            #[unroll]
+            for half in 0..2usize {
+                let bp_off = b_idx * 2usize + half;
+                let h0 = plane_hi[r0_off + bp_off];
+                let l0 = plane_lo[r0_off + bp_off];
+                let h1 = plane_hi[r1_off + bp_off];
+                let l1 = plane_lo[r1_off + bp_off];
+                let h2 = plane_hi[r2_off + bp_off];
+                let l2 = plane_lo[r2_off + bp_off];
+                let h3 = plane_hi[r3_off + bp_off];
+                let l3 = plane_lo[r3_off + bp_off];
+
+                let xb = b_idx * 8usize + half * 4usize;
+
+                #[unroll]
+                for k4 in 0..4usize {
+                    let xv = x_rot[xb + k4];
+                    let xf0 = xv.extract(0usize);
+                    let xf1 = xv.extract(1usize);
+                    let xf2 = xv.extract(2usize);
+                    let xf3 = xv.extract(3usize);
+                    sum_x += xf0 + xf1 + xf2 + xf3;
+                    let sh8 = (k4 * 8usize) as u32;
+
+                    let hh0 = h0 >> sh8;
+                    let ll0 = l0 >> sh8;
+                    d0 += f32::cast_from(((hh0 & 3u32) << 2u32) | (ll0 & 3u32)) * xf0
+                        + f32::cast_from((((hh0 >> 2u32) & 3u32) << 2u32) | ((ll0 >> 2u32) & 3u32))
+                            * xf1
+                        + f32::cast_from((((hh0 >> 4u32) & 3u32) << 2u32) | ((ll0 >> 4u32) & 3u32))
+                            * xf2
+                        + f32::cast_from((((hh0 >> 6u32) & 3u32) << 2u32) | ((ll0 >> 6u32) & 3u32))
+                            * xf3;
+
+                    let hh1 = h1 >> sh8;
+                    let ll1 = l1 >> sh8;
+                    d1 += f32::cast_from(((hh1 & 3u32) << 2u32) | (ll1 & 3u32)) * xf0
+                        + f32::cast_from((((hh1 >> 2u32) & 3u32) << 2u32) | ((ll1 >> 2u32) & 3u32))
+                            * xf1
+                        + f32::cast_from((((hh1 >> 4u32) & 3u32) << 2u32) | ((ll1 >> 4u32) & 3u32))
+                            * xf2
+                        + f32::cast_from((((hh1 >> 6u32) & 3u32) << 2u32) | ((ll1 >> 6u32) & 3u32))
+                            * xf3;
+
+                    let hh2 = h2 >> sh8;
+                    let ll2 = l2 >> sh8;
+                    d2 += f32::cast_from(((hh2 & 3u32) << 2u32) | (ll2 & 3u32)) * xf0
+                        + f32::cast_from((((hh2 >> 2u32) & 3u32) << 2u32) | ((ll2 >> 2u32) & 3u32))
+                            * xf1
+                        + f32::cast_from((((hh2 >> 4u32) & 3u32) << 2u32) | ((ll2 >> 4u32) & 3u32))
+                            * xf2
+                        + f32::cast_from((((hh2 >> 6u32) & 3u32) << 2u32) | ((ll2 >> 6u32) & 3u32))
+                            * xf3;
+
+                    let hh3 = h3 >> sh8;
+                    let ll3 = l3 >> sh8;
+                    d3 += f32::cast_from(((hh3 & 3u32) << 2u32) | (ll3 & 3u32)) * xf0
+                        + f32::cast_from((((hh3 >> 2u32) & 3u32) << 2u32) | ((ll3 >> 2u32) & 3u32))
+                            * xf1
+                        + f32::cast_from((((hh3 >> 4u32) & 3u32) << 2u32) | ((ll3 >> 4u32) & 3u32))
+                            * xf2
+                        + f32::cast_from((((hh3 >> 6u32) & 3u32) << 2u32) | ((ll3 >> 6u32) & 3u32))
+                            * xf3;
+                }
+            }
+
+            let bias = 7.5f32 * sum_x;
+            a0 = fma(s0, d0 - bias, a0);
+            a1 = fma(s1, d1 - bias, a1);
+            a2 = fma(s2, d2 - bias, a2);
+            a3 = fma(s3, d3 - bias, a3);
+            b_idx += stride;
+        }
+    }
+
+    let r0 = plane_sum(a0);
+    let r1 = plane_sum(a1);
+    let r2 = plane_sum(a2);
+    let r3 = plane_sum(a3);
+    if UNIT_POS_PLANE == 0u32 && row0 + 3usize < rows_u {
+        out[row0] = r0;
+        out[row0 + 1usize] = r1;
+        out[row0 + 2usize] = r2;
+        out[row0 + 3usize] = r3;
+    }
+}
+
 /// Register-light Row-Pair `U_PROG24` Verify kernel (`batch = 1..4`):
 /// Processes 2 rows per plane and decodes `lo`/`hi` 16-element halves sequentially
 /// to prevent register spilling across `batch = 4` accumulators.
@@ -6507,6 +6642,27 @@ pub fn gemv_uprog24_full(
     rows: usize,
     cols: usize,
 ) {
+    if rows.is_multiple_of(4) && cols.is_multiple_of(32) && x_rot.len.is_multiple_of(4) {
+        let row_quads = rows / 4;
+        let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
+        unsafe {
+            gemv_uprog24_rowquad_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                plane_hi.as_arg(),
+                plane_lo.as_arg(),
+                scales.as_arg(),
+                x_rot.as_vec4_arg(),
+                out.as_arg(),
+                rows as u32,
+                cols as u32,
+                cubes_x,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     gemm_uprog24_full(dev, plane_hi, plane_lo, scales, x_rot, out, 1, rows, cols);
 }
 

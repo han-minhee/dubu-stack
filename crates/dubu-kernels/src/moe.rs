@@ -3390,6 +3390,86 @@ fn moe_topk_sigmoid_bias_kernel(
     }
 }
 
+/// Barrier-free 1-Wave32 top-K sigmoid+bias kernel for `n_experts <= 256` (`plane_dim == 32`).
+/// Each lane keeps up to 8 experts in registers and selects top-K using `plane_max`/`plane_sum`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_topk_sigmoid_bias_w32_kernel(
+    logits: &[f32],
+    bias: &[f32],
+    top_idx: &mut [u32],
+    top_w: &mut [f32],
+    n_experts: u32,
+    k_used: u32,
+    weight_scale: f32,
+    #[comptime] has_bias: bool,
+    #[comptime] renorm: bool,
+) {
+    let t = CUBE_POS_X as usize;
+    let tid = UNIT_POS_PLANE as usize;
+    let n_exp = n_experts as usize;
+    let k_u = k_used as usize;
+    let row_off = t * n_exp;
+    let out_base = t * k_u;
+
+    let mut local_p = Array::<f32>::new(8usize);
+    let mut local_s = Array::<f32>::new(8usize);
+    let mut sel_w = Array::<f32>::new(MAX_TOPK_GPU);
+
+    for j in 0..8usize {
+        let ei = j * 32usize + tid;
+        if ei < n_exp {
+            let p = 1.0f32 / (1.0f32 + f32::exp(-logits[row_off + ei]));
+            local_p[j] = p;
+            local_s[j] = if has_bias { p + bias[ei] } else { p };
+        } else {
+            local_p[j] = 0.0f32;
+            local_s[j] = f32::new(-1.0e30_f32);
+        }
+    }
+
+    let mut w_sum = 0.0f32;
+    for slot in 0..k_u {
+        let mut best_v = f32::new(-1.0e30_f32);
+        let mut best_j = 0usize;
+        for j in 0..8usize {
+            let v = local_s[j];
+            if v > best_v {
+                best_v = v;
+                best_j = j;
+            }
+        }
+        let best_ei = best_j * 32usize + tid;
+        let global_max = plane_max(best_v);
+        let score_tie = if best_v == global_max && best_ei < n_exp {
+            f32::cast_from(512usize - best_ei)
+        } else {
+            0.0f32
+        };
+        let best_tie = plane_max(score_tie);
+        let winner = best_v == global_max && best_ei < n_exp && score_tie == best_tie;
+
+        let chosen_p = plane_sum(if winner { local_p[best_j] } else { 0.0f32 });
+        if winner {
+            top_idx[out_base + slot] = best_ei as u32;
+            local_s[best_j] = f32::new(-1.0e30_f32);
+        }
+        sel_w[slot] = chosen_p;
+        w_sum += chosen_p;
+    }
+
+    if tid == 0usize {
+        let scale = if renorm && k_u > 1usize {
+            weight_scale / f32::max(w_sum, 1.0e-9_f32)
+        } else {
+            weight_scale
+        };
+        for slot in 0..k_u {
+            top_w[out_base + slot] = sel_w[slot] * scale;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn moe_topk_sigmoid_bias(
     dev: &UmaDevice,
@@ -3409,6 +3489,26 @@ pub fn moe_topk_sigmoid_bias(
     );
     let has_bias = bias.is_some();
     let bias_buf = bias.unwrap_or(router_logits);
+    if dev.profile.plane_dim == 32 && n_experts <= 256 {
+        unsafe {
+            moe_topk_sigmoid_bias_w32_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(batch as u32, 1, 1),
+                CubeDim::new_1d(32),
+                router_logits.as_arg(),
+                bias_buf.as_arg(),
+                top_idx.as_arg(),
+                top_w.as_arg(),
+                n_experts as u32,
+                k_used as u32,
+                weight_scale,
+                has_bias,
+                renorm,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     unsafe {
         moe_topk_sigmoid_bias_kernel::launch_unchecked(
             &dev.client,

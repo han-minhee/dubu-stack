@@ -841,6 +841,66 @@ pub fn gpu_forward_minimax_m3_scoped(
     )
 }
 
+fn try_fused_q8_0_gate_up_swiglu_oai_b1(
+    dev: &UmaDevice,
+    gate: &WeightMatrix,
+    up: &WeightMatrix,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    alpha: f32,
+    limit: f32,
+) -> bool {
+    if batch != 1 || !dev.supports_f16 || !x.len.is_multiple_of(4) {
+        return false;
+    }
+    if let (
+        WeightMatrix::Q8_0SoA {
+            qs: g_qs,
+            scales: g_sc,
+            rows: gr,
+            cols: gc,
+            qs_row_stride_u32: g_qs_stride,
+            scales_per_row_u32: g_sc_stride,
+        },
+        WeightMatrix::Q8_0SoA {
+            qs: u_qs,
+            scales: u_sc,
+            rows: ur,
+            cols: uc,
+            qs_row_stride_u32: u_qs_stride,
+            scales_per_row_u32: u_sc_stride,
+        },
+    ) = (gate, up)
+        && gr == ur
+        && gc == uc
+        && g_qs_stride == u_qs_stride
+        && g_sc_stride == u_sc_stride
+        && gc.is_multiple_of(32)
+        && g_qs.len.is_multiple_of(4)
+        && u_qs.len.is_multiple_of(4)
+        && g_qs_stride.is_multiple_of(4)
+    {
+        dubu_kernels::gemv::gemv_q8_0_soa_gate_up_swiglu_oai_b1(
+            dev,
+            g_qs,
+            g_sc,
+            u_qs,
+            u_sc,
+            x,
+            out,
+            *gr,
+            *gc,
+            *g_qs_stride,
+            *g_sc_stride,
+            alpha,
+            limit,
+        );
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gpu_forward_minimax_m3_core(
     dev: &UmaDevice,
@@ -1781,65 +1841,76 @@ fn gpu_forward_minimax_m3_core(
         match &layer.ffn {
             MiniMaxM3FfnWeights::Dense { gate, up, down } => {
                 let t_sh = Instant::now();
-                let mut ffn_q8_ready = false;
-                if gate.expects_fwht_input() {
-                    gate.linear_pre_fwht(
-                        dev,
-                        &scratch.mm_normed_fwht,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
-                        batch,
-                    );
-                } else {
-                    gate.linear_with_q8_1(
-                        dev,
-                        &scratch.normed,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        batch,
-                    );
-                    ffn_q8_ready = true;
-                }
-                if up.expects_fwht_input() {
-                    up.linear_pre_fwht(
-                        dev,
-                        &scratch.mm_normed_fwht,
-                        &scratch.up,
-                        &scratch.partial_scratch,
-                        batch,
-                    );
-                } else if ffn_q8_ready {
-                    up.linear_with_q8_1_reuse_x(
-                        dev,
-                        &scratch.normed,
-                        &scratch.up,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        batch,
-                    );
-                } else {
-                    up.linear_with_q8_1(
-                        dev,
-                        &scratch.normed,
-                        &scratch.up,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        batch,
-                    );
-                }
-                activation::fused_swiglu_oai(
+                if !try_fused_q8_0_gate_up_swiglu_oai_b1(
                     dev,
+                    gate,
+                    up,
+                    &scratch.normed,
                     &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    batch * gate.rows(),
+                    batch,
                     alpha,
                     limit,
-                );
+                ) {
+                    let mut ffn_q8_ready = false;
+                    if gate.expects_fwht_input() {
+                        gate.linear_pre_fwht(
+                            dev,
+                            &scratch.mm_normed_fwht,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    } else {
+                        gate.linear_with_q8_1(
+                            dev,
+                            &scratch.normed,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                        );
+                        ffn_q8_ready = true;
+                    }
+                    if up.expects_fwht_input() {
+                        up.linear_pre_fwht(
+                            dev,
+                            &scratch.mm_normed_fwht,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    } else if ffn_q8_ready {
+                        up.linear_with_q8_1_reuse_x(
+                            dev,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                        );
+                    } else {
+                        up.linear_with_q8_1(
+                            dev,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                        );
+                    }
+                    activation::fused_swiglu_oai(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        batch * gate.rows(),
+                        alpha,
+                        limit,
+                    );
+                }
                 if down.expects_fwht_input() {
                     uma_quant_kernels::fwht_rows_block32(
                         dev,
@@ -1879,65 +1950,76 @@ fn gpu_forward_minimax_m3_core(
                 let mut ffn_q8_ready = false;
                 let has_shared =
                     if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
-                        if sg.expects_fwht_input() {
-                            sg.linear_pre_fwht(
-                                dev,
-                                &scratch.mm_normed_fwht,
-                                &scratch.gate,
-                                &scratch.partial_scratch,
-                                batch,
-                            );
-                        } else {
-                            sg.linear_with_q8_1(
-                                dev,
-                                &scratch.normed,
-                                &scratch.gate,
-                                &scratch.partial_scratch,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                batch,
-                            );
-                            ffn_q8_ready = true;
-                        }
-                        if su.expects_fwht_input() {
-                            su.linear_pre_fwht(
-                                dev,
-                                &scratch.mm_normed_fwht,
-                                &scratch.up,
-                                &scratch.partial_scratch,
-                                batch,
-                            );
-                        } else if ffn_q8_ready {
-                            su.linear_with_q8_1_reuse_x(
-                                dev,
-                                &scratch.normed,
-                                &scratch.up,
-                                &scratch.partial_scratch,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                batch,
-                            );
-                        } else {
-                            su.linear_with_q8_1(
-                                dev,
-                                &scratch.normed,
-                                &scratch.up,
-                                &scratch.partial_scratch,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                batch,
-                            );
-                            ffn_q8_ready = true;
-                        }
-                        activation::fused_swiglu_oai(
+                        if !try_fused_q8_0_gate_up_swiglu_oai_b1(
                             dev,
+                            sg,
+                            su,
+                            &scratch.normed,
                             &scratch.gate,
-                            &scratch.up,
-                            &scratch.gate,
-                            batch * sg.rows(),
+                            batch,
                             alpha,
                             limit,
-                        );
+                        ) {
+                            if sg.expects_fwht_input() {
+                                sg.linear_pre_fwht(
+                                    dev,
+                                    &scratch.mm_normed_fwht,
+                                    &scratch.gate,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                );
+                            } else {
+                                sg.linear_with_q8_1(
+                                    dev,
+                                    &scratch.normed,
+                                    &scratch.gate,
+                                    &scratch.partial_scratch,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    batch,
+                                );
+                                ffn_q8_ready = true;
+                            }
+                            if su.expects_fwht_input() {
+                                su.linear_pre_fwht(
+                                    dev,
+                                    &scratch.mm_normed_fwht,
+                                    &scratch.up,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                );
+                            } else if ffn_q8_ready {
+                                su.linear_with_q8_1_reuse_x(
+                                    dev,
+                                    &scratch.normed,
+                                    &scratch.up,
+                                    &scratch.partial_scratch,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    batch,
+                                );
+                            } else {
+                                su.linear_with_q8_1(
+                                    dev,
+                                    &scratch.normed,
+                                    &scratch.up,
+                                    &scratch.partial_scratch,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    batch,
+                                );
+                                ffn_q8_ready = true;
+                            }
+                            activation::fused_swiglu_oai(
+                                dev,
+                                &scratch.gate,
+                                &scratch.up,
+                                &scratch.gate,
+                                batch * sg.rows(),
+                                alpha,
+                                limit,
+                            );
+                        }
                         if sd.expects_fwht_input() {
                             uma_quant_kernels::fwht_rows_block32(
                                 dev,
