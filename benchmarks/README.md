@@ -8,6 +8,10 @@ This directory holds only external baseline harnesses and low-level hardware ins
 - `hardware/` — Low-level `gfx1151` HIP/C++ roofline and routed-matvec microbenchmarks (`gfx1151-roofline.hip`, `gfx1151-routed-matvec.cpp`, `build_strix_instruments.sh`, `gfx1151-results.md`).
 - `corpora/` — Behavioral over-refusal corpus (`overrefusal-v1.json`).
 
+Engine optimization guides and Strix Halo cluster results:
+- [Quad-Model Strix Halo Serving & Benchmark Reference](../docs/engine/quad-model-strix-halo-serving.md)
+- [MiniMax-M3.1-Flash Serving & Optimization](../docs/engine/minimax-m31-flash-optimization.md)
+
 ## Compare Dubu with llama.cpp
 
 Use one host and the same pinned GGUF file. Run the two engines separately to
