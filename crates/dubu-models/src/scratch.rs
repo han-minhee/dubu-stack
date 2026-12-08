@@ -481,6 +481,39 @@ impl ExecutionScratch {
         }
     }
 
+    pub fn ensure_hy4_moe_grouped(
+        &mut self,
+        dev: &UmaDevice,
+        batch: usize,
+        n_experts: usize,
+        k_used: usize,
+        d_ff: usize,
+        h: usize,
+    ) {
+        let off_len = n_experts + 1;
+        if self.q4_moe_expert_offsets.len < off_len {
+            self.q4_moe_expert_offsets = dev.empty_u32(off_len.next_power_of_two().max(off_len));
+        }
+        let slots = (batch * k_used).max(1);
+        if self.q4_moe_sorted_tok.len < slots {
+            self.q4_moe_sorted_tok = dev.empty_u32(slots.next_power_of_two().max(slots));
+        }
+        if self.q4_moe_sorted_w.len < slots {
+            self.q4_moe_sorted_w = dev.empty_f32(slots.next_power_of_two().max(slots));
+        }
+        if self.q4_moe_slot_to_sorted.len < slots {
+            self.q4_moe_slot_to_sorted = dev.empty_u32(slots.next_power_of_two().max(slots));
+        }
+        let act_len = (slots * d_ff).max(1);
+        if self.hy4_moe_act.len < act_len {
+            self.hy4_moe_act = dev.empty_f32(act_len.next_power_of_two().max(act_len));
+        }
+        let out_len = (slots * h).max(1);
+        if self.q4_moe_grouped_out.len < out_len {
+            self.q4_moe_grouped_out = dev.empty_f32(out_len.next_power_of_two().max(out_len));
+        }
+    }
+
     pub fn ensure_mm_msa_scores(&mut self, dev: &UmaDevice, needed: usize, needed_sel: usize) {
         if self.mm_msa_scores.len < needed {
             self.mm_msa_scores = dev.empty_f32(needed.next_power_of_two().max(needed));

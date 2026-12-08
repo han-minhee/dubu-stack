@@ -1931,6 +1931,36 @@ fn gpu_forward_hy4_ffn(
                     );
                 }
             }
+            if let (
+                PackedMoeProj::GgmlRaw {
+                    rows_per_expert: d_ff_local,
+                    ..
+                },
+                _,
+                PackedMoeProj::GgmlRaw {
+                    rows_per_expert: d_rows,
+                    ..
+                },
+            ) = (gate_exps, up_exps, down_exps)
+            {
+                if batch >= 8 {
+                    scratch.ensure_hy4_moe_grouped(
+                        dev,
+                        batch,
+                        cfg.n_experts,
+                        k_used,
+                        *d_ff_local,
+                        *d_rows,
+                    );
+                } else {
+                    let act_len = batch * k_used * *d_ff_local;
+                    if scratch.hy4_moe_act.len < act_len {
+                        scratch.hy4_moe_act =
+                            dev.empty_f32(act_len.next_power_of_two().max(act_len));
+                    }
+                    scratch.ensure_mm_moe_slot_out(dev, batch * k_used * *d_rows);
+                }
+            }
             let expert_inp = if use_latent_in {
                 &scratch.hy4_latent_in
             } else {
@@ -1964,44 +1994,68 @@ fn gpu_forward_hy4_ffn(
                         ..
                     },
                 ) => {
-                    let act_len = batch * k_used * *d_ff_local;
-                    if scratch.hy4_moe_act.len < act_len {
-                        scratch.hy4_moe_act =
-                            dev.empty_f32(act_len.next_power_of_two().max(act_len));
-                    }
-                    moe::moe_stage1_ggml_raw_clamped(
-                        dev,
-                        g_raw,
-                        *g_dt,
-                        u_raw,
-                        *u_dt,
-                        expert_inp,
-                        &scratch.hy4_moe_top_idx,
-                        &scratch.hy4_moe_act,
-                        batch,
-                        *g_cols,
-                        *d_ff_local,
-                        k_used,
-                        clamp_limit,
-                    );
                     let expert_out = if routed_up.is_some() {
                         &scratch.hy4_latent_out
                     } else {
                         &scratch.hy4_block_out
                     };
-                    moe::moe_stage2_ggml_raw(
-                        dev,
-                        d_raw,
-                        *d_dt,
-                        &scratch.hy4_moe_act,
-                        &scratch.hy4_moe_top_idx,
-                        &scratch.hy4_moe_top_w,
-                        expert_out,
-                        batch,
-                        *d_rows,
-                        *d_cols,
-                        k_used,
-                    );
+                    if batch >= 8 {
+                        moe::moe_forward_ggml_raw_grouped_clamped(
+                            dev,
+                            g_raw,
+                            *g_dt,
+                            u_raw,
+                            *u_dt,
+                            d_raw,
+                            *d_dt,
+                            expert_inp,
+                            &scratch.hy4_moe_top_idx,
+                            &scratch.hy4_moe_top_w,
+                            &scratch.q4_moe_expert_offsets,
+                            &scratch.q4_moe_sorted_tok,
+                            &scratch.q4_moe_sorted_w,
+                            &scratch.q4_moe_slot_to_sorted,
+                            &scratch.hy4_moe_act,
+                            &scratch.q4_moe_grouped_out,
+                            expert_out,
+                            batch,
+                            cfg.n_experts,
+                            *g_cols,
+                            *d_ff_local,
+                            k_used,
+                            clamp_limit,
+                        );
+                    } else {
+                        moe::moe_stage1_ggml_raw_clamped(
+                            dev,
+                            g_raw,
+                            *g_dt,
+                            u_raw,
+                            *u_dt,
+                            expert_inp,
+                            &scratch.hy4_moe_top_idx,
+                            &scratch.hy4_moe_act,
+                            batch,
+                            *g_cols,
+                            *d_ff_local,
+                            k_used,
+                            clamp_limit,
+                        );
+                        moe::moe_stage2_ggml_raw_with_scratch(
+                            dev,
+                            d_raw,
+                            *d_dt,
+                            &scratch.hy4_moe_act,
+                            &scratch.hy4_moe_top_idx,
+                            &scratch.hy4_moe_top_w,
+                            expert_out,
+                            Some(&scratch.mm_moe_slot_out),
+                            batch,
+                            *d_rows,
+                            *d_cols,
+                            k_used,
+                        );
+                    }
                 }
                 (
                     PackedMoeProj::Q8_0SoA {
