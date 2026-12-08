@@ -868,9 +868,11 @@ pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write(
             qn.as_arg(),
             kn.as_arg(),
             block_table.as_arg(),
+            block_table.as_arg(),
             k_cache.as_arg(),
             v_cache.as_arg(),
             pos_start as u32,
+            0u32,
             n_heads as u32,
             n_kv_heads as u32,
             head_dim as u32,
@@ -882,6 +884,76 @@ pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write(
             neox,
             has_qk_norm,
             kv_q8,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Multi-slot batched version of [`fused_qwen4_qsa_qkv_norm_rope_kv_write`] using
+/// per-slot `positions[b]` and 2D `block_tables[b * bt_stride + ..]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write_batched(
+    dev: &UmaDevice,
+    q_and_gate: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    q_out: &GpuBuffer,
+    q_gate_out: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    block_tables: &GpuBuffer,
+    positions: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    batch: usize,
+    bt_stride: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    rot_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    rope_theta: f32,
+    rms_eps: f32,
+    neox: bool,
+    kv_q8: bool,
+) {
+    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let qn = q_norm_w.unwrap_or(v);
+    let kn = k_norm_w.unwrap_or(v);
+    let max_heads = n_heads.max(n_kv_heads) as u32;
+    let cube_dim = aligned_rope_cube_dim(dev, head_dim);
+    unsafe {
+        fused_qwen4_qsa_qkv_norm_rope_kv_write_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, max_heads, 1),
+            CubeDim::new_1d(cube_dim),
+            q_and_gate.as_arg(),
+            k.as_arg(),
+            v.as_arg(),
+            q_out.as_arg(),
+            q_gate_out.as_arg(),
+            qn.as_arg(),
+            kn.as_arg(),
+            block_tables.as_arg(),
+            positions.as_arg(),
+            k_cache.as_arg(),
+            v_cache.as_arg(),
+            0u32,
+            bt_stride as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            rot_dim as u32,
+            block_size as u32,
+            row_stride_u32 as u32,
+            rope_theta,
+            rms_eps,
+            neox,
+            has_qk_norm,
+            kv_q8,
+            true,
         );
     }
     dev.record_launch();
@@ -1503,9 +1575,11 @@ fn fused_qwen4_qsa_qkv_norm_rope_kv_write_kernel(
     q_norm_w: &[f32],
     k_norm_w: &[f32],
     block_table: &[u32],
+    positions: &[u32],
     k_cache: &mut [u32],
     v_cache: &mut [u32],
     pos_start: u32,
+    bt_stride: u32,
     n_heads: u32,
     n_kv_heads: u32,
     head_dim: u32,
@@ -1517,6 +1591,7 @@ fn fused_qwen4_qsa_qkv_norm_rope_kv_write_kernel(
     #[comptime] neox: bool,
     #[comptime] has_qk_norm: bool,
     #[comptime] kv_q8: bool,
+    #[comptime] batched_seqs: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -1525,7 +1600,11 @@ fn fused_qwen4_qsa_qkv_norm_rope_kv_write_kernel(
     let hd = head_dim as usize;
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
-    let pos = pos_start + (b as u32);
+    let pos = if batched_seqs {
+        positions[b]
+    } else {
+        pos_start + (b as u32)
+    };
 
     let mut sh_q = Shared::<[f32]>::new_slice(MAX_HD);
     let mut sh_k = Shared::<[f32]>::new_slice(MAX_HD);
@@ -1630,7 +1709,12 @@ fn fused_qwen4_qsa_qkv_norm_rope_kv_write_kernel(
     if h < nkv {
         let blk_idx = (pos / block_size) as usize;
         let slot = (pos % block_size) as usize;
-        let phys_blk = block_table[blk_idx] as usize;
+        let bt_base = if batched_seqs {
+            b * (bt_stride as usize)
+        } else {
+            usize::new(0i64)
+        };
+        let phys_blk = block_table[bt_base + blk_idx] as usize;
         let cache_base =
             ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
 

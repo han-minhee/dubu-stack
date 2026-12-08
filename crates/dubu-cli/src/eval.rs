@@ -547,6 +547,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str) -> Result<()> {
                 max_context_len: args.ctx,
                 kv_dtype,
                 max_batch: 128,
+                ..EngineConfig::default()
             },
             &dist_cfg,
             load_layers,
@@ -626,6 +627,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str) -> Result<()> {
             max_context_len: args.ctx,
             kv_dtype,
             max_batch: 128,
+            ..EngineConfig::default()
         },
         &dist_cfg,
         args.load_layers,
@@ -716,6 +718,7 @@ fn cmd_snapshot_acts(dev: UmaDevice, args: SnapshotActsArgs) -> Result<()> {
             max_context_len: args.ctx,
             kv_dtype,
             max_batch: 128,
+            ..EngineConfig::default()
         },
         &dist_cfg,
         args.load_layers,
@@ -784,6 +787,7 @@ fn cmd_snapshot_logits(dev: UmaDevice, args: SnapshotLogitsArgs) -> Result<()> {
             max_context_len: args.ctx,
             kv_dtype,
             max_batch: 128,
+            ..EngineConfig::default()
         },
         &dist_cfg,
     )?);

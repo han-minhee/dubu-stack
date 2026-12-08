@@ -1,4 +1,5 @@
 mod eval;
+mod lora_cmd;
 mod media;
 mod ops;
 mod quantize;
@@ -159,6 +160,8 @@ enum Commands {
         dist: DistArgs,
         #[command(flatten)]
         ssd: SsdOffloadArgs,
+        #[command(flatten)]
+        lora: lora_cmd::LoraCliArgs,
     },
     /// Run UMA roofline microbenchmarks (--synthetic) or end-to-end GGUF benchmarks (-m)
     Bench {
@@ -194,6 +197,8 @@ enum Commands {
         dist: DistArgs,
         #[command(flatten)]
         ssd: SsdOffloadArgs,
+        #[command(flatten)]
+        lora: lora_cmd::LoraCliArgs,
     },
     /// Ahead-of-time repack GGUF weights into a zero-copy .dubu-cache file
     Repack {
@@ -237,6 +242,8 @@ enum Commands {
         dist: DistArgs,
         #[command(flatten)]
         ssd: SsdOffloadArgs,
+        #[command(flatten)]
+        lora: lora_cmd::LoraCliArgs,
     },
     /// Run lockstep distributed worker node (rank > 0)
     Worker {
@@ -291,6 +298,11 @@ enum Commands {
     Ops {
         #[command(subcommand)]
         action: Box<ops::OpsAction>,
+    },
+    /// LoRA adapter synthetic generation and optimization sweeps
+    Lora {
+        #[command(subcommand)]
+        action: Box<lora_cmd::LoraAction>,
     },
 }
 
@@ -360,6 +372,9 @@ async fn async_main() -> Result<()> {
         Commands::Ops { action } => {
             return ops::run_ops_command(*action);
         }
+        Commands::Lora { action } => {
+            return lora_cmd::run_lora_command(*action, &cli.backend);
+        }
         _ => {}
     }
 
@@ -371,7 +386,8 @@ async fn async_main() -> Result<()> {
         | Commands::RdmaBench { .. }
         | Commands::Eval { .. }
         | Commands::Media { .. }
-        | Commands::Ops { .. } => {
+        | Commands::Ops { .. }
+        | Commands::Lora { .. } => {
             unreachable!()
         }
         Commands::Info => cmd_info(&dev),
@@ -389,6 +405,7 @@ async fn async_main() -> Result<()> {
             speculative_k,
             dist,
             ssd,
+            lora,
         } => cmd_run(
             dev,
             model,
@@ -404,6 +421,7 @@ async fn async_main() -> Result<()> {
             speculative_k,
             dist.to_config()?,
             ssd.to_config()?,
+            lora.parse_specs()?,
         ),
         Commands::Bench {
             model,
@@ -422,6 +440,7 @@ async fn async_main() -> Result<()> {
             speculative_k,
             dist,
             ssd,
+            lora,
         } => cmd_bench(
             dev,
             model,
@@ -440,6 +459,7 @@ async fn async_main() -> Result<()> {
             speculative_k,
             dist.to_config()?,
             ssd.to_config()?,
+            lora.parse_specs()?,
         ),
         Commands::Repack { model } => cmd_repack(dev, model),
         Commands::Serve {
@@ -457,6 +477,7 @@ async fn async_main() -> Result<()> {
             speculative_k,
             dist,
             ssd,
+            lora,
         } => {
             let server_defaults = ServerDefaults {
                 speculative_ngram,
@@ -465,6 +486,7 @@ async fn async_main() -> Result<()> {
             };
             let dist_cfg = dist.to_config()?;
             let ssd_cfg = ssd.to_config()?;
+            let lora_specs = lora.parse_specs()?;
             if let Some(catalog) = catalog {
                 let specs: Vec<CatalogModel> =
                     serde_json::from_reader(std::fs::File::open(&catalog)?)
@@ -510,6 +532,7 @@ async fn async_main() -> Result<()> {
                             max_context_len: spec.max_context_len,
                             kv_dtype: spec.kv_dtype,
                             max_batch: 64,
+                            loras: lora_specs.clone(),
                         },
                         &dist_cfg,
                     )?;
@@ -559,6 +582,7 @@ async fn async_main() -> Result<()> {
                         max_context_len: ctx,
                         kv_dtype: kv_dt,
                         max_batch: default_max_batch_for_ctx(&dev, ctx),
+                        loras: lora_specs,
                     },
                     &dist_cfg,
                 )?;
@@ -679,6 +703,7 @@ fn cmd_run(
     speculative_k: usize,
     dist_cfg: DistConfig,
     ssd_offload: SsdOffloadConfig,
+    loras: Vec<dubu_engine::LoraLoadSpec>,
 ) -> Result<()> {
     let t_load = Instant::now();
     let max_batch = default_max_batch_for_ctx(&dev, ctx);
@@ -694,6 +719,7 @@ fn cmd_run(
             max_context_len: ctx,
             kv_dtype,
             max_batch,
+            loras,
         },
         &dist_cfg,
     )?;
@@ -790,6 +816,7 @@ fn cmd_worker(
             max_context_len: ctx,
             kv_dtype,
             max_batch: default_max_batch_for_ctx(&dev, ctx),
+            ..EngineConfig::default()
         },
         &dist_cfg,
     )?;
@@ -872,6 +899,7 @@ fn cmd_bench(
     speculative_k: usize,
     dist_cfg: DistConfig,
     ssd_offload: SsdOffloadConfig,
+    loras: Vec<dubu_engine::LoraLoadSpec>,
 ) -> Result<()> {
     cmd_info(&dev)?;
     println!();
@@ -904,6 +932,7 @@ fn cmd_bench(
                 max_context_len: ctx,
                 kv_dtype,
                 max_batch,
+                loras,
             },
             &dist_cfg,
         )?;

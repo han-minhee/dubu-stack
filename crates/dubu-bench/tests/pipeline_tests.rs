@@ -714,6 +714,7 @@ async fn native_engine_end_to_end_pipeline() {
         max_context_len: 512,
         kv_dtype: KvDType::F16,
         max_batch: 16,
+        ..EngineConfig::default()
     };
 
     let base_engine = Arc::new(Engine::load(dev.clone(), &base_gguf, eng_cfg()).unwrap());
@@ -1037,6 +1038,7 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
         max_context_len: 128,
         kv_dtype: KvDType::F16,
         max_batch: 8,
+        ..EngineConfig::default()
     };
 
     let base_engine = Arc::new(

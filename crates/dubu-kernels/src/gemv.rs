@@ -4,7 +4,9 @@ use half::f16;
 
 use crate::activation::gelu_tanh_scalar;
 use crate::backend::{GpuBuffer, UmaDevice};
-use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
+use crate::fp16_util::{
+    sign_extend_i8, unpack_bf16_hi, unpack_bf16_lo, unpack_f16_hi, unpack_f16_lo,
+};
 
 const MAX_GEMV_BATCH: usize = 8;
 
@@ -139,6 +141,53 @@ fn gemv_f32_kernel(
                 acc[b] = acc[b] + wv * x[b * cols_u + k];
             }
             k += stride;
+        }
+    }
+
+    #[unroll]
+    for b in 0..batch_u {
+        let sum = plane_sum(acc[b]);
+        if (row as usize) < rows_u && UNIT_POS_PLANE == 0u32 {
+            out[b * rows_u + (row as usize)] = sum;
+        }
+    }
+}
+
+/// Coalesced packed-BF16 GEMV (`w` packs 2 bf16 weights per `u32`).
+#[cube(launch_unchecked)]
+fn gemv_bf16_packed_kernel(
+    w_packed: &[u32],
+    x: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] batch: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let row = (CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let words_per_row = cols_u / 2usize;
+    let rows_u = rows as usize;
+    let batch_u = batch as usize;
+
+    let mut acc = Array::<f32>::new(MAX_GEMV_BATCH);
+    if (row as usize) < rows_u {
+        let row_off = (row as usize) * words_per_row;
+        let mut w_idx = lane;
+        while w_idx < words_per_row {
+            let word = w_packed[row_off + w_idx];
+            let w0 = unpack_bf16_lo(word);
+            let w1 = unpack_bf16_hi(word);
+            let k0 = w_idx * 2usize;
+            #[unroll]
+            for b in 0..batch_u {
+                let x_base = b * cols_u + k0;
+                acc[b] = fma(w1, x[x_base + 1usize], fma(w0, x[x_base], acc[b]));
+            }
+            w_idx += stride;
         }
     }
 
@@ -3794,6 +3843,88 @@ fn gemv_q8_0_q8_1_shortk_b1_kernel(
     }
 }
 
+/// Single-pass `cols == 256` specialization of `hc_up` + sigmoid collapse + `Q8_1` (`B=1`).
+/// Assigns `8` lanes per row (`32` rows/WG in 1 pass, 100% lane utilization, 3-step xor reduction).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel(
+    up_qs: &[Vector<u32, Const<4>>],
+    up_scales: &[f16],
+    x_qs: &[Vector<u32, Const<4>>],
+    x_scales: &[f32],
+    xn: &[f32],
+    out: &mut [f32],
+    out_q8_qs: &mut [u32],
+    out_q8_scales: &mut [f32],
+    hc: u32,
+    h: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+    #[comptime] write_f32: bool,
+    #[comptime] write_q8_1: bool,
+) {
+    let blk = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let h_u = h as usize;
+    let hc_u = hc as usize;
+    let inv_hc = 1.0f32 / f32::cast_from(hc);
+    let vec4s_stride = (qs_row_stride_u32 as usize) / 4usize;
+    let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
+
+    let c = tid / 8usize;
+    let b_blk = tid % 8usize;
+    let d = blk * 32usize + c;
+    let qb = b_blk * 2usize;
+    let xq_lo = x_qs[qb];
+    let xq_hi = x_qs[qb + 1usize];
+    let xd = x_scales[b_blk];
+
+    let mut sh_cur = Shared::<[f32]>::new_slice(32usize);
+    let mut acc = 0.0f32;
+    for s in 0..hc_u {
+        let row = s * h_u + d;
+        let p = row * vec4s_stride + qb;
+        let q_lo = up_qs[p];
+        let q_hi = up_qs[p + 1usize];
+        let d_w = f32::cast_from(up_scales[row * spr_f16 + b_blk]);
+        let dot = q8_0_q8_1_vec4_dot_acc(q_hi, xq_hi, q8_0_q8_1_vec4_dot_acc(q_lo, xq_lo, 0i32));
+        let mut sum_g = d_w * xd * f32::cast_from(dot);
+        sum_g += plane_shuffle_xor(sum_g, 4u32);
+        sum_g += plane_shuffle_xor(sum_g, 2u32);
+        sum_g += plane_shuffle_xor(sum_g, 1u32);
+        if b_blk == 0usize {
+            let sig = 1.0f32 / (1.0f32 + f32::exp(-sum_g));
+            acc += xn[row] * sig;
+        }
+    }
+    if b_blk == 0usize {
+        sh_cur[c] = acc * inv_hc;
+    }
+    sync_cube();
+
+    if PLANE_POS == 0u32 {
+        let lane = UNIT_POS_PLANE as usize;
+        let active = lane < 32usize;
+        let idx = select(active, lane, 0usize);
+        let val = select(active, sh_cur[idx], 0.0f32);
+        if write_f32 && active {
+            out[blk * 32usize + idx] = val;
+        }
+        if write_q8_1 {
+            crate::hyperconn::quantize_subblock32_q8_1(
+                val,
+                active,
+                lane,
+                blk,
+                0usize,
+                h_u / 32usize,
+                out_q8_qs,
+                out_q8_scales,
+            );
+        }
+    }
+}
+
 /// Fused `B=1` `hc_up` Q8_0 x Q8_1 GEMV + sigmoid gate + `xn` HC collapse + optional `Q8_1` output.
 /// Eliminates the `q4_hc_gate` global memory round-trip and saves one kernel launch per HC mix.
 /// Grid: `(h / 32, 1, 1)`, `CubeDim: (256, 1, 1)` (`16` sub-groups of `16` lanes each).
@@ -4677,6 +4808,34 @@ pub fn gemv_f16_packed(
     dev.record_launch();
 }
 
+pub fn gemv_bf16_packed(
+    dev: &UmaDevice,
+    w_packed: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+) {
+    assert!((1..=MAX_GEMV_BATCH).contains(&batch));
+    let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
+    unsafe {
+        gemv_bf16_packed_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            w_packed.as_arg(),
+            x.as_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+            batch as u32,
+        );
+    }
+    dev.record_launch();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_q4_0_soa(
     dev: &UmaDevice,
@@ -5122,6 +5281,31 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
     let out = out_opt.unwrap_or(xn);
     let q8_qs = out_q8_qs.unwrap_or(x_qs);
     let q8_sc = out_q8_scales.unwrap_or(x_scales);
+    if cols == 256 {
+        unsafe {
+            gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static((h / 32) as u32, 1, 1),
+                CubeDim::new_1d(256),
+                up_qs.as_vec4_arg(),
+                up_scales.as_f16_arg(),
+                x_qs.as_vec4_arg(),
+                x_scales.as_arg(),
+                xn.as_arg(),
+                out.as_arg(),
+                q8_qs.as_arg(),
+                q8_sc.as_arg(),
+                hc as u32,
+                h as u32,
+                qs_row_stride_u32 as u32,
+                scales_per_row_u32 as u32,
+                write_f32,
+                write_q8_1,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     unsafe {
         gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1_kernel::launch_unchecked(
             &dev.client,

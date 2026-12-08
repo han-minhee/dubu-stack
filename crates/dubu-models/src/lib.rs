@@ -2,6 +2,7 @@ pub mod arch;
 pub mod config;
 pub mod cpu_ref;
 pub mod dist;
+pub mod lora;
 pub mod model;
 pub mod scope;
 pub mod scratch;
@@ -13,6 +14,10 @@ pub use arch::qwen4::Qwen4DecodeProfile;
 pub use config::{FfnActivation, FrontierConfig, ModelArch, ModelConfig, ModelError, Result};
 pub use cpu_ref::CpuReferenceModel;
 pub use dist::DistContext;
+pub use lora::{
+    LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
+    generate_synthetic_lora_gguf, generate_synthetic_lora_peft,
+};
 pub use model::TransformerModel;
 pub use scope::{
     LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedForwardProfile,

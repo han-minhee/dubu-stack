@@ -44,20 +44,20 @@ pub(crate) struct SsdTableInner {
     max_coalesced_read: usize,
 }
 
-enum HostEmbeddingBacking {
-    GgufMmap {
+enum MmapSource {
+    Gguf {
         view: MappedTensorView,
         dtype: DType,
         row_bytes: usize,
     },
-    ShardDataMmap {
+    ShardData {
         view: DubuShardPlaneView,
         dtype: DType,
         rows: usize,
         cols: usize,
         row_bytes: usize,
     },
-    ShardQ8SoAMmap {
+    ShardQ8SoA {
         qs: DubuShardPlaneView,
         scales: DubuShardPlaneView,
         rows: usize,
@@ -65,6 +65,16 @@ enum HostEmbeddingBacking {
         qs_row_bytes: usize,
         scales_row_bytes: usize,
     },
+}
+
+struct MmapTableInner {
+    source: MmapSource,
+    prefetch_pool: Arc<SsdIoPool>,
+    counters: Arc<SsdOffloadCounters>,
+}
+
+enum HostEmbeddingBacking {
+    Mmap(Arc<MmapTableInner>),
     Ssd(Arc<SsdTableInner>),
 }
 
@@ -111,6 +121,16 @@ impl HostEmbeddingTable {
         names: &[&str],
         cfg: &SsdOffloadConfig,
     ) -> Result<Option<Self>> {
+        Self::load_opt_any_with_budget(gguf, names, cfg, 0, 0)
+    }
+
+    pub fn load_opt_any_with_budget(
+        gguf: &GgufFile,
+        names: &[&str],
+        cfg: &SsdOffloadConfig,
+        other_resident_bytes: u64,
+        allocatable_uma_bytes: u64,
+    ) -> Result<Option<Self>> {
         for &name in names {
             if gguf.tensors.contains_key(name) {
                 let view = gguf.mapped_tensor_view(name)?;
@@ -118,7 +138,11 @@ impl HostEmbeddingTable {
                 let row_bytes = dtype.row_bytes(view.cols)?;
                 let table_bytes = view.bytes().len() as u64;
 
-                if cfg.should_offload_table(table_bytes) {
+                if cfg.should_offload_table_with_headroom(
+                    table_bytes,
+                    other_resident_bytes,
+                    allocatable_uma_bytes,
+                ) {
                     let region = gguf.file_tensor_region(name)?;
                     let reader =
                         DirectFileReader::open(&region.path, cfg.use_direct_io).map_err(|e| {
@@ -150,11 +174,15 @@ impl HostEmbeddingTable {
 
                 view.advise_random();
                 return Ok(Some(Self {
-                    backing: HostEmbeddingBacking::GgufMmap {
-                        view,
-                        dtype,
-                        row_bytes,
-                    },
+                    backing: HostEmbeddingBacking::Mmap(Arc::new(MmapTableInner {
+                        source: MmapSource::Gguf {
+                            view,
+                            dtype,
+                            row_bytes,
+                        },
+                        prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                        counters: Arc::new(SsdOffloadCounters::default()),
+                    })),
                 }));
             }
         }
@@ -169,6 +197,16 @@ impl HostEmbeddingTable {
         shard: &DubuShardFile,
         names: &[&str],
         cfg: &SsdOffloadConfig,
+    ) -> Result<Option<Self>> {
+        Self::load_shard_opt_any_with_budget(shard, names, cfg, 0, 0)
+    }
+
+    pub fn load_shard_opt_any_with_budget(
+        shard: &DubuShardFile,
+        names: &[&str],
+        cfg: &SsdOffloadConfig,
+        other_resident_bytes: u64,
+        allocatable_uma_bytes: u64,
     ) -> Result<Option<Self>> {
         for &name in names {
             if shard.has_tensor(name) {
@@ -189,7 +227,11 @@ impl HostEmbeddingTable {
                     let scales_row_bytes = sc_u32 * 4;
                     let table_bytes = qs_region.byte_len + sc_region.byte_len;
 
-                    if cfg.should_offload_table(table_bytes) {
+                    if cfg.should_offload_table_with_headroom(
+                        table_bytes,
+                        other_resident_bytes,
+                        allocatable_uma_bytes,
+                    ) {
                         let slot_bytes = qs_row_bytes + scales_row_bytes;
                         let reader = DirectFileReader::open(&qs_region.path, cfg.use_direct_io)
                             .map_err(|e| {
@@ -225,21 +267,29 @@ impl HostEmbeddingTable {
                     qs.advise_random();
                     scales.advise_random();
                     return Ok(Some(Self {
-                        backing: HostEmbeddingBacking::ShardQ8SoAMmap {
-                            qs,
-                            scales,
-                            rows,
-                            cols,
-                            qs_row_bytes,
-                            scales_row_bytes,
-                        },
+                        backing: HostEmbeddingBacking::Mmap(Arc::new(MmapTableInner {
+                            source: MmapSource::ShardQ8SoA {
+                                qs,
+                                scales,
+                                rows,
+                                cols,
+                                qs_row_bytes,
+                                scales_row_bytes,
+                            },
+                            prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                            counters: Arc::new(SsdOffloadCounters::default()),
+                        })),
                     }));
                 }
 
                 let region = shard.plane_region(entry, "data")?;
                 let row_bytes = entry.dtype.row_bytes(cols)?;
                 let table_bytes = region.byte_len;
-                if cfg.should_offload_table(table_bytes) {
+                if cfg.should_offload_table_with_headroom(
+                    table_bytes,
+                    other_resident_bytes,
+                    allocatable_uma_bytes,
+                ) {
                     let reader =
                         DirectFileReader::open(&region.path, cfg.use_direct_io).map_err(|e| {
                             ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
@@ -271,13 +321,17 @@ impl HostEmbeddingTable {
                 let view = shard.plane_view(entry, "data")?;
                 view.advise_random();
                 return Ok(Some(Self {
-                    backing: HostEmbeddingBacking::ShardDataMmap {
-                        view,
-                        dtype: entry.dtype,
-                        rows,
-                        cols,
-                        row_bytes,
-                    },
+                    backing: HostEmbeddingBacking::Mmap(Arc::new(MmapTableInner {
+                        source: MmapSource::ShardData {
+                            view,
+                            dtype: entry.dtype,
+                            rows,
+                            cols,
+                            row_bytes,
+                        },
+                        prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                        counters: Arc::new(SsdOffloadCounters::default()),
+                    })),
                 }));
             }
         }
@@ -286,18 +340,20 @@ impl HostEmbeddingTable {
 
     pub fn rows(&self) -> usize {
         match &self.backing {
-            HostEmbeddingBacking::GgufMmap { view, .. } => view.rows,
-            HostEmbeddingBacking::ShardDataMmap { rows, .. }
-            | HostEmbeddingBacking::ShardQ8SoAMmap { rows, .. } => *rows,
+            HostEmbeddingBacking::Mmap(m) => match &m.source {
+                MmapSource::Gguf { view, .. } => view.rows,
+                MmapSource::ShardData { rows, .. } | MmapSource::ShardQ8SoA { rows, .. } => *rows,
+            },
             HostEmbeddingBacking::Ssd(inner) => inner.rows,
         }
     }
 
     pub fn cols(&self) -> usize {
         match &self.backing {
-            HostEmbeddingBacking::GgufMmap { view, .. } => view.cols,
-            HostEmbeddingBacking::ShardDataMmap { cols, .. }
-            | HostEmbeddingBacking::ShardQ8SoAMmap { cols, .. } => *cols,
+            HostEmbeddingBacking::Mmap(m) => match &m.source {
+                MmapSource::Gguf { view, .. } => view.cols,
+                MmapSource::ShardData { cols, .. } | MmapSource::ShardQ8SoA { cols, .. } => *cols,
+            },
             HostEmbeddingBacking::Ssd(inner) => inner.cols,
         }
     }
@@ -305,11 +361,13 @@ impl HostEmbeddingTable {
     /// Total on-disk payload bytes of the table.
     pub fn byte_len(&self) -> u64 {
         match &self.backing {
-            HostEmbeddingBacking::GgufMmap { view, .. } => view.bytes().len() as u64,
-            HostEmbeddingBacking::ShardDataMmap { view, .. } => view.bytes().len() as u64,
-            HostEmbeddingBacking::ShardQ8SoAMmap { qs, scales, .. } => {
-                (qs.bytes().len() + scales.bytes().len()) as u64
-            }
+            HostEmbeddingBacking::Mmap(m) => match &m.source {
+                MmapSource::Gguf { view, .. } => view.bytes().len() as u64,
+                MmapSource::ShardData { view, .. } => view.bytes().len() as u64,
+                MmapSource::ShardQ8SoA { qs, scales, .. } => {
+                    (qs.bytes().len() + scales.bytes().len()) as u64
+                }
+            },
             HostEmbeddingBacking::Ssd(inner) => inner.table_bytes,
         }
     }
@@ -356,55 +414,11 @@ impl HostEmbeddingTable {
         }
         match &self.backing {
             HostEmbeddingBacking::Ssd(inner) => lookup_ssd_inner(inner, tokens, scale),
-            HostEmbeddingBacking::GgufMmap {
-                view,
-                dtype,
-                row_bytes,
-            } => lookup_mmap_raw(
-                view.bytes(),
-                view.rows,
-                view.cols,
-                *dtype,
-                *row_bytes,
-                tokens,
-                scale,
-            ),
-            HostEmbeddingBacking::ShardDataMmap {
-                view,
-                dtype,
-                rows,
-                cols,
-                row_bytes,
-            } => lookup_mmap_raw(
-                view.bytes(),
-                *rows,
-                *cols,
-                *dtype,
-                *row_bytes,
-                tokens,
-                scale,
-            ),
-            HostEmbeddingBacking::ShardQ8SoAMmap {
-                qs,
-                scales,
-                rows,
-                cols,
-                qs_row_bytes,
-                scales_row_bytes,
-            } => lookup_mmap_q8_soa(
-                qs.bytes(),
-                scales.bytes(),
-                *rows,
-                *cols,
-                *qs_row_bytes,
-                *scales_row_bytes,
-                tokens,
-                scale,
-            ),
+            HostEmbeddingBacking::Mmap(inner) => lookup_mmap_inner(inner, tokens, scale),
         }
     }
 
-    /// Launch an asynchronous SSD lookup + dequant + scale job ahead of the layer that consumes it.
+    /// Launch an asynchronous lookup + dequant + scale job ahead of the layer that consumes it.
     pub fn prefetch_rows_async(&self, tokens: Vec<u32>, scale: f32) -> RowPrefetchHandle {
         match &self.backing {
             HostEmbeddingBacking::Ssd(inner) => {
@@ -419,7 +433,22 @@ impl HostEmbeddingTable {
                     .spawn_job(move || lookup_ssd_inner(&inner_c, &tokens, scale));
                 RowPrefetchHandle::Async { handle, counters }
             }
-            _ => RowPrefetchHandle::Immediate(self.lookup_rows_scaled(&tokens, scale)),
+            HostEmbeddingBacking::Mmap(inner) => {
+                if tokens.len() >= 4 {
+                    inner
+                        .counters
+                        .prefetch_calls
+                        .fetch_add(1, Ordering::Relaxed);
+                    let inner_c = Arc::clone(inner);
+                    let counters = Arc::clone(&inner.counters);
+                    let handle = inner
+                        .prefetch_pool
+                        .spawn_job(move || lookup_mmap_inner(&inner_c, &tokens, scale));
+                    RowPrefetchHandle::Async { handle, counters }
+                } else {
+                    RowPrefetchHandle::Immediate(lookup_mmap_inner(inner, &tokens, scale))
+                }
+            }
         }
     }
 }
@@ -646,6 +675,56 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
     Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
 }
 
+fn lookup_mmap_inner(inner: &MmapTableInner, tokens: &[u32], scale: f32) -> Result<Vec<f32>> {
+    match &inner.source {
+        MmapSource::Gguf {
+            view,
+            dtype,
+            row_bytes,
+        } => lookup_mmap_raw(
+            view.bytes(),
+            view.rows,
+            view.cols,
+            *dtype,
+            *row_bytes,
+            tokens,
+            scale,
+        ),
+        MmapSource::ShardData {
+            view,
+            dtype,
+            rows,
+            cols,
+            row_bytes,
+        } => lookup_mmap_raw(
+            view.bytes(),
+            *rows,
+            *cols,
+            *dtype,
+            *row_bytes,
+            tokens,
+            scale,
+        ),
+        MmapSource::ShardQ8SoA {
+            qs,
+            scales,
+            rows,
+            cols,
+            qs_row_bytes,
+            scales_row_bytes,
+        } => lookup_mmap_q8_soa(
+            qs.bytes(),
+            scales.bytes(),
+            *rows,
+            *cols,
+            *qs_row_bytes,
+            *scales_row_bytes,
+            tokens,
+            scale,
+        ),
+    }
+}
+
 fn lookup_mmap_raw(
     raw: &[u8],
     rows: usize,
@@ -656,12 +735,25 @@ fn lookup_mmap_raw(
     scale: f32,
 ) -> Result<Vec<f32>> {
     let (unique_rows, slot_map) = deduplicate_rows(tokens, rows);
-    let mut unique_f32 = Vec::with_capacity(unique_rows.len() * cols);
-    for &r in &unique_rows {
-        let ru = r as usize;
-        let slice = &raw[ru * row_bytes..(ru + 1) * row_bytes];
-        unique_f32.extend_from_slice(&cpu_dequant_slice(dtype, slice, 1, cols)?);
-    }
+    let unique_f32: Vec<f32> = if unique_rows.len() >= 8 {
+        let rows_deq: Vec<Vec<f32>> = unique_rows
+            .par_iter()
+            .map(|&r| {
+                let ru = r as usize;
+                let slice = &raw[ru * row_bytes..(ru + 1) * row_bytes];
+                cpu_dequant_slice(dtype, slice, 1, cols)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rows_deq.into_iter().flatten().collect()
+    } else {
+        let mut flat = Vec::with_capacity(unique_rows.len() * cols);
+        for &r in &unique_rows {
+            let ru = r as usize;
+            let slice = &raw[ru * row_bytes..(ru + 1) * row_bytes];
+            flat.extend_from_slice(&cpu_dequant_slice(dtype, slice, 1, cols)?);
+        }
+        flat
+    };
     Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
 }
 
@@ -677,13 +769,26 @@ fn lookup_mmap_q8_soa(
     scale: f32,
 ) -> Result<Vec<f32>> {
     let (unique_rows, slot_map) = deduplicate_rows(tokens, rows);
-    let mut unique_f32 = Vec::with_capacity(unique_rows.len() * cols);
-    for &r in &unique_rows {
-        let ru = r as usize;
-        let q_row = &qs_raw[ru * qs_row_bytes..(ru + 1) * qs_row_bytes];
-        let s_row = &sc_raw[ru * scales_row_bytes..(ru + 1) * scales_row_bytes];
-        unique_f32.extend_from_slice(&dequant_q8_soa_row(q_row, s_row, cols));
-    }
+    let unique_f32: Vec<f32> = if unique_rows.len() >= 8 {
+        unique_rows
+            .par_iter()
+            .flat_map_iter(|&r| {
+                let ru = r as usize;
+                let q_row = &qs_raw[ru * qs_row_bytes..(ru + 1) * qs_row_bytes];
+                let s_row = &sc_raw[ru * scales_row_bytes..(ru + 1) * scales_row_bytes];
+                dequant_q8_soa_row(q_row, s_row, cols)
+            })
+            .collect()
+    } else {
+        let mut flat = Vec::with_capacity(unique_rows.len() * cols);
+        for &r in &unique_rows {
+            let ru = r as usize;
+            let q_row = &qs_raw[ru * qs_row_bytes..(ru + 1) * qs_row_bytes];
+            let s_row = &sc_raw[ru * scales_row_bytes..(ru + 1) * scales_row_bytes];
+            flat.extend_from_slice(&dequant_q8_soa_row(q_row, s_row, cols));
+        }
+        flat
+    };
     Ok(scatter_scaled_rows(&unique_f32, &slot_map, cols, scale))
 }
 
