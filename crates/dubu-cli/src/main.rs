@@ -22,7 +22,7 @@ use dubu_kernels::{
 };
 use dubu_kv::KvDType;
 use dubu_models::{LoadOptions, TransformerWeights};
-use dubu_server::{CatalogModel, ServerState};
+use dubu_server::{CatalogModel, ServerDefaults, ServerState};
 
 #[derive(Parser)]
 #[command(
@@ -151,6 +151,8 @@ enum Commands {
         speculative_ngram: bool,
         #[arg(long, default_value_t = false)]
         speculative_mtp: bool,
+        #[arg(long, default_value_t = false)]
+        speculative_self_draft: bool,
         #[arg(long, default_value_t = 0)]
         speculative_k: usize,
         #[command(flatten)]
@@ -178,6 +180,16 @@ enum Commands {
         kv_dtype: String,
         #[arg(long, default_value_t = 1)]
         batch_decode: usize,
+        #[arg(long)]
+        prompt_len: Option<usize>,
+        #[arg(long)]
+        gen_len: Option<usize>,
+        #[arg(long, default_value_t = false)]
+        speculative_ngram: bool,
+        #[arg(long, default_value_t = false)]
+        speculative_self_draft: bool,
+        #[arg(long, default_value_t = 0)]
+        speculative_k: usize,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -215,6 +227,12 @@ enum Commands {
         /// Start with model unloaded until /models/load is called
         #[arg(long, default_value_t = false)]
         lazy: bool,
+        #[arg(long, default_value_t = false)]
+        speculative_ngram: bool,
+        #[arg(long, default_value_t = false)]
+        speculative_self_draft: bool,
+        #[arg(long, default_value_t = 0)]
+        speculative_k: usize,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -367,6 +385,7 @@ async fn async_main() -> Result<()> {
             no_repack,
             speculative_ngram,
             speculative_mtp,
+            speculative_self_draft,
             speculative_k,
             dist,
             ssd,
@@ -381,6 +400,7 @@ async fn async_main() -> Result<()> {
             !no_repack,
             speculative_ngram,
             speculative_mtp,
+            speculative_self_draft,
             speculative_k,
             dist.to_config()?,
             ssd.to_config()?,
@@ -395,6 +415,11 @@ async fn async_main() -> Result<()> {
             ctx,
             kv_dtype,
             batch_decode,
+            prompt_len,
+            gen_len,
+            speculative_ngram,
+            speculative_self_draft,
+            speculative_k,
             dist,
             ssd,
         } => cmd_bench(
@@ -408,6 +433,11 @@ async fn async_main() -> Result<()> {
             ctx,
             parse_kv_dtype(&kv_dtype)?,
             batch_decode,
+            prompt_len,
+            gen_len,
+            speculative_ngram,
+            speculative_self_draft,
+            speculative_k,
             dist.to_config()?,
             ssd.to_config()?,
         ),
@@ -422,9 +452,17 @@ async fn async_main() -> Result<()> {
             kv_dtype,
             no_repack,
             lazy,
+            speculative_ngram,
+            speculative_self_draft,
+            speculative_k,
             dist,
             ssd,
         } => {
+            let server_defaults = ServerDefaults {
+                speculative_ngram,
+                speculative_self_draft,
+                speculative_draft_k: speculative_k,
+            };
             let dist_cfg = dist.to_config()?;
             let ssd_cfg = ssd.to_config()?;
             if let Some(catalog) = catalog {
@@ -447,7 +485,7 @@ async fn async_main() -> Result<()> {
                         dist_cfg.world_size == 1 && dist_cfg.rank == 0,
                         "local serving requires one rank"
                     );
-                    ServerState::new(dev, specs)
+                    ServerState::new(dev, specs).with_defaults(server_defaults)
                 } else {
                     anyhow::ensure!(
                         dist_cfg.mode == ParallelMode::PipelineParallel
@@ -476,6 +514,7 @@ async fn async_main() -> Result<()> {
                         &dist_cfg,
                     )?;
                     ServerState::with_fixed_engine(dev, spec, Arc::new(engine))
+                        .with_defaults(server_defaults)
                 };
                 return dubu_server::serve(Arc::new(state), &format!("{host}:{port}")).await;
             }
@@ -493,17 +532,20 @@ async fn async_main() -> Result<()> {
                     dist_cfg.mode == ParallelMode::None && dist_cfg.world_size == 1,
                     "--lazy requires local serving"
                 );
-                Arc::new(ServerState::new(
-                    dev,
-                    vec![CatalogModel {
-                        id,
-                        path: model,
-                        max_context_len: ctx,
-                        kv_dtype: kv_dt,
-                        repack_soa: !no_repack,
-                        ssd_offload: ssd_cfg,
-                    }],
-                ))
+                Arc::new(
+                    ServerState::new(
+                        dev,
+                        vec![CatalogModel {
+                            id,
+                            path: model,
+                            max_context_len: ctx,
+                            kv_dtype: kv_dt,
+                            repack_soa: !no_repack,
+                            ssd_offload: ssd_cfg,
+                        }],
+                    )
+                    .with_defaults(server_defaults),
+                )
             } else {
                 let engine = Engine::load_dist(
                     dev.clone(),
@@ -516,7 +558,7 @@ async fn async_main() -> Result<()> {
                         },
                         max_context_len: ctx,
                         kv_dtype: kv_dt,
-                        max_batch: default_max_batch(&dev),
+                        max_batch: default_max_batch_for_ctx(&dev, ctx),
                     },
                     &dist_cfg,
                 )?;
@@ -527,21 +569,19 @@ async fn async_main() -> Result<()> {
                         stop_tokens: vec![],
                         ..GenerateParams::default()
                     };
-                    let _ = engine.generate_tokens(&vec![1u32; 128], &warmup_params, None);
+                    let _ = engine.generate_tokens_isolated(&vec![1u32; 128], &warmup_params, None);
                     let warmup_p304 = GenerateParams {
                         max_tokens: 1,
                         temperature: 0.0,
                         stop_tokens: vec![],
                         ..GenerateParams::default()
                     };
-                    let _ = engine.generate_tokens(&vec![1u32; 304], &warmup_p304, None);
+                    let _ = engine.generate_tokens_isolated(&vec![1u32; 304], &warmup_p304, None);
                 }
-                Arc::new(ServerState::with_loaded_engine(
-                    dev,
-                    id,
-                    model,
-                    Arc::new(engine),
-                ))
+                Arc::new(
+                    ServerState::with_loaded_engine(dev, id, model, Arc::new(engine))
+                        .with_defaults(server_defaults),
+                )
             };
             dubu_server::serve(state, &format!("{host}:{port}")).await
         }
@@ -564,9 +604,16 @@ async fn async_main() -> Result<()> {
     }
 }
 
-fn default_max_batch(dev: &UmaDevice) -> usize {
+fn default_max_batch_for_ctx(dev: &UmaDevice, ctx: usize) -> usize {
+    if let Some(v) = std::env::var("DUBU_MAX_BATCH")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return v;
+    }
     if dev.profile.family == TargetFamily::AmdRdnaUma {
-        1536
+        if ctx >= 524_288 { 512 } else { 1536 }
     } else if UmaMemoryBudget::detect_system_ram() <= 24 * 1024 * 1024 * 1024 {
         64
     } else {
@@ -628,12 +675,13 @@ fn cmd_run(
     repack_soa: bool,
     speculative_ngram: bool,
     speculative_mtp: bool,
+    speculative_self_draft: bool,
     speculative_k: usize,
     dist_cfg: DistConfig,
     ssd_offload: SsdOffloadConfig,
 ) -> Result<()> {
     let t_load = Instant::now();
-    let max_batch = default_max_batch(&dev);
+    let max_batch = default_max_batch_for_ctx(&dev, ctx);
     let engine = Engine::load_dist(
         dev,
         &model_path,
@@ -656,6 +704,7 @@ fn cmd_run(
         temperature,
         speculative_ngram,
         speculative_mtp,
+        speculative_self_draft,
         speculative_draft_k: speculative_k,
         ..GenerateParams::default()
     };
@@ -740,7 +789,7 @@ fn cmd_worker(
             },
             max_context_len: ctx,
             kv_dtype,
-            max_batch: default_max_batch(&dev),
+            max_batch: default_max_batch_for_ctx(&dev, ctx),
         },
         &dist_cfg,
     )?;
@@ -816,6 +865,11 @@ fn cmd_bench(
     ctx: usize,
     kv_dtype: KvDType,
     batch_decode: usize,
+    prompt_len: Option<usize>,
+    gen_len: Option<usize>,
+    speculative_ngram: bool,
+    speculative_self_draft: bool,
+    speculative_k: usize,
     dist_cfg: DistConfig,
     ssd_offload: SsdOffloadConfig,
 ) -> Result<()> {
@@ -836,7 +890,7 @@ fn cmd_bench(
             model_path.display()
         );
         let is_amd_uma = dev.profile.family == TargetFamily::AmdRdnaUma;
-        let max_batch = default_max_batch(&dev);
+        let max_batch = default_max_batch_for_ctx(&dev, ctx);
         let t_load = Instant::now();
         let engine = Engine::load_dist(
             dev,
@@ -884,7 +938,11 @@ fn cmd_bench(
             None,
         )?;
 
-        let cases: &[(usize, usize)] = if is_amd_uma {
+        let custom_case;
+        let cases: &[(usize, usize)] = if prompt_len.is_some() || gen_len.is_some() {
+            custom_case = [(prompt_len.unwrap_or(512), gen_len.unwrap_or(64))];
+            &custom_case
+        } else if is_amd_uma {
             &[(64, 32), (128, 64), (512, 64)]
         } else {
             &[(64, 32), (128, 64)]
@@ -898,6 +956,9 @@ fn cmd_bench(
                 max_tokens: tg,
                 temperature: 0.0,
                 stop_tokens: vec![],
+                speculative_ngram,
+                speculative_self_draft,
+                speculative_draft_k: speculative_k,
                 ..GenerateParams::default()
             };
             let (_out, stats) = engine.generate_tokens_isolated(&prompt_ids, &params, None)?;
@@ -912,6 +973,15 @@ fn cmd_bench(
                 stats.comm_ms,
                 stats.allreduce_calls,
             );
+            if stats.draft_proposed_tokens > 0 {
+                println!(
+                    "  speculative: accepted {}/{} draft tokens ({:.1}% accept)",
+                    stats.draft_accepted_tokens,
+                    stats.draft_proposed_tokens,
+                    (stats.draft_accepted_tokens as f64 / stats.draft_proposed_tokens as f64)
+                        * 100.0,
+                );
+            }
         }
 
         if batch_decode > 1 {

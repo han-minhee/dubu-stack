@@ -162,6 +162,60 @@ impl CommBackend for InProcessComm {
         Ok((best_v, best_i))
     }
 
+    fn all_reduce_argmax_batch(
+        &self,
+        vals: &[f32],
+        idxs: &[u32],
+        out: &mut [(f32, u32)],
+    ) -> Result<()> {
+        if vals.len() != idxs.len() || vals.len() != out.len() {
+            return Err(DistError::InvalidArg(
+                "all_reduce_argmax_batch slice length mismatch".into(),
+            ));
+        }
+        let n = vals.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            out[0] = self.all_reduce_argmax(vals[0], idxs[0])?;
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let bytes_len = n * 8;
+        let mut msg = vec![0u8; bytes_len];
+        for i in 0..n {
+            msg[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
+            msg[i * 8 + 4..i * 8 + 8].copy_from_slice(&idxs[i].to_le_bytes());
+            out[i] = (vals[i], idxs[i]);
+        }
+        let tag = 0xA110_0012u64;
+        let mut tx = 0u64;
+        for peer in 0..self.world_size {
+            if peer != self.rank {
+                self.push_msg(peer, tag, msg.clone());
+                tx += bytes_len as u64;
+            }
+        }
+        let mut rx = 0u64;
+        for peer in 0..self.world_size {
+            if peer != self.rank {
+                let pmsg = self.pop_msg(peer, tag);
+                for i in 0..n {
+                    let pv = f32::from_le_bytes(pmsg[i * 8..i * 8 + 4].try_into().unwrap());
+                    let pi = u32::from_le_bytes(pmsg[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+                    if pv > out[i].0 || (pv == out[i].0 && pi < out[i].1) {
+                        out[i] = (pv, pi);
+                    }
+                }
+                rx += bytes_len as u64;
+            }
+        }
+        self.stats
+            .record(true, tx, rx, t0.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
     fn all_gather_f32(&self, send: &[f32], recv: &mut [f32]) -> Result<()> {
         let n = send.len();
         if recv.len() != n * self.world_size {

@@ -866,6 +866,141 @@ impl PagedKvCache {
         self.prepare_for_tokens_inner(dev, seq, all_tokens, true)
     }
 
+    /// Attach already-computed prefix block hashes (used by TP/distributed worker ranks receiving
+    /// `WorkerCommand::MatchPrefix` from rank 0).
+    pub fn prepare_for_prefix_hashes(
+        &mut self,
+        dev: &UmaDevice,
+        seq: &mut SequenceKv,
+        hashes: &[u64],
+    ) -> Result<usize> {
+        if seq.seq_len != 0 || hashes.is_empty() {
+            return Ok(0);
+        }
+        let has_recurrent = self.config.layer_specs.iter().any(|s| s.is_recurrent);
+        let reused_tokens =
+            self.attach_candidate_prefix_blocks(dev, seq, hashes.to_vec(), false, has_recurrent)?;
+        seq.token_history.resize(reused_tokens, 0);
+        Ok(reused_tokens)
+    }
+
+    fn attach_candidate_prefix_blocks(
+        &mut self,
+        dev: &UmaDevice,
+        seq: &mut SequenceKv,
+        mut candidate_hashes: Vec<u64>,
+        allow_recurrent: bool,
+        has_recurrent: bool,
+    ) -> Result<usize> {
+        let bs = self.config.block_size;
+        let use_internal_ckpt = has_recurrent && !allow_recurrent;
+        if use_internal_ckpt {
+            while let Some(&last_h) = candidate_hashes.last() {
+                if self.recurrent_checkpoints.contains_key(&last_h) {
+                    break;
+                }
+                candidate_hashes.pop();
+            }
+        }
+
+        let target_ckpt_hash = if use_internal_ckpt {
+            candidate_hashes.last().copied()
+        } else {
+            None
+        };
+
+        let mut reused_tokens = 0usize;
+        for h in candidate_hashes {
+            if let Some(&phys) = self.prefix_map.get(&h) {
+                self.ref_counts[phys as usize] += 1;
+                self.touch_prefix(h);
+                seq.block_table.push(phys);
+                seq.prefix_hashes.push(h);
+                reused_tokens += bs;
+            } else if let Some(slot) = self.ssd_spill.as_ref().and_then(|s| s.map.get(&h).copied())
+            {
+                let (local_buf, layouts, record_bytes) = {
+                    let store = self.ssd_spill.as_ref().expect("checked");
+                    let buf = store.read_slot_vec(slot)?;
+                    (buf, store.layouts.clone(), store.record_bytes)
+                };
+                let Ok(phys) = self.alloc_block(dev) else {
+                    break;
+                };
+                if let Some(store) = &mut self.ssd_spill {
+                    let _ = store.take_slot(h);
+                }
+                let upload = dev.create_u32_from_bytes(&local_buf);
+                let mut src_off = 0usize;
+                for layout in &layouts {
+                    let l = layout.layer_idx;
+                    let k_off = (phys as usize) * layout.k_words;
+                    sampling::copy_u32_range(
+                        dev,
+                        &upload,
+                        &self.k_layers[l],
+                        src_off,
+                        k_off,
+                        layout.k_words,
+                    );
+                    src_off += layout.k_words;
+                    if layout.has_v {
+                        sampling::copy_u32_range(
+                            dev,
+                            &upload,
+                            &self.v_layers[l],
+                            src_off,
+                            k_off,
+                            layout.k_words,
+                        );
+                        src_off += layout.k_words;
+                    }
+                    if layout.ik_words > 0 {
+                        let ik_off = (phys as usize) * layout.ik_words;
+                        sampling::copy_u32_range(
+                            dev,
+                            &upload,
+                            &self.indexer_k_layers[l],
+                            src_off,
+                            ik_off,
+                            layout.ik_words,
+                        );
+                        src_off += layout.ik_words;
+                    }
+                }
+                self.offload_stats.ssd_restores += 1;
+                self.offload_stats.ssd_bytes_read += record_bytes as u64;
+                // Pinned once by `prefix_map` and once by `seq`.
+                self.ref_counts[phys as usize] = 2;
+                self.prefix_map.insert(h, phys);
+                self.prefix_phys_to_hash.insert(phys, h);
+                self.touch_prefix(h);
+                seq.block_table.push(phys);
+                seq.prefix_hashes.push(h);
+                reused_tokens += bs;
+            } else {
+                break;
+            }
+        }
+        if reused_tokens > 0
+            && let Some(ckpt_h) = target_ckpt_hash
+            && seq.block_table.len() * bs == reused_tokens
+        {
+            if let Some(ckpt) = self.recurrent_checkpoints.get(&ckpt_h) {
+                seq.restore_recurrent_states(dev, ckpt);
+                self.recurrent_lru.touch(ckpt_h);
+            }
+        } else if has_recurrent
+            && target_ckpt_hash.is_some()
+            && seq.block_table.len() * bs != reused_tokens
+        {
+            self.rollback(seq, 0);
+            reused_tokens = 0;
+        }
+        seq.seq_len = reused_tokens;
+        Ok(reused_tokens)
+    }
+
     fn prepare_for_tokens_inner(
         &mut self,
         dev: &UmaDevice,
@@ -879,7 +1014,6 @@ impl PagedKvCache {
         // Prefix reuse applies to stateless attention models, callers managing external recurrent
         // snapshots (`allow_recurrent`), or built-in hybrid recurrent checkpoints.
         let has_recurrent = self.config.layer_specs.iter().any(|s| s.is_recurrent);
-        let use_internal_ckpt = has_recurrent && !allow_recurrent;
         if seq.seq_len == 0
             && all_tokens.len() > bs
             && (allow_recurrent || !has_recurrent || self.max_recurrent_checkpoints > 0)
@@ -901,110 +1035,13 @@ impl PagedKvCache {
                     break;
                 }
             }
-            if use_internal_ckpt {
-                while let Some(&last_h) = candidate_hashes.last() {
-                    if self.recurrent_checkpoints.contains_key(&last_h) {
-                        break;
-                    }
-                    candidate_hashes.pop();
-                }
-            }
-
-            let target_ckpt_hash = if use_internal_ckpt {
-                candidate_hashes.last().copied()
-            } else {
-                None
-            };
-
-            for h in candidate_hashes {
-                if let Some(&phys) = self.prefix_map.get(&h) {
-                    self.ref_counts[phys as usize] += 1;
-                    self.touch_prefix(h);
-                    seq.block_table.push(phys);
-                    seq.prefix_hashes.push(h);
-                    reused_tokens += bs;
-                } else if let Some(slot) =
-                    self.ssd_spill.as_ref().and_then(|s| s.map.get(&h).copied())
-                {
-                    let (local_buf, layouts, record_bytes) = {
-                        let store = self.ssd_spill.as_ref().expect("checked");
-                        let buf = store.read_slot_vec(slot)?;
-                        (buf, store.layouts.clone(), store.record_bytes)
-                    };
-                    let Ok(phys) = self.alloc_block(dev) else {
-                        break;
-                    };
-                    if let Some(store) = &mut self.ssd_spill {
-                        let _ = store.take_slot(h);
-                    }
-                    let upload = dev.create_u32_from_bytes(&local_buf);
-                    let mut src_off = 0usize;
-                    for layout in &layouts {
-                        let l = layout.layer_idx;
-                        let k_off = (phys as usize) * layout.k_words;
-                        sampling::copy_u32_range(
-                            dev,
-                            &upload,
-                            &self.k_layers[l],
-                            src_off,
-                            k_off,
-                            layout.k_words,
-                        );
-                        src_off += layout.k_words;
-                        if layout.has_v {
-                            sampling::copy_u32_range(
-                                dev,
-                                &upload,
-                                &self.v_layers[l],
-                                src_off,
-                                k_off,
-                                layout.k_words,
-                            );
-                            src_off += layout.k_words;
-                        }
-                        if layout.ik_words > 0 {
-                            let ik_off = (phys as usize) * layout.ik_words;
-                            sampling::copy_u32_range(
-                                dev,
-                                &upload,
-                                &self.indexer_k_layers[l],
-                                src_off,
-                                ik_off,
-                                layout.ik_words,
-                            );
-                            src_off += layout.ik_words;
-                        }
-                    }
-                    self.offload_stats.ssd_restores += 1;
-                    self.offload_stats.ssd_bytes_read += record_bytes as u64;
-                    // Pinned once by `prefix_map` and once by `seq`.
-                    self.ref_counts[phys as usize] = 2;
-                    self.prefix_map.insert(h, phys);
-                    self.prefix_phys_to_hash.insert(phys, h);
-                    self.touch_prefix(h);
-                    seq.block_table.push(phys);
-                    seq.prefix_hashes.push(h);
-                    reused_tokens += bs;
-                } else {
-                    break;
-                }
-            }
-            if reused_tokens > 0
-                && let Some(ckpt_h) = target_ckpt_hash
-                && seq.block_table.len() * bs == reused_tokens
-            {
-                if let Some(ckpt) = self.recurrent_checkpoints.get(&ckpt_h) {
-                    seq.restore_recurrent_states(dev, ckpt);
-                    self.recurrent_lru.touch(ckpt_h);
-                }
-            } else if has_recurrent
-                && target_ckpt_hash.is_some()
-                && seq.block_table.len() * bs != reused_tokens
-            {
-                self.rollback(seq, 0);
-                reused_tokens = 0;
-            }
-            seq.seq_len = reused_tokens;
+            reused_tokens = self.attach_candidate_prefix_blocks(
+                dev,
+                seq,
+                candidate_hashes,
+                allow_recurrent,
+                has_recurrent,
+            )?;
             seq.token_history = all_tokens[..reused_tokens].to_vec();
         }
 

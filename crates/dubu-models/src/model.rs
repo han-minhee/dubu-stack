@@ -886,6 +886,115 @@ impl TransformerModel {
         )
     }
 
+    /// True when the loaded model supports zero-VRAM self-draft forward steps (e.g. `UProg24` hi-plane
+    /// / reduced-topK routing on MiniMax M3).
+    pub fn supports_self_draft(&self) -> bool {
+        matches!(
+            &self.weights.variant,
+            ModelWeightsVariant::MiniMaxM3(w) if w.supports_self_draft()
+        )
+    }
+
+    /// Draft-mode single-token/batch forward pass: on `MiniMaxM3`, reads only `UProg24` hi-planes and
+    /// reduced MoE experts for faster speculative drafting with zero extra VRAM; falls back to
+    /// normal `forward_logits_gpu` on other architectures.
+    pub fn forward_draft_token_gpu(
+        &self,
+        tokens: &[u32],
+        kv: &mut PagedKvCache,
+        seq: &mut SequenceKv,
+        start_pos: usize,
+        scratch: &mut ExecutionScratch,
+    ) -> Result<()> {
+        if let ModelWeightsVariant::MiniMaxM3(w) = &self.weights.variant {
+            let lm_head = self
+                .weights
+                .output
+                .as_ref()
+                .unwrap_or(&self.weights.token_embd);
+            return crate::arch::minimax_m3::gpu_forward_minimax_m3_draft_into_scratch(
+                &self.dev,
+                &self.config,
+                w,
+                &self.weights.token_embd,
+                &self.weights.output_norm,
+                lm_head,
+                tokens,
+                kv,
+                seq,
+                start_pos,
+                scratch,
+                self.dist.as_ref(),
+            );
+        }
+        self.forward_logits_gpu(tokens, kv, seq, start_pos, scratch)
+    }
+
+    fn resolve_verify_argmax(
+        &self,
+        logits_buf: &GpuBuffer,
+        k: usize,
+        scratch: &ExecutionScratch,
+    ) -> Result<Vec<u32>> {
+        if let Some(d) = &self.dist {
+            if d.is_pp() {
+                let last_rank = d.world_size() - 1;
+                let mut flat = vec![0u32; k];
+                if d.rank() == last_rank {
+                    sampling::argmax_f32_batch_with_scratch(
+                        &self.dev,
+                        logits_buf,
+                        &scratch.argmax_stage1_vals,
+                        &scratch.argmax_stage1_idxs,
+                        &scratch.batch_argmax_out,
+                        k,
+                        self.config.vocab_size,
+                    );
+                    let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
+                    flat.copy_from_slice(&ids[..k]);
+                }
+                d.comm
+                    .broadcast_bytes(last_rank, bytemuck::cast_slice_mut(&mut flat))
+                    .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+                return Ok(flat);
+            }
+            if d.vocab_sharded {
+                sampling::argmax_f32_batch_val_idx_with_scratch(
+                    &self.dev,
+                    logits_buf,
+                    &scratch.argmax_stage1_vals,
+                    &scratch.argmax_stage1_idxs,
+                    &scratch.batch_argmax_out,
+                    k,
+                    d.local_vocab,
+                );
+                let raw = self.dev.read_u32(&scratch.batch_argmax_out)?;
+                let mut vals = Vec::with_capacity(k);
+                let mut idxs = Vec::with_capacity(k);
+                for i in 0..k {
+                    vals.push(f32::from_bits(raw[i * 2]));
+                    idxs.push(raw[i * 2 + 1] + d.vocab_offset as u32);
+                }
+                let mut reduced = vec![(0.0f32, 0u32); k];
+                d.comm
+                    .all_reduce_argmax_batch(&vals, &idxs, &mut reduced)
+                    .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+                return Ok(reduced.into_iter().map(|(_, idx)| idx).collect());
+            }
+        }
+        sampling::argmax_f32_batch_with_scratch(
+            &self.dev,
+            logits_buf,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.batch_argmax_out,
+            k,
+            self.config.vocab_size,
+        );
+        let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
+        Ok(ids[..k].to_vec())
+    }
+
     /// Forward pass returning greedy argmax token IDs for the last `verify_k` positions
     /// (`1..=MAX_SPEC_VERIFY.min(tokens.len())`) for batched speculative verification.
     pub fn forward_logits_last_k_gpu(
@@ -991,9 +1100,24 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
-            ModelWeightsVariant::MiniMaxM3(_)
-            | ModelWeightsVariant::DeepSeekV41(_)
-            | ModelWeightsVariant::Inkling2(_) => {
+            ModelWeightsVariant::MiniMaxM3(w) => {
+                crate::arch::minimax_m3::gpu_forward_minimax_m3_verify_last_k_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    verify_k,
+                )?;
+            }
+            ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Inkling2(_) => {
                 return Err(crate::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"
                         .into(),
@@ -1684,6 +1808,29 @@ impl TransformerModel {
                     scratch,
                 )
             }
+            ModelWeightsVariant::MiniMaxM3(w) => {
+                crate::arch::minimax_m3::gpu_forward_minimax_m3_verify_last_k_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
             ModelWeightsVariant::Standard => {
                 let opts = ScopedForwardOptions::default();
                 let mut ctrl = ScopedRunControl::new(&opts);
@@ -1695,17 +1842,7 @@ impl TransformerModel {
                 } else {
                     &scratch.verify_logits
                 };
-                sampling::argmax_f32_batch_with_scratch(
-                    &self.dev,
-                    logits_buf,
-                    &scratch.argmax_stage1_vals,
-                    &scratch.argmax_stage1_idxs,
-                    &scratch.batch_argmax_out,
-                    k,
-                    self.config.vocab_size,
-                );
-                let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
-                Ok(ids[..k].to_vec())
+                self.resolve_verify_argmax(logits_buf, k, scratch)
             }
             _ => Err(crate::config::ModelError::Unsupported(format!(
                 "forward_verify_last_k is not supported for {:?}",

@@ -690,12 +690,22 @@ fn encode_u3_tmac_block32(buf: &[f32; 32], scale: f32) -> (u32, u32, u32) {
 }
 
 #[inline]
-fn block32_u3_tmac_err(orig: &[f32], fwht_buf: &[f32; 32], scale: f32, imp: Option<&[f32]>) -> f32 {
+fn block32_symmetric_q_err(
+    orig: &[f32],
+    fwht_buf: &[f32; 32],
+    scale: f32,
+    half_offset: f32,
+    max_code: f32,
+    imp: Option<&[f32]>,
+) -> f32 {
     let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
     if let Some(imp32) = imp {
         let mut rec = [0.0f32; 32];
         for i in 0..32 {
-            let q = (fwht_buf[i] * inv_s + 3.5).round().clamp(0.0, 7.0) - 3.5;
+            let q = (fwht_buf[i] * inv_s + half_offset)
+                .round()
+                .clamp(0.0, max_code)
+                - half_offset;
             rec[i] = q * scale;
         }
         fwht_block32_inplace(&mut rec);
@@ -709,12 +719,16 @@ fn block32_u3_tmac_err(orig: &[f32], fwht_buf: &[f32; 32], scale: f32, imp: Opti
         // Orthogonal FWHT preserves unweighted L2 error exactly without inverse transform.
         let mut err = 0.0f32;
         for &v in fwht_buf.iter() {
-            let q = (v * inv_s + 3.5).round().clamp(0.0, 7.0) - 3.5;
+            let q = (v * inv_s + half_offset).round().clamp(0.0, max_code) - half_offset;
             let d = q * scale - v;
             err += d * d;
         }
         err
     }
+}
+
+fn block32_u3_tmac_err(orig: &[f32], fwht_buf: &[f32; 32], scale: f32, imp: Option<&[f32]>) -> f32 {
+    block32_symmetric_q_err(orig, fwht_buf, scale, 3.5, 7.0, imp)
 }
 
 #[inline]
@@ -1411,6 +1425,17 @@ impl RepackedUProg24 {
 }
 
 pub fn quantize_uprog24(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUProg24> {
+    quantize_uprog24_with_imatrix(weights, rows, cols, None)
+}
+
+/// Quantize weights into progressive 4-bit FWHT planes (`plane_hi` + `plane_lo`),
+/// optionally weighting block-scale selection by column importance `imp`.
+pub fn quantize_uprog24_with_imatrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    imp: Option<&[f32]>,
+) -> Result<RepackedUProg24> {
     if !cols.is_multiple_of(32) {
         return Err(CoreError::ShapeMismatch(format!(
             "uprog24 cols {cols} must be divisible by 32"
@@ -1421,66 +1446,66 @@ pub fn quantize_uprog24(weights: &[f32], rows: usize, cols: usize) -> Result<Rep
             "uprog24 weights length mismatch".into(),
         ));
     }
+    if let Some(im) = imp
+        && im.len() != cols
+    {
+        return Err(CoreError::ShapeMismatch(format!(
+            "uprog24 imatrix length {} != cols {cols}",
+            im.len()
+        )));
+    }
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 32;
     let mut plane_hi = vec![0u32; padded_rows * blocks_per_row * 2];
     let mut plane_lo = vec![0u32; padded_rows * blocks_per_row * 2];
     let mut raw_scales = vec![0u8; rows * blocks_per_row];
-    let mut buf = [0.0f32; 32];
 
-    for row in 0..rows {
-        let src_row = &weights[row * cols..(row + 1) * cols];
-        for b in 0..blocks_per_row {
-            buf.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
-            fwht_block32_inplace(&mut buf);
+    plane_hi[..rows * blocks_per_row * 2]
+        .par_chunks_mut(blocks_per_row * 2)
+        .zip(plane_lo[..rows * blocks_per_row * 2].par_chunks_mut(blocks_per_row * 2))
+        .zip(raw_scales.par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(row, ((hi_row, lo_row), sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut buf = [0.0f32; 32];
+            for b in 0..blocks_per_row {
+                let orig = &src_row[b * 32..(b + 1) * 32];
+                buf.copy_from_slice(orig);
+                fwht_block32_inplace(&mut buf);
 
-            let amax = buf.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            // Mild clipping search (1.0 vs 0.90 of amax/7.5) for optimal MSE.
-            let mut best_s = f32_to_ue5m3(amax / 7.5);
-            if amax > 0.0 {
-                let mut best_mse = f32::INFINITY;
-                for &clip in &[1.0f32, 0.90f32] {
-                    let sb = f32_to_ue5m3((amax * clip) / 7.5);
-                    let se = ue5m3_to_f32(sb);
-                    if se <= 0.0 {
-                        continue;
-                    }
-                    let inv = 1.0 / se;
-                    let mut mse = 0.0f32;
-                    for &v in &buf {
-                        let q = (v * inv + 7.5).round().clamp(0.0, 15.0);
-                        let rec = (q - 7.5) * se;
-                        mse += (v - rec) * (v - rec);
-                    }
-                    if mse < best_mse {
-                        best_mse = mse;
-                        best_s = sb;
-                    }
+                let mut sum_sq = 0.0f32;
+                let mut amax = 0.0f32;
+                for &v in &buf {
+                    sum_sq += v * v;
+                    amax = amax.max(v.abs());
                 }
-            }
-            let s_eff = ue5m3_to_f32(best_s);
-            raw_scales[row * blocks_per_row + b] = best_s;
-            let inv = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+                let rms = (sum_sq / 32.0).sqrt();
+                let imp_blk = imp.map(|im| &im[b * 32..(b + 1) * 32]);
+                let best_s = search_best_ue5m3_byte(rms * 0.29, amax / 7.5, |s| {
+                    block32_symmetric_q_err(orig, &buf, s, 7.5, 15.0, imp_blk)
+                });
+                let s_eff = ue5m3_to_f32(best_s);
+                sc_row[b] = best_s;
+                let inv = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
 
-            let base = (row * blocks_per_row + b) * 2;
-            let mut w_hi0 = 0u32;
-            let mut w_hi1 = 0u32;
-            let mut w_lo0 = 0u32;
-            let mut w_lo1 = 0u32;
-            for i in 0..16 {
-                let q0 = (buf[i] * inv + 7.5).round().clamp(0.0, 15.0) as u32;
-                let q1 = (buf[i + 16] * inv + 7.5).round().clamp(0.0, 15.0) as u32;
-                w_hi0 |= (q0 >> 2) << (i * 2);
-                w_hi1 |= (q1 >> 2) << (i * 2);
-                w_lo0 |= (q0 & 3) << (i * 2);
-                w_lo1 |= (q1 & 3) << (i * 2);
+                let mut w_hi0 = 0u32;
+                let mut w_hi1 = 0u32;
+                let mut w_lo0 = 0u32;
+                let mut w_lo1 = 0u32;
+                for i in 0..16 {
+                    let q0 = (buf[i] * inv + 7.5).round().clamp(0.0, 15.0) as u32;
+                    let q1 = (buf[i + 16] * inv + 7.5).round().clamp(0.0, 15.0) as u32;
+                    w_hi0 |= (q0 >> 2) << (i * 2);
+                    w_hi1 |= (q1 >> 2) << (i * 2);
+                    w_lo0 |= (q0 & 3) << (i * 2);
+                    w_lo1 |= (q1 & 3) << (i * 2);
+                }
+                hi_row[b * 2] = w_hi0;
+                hi_row[b * 2 + 1] = w_hi1;
+                lo_row[b * 2] = w_lo0;
+                lo_row[b * 2 + 1] = w_lo1;
             }
-            plane_hi[base] = w_hi0;
-            plane_hi[base + 1] = w_hi1;
-            plane_lo[base] = w_lo0;
-            plane_lo[base + 1] = w_lo1;
-        }
-    }
+        });
 
     let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, blocks_per_row);
     Ok(RepackedUProg24 {
@@ -2223,6 +2248,36 @@ mod tests {
             dequantize_uprog24_row(&up, r, &mut rec[r * cols..(r + 1) * cols], true).unwrap();
         }
         check_fmt("uprog24_draft", &rec, 0.90);
+
+        let mut w_imp = vec![0.0f32; rows * cols];
+        let mut imp_up = vec![1.0f32; cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let spike = if c == 3 { 8.0 } else { 0.05 };
+                w_imp[r * cols + c] = spike * (((r * 13 + c * 7) % 19) as f32 - 9.0) * 0.12;
+            }
+        }
+        imp_up[3] = 1000.0;
+        let up_unw = quantize_uprog24_with_imatrix(&w_imp, rows, cols, None).unwrap();
+        let up_im = quantize_uprog24_with_imatrix(&w_imp, rows, cols, Some(&imp_up)).unwrap();
+        let im_mse = |q: &RepackedUProg24| -> f32 {
+            let mut sum = 0.0f32;
+            let mut row_rec = vec![0.0f32; cols];
+            for r in 0..rows {
+                dequantize_uprog24_row(q, r, &mut row_rec, false).unwrap();
+                for c in 0..cols {
+                    let d = row_rec[c] - w_imp[r * cols + c];
+                    sum += imp_up[c] * d * d;
+                }
+            }
+            sum
+        };
+        assert!(
+            im_mse(&up_im) <= im_mse(&up_unw),
+            "imatrix-aware uprog24 MSE ({}) should be <= uniform ({})",
+            im_mse(&up_im),
+            im_mse(&up_unw)
+        );
 
         let utq = quantize_utq16(&w, rows, cols).unwrap();
         for r in 0..rows {

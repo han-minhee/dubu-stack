@@ -286,9 +286,10 @@ fn csa2_lightning_score_kernel(
     }
 }
 
-/// MiniMax M3.1 MSA Indexer:
-/// For each `(t, kh, b)`: computes `max_{p in block b, p <= pos_q} dot(iq[t, kh], ik_cache[p])`;
-/// pins newest `local_blocks` by adding `+1e30`.
+/// MiniMax M3.1 MSA Indexer (Wave32/block-distributed):
+/// Grid `(n_blocks, n_kv_heads, batch)`, `CubeDim(128)`.
+/// Each workgroup cooperatively scores one MSA block `[p_start..p_end)` across its planes:
+/// `max_{p in block b, p <= pos_q} dot(iq[t, kh], ik_cache[p])`, pinning newest `local_blocks` to `+1e30`.
 #[cube(launch_unchecked)]
 fn msa_score_blocks_kernel(
     iq: &[f32],
@@ -301,43 +302,70 @@ fn msa_score_blocks_kernel(
     n_blocks: u32,
     local_blocks: u32,
 ) {
-    let t = CUBE_POS_X as usize;
+    let blk = CUBE_POS_X as usize;
     let kh = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
     let tid = UNIT_POS_X as usize;
-    let cdim = CUBE_DIM_X as usize;
+    let p_pos = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let pdim = PLANE_DIM as usize;
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
     let nkv = n_kv_heads as usize;
     let dim = idx_dim as usize;
     let bs = block_size as usize;
     let nb = n_blocks as usize;
     let pos_q = (pos_start as usize) + t;
     let q_blk = pos_q / bs;
+    let p_start = blk * bs;
+    let out_idx = (t * nkv + kh) * nb + blk;
 
-    let mut b = tid;
-    while b < nb {
-        let p_start = b * bs;
-        let out_idx = (t * nkv + kh) * nb + b;
-        if p_start > pos_q {
+    if p_start > pos_q {
+        if tid == 0usize {
             scores_out[out_idx] = f32::new(-1.0e30_f32);
-        } else if q_blk - b < (local_blocks as usize) {
-            scores_out[out_idx] = 1.0e30_f32;
-        } else {
-            let mut p_end = p_start + bs;
-            if p_end > pos_q + 1usize {
-                p_end = pos_q + 1usize;
-            }
-            let q_off = (t * nkv + kh) * dim;
-            let mut mx = f32::new(-1.0e30_f32);
-            for p in p_start..p_end {
-                let k_off = p * dim;
-                let mut dot = 0.0f32;
-                for d in 0..dim {
-                    dot += iq[q_off + d] * ik_cache[k_off + d];
-                }
-                mx = f32::max(mx, dot);
-            }
-            scores_out[out_idx] = mx;
         }
-        b += cdim;
+    } else if q_blk - blk < (local_blocks as usize) {
+        if tid == 0usize {
+            scores_out[out_idx] = 1.0e30_f32;
+        }
+    } else {
+        let mut sh_q = Shared::<[f32]>::new_slice(256usize);
+        let q_off = (t * nkv + kh) * dim;
+        let mut qi = tid;
+        while qi < dim {
+            sh_q[qi] = iq[q_off + qi];
+            qi += CUBE_DIM_X as usize;
+        }
+        sync_cube();
+
+        let p_end = (p_start + bs).min(pos_q + 1usize);
+        let mut local_mx = f32::new(-1.0e30_f32);
+        let mut p = p_start + p_pos;
+        while p < p_end {
+            let k_off = p * dim;
+            let mut dot = 0.0f32;
+            let mut d = lane;
+            while d < dim {
+                dot += sh_q[d] * ik_cache[k_off + d];
+                d += pdim;
+            }
+            let full_dot = plane_sum(dot);
+            local_mx = f32::max(local_mx, full_dot);
+            p += n_planes;
+        }
+
+        let mut sh_mx = Shared::<[f32]>::new_slice(MAX_PLANES);
+        if UNIT_POS_PLANE == 0u32 {
+            sh_mx[p_pos] = local_mx;
+        }
+        sync_cube();
+
+        if tid == 0usize {
+            let mut best = f32::new(-1.0e30_f32);
+            for pl in 0..n_planes {
+                best = f32::max(best, sh_mx[pl]);
+            }
+            scores_out[out_idx] = best;
+        }
     }
 }
 
@@ -546,11 +574,15 @@ pub fn msa_score_blocks(
     if n_blocks == 0 {
         return;
     }
-    let cube_dim = (n_blocks as u32).max(dev.profile.plane_dim).min(256);
+    debug_assert!(
+        idx_dim <= 256,
+        "msa_score_blocks idx_dim={idx_dim} exceeds shared buffer 256"
+    );
+    let cube_dim = dev.cube_dim_1d(128);
     unsafe {
         msa_score_blocks_kernel::launch_unchecked(
             &dev.client,
-            CubeCount::Static(batch as u32, n_kv_heads as u32, 1),
+            CubeCount::Static(n_blocks as u32, n_kv_heads as u32, batch as u32),
             CubeDim::new_1d(cube_dim),
             iq.as_arg(),
             ik_cache.as_arg(),
@@ -582,6 +614,7 @@ pub fn select_top_k_indices(scores: &[f32], k: usize) -> Vec<usize> {
 
 /// Score MSA blocks directly against paged `IK_Q4_H` cache (`iq_rot` has already been FWHT-32 rotated).
 /// Supports TP head slicing (`iq_head_offset` selects rank-local indexer Q heads).
+/// Grid `(n_msa_blocks, n_local_kv_heads, batch)`, `CubeDim(128)` for 1M-context CU saturation.
 #[cube(launch_unchecked)]
 fn msa_score_blocks_q4h_kernel(
     iq_rot: &[f32],
@@ -599,10 +632,14 @@ fn msa_score_blocks_q4h_kernel(
     n_msa_blocks: u32,
     local_blocks: u32,
 ) {
-    let t = CUBE_POS_X as usize;
+    let blk = CUBE_POS_X as usize;
     let kh = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
     let tid = UNIT_POS_X as usize;
-    let cdim = CUBE_DIM_X as usize;
+    let p_pos = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let pdim = PLANE_DIM as usize;
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
     let n_iq_tot = n_iq_heads_total as usize;
     let nkv = n_local_kv_heads as usize;
     let dim = idx_dim as usize;
@@ -613,50 +650,67 @@ fn msa_score_blocks_q4h_kernel(
     let nb = n_msa_blocks as usize;
     let pos_q = (pos_start as usize) + t;
     let q_blk = pos_q / msa_bs;
-    let global_kh = (iq_head_offset as usize) + kh;
-    let q_off = (t * n_iq_tot + global_kh) * dim;
+    let p_start = blk * msa_bs;
+    let out_idx = (t * nkv + kh) * nb + blk;
 
-    let mut b = tid;
-    while b < nb {
-        let p_start = b * msa_bs;
-        let out_idx = (t * nkv + kh) * nb + b;
-        if p_start > pos_q {
+    if p_start > pos_q {
+        if tid == 0usize {
             scores_out[out_idx] = f32::new(-1.0e30_f32);
-        } else if q_blk - b < (local_blocks as usize) {
-            scores_out[out_idx] = 1.0e30_f32;
-        } else {
-            let p_end = (p_start + msa_bs).min(pos_q + 1usize);
-            let mut mx = f32::new(-1.0e30_f32);
-            for p in p_start..p_end {
-                let phys_blk = block_table[p / kv_bs] as usize;
-                let slot = p % kv_bs;
-                let row_base = (phys_blk * kv_bs + slot) * (ik_row_stride_u32 as usize);
-                let mut dot = 0.0f32;
-                for sub in 0..n_sub {
-                    let s_word = ik_q4h_cache[row_base + sub / 4usize];
-                    let sc = unpack_ue5m3(s_word >> (((sub % 4usize) * 8usize) as u32));
-                    let q_base = q_off + sub * 32usize;
-                    let w_base = row_base + scale_words + sub * 4usize;
-                    let mut sub_dot = 0.0f32;
-                    for wi in 0..4usize {
-                        let qw = ik_q4h_cache[w_base + wi];
-                        #[unroll]
-                        for bi in 0..4usize {
-                            let byte = (qw >> ((bi * 8usize) as u32)) & 0xFFu32;
-                            let v_lo = f32::cast_from(byte & 0x0Fu32) - 8.0f32;
-                            let v_hi = f32::cast_from(byte >> 4u32) - 8.0f32;
-                            let d_lo = wi * 4usize + bi;
-                            sub_dot += v_lo * iq_rot[q_base + d_lo]
-                                + v_hi * iq_rot[q_base + 16usize + d_lo];
-                        }
-                    }
-                    dot += sc * sub_dot;
-                }
-                mx = f32::max(mx, dot);
-            }
-            scores_out[out_idx] = mx;
         }
-        b += cdim;
+    } else if q_blk - blk < (local_blocks as usize) {
+        if tid == 0usize {
+            scores_out[out_idx] = 1.0e30_f32;
+        }
+    } else {
+        let mut sh_q = Shared::<[f32]>::new_slice(256usize);
+        let global_kh = (iq_head_offset as usize) + kh;
+        let q_off = (t * n_iq_tot + global_kh) * dim;
+        let mut qi = tid;
+        while qi < dim {
+            sh_q[qi] = iq_rot[q_off + qi];
+            qi += CUBE_DIM_X as usize;
+        }
+        sync_cube();
+
+        let p_end = (p_start + msa_bs).min(pos_q + 1usize);
+        let mut local_mx = f32::new(-1.0e30_f32);
+        let mut p = p_start + p_pos;
+        while p < p_end {
+            let phys_blk = block_table[p / kv_bs] as usize;
+            let slot = p % kv_bs;
+            let row_base = (phys_blk * kv_bs + slot) * (ik_row_stride_u32 as usize);
+            let mut dot = 0.0f32;
+            let mut d = lane;
+            while d < dim {
+                let sub = d / 32usize;
+                let in_blk = d % 32usize;
+                let s_word = ik_q4h_cache[row_base + sub / 4usize];
+                let sc = unpack_ue5m3(s_word >> (((sub % 4usize) * 8usize) as u32));
+                let byte_idx = in_blk % 16usize;
+                let qw = ik_q4h_cache[row_base + scale_words + sub * 4usize + byte_idx / 4usize];
+                let byte = (qw >> (((byte_idx % 4usize) * 8usize) as u32)) & 0xFFu32;
+                let nib = select(in_blk < 16usize, byte & 0x0Fu32, byte >> 4u32);
+                dot += sc * (f32::cast_from(nib) - 8.0f32) * sh_q[d];
+                d += pdim;
+            }
+            let full_dot = plane_sum(dot);
+            local_mx = f32::max(local_mx, full_dot);
+            p += n_planes;
+        }
+
+        let mut sh_mx = Shared::<[f32]>::new_slice(MAX_PLANES);
+        if UNIT_POS_PLANE == 0u32 {
+            sh_mx[p_pos] = local_mx;
+        }
+        sync_cube();
+
+        if tid == 0usize {
+            let mut best = f32::new(-1.0e30_f32);
+            for pl in 0..n_planes {
+                best = f32::max(best, sh_mx[pl]);
+            }
+            scores_out[out_idx] = best;
+        }
     }
 }
 
@@ -682,11 +736,15 @@ pub fn msa_score_blocks_q4h(
     if n_msa_blocks == 0 {
         return;
     }
-    let cube_dim = (n_msa_blocks as u32).max(dev.profile.plane_dim).min(256);
+    debug_assert!(
+        idx_dim <= 256,
+        "msa_score_blocks_q4h idx_dim={idx_dim} exceeds shared buffer 256"
+    );
+    let cube_dim = dev.cube_dim_1d(128);
     unsafe {
         msa_score_blocks_q4h_kernel::launch_unchecked(
             &dev.client,
-            CubeCount::Static(batch as u32, n_local_kv_heads as u32, 1),
+            CubeCount::Static(n_msa_blocks as u32, n_local_kv_heads as u32, batch as u32),
             CubeDim::new_1d(cube_dim),
             iq_rot.as_arg(),
             block_table.as_arg(),
@@ -705,6 +763,203 @@ pub fn msa_score_blocks_q4h(
         );
     }
     dev.record_launch();
+}
+
+/// Hierarchical MSA Top-K Stage 1: reduces 256-block chunks into `k_sel` candidates per chunk cleanly in registers.
+#[cube(launch_unchecked)]
+fn msa_topk_stage1_kernel(
+    scores: &[f32],
+    stage_vals: &mut [f32],
+    stage_idxs: &mut [u32],
+    n_kv_heads: u32,
+    n_blocks: u32,
+    k_sel: u32,
+) {
+    let chunk = CUBE_POS_X as usize;
+    let kh = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let n_chunks = CUBE_COUNT_X as usize;
+    let nkv = n_kv_heads as usize;
+    let nb = n_blocks as usize;
+    let ku = k_sel as usize;
+    let row_off = (t * nkv + kh) * nb;
+    let b_idx = chunk * cdim + tid;
+
+    let mut my_v = if b_idx < nb {
+        scores[row_off + b_idx]
+    } else {
+        f32::new(-1.0e30_f32)
+    };
+    let my_real_i = if b_idx < nb {
+        b_idx as u32
+    } else {
+        0xFFFF_FFFFu32
+    };
+
+    let mut sh_val = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_idx = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_tid = Shared::<[u32]>::new_slice(256usize);
+
+    let out_base = ((t * nkv + kh) * n_chunks + chunk) * ku;
+    for slot in 0..ku {
+        sh_val[tid] = my_v;
+        sh_idx[tid] = my_real_i;
+        sh_tid[tid] = tid as u32;
+        sync_cube();
+
+        let mut stride = cdim / 2usize;
+        while stride > 0usize {
+            if tid < stride {
+                let rv = sh_val[tid + stride];
+                let lv = sh_val[tid];
+                let ri = sh_idx[tid + stride];
+                let li = sh_idx[tid];
+                if rv > lv || (rv == lv && ri < li) {
+                    sh_val[tid] = rv;
+                    sh_idx[tid] = ri;
+                    sh_tid[tid] = sh_tid[tid + stride];
+                }
+            }
+            sync_cube();
+            stride /= 2usize;
+        }
+
+        let win_v = sh_val[0usize];
+        let win_i = sh_idx[0usize];
+        let win_t = sh_tid[0usize] as usize;
+        if tid == 0usize {
+            if win_v > f32::new(-1.0e20_f32) {
+                stage_vals[out_base + slot] = win_v;
+                stage_idxs[out_base + slot] = win_i;
+            } else {
+                stage_vals[out_base + slot] = f32::new(-1.0e30_f32);
+                stage_idxs[out_base + slot] = 0xFFFF_FFFFu32;
+            }
+        }
+        if tid == win_t {
+            my_v = f32::new(-1.0e30_f32);
+        }
+        sync_cube();
+    }
+}
+
+/// Hierarchical MSA Top-K Stage 2: selects final top `k_sel` block indices from `n_cand` candidates.
+#[cube(launch_unchecked)]
+fn msa_topk_stage2_kernel(
+    stage_vals: &mut [f32],
+    stage_idxs: &[u32],
+    sel_blocks: &mut [u32],
+    n_kv_heads: u32,
+    n_cand: u32,
+    k_sel: u32,
+) {
+    let t = CUBE_POS_X as usize;
+    let kh = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let nkv = n_kv_heads as usize;
+    let nc = n_cand as usize;
+    let ku = k_sel as usize;
+    let row_off = (t * nkv + kh) * nc;
+    let out_off = (t * nkv + kh) * ku;
+
+    let mut sh_val = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_idx = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_cpos = Shared::<[u32]>::new_slice(256usize);
+
+    for slot in 0..ku {
+        let mut best_v = f32::new(-1.0e20_f32);
+        let mut best_i = 0xFFFF_FFFFu32;
+        let mut best_c = 0xFFFF_FFFFu32;
+        let mut c = tid;
+        while c < nc {
+            let v = stage_vals[row_off + c];
+            let bi = stage_idxs[row_off + c];
+            if bi != 0xFFFF_FFFFu32 && (v > best_v || (v == best_v && bi < best_i)) {
+                best_v = v;
+                best_i = bi;
+                best_c = c as u32;
+            }
+            c += cdim;
+        }
+        sh_val[tid] = best_v;
+        sh_idx[tid] = best_i;
+        sh_cpos[tid] = best_c;
+        sync_cube();
+
+        let mut stride = cdim / 2usize;
+        while stride > 0usize {
+            if tid < stride {
+                let rv = sh_val[tid + stride];
+                let lv = sh_val[tid];
+                let ri = sh_idx[tid + stride];
+                let li = sh_idx[tid];
+                if rv > lv || (rv == lv && ri < li) {
+                    sh_val[tid] = rv;
+                    sh_idx[tid] = ri;
+                    sh_cpos[tid] = sh_cpos[tid + stride];
+                }
+            }
+            sync_cube();
+            stride /= 2usize;
+        }
+
+        if tid == 0usize {
+            let win_i = sh_idx[0usize];
+            let win_c = sh_cpos[0usize];
+            sel_blocks[out_off + slot] = win_i;
+            if win_c != 0xFFFF_FFFFu32 {
+                stage_vals[row_off + (win_c as usize)] = f32::new(-1.0e30_f32);
+            }
+        }
+        sync_cube();
+    }
+}
+
+/// Expands GPU-selected `[batch, n_kv_heads, k_sel]` MSA block IDs into `(sel_pos, sel_cnt)` on GPU
+/// for the legacy paged KV path (zero CPU readback).
+#[cube(launch_unchecked)]
+fn msa_expand_topk_blocks_to_pos_kernel(
+    sel_blocks: &[u32],
+    sel_pos: &mut [u32],
+    sel_cnt: &mut [u32],
+    pos_start: u32,
+    n_kv_heads: u32,
+    msa_block_size: u32,
+    k_sel: u32,
+    max_sel: u32,
+) {
+    let t = CUBE_POS_X as usize;
+    let kh = CUBE_POS_Y as usize;
+    if UNIT_POS_X != 0u32 {
+        terminate!();
+    }
+    let nkv = n_kv_heads as usize;
+    let ku = k_sel as usize;
+    let bs = msa_block_size as usize;
+    let ms = max_sel as usize;
+    let pos_q = (pos_start as usize) + t;
+    let bh = t * nkv + kh;
+    let in_off = bh * ku;
+    let out_off = bh * ms;
+
+    let mut cnt = 0usize;
+    for s in 0..ku {
+        let blk = sel_blocks[in_off + s];
+        if blk != 0xFFFF_FFFFu32 {
+            let p0 = (blk as usize) * bs;
+            let p1 = (p0 + bs).min(pos_q + 1usize);
+            for p in p0..p1 {
+                if cnt < ms {
+                    sel_pos[out_off + cnt] = p as u32;
+                    cnt += 1usize;
+                }
+            }
+        }
+    }
+    sel_cnt[bh] = cnt as u32;
 }
 
 /// 100% GPU top-K MSA block selector (`[batch, n_kv_heads, n_blocks] -> [batch, n_kv_heads, k_sel]` `u32`).
@@ -918,7 +1173,72 @@ pub fn msa_topk_blocks_gpu(
     n_blocks: usize,
     k_sel: usize,
 ) {
+    msa_topk_blocks_gpu_ex(
+        dev,
+        scores_scratch,
+        sel_blocks_out,
+        None,
+        batch,
+        n_kv_heads,
+        n_blocks,
+        k_sel,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn msa_topk_blocks_gpu_ex(
+    dev: &UmaDevice,
+    scores_scratch: &GpuBuffer,
+    sel_blocks_out: &GpuBuffer,
+    stage_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    batch: usize,
+    n_kv_heads: usize,
+    n_blocks: usize,
+    k_sel: usize,
+) {
     if batch == 0 || k_sel == 0 {
+        return;
+    }
+    if n_blocks > 512 {
+        let n_chunks = n_blocks.div_ceil(256);
+        let n_cand = n_chunks * k_sel;
+        let needed = batch * n_kv_heads * n_cand;
+        let owned;
+        let (stage_vals, stage_idxs) = if let Some((sv, si)) = stage_scratch
+            && sv.len >= needed
+            && si.len >= needed
+        {
+            (sv, si)
+        } else {
+            owned = (dev.empty_f32(needed), dev.empty_u32(needed));
+            (&owned.0, &owned.1)
+        };
+        unsafe {
+            msa_topk_stage1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_chunks as u32, n_kv_heads as u32, batch as u32),
+                CubeDim::new_1d(256),
+                scores_scratch.as_arg(),
+                stage_vals.as_arg(),
+                stage_idxs.as_arg(),
+                n_kv_heads as u32,
+                n_blocks as u32,
+                k_sel as u32,
+            );
+            msa_topk_stage2_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(batch as u32, n_kv_heads as u32, 1),
+                CubeDim::new_1d(256),
+                stage_vals.as_arg(),
+                stage_idxs.as_arg(),
+                sel_blocks_out.as_arg(),
+                n_kv_heads as u32,
+                n_cand as u32,
+                k_sel as u32,
+            );
+        }
+        dev.record_launch();
+        dev.record_launch();
         return;
     }
     unsafe {
@@ -931,6 +1251,40 @@ pub fn msa_topk_blocks_gpu(
             n_kv_heads as u32,
             n_blocks as u32,
             k_sel as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn msa_expand_topk_blocks_to_pos(
+    dev: &UmaDevice,
+    sel_blocks: &GpuBuffer,
+    sel_pos: &GpuBuffer,
+    sel_cnt: &GpuBuffer,
+    batch: usize,
+    pos_start: usize,
+    n_kv_heads: usize,
+    msa_block_size: usize,
+    k_sel: usize,
+    max_sel: usize,
+) {
+    if batch == 0 || k_sel == 0 || max_sel == 0 {
+        return;
+    }
+    unsafe {
+        msa_expand_topk_blocks_to_pos_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, n_kv_heads as u32, 1),
+            CubeDim::new_1d(1),
+            sel_blocks.as_arg(),
+            sel_pos.as_arg(),
+            sel_cnt.as_arg(),
+            pos_start as u32,
+            n_kv_heads as u32,
+            msa_block_size as u32,
+            k_sel as u32,
+            max_sel as u32,
         );
     }
     dev.record_launch();

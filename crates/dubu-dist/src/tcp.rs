@@ -229,6 +229,63 @@ impl CommBackend for TcpComm {
         Ok((best_v, best_i))
     }
 
+    fn all_reduce_argmax_batch(
+        &self,
+        vals: &[f32],
+        idxs: &[u32],
+        out: &mut [(f32, u32)],
+    ) -> Result<()> {
+        if vals.len() != idxs.len() || vals.len() != out.len() {
+            return Err(DistError::InvalidArg(
+                "all_reduce_argmax_batch slice length mismatch".into(),
+            ));
+        }
+        let n = vals.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            out[0] = self.all_reduce_argmax(vals[0], idxs[0])?;
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let bytes_len = n * 8;
+        let mut send = vec![0u8; bytes_len];
+        let mut recv = vec![0u8; bytes_len];
+        for i in 0..n {
+            send[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
+            send[i * 8 + 4..i * 8 + 8].copy_from_slice(&idxs[i].to_le_bytes());
+            out[i] = (vals[i], idxs[i]);
+        }
+        for peer in 0..self.world_size {
+            if peer == self.rank {
+                continue;
+            }
+            if self.rank < peer {
+                self.peer_send(peer, &send)?;
+                self.peer_recv(peer, &mut recv)?;
+            } else {
+                self.peer_recv(peer, &mut recv)?;
+                self.peer_send(peer, &send)?;
+            }
+            for i in 0..n {
+                let pv = f32::from_le_bytes(recv[i * 8..i * 8 + 4].try_into().unwrap());
+                let pi = u32::from_le_bytes(recv[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+                if pv > out[i].0 || (pv == out[i].0 && pi < out[i].1) {
+                    out[i] = (pv, pi);
+                }
+            }
+        }
+        let n_peers = (self.world_size - 1) as u64;
+        self.stats.record(
+            true,
+            n_peers * (bytes_len as u64),
+            n_peers * (bytes_len as u64),
+            t0.elapsed().as_micros() as u64,
+        );
+        Ok(())
+    }
+
     fn all_gather_f32(&self, send: &[f32], recv: &mut [f32]) -> Result<()> {
         let n = send.len();
         if recv.len() != n * self.world_size {

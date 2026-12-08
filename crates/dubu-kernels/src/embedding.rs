@@ -61,6 +61,7 @@ fn embedding_f16_packed_kernel(
 }
 
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn embedding_q8_0_soa_kernel(
     qs: &[u32],
     scales: &[u32],
@@ -70,7 +71,10 @@ fn embedding_q8_0_soa_kernel(
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
     single_tok: u32,
+    vocab_offset: u32,
+    local_vocab: u32,
     #[comptime] use_single_tok: bool,
+    #[comptime] is_sharded: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -78,33 +82,50 @@ fn embedding_q8_0_soa_kernel(
     let h = hidden as usize;
     let blocks = h / 32usize;
     let words = blocks * 8usize;
-    let tok = if use_single_tok {
-        single_tok as usize
+    let tok_u32 = if use_single_tok {
+        single_tok
     } else {
-        token_ids[b] as usize
+        token_ids[b]
     };
-    let src_q = tok * (qs_row_stride_u32 as usize);
-    let src_s = tok * (scales_per_row_u32 as usize);
     let dst_off = b * h;
 
-    let mut w = tid;
-    while w < words {
-        let blk = w / 8usize;
-        let local_w = w % 8usize;
-        let s_word = scales[src_s + blk / 2usize];
-        let d = select(
-            (blk % 2usize) == 0usize,
-            unpack_f16_lo(s_word),
-            unpack_f16_hi(s_word),
-        );
-        let q_word = qs[src_q + w];
-        let k_base = dst_off + blk * 32usize + local_w * 4usize;
-        #[unroll]
-        for bi in 0..4usize {
-            let q = sign_extend_i8(q_word >> ((bi * 8usize) as u32));
-            out[k_base + bi] = d * q;
+    let mut in_shard = true;
+    if comptime!(is_sharded) {
+        in_shard = tok_u32 >= vocab_offset && tok_u32 < vocab_offset + local_vocab;
+    }
+    if !in_shard {
+        let mut c = tid;
+        while c < h {
+            out[dst_off + c] = 0.0f32;
+            c += stride;
         }
-        w += stride;
+    } else {
+        let mut eff_tok = tok_u32 as usize;
+        if comptime!(is_sharded) {
+            eff_tok = (tok_u32 - vocab_offset) as usize;
+        }
+        let src_q = eff_tok * (qs_row_stride_u32 as usize);
+        let src_s = eff_tok * (scales_per_row_u32 as usize);
+
+        let mut w = tid;
+        while w < words {
+            let blk = w / 8usize;
+            let local_w = w % 8usize;
+            let s_word = scales[src_s + blk / 2usize];
+            let d = select(
+                (blk % 2usize) == 0usize,
+                unpack_f16_lo(s_word),
+                unpack_f16_hi(s_word),
+            );
+            let q_word = qs[src_q + w];
+            let k_base = dst_off + blk * 32usize + local_w * 4usize;
+            #[unroll]
+            for bi in 0..4usize {
+                let q = sign_extend_i8(q_word >> ((bi * 8usize) as u32));
+                out[k_base + bi] = d * q;
+            }
+            w += stride;
+        }
     }
 }
 
@@ -384,7 +405,83 @@ pub fn embedding_q8_0_soa_strided(
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,
             0u32,
+            0u32,
+            0u32,
             false,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn embedding_q8_0_soa_sharded(
+    dev: &UmaDevice,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    token_ids: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    hidden: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    vocab_offset: usize,
+    local_vocab: usize,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        embedding_q8_0_soa_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            qs.as_arg(),
+            scales.as_arg(),
+            token_ids.as_arg(),
+            out.as_arg(),
+            hidden as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+            0u32,
+            vocab_offset as u32,
+            local_vocab as u32,
+            false,
+            true,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn embedding_q8_0_soa_sharded_single(
+    dev: &UmaDevice,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    token_id: u32,
+    out: &GpuBuffer,
+    hidden: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    vocab_offset: usize,
+    local_vocab: usize,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        embedding_q8_0_soa_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            qs.as_arg(),
+            scales.as_arg(),
+            out.as_arg(),
+            out.as_arg(),
+            hidden as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+            token_id,
+            vocab_offset as u32,
+            local_vocab as u32,
+            true,
+            true,
         );
     }
     dev.record_launch();
@@ -415,7 +512,10 @@ pub fn embedding_q8_0_soa_strided_single(
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,
             token_id,
+            0u32,
+            0u32,
             true,
+            false,
         );
     }
     dev.record_launch();
