@@ -142,6 +142,15 @@ pub struct MiniMaxM3Weights {
 }
 
 impl MiniMaxM3Weights {
+    /// True when weights contain `UProg24` projections or routed MoE layers that support zero-VRAM self-drafting.
+    pub fn supports_self_draft(&self) -> bool {
+        self.layers.iter().any(|l| {
+            matches!(l.ffn, MiniMaxM3FfnWeights::PackedMoe { .. })
+                || matches!(l.wq, WeightMatrix::UProg24 { .. })
+                || matches!(l.wo, WeightMatrix::UProg24 { .. })
+        })
+    }
+
     pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
         let mut total = 0u64;
         for l in &self.layers {
@@ -720,6 +729,79 @@ pub fn gpu_forward_minimax_m3_into_scratch(
         dist,
         profile,
         None,
+        0,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_minimax_m3_verify_last_k_into_scratch(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &MiniMaxM3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+) -> Result<()> {
+    gpu_forward_minimax_m3_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        None,
+        verify_k,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_minimax_m3_draft_into_scratch(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &MiniMaxM3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+) -> Result<()> {
+    gpu_forward_minimax_m3_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        None,
+        0,
+        true,
     )
 }
 
@@ -754,6 +836,8 @@ pub fn gpu_forward_minimax_m3_scoped(
         dist,
         None,
         Some(scoped),
+        0,
+        false,
     )
 }
 
@@ -773,6 +857,8 @@ fn gpu_forward_minimax_m3_core(
     dist: Option<&DistContext>,
     mut profile: Option<&mut MiniMaxM3DecodeProfile>,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
+    verify_k: usize,
+    draft_only: bool,
 ) -> Result<()> {
     let t_total = Instant::now();
     let launch_start = dev.launch_count();
@@ -868,6 +954,8 @@ fn gpu_forward_minimax_m3_core(
     let alpha = cfg.frontier.swiglu_oai_alpha;
     let limit = cfg.frontier.swiglu_oai_limit;
 
+    let mut prev_ffn_peer_bf16: Option<GpuBuffer> = None;
+
     for layer in &weights.layers {
         let gl = layer.global_layer_idx;
         if let Some(sc) = scoped.as_ref()
@@ -883,12 +971,39 @@ fn gpu_forward_minimax_m3_core(
         let local_nkv = layer.wk.rows() / hd;
         let kv_head_offset = if is_tp { rank * local_nkv } else { 0 };
 
-        // Step A + B: Attention RMSNorm (+ fused block-32 FWHT if needed) + Q/K/V projections
+        // Step A + B: Attention RMSNorm (+ fused previous-layer FFN AllReduce residual add + FWHT if needed)
         let t_qkv = Instant::now();
         let any_qkv_fwht = layer.wq.expects_fwht_input()
             || layer.wk.expects_fwht_input()
             || layer.wv.expects_fwht_input();
-        if any_qkv_fwht {
+        if let Some(prev_peer_gpu) = prev_ffn_peer_bf16.take() {
+            if any_qkv_fwht {
+                norm::fused_add_comm_bf16_rms_norm_fwht(
+                    dev,
+                    &scratch.residual,
+                    &scratch.mm_comm_buf,
+                    &prev_peer_gpu,
+                    &layer.attn_norm,
+                    &scratch.normed,
+                    &scratch.mm_normed_fwht,
+                    batch,
+                    h,
+                    eps,
+                );
+            } else {
+                norm::fused_add_comm_bf16_rms_norm(
+                    dev,
+                    &scratch.residual,
+                    &scratch.mm_comm_buf,
+                    &prev_peer_gpu,
+                    &layer.attn_norm,
+                    &scratch.normed,
+                    batch,
+                    h,
+                    eps,
+                );
+            }
+        } else if any_qkv_fwht {
             norm::rms_norm_fwht(
                 dev,
                 &scratch.residual,
@@ -911,13 +1026,23 @@ fn gpu_forward_minimax_m3_core(
             );
         }
         if layer.wq.expects_fwht_input() {
-            layer.wq.linear_pre_fwht(
-                dev,
-                &scratch.mm_normed_fwht,
-                &scratch.q,
-                &scratch.partial_scratch,
-                batch,
-            );
+            if draft_only {
+                layer.wq.linear_draft_pre_fwht(
+                    dev,
+                    &scratch.mm_normed_fwht,
+                    &scratch.q,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            } else {
+                layer.wq.linear_pre_fwht(
+                    dev,
+                    &scratch.mm_normed_fwht,
+                    &scratch.q,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
         } else {
             layer.wq.linear(
                 dev,
@@ -927,6 +1052,7 @@ fn gpu_forward_minimax_m3_core(
                 batch,
             );
         }
+        let mut normed_q8_ready = false;
         if layer.wk.expects_fwht_input() {
             layer.wk.linear_pre_fwht(
                 dev,
@@ -936,13 +1062,16 @@ fn gpu_forward_minimax_m3_core(
                 batch,
             );
         } else {
-            layer.wk.linear(
+            layer.wk.linear_with_q8_1(
                 dev,
                 &scratch.normed,
                 &scratch.k,
                 &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
                 batch,
             );
+            normed_q8_ready = true;
         }
         if layer.wv.expects_fwht_input() {
             layer.wv.linear_pre_fwht(
@@ -952,14 +1081,27 @@ fn gpu_forward_minimax_m3_core(
                 &scratch.partial_scratch,
                 batch,
             );
-        } else {
-            layer.wv.linear(
+        } else if normed_q8_ready {
+            layer.wv.linear_with_q8_1_reuse_x(
                 dev,
                 &scratch.normed,
                 &scratch.v,
                 &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
                 batch,
             );
+        } else {
+            layer.wv.linear_with_q8_1(
+                dev,
+                &scratch.normed,
+                &scratch.v,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                batch,
+            );
+            normed_q8_ready = true;
         }
         if profile.is_some() {
             let _ = dev.sync();
@@ -1012,21 +1154,50 @@ fn gpu_forward_minimax_m3_core(
                 let need_msa = total_tokens > k_sel * bsize;
                 let iq_heads_run = if need_msa { n_iq_heads } else { 0 };
                 if need_msa {
-                    iq_proj.linear(
+                    if normed_q8_ready {
+                        iq_proj.linear_with_q8_1_reuse_x(
+                            dev,
+                            &scratch.normed,
+                            &scratch.mm_iq,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                        );
+                    } else {
+                        iq_proj.linear_with_q8_1(
+                            dev,
+                            &scratch.normed,
+                            &scratch.mm_iq,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                        );
+                        normed_q8_ready = true;
+                    }
+                }
+                if normed_q8_ready {
+                    ik_proj.linear_with_q8_1_reuse_x(
                         dev,
                         &scratch.normed,
-                        &scratch.mm_iq,
+                        &scratch.mm_ik,
                         &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        batch,
+                    );
+                } else {
+                    ik_proj.linear_with_q8_1(
+                        dev,
+                        &scratch.normed,
+                        &scratch.mm_ik,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
                         batch,
                     );
                 }
-                ik_proj.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.mm_ik,
-                    &scratch.partial_scratch,
-                    batch,
-                );
                 if let (Some(iqn), Some(ikn)) = (&layer.index_q_norm, &layer.index_k_norm) {
                     rope::fused_msa_ik_norm_rope_q4h_write(
                         dev,
@@ -1089,7 +1260,16 @@ fn gpu_forward_minimax_m3_core(
 
                 // Only run MSA scoring + GPU top-K when total tokens exceed `top_k * block_size`.
                 if need_msa {
-                    scratch.ensure_mm_msa_scores(dev, batch * local_nkv * n_blocks);
+                    let iq_offset = if is_tp && n_iq_heads > local_nkv {
+                        kv_head_offset
+                    } else {
+                        0
+                    };
+                    scratch.ensure_mm_msa_scores(
+                        dev,
+                        batch * local_nkv * n_blocks,
+                        batch * local_nkv * k_sel,
+                    );
                     indexer::msa_score_blocks_q4h(
                         dev,
                         &scratch.mm_iq_rot,
@@ -1099,7 +1279,7 @@ fn gpu_forward_minimax_m3_core(
                         batch,
                         start_pos,
                         n_iq_heads,
-                        kv_head_offset,
+                        iq_offset,
                         local_nkv,
                         idim,
                         kv.config.block_size,
@@ -1108,10 +1288,15 @@ fn gpu_forward_minimax_m3_core(
                         n_blocks,
                         mm.msa_local_blocks,
                     );
-                    indexer::msa_topk_blocks_gpu(
+                    if n_blocks > 512 {
+                        let st_need = batch * local_nkv * n_blocks.div_ceil(256) * k_sel;
+                        scratch.ensure_mm_msa_stage(dev, st_need);
+                    }
+                    indexer::msa_topk_blocks_gpu_ex(
                         dev,
                         &scratch.mm_msa_scores,
                         &scratch.mm_msa_sel_blocks,
+                        Some((&scratch.mm_msa_stage_vals, &scratch.mm_msa_stage_idxs)),
                         batch,
                         local_nkv,
                         n_blocks,
@@ -1224,13 +1409,23 @@ fn gpu_forward_minimax_m3_core(
                 &scratch.x
             };
             if layer.wo.expects_fwht_input() {
-                layer.wo.linear_pre_fwht(
-                    dev,
-                    &scratch.mm_attn_out_rot,
-                    o_dst,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                if draft_only {
+                    layer.wo.linear_draft_pre_fwht(
+                        dev,
+                        &scratch.mm_attn_out_rot,
+                        o_dst,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                } else {
+                    layer.wo.linear_pre_fwht(
+                        dev,
+                        &scratch.mm_attn_out_rot,
+                        o_dst,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
             } else {
                 uma_quant_kernels::fwht_rows_block32(
                     dev,
@@ -1338,7 +1533,7 @@ fn gpu_forward_minimax_m3_core(
                 copy_slice(dev, ik_buf, &ik_cache, 0, start_pos * idim, batch * idim);
 
                 if need_msa {
-                    let iq_local = if kv_head_offset == 0 && n_iq_heads == local_nkv {
+                    let iq_local = if n_iq_heads == local_nkv || kv_head_offset == 0 {
                         iq_buf.clone()
                     } else {
                         let tmp = dev.empty_f32(batch * local_nkv * idim);
@@ -1354,7 +1549,12 @@ fn gpu_forward_minimax_m3_core(
                         }
                         tmp
                     };
-                    scratch.ensure_mm_msa_scores(dev, batch * local_nkv * n_blocks);
+                    let k_sel = mm.msa_top_k.max(1);
+                    scratch.ensure_mm_msa_scores(
+                        dev,
+                        batch * local_nkv * n_blocks,
+                        batch * local_nkv * k_sel,
+                    );
                     indexer::msa_score_blocks(
                         dev,
                         &iq_local,
@@ -1368,35 +1568,43 @@ fn gpu_forward_minimax_m3_core(
                         n_blocks,
                         mm.msa_local_blocks,
                     );
-                    let scores = dev.read_f32(&scratch.mm_msa_scores)?;
-                    let max_sel = (mm.msa_top_k.max(1) * bsize).min(total_tokens).max(1);
-                    let mut sel_pos = vec![0u32; batch * local_nkv * max_sel];
-                    let mut sel_cnt = vec![0u32; batch * local_nkv];
-                    for t in 0..batch {
-                        let pos_q = start_pos + t;
-                        for kh in 0..local_nkv {
-                            let s_off = (t * local_nkv + kh) * n_blocks;
-                            let top_blks = indexer::select_top_k_indices(
-                                &scores[s_off..s_off + n_blocks],
-                                mm.msa_top_k.max(1),
-                            );
-                            let mut chosen = Vec::new();
-                            for blk in top_blks {
-                                let p0 = blk * bsize;
-                                let p1 = ((blk + 1) * bsize).min(pos_q + 1);
-                                for p in p0..p1 {
-                                    chosen.push(p as u32);
-                                }
-                            }
-                            let c = chosen.len().min(max_sel);
-                            sel_cnt[t * local_nkv + kh] = c as u32;
-                            let dst = (t * local_nkv + kh) * max_sel;
-                            sel_pos[dst..dst + c].copy_from_slice(&chosen[..c]);
-                        }
+                    if n_blocks > 512 {
+                        let st_need = batch * local_nkv * n_blocks.div_ceil(256) * k_sel;
+                        scratch.ensure_mm_msa_stage(dev, st_need);
                     }
-                    let g_sel = dev.create_u32(&sel_pos);
-                    let g_cnt = dev.create_u32(&sel_cnt);
-                    legacy_sparse = Some((g_sel, g_cnt, max_sel));
+                    indexer::msa_topk_blocks_gpu_ex(
+                        dev,
+                        &scratch.mm_msa_scores,
+                        &scratch.mm_msa_sel_blocks,
+                        Some((&scratch.mm_msa_stage_vals, &scratch.mm_msa_stage_idxs)),
+                        batch,
+                        local_nkv,
+                        n_blocks,
+                        k_sel,
+                    );
+                    let max_sel = (k_sel * bsize).min(total_tokens).max(1);
+                    scratch.ensure_mm_msa_legacy_sel(
+                        dev,
+                        batch * local_nkv * max_sel,
+                        batch * local_nkv,
+                    );
+                    indexer::msa_expand_topk_blocks_to_pos(
+                        dev,
+                        &scratch.mm_msa_sel_blocks,
+                        &scratch.mm_msa_sel_pos,
+                        &scratch.mm_msa_sel_cnt,
+                        batch,
+                        start_pos,
+                        local_nkv,
+                        bsize,
+                        k_sel,
+                        max_sel,
+                    );
+                    legacy_sparse = Some((
+                        scratch.mm_msa_sel_pos.clone(),
+                        scratch.mm_msa_sel_cnt.clone(),
+                        max_sel,
+                    ));
                 }
             }
             if profile.is_some() {
@@ -1561,7 +1769,8 @@ fn gpu_forward_minimax_m3_core(
         }
 
         // Step F: Dense Lead or Packed MoE + Shared Expert
-        if batch >= 64 && cfg.n_experts > 0 {
+        let wmma_min = moe::moe_wmma_min_batch();
+        if batch >= wmma_min && cfg.n_experts > 0 {
             scratch.ensure_mm_moe_slot_out(dev, batch * cfg.n_experts_used * h);
         }
         let ffn_dst = if is_tp {
@@ -1572,6 +1781,7 @@ fn gpu_forward_minimax_m3_core(
         match &layer.ffn {
             MiniMaxM3FfnWeights::Dense { gate, up, down } => {
                 let t_sh = Instant::now();
+                let mut ffn_q8_ready = false;
                 if gate.expects_fwht_input() {
                     gate.linear_pre_fwht(
                         dev,
@@ -1581,13 +1791,16 @@ fn gpu_forward_minimax_m3_core(
                         batch,
                     );
                 } else {
-                    gate.linear(
+                    gate.linear_with_q8_1(
                         dev,
                         &scratch.normed,
                         &scratch.gate,
                         &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
                         batch,
                     );
+                    ffn_q8_ready = true;
                 }
                 if up.expects_fwht_input() {
                     up.linear_pre_fwht(
@@ -1597,12 +1810,24 @@ fn gpu_forward_minimax_m3_core(
                         &scratch.partial_scratch,
                         batch,
                     );
-                } else {
-                    up.linear(
+                } else if ffn_q8_ready {
+                    up.linear_with_q8_1_reuse_x(
                         dev,
                         &scratch.normed,
                         &scratch.up,
                         &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        batch,
+                    );
+                } else {
+                    up.linear_with_q8_1(
+                        dev,
+                        &scratch.normed,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
                         batch,
                     );
                 }
@@ -1651,6 +1876,7 @@ fn gpu_forward_minimax_m3_core(
             } => {
                 // 1. Optional shared expert -> `scratch.mm_shared_out`
                 let t_sh = Instant::now();
+                let mut ffn_q8_ready = false;
                 let has_shared =
                     if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
                         if sg.expects_fwht_input() {
@@ -1662,13 +1888,16 @@ fn gpu_forward_minimax_m3_core(
                                 batch,
                             );
                         } else {
-                            sg.linear(
+                            sg.linear_with_q8_1(
                                 dev,
                                 &scratch.normed,
                                 &scratch.gate,
                                 &scratch.partial_scratch,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
                                 batch,
                             );
+                            ffn_q8_ready = true;
                         }
                         if su.expects_fwht_input() {
                             su.linear_pre_fwht(
@@ -1678,14 +1907,27 @@ fn gpu_forward_minimax_m3_core(
                                 &scratch.partial_scratch,
                                 batch,
                             );
-                        } else {
-                            su.linear(
+                        } else if ffn_q8_ready {
+                            su.linear_with_q8_1_reuse_x(
                                 dev,
                                 &scratch.normed,
                                 &scratch.up,
                                 &scratch.partial_scratch,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
                                 batch,
                             );
+                        } else {
+                            su.linear_with_q8_1(
+                                dev,
+                                &scratch.normed,
+                                &scratch.up,
+                                &scratch.partial_scratch,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                batch,
+                            );
+                            ffn_q8_ready = true;
                         }
                         activation::fused_swiglu_oai(
                             dev,
@@ -1730,7 +1972,7 @@ fn gpu_forward_minimax_m3_core(
                     }
                 }
 
-                // 2. Router logits + zero-drain GPU Top-K selection
+                let _ = ffn_q8_ready;
                 let t_rt = Instant::now();
                 router.linear(
                     dev,
@@ -1739,6 +1981,15 @@ fn gpu_forward_minimax_m3_core(
                     &scratch.partial_scratch,
                     batch,
                 );
+                let active_k = if draft_only {
+                    std::env::var("DUBU_SELF_DRAFT_TOP_K")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or((cfg.n_experts_used / 2).max(1))
+                        .clamp(1, cfg.n_experts_used)
+                } else {
+                    cfg.n_experts_used
+                };
                 moe::moe_topk_sigmoid_bias(
                     dev,
                     &scratch.moe_router_logits,
@@ -1747,7 +1998,7 @@ fn gpu_forward_minimax_m3_core(
                     &scratch.mm_moe_top_w,
                     batch,
                     cfg.n_experts,
-                    cfg.n_experts_used,
+                    active_k,
                     cfg.frontier.expert_weights_norm,
                     cfg.frontier.expert_weights_scale,
                 );
@@ -1762,7 +2013,7 @@ fn gpu_forward_minimax_m3_core(
                 let t_ex = Instant::now();
                 let d_ff_local = gate_exps.rows_per_expert();
                 let shared_opt = has_shared.then_some(&scratch.mm_shared_out);
-                let slot_opt = (batch >= 64).then_some(&scratch.mm_moe_slot_out);
+                let slot_opt = (batch >= wmma_min).then_some(&scratch.mm_moe_slot_out);
                 match (gate_exps, up_exps, down_exps) {
                     (
                         PackedMoeProj::U3Tmac64 {
@@ -1801,7 +2052,7 @@ fn gpu_forward_minimax_m3_core(
                             batch,
                             h,
                             d_ff_local,
-                            cfg.n_experts_used,
+                            active_k,
                             alpha,
                             limit,
                         );
@@ -1841,7 +2092,7 @@ fn gpu_forward_minimax_m3_core(
                             batch,
                             h,
                             d_ff_local,
-                            cfg.n_experts_used,
+                            active_k,
                             alpha,
                             limit,
                         );
@@ -1866,7 +2117,7 @@ fn gpu_forward_minimax_m3_core(
                             ..
                         },
                     ) => {
-                        moe::moe_forward_uprog24(
+                        moe::moe_forward_uprog24_ex(
                             dev,
                             g_hi,
                             g_lo,
@@ -1883,14 +2134,63 @@ fn gpu_forward_minimax_m3_core(
                             &scratch.mm_moe_act,
                             &scratch.mm_moe_act_rot,
                             shared_opt,
+                            slot_opt,
+                            Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
                             ffn_dst,
                             batch,
                             h,
                             d_ff_local,
-                            cfg.n_experts_used,
+                            active_k,
                             true,
                             alpha,
                             limit,
+                            draft_only,
+                        );
+                    }
+                    (
+                        PackedMoeProj::U3Tmac64 {
+                            bitplanes: g_bp,
+                            scales: g_sc,
+                            ..
+                        },
+                        PackedMoeProj::U3Tmac64 {
+                            bitplanes: u_bp,
+                            scales: u_sc,
+                            ..
+                        },
+                        PackedMoeProj::UProg24 {
+                            plane_hi: d_hi,
+                            plane_lo: d_lo,
+                            scales: d_sc,
+                            ..
+                        },
+                    ) => {
+                        moe::moe_forward_u3_tmac_64_uprog24_down(
+                            dev,
+                            g_bp,
+                            g_sc,
+                            u_bp,
+                            u_sc,
+                            d_hi,
+                            d_lo,
+                            d_sc,
+                            &scratch.mm_normed_fwht,
+                            &scratch.mm_moe_top_idx,
+                            &scratch.mm_moe_top_w,
+                            &scratch.mm_moe_act,
+                            &scratch.mm_moe_act_rot,
+                            shared_opt,
+                            slot_opt,
+                            Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
+                            ffn_dst,
+                            batch,
+                            h,
+                            d_ff_local,
+                            active_k,
+                            true,
+                            alpha,
+                            limit,
+                            draft_only,
                         );
                     }
                     (
@@ -1927,7 +2227,7 @@ fn gpu_forward_minimax_m3_core(
                                     batch,
                                     h,
                                     d_ff_local,
-                                    cfg.n_experts_used,
+                                    active_k,
                                     true,
                                     alpha,
                                     limit,
@@ -1957,7 +2257,7 @@ fn gpu_forward_minimax_m3_core(
                                     batch,
                                     h,
                                     d_ff_local,
-                                    cfg.n_experts_used,
+                                    active_k,
                                     true,
                                     alpha,
                                     limit,
@@ -1973,7 +2273,7 @@ fn gpu_forward_minimax_m3_core(
                             dev,
                             &scratch.mm_moe_act,
                             &scratch.mm_moe_act_rot,
-                            batch * cfg.n_experts_used * d_ff_local,
+                            batch * active_k * d_ff_local,
                         );
                         match down_exps {
                             PackedMoeProj::UProg24 {
@@ -1982,7 +2282,7 @@ fn gpu_forward_minimax_m3_core(
                                 scales: d_sc,
                                 ..
                             } => {
-                                moe::moe_stage2_uprog24(
+                                moe::moe_stage2_uprog24_ex(
                                     dev,
                                     d_hi,
                                     d_lo,
@@ -1991,11 +2291,14 @@ fn gpu_forward_minimax_m3_core(
                                     &scratch.mm_moe_top_idx,
                                     &scratch.mm_moe_top_w,
                                     shared_opt,
+                                    slot_opt,
+                                    Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
                                     ffn_dst,
                                     batch,
                                     h,
                                     d_ff_local,
-                                    cfg.n_experts_used,
+                                    active_k,
+                                    draft_only,
                                 );
                             }
                             PackedMoeProj::U3Tmac64 {
@@ -2015,7 +2318,7 @@ fn gpu_forward_minimax_m3_core(
                                     batch,
                                     h,
                                     d_ff_local,
-                                    cfg.n_experts_used,
+                                    active_k,
                                 );
                             }
                             _ => unreachable!(),
@@ -2048,7 +2351,7 @@ fn gpu_forward_minimax_m3_core(
             }
         }
 
-        // Step G: TP AllReduce #2 (FFN output) + Step H: Residual Add (fused for 2-node BF16)
+        // Step G: TP AllReduce #2 (FFN output) + Step H: Residual Add (fused into next attn_norm / output_norm)
         let mut ffn_peer_bf16: Option<GpuBuffer> = None;
         let ffn_delta_buf = if is_tp {
             let t_c = Instant::now();
@@ -2068,14 +2371,18 @@ fn gpu_forward_minimax_m3_core(
         } else {
             None
         };
-        if let Some(peer_gpu) = &ffn_peer_bf16 {
-            uma_quant_kernels::add_residual_comm_bf16_u32(
-                dev,
-                &scratch.residual,
-                &scratch.mm_comm_buf,
-                peer_gpu,
-                batch * h,
-            );
+        if let Some(peer_gpu) = ffn_peer_bf16 {
+            if capture_hidden {
+                uma_quant_kernels::add_residual_comm_bf16_u32(
+                    dev,
+                    &scratch.residual,
+                    &scratch.mm_comm_buf,
+                    &peer_gpu,
+                    batch * h,
+                );
+            } else {
+                prev_ffn_peer_bf16 = Some(peer_gpu);
+            }
         } else {
             let ffn_delta = ffn_delta_buf.as_ref().unwrap_or(if is_tp {
                 &scratch.mm_comm_buf
@@ -2141,6 +2448,15 @@ fn gpu_forward_minimax_m3_core(
 
     // Pipeline Parallel handoff for non-final stages
     if is_pp && rank + 1 < world_size {
+        if let Some(peer_gpu) = prev_ffn_peer_bf16.take() {
+            uma_quant_kernels::add_residual_comm_bf16_u32(
+                dev,
+                &scratch.residual,
+                &scratch.mm_comm_buf,
+                &peer_gpu,
+                batch * h,
+            );
+        }
         let d = dist.unwrap();
         copy_slice(
             dev,
@@ -2171,29 +2487,95 @@ fn gpu_forward_minimax_m3_core(
         return Ok(());
     }
 
-    // Final RMSNorm + LM Head -> `scratch.logits` directly (zero-alloc when batch == 1!)
+    // Final RMSNorm + LM Head -> `scratch.logits` (lm_batch==1) or `scratch.verify_logits` (lm_batch>1)
     if run_lm_head {
         let t_lm = Instant::now();
-        if batch == 1 {
+        let lm_batch = if verify_k > 0 { verify_k.min(batch) } else { 1 };
+        if let Some(peer_gpu) = prev_ffn_peer_bf16.take() {
+            if batch == 1 {
+                norm::fused_add_comm_bf16_rms_norm(
+                    dev,
+                    &scratch.residual,
+                    &scratch.mm_comm_buf,
+                    &peer_gpu,
+                    output_norm,
+                    &scratch.normed,
+                    1,
+                    h,
+                    eps,
+                );
+            } else {
+                uma_quant_kernels::add_residual_comm_bf16_u32(
+                    dev,
+                    &scratch.residual,
+                    &scratch.mm_comm_buf,
+                    &peer_gpu,
+                    batch * h,
+                );
+                let norm_src = if lm_batch == batch {
+                    &scratch.residual
+                } else {
+                    copy_slice(
+                        dev,
+                        &scratch.residual,
+                        &scratch.x,
+                        (batch - lm_batch) * h,
+                        0,
+                        lm_batch * h,
+                    );
+                    &scratch.x
+                };
+                norm::rms_norm(
+                    dev,
+                    norm_src,
+                    output_norm,
+                    &scratch.normed,
+                    lm_batch,
+                    h,
+                    eps,
+                );
+            }
+        } else if batch == lm_batch {
             norm::rms_norm(
                 dev,
                 &scratch.residual,
                 output_norm,
                 &scratch.normed,
-                1,
+                lm_batch,
                 h,
                 eps,
             );
         } else {
-            copy_slice(dev, &scratch.residual, &scratch.x, (batch - 1) * h, 0, h);
-            norm::rms_norm(dev, &scratch.x, output_norm, &scratch.normed, 1, h, eps);
+            copy_slice(
+                dev,
+                &scratch.residual,
+                &scratch.x,
+                (batch - lm_batch) * h,
+                0,
+                lm_batch * h,
+            );
+            norm::rms_norm(
+                dev,
+                &scratch.x,
+                output_norm,
+                &scratch.normed,
+                lm_batch,
+                h,
+                eps,
+            );
         }
+        let logits_dst = if lm_batch > 1 {
+            scratch.ensure_verify_logits(dev, lm_batch, output_head.rows());
+            &scratch.verify_logits
+        } else {
+            &scratch.logits
+        };
         output_head.linear(
             dev,
             &scratch.normed,
-            &scratch.logits,
+            logits_dst,
             &scratch.partial_scratch,
-            1,
+            lm_batch,
         );
         if let Some(p) = profile.as_deref_mut() {
             let _ = dev.sync();
@@ -2202,6 +2584,14 @@ fn gpu_forward_minimax_m3_core(
         if let Some(sc) = scoped.as_mut() {
             sc.profile.active_bytes += output_head.gpu_bytes();
         }
+    } else if let Some(peer_gpu) = prev_ffn_peer_bf16.take() {
+        uma_quant_kernels::add_residual_comm_bf16_u32(
+            dev,
+            &scratch.residual,
+            &scratch.mm_comm_buf,
+            &peer_gpu,
+            batch * h,
+        );
     }
 
     seq.seq_len = total_tokens;

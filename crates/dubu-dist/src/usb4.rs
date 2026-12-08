@@ -453,6 +453,84 @@ impl CommBackend for Usb4Comm {
         Ok((best_v, best_i))
     }
 
+    fn all_reduce_argmax_batch(
+        &self,
+        vals: &[f32],
+        idxs: &[u32],
+        out: &mut [(f32, u32)],
+    ) -> Result<()> {
+        if vals.len() != idxs.len() || vals.len() != out.len() {
+            return Err(DistError::InvalidArg(
+                "all_reduce_argmax_batch slice length mismatch".into(),
+            ));
+        }
+        let n = vals.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            out[0] = self.all_reduce_argmax(vals[0], idxs[0])?;
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let nbytes = n * 8;
+        {
+            let smr = self.send_mr_slice_mut(nbytes)?;
+            for i in 0..n {
+                smr[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
+                smr[i * 8 + 4..i * 8 + 8].copy_from_slice(&idxs[i].to_le_bytes());
+                out[i] = (vals[i], idxs[i]);
+            }
+        }
+        let mut tx = 0u64;
+        let mut rx = 0u64;
+        let peer_limit = (0..self.world_size)
+            .filter(|&r| r != self.rank)
+            .filter_map(|r| self.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .min()
+            .unwrap_or(self.recv_mr.len());
+        let half_cap = self.recv_mr.len().min(peer_limit) / 2;
+        if nbytes > half_cap {
+            return Err(DistError::InvalidArg(format!(
+                "all_reduce_argmax_batch payload {nbytes} exceeds half recv_mr {half_cap}"
+            )));
+        }
+        for peer_rank in 0..self.world_size {
+            if peer_rank == self.rank {
+                continue;
+            }
+            let remote_off = self.next_pingpong_offset(half_cap);
+            let p = self.peer(peer_rank)?;
+            let wr_recv = self.alloc_wr();
+            let wr_send = self.alloc_wr();
+            p.qp.post_standing_recv(wr_recv, &self.recv_mr, 0..0, 0)
+                .map_err(map_rdma_err)?;
+            p.qp.post_rdma_write_imm(
+                wr_send,
+                &self.send_mr,
+                0..nbytes,
+                p.remote_rkey,
+                remote_off as u64,
+                wr_send,
+            )
+            .map_err(map_rdma_err)?;
+            Self::poll_send_and_recv(&p.send_cq, &p.recv_cq, Duration::from_secs(60))?;
+            let rmr = self.recv_mr_slice(remote_off, nbytes)?;
+            for i in 0..n {
+                let pv = f32::from_le_bytes(rmr[i * 8..i * 8 + 4].try_into().unwrap());
+                let pi = u32::from_le_bytes(rmr[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+                if pv > out[i].0 || (pv == out[i].0 && pi < out[i].1) {
+                    out[i] = (pv, pi);
+                }
+            }
+            tx += nbytes as u64;
+            rx += nbytes as u64;
+        }
+        self.stats
+            .record(true, tx, rx, t0.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
     fn all_gather_f32(&self, send: &[f32], recv: &mut [f32]) -> Result<()> {
         let t0 = Instant::now();
         let n = send.len();

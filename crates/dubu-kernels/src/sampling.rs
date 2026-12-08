@@ -403,16 +403,16 @@ pub fn argmax_f32_val_idx(
     dev.record_launch();
 }
 
-/// Two-stage parallel GPU argmax across `batch` rows of `[len]` logits -> `out_idx[0..batch]`.
 #[allow(clippy::too_many_arguments)]
-pub fn argmax_f32_batch_with_scratch(
+fn argmax_f32_batch_inner(
     dev: &UmaDevice,
     logits: &GpuBuffer,
     stage1_vals: &GpuBuffer,
     stage1_idxs: &GpuBuffer,
-    out_idx: &GpuBuffer,
+    out_buf: &GpuBuffer,
     batch: usize,
     len: usize,
+    write_val_idx_pair: bool,
 ) {
     if batch == 0 || len == 0 {
         return;
@@ -424,7 +424,11 @@ pub fn argmax_f32_batch_with_scratch(
         .div_ceil(ARGMAX_BLOCK_DIM * 4)
         .clamp(1, max_cubes_by_scratch.max(1)) as u32;
     if num_cubes <= 1 && batch == 1 {
-        argmax_f32(dev, logits, out_idx, len);
+        if write_val_idx_pair {
+            argmax_f32_val_idx(dev, logits, out_buf, len, 0);
+        } else {
+            argmax_f32(dev, logits, out_buf, len);
+        }
         return;
     }
     unsafe {
@@ -447,13 +451,60 @@ pub fn argmax_f32_batch_with_scratch(
             CubeDim::new_1d(ARGMAX_MAX_STAGE1_CUBES as u32),
             stage1_vals.as_arg(),
             stage1_idxs.as_arg(),
-            out_idx.as_arg(),
+            out_buf.as_arg(),
             num_cubes,
-            false,
+            write_val_idx_pair,
         );
     }
     dev.record_launch();
     dev.record_launch();
+}
+
+/// Two-stage parallel GPU argmax across `batch` rows of `[len]` logits -> `out_idx[0..batch]`.
+#[allow(clippy::too_many_arguments)]
+pub fn argmax_f32_batch_with_scratch(
+    dev: &UmaDevice,
+    logits: &GpuBuffer,
+    stage1_vals: &GpuBuffer,
+    stage1_idxs: &GpuBuffer,
+    out_idx: &GpuBuffer,
+    batch: usize,
+    len: usize,
+) {
+    argmax_f32_batch_inner(
+        dev,
+        logits,
+        stage1_vals,
+        stage1_idxs,
+        out_idx,
+        batch,
+        len,
+        false,
+    );
+}
+
+/// Two-stage parallel GPU argmax across `batch` rows returning `[val_bits, idx]` `u32` pairs per row
+/// (`out_pairs.len >= batch * 2`) for distributed TP vocab-sharded verification.
+#[allow(clippy::too_many_arguments)]
+pub fn argmax_f32_batch_val_idx_with_scratch(
+    dev: &UmaDevice,
+    logits: &GpuBuffer,
+    stage1_vals: &GpuBuffer,
+    stage1_idxs: &GpuBuffer,
+    out_pairs: &GpuBuffer,
+    batch: usize,
+    len: usize,
+) {
+    argmax_f32_batch_inner(
+        dev,
+        logits,
+        stage1_vals,
+        stage1_idxs,
+        out_pairs,
+        batch,
+        len,
+        true,
+    );
 }
 
 /// GPU-side temperature + Gumbel-max sampling (`top_k == 0 && top_p >= 1.0`), transferring only 4 bytes.

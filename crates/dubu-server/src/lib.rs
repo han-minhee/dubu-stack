@@ -48,14 +48,27 @@ struct ModelSlot {
     engine: Option<Arc<Engine>>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ServerDefaults {
+    pub speculative_ngram: bool,
+    pub speculative_self_draft: bool,
+    pub speculative_draft_k: usize,
+}
+
 pub struct ServerState {
     pub dev: UmaDevice,
     slots: Mutex<BTreeMap<String, ModelSlot>>,
     load_lock: AsyncMutex<()>,
     fixed_model: bool,
+    defaults: ServerDefaults,
 }
 
 impl ServerState {
+    pub fn with_defaults(mut self, defaults: ServerDefaults) -> Self {
+        self.defaults = defaults;
+        self
+    }
+
     pub fn new(dev: UmaDevice, catalog: Vec<CatalogModel>) -> Self {
         let mut slots = BTreeMap::new();
         for spec in catalog {
@@ -74,6 +87,7 @@ impl ServerState {
             slots: Mutex::new(slots),
             load_lock: AsyncMutex::new(()),
             fixed_model: false,
+            defaults: ServerDefaults::default(),
         }
     }
 
@@ -106,6 +120,7 @@ impl ServerState {
             slots: Mutex::new(slots),
             load_lock: AsyncMutex::new(()),
             fixed_model: false,
+            defaults: ServerDefaults::default(),
         }
     }
 
@@ -124,6 +139,7 @@ impl ServerState {
             )])),
             load_lock: AsyncMutex::new(()),
             fixed_model: true,
+            defaults: ServerDefaults::default(),
         }
     }
 
@@ -313,6 +329,264 @@ async fn unload_model_handler(
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum StopParam {
+    Single(String),
+    Multi(Vec<String>),
+}
+
+impl StopParam {
+    fn into_vec(self) -> Vec<String> {
+        let raw = match self {
+            Self::Single(s) => vec![s],
+            Self::Multi(v) => v,
+        };
+        raw.into_iter().filter(|s| !s.is_empty()).collect()
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ParsedMinimaxOutput {
+    reasoning_content: Option<String>,
+    content: String,
+    tool_calls: Vec<Value>,
+}
+
+fn apply_stop_strings(text: &str, stops: &[String]) -> (String, bool) {
+    let mut earliest: Option<usize> = None;
+    for s in stops {
+        if !s.is_empty()
+            && let Some(pos) = text.find(s.as_str())
+        {
+            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+        }
+    }
+    match earliest {
+        Some(pos) => (text[..pos].to_owned(), true),
+        None => (text.to_owned(), false),
+    }
+}
+
+fn extract_tag_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        if let Some(start) = attrs.find(&pat) {
+            let val_start = start + pat.len();
+            if let Some(end) = attrs[val_start..].find(quote) {
+                return Some(&attrs[val_start..val_start + end]);
+            }
+        }
+    }
+    None
+}
+
+fn parse_minimax_tool_block(block: &str, idx_offset: usize) -> Vec<Value> {
+    let mut calls = Vec::new();
+    let mut rest = block.trim();
+    while let Some(inv_start) = rest.find("<invoke") {
+        let after_tag = &rest[inv_start + "<invoke".len()..];
+        let Some(tag_close) = after_tag.find('>') else {
+            break;
+        };
+        let attrs = &after_tag[..tag_close];
+        let body_start = inv_start + "<invoke".len() + tag_close + 1;
+        let inv_end = rest[body_start..]
+            .find("</invoke>")
+            .map_or(rest.len(), |p| body_start + p);
+        let body = &rest[body_start..inv_end];
+        let name = extract_tag_attr(attrs, "name").unwrap_or("unknown");
+
+        let mut args = serde_json::Map::new();
+        let mut p_rest = body;
+        while let Some(ps) = p_rest.find("<parameter") {
+            let pa = &p_rest[ps + "<parameter".len()..];
+            let Some(p_close) = pa.find('>') else {
+                break;
+            };
+            let pattrs = &pa[..p_close];
+            let pbody_start = ps + "<parameter".len() + p_close + 1;
+            let pend = p_rest[pbody_start..]
+                .find("</parameter>")
+                .map_or(p_rest.len(), |p| pbody_start + p);
+            if let Some(pname) = extract_tag_attr(pattrs, "name") {
+                let raw_val = p_rest[pbody_start..pend].trim();
+                let val = serde_json::from_str::<Value>(raw_val)
+                    .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
+                args.insert(pname.to_owned(), val);
+            }
+            p_rest = &p_rest[(pend + "</parameter>".len()).min(p_rest.len())..];
+        }
+        let call_idx = idx_offset + calls.len();
+        calls.push(json!({
+            "id": format!("call_minimax_{call_idx}"),
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": Value::Object(args).to_string(),
+            }
+        }));
+        rest = &rest[(inv_end + "</invoke>".len()).min(rest.len())..];
+    }
+    if calls.is_empty()
+        && let Ok(val) = serde_json::from_str::<Value>(block.trim())
+        && let Some(name) = val.get("name").and_then(Value::as_str)
+    {
+        let args = val.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let args_str = match args {
+            Value::String(s) => s,
+            other => other.to_string(),
+        };
+        calls.push(json!({
+            "id": format!("call_minimax_{idx_offset}"),
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": args_str,
+            }
+        }));
+    }
+    calls
+}
+
+fn strip_tag_blocks(input: &str, open: &str, close: &str, captured: &mut Vec<String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(s) = rest.find(open) {
+        out.push_str(&rest[..s]);
+        let after = &rest[s + open.len()..];
+        if let Some(e) = after.find(close) {
+            let inner = after[..e].trim();
+            if !inner.is_empty() {
+                captured.push(inner.to_owned());
+            }
+            rest = &after[e + close.len()..];
+        } else {
+            let inner = after.trim();
+            if !inner.is_empty() {
+                captured.push(inner.to_owned());
+            }
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
+    let mut think_parts = Vec::new();
+    let after_mm = strip_tag_blocks(text, "<mm:think>", "</mm:think>", &mut think_parts);
+    let after_think = strip_tag_blocks(&after_mm, "<think>", "</think>", &mut think_parts);
+    let mut tool_blocks = Vec::new();
+    let visible = strip_tag_blocks(
+        &after_think,
+        "<minimax:tool_call>",
+        "</minimax:tool_call>",
+        &mut tool_blocks,
+    );
+    let mut tool_calls = Vec::new();
+    for blk in tool_blocks {
+        let mut parsed = parse_minimax_tool_block(&blk, tool_calls.len());
+        tool_calls.append(&mut parsed);
+    }
+    let reasoning_content = if think_parts.is_empty() {
+        None
+    } else {
+        Some(think_parts.join("\n"))
+    };
+    ParsedMinimaxOutput {
+        reasoning_content,
+        content: visible.trim().to_owned(),
+        tool_calls,
+    }
+}
+
+struct SseStreamParser {
+    in_think: bool,
+    pending: String,
+    stops: Vec<String>,
+    holdback_bytes: usize,
+}
+
+impl SseStreamParser {
+    fn new(stops: Vec<String>) -> Self {
+        let max_stop = stops.iter().map(String::len).max().unwrap_or(0);
+        let max_tag = "<mm:think>".len().max("</mm:think>".len());
+        Self {
+            in_think: false,
+            pending: String::new(),
+            stops,
+            holdback_bytes: max_stop.max(max_tag).saturating_sub(1),
+        }
+    }
+
+    fn safe_char_split(s: &str, max_prefix_bytes: usize) -> usize {
+        let mut idx = max_prefix_bytes.min(s.len());
+        while idx > 0 && !s.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    /// Push newly decoded text, returning `(reasoning_delta, content_delta, hit_stop)`.
+    fn push(&mut self, piece: &str, finished: bool) -> (String, String, bool) {
+        self.pending.push_str(piece);
+        let (trimmed, hit_stop) = apply_stop_strings(&self.pending, &self.stops);
+        if hit_stop {
+            self.pending = trimmed;
+        }
+        let flush_all = finished || hit_stop;
+        let mut reasoning = String::new();
+        let mut content = String::new();
+
+        loop {
+            if self.in_think {
+                if let Some((idx, tag_len)) = self
+                    .pending
+                    .find("</mm:think>")
+                    .map(|p| (p, "</mm:think>".len()))
+                    .or_else(|| self.pending.find("</think>").map(|p| (p, "</think>".len())))
+                {
+                    reasoning.push_str(&self.pending[..idx]);
+                    self.pending.drain(..idx + tag_len);
+                    self.in_think = false;
+                    continue;
+                }
+            } else if let Some((idx, tag_len)) = self
+                .pending
+                .find("<mm:think>")
+                .map(|p| (p, "<mm:think>".len()))
+                .or_else(|| self.pending.find("<think>").map(|p| (p, "<think>".len())))
+            {
+                content.push_str(&self.pending[..idx]);
+                self.pending.drain(..idx + tag_len);
+                self.in_think = true;
+                continue;
+            }
+            break;
+        }
+
+        let drain_len = if flush_all {
+            self.pending.len()
+        } else if self.pending.len() > self.holdback_bytes {
+            Self::safe_char_split(&self.pending, self.pending.len() - self.holdback_bytes)
+        } else {
+            0
+        };
+        if drain_len > 0 {
+            let chunk = &self.pending[..drain_len];
+            if self.in_think {
+                reasoning.push_str(chunk);
+            } else {
+                content.push_str(chunk);
+            }
+            self.pending.drain(..drain_len);
+        }
+        (reasoning, content, hit_stop)
+    }
+}
+
+#[derive(Deserialize)]
 struct ChatCompletionReq {
     model: Option<String>,
     messages: Vec<ChatMessage>,
@@ -328,6 +602,8 @@ struct ChatCompletionReq {
     seed: Option<u64>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    stop: Option<StopParam>,
 }
 
 async fn chat_completions(
@@ -338,6 +614,7 @@ async fn chat_completions(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
+    let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let prompt = engine.format_chat(&req.messages);
     let params = GenerateParams {
         max_tokens: req.max_tokens.unwrap_or(256),
@@ -345,23 +622,40 @@ async fn chat_completions(
         top_k: req.top_k.unwrap_or(40),
         top_p: req.top_p.unwrap_or(0.95),
         seed: req.seed.unwrap_or(42),
+        speculative_ngram: state.defaults.speculative_ngram,
+        speculative_self_draft: state.defaults.speculative_self_draft,
+        speculative_draft_k: state.defaults.speculative_draft_k,
         ..GenerateParams::default()
     };
 
     if req.stream {
-        return stream_chat_sse(engine, model_id, prompt, params).into_response();
+        return stream_chat_sse(engine, model_id, prompt, params, stops).into_response();
     }
 
     let max_tokens = params.max_tokens;
     let res = tokio::task::spawn_blocking(move || engine.generate_text(&prompt, &params)).await;
     match res {
-        Ok(Ok((text, _ids, stats))) => {
+        Ok(Ok((raw_text, _ids, stats))) => {
             let now = epoch_secs();
-            let finish_reason = if stats.generated_tokens >= max_tokens {
+            let (trimmed, hit_stop) = apply_stop_strings(&raw_text, &stops);
+            let parsed = parse_minimax_output(&trimmed);
+            let finish_reason = if !parsed.tool_calls.is_empty() {
+                "tool_calls"
+            } else if !hit_stop && stats.generated_tokens >= max_tokens {
                 "length"
             } else {
                 "stop"
             };
+            let mut msg = json!({
+                "role": "assistant",
+                "content": parsed.content,
+            });
+            if let Some(reasoning) = parsed.reasoning_content {
+                msg["reasoning_content"] = json!(reasoning);
+            }
+            if !parsed.tool_calls.is_empty() {
+                msg["tool_calls"] = json!(parsed.tool_calls);
+            }
             Json(json!({
                 "id": format!("chatcmpl-dubu-{now}"),
                 "object": "chat.completion",
@@ -369,10 +663,7 @@ async fn chat_completions(
                 "model": model_id,
                 "choices": [{
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": text,
-                    },
+                    "message": msg,
                     "finish_reason": finish_reason,
                 }],
                 "usage": {
@@ -405,6 +696,7 @@ fn stream_chat_sse(
     model_id: String,
     prompt: String,
     params: GenerateParams,
+    stops: Vec<String>,
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
     let (stats_tx, stats_rx) = tokio::sync::oneshot::channel();
@@ -427,6 +719,8 @@ fn stream_chat_sse(
     });
 
     tokio::spawn(async move {
+        let mut parser = SseStreamParser::new(stops);
+        let mut stopped_by_seq = false;
         loop {
             tokio::select! {
                 _ = ev_tx.closed() => {
@@ -435,26 +729,63 @@ fn stream_chat_sse(
                 }
                 maybe = rx.recv() => {
                     let Some(ev) = maybe else {
+                        let (r_tail, c_tail, _) = parser.push("", true);
+                        if !r_tail.is_empty() || !c_tail.is_empty() {
+                            let mut delta = serde_json::Map::new();
+                            if !r_tail.is_empty() {
+                                delta.insert("reasoning_content".into(), json!(r_tail));
+                            }
+                            if !c_tail.is_empty() {
+                                delta.insert("content".into(), json!(c_tail));
+                            }
+                            let tail_chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": now,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": Value::Object(delta),
+                                    "finish_reason": Value::Null,
+                                }]
+                            });
+                            let _ = ev_tx.send(Ok(Event::default().data(tail_chunk.to_string()))).await;
+                        }
                         break;
                     };
-                    let chunk = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": now,
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {"content": ev.text},
-                            "finish_reason": Value::Null,
-                        }]
-                    });
-                    if ev_tx
-                        .send(Ok(Event::default().data(chunk.to_string())))
-                        .await
-                        .is_err()
-                    {
+                    let (r_delta, c_delta, hit_stop) = parser.push(&ev.text, ev.finished);
+                    if !r_delta.is_empty() || !c_delta.is_empty() {
+                        let mut delta = serde_json::Map::new();
+                        if !r_delta.is_empty() {
+                            delta.insert("reasoning_content".into(), json!(r_delta));
+                        }
+                        if !c_delta.is_empty() {
+                            delta.insert("content".into(), json!(c_delta));
+                        }
+                        let chunk = json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": now,
+                            "model": model_id,
+                            "choices": [{
+                                "index": 0,
+                                "delta": Value::Object(delta),
+                                "finish_reason": Value::Null,
+                            }]
+                        });
+                        if ev_tx
+                            .send(Ok(Event::default().data(chunk.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                    if hit_stop {
+                        stopped_by_seq = true;
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return;
+                        break;
                     }
                     if ev.finished {
                         break;
@@ -464,7 +795,7 @@ fn stream_chat_sse(
         }
         let final_chunk = match stats_rx.await {
             Ok(stats) => {
-                let finish_reason = if stats.generated_tokens >= max_tokens {
+                let finish_reason = if !stopped_by_seq && stats.generated_tokens >= max_tokens {
                     "length"
                 } else {
                     "stop"
@@ -523,6 +854,8 @@ struct CompletionReq {
     temperature: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    stop: Option<StopParam>,
 }
 
 async fn openai_completions(
@@ -533,16 +866,21 @@ async fn openai_completions(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
+    let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let params = GenerateParams {
         max_tokens: req.max_tokens.unwrap_or(128),
         temperature: req.temperature.unwrap_or(0.0),
         seed: req.seed.unwrap_or(42),
+        speculative_ngram: state.defaults.speculative_ngram,
+        speculative_self_draft: state.defaults.speculative_self_draft,
+        speculative_draft_k: state.defaults.speculative_draft_k,
         ..GenerateParams::default()
     };
     let res = tokio::task::spawn_blocking(move || engine.generate_text(&req.prompt, &params)).await;
     match res {
-        Ok(Ok((text, _ids, stats))) => {
+        Ok(Ok((raw_text, _ids, stats))) => {
             let now = epoch_secs();
+            let (text, _hit_stop) = apply_stop_strings(&raw_text, &stops);
             Json(json!({
                 "id": format!("cmpl-dubu-{now}"),
                 "object": "text_completion",
@@ -557,6 +895,9 @@ async fn openai_completions(
                     "prompt_tokens": stats.prompt_tokens,
                     "completion_tokens": stats.generated_tokens,
                     "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": stats.prefix_reused_tokens,
+                    },
                 },
             }))
             .into_response()
@@ -601,6 +942,9 @@ async fn llama_completion(
         max_tokens: req.n_predict.unwrap_or(128),
         temperature: req.temperature.unwrap_or(0.0),
         seed: req.seed.unwrap_or(42),
+        speculative_ngram: state.defaults.speculative_ngram,
+        speculative_self_draft: state.defaults.speculative_self_draft,
+        speculative_draft_k: state.defaults.speculative_draft_k,
         ..GenerateParams::default()
     };
     let res = tokio::task::spawn_blocking(move || engine.generate_text(&req.prompt, &params)).await;
@@ -993,5 +1337,53 @@ mod tests {
         let _ = std::fs::remove_file(
             gguf_path.with_file_name("dubu_server_test_model.gguf.dubu-cache"),
         );
+    }
+
+    #[test]
+    fn parse_minimax_think_tool_calls_and_sse_streaming() {
+        let raw = "<mm:think>Step 1: check config</mm:think>\n\nHello!\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Seoul</parameter>\n<parameter name=\"days\">2</parameter>\n</invoke>\n</minimax:tool_call>DONE_STOP trailing";
+        let (trimmed, hit) = apply_stop_strings(raw, &["DONE_STOP".into()]);
+        assert!(hit);
+        assert!(!trimmed.contains("trailing"));
+        let parsed = parse_minimax_output(&trimmed);
+        assert_eq!(
+            parsed.reasoning_content.as_deref(),
+            Some("Step 1: check config")
+        );
+        assert_eq!(parsed.content, "Hello!");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0]["function"]["name"], "get_weather");
+        let args: Value = serde_json::from_str(
+            parsed.tool_calls[0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["city"], "Seoul");
+        assert_eq!(args["days"], 2);
+
+        let mut sse = SseStreamParser::new(vec!["STOP".into()]);
+        let mut r_all = String::new();
+        let mut c_all = String::new();
+        let mut stopped = false;
+        for chunk in [
+            "<mm:th",
+            "ink>re",
+            "ason</mm:t",
+            "hink>ans",
+            "wer ST",
+            "OPxx",
+        ] {
+            let (r, c, hit_s) = sse.push(chunk, false);
+            r_all.push_str(&r);
+            c_all.push_str(&c);
+            if hit_s {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped);
+        assert_eq!(r_all, "reason");
+        assert_eq!(c_all, "answer ");
     }
 }

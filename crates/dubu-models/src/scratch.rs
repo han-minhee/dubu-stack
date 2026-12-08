@@ -108,6 +108,10 @@ pub struct ExecutionScratch {
     pub mm_ik: GpuBuffer,
     pub mm_msa_scores: GpuBuffer,
     pub mm_msa_sel_blocks: GpuBuffer,
+    pub mm_msa_stage_vals: GpuBuffer,
+    pub mm_msa_stage_idxs: GpuBuffer,
+    pub mm_msa_sel_pos: GpuBuffer,
+    pub mm_msa_sel_cnt: GpuBuffer,
     pub mm_moe_top_idx: GpuBuffer,
     pub mm_moe_top_w: GpuBuffer,
     pub mm_moe_act: GpuBuffer,
@@ -305,6 +309,10 @@ impl ExecutionScratch {
                 max_batch * cfg.n_kv_heads.max(1) * mm_msa_init_blocks,
             )),
             mm_msa_sel_blocks: dev.empty_u32(mm_len(max_batch * cfg.n_kv_heads.max(1) * mm_msa_k)),
+            mm_msa_stage_vals: dev.empty_f32(mm_len(max_batch * cfg.n_kv_heads.max(1) * mm_msa_k)),
+            mm_msa_stage_idxs: dev.empty_u32(mm_len(max_batch * cfg.n_kv_heads.max(1) * mm_msa_k)),
+            mm_msa_sel_pos: dev.empty_u32(mm_len(max_batch * cfg.n_kv_heads.max(1) * mm_msa_k)),
+            mm_msa_sel_cnt: dev.empty_u32(mm_len(max_batch * cfg.n_kv_heads.max(1))),
             mm_moe_top_idx: dev.empty_u32(mm_len(max_batch * q4_k_used)),
             mm_moe_top_w: dev.empty_f32(mm_len(max_batch * q4_k_used)),
             mm_moe_act: dev.empty_f32(mm_len(max_batch * q4_k_used * q4_d_ff)),
@@ -324,7 +332,7 @@ impl ExecutionScratch {
                 Vec::new()
             },
             mm_moe_slot_out: dev.empty_f32(1),
-            mm_moe_tile_meta: dev.empty_u32(mm_len(256 * 34)),
+            mm_moe_tile_meta: dev.empty_u32(mm_len(512 * 34)),
             mm_moe_tile_count: dev.empty_u32(mm_len(1)),
             mm_comm_host: if is_mm {
                 Vec::with_capacity(max_batch * cfg.hidden_size)
@@ -353,8 +361,8 @@ impl ExecutionScratch {
             self.argmax_stage1_vals = dev.empty_f32(stage1_needed);
             self.argmax_stage1_idxs = dev.empty_u32(stage1_needed);
         }
-        if self.batch_argmax_out.len < k {
-            self.batch_argmax_out = dev.empty_u32(k);
+        if self.batch_argmax_out.len < k * 2 {
+            self.batch_argmax_out = dev.empty_u32(k * 2);
         }
     }
 
@@ -378,9 +386,34 @@ impl ExecutionScratch {
         }
     }
 
-    pub fn ensure_mm_msa_scores(&mut self, dev: &UmaDevice, needed: usize) {
+    pub fn ensure_mm_msa_scores(&mut self, dev: &UmaDevice, needed: usize, needed_sel: usize) {
         if self.mm_msa_scores.len < needed {
             self.mm_msa_scores = dev.empty_f32(needed.next_power_of_two().max(needed));
+        }
+        if self.mm_msa_sel_blocks.len < needed_sel {
+            self.mm_msa_sel_blocks = dev.empty_u32(needed_sel.next_power_of_two().max(needed_sel));
+        }
+    }
+
+    pub fn ensure_mm_msa_stage(&mut self, dev: &UmaDevice, needed: usize) {
+        if self.mm_msa_stage_vals.len < needed {
+            let cap = needed.next_power_of_two().max(needed);
+            self.mm_msa_stage_vals = dev.empty_f32(cap);
+            self.mm_msa_stage_idxs = dev.empty_u32(cap);
+        }
+    }
+
+    pub fn ensure_mm_msa_legacy_sel(
+        &mut self,
+        dev: &UmaDevice,
+        needed_pos: usize,
+        needed_cnt: usize,
+    ) {
+        if self.mm_msa_sel_pos.len < needed_pos {
+            self.mm_msa_sel_pos = dev.empty_u32(needed_pos.next_power_of_two().max(needed_pos));
+        }
+        if self.mm_msa_sel_cnt.len < needed_cnt {
+            self.mm_msa_sel_cnt = dev.empty_u32(needed_cnt.next_power_of_two().max(needed_cnt));
         }
     }
 
@@ -497,6 +530,10 @@ impl ExecutionScratch {
             + self.mm_ik.byte_len()
             + self.mm_msa_scores.byte_len()
             + self.mm_msa_sel_blocks.byte_len()
+            + self.mm_msa_stage_vals.byte_len()
+            + self.mm_msa_stage_idxs.byte_len()
+            + self.mm_msa_sel_pos.byte_len()
+            + self.mm_msa_sel_cnt.byte_len()
             + self.mm_moe_top_idx.byte_len()
             + self.mm_moe_top_w.byte_len()
             + self.mm_moe_act.byte_len()
@@ -1018,6 +1055,30 @@ impl WeightMatrix {
         }
     }
 
+    /// Draft-mode `linear_pre_fwht`: for `U_PROG24` at `batch == 1` reads only `plane_hi` (`2.25 bpw`, ~2x faster).
+    pub fn linear_draft_pre_fwht(
+        &self,
+        dev: &UmaDevice,
+        x_rot: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        batch: usize,
+    ) {
+        if batch == 1
+            && let Self::UProg24 {
+                plane_hi,
+                scales,
+                rows,
+                cols,
+                ..
+            } = self
+        {
+            uma_quant_kernels::gemv_uprog24_draft(dev, plane_hi, scales, x_rot, out, *rows, *cols);
+            return;
+        }
+        self.linear_pre_fwht(dev, x_rot, out, partial_scratch, batch);
+    }
+
     /// Dispatch linear projection `out = x * W^T` selecting GEMV (`<= dense_gemv_max_batch`)
     /// or tiled shared-memory GEMM (`> dense_gemv_max_batch`).
     pub fn linear(
@@ -1327,11 +1388,33 @@ impl WeightMatrix {
                     local_vocab,
                 );
             }
+            Self::Q8_0SoA {
+                qs,
+                scales,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+                ..
+            } => {
+                embedding::embedding_q8_0_soa_sharded(
+                    dev,
+                    qs,
+                    scales,
+                    token_ids,
+                    out,
+                    batch,
+                    *cols,
+                    *qs_row_stride_u32,
+                    *scales_per_row_u32,
+                    vocab_offset,
+                    local_vocab,
+                );
+            }
             _ => {
                 assert_eq!(
                     vocab_offset,
                     0,
-                    "vocab-sharded embedding currently requires BF16Packed (got {:?})",
+                    "vocab-sharded embedding requires BF16Packed or Q8_0SoA (got {:?})",
                     self.dtype()
                 );
                 let _ = local_vocab;

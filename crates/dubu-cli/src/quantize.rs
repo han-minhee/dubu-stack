@@ -7,8 +7,8 @@ use anyhow::{Context, Result, bail};
 use dubu_core::{
     DType, DubuShardWriter, ImatrixTable, KVALUES_FP4, dequantize_row, f32_to_f16_bits,
     quantize_q8_0_row, quantize_u2_tmac_with_imatrix, quantize_u3_tmac_64_with_imatrix,
-    quantize_u3_tmac_with_imatrix, quantize_uprog24, quantize_uq4_bf, repack_q8_0_multi_bytes,
-    ue4m3_to_f32,
+    quantize_u3_tmac_with_imatrix, quantize_uprog24_with_imatrix, quantize_uq4_bf,
+    repack_q8_0_multi_bytes, ue4m3_to_f32,
 };
 use dubu_gguf::{GgmlType, GgufFile, ImatrixFile};
 use dubu_models::{ModelArch, ModelConfig};
@@ -20,6 +20,8 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantRecipe {
     M31MaxCtx,
+    M31_1mHq,
+    M31MaxQual256k,
     M31Quality2Node,
     M31U364,
     M31U2,
@@ -33,7 +35,9 @@ pub enum QuantRecipe {
 impl QuantRecipe {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "auto" | "m31-maxctx" | "maxctx" => Ok(Self::M31MaxCtx),
+            "auto" | "m31-1m-hq" => Ok(Self::M31_1mHq),
+            "m31-maxctx" | "maxctx" => Ok(Self::M31MaxCtx),
+            "m31-maxqual-256k" | "m31-maxqual" => Ok(Self::M31MaxQual256k),
             "m31-quality-2node" | "m31-hq" => Ok(Self::M31Quality2Node),
             "m31-u3-64" | "u3-64" => Ok(Self::M31U364),
             "m31-u2" | "u2" => Ok(Self::M31U2),
@@ -44,7 +48,7 @@ impl QuantRecipe {
             "qwen4-32gb" => Ok(Self::Qwen4_32Gb),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected auto, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-24gb, qwen4-32gb)"
+                    "unknown recipe '{other}' (expected auto, m31-1m-hq, m31-maxqual-256k, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-24gb, qwen4-32gb)"
                 )
             }
         }
@@ -53,6 +57,8 @@ impl QuantRecipe {
     pub fn name(self) -> &'static str {
         match self {
             Self::M31MaxCtx => "m31-maxctx",
+            Self::M31_1mHq => "m31-1m-hq",
+            Self::M31MaxQual256k => "m31-maxqual-256k",
             Self::M31Quality2Node => "m31-quality-2node",
             Self::M31U364 => "m31-u3-64",
             Self::M31U2 => "m31-u2",
@@ -87,9 +93,12 @@ impl QuantRecipe {
             || name.contains(".index_k_proj")
         {
             return match self {
-                Self::Qwen4Q8 | Self::Qwen4UProg24Hq | Self::Qwen4_24Gb | Self::Qwen4_32Gb => {
-                    DType::Q8_0
-                }
+                Self::M31_1mHq
+                | Self::M31MaxQual256k
+                | Self::Qwen4Q8
+                | Self::Qwen4UProg24Hq
+                | Self::Qwen4_24Gb
+                | Self::Qwen4_32Gb => DType::Q8_0,
                 _ => DType::BF16,
             };
         }
@@ -102,7 +111,7 @@ impl QuantRecipe {
                 | Self::Qwen4UProg24Hq
                 | Self::Qwen4UProg24
                 | Self::Qwen4_32Gb => DType::BF16,
-                Self::Qwen4_24Gb => DType::Q8_0,
+                Self::M31_1mHq | Self::M31MaxQual256k | Self::Qwen4_24Gb => DType::Q8_0,
                 Self::M31U364 => DType::UQ4_BF,
             };
         }
@@ -112,13 +121,32 @@ impl QuantRecipe {
                     DType::UQ4_BF
                 }
                 Self::M31U364 => DType::U_PROG24,
-                Self::Qwen4Q8 | Self::Qwen4UProg24Hq | Self::Qwen4_24Gb | Self::Qwen4_32Gb => {
-                    DType::Q8_0
-                }
+                Self::M31_1mHq
+                | Self::M31MaxQual256k
+                | Self::Qwen4Q8
+                | Self::Qwen4UProg24Hq
+                | Self::Qwen4_24Gb
+                | Self::Qwen4_32Gb => DType::Q8_0,
             };
         }
         if name.contains(".ffn_") && name.contains("_exps.weight") {
             return match self {
+                Self::M31_1mHq => {
+                    if name.contains("ffn_down_exps") {
+                        DType::U_PROG24
+                    } else {
+                        DType::U3_TMAC_64
+                    }
+                }
+                Self::M31MaxQual256k => {
+                    if name.contains("ffn_down_exps")
+                        || layer_idx.is_some_and(|l| !(16..40).contains(&l))
+                    {
+                        DType::U_PROG24
+                    } else {
+                        DType::U3_TMAC_64
+                    }
+                }
                 Self::M31Quality2Node => {
                     if name.contains("ffn_down_exps") {
                         DType::U_PROG24
@@ -175,6 +203,16 @@ impl QuantRecipe {
             || name.contains(".nextn.eh_proj")
         {
             return match self {
+                Self::M31_1mHq | Self::M31MaxQual256k => {
+                    if name.contains(".attn_k.")
+                        || name.contains(".attn_v.")
+                        || name.contains(".ffn_")
+                    {
+                        DType::Q8_0
+                    } else {
+                        DType::U_PROG24
+                    }
+                }
                 Self::Qwen4Q8 | Self::Qwen4UProg24Hq | Self::Qwen4_24Gb | Self::Qwen4_32Gb => {
                     DType::Q8_0
                 }
@@ -402,29 +440,37 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
     let mut norm_router_bytes = h * 4; // output_norm
 
     for l in 0..config.n_layers {
-        attn_bytes += est_matrix_bytes(q_dim / tp, h, attn_dt)
-            + est_matrix_bytes(kv_dim / tp, h, attn_dt) * 2
-            + est_matrix_bytes(h, q_dim / tp, attn_dt);
+        let q_dt = recipe.tensor_dtype("blk.0.attn_q.weight", Some(l));
+        let k_dt = recipe.tensor_dtype("blk.0.attn_k.weight", Some(l));
+        let o_dt = recipe.tensor_dtype("blk.0.attn_output.weight", Some(l));
+        let sh_dt = recipe.tensor_dtype("blk.0.ffn_gate_shexp.weight", Some(l));
+        let d_dt = recipe.tensor_dtype("blk.0.ffn_gate.weight", Some(l));
+        attn_bytes += est_matrix_bytes(q_dim / tp, h, q_dt)
+            + est_matrix_bytes(kv_dim / tp, h, k_dt) * 2
+            + est_matrix_bytes(h, q_dim / tp, o_dt);
         norm_router_bytes += h * 4 * 2 + config.head_dim * 4 * 2;
         if config.frontier.minimax_m3.msa_indexer_dim > 0 {
             let ik_d = config.frontier.minimax_m3.msa_indexer_dim;
             let ik_h = config.frontier.minimax_m3.msa_indexer_heads;
-            indexer_bytes +=
-                est_matrix_bytes(ik_h * ik_d, h, ik_dt) + est_matrix_bytes(ik_d, h, ik_dt);
+            let iq_rows = if tp > 1 && ik_h.is_multiple_of(tp) {
+                (ik_h / tp) * ik_d
+            } else {
+                ik_h * ik_d
+            };
+            indexer_bytes += est_matrix_bytes(iq_rows, h, ik_dt) + est_matrix_bytes(ik_d, h, ik_dt);
             norm_router_bytes += ik_d * 4 * 2;
         }
         if l < config.frontier.n_layer_dense_lead || config.n_experts == 0 {
             let inter = config.intermediate_size / tp;
-            dense_bytes +=
-                est_matrix_bytes(inter, h, dense_dt) * 2 + est_matrix_bytes(h, inter, dense_dt);
+            dense_bytes += est_matrix_bytes(inter, h, d_dt) * 2 + est_matrix_bytes(h, inter, d_dt);
         } else {
             let sh = config.frontier.shared_intermediate_size / tp;
-            dense_bytes +=
-                est_matrix_bytes(sh, h, dense_dt) * 2 + est_matrix_bytes(h, sh, dense_dt);
-            let moe_dt = recipe.tensor_dtype("blk.x.ffn_gate_exps.weight", Some(l));
+            dense_bytes += est_matrix_bytes(sh, h, sh_dt) * 2 + est_matrix_bytes(h, sh, sh_dt);
+            let gu_dt = recipe.tensor_dtype("blk.x.ffn_gate_exps.weight", Some(l));
+            let dn_dt = recipe.tensor_dtype("blk.x.ffn_down_exps.weight", Some(l));
             let ex_inter = config.expert_intermediate_size / tp;
             let per_exp =
-                est_matrix_bytes(ex_inter, h, moe_dt) * 2 + est_matrix_bytes(h, ex_inter, moe_dt);
+                est_matrix_bytes(ex_inter, h, gu_dt) * 2 + est_matrix_bytes(h, ex_inter, dn_dt);
             moe_bytes += per_exp * config.n_experts;
             norm_router_bytes += config.n_experts * h * 4 + config.n_experts * 4;
         }
@@ -437,13 +483,17 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
         + moe_bytes
         + indexer_bytes
         + norm_router_bytes;
-    let ctx = config.max_context_len;
-    let kv_q4h_bytes = config.n_layers * ctx * (config.n_kv_heads / tp).max(1) * 2 * 68;
-    let ik_q4h_bytes = if config.frontier.minimax_m3.msa_indexer_dim > 0 {
-        config.n_layers * ctx * 68
-    } else {
-        0
+    let kv_bytes_for = |n_ctx: usize| -> (usize, usize) {
+        let kv = config.n_layers * n_ctx * (config.n_kv_heads / tp).max(1) * 2 * 68;
+        let ik = if config.frontier.minimax_m3.msa_indexer_dim > 0 {
+            config.n_layers * n_ctx * 68
+        } else {
+            0
+        };
+        (kv, ik)
     };
+    let ctx = config.max_context_len;
+    let (kv_q4h_bytes, ik_q4h_bytes) = kv_bytes_for(ctx);
     let scratch_rdma_bytes = (1.5 * gib) as usize;
     let total_node = weights_total + kv_q4h_bytes + ik_q4h_bytes + scratch_rdma_bytes;
 
@@ -505,6 +555,22 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
         "  TOTAL PER NODE         : {:.2} GiB",
         total_node as f64 / gib
     );
+    if ctx >= 262_144 {
+        let (kv256, ik256) = kv_bytes_for(262_144);
+        println!(
+            "  @ 256K ctx total/node  : {:.2} GiB (KV+IK {:.2} GiB)",
+            (weights_total + kv256 + ik256 + scratch_rdma_bytes) as f64 / gib,
+            (kv256 + ik256) as f64 / gib
+        );
+    }
+    if ctx >= 1_048_576 {
+        let (kv1m, ik1m) = kv_bytes_for(1_048_576);
+        println!(
+            "  @ 1M   ctx total/node  : {:.2} GiB (KV+IK {:.2} GiB)",
+            (weights_total + kv1m + ik1m + scratch_rdma_bytes) as f64 / gib,
+            (kv1m + ik1m) as f64 / gib
+        );
+    }
 }
 
 #[inline]
@@ -853,7 +919,7 @@ fn encode_plane_matrix(
             )
         }
         DType::U_PROG24 => {
-            let rep = quantize_uprog24(weights, rows, cols)?;
+            let rep = quantize_uprog24_with_imatrix(weights, rows, cols, imp)?;
             (
                 rep.padded_rows,
                 vec![
@@ -1184,6 +1250,18 @@ fn quantize_hf_model(
             ] {
                 let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
                 let gname = format!("blk.{l}.{gg_s}.weight");
+                let shard_axis = if st_s == "self_attn.index_q_proj"
+                    && tp > 1
+                    && config
+                        .frontier
+                        .minimax_m3
+                        .msa_indexer_heads
+                        .is_multiple_of(tp)
+                {
+                    Some(0u8)
+                } else {
+                    None
+                };
                 write_sharded_2d(
                     writers,
                     &gname,
@@ -1191,7 +1269,7 @@ fn quantize_hf_model(
                     cols,
                     &mat,
                     recipe.tensor_dtype(&gname, Some(l)),
-                    None,
+                    shard_axis,
                     imatrix,
                 )?;
             }

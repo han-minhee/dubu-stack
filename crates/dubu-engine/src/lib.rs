@@ -49,6 +49,7 @@ pub struct GenerateParams {
     pub stop_tokens: Vec<u32>,
     pub speculative_ngram: bool,
     pub speculative_mtp: bool,
+    pub speculative_self_draft: bool,
     pub speculative_draft_k: usize,
 }
 
@@ -63,6 +64,7 @@ impl Default for GenerateParams {
             stop_tokens: Vec::new(),
             speculative_ngram: false,
             speculative_mtp: false,
+            speculative_self_draft: false,
             speculative_draft_k: 0,
         }
     }
@@ -419,6 +421,51 @@ impl Engine {
                         let _ = self.model.read_logits(&scratch)?;
                     }
                 }
+                WorkerCommand::ForwardVerify {
+                    tokens,
+                    start_pos,
+                    k_return: _,
+                    need_logits,
+                } => {
+                    let _ = self.model.forward_verify_last_k(
+                        &tokens,
+                        &mut kv,
+                        &mut seq,
+                        start_pos,
+                        &mut scratch,
+                    )?;
+                    if need_logits {
+                        let _ = self.model.read_logits(&scratch)?;
+                    }
+                }
+                WorkerCommand::ForwardDraft {
+                    tokens,
+                    start_pos,
+                    need_logits,
+                    need_argmax,
+                } => {
+                    self.model.forward_draft_token_gpu(
+                        &tokens,
+                        &mut kv,
+                        &mut seq,
+                        start_pos,
+                        &mut scratch,
+                    )?;
+                    if need_argmax {
+                        let _ = self.model.argmax_next_token(&scratch)?;
+                    } else if need_logits {
+                        let _ = self.model.read_logits(&scratch)?;
+                    }
+                }
+                WorkerCommand::RollbackKv { target_len } => {
+                    kv.rollback(&mut seq, target_len);
+                }
+                WorkerCommand::MatchPrefix { hashes } => {
+                    let _ = kv.prepare_for_prefix_hashes(&self.dev, &mut seq, &hashes)?;
+                }
+                WorkerCommand::CommitPrefix { tokens } => {
+                    kv.commit_prefix_blocks(&mut seq, &tokens);
+                }
                 WorkerCommand::ProfileDecode { token, start_pos } => match self.model.config.arch {
                     ModelArch::MiniMaxM3 => {
                         let _ = self.model.profile_minimax_m3_decode(
@@ -575,7 +622,13 @@ impl Engine {
             let is_dist = self.model.dist.is_some();
             let is_qwen4 = self.model.config.arch == ModelArch::Qwen4;
             let has_recurrent = kv.config.layer_specs.iter().any(|s| s.is_recurrent);
-            let reused = if !use_prefix_cache || prompt_ids.is_empty() || is_dist {
+            let supports_dist_prefix_cache = !has_recurrent
+                && !(self.model.config.arch == ModelArch::MiniMaxM3
+                    && kv.config.dtype != KvDType::Q4H);
+            let reused = if !use_prefix_cache
+                || prompt_ids.is_empty()
+                || (is_dist && !supports_dist_prefix_cache)
+            {
                 kv.ensure_capacity(&self.dev, &mut seq, prompt_len)?;
                 0
             } else if is_qwen4 {
@@ -635,7 +688,13 @@ impl Engine {
                     }
                 }
             } else {
-                kv.prepare_for_tokens(&self.dev, &mut seq, prompt_ids)?
+                let r = kv.prepare_for_tokens(&self.dev, &mut seq, prompt_ids)?;
+                if is_dist && r > 0 {
+                    self.broadcast_cmd(&WorkerCommand::MatchPrefix {
+                        hashes: seq.prefix_hashes.clone(),
+                    })?;
+                }
+                r
             };
 
             if let Some(d) = &self.model.dist {
@@ -779,7 +838,13 @@ impl Engine {
             let mut draft_proposed = 0usize;
             let mut draft_accepted = 0usize;
             let use_mtp = !is_dist && greedy && params.speculative_mtp && self.model.has_mtp();
-            let use_ngram = !is_dist && greedy && params.speculative_ngram && !use_mtp;
+            let allow_dist_spec = !is_dist || !has_recurrent;
+            let use_ngram = allow_dist_spec && greedy && params.speculative_ngram && !use_mtp;
+            let use_self_draft = allow_dist_spec
+                && greedy
+                && params.speculative_self_draft
+                && !use_mtp
+                && self.model.supports_self_draft();
             let mut spec_snap = RecurrentStateSnapshot::default();
             let mut mtp_pos = 0usize;
             let (ttft_ms, prefill_tok_s, decode_start) = if was_cancelled {
@@ -820,16 +885,19 @@ impl Engine {
                             let step_t0 = Instant::now();
                             let cur_pos = all_tokens.len() - 1;
                             let remaining = params.max_tokens - generated.len();
-                            if (use_mtp || use_ngram) && remaining >= 2 {
+                            if (use_mtp || use_ngram || use_self_draft) && remaining >= 2 {
                                 let want_k = if params.speculative_draft_k > 0 {
                                     params.speculative_draft_k
                                 } else if use_mtp {
                                     1
+                                } else if use_ngram && !use_self_draft {
+                                    5
                                 } else {
                                     3
                                 };
                                 let max_draft =
                                     want_k.min(remaining - 1).min(MAX_SPEC_VERIFY_K - 1);
+                                let checkpoint = seq.seq_len;
                                 let draft: Vec<u32> = if use_mtp {
                                     let mut d = Vec::with_capacity(max_draft);
                                     let mut prev_tok = *all_tokens.last().unwrap();
@@ -845,96 +913,165 @@ impl Engine {
                                         prev_tok = dt;
                                     }
                                     d
+                                } else if let Some(ng) = use_ngram
+                                    .then(|| ngram_draft_smart(&all_tokens, max_draft))
+                                    .flatten()
+                                {
+                                    ng
+                                } else if use_self_draft {
+                                    let draft_k = if params.speculative_draft_k > 0 {
+                                        max_draft
+                                    } else {
+                                        max_draft.min(3)
+                                    };
+                                    let mut d = Vec::with_capacity(draft_k);
+                                    let mut prev_tok = *all_tokens.last().unwrap();
+                                    for j in 0..draft_k {
+                                        self.broadcast_cmd(&WorkerCommand::ForwardDraft {
+                                            tokens: vec![prev_tok],
+                                            start_pos: cur_pos + j,
+                                            need_logits: false,
+                                            need_argmax: true,
+                                        })?;
+                                        self.model.forward_draft_token_gpu(
+                                            &[prev_tok],
+                                            &mut kv,
+                                            &mut seq,
+                                            cur_pos + j,
+                                            &mut scratch,
+                                        )?;
+                                        let dt = self.model.argmax_next_token(&scratch)?;
+                                        d.push(dt);
+                                        prev_tok = dt;
+                                    }
+                                    kv.rollback(&mut seq, checkpoint);
+                                    if is_dist {
+                                        self.broadcast_cmd(&WorkerCommand::RollbackKv {
+                                            target_len: checkpoint,
+                                        })?;
+                                    }
+                                    d
                                 } else {
-                                    ngram_draft(&all_tokens, 3, max_draft).unwrap_or_default()
+                                    Vec::new()
                                 };
 
                                 if !draft.is_empty() {
                                     draft_proposed += draft.len();
-                                    let checkpoint = seq.seq_len;
                                     if has_recurrent {
                                         seq.snapshot_recurrent_states(&self.dev, &mut spec_snap);
                                     }
                                     let mut verify_seq = Vec::with_capacity(1 + draft.len());
                                     verify_seq.push(*all_tokens.last().unwrap());
                                     verify_seq.extend_from_slice(&draft);
-                                    if let Ok(target_toks) = self.model.forward_verify_last_k(
+                                    self.broadcast_cmd(&WorkerCommand::ForwardVerify {
+                                        tokens: verify_seq.clone(),
+                                        start_pos: cur_pos,
+                                        k_return: verify_seq.len(),
+                                        need_logits: false,
+                                    })?;
+                                    match self.model.forward_verify_last_k(
                                         &verify_seq,
                                         &mut kv,
                                         &mut seq,
                                         cur_pos,
                                         &mut scratch,
                                     ) {
-                                        let mut accepted = 0usize;
-                                        while accepted < draft.len()
-                                            && target_toks[accepted] == draft[accepted]
-                                        {
-                                            accepted += 1;
-                                        }
-                                        draft_accepted += accepted;
-                                        let bonus_tok = target_toks[accepted];
-
-                                        if accepted < draft.len() {
-                                            if has_recurrent {
-                                                seq.restore_recurrent_states(&self.dev, &spec_snap);
-                                                kv.rollback(&mut seq, checkpoint);
-                                                self.model.forward_tokens_gpu(
-                                                    &verify_seq[..accepted + 1],
-                                                    &mut kv,
-                                                    &mut seq,
-                                                    cur_pos,
-                                                    &mut scratch,
-                                                    false,
-                                                )?;
-                                            } else {
-                                                kv.rollback(&mut seq, checkpoint + accepted + 1);
+                                        Ok(target_toks) => {
+                                            let mut accepted = 0usize;
+                                            while accepted < draft.len()
+                                                && target_toks[accepted] == draft[accepted]
+                                            {
+                                                accepted += 1;
                                             }
-                                        }
+                                            draft_accepted += accepted;
+                                            let bonus_tok = target_toks[accepted];
 
-                                        if use_mtp {
-                                            self.model
-                                                .copy_qwen4_hc_stream_to_mtp(&scratch, accepted);
-                                            mtp_pos += (accepted + 1).min(draft.len());
-                                        }
-
-                                        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
-                                        let per_tok_ms = step_ms / (accepted + 1) as f64;
-                                        let mut hit_stop = false;
-                                        let mut emitted = Vec::with_capacity(accepted + 1);
-                                        emitted.extend_from_slice(&draft[..accepted]);
-                                        emitted.push(bonus_tok);
-                                        for (ei, tok) in emitted.into_iter().enumerate() {
-                                            let is_stop = self.tokenizer.is_stop_token(tok)
-                                                || params.stop_tokens.contains(&tok);
-                                            generated.push(tok);
-                                            all_tokens.push(tok);
-                                            itl_ms.push(per_tok_ms);
-                                            let finished =
-                                                is_stop || generated.len() >= params.max_tokens;
-                                            if let Some(ref tx) = stream_tx {
-                                                let _ = tx.send(TokenEvent {
-                                                    token_id: tok,
-                                                    text: self.tokenizer.decode(&[tok], true),
-                                                    finished,
-                                                });
-                                            }
-                                            if is_stop || generated.len() >= params.max_tokens {
-                                                if ei < accepted {
-                                                    kv.rollback(&mut seq, checkpoint + ei + 1);
+                                            if accepted < draft.len() {
+                                                if has_recurrent {
+                                                    seq.restore_recurrent_states(
+                                                        &self.dev, &spec_snap,
+                                                    );
+                                                    kv.rollback(&mut seq, checkpoint);
+                                                    self.model.forward_tokens_gpu(
+                                                        &verify_seq[..accepted + 1],
+                                                        &mut kv,
+                                                        &mut seq,
+                                                        cur_pos,
+                                                        &mut scratch,
+                                                        false,
+                                                    )?;
+                                                } else {
+                                                    let keep = checkpoint + accepted + 1;
+                                                    kv.rollback(&mut seq, keep);
+                                                    if is_dist {
+                                                        self.broadcast_cmd(
+                                                            &WorkerCommand::RollbackKv {
+                                                                target_len: keep,
+                                                            },
+                                                        )?;
+                                                    }
                                                 }
-                                                hit_stop = is_stop;
+                                            }
+
+                                            if use_mtp {
+                                                self.model.copy_qwen4_hc_stream_to_mtp(
+                                                    &scratch, accepted,
+                                                );
+                                                mtp_pos += (accepted + 1).min(draft.len());
+                                            }
+
+                                            let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                                            let per_tok_ms = step_ms / (accepted + 1) as f64;
+                                            let mut hit_stop = false;
+                                            let mut emitted = Vec::with_capacity(accepted + 1);
+                                            emitted.extend_from_slice(&draft[..accepted]);
+                                            emitted.push(bonus_tok);
+                                            for (ei, tok) in emitted.into_iter().enumerate() {
+                                                let is_stop = self.tokenizer.is_stop_token(tok)
+                                                    || params.stop_tokens.contains(&tok);
+                                                generated.push(tok);
+                                                all_tokens.push(tok);
+                                                itl_ms.push(per_tok_ms);
+                                                let finished =
+                                                    is_stop || generated.len() >= params.max_tokens;
+                                                if let Some(ref tx) = stream_tx {
+                                                    let _ = tx.send(TokenEvent {
+                                                        token_id: tok,
+                                                        text: self.tokenizer.decode(&[tok], true),
+                                                        finished,
+                                                    });
+                                                }
+                                                if is_stop || generated.len() >= params.max_tokens {
+                                                    if ei < accepted {
+                                                        let keep = checkpoint + ei + 1;
+                                                        kv.rollback(&mut seq, keep);
+                                                        if is_dist {
+                                                            self.broadcast_cmd(
+                                                                &WorkerCommand::RollbackKv {
+                                                                    target_len: keep,
+                                                                },
+                                                            )?;
+                                                        }
+                                                    }
+                                                    hit_stop = is_stop;
+                                                    break;
+                                                }
+                                            }
+                                            if hit_stop || generated.len() >= params.max_tokens {
                                                 break;
                                             }
+                                            continue;
                                         }
-                                        if hit_stop || generated.len() >= params.max_tokens {
-                                            break;
+                                        Err(err) => {
+                                            if is_dist {
+                                                return Err(err.into());
+                                            }
+                                            if has_recurrent {
+                                                seq.restore_recurrent_states(&self.dev, &spec_snap);
+                                            }
+                                            kv.rollback(&mut seq, checkpoint);
                                         }
-                                        continue;
                                     }
-                                    if has_recurrent {
-                                        seq.restore_recurrent_states(&self.dev, &spec_snap);
-                                    }
-                                    kv.rollback(&mut seq, checkpoint);
                                 }
                             }
 
@@ -995,8 +1132,17 @@ impl Engine {
                 / (self.dev.profile.estimated_bandwidth_gbs * world_sz).max(1.0))
                 * 100.0;
 
-            if use_prefix_cache && !is_dist && !was_cancelled && !is_qwen4 {
+            if use_prefix_cache
+                && !was_cancelled
+                && !is_qwen4
+                && (!is_dist || supports_dist_prefix_cache)
+            {
                 kv.commit_prefix_blocks(&mut seq, &all_tokens);
+                if is_dist {
+                    self.broadcast_cmd(&WorkerCommand::CommitPrefix {
+                        tokens: all_tokens.clone(),
+                    })?;
+                }
             }
 
             let comm_stats = self
@@ -1666,16 +1812,27 @@ impl Engine {
     }
 }
 
-fn ngram_draft(tokens: &[u32], n: usize, max_draft: usize) -> Option<Vec<u32>> {
-    if tokens.len() < n + 2 {
-        return None;
-    }
-    let pat = &tokens[tokens.len() - n..];
-    for i in (0..tokens.len() - n - 1).rev() {
-        if &tokens[i..i + n] == pat {
-            let end = (i + n + max_draft).min(tokens.len() - 1);
-            if end > i + n {
-                return Some(tokens[i + n..end].to_vec());
+/// Multi-order Prompt Lookup Decoding (PLD++): tries decreasing suffix lengths (`8, 6, 4, 3, 2`)
+/// prioritizing longer, more-recent context matches with adaptive draft horizon up to `max_draft`.
+fn ngram_draft_smart(tokens: &[u32], max_draft: usize) -> Option<Vec<u32>> {
+    let max_draft = max_draft.clamp(1, 6);
+    for &n in &[8usize, 6, 4, 3, 2] {
+        if tokens.len() < n + 2 {
+            continue;
+        }
+        let pat = &tokens[tokens.len() - n..];
+        let k = match n {
+            8 | 6 => max_draft,
+            4 => max_draft.min(5),
+            3 => max_draft.min(4),
+            _ => max_draft.min(3),
+        };
+        for i in (0..tokens.len() - n - 1).rev() {
+            if &tokens[i..i + n] == pat {
+                let end = (i + n + k).min(tokens.len() - 1);
+                if end > i + n {
+                    return Some(tokens[i + n..end].to_vec());
+                }
             }
         }
     }
@@ -1871,6 +2028,7 @@ mod tests {
                     stop_tokens: Vec::new(),
                     speculative_ngram: false,
                     speculative_mtp: false,
+                    speculative_self_draft: false,
                     speculative_draft_k: 0,
                 },
                 None,
@@ -2576,5 +2734,176 @@ mod tests {
         assert_eq!(bst.slots, 3);
         assert_eq!(batched, expected);
         assert_eq!(engine.kv_used_blocks(), 0);
+    }
+
+    #[test]
+    fn engine_inproc_tp2_speculative_and_prefix_parity() {
+        let h = 64usize;
+        let vocab = 32usize;
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let dense_inter = 32usize;
+
+        let mut w = GgufWriter::new();
+        w.add_str("general.architecture", "minimax-m3");
+        w.add_u32("minimax-m3.block_count", 1);
+        w.add_u32("minimax-m3.embedding_length", h as u32);
+        w.add_u32("minimax-m3.feed_forward_length", dense_inter as u32);
+        w.add_u32("minimax-m3.leading_dense_block_count", 1);
+        w.add_u32("minimax-m3.attention.head_count", nh as u32);
+        w.add_u32("minimax-m3.attention.head_count_kv", nkv as u32);
+        w.add_u32("minimax-m3.attention.key_length", hd as u32);
+        w.add_u32("minimax-m3.rope.dimension_count", 64);
+        w.add_f32("minimax-m3.rope.freq_base", 10_000.0);
+        w.add_f32("minimax-m3.attention.layer_norm_rms_epsilon", 1e-6);
+
+        let toks: Vec<GgufValue> = (0..vocab)
+            .map(|i| {
+                GgufValue::String(if i == 0 {
+                    "<bos>".into()
+                } else if i == vocab - 1 {
+                    "<eos>".into()
+                } else {
+                    format!("t{i}")
+                })
+            })
+            .collect();
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(toks));
+        w.add_str("tokenizer.ggml.model", "gpt2");
+        w.add_u32("tokenizer.ggml.bos_token_id", 0);
+        w.add_u32("tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
+
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let add_m = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
+                     name: &str,
+                     cols: usize,
+                     rows: usize,
+                     seed: usize| {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 3 + seed * 7) % 19) as f32 - 9.0) * 0.025)
+                .collect();
+            ts.push((name.to_owned(), vec![cols, rows], f32_bytes(&data)));
+        };
+        let add_v = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: &str, len: usize| {
+            ts.push((name.to_owned(), vec![len], f32_bytes(&vec![1.0f32; len])));
+        };
+        add_m(&mut tensors, "token_embd.weight", h, vocab, 1);
+        add_m(&mut tensors, "output.weight", h, vocab, 2);
+        add_v(&mut tensors, "output_norm.weight", h);
+        add_v(&mut tensors, "blk.0.attn_norm.weight", h);
+        add_m(&mut tensors, "blk.0.attn_q.weight", h, nh * hd, 3);
+        add_m(&mut tensors, "blk.0.attn_k.weight", h, nkv * hd, 4);
+        add_m(&mut tensors, "blk.0.attn_v.weight", h, nkv * hd, 5);
+        add_m(&mut tensors, "blk.0.attn_output.weight", nh * hd, h, 6);
+        add_v(&mut tensors, "blk.0.attn_q_norm.weight", hd);
+        add_v(&mut tensors, "blk.0.attn_k_norm.weight", hd);
+        add_v(&mut tensors, "blk.0.ffn_norm.weight", h);
+        add_m(&mut tensors, "blk.0.ffn_gate.weight", h, dense_inter, 7);
+        add_m(&mut tensors, "blk.0.ffn_up.weight", h, dense_inter, 8);
+        add_m(&mut tensors, "blk.0.ffn_down.weight", dense_inter, h, 9);
+        for (name, dims, bytes) in &tensors {
+            w.add_tensor(name, dims.clone(), GgmlType::F32, bytes);
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "dubu_engine_tp2_spec_prefix_{}.gguf",
+            std::process::id()
+        ));
+        w.write_to(&path).unwrap();
+
+        let mut world = dubu_dist::inproc::create_inproc_world(2, dubu_dist::WireDType::F32);
+        let c0: Arc<dyn CommBackend> = world.remove(0);
+        let c1: Arc<dyn CommBackend> = world.remove(0);
+        let make_cfg = || EngineConfig {
+            load_options: LoadOptions {
+                repack_soa: true,
+                use_cache: false,
+                ..LoadOptions::default()
+            },
+            max_context_len: 128,
+            kv_dtype: KvDType::Q4H,
+            max_batch: 16,
+        };
+        let path_w = path.clone();
+        let worker_handle = std::thread::spawn(move || {
+            let dev1 = UmaDevice::init(BackendPreference::Auto).unwrap();
+            let eng1 = Engine::load_with_comm(
+                dev1,
+                &path_w,
+                make_cfg(),
+                Some(c1),
+                ParallelMode::TensorParallel,
+                None,
+            )
+            .unwrap();
+            eng1.run_worker_loop().unwrap();
+        });
+
+        let dev0 = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let eng0 = Engine::load_with_comm(
+            dev0,
+            &path,
+            make_cfg(),
+            Some(c0),
+            ParallelMode::TensorParallel,
+            None,
+        )
+        .unwrap();
+
+        // Prompt length >= KV block_size (16+) with repeated 4-gram pattern to trigger both
+        // cross-request prefix reuse and PLD++ speculative decoding across TP=2 ranks.
+        let mut prompt: Vec<u32> = (1..=20).map(|i| (i % 8) + 1).collect();
+        prompt.extend_from_slice(&[1, 2, 3, 4]);
+
+        let (base_toks, base_st) = eng0
+            .generate_tokens_isolated(
+                &prompt,
+                &GenerateParams {
+                    max_tokens: 12,
+                    temperature: 0.0,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(base_st.prefix_reused_tokens, 0);
+
+        let (spec_toks, _spec_st) = eng0
+            .generate_tokens(
+                &prompt,
+                &GenerateParams {
+                    max_tokens: 12,
+                    temperature: 0.0,
+                    speculative_ngram: true,
+                    speculative_draft_k: 4,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(spec_toks, base_toks, "TP=2 PLD++ greedy mismatch");
+
+        let (cached_toks, cached_st) = eng0
+            .generate_tokens(
+                &prompt,
+                &GenerateParams {
+                    max_tokens: 12,
+                    temperature: 0.0,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            cached_st.prefix_reused_tokens > 0,
+            "expected TP=2 prefix cache reuse > 0, got {}",
+            cached_st.prefix_reused_tokens
+        );
+        assert_eq!(cached_toks, base_toks, "TP=2 prefix-cached greedy mismatch");
+
+        eng0.shutdown_workers().unwrap();
+        worker_handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -41,7 +41,7 @@ impl UmaMemoryBudget {
     ///
     /// On <=24 GiB UMA devices (such as 24 GiB Apple Silicon Macs) or macOS desktops,
     /// reserves at least 15% (min 3.5 GiB, capped at 50%) for the OS/compositor/Metal driver
-    /// to avoid swap thrashing; larger compute nodes keep the 10% reserve.
+    /// to avoid swap thrashing; >=64 GiB compute nodes keep min(10%, 10 GiB).
     pub fn for_system_uma(total_system_bytes: u64) -> Self {
         const GIB: u64 = 1024 * 1024 * 1024;
         let is_compact_or_macos = cfg!(target_os = "macos") || total_system_bytes <= 24 * GIB;
@@ -49,6 +49,8 @@ impl UmaMemoryBudget {
             let frac = ((total_system_bytes as f64) * 0.15) as u64;
             let floor = (7 * GIB) / 2; // 3.5 GiB
             frac.max(floor).min(total_system_bytes / 2)
+        } else if total_system_bytes >= 64 * GIB {
+            (((total_system_bytes as f64) * 0.10) as u64).min(10 * GIB)
         } else {
             ((total_system_bytes as f64) * 0.10) as u64
         };
@@ -235,7 +237,7 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(budget_128.reserve_bytes, ((128 * GIB) as f64 * 0.15) as u64);
         } else {
-            assert_eq!(budget_128.reserve_bytes, ((128 * GIB) as f64 * 0.10) as u64);
+            assert_eq!(budget_128.reserve_bytes, 10 * GIB);
         }
     }
 

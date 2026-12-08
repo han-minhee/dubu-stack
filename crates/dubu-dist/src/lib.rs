@@ -183,6 +183,22 @@ pub trait CommBackend: Send + Sync {
 
     fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()>;
     fn all_reduce_argmax(&self, val: f32, idx: u32) -> Result<(f32, u32)>;
+    fn all_reduce_argmax_batch(
+        &self,
+        vals: &[f32],
+        idxs: &[u32],
+        out: &mut [(f32, u32)],
+    ) -> Result<()> {
+        if vals.len() != idxs.len() || vals.len() != out.len() {
+            return Err(DistError::InvalidArg(
+                "all_reduce_argmax_batch slice length mismatch".into(),
+            ));
+        }
+        for i in 0..vals.len() {
+            out[i] = self.all_reduce_argmax(vals[i], idxs[i])?;
+        }
+        Ok(())
+    }
     fn all_gather_f32(&self, send: &[f32], recv: &mut [f32]) -> Result<()>;
     fn broadcast_bytes(&self, root: usize, buf: &mut [u8]) -> Result<()>;
     fn send_bytes(&self, dst_rank: usize, tag: u64, data: &[u8]) -> Result<()>;
@@ -253,6 +269,27 @@ pub enum WorkerCommand {
     },
     ResetKv,
     Shutdown,
+    ForwardVerify {
+        tokens: Vec<u32>,
+        start_pos: usize,
+        k_return: usize,
+        need_logits: bool,
+    },
+    ForwardDraft {
+        tokens: Vec<u32>,
+        start_pos: usize,
+        need_logits: bool,
+        need_argmax: bool,
+    },
+    RollbackKv {
+        target_len: usize,
+    },
+    MatchPrefix {
+        hashes: Vec<u64>,
+    },
+    CommitPrefix {
+        tokens: Vec<u32>,
+    },
 }
 
 impl WorkerCommand {
@@ -289,6 +326,54 @@ impl WorkerCommand {
             }
             Self::ResetKv => out.push(4),
             Self::Shutdown => out.push(5),
+            Self::ForwardVerify {
+                tokens,
+                start_pos,
+                k_return,
+                need_logits,
+            } => {
+                out.push(6);
+                out.extend_from_slice(&(*start_pos as u64).to_le_bytes());
+                out.extend_from_slice(&(*k_return as u32).to_le_bytes());
+                out.push(u8::from(*need_logits));
+                out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+                for &t in tokens {
+                    out.extend_from_slice(&t.to_le_bytes());
+                }
+            }
+            Self::ForwardDraft {
+                tokens,
+                start_pos,
+                need_logits,
+                need_argmax,
+            } => {
+                out.push(7);
+                out.extend_from_slice(&(*start_pos as u64).to_le_bytes());
+                out.push(u8::from(*need_logits));
+                out.push(u8::from(*need_argmax));
+                out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+                for &t in tokens {
+                    out.extend_from_slice(&t.to_le_bytes());
+                }
+            }
+            Self::RollbackKv { target_len } => {
+                out.push(8);
+                out.extend_from_slice(&(*target_len as u64).to_le_bytes());
+            }
+            Self::MatchPrefix { hashes } => {
+                out.push(9);
+                out.extend_from_slice(&(hashes.len() as u32).to_le_bytes());
+                for &h in hashes {
+                    out.extend_from_slice(&h.to_le_bytes());
+                }
+            }
+            Self::CommitPrefix { tokens } => {
+                out.push(10);
+                out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+                for &t in tokens {
+                    out.extend_from_slice(&t.to_le_bytes());
+                }
+            }
         }
         out
     }
@@ -298,7 +383,7 @@ impl WorkerCommand {
             return Err(DistError::Protocol("empty worker command".into()));
         };
         match tag {
-            1 => {
+            1 | 7 => {
                 if bytes.len() < 15 {
                     return Err(DistError::Protocol("truncated Forward command".into()));
                 }
@@ -313,12 +398,21 @@ impl WorkerCommand {
                 for c in bytes[15..].as_chunks::<4>().0 {
                     tokens.push(u32::from_le_bytes(*c));
                 }
-                Ok(Self::Forward {
-                    tokens,
-                    start_pos,
-                    need_logits,
-                    need_argmax,
-                })
+                if tag == 1 {
+                    Ok(Self::Forward {
+                        tokens,
+                        start_pos,
+                        need_logits,
+                        need_argmax,
+                    })
+                } else {
+                    Ok(Self::ForwardDraft {
+                        tokens,
+                        start_pos,
+                        need_logits,
+                        need_argmax,
+                    })
+                }
             }
             2 => {
                 if bytes.len() != 13 {
@@ -349,6 +443,71 @@ impl WorkerCommand {
             }
             4 => Ok(Self::ResetKv),
             5 => Ok(Self::Shutdown),
+            6 => {
+                if bytes.len() < 18 {
+                    return Err(DistError::Protocol(
+                        "truncated ForwardVerify command".into(),
+                    ));
+                }
+                let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                let k_return = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+                let need_logits = bytes[13] != 0;
+                let n_tok = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
+                if bytes.len() != 18 + n_tok * 4 {
+                    return Err(DistError::Protocol(
+                        "ForwardVerify token length mismatch".into(),
+                    ));
+                }
+                let mut tokens = Vec::with_capacity(n_tok);
+                for c in bytes[18..].as_chunks::<4>().0 {
+                    tokens.push(u32::from_le_bytes(*c));
+                }
+                Ok(Self::ForwardVerify {
+                    tokens,
+                    start_pos,
+                    k_return,
+                    need_logits,
+                })
+            }
+            8 => {
+                if bytes.len() != 9 {
+                    return Err(DistError::Protocol("invalid RollbackKv command".into()));
+                }
+                let target_len = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                Ok(Self::RollbackKv { target_len })
+            }
+            9 => {
+                if bytes.len() < 5 {
+                    return Err(DistError::Protocol("truncated MatchPrefix command".into()));
+                }
+                let n_hashes = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                if bytes.len() != 5 + n_hashes * 8 {
+                    return Err(DistError::Protocol(
+                        "MatchPrefix hash length mismatch".into(),
+                    ));
+                }
+                let mut hashes = Vec::with_capacity(n_hashes);
+                for c in bytes[5..].as_chunks::<8>().0 {
+                    hashes.push(u64::from_le_bytes(*c));
+                }
+                Ok(Self::MatchPrefix { hashes })
+            }
+            10 => {
+                if bytes.len() < 5 {
+                    return Err(DistError::Protocol("truncated CommitPrefix command".into()));
+                }
+                let n_tok = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                if bytes.len() != 5 + n_tok * 4 {
+                    return Err(DistError::Protocol(
+                        "CommitPrefix token length mismatch".into(),
+                    ));
+                }
+                let mut tokens = Vec::with_capacity(n_tok);
+                for c in bytes[5..].as_chunks::<4>().0 {
+                    tokens.push(u32::from_le_bytes(*c));
+                }
+                Ok(Self::CommitPrefix { tokens })
+            }
             other => Err(DistError::Protocol(format!(
                 "unknown worker command tag {other}"
             ))),
@@ -548,6 +707,25 @@ mod tests {
             },
             WorkerCommand::ResetKv,
             WorkerCommand::Shutdown,
+            WorkerCommand::ForwardVerify {
+                tokens: vec![11, 22, 33, 44],
+                start_pos: 512,
+                k_return: 4,
+                need_logits: false,
+            },
+            WorkerCommand::ForwardDraft {
+                tokens: vec![55],
+                start_pos: 600,
+                need_logits: false,
+                need_argmax: true,
+            },
+            WorkerCommand::RollbackKv { target_len: 598 },
+            WorkerCommand::MatchPrefix {
+                hashes: vec![0xdead_beef_cafe_babe, 0x0123_4567_89ab_cdef],
+            },
+            WorkerCommand::CommitPrefix {
+                tokens: vec![1, 2, 3],
+            },
         ];
         for c in cmds {
             let enc = c.encode();

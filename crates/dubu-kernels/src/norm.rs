@@ -756,7 +756,7 @@ pub fn fused_add_rms_norm_fwht(
     }
 }
 
-/// Fused `residual += delta_local + unpack_bf16(peer_bf16)`, RMSNorm, and block-32 FWHT in one pass.
+/// Fused `residual += delta_local + unpack_bf16(peer_bf16)`, RMSNorm, and optional block-32 FWHT in one pass.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn fused_add_comm_bf16_rms_norm_fwht_shuffle_kernel(
@@ -768,6 +768,7 @@ fn fused_add_comm_bf16_rms_norm_fwht_shuffle_kernel(
     normed_fwht: &mut [f32],
     cols: u32,
     eps: f32,
+    #[comptime] write_fwht: bool,
 ) {
     let row = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -811,7 +812,9 @@ fn fused_add_comm_bf16_rms_norm_fwht_shuffle_kernel(
     while c2 < cols_usize {
         let nv = residual[row_off + c2] * inv_rms * weight[c2];
         normed[row_off + c2] = nv;
-        normed_fwht[row_off + c2] = shuffle_fwht32_lane(nv, lane32);
+        if comptime!(write_fwht) {
+            normed_fwht[row_off + c2] = shuffle_fwht32_lane(nv, lane32);
+        }
         c2 += cube_dim;
     }
 }
@@ -845,6 +848,7 @@ pub fn fused_add_comm_bf16_rms_norm_fwht(
                 normed_fwht.as_arg(),
                 cols as u32,
                 eps,
+                true,
             );
         }
         dev.record_launch();
@@ -867,6 +871,50 @@ pub fn fused_add_comm_bf16_rms_norm_fwht(
             cols,
             eps,
         );
+    }
+}
+
+/// Fused `residual += delta_local + peer_bf16` + RMSNorm (no FWHT).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_add_comm_bf16_rms_norm(
+    dev: &UmaDevice,
+    residual: &GpuBuffer,
+    delta_local: &GpuBuffer,
+    peer_bf16_u32: &GpuBuffer,
+    weight: &GpuBuffer,
+    normed: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    if dev.profile.plane_dim >= 32 && cols.is_multiple_of(32) {
+        let cube_dim = dev.cube_dim_1d(256);
+        unsafe {
+            fused_add_comm_bf16_rms_norm_fwht_shuffle_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_1d(cube_dim),
+                residual.as_arg(),
+                delta_local.as_arg(),
+                peer_bf16_u32.as_arg(),
+                weight.as_arg(),
+                normed.as_arg(),
+                normed.as_arg(),
+                cols as u32,
+                eps,
+                false,
+            );
+        }
+        dev.record_launch();
+    } else {
+        crate::uma_quant_kernels::add_residual_comm_bf16_u32(
+            dev,
+            residual,
+            delta_local,
+            peer_bf16_u32,
+            rows * cols,
+        );
+        rms_norm(dev, residual, weight, normed, rows, cols, eps);
     }
 }
 

@@ -27,5 +27,21 @@
       "allow_requantize": true,
       "calibration": "pooled"
     }
+  },
+  "dubu_recipes": {
+    "m31-1m-hq": {
+      "tp": 2,
+      "kv_dtype": "q4_h",
+      "context": 1048576,
+      "weights_gib_per_node": 89.2,
+      "kv_ik_gib_per_node_at_max_ctx": 19.99,
+      "speculative_default": "pld++ + u_prog24_self_draft"
+    },
+    "m31-maxqual-256k": {
+      "tp": 2,
+      "kv_dtype": "q4_h",
+      "context": 262144,
+      "speculative_default": "pld++ + u_prog24_self_draft"
+    }
   }
 }
