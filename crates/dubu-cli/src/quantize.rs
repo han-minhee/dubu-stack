@@ -22,6 +22,8 @@ pub enum QuantRecipe {
     M31MaxCtx,
     M31_1mHq,
     M31MaxQual256k,
+    M31MaxQualTight,
+    M31UProg24All,
     M31Quality2Node,
     M31U364,
     M31U2,
@@ -38,6 +40,8 @@ impl QuantRecipe {
             "auto" | "m31-1m-hq" => Ok(Self::M31_1mHq),
             "m31-maxctx" | "maxctx" => Ok(Self::M31MaxCtx),
             "m31-maxqual-256k" | "m31-maxqual" => Ok(Self::M31MaxQual256k),
+            "m31-maxqual-tight" => Ok(Self::M31MaxQualTight),
+            "m31-uprog24-all" => Ok(Self::M31UProg24All),
             "m31-quality-2node" | "m31-hq" => Ok(Self::M31Quality2Node),
             "m31-u3-64" | "u3-64" => Ok(Self::M31U364),
             "m31-u2" | "u2" => Ok(Self::M31U2),
@@ -48,7 +52,7 @@ impl QuantRecipe {
             "qwen4-32gb" => Ok(Self::Qwen4_32Gb),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected auto, m31-1m-hq, m31-maxqual-256k, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-24gb, qwen4-32gb)"
+                    "unknown recipe '{other}' (expected auto, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-24gb, qwen4-32gb)"
                 )
             }
         }
@@ -59,6 +63,8 @@ impl QuantRecipe {
             Self::M31MaxCtx => "m31-maxctx",
             Self::M31_1mHq => "m31-1m-hq",
             Self::M31MaxQual256k => "m31-maxqual-256k",
+            Self::M31MaxQualTight => "m31-maxqual-tight",
+            Self::M31UProg24All => "m31-uprog24-all",
             Self::M31Quality2Node => "m31-quality-2node",
             Self::M31U364 => "m31-u3-64",
             Self::M31U2 => "m31-u2",
@@ -95,6 +101,8 @@ impl QuantRecipe {
             return match self {
                 Self::M31_1mHq
                 | Self::M31MaxQual256k
+                | Self::M31MaxQualTight
+                | Self::M31UProg24All
                 | Self::Qwen4Q8
                 | Self::Qwen4UProg24Hq
                 | Self::Qwen4_24Gb
@@ -111,7 +119,11 @@ impl QuantRecipe {
                 | Self::Qwen4UProg24Hq
                 | Self::Qwen4UProg24
                 | Self::Qwen4_32Gb => DType::BF16,
-                Self::M31_1mHq | Self::M31MaxQual256k | Self::Qwen4_24Gb => DType::Q8_0,
+                Self::M31_1mHq
+                | Self::M31MaxQual256k
+                | Self::M31MaxQualTight
+                | Self::M31UProg24All
+                | Self::Qwen4_24Gb => DType::Q8_0,
                 Self::M31U364 => DType::UQ4_BF,
             };
         }
@@ -123,6 +135,8 @@ impl QuantRecipe {
                 Self::M31U364 => DType::U_PROG24,
                 Self::M31_1mHq
                 | Self::M31MaxQual256k
+                | Self::M31MaxQualTight
+                | Self::M31UProg24All
                 | Self::Qwen4Q8
                 | Self::Qwen4UProg24Hq
                 | Self::Qwen4_24Gb
@@ -147,6 +161,16 @@ impl QuantRecipe {
                         DType::U3_TMAC_64
                     }
                 }
+                Self::M31MaxQualTight => {
+                    if name.contains("ffn_down_exps")
+                        || layer_idx.is_some_and(|l| !(24..34).contains(&l))
+                    {
+                        DType::U_PROG24
+                    } else {
+                        DType::U3_TMAC_64
+                    }
+                }
+                Self::M31UProg24All => DType::U_PROG24,
                 Self::M31Quality2Node => {
                     if name.contains("ffn_down_exps") {
                         DType::U_PROG24
@@ -203,7 +227,10 @@ impl QuantRecipe {
             || name.contains(".nextn.eh_proj")
         {
             return match self {
-                Self::M31_1mHq | Self::M31MaxQual256k => {
+                Self::M31_1mHq
+                | Self::M31MaxQual256k
+                | Self::M31MaxQualTight
+                | Self::M31UProg24All => {
                     if name.contains(".attn_k.")
                         || name.contains(".attn_v.")
                         || name.contains(".ffn_")
