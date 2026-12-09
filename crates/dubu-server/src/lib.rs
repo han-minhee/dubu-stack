@@ -111,11 +111,47 @@ fn is_fatal_device_error(msg: &str) -> bool {
         || lower.contains("poisoned")
         || lower.contains("vkallocatememory")
         || lower.contains("error_device_lost")
+        || lower.contains("hsa_status_error")
+        || lower.contains("hiperror")
+        || lower.contains("memory fault")
+        || lower.contains("illegal address")
+        || lower.contains("gpu hang")
+        || lower.contains("usb4 send failed")
+        || lower.contains("usb4 recv failed")
+        || lower.contains("usb4-rdma collective")
+        || lower.contains("usb4 recv timed out")
+        || lower.contains("connectionclosed")
+        || lower.contains("transportreset")
+        || lower.contains("broken pipe")
+}
+
+fn validate_sampling_params(temperature: f32, top_p: f32) -> std::result::Result<(), HttpError> {
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": {"message": "temperature must be a finite number >= 0", "type": "invalid_request_error"}}),
+            ),
+        ));
+    }
+    if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": {"message": "top_p must be a finite number in [0, 1]", "type": "invalid_request_error"}}),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 impl ServerState {
     fn note_error(&self, route: &str, err: &str) -> StatusCode {
         eprintln!("[dubu-server] ERROR {route}: {err}");
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("exceeds max context length") || lower.contains("out of vocab bounds") {
+            return StatusCode::BAD_REQUEST;
+        }
         if is_fatal_device_error(err) {
             if !self.device_lost.swap(true, Ordering::SeqCst) {
                 eprintln!(
@@ -296,7 +332,34 @@ impl ServerState {
         Ok(())
     }
 
+    fn shutdown_workers(&self) {
+        let engines: Vec<Arc<Engine>> = {
+            let slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots
+                .values()
+                .filter_map(|s| s.engine.as_ref().map(Arc::clone))
+                .collect()
+        };
+        for eng in engines {
+            let _ = eng.shutdown_workers();
+        }
+    }
+
     fn resolve_slot(&self, model: Option<&str>) -> std::result::Result<ResolvedSlot, HttpError> {
+        if self.device_lost.load(Ordering::Relaxed) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": "inference node unhealthy (GPU/transport fault); awaiting restart",
+                        "type": "server_error"
+                    }
+                })),
+            ));
+        }
         let slots = self
             .slots
             .lock()
@@ -373,11 +436,37 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .with_state(state)
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 pub async fn serve(state: Arc<ServerState>, bind_addr: &str) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     eprintln!("[dubu-server] listening on http://{bind_addr}");
     tracing::info!("dubu-server listening on http://{bind_addr}");
-    axum::serve(listener, build_router(state)).await?;
+    let shutdown_state = Arc::clone(&state);
+    axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    shutdown_state.shutdown_workers();
     Ok(())
 }
 
@@ -393,6 +482,7 @@ async fn health(State(state): State<Arc<ServerState>>) -> Response {
 }
 
 async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    let unhealthy = state.device_lost.load(Ordering::Relaxed);
     let slots = state
         .slots
         .lock()
@@ -407,7 +497,7 @@ async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
                 "context_length": s.spec.max_context_len,
                 "status": {
                     "value": s.state,
-                    "failed": s.failed,
+                    "failed": s.failed || unhealthy,
                 }
             })
         })
@@ -867,6 +957,18 @@ async fn chat_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ChatCompletionReq>,
 ) -> Response {
+    if req.messages.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "messages must not be empty", "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
+    let temperature = req.temperature.unwrap_or(0.0);
+    let top_p = req.top_p.unwrap_or(0.95);
+    if let Err(err_resp) = validate_sampling_params(temperature, top_p) {
+        return err_resp.into_response();
+    }
     let (model_id, engine, batcher, lora_adapter) =
         match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
             Ok(v) => v,
@@ -876,9 +978,9 @@ async fn chat_completions(
     let prompt = engine.format_chat(&req.messages);
     let params = GenerateParams {
         max_tokens: req.max_tokens.unwrap_or(256),
-        temperature: req.temperature.unwrap_or(0.0),
+        temperature,
         top_k: req.top_k.unwrap_or(40),
-        top_p: req.top_p.unwrap_or(0.95),
+        top_p,
         seed: req.seed.unwrap_or(42),
         speculative_ngram: state.defaults.speculative_ngram,
         speculative_mtp: state.defaults.speculative_mtp,
@@ -965,7 +1067,8 @@ fn stream_chat_sse(
     stops: Vec<String>,
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
-    let (stats_tx, stats_rx) = tokio::sync::oneshot::channel();
+    let (stats_tx, stats_rx) =
+        tokio::sync::oneshot::channel::<std::result::Result<GenerationStats, String>>();
     let (ev_tx, ev_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);
@@ -986,13 +1089,17 @@ fn stream_chat_sse(
         tokio::spawn(async move {
             match reply_rx.await {
                 Ok(Ok((_, stats))) => {
-                    let _ = stats_tx.send(stats);
+                    let _ = stats_tx.send(Ok(stats));
                 }
                 Ok(Err(e)) => {
-                    state_err.note_error("POST /v1/chat/completions (stream)", &e.to_string());
+                    let msg = e.to_string();
+                    state_err.note_error("POST /v1/chat/completions (stream)", &msg);
+                    let _ = stats_tx.send(Err(msg));
                 }
                 Err(e) => {
-                    state_err.note_error("POST /v1/chat/completions (stream)", &e.to_string());
+                    let msg = e.to_string();
+                    state_err.note_error("POST /v1/chat/completions (stream)", &msg);
+                    let _ = stats_tx.send(Err(msg));
                 }
             }
         });
@@ -1003,10 +1110,12 @@ fn stream_chat_sse(
                 .encode(&prompt, engine.tokenizer.add_bos_token);
             match engine.generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker)) {
                 Ok((_, stats)) => {
-                    let _ = stats_tx.send(stats);
+                    let _ = stats_tx.send(Ok(stats));
                 }
                 Err(e) => {
-                    state_err.note_error("POST /v1/chat/completions (stream)", &e.to_string());
+                    let msg = e.to_string();
+                    state_err.note_error("POST /v1/chat/completions (stream)", &msg);
+                    let _ = stats_tx.send(Err(msg));
                 }
             }
         });
@@ -1088,7 +1197,7 @@ fn stream_chat_sse(
             }
         }
         let final_chunk = match stats_rx.await {
-            Ok(stats) => {
+            Ok(Ok(stats)) => {
                 eprintln!(
                     "[dubu-server] POST /v1/chat/completions (stream) 200 model={model_id} prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
                     stats.prompt_tokens,
@@ -1122,16 +1231,17 @@ fn stream_chat_sse(
                     }
                 })
             }
+            Ok(Err(err)) => json!({
+                "error": {
+                    "message": err,
+                    "type": "server_error",
+                }
+            }),
             Err(_) => json!({
-                "id": req_id,
-                "object": "chat.completion.chunk",
-                "created": now,
-                "model": model_id,
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": "stop",
-                }]
+                "error": {
+                    "message": "generation stream terminated unexpectedly",
+                    "type": "server_error",
+                }
             }),
         };
         if ev_tx
@@ -1359,11 +1469,11 @@ async fn embeddings(
             }))
             .into_response()
         }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            let status = state.note_error("POST /v1/embeddings", &msg);
+            (status, Json(json!({"error": msg}))).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -1761,5 +1871,56 @@ mod tests {
         assert!(stopped);
         assert_eq!(r_all, "reason");
         assert_eq!(c_all, "answer ");
+    }
+
+    #[test]
+    fn fatal_error_classification_and_sampling_validation() {
+        assert!(is_fatal_device_error(
+            "distributed error: distributed protocol error: usb4 send failed with status ConnectionClosed"
+        ));
+        assert!(is_fatal_device_error(
+            "distributed timeout: usb4 recv timed out"
+        ));
+        assert!(is_fatal_device_error(
+            "HSA_STATUS_ERROR_MEMORY_FAULT on device 0"
+        ));
+        assert!(!is_fatal_device_error("KV error: out of blocks"));
+
+        assert!(validate_sampling_params(0.0, 0.95).is_ok());
+        assert!(validate_sampling_params(-0.1, 0.95).is_err());
+        assert!(validate_sampling_params(f32::NAN, 0.95).is_err());
+        assert!(validate_sampling_params(0.7, 1.5).is_err());
+    }
+
+    #[tokio::test]
+    async fn device_lost_state_rejects_inference_and_reports_unhealthy() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let state = Arc::new(ServerState::new(dev, Vec::new()));
+        state.device_lost.store(true, Ordering::SeqCst);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        let health_resp = http_req(addr, "GET", "/health", None).await;
+        assert!(
+            health_resp.contains("503") && health_resp.contains("gpu_device_lost"),
+            "health_resp={health_resp}"
+        );
+
+        let chat_resp = http_req(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"messages":[{"role":"user","content":"hi"}]}"#),
+        )
+        .await;
+        assert!(
+            chat_resp.contains("503") && chat_resp.contains("unhealthy"),
+            "chat_resp={chat_resp}"
+        );
+        srv.abort();
     }
 }

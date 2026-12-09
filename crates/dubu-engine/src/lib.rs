@@ -595,7 +595,7 @@ impl Engine {
         if let Some(d) = &self.model.dist
             && d.rank() == 0
         {
-            d.comm.broadcast_vec(0, cmd.encode())?;
+            d.comm.broadcast_cmd_vec(0, cmd.encode())?;
         }
         Ok(())
     }
@@ -619,7 +619,7 @@ impl Engine {
         let mut seq = kv.new_sequence(&self.dev);
 
         loop {
-            let raw = comm.broadcast_vec(0, Vec::new())?;
+            let raw = comm.broadcast_cmd_vec(0, Vec::new())?;
             match WorkerCommand::decode(&raw)? {
                 WorkerCommand::Forward {
                     tokens,
@@ -887,10 +887,26 @@ impl Engine {
         let lora_ctx = resolved_lora.context();
         let use_prefix_cache = use_prefix_cache && lora_ctx.is_none();
 
+        let vocab_size = self.model.config.vocab_size;
+        if vocab_size > 0
+            && let Some(&bad_tok) = prompt_ids.iter().find(|&&t| (t as usize) >= vocab_size)
+        {
+            return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                format!("prompt token id {bad_tok} out of vocab bounds (vocab_size={vocab_size})"),
+            )));
+        }
+
         let mut kv = self
             .kv
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_len = kv.config.max_blocks * kv.config.block_size;
+        let prompt_len = prompt_ids.len().max(1);
+        if prompt_len > max_len {
+            return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                format!("prompt length {prompt_len} exceeds max context length {max_len}"),
+            )));
+        }
         let mut scratch = self
             .scratch
             .lock()
@@ -898,7 +914,6 @@ impl Engine {
 
         let mut seq = kv.new_sequence(&self.dev);
         let result = (|| -> Result<(Vec<u32>, GenerationStats)> {
-            let prompt_len = prompt_ids.len().max(1);
             let is_dist = self.model.dist.is_some();
             let is_qwen4 = self.model.config.arch == ModelArch::Qwen4;
             let has_recurrent = kv.config.layer_specs.iter().any(|s| s.is_recurrent);
@@ -1165,14 +1180,15 @@ impl Engine {
                         was_cancelled = true;
                     }
                     if !stop_now && !was_cancelled {
-                        while generated.len() < params.max_tokens {
+                        while generated.len() < params.max_tokens && all_tokens.len() < max_len {
                             if is_cancelled() {
                                 was_cancelled = true;
                                 break;
                             }
                             let step_t0 = Instant::now();
                             let cur_pos = all_tokens.len() - 1;
-                            let remaining = params.max_tokens - generated.len();
+                            let remaining = (params.max_tokens - generated.len())
+                                .min(max_len - all_tokens.len());
                             if (use_mtp || use_ngram || use_self_draft) && remaining >= 2 {
                                 let want_k = if params.speculative_draft_k > 0 {
                                     params.speculative_draft_k
@@ -3797,6 +3813,25 @@ mod tests {
             .unwrap();
         assert_eq!(mtp_toks, base_toks, "TP=2 HY4-Flash MTP greedy mismatch");
         assert!(mtp_st.draft_proposed_tokens > 0);
+
+        let oob_err = eng0
+            .generate_tokens_isolated(&[999_999u32], &GenerateParams::default(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            oob_err.contains("out of vocab bounds"),
+            "unexpected error for OOB token: {oob_err}"
+        );
+
+        let too_long = vec![1u32; eng0.max_context_len() + 1];
+        let ctx_err = eng0
+            .generate_tokens_isolated(&too_long, &GenerateParams::default(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ctx_err.contains("exceeds max context length"),
+            "unexpected error for oversized prompt: {ctx_err}"
+        );
 
         eng0.shutdown_workers().unwrap();
         worker_handle.join().unwrap();

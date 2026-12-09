@@ -248,6 +248,13 @@ pub trait CommBackend: Send + Sync {
         }
         Ok(out)
     }
+
+    /// Broadcast or wait indefinitely for a control-plane command frame from `root`.
+    /// Idle worker ranks block waiting for the length header without a fixed idle timeout,
+    /// while still returning transport disconnect/reset errors immediately.
+    fn broadcast_cmd_vec(&self, root: usize, data: Vec<u8>) -> Result<Vec<u8>> {
+        self.broadcast_vec(root, data)
+    }
 }
 
 /// Control-plane message broadcast by rank 0 to lockstep worker processes.
