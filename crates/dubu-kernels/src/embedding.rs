@@ -60,6 +60,44 @@ fn embedding_f16_packed_kernel(
     }
 }
 
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn embedding_q8_0_soa_copy_row(
+    qs: &[u32],
+    scales: &[u32],
+    out: &mut [f32],
+    eff_tok: usize,
+    dst_off: usize,
+    tid: usize,
+    stride: usize,
+    words: usize,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+) {
+    let src_q = eff_tok * (qs_row_stride_u32 as usize);
+    let src_s = eff_tok * (scales_per_row_u32 as usize);
+
+    let mut w = tid;
+    while w < words {
+        let blk = w / 8usize;
+        let local_w = w % 8usize;
+        let s_word = scales[src_s + blk / 2usize];
+        let d = select(
+            (blk % 2usize) == 0usize,
+            unpack_f16_lo(s_word),
+            unpack_f16_hi(s_word),
+        );
+        let q_word = qs[src_q + w];
+        let k_base = dst_off + blk * 32usize + local_w * 4usize;
+        #[unroll]
+        for bi in 0..4usize {
+            let q = sign_extend_i8(q_word >> ((bi * 8usize) as u32));
+            out[k_base + bi] = d * q;
+        }
+        w += stride;
+    }
+}
+
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn embedding_q8_0_soa_kernel(
@@ -89,43 +127,42 @@ fn embedding_q8_0_soa_kernel(
     };
     let dst_off = b * h;
 
-    let mut in_shard = true;
     if comptime!(is_sharded) {
-        in_shard = tok_u32 >= vocab_offset && tok_u32 < vocab_offset + local_vocab;
-    }
-    if !in_shard {
-        let mut c = tid;
-        while c < h {
-            out[dst_off + c] = 0.0f32;
-            c += stride;
+        if tok_u32 >= vocab_offset && tok_u32 < vocab_offset + local_vocab {
+            let eff_tok = (tok_u32 - vocab_offset) as usize;
+            embedding_q8_0_soa_copy_row(
+                qs,
+                scales,
+                out,
+                eff_tok,
+                dst_off,
+                tid,
+                stride,
+                words,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            );
+        } else {
+            let mut c = tid;
+            while c < h {
+                out[dst_off + c] = 0.0f32;
+                c += stride;
+            }
         }
     } else {
-        let mut eff_tok = tok_u32 as usize;
-        if comptime!(is_sharded) {
-            eff_tok = (tok_u32 - vocab_offset) as usize;
-        }
-        let src_q = eff_tok * (qs_row_stride_u32 as usize);
-        let src_s = eff_tok * (scales_per_row_u32 as usize);
-
-        let mut w = tid;
-        while w < words {
-            let blk = w / 8usize;
-            let local_w = w % 8usize;
-            let s_word = scales[src_s + blk / 2usize];
-            let d = select(
-                (blk % 2usize) == 0usize,
-                unpack_f16_lo(s_word),
-                unpack_f16_hi(s_word),
-            );
-            let q_word = qs[src_q + w];
-            let k_base = dst_off + blk * 32usize + local_w * 4usize;
-            #[unroll]
-            for bi in 0..4usize {
-                let q = sign_extend_i8(q_word >> ((bi * 8usize) as u32));
-                out[k_base + bi] = d * q;
-            }
-            w += stride;
-        }
+        let eff_tok = tok_u32 as usize;
+        embedding_q8_0_soa_copy_row(
+            qs,
+            scales,
+            out,
+            eff_tok,
+            dst_off,
+            tid,
+            stride,
+            words,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        );
     }
 }
 

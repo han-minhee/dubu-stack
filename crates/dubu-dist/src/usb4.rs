@@ -266,11 +266,12 @@ impl Usb4Comm {
 
     fn poll_one_blocking(
         cq: &CompletionQueue,
-        timeout: Duration,
+        timeout: Option<Duration>,
         what: &str,
     ) -> Result<WorkCompletion> {
         let start = Instant::now();
         let spin_budget = Duration::from_millis(50);
+        let idle_backoff_threshold = Duration::from_secs(1);
         let mut spins = 0u32;
         loop {
             if let Some(wc) = cq.poll_one().map_err(map_rdma_err)? {
@@ -279,15 +280,44 @@ impl Usb4Comm {
             spins = spins.wrapping_add(1);
             if (spins & 63) == 0 {
                 let elapsed = start.elapsed();
-                if elapsed >= timeout {
+                if let Some(limit) = timeout
+                    && elapsed >= limit
+                {
                     return Err(DistError::Timeout(format!("{what} timed out")));
                 }
-                if elapsed >= spin_budget {
+                if timeout.is_none() && elapsed >= idle_backoff_threshold {
+                    std::thread::sleep(Duration::from_micros(250));
+                } else if elapsed >= spin_budget {
                     std::thread::sleep(Duration::from_micros(5));
                 }
             }
             std::hint::spin_loop();
         }
+    }
+
+    fn recv_bytes_with_timeout(
+        &self,
+        src_rank: usize,
+        tag: u64,
+        buf: &mut [u8],
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        let t0 = Instant::now();
+        let p = self.peer(src_rank)?;
+        let cap = self.recv_mr.len();
+        let mut off = 0usize;
+        while off < buf.len() {
+            let chunk = (buf.len() - off).min(cap);
+            let wr = self.alloc_wr();
+            p.qp.post_standing_recv(wr, &self.recv_mr, 0..chunk, tag)
+                .map_err(map_rdma_err)?;
+            Self::poll_one_blocking(&p.recv_cq, timeout, "usb4 recv")?;
+            buf[off..off + chunk].copy_from_slice(self.recv_mr_slice(0, chunk)?);
+            off += chunk;
+        }
+        self.stats
+            .record(false, 0, buf.len() as u64, t0.elapsed().as_micros() as u64);
+        Ok(())
     }
 }
 
@@ -626,7 +656,7 @@ impl CommBackend for Usb4Comm {
             let wr = self.alloc_wr();
             p.qp.post_send(wr, &self.send_mr, 0..chunk, tag)
                 .map_err(map_rdma_err)?;
-            Self::poll_one_blocking(&p.send_cq, Duration::from_secs(300), "usb4 send")?;
+            Self::poll_one_blocking(&p.send_cq, Some(Duration::from_secs(300)), "usb4 send")?;
             off += chunk;
         }
         self.stats
@@ -635,22 +665,34 @@ impl CommBackend for Usb4Comm {
     }
 
     fn recv_bytes(&self, src_rank: usize, tag: u64, buf: &mut [u8]) -> Result<()> {
-        let t0 = Instant::now();
-        let p = self.peer(src_rank)?;
-        let cap = self.recv_mr.len();
-        let mut off = 0usize;
-        while off < buf.len() {
-            let chunk = (buf.len() - off).min(cap);
-            let wr = self.alloc_wr();
-            p.qp.post_standing_recv(wr, &self.recv_mr, 0..chunk, tag)
-                .map_err(map_rdma_err)?;
-            Self::poll_one_blocking(&p.recv_cq, Duration::from_secs(3600), "usb4 recv")?;
-            buf[off..off + chunk].copy_from_slice(self.recv_mr_slice(0, chunk)?);
-            off += chunk;
+        self.recv_bytes_with_timeout(src_rank, tag, buf, Some(Duration::from_secs(3600)))
+    }
+
+    fn broadcast_cmd_vec(&self, root: usize, data: Vec<u8>) -> Result<Vec<u8>> {
+        if self.rank == root {
+            return self.broadcast_vec(root, data);
         }
-        self.stats
-            .record(false, 0, buf.len() as u64, t0.elapsed().as_micros() as u64);
-        Ok(())
+        const MAX_CMD_FRAME_BYTES: usize = 512 * 1024 * 1024;
+        let mut len_buf = [0u8; 8];
+        // Wait indefinitely for the next command header while idle; peer crashes
+        // still surface immediately as ConnectionClosed / TransportReset in CQ.
+        self.recv_bytes_with_timeout(root, CTRL_TAG_BASE + 1, &mut len_buf, None)?;
+        let len = u64::from_le_bytes(len_buf) as usize;
+        if len > MAX_CMD_FRAME_BYTES {
+            return Err(DistError::Protocol(format!(
+                "command frame too large: {len}"
+            )));
+        }
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            self.recv_bytes_with_timeout(
+                root,
+                CTRL_TAG_BASE + 1,
+                &mut out,
+                Some(Duration::from_secs(3600)),
+            )?;
+        }
+        Ok(out)
     }
 
     fn barrier(&self) -> Result<()> {

@@ -115,6 +115,15 @@ pub fn exchange_peers(
     exchange_peers_with_ctrl(rank, world_size, bootstrap_addr, local).map(|(peers, _)| peers)
 }
 
+fn bootstrap_connect_timeout() -> Duration {
+    let secs = std::env::var("DUBU_BOOTSTRAP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|s| s.max(5))
+        .unwrap_or(180);
+    Duration::from_secs(secs)
+}
+
 /// Exchange `BootstrapPeer` records and retain TCP control sockets for `BootstrapCtrl::barrier`.
 pub fn exchange_peers_with_ctrl(
     rank: usize,
@@ -127,12 +136,32 @@ pub fn exchange_peers_with_ctrl(
         let mut peers: Vec<Option<BootstrapPeer>> = vec![None; world_size];
         peers[0] = Some(local);
         let mut conns = Vec::with_capacity(world_size.saturating_sub(1));
+        let mut accepted = 0usize;
+        let expected = world_size.saturating_sub(1);
 
-        for _ in 1..world_size {
-            let (mut stream, _) = listener.accept()?;
+        while accepted < expected {
+            let (mut stream, peer_addr) = listener.accept()?;
             stream.set_nodelay(true)?;
-            let frame = read_frame(&mut stream)?;
-            let (peer, _) = BootstrapPeer::decode(&frame)?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let frame = match read_frame(&mut stream) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!(
+                        "[dubu-dist] ignoring invalid bootstrap probe from {peer_addr}: {err}"
+                    );
+                    continue;
+                }
+            };
+            let peer = match BootstrapPeer::decode(&frame) {
+                Ok((p, _)) => p,
+                Err(err) => {
+                    eprintln!(
+                        "[dubu-dist] ignoring malformed bootstrap frame from {peer_addr}: {err}"
+                    );
+                    continue;
+                }
+            };
+            stream.set_read_timeout(None)?;
             let peer_rank = peer.rank;
             if peer_rank == 0 || peer_rank >= world_size || peers[peer_rank].is_some() {
                 return Err(DistError::Protocol(format!(
@@ -141,6 +170,7 @@ pub fn exchange_peers_with_ctrl(
             }
             peers[peer_rank] = Some(peer);
             conns.push(stream);
+            accepted += 1;
         }
 
         let ordered: Vec<BootstrapPeer> = peers
@@ -164,7 +194,7 @@ pub fn exchange_peers_with_ctrl(
             },
         ))
     } else {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + bootstrap_connect_timeout();
         let mut stream = loop {
             match TcpStream::connect(bootstrap_addr) {
                 Ok(s) => break s,
@@ -237,6 +267,46 @@ mod tests {
             let (peers, ctrl) = exchange_peers_with_ctrl(1, 2, &addr, make_peer(1)).unwrap();
             assert_eq!(peers.len(), 2);
             ctrl.barrier().unwrap();
+            ctrl.barrier().unwrap();
+        });
+        t0.join().unwrap();
+        t1.join().unwrap();
+    }
+
+    #[test]
+    fn bootstrap_ignores_stray_tcp_probe() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let make_peer = |rank: usize| BootstrapPeer {
+            rank,
+            endpoint_handle: [rank as u8; 20],
+            mr_rkey: rank as u64 + 1,
+            mr_len: 1024,
+            tcp_addr: String::new(),
+        };
+
+        let addr0 = addr.clone();
+        let addr_probe = addr.clone();
+        let t0 = std::thread::spawn(move || {
+            let (peers, ctrl) = exchange_peers_with_ctrl(0, 2, &addr0, make_peer(0)).unwrap();
+            assert_eq!(peers.len(), 2);
+            ctrl.barrier().unwrap();
+        });
+        let tp = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if let Ok(mut s) = TcpStream::connect(&addr_probe) {
+                    let _ = s.write_all(b"GET / HTTP/1.0\r\n\r\n");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        tp.join().unwrap();
+        let t1 = std::thread::spawn(move || {
+            let (peers, ctrl) = exchange_peers_with_ctrl(1, 2, &addr, make_peer(1)).unwrap();
+            assert_eq!(peers.len(), 2);
             ctrl.barrier().unwrap();
         });
         t0.join().unwrap();
