@@ -40,7 +40,25 @@
     "m31-maxqual-256k": {
       "tp": 2,
       "kv_dtype": "q4_h",
+      "context": 524288,
+      "weights_gib_per_node": 99.75,
+      "kv_ik_gib_per_node_at_max_ctx": 9.96,
+      "speculative_default": "pld++ + u_prog24_self_draft"
+    },
+    "m31-maxqual-tight": {
+      "tp": 2,
+      "kv_dtype": "q4_h",
       "context": 262144,
+      "weights_gib_per_node": 104.18,
+      "kv_ik_gib_per_node_at_max_ctx": 4.98,
+      "speculative_default": "pld++ + u_prog24_self_draft"
+    },
+    "m31-uprog24-all": {
+      "tp": 2,
+      "kv_dtype": "q4_h",
+      "context": 131072,
+      "weights_gib_per_node": 107.34,
+      "kv_ik_gib_per_node_at_max_ctx": 2.49,
       "speculative_default": "pld++ + u_prog24_self_draft"
     }
   }
