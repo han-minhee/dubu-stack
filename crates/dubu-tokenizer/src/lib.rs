@@ -110,6 +110,8 @@ impl Tokenizer {
             .unwrap_or(0);
         let eot_token_id = meta
             .get_u32("tokenizer.ggml.eot_token_id")
+            .or_else(|| token_to_id.get("<turn|>").copied())
+            .or_else(|| token_to_id.get("<end_of_turn>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied());
         let add_bos_token = meta
@@ -563,7 +565,7 @@ impl Tokenizer {
         text_out
     }
 
-    /// Format OpenAI chat messages using MiniMax M3, Llama-3, or ChatML templates.
+    /// Format OpenAI chat messages using MiniMax M3, Gemma 4, Gemma 2/3, Llama-3, or ChatML templates.
     pub fn apply_chat_template(
         &self,
         messages: &[ChatMessage],
@@ -574,7 +576,22 @@ impl Tokenizer {
                 .chat_template
                 .as_deref()
                 .is_some_and(|t| t.contains("]~b]"));
+        let is_gemma4 = !is_minimax_m3
+            && (self.token_to_id.contains_key("<|turn>")
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<|turn>")));
+        let is_gemma = !is_minimax_m3
+            && !is_gemma4
+            && (self.token_to_id.contains_key("<start_of_turn>")
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<start_of_turn>")));
         let is_llama3 = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
             && (self.token_to_id.contains_key("<|start_header_id|>")
                 || self
                     .chat_template
@@ -602,6 +619,41 @@ impl Tokenizer {
             }
             if add_generation_prompt {
                 out.push_str("]~b]ai\n</mm:think>");
+            }
+        } else if is_gemma4 {
+            for msg in messages {
+                let role = match msg.role.as_str() {
+                    "assistant" => "model",
+                    other => other,
+                };
+                out.push_str("<|turn>");
+                out.push_str(role);
+                out.push('\n');
+                out.push_str(&msg.content);
+                out.push_str("<turn|>\n");
+            }
+            if add_generation_prompt {
+                out.push_str("<|turn>model\n");
+                if self.token_to_id.contains_key("<|channel>")
+                    && self.token_to_id.contains_key("<channel|>")
+                {
+                    out.push_str("<|channel>thought\n<channel|>");
+                }
+            }
+        } else if is_gemma {
+            for msg in messages {
+                let role = match msg.role.as_str() {
+                    "assistant" => "model",
+                    other => other,
+                };
+                out.push_str("<start_of_turn>");
+                out.push_str(role);
+                out.push('\n');
+                out.push_str(&msg.content);
+                out.push_str("<end_of_turn>\n");
+            }
+            if add_generation_prompt {
+                out.push_str("<start_of_turn>model\n");
             }
         } else if is_llama3 {
             if self.token_to_id.contains_key("<|begin_of_text|>") {
@@ -826,6 +878,59 @@ mod tests {
         assert_eq!(
             prompt,
             "]~!b[]~b]system\nBe concise.[e~[\n]~b]user\nHi[e~[\n]~b]ai\n</mm:think>"
+        );
+    }
+
+    #[test]
+    fn gemma4_chat_template_formats_turns() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gemma4".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<bos>".into()),
+                GgufValue::String("<eos>".into()),
+                GgufValue::String("<|turn>".into()),
+                GgufValue::String("<turn|>".into()),
+                GgufValue::String("<|channel>".into()),
+                GgufValue::String("<channel|>".into()),
+            ]),
+        );
+        kv.insert("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(1));
+        let meta = GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        };
+        let tok = Tokenizer::from_gguf(&meta).unwrap();
+        assert_eq!(tok.eot_token_id, Some(3));
+        let prompt = tok.apply_chat_template(
+            &[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "Be concise.".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Hi".into(),
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "Hello!".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Bye".into(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            prompt,
+            "<|turn>system\nBe concise.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nBye<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
         );
     }
 }
