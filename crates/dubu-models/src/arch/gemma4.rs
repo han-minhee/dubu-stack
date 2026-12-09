@@ -2238,6 +2238,13 @@ fn gpu_forward_gemma4_core(
                     .push((l_idx, full[start..start + h].to_vec()));
             }
         }
+        if batch > 1
+            && !sync_prof
+            && dev.profile.family == dubu_core::TargetFamily::QualcommAdreno
+            && (l_idx + 1).is_multiple_of(12)
+        {
+            let _ = dev.sync();
+        }
     }
 
     // Extract last `verify_k` token rows, output_norm, lm_head, softcap

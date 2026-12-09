@@ -6906,6 +6906,15 @@ pub fn gemv_q5k_soa(
         dev.record_launch();
         return;
     }
+    if batch >= 2
+        && dev.profile.family == TargetFamily::QualcommAdreno
+        && cols >= 256
+        && qs.len.is_multiple_of(4)
+        && x.len.is_multiple_of(4)
+    {
+        crate::gemm::gemm_q5k_soa(dev, qs, qh, scales_mins, x, out, batch, rows, cols);
+        return;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
     unsafe {
         gemv_q5k_soa_kernel::launch_unchecked(
@@ -6967,6 +6976,14 @@ pub fn gemv_q6k_soa(
             );
         }
         dev.record_launch();
+        return;
+    }
+    if batch >= 2
+        && dev.profile.family == TargetFamily::QualcommAdreno
+        && cols >= 256
+        && x.len.is_multiple_of(4)
+    {
+        crate::gemm::gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, rows, cols);
         return;
     }
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
