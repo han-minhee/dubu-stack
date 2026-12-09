@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -99,9 +100,38 @@ pub struct ServerState {
     load_lock: AsyncMutex<()>,
     fixed_model: bool,
     defaults: ServerDefaults,
+    device_lost: AtomicBool,
+}
+
+fn is_fatal_device_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("device was lost")
+        || lower.contains("device is lost")
+        || lower.contains("device_poison")
+        || lower.contains("poisoned")
+        || lower.contains("vkallocatememory")
+        || lower.contains("error_device_lost")
 }
 
 impl ServerState {
+    fn note_error(&self, route: &str, err: &str) -> StatusCode {
+        eprintln!("[dubu-server] ERROR {route}: {err}");
+        if is_fatal_device_error(err) {
+            if !self.device_lost.swap(true, Ordering::SeqCst) {
+                eprintln!(
+                    "[dubu-server] FATAL GPU device loss detected; marking unhealthy and exiting for supervisor restart"
+                );
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    std::process::exit(86);
+                });
+            }
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+
     pub fn with_defaults(mut self, defaults: ServerDefaults) -> Self {
         self.defaults = defaults;
         self
@@ -127,6 +157,7 @@ impl ServerState {
             load_lock: AsyncMutex::new(()),
             fixed_model: false,
             defaults: ServerDefaults::default(),
+            device_lost: AtomicBool::new(false),
         }
     }
 
@@ -162,6 +193,7 @@ impl ServerState {
             load_lock: AsyncMutex::new(()),
             fixed_model: false,
             defaults: ServerDefaults::default(),
+            device_lost: AtomicBool::new(false),
         }
     }
 
@@ -183,6 +215,7 @@ impl ServerState {
             load_lock: AsyncMutex::new(()),
             fixed_model: true,
             defaults: ServerDefaults::default(),
+            device_lost: AtomicBool::new(false),
         }
     }
 
@@ -342,13 +375,21 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 
 pub async fn serve(state: Arc<ServerState>, bind_addr: &str) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    eprintln!("[dubu-server] listening on http://{bind_addr}");
     tracing::info!("dubu-server listening on http://{bind_addr}");
     axum::serve(listener, build_router(state)).await?;
     Ok(())
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"status": "ok"}))
+async fn health(State(state): State<Arc<ServerState>>) -> Response {
+    if state.device_lost.load(Ordering::Relaxed) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "error", "reason": "gpu_device_lost"})),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(json!({"status": "ok"}))).into_response()
 }
 
 async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
@@ -848,13 +889,22 @@ async fn chat_completions(
     };
 
     if req.stream {
-        return stream_chat_sse(engine, batcher, model_id, prompt, params, stops).into_response();
+        return stream_chat_sse(state, engine, batcher, model_id, prompt, params, stops)
+            .into_response();
     }
 
     let max_tokens = params.max_tokens;
     let res = run_text_generation(engine, batcher, prompt, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
+            eprintln!(
+                "[dubu-server] POST /v1/chat/completions 200 model={model_id} prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.ttft_ms,
+                stats.prefill_tok_s,
+                stats.decode_tok_s,
+            );
             let now = epoch_secs();
             let (trimmed, hit_stop) = apply_stop_strings(&raw_text, &stops);
             let parsed = parse_minimax_output(&trimmed);
@@ -897,15 +947,16 @@ async fn chat_completions(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = state.note_error("POST /v1/chat/completions", &msg);
+            (status, Json(json!({"error": msg}))).into_response()
+        }
     }
 }
 
 fn stream_chat_sse(
+    state: Arc<ServerState>,
     engine: Arc<Engine>,
     batcher: Option<Arc<ContinuousBatcher>>,
     model_id: String,
@@ -921,6 +972,7 @@ fn stream_chat_sse(
     let now = epoch_secs();
     let req_id = format!("chatcmpl-dubu-{now}");
     let max_tokens = params.max_tokens;
+    let state_err = Arc::clone(&state);
 
     if let Some(batcher) = batcher
         && !params.speculative_ngram
@@ -932,8 +984,16 @@ fn stream_chat_sse(
             .encode(&prompt, engine.tokenizer.add_bos_token);
         let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
         tokio::spawn(async move {
-            if let Ok(Ok((_, stats))) = reply_rx.await {
-                let _ = stats_tx.send(stats);
+            match reply_rx.await {
+                Ok(Ok((_, stats))) => {
+                    let _ = stats_tx.send(stats);
+                }
+                Ok(Err(e)) => {
+                    state_err.note_error("POST /v1/chat/completions (stream)", &e.to_string());
+                }
+                Err(e) => {
+                    state_err.note_error("POST /v1/chat/completions (stream)", &e.to_string());
+                }
             }
         });
     } else {
@@ -941,10 +1001,13 @@ fn stream_chat_sse(
             let ids = engine
                 .tokenizer
                 .encode(&prompt, engine.tokenizer.add_bos_token);
-            if let Ok((_, stats)) =
-                engine.generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker))
-            {
-                let _ = stats_tx.send(stats);
+            match engine.generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker)) {
+                Ok((_, stats)) => {
+                    let _ = stats_tx.send(stats);
+                }
+                Err(e) => {
+                    state_err.note_error("POST /v1/chat/completions (stream)", &e.to_string());
+                }
             }
         });
     }
@@ -1026,6 +1089,14 @@ fn stream_chat_sse(
         }
         let final_chunk = match stats_rx.await {
             Ok(stats) => {
+                eprintln!(
+                    "[dubu-server] POST /v1/chat/completions (stream) 200 model={model_id} prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
+                    stats.prompt_tokens,
+                    stats.generated_tokens,
+                    stats.ttft_ms,
+                    stats.prefill_tok_s,
+                    stats.decode_tok_s,
+                );
                 let finish_reason = if !stopped_by_seq && stats.generated_tokens >= max_tokens {
                     "length"
                 } else {
@@ -1115,6 +1186,14 @@ async fn openai_completions(
     let res = run_text_generation(engine, batcher, req.prompt, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
+            eprintln!(
+                "[dubu-server] POST /v1/completions 200 model={model_id} prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.ttft_ms,
+                stats.prefill_tok_s,
+                stats.decode_tok_s,
+            );
             let now = epoch_secs();
             let (text, _hit_stop) = apply_stop_strings(&raw_text, &stops);
             Json(json!({
@@ -1138,11 +1217,11 @@ async fn openai_completions(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = state.note_error("POST /v1/completions", &msg);
+            (status, Json(json!({"error": msg}))).into_response()
+        }
     }
 }
 
@@ -1186,6 +1265,14 @@ async fn llama_completion(
     let res = run_text_generation(engine, batcher, req.prompt, params).await;
     match res {
         Ok((text, ids, stats)) => {
+            eprintln!(
+                "[dubu-server] POST /completion 200 prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.ttft_ms,
+                stats.prefill_tok_s,
+                stats.decode_tok_s,
+            );
             let mut body = json!({
                 "content": text,
                 "stop": true,
@@ -1201,11 +1288,11 @@ async fn llama_completion(
             }
             Json(body).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = state.note_error("POST /completion", &msg);
+            (status, Json(json!({"error": msg}))).into_response()
+        }
     }
 }
 
