@@ -174,6 +174,10 @@ fn is_fatal_device_error(msg: &str) -> bool {
         || lower.contains("usb4 recv timed out")
         || lower.contains("connectionclosed")
         || lower.contains("transportreset")
+        || lower.contains("rdma_write_imm")
+        || lower.contains("usb4-rdma error")
+        || lower.contains("peer or link failed")
+        || lower.contains("transporterr")
 }
 
 fn validate_sampling_params(temperature: f32, top_p: f32) -> std::result::Result<(), HttpError> {
@@ -2087,6 +2091,12 @@ mod tests {
         ));
         assert!(is_fatal_device_error(
             "HSA_STATUS_ERROR_MEMORY_FAULT on device 0"
+        ));
+        assert!(is_fatal_device_error(
+            "model error: unsupported or invalid model: distributed protocol error: rdma_write_imm send failed with status TransportErr"
+        ));
+        assert!(is_fatal_device_error(
+            "distributed error: distributed protocol error: usb4-rdma error: peer or link failed"
         ));
         assert!(!is_fatal_device_error("KV error: out of blocks"));
 
