@@ -850,12 +850,15 @@ fn cmd_run(
     let kv_st = engine.kv_offload_stats();
     if kv_st.ssd_spills > 0 || kv_st.ssd_restores > 0 {
         eprintln!(
-            "kv spill: evictions={}, spills={} ({:.2} MiB), restores={} ({:.2} MiB)",
+            "kv spill: evictions={}, spills={} ({:.2} MiB), restores={} ({:.2} MiB, batches={}, inflight_hits={}), direct_io={}",
             kv_st.prefix_evictions,
             kv_st.ssd_spills,
             kv_st.ssd_bytes_written as f64 / (1024.0 * 1024.0),
             kv_st.ssd_restores,
             kv_st.ssd_bytes_read as f64 / (1024.0 * 1024.0),
+            kv_st.ssd_batch_restores,
+            kv_st.ssd_inflight_hits,
+            kv_st.ssd_direct_io_active,
         );
     }
     if stats.allreduce_calls > 0 || stats.comm_ms > 0.0 {
@@ -1453,12 +1456,15 @@ fn cmd_bench(
         let kv_st = engine.kv_offload_stats();
         if kv_st.ssd_spills > 0 || kv_st.ssd_restores > 0 {
             println!(
-                "kv spill: evictions={} | spills={} ({:.2} MiB) | restores={} ({:.2} MiB)",
+                "kv spill: evictions={} | spills={} ({:.2} MiB) | restores={} ({:.2} MiB, batches={}, inflight_hits={}) | direct_io={}",
                 kv_st.prefix_evictions,
                 kv_st.ssd_spills,
                 kv_st.ssd_bytes_written as f64 / (1024.0 * 1024.0),
                 kv_st.ssd_restores,
                 kv_st.ssd_bytes_read as f64 / (1024.0 * 1024.0),
+                kv_st.ssd_batch_restores,
+                kv_st.ssd_inflight_hits,
+                kv_st.ssd_direct_io_active,
             );
         }
         let _ = engine.shutdown_workers();
