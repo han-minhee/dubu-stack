@@ -2,11 +2,19 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail, ensure};
 use dubu_kv::KvDType;
-use dubu_server::{CatalogModel, SsdOffloadConfig, SsdOffloadMode};
+use dubu_server::{CatalogModel, ModelRole, SsdOffloadConfig, SsdOffloadMode};
 
 use crate::catalog::{Cache, Model};
 
 pub fn native_model(model: &Model, path: PathBuf) -> Result<CatalogModel> {
+    native_model_with_role(model, path, ModelRole::default())
+}
+
+pub fn native_model_with_role(
+    model: &Model,
+    path: PathBuf,
+    role: ModelRole,
+) -> Result<CatalogModel> {
     let kv_dtype = match model.cache {
         Cache::F16 => KvDType::F16,
         Cache::Q8_0 => KvDType::Q8_0,
@@ -31,6 +39,7 @@ pub fn native_model(model: &Model, path: PathBuf) -> Result<CatalogModel> {
         kv_dtype,
         repack_soa: true,
         ssd_offload,
+        role,
     })
 }
 

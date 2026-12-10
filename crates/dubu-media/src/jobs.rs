@@ -56,6 +56,7 @@ impl JobStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
+    P1Audio,
     P2Image,
     P3Video,
 }
@@ -63,6 +64,7 @@ pub enum Priority {
 impl Priority {
     pub fn parse(value: &str) -> Result<Self> {
         match value {
+            "P1_audio" => Ok(Self::P1Audio),
             "P2_image" => Ok(Self::P2Image),
             "P3_video" => Ok(Self::P3Video),
             _ => bail!("Unsupported media job priority: {value:?}"),
@@ -71,6 +73,7 @@ impl Priority {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::P1Audio => "P1_audio",
             Self::P2Image => "P2_image",
             Self::P3Video => "P3_video",
         }
@@ -78,6 +81,7 @@ impl Priority {
 
     pub fn rank(self) -> u8 {
         match self {
+            Self::P1Audio => 1,
             Self::P2Image => 2,
             Self::P3Video => 3,
         }

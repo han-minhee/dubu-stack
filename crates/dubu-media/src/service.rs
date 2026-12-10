@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 
+use crate::audio::{
+    OpenAiAudioClient, SttRequest, TranscriptResult, TtsRequest, format_stt_response,
+    voices_catalog,
+};
 use crate::comfyui::ComfyClient;
 use crate::errors::MediaError;
 use crate::jobs::{
@@ -20,9 +24,12 @@ use crate::jobs::{
 use crate::models::{ModelLock, load_lock};
 use crate::video::{VCN_CODEC_ORDER, transcode_to_mp4_atomic};
 use crate::workflows::{
-    allowed_h3_size, allowed_krea_size, allowed_wan22_size, build_krea2_workflow,
-    build_minimax_h3_workflow, build_wan22_ti2v_workflow, canonical_digest, krea2_workflow_sha256,
-    load_workflow_spec, sha256_bytes,
+    allowed_dit_image_size, allowed_h3_size, allowed_krea_size, allowed_ltx25_size,
+    allowed_minimax_h3_video_size, allowed_wan22_size, build_flux3_klein_workflow,
+    build_krea2_workflow, build_ltx25_workflow, build_minimax_h3_video_workflow,
+    build_minimax_h3_workflow, build_moss_image_workflow, build_qwen_image_2_1_workflow,
+    build_stt_workflow, build_tts_workflow, build_wan22_ti2v_workflow, canonical_digest,
+    krea2_workflow_sha256, load_workflow_spec, sha256_bytes,
 };
 
 pub type YieldHook = Arc<dyn Fn(&str, Duration) -> bool + Send + Sync>;
@@ -31,6 +38,8 @@ pub type AdmissionHook = Arc<dyn Fn(&str) -> Result<(), (String, Option<u64>)> +
 #[derive(Debug, Clone)]
 pub struct MediaConfig {
     pub comfy_url: String,
+    pub tts_url: Option<String>,
+    pub stt_url: Option<String>,
     pub state_dir: PathBuf,
     pub model_root: Option<PathBuf>,
     pub lock_path: PathBuf,
@@ -51,6 +60,8 @@ impl MediaConfig {
     ) -> Self {
         Self {
             comfy_url: comfy_url.into(),
+            tts_url: None,
+            stt_url: None,
             state_dir: state_dir.into(),
             model_root: None,
             lock_path: lock_path.into(),
@@ -70,6 +81,7 @@ pub struct MediaService {
     krea_workflow_sha: String,
     krea_styles: BTreeMap<String, Value>,
     pub comfy: ComfyClient,
+    pub audio_client: OpenAiAudioClient,
     pub job_store: Arc<MediaJobStore>,
     render_lock: Arc<AsyncMutex<()>>,
     yield_hook: Option<YieldHook>,
@@ -172,6 +184,7 @@ impl MediaService {
             config.poll_interval,
             config.render_timeout,
         )?;
+        let audio_client = OpenAiAudioClient::new(config.render_timeout)?;
         let job_store = Arc::new(MediaJobStore::new(&config.state_dir)?);
         let _ = job_store.recover_incomplete_jobs()?;
 
@@ -181,6 +194,7 @@ impl MediaService {
             krea_workflow_sha,
             krea_styles,
             comfy,
+            audio_client,
             job_store,
             render_lock: Arc::new(AsyncMutex::new(())),
             yield_hook,
@@ -224,8 +238,8 @@ impl MediaService {
 
     pub fn loras_status(&self) -> Value {
         let mut out = serde_json::Map::new();
-        if let Some(krea) = self.lock_data.models.get("krea-2-turbo-bf16") {
-            for (name, spec) in &krea.loras {
+        for (model_id, entry) in &self.lock_data.models {
+            for (name, spec) in &entry.loras {
                 let ok = self.artifact_present(&spec.target, spec.size);
                 let file_name = Path::new(&spec.target)
                     .file_name()
@@ -234,6 +248,7 @@ impl MediaService {
                 out.insert(
                     name.clone(),
                     json!({
+                        "model": model_id,
                         "status": if ok { "verified" } else { "missing" },
                         "file": file_name,
                         "trigger": spec.trigger.clone().unwrap_or_default(),
@@ -264,12 +279,34 @@ impl MediaService {
                     "id": id,
                     "object": "model",
                     "name": entry.name,
+                    "modality": entry.modality_str(),
+                    "license": entry.license,
                     "ready": ready && !disabled,
                     "disabled": disabled,
                     "revision": entry.revision,
                 })
             })
             .collect()
+    }
+
+    pub fn voices_status(&self) -> Value {
+        let mut catalog = voices_catalog();
+        let tts_ready: BTreeMap<String, bool> = self
+            .lock_data
+            .models
+            .iter()
+            .filter(|(_, e)| e.modality_str() == "tts")
+            .map(|(id, e)| {
+                let ready = e
+                    .files
+                    .iter()
+                    .all(|f| self.artifact_present(&f.target, f.size))
+                    && !self.config.disabled_models.contains(id);
+                (id.clone(), ready)
+            })
+            .collect();
+        catalog["ready"] = json!(tts_ready);
+        catalog
     }
 
     pub async fn health(&self) -> Value {
@@ -295,7 +332,11 @@ impl MediaService {
         })
     }
 
-    fn resolve_krea_lora(&self, body: &Value) -> Result<(Option<String>, f64), MediaError> {
+    fn resolve_model_lora(
+        &self,
+        model: &str,
+        body: &Value,
+    ) -> Result<(Option<String>, f64), MediaError> {
         if let Some(loras_val) = body.get("loras")
             && !loras_val.is_null()
         {
@@ -317,15 +358,15 @@ impl MediaService {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| MediaError::bad_request("invalid_loras", "invalid_loras"))?;
-                let krea_loras = self
+                let model_loras = self
                     .lock_data
                     .models
-                    .get("krea-2-turbo-bf16")
+                    .get(model)
                     .map(|m| &m.loras)
                     .ok_or_else(|| {
                         MediaError::bad_request("unknown_lora", format!("Unknown LoRA {name:?}"))
                     })?;
-                let spec = krea_loras.get(name).ok_or_else(|| {
+                let spec = model_loras.get(name).ok_or_else(|| {
                     MediaError::bad_request("unknown_lora", format!("Unknown LoRA {name:?}"))
                 })?;
                 if !self.artifact_present(&spec.target, spec.size) {
@@ -351,7 +392,8 @@ impl MediaService {
             }
         }
 
-        if let Some(style) = body.get("style")
+        if model == "krea-2-turbo-bf16"
+            && let Some(style) = body.get("style")
             && !style.is_null()
         {
             let digest = canonical_digest(style);
@@ -365,6 +407,28 @@ impl MediaService {
             }
         }
         Ok((None, 1.0))
+    }
+
+    async fn upload_optional_reference(
+        &self,
+        obj: &serde_json::Map<String, Value>,
+    ) -> Result<Option<String>, MediaError> {
+        let Some(ref_b64) = obj
+            .get("reference_b64")
+            .or_else(|| obj.get("image_b64"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let ref_bytes = BASE64
+            .decode(ref_b64)
+            .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+        let ref_name = obj
+            .get("reference_filename")
+            .and_then(Value::as_str)
+            .unwrap_or("reference.png");
+        Ok(Some(self.comfy.upload_image(ref_name, ref_bytes).await?))
     }
 
     async fn prepare_image_request(
@@ -459,7 +523,7 @@ impl MediaService {
                 "invalid_cfg",
                 "cfg must be a finite number between 0.0 and 30.0",
             )?;
-            let (lora_file, lora_strength) = self.resolve_krea_lora(body)?;
+            let (lora_file, lora_strength) = self.resolve_model_lora(model, body)?;
             let key = request_id.unwrap_or(payload_hash.as_str());
             let prompt_id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
@@ -568,6 +632,175 @@ impl MediaService {
             let meta = json!({
                 "model": model,
                 "kind": kind,
+                "size": size_str,
+                "seed": seed,
+                "prompt_id": prompt_id,
+            });
+            return Ok((prompt_id, graph, seed, meta));
+        }
+
+        if model == "flux-3-image-klein" {
+            let size_str = obj
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1024x1024");
+            let dims = allowed_dit_image_size(size_str).ok_or_else(|| {
+                MediaError::bad_request(
+                    "invalid_size",
+                    format!("Unsupported FLUX.3 Klein size: {size_str}"),
+                )
+            })?;
+            let seed = match obj.get("seed") {
+                None | Some(Value::Null) => u64::from_str_radix(&payload_hash[..15], 16)
+                    .map_err(|_| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+            };
+            let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(15) as u32;
+            let cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(1.0);
+            let denoise = obj.get("denoise").and_then(Value::as_f64).unwrap_or(0.75);
+            let neg = obj
+                .get("negative_prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let ref_uploaded = self.upload_optional_reference(obj).await?;
+            let key = request_id.unwrap_or(payload_hash.as_str());
+            let prompt_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("dubu-image:flux3:{key}").as_bytes(),
+            )
+            .to_string();
+            let graph = build_flux3_klein_workflow(
+                &self.config.workflows_dir,
+                prompt,
+                neg,
+                dims.0,
+                dims.1,
+                seed,
+                steps,
+                cfg,
+                denoise,
+                ref_uploaded.as_deref(),
+                &format!("dubu/flux3/{prompt_id}"),
+            )
+            .map_err(|e| MediaError::bad_request("invalid_flux3_request", e.to_string()))?;
+            let meta = json!({
+                "model": model,
+                "size": size_str,
+                "seed": seed,
+                "prompt_id": prompt_id,
+            });
+            return Ok((prompt_id, graph, seed, meta));
+        }
+
+        if model == "qwen-image-2.1-turbo" {
+            let size_str = obj
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1024x1024");
+            let dims = allowed_dit_image_size(size_str).ok_or_else(|| {
+                MediaError::bad_request(
+                    "invalid_size",
+                    format!("Unsupported Qwen-Image 2.1 size: {size_str}"),
+                )
+            })?;
+            let seed = match obj.get("seed") {
+                None | Some(Value::Null) => u64::from_str_radix(&payload_hash[..15], 16)
+                    .map_err(|_| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+            };
+            let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(8) as u32;
+            let cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(1.0);
+            let denoise = obj.get("denoise").and_then(Value::as_f64).unwrap_or(0.75);
+            let (lora_file, lora_strength) = self.resolve_model_lora(model, body)?;
+            let ref_uploaded = self.upload_optional_reference(obj).await?;
+            let key = request_id.unwrap_or(payload_hash.as_str());
+            let prompt_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("dubu-image:qwen21:{key}").as_bytes(),
+            )
+            .to_string();
+            let graph = build_qwen_image_2_1_workflow(
+                &self.config.workflows_dir,
+                prompt,
+                dims.0,
+                dims.1,
+                seed,
+                steps,
+                cfg,
+                denoise,
+                lora_file.as_deref(),
+                lora_strength,
+                ref_uploaded.as_deref(),
+                &format!("dubu/qwen_image_2_1/{prompt_id}"),
+            )
+            .map_err(|e| MediaError::bad_request("invalid_qwen_image_request", e.to_string()))?;
+            let meta = json!({
+                "model": model,
+                "size": size_str,
+                "seed": seed,
+                "prompt_id": prompt_id,
+            });
+            return Ok((prompt_id, graph, seed, meta));
+        }
+
+        if model == "moss-image-sft" {
+            let size_str = obj
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1024x1024");
+            let dims = allowed_dit_image_size(size_str).ok_or_else(|| {
+                MediaError::bad_request(
+                    "invalid_size",
+                    format!("Unsupported MOSS-Image size: {size_str}"),
+                )
+            })?;
+            let seed = match obj.get("seed") {
+                None | Some(Value::Null) => u64::from_str_radix(&payload_hash[..15], 16)
+                    .map_err(|_| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+            };
+            let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(25) as u32;
+            let cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(2.5);
+            let denoise = obj.get("denoise").and_then(Value::as_f64).unwrap_or(0.75);
+            let neg = obj
+                .get("negative_prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (lora_file, lora_strength) = self.resolve_model_lora(model, body)?;
+            let ref_uploaded = self.upload_optional_reference(obj).await?;
+            let key = request_id.unwrap_or(payload_hash.as_str());
+            let prompt_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("dubu-image:moss:{key}").as_bytes(),
+            )
+            .to_string();
+            let graph = build_moss_image_workflow(
+                &self.config.workflows_dir,
+                prompt,
+                neg,
+                dims.0,
+                dims.1,
+                seed,
+                steps,
+                cfg,
+                denoise,
+                lora_file.as_deref(),
+                lora_strength,
+                ref_uploaded.as_deref(),
+                &format!("dubu/moss_image/{prompt_id}"),
+            )
+            .map_err(|e| MediaError::bad_request("invalid_moss_request", e.to_string()))?;
+            let meta = json!({
+                "model": model,
                 "size": size_str,
                 "seed": seed,
                 "prompt_id": prompt_id,
@@ -720,6 +953,137 @@ impl MediaService {
         Ok(json!({ "data": [item] }))
     }
 
+    pub async fn edit_image(&self, mut body: Value) -> Result<Value, MediaError> {
+        let Some(obj) = body.as_object_mut() else {
+            return Err(MediaError::bad_request("invalid_json", "invalid_json"));
+        };
+        let has_ref = obj
+            .get("reference_b64")
+            .or_else(|| obj.get("image_b64"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_ref {
+            return Err(MediaError::bad_request(
+                "missing_reference",
+                "Image editing requires 'image' (multipart) or 'reference_b64'",
+            ));
+        }
+        if obj
+            .get("model")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            obj.insert("model".into(), json!("flux-3-image-klein"));
+        }
+        self.generate(body).await
+    }
+
+    pub async fn synthesize_speech(
+        &self,
+        body: Value,
+    ) -> Result<(Vec<u8>, String, String, String), MediaError> {
+        let req = TtsRequest::from_json(&body)?;
+        self.ensure_model_enabled(&req.model)?;
+        self.check_admission(&req.model)?;
+
+        let bytes = if let Some(tts_url) = &self.config.tts_url {
+            self.audio_client.speech(tts_url, &req).await?
+        } else {
+            let _guard = self.render_lock.lock().await;
+            if !self.comfy.queue_idle().await? {
+                return Err(MediaError::unavailable("audio_worker_busy", ""));
+            }
+            let ref_uploaded = match &req.reference_audio {
+                Some(ref_bytes) => Some(
+                    self.comfy
+                        .upload_audio("reference.wav", ref_bytes.clone())
+                        .await?,
+                ),
+                None => None,
+            };
+            let key = canonical_digest(&body);
+            let prompt_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("dubu-tts:{}:{key}", req.model).as_bytes(),
+            )
+            .to_string();
+            let graph = build_tts_workflow(
+                &self.config.workflows_dir,
+                &req.model,
+                &req.input,
+                &req.voice,
+                &req.language,
+                req.speed,
+                req.emotion.as_deref(),
+                req.seed,
+                ref_uploaded.as_deref(),
+                &format!("dubu/tts/{prompt_id}"),
+            )
+            .map_err(|e| MediaError::bad_request("invalid_tts_request", e.to_string()))?;
+            let rendered = self
+                .comfy
+                .render_media(&prompt_id, &graph, || false)
+                .await?;
+            rendered.bytes
+        };
+        let digest = sha256_bytes(&bytes);
+        Ok((
+            bytes,
+            req.response_format.mime_type().to_owned(),
+            digest,
+            req.model,
+        ))
+    }
+
+    pub async fn transcribe_audio(
+        &self,
+        req: SttRequest,
+    ) -> Result<(Vec<u8>, &'static str), MediaError> {
+        req.validate()?;
+        self.ensure_model_enabled(&req.model)?;
+        self.check_admission(&req.model)?;
+
+        let transcript = if let Some(stt_url) = &self.config.stt_url {
+            self.audio_client.transcribe(stt_url, &req).await?
+        } else {
+            let _guard = self.render_lock.lock().await;
+            if !self.comfy.queue_idle().await? {
+                return Err(MediaError::unavailable("audio_worker_busy", ""));
+            }
+            let uploaded = self
+                .comfy
+                .upload_audio(&req.filename, req.audio_bytes.clone())
+                .await?;
+            let prompt_id = Uuid::new_v4().to_string();
+            let graph = build_stt_workflow(
+                &self.config.workflows_dir,
+                &req.model,
+                &uploaded,
+                &req.language,
+                &req.task,
+                &req.transcript_mode,
+                req.word_timestamps,
+                &req.prompt,
+            )
+            .map_err(|e| MediaError::bad_request("invalid_stt_request", e.to_string()))?;
+            let rendered = self
+                .comfy
+                .render_media(&prompt_id, &graph, || false)
+                .await?;
+            if let Some(val) = rendered.text_output {
+                TranscriptResult::from_comfy_value(&val)
+            } else {
+                let parsed: Value = serde_json::from_slice(&rendered.bytes).unwrap_or_else(
+                    |_| json!({ "text": String::from_utf8_lossy(&rendered.bytes).to_string() }),
+                );
+                TranscriptResult::from_comfy_value(&parsed)
+            }
+        };
+
+        let (formatted, content_type) = format_stt_response(&transcript, req.response_format);
+        Ok((formatted.into_bytes(), content_type))
+    }
+
     fn validate_media_job_payload(
         &self,
         body: &Value,
@@ -727,17 +1091,41 @@ impl MediaService {
         let obj = body
             .as_object()
             .ok_or_else(|| MediaError::bad_request("invalid_json", "invalid_json"))?;
-        let prompt = obj
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty() && s.len() <= 8000)
-            .ok_or_else(|| MediaError::bad_request("invalid_prompt", "invalid_prompt"))?;
         let model = obj
             .get("model")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("krea-2-turbo-bf16");
         self.ensure_model_enabled(model)?;
+
+        if matches!(model, "zonos3-mini" | "libra-tts") {
+            let tts_req = TtsRequest::from_json(body)?;
+            let priority = obj
+                .get("priority")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("P1_audio");
+            return Ok(("tts".into(), tts_req.model, priority.into(), 1));
+        }
+
+        if matches!(
+            model,
+            "cohere-transcribe-2.0" | "cohere-transcribe-2.0-nano"
+        ) {
+            let stt_req = SttRequest::from_json(body, "transcribe")?;
+            let priority = obj
+                .get("priority")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("P1_audio");
+            return Ok(("stt".into(), stt_req.model, priority.into(), 1));
+        }
+
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && s.len() <= 8000)
+            .ok_or_else(|| MediaError::bad_request("invalid_prompt", "invalid_prompt"))?;
 
         if model == "wan2.2-ti2v-5b" {
             let size_str = obj
@@ -825,6 +1213,140 @@ impl MediaService {
             return Ok(("video".into(), model.into(), priority.into(), steps));
         }
 
+        if model == "ltx-2.5-distilled" {
+            let size_str = obj
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1280x736");
+            let dims = allowed_ltx25_size(size_str).ok_or_else(|| {
+                MediaError::bad_request(
+                    "invalid_size",
+                    format!("Unsupported LTX-2.5 size: {size_str}"),
+                )
+            })?;
+            let frames = obj.get("frames").and_then(Value::as_u64).unwrap_or(121) as u32;
+            let fps = obj.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32;
+            let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(8) as u32;
+            let video_cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(1.0);
+            let audio_cfg = obj.get("audio_cfg").and_then(Value::as_f64).unwrap_or(1.0);
+            let generate_audio = obj
+                .get("generate_audio")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let seed = match obj.get("seed") {
+                None | Some(Value::Null) => 42u64,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+            };
+            let has_ref = if let Some(v) = obj.get("reference_b64")
+                && !v.is_null()
+            {
+                let s = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| MediaError::bad_request("invalid_reference_b64", ""))?;
+                BASE64
+                    .decode(s)
+                    .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+                true
+            } else {
+                false
+            };
+            build_ltx25_workflow(
+                &self.config.workflows_dir,
+                prompt,
+                obj.get("negative_prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                dims.0,
+                dims.1,
+                frames,
+                fps,
+                seed,
+                video_cfg,
+                audio_cfg,
+                generate_audio,
+                has_ref.then_some("placeholder.png"),
+                "dubu/ltx25",
+            )
+            .map_err(|e| MediaError::bad_request("invalid_video_request", e.to_string()))?;
+            let priority = obj
+                .get("priority")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("P3_video");
+            return Ok(("video".into(), model.into(), priority.into(), steps));
+        }
+
+        if model == "minimax-h3-video" {
+            let size_str = obj
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1280x720");
+            let dims = allowed_minimax_h3_video_size(size_str).ok_or_else(|| {
+                MediaError::bad_request(
+                    "invalid_size",
+                    format!("Unsupported MiniMax H3 video size: {size_str}"),
+                )
+            })?;
+            let frames = obj.get("frames").and_then(Value::as_u64).unwrap_or(97) as u32;
+            let fps = obj.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32;
+            let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(24) as u32;
+            let cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(5.0);
+            let generate_audio = obj
+                .get("generate_audio")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let seed = match obj.get("seed") {
+                None | Some(Value::Null) => 42u64,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+            };
+            let (lora_file, lora_strength) = self.resolve_model_lora(model, body)?;
+            let has_first = if let Some(v) = obj.get("reference_b64")
+                && !v.is_null()
+            {
+                let s = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| MediaError::bad_request("invalid_reference_b64", ""))?;
+                BASE64
+                    .decode(s)
+                    .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+                true
+            } else {
+                false
+            };
+            build_minimax_h3_video_workflow(
+                &self.config.workflows_dir,
+                prompt,
+                dims.0,
+                dims.1,
+                frames,
+                fps,
+                steps,
+                cfg,
+                seed,
+                generate_audio,
+                lora_file.as_deref(),
+                lora_strength,
+                has_first.then_some("placeholder.png"),
+                None,
+                "dubu/minimax_h3_video",
+            )
+            .map_err(|e| MediaError::bad_request("invalid_video_request", e.to_string()))?;
+            let priority = obj
+                .get("priority")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("P3_video");
+            return Ok(("video".into(), model.into(), priority.into(), steps));
+        }
+
         if model == "krea-2-turbo-bf16" {
             let size_str = obj
                 .get("size")
@@ -853,7 +1375,42 @@ impl MediaService {
                 "invalid_cfg",
                 "cfg must be a finite number between 0.0 and 30.0",
             )?;
-            self.resolve_krea_lora(body)?;
+            self.resolve_model_lora(model, body)?;
+            let priority = obj
+                .get("priority")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("P2_image");
+            return Ok(("image".into(), model.into(), priority.into(), steps));
+        }
+
+        if matches!(
+            model,
+            "flux-3-image-klein" | "qwen-image-2.1-turbo" | "moss-image-sft"
+        ) {
+            let size_str = obj
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1024x1024");
+            if allowed_dit_image_size(size_str).is_none() {
+                return Err(MediaError::bad_request(
+                    "invalid_size",
+                    format!("Unsupported {model} size: {size_str}"),
+                ));
+            }
+            let default_steps = match model {
+                "qwen-image-2.1-turbo" => 8,
+                "flux-3-image-klein" => 15,
+                _ => 25,
+            };
+            let steps = obj
+                .get("steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_steps) as u32;
+            if matches!(model, "qwen-image-2.1-turbo" | "moss-image-sft") {
+                self.resolve_model_lora(model, body)?;
+            }
             let priority = obj
                 .get("priority")
                 .and_then(Value::as_str)
@@ -1096,6 +1653,116 @@ impl MediaService {
             return Ok((prompt_id, graph));
         }
 
+        if model == "ltx-2.5-distilled" {
+            let size_str = payload
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1280x736");
+            let dims = allowed_ltx25_size(size_str)
+                .ok_or_else(|| MediaError::bad_request("invalid_size", ""))?;
+            let ref_uploaded = payload
+                .as_object()
+                .map(|o| self.upload_optional_reference(o));
+            let ref_uploaded = match ref_uploaded {
+                Some(fut) => fut.await?,
+                None => None,
+            };
+            let prompt_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("dubu-video:ltx25:{job_id}").as_bytes(),
+            )
+            .to_string();
+            let prompt = payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let graph = build_ltx25_workflow(
+                &self.config.workflows_dir,
+                prompt,
+                payload
+                    .get("negative_prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                dims.0,
+                dims.1,
+                payload.get("frames").and_then(Value::as_u64).unwrap_or(121) as u32,
+                payload.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32,
+                payload.get("seed").and_then(Value::as_u64).unwrap_or(42),
+                payload.get("cfg").and_then(Value::as_f64).unwrap_or(1.0),
+                payload
+                    .get("audio_cfg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0),
+                payload
+                    .get("generate_audio")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                ref_uploaded.as_deref(),
+                &format!("dubu/ltx25/{job_id}"),
+            )
+            .map_err(|e| MediaError::bad_request("invalid_video_request", e.to_string()))?;
+            return Ok((prompt_id, graph));
+        }
+
+        if model == "minimax-h3-video" {
+            let size_str = payload
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1280x720");
+            let dims = allowed_minimax_h3_video_size(size_str)
+                .ok_or_else(|| MediaError::bad_request("invalid_size", ""))?;
+            let ref_uploaded = match payload.as_object() {
+                Some(o) => self.upload_optional_reference(o).await?,
+                None => None,
+            };
+            let last_uploaded = if let Some(b64) = payload
+                .get("last_frame_b64")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let bytes = BASE64
+                    .decode(b64)
+                    .map_err(|_| MediaError::bad_request("invalid_last_frame_b64", ""))?;
+                Some(self.comfy.upload_image("last_frame.png", bytes).await?)
+            } else {
+                None
+            };
+            let (lora_file, lora_strength) = self.resolve_model_lora(model, payload)?;
+            let prompt_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("dubu-video:minimax_h3:{job_id}").as_bytes(),
+            )
+            .to_string();
+            let prompt = payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let graph = build_minimax_h3_video_workflow(
+                &self.config.workflows_dir,
+                prompt,
+                dims.0,
+                dims.1,
+                payload.get("frames").and_then(Value::as_u64).unwrap_or(97) as u32,
+                payload.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32,
+                payload.get("steps").and_then(Value::as_u64).unwrap_or(24) as u32,
+                payload.get("cfg").and_then(Value::as_f64).unwrap_or(5.0),
+                payload.get("seed").and_then(Value::as_u64).unwrap_or(42),
+                payload
+                    .get("generate_audio")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                lora_file.as_deref(),
+                lora_strength,
+                ref_uploaded.as_deref(),
+                last_uploaded.as_deref(),
+                &format!("dubu/minimax_h3_video/{job_id}"),
+            )
+            .map_err(|e| MediaError::bad_request("invalid_video_request", e.to_string()))?;
+            return Ok((prompt_id, graph));
+        }
+
         let (prompt_id, graph, _, _) = self.prepare_image_request(payload).await?;
         Ok((prompt_id, graph))
     }
@@ -1114,6 +1781,34 @@ impl MediaService {
                     tracing::error!("media job store poll error: {err:#}");
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
+            }
+        }
+    }
+
+    async fn commit_and_finish(&self, job_id: &str, bytes: &[u8], ext: &str, mime: String) {
+        match self.job_store.commit_artifact(job_id, bytes, ext) {
+            Ok((path, sha)) => {
+                let _ = self.job_store.transition(
+                    job_id,
+                    JobStatus::Succeeded,
+                    TransitionPatch {
+                        artifact_path: Some(path.display().to_string()),
+                        artifact_sha256: Some(sha),
+                        artifact_mime: Some(mime),
+                        ..TransitionPatch::default()
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = self.job_store.transition(
+                    job_id,
+                    JobStatus::Failed,
+                    TransitionPatch {
+                        error_code: Some("artifact_commit_failed".into()),
+                        error_message: Some(err.to_string()),
+                        ..TransitionPatch::default()
+                    },
+                );
             }
         }
     }
@@ -1163,6 +1858,100 @@ impl MediaService {
             .transition(&job_id, JobStatus::Encoding, TransitionPatch::default())
             .is_err()
         {
+            return;
+        }
+
+        if job.media_type == "tts" {
+            let _ = self.job_store.transition(
+                &job_id,
+                JobStatus::Denoising,
+                TransitionPatch {
+                    step_current: Some(0),
+                    ..TransitionPatch::default()
+                },
+            );
+            match self.synthesize_speech(job.payload.clone()).await {
+                Ok((bytes, mime, _sha, _model)) => {
+                    let ext = match mime.as_str() {
+                        "audio/mpeg" => "mp3",
+                        "audio/ogg" => "opus",
+                        "audio/flac" => "flac",
+                        "audio/aac" => "aac",
+                        "audio/pcm" => "pcm",
+                        _ => "wav",
+                    };
+                    let _ = self.job_store.transition(
+                        &job_id,
+                        JobStatus::VaeDecode,
+                        TransitionPatch {
+                            step_current: Some(job.step_total),
+                            ..TransitionPatch::default()
+                        },
+                    );
+                    self.commit_and_finish(&job_id, &bytes, ext, mime).await;
+                }
+                Err(err) => {
+                    let _ = self.job_store.transition(
+                        &job_id,
+                        JobStatus::Failed,
+                        TransitionPatch {
+                            error_code: Some(err.code.to_owned()),
+                            error_message: Some(err.message),
+                            ..TransitionPatch::default()
+                        },
+                    );
+                }
+            }
+            return;
+        }
+
+        if job.media_type == "stt" {
+            let _ = self.job_store.transition(
+                &job_id,
+                JobStatus::Denoising,
+                TransitionPatch {
+                    step_current: Some(0),
+                    ..TransitionPatch::default()
+                },
+            );
+            let res = match SttRequest::from_json(&job.payload, "transcribe") {
+                Ok(req) => self.transcribe_audio(req).await,
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok((bytes, mime)) => {
+                    let ext = if mime.contains("subrip") {
+                        "srt"
+                    } else if mime.contains("vtt") {
+                        "vtt"
+                    } else if mime.contains("text/plain") {
+                        "txt"
+                    } else {
+                        "json"
+                    };
+                    let _ = self.job_store.transition(
+                        &job_id,
+                        JobStatus::VaeDecode,
+                        TransitionPatch {
+                            step_current: Some(job.step_total),
+                            ..TransitionPatch::default()
+                        },
+                    );
+                    self.commit_and_finish(&job_id, &bytes, ext, mime.to_owned())
+                        .await;
+                }
+                Err(err) => {
+                    let _ = self.job_store.transition(
+                        &job_id,
+                        JobStatus::Failed,
+                        TransitionPatch {
+                            error_code: Some(err.code.to_owned()),
+                            error_message: Some(err.message),
+                            ..TransitionPatch::default()
+                        },
+                    );
+                }
+            }
             return;
         }
 
@@ -1254,6 +2043,11 @@ impl MediaService {
         );
 
         if job.media_type == "video" {
+            if rendered.filename.to_ascii_lowercase().ends_with(".mp4") {
+                self.commit_and_finish(&job_id, &rendered.bytes, "mp4", "video/mp4".into())
+                    .await;
+                return;
+            }
             let _ = self.job_store.transition(
                 &job_id,
                 JobStatus::Transcoding,
@@ -1387,33 +2181,7 @@ impl MediaService {
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("png");
-        match self
-            .job_store
-            .commit_artifact(&job_id, &rendered.bytes, ext)
-        {
-            Ok((path, sha)) => {
-                let _ = self.job_store.transition(
-                    &job_id,
-                    JobStatus::Succeeded,
-                    TransitionPatch {
-                        artifact_path: Some(path.display().to_string()),
-                        artifact_sha256: Some(sha),
-                        artifact_mime: Some(rendered.mime),
-                        ..TransitionPatch::default()
-                    },
-                );
-            }
-            Err(err) => {
-                let _ = self.job_store.transition(
-                    &job_id,
-                    JobStatus::Failed,
-                    TransitionPatch {
-                        error_code: Some("artifact_commit_failed".into()),
-                        error_message: Some(err.to_string()),
-                        ..TransitionPatch::default()
-                    },
-                );
-            }
-        }
+        self.commit_and_finish(&job_id, &rendered.bytes, ext, rendered.mime)
+            .await;
     }
 }

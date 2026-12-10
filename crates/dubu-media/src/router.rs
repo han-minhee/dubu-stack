@@ -4,12 +4,16 @@ use std::time::Duration;
 use axum::Json;
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::State;
+use axum::extract::{FromRequest, Multipart, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+use crate::audio::{DEFAULT_STT_MODEL, SttRequest, SttResponseFormat};
+use crate::errors::MediaError;
 use crate::jobs::validate_job_id;
 use crate::service::MediaService;
 
@@ -63,6 +67,199 @@ async fn handle(State(state): State<Arc<MediaRouterState>>, request: Request<Bod
     handle_with_state(&state.service, state.expected_bearer.as_deref(), request).await
 }
 
+async fn read_json_payload(body: Body) -> Result<Value, Response> {
+    let bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_BODY_BYTES)).await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_body_size" })),
+            )
+                .into_response());
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({ "error": "request_body_timeout" })),
+            )
+                .into_response());
+        }
+    };
+    if bytes.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_body_size" })),
+        )
+            .into_response());
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_json" })),
+        )
+            .into_response());
+    };
+    if !payload.is_object() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_json" })),
+        )
+            .into_response());
+    }
+    Ok(payload)
+}
+
+fn is_multipart(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"))
+}
+
+async fn parse_image_edit_payload(
+    parts: axum::http::request::Parts,
+    body: Body,
+) -> Result<Value, Response> {
+    if !is_multipart(&parts.headers) {
+        return read_json_payload(body).await;
+    }
+    let mut mp = Multipart::from_request(Request::from_parts(parts, body), &())
+        .await
+        .map_err(|e| MediaError::bad_request("invalid_multipart", e.to_string()).into_response())?;
+    let mut obj = serde_json::Map::new();
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|e| MediaError::bad_request("invalid_multipart", e.to_string()).into_response())?
+    {
+        let name = field.name().unwrap_or_default().to_owned();
+        if matches!(name.as_str(), "image" | "reference") {
+            let fname = field.file_name().unwrap_or("reference.png").to_owned();
+            let bytes = field.bytes().await.map_err(|e| {
+                MediaError::bad_request("invalid_multipart", e.to_string()).into_response()
+            })?;
+            obj.insert("reference_b64".into(), json!(BASE64.encode(&bytes)));
+            obj.insert("reference_filename".into(), json!(fname));
+        } else {
+            let txt = field.text().await.map_err(|e| {
+                MediaError::bad_request("invalid_multipart", e.to_string()).into_response()
+            })?;
+            match name.as_str() {
+                "seed" | "steps" | "n" => {
+                    if let Ok(v) = txt.trim().parse::<u64>() {
+                        obj.insert(name, json!(v));
+                    }
+                }
+                "cfg" | "denoise" => {
+                    if let Ok(v) = txt.trim().parse::<f64>() {
+                        obj.insert(name, json!(v));
+                    }
+                }
+                _ => {
+                    obj.insert(name, json!(txt));
+                }
+            }
+        }
+    }
+    Ok(Value::Object(obj))
+}
+
+async fn parse_stt_request(
+    parts: axum::http::request::Parts,
+    body: Body,
+    default_task: &str,
+) -> Result<SttRequest, Response> {
+    if !is_multipart(&parts.headers) {
+        let payload = read_json_payload(body).await?;
+        return SttRequest::from_json(&payload, default_task).map_err(IntoResponse::into_response);
+    }
+    let mut mp = Multipart::from_request(Request::from_parts(parts, body), &())
+        .await
+        .map_err(|e| MediaError::bad_request("invalid_multipart", e.to_string()).into_response())?;
+
+    let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut filename = "audio.wav".to_owned();
+    let mut model = DEFAULT_STT_MODEL.to_owned();
+    let mut language = "auto".to_owned();
+    let mut prompt = String::new();
+    let mut response_format = SttResponseFormat::Json;
+    let mut temperature = 0.0f64;
+    let mut word_timestamps = false;
+    let mut transcript_mode = "clean".to_owned();
+    let mut task = default_task.to_owned();
+
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|e| MediaError::bad_request("invalid_multipart", e.to_string()).into_response())?
+    {
+        let name = field.name().unwrap_or_default().to_owned();
+        if name == "file" {
+            if let Some(fname) = field.file_name().filter(|s| !s.is_empty()) {
+                filename = fname.to_owned();
+            }
+            let bytes = field.bytes().await.map_err(|e| {
+                MediaError::bad_request("invalid_multipart", e.to_string()).into_response()
+            })?;
+            audio_bytes = Some(bytes.to_vec());
+        } else {
+            let txt = field.text().await.map_err(|e| {
+                MediaError::bad_request("invalid_multipart", e.to_string()).into_response()
+            })?;
+            match name.as_str() {
+                "model" if !txt.trim().is_empty() => model = txt.trim().to_owned(),
+                "language" if !txt.trim().is_empty() => language = txt.trim().to_owned(),
+                "prompt" => prompt = txt,
+                "response_format" if !txt.trim().is_empty() => {
+                    response_format =
+                        SttResponseFormat::parse(&txt).map_err(IntoResponse::into_response)?;
+                }
+                "temperature" => {
+                    temperature = txt.trim().parse::<f64>().map_err(|_| {
+                        MediaError::bad_request("invalid_temperature", "invalid_temperature")
+                            .into_response()
+                    })?;
+                }
+                "timestamp_granularities[]" | "timestamp_granularities" => {
+                    if txt.trim() == "word" {
+                        word_timestamps = true;
+                    }
+                }
+                "word_timestamps" => {
+                    word_timestamps = matches!(txt.trim(), "true" | "1");
+                }
+                "transcript_mode" if !txt.trim().is_empty() => {
+                    transcript_mode = txt.trim().to_owned();
+                }
+                "task" if !txt.trim().is_empty() => {
+                    task = txt.trim().to_owned();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let audio_bytes = audio_bytes.ok_or_else(|| {
+        MediaError::bad_request("missing_audio", "Multipart 'file' field is required")
+            .into_response()
+    })?;
+    let req = SttRequest {
+        model,
+        audio_bytes,
+        filename,
+        language,
+        prompt,
+        response_format,
+        temperature,
+        word_timestamps,
+        transcript_mode,
+        task,
+    };
+    req.validate().map_err(IntoResponse::into_response)?;
+    Ok(req)
+}
+
 /// Handle a media HTTP request (usable standalone or mounted directly inside `dubu-appliance`).
 pub async fn handle_with_state(
     service: &Arc<MediaService>,
@@ -101,6 +298,9 @@ pub async fn handle_with_state(
         )
             .into_response(),
         (Method::GET, "/loras") => (StatusCode::OK, Json(service.loras_status())).into_response(),
+        (Method::GET, "/audio/voices") => {
+            (StatusCode::OK, Json(service.voices_status())).into_response()
+        }
         (Method::GET, "/media/jobs") => match service.list_media_jobs() {
             Ok(jobs) => (
                 StatusCode::OK,
@@ -174,64 +374,130 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::POST, "/images/generations" | "/media/jobs") => {
-            let bytes =
-                match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_BODY_BYTES)).await
-                {
-                    Ok(Ok(bytes)) => bytes,
-                    Ok(Err(_)) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({ "error": "invalid_body_size" })),
-                        )
-                            .into_response();
-                    }
-                    Err(_) => {
-                        return (
-                            StatusCode::REQUEST_TIMEOUT,
-                            Json(json!({ "error": "request_body_timeout" })),
-                        )
-                            .into_response();
-                    }
-                };
-            if bytes.is_empty() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_body_size" })),
-                )
-                    .into_response();
-            }
-            let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_json" })),
-                )
-                    .into_response();
+        (Method::POST, "/images/generations") => {
+            let payload = match read_json_payload(body).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
             };
-            if !payload.is_object() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_json" })),
-                )
-                    .into_response();
+            match service.generate(payload).await {
+                Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+                Err(err) => err.into_response(),
             }
-            if path == "/images/generations" {
-                match service.generate(payload).await {
-                    Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-                    Err(err) => err.into_response(),
-                }
-            } else {
-                match service.submit_media_job(payload) {
-                    Ok((job, created)) => {
-                        let status = if created {
-                            StatusCode::ACCEPTED
-                        } else {
-                            StatusCode::OK
-                        };
-                        (status, Json(job)).into_response()
+        }
+        (Method::POST, "/images/edits") => {
+            let payload = match parse_image_edit_payload(parts, body).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match service.edit_image(payload).await {
+                Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+                Err(err) => err.into_response(),
+            }
+        }
+        (Method::POST, "/videos/generations") => {
+            let mut payload = match read_json_payload(body).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            if let Some(obj) = payload.as_object_mut()
+                && obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                obj.insert("model".into(), json!("ltx-2.5-distilled"));
+            }
+            match service.submit_media_job(payload) {
+                Ok((job, created)) => {
+                    let status = if created {
+                        StatusCode::ACCEPTED
+                    } else {
+                        StatusCode::OK
+                    };
+                    let mut val = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "poll_url".into(),
+                            json!(format!("/v1/media/jobs/{}", job.job_id)),
+                        );
+                        obj.insert(
+                            "artifact_url".into(),
+                            json!(format!("/v1/media/jobs/{}/artifact", job.job_id)),
+                        );
                     }
-                    Err(err) => err.into_response(),
+                    (status, Json(val)).into_response()
                 }
+                Err(err) => err.into_response(),
+            }
+        }
+        (Method::POST, "/media/jobs") => {
+            let payload = match read_json_payload(body).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match service.submit_media_job(payload) {
+                Ok((job, created)) => {
+                    let status = if created {
+                        StatusCode::ACCEPTED
+                    } else {
+                        StatusCode::OK
+                    };
+                    (status, Json(job)).into_response()
+                }
+                Err(err) => err.into_response(),
+            }
+        }
+        (Method::POST, "/audio/speech") => {
+            let payload = match read_json_payload(body).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match service.synthesize_speech(payload).await {
+                Ok((raw, mime, sha, model)) => {
+                    let mut headers = HeaderMap::new();
+                    if let Ok(val) = HeaderValue::from_str(&mime) {
+                        headers.insert(header::CONTENT_TYPE, val);
+                    }
+                    if let Ok(val) = HeaderValue::from_str(&format!("\"{sha}\"")) {
+                        headers.insert(header::ETAG, val);
+                    }
+                    if let Ok(val) = HeaderValue::from_str(&model) {
+                        headers.insert("x-dubu-model", val);
+                    }
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    (StatusCode::OK, headers, raw).into_response()
+                }
+                Err(err) => err.into_response(),
+            }
+        }
+        (Method::POST, "/audio/transcriptions") => {
+            let req = match parse_stt_request(parts, body, "transcribe").await {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match service.transcribe_audio(req).await {
+                Ok((raw, content_type)) => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    (StatusCode::OK, headers, raw).into_response()
+                }
+                Err(err) => err.into_response(),
+            }
+        }
+        (Method::POST, "/audio/translations") => {
+            let req = match parse_stt_request(parts, body, "translate").await {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match service.transcribe_audio(req).await {
+                Ok((raw, content_type)) => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    (StatusCode::OK, headers, raw).into_response()
+                }
+                Err(err) => err.into_response(),
             }
         }
         _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),

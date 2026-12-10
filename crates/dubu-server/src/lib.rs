@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+mod realtime;
+mod responses;
+
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +28,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelRole {
+    #[default]
+    Generation,
+    Embedding,
+    Live,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogModel {
     pub id: String,
@@ -34,6 +46,8 @@ pub struct CatalogModel {
     pub repack_soa: bool,
     #[serde(default)]
     pub ssd_offload: SsdOffloadConfig,
+    #[serde(default)]
+    pub role: ModelRole,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,7 +121,7 @@ fn batcher_for_engine(engine: &Arc<Engine>) -> Option<Arc<ContinuousBatcher>> {
     }
 }
 
-async fn run_text_generation(
+pub(crate) async fn run_text_generation(
     engine: Arc<Engine>,
     batcher: Option<Arc<ContinuousBatcher>>,
     prompt: String,
@@ -147,15 +161,22 @@ pub struct ServerDefaults {
     pub speculative_self_draft: bool,
     pub speculative_draft_k: usize,
     pub kv_compaction: KvCompactionParams,
+    pub live_model: Option<String>,
+    pub tts_url: Option<String>,
+    pub stt_url: Option<String>,
+    pub audio_bearer: Option<String>,
 }
+
+const MAX_RESPONSE_HISTORY: usize = 256;
 
 pub struct ServerState {
     pub dev: UmaDevice,
     slots: Arc<Mutex<BTreeMap<String, ModelSlot>>>,
     load_lock: Arc<AsyncMutex<()>>,
     fixed_model: bool,
-    defaults: ServerDefaults,
+    pub(crate) defaults: ServerDefaults,
     device_lost: AtomicBool,
+    responses_history: Mutex<VecDeque<(String, Vec<ChatMessage>)>>,
 }
 
 fn is_fatal_device_error(msg: &str) -> bool {
@@ -182,7 +203,10 @@ fn is_fatal_device_error(msg: &str) -> bool {
         || lower.contains("transporterr")
 }
 
-fn validate_sampling_params(temperature: f32, top_p: f32) -> std::result::Result<(), HttpError> {
+pub(crate) fn validate_sampling_params(
+    temperature: f32,
+    top_p: f32,
+) -> std::result::Result<(), HttpError> {
     if !temperature.is_finite() || temperature < 0.0 {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -203,7 +227,7 @@ fn validate_sampling_params(temperature: f32, top_p: f32) -> std::result::Result
 }
 
 impl ServerState {
-    fn note_error(&self, route: &str, err: &str) -> StatusCode {
+    pub(crate) fn note_error(&self, route: &str, err: &str) -> StatusCode {
         eprintln!("[dubu-server] ERROR {route}: {err}");
         let lower = err.to_ascii_lowercase();
         if lower.contains("exceeds max context length") || lower.contains("out of vocab bounds") {
@@ -265,6 +289,7 @@ impl ServerState {
             fixed_model: false,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
+            responses_history: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -287,6 +312,7 @@ impl ServerState {
                     kv_dtype: KvDType::Q8_0,
                     repack_soa: true,
                     ssd_offload: SsdOffloadConfig::default(),
+                    role: ModelRole::default(),
                 },
                 state: ModelLoadState::Loaded,
                 failed: false,
@@ -302,6 +328,7 @@ impl ServerState {
             fixed_model: false,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
+            responses_history: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -325,6 +352,7 @@ impl ServerState {
             fixed_model: true,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
+            responses_history: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -542,6 +570,79 @@ impl ServerState {
         Ok((id, eng))
     }
 
+    pub(crate) fn record_response_history(&self, id: String, messages: Vec<ChatMessage>) {
+        let mut hist = self
+            .responses_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hist.len() >= MAX_RESPONSE_HISTORY {
+            hist.pop_front();
+        }
+        hist.push_back((id, messages));
+    }
+
+    pub(crate) fn get_response_history(&self, id: &str) -> Option<Vec<ChatMessage>> {
+        let hist = self
+            .responses_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hist.iter()
+            .rev()
+            .find(|(k, _)| k == id)
+            .map(|(_, v)| v.clone())
+    }
+
+    pub fn resolve_live_slot(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<ResolvedSlot, HttpError> {
+        if self.device_lost.load(Ordering::Relaxed) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": "inference node unhealthy (GPU/transport fault); awaiting restart",
+                        "type": "server_error"
+                    }
+                })),
+            ));
+        }
+        let slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(id) = requested
+            && let Some(slot) = slots.get(id)
+            && let Some(ref eng) = slot.engine
+        {
+            return Ok((id.to_owned(), eng.clone(), slot.batcher.clone()));
+        }
+        if let Some(live_id) = self.defaults.live_model.as_deref()
+            && let Some(slot) = slots.get(live_id)
+            && let Some(ref eng) = slot.engine
+        {
+            return Ok((live_id.to_owned(), eng.clone(), slot.batcher.clone()));
+        }
+        for (id, slot) in slots.iter() {
+            if slot.spec.role == ModelRole::Live
+                && let Some(ref eng) = slot.engine
+            {
+                return Ok((id.clone(), eng.clone(), slot.batcher.clone()));
+            }
+        }
+        for (id, slot) in slots.iter() {
+            if let Some(ref eng) = slot.engine {
+                return Ok((id.clone(), eng.clone(), slot.batcher.clone()));
+            }
+        }
+        Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(
+                json!({"error": {"message": "no model is currently loaded", "type": "server_error"}}),
+            ),
+        ))
+    }
+
     fn resolve_engine_and_lora(
         &self,
         model: Option<&str>,
@@ -580,6 +681,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/lora/load", post(load_lora_handler))
         .route("/v1/lora/unload", post(unload_lora_handler))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(responses::responses_handler))
+        .route("/v1/realtime", get(realtime::realtime_ws_handler))
         .route("/v1/completions", post(openai_completions))
         .route("/v1/compact", post(compact_context_handler))
         .route("/v1/responses/compact", post(compact_context_handler))
@@ -645,6 +748,7 @@ async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
             json!({
                 "id": s.spec.id,
                 "object": "model",
+                "role": s.spec.role,
                 "max_model_len": s.spec.max_context_len,
                 "context_length": s.spec.max_context_len,
                 "supports_compaction": true,
@@ -843,13 +947,13 @@ async fn unload_lora_handler(
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum StopParam {
+pub(crate) enum StopParam {
     Single(String),
     Multi(Vec<String>),
 }
 
 impl StopParam {
-    fn into_vec(self) -> Vec<String> {
+    pub(crate) fn into_vec(self) -> Vec<String> {
         let raw = match self {
             Self::Single(s) => vec![s],
             Self::Multi(v) => v,
@@ -859,13 +963,13 @@ impl StopParam {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct ParsedMinimaxOutput {
-    reasoning_content: Option<String>,
-    content: String,
-    tool_calls: Vec<Value>,
+pub(crate) struct ParsedMinimaxOutput {
+    pub(crate) reasoning_content: Option<String>,
+    pub(crate) content: String,
+    pub(crate) tool_calls: Vec<Value>,
 }
 
-fn apply_stop_strings(text: &str, stops: &[String]) -> (String, bool) {
+pub(crate) fn apply_stop_strings(text: &str, stops: &[String]) -> (String, bool) {
     let mut earliest: Option<usize> = None;
     for s in stops {
         if !s.is_empty()
@@ -986,7 +1090,7 @@ fn strip_tag_blocks(input: &str, open: &str, close: &str, captured: &mut Vec<Str
     out
 }
 
-fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
+pub(crate) fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
     let mut think_parts = Vec::new();
     let after_mm = strip_tag_blocks(text, "<mm:think>", "</mm:think>", &mut think_parts);
     let after_think = strip_tag_blocks(&after_mm, "<think>", "</think>", &mut think_parts);
@@ -1042,7 +1146,7 @@ fn find_earliest_tag(s: &str, tags: &[&str]) -> Option<(usize, usize)> {
         .min_by_key(|&(pos, len)| (pos, std::cmp::Reverse(len)))
 }
 
-struct SseStreamParser {
+pub(crate) struct SseStreamParser {
     in_think: bool,
     pending: String,
     stops: Vec<String>,
@@ -1050,7 +1154,7 @@ struct SseStreamParser {
 }
 
 impl SseStreamParser {
-    fn new(stops: Vec<String>) -> Self {
+    pub(crate) fn new(stops: Vec<String>) -> Self {
         let max_stop = stops.iter().map(String::len).max().unwrap_or(0);
         let max_tag = "<mm:think>".len().max("</mm:think>".len());
         Self {
@@ -1070,7 +1174,7 @@ impl SseStreamParser {
     }
 
     /// Push newly decoded text, returning `(reasoning_delta, content_delta, hit_stop)`.
-    fn push(&mut self, piece: &str, finished: bool) -> (String, String, bool) {
+    pub(crate) fn push(&mut self, piece: &str, finished: bool) -> (String, String, bool) {
         self.pending.push_str(piece);
         let (trimmed, hit_stop) = apply_stop_strings(&self.pending, &self.stops);
         if hit_stop {
@@ -2003,14 +2107,14 @@ async fn compact_context_handler(
     .into_response()
 }
 
-fn epoch_secs() -> u64 {
+pub(crate) fn epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-struct ReceiverStream<T>(mpsc::Receiver<T>);
+pub(crate) struct ReceiverStream<T>(pub(crate) mpsc::Receiver<T>);
 
 impl<T> futures_core::Stream for ReceiverStream<T> {
     type Item = T;
@@ -2197,6 +2301,7 @@ mod tests {
                 kv_dtype: KvDType::Q8_0,
                 repack_soa: true,
                 ssd_offload: SsdOffloadConfig::default(),
+                role: ModelRole::default(),
             }],
         ));
 
@@ -2361,6 +2466,7 @@ mod tests {
                 kv_dtype: KvDType::F16,
                 repack_soa: true,
                 ssd_offload: SsdOffloadConfig::default(),
+                role: ModelRole::default(),
             }],
         ));
 
@@ -2597,5 +2703,232 @@ mod tests {
             "VK_ERROR_DEVICE_LOST on queue submit"
         ));
         assert!(is_fatal_device_error("device_poison detected on queue"));
+    }
+
+    #[tokio::test]
+    async fn responses_and_realtime_websocket_work_end_to_end() {
+        use axum::routing::post as axum_post;
+        use base64::Engine as _;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        // Mock audio HTTP upstream for /v1/realtime STT + TTS bridge tests
+        let audio_app = axum::Router::new()
+            .route(
+                "/v1/audio/speech",
+                axum_post(|| async {
+                    let mut wav = vec![0u8; 48];
+                    wav[0..4].copy_from_slice(b"RIFF");
+                    wav[8..12].copy_from_slice(b"WAVE");
+                    (axum::http::StatusCode::OK, wav)
+                }),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                axum_post(|| async {
+                    axum::Json(serde_json::json!({ "text": "hello live model" }))
+                }),
+            );
+        let audio_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let audio_addr = audio_listener.local_addr().unwrap();
+        let audio_srv = tokio::spawn(async move {
+            axum::serve(audio_listener, audio_app).await.unwrap();
+        });
+
+        let gguf_path = std::env::temp_dir().join("dubu_server_live_test_model.gguf");
+        write_tiny_qwen3_gguf(&gguf_path);
+
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let state = Arc::new(
+            ServerState::new(
+                dev,
+                vec![CatalogModel {
+                    id: "live-qwen4".into(),
+                    path: gguf_path,
+                    max_context_len: 256,
+                    kv_dtype: KvDType::Q8_0,
+                    repack_soa: true,
+                    ssd_offload: SsdOffloadConfig::default(),
+                    role: ModelRole::Live,
+                }],
+            )
+            .with_defaults(ServerDefaults {
+                live_model: Some("live-qwen4".into()),
+                tts_url: Some(format!("http://{audio_addr}")),
+                stt_url: Some(format!("http://{audio_addr}")),
+                ..ServerDefaults::default()
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let load_resp = http_req(
+            addr,
+            "POST",
+            "/models/load",
+            Some(r#"{"model":"live-qwen4"}"#),
+        )
+        .await;
+        assert!(
+            load_resp.contains("\"success\":true"),
+            "load_resp={load_resp}"
+        );
+
+        // 1) POST /v1/responses sync + previous_response_id
+        let resp_raw = http_req(
+            addr,
+            "POST",
+            "/v1/responses",
+            Some(r#"{"input":"t2","max_output_tokens":4,"temperature":0.0}"#),
+        )
+        .await;
+        assert!(resp_raw.contains("200 OK"), "resp_raw={resp_raw}");
+        let resp_body = resp_raw.split("\r\n\r\n").nth(1).unwrap();
+        let resp_json: serde_json::Value = serde_json::from_str(resp_body).unwrap();
+        assert_eq!(resp_json["object"], "response");
+        assert!(
+            matches!(
+                resp_json["status"].as_str(),
+                Some("completed" | "incomplete")
+            ),
+            "resp_json={resp_json}"
+        );
+        let resp_id = resp_json["id"].as_str().unwrap().to_owned();
+
+        let followup_raw = http_req(
+            addr,
+            "POST",
+            "/v1/responses",
+            Some(&format!(
+                r#"{{"previous_response_id":"{resp_id}","input":"follow up","max_output_tokens":3,"stream":true}}"#
+            )),
+        )
+        .await;
+        assert!(
+            followup_raw.contains("response.created")
+                && followup_raw.contains("response.output_text.delta")
+                && followup_raw.contains("response.completed"),
+            "followup_raw={followup_raw}"
+        );
+
+        // 2) GET /v1/realtime WebSocket bidirectional session + audio bridge + barge-in
+        let (mut ws, _) = connect_async(format!("ws://{addr}/v1/realtime"))
+            .await
+            .expect("realtime ws connect");
+
+        let first_msg = ws.next().await.unwrap().unwrap();
+        let created: serde_json::Value =
+            serde_json::from_str(first_msg.to_text().unwrap()).unwrap();
+        assert_eq!(created["type"], "session.created");
+
+        ws.send(WsMsg::Text(
+            serde_json::json!({
+                "type": "session.update",
+                "session": {
+                    "modalities": ["text", "audio"],
+                    "instructions": "Be concise."
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let upd_msg = ws.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(upd_msg.to_text().unwrap()).unwrap()["type"],
+            "session.updated"
+        );
+
+        // Append audio + commit -> transcribed item
+        let pcm_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+        ws.send(WsMsg::Text(
+            serde_json::json!({
+                "type": "input_audio_buffer.append",
+                "audio": pcm_b64,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(WsMsg::Text(
+            serde_json::json!({ "type": "input_audio_buffer.commit" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut saw_item_created = false;
+        for _ in 0..5 {
+            let msg = ws.next().await.unwrap().unwrap();
+            let ev: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if ev["type"] == "conversation.item.created" {
+                saw_item_created = true;
+                break;
+            }
+        }
+        assert!(
+            saw_item_created,
+            "expected conversation.item.created after audio commit"
+        );
+
+        ws.send(WsMsg::Text(
+            serde_json::json!({
+                "type": "response.create",
+                "response": { "max_output_tokens": 4, "temperature": 0.0 }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut saw_done = false;
+        for _ in 0..32 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Ok(txt) = msg.to_text()
+                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(txt)
+                && ev["type"] == "response.done"
+            {
+                saw_done = true;
+                break;
+            }
+        }
+        assert!(saw_done, "expected response.done on realtime websocket");
+
+        // Trigger another response and immediately barge-in cancel it
+        ws.send(WsMsg::Text(
+            serde_json::json!({
+                "type": "response.create",
+                "response": { "modalities": ["text"], "max_output_tokens": 32 }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(WsMsg::Text(
+            serde_json::json!({ "type": "response.cancel" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.close(None).await;
+
+        srv.abort();
+        audio_srv.abort();
     }
 }

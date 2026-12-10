@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "stream"] }

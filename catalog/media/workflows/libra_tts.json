@@ -1,0 +1,30 @@
+{
+  "license": "Apache-2.0",
+  "model_id": "libra-tts",
+  "prompt": {
+    "loader": {
+      "class_type": "LibraTTSLoader",
+      "inputs": {
+        "model": "tts/libra-tts/model.safetensors",
+        "codec": "tts/libra-tts/codec.safetensors"
+      }
+    },
+    "synth": {
+      "class_type": "LibraTTSSynthesize",
+      "inputs": {
+        "model": ["loader", 0],
+        "text": "",
+        "voice": "default",
+        "speed": 1.0,
+        "seed": 42
+      }
+    },
+    "save": {
+      "class_type": "SaveAudio",
+      "inputs": {
+        "audio": ["synth", 0],
+        "filename_prefix": "dubu/tts/libra"
+      }
+    }
+  }
+}

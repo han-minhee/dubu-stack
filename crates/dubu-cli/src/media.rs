@@ -19,6 +19,17 @@ pub enum MediaAction {
         lock: PathBuf,
         #[arg(long = "model")]
         models: Vec<String>,
+        /// Filter verification to a single modality (`image`, `video`, `tts`, `stt`)
+        #[arg(long)]
+        modality: Option<String>,
+    },
+    /// List locked media and audio models by modality
+    ModelsList {
+        #[arg(long, default_value = DEFAULT_LOCK_PATH)]
+        lock: PathBuf,
+        /// Filter output to a single modality (`image`, `video`, `tts`, `stt`)
+        #[arg(long)]
+        modality: Option<String>,
     },
     /// Start the ComfyUI media HTTP gateway and async job worker
     Serve {
@@ -28,6 +39,12 @@ pub enum MediaAction {
         port: u16,
         #[arg(long, default_value = "http://127.0.0.1:8188")]
         comfy_url: String,
+        /// Optional OpenAI-compatible TTS upstream URL
+        #[arg(long)]
+        tts_url: Option<String>,
+        /// Optional OpenAI-compatible STT upstream URL
+        #[arg(long)]
+        stt_url: Option<String>,
         #[arg(long)]
         state_dir: PathBuf,
         #[arg(long)]
@@ -62,9 +79,27 @@ fn read_bearer_token(token_file: Option<&PathBuf>) -> Result<Option<String>> {
 
 pub async fn run_media_command(action: MediaAction) -> Result<()> {
     match action {
-        MediaAction::ModelsVerify { root, lock, models } => {
+        MediaAction::ModelsVerify {
+            root,
+            lock,
+            models,
+            modality,
+        } => {
             let lock_data = load_lock(&lock)?;
-            let filter = (!models.is_empty()).then_some(models.as_slice());
+            let selected: Vec<String> = if let Some(mod_filter) = modality.as_deref() {
+                lock_data
+                    .models
+                    .iter()
+                    .filter(|(id, entry)| {
+                        entry.modality_str() == mod_filter
+                            && (models.is_empty() || models.contains(id))
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            } else {
+                models
+            };
+            let filter = (!selected.is_empty()).then_some(selected.as_slice());
             let report = verify_model_root(&root, &lock_data, filter)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.ok {
@@ -75,10 +110,36 @@ pub async fn run_media_command(action: MediaAction) -> Result<()> {
             }
             Ok(())
         }
+        MediaAction::ModelsList { lock, modality } => {
+            let lock_data = load_lock(&lock)?;
+            let mut items: Vec<_> = lock_data
+                .models
+                .iter()
+                .filter(|(_, entry)| {
+                    modality
+                        .as_deref()
+                        .is_none_or(|m| entry.modality_str() == m)
+                })
+                .map(|(id, entry)| {
+                    serde_json::json!({
+                        "id": id,
+                        "modality": entry.modality_str(),
+                        "license": entry.license,
+                        "files": entry.files.len(),
+                        "loras": entry.loras.len(),
+                    })
+                })
+                .collect();
+            items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            println!("{}", serde_json::to_string_pretty(&items)?);
+            Ok(())
+        }
         MediaAction::Serve {
             host,
             port,
             comfy_url,
+            tts_url,
+            stt_url,
             state_dir,
             model_root,
             lock,
@@ -92,6 +153,12 @@ pub async fn run_media_command(action: MediaAction) -> Result<()> {
             let mut cfg = MediaConfig::new(comfy_url, state_dir, lock, workflows_dir);
             cfg.model_root = model_root;
             cfg.render_device = render_device;
+            cfg.tts_url = tts_url
+                .or_else(|| std::env::var("DUBU_TTS_URL").ok())
+                .filter(|s| !s.trim().is_empty());
+            cfg.stt_url = stt_url
+                .or_else(|| std::env::var("DUBU_STT_URL").ok())
+                .filter(|s| !s.trim().is_empty());
             for m in disable_models {
                 let trimmed = m.trim();
                 if !trimmed.is_empty() {

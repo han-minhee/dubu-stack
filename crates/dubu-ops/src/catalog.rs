@@ -101,6 +101,18 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
             if media_lock_models == 0 {
                 errors.push(format!("{}: no models declared", lock_path.display()));
             }
+            for required_modality in ["image", "video", "tts", "stt"] {
+                if !lock
+                    .models
+                    .values()
+                    .any(|entry| entry.modality_str() == required_modality)
+                {
+                    errors.push(format!(
+                        "{}: missing any {required_modality} model declaration",
+                        lock_path.display()
+                    ));
+                }
+            }
             for (model_id, entry) in &lock.models {
                 for f in &entry.files {
                     if !is_hex64(&f.sha256) || f.size == 0 {
@@ -122,6 +134,39 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
             }
         }
         Err(err) => errors.push(format!("{}: {err}", lock_path.display())),
+    }
+
+    let workflows_dir = catalog_dir.join("media").join("workflows");
+    if workflows_dir.is_dir() {
+        let mut workflow_count = 0usize;
+        for entry in fs::read_dir(&workflows_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            match fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(Into::into))
+            {
+                Ok(Value::Object(obj)) if !obj.is_empty() => workflow_count += 1,
+                Ok(_) => errors.push(format!(
+                    "{}: expected non-empty JSON object",
+                    path.display()
+                )),
+                Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+        if workflow_count == 0 {
+            errors.push(format!(
+                "{}: no workflow JSON templates found",
+                workflows_dir.display()
+            ));
+        }
+    } else {
+        errors.push(format!(
+            "missing workflows directory {}",
+            workflows_dir.display()
+        ));
     }
 
     let heretic_cfg = catalog_dir.join("heretic").join("config.toml");

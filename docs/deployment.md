@@ -22,8 +22,10 @@ Use the [one-node Qwen smoke catalog](../deploy/examples/qwen3-1-node.json) for 
 
 Pass the API key as a bearer token to `GET /v1/models`, then try `POST /v1/chat/completions` with the model ID `qwen3-600m`. Use a trusted certificate and the name it covers.
 
-## Add ComfyUI
+## Add ComfyUI & Live / Audio Endpoints
 
-Set `DUBU_COMFY_URL=http://comfy:8188` and `DUBU_IMAGE_RENDER_GID` to the render device's group. Set `DUBU_IMAGE_MODELS` and `DUBU_IMAGE_STATE` to the verified model and state directories. Start the `full` profile with `head comfy`. Follow the [media guide](media/pipeline.md) to verify the files and submit a job. If you use an existing ComfyUI service, set its URL and start only `head`.
+Set `DUBU_COMFY_URL=http://comfy:8188` and `DUBU_IMAGE_RENDER_GID` to the render device's group. Set `DUBU_IMAGE_MODELS` and `DUBU_IMAGE_STATE` to the verified model and state directories. Start the `full` profile with `head comfy`. Follow the [media guide](media/pipeline.md) to verify the files and submit an image, video, TTS, or STT job. If you use an existing ComfyUI service, set its URL and start only `head`.
+
+Optionally set `DUBU_LIVE_MODEL` (defaults to the profile's `live_generation`, e.g., `qwen4-35b-a3b`) for `/v1/responses` and `GET /v1/realtime`, and `DUBU_TTS_URL` / `DUBU_STT_URL` to route speech synthesis and transcription to low-latency HTTP sidecars (`--profile audio`).
 
 [Two hosts over USB4](usb4.md) · [Release checks](release.md)

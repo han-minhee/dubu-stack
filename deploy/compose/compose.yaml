@@ -59,6 +59,10 @@ services:
       DUBU_MEDIA_STATE_DIR: ${DUBU_MEDIA_STATE_DIR:-/var/cache/dubu/media}
       DUBU_MEDIA_UPSTREAM: ${DUBU_MEDIA_UPSTREAM:-}
       DUBU_MEDIA_API_KEY_FILE: ${DUBU_MEDIA_API_KEY_FILE:-}
+      DUBU_IMAGE_DISABLED_MODELS: ${DUBU_IMAGE_DISABLED_MODELS:-}
+      DUBU_LIVE_MODEL: ${DUBU_LIVE_MODEL:-}
+      DUBU_TTS_URL: ${DUBU_TTS_URL:-}
+      DUBU_STT_URL: ${DUBU_STT_URL:-}
       USB4_RDMA_SOCKET: /run/usb4-rdma/node.sock
     ports:
       - "${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
@@ -157,3 +161,45 @@ services:
       timeout: 5s
       retries: 3
       start_period: 90s
+
+  tts:
+    # Optional OpenAI-compatible TTS sidecar (`DUBU_TTS_URL=http://tts:8880`).
+    # By default TTS workflows (`zonos3-mini`, `libra-tts`) run on `comfy`.
+    image: ${DUBU_TTS_IMAGE:-}
+    profiles: [audio]
+    restart: "no"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      DUBU_TTS_DEFAULT_MODEL: ${DUBU_TTS_DEFAULT_MODEL:-zonos3-mini}
+    volumes:
+      - type: bind
+        source: ${DUBU_IMAGE_MODELS:-./media-models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z
+
+  stt:
+    # Optional OpenAI-compatible STT sidecar (`DUBU_STT_URL=http://stt:8000`).
+    # By default STT workflows (`cohere-transcribe-2.0`, `cohere-transcribe-2.0-nano`) run on `comfy`.
+    image: ${DUBU_STT_IMAGE:-}
+    profiles: [audio]
+    restart: "no"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      DUBU_STT_DEFAULT_MODEL: ${DUBU_STT_DEFAULT_MODEL:-cohere-transcribe-2.0}
+    volumes:
+      - type: bind
+        source: ${DUBU_IMAGE_MODELS:-./media-models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z

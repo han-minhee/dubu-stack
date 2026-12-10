@@ -19,6 +19,8 @@ pub struct ModelLock {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelLockEntry {
     pub name: String,
+    #[serde(default)]
+    pub modality: Option<String>,
     pub repo: String,
     pub revision: String,
     pub license: String,
@@ -26,6 +28,30 @@ pub struct ModelLockEntry {
     pub files: Vec<LockedFile>,
     #[serde(default)]
     pub loras: BTreeMap<String, LoraSpec>,
+}
+
+impl ModelLockEntry {
+    /// Return the declared modality (`image`, `video`, `tts`, `stt`), inferring if omitted.
+    pub fn modality_str(&self) -> &str {
+        if let Some(m) = self.modality.as_deref()
+            && !m.is_empty()
+        {
+            return m;
+        }
+        if self.files.iter().any(|f| f.role == "asr") {
+            "stt"
+        } else if self
+            .files
+            .iter()
+            .any(|f| matches!(f.role.as_str(), "backbone" | "codec" | "speaker_encoder"))
+        {
+            "tts"
+        } else if self.files.iter().any(|f| f.role == "audio_vae") {
+            "video"
+        } else {
+            "image"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

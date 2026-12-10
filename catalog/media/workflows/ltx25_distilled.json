@@ -1,0 +1,158 @@
+{
+  "license": "ltx-2.5-community-license",
+  "model_id": "ltx-2.5-distilled",
+  "prompt": {
+    "unet": {
+      "class_type": "UnetLoaderGGUF",
+      "inputs": {
+        "unet_name": "ltx-2.5-22b-distilled-Q4_K_M.gguf"
+      }
+    },
+    "clip": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        "type": "ltxv",
+        "device": "default"
+      }
+    },
+    "video_vae": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ltx-2.5-video-vae-conv-bf16.safetensors"
+      }
+    },
+    "audio_vae": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ltx-2.5-audio-vae-bf16.safetensors"
+      }
+    },
+    "positive": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": ["clip", 0]
+      }
+    },
+    "negative": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": ["clip", 0]
+      }
+    },
+    "conditioning": {
+      "class_type": "LTXVConditioning",
+      "inputs": {
+        "positive": ["positive", 0],
+        "negative": ["negative", 0],
+        "frame_rate": 24.0
+      }
+    },
+    "video_latent": {
+      "class_type": "EmptyLTXVLatentVideo",
+      "inputs": {
+        "width": 1280,
+        "height": 736,
+        "length": 121,
+        "batch_size": 1
+      }
+    },
+    "audio_latent": {
+      "class_type": "LTXVEmptyLatentAudio",
+      "inputs": {
+        "frames_number": 121,
+        "frame_rate": 24,
+        "batch_size": 1,
+        "audio_vae": ["audio_vae", 0]
+      }
+    },
+    "av_latent": {
+      "class_type": "LTXVConcatAVLatent",
+      "inputs": {
+        "video_latent": ["video_latent", 0],
+        "audio_latent": ["audio_latent", 0]
+      }
+    },
+    "guider": {
+      "class_type": "LTXVDualCFGGuider",
+      "inputs": {
+        "model": ["unet", 0],
+        "positive": ["conditioning", 0],
+        "negative": ["conditioning", 1],
+        "video_cfg": 1.0,
+        "audio_cfg": 1.0
+      }
+    },
+    "sampler_select": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "euler_ancestral"
+      }
+    },
+    "sigmas": {
+      "class_type": "ManualSigmas",
+      "inputs": {
+        "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+      }
+    },
+    "noise": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 42
+      }
+    },
+    "sampler": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": ["noise", 0],
+        "guider": ["guider", 0],
+        "sampler": ["sampler_select", 0],
+        "sigmas": ["sigmas", 0],
+        "latent_image": ["av_latent", 0]
+      }
+    },
+    "separate_av": {
+      "class_type": "LTXVSeparateAVLatent",
+      "inputs": {
+        "av_latent": ["sampler", 0]
+      }
+    },
+    "decode_video": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": ["separate_av", 0],
+        "vae": ["video_vae", 0],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 16
+      }
+    },
+    "decode_audio": {
+      "class_type": "LTXVAudioVAEDecode",
+      "inputs": {
+        "samples": ["separate_av", 1],
+        "audio_vae": ["audio_vae", 0]
+      }
+    },
+    "create_video": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": ["decode_video", 0],
+        "audio": ["decode_audio", 0],
+        "fps": 24.0
+      }
+    },
+    "save": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": ["create_video", 0],
+        "filename_prefix": "dubu/ltx25",
+        "format": "mp4",
+        "codec": "h264"
+      }
+    }
+  }
+}
