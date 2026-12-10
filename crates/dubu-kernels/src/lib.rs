@@ -9709,15 +9709,26 @@ mod tests {
         let scale = 1.0 / (hd as f32).sqrt();
         let gqa = nh / nkv;
 
-        let rs_f32 = hd;
-        let gk_f32 = dev.create_f32(&k);
-        let gv_f32 = dev.create_f32(&v);
+        let pack_f16 = |src: &[f32]| -> Vec<u32> {
+            src.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| {
+                    let lo = half::f16::from_f32(c[0]).to_bits() as u32;
+                    let hi = half::f16::from_f32(c[1]).to_bits() as u32;
+                    lo | (hi << 16)
+                })
+                .collect()
+        };
+        let rs_f16 = hd / 2;
+        let gk_f16 = dev.create_u32(&pack_f16(&k));
+        let gv_f16 = dev.create_u32(&pack_f16(&v));
         attention::sparse_flash_attention_with_split(
             &dev,
             &gq,
             &gbt,
-            &gk_f32,
-            &gv_f32,
+            &gk_f16,
+            &gv_f16,
             &gsel,
             &gcnt,
             &gout,
@@ -9728,12 +9739,12 @@ mod tests {
             1,
             hd,
             16,
-            rs_f32,
+            rs_f16,
             max_sel,
             false,
             attention::AttnConfig::standard(hd),
         );
-        let got_f32 = dev.read_f32(&gout).unwrap();
+        let got_f16 = dev.read_f32(&gout).unwrap();
         for (b, &cnt) in counts.iter().enumerate() {
             for h in 0..nh {
                 let kvh = h / gqa;
@@ -9754,10 +9765,10 @@ mod tests {
                         acc += ex[i] * v[(t as usize * nkv + kvh) * hd + d];
                     }
                     let ref_v = acc / sum_e;
-                    let diff = (got_f32[(b * nh + h) * hd + d] - ref_v).abs();
+                    let diff = (got_f16[(b * nh + h) * hd + d] - ref_v).abs();
                     assert!(
-                        diff < 5e-4,
-                        "split sparse attn B=3 f32 b={b} h={h} d={d} diff={diff}"
+                        diff < 2e-3,
+                        "split sparse attn B=3 f16 b={b} h={h} d={d} diff={diff}"
                     );
                 }
             }
