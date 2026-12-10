@@ -136,6 +136,18 @@ pub(crate) async fn run_text_generation(
     prompt: String,
     params: GenerateParams,
 ) -> Result<(String, Vec<u32>, GenerationStats)> {
+    let ids = engine
+        .tokenizer
+        .encode(&prompt, engine.tokenizer.add_bos_token);
+    run_token_generation(engine, batcher, ids, params).await
+}
+
+async fn run_token_generation(
+    engine: Arc<Engine>,
+    batcher: Option<Arc<ContinuousBatcher>>,
+    ids: Vec<u32>,
+    params: GenerateParams,
+) -> Result<(String, Vec<u32>, GenerationStats)> {
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     if let Some(ref b) = batcher
@@ -144,17 +156,11 @@ pub(crate) async fn run_text_generation(
         && !params.speculative_self_draft
         && params.kv_compaction.mode == KvCompactionMode::Off
     {
-        let ids = engine
-            .tokenizer
-            .encode(&prompt, engine.tokenizer.add_bos_token);
         let (out_ids, stats) = b.generate_tokens(ids, params, None, Some(cancel)).await?;
         let text = engine.tokenizer.decode(&out_ids, true);
         return Ok((text, out_ids, stats));
     }
     Ok(tokio::task::spawn_blocking(move || {
-        let ids = engine
-            .tokenizer
-            .encode(&prompt, engine.tokenizer.add_bos_token);
         let (out_ids, stats) =
             engine.generate_tokens_cancellable(&ids, &params, None, Some(cancel))?;
         let text = engine.tokenizer.decode(&out_ids, true);
@@ -925,14 +931,18 @@ async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
     let data: Vec<Value> = slots
         .values()
         .map(|s| {
+            let context = s
+                .engine
+                .as_ref()
+                .map_or(s.spec.max_context_len, |engine| engine.max_context_len());
             json!({
                 "id": s.spec.id,
                 "object": "model",
                 "role": s.spec.role,
-                "max_model_len": s.spec.max_context_len,
-                "context_length": s.spec.max_context_len,
+                "max_model_len": context,
+                "context_length": context,
                 "supports_compaction": true,
-                "kv_compaction_stats": s.engine.as_ref().map(|e| e.kv_compaction_stats()),
+                "kv_compaction_stats": s.engine.as_ref().and_then(|e| e.try_kv_compaction_stats()),
                 "status": {
                     "value": s.state,
                     "failed": s.failed || unhealthy,
@@ -1478,16 +1488,43 @@ async fn chat_completions(
         ..GenerateParams::default()
     };
 
+    let ids = engine
+        .tokenizer
+        .encode(&prompt, engine.tokenizer.add_bos_token);
+    let reservation = if params.kv_compaction.mode == KvCompactionMode::Off {
+        let required = ids.len().max(1).saturating_add(params.max_tokens);
+        if required > engine.max_context_len() {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": {
+                "type": "context_length_exceeded",
+                "message": format!("Prompt and requested output require {required} tokens, limit {}", engine.max_context_len())
+            }}))).into_response();
+        }
+        let Some(pages) = engine.try_reserve_chat(required) else {
+            return (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")],
+                Json(json!({"error": {"type": "server_busy", "message": "Insufficient available KV pages"}}))).into_response();
+        };
+        Some(pages)
+    } else {
+        None
+    };
+
     if req.stream {
         return stream_chat_sse(
-            state, engine, batcher, model_id, prompt, params, stops, permit,
+            state,
+            engine,
+            batcher,
+            model_id,
+            ids,
+            params,
+            stops,
+            (permit, reservation),
         )
         .into_response();
     }
 
     let max_tokens = params.max_tokens;
-    let _permit = permit;
-    let res = run_text_generation(engine, batcher, prompt, params).await;
+    let _permits = (permit, reservation);
+    let res = run_token_generation(engine, batcher, ids, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
             eprintln!(
@@ -1554,10 +1591,10 @@ fn stream_chat_sse(
     engine: Arc<Engine>,
     batcher: Option<Arc<ContinuousBatcher>>,
     model_id: String,
-    prompt: String,
+    ids: Vec<u32>,
     params: GenerateParams,
     stops: Vec<String>,
-    permit: OwnedSemaphorePermit,
+    permit: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
     let (stats_tx, stats_rx) =
@@ -1576,9 +1613,6 @@ fn stream_chat_sse(
         && !params.speculative_self_draft
         && params.kv_compaction.mode == KvCompactionMode::Off
     {
-        let ids = engine
-            .tokenizer
-            .encode(&prompt, engine.tokenizer.add_bos_token);
         let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
         tokio::spawn(async move {
             match reply_rx.await {
@@ -1599,9 +1633,6 @@ fn stream_chat_sse(
         });
     } else {
         tokio::task::spawn_blocking(move || {
-            let ids = engine
-                .tokenizer
-                .encode(&prompt, engine.tokenizer.add_bos_token);
             match engine.generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker)) {
                 Ok((_, stats)) => {
                     let _ = stats_tx.send(Ok(stats));
@@ -2549,6 +2580,23 @@ mod tests {
                 && models_after.contains("\"context_length\":256"),
             "models_after={models_after}"
         );
+
+        for stream in [false, true] {
+            let oversized = json!({"model":"test-qwen3", "messages":[{"role":"user","content":"t2"}],
+                "max_tokens":256, "stream":stream});
+            let response = http_req(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                Some(&oversized.to_string()),
+            )
+            .await;
+            assert!(
+                response.contains("400 Bad Request")
+                    && response.contains("context_length_exceeded"),
+                "{response}"
+            );
+        }
 
         let chat_resp = http_req(
             addr,
