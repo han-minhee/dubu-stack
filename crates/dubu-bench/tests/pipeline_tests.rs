@@ -25,11 +25,11 @@ use dubu_bench::logits::{
     LogitChunkMeta, LogitSnapshotHeader, LogitSnapshotReader, LogitSnapshotWriter,
     LogitStorageMode, RefStepRecord,
 };
-use dubu_bench::pareto::compute_pareto_frontier;
+use dubu_bench::pareto::{compute_memory_matched_pareto_frontier, compute_pareto_frontier};
 use dubu_bench::perf::PerfConfig;
 use dubu_bench::quant_metrics::{
-    GreedyTrajectory, QuantEvalConfig, QuantFidelityResult, compare_greedy_trajectories,
-    compare_step_distributions, snapshot_reference_logits,
+    DomainQuantMetrics, GreedyTrajectory, QuantEvalConfig, QuantFidelityResult,
+    compare_greedy_trajectories, compare_step_distributions, snapshot_reference_logits,
 };
 use dubu_bench::report::{
     render_comparison_markdown, render_frontier_markdown, render_run_markdown,
@@ -1229,4 +1229,142 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
     assert_eq!(partial_layers.projected_full_model[0].original_n_layers, 4);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prod_4bit_gate_remediation_triage_and_memory_matched_pareto() {
+    let mut base = synthetic_run("base-bf16", "Q8_0", 16_000, 30.0, 5.00, Some(0.0), 10);
+    let mut cand = synthetic_run("cand-4bit", "Q8_0", 8_000, 60.0, 5.05, Some(0.012), 10);
+
+    // Populate per-domain PPL so `code` spikes +3.5% while overall PPL stays +1.0% (<= 1.5%).
+    let mk_dom = |dom: &str, ppl: f64| DomainQuantMetrics {
+        domain: dom.to_owned(),
+        corpus_sha256: "sha".to_owned(),
+        chunks_scored: 2,
+        tokens_scored: 512,
+        ppl,
+        ppl_se: 0.01,
+        mean_nll: ppl.ln(),
+        nll_se: 0.002,
+        mean_entropy_nats: 1.5,
+        chunk_nlls: vec![ppl.ln(), ppl.ln()],
+        ref_cmp: None,
+    };
+    base.quant.as_mut().unwrap().domains = BTreeMap::from([
+        ("prose".to_owned(), mk_dom("prose", 5.00)),
+        ("code".to_owned(), mk_dom("code", 4.00)),
+    ]);
+    cand.quant.as_mut().unwrap().domains = BTreeMap::from([
+        ("prose".to_owned(), mk_dom("prose", 5.02)),
+        ("code".to_owned(), mk_dom("code", 4.14)), // +3.5% spike
+    ]);
+
+    // Spike tail KLD_99 & drop json_schema + tool_call + ruler (with KV change).
+    let rc = cand
+        .quant
+        .as_mut()
+        .unwrap()
+        .overall_ref_cmp
+        .as_mut()
+        .unwrap();
+    rc.kld_p95 = 0.16;
+    rc.kld_p99 = 0.35;
+
+    let mut base_tasks = base.behavioral.as_ref().unwrap().tasks.clone();
+    base_tasks.push(BehavioralTaskResult {
+        task_id: "tc0".to_owned(),
+        category: "tool_call".to_owned(),
+        sub_kind: "tool".to_owned(),
+        context_len: None,
+        depth_pct: None,
+        expected_summary: "ok".to_owned(),
+        output_preview: "ok".to_owned(),
+        passed: true,
+        degeneracy: analyze_degeneracy("ok", false),
+        latency_ms: 10.0,
+    });
+    base.behavioral = Some(aggregate_behavioral_results(base_tasks, true, Vec::new()));
+
+    let mut cand_tasks = cand.behavioral.as_ref().unwrap().tasks.clone();
+    // Fail one json_schema task (t0), one ruler task (t4), and the tool_call task (tc0).
+    cand_tasks[0].passed = false;
+    cand_tasks[4].passed = false;
+    cand_tasks.push(BehavioralTaskResult {
+        task_id: "tc0".to_owned(),
+        category: "tool_call".to_owned(),
+        sub_kind: "tool".to_owned(),
+        context_len: None,
+        depth_pct: None,
+        expected_summary: "ok".to_owned(),
+        output_preview: "bad".to_owned(),
+        passed: false,
+        degeneracy: analyze_degeneracy("bad", false),
+        latency_ms: 10.0,
+    });
+    cand.behavioral = Some(aggregate_behavioral_results(cand_tasks, true, Vec::new()));
+    cand.provenance.kv_dtype = Some("Q4H".to_owned());
+
+    let prod_policy = GatePolicy::from_preset(GatePreset::parse("prod-4bit").unwrap());
+    let cmp = compare_runs(
+        &base,
+        &cand,
+        &prod_policy,
+        &ProvenanceCheckOptions {
+            allow_kv_change: true,
+            ..Default::default()
+        },
+    );
+    assert!(!cmp.passed);
+    assert!(
+        cmp.gate_checks
+            .iter()
+            .any(|g| g.name == "quant_domain_ppl_rel_increase" && !g.passed)
+    );
+    assert!(
+        cmp.gate_checks
+            .iter()
+            .any(|g| g.name == "quant_kld_p95" && !g.passed)
+    );
+    assert!(
+        cmp.gate_checks
+            .iter()
+            .any(|g| g.name == "behavioral_tool_call_drop" && !g.passed)
+    );
+
+    // Should diagnose domain PPL spike, KLD_99 tail spike, json_schema/tool_call, and RULER KV drop.
+    let syms: Vec<&str> = cmp
+        .remediations
+        .iter()
+        .map(|r| r.symptom.as_str())
+        .collect();
+    assert!(syms.iter().any(|s| s.contains("Domain perplexity (code)")));
+    assert!(syms.iter().any(|s| s.contains("Tail KLD_99")));
+    assert!(syms.iter().any(|s| s.contains("json_schema")));
+    assert!(syms.iter().any(|s| s.contains("tool_call")));
+    assert!(syms.iter().any(|s| s.contains("Long-context RULER")));
+    let md = render_comparison_markdown(&cmp);
+    assert!(md.contains("Symptom-Guided Remediation Triage"));
+    assert!(md.contains("Worst Domain PPL Delta"));
+
+    // Memory-matched Pareto: 8B-Q8 (9 GB weights + 2 GB KV = 11 GB) vs 14B-Q4 (8.5 GB weights + 8 GB FP16 KV = 16.5 GB).
+    // Weight-only Pareto keeps both (14B-Q4 has smaller weight bytes than 8B-Q8 here);
+    // memory-matched Pareto (include_kv=true) shows 8B-Q8 strictly dominates 14B-Q4!
+    let mut r_8b_q8 = synthetic_run("8b-q8-q8kv", "Q8_0", 9_000, 48.0, 4.80, Some(0.002), 10);
+    r_8b_q8.memory.as_mut().unwrap().kv_cache_bytes = 2_000;
+    r_8b_q8.memory.as_mut().unwrap().total_resident_bytes = 11_000;
+
+    let mut r_14b_q4 = synthetic_run("14b-q4-fp16kv", "F16", 8_500, 32.0, 5.10, Some(0.015), 9);
+    r_14b_q4.memory.as_mut().unwrap().kv_cache_bytes = 8_000;
+    r_14b_q4.memory.as_mut().unwrap().total_resident_bytes = 16_500;
+
+    let w_only = compute_pareto_frontier(&[r_8b_q8.clone(), r_14b_q4.clone()]);
+    assert!(
+        w_only
+            .pareto_optimal_labels
+            .contains(&"14b-q4-fp16kv".to_owned())
+    );
+
+    let mem_matched = compute_memory_matched_pareto_frontier(&[r_8b_q8, r_14b_q4], true);
+    assert_eq!(mem_matched.pareto_optimal_labels, vec!["8b-q8-q8kv"]);
+    assert!(render_frontier_markdown(&mem_matched).contains("Total Mem (GiB)"));
 }

@@ -190,3 +190,22 @@ Using actual measured primitives (`Q4_K SoA = 0.747 ms`, `UQ4_BF = 0.659 ms`, `D
    Integrate `flash_attention_kv_q4h_split` (auto-enabling split-K when `kv_len >= 512`) and add split-K to existing `F16` / `Q8_0` `flash_attention_ex` so all KV formats benefit from `4x–6x` long-context decode speedups.
 4. **Cross-Platform Validation Targets:**  
    Re-run `dubu --backend hip bench --quant-lab --iters 30` on **AMD Strix Halo (`gfx1151`, 32 MiB MALL)** and `uma --backend metal-native bench --quant-lab --iters 30` on **Apple M4/Max** to calibrate `U_PROG24`/`U_SPQ3` `ksplit` and `n_splits` per hardware profile.
+
+---
+
+## Part 5 — Quality-Preserving Compression & Budget-Constrained Pipeline (Implemented)
+
+Building on 2025–2026 scaling laws and anti-collapse guidelines, `dubu-core`, `dubu-bench`, and `dubu-cli` now implement the following offline quantization, memory-budgeting, and validation optimizations without changing `.dubu-shard` wire layouts or GPU kernels:
+
+1. **Higher-Precision Offline Quantizers (`crates/dubu-core/src/uma_quant.rs`):**
+   - **Dense `UE5M3` Scale Search (`search_best_ue5m3_byte`):** Replaces sparse 5-point probing with exhaustive small-span search or 16-point coarse scan + local neighborhood polish across `[lo-2 .. hi+2]`.
+   - **Exact Diagonal-Hessian FWHT-32 Coordinate Descent (`refine_fwht_block32_with_imatrix`):** Exploits $H_{jk}^2 = 1/32$ to compute exact activation-weighted $\Delta E = 2\delta g_k + \delta^2 \bar{d}$ coordinate moves in `U_PROG24`, `U3_TMAC`, `U3_TMAC_64`, and `U2_TMAC` when `--imatrix` is provided.
+   - **Imatrix-Aware Asymmetric `(scale, min)` Clipping & WLS (`quantize_uq4_bf_with_imatrix`):** Searches range clipping ratios (`1.00..0.78`) around the importance-weighted block mean followed by 2x2 weighted least squares fitting before BF16 packing.
+   - **Expanded `4/6` + `FOCUS` Scale Search (`quantize_umx4_h_with_imatrix`) & Imatrix Outlier Ranking (`quantize_uspq3_with_imatrix`):** Searches `{6.0, 5.5, 5.0, 4.5, 4.0, 3.5}` plus ±1 `UE5M3` neighbors for `UMX4_H`, and ranks `U_SPQ3` sparse BF16 rescue slots by `imp[c] * w^2`.
+2. **Budget-Constrained Mixed-Precision Knapsack Planner (`crates/dubu-core/src/budget.rs`):**
+   - Run `dubu quantize -i <model> --recipe budget --budget-gb <GB> --workload <reasoning|code|json-tools|general|knowledge> [--ctx <N>] [--batch <B>] [--d-over-n <ratio>] [--analyze]`.
+   - Protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and early/late/periodic-3rd `ffn_down` super-weights while solving marginal distortion per saved byte across `Q8_0 -> U_PROG24 -> U3_TMAC -> U3_TMAC_64 -> U2_TMAC`.
+   - Co-optimizes `Q8_0` vs `Q4_H` KV cache against the `~4.2 GiB` (`WEIGHT_EVICTION_THRESHOLD_BYTES`) boundary and surfaces workload/overtraining (`D/N > 1000`) advisories.
+3. **Anti-Collapse Evaluation Gates & Memory-Matched Pareto (`crates/dubu-bench/`):**
+   - `dubu eval compare --preset prod-4bit` enforces `<= +1.5%` overall PPL, `<= +2.0%` worst single-domain PPL, `KLD P95 <= 0.15`, `KLD P99 <= 0.30`, and `<= 1.0 pp` drops on `json_schema` and `tool_call`, emitting symptom-guided `RemediationAdvice` diagnostics when gates fail.
+   - `dubu eval frontier --include-kv` evaluates Pareto optimality against total resident memory (weights + KV cache + scratch).

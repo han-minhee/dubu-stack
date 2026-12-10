@@ -15,6 +15,7 @@ use crate::stats::{McNemarResult, PairedBootstrapCi, mcnemar_exact};
 #[serde(rename_all = "kebab-case")]
 pub enum GatePreset {
     StrictQuant,
+    Production4Bit,
     Sub4BitQuant,
     KvQuant,
     EngineParity,
@@ -24,11 +25,12 @@ impl GatePreset {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "strict" | "strict-quant" => Ok(Self::StrictQuant),
+            "prod-4bit" | "production-4bit" | "anti-collapse" => Ok(Self::Production4Bit),
             "sub4" | "sub4bit" | "sub4bit-quant" => Ok(Self::Sub4BitQuant),
             "kv" | "kv-quant" => Ok(Self::KvQuant),
             "parity" | "engine-parity" => Ok(Self::EngineParity),
             other => bail!(
-                "unknown gate preset '{other}' (expected strict-quant, sub4bit-quant, kv-quant, engine-parity)"
+                "unknown gate preset '{other}' (expected strict-quant, prod-4bit, sub4bit-quant, kv-quant, engine-parity)"
             ),
         }
     }
@@ -38,13 +40,19 @@ impl GatePreset {
 pub struct GatePolicy {
     pub name: String,
     pub max_ppl_rel_increase: Option<f64>,
+    #[serde(default)]
+    pub max_domain_ppl_rel_increase: Option<f64>,
     pub max_kld_mean: Option<f64>,
+    #[serde(default)]
+    pub max_kld_p95: Option<f64>,
     pub max_kld_p99: Option<f64>,
     pub max_top1_flip_rate: Option<f64>,
     pub min_greedy_exact_match: Option<f64>,
     pub max_ruler_drop_pp: Option<f64>,
     pub max_behavioral_drop_pp: Option<f64>,
     pub max_json_schema_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_tool_call_drop_pp: Option<f64>,
     pub max_degeneracy_rate: Option<f64>,
     pub max_external_drop_pp: Option<f64>,
     pub min_slo_attainment_pct: Option<f64>,
@@ -63,13 +71,16 @@ impl GatePolicy {
             GatePreset::StrictQuant => Self {
                 name: "strict-quant".to_owned(),
                 max_ppl_rel_increase: Some(0.01),
+                max_domain_ppl_rel_increase: None,
                 max_kld_mean: Some(0.015),
+                max_kld_p95: None,
                 max_kld_p99: Some(0.15),
                 max_top1_flip_rate: Some(0.05),
                 min_greedy_exact_match: Some(0.50),
                 max_ruler_drop_pp: Some(2.0),
                 max_behavioral_drop_pp: Some(2.0),
                 max_json_schema_drop_pp: Some(0.0),
+                max_tool_call_drop_pp: None,
                 max_degeneracy_rate: Some(0.02),
                 max_external_drop_pp: Some(0.5),
                 min_slo_attainment_pct: Some(95.0),
@@ -79,16 +90,41 @@ impl GatePolicy {
                 allow_engine_change: false,
                 allow_backend_change: false,
             },
+            GatePreset::Production4Bit => Self {
+                name: "prod-4bit".to_owned(),
+                max_ppl_rel_increase: Some(0.015),
+                max_domain_ppl_rel_increase: Some(0.02),
+                max_kld_mean: Some(0.035),
+                max_kld_p95: Some(0.15),
+                max_kld_p99: Some(0.30),
+                max_top1_flip_rate: Some(0.08),
+                min_greedy_exact_match: Some(0.40),
+                max_ruler_drop_pp: Some(2.0),
+                max_behavioral_drop_pp: Some(2.0),
+                max_json_schema_drop_pp: Some(1.0),
+                max_tool_call_drop_pp: Some(1.0),
+                max_degeneracy_rate: Some(0.02),
+                max_external_drop_pp: Some(1.0),
+                min_slo_attainment_pct: Some(95.0),
+                max_layer_rel_l2: Some(0.08),
+                min_layer_sqnr_db: Some(20.0),
+                allow_kv_change: false,
+                allow_engine_change: false,
+                allow_backend_change: false,
+            },
             GatePreset::Sub4BitQuant => Self {
                 name: "sub4bit-quant".to_owned(),
                 max_ppl_rel_increase: Some(0.05),
+                max_domain_ppl_rel_increase: None,
                 max_kld_mean: Some(0.06),
+                max_kld_p95: None,
                 max_kld_p99: Some(0.45),
                 max_top1_flip_rate: Some(0.15),
                 min_greedy_exact_match: Some(0.25),
                 max_ruler_drop_pp: Some(5.0),
                 max_behavioral_drop_pp: Some(5.0),
                 max_json_schema_drop_pp: Some(5.0),
+                max_tool_call_drop_pp: None,
                 max_degeneracy_rate: Some(0.05),
                 max_external_drop_pp: Some(2.0),
                 min_slo_attainment_pct: Some(90.0),
@@ -101,13 +137,16 @@ impl GatePolicy {
             GatePreset::KvQuant => Self {
                 name: "kv-quant".to_owned(),
                 max_ppl_rel_increase: Some(0.01),
+                max_domain_ppl_rel_increase: None,
                 max_kld_mean: Some(0.01),
+                max_kld_p95: None,
                 max_kld_p99: Some(0.12),
                 max_top1_flip_rate: Some(0.04),
                 min_greedy_exact_match: Some(0.50),
                 max_ruler_drop_pp: Some(1.5),
                 max_behavioral_drop_pp: Some(2.0),
                 max_json_schema_drop_pp: Some(0.0),
+                max_tool_call_drop_pp: None,
                 max_degeneracy_rate: Some(0.02),
                 max_external_drop_pp: Some(0.5),
                 min_slo_attainment_pct: Some(95.0),
@@ -120,13 +159,16 @@ impl GatePolicy {
             GatePreset::EngineParity => Self {
                 name: "engine-parity".to_owned(),
                 max_ppl_rel_increase: Some(0.005),
+                max_domain_ppl_rel_increase: None,
                 max_kld_mean: Some(0.005),
+                max_kld_p95: None,
                 max_kld_p99: Some(0.08),
                 max_top1_flip_rate: Some(0.02),
                 min_greedy_exact_match: Some(0.75),
                 max_ruler_drop_pp: Some(1.0),
                 max_behavioral_drop_pp: Some(1.0),
                 max_json_schema_drop_pp: Some(0.0),
+                max_tool_call_drop_pp: None,
                 max_degeneracy_rate: Some(0.02),
                 max_external_drop_pp: Some(0.5),
                 min_slo_attainment_pct: Some(95.0),
@@ -165,11 +207,22 @@ pub struct QuantDelta {
     pub ppl_rel_increase: f64,
     pub nll_bootstrap_ci: Option<PairedBootstrapCi>,
     pub per_domain_ppl_rel: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub worst_domain_ppl_rel: Option<(String, f64)>,
     pub kld_mean: Option<f64>,
+    #[serde(default)]
+    pub kld_p95: Option<f64>,
     pub kld_p99: Option<f64>,
     pub jsd_mean: Option<f64>,
     pub top1_flip_rate: Option<f64>,
     pub greedy_agreement: Option<GreedyAgreementSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemediationAdvice {
+    pub symptom: String,
+    pub root_cause: String,
+    pub targeted_fix: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +260,8 @@ pub struct ComparisonReport {
     pub layer_delta: Option<LayerComparison>,
     pub external_deltas: Vec<ExternalMetricDelta>,
     pub gate_checks: Vec<GateCheckResult>,
+    #[serde(default)]
+    pub remediations: Vec<RemediationAdvice>,
     pub passed: bool,
 }
 
@@ -272,6 +327,17 @@ pub fn compare_runs(
                 ),
             });
         }
+        if let (Some((dom, worst_rel)), Some(max_dom_ppl)) =
+            (&qd.worst_domain_ppl_rel, policy.max_domain_ppl_rel_increase)
+        {
+            gate_checks.push(GateCheckResult {
+                name: "quant_domain_ppl_rel_increase".to_owned(),
+                measured: format!("{dom}: {:+.3}%", worst_rel * 100.0),
+                threshold: format!("<= +{:.2}%", max_dom_ppl * 100.0),
+                passed: *worst_rel <= max_dom_ppl,
+                detail: "worst single-domain relative PPL increase".to_owned(),
+            });
+        }
         if let (Some(kld), Some(max_kld)) = (qd.kld_mean, policy.max_kld_mean) {
             gate_checks.push(GateCheckResult {
                 name: "quant_kld_mean".to_owned(),
@@ -279,6 +345,15 @@ pub fn compare_runs(
                 threshold: format!("<= {max_kld:.6}"),
                 passed: kld <= max_kld,
                 detail: "mean forward KL divergence vs reference logits".to_owned(),
+            });
+        }
+        if let (Some(kld95), Some(max_kld95)) = (qd.kld_p95, policy.max_kld_p95) {
+            gate_checks.push(GateCheckResult {
+                name: "quant_kld_p95".to_owned(),
+                measured: format!("{kld95:.6}"),
+                threshold: format!("<= {max_kld95:.6}"),
+                passed: kld95 <= max_kld95,
+                detail: "95th percentile tail KL divergence".to_owned(),
             });
         }
         if let (Some(kld99), Some(max_kld99)) = (qd.kld_p99, policy.max_kld_p99) {
@@ -358,6 +433,19 @@ pub fn compare_runs(
                     threshold: format!("drop <= {max_j_drop:.2} pp"),
                     passed: drop <= max_j_drop,
                     detail: "strict raw JSON schema adherence".to_owned(),
+                });
+            }
+            if let (Some(tool_m), Some(max_t_drop)) = (
+                cmp.per_category.get("tool_call"),
+                policy.max_tool_call_drop_pp,
+            ) {
+                let drop = (-tool_m.net_delta_pp).max(0.0);
+                gate_checks.push(GateCheckResult {
+                    name: "behavioral_tool_call_drop".to_owned(),
+                    measured: format!("{:+.2} pp", tool_m.net_delta_pp),
+                    threshold: format!("drop <= {max_t_drop:.2} pp"),
+                    passed: drop <= max_t_drop,
+                    detail: "strict function/tool-call payload adherence".to_owned(),
                 });
             }
             if let Some(max_degen) = policy.max_degeneracy_rate {
@@ -440,6 +528,12 @@ pub fn compare_runs(
     }
 
     let passed = provenance_ok && gate_checks.iter().all(|g| g.passed);
+    let remediations = diagnose_remediations(
+        baseline,
+        candidate,
+        quant_delta.as_ref(),
+        behavioral_delta.as_ref(),
+    );
 
     ComparisonReport {
         policy_name: policy.name.clone(),
@@ -455,8 +549,112 @@ pub fn compare_runs(
         layer_delta,
         external_deltas,
         gate_checks,
+        remediations,
         passed,
     }
+}
+
+fn diagnose_remediations(
+    baseline: &BenchmarkRun,
+    candidate: &BenchmarkRun,
+    quant_delta: Option<&QuantDelta>,
+    behavioral_delta: Option<&BehavioralComparison>,
+) -> Vec<RemediationAdvice> {
+    let mut out = Vec::new();
+    if let Some(qd) = quant_delta {
+        if let Some((dom, worst_rel)) = &qd.worst_domain_ppl_rel
+            && *worst_rel > 0.02
+            && qd.ppl_rel_increase <= 0.015
+        {
+            out.push(RemediationAdvice {
+                symptom: format!(
+                    "Domain perplexity ({dom}) spiked {:+.2}% while overall PPL stayed within {:+.2}%",
+                    worst_rel * 100.0,
+                    qd.ppl_rel_increase * 100.0
+                ),
+                root_cause: "Calibration corpus lacked domain jargon, code syntax, or tool schemas."
+                    .to_owned(),
+                targeted_fix:
+                    "Recalibrate imatrix with 256-512 domain-stratified 2,048-token sequences."
+                        .to_owned(),
+            });
+        }
+        if qd.ppl_rel_increase > 0.015 || qd.kld_mean.is_some_and(|k| k > 0.05) {
+            out.push(RemediationAdvice {
+                symptom: format!(
+                    "Overall fidelity regressed (PPL {:+.2}%, KLD_mean={:.4})",
+                    qd.ppl_rel_increase * 100.0,
+                    qd.kld_mean.unwrap_or(0.0)
+                ),
+                root_cause:
+                    "Heavy-tailed or overtrained (high D/N) weight geometry resists low-bit rounding."
+                        .to_owned(),
+                targeted_fix:
+                    "Promote model to Q8_0 / F8_E4M3, or use a smaller 8-bit model for reasoning/code."
+                        .to_owned(),
+            });
+        }
+        if let Some(kld99) = qd.kld_p99 {
+            let tail_ratio_spike = qd
+                .kld_mean
+                .is_some_and(|km| km > 0.0 && (kld99 / km) > 12.0 && kld99 > 0.15);
+            if kld99 > 0.30 || tail_ratio_spike {
+                out.push(RemediationAdvice {
+                    symptom: format!("Tail KLD_99 spiked to {kld99:.4}"),
+                    root_cause:
+                        "Random or short calibration chunks corrupted attention and rare-token tails."
+                            .to_owned(),
+                    targeted_fix:
+                        "Rebuild imatrix with >= 2,048-4,096-token contiguous multi-domain + code sequences and protect lm_head (Q8_0)."
+                            .to_owned(),
+                });
+            }
+        }
+    }
+    if let Some(bd) = behavioral_delta {
+        for cat in ["json_schema", "tool_call"] {
+            if let Some(mc) = bd.per_category.get(cat)
+                && (-mc.net_delta_pp) > 1.0
+            {
+                out.push(RemediationAdvice {
+                    symptom: format!(
+                        "Structured output ({cat}) accuracy dropped by {:.2} pp",
+                        -mc.net_delta_pp
+                    ),
+                    root_cause:
+                        "Coarse block scaling clipped weight outliers in attention/MLP layers."
+                            .to_owned(),
+                    targeted_fix:
+                        "Tighten group granularity (g=32/g=64) or promote attn_v, attn_output, and ffn_down to Q8_0 / U_PROG24."
+                            .to_owned(),
+                });
+            }
+        }
+        if let Some(ruler_m) = bd.per_category.get("ruler")
+            && (-ruler_m.net_delta_pp) > 2.0
+        {
+            let kv_changed = baseline.provenance.kv_dtype != candidate.provenance.kv_dtype;
+            let cand_kv = candidate.provenance.kv_dtype.as_deref().unwrap_or("");
+            if kv_changed
+                || cand_kv.eq_ignore_ascii_case("q4h")
+                || cand_kv.eq_ignore_ascii_case("q4_h")
+            {
+                out.push(RemediationAdvice {
+                    symptom: format!(
+                        "Long-context RULER accuracy dropped by {:.2} pp (kv={cand_kv})",
+                        -ruler_m.net_delta_pp
+                    ),
+                    root_cause:
+                        "Low-bit KV cache quantization or un-rotated K/V outliers degraded long-range retrieval."
+                            .to_owned(),
+                    targeted_fix:
+                        "Promote KV cache to Q8_0 (or use KV token eviction if static weights < ~4.2 GiB)."
+                            .to_owned(),
+                });
+            }
+        }
+    }
+    out
 }
 
 fn check_provenance(
@@ -565,11 +763,19 @@ fn compute_quant_delta(base: &BenchmarkRun, cand: &BenchmarkRun) -> Option<Quant
         0.0
     };
     let mut per_domain_ppl_rel = BTreeMap::new();
+    let mut worst_domain_ppl_rel: Option<(String, f64)> = None;
     for (dom, cm) in &cq.domains {
         if let Some(bm) = bq.domains.get(dom)
             && bm.ppl > 0.0
         {
-            per_domain_ppl_rel.insert(dom.clone(), finite_or_zero((cm.ppl / bm.ppl) - 1.0));
+            let rel = finite_or_zero((cm.ppl / bm.ppl) - 1.0);
+            if worst_domain_ppl_rel
+                .as_ref()
+                .is_none_or(|(_, best)| rel > *best)
+            {
+                worst_domain_ppl_rel = Some((dom.clone(), rel));
+            }
+            per_domain_ppl_rel.insert(dom.clone(), rel);
         }
     }
     let greedy_agreement =
@@ -581,7 +787,9 @@ fn compute_quant_delta(base: &BenchmarkRun, cand: &BenchmarkRun) -> Option<Quant
         ppl_rel_increase,
         nll_bootstrap_ci: paired_nll_bootstrap(bq, cq),
         per_domain_ppl_rel,
+        worst_domain_ppl_rel,
         kld_mean: cq.overall_ref_cmp.as_ref().map(|r| r.kld_mean),
+        kld_p95: cq.overall_ref_cmp.as_ref().map(|r| r.kld_p95),
         kld_p99: cq.overall_ref_cmp.as_ref().map(|r| r.kld_p99),
         jsd_mean: cq.overall_ref_cmp.as_ref().map(|r| r.jsd_mean),
         top1_flip_rate: cq.overall_ref_cmp.as_ref().map(|r| r.top1_flip_rate),

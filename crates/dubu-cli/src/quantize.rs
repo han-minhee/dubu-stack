@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use dubu_core::{
-    DType, DubuShardWriter, ImatrixTable, KVALUES_FP4, dequantize_row, f32_to_f16_bits,
-    quantize_q8_0_row, quantize_u2_tmac_with_imatrix, quantize_u3_tmac_64_with_imatrix,
-    quantize_u3_tmac_with_imatrix, quantize_uprog24_with_imatrix, quantize_uq4_bf,
-    repack_q8_0_multi_bytes, ue4m3_to_f32,
+    BudgetPlanInput, BudgetQuantPlan, DType, DeviceProfile, DubuShardWriter, ImatrixTable,
+    KVALUES_FP4, TensorPlanSpec, UmaMemoryBudget, WorkloadClass, classify_tensor_role,
+    dequantize_row, f32_to_f16_bits, quantize_q8_0_row, quantize_u2_tmac_with_imatrix,
+    quantize_u3_tmac_64_with_imatrix, quantize_u3_tmac_with_imatrix, quantize_uprog24_with_imatrix,
+    quantize_uq4_bf_with_imatrix, repack_q8_0_multi_bytes, solve_budget_quant_plan, ue4m3_to_f32,
 };
 use dubu_gguf::{GgmlType, GgufFile, ImatrixFile};
+use dubu_kv::KvDType;
 use dubu_models::{ModelArch, ModelConfig};
 use dubu_tokenizer::Tokenizer;
 use half::{bf16, f16};
@@ -32,12 +34,14 @@ pub enum QuantRecipe {
     Qwen4UProg24,
     Qwen4_24Gb,
     Qwen4_32Gb,
+    Budget,
 }
 
 impl QuantRecipe {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "auto" | "m31-1m-hq" => Ok(Self::M31_1mHq),
+            "budget" | "auto-budget" => Ok(Self::Budget),
             "m31-maxctx" | "maxctx" => Ok(Self::M31MaxCtx),
             "m31-maxqual-256k" | "m31-maxqual" => Ok(Self::M31MaxQual256k),
             "m31-maxqual-tight" => Ok(Self::M31MaxQualTight),
@@ -52,7 +56,7 @@ impl QuantRecipe {
             "qwen4-32gb" => Ok(Self::Qwen4_32Gb),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected auto, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-24gb, qwen4-32gb)"
+                    "unknown recipe '{other}' (expected auto, budget, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-24gb, qwen4-32gb)"
                 )
             }
         }
@@ -73,6 +77,7 @@ impl QuantRecipe {
             Self::Qwen4UProg24 => "qwen4-uprog24",
             Self::Qwen4_24Gb => "qwen4-24gb",
             Self::Qwen4_32Gb => "qwen4-32gb",
+            Self::Budget => "budget",
         }
     }
 
@@ -123,7 +128,8 @@ impl QuantRecipe {
                 | Self::M31MaxQual256k
                 | Self::M31MaxQualTight
                 | Self::M31UProg24All
-                | Self::Qwen4_24Gb => DType::Q8_0,
+                | Self::Qwen4_24Gb
+                | Self::Budget => DType::Q8_0,
                 Self::M31U364 => DType::UQ4_BF,
             };
         }
@@ -140,7 +146,8 @@ impl QuantRecipe {
                 | Self::Qwen4Q8
                 | Self::Qwen4UProg24Hq
                 | Self::Qwen4_24Gb
-                | Self::Qwen4_32Gb => DType::Q8_0,
+                | Self::Qwen4_32Gb
+                | Self::Budget => DType::Q8_0,
             };
         }
         if name.contains(".ffn_") && name.contains("_exps.weight") {
@@ -214,6 +221,7 @@ impl QuantRecipe {
                         DType::U_PROG24
                     }
                 }
+                Self::Budget => DType::U_PROG24,
             };
         }
         if name.contains(".attn_")
@@ -250,6 +258,46 @@ impl QuantRecipe {
     }
 }
 
+pub enum ResolvedRecipe {
+    Static(QuantRecipe),
+    Planned { plan: Box<BudgetQuantPlan> },
+}
+
+impl ResolvedRecipe {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Static(r) => r.name(),
+            Self::Planned { .. } => "budget",
+        }
+    }
+
+    pub fn tensor_dtype(
+        &self,
+        name: &str,
+        layer_idx: Option<usize>,
+        n_layers: usize,
+        n_dense_lead: usize,
+    ) -> DType {
+        match self {
+            Self::Static(r) => r.tensor_dtype(name, layer_idx),
+            Self::Planned { plan } => {
+                if let Some(&dt) = plan.tensor_dtypes.get(name) {
+                    return dt;
+                }
+                match classify_tensor_role(name, layer_idx, n_layers, n_dense_lead) {
+                    dubu_core::TensorRole::LockedF32 => DType::F32,
+                    dubu_core::TensorRole::LmHead
+                    | dubu_core::TensorRole::TokenEmbedding
+                    | dubu_core::TensorRole::Indexer
+                    | dubu_core::TensorRole::AttnValueOrOutput
+                    | dubu_core::TensorRole::SharedExpertOrDenseLead => DType::Q8_0,
+                    _ => DType::U_PROG24,
+                }
+            }
+        }
+    }
+}
+
 pub struct QuantizeArgs {
     pub input: PathBuf,
     pub imatrix: Option<PathBuf>,
@@ -258,6 +306,11 @@ pub struct QuantizeArgs {
     pub output_dir: PathBuf,
     pub threads: usize,
     pub analyze: bool,
+    pub budget_gb: Option<f64>,
+    pub workload: String,
+    pub ctx: Option<usize>,
+    pub batch: usize,
+    pub d_over_n: Option<f64>,
 }
 
 pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
@@ -286,17 +339,43 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
         (cfg, tok)
     };
 
-    print_analysis(&config, args.tp, recipe);
-    if args.analyze {
-        return Ok(());
-    }
-
     let imatrix = if let Some(im_path) = &args.imatrix {
         tracing::info!("loading imatrix from {}", im_path.display());
         Some(ImatrixFile::load(im_path).context("failed to load imatrix GGUF")?)
     } else {
         None
     };
+
+    let resolved = if recipe == QuantRecipe::Budget {
+        let workload = WorkloadClass::parse(&args.workload)?;
+        let budget_gb = args.budget_gb.unwrap_or_else(|| {
+            UmaMemoryBudget::detect_system_ram() as f64 / (1024.0 * 1024.0 * 1024.0)
+        });
+        let ctx = args
+            .ctx
+            .unwrap_or_else(|| config.max_context_len.clamp(4096, 32_768));
+        let plan = build_model_budget_plan(
+            &config,
+            args.tp,
+            budget_gb,
+            workload,
+            ctx,
+            args.batch.max(1),
+            args.d_over_n,
+            imatrix.as_ref(),
+        )?;
+        print_budget_analysis(&plan, args.tp);
+        ResolvedRecipe::Planned {
+            plan: Box::new(plan),
+        }
+    } else {
+        print_analysis(&config, args.tp, recipe);
+        ResolvedRecipe::Static(recipe)
+    };
+
+    if args.analyze {
+        return Ok(());
+    }
 
     std::fs::create_dir_all(&args.output_dir).with_context(|| {
         format!(
@@ -319,7 +398,7 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
             rank,
             args.tp,
             "tp",
-            recipe.name(),
+            resolved.name(),
             metadata_json.clone(),
         )
         .with_context(|| format!("failed to create {}", out_path.display()))?;
@@ -328,10 +407,10 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
 
     if is_hf_dir {
         let mut st = SafeTensorsSource::open(&args.input)?;
-        quantize_hf_model(&mut st, &config, recipe, imatrix.as_ref(), &mut writers)?;
+        quantize_hf_model(&mut st, &config, &resolved, imatrix.as_ref(), &mut writers)?;
     } else {
         let gguf = GgufFile::open(&args.input)?;
-        quantize_gguf_model(&gguf, &config, recipe, imatrix.as_ref(), &mut writers)?;
+        quantize_gguf_model(&gguf, &config, &resolved, imatrix.as_ref(), &mut writers)?;
     }
 
     for (rank, w) in writers.into_iter().enumerate() {
@@ -597,6 +676,249 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
             (weights_total + kv1m + ik1m + scratch_rdma_bytes) as f64 / gib,
             (kv1m + ik1m) as f64 / gib
         );
+    }
+}
+
+/// Build a budget-constrained mixed-precision weight & KV cache plan for `config`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_model_budget_plan(
+    config: &ModelConfig,
+    tp: usize,
+    budget_gb: f64,
+    workload: WorkloadClass,
+    ctx: usize,
+    batch: usize,
+    d_over_n: Option<f64>,
+    imatrix: Option<&ImatrixTable>,
+) -> Result<BudgetQuantPlan> {
+    let tp = tp.max(1);
+    let h = config.hidden_size;
+    let q_dim = config.q_dim();
+    let kv_dim = config.kv_dim();
+    let vocab_tp = (config.vocab_size / tp).max(1);
+    let n_layers = config.n_layers;
+    let n_dense_lead = config.frontier.n_layer_dense_lead;
+    let boost = |name: &str, cols: usize, n_exp: usize| -> f64 {
+        imatrix.map_or(1.0, |im| im.tensor_sensitivity_boost(name, cols, n_exp))
+    };
+    let mut tensors = Vec::new();
+    let mut push_spec = |name: String, rows: usize, cols: usize, count: usize| {
+        let layer_idx = name
+            .strip_prefix("blk.")
+            .and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse::<usize>().ok());
+        let role = classify_tensor_role(&name, layer_idx, n_layers, n_dense_lead);
+        let sb = boost(&name, cols, count);
+        tensors.push(TensorPlanSpec {
+            name,
+            role,
+            rows,
+            cols,
+            count,
+            sensitivity_boost: sb,
+        });
+    };
+
+    push_spec("token_embd.weight".to_owned(), vocab_tp, h, 1);
+    if !config.tie_word_embeddings {
+        push_spec("output.weight".to_owned(), vocab_tp, h, 1);
+    }
+    push_spec("output_norm.weight".to_owned(), 1, h, 1);
+
+    if config.arch == ModelArch::Qwen4 {
+        let q4 = &config.frontier.qwen4;
+        let ssm_k_dim = q4.ssm_k_heads * q4.ssm_d_k;
+        let ssm_v_dim = q4.ssm_v_heads * q4.ssm_d_v;
+        for l in 0..n_layers {
+            push_spec(format!("blk.{l}.attn_norm.weight"), 1, h, 1);
+            push_spec(format!("blk.{l}.ffn_norm.weight"), 1, h, 1);
+            if q4.is_recurrent_layer(l) {
+                push_spec(
+                    format!("blk.{l}.attn_qkv.weight"),
+                    (ssm_k_dim * 2 + ssm_v_dim * 2) / tp,
+                    h,
+                    1,
+                );
+                push_spec(format!("blk.{l}.attn_output.weight"), h, ssm_v_dim / tp, 1);
+            } else {
+                push_spec(format!("blk.{l}.attn_q.weight"), q_dim * 2 / tp, h, 1);
+                push_spec(format!("blk.{l}.attn_k.weight"), kv_dim / tp, h, 1);
+                push_spec(format!("blk.{l}.attn_v.weight"), kv_dim / tp, h, 1);
+                push_spec(format!("blk.{l}.attn_output.weight"), h, q_dim / tp, 1);
+            }
+            if config.n_experts > 0 {
+                let ex_inter = (config.expert_intermediate_size / tp).max(1);
+                push_spec(
+                    format!("blk.{l}.ffn_gate_inp.weight"),
+                    config.n_experts,
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    ex_inter,
+                    h,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    ex_inter,
+                    h,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    h,
+                    ex_inter,
+                    config.n_experts,
+                );
+            }
+            let sh = (config.frontier.shared_intermediate_size / tp).max(1);
+            if config.frontier.shared_intermediate_size > 0 {
+                push_spec(format!("blk.{l}.ffn_gate_shexp.weight"), sh, h, 1);
+                push_spec(format!("blk.{l}.ffn_up_shexp.weight"), sh, h, 1);
+                push_spec(format!("blk.{l}.ffn_down_shexp.weight"), h, sh, 1);
+            }
+        }
+    } else {
+        for l in 0..n_layers {
+            push_spec(format!("blk.{l}.attn_norm.weight"), 1, h, 1);
+            push_spec(format!("blk.{l}.ffn_norm.weight"), 1, h, 1);
+            push_spec(format!("blk.{l}.attn_q.weight"), (q_dim / tp).max(1), h, 1);
+            push_spec(format!("blk.{l}.attn_k.weight"), (kv_dim / tp).max(1), h, 1);
+            push_spec(format!("blk.{l}.attn_v.weight"), (kv_dim / tp).max(1), h, 1);
+            push_spec(
+                format!("blk.{l}.attn_output.weight"),
+                h,
+                (q_dim / tp).max(1),
+                1,
+            );
+            if config.frontier.minimax_m3.msa_indexer_dim > 0 {
+                let ik_d = config.frontier.minimax_m3.msa_indexer_dim;
+                let ik_h = config.frontier.minimax_m3.msa_indexer_heads;
+                let iq_rows = if tp > 1 && ik_h.is_multiple_of(tp) {
+                    (ik_h / tp) * ik_d
+                } else {
+                    ik_h * ik_d
+                };
+                push_spec(format!("blk.{l}.indexer.q_proj.weight"), iq_rows, h, 1);
+                push_spec(format!("blk.{l}.indexer.k_proj.weight"), ik_d, h, 1);
+            }
+            if l < n_dense_lead || config.n_experts == 0 {
+                let inter = (config.intermediate_size / tp).max(1);
+                push_spec(format!("blk.{l}.ffn_gate.weight"), inter, h, 1);
+                push_spec(format!("blk.{l}.ffn_up.weight"), inter, h, 1);
+                push_spec(format!("blk.{l}.ffn_down.weight"), h, inter, 1);
+            } else {
+                push_spec(
+                    format!("blk.{l}.ffn_gate_inp.weight"),
+                    config.n_experts,
+                    h,
+                    1,
+                );
+                let sh = config.frontier.shared_intermediate_size / tp;
+                if sh > 0 {
+                    push_spec(format!("blk.{l}.ffn_gate_shexp.weight"), sh, h, 1);
+                    push_spec(format!("blk.{l}.ffn_up_shexp.weight"), sh, h, 1);
+                    push_spec(format!("blk.{l}.ffn_down_shexp.weight"), h, sh, 1);
+                }
+                let ex_inter = (config.expert_intermediate_size / tp).max(1);
+                push_spec(
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    ex_inter,
+                    h,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    ex_inter,
+                    h,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    h,
+                    ex_inter,
+                    config.n_experts,
+                );
+            }
+        }
+    }
+
+    let profile = DeviceProfile::detect("generic", "cpu", 64, 32768, true, true);
+    let mut tp_cfg = config.clone();
+    if tp > 1 {
+        tp_cfg.n_kv_heads = (tp_cfg.n_kv_heads / tp).max(1);
+        tp_cfg.frontier.gemma4.n_kv_heads_swa = (tp_cfg.frontier.gemma4.n_kv_heads_swa / tp).max(1);
+        tp_cfg.frontier.gemma4.n_kv_heads_global =
+            (tp_cfg.frontier.gemma4.n_kv_heads_global / tp).max(1);
+    }
+    let eff_ctx = ctx.max(16);
+    let kv_q8_single = tp_cfg
+        .kv_cache_config(&profile, eff_ctx, KvDType::Q8_0)
+        .map_or(0, |c| c.total_bytes());
+    let kv_q4h_single = tp_cfg
+        .kv_cache_config(&profile, eff_ctx, KvDType::Q4H)
+        .map_or(kv_q8_single, |c| c.total_bytes());
+
+    let batch_mult = batch.max(1) as u64;
+    let budget_bytes_per_node = (budget_gb.max(0.5) * 1024.0 * 1024.0 * 1024.0) as u64;
+
+    Ok(solve_budget_quant_plan(&BudgetPlanInput {
+        budget_bytes_per_node,
+        reserve_bytes_per_node: None,
+        scratch_bytes_per_node: None,
+        kv_bytes_q8_per_node: kv_q8_single.saturating_mul(batch_mult),
+        kv_bytes_q4h_per_node: kv_q4h_single.saturating_mul(batch_mult),
+        workload,
+        context_len: eff_ctx,
+        concurrency: batch.max(1),
+        overtraining_d_over_n: d_over_n,
+        tensors,
+    }))
+}
+
+fn print_budget_analysis(plan: &BudgetQuantPlan, tp: usize) {
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    println!(
+        "=== Budget-Constrained Quantization Plan (tp={tp}, workload={}, fits={}) ===",
+        plan.workload.as_str(),
+        plan.fits
+    );
+    println!(
+        "  budget / node          : {:.2} GiB (reserve {:.2} GiB, scratch {:.2} GiB)",
+        plan.budget_bytes as f64 / gib,
+        plan.reserve_bytes as f64 / gib,
+        plan.scratch_bytes as f64 / gib,
+    );
+    println!(
+        "  weights total / node   : {:.2} GiB ({:.2} bpw, {:.1}% protected high-prec)",
+        plan.weights_bytes as f64 / gib,
+        plan.effective_bpw,
+        plan.protected_param_fraction * 100.0,
+    );
+    println!(
+        "  KV cache ({:<5})       : {:.2} GiB / node (eviction_preferred={})",
+        plan.kv.dtype_name,
+        plan.kv.bytes_per_node as f64 / gib,
+        plan.kv.eviction_preferred,
+    );
+    println!("  KV rationale           : {}", plan.kv.rationale);
+    println!(
+        "  TOTAL PER NODE         : {:.2} GiB",
+        plan.total_bytes as f64 / gib
+    );
+    if !plan.dtype_param_counts.is_empty() {
+        let total_p = plan.total_params.max(1) as f64;
+        let summary: Vec<String> = plan
+            .dtype_param_counts
+            .iter()
+            .map(|(dt, p)| format!("{dt}={:.1}%", (*p as f64 / total_p) * 100.0))
+            .collect();
+        println!("  dtype distribution     : {}", summary.join(", "));
+    }
+    for adv in &plan.advisories {
+        println!("  [advisory] {adv}");
     }
 }
 
@@ -957,7 +1279,7 @@ fn encode_plane_matrix(
             )
         }
         DType::UQ4_BF => {
-            let rep = quantize_uq4_bf(weights, rows, cols)?;
+            let rep = quantize_uq4_bf_with_imatrix(weights, rows, cols, imp)?;
             (
                 rep.padded_rows,
                 vec![
@@ -1181,11 +1503,13 @@ fn write_replicated_1d(writers: &mut [DubuShardWriter], name: &str, vals: &[f32]
 fn quantize_hf_model(
     st: &mut SafeTensorsSource,
     config: &ModelConfig,
-    recipe: QuantRecipe,
+    recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
     writers: &mut [DubuShardWriter],
 ) -> Result<()> {
     let tp = writers.len();
+    let n_layers = config.n_layers;
+    let n_dense_lead = config.frontier.n_layer_dense_lead;
     {
         let emb_key = st
             .resolve_linear_base(&["language_model.model.embed_tokens", "model.embed_tokens"])
@@ -1197,7 +1521,7 @@ fn quantize_hf_model(
             r,
             c,
             &w,
-            recipe.tensor_dtype("token_embd.weight", None),
+            recipe.tensor_dtype("token_embd.weight", None, n_layers, n_dense_lead),
             Some(0),
             imatrix,
         )?;
@@ -1214,7 +1538,7 @@ fn quantize_hf_model(
             r,
             c,
             &w,
-            recipe.tensor_dtype("output.weight", None),
+            recipe.tensor_dtype("output.weight", None, n_layers, n_dense_lead),
             Some(0),
             imatrix,
         )?;
@@ -1258,7 +1582,7 @@ fn quantize_hf_model(
                 rows,
                 cols,
                 &mat,
-                recipe.tensor_dtype(&gname, Some(l)),
+                recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                 axis,
                 imatrix,
             )?;
@@ -1295,7 +1619,7 @@ fn quantize_hf_model(
                     rows,
                     cols,
                     &mat,
-                    recipe.tensor_dtype(&gname, Some(l)),
+                    recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     shard_axis,
                     imatrix,
                 )?;
@@ -1325,7 +1649,7 @@ fn quantize_hf_model(
                     rows,
                     cols,
                     &mat,
-                    recipe.tensor_dtype(&gname, Some(l)),
+                    recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     axis,
                     imatrix,
                 )?;
@@ -1372,7 +1696,7 @@ fn quantize_hf_model(
                     rows,
                     cols,
                     &mat,
-                    recipe.tensor_dtype(&gname, Some(l)),
+                    recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead),
                     axis,
                     imatrix,
                 )?;
@@ -1385,7 +1709,7 @@ fn quantize_hf_model(
                 ("w2", "ffn_down_exps.weight", 1u8),
             ] {
                 let gname = format!("blk.{l}.{gg_e}");
-                let dt = recipe.tensor_dtype(&gname, Some(l));
+                let dt = recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead);
                 let mut rank_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
                 let mut rank_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
                 let mut rank_p2: Vec<Vec<u8>> = vec![Vec::new(); tp];
@@ -1473,12 +1797,14 @@ fn load_gguf_2d_f32(gguf: &GgufFile, name: &str) -> Result<(usize, usize, Vec<f3
 
 fn quantize_gguf_model(
     gguf: &GgufFile,
-    _config: &ModelConfig,
-    recipe: QuantRecipe,
+    config: &ModelConfig,
+    recipe: &ResolvedRecipe,
     imatrix: Option<&ImatrixTable>,
     writers: &mut [DubuShardWriter],
 ) -> Result<()> {
     let tp = writers.len();
+    let n_layers = config.n_layers;
+    let n_dense_lead = config.frontier.n_layer_dense_lead;
     for (name, info) in &gguf.tensors {
         let layer_idx = name
             .strip_prefix("blk.")
@@ -1499,7 +1825,7 @@ fn quantize_gguf_model(
         if info.dims.len() == 2 {
             let cols = info.dims[0];
             let rows = info.dims[1];
-            let target_dt = recipe.tensor_dtype(name, layer_idx);
+            let target_dt = recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead);
             if name == "per_layer_token_embd.weight"
                 || name == "per_layer_tok_embd.weight"
                 || rows * cols > 50_000_000
@@ -1541,7 +1867,7 @@ fn quantize_gguf_model(
             } else {
                 0u8
             };
-            let target_dt = recipe.tensor_dtype(name, layer_idx);
+            let target_dt = recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead);
             let src_dt = match info.ggml_type {
                 GgmlType::F32 => DType::F32,
                 GgmlType::F16 => DType::F16,
@@ -1646,4 +1972,62 @@ fn quantize_gguf_model(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dubu_models::FrontierConfig;
+
+    #[test]
+    fn budget_recipe_parses_and_plans_dense_model() {
+        assert_eq!(QuantRecipe::parse("budget").unwrap(), QuantRecipe::Budget);
+        assert_eq!(
+            QuantRecipe::parse("auto-budget").unwrap(),
+            QuantRecipe::Budget
+        );
+
+        let cfg = ModelConfig {
+            arch: ModelArch::Llama,
+            n_layers: 16,
+            hidden_size: 2048,
+            intermediate_size: 5632,
+            expert_intermediate_size: 0,
+            n_heads: 16,
+            n_kv_heads: 4,
+            head_dim: 128,
+            vocab_size: 32000,
+            max_context_len: 32768,
+            rms_norm_eps: 1e-5,
+            rope_theta: 500_000.0,
+            rope_neox: false,
+            tie_word_embeddings: false,
+            has_qkv_bias: false,
+            has_qk_norm: false,
+            n_experts: 0,
+            n_experts_used: 0,
+            frontier: FrontierConfig::default(),
+        };
+
+        let plan = build_model_budget_plan(
+            &cfg,
+            1,
+            8.0,
+            WorkloadClass::Reasoning,
+            16384,
+            1,
+            Some(1500.0),
+            None,
+        )
+        .unwrap();
+        assert!(plan.fits);
+        assert_eq!(plan.tensor_dtypes["output.weight"], DType::Q8_0);
+        let resolved = ResolvedRecipe::Planned {
+            plan: Box::new(plan),
+        };
+        assert_eq!(
+            resolved.tensor_dtype("output.weight", None, cfg.n_layers, 0),
+            DType::Q8_0
+        );
+    }
 }

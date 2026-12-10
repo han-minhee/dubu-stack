@@ -279,14 +279,29 @@ enum Commands {
         imatrix: Option<PathBuf>,
         #[arg(long, default_value_t = 2)]
         tp: usize,
-        #[arg(long, default_value = "m31-maxctx")]
-        recipe: String,
+        #[arg(long)]
+        recipe: Option<String>,
         #[arg(short = 'o', long, default_value = ".")]
         output_dir: PathBuf,
         #[arg(long, default_value_t = 0)]
         threads: usize,
         #[arg(long, default_value_t = false)]
         analyze: bool,
+        /// Per-node memory budget in GiB for `--recipe budget` (defaults to host RAM if omitted)
+        #[arg(long)]
+        budget_gb: Option<f64>,
+        /// Target workload for `--recipe budget`: reasoning, code, json-tools, general, knowledge
+        #[arg(long, default_value = "general")]
+        workload: String,
+        /// Target context length for `--recipe budget` KV cache sizing
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Target concurrent batch size for `--recipe budget` KV cache sizing
+        #[arg(long, default_value_t = 1)]
+        batch: usize,
+        /// Optional pretraining token-to-parameter ratio (D/N) for overtraining fragility warnings
+        #[arg(long)]
+        d_over_n: Option<f64>,
     },
     /// 4-tier performance, quantization fidelity, behavioral & Pareto benchmark pipeline
     Eval {
@@ -353,15 +368,32 @@ async fn async_main() -> Result<()> {
             output_dir,
             threads,
             analyze,
+            budget_gb,
+            workload,
+            ctx,
+            batch,
+            d_over_n,
         } => {
+            let eff_recipe = recipe.unwrap_or_else(|| {
+                if budget_gb.is_some() {
+                    "budget".to_owned()
+                } else {
+                    "m31-maxctx".to_owned()
+                }
+            });
             return quantize::run_quantize(quantize::QuantizeArgs {
                 input,
                 imatrix,
                 tp,
-                recipe,
+                recipe: eff_recipe,
                 output_dir,
                 threads,
                 analyze,
+                budget_gb,
+                workload,
+                ctx,
+                batch,
+                d_over_n,
             });
         }
         Commands::RdmaBench { iters, dist } => {
