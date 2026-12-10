@@ -27,4 +27,12 @@ cargo build --locked --release -p dubu-cli
 | Apple Silicon | macOS | Metal engine |
 | Snapdragon X / X2 | Windows Arm64 | WGPU engine |
 
-[Hardware details](docs/engine/targets.md) · [Deployment](docs/deployment.md) · [Two hosts over USB4](docs/usb4.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT](LICENSE)
+[Hardware details](docs/engine/targets.md) · [Deployment](docs/deployment.md) · [Two hosts over USB4](docs/usb4.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](#license) · [Trademarks](TRADEMARKS.md)
+
+## License
+
+Dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+The `DUBU` and `Dubu` marks and official logo/icon artwork (`dubu-icon.svg`) are reserved trademarks of Han, Minhee; see [TRADEMARKS.md](TRADEMARKS.md) and [NOTICE](NOTICE). Third-party models and workflows referenced in `catalog/` remain subject to their upstream licenses (see [compliance](docs/media/compliance.md)).

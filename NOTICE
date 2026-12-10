@@ -1,0 +1,13 @@
+Dubu Stack (DUBU)
+Copyright 2026 Han, Minhee
+
+This project is dual-licensed under the MIT License (LICENSE-MIT) or the
+Apache License, Version 2.0 (LICENSE-APACHE), at your option.
+
+The DUBU / Dubu names, product names, and official logo/icon artwork
+(including docs/assets/dubu-icon.svg and site/dubu-icon.svg) are reserved
+trademarks of Han, Minhee. See TRADEMARKS.md for permitted and restricted uses.
+
+External model weights, ComfyUI workflows referenced in catalog/ and
+docs/media/compliance.md, and benchmark tooling under benchmarks/llama-cpp/
+remain subject to their respective upstream licenses and terms.
