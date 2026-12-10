@@ -14,7 +14,7 @@ use dubu_bench::layer_bench::{
     snapshot_layer_activations,
 };
 use dubu_bench::logits::LogitStorageMode;
-use dubu_bench::pareto::compute_pareto_frontier;
+use dubu_bench::pareto::compute_memory_matched_pareto_frontier;
 use dubu_bench::perf::PerfConfig;
 use dubu_bench::quant_metrics::{QuantEvalConfig, snapshot_reference_logits};
 use dubu_bench::report::{
@@ -347,7 +347,7 @@ pub struct CompareArgs {
     pub baseline: PathBuf,
     #[arg(long)]
     pub candidate: PathBuf,
-    /// Gate preset: strict-quant, sub4bit-quant, kv-quant, engine-parity
+    /// Gate preset: strict-quant, prod-4bit, sub4bit-quant, kv-quant, engine-parity
     #[arg(long, default_value = "strict-quant")]
     pub preset: String,
     /// Optional custom GatePolicy JSON file overriding --preset
@@ -370,6 +370,9 @@ pub struct FrontierArgs {
     /// Two or more BenchmarkRun JSON artifacts
     #[arg(required = true)]
     pub runs: Vec<PathBuf>,
+    /// Include KV cache + scratch (`total_resident_bytes`) in the Pareto size objective
+    #[arg(long, default_value_t = false)]
+    pub include_kv: bool,
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
     #[arg(long)]
@@ -871,7 +874,7 @@ fn cmd_frontier(args: FrontierArgs) -> Result<()> {
     for p in &args.runs {
         runs.push(load_json::<BenchmarkRun>(p)?);
     }
-    let frontier = compute_pareto_frontier(&runs);
+    let frontier = compute_memory_matched_pareto_frontier(&runs, args.include_kv);
     if let Some(ref out_path) = args.output {
         save_json(out_path, &frontier)?;
     }

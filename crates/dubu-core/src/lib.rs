@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod dtype;
 pub mod imatrix;
 pub mod memory;
@@ -8,6 +9,11 @@ pub mod shard;
 pub mod ssd;
 pub mod uma_quant;
 
+pub use budget::{
+    BudgetPlanInput, BudgetQuantPlan, KvRecommendation, TensorPlanSpec, TensorRole,
+    WEIGHT_EVICTION_THRESHOLD_BYTES, WorkloadClass, classify_tensor_role, exact_matrix_bytes,
+    solve_budget_quant_plan,
+};
 pub use dtype::{CoreError, DType, Result, align_up};
 pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::UmaMemoryBudget;

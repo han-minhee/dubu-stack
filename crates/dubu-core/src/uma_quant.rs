@@ -211,48 +211,157 @@ fn validate_quant_shape(
     Ok(())
 }
 
+fn validate_imatrix(name: &str, cols: usize, imp: Option<&[f32]>) -> Result<()> {
+    if let Some(im) = imp
+        && im.len() != cols
+    {
+        return Err(CoreError::ShapeMismatch(format!(
+            "{name} imatrix length {} != cols {cols}",
+            im.len()
+        )));
+    }
+    Ok(())
+}
+
 pub fn quantize_uq4_bf(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUQ4Bf> {
+    quantize_uq4_bf_with_imatrix(weights, rows, cols, None)
+}
+
+/// Quantize into `UQ4_BF` (`4.50 bpw`) with importance-aware range clipping and WLS `(scale, min)` fit.
+pub fn quantize_uq4_bf_with_imatrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    imp: Option<&[f32]>,
+) -> Result<RepackedUQ4Bf> {
     validate_quant_shape("uq4_bf", weights, rows, cols, 64)?;
+    validate_imatrix("uq4_bf", cols, imp)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 64;
     let mut qs = vec![0u32; padded_rows * blocks_per_row * 8];
     let mut scales_mins = vec![0u32; padded_rows * blocks_per_row];
 
-    for row in 0..rows {
-        let src_row = &weights[row * cols..(row + 1) * cols];
-        for b in 0..blocks_per_row {
-            let blk = &src_row[b * 64..(b + 1) * 64];
-            let mut vmin = f32::INFINITY;
-            let mut vmax = f32::NEG_INFINITY;
-            for &v in blk {
-                vmin = vmin.min(v);
-                vmax = vmax.max(v);
-            }
-            // Use symmetric-friendly span with exact BF16 scale and min.
-            let min_val = vmin;
-            let span = (vmax - vmin).max(0.0);
-            let scale_raw = span / 15.0;
-            let sm_word = pack_bf16_pair(scale_raw, -min_val);
-            let scale = bf16_bits_to_f32((sm_word & 0xFFFF) as u16);
-            let neg_min = bf16_bits_to_f32((sm_word >> 16) as u16);
-            scales_mins[row * blocks_per_row + b] = sm_word;
+    const CLIP_RATIOS: [f32; 6] = [1.00, 0.96, 0.92, 0.88, 0.84, 0.78];
 
-            let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-            let q_base = (row * blocks_per_row + b) * 8;
-            for w in 0..8 {
-                let mut word = 0u32;
-                for bi in 0..4 {
-                    let i0 = w * 4 + bi;
-                    let i1 = i0 + 32;
-                    let q0 = ((blk[i0] + neg_min) * inv_s).round().clamp(0.0, 15.0) as u32;
-                    let q1 = ((blk[i1] + neg_min) * inv_s).round().clamp(0.0, 15.0) as u32;
-                    let byte = q0 | (q1 << 4);
-                    word |= byte << (bi * 8);
+    qs[..rows * blocks_per_row * 8]
+        .par_chunks_mut(blocks_per_row * 8)
+        .zip(scales_mins[..rows * blocks_per_row].par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(row, (qs_row, sm_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            for b in 0..blocks_per_row {
+                let blk = &src_row[b * 64..(b + 1) * 64];
+                let imp_blk = imp.map(|im| &im[b * 64..(b + 1) * 64]);
+
+                let mut vmin = f32::INFINITY;
+                let mut vmax = f32::NEG_INFINITY;
+                let mut w_sum = 0.0f64;
+                let mut wx_sum = 0.0f64;
+                for i in 0..64 {
+                    let v = blk[i];
+                    vmin = vmin.min(v);
+                    vmax = vmax.max(v);
+                    let wi = imp_blk.map_or(1.0f64, |im| im[i] as f64);
+                    w_sum += wi;
+                    wx_sum += wi * (v as f64);
                 }
-                qs[q_base + w] = word;
+
+                let full_span = (vmax - vmin).max(0.0);
+                if full_span <= 0.0 || w_sum <= 0.0 {
+                    let sm_word = pack_bf16_pair(0.0, -vmin);
+                    sm_row[b] = sm_word;
+                    continue;
+                }
+
+                let w_mean = (wx_sum / w_sum) as f32;
+                let mut best_err = f64::INFINITY;
+                let mut best_sm = pack_bf16_pair(full_span / 15.0, -vmin);
+                let mut best_q = [0u32; 64];
+
+                for &ratio in &CLIP_RATIOS {
+                    let lo = if ratio >= 1.0 {
+                        vmin
+                    } else {
+                        w_mean + ratio * (vmin - w_mean)
+                    };
+                    let hi = if ratio >= 1.0 {
+                        vmax
+                    } else {
+                        w_mean + ratio * (vmax - w_mean)
+                    };
+                    let span = (hi - lo).max(1e-12);
+                    let init_scale = span / 15.0;
+                    let init_inv = 1.0 / init_scale;
+                    let init_neg_min = -lo;
+
+                    let mut q1 = 0.0f64;
+                    let mut q2 = 0.0f64;
+                    let mut qx = 0.0f64;
+                    for i in 0..64 {
+                        let wi = imp_blk.map_or(1.0f64, |im| im[i] as f64);
+                        let qi = ((blk[i] + init_neg_min) * init_inv)
+                            .round()
+                            .clamp(0.0, 15.0) as f64;
+                        q1 += wi * qi;
+                        q2 += wi * qi * qi;
+                        qx += wi * qi * (blk[i] as f64);
+                    }
+
+                    // 2x2 weighted least squares refinement: fit a*q + b ~= x -> scale=a, neg_min=-b.
+                    let det = q2 * w_sum - q1 * q1;
+                    let (cand_scale, cand_neg_min) = if det > 1e-12 * w_sum * w_sum {
+                        let a = (qx * w_sum - q1 * wx_sum) / det;
+                        let offset = (q2 * wx_sum - q1 * qx) / det;
+                        if a.is_finite() && offset.is_finite() && a > 0.0 {
+                            (a as f32, (-offset) as f32)
+                        } else {
+                            (init_scale, init_neg_min)
+                        }
+                    } else {
+                        (init_scale, init_neg_min)
+                    };
+
+                    let sm_word = pack_bf16_pair(cand_scale, cand_neg_min);
+                    let scale_eff = bf16_bits_to_f32((sm_word & 0xFFFF) as u16);
+                    let neg_min_eff = bf16_bits_to_f32((sm_word >> 16) as u16);
+                    let inv_eff = if scale_eff > 0.0 {
+                        1.0 / scale_eff
+                    } else {
+                        0.0
+                    };
+
+                    let mut err = 0.0f64;
+                    let mut q_curr = [0u32; 64];
+                    for i in 0..64 {
+                        let wi = imp_blk.map_or(1.0f64, |im| im[i] as f64);
+                        let q = ((blk[i] + neg_min_eff) * inv_eff).round().clamp(0.0, 15.0) as u32;
+                        q_curr[i] = q;
+                        let rec = (scale_eff * (q as f32) - neg_min_eff) as f64;
+                        let diff = rec - (blk[i] as f64);
+                        err += wi * diff * diff;
+                    }
+
+                    if err < best_err {
+                        best_err = err;
+                        best_sm = sm_word;
+                        best_q = q_curr;
+                    }
+                }
+
+                sm_row[b] = best_sm;
+                let q_base = b * 8;
+                for w in 0..8 {
+                    let mut word = 0u32;
+                    for bi in 0..4 {
+                        let i0 = w * 4 + bi;
+                        let i1 = i0 + 32;
+                        let byte = best_q[i0] | (best_q[i1] << 4);
+                        word |= byte << (bi * 8);
+                    }
+                    qs_row[q_base + w] = word;
+                }
             }
-        }
-    }
+        });
 
     Ok(RepackedUQ4Bf {
         rows,
@@ -347,63 +456,125 @@ impl RepackedUMx4H {
 }
 
 pub fn quantize_umx4_h(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUMx4H> {
+    quantize_umx4_h_with_imatrix(weights, rows, cols, None)
+}
+
+/// Quantize into `UMX4_H` (`4.25 bpw`) using expanded Four-Over-Six + FOCUS UE5M3 scale search.
+pub fn quantize_umx4_h_with_imatrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    imp: Option<&[f32]>,
+) -> Result<RepackedUMx4H> {
     validate_quant_shape("umx4_h", weights, rows, cols, 32)?;
+    validate_imatrix("umx4_h", cols, imp)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 32;
     let mut qs = vec![0u32; padded_rows * blocks_per_row * 4];
     let mut raw_scales = vec![0u8; rows * blocks_per_row];
-    let mut rotated = [0.0f32; 32];
 
-    for row in 0..rows {
-        let src_row = &weights[row * cols..(row + 1) * cols];
-        for b in 0..blocks_per_row {
-            rotated.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
-            fwht_block32_inplace(&mut rotated);
+    const DENOMS: [f32; 6] = [6.0, 5.5, 5.0, 4.5, 4.0, 3.5];
 
-            let amax = rotated.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            // Four-Over-Six (plus 5.0) adaptive scaling search minimizing block L2 MSE.
-            let mut best_scale_byte = 0u8;
-            let mut best_codes = [0u8; 32];
-            if amax > 0.0 {
-                let mut best_mse = f32::INFINITY;
-                for &denom in &[6.0f32, 4.0f32, 5.0f32] {
-                    let s_byte = f32_to_ue5m3(amax / denom);
-                    let s_eff = ue5m3_to_f32(s_byte);
-                    if s_eff <= 0.0 {
-                        continue;
+    qs[..rows * blocks_per_row * 4]
+        .par_chunks_mut(blocks_per_row * 4)
+        .zip(raw_scales.par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(row, (qs_row, sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut rotated = [0.0f32; 32];
+            for b in 0..blocks_per_row {
+                let orig = &src_row[b * 32..(b + 1) * 32];
+                let imp_blk = imp.map(|im| &im[b * 32..(b + 1) * 32]);
+                rotated.copy_from_slice(orig);
+                fwht_block32_inplace(&mut rotated);
+
+                let amax = rotated.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let mut best_scale_byte = 0u8;
+                let mut best_codes = [0u8; 32];
+                if amax > 0.0 {
+                    let mut best_mse = f32::INFINITY;
+                    let mut cands = [0u8; 8];
+                    let mut n_cands = 0usize;
+                    for &denom in &DENOMS {
+                        let sb = f32_to_ue5m3(amax / denom);
+                        if !cands[..n_cands].contains(&sb) {
+                            cands[n_cands] = sb;
+                            n_cands += 1;
+                        }
                     }
-                    let inv_s = 1.0 / s_eff;
-                    let mut mse = 0.0f32;
-                    let mut codes = [0u8; 32];
-                    for i in 0..32 {
-                        let c = quantize_e2m1_nearest(rotated[i] * inv_s);
-                        codes[i] = c;
-                        let rec = FP4_E2M1_TABLE[c as usize] * s_eff;
-                        let diff = rotated[i] - rec;
-                        mse += diff * diff;
+
+                    let eval_one = |s_byte: u8| -> Option<(f32, [u8; 32])> {
+                        let s_eff = ue5m3_to_f32(s_byte);
+                        if s_eff <= 0.0 {
+                            return None;
+                        }
+                        let inv_s = 1.0 / s_eff;
+                        let mut codes = [0u8; 32];
+                        let mse = if let Some(im32) = imp_blk {
+                            let mut rec = [0.0f32; 32];
+                            for i in 0..32 {
+                                let c = quantize_e2m1_nearest(rotated[i] * inv_s);
+                                codes[i] = c;
+                                rec[i] = FP4_E2M1_TABLE[c as usize] * s_eff;
+                            }
+                            fwht_block32_inplace(&mut rec);
+                            let mut e = 0.0f32;
+                            for i in 0..32 {
+                                let d = rec[i] - orig[i];
+                                e += im32[i] * d * d;
+                            }
+                            e
+                        } else {
+                            let mut e = 0.0f32;
+                            for i in 0..32 {
+                                let c = quantize_e2m1_nearest(rotated[i] * inv_s);
+                                codes[i] = c;
+                                let rec = FP4_E2M1_TABLE[c as usize] * s_eff;
+                                let diff = rotated[i] - rec;
+                                e += diff * diff;
+                            }
+                            e
+                        };
+                        Some((mse, codes))
+                    };
+
+                    for &sb in &cands[..n_cands] {
+                        if let Some((mse, codes)) = eval_one(sb)
+                            && mse < best_mse
+                        {
+                            best_mse = mse;
+                            best_scale_byte = sb;
+                            best_codes = codes;
+                        }
                     }
-                    if mse < best_mse {
-                        best_mse = mse;
-                        best_scale_byte = s_byte;
-                        best_codes = codes;
+                    let center = best_scale_byte as usize;
+                    for nb in [center.saturating_sub(1).max(8), (center + 1).min(255)] {
+                        let sb = nb as u8;
+                        if !cands[..n_cands].contains(&sb)
+                            && let Some((mse, codes)) = eval_one(sb)
+                            && mse < best_mse
+                        {
+                            best_mse = mse;
+                            best_scale_byte = sb;
+                            best_codes = codes;
+                        }
                     }
                 }
-            }
 
-            raw_scales[row * blocks_per_row + b] = best_scale_byte;
-            let q_base = (row * blocks_per_row + b) * 4;
-            for w in 0..4 {
-                let mut word = 0u32;
-                for bi in 0..4 {
-                    let i0 = w * 4 + bi;
-                    let i1 = i0 + 16;
-                    let byte = (best_codes[i0] as u32) | ((best_codes[i1] as u32) << 4);
-                    word |= byte << (bi * 8);
+                sc_row[b] = best_scale_byte;
+                let q_base = b * 4;
+                for w in 0..4 {
+                    let mut word = 0u32;
+                    for bi in 0..4 {
+                        let i0 = w * 4 + bi;
+                        let i1 = i0 + 16;
+                        let byte = (best_codes[i0] as u32) | ((best_codes[i1] as u32) << 4);
+                        word |= byte << (bi * 8);
+                    }
+                    qs_row[q_base + w] = word;
                 }
-                qs[q_base + w] = word;
             }
-        }
-    }
+        });
 
     let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, blocks_per_row);
     Ok(RepackedUMx4H {
@@ -478,58 +649,139 @@ impl RepackedU3Bp {
     }
 }
 
+#[inline]
+fn block32_u3_bp_err(
+    orig: &[f32],
+    buf: &[f32; 32],
+    scale: f32,
+    apply_fwht: bool,
+    imp: Option<&[f32]>,
+) -> f32 {
+    let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    if apply_fwht && let Some(im32) = imp {
+        let mut rec = [0.0f32; 32];
+        for i in 0..32 {
+            let av = buf[i].abs() * inv_s;
+            let mag_idx = if av < GAUSS_3BIT_THRESH[0] {
+                0
+            } else if av < GAUSS_3BIT_THRESH[1] {
+                1
+            } else if av < GAUSS_3BIT_THRESH[2] {
+                2
+            } else {
+                3
+            };
+            let mag = GAUSS_3BIT_MAGS[mag_idx] * scale;
+            rec[i] = if buf[i] < 0.0 { -mag } else { mag };
+        }
+        fwht_block32_inplace(&mut rec);
+        let mut err = 0.0f32;
+        for i in 0..32 {
+            let d = rec[i] - orig[i];
+            err += im32[i] * d * d;
+        }
+        err
+    } else {
+        let mut err = 0.0f32;
+        for i in 0..32 {
+            let av = buf[i].abs() * inv_s;
+            let mag_idx = if av < GAUSS_3BIT_THRESH[0] {
+                0
+            } else if av < GAUSS_3BIT_THRESH[1] {
+                1
+            } else if av < GAUSS_3BIT_THRESH[2] {
+                2
+            } else {
+                3
+            };
+            let mag = GAUSS_3BIT_MAGS[mag_idx] * scale;
+            let qv = if buf[i] < 0.0 { -mag } else { mag };
+            let d = qv - buf[i];
+            let w = imp.map_or(1.0f32, |im| im[i]);
+            err += w * d * d;
+        }
+        err
+    }
+}
+
 pub fn quantize_u3_bp_internal(
     weights: &[f32],
     rows: usize,
     cols: usize,
     apply_fwht: bool,
 ) -> Result<RepackedU3Bp> {
+    quantize_u3_bp_with_imatrix(weights, rows, cols, apply_fwht, None)
+}
+
+/// Quantize into `U3_BP` (`3.25 bpw`) with UE5M3 scale search and optional imatrix weighting.
+pub fn quantize_u3_bp_with_imatrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    apply_fwht: bool,
+    imp: Option<&[f32]>,
+) -> Result<RepackedU3Bp> {
     validate_quant_shape("u3_bp", weights, rows, cols, 32)?;
+    validate_imatrix("u3_bp", cols, imp)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 32;
     let mut bitplanes = vec![0u32; padded_rows * blocks_per_row * 3];
     let mut raw_scales = vec![0u8; rows * blocks_per_row];
-    let mut buf = [0.0f32; 32];
 
-    for row in 0..rows {
-        let src_row = &weights[row * cols..(row + 1) * cols];
-        for b in 0..blocks_per_row {
-            buf.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
-            if apply_fwht {
-                fwht_block32_inplace(&mut buf);
-            }
-            let rms = (buf.iter().map(|&v| v * v).sum::<f32>() / 32.0).sqrt();
-            let s_byte = f32_to_ue5m3(rms);
-            let s_eff = ue5m3_to_f32(s_byte);
-            raw_scales[row * blocks_per_row + b] = s_byte;
-
-            let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
-            let mut bp_s = 0u32;
-            let mut bp_lo = 0u32;
-            let mut bp_hi = 0u32;
-            for (i, &v) in buf.iter().enumerate() {
-                if v < 0.0 {
-                    bp_s |= 1u32 << i;
+    bitplanes[..rows * blocks_per_row * 3]
+        .par_chunks_mut(blocks_per_row * 3)
+        .zip(raw_scales.par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(row, (bp_row, sc_row))| {
+            let src_row = &weights[row * cols..(row + 1) * cols];
+            let mut buf = [0.0f32; 32];
+            for b in 0..blocks_per_row {
+                let orig = &src_row[b * 32..(b + 1) * 32];
+                buf.copy_from_slice(orig);
+                if apply_fwht {
+                    fwht_block32_inplace(&mut buf);
                 }
-                let av = v.abs() * inv_s;
-                let mag_idx = if av < GAUSS_3BIT_THRESH[0] {
-                    0u32
-                } else if av < GAUSS_3BIT_THRESH[1] {
-                    1u32
-                } else if av < GAUSS_3BIT_THRESH[2] {
-                    2u32
-                } else {
-                    3u32
-                };
-                bp_lo |= (mag_idx & 1) << i;
-                bp_hi |= ((mag_idx >> 1) & 1) << i;
+                let mut sum_sq = 0.0f32;
+                let mut amax = 0.0f32;
+                for &v in &buf {
+                    sum_sq += v * v;
+                    amax = amax.max(v.abs());
+                }
+                let rms = (sum_sq / 32.0).sqrt();
+                let imp_blk = imp.map(|im| &im[b * 32..(b + 1) * 32]);
+                let s_byte = search_best_ue5m3_byte(rms, amax / GAUSS_3BIT_MAGS[3], |s| {
+                    block32_u3_bp_err(orig, &buf, s, apply_fwht, imp_blk)
+                });
+                let s_eff = ue5m3_to_f32(s_byte);
+                sc_row[b] = s_byte;
+
+                let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+                let mut bp_s = 0u32;
+                let mut bp_lo = 0u32;
+                let mut bp_hi = 0u32;
+                for (i, &v) in buf.iter().enumerate() {
+                    if v < 0.0 {
+                        bp_s |= 1u32 << i;
+                    }
+                    let av = v.abs() * inv_s;
+                    let mag_idx = if av < GAUSS_3BIT_THRESH[0] {
+                        0u32
+                    } else if av < GAUSS_3BIT_THRESH[1] {
+                        1u32
+                    } else if av < GAUSS_3BIT_THRESH[2] {
+                        2u32
+                    } else {
+                        3u32
+                    };
+                    bp_lo |= (mag_idx & 1) << i;
+                    bp_hi |= ((mag_idx >> 1) & 1) << i;
+                }
+                let base = b * 3;
+                bp_row[base] = bp_s;
+                bp_row[base + 1] = bp_lo;
+                bp_row[base + 2] = bp_hi;
             }
-            let base = (row * blocks_per_row + b) * 3;
-            bitplanes[base] = bp_s;
-            bitplanes[base + 1] = bp_lo;
-            bitplanes[base + 2] = bp_hi;
-        }
-    }
+        });
 
     let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, blocks_per_row);
     Ok(RepackedU3Bp {
@@ -586,49 +838,7 @@ pub fn dequantize_u3_bp_row(q: &RepackedU3Bp, row: usize, dst: &mut [f32]) -> Re
 /// `s_k in {-1, +1}`, yielding 8 uniform mid-riser levels `{-3.5, -2.5, -1.5, -0.5, +0.5, +1.5, +2.5, +3.5}`).
 /// Uses the exact same `RepackedU3Bp` 3.25 bpw storage (`[bp_s2, bp_s1, bp_s0]` + UE5M3 scale).
 pub fn quantize_u3_tmac(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedU3Bp> {
-    validate_quant_shape("u3_tmac", weights, rows, cols, 32)?;
-    let padded_rows = rows.div_ceil(4) * 4;
-    let blocks_per_row = cols / 32;
-    let mut bitplanes = vec![0u32; padded_rows * blocks_per_row * 3];
-    let mut raw_scales = vec![0u8; rows * blocks_per_row];
-    let mut buf = [0.0f32; 32];
-
-    for row in 0..rows {
-        let src_row = &weights[row * cols..(row + 1) * cols];
-        for b in 0..blocks_per_row {
-            buf.copy_from_slice(&src_row[b * 32..(b + 1) * 32]);
-            fwht_block32_inplace(&mut buf);
-            let amax = buf.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            let s_byte = f32_to_ue5m3(amax / 3.5);
-            let s_eff = ue5m3_to_f32(s_byte);
-            raw_scales[row * blocks_per_row + b] = s_byte;
-
-            let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
-            let mut bp2 = 0u32;
-            let mut bp1 = 0u32;
-            let mut bp0 = 0u32;
-            for (i, &v) in buf.iter().enumerate() {
-                // q in 0..8 -> level = q - 3.5 = 2*(b2*2-1) + 1*(b1*2-1) + 0.5*(b0*2-1)
-                let q = (v * inv_s + 3.5).round().clamp(0.0, 7.0) as u32;
-                bp2 |= ((q >> 2) & 1) << i;
-                bp1 |= ((q >> 1) & 1) << i;
-                bp0 |= (q & 1) << i;
-            }
-            let base = (row * blocks_per_row + b) * 3;
-            bitplanes[base] = bp2;
-            bitplanes[base + 1] = bp1;
-            bitplanes[base + 2] = bp0;
-        }
-    }
-
-    let scales = pack_rowquad_ue5m3_scales(&raw_scales, rows, blocks_per_row);
-    Ok(RepackedU3Bp {
-        rows,
-        cols,
-        padded_rows,
-        bitplanes,
-        scales,
-    })
+    quantize_u3_tmac_with_imatrix(weights, rows, cols, None)
 }
 
 pub fn dequantize_u3_tmac_row(q: &RepackedU3Bp, row: usize, dst: &mut [f32]) -> Result<()> {
@@ -666,19 +876,136 @@ pub fn dequantize_u3_tmac_row(q: &RepackedU3Bp, row: usize, dst: &mut [f32]) -> 
     Ok(())
 }
 
+const INV_SQRT32: f32 = 0.176_776_7_f32;
+const U3_TMAC_LEVELS: [f32; 8] = [-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5];
+const U2_TMAC_LEVELS: [f32; 4] = [
+    -GAUSS_2BIT_MAGS[1],
+    -GAUSS_2BIT_MAGS[0],
+    GAUSS_2BIT_MAGS[0],
+    GAUSS_2BIT_MAGS[1],
+];
+const UPROG24_LEVELS: [f32; 16] = [
+    -7.5, -6.5, -5.5, -4.5, -3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5,
+];
+
 #[inline]
-fn encode_u3_tmac_block32(buf: &[f32; 32], scale: f32) -> (u32, u32, u32) {
-    let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+fn encode_u3_tmac_from_indices(q_idx: &[u8; 32]) -> (u32, u32, u32) {
     let mut bp2 = 0u32;
     let mut bp1 = 0u32;
     let mut bp0 = 0u32;
-    for (i, &v) in buf.iter().enumerate() {
-        let q = (v * inv_s + 3.5).round().clamp(0.0, 7.0) as u32;
-        bp2 |= ((q >> 2) & 1) << i;
-        bp1 |= ((q >> 1) & 1) << i;
-        bp0 |= (q & 1) << i;
+    for (i, &q) in q_idx.iter().enumerate() {
+        let qu = q as u32;
+        bp2 |= ((qu >> 2) & 1) << i;
+        bp1 |= ((qu >> 1) & 1) << i;
+        bp0 |= (qu & 1) << i;
     }
     (bp2, bp1, bp0)
+}
+
+#[inline]
+fn init_u3_tmac_indices(buf: &[f32; 32], scale: f32) -> [u8; 32] {
+    let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    let mut q_idx = [0u8; 32];
+    for i in 0..32 {
+        q_idx[i] = (buf[i] * inv_s + 3.5).round().clamp(0.0, 7.0) as u8;
+    }
+    q_idx
+}
+
+/// Exact diagonal-Hessian coordinate descent in the FWHT-32 domain.
+///
+/// Since normalized `H_32` has `H_{jk} = ±1/sqrt(32)` and `H_{jk}^2 = 1/32` identically,
+/// shifting rotated coordinate `k` by `delta` changes `sum_j d_j (r_j - w_j)^2` by
+/// `2 * delta * (H_32 * (d ⊙ e))[k] + delta^2 * mean(d)`.
+fn refine_fwht_block32_with_imatrix(
+    orig: &[f32],
+    imp32: &[f32],
+    scale: f32,
+    levels: &[f32],
+    q_idx: &mut [u8; 32],
+) {
+    if scale <= 0.0 || levels.len() < 2 {
+        return;
+    }
+    let mut min_d = f32::INFINITY;
+    let mut max_d = 0.0f32;
+    let mut d_sum = 0.0f32;
+    for &d in &imp32[..32] {
+        min_d = min_d.min(d);
+        max_d = max_d.max(d);
+        d_sum += d;
+    }
+    if max_d <= min_d * 1.25 || d_sum <= 0.0 {
+        return;
+    }
+    let d_mean = d_sum / 32.0;
+
+    let mut rec = [0.0f32; 32];
+    for i in 0..32 {
+        rec[i] = levels[q_idx[i] as usize] * scale;
+    }
+    fwht_block32_inplace(&mut rec);
+    let mut err = [0.0f32; 32];
+    for i in 0..32 {
+        err[i] = rec[i] - orig[i];
+    }
+
+    let max_idx = (levels.len() - 1) as u8;
+    let stop_thresh = -1e-12 * d_mean * scale * scale;
+    for _iter in 0..8 {
+        let mut grad = [0.0f32; 32];
+        for i in 0..32 {
+            grad[i] = imp32[i] * err[i];
+        }
+        fwht_block32_inplace(&mut grad);
+
+        let mut best_k = 0usize;
+        let mut best_q = q_idx[0];
+        let mut best_delta = 0.0f32;
+        let mut best_de = 0.0f32;
+
+        for (k, &gk) in grad.iter().enumerate() {
+            let cur_q = q_idx[k];
+            let cur_val = levels[cur_q as usize];
+
+            if cur_q > 0 {
+                let nq = cur_q - 1;
+                let delta = (levels[nq as usize] - cur_val) * scale;
+                let de = 2.0 * delta * gk + delta * delta * d_mean;
+                if de < best_de {
+                    best_de = de;
+                    best_k = k;
+                    best_q = nq;
+                    best_delta = delta;
+                }
+            }
+            if cur_q < max_idx {
+                let nq = cur_q + 1;
+                let delta = (levels[nq as usize] - cur_val) * scale;
+                let de = 2.0 * delta * gk + delta * delta * d_mean;
+                if de < best_de {
+                    best_de = de;
+                    best_k = k;
+                    best_q = nq;
+                    best_delta = delta;
+                }
+            }
+        }
+
+        if best_de >= stop_thresh {
+            break;
+        }
+        q_idx[best_k] = best_q;
+        let step = best_delta * INV_SQRT32;
+        for (j, ej) in err.iter_mut().enumerate() {
+            let sgn = if ((j & best_k).count_ones() & 1) == 0 {
+                1.0f32
+            } else {
+                -1.0f32
+            };
+            *ej += step * sgn;
+        }
+    }
 }
 
 #[inline]
@@ -730,32 +1057,53 @@ fn search_best_ue5m3_byte<F: Fn(f32) -> f32>(rms_scale: f32, amax_scale: f32, ev
     if center == 0 && max_b == 0 {
         return 0;
     }
-    let lo = center.min(max_b).max(8) as i16;
-    let hi = center.max(max_b).max(8) as i16;
-    // Sample 5 points spanning the MSE-optimal RMS scale up to the unclipped amax scale.
-    let cands = [
-        (lo - 2).clamp(8, 255) as u8,
-        lo.clamp(8, 255) as u8,
-        ((lo + hi) / 2).clamp(8, 255) as u8,
-        hi.clamp(8, 255) as u8,
-        (hi + 2).clamp(8, 255) as u8,
-    ];
-    let mut best_byte = cands[0];
+    let lo = center.min(max_b).max(8) as usize;
+    let hi = center.max(max_b).max(8) as usize;
+    let start = lo.saturating_sub(2).max(8);
+    let end = (hi + 2).min(255);
+
+    let mut best_byte = start as u8;
     let mut best_err = f32::INFINITY;
-    for (idx, &cand) in cands.iter().enumerate() {
-        if cands[..idx].contains(&cand) {
-            continue;
+
+    if end - start <= 20 {
+        for cand in start..=end {
+            let err = eval_err(ue5m3_to_f32(cand as u8));
+            if err < best_err {
+                best_err = err;
+                best_byte = cand as u8;
+            }
         }
-        let err = eval_err(ue5m3_to_f32(cand));
-        if err < best_err {
-            best_err = err;
-            best_byte = cand;
+    } else {
+        let mut last_cand = usize::MAX;
+        for i in 0..=16 {
+            let cand = start + (end - start) * i / 16;
+            if cand == last_cand {
+                continue;
+            }
+            last_cand = cand;
+            let err = eval_err(ue5m3_to_f32(cand as u8));
+            if err < best_err {
+                best_err = err;
+                best_byte = cand as u8;
+            }
+        }
+        let p_start = (best_byte as usize).saturating_sub(2).max(8);
+        let p_end = (best_byte as usize + 2).min(255);
+        for cand in p_start..=p_end {
+            if cand == best_byte as usize {
+                continue;
+            }
+            let err = eval_err(ue5m3_to_f32(cand as u8));
+            if err < best_err {
+                best_err = err;
+                best_byte = cand as u8;
+            }
         }
     }
     best_byte
 }
 
-/// Quantize into `U3_TMAC` (`3.25 bpw`) using 5-point UE5M3 scale search and optional imatrix weighting.
+/// Quantize into `U3_TMAC` (`3.25 bpw`) using dense UE5M3 scale search and optional imatrix coordinate descent.
 pub fn quantize_u3_tmac_with_imatrix(
     weights: &[f32],
     rows: usize,
@@ -800,7 +1148,17 @@ pub fn quantize_u3_tmac_with_imatrix(
                 });
                 let s_eff = ue5m3_to_f32(s_byte);
                 sc_row[b] = s_byte;
-                let (bp2, bp1, bp0) = encode_u3_tmac_block32(&buf, s_eff);
+                let mut q_idx = init_u3_tmac_indices(&buf, s_eff);
+                if let Some(im32) = imp_blk {
+                    refine_fwht_block32_with_imatrix(
+                        orig,
+                        im32,
+                        s_eff,
+                        &U3_TMAC_LEVELS,
+                        &mut q_idx,
+                    );
+                }
+                let (bp2, bp1, bp0) = encode_u3_tmac_from_indices(&q_idx);
                 let base = b * 3;
                 bp_row[base] = bp2;
                 bp_row[base + 1] = bp1;
@@ -902,8 +1260,28 @@ pub fn quantize_u3_tmac_64_with_imatrix(
                 let s_eff = ue5m3_to_f32(s_byte);
                 sc_row[b] = s_byte;
 
-                let (bp2_lo, bp1_lo, bp0_lo) = encode_u3_tmac_block32(&buf_lo, s_eff);
-                let (bp2_hi, bp1_hi, bp0_hi) = encode_u3_tmac_block32(&buf_hi, s_eff);
+                let mut q_lo = init_u3_tmac_indices(&buf_lo, s_eff);
+                let mut q_hi = init_u3_tmac_indices(&buf_hi, s_eff);
+                if let Some(im32) = imp_lo {
+                    refine_fwht_block32_with_imatrix(
+                        orig_lo,
+                        im32,
+                        s_eff,
+                        &U3_TMAC_LEVELS,
+                        &mut q_lo,
+                    );
+                }
+                if let Some(im32) = imp_hi {
+                    refine_fwht_block32_with_imatrix(
+                        orig_hi,
+                        im32,
+                        s_eff,
+                        &U3_TMAC_LEVELS,
+                        &mut q_hi,
+                    );
+                }
+                let (bp2_lo, bp1_lo, bp0_lo) = encode_u3_tmac_from_indices(&q_lo);
+                let (bp2_hi, bp1_hi, bp0_hi) = encode_u3_tmac_from_indices(&q_hi);
                 let base = b * 6;
                 bp_row[base] = bp2_lo;
                 bp_row[base + 1] = bp1_lo;
@@ -1075,13 +1453,33 @@ pub fn quantize_u2_tmac_with_imatrix(
                 sc_row[b] = s_byte;
 
                 let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+                let mut q_idx = [0u8; 32];
+                for (i, &v) in buf.iter().enumerate() {
+                    let is_pos = v >= 0.0;
+                    let is_outer = v.abs() * inv_s >= GAUSS_2BIT_THRESH;
+                    q_idx[i] = match (is_pos, is_outer) {
+                        (false, true) => 0,
+                        (false, false) => 1,
+                        (true, false) => 2,
+                        (true, true) => 3,
+                    };
+                }
+                if let Some(im32) = imp_blk {
+                    refine_fwht_block32_with_imatrix(
+                        orig,
+                        im32,
+                        s_eff,
+                        &U2_TMAC_LEVELS,
+                        &mut q_idx,
+                    );
+                }
                 let mut bp_sign = 0u32;
                 let mut bp_mag = 0u32;
-                for (i, &v) in buf.iter().enumerate() {
-                    if v < 0.0 {
+                for (i, &q) in q_idx.iter().enumerate() {
+                    if q < 2 {
                         bp_sign |= 1u32 << i;
                     }
-                    if v.abs() * inv_s >= GAUSS_2BIT_THRESH {
+                    if q == 0 || q == 3 {
                         bp_mag |= 1u32 << i;
                     }
                 }
@@ -1435,13 +1833,27 @@ pub fn quantize_uprog24_with_imatrix(
                 sc_row[b] = best_s;
                 let inv = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
 
+                let mut q_idx = [0u8; 32];
+                for i in 0..32 {
+                    q_idx[i] = (buf[i] * inv + 7.5).round().clamp(0.0, 15.0) as u8;
+                }
+                if let Some(im32) = imp_blk {
+                    refine_fwht_block32_with_imatrix(
+                        orig,
+                        im32,
+                        s_eff,
+                        &UPROG24_LEVELS,
+                        &mut q_idx,
+                    );
+                }
+
                 let mut w_hi0 = 0u32;
                 let mut w_hi1 = 0u32;
                 let mut w_lo0 = 0u32;
                 let mut w_lo1 = 0u32;
                 for i in 0..16 {
-                    let q0 = (buf[i] * inv + 7.5).round().clamp(0.0, 15.0) as u32;
-                    let q1 = (buf[i + 16] * inv + 7.5).round().clamp(0.0, 15.0) as u32;
+                    let q0 = q_idx[i] as u32;
+                    let q1 = q_idx[i + 16] as u32;
                     w_hi0 |= (q0 >> 2) << (i * 2);
                     w_hi1 |= (q1 >> 2) << (i * 2);
                     w_lo0 |= (q0 & 3) << (i * 2);
@@ -1828,50 +2240,68 @@ impl RepackedUSpq3 {
 }
 
 pub fn quantize_uspq3(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUSpq3> {
+    quantize_uspq3_with_imatrix(weights, rows, cols, None)
+}
+
+/// Quantize into `U_SPQ3` (`3.58–3.75 bpw`), ranking outlier slots by `imp[c] * w^2` when `imp` is present.
+pub fn quantize_uspq3_with_imatrix(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    imp: Option<&[f32]>,
+) -> Result<RepackedUSpq3> {
     if cols > 65535 {
         return Err(CoreError::ShapeMismatch(format!(
             "uspq3 cols {cols} must be <= 65535"
         )));
     }
     validate_quant_shape("uspq3", weights, rows, cols, 32)?;
+    validate_imatrix("uspq3", cols, imp)?;
 
     let mut scrubbed = weights.to_vec();
     let padded_rows = rows.div_ceil(4) * 4;
-    let k_keep = SPQ3_OUTLIERS_PER_ROW.min(cols);
     let mut outlier_cols = vec![0usize; rows * SPQ3_OUTLIERS_PER_ROW];
-    let mut top_idx = Vec::with_capacity(cols);
+    let k_keep = SPQ3_OUTLIERS_PER_ROW.min(cols);
 
-    // 1. Identify top `k_keep` largest-magnitude weights per row and scrub them before dense quantization
+    // 1. Identify top `k_keep` importance-weighted outliers per row and scrub them before dense quantization
     //    so outliers don't inflate the dense block RMS scales.
-    for row in 0..rows {
-        let r_slice = &mut scrubbed[row * cols..(row + 1) * cols];
-        top_idx.clear();
-        top_idx.extend(0..cols);
-        top_idx.select_nth_unstable_by(k_keep - 1, |&a, &b| {
-            r_slice[b].abs().total_cmp(&r_slice[a].abs())
+    scrubbed
+        .par_chunks_mut(cols)
+        .zip(outlier_cols.par_chunks_mut(SPQ3_OUTLIERS_PER_ROW))
+        .for_each(|(r_slice, out_cols)| {
+            let mut top_idx: Vec<usize> = (0..cols).collect();
+            top_idx.select_nth_unstable_by(k_keep - 1, |&a, &b| {
+                let wa = imp.map_or(1.0f32, |im| im[a]) * r_slice[a] * r_slice[a];
+                let wb = imp.map_or(1.0f32, |im| im[b]) * r_slice[b] * r_slice[b];
+                wb.total_cmp(&wa)
+            });
+            for (slot, &c) in top_idx[..k_keep].iter().enumerate() {
+                out_cols[slot] = c;
+                r_slice[c] = 0.0;
+            }
         });
-        for (slot, &c) in top_idx[..k_keep].iter().enumerate() {
-            outlier_cols[row * SPQ3_OUTLIERS_PER_ROW + slot] = c;
-            r_slice[c] = 0.0;
-        }
-    }
 
     // 2. Quantize scrubbed matrix with un-rotated 3-bit bit-planes.
-    let dense = quantize_u3_bp_internal(&scrubbed, rows, cols, false)?;
+    let dense = quantize_u3_bp_with_imatrix(&scrubbed, rows, cols, false, imp)?;
 
     // 3. Dequantize dense row and encode exact BF16 residuals `(w_orig - w_dense)` for `0..k_keep`.
     let mut outliers = vec![0u32; padded_rows * SPQ3_OUTLIERS_PER_ROW];
-    let mut dense_row = vec![0.0f32; cols];
-    for row in 0..rows {
-        dequantize_u3_bp_row_internal(&dense, row, &mut dense_row, false)?;
-        let orig_row = &weights[row * cols..(row + 1) * cols];
-        for slot in 0..k_keep {
-            let c = outlier_cols[row * SPQ3_OUTLIERS_PER_ROW + slot];
-            let delta = orig_row[c] - dense_row[c];
-            let bf_bits = f32_to_bf16_bits(delta) as u32;
-            outliers[row * SPQ3_OUTLIERS_PER_ROW + slot] = (c as u32) | (bf_bits << 16);
-        }
-    }
+    outliers[..rows * SPQ3_OUTLIERS_PER_ROW]
+        .par_chunks_mut(SPQ3_OUTLIERS_PER_ROW)
+        .enumerate()
+        .for_each(|(row, out_row)| {
+            let mut dense_row = vec![0.0f32; cols];
+            let _ = dequantize_u3_bp_row_internal(&dense, row, &mut dense_row, false);
+            let orig_row = &weights[row * cols..(row + 1) * cols];
+            let row_cols =
+                &outlier_cols[row * SPQ3_OUTLIERS_PER_ROW..(row + 1) * SPQ3_OUTLIERS_PER_ROW];
+            for slot in 0..k_keep {
+                let c = row_cols[slot];
+                let delta = orig_row[c] - dense_row[c];
+                let bf_bits = f32_to_bf16_bits(delta) as u32;
+                out_row[slot] = (c as u32) | (bf_bits << 16);
+            }
+        });
 
     Ok(RepackedUSpq3 { dense, outliers })
 }
@@ -2245,5 +2675,196 @@ mod tests {
             .map(|(a, b)| (a - b) * (a - b))
             .sum();
         assert!(dot_err / dot_ref < 0.02);
+    }
+
+    #[test]
+    fn fwht_imatrix_coordinate_descent_reduces_weighted_mse() {
+        let rows = 4;
+        let cols = 64;
+        let mut w = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 29 + c * 17) % 37) as f32 - 18.0) * 0.04;
+                w[r * cols + c] = if c % 16 == 3 { v * 4.0 } else { v };
+            }
+        }
+        let mut imp = vec![1.0f32; cols];
+        imp[3] = 2500.0;
+        imp[35] = 2500.0;
+
+        let weighted_mse = |rec: &[f32]| -> f64 {
+            let mut sum = 0.0f64;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let d = (rec[r * cols + c] - w[r * cols + c]) as f64;
+                    sum += (imp[c] as f64) * d * d;
+                }
+            }
+            sum
+        };
+
+        // U_PROG24
+        let up_unw = quantize_uprog24_with_imatrix(&w, rows, cols, None).unwrap();
+        let up_im = quantize_uprog24_with_imatrix(&w, rows, cols, Some(&imp)).unwrap();
+        let mut rec_unw = vec![0.0f32; rows * cols];
+        let mut rec_im = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            dequantize_uprog24_row(&up_unw, r, &mut rec_unw[r * cols..(r + 1) * cols], false)
+                .unwrap();
+            dequantize_uprog24_row(&up_im, r, &mut rec_im[r * cols..(r + 1) * cols], false)
+                .unwrap();
+        }
+        assert!(
+            weighted_mse(&rec_im) < weighted_mse(&rec_unw),
+            "uprog24 imatrix MSE {} >= unw {}",
+            weighted_mse(&rec_im),
+            weighted_mse(&rec_unw)
+        );
+
+        // U3_TMAC
+        let u3_unw = quantize_u3_tmac_with_imatrix(&w, rows, cols, None).unwrap();
+        let u3_im = quantize_u3_tmac_with_imatrix(&w, rows, cols, Some(&imp)).unwrap();
+        for r in 0..rows {
+            dequantize_u3_tmac_row(&u3_unw, r, &mut rec_unw[r * cols..(r + 1) * cols]).unwrap();
+            dequantize_u3_tmac_row(&u3_im, r, &mut rec_im[r * cols..(r + 1) * cols]).unwrap();
+        }
+        assert!(
+            weighted_mse(&rec_im) < weighted_mse(&rec_unw),
+            "u3_tmac imatrix MSE {} >= unw {}",
+            weighted_mse(&rec_im),
+            weighted_mse(&rec_unw)
+        );
+
+        // U3_TMAC_64
+        let u364_unw = quantize_u3_tmac_64_with_imatrix(&w, rows, cols, None).unwrap();
+        let u364_im = quantize_u3_tmac_64_with_imatrix(&w, rows, cols, Some(&imp)).unwrap();
+        for r in 0..rows {
+            dequantize_u3_tmac_64_row(&u364_unw, r, &mut rec_unw[r * cols..(r + 1) * cols])
+                .unwrap();
+            dequantize_u3_tmac_64_row(&u364_im, r, &mut rec_im[r * cols..(r + 1) * cols]).unwrap();
+        }
+        assert!(
+            weighted_mse(&rec_im) < weighted_mse(&rec_unw),
+            "u3_tmac_64 imatrix MSE {} >= unw {}",
+            weighted_mse(&rec_im),
+            weighted_mse(&rec_unw)
+        );
+
+        // U2_TMAC
+        let u2_unw = quantize_u2_tmac_with_imatrix(&w, rows, cols, None).unwrap();
+        let u2_im = quantize_u2_tmac_with_imatrix(&w, rows, cols, Some(&imp)).unwrap();
+        for r in 0..rows {
+            dequantize_u2_tmac_row(&u2_unw, r, &mut rec_unw[r * cols..(r + 1) * cols]).unwrap();
+            dequantize_u2_tmac_row(&u2_im, r, &mut rec_im[r * cols..(r + 1) * cols]).unwrap();
+        }
+        assert!(
+            weighted_mse(&rec_im) < weighted_mse(&rec_unw),
+            "u2_tmac imatrix MSE {} >= unw {}",
+            weighted_mse(&rec_im),
+            weighted_mse(&rec_unw)
+        );
+    }
+
+    #[test]
+    fn uq4_bf_and_uspq3_imatrix_reduce_outlier_and_weighted_error() {
+        let rows = 4;
+        let cols = 128;
+        let mut w = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let base = (((r * 19 + c * 11) % 31) as f32 - 15.0) * 0.015;
+                // Inject one extreme outlier per 64-element block that would crush naive min-max resolution,
+                // plus moderate weights at column 5 and column 70.
+                w[r * cols + c] = if c % 64 == 0 {
+                    3.5
+                } else if c == 5 || c == 70 {
+                    0.45
+                } else {
+                    base
+                };
+            }
+        }
+
+        // 1. Check UQ4_BF clipping beats naive min-max on normal coordinates.
+        let uq4_unw = quantize_uq4_bf(&w, rows, cols).unwrap();
+        let mut rec_unw = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            dequantize_uq4_bf_row(&uq4_unw, r, &mut rec_unw[r * cols..(r + 1) * cols]).unwrap();
+        }
+        let mut naive_l2 = 0.0f64;
+        let mut opt_l2 = 0.0f64;
+        for r in 0..rows {
+            for b in 0..2 {
+                let blk = &w[r * cols + b * 64..r * cols + (b + 1) * 64];
+                let vmin = blk.iter().copied().fold(f32::INFINITY, f32::min);
+                let vmax = blk.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let s = (vmax - vmin) / 15.0;
+                for (i, &val) in blk.iter().enumerate() {
+                    let q = ((val - vmin) / s).round().clamp(0.0, 15.0);
+                    let d_naive = (q * s + vmin - val) as f64;
+                    naive_l2 += d_naive * d_naive;
+                    let d_opt = (rec_unw[r * cols + b * 64 + i] - val) as f64;
+                    opt_l2 += d_opt * d_opt;
+                }
+            }
+        }
+        assert!(
+            opt_l2 < naive_l2,
+            "uq4_bf clipping/WLS L2 ({opt_l2}) should beat naive min-max ({naive_l2})"
+        );
+
+        // 2. Check imatrix-aware UQ4_BF & U_SPQ3 beat unweighted versions on activation-weighted MSE
+        //    when high activation variance sits on moderate weight columns (c=5, c=70).
+        let mut imp = vec![1.0f32; cols];
+        imp[5] = 5000.0;
+        imp[70] = 5000.0;
+        // Inject 64 distinct larger magnitude weights per row so unweighted U_SPQ3 does NOT pick c=5/70.
+        let mut w_spq = w.clone();
+        for r in 0..rows {
+            for k in 0..64 {
+                let col = (k * 2 + 1).min(cols - 1);
+                if col != 5 && col != 70 {
+                    w_spq[r * cols + col] = 0.90 + (k as f32) * 0.01;
+                }
+            }
+        }
+
+        let weighted_mse = |truth: &[f32], rec: &[f32]| -> f64 {
+            let mut s = 0.0f64;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let d = (rec[r * cols + c] - truth[r * cols + c]) as f64;
+                    s += (imp[c] as f64) * d * d;
+                }
+            }
+            s
+        };
+
+        let uq4_im = quantize_uq4_bf_with_imatrix(&w, rows, cols, Some(&imp)).unwrap();
+        let mut rec_im = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            dequantize_uq4_bf_row(&uq4_im, r, &mut rec_im[r * cols..(r + 1) * cols]).unwrap();
+        }
+        assert!(
+            weighted_mse(&w, &rec_im) <= weighted_mse(&w, &rec_unw),
+            "uq4_bf imatrix MSE ({}) > unw ({})",
+            weighted_mse(&w, &rec_im),
+            weighted_mse(&w, &rec_unw)
+        );
+
+        let spq_unw = quantize_uspq3(&w_spq, rows, cols).unwrap();
+        let spq_im = quantize_uspq3_with_imatrix(&w_spq, rows, cols, Some(&imp)).unwrap();
+        let mut rec_spq_unw = vec![0.0f32; rows * cols];
+        let mut rec_spq_im = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            dequantize_uspq3_row(&spq_unw, r, &mut rec_spq_unw[r * cols..(r + 1) * cols]).unwrap();
+            dequantize_uspq3_row(&spq_im, r, &mut rec_spq_im[r * cols..(r + 1) * cols]).unwrap();
+        }
+        assert!(
+            weighted_mse(&w_spq, &rec_spq_im) < weighted_mse(&w_spq, &rec_spq_unw),
+            "uspq3 imatrix MSE ({}) >= unw ({})",
+            weighted_mse(&w_spq, &rec_spq_im),
+            weighted_mse(&w_spq, &rec_spq_unw)
+        );
     }
 }

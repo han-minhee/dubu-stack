@@ -116,6 +116,80 @@ impl ImatrixTable {
         }
         Some(full[col_start..col_start + shard_cols].to_vec())
     }
+
+    /// Compute a scalar sensitivity score for a projection from its diagonal activation variance.
+    ///
+    /// Combines mean activation variance with the log peak-to-mean ratio so tensors with heavy
+    /// channel outliers score higher during budget-constrained mixed-precision planning.
+    pub fn tensor_sensitivity_score(
+        &self,
+        tensor_name: &str,
+        total_cols: usize,
+        expert_idx: Option<usize>,
+    ) -> Option<f64> {
+        let imp = self.row_importance(tensor_name, total_cols, expert_idx)?;
+        if imp.is_empty() {
+            return None;
+        }
+        let mut sum = 0.0f64;
+        let mut max_v = 0.0f64;
+        for &v in &imp {
+            let vf = v as f64;
+            sum += vf;
+            if vf > max_v {
+                max_v = vf;
+            }
+        }
+        let mean = sum / (imp.len() as f64);
+        if !mean.is_finite() || mean <= 0.0 {
+            return None;
+        }
+        let peak_ratio = (max_v / mean.max(1e-12)).max(1.0);
+        Some(mean * (1.0 + peak_ratio.ln().max(0.0)))
+    }
+
+    /// Compute a bounded multiplicative sensitivity boost (`>= 1.0`) aggregated across experts.
+    ///
+    /// Returns `1.0` when no imatrix entry exists for `tensor_name`.
+    pub fn tensor_sensitivity_boost(
+        &self,
+        tensor_name: &str,
+        total_cols: usize,
+        n_experts: usize,
+    ) -> f64 {
+        let n_exp = n_experts.max(1);
+        let mut sum_boost = 0.0f64;
+        let mut count = 0usize;
+        for exp_idx in 0..n_exp {
+            let exp_opt = if n_experts > 1 { Some(exp_idx) } else { None };
+            let Some(imp) = self.row_importance(tensor_name, total_cols, exp_opt) else {
+                continue;
+            };
+            if imp.is_empty() {
+                continue;
+            }
+            let mut sum = 0.0f64;
+            let mut max_v = 0.0f64;
+            for &v in &imp {
+                let vf = v as f64;
+                sum += vf;
+                if vf > max_v {
+                    max_v = vf;
+                }
+            }
+            let mean = sum / (imp.len() as f64);
+            if mean.is_finite() && mean > 0.0 {
+                let ratio_ln = (max_v / mean.max(1e-12)).max(1.0).ln().clamp(0.0, 8.0);
+                sum_boost += 1.0 + 0.25 * ratio_ln;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            1.0
+        } else {
+            sum_boost / (count as f64)
+        }
+    }
 }
 
 fn normalize_imatrix_key(name: &str) -> String {
@@ -123,4 +197,38 @@ fn normalize_imatrix_key(name: &str) -> String {
     s = s.strip_suffix(".in_sum2").unwrap_or(s);
     s = s.strip_suffix(".counts").unwrap_or(s);
     s.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitivity_score_and_boost_rank_outlier_channels_higher() {
+        let mut table = ImatrixTable::new();
+        let uniform = vec![10.0f32; 64];
+        let mut spiky = vec![10.0f32; 64];
+        spiky[5] = 10_000.0;
+
+        table
+            .insert("blk.0.attn_q.weight", uniform, vec![10.0])
+            .unwrap();
+        table
+            .insert("blk.0.attn_v.weight", spiky, vec![10.0])
+            .unwrap();
+
+        let s_uni = table
+            .tensor_sensitivity_score("blk.0.attn_q.weight", 64, None)
+            .unwrap();
+        let s_spk = table
+            .tensor_sensitivity_score("blk.0.attn_v.weight", 64, None)
+            .unwrap();
+        assert!(s_spk > s_uni * 5.0, "spiky={s_spk} vs uni={s_uni}");
+
+        let b_uni = table.tensor_sensitivity_boost("blk.0.attn_q.weight", 64, 1);
+        let b_spk = table.tensor_sensitivity_boost("blk.0.attn_v.weight", 64, 1);
+        assert!((b_uni - 1.0).abs() < 1e-6);
+        assert!(b_spk > b_uni + 0.5, "b_spk={b_spk} vs b_uni={b_uni}");
+        assert!((table.tensor_sensitivity_boost("blk.99.missing", 64, 1) - 1.0).abs() < 1e-9);
+    }
 }

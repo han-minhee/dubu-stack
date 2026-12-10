@@ -445,11 +445,21 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
                 ci.mean_diff, ci.ci_low, ci.ci_high, ci.n_pairs
             );
         }
+        if let Some(ref rc) = qd.worst_domain_ppl_rel {
+            let _ = writeln!(
+                md,
+                "- **Worst Domain PPL Delta:** `{}` (`{:+.3}%`)",
+                rc.0,
+                rc.1 * 100.0
+            );
+        }
         if let Some(kld) = qd.kld_mean {
             let _ = writeln!(
                 md,
-                "- **KLD Mean / P99:** `{:.6}` / `{:.5}` | **JSD Mean:** `{:.6}` | **Top-1 Flip Rate:** `{:.2}%`",
+                "- **KLD Mean / P95 / P99:** `{:.6}` / `{}` / `{:.5}` | **JSD Mean:** `{:.6}` | **Top-1 Flip Rate:** `{:.2}%`",
                 kld,
+                qd.kld_p95
+                    .map_or_else(|| "-".to_owned(), |v| format!("{v:.5}")),
                 qd.kld_p99.unwrap_or(0.0),
                 qd.jsd_mean.unwrap_or(0.0),
                 qd.top1_flip_rate.unwrap_or(0.0) * 100.0
@@ -576,6 +586,18 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
             gc.name, gc.measured, gc.threshold, st, gc.detail
         );
     }
+    if !cmp.remediations.is_empty() {
+        let _ = writeln!(md, "\n## Symptom-Guided Remediation Triage\n");
+        let _ = writeln!(md, "| Symptom | Root Cause | Targeted Fix |");
+        let _ = writeln!(md, "| --- | --- | --- |");
+        for rem in &cmp.remediations {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} |",
+                rem.symptom, rem.root_cause, rem.targeted_fix
+            );
+        }
+    }
     md
 }
 
@@ -599,19 +621,42 @@ pub fn render_frontier_markdown(f: &FrontierReport) -> String {
         f.highest_fidelity_label.as_deref().unwrap_or("-"),
         f.best_behavioral_label.as_deref().unwrap_or("-")
     );
-    let _ = writeln!(
-        md,
-        "| Candidate | Size (GiB) | Est. bpw | Decode tok/s | Goodput req/s | KLD Mean | PPL | Behavioral % | Frontier |"
-    );
-    let _ = writeln!(
-        md,
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
-    );
+    let show_total = f
+        .points
+        .iter()
+        .any(|p| p.total_resident_bytes.is_some() || p.kv_cache_bytes.is_some());
+    if show_total {
+        let _ = writeln!(
+            md,
+            "| Candidate | Weight (GiB) | Total Mem (GiB) | Est. bpw | Decode tok/s | Goodput req/s | KLD Mean | KLD P99 | PPL | Behavioral % | Frontier |"
+        );
+        let _ = writeln!(
+            md,
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+        );
+    } else {
+        let _ = writeln!(
+            md,
+            "| Candidate | Size (GiB) | Est. bpw | Decode tok/s | Goodput req/s | KLD Mean | KLD P99 | PPL | Behavioral % | Frontier |"
+        );
+        let _ = writeln!(
+            md,
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+        );
+    }
     for p in &f.points {
         let sz = p.model_bytes.map_or_else(
             || "-".to_owned(),
             |b| format!("{:.2}", b as f64 / (1024.0 * 1024.0 * 1024.0)),
         );
+        let total_sz = p
+            .total_resident_bytes
+            .filter(|&b| b > 0)
+            .or_else(|| p.model_bytes.map(|m| m + p.kv_cache_bytes.unwrap_or(0)))
+            .map_or_else(
+                || "-".to_owned(),
+                |b| format!("{:.2}", b as f64 / (1024.0 * 1024.0 * 1024.0)),
+            );
         let bpw = p
             .effective_bpw
             .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}"));
@@ -624,6 +669,9 @@ pub fn render_frontier_markdown(f: &FrontierReport) -> String {
         let kld = p
             .kld_mean
             .map_or_else(|| "-".to_owned(), |v| format!("{v:.5}"));
+        let kld99 = p
+            .kld_p99
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:.4}"));
         let ppl = p.ppl.map_or_else(|| "-".to_owned(), |v| format!("{v:.3}"));
         let beh = p
             .behavioral_score_pct
@@ -633,11 +681,19 @@ pub fn render_frontier_markdown(f: &FrontierReport) -> String {
         } else {
             "dominated"
         };
-        let _ = writeln!(
-            md,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-            p.label, sz, bpw, dec, gp, kld, ppl, beh, status
-        );
+        if show_total {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                p.label, sz, total_sz, bpw, dec, gp, kld, kld99, ppl, beh, status
+            );
+        } else {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                p.label, sz, bpw, dec, gp, kld, kld99, ppl, beh, status
+            );
+        }
     }
     md
 }
