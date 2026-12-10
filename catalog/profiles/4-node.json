@@ -2,6 +2,8 @@
   "schema": 1,
   "nodes": 4,
   "status": "candidate",
+  "default_generation": "gemma-4-31b",
+  "live_generation": "qwen4-35b-a3b",
   "reserve_gib": [
     12,
     8,
@@ -23,6 +25,51 @@
           "path": "gemma-4-31B-it-Q4_K_M.gguf",
           "bytes": 18323733440,
           "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 534773760,
+      "files": [
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+          "bytes": 23664328800,
+          "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ]
+    },
+    {
+      "id": "gemma-4-e4b-it",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 402653184,
+      "files": [
+        {
+          "repo": "unsloth/gemma-4-E4B-it-GGUF",
+          "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+          "path": "gemma-4-E4B-it-IQ4_NL.gguf",
+          "bytes": 4835839104,
+          "sha256": "fe389d0020e4ba26a502b73970fe00f6a8bd6012cec6987d36ff4ffd0b301750"
         }
       ]
     },

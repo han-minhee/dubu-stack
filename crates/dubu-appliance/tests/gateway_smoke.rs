@@ -501,7 +501,12 @@ async fn media_proxy_disabled_by_default_and_forwards_when_enabled() -> Result<(
     for (method, path) in [
         (reqwest::Method::GET, "/v1/loras"),
         (reqwest::Method::GET, "/v1/media/jobs"),
+        (reqwest::Method::GET, "/v1/audio/voices"),
         (reqwest::Method::POST, "/v1/images/generations"),
+        (reqwest::Method::POST, "/v1/images/edits"),
+        (reqwest::Method::POST, "/v1/videos/generations"),
+        (reqwest::Method::POST, "/v1/audio/speech"),
+        (reqwest::Method::POST, "/v1/audio/transcriptions"),
         (reqwest::Method::POST, "/v1/media/jobs"),
     ] {
         let mut req = http
@@ -539,6 +544,17 @@ async fn media_proxy_disabled_by_default_and_forwards_when_enabled() -> Result<(
             (axum::http::Method::DELETE, "/v1/media/jobs/mj_1") => {
                 Json(json!({"job_id": "mj_1", "status": "CANCELLED"})).into_response()
             }
+            (axum::http::Method::GET, "/v1/audio/voices") => {
+                Json(json!({"voices": [{"id": "alloy"}]})).into_response()
+            }
+            (axum::http::Method::POST, "/v1/audio/speech") => {
+                (StatusCode::OK, Bytes::from_static(b"RIFFWAVE")).into_response()
+            }
+            (axum::http::Method::POST, "/v1/videos/generations") => (
+                StatusCode::ACCEPTED,
+                Json(json!({"job_id": "mv_1", "status": "QUEUED"})),
+            )
+                .into_response(),
             _ => StatusCode::NOT_FOUND.into_response(),
         }
     }
@@ -619,7 +635,120 @@ async fn media_proxy_disabled_by_default_and_forwards_when_enabled() -> Result<(
     assert_eq!(cancelled.status(), 200);
     assert_eq!(cancelled.json::<Value>().await?["status"], "CANCELLED");
 
+    let voices = http
+        .get(format!("{origin}/v1/audio/voices"))
+        .bearer_auth(KEY)
+        .send()
+        .await?;
+    assert_eq!(voices.status(), 200);
+    assert_eq!(voices.json::<Value>().await?["voices"][0]["id"], "alloy");
+
+    let speech = http
+        .post(format!("{origin}/v1/audio/speech"))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "zonos3-mini", "input": "hello"}))
+        .send()
+        .await?;
+    assert_eq!(speech.status(), 200);
+    assert_eq!(speech.bytes().await?, "RIFFWAVE");
+
+    let vid = http
+        .post(format!("{origin}/v1/videos/generations"))
+        .bearer_auth(KEY)
+        .json(&json!({"model": "ltx-2.5-distilled", "prompt": "waves"}))
+        .send()
+        .await?;
+    assert_eq!(vid.status(), 202);
+    assert_eq!(vid.json::<Value>().await?["job_id"], "mv_1");
+
     media_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_proxies_realtime_websocket_with_auth_and_subprotocol() -> Result<()> {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use axum::routing::get;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    // Upstream fake native WS server on /v1/realtime
+    let ws_backend_state = Arc::new(FakeBackend {
+        loaded: Mutex::new(Some(NATIVE.to_owned())),
+        embeddings: false,
+        release: Arc::new(Semaphore::new(0)),
+    });
+    let ws_backend = Router::new()
+        .fallback(upstream)
+        .route(
+            "/v1/realtime",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.protocols(["realtime"])
+                    .on_upgrade(|mut sock| async move {
+                        let _ = sock
+                            .send(Message::Text(
+                                json!({"type": "session.created"}).to_string().into(),
+                            ))
+                            .await;
+                        while let Some(Ok(Message::Text(txt))) = sock.next().await {
+                            let _ = sock.send(Message::Text(format!("echo:{txt}").into())).await;
+                        }
+                    })
+            }),
+        )
+        .with_state(ws_backend_state);
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let ws_addr = ws_listener.local_addr()?;
+    let ws_task = tokio::spawn(async move {
+        axum::serve(ws_listener, ws_backend)
+            .await
+            .expect("serve ws backend");
+    });
+
+    let mut models = dubu_appliance::gateway::Models::new();
+    models.insert(NATIVE.to_owned(), Kind::Generation);
+    let app = router_with_options(
+        models,
+        NATIVE.to_owned(),
+        KEY,
+        Backend::new(format!("http://{ws_addr}"))?,
+        GatewayOptions {
+            live_model: Some(NATIVE.to_owned()),
+            ..GatewayOptions::default()
+        },
+    )?;
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let gw_addr = gw_listener.local_addr()?;
+    let gw_task = tokio::spawn(async move {
+        axum::serve(gw_listener, app).await.expect("serve gw");
+    });
+
+    // Unauthenticated WS upgrade rejected with 401
+    let err = connect_async(format!("ws://{gw_addr}/v1/realtime"))
+        .await
+        .expect_err("unauth ws must fail");
+    assert!(err.to_string().contains("401"), "err={err}");
+
+    // Authenticated via OpenAI WebSocket subprotocol (`openai-insecure-api-key.<KEY>`)
+    let mut req = format!("ws://{gw_addr}/v1/realtime").into_client_request()?;
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("realtime, openai-insecure-api-key.{KEY}").parse()?,
+    );
+    let (mut client_ws, _) = connect_async(req).await?;
+    let first = client_ws.next().await.expect("first msg")?;
+    assert!(first.to_text()?.contains("session.created"));
+
+    client_ws.send(WsMsg::Text("ping-rt".into())).await?;
+    let echoed = client_ws.next().await.expect("echo msg")?;
+    assert_eq!(echoed.to_text()?, "echo:ping-rt");
+    let _ = client_ws.close(None).await;
+
+    gw_task.abort();
+    ws_task.abort();
     Ok(())
 }
 

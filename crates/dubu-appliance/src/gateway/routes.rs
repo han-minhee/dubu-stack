@@ -4,12 +4,15 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, to_bytes};
-use axum::extract::State;
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::{SinkExt, StreamExt};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
 use subtle::ConstantTimeEq;
+use tokio_tungstenite::tungstenite::Message as TungWsMsg;
 
 use super::{DEFAULT_REQUEST_TIMEOUT, Gateway, media::forward_media};
 use crate::admission::AdmissionDecision;
@@ -24,13 +27,23 @@ pub(super) enum Route {
     Messages,
     Embedding,
     Media,
+    Realtime,
 }
 
 impl Route {
     fn is_media_path(method: &Method, path: &str) -> bool {
         match (method, path) {
-            (&Method::POST, "/v1/images/generations" | "/v1/media/jobs") => true,
-            (&Method::GET, "/v1/loras" | "/v1/media/jobs") => true,
+            (
+                &Method::POST,
+                "/v1/images/generations"
+                | "/v1/images/edits"
+                | "/v1/videos/generations"
+                | "/v1/media/jobs"
+                | "/v1/audio/speech"
+                | "/v1/audio/transcriptions"
+                | "/v1/audio/translations",
+            ) => true,
+            (&Method::GET, "/v1/loras" | "/v1/media/jobs" | "/v1/audio/voices") => true,
             (&Method::GET | &Method::DELETE, path) if path.starts_with("/v1/media/jobs/") => {
                 let rest = &path["/v1/media/jobs/".len()..];
                 if rest.is_empty() {
@@ -50,6 +63,7 @@ impl Route {
     fn pick(request: &Request<Body>, embeddings: bool, media_enabled: bool) -> Option<Self> {
         match (request.method(), request.uri().path()) {
             (&Method::GET, "/v1/models") => Some(Self::Models),
+            (&Method::GET, "/v1/realtime") => Some(Self::Realtime),
             (&Method::POST, "/v1/chat/completions" | "/v1/responses" | "/v1/completions") => {
                 Some(Self::Generation)
             }
@@ -100,6 +114,171 @@ impl Route {
     }
 }
 
+fn authorized_request(route: Route, headers: &HeaderMap, bearer: &[u8]) -> bool {
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    if authorization
+        .next()
+        .is_some_and(|value| bool::from(bearer.ct_eq(value.as_bytes())))
+        && authorization.next().is_none()
+    {
+        return true;
+    }
+    if route == Route::Realtime
+        && let Some(raw_key) = bearer.strip_prefix(b"Bearer ")
+    {
+        for proto_hdr in headers.get_all("sec-websocket-protocol") {
+            if let Ok(s) = proto_hdr.to_str() {
+                for item in s.split(',').map(str::trim) {
+                    if let Some(tok) = item.strip_prefix("openai-insecure-api-key.")
+                        && bool::from(raw_key.ct_eq(tok.as_bytes()))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key && !v.is_empty()).then_some(v)
+    })
+}
+
+fn ws_upstream_url(origin: &str, path_and_query: &str) -> String {
+    let base = if let Some(rest) = origin.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        origin.to_owned()
+    };
+    format!("{}{path_and_query}", base.trim_end_matches('/'))
+}
+
+async fn handle_realtime_proxy(state: Arc<Gateway>, request: Request<Body>) -> Response {
+    let (mut parts, _body) = request.into_parts();
+    let Ok(active) = state.active.clone().try_acquire_owned() else {
+        return Route::Realtime.error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            "Too many requests in progress",
+            None,
+        );
+    };
+    if let Some(admission) = &state.admission
+        && let AdmissionDecision::Denied {
+            code,
+            reason,
+            retry_after_s,
+        } = admission()
+    {
+        return Route::Realtime.error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            &reason,
+            Some(retry_after_s),
+        );
+    }
+    let query = parts.uri.query().unwrap_or_default();
+    let model = query_param(query, "model")
+        .or(state.live_model.as_deref())
+        .unwrap_or(state.default.as_str())
+        .to_owned();
+    if state.models.get(&model) != Some(&Kind::Generation) {
+        return Route::Realtime.error(
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+            "Model is unavailable on this route",
+            None,
+        );
+    }
+    let lease = match state.acquire(&model) {
+        Ok(lease) => lease,
+        Err(retry) => {
+            return Route::Realtime.error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "model_activating",
+                "Live model is temporarily unavailable",
+                Some(retry),
+            );
+        }
+    };
+    let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
+        return Route::Realtime.error(
+            StatusCode::BAD_REQUEST,
+            "invalid_websocket",
+            "Expected WebSocket upgrade request",
+            None,
+        );
+    };
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or(parts.uri.path(), |p| p.as_str())
+        .to_owned();
+    let upstream_ws_url = ws_upstream_url(&state.upstream.origin, &path_and_query);
+    ws.protocols(["realtime"])
+        .on_upgrade(move |client_ws| async move {
+            let _lease = lease;
+            let _active = active;
+            proxy_realtime_ws(client_ws, &upstream_ws_url).await;
+        })
+}
+
+async fn proxy_realtime_ws(client_ws: WebSocket, upstream_ws_url: &str) {
+    let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async(upstream_ws_url).await else {
+        return;
+    };
+    let (mut c_tx, mut c_rx) = client_ws.split();
+    let (mut u_tx, mut u_rx) = upstream_ws.split();
+
+    let client_to_upstream = async {
+        while let Some(Ok(msg)) = c_rx.next().await {
+            let mapped = match msg {
+                AxumWsMsg::Text(t) => TungWsMsg::Text(t.to_string().into()),
+                AxumWsMsg::Binary(b) => TungWsMsg::Binary(b),
+                AxumWsMsg::Ping(p) => TungWsMsg::Ping(p),
+                AxumWsMsg::Pong(p) => TungWsMsg::Pong(p),
+                AxumWsMsg::Close(_) => {
+                    let _ = u_tx.send(TungWsMsg::Close(None)).await;
+                    break;
+                }
+            };
+            if u_tx.send(mapped).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let upstream_to_client = async {
+        while let Some(Ok(msg)) = u_rx.next().await {
+            let mapped = match msg {
+                TungWsMsg::Text(t) => AxumWsMsg::Text(t.to_string().into()),
+                TungWsMsg::Binary(b) => AxumWsMsg::Binary(b),
+                TungWsMsg::Ping(p) => AxumWsMsg::Ping(p),
+                TungWsMsg::Pong(p) => AxumWsMsg::Pong(p),
+                TungWsMsg::Close(_) => {
+                    let _ = c_tx.send(AxumWsMsg::Close(None)).await;
+                    break;
+                }
+                TungWsMsg::Frame(_) => continue,
+            };
+            if c_tx.send(mapped).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = client_to_upstream => {}
+        _ = upstream_to_client => {}
+    }
+}
+
 pub(super) async fn handle(State(state): State<Arc<Gateway>>, request: Request<Body>) -> Response {
     let media_enabled = state.media_service.is_some() || state.media_upstream.is_some();
     let Some(route) = Route::pick(
@@ -109,18 +288,16 @@ pub(super) async fn handle(State(state): State<Arc<Gateway>>, request: Request<B
     ) else {
         return Route::Models.error(StatusCode::NOT_FOUND, "not_found", "Not found", None);
     };
-    let mut authorization = request.headers().get_all(header::AUTHORIZATION).iter();
-    if !authorization
-        .next()
-        .is_some_and(|value| bool::from(state.bearer.ct_eq(value.as_bytes())))
-        || authorization.next().is_some()
-    {
+    if !authorized_request(route, request.headers(), &state.bearer) {
         return route.error(
             StatusCode::UNAUTHORIZED,
             "invalid_api_key",
             "Invalid API key",
             None,
         );
+    }
+    if route == Route::Realtime {
+        return handle_realtime_proxy(state, request).await;
     }
     if route == Route::Models {
         return Json(json!({"object":"list","data":state.models.keys().map(|model|

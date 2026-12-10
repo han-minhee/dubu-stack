@@ -1,0 +1,33 @@
+{
+  "license": "Apache-2.0",
+  "model_id": "zonos3-mini",
+  "prompt": {
+    "loader": {
+      "class_type": "Zonos3MiniLoader",
+      "inputs": {
+        "backbone": "tts/zonos3-mini/backbone-ptq.gguf",
+        "codec": "tts/zonos3-mini/zac-keep2.gguf",
+        "speaker_encoder": "tts/zonos3-mini/spk-encoder.gguf"
+      }
+    },
+    "synth": {
+      "class_type": "Zonos3MiniSynthesize",
+      "inputs": {
+        "model": ["loader", 0],
+        "text": "",
+        "voice": "alloy",
+        "language": "en-us",
+        "speed": 1.0,
+        "emotion": "neutral",
+        "seed": 42
+      }
+    },
+    "save": {
+      "class_type": "SaveAudio",
+      "inputs": {
+        "audio": ["synth", 0],
+        "filename_prefix": "dubu/tts/zonos3"
+      }
+    }
+  }
+}

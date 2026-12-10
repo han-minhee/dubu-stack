@@ -1,14 +1,23 @@
 # Compliance, ROCm 10.2.0, and Co-Location Policy
 
-`dubu-media` serves ComfyUI image and video workloads (`krea-2-turbo-bf16`, `minimax-h3-image`, `wan2.2-ti2v-5b`) on Unified Memory Architecture (UMA) devices (validated on AMD Strix Halo `gfx1151`).
+`dubu-media` serves ComfyUI image, video, TTS, and STT workloads on Unified Memory Architecture (UMA) devices (validated on AMD Strix Halo `gfx1151`), with optional HTTP fast-path delegation (`DUBU_TTS_URL`, `DUBU_STT_URL`).
 
 ## Model Lock and Licensing Audit
 
-[`catalog/media/lock.json`](../../catalog/media/lock.json) pins verified image artifacts by exact size and SHA-256:
+[`catalog/media/lock.json`](../../catalog/media/lock.json) pins verified artifacts by exact size and SHA-256:
 
-- **`krea-2-turbo-bf16`** (`Comfy-Org/Krea-2`, `krea-2-community-license`): ComfyUI workflow [`catalog/media/workflows/krea2.json`](../../catalog/media/workflows/krea2.json) with 6 Glancey style LoRAs.
-- **`minimax-h3-image`** (`MiniMaxAI/MiniMax-H3-Image`, `MiniMax-H3-Image Community License Agreement`): Subject to territorial exclusions and revenue thresholds. In excluded territories, disable local inference via `--disable-model minimax-h3-image` (or `DUBU_IMAGE_DISABLED_MODELS=minimax-h3-image`), which returns HTTP `403 model_disabled_by_policy` while keeping `lock.json` checksums intact.
-- **`wan2.2-ti2v-5b`** ([`catalog/media/workflows/wan22_ti2v_5b.json`](../../catalog/media/workflows/wan22_ti2v_5b.json), Apache 2.0): `1280x704` or `832x480` fast tier, up to 121 frames at 24 fps, tiled 3D VAE decode, paired with FFmpeg VA-API VCN muxing (`hevc_vaapi`, falling back to `av1_vaapi`, `h264_vaapi`, or `libx265`).
+- **Image**:
+  - **`krea-2-turbo-bf16`** (`Comfy-Org/Krea-2`, `krea-2-community-license`) with 6 Glancey style LoRAs.
+  - **`flux-3-image-klein`** (`unsloth/flux-3-image-klein-GGUF`, `flux-3-non-commercial-license` / commercial terms per Black Forest Labs).
+  - **`qwen-image-2.1-turbo`** (`Comfy-Org/Qwen-Image-2.1`, Apache 2.0) + turbo LoRAs.
+  - **`moss-image-sft`** (`Comfy-Org/MOSS-Image`, Apache 2.0) + edit LoRA.
+  - **`minimax-h3-image`** (`MiniMaxAI/MiniMax-H3-Image`, `MiniMax-H3-Image Community License Agreement`): Subject to territorial exclusions and revenue thresholds. Disable via `--disable-model minimax-h3-image` (or `DUBU_IMAGE_DISABLED_MODELS=minimax-h3-image`), returning HTTP `403 model_disabled_by_policy`.
+- **Video**:
+  - **`ltx-2.5-distilled`** (`unsloth/LTX-2.5-GGUF`, `LTX-2 Community License`), synchronized audio+video MP4 generation.
+  - **`minimax-h3-video`** (`Comfy-Org/MiniMax-H3`, `MiniMax-H3 Community License Agreement`): disableable via `DUBU_IMAGE_DISABLED_MODELS=minimax-h3-video`.
+  - **`wan2.2-ti2v-5b`** (`Comfy-Org/Wan-2.2`, Apache 2.0): paired with FFmpeg VA-API VCN muxing (`hevc_vaapi`, falling back to `av1_vaapi`, `h264_vaapi`, or `libx265`) and AAC audio pass-through when present.
+- **TTS & STT (all Apache 2.0)**:
+  - **`zonos3-mini`** (`Zyphra/ZONOS3-Mini`), **`libra-tts`** (`Ekam/Libra-TTS`), **`cohere-transcribe-2.0`** (`CohereLabs/cohere-transcribe-2.0`), **`cohere-transcribe-2.0-nano`** (`CohereLabs/cohere-transcribe-2.0-nano`).
 
 ## ROCm 10.2.0 and Attention Pinning
 
@@ -17,4 +26,4 @@
 
 ## Unified-Memory Co-Location
 
-- When mounted in-process inside `dubu-appliance` (`DUBU_COMFY_URL`), `dubu-media` shares `dubu-appliance`'s `16 GiB` reserve and `95 C` junction-temperature admission gate and yields queued media jobs to active LLM requests (`30s` `P2_image`, `90s` `P3_video`).
+- When mounted in-process inside `dubu-appliance` (`DUBU_COMFY_URL`), `dubu-media` shares `dubu-appliance`'s `16 GiB` reserve and `95 C` junction-temperature admission gate and yields queued media jobs to active LLM requests (`10s` `P1_audio`, `30s` `P2_image`, `90s` `P3_video`).

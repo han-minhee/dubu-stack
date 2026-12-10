@@ -26,9 +26,10 @@ mod appliance {
         Transport, private_address, render_path, require_device_access, sample_memory_snapshot,
         setting, uid, validate_device_capacity,
     };
-    use dubu_appliance::profile::native_model;
+    use dubu_appliance::profile::native_model_with_role;
     use dubu_appliance::staging::{Hub, VerifyMode, stage};
     use dubu_kv::KvDType;
+    use dubu_server::ModelRole;
     use sha2::{Digest, Sha256};
     use tokio::net::TcpListener;
     use tokio::process::{Child, Command};
@@ -277,11 +278,34 @@ mod appliance {
         let budgets = generation_budget(&manifest, &nodes, &measured)?;
         println!("UMA capacity (GiB): {nodes:?}. Generation split: {budgets:?}.");
 
+        let live_model = {
+            let env_live = setting("DUBU_LIVE_MODEL", "");
+            if !env_live.trim().is_empty() {
+                Some(env_live.trim().to_owned())
+            } else {
+                manifest.live_generation.clone()
+            }
+        };
+        if let Some(ref id) = live_model {
+            ensure!(
+                manifest
+                    .models
+                    .iter()
+                    .any(|m| m.id == *id && m.kind == Kind::Generation),
+                "live generation model `{id}` must name a generation model in the profile manifest"
+            );
+        }
+
         let mut specs = Vec::new();
         let mut routes = Models::new();
         for (model, staged) in manifest.models.iter().zip(staged) {
             let runtime_model = staged.runtime_model(run, model)?;
-            let spec = native_model(model, runtime_model)?;
+            let role = if live_model.as_deref() == Some(model.id.as_str()) {
+                ModelRole::Live
+            } else {
+                ModelRole::default()
+            };
+            let spec = native_model_with_role(model, runtime_model, role)?;
             if let Some(cluster) = &cluster {
                 ensure!(
                     spec.max_context_len == cluster.context && spec.kv_dtype == cluster.kv,
@@ -361,11 +385,24 @@ mod appliance {
         let telemetry: TelemetryHook =
             Arc::new(move || sample_memory_snapshot(&render_for_telemetry).ok());
 
+        let tts_url = {
+            let v = setting("DUBU_TTS_URL", "");
+            (!v.trim().is_empty()).then(|| v.trim().to_owned())
+        };
+        let stt_url = {
+            let v = setting("DUBU_STT_URL", "");
+            (!v.trim().is_empty()).then(|| v.trim().to_owned())
+        };
         let media_config = {
             let comfy_url = setting("DUBU_COMFY_URL", "");
-            if comfy_url.trim().is_empty() {
+            if comfy_url.trim().is_empty() && tts_url.is_none() && stt_url.is_none() {
                 None
             } else {
+                let effective_comfy = if comfy_url.trim().is_empty() {
+                    "http://127.0.0.1:8188"
+                } else {
+                    comfy_url.trim()
+                };
                 let state_dir =
                     PathBuf::from(setting("DUBU_MEDIA_STATE_DIR", "/var/cache/dubu/media"));
                 let lock_path = PathBuf::from(setting(
@@ -377,15 +414,23 @@ mod appliance {
                     "/opt/dubu/catalog/media/workflows",
                 ));
                 let mut cfg = dubu_media::MediaConfig::new(
-                    comfy_url.trim(),
+                    effective_comfy,
                     state_dir,
                     lock_path,
                     workflows_dir,
                 );
                 cfg.render_device = render.display().to_string();
+                cfg.tts_url = tts_url.clone();
+                cfg.stt_url = stt_url.clone();
                 let root = setting("DUBU_MEDIA_MODEL_ROOT", "");
                 if !root.trim().is_empty() {
                     cfg.model_root = Some(PathBuf::from(root.trim()));
+                }
+                for entry in setting("DUBU_IMAGE_DISABLED_MODELS", "").split(',') {
+                    let trimmed = entry.trim();
+                    if !trimmed.is_empty() {
+                        cfg.disabled_models.insert(trimmed.to_owned());
+                    }
                 }
                 Some(cfg)
             }
@@ -417,10 +462,10 @@ mod appliance {
                 if state.active_generation_requests == 0 {
                     return false;
                 }
-                let limit = if priority == "P2_image" {
-                    Duration::from_secs(30)
-                } else {
-                    Duration::from_secs(90)
+                let limit = match priority {
+                    "P1_audio" => Duration::from_secs(10),
+                    "P2_image" => Duration::from_secs(30),
+                    _ => Duration::from_secs(90),
                 };
                 waited < limit
             }) as dubu_media::YieldHook
@@ -449,6 +494,7 @@ mod appliance {
                         media_service,
                         media_upstream,
                         active_model_watch: Some(active_model_watch.clone()),
+                        live_model: live_model.clone(),
                     },
                 )?;
                 let process = Head {
@@ -461,6 +507,9 @@ mod appliance {
                     embeddings,
                     startup_smoke,
                     active_model_watch,
+                    live_model,
+                    tts_url,
+                    stt_url,
                     app,
                     pingap_path,
                 };
@@ -478,6 +527,9 @@ mod appliance {
         embeddings: Vec<String>,
         startup_smoke: bool,
         active_model_watch: Arc<Mutex<Option<String>>>,
+        live_model: Option<String>,
+        tts_url: Option<String>,
+        stt_url: Option<String>,
         app: axum::Router,
         pingap_path: PathBuf,
     }
@@ -524,6 +576,15 @@ mod appliance {
                 .arg(&self.catalog);
             if let Some(cluster) = &self.cluster {
                 native.args(cluster.args(self.transport, "0"));
+            }
+            if let Some(live) = &self.live_model {
+                native.args(["--live-model", live]);
+            }
+            if let Some(tts) = &self.tts_url {
+                native.args(["--tts-url", tts]);
+            }
+            if let Some(stt) = &self.stt_url {
+                native.args(["--stt-url", stt]);
             }
             let mut child = spawn(native)?;
             let deadline = Instant::now() + Duration::from_secs(45);

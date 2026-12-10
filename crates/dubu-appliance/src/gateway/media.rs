@@ -116,6 +116,8 @@ pub(super) async fn forward_media(
         "retry-after",
         "cache-control",
         "content-length",
+        "x-dubu-model",
+        "x-dubu-sample-rate",
     ] {
         if let Some(value) = proxy.headers().get(name) {
             headers.insert(name, value.clone());

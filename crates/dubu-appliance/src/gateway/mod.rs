@@ -41,11 +41,13 @@ pub struct GatewayOptions {
     pub media_service: Option<Arc<MediaService>>,
     pub media_upstream: Option<MediaUpstream>,
     pub active_model_watch: Option<Arc<Mutex<Option<String>>>>,
+    pub live_model: Option<String>,
 }
 
 struct Gateway {
     models: Models,
     default: String,
+    live_model: Option<String>,
     bearer: Vec<u8>,
     upstream: Backend,
     media_service: Option<Arc<MediaService>>,
@@ -107,6 +109,7 @@ pub fn router_with_options(
     let state = Arc::new(Gateway {
         models,
         default,
+        live_model: options.live_model,
         bearer: format!("Bearer {key}").into_bytes(),
         upstream,
         media_service: options.media_service,

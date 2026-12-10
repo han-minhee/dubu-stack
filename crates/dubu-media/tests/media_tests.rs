@@ -9,11 +9,18 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use dubu_media::audio::{
+    AudioFormat, SttResponseFormat, TranscriptResult, format_stt_response, parse_wav_header,
+    pcm16_to_wav,
+};
 use dubu_media::jobs::{JobStatus, MediaJobStore, StoreError, TransitionPatch};
 use dubu_media::models::{load_lock, verify_model_root};
 use dubu_media::video::{VCN_CODEC_ORDER, build_ffmpeg_args};
 use dubu_media::workflows::{
-    build_krea2_workflow, build_minimax_h3_workflow, build_wan22_ti2v_workflow, canonical_digest,
+    build_flux3_klein_workflow, build_krea2_workflow, build_ltx25_workflow,
+    build_minimax_h3_video_workflow, build_minimax_h3_workflow, build_moss_image_workflow,
+    build_qwen_image_2_1_workflow, build_stt_workflow, build_tts_workflow,
+    build_wan22_ti2v_workflow, canonical_digest,
 };
 use dubu_media::{MediaConfig, MediaService, build_router};
 use serde_json::{Value, json};
@@ -444,4 +451,517 @@ async fn http_gateway_sync_and_async_jobs_end_to_end() {
     );
 
     service.shutdown();
+}
+
+async fn raw_http_multipart(
+    addr: std::net::SocketAddr,
+    path: &str,
+    bearer: &str,
+    boundary: &str,
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response boundary");
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap();
+    (status, head, raw[split + 4..].to_vec())
+}
+
+#[test]
+fn h2_2026_workflows_and_audio_helpers() {
+    let workflows = catalog_media_dir().join("workflows");
+
+    let flux = build_flux3_klein_workflow(
+        &workflows,
+        "Studio product render",
+        "",
+        1024,
+        1024,
+        7,
+        4,
+        1.0,
+        0.75,
+        Some("ref.png"),
+        "dubu/flux3",
+    )
+    .unwrap();
+    assert_eq!(flux["positive"]["inputs"]["text"], "Studio product render");
+    assert_eq!(flux["reference"]["inputs"]["image"], "ref.png");
+
+    let qwen_img = build_qwen_image_2_1_workflow(
+        &workflows,
+        "Architectural sketch",
+        1024,
+        1024,
+        9,
+        6,
+        1.0,
+        0.8,
+        Some("qwen-image-2.1-turbo-6step.safetensors"),
+        1.0,
+        None,
+        "dubu/qwen21",
+    )
+    .unwrap();
+    assert_eq!(
+        qwen_img["lora"]["inputs"]["lora_name"],
+        "qwen-image-2.1-turbo-6step.safetensors"
+    );
+
+    let moss = build_moss_image_workflow(
+        &workflows,
+        "Editorial portrait",
+        "blurry",
+        1024,
+        1024,
+        11,
+        24,
+        4.0,
+        0.7,
+        Some("moss-image-edit.safetensors"),
+        0.85,
+        Some("portrait.png"),
+        "dubu/moss",
+    )
+    .unwrap();
+    assert_eq!(moss["negative"]["inputs"]["text"], "blurry");
+    assert_eq!(moss["reference"]["inputs"]["image"], "portrait.png");
+
+    let ltx = build_ltx25_workflow(
+        &workflows,
+        "Rain over neon alley",
+        "",
+        768,
+        512,
+        97,
+        24,
+        42,
+        1.0,
+        1.0,
+        true,
+        None,
+        "dubu/ltx25",
+    )
+    .unwrap();
+    assert_eq!(ltx["video_latent"]["inputs"]["length"], 97);
+    assert!(ltx.get("decode_audio").is_some());
+
+    let ltx_mute = build_ltx25_workflow(
+        &workflows,
+        "Silent ocean",
+        "",
+        768,
+        512,
+        49,
+        24,
+        42,
+        1.0,
+        1.0,
+        false,
+        Some("first.png"),
+        "dubu/ltx25_mute",
+    )
+    .unwrap();
+    assert!(ltx_mute.get("decode_audio").is_none());
+    assert!(ltx_mute.get("img2vid").is_some());
+
+    let mm_vid = build_minimax_h3_video_workflow(
+        &workflows,
+        "Transition shot",
+        1280,
+        720,
+        61,
+        24,
+        4,
+        1.0,
+        12,
+        true,
+        Some("minimax-h3-fl2v-turbo-4step.safetensors"),
+        1.0,
+        Some("first.png"),
+        Some("last.png"),
+        "dubu/mmh3v",
+    )
+    .unwrap();
+    assert_eq!(
+        mm_vid["lora"]["inputs"]["lora_name"],
+        "minimax-h3-fl2v-turbo-4step.safetensors"
+    );
+    assert!(mm_vid.get("fl2va").is_some());
+
+    let zonos = build_tts_workflow(
+        &workflows,
+        "zonos3-mini",
+        "Welcome to Dubu.",
+        "alloy",
+        "en-us",
+        1.0,
+        Some("warm"),
+        42,
+        Some("speaker.wav"),
+        "dubu/zonos",
+    )
+    .unwrap();
+    assert_eq!(zonos["synth"]["inputs"]["emotion"], "warm");
+    assert_eq!(zonos["ref_audio"]["inputs"]["audio"], "speaker.wav");
+
+    let libra = build_tts_workflow(
+        &workflows,
+        "libra-tts",
+        "Clear speech.",
+        "nova",
+        "en-us",
+        1.1,
+        None,
+        42,
+        None,
+        "dubu/libra",
+    )
+    .unwrap();
+    assert_eq!(libra["synth"]["inputs"]["voice"], "nova");
+
+    let stt = build_stt_workflow(
+        &workflows,
+        "cohere-transcribe-2.0-nano",
+        "clip.wav",
+        "en",
+        "transcribe",
+        "clean",
+        true,
+        "Dubu terms",
+    )
+    .unwrap();
+    assert_eq!(stt["audio_in"]["inputs"]["audio"], "clip.wav");
+    assert_eq!(stt["asr"]["inputs"]["word_timestamps"], true);
+
+    // WAV roundtrip and STT formatting
+    let wav = pcm16_to_wav(&[0u8, 1, 2, 3, 4, 5], 24_000, 1);
+    assert_eq!(parse_wav_header(&wav), Some((24_000, 1, 16)));
+    assert_eq!(AudioFormat::parse("mp3").unwrap(), AudioFormat::Mp3);
+    assert_eq!(AudioFormat::parse("opus").unwrap().mime_type(), "audio/ogg");
+
+    let transcript = TranscriptResult {
+        text: "Hello world.".into(),
+        language: Some("en".into()),
+        duration: Some(1.5),
+        segments: Vec::new(),
+        words: Vec::new(),
+    };
+    let (srt, _) = format_stt_response(&transcript, SttResponseFormat::Srt);
+    assert!(srt.contains("00:00:00,000 --> 00:00:01,500") && srt.contains("Hello world."));
+    let (vtt, _) = format_stt_response(&transcript, SttResponseFormat::Vtt);
+    assert!(vtt.starts_with("WEBVTT") && vtt.contains("00:00:00.000 --> 00:00:01.500"));
+    let (vjson, _) = format_stt_response(&transcript, SttResponseFormat::VerboseJson);
+    let parsed: Value = serde_json::from_str(&vjson).unwrap();
+    assert_eq!(parsed["duration"], 1.5);
+}
+
+#[test]
+fn job_store_prioritizes_p1_audio_over_image_and_video() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = MediaJobStore::new(tmp.path()).unwrap();
+
+    let (j_vid, _) = store
+        .submit_job(
+            "v1",
+            "s1",
+            "video",
+            "ltx-2.5-distilled",
+            "P3_video",
+            json!({}),
+            8,
+        )
+        .unwrap();
+    let (j_img, _) = store
+        .submit_job(
+            "i1",
+            "s2",
+            "image",
+            "flux-3-image-klein",
+            "P2_image",
+            json!({}),
+            8,
+        )
+        .unwrap();
+    let (j_aud, _) = store
+        .submit_job("a1", "s3", "tts", "zonos3-mini", "P1_audio", json!({}), 8)
+        .unwrap();
+
+    assert_eq!(
+        store.claim_next_queued().unwrap().unwrap().job_id,
+        j_aud.job_id
+    );
+    assert_eq!(
+        store.claim_next_queued().unwrap().unwrap().job_id,
+        j_img.job_id
+    );
+    assert_eq!(
+        store.claim_next_queued().unwrap().unwrap().job_id,
+        j_vid.job_id
+    );
+}
+
+#[tokio::test]
+async fn http_gateway_multimodal_images_videos_and_audio_end_to_end() {
+    let comfy_state = Arc::new(Mutex::new(MockComfyState::default()));
+    let comfy_app = Router::new()
+        .route("/queue", get(|| async { Json(json!({"queue_running": [], "queue_pending": []})) }))
+        .route("/upload/image", post(|State(st): State<Arc<Mutex<MockComfyState>>>, b: Bytes| async move {
+            st.lock().unwrap().uploaded.push(("img.png".into(), b.to_vec()));
+            Json(json!({"name": "img.png", "subfolder": ""}))
+        }))
+        .route("/upload/audio", post(|State(st): State<Arc<Mutex<MockComfyState>>>, b: Bytes| async move {
+            st.lock().unwrap().uploaded.push(("in.wav".into(), b.to_vec()));
+            Json(json!({"name": "in.wav", "subfolder": ""}))
+        }))
+        .route("/prompt", post(|State(st): State<Arc<Mutex<MockComfyState>>>, Json(body): Json<Value>| async move {
+            let id = body["prompt_id"].as_str().unwrap_or("p1").to_owned();
+            st.lock().unwrap().prompts.push((id.clone(), body["prompt"].clone()));
+            Json(json!({"prompt_id": id}))
+        }))
+        .route("/history/{id}", get(|State(st): State<Arc<Mutex<MockComfyState>>>, AxumPath(id): AxumPath<String>| async move {
+            let prompt_json = st.lock().unwrap().prompts.iter().find(|(k, _)| k == &id).map(|(_, v)| v.clone()).unwrap_or(Value::Null);
+            if prompt_json.get("asr").is_some() {
+                return Json(json!({
+                    id: {
+                        "status": {"status_str": "success"},
+                        "outputs": {"asr": {"transcriptions": [{"text": "Comfy transcript", "language": "en", "duration": 1.2}]}}
+                    }
+                }));
+            }
+            if prompt_json.get("synth").is_some() {
+                return Json(json!({
+                    id: {
+                        "status": {"status_str": "success"},
+                        "outputs": {"save": {"audio": [{"filename": "out.wav", "subfolder": "", "type": "output"}]}}
+                    }
+                }));
+            }
+            if prompt_json.get("create_video").is_some() {
+                return Json(json!({
+                    id: {
+                        "status": {"status_str": "success"},
+                        "outputs": {"save": {"gifs": [{"filename": "out.mp4", "subfolder": "", "type": "output"}]}}
+                    }
+                }));
+            }
+            Json(json!({
+                id: {
+                    "status": {"status_str": "success"},
+                    "outputs": {"save": {"images": [{"filename": "out.png", "subfolder": "", "type": "output"}]}}
+                }
+            }))
+        }))
+        .route("/view", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            let name = q.get("filename").map(String::as_str).unwrap_or("");
+            if name.ends_with(".wav") {
+                (StatusCode::OK, pcm16_to_wav(&[10u8; 32], 24_000, 1))
+            } else if name.ends_with(".mp4") {
+                (StatusCode::OK, b"\x00\x00\x00\x18ftypmp42".to_vec())
+            } else {
+                (StatusCode::OK, b"\x89PNG\r\n\x1a\nmockpng".to_vec())
+            }
+        }))
+        .with_state(Arc::clone(&comfy_state));
+
+    let comfy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let comfy_addr = comfy_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(comfy_listener, comfy_app).await.unwrap();
+    });
+
+    // Spin up a separate mock HTTP TTS/STT fast-path server as well
+    let audio_app = Router::new()
+        .route(
+            "/v1/audio/speech",
+            post(|| async { (StatusCode::OK, b"FAST_TTS_WAV".to_vec()) }),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(|| async { Json(json!({"text": "Fast STT transcript", "language": "en"})) }),
+        );
+    let audio_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let audio_addr = audio_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(audio_listener, audio_app).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = catalog_media_dir();
+
+    // 1) ComfyUI path (no tts_url/stt_url configured) + policy-disabled model
+    let mut cfg = MediaConfig::new(
+        format!("http://{comfy_addr}"),
+        tmp.path().join("comfy_mode"),
+        media_dir.join("lock.json"),
+        media_dir.join("workflows"),
+    );
+    cfg.poll_interval = Duration::from_millis(10);
+    cfg.disabled_models.insert("minimax-h3-video".to_owned());
+    let service = MediaService::new(cfg, None, None).unwrap();
+    let router = build_router(Arc::clone(&service), Some("tok"), false, "0.0.0.0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    // Voices catalog
+    let (st, _, body) = raw_http(addr, "GET", "/v1/audio/voices", Some("tok"), None).await;
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&body).contains("zonos3-mini"));
+
+    // FLUX.3 Klein image generation
+    let img_req = serde_json::to_vec(&json!({
+        "model": "flux-3-image-klein",
+        "prompt": "clean minimal desk",
+        "size": "1024x1024"
+    }))
+    .unwrap();
+    let (st, _, b) = raw_http(
+        addr,
+        "POST",
+        "/v1/images/generations",
+        Some("tok"),
+        Some(&img_req),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(serde_json::from_slice::<Value>(&b).unwrap()["data"][0]["b64_json"].is_string());
+
+    // Image edit via multipart (/v1/images/edits)
+    let boundary = "dububoundary123";
+    let mut mp = Vec::new();
+    mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nmoss-image-sft\r\n").as_bytes());
+    mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nWarm sunset light\r\n").as_bytes());
+    mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"src.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--{boundary}--\r\n").as_bytes());
+    let (st, _, _) = raw_http_multipart(addr, "/v1/images/edits", "tok", boundary, &mp).await;
+    assert_eq!(st, 200);
+
+    // LTX-2.5 video generation (async job via /v1/videos/generations)
+    let vid_req = serde_json::to_vec(&json!({
+        "model": "ltx-2.5-distilled",
+        "prompt": "Ocean waves with gull calls",
+        "size": "768x512",
+        "frames": 25
+    }))
+    .unwrap();
+    let (st, _, _) = raw_http(
+        addr,
+        "POST",
+        "/v1/videos/generations",
+        Some("tok"),
+        Some(&vid_req),
+    )
+    .await;
+    assert_eq!(st, 202);
+
+    // Policy-disabled minimax-h3-video returns 403
+    let dis_req = serde_json::to_vec(&json!({
+        "model": "minimax-h3-video",
+        "prompt": "city timelapse"
+    }))
+    .unwrap();
+    let (st, _, b) = raw_http(
+        addr,
+        "POST",
+        "/v1/videos/generations",
+        Some("tok"),
+        Some(&dis_req),
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert!(String::from_utf8_lossy(&b).contains("model_disabled_by_policy"));
+
+    // TTS via ComfyUI (/v1/audio/speech)
+    let tts_req = serde_json::to_vec(&json!({
+        "model": "zonos3-mini",
+        "input": "Hello from Zonos 3 Mini.",
+        "voice": "alloy",
+        "response_format": "wav"
+    }))
+    .unwrap();
+    let (st, hdrs, wav_out) = raw_http(
+        addr,
+        "POST",
+        "/v1/audio/speech",
+        Some("tok"),
+        Some(&tts_req),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("audio/wav"));
+    assert_eq!(parse_wav_header(&wav_out), Some((24_000, 1, 16)));
+
+    // STT via ComfyUI (/v1/audio/transcriptions + /v1/audio/translations, multipart + SRT)
+    let wav_in = pcm16_to_wav(&[1u8; 64], 16_000, 1);
+    let mut mp_stt = Vec::new();
+    mp_stt.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncohere-transcribe-2.0\r\n").as_bytes());
+    mp_stt.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nsrt\r\n").as_bytes());
+    mp_stt.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    mp_stt.extend_from_slice(&wav_in);
+    mp_stt.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let (st, _, srt_out) =
+        raw_http_multipart(addr, "/v1/audio/transcriptions", "tok", boundary, &mp_stt).await;
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&srt_out).contains("Comfy transcript"));
+
+    service.shutdown();
+
+    // 2) Fast-path HTTP sidecar mode (tts_url + stt_url configured)
+    let mut fast_cfg = MediaConfig::new(
+        format!("http://{comfy_addr}"),
+        tmp.path().join("fast_mode"),
+        media_dir.join("lock.json"),
+        media_dir.join("workflows"),
+    );
+    fast_cfg.tts_url = Some(format!("http://{audio_addr}"));
+    fast_cfg.stt_url = Some(format!("http://{audio_addr}"));
+    let fast_svc = MediaService::new(fast_cfg, None, None).unwrap();
+    let fast_router = build_router(Arc::clone(&fast_svc), Some("tok"), false, "0.0.0.0").unwrap();
+    let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_addr = fast_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(fast_listener, fast_router).await.unwrap();
+    });
+
+    let (st, _, fast_wav) = raw_http(
+        fast_addr,
+        "POST",
+        "/v1/audio/speech",
+        Some("tok"),
+        Some(&tts_req),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(&fast_wav, b"FAST_TTS_WAV");
+
+    let (st, _, fast_stt) = raw_http_multipart(
+        fast_addr,
+        "/v1/audio/transcriptions",
+        "tok",
+        boundary,
+        &mp_stt,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&fast_stt).contains("Fast STT transcript"));
+
+    fast_svc.shutdown();
 }

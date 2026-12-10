@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use dubu_kernels::{BackendPreference, UmaDevice};
 use dubu_kv::KvDType;
-use dubu_server::{CatalogModel, ServerState, SsdOffloadConfig, build_router};
+use dubu_server::{CatalogModel, ModelRole, ServerState, SsdOffloadConfig, build_router};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -53,6 +53,7 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
         kv_dtype: KvDType::F16,
         repack_soa: false,
         ssd_offload: SsdOffloadConfig::default(),
+        role: ModelRole::default(),
     }];
     let (addr, srv) = spawn_server(catalog).await;
 
@@ -136,6 +137,7 @@ async fn strict_model_resolution_rejects_unknown_and_unloaded_explicit_models() 
         kv_dtype: KvDType::F16,
         repack_soa: false,
         ssd_offload: SsdOffloadConfig::default(),
+        role: ModelRole::default(),
     }];
     let (addr, srv) = spawn_server(catalog).await;
 

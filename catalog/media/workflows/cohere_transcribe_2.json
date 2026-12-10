@@ -1,0 +1,30 @@
+{
+  "license": "Apache-2.0",
+  "model_id": "cohere-transcribe-2.0",
+  "prompt": {
+    "audio_in": {
+      "class_type": "LoadAudio",
+      "inputs": {
+        "audio": "input.wav"
+      }
+    },
+    "loader": {
+      "class_type": "CohereTranscribeLoader",
+      "inputs": {
+        "model_path": "stt/cohere-transcribe-2.0/model.safetensors"
+      }
+    },
+    "asr": {
+      "class_type": "CohereTranscribeASR",
+      "inputs": {
+        "model": ["loader", 0],
+        "audio": ["audio_in", 0],
+        "language": "auto",
+        "task": "transcribe",
+        "transcript_mode": "clean",
+        "word_timestamps": true,
+        "prompt": ""
+      }
+    }
+  }
+}

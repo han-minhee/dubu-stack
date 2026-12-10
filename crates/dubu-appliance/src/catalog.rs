@@ -211,6 +211,8 @@ pub struct Manifest {
     pub status: String,
     pub reserve_gib: Vec<u64>,
     pub default_generation: Option<String>,
+    #[serde(default)]
+    pub live_generation: Option<String>,
     pub models: Vec<Model>,
     #[serde(default)]
     minimum_nodes: HashMap<String, usize>,
@@ -432,6 +434,15 @@ impl Manifest {
                 "default_generation must name a generation model"
             );
         }
+        if source.get("live_generation").is_some() {
+            ensure!(
+                manifest
+                    .live_generation
+                    .as_deref()
+                    .is_some_and(|id| generation.contains(id)),
+                "live_generation must name a generation model"
+            );
+        }
         Ok(manifest)
     }
 
@@ -610,6 +621,33 @@ mod tests {
         assert_eq!(error.to_string(), "pair-model requires at least 2 nodes");
         value["minimum_nodes"] = serde_json::json!({"gemma-4-31b": 2});
         assert!(Manifest::parse(&serde_json::to_vec(&value)?, 1, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn checked_in_tiers_declare_valid_live_generation() -> Result<()> {
+        for (nodes, raw) in [
+            (
+                1,
+                include_bytes!("../../../catalog/profiles/1-node.json").as_slice(),
+            ),
+            (
+                2,
+                include_bytes!("../../../catalog/profiles/2-node.json").as_slice(),
+            ),
+            (
+                4,
+                include_bytes!("../../../catalog/profiles/4-node.json").as_slice(),
+            ),
+        ] {
+            let manifest = Manifest::parse(raw, nodes, true)?;
+            assert_eq!(manifest.live_generation.as_deref(), Some("qwen4-35b-a3b"));
+        }
+
+        let mut bad: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../catalog/profiles/1-node.json"))?;
+        bad["live_generation"] = serde_json::json!(DEFAULT_EMBEDDING);
+        assert!(Manifest::parse(&serde_json::to_vec(&bad)?, 1, true).is_err());
         Ok(())
     }
 }

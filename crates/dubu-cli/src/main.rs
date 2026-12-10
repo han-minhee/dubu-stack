@@ -242,6 +242,15 @@ enum Commands {
         speculative_self_draft: bool,
         #[arg(long, default_value_t = 0)]
         speculative_k: usize,
+        /// Preferred live-role generation model ID for /v1/responses and /v1/realtime
+        #[arg(long)]
+        live_model: Option<String>,
+        /// Optional OpenAI-compatible TTS upstream URL for /v1/realtime audio synthesis
+        #[arg(long)]
+        tts_url: Option<String>,
+        /// Optional OpenAI-compatible STT upstream URL for /v1/realtime audio transcription
+        #[arg(long)]
+        stt_url: Option<String>,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -514,15 +523,29 @@ async fn async_main() -> Result<()> {
             speculative_mtp,
             speculative_self_draft,
             speculative_k,
+            live_model,
+            tts_url,
+            stt_url,
             dist,
             ssd,
             lora,
         } => {
+            let live_model = live_model.or_else(|| {
+                std::env::var("DUBU_LIVE_MODEL")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+            let tts_url = tts_url.or_else(|| std::env::var("DUBU_TTS_URL").ok());
+            let stt_url = stt_url.or_else(|| std::env::var("DUBU_STT_URL").ok());
             let server_defaults = ServerDefaults {
                 speculative_ngram,
                 speculative_mtp,
                 speculative_self_draft,
                 speculative_draft_k: speculative_k,
+                live_model: live_model.clone(),
+                tts_url: tts_url.filter(|s| !s.trim().is_empty()),
+                stt_url: stt_url.filter(|s| !s.trim().is_empty()),
                 ..ServerDefaults::default()
             };
             let dist_cfg = dist.to_config()?;
@@ -600,6 +623,11 @@ async fn async_main() -> Result<()> {
                     ServerState::new(
                         dev,
                         vec![CatalogModel {
+                            role: if live_model.as_deref() == Some(id.as_str()) {
+                                dubu_server::ModelRole::Live
+                            } else {
+                                dubu_server::ModelRole::default()
+                            },
                             id,
                             path: model,
                             max_context_len: ctx,

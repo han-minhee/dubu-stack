@@ -14,6 +14,7 @@ pub struct RenderedMedia {
     pub bytes: Vec<u8>,
     pub filename: String,
     pub mime: String,
+    pub text_output: Option<Value>,
 }
 
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -86,8 +87,15 @@ impl ComfyClient {
             Some("png") => "image/png",
             Some("webp") => "image/webp",
             Some("mp4") => "video/mp4",
+            Some("webm") => "video/webm",
             Some("gif") => "image/gif",
             Some("jpg" | "jpeg") => "image/jpeg",
+            Some("wav") => "audio/wav",
+            Some("mp3") => "audio/mpeg",
+            Some("flac") => "audio/flac",
+            Some("opus" | "ogg") => "audio/ogg",
+            Some("aac") => "audio/aac",
+            Some("pcm") => "audio/pcm",
             _ => "application/octet-stream",
         }
     }
@@ -202,6 +210,74 @@ impl ComfyClient {
         Ok(returned.to_owned())
     }
 
+    pub async fn upload_audio(
+        &self,
+        filename: &str,
+        raw_bytes: Vec<u8>,
+    ) -> Result<String, MediaError> {
+        let ext = Path::new(filename)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let suffix = match ext.as_deref() {
+            Some("wav") => "wav",
+            Some("mp3") => "mp3",
+            Some("flac") => "flac",
+            Some("ogg") => "ogg",
+            Some("opus") => "opus",
+            Some("m4a") => "m4a",
+            Some("webm") => "webm",
+            _ => "wav",
+        };
+        let safe_name = format!("{}.{suffix}", Uuid::new_v4().simple());
+        for (endpoint, field_name) in [("/upload/audio", "audio"), ("/upload/image", "image")] {
+            let part = Part::bytes(raw_bytes.clone())
+                .file_name(safe_name.clone())
+                .mime_str("application/octet-stream")
+                .map_err(|err| MediaError::bad_gateway("comfy_upload_failed", err.to_string()))?;
+            let form = Form::new().part(field_name, part);
+            let resp = self
+                .client
+                .post(format!("{}{endpoint}", self.base_url))
+                .timeout(Duration::from_secs(60))
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|err| MediaError::bad_gateway("comfy_upload_failed", err.to_string()))?;
+            if resp.status() == StatusCode::NOT_FOUND
+                || resp.status() == StatusCode::METHOD_NOT_ALLOWED
+            {
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(MediaError::bad_gateway(
+                    "comfy_upload_failed",
+                    format!("ComfyUI upload returned {}", resp.status()),
+                ));
+            }
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|err| MediaError::bad_gateway("comfy_upload_failed", err.to_string()))?;
+            let returned = body.get("name").and_then(Value::as_str).unwrap_or_default();
+            let subfolder = body
+                .get("subfolder")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if returned.is_empty() || !subfolder.is_empty() {
+                return Err(MediaError::bad_gateway(
+                    "comfy_upload_failed",
+                    "Unexpected ComfyUI upload response",
+                ));
+            }
+            return Ok(returned.to_owned());
+        }
+        Err(MediaError::bad_gateway(
+            "comfy_upload_failed",
+            "ComfyUI audio upload endpoint unavailable",
+        ))
+    }
+
     pub async fn interrupt(&self) {
         let _ = self
             .json_post("/interrupt", &json!({}), Duration::from_secs(5))
@@ -299,7 +375,7 @@ impl ComfyClient {
 
                 let mut media_info: Option<&Value> = None;
                 'outer: for node_out in outputs.values() {
-                    for key in ["images", "videos", "gifs"] {
+                    for key in ["images", "videos", "gifs", "audio"] {
                         if let Some(arr) = node_out.get(key).and_then(Value::as_array)
                             && let Some(first) = arr.first()
                         {
@@ -308,47 +384,76 @@ impl ComfyClient {
                         }
                     }
                 }
-                let info = media_info.ok_or_else(|| {
-                    MediaError::bad_gateway("comfy_missing_output", "No output media in history")
-                })?;
-                let filename = info
-                    .get("filename")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        MediaError::bad_gateway("comfy_missing_output", "Missing output filename")
-                    })?
-                    .to_owned();
-                let subfolder = info
-                    .get("subfolder")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let kind = info.get("type").and_then(Value::as_str).unwrap_or("output");
+                if let Some(info) = media_info {
+                    let filename = info
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            MediaError::bad_gateway(
+                                "comfy_missing_output",
+                                "Missing output filename",
+                            )
+                        })?
+                        .to_owned();
+                    let subfolder = info
+                        .get("subfolder")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let kind = info.get("type").and_then(Value::as_str).unwrap_or("output");
 
-                let resp = self
-                    .client
-                    .get(format!("{}/view", self.base_url))
-                    .query(&[
-                        ("filename", filename.as_str()),
-                        ("subfolder", subfolder),
-                        ("type", kind),
-                    ])
-                    .timeout(Duration::from_secs(60))
-                    .send()
-                    .await
-                    .map_err(|err| MediaError::bad_gateway("comfy_view_failed", err.to_string()))?;
-                if !resp.status().is_success() {
-                    return Err(MediaError::bad_gateway(
-                        "comfy_view_failed",
-                        format!("ComfyUI /view returned {}", resp.status()),
-                    ));
+                    let resp = self
+                        .client
+                        .get(format!("{}/view", self.base_url))
+                        .query(&[
+                            ("filename", filename.as_str()),
+                            ("subfolder", subfolder),
+                            ("type", kind),
+                        ])
+                        .timeout(Duration::from_secs(60))
+                        .send()
+                        .await
+                        .map_err(|err| {
+                            MediaError::bad_gateway("comfy_view_failed", err.to_string())
+                        })?;
+                    if !resp.status().is_success() {
+                        return Err(MediaError::bad_gateway(
+                            "comfy_view_failed",
+                            format!("ComfyUI /view returned {}", resp.status()),
+                        ));
+                    }
+                    let bytes =
+                        read_bounded_bytes(resp, MAX_MEDIA_BYTES, "comfy_view_failed").await?;
+                    let mime = Self::mime_for_filename(&filename).to_owned();
+                    return Ok(RenderedMedia {
+                        bytes,
+                        filename,
+                        mime,
+                        text_output: None,
+                    });
                 }
-                let bytes = read_bounded_bytes(resp, MAX_MEDIA_BYTES, "comfy_view_failed").await?;
-                let mime = Self::mime_for_filename(&filename).to_owned();
-                return Ok(RenderedMedia {
-                    bytes,
-                    filename,
-                    mime,
-                });
+
+                for node_out in outputs.values() {
+                    for key in ["transcriptions", "text", "result"] {
+                        if let Some(val) = node_out.get(key)
+                            && !val.is_null()
+                        {
+                            let bytes = serde_json::to_vec(val).map_err(|err| {
+                                MediaError::bad_gateway("comfy_invalid_json", err.to_string())
+                            })?;
+                            return Ok(RenderedMedia {
+                                bytes,
+                                filename: "transcript.json".to_owned(),
+                                mime: "application/json".to_owned(),
+                                text_output: Some(val.clone()),
+                            });
+                        }
+                    }
+                }
+
+                return Err(MediaError::bad_gateway(
+                    "comfy_missing_output",
+                    "No output media in history",
+                ));
             }
             tokio::time::sleep(self.poll_interval).await;
         }

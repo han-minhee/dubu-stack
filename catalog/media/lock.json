@@ -3,6 +3,7 @@
   "models": {
     "krea-2-turbo-bf16": {
       "name": "Krea 2 Turbo BF16",
+      "modality": "image",
       "repo": "Comfy-Org/Krea-2",
       "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
       "license": "krea-2-community-license",
@@ -106,6 +107,7 @@
     },
     "minimax-h3-image": {
       "name": "MiniMax H3 Image",
+      "modality": "image",
       "repo": "MiniMaxAI/MiniMax-H3-Image",
       "revision": "8ced60068623def5b74b4d10558117cb61d6482d",
       "license": "MiniMax-H3-Image Community License Agreement",
@@ -136,6 +138,385 @@
           "target": "vae/minimax_h3_image_vae_fp16.safetensors",
           "size": 1168505312,
           "sha256": "d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af"
+        }
+      ]
+    },
+    "flux-3-image-klein": {
+      "name": "FLUX.3 Image Klein Q8_0",
+      "modality": "image",
+      "repo": "unsloth/flux-3-image-klein-GGUF",
+      "revision": "12ef13ce920d53f45fe805093910c899668b9e76",
+      "license": "flux-3-klein-non-commercial-license",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "unsloth/flux-3-image-klein-GGUF",
+          "revision": "12ef13ce920d53f45fe805093910c899668b9e76",
+          "path": "flux-3-image-klein-Q8_0.gguf",
+          "target": "diffusion_models/flux-3-image-klein-Q8_0.gguf",
+          "size": 6092755872,
+          "sha256": "af562de40a975439a0f55340221bf48c951e2fc5ad0e11df0bdd73c8091eefcf"
+        },
+        {
+          "role": "clip",
+          "repo": "Comfy-Org/Krea-2",
+          "revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+          "path": "text_encoders/qwen3vl_4b_bf16.safetensors",
+          "target": "text_encoders/qwen3vl_4b_bf16.safetensors",
+          "size": 8875719384,
+          "sha256": "36f3ff447ef59201722e8f9ce6020c9819fdcfba6aa2608c4e09b1c0ce114e34"
+        },
+        {
+          "role": "vae",
+          "repo": "Comfy-Org/MOSS-Image",
+          "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+          "path": "vae/flux2-vae.safetensors",
+          "target": "vae/flux2-vae.safetensors",
+          "size": 336211292,
+          "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3"
+        }
+      ]
+    },
+    "qwen-image-2.1-turbo": {
+      "name": "Qwen-Image 2.1 Turbo INT8",
+      "modality": "image",
+      "repo": "Comfy-Org/Qwen-Image-2.1",
+      "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+      "license": "qwen-image-2.1-license",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "path": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+          "target": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+          "size": 7256787829,
+          "sha256": "8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c"
+        },
+        {
+          "role": "clip",
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "path": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+          "target": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+          "size": 9350798360,
+          "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f"
+        },
+        {
+          "role": "vae",
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "path": "vae/qwen_image_2.1_vae_bf16.safetensors",
+          "target": "vae/qwen_image_2.1_vae_bf16.safetensors",
+          "size": 675509688,
+          "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9"
+        }
+      ],
+      "loras": {
+        "turbo-6step": {
+          "style_id": "turbo-6step",
+          "scale": 1.0,
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "path": "loras/p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors",
+          "target": "loras/p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors",
+          "size": 344061256,
+          "sha256": "683877d06c234b8bd8b870855b38b914642a41d050593db7661faf57d66596b0"
+        },
+        "turbo-8step": {
+          "style_id": "turbo-8step",
+          "scale": 1.0,
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "path": "loras/p_q_image_2.1_8_steps_v0.1_comfyui_bf16.safetensors",
+          "target": "loras/p_q_image_2.1_8_steps_v0.1_comfyui_bf16.safetensors",
+          "size": 335621112,
+          "sha256": "0c9ff10dc5f8007ed53db3e9084f7082b60d5c82d4e2eb74326048e0d55740eb"
+        }
+      }
+    },
+    "moss-image-sft": {
+      "name": "MOSS-Image SFT INT8",
+      "modality": "image",
+      "repo": "Comfy-Org/MOSS-Image",
+      "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "Comfy-Org/MOSS-Image",
+          "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+          "path": "diffusion_models/moss_image_sft_int8_convrot.safetensors",
+          "target": "diffusion_models/moss_image_sft_int8_convrot.safetensors",
+          "size": 5413698958,
+          "sha256": "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f"
+        },
+        {
+          "role": "clip",
+          "repo": "Comfy-Org/MOSS-Image",
+          "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+          "path": "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+          "target": "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+          "size": 7343591088,
+          "sha256": "4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c"
+        },
+        {
+          "role": "vae",
+          "repo": "Comfy-Org/MOSS-Image",
+          "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+          "path": "vae/flux2-vae_small.safetensors",
+          "target": "vae/flux2-vae_small.safetensors",
+          "size": 249521340,
+          "sha256": "d8d52ba036475f5fb07c8b435e176d3d97ebfa82f0d1a1c317f9cc1e25bd013b"
+        }
+      ],
+      "loras": {
+        "moss-edit": {
+          "style_id": "moss-edit",
+          "scale": 1.0,
+          "repo": "Comfy-Org/MOSS-Image",
+          "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+          "path": "loras/moss_image_edit_lora_rank_64_bf16.safetensors",
+          "target": "loras/moss_image_edit_lora_rank_64_bf16.safetensors",
+          "size": 297382216,
+          "sha256": "17a48b8c605dcffdedb92a2b887d18cf316505be90802717669fb6556098dcdf"
+        }
+      }
+    },
+    "ltx-2.5-distilled": {
+      "name": "LTX-2.5 22B Distilled (Audio+Video)",
+      "modality": "video",
+      "repo": "unsloth/LTX-2.5-GGUF",
+      "revision": "ac3c540c6025903784336e99b2dc179385c4c3b7",
+      "license": "ltx-2.5-community-license",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "unsloth/LTX-2.5-GGUF",
+          "revision": "ac3c540c6025903784336e99b2dc179385c4c3b7",
+          "path": "distilled/ltx-2.5-22b-distilled-Q4_K_M.gguf",
+          "target": "diffusion_models/ltx-2.5-22b-distilled-Q4_K_M.gguf",
+          "size": 13584703872,
+          "sha256": "ba40d53770314e69e88361661e55c6cc3b12a363646ba2ea53c8bcd459b66747"
+        },
+        {
+          "role": "clip",
+          "repo": "unsloth/LTX-2.5-GGUF",
+          "revision": "ac3c540c6025903784336e99b2dc179385c4c3b7",
+          "path": "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+          "target": "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+          "size": 26263858182,
+          "sha256": "ef7243612fdae7a75cb4d5cee9433e81380675fb6c213bd98ae74a9cd16561d1"
+        },
+        {
+          "role": "vae",
+          "repo": "unsloth/LTX-2.5-GGUF",
+          "revision": "ac3c540c6025903784336e99b2dc179385c4c3b7",
+          "path": "vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+          "target": "vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+          "size": 1452269922,
+          "sha256": "685b06ee3d9b2039647698fc4ea33175112462fc374e2777312c907897dfce8d"
+        },
+        {
+          "role": "audio_vae",
+          "repo": "unsloth/LTX-2.5-GGUF",
+          "revision": "ac3c540c6025903784336e99b2dc179385c4c3b7",
+          "path": "vae/ltx-2.5-audio-vae-bf16.safetensors",
+          "target": "vae/ltx-2.5-audio-vae-bf16.safetensors",
+          "size": 364866540,
+          "sha256": "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5"
+        }
+      ]
+    },
+    "minimax-h3-video": {
+      "name": "MiniMax H3 FL2VA Video (Audio+Video)",
+      "modality": "video",
+      "repo": "Comfy-Org/MiniMax-H3",
+      "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+      "license": "MiniMax-H3 Community License Agreement",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "path": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+          "target": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+          "size": 20970379616,
+          "sha256": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"
+        },
+        {
+          "role": "clip",
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+          "target": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+          "size": 15687142551,
+          "sha256": "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6"
+        },
+        {
+          "role": "vae",
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+          "target": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+          "size": 2811065184,
+          "sha256": "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e"
+        },
+        {
+          "role": "audio_vae",
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+          "target": "vae/minimax_h3_audio_vae_fp32.safetensors",
+          "size": 605254808,
+          "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
+        }
+      ],
+      "loras": {
+        "fl2v-turbo-4step": {
+          "style_id": "fl2v-turbo-4step",
+          "scale": 1.0,
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "path": "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+          "target": "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+          "size": 1956192992,
+          "sha256": "c396a9a06f58399e9df9754b18299818d84a2ddd371724ba48fe4a41221437dc"
+        }
+      }
+    },
+    "wan2.2-ti2v-5b": {
+      "name": "Wan 2.2 TI2V 5B",
+      "modality": "video",
+      "repo": "Comfy-Org/Wan-2.2",
+      "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "Comfy-Org/Wan-2.2",
+          "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+          "path": "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
+          "target": "diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
+          "size": 9999658848,
+          "sha256": "456f901338bd9eadbded3828b819109a9b68e8a525ca5cf8d0049a69fcfeca1e"
+        },
+        {
+          "role": "clip",
+          "repo": "Comfy-Org/Wan-2.2",
+          "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+          "path": "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+          "target": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+          "size": 6735906897,
+          "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+        },
+        {
+          "role": "vae",
+          "repo": "Comfy-Org/Wan-2.2",
+          "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+          "path": "split_files/vae/wan2.2_vae.safetensors",
+          "target": "vae/wan2.2_vae.safetensors",
+          "size": 1409400960,
+          "sha256": "e40321bd36b9709991dae2530eb4ac303dd168276980d3e9bc4b6e2b75fed156"
+        }
+      ]
+    },
+    "zonos3-mini": {
+      "name": "Zyphra ZONOS3-Mini TTS",
+      "modality": "tts",
+      "repo": "Zyphra/ZONOS3-Mini",
+      "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "role": "backbone",
+          "repo": "Zyphra/ZONOS3-Mini",
+          "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+          "path": "gguf/backbone-ptq.gguf",
+          "target": "tts/zonos3-mini/backbone-ptq.gguf",
+          "size": 663150624,
+          "sha256": "66fceb6d73a8c30bde80249e4112bb308380ab7f3384fa11c8e4048115e4ceec"
+        },
+        {
+          "role": "codec",
+          "repo": "Zyphra/ZONOS3-Mini",
+          "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+          "path": "gguf/zac-keep2.gguf",
+          "target": "tts/zonos3-mini/zac-keep2.gguf",
+          "size": 452325440,
+          "sha256": "834e5b70b88294afc3c702a478487e0664dcc6b574c16fc6167d72444aabeafd"
+        },
+        {
+          "role": "speaker_encoder",
+          "repo": "Zyphra/ZONOS3-Mini",
+          "revision": "2921b8821772b0bd10a04456863d21abf9d2f283",
+          "path": "gguf/spk-encoder.gguf",
+          "target": "tts/zonos3-mini/spk-encoder.gguf",
+          "size": 45385728,
+          "sha256": "9539f340b70be246005403b9c254732e180e85e0b3c57fb1973f0d6bc6c59bdc"
+        }
+      ]
+    },
+    "libra-tts": {
+      "name": "Libra-TTS",
+      "modality": "tts",
+      "repo": "Ekam/Libra-TTS",
+      "revision": "a29b9e64155bffd08966f180502ca412cb358c92",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "role": "backbone",
+          "repo": "Ekam/Libra-TTS",
+          "revision": "a29b9e64155bffd08966f180502ca412cb358c92",
+          "path": "model.safetensors",
+          "target": "tts/libra-tts/model.safetensors",
+          "size": 614335540,
+          "sha256": "f57fbe7cf62a429e470a7b90b4ad5ca4405ae909d17db6f641c5b9cec1ed9ec2"
+        },
+        {
+          "role": "codec",
+          "repo": "Ekam/Libra-TTS",
+          "revision": "a29b9e64155bffd08966f180502ca412cb358c92",
+          "path": "codec.safetensors",
+          "target": "tts/libra-tts/codec.safetensors",
+          "size": 373485748,
+          "sha256": "6e943a7e31d72f3d51e012562756af941a7a01b60eb42c9a32f4fc166d62c00c"
+        }
+      ]
+    },
+    "cohere-transcribe-2.0": {
+      "name": "Cohere Transcribe 2.0",
+      "modality": "stt",
+      "repo": "CohereLabs/cohere-transcribe-2.0",
+      "revision": "48365bd792a8542f8a833ee468c261106a9dc80d",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "role": "asr",
+          "repo": "CohereLabs/cohere-transcribe-2.0",
+          "revision": "48365bd792a8542f8a833ee468c261106a9dc80d",
+          "path": "model.safetensors",
+          "target": "stt/cohere-transcribe-2.0/model.safetensors",
+          "size": 4294823566,
+          "sha256": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30"
+        }
+      ]
+    },
+    "cohere-transcribe-2.0-nano": {
+      "name": "Cohere Transcribe 2.0 Nano",
+      "modality": "stt",
+      "repo": "CohereLabs/cohere-transcribe-2.0-nano",
+      "revision": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "role": "asr",
+          "repo": "CohereLabs/cohere-transcribe-2.0-nano",
+          "revision": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
+          "path": "model.safetensors",
+          "target": "stt/cohere-transcribe-2.0-nano/model.safetensors",
+          "size": 912147414,
+          "sha256": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14"
         }
       ]
     }

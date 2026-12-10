@@ -66,6 +66,14 @@ pub fn build_ffmpeg_args(
         ]);
     }
     args.extend([
+        "-map".to_owned(),
+        "0:v:0".to_owned(),
+        "-map".to_owned(),
+        "0:a?".to_owned(),
+        "-c:a".to_owned(),
+        "aac".to_owned(),
+        "-b:a".to_owned(),
+        "192k".to_owned(),
         "-movflags".to_owned(),
         "+faststart".to_owned(),
         "-f".to_owned(),
