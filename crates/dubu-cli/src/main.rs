@@ -491,6 +491,7 @@ async fn async_main() -> Result<()> {
                 speculative_mtp,
                 speculative_self_draft,
                 speculative_draft_k: speculative_k,
+                ..ServerDefaults::default()
             };
             let dist_cfg = dist.to_config()?;
             let ssd_cfg = ssd.to_config()?;

@@ -8,6 +8,9 @@ use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod compact;
+pub use compact::{KvCompactionPolicy, KvCompactionReport, KvCompactionStats, KvRopeShiftSpec};
+
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -648,6 +651,7 @@ pub struct PagedKvCache {
     max_recurrent_checkpoints: usize,
     ssd_spill: Option<KvSsdSpillStore>,
     offload_stats: KvOffloadStats,
+    compaction_stats: KvCompactionStats,
 }
 
 impl PagedKvCache {
@@ -746,6 +750,7 @@ impl PagedKvCache {
             max_recurrent_checkpoints,
             ssd_spill,
             offload_stats: KvOffloadStats::default(),
+            compaction_stats: KvCompactionStats::default(),
         })
     }
 
@@ -753,6 +758,10 @@ impl PagedKvCache {
         let mut st = self.offload_stats.clone();
         st.ssd_cached_blocks = self.ssd_spill.as_ref().map_or(0, |s| s.map.len());
         st
+    }
+
+    pub fn compaction_stats(&self) -> KvCompactionStats {
+        self.compaction_stats.clone()
     }
 
     fn touch_prefix(&mut self, hash: u64) {
@@ -1758,6 +1767,260 @@ mod tests {
         );
 
         cache.free_sequence(&mut s_worker);
+        cache.free_sequence(&mut s2);
+        cache.free_sequence(&mut s1);
+    }
+
+    #[test]
+    fn kv_compaction_sink_sliding_zero_copy_preserves_sinks_and_frees_blocks() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 128, KvDType::F16).unwrap();
+        let block_words = cfg.layer_block_words(0);
+        let tok_words = cfg.layer_row_stride_u32(0);
+        let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
+
+        let prompt: Vec<u32> = (0..96).collect(); // 6 blocks * 16
+        let mut seq = cache.new_sequence(&dev);
+        assert_eq!(
+            cache.prepare_for_tokens(&dev, &mut seq, &prompt).unwrap(),
+            0
+        );
+        assert_eq!(seq.block_table.len(), 6);
+        let free_before = cache.free_block_count();
+
+        // Write distinct token markers into K and V caches so we verify sink + recent preservation.
+        for pos in 0..96usize {
+            let blk = seq.block_table[pos / 16] as usize;
+            let slot = pos % 16;
+            let word_off = (blk * 16 + slot) * tok_words;
+            let k_val = half::f16::from_f32((pos as f32) + 1.0).to_bits() as u32;
+            let v_val = half::f16::from_f32((pos as f32) + 1001.0).to_bits() as u32;
+            let gk = dev.create_u32(&vec![k_val; tok_words]);
+            let gv = dev.create_u32(&vec![v_val; tok_words]);
+            sampling::copy_u32_range(&dev, &gk, &cache.k_layers[0], 0, word_off, tok_words);
+            sampling::copy_u32_range(&dev, &gv, &cache.v_layers[0], 0, word_off, tok_words);
+        }
+        dev.sync().unwrap();
+        seq.seq_len = 96;
+        seq.token_history = prompt.clone();
+
+        let report = cache
+            .compact_sequence(
+                &dev,
+                &mut seq,
+                KvCompactionPolicy::SinkSliding {
+                    sink_tokens: 16,
+                    recent_tokens: 32,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(report.zero_copy_block_shift);
+        assert_eq!(report.tokens_before, 96);
+        assert_eq!(report.tokens_after, 48);
+        assert_eq!(report.tokens_evicted, 48);
+        assert_eq!(report.blocks_freed, 3);
+        assert_eq!(seq.seq_len, 48);
+        assert_eq!(seq.block_table.len(), 3);
+        assert_eq!(cache.free_block_count(), free_before + 3);
+        assert_eq!(seq.token_history.len(), 48);
+        assert_eq!(&seq.token_history[..16], &prompt[..16]);
+        assert_eq!(&seq.token_history[16..], &prompt[64..96]);
+
+        let gpu_bt = dev.read_u32(&seq.gpu_table).unwrap();
+        assert_eq!(&gpu_bt[..3], &seq.block_table[..]);
+
+        let all_k = dev.read_u32(&cache.k_layers[0]).unwrap();
+        let check_pos = |new_pos: usize, orig_pos: usize| {
+            let blk = seq.block_table[new_pos / 16] as usize;
+            let slot = new_pos % 16;
+            let w = all_k[(blk * 16 + slot) * tok_words];
+            let decoded = half::f16::from_bits((w & 0xFFFF) as u16).to_f32();
+            assert!((decoded - ((orig_pos as f32) + 1.0)).abs() < 1e-2);
+        };
+        check_pos(0, 0);
+        check_pos(15, 15);
+        check_pos(16, 64);
+        check_pos(47, 95);
+        assert_eq!(cache.compaction_stats().compactions, 1);
+        let _ = block_words;
+
+        cache.free_sequence(&mut seq);
+    }
+
+    #[test]
+    fn kv_compaction_attention_matching_merges_values_and_shifts_rope_f16_and_q8() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        for dtype in [KvDType::F16, KvDType::Q8_0] {
+            let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, dtype).unwrap();
+            let stride = cfg.layer_row_stride_u32(0);
+            let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
+
+            let seq_len = 48usize;
+            let prompt: Vec<u32> = (0..seq_len as u32).collect();
+            let mut seq = cache.new_sequence(&dev);
+            cache.prepare_for_tokens(&dev, &mut seq, &prompt).unwrap();
+            seq.seq_len = seq_len;
+            seq.token_history = prompt.clone();
+
+            // Craft deterministic K and V vectors across 48 tokens:
+            // Middle tokens 10..32 have matching keys on pairs (10..20) & (20..30) so merging triggers.
+            for pos in 0..seq_len {
+                let blk = seq.block_table[pos / 16] as usize;
+                let slot = pos % 16;
+                let row_base = (blk * 16 + slot) * stride;
+                let mut k_f32 = vec![0.0f32; 32];
+                let mut v_f32 = vec![0.0f32; 32];
+                for d in 0..32 {
+                    k_f32[d] = if (8..32).contains(&pos) {
+                        ((pos % 4) as f32 + 1.0) * ((d as f32 + 1.0) * 0.1)
+                    } else {
+                        ((pos as f32) + 1.0) * 0.05
+                    };
+                    v_f32[d] = (pos as f32) + 1.0;
+                }
+                let (k_words, v_words) = match dtype {
+                    KvDType::F16 => {
+                        let enc = |xs: &[f32]| -> Vec<u32> {
+                            (0..16)
+                                .map(|i| {
+                                    let lo = half::f16::from_f32(xs[i * 2]).to_bits() as u32;
+                                    let hi = half::f16::from_f32(xs[i * 2 + 1]).to_bits() as u32;
+                                    lo | (hi << 16)
+                                })
+                                .collect()
+                        };
+                        (enc(&k_f32), enc(&v_f32))
+                    }
+                    KvDType::Q8_0 => {
+                        let enc = |xs: &[f32]| -> Vec<u32> {
+                            let max_abs = xs.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                            let d = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+                            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                            let mut out = vec![0u32; 9];
+                            out[0] = half::f16::from_f32(d).to_bits() as u32;
+                            for w in 0..8 {
+                                let mut p = 0u32;
+                                for bi in 0..4 {
+                                    let q =
+                                        (xs[w * 4 + bi] * inv_d).round().clamp(-127.0, 127.0) as i8;
+                                    p |= ((q as u8) as u32) << (bi * 8);
+                                }
+                                out[1 + w] = p;
+                            }
+                            out
+                        };
+                        (enc(&k_f32), enc(&v_f32))
+                    }
+                    KvDType::Q4H => unreachable!(),
+                };
+                let gk = dev.create_u32(&k_words);
+                let gv = dev.create_u32(&v_words);
+                sampling::copy_u32_range(&dev, &gk, &cache.k_layers[0], 0, row_base, k_words.len());
+                sampling::copy_u32_range(&dev, &gv, &cache.v_layers[0], 0, row_base, v_words.len());
+            }
+            dev.sync().unwrap();
+
+            let report = cache
+                .compact_sequence(
+                    &dev,
+                    &mut seq,
+                    KvCompactionPolicy::AttentionMatching {
+                        sink_tokens: 8,
+                        recent_tokens: 16,
+                        budget_tokens: 32,
+                    },
+                    Some(KvRopeShiftSpec {
+                        rot_dim: 32,
+                        rope_offset: 0,
+                        theta: 10_000.0,
+                        neox: true,
+                    }),
+                    None,
+                )
+                .unwrap();
+            assert!(!report.zero_copy_block_shift);
+            assert_eq!(report.tokens_before, 48);
+            assert_eq!(report.tokens_after, 32);
+            assert_eq!(report.tokens_evicted, 16);
+            assert!(
+                report.tokens_merged > 0,
+                "expected value merges for {dtype:?}"
+            );
+            assert_eq!(seq.seq_len, 32);
+            assert_eq!(seq.block_table.len(), 2);
+            assert_eq!(seq.token_history.len(), 32);
+            assert_eq!(&seq.token_history[..8], &prompt[..8]);
+            assert_eq!(&seq.token_history[8 + 8..], &prompt[32..48]);
+
+            cache.free_sequence(&mut seq);
+        }
+    }
+
+    #[test]
+    fn kv_compaction_succeeds_under_zero_free_blocks_and_preserves_shared_prefix() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::F16).unwrap();
+        assert_eq!(cfg.max_blocks, 4);
+        let tok_words = cfg.layer_row_stride_u32(0);
+        let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
+
+        // Sequence 1 commits a shared 1-block (16-token) prefix.
+        let prefix_toks: Vec<u32> = (100..116).collect();
+        let mut s1 = cache.new_sequence(&dev);
+        cache
+            .prepare_for_tokens(&dev, &mut s1, &prefix_toks)
+            .unwrap();
+        let p0_blk = s1.block_table[0];
+        let sentinel = half::f16::from_f32(77.5).to_bits() as u32;
+        let gs = dev.create_u32(&vec![sentinel; tok_words]);
+        sampling::copy_u32_range(
+            &dev,
+            &gs,
+            &cache.k_layers[0],
+            0,
+            (p0_blk as usize) * 16 * tok_words,
+            tok_words,
+        );
+        dev.sync().unwrap();
+        s1.seq_len = 16;
+        cache.commit_prefix_blocks(&mut s1, &prefix_toks);
+
+        // Sequence 2 reuses the shared prefix block and fills all remaining 3 blocks (0 free blocks!).
+        let mut full_toks = prefix_toks.clone();
+        full_toks.extend(200..248);
+        let mut s2 = cache.new_sequence(&dev);
+        assert_eq!(
+            cache.prepare_for_tokens(&dev, &mut s2, &full_toks).unwrap(),
+            16
+        );
+        s2.seq_len = 64;
+        s2.token_history = full_toks;
+        assert_eq!(cache.free_block_count(), 0);
+
+        // Compact s2 with non-block-aligned sink (sink=4 < 16) while free_block_count() == 0.
+        // Copy-on-write MUST NOT overwrite shared block `p0_blk` in place and must NOT deadlock on OutOfBlocks.
+        let report = cache
+            .compact_sequence(
+                &dev,
+                &mut s2,
+                KvCompactionPolicy::AttentionMatching {
+                    sink_tokens: 4,
+                    recent_tokens: 16,
+                    budget_tokens: 32,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(report.tokens_after, 32);
+        assert_eq!(s2.block_table.len(), 2);
+        assert!(!s2.block_table.contains(&p0_blk));
+
+        let k_all = dev.read_u32(&cache.k_layers[0]).unwrap();
+        assert_eq!(k_all[(p0_blk as usize) * 16 * tok_words], sentinel);
+
         cache.free_sequence(&mut s2);
         cache.free_sequence(&mut s1);
     }
