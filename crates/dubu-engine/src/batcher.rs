@@ -257,6 +257,7 @@ fn build_stats(
         allreduce_calls: 0,
         kv_compactions: 0,
         kv_tokens_evicted: 0,
+        npu: Some(engine.npu.stats()),
     }
 }
 

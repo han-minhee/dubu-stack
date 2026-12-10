@@ -2,11 +2,13 @@ pub mod budget;
 pub mod dtype;
 pub mod imatrix;
 pub mod memory;
+pub mod npu;
 pub mod profile;
 pub mod quant;
 pub mod repack;
 pub mod shard;
 pub mod ssd;
+pub mod stack;
 pub mod uma_quant;
 
 pub use budget::{
@@ -17,6 +19,10 @@ pub use budget::{
 pub use dtype::{CoreError, DType, Result, align_up};
 pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::UmaMemoryBudget;
+pub use npu::{
+    NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig, NpuRuntimeStats,
+    NpuVendor, NpuZeroCopyKind,
+};
 pub use profile::{DeviceProfile, TargetFamily};
 pub use quant::{
     BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, KVALUES_FP4,
@@ -43,6 +49,7 @@ pub use ssd::{
     SsdOffloadConfig, SsdOffloadCounters, SsdOffloadMode, SsdOffloadStats, plan_coalesced_reads,
     pread_exact, pwrite_all,
 };
+pub use stack::{EngineStackConfig, ServerStackConfig, StackConfig};
 pub use uma_quant::*;
 
 #[cfg(test)]

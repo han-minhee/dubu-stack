@@ -25,4 +25,5 @@ requests to text or media services.
 
 Model, tuning, and media definitions live in [catalog](../catalog/).
 [Deploy](../deploy/) holds the container and Compose files. For the
-shared-memory design, read [Inference on shared memory](engine/architecture.md).
+shared-memory design, read [Inference on shared memory](engine/architecture.md),
+[NPU Offloading on UMA](engine/npu.md), and [Stack Configuration](engine/configuration.md).

@@ -18,4 +18,5 @@ dubu-gguf.workspace = true
 dubu-kernels.workspace = true
 dubu-kv.workspace = true
 dubu-models.workspace = true
+dubu-npu.workspace = true
 dubu-tokenizer.workspace = true

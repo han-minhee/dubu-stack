@@ -245,6 +245,7 @@ pub(crate) fn run_lora_command(action: LoraAction, backend: &str) -> Result<()> 
                     kv_dtype: kv_dt,
                     max_batch,
                     loras: Vec::new(),
+                    ..EngineConfig::default()
                 },
             )?;
             let base_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;

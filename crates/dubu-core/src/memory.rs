@@ -17,6 +17,12 @@ pub struct UmaMemoryBudget {
     /// Weights kept offloaded on SSD (excluded from physical RAM admission budget).
     #[serde(default)]
     pub ssd_offload_bytes: u64,
+    /// Model weights assigned to NPU execution (counts against physical UMA RAM).
+    #[serde(default)]
+    pub npu_weights_bytes: u64,
+    /// Scratch and KV buffers reserved for NPU execution (counts against physical UMA RAM).
+    #[serde(default)]
+    pub npu_scratch_bytes: u64,
     pub kv_cache_bytes: u64,
     pub scratch_bytes: u64,
 }
@@ -37,6 +43,8 @@ impl UmaMemoryBudget {
             weights_bytes: 0,
             host_weights_bytes: 0,
             ssd_offload_bytes: 0,
+            npu_weights_bytes: 0,
+            npu_scratch_bytes: 0,
             kv_cache_bytes: 0,
             scratch_bytes: 0,
         }
@@ -65,6 +73,8 @@ impl UmaMemoryBudget {
             weights_bytes: 0,
             host_weights_bytes: 0,
             ssd_offload_bytes: 0,
+            npu_weights_bytes: 0,
+            npu_scratch_bytes: 0,
             kv_cache_bytes: 0,
             scratch_bytes: 0,
         }
@@ -157,6 +167,8 @@ impl UmaMemoryBudget {
     pub fn allocated_bytes(&self) -> u64 {
         self.weights_bytes
             .saturating_add(self.host_weights_bytes)
+            .saturating_add(self.npu_weights_bytes)
+            .saturating_add(self.npu_scratch_bytes)
             .saturating_add(self.kv_cache_bytes)
             .saturating_add(self.scratch_bytes)
     }
@@ -188,8 +200,32 @@ impl UmaMemoryBudget {
         kv_cache: u64,
         scratch: u64,
     ) -> Result<()> {
+        self.admit_with_npu(
+            gpu_weights,
+            host_weights,
+            ssd_offload,
+            0,
+            0,
+            kv_cache,
+            scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_with_npu(
+        &mut self,
+        gpu_weights: u64,
+        host_weights: u64,
+        ssd_offload: u64,
+        npu_weights: u64,
+        npu_scratch: u64,
+        kv_cache: u64,
+        scratch: u64,
+    ) -> Result<()> {
         let needed = gpu_weights
             .checked_add(host_weights)
+            .and_then(|v| v.checked_add(npu_weights))
+            .and_then(|v| v.checked_add(npu_scratch))
             .and_then(|v| v.checked_add(kv_cache))
             .and_then(|v| v.checked_add(scratch))
             .ok_or_else(|| {
@@ -197,10 +233,12 @@ impl UmaMemoryBudget {
             })?;
         if needed > self.allocatable_bytes() {
             return Err(CoreError::OutOfUmaMemory(format!(
-                "requested {:.2} GiB (gpu_weights={:.2} GiB, host_weights={:.2} GiB, kv={:.2} GiB, scratch={:.2} GiB; ssd_offload={:.2} GiB) exceeds UMA allocatable {:.2} GiB (total {:.2} GiB, reserve {:.2} GiB)",
+                "requested {:.2} GiB (gpu_weights={:.2} GiB, host_weights={:.2} GiB, npu_weights={:.2} GiB, npu_scratch={:.2} GiB, kv={:.2} GiB, scratch={:.2} GiB; ssd_offload={:.2} GiB) exceeds UMA allocatable {:.2} GiB (total {:.2} GiB, reserve {:.2} GiB)",
                 needed as f64 / (1024.0 * 1024.0 * 1024.0),
                 gpu_weights as f64 / (1024.0 * 1024.0 * 1024.0),
                 host_weights as f64 / (1024.0 * 1024.0 * 1024.0),
+                npu_weights as f64 / (1024.0 * 1024.0 * 1024.0),
+                npu_scratch as f64 / (1024.0 * 1024.0 * 1024.0),
                 kv_cache as f64 / (1024.0 * 1024.0 * 1024.0),
                 scratch as f64 / (1024.0 * 1024.0 * 1024.0),
                 ssd_offload as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -212,6 +250,8 @@ impl UmaMemoryBudget {
         self.weights_bytes = gpu_weights;
         self.host_weights_bytes = host_weights;
         self.ssd_offload_bytes = ssd_offload;
+        self.npu_weights_bytes = npu_weights;
+        self.npu_scratch_bytes = npu_scratch;
         self.kv_cache_bytes = kv_cache;
         self.scratch_bytes = scratch;
         Ok(())
@@ -270,5 +310,37 @@ mod tests {
             .expect("36 GiB SSD offload must not count against UMA RAM");
         assert_eq!(budget.ssd_offload_bytes, 36 * GIB);
         assert!(budget.allocated_bytes() < 17 * GIB);
+    }
+
+    #[test]
+    fn uma_budget_admit_with_npu_tracks_and_rejects_oom() {
+        let mut budget = UmaMemoryBudget::for_system_uma(24 * GIB);
+        budget
+            .admit_with_npu(
+                14 * GIB,
+                0,
+                0,
+                2 * GIB,
+                512 * 1024 * 1024,
+                2 * GIB,
+                512 * 1024 * 1024,
+            )
+            .expect("19 GiB combined GPU + NPU must fit in 24 GiB UMA");
+        assert_eq!(budget.npu_weights_bytes, 2 * GIB);
+        assert_eq!(budget.npu_scratch_bytes, 512 * 1024 * 1024);
+        assert_eq!(budget.allocated_bytes(), 19 * GIB);
+
+        let err = budget
+            .admit_with_npu(
+                14 * GIB,
+                0,
+                0,
+                6 * GIB,
+                512 * 1024 * 1024,
+                2 * GIB,
+                512 * 1024 * 1024,
+            )
+            .expect_err("23 GiB combined GPU + NPU must fail UMA admission");
+        assert!(matches!(err, CoreError::OutOfUmaMemory(_)));
     }
 }

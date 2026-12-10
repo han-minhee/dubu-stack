@@ -31,4 +31,4 @@ cargo build --locked --release -p dubu-cli
 .\target\release\dubu.exe --backend wgpu info
 ```
 
-[Run a model](../quickstart.md) · [Deploy the Linux appliance](../deployment.md)
+[Run a model](../quickstart.md) · [NPU offloading](npu.md) · [Deploy the Linux appliance](../deployment.md)

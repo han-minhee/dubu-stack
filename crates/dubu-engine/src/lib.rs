@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
-use dubu_core::{DeviceProfile, SsdOffloadStats, UmaMemoryBudget};
+use dubu_core::{
+    DeviceProfile, NpuMode, NpuOffloadConfig, NpuRuntimeStats, SsdOffloadStats, UmaMemoryBudget,
+};
 use dubu_dist::{CommBackend, DistConfig, ParallelMode, WorkerCommand};
 use dubu_gguf::GgufFile;
 use dubu_kernels::UmaDevice;
@@ -20,6 +22,7 @@ use dubu_models::{
 pub use dubu_models::{
     LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
 };
+use dubu_npu::NpuSession;
 use dubu_tokenizer::{ChatMessage, Tokenizer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -44,6 +47,8 @@ pub enum EngineError {
     Kv(#[from] dubu_kv::KvError),
     #[error("kernel error: {0}")]
     Kernel(#[from] dubu_kernels::KernelError),
+    #[error("NPU error: {0}")]
+    Npu(#[from] dubu_npu::NpuError),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -141,6 +146,8 @@ pub struct GenerationStats {
     pub kv_compactions: usize,
     #[serde(default)]
     pub kv_tokens_evicted: usize,
+    #[serde(default)]
+    pub npu: Option<NpuRuntimeStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +196,8 @@ pub struct EngineConfig {
     pub kv_dtype: KvDType,
     pub max_batch: usize,
     pub loras: Vec<LoraLoadSpec>,
+    pub npu_offload: NpuOffloadConfig,
+    pub reserve_ram_fraction: Option<f64>,
 }
 
 impl Default for EngineConfig {
@@ -199,6 +208,8 @@ impl Default for EngineConfig {
             kv_dtype: KvDType::Q8_0,
             max_batch: 128,
             loras: Vec::new(),
+            npu_offload: NpuOffloadConfig::default(),
+            reserve_ram_fraction: None,
         }
     }
 }
@@ -259,6 +270,8 @@ pub struct Engine {
     pub model: TransformerModel,
     pub tokenizer: Tokenizer,
     pub budget: UmaMemoryBudget,
+    pub npu: Arc<NpuSession>,
+    draft_engine: Option<Arc<Engine>>,
     kv: Mutex<PagedKvCache>,
     scratch: Mutex<ExecutionScratch>,
     qwen4_prefix_cache: Mutex<VecDeque<Qwen4PrefixSnapshot>>,
@@ -320,6 +333,7 @@ impl Engine {
     ) -> Result<Self> {
         let rank = comm.as_ref().map_or(0, |c| c.rank());
         let resolved_path = resolve_model_path(model_path.as_ref(), rank);
+        let is_dist_run = comm.as_ref().is_some_and(|c| c.world_size() > 1);
         let (tokenizer, mut model) = if dubu_core::DubuShardFile::is_dubu_shard(&resolved_path) {
             let shard = dubu_core::DubuShardFile::open(&resolved_path)?;
             let tok_val = shard.header.metadata_json.get("tokenizer").ok_or_else(|| {
@@ -365,8 +379,17 @@ impl Engine {
                 spec.dtype,
             )?;
         }
-        let mut budget =
-            UmaMemoryBudget::for_system_uma(UmaMemoryBudget::detect_system_ram().max(8 << 30));
+        let npu = Arc::new(NpuSession::init_for_device(
+            &dev.profile,
+            cfg.npu_offload.clone(),
+        ));
+        model.set_npu_session(Some(Arc::clone(&npu)));
+        let sys_ram = UmaMemoryBudget::detect_system_ram().max(8 << 30);
+        let mut budget = if let Some(frac) = cfg.reserve_ram_fraction {
+            UmaMemoryBudget::new(sys_ram, frac)
+        } else {
+            UmaMemoryBudget::for_system_uma(sys_ram)
+        };
         let host_weights = model.weights.host_resident_bytes();
         let ssd_offload = model.weights.ssd_offload_bytes();
         let gpu_weights = model.weights.total_gpu_bytes;
@@ -463,11 +486,60 @@ impl Engine {
         if let Some(d) = &model.dist {
             d.comm.barrier()?;
         }
+
+        let mut draft_engine = None;
+        if !is_dist_run
+            && cfg.npu_offload.mode != NpuMode::Off
+            && cfg.npu_offload.mode.allows_draft()
+            && let Some(draft_path) = &cfg.npu_offload.draft_model
+        {
+            let draft_cfg = EngineConfig {
+                load_options: LoadOptions {
+                    repack_soa: cfg.load_options.repack_soa,
+                    use_cache: cfg.load_options.use_cache,
+                    ssd_offload: cfg.load_options.ssd_offload.clone(),
+                },
+                max_context_len: ctx_len,
+                kv_dtype: cfg.kv_dtype,
+                max_batch: cfg.npu_offload.effective_draft_max_batch(),
+                npu_offload: NpuOffloadConfig {
+                    mode: NpuMode::Off,
+                    ..NpuOffloadConfig::default()
+                },
+                reserve_ram_fraction: cfg.reserve_ram_fraction,
+                loras: Vec::new(),
+            };
+            match Engine::load(dev.clone(), draft_path, draft_cfg) {
+                Ok(draft) => {
+                    let draft_w = draft.model.weights.total_gpu_bytes
+                        + draft.model.weights.host_resident_bytes();
+                    let draft_s = draft.kv_cache_bytes() + draft.scratch_bytes();
+                    if let Err(e) = budget.admit_with_npu(
+                        gpu_weights,
+                        host_weights,
+                        ssd_offload,
+                        draft_w,
+                        draft_s,
+                        kv.config.total_bytes(),
+                        scratch.byte_len(),
+                    ) {
+                        npu.record_fallback(format!("draft model skipped (UMA budget): {e}"));
+                    } else {
+                        draft_engine = Some(Arc::new(draft));
+                    }
+                }
+                Err(e) => {
+                    npu.record_fallback(format!("draft model load failed: {e}"));
+                }
+            }
+        }
         Ok(Self {
             dev,
             model,
             tokenizer,
             budget,
+            npu,
+            draft_engine,
             kv: Mutex::new(kv),
             scratch: Mutex::new(scratch),
             qwen4_prefix_cache: Mutex::new(VecDeque::new()),
@@ -629,6 +701,11 @@ impl Engine {
             )));
         }
         Ok(())
+    }
+
+    pub fn set_npu_session(&mut self, npu: Arc<NpuSession>) {
+        self.model.set_npu_session(Some(Arc::clone(&npu)));
+        self.npu = npu;
     }
 
     fn broadcast_cmd(&self, cmd: &WorkerCommand) -> Result<()> {
@@ -1105,6 +1182,7 @@ impl Engine {
             if let Some(d) = &self.model.dist {
                 d.comm.reset_stats();
             }
+            self.npu.reset_counters();
             self.dev.reset_launch_count();
             let t_start = Instant::now();
 
@@ -1283,6 +1361,13 @@ impl Engine {
                 && params.speculative_mtp
                 && self.model.has_mtp();
             let allow_dist_spec = !is_dist || !has_recurrent;
+            let use_draft_engine = !is_dist
+                && greedy
+                && !use_mtp
+                && self.draft_engine.is_some()
+                && self.npu.config.mode.allows_draft()
+                && !has_recurrent
+                && self.model.supports_batch_verify();
             let use_ngram = allow_dist_spec && greedy && params.speculative_ngram && !use_mtp;
             let use_self_draft = allow_dist_spec
                 && greedy
@@ -1369,13 +1454,15 @@ impl Engine {
                             let remaining = (params.max_tokens - generated.len()).min(avail_kv);
                             if !just_compacted
                                 && (!compact_enabled || seq.seq_len + 2 < trigger_tokens)
-                                && (use_mtp || use_ngram || use_self_draft)
+                                && (use_mtp || use_draft_engine || use_ngram || use_self_draft)
                                 && remaining >= 2
                             {
                                 let want_k = if params.speculative_draft_k > 0 {
                                     params.speculative_draft_k
                                 } else if use_mtp {
                                     1
+                                } else if use_draft_engine {
+                                    self.npu.config.effective_draft_tokens()
                                 } else if use_ngram && !use_self_draft {
                                     5
                                 } else {
@@ -1384,6 +1471,8 @@ impl Engine {
                                 let max_draft =
                                     want_k.min(remaining - 1).min(MAX_SPEC_VERIFY_K - 1);
                                 let checkpoint = seq.seq_len;
+                                let draft_t0 = Instant::now();
+                                let mut record_npu_draft = false;
                                 let draft: Vec<u32> = if use_mtp {
                                     let mut d = Vec::with_capacity(max_draft);
                                     let mut prev_tok = *all_tokens.last().unwrap();
@@ -1405,10 +1494,29 @@ impl Engine {
                                         prev_tok = dt;
                                     }
                                     d
+                                } else if let Some(draft_eng) =
+                                    self.draft_engine.as_ref().filter(|_| use_draft_engine)
+                                {
+                                    let dparams = GenerateParams {
+                                        max_tokens: max_draft,
+                                        temperature: 0.0,
+                                        top_k: 1,
+                                        top_p: 1.0,
+                                        seed: params.seed,
+                                        stop_tokens: params.stop_tokens.clone(),
+                                        ..GenerateParams::default()
+                                    };
+                                    record_npu_draft = true;
+                                    draft_eng
+                                        .generate_tokens_isolated(&all_tokens, &dparams, None)
+                                        .ok()
+                                        .map(|(toks, _)| toks)
+                                        .unwrap_or_default()
                                 } else if let Some(ng) = use_ngram
                                     .then(|| ngram_draft_smart(&all_tokens, max_draft))
                                     .flatten()
                                 {
+                                    record_npu_draft = self.npu.config.mode.allows_draft();
                                     ng
                                 } else if use_self_draft {
                                     let draft_k = if params.speculative_draft_k > 0 {
@@ -1496,6 +1604,15 @@ impl Engine {
                                                 accepted += 1;
                                             }
                                             draft_accepted += accepted;
+                                            if record_npu_draft {
+                                                let draft_us =
+                                                    draft_t0.elapsed().as_micros() as u64;
+                                                self.npu.record_draft_step(
+                                                    draft.len(),
+                                                    accepted,
+                                                    draft_us,
+                                                );
+                                            }
                                             let bonus_tok = target_toks[accepted];
 
                                             if accepted < draft.len() {
@@ -1705,6 +1822,7 @@ impl Engine {
                     allreduce_calls: comm_stats.allreduce_calls,
                     kv_compactions,
                     kv_tokens_evicted,
+                    npu: Some(self.npu.stats()),
                 },
             ))
         })();
@@ -4318,5 +4436,193 @@ mod tests {
             );
             assert_eq!(engine.kv_used_blocks(), 0, "KV blocks leaked for {mode:?}");
         }
+    }
+
+    #[test]
+    fn speculative_multi_token_matches_greedy_baseline_and_offload_gemm_runs() {
+        let h = 32usize;
+        let vocab = 32usize;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let hd = 16usize;
+        let dense_inter = 32usize;
+
+        let mut w = GgufWriter::new();
+        w.add_str("general.architecture", "llama");
+        w.add_u32("llama.block_count", 1);
+        w.add_u32("llama.embedding_length", h as u32);
+        w.add_u32("llama.feed_forward_length", dense_inter as u32);
+        w.add_u32("llama.attention.head_count", nh as u32);
+        w.add_u32("llama.attention.head_count_kv", nkv as u32);
+        w.add_u32("llama.attention.key_length", hd as u32);
+        w.add_u32("llama.rope.dimension_count", hd as u32);
+        w.add_f32("llama.rope.freq_base", 10_000.0);
+        w.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-6);
+
+        let toks: Vec<GgufValue> = (0..vocab)
+            .map(|i| {
+                GgufValue::String(if i == 0 {
+                    "<bos>".into()
+                } else if i == vocab - 1 {
+                    "<eos>".into()
+                } else {
+                    format!("t{i}")
+                })
+            })
+            .collect();
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(toks));
+        w.add_str("tokenizer.ggml.model", "gpt2");
+        w.add_u32("tokenizer.ggml.bos_token_id", 0);
+        w.add_u32("tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
+
+        let mut tensors: Vec<(String, Vec<usize>, GgmlType, Vec<u8>)> = Vec::new();
+        let add_q8 = |ts: &mut Vec<(String, Vec<usize>, GgmlType, Vec<u8>)>,
+                      name: &str,
+                      cols: usize,
+                      rows: usize,
+                      seed: usize| {
+            let mut raw = Vec::new();
+            for r in 0..rows {
+                let row_vals: Vec<f32> = (0..cols)
+                    .map(|c| (((r * cols + c + seed * 11) % 17) as f32 - 8.0) * 0.04)
+                    .collect();
+                raw.extend_from_slice(&dubu_core::quantize_q8_0_row(&row_vals).unwrap());
+            }
+            ts.push((name.to_owned(), vec![cols, rows], GgmlType::Q8_0, raw));
+        };
+        let add_v =
+            |ts: &mut Vec<(String, Vec<usize>, GgmlType, Vec<u8>)>, name: &str, len: usize| {
+                ts.push((
+                    name.to_owned(),
+                    vec![len],
+                    GgmlType::F32,
+                    f32_bytes(&vec![1.0f32; len]),
+                ));
+            };
+
+        add_q8(&mut tensors, "token_embd.weight", h, vocab, 1);
+        add_q8(&mut tensors, "output.weight", h, vocab, 2);
+        add_v(&mut tensors, "output_norm.weight", h);
+        add_v(&mut tensors, "blk.0.attn_norm.weight", h);
+        add_q8(&mut tensors, "blk.0.attn_q.weight", h, nh * hd, 3);
+        add_q8(&mut tensors, "blk.0.attn_k.weight", h, nkv * hd, 4);
+        add_q8(&mut tensors, "blk.0.attn_v.weight", h, nkv * hd, 5);
+        add_q8(&mut tensors, "blk.0.attn_output.weight", nh * hd, h, 6);
+        add_v(&mut tensors, "blk.0.ffn_norm.weight", h);
+        add_q8(&mut tensors, "blk.0.ffn_gate.weight", h, dense_inter, 7);
+        add_q8(&mut tensors, "blk.0.ffn_up.weight", h, dense_inter, 8);
+        add_q8(&mut tensors, "blk.0.ffn_down.weight", dense_inter, h, 9);
+
+        for (name, dims, gty, bytes) in &tensors {
+            w.add_tensor(name, dims.clone(), *gty, bytes);
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("dubu_engine_npu_spec_{}.gguf", std::process::id()));
+        w.write_to(&path).unwrap();
+
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let cfg = EngineConfig {
+            load_options: LoadOptions {
+                repack_soa: true,
+                use_cache: false,
+                ..LoadOptions::default()
+            },
+            max_context_len: 64,
+            kv_dtype: KvDType::F16,
+            max_batch: 32,
+            npu_offload: NpuOffloadConfig {
+                mode: NpuMode::Hybrid,
+                draft_tokens: 3,
+                prefill_min_batch: 16,
+                ..NpuOffloadConfig::default()
+            },
+            ..EngineConfig::default()
+        };
+        let mut engine = Engine::load(dev, &path, cfg).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        // Prompt with repeated 3-grams and >= 16 tokens to exercise both speculative verify & prefill offload.
+        let prompt = vec![0, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5];
+
+        let (base_toks, _) = engine
+            .generate_tokens_isolated(
+                &prompt,
+                &GenerateParams {
+                    max_tokens: 6,
+                    temperature: 0.0,
+                    speculative_ngram: false,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let (spec_toks, spec_stats) = engine
+            .generate_tokens_isolated(
+                &prompt,
+                &GenerateParams {
+                    max_tokens: 6,
+                    temperature: 0.0,
+                    speculative_ngram: true,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            spec_toks, base_toks,
+            "multi-token speculative verification must stay identical to greedy decode"
+        );
+
+        let ref_hybrid = Arc::new(NpuSession::with_reference_executor(NpuOffloadConfig {
+            mode: NpuMode::Hybrid,
+            draft_tokens: 3,
+            prefill_min_batch: 16,
+            ..NpuOffloadConfig::default()
+        }));
+        engine.set_npu_session(ref_hybrid);
+        let (hybrid_toks, hybrid_stats) = engine
+            .generate_tokens_isolated(
+                &prompt,
+                &GenerateParams {
+                    max_tokens: 6,
+                    temperature: 0.0,
+                    speculative_ngram: true,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(hybrid_toks, base_toks);
+        // Tiny 32x32 synthetic matmuls are below the calibrated handoff crossover in Hybrid mode.
+        assert_eq!(hybrid_stats.npu.as_ref().unwrap().gemm_ops_offloaded, 0);
+
+        let ref_prefill = Arc::new(NpuSession::with_reference_executor(NpuOffloadConfig {
+            mode: NpuMode::Prefill,
+            draft_tokens: 3,
+            prefill_min_batch: 16,
+            ..NpuOffloadConfig::default()
+        }));
+        engine.set_npu_session(ref_prefill);
+        let (npu_toks, npu_stats) = engine
+            .generate_tokens_isolated(
+                &prompt,
+                &GenerateParams {
+                    max_tokens: 6,
+                    temperature: 0.0,
+                    speculative_ngram: true,
+                    ..GenerateParams::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            npu_toks, base_toks,
+            "reference NPU prefill offload must match GPU greedy decode"
+        );
+        let npu_info = npu_stats.npu.expect("npu stats populated");
+        assert!(npu_info.gemm_ops_offloaded > 0);
+        let _ = spec_stats;
     }
 }

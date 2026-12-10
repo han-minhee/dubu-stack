@@ -1686,6 +1686,7 @@ dependencies = [
  "dubu-kv",
  "dubu-media",
  "dubu-models",
+ "dubu-npu",
  "dubu-ops",
  "dubu-server",
  "dubu-tokenizer",
@@ -1732,6 +1733,7 @@ dependencies = [
  "dubu-kernels",
  "dubu-kv",
  "dubu-models",
+ "dubu-npu",
  "dubu-tokenizer",
  "half",
  "serde",
@@ -1809,10 +1811,27 @@ dependencies = [
  "dubu-gguf",
  "dubu-kernels",
  "dubu-kv",
+ "dubu-npu",
  "half",
  "rayon",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "dubu-npu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "dubu-core",
+ "half",
+ "libc",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -1846,6 +1865,7 @@ dependencies = [
  "dubu-kernels",
  "dubu-kv",
  "dubu-models",
+ "dubu-npu",
  "dubu-tokenizer",
  "futures-core",
  "futures-util",

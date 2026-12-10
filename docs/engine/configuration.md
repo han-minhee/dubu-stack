@@ -1,0 +1,65 @@
+# Stack Configuration & Hardware-Tier Auto-Tuning
+
+Dubu resolves one unified `StackConfig` (`crates/dubu-core/src/stack.rs`) across the inference engine, SSD weight/KV offload, on-die NPU offload (`dubu-npu`), and the OpenAI-compatible HTTP server (`dubu-server`).
+
+Inspect the resolved configuration on any machine:
+
+```sh
+dubu info
+dubu config
+dubu config --json
+```
+
+## Precedence Order
+
+Settings are layered deterministically from lowest to highest priority, then validated (`StackConfig::validate`):
+
+1. **Hardware tier defaults (`StackConfig::for_hardware`)** derived from the detected GPU (`DeviceProfile`), probed NPU (`NpuCapability` via `NpuProviderRegistry`), physical UMA RAM (`UmaMemoryBudget::detect_system_ram`), and CPU core count.
+2. **Optional JSON config file (`--config <PATH>`)** parsed via `StackConfig::load_from_file`. Missing fields fall back to struct defaults via `#[serde(default)]`.
+3. **Environment variables (`DUBU_*`)** overlaid via `StackConfig::apply_env`.
+4. **Explicit CLI flags** on `dubu run`, `dubu bench`, `dubu serve`, and `dubu worker`.
+
+## Hardware Tier Defaults
+
+| Physical UMA RAM tier | `engine.default_context_len` | `engine.default_max_batch` (Non-AMD / AMD RDNA) | `server.max_concurrent_requests` | `server.max_loaded_models` | `ssd.dram_cache_bytes` | `ssd.io_threads` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `<= 24 GiB` | `4096` | `64` / `64` | `2` | `1` | `128 MiB` | `(cores / 2).clamp(2, 4)` |
+| `> 24 GiB && < 96 GiB` | `8192` | `128` / `512` | `4` | `2` | `256 MiB` | `(cores / 2).clamp(2, 8)` |
+| `>= 96 GiB` | `16384` | `256` / `1536` | `8` | `4` | `1024 MiB` | `(cores / 2).clamp(4, 8)` |
+
+NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacity:
+
+- `max_cache_bytes`: `2 GiB` (`< 32 GiB`), `4 GiB` (`32..64 GiB`), or `8 GiB` (`>= 64 GiB`).
+- **Qualcomm Hexagon** (`>= 70 TOPS`, e.g. V81): `prefill_min_batch = 32`, `draft_tokens = 5`, `max_concurrent_jobs = 1`.
+- **AMD XDNA / XDNA 2** (`>= 40 TOPS`): `prefill_min_batch = 128`, `draft_tokens = 4`, `max_concurrent_jobs = 2`.
+- **Intel NPU** (`>= 40 TOPS` NPU 4000/5000 vs. `< 40 TOPS` NPU 3720): `prefill_min_batch = 64` / `128`, `draft_tokens = 4` / `3`.
+- **Apple ANE** / other: `prefill_min_batch = 64`, `draft_tokens = 4`, `max_concurrent_jobs = 1`.
+
+## Sections & Environment Variables
+
+### `[engine]`
+- `DUBU_DEFAULT_CTX` -> `engine.default_context_len` (`>= 64`)
+- `DUBU_MAX_BATCH` -> `engine.default_max_batch` (`>= 1`)
+- `DUBU_RESERVE_RAM_FRACTION` -> `engine.reserve_ram_fraction` (`0.05..=0.50`)
+
+### `[ssd]`
+- `DUBU_SSD_MODE` -> `ssd.mode` (`auto`, `ssd`, `mmap`, `resident`)
+- `DUBU_SSD_CACHE_MB` -> `ssd.dram_cache_bytes` (MiB)
+- `DUBU_SSD_IO_THREADS` -> `ssd.io_threads`
+
+### `[npu]`
+- `DUBU_NPU_MODE` -> `npu.mode` (`auto`, `off`, `draft`, `prefill`, `hybrid`, `eco`)
+- `DUBU_NPU_VENDOR` -> `npu.preferred_vendor` (`auto`, `qualcomm`, `amd`, `intel`, `apple`)
+- `DUBU_NPU_DRAFT_TOKENS` -> `npu.draft_tokens` (`1..=16`)
+- `DUBU_NPU_PREFILL_MIN_BATCH` -> `npu.prefill_min_batch` (`>= 16`)
+- `DUBU_NPU_MIN_SPEEDUP` -> `npu.min_speedup_ratio` (`1.0..=5.0`)
+- `DUBU_NPU_MAX_FALLBACKS` -> `npu.max_consecutive_fallbacks` (`0` = disable circuit breaker)
+- `DUBU_NPU_MAX_CACHE_MB` -> `npu.max_cache_bytes` (MiB; evicts oldest `.dubu-npu` entries first)
+- `DUBU_NPU_MAX_JOBS` -> `npu.max_concurrent_jobs` (`1..=8`)
+
+### `[server]`
+- `DUBU_MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; exceeding requests immediately receive HTTP `503` with `Retry-After: 1`)
+- `DUBU_MAX_LOADED_MODELS` -> `server.max_loaded_models` (`>= 1`; cold/unloaded catalog models evict the least-recently-used resident slot when at capacity)
+- `DUBU_REQUEST_TIMEOUT_SECS` -> `server.request_timeout_secs` (`>= 1`)
+
+See [NPU Offloading on UMA](npu.md) for pluggable provider selection (`NpuProviderRegistry`) and runtime safety controls.

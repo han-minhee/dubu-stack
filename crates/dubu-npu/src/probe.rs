@@ -1,0 +1,882 @@
+use std::path::PathBuf;
+
+use dubu_core::{DType, NpuBackendKind, NpuCapability, NpuVendor, NpuZeroCopyKind};
+use sha2::{Digest, Sha256};
+
+/// Classify Qualcomm Hexagon HTP architecture generation and estimated INT8 TOPS from driver/file hints.
+pub fn classify_qualcomm_htp_arch(hint: &str) -> (&'static str, f64) {
+    let lower = hint.to_ascii_lowercase();
+    if lower.contains("v81") || lower.contains("8480") || lower.contains("x2") {
+        ("hexagon-v81", 80.0)
+    } else if lower.contains("v79") {
+        ("hexagon-v79", 75.0)
+    } else if lower.contains("v75") {
+        ("hexagon-v75", 45.0)
+    } else if lower.contains("v73") || lower.contains("8380") {
+        ("hexagon-v73", 45.0)
+    } else {
+        ("hexagon-htp", 45.0)
+    }
+}
+
+/// Classify AMD XDNA / XDNA 2 NPU PCI vendor & device IDs from `/sys/class/accel/accel*/device`.
+pub fn classify_amd_xdna_pci_id(
+    vendor_hex: &str,
+    device_hex: &str,
+) -> Option<(&'static str, &'static str, f64)> {
+    let v = vendor_hex.trim().to_ascii_lowercase();
+    let d = device_hex.trim().to_ascii_lowercase();
+    if v != "0x1022" && v != "1022" {
+        return None;
+    }
+    match d.trim_start_matches("0x") {
+        "17f0" | "17f1" | "17f2" => Some(("AMD XDNA 2 NPU", "xdna2", 50.0)),
+        "1502" => Some(("AMD XDNA NPU", "xdna1", 16.0)),
+        _ => None,
+    }
+}
+
+/// Classify AMD Ryzen AI / XDNA generation from Windows driver/runtime hints.
+pub fn classify_amd_xdna_hint(hint: &str) -> (&'static str, &'static str, f64) {
+    let lower = hint.to_ascii_lowercase();
+    if lower.contains("xdna2")
+        || lower.contains("strix")
+        || lower.contains("gorgon")
+        || lower.contains("17f0")
+        || lower.contains("17f1")
+        || lower.contains("17f2")
+    {
+        ("AMD XDNA 2 NPU", "xdna2", 50.0)
+    } else {
+        ("AMD XDNA NPU", "xdna1", 16.0)
+    }
+}
+
+/// Classify Intel NPU (Core Ultra Meteor Lake / Arrow Lake / Lunar Lake / Panther Lake) PCI IDs
+/// from Linux `drivers/accel/ivpu`.
+pub fn classify_intel_npu_pci_id(
+    vendor_hex: &str,
+    device_hex: &str,
+) -> Option<(&'static str, &'static str, f64)> {
+    let v = vendor_hex.trim().to_ascii_lowercase();
+    let d = device_hex.trim().to_ascii_lowercase();
+    if v != "0x8086" && v != "8086" {
+        return None;
+    }
+    match d.trim_start_matches("0x") {
+        "7d1d" => Some(("Intel NPU 3720 (Meteor Lake)", "npu-3720", 11.5)),
+        "ad1d" => Some(("Intel NPU 3720 (Arrow Lake)", "npu-3720-arl", 13.0)),
+        "643e" => Some(("Intel NPU 4000 (Lunar Lake)", "npu-4000", 48.0)),
+        "b03e" => Some(("Intel NPU 5000 (Panther Lake)", "npu-5000", 50.0)),
+        _ => None,
+    }
+}
+
+/// Classify Intel NPU generation from Windows DriverStore / runtime hints.
+pub fn classify_intel_npu_hint(hint: &str) -> (&'static str, &'static str, f64) {
+    let lower = hint.to_ascii_lowercase();
+    if lower.contains("5000") || lower.contains("b03e") || lower.contains("panther") {
+        ("Intel NPU 5000 (Panther Lake)", "npu-5000", 50.0)
+    } else if lower.contains("4000") || lower.contains("643e") || lower.contains("lunar") {
+        ("Intel NPU 4000 (Lunar Lake)", "npu-4000", 48.0)
+    } else if lower.contains("ad1d") || lower.contains("arrow") {
+        ("Intel NPU 3720 (Arrow Lake)", "npu-3720-arl", 13.0)
+    } else {
+        ("Intel NPU 3720 (Meteor Lake)", "npu-3720", 11.5)
+    }
+}
+
+/// Estimate Apple Neural Engine architecture identifier and INT8/FP16 TOPS from Apple Silicon CPU brand.
+pub fn estimate_apple_ane_tops(brand: &str) -> (&'static str, f64) {
+    let lower = brand.to_ascii_lowercase();
+    if lower.contains("m5") {
+        ("apple-ane-m5", 45.0)
+    } else if lower.contains("m4") {
+        ("apple-ane-m4", 38.0)
+    } else if lower.contains("m3") {
+        ("apple-ane-m3", 18.0)
+    } else if lower.contains("m2") || lower.contains("m1") {
+        ("apple-ane-m1-m2", 15.8)
+    } else {
+        ("apple-ane", 15.8)
+    }
+}
+
+fn short_fingerprint(parts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update(b"|");
+    }
+    let digest = h.finalize();
+    digest[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+}
+
+/// Probe all available on-die NPUs across Qualcomm, Apple, Intel, and AMD. Never fails or panics.
+pub fn probe_all_npus() -> Vec<NpuCapability> {
+    #[cfg(target_os = "windows")]
+    {
+        probe_windows_all_npus()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        probe_linux_all_npus()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cap = probe_macos_npu();
+        if cap.available { vec![cap] } else { Vec::new() }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Probe the primary on-die NPU and dynamically loadable runtime. Never fails or panics.
+pub fn probe_npu() -> NpuCapability {
+    #[cfg(target_os = "windows")]
+    {
+        probe_windows_npu()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        probe_linux_npu()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        probe_macos_npu()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        NpuCapability::unavailable("NPU probing is unsupported on this operating system")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_load_dll_symbol(
+    path: &std::path::Path,
+    symbol: &core::ffi::CStr,
+) -> std::result::Result<(), u32> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lpLibFileName: *const u16,
+            hFile: *mut core::ffi::c_void,
+            dwFlags: u32,
+        ) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            hModule: *mut core::ffi::c_void,
+            lpProcName: *const core::ffi::c_char,
+        ) -> *mut core::ffi::c_void;
+        fn FreeLibrary(hLibModule: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let wide: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and flags are standard Windows DLL search flags.
+    let mut handle = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            core::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+    };
+    if handle.is_null() {
+        // Fallback to default search if LOAD_LIBRARY_SEARCH_* is unsupported for this path.
+        // SAFETY: same valid NUL-terminated path.
+        handle = unsafe { LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), 0) };
+        if handle.is_null() {
+            return Err(unsafe { GetLastError() });
+        }
+    }
+    // SAFETY: `handle` is a valid HMODULE and `symbol` is a valid CStr.
+    let sym = unsafe { GetProcAddress(handle, symbol.as_ptr()) };
+    unsafe {
+        let _ = FreeLibrary(handle);
+    }
+    if sym.is_null() { Err(127) } else { Ok(()) }
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsProbeResult {
+    found: Vec<NpuCapability>,
+    note: String,
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_internal() -> WindowsProbeResult {
+    use std::fs;
+
+    let mut qnn_candidates: Vec<PathBuf> = Vec::new();
+    let mut qnn_hints: Vec<String> = Vec::new();
+    let mut intel_lz_candidates: Vec<PathBuf> = Vec::new();
+    let mut intel_ov_candidates: Vec<PathBuf> = Vec::new();
+    let mut intel_hints: Vec<String> = Vec::new();
+    let mut amd_candidates: Vec<PathBuf> = Vec::new();
+    let mut amd_hints: Vec<String> = Vec::new();
+
+    if let Ok(sdk_root) = std::env::var("QNN_SDK_ROOT") {
+        let root = PathBuf::from(sdk_root);
+        for sub in [
+            "lib/aarch64-windows-msvc/QnnHtp.dll",
+            "lib/arm64x-windows-msvc/QnnHtp.dll",
+            "lib/x86_64-windows-msvc/QnnHtp.dll",
+        ] {
+            let p = root.join(sub);
+            if p.is_file() {
+                qnn_candidates.push(p);
+            }
+        }
+    }
+    if let Ok(ov_dir) = std::env::var("OPENVINO_DIR") {
+        let root = PathBuf::from(ov_dir);
+        for sub in [
+            "runtime/bin/intel64/Release/openvino_c.dll",
+            "bin/openvino_c.dll",
+            "openvino_c.dll",
+        ] {
+            let p = root.join(sub);
+            if p.is_file() {
+                intel_ov_candidates.push(p);
+            }
+        }
+    }
+    for env_key in ["XILINX_XRT", "RYZEN_AI_INSTALLATION_PATH"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let root = PathBuf::from(val);
+            for sub in [
+                "xrt_coreutil.dll",
+                "bin/xrt_coreutil.dll",
+                "lib/xrt_coreutil.dll",
+            ] {
+                let p = root.join(sub);
+                if p.is_file() {
+                    amd_candidates.push(p);
+                }
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for (file, vendor_idx) in [
+            ("QnnHtp.dll", 0u8),
+            ("ze_intel_vpu.dll", 1),
+            ("ze_loader.dll", 1),
+            ("openvino_c.dll", 2),
+            ("xrt_coreutil.dll", 3),
+        ] {
+            let p = dir.join(file);
+            if p.is_file() {
+                match vendor_idx {
+                    0 => qnn_candidates.push(p),
+                    1 => intel_lz_candidates.push(p),
+                    2 => intel_ov_candidates.push(p),
+                    _ => amd_candidates.push(p),
+                }
+            }
+        }
+    }
+
+    for (sys_path, vendor_idx) in [
+        (r"C:\Windows\System32\QnnHtp.dll", 0u8),
+        (r"C:\Windows\System32\ze_intel_vpu.dll", 1),
+        (r"C:\Windows\System32\ze_loader.dll", 1),
+        (r"C:\Windows\System32\AMD\xrt_coreutil.dll", 3),
+    ] {
+        let p = PathBuf::from(sys_path);
+        if p.is_file() {
+            match vendor_idx {
+                0 => qnn_candidates.push(p),
+                1 => intel_lz_candidates.push(p),
+                _ => amd_candidates.push(p),
+            }
+        }
+    }
+
+    let driver_repo = PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository");
+    if let Ok(entries) = fs::read_dir(&driver_repo) {
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        let l = name.to_ascii_lowercase();
+                        l.starts_with("qcnspmcdm")
+                            || l.starts_with("microsofteffectpack")
+                            || l.starts_with("voiceassistantdriver")
+                            || l.starts_with("npu")
+                            || l.starts_with("ivpu")
+                            || l.starts_with("intel_vpu")
+                            || l.starts_with("mup")
+                            || l.starts_with("amdipu")
+                            || l.starts_with("amdxdna")
+                    })
+            })
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let dir_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let is_qualcomm = dir_name.starts_with("qcnspmcdm")
+                || dir_name.starts_with("microsofteffectpack")
+                || dir_name.starts_with("voiceassistantdriver");
+            let is_intel = dir_name.starts_with("npu")
+                || dir_name.starts_with("ivpu")
+                || dir_name.starts_with("intel_vpu")
+                || dir_name.starts_with("mup");
+            let is_amd = dir_name.starts_with("amdipu") || dir_name.starts_with("amdxdna");
+
+            if is_qualcomm {
+                qnn_hints.push(dir_name.clone());
+            } else if is_intel {
+                intel_hints.push(dir_name.clone());
+            } else if is_amd {
+                amd_hints.push(dir_name.clone());
+            }
+
+            let mut scan_dirs = vec![dir.clone()];
+            let htp_dir = dir.join("HTP");
+            if htp_dir.is_dir() {
+                scan_dirs.push(htp_dir);
+            }
+            for sd in scan_dirs {
+                if let Ok(sub_entries) = fs::read_dir(&sd) {
+                    for sub in sub_entries.filter_map(|e| e.ok().map(|e| e.path())) {
+                        let Some(fname) = sub.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let lower = fname.to_ascii_lowercase();
+                        if is_qualcomm {
+                            if lower.contains("v81")
+                                || lower.contains("v73")
+                                || lower.contains("v79")
+                            {
+                                qnn_hints.push(fname.to_owned());
+                            }
+                            if lower == "qnnhtp.dll" {
+                                qnn_candidates.push(sub);
+                            }
+                        } else if is_intel {
+                            intel_hints.push(fname.to_owned());
+                            if lower == "ze_intel_vpu.dll" || lower == "ze_loader.dll" {
+                                intel_lz_candidates.push(sub);
+                            } else if lower == "openvino_c.dll" {
+                                intel_ov_candidates.push(sub);
+                            }
+                        } else if is_amd {
+                            amd_hints.push(fname.to_owned());
+                            if lower == "xrt_coreutil.dll" {
+                                amd_candidates.push(sub);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+
+    // 1. Qualcomm Hexagon
+    let (qnn_arch, qnn_tops) = classify_qualcomm_htp_arch(&qnn_hints.join(" "));
+    for cand in &qnn_candidates {
+        match try_load_dll_symbol(cand, c"QnnInterface_getProviders") {
+            Ok(()) => {
+                let device_name = if qnn_arch == "hexagon-v81" {
+                    "Qualcomm Hexagon NPU (V81 / Snapdragon X2)".to_owned()
+                } else {
+                    format!("Qualcomm Hexagon NPU ({qnn_arch})")
+                };
+                let fp =
+                    short_fingerprint(&["qualcomm-qnn-htp", qnn_arch, &cand.to_string_lossy()]);
+                found.push(NpuCapability {
+                    available: true,
+                    vendor: NpuVendor::QualcommHexagon,
+                    backend: NpuBackendKind::QualcommQnnHtp,
+                    device_name,
+                    arch_id: qnn_arch.to_owned(),
+                    estimated_tops: qnn_tops,
+                    supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
+                    supports_raw_gemm: false,
+                    supports_stateful_kv: true,
+                    zero_copy: NpuZeroCopyKind::FastRpcSharedMem,
+                    runtime_path: Some(cand.clone()),
+                    unavailable_reason: None,
+                    fingerprint: fp,
+                });
+                break;
+            }
+            Err(code) => errors.push(format!("Qualcomm {}: Win32 error {code}", cand.display())),
+        }
+    }
+
+    // 2. Intel NPU (Level Zero / OpenVINO)
+    let (intel_name, intel_arch, intel_tops) = classify_intel_npu_hint(&intel_hints.join(" "));
+    let mut intel_loaded = false;
+    for cand in &intel_lz_candidates {
+        match try_load_dll_symbol(cand, c"zeInit") {
+            Ok(()) => {
+                let fp = short_fingerprint(&["intel-l0", intel_arch, &cand.to_string_lossy()]);
+                found.push(NpuCapability {
+                    available: true,
+                    vendor: NpuVendor::IntelNpu,
+                    backend: NpuBackendKind::IntelLevelZero,
+                    device_name: intel_name.to_owned(),
+                    arch_id: intel_arch.to_owned(),
+                    estimated_tops: intel_tops,
+                    supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
+                    supports_raw_gemm: false,
+                    supports_stateful_kv: true,
+                    zero_copy: NpuZeroCopyKind::LevelZeroUsm,
+                    runtime_path: Some(cand.clone()),
+                    unavailable_reason: None,
+                    fingerprint: fp,
+                });
+                intel_loaded = true;
+                break;
+            }
+            Err(code) => errors.push(format!("Intel L0 {}: Win32 error {code}", cand.display())),
+        }
+    }
+    if !intel_loaded {
+        for cand in &intel_ov_candidates {
+            match try_load_dll_symbol(cand, c"ov_core_create") {
+                Ok(()) => {
+                    let fp = short_fingerprint(&["intel-ov", intel_arch, &cand.to_string_lossy()]);
+                    found.push(NpuCapability {
+                        available: true,
+                        vendor: NpuVendor::IntelNpu,
+                        backend: NpuBackendKind::IntelOpenVino,
+                        device_name: intel_name.to_owned(),
+                        arch_id: intel_arch.to_owned(),
+                        estimated_tops: intel_tops,
+                        supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
+                        supports_raw_gemm: false,
+                        supports_stateful_kv: true,
+                        zero_copy: NpuZeroCopyKind::LevelZeroUsm,
+                        runtime_path: Some(cand.clone()),
+                        unavailable_reason: None,
+                        fingerprint: fp,
+                    });
+                    break;
+                }
+                Err(code) => {
+                    errors.push(format!("Intel OV {}: Win32 error {code}", cand.display()))
+                }
+            }
+        }
+    }
+
+    // 3. AMD XDNA (Windows XRT)
+    let (amd_name, amd_arch, amd_tops) = classify_amd_xdna_hint(&amd_hints.join(" "));
+    for cand in &amd_candidates {
+        match try_load_dll_symbol(cand, c"xrtDeviceOpen") {
+            Ok(()) => {
+                let fp = short_fingerprint(&["amd-xrt-win", amd_arch, &cand.to_string_lossy()]);
+                found.push(NpuCapability {
+                    available: true,
+                    vendor: NpuVendor::AmdXdna,
+                    backend: NpuBackendKind::AmdXrt,
+                    device_name: amd_name.to_owned(),
+                    arch_id: amd_arch.to_owned(),
+                    estimated_tops: amd_tops,
+                    supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::BF16, DType::F16],
+                    supports_raw_gemm: true,
+                    supports_stateful_kv: false,
+                    zero_copy: NpuZeroCopyKind::DmaBufSva,
+                    runtime_path: Some(cand.clone()),
+                    unavailable_reason: None,
+                    fingerprint: fp,
+                });
+                break;
+            }
+            Err(code) => errors.push(format!("AMD XRT {}: Win32 error {code}", cand.display())),
+        }
+    }
+
+    let note = if errors.is_empty() {
+        "no Qualcomm QnnHtp.dll, Intel Level Zero / OpenVINO NPU, or AMD xrt_coreutil.dll runtime found on Windows"
+            .to_owned()
+    } else {
+        format!("NPU runtime probe failed: {}", errors.join("; "))
+    };
+    WindowsProbeResult { found, note }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_all_npus() -> Vec<NpuCapability> {
+    probe_windows_internal().found
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_npu() -> NpuCapability {
+    let res = probe_windows_internal();
+    res.found
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| NpuCapability::unavailable(res.note))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_dlopen_any(candidates: &[&str]) -> Option<PathBuf> {
+    use std::ffi::CString;
+
+    for candidate in candidates {
+        let Ok(cstr) = CString::new(*candidate) else {
+            continue;
+        };
+        // SAFETY: `cstr` is a valid NUL-terminated path/soname.
+        let handle = unsafe { libc::dlopen(cstr.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        if !handle.is_null() {
+            unsafe {
+                libc::dlclose(handle);
+            }
+            return Some(PathBuf::from(candidate));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxProbeResult {
+    found: Vec<NpuCapability>,
+    note: String,
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_internal() -> LinuxProbeResult {
+    use std::fs;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let accel_dir = PathBuf::from("/sys/class/accel");
+    if !accel_dir.is_dir() {
+        return LinuxProbeResult {
+            found: Vec::new(),
+            note: "/sys/class/accel not present (amdxdna / intel_vpu driver not loaded)".to_owned(),
+        };
+    }
+
+    let mut found = Vec::new();
+    let mut denied_nodes = Vec::new();
+    let mut matched_devices = 0usize;
+
+    if let Ok(entries) = fs::read_dir(&accel_dir) {
+        let mut nodes: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        nodes.sort();
+        for sys_node in nodes {
+            let Some(node_name) = sys_node.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let vendor = fs::read_to_string(sys_node.join("device/vendor")).unwrap_or_default();
+            let device = fs::read_to_string(sys_node.join("device/device")).unwrap_or_default();
+            let dev_path = PathBuf::from("/dev/accel").join(node_name);
+
+            if let Some((dev_name, arch_id, tops)) = classify_amd_xdna_pci_id(&vendor, &device) {
+                matched_devices += 1;
+                if fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&dev_path)
+                    .is_ok()
+                {
+                    let xrt_path = linux_dlopen_any(&[
+                        "/opt/xilinx/xrt/lib/libxrt_coreutil.so.2",
+                        "/opt/xilinx/xrt/lib/libxrt_coreutil.so",
+                        "/usr/lib/x86_64-linux-gnu/libxrt_coreutil.so.2",
+                        "/usr/lib/libxrt_coreutil.so",
+                        "libxrt_coreutil.so.2",
+                        "libxrt_coreutil.so",
+                    ]);
+                    let backend = if xrt_path.is_some() {
+                        NpuBackendKind::AmdXrt
+                    } else {
+                        NpuBackendKind::AmdXdnaIoctl
+                    };
+                    let fp = short_fingerprint(&["amd-xdna", arch_id, &dev_path.to_string_lossy()]);
+                    found.push(NpuCapability {
+                        available: true,
+                        vendor: NpuVendor::AmdXdna,
+                        backend,
+                        device_name: dev_name.to_owned(),
+                        arch_id: arch_id.to_owned(),
+                        estimated_tops: tops,
+                        supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::BF16, DType::F16],
+                        supports_raw_gemm: true,
+                        supports_stateful_kv: false,
+                        zero_copy: NpuZeroCopyKind::DmaBufSva,
+                        runtime_path: xrt_path.or(Some(dev_path)),
+                        unavailable_reason: None,
+                        fingerprint: fp,
+                    });
+                } else {
+                    denied_nodes.push(format!("AMD XDNA {}", dev_path.display()));
+                }
+            } else if let Some((dev_name, arch_id, tops)) =
+                classify_intel_npu_pci_id(&vendor, &device)
+            {
+                matched_devices += 1;
+                if fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&dev_path)
+                    .is_ok()
+                {
+                    let l0_path = linux_dlopen_any(&[
+                        "libze_intel_vpu.so.1",
+                        "libze_intel_vpu.so",
+                        "/usr/lib/x86_64-linux-gnu/libze_intel_vpu.so.1",
+                        "libze_loader.so.1",
+                        "libze_loader.so",
+                    ]);
+                    let ov_path = if l0_path.is_none() {
+                        linux_dlopen_any(&["libopenvino_c.so", "libopenvino.so"])
+                    } else {
+                        None
+                    };
+                    let (backend, runtime_path) = if let Some(p) = l0_path {
+                        (NpuBackendKind::IntelLevelZero, Some(p))
+                    } else if let Some(p) = ov_path {
+                        (NpuBackendKind::IntelOpenVino, Some(p))
+                    } else {
+                        (NpuBackendKind::IntelLevelZero, Some(dev_path))
+                    };
+                    let fp = short_fingerprint(&["intel-npu", arch_id, node_name]);
+                    found.push(NpuCapability {
+                        available: true,
+                        vendor: NpuVendor::IntelNpu,
+                        backend,
+                        device_name: dev_name.to_owned(),
+                        arch_id: arch_id.to_owned(),
+                        estimated_tops: tops,
+                        supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
+                        supports_raw_gemm: false,
+                        supports_stateful_kv: true,
+                        zero_copy: NpuZeroCopyKind::DmaBufSva,
+                        runtime_path,
+                        unavailable_reason: None,
+                        fingerprint: fp,
+                    });
+                } else {
+                    denied_nodes.push(format!("Intel NPU {}", dev_path.display()));
+                }
+            }
+        }
+    }
+
+    let note = if !denied_nodes.is_empty() {
+        format!(
+            "detected {} but lacked read/write permissions (add user to the 'render' group)",
+            denied_nodes.join(", ")
+        )
+    } else if matched_devices == 0 {
+        "no AMD XDNA or Intel NPU (/dev/accel/accel*) device detected".to_owned()
+    } else {
+        "Linux NPU probe did not find an accessible device".to_owned()
+    };
+    LinuxProbeResult { found, note }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_all_npus() -> Vec<NpuCapability> {
+    probe_linux_internal().found
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_npu() -> NpuCapability {
+    let res = probe_linux_internal();
+    res.found
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| NpuCapability::unavailable(res.note))
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_npu() -> NpuCapability {
+    use std::ffi::CString;
+
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const core::ffi::c_char,
+            oldp: *mut core::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const core::ffi::c_void,
+            newlen: usize,
+        ) -> core::ffi::c_int;
+    }
+
+    fn sysctl_string(name: &str) -> Option<String> {
+        let cname = CString::new(name).ok()?;
+        let mut len: usize = 0;
+        let rc = unsafe {
+            sysctlbyname(
+                cname.as_ptr(),
+                core::ptr::null_mut(),
+                &raw mut len,
+                core::ptr::null(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        let rc2 = unsafe {
+            sysctlbyname(
+                cname.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+                core::ptr::null(),
+                0,
+            )
+        };
+        if rc2 != 0 {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf8(buf).ok()
+    }
+
+    let brand = sysctl_string("machdep.cpu.brand_string").unwrap_or_default();
+    let is_apple_silicon =
+        brand.to_ascii_lowercase().contains("apple") || cfg!(target_arch = "aarch64");
+    if !is_apple_silicon {
+        return NpuCapability::unavailable("Apple Neural Engine requires Apple Silicon");
+    }
+
+    let fw = "/System/Library/Frameworks/CoreML.framework/CoreML";
+    let cfw = CString::new(fw).unwrap();
+    // SAFETY: valid framework path.
+    let handle = unsafe { libc::dlopen(cfw.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        return NpuCapability::unavailable(
+            "failed to load CoreML.framework for Apple Neural Engine",
+        );
+    }
+    unsafe {
+        libc::dlclose(handle);
+    }
+
+    let (arch_id, tops) = estimate_apple_ane_tops(&brand);
+    let fp = short_fingerprint(&["apple-ane", arch_id, &brand]);
+    NpuCapability {
+        available: true,
+        vendor: NpuVendor::AppleAne,
+        backend: NpuBackendKind::AppleCoreMl,
+        device_name: if brand.is_empty() {
+            "Apple Neural Engine".to_owned()
+        } else {
+            format!("Apple Neural Engine ({brand})")
+        },
+        arch_id: arch_id.to_owned(),
+        estimated_tops: tops,
+        supported_dtypes: vec![DType::F16, DType::Q4_0, DType::Q8_0],
+        supports_raw_gemm: false,
+        supports_stateful_kv: true,
+        zero_copy: NpuZeroCopyKind::IoSurface,
+        runtime_path: Some(PathBuf::from(fw)),
+        unavailable_reason: None,
+        fingerprint: fp,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifiers_cover_all_four_vendors() {
+        // Qualcomm
+        assert_eq!(
+            classify_qualcomm_htp_arch("qcnspmcdm8480 QnnHtpV81StubDrv.dll"),
+            ("hexagon-v81", 80.0)
+        );
+        assert_eq!(
+            classify_qualcomm_htp_arch("QnnHtpV73StubDrv.dll"),
+            ("hexagon-v73", 45.0)
+        );
+        // AMD
+        assert_eq!(
+            classify_amd_xdna_pci_id("0x1022", "0x17f0"),
+            Some(("AMD XDNA 2 NPU", "xdna2", 50.0))
+        );
+        assert_eq!(
+            classify_amd_xdna_pci_id("0x1022", "0x1502"),
+            Some(("AMD XDNA NPU", "xdna1", 16.0))
+        );
+        assert_eq!(
+            classify_amd_xdna_hint("amdxdna_strix"),
+            ("AMD XDNA 2 NPU", "xdna2", 50.0)
+        );
+        assert_eq!(classify_amd_xdna_pci_id("0x8086", "0x17f0"), None);
+        // Intel
+        assert_eq!(
+            classify_intel_npu_pci_id("0x8086", "0x7d1d"),
+            Some(("Intel NPU 3720 (Meteor Lake)", "npu-3720", 11.5))
+        );
+        assert_eq!(
+            classify_intel_npu_pci_id("0x8086", "0xad1d"),
+            Some(("Intel NPU 3720 (Arrow Lake)", "npu-3720-arl", 13.0))
+        );
+        assert_eq!(
+            classify_intel_npu_pci_id("0x8086", "0x643e"),
+            Some(("Intel NPU 4000 (Lunar Lake)", "npu-4000", 48.0))
+        );
+        assert_eq!(
+            classify_intel_npu_pci_id("0x8086", "0xb03e"),
+            Some(("Intel NPU 5000 (Panther Lake)", "npu-5000", 50.0))
+        );
+        assert_eq!(
+            classify_intel_npu_hint("npu_4000_lunar"),
+            ("Intel NPU 4000 (Lunar Lake)", "npu-4000", 48.0)
+        );
+        assert_eq!(classify_intel_npu_pci_id("0x1022", "0x643e"), None);
+        // Apple
+        assert_eq!(
+            estimate_apple_ane_tops("Apple M4 Max"),
+            ("apple-ane-m4", 38.0)
+        );
+        assert_eq!(
+            estimate_apple_ane_tops("Apple M3 Pro"),
+            ("apple-ane-m3", 18.0)
+        );
+        assert_eq!(
+            estimate_apple_ane_tops("Apple M2"),
+            ("apple-ane-m1-m2", 15.8)
+        );
+    }
+
+    #[test]
+    fn probe_npu_never_panics() {
+        let cap = probe_npu();
+        assert!(!cap.fingerprint.is_empty());
+        if !cap.available {
+            assert!(cap.unavailable_reason.is_some());
+        }
+        let all = probe_all_npus();
+        if cap.available {
+            assert!(!all.is_empty());
+        }
+    }
+}

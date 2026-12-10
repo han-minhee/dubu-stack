@@ -1,0 +1,15 @@
+pub mod backend;
+pub mod cache;
+pub mod error;
+pub mod probe;
+pub mod registry;
+
+pub use backend::{DraftTokenSource, NpuGemmExecutor, NpuSession};
+pub use cache::{BackgroundCompiler, CompiledArtifact, NpuArtifactCache, NpuArtifactKey};
+pub use error::{NpuError, Result};
+pub use probe::{
+    classify_amd_xdna_hint, classify_amd_xdna_pci_id, classify_intel_npu_hint,
+    classify_intel_npu_pci_id, classify_qualcomm_htp_arch, estimate_apple_ane_tops, probe_all_npus,
+    probe_npu,
+};
+pub use registry::{NpuProvider, NpuProviderRegistry};
