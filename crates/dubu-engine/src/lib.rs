@@ -273,6 +273,9 @@ pub struct Engine {
     pub npu: Arc<NpuSession>,
     draft_engine: Option<Arc<Engine>>,
     kv: Mutex<PagedKvCache>,
+    context_len: usize,
+    kv_block_size: usize,
+    chat_blocks: Arc<tokio::sync::Semaphore>,
     scratch: Mutex<ExecutionScratch>,
     qwen4_prefix_cache: Mutex<VecDeque<Qwen4PrefixSnapshot>>,
     dynamic_lora: RwLock<LoraRegistry>,
@@ -540,6 +543,9 @@ impl Engine {
             budget,
             npu,
             draft_engine,
+            context_len: ctx_len,
+            kv_block_size: kv.config.block_size,
+            chat_blocks: Arc::new(tokio::sync::Semaphore::new(kv.config.max_blocks)),
             kv: Mutex::new(kv),
             scratch: Mutex::new(scratch),
             qwen4_prefix_cache: Mutex::new(VecDeque::new()),
@@ -2136,11 +2142,18 @@ impl Engine {
     }
 
     pub fn max_context_len(&self) -> usize {
-        let kv = self
-            .kv
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        kv.config.max_blocks * kv.config.block_size
+        self.context_len
+    }
+
+    /// Reserve whole KV pages for the lifetime of a full-context chat request.
+    pub fn try_reserve_chat(&self, tokens: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let pages = u32::try_from(tokens.div_ceil(self.kv_block_size)).ok()?;
+        self.chat_blocks.clone().try_acquire_many_owned(pages).ok()
+    }
+
+    /// A long prefill owns the KV lock. Model discovery must remain responsive.
+    pub fn try_kv_compaction_stats(&self) -> Option<KvCompactionStats> {
+        self.kv.try_lock().ok().map(|kv| kv.compaction_stats())
     }
 
     pub fn kv_compaction_stats(&self) -> KvCompactionStats {

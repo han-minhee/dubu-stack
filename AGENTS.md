@@ -7,3 +7,4 @@ Pure-Rust monorepo for Unified Memory Architecture (UMA) AI inference and ComfyU
 - Media serving is ComfyUI-only (`crates/dubu-media`). Behavior calibration uses external `heretic` (`dubu ops heretic-prep` + `dubu eval`).
 - Keep model weights, API keys, TLS private keys, and private host state out of Git.
 - Verify changes with `cargo fmt --all --check`, `cargo clippy`, and `cargo test` (`scripts/check.sh`); report build, GPU, and physical transport evidence independently.
+- The [Qwen4 replica guide](docs/qwen4-replicas.md) owns the Q8 worker and TLS ingress setup.
