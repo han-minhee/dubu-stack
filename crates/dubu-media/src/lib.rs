@@ -9,7 +9,9 @@ pub mod workflows;
 
 pub use comfyui::{ComfyClient, RenderedMedia};
 pub use errors::MediaError;
-pub use jobs::{JobStatus, MediaJob, MediaJobStore, Priority, PublicMediaJob, StoreError};
+pub use jobs::{
+    JobStatus, MediaJob, MediaJobStore, Priority, PublicMediaJob, StoreError, validate_job_id,
+};
 pub use models::{
     DEFAULT_LOCK_PATH, LockedArtifact, ModelLock, VerifyReport, iter_locked_artifacts, load_lock,
     verify_model_root,

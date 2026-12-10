@@ -113,22 +113,32 @@ impl Backend {
     ) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            let inventory = self.inventory(models).await?;
-            let status = inventory.get(model).context("unknown model")?;
-            if status.value == desired {
-                return Ok(());
+            match self.inventory(models).await {
+                Ok(inventory) => {
+                    let status = inventory.get(model).context("unknown model")?;
+                    if status.value == desired {
+                        return Ok(());
+                    }
+                    ensure!(
+                        !(desired == ModelState::Loaded && status.failed)
+                            && Instant::now() < deadline,
+                        "dubu-server did not make {model} {desired:?}"
+                    );
+                }
+                Err(err) => {
+                    if Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    eprintln!("dubu-server inventory poll transient error: {err:#}");
+                }
             }
-            ensure!(
-                !(desired == ModelState::Loaded && status.failed) && Instant::now() < deadline,
-                "dubu-server did not make {model} {desired:?}"
-            );
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 
     pub async fn load(&self, models: &Models, model: &str) -> Result<()> {
         let response = self
-            .control("/models/load", Some(json!({"model": model})))
+            .control("/models/load", Some(json!({"model": model, "async": true})))
             .await?;
         ensure!(
             response["success"] == true,
@@ -139,7 +149,9 @@ impl Backend {
     }
 
     async fn unload(&self, models: &Models, model: &str) -> Result<()> {
-        if self.inventory(models).await?[model].value == ModelState::Unloaded {
+        let inventory = self.inventory(models).await?;
+        let status = inventory.get(model).context("unknown model")?;
+        if status.value == ModelState::Unloaded {
             return Ok(());
         }
         let response = self
@@ -157,7 +169,10 @@ impl Backend {
         models
             .iter()
             .filter(|&(id, model)| {
-                *model == Kind::Generation && inventory[id].value != ModelState::Unloaded
+                *model == Kind::Generation
+                    && inventory
+                        .get(id)
+                        .is_some_and(|s| s.value != ModelState::Unloaded)
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -167,14 +182,16 @@ impl Backend {
         let inventory = self.inventory(models).await?;
         ensure!(
             Self::resident(models, &inventory) == BTreeSet::from([model.to_owned()])
-                && inventory[model].value == ModelState::Loaded,
+                && inventory
+                    .get(model)
+                    .is_some_and(|s| s.value == ModelState::Loaded),
             "dubu-server did not make {model} the sole resident generation model"
         );
         Ok(())
     }
 
     pub async fn smoke_generation(&self, model: &str) -> Result<()> {
-        let response = self
+        let mut response = self
             .client
             .post(format!("{}/v1/chat/completions", self.origin))
             .timeout(Duration::from_secs(60))
@@ -193,10 +210,16 @@ impl Backend {
             "startup smoke generation for {model} returned {}",
             response.status()
         );
-        let body: Value = response
-            .json()
-            .await
-            .context("decode startup smoke generation response")?;
+        let mut raw = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                raw.len() + chunk.len() <= CONTROL_BODY,
+                "startup smoke generation response is too large"
+            );
+            raw.extend_from_slice(&chunk);
+        }
+        let body: Value =
+            serde_json::from_slice(&raw).context("decode startup smoke generation response")?;
         ensure!(
             body.get("choices")
                 .and_then(Value::as_array)
@@ -217,10 +240,9 @@ impl Backend {
         if previous.is_none() && loaded.len() == 1 {
             previous = loaded.first().cloned();
             if previous.as_deref() == Some(target)
-                && matches!(
-                    inventory[target].value,
-                    ModelState::Loaded | ModelState::Sleeping
-                )
+                && inventory
+                    .get(target)
+                    .is_some_and(|s| matches!(s.value, ModelState::Loaded | ModelState::Sleeping))
             {
                 return Ok(previous);
             }

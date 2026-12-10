@@ -299,7 +299,14 @@ pub struct GgufTensorInfo {
 
 impl GgufTensorInfo {
     pub fn n_elements(&self) -> usize {
-        self.dims.iter().copied().product::<usize>().max(1)
+        if self.dims.is_empty() {
+            return 1;
+        }
+        self.dims
+            .iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
+            .unwrap_or(0)
     }
 
     /// For 2D weight matrices in GGUF (`[cols, rows]` in GGML order), return `(rows, cols)`.
@@ -337,6 +344,10 @@ impl GgufTensorInfo {
                 self.name
             )));
         }
-        Ok(rows * (cols / bs) * dtype.block_bytes())
+        rows.checked_mul(cols / bs)
+            .and_then(|v| v.checked_mul(dtype.block_bytes()))
+            .ok_or_else(|| {
+                GgufError::InvalidFormat(format!("tensor {} slice byte size overflow", self.name))
+            })
     }
 }

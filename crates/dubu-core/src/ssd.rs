@@ -443,6 +443,9 @@ impl DirectFileReader {
                 ));
             }
             filled += n;
+            if filled < needed_end && !n.is_multiple_of(PAGE_BYTES) {
+                return pread_exact(&self.buffered, offset, dst);
+            }
         }
         dst.copy_from_slice(&buf[head_pad..head_pad + dst.len()]);
         Ok(())
@@ -481,23 +484,26 @@ pub fn plan_coalesced_reads(
     let mut groups: Vec<CoalescedGroup> = Vec::with_capacity(sorted.len());
 
     for (req_idx, off, len) in sorted {
-        let req_end = off + len as u64;
+        let req_end = off.saturating_add(len as u64);
         let can_merge = if let Some(last) = groups.last() {
-            let last_end = last.file_offset + last.span_len as u64;
+            let last_end = last.file_offset.saturating_add(last.span_len as u64);
             let new_end = last_end.max(req_end);
             off <= last_end.saturating_add(max_gap as u64)
-                && (new_end - last.file_offset) <= eff_span as u64
+                && new_end.saturating_sub(last.file_offset) <= eff_span as u64
         } else {
             false
         };
 
         if can_merge {
             let last = groups.last_mut().expect("checked");
-            let new_end = (last.file_offset + last.span_len as u64).max(req_end);
-            last.span_len = (new_end - last.file_offset) as usize;
+            let new_end = last
+                .file_offset
+                .saturating_add(last.span_len as u64)
+                .max(req_end);
+            last.span_len = new_end.saturating_sub(last.file_offset) as usize;
             last.slices.push(CoalescedSlice {
                 req_idx,
-                rel_offset: (off - last.file_offset) as usize,
+                rel_offset: off.saturating_sub(last.file_offset) as usize,
                 byte_len: len,
             });
         } else {
@@ -517,7 +523,7 @@ pub fn plan_coalesced_reads(
 
 /// One-shot async job handle returned by `SsdIoPool::spawn_job`.
 pub struct PrefetchHandle<T> {
-    slot: Arc<(Mutex<Option<T>>, Condvar)>,
+    slot: Arc<(Mutex<Option<std::thread::Result<T>>>, Condvar)>,
 }
 
 impl<T> PrefetchHandle<T> {
@@ -531,7 +537,10 @@ impl<T> PrefetchHandle<T> {
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        guard.take().expect("value verified present")
+        match guard.take().expect("value verified present") {
+            Ok(val) => val,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 }
 
@@ -596,12 +605,12 @@ impl SsdIoPool {
         let slot = Arc::new((Mutex::new(None), Condvar::new()));
         let slot_w = Arc::clone(&slot);
         let task: IoJob = Box::new(move || {
-            let val = f();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             let (lock, cv) = &*slot_w;
             let mut guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = Some(val);
+            *guard = Some(res);
             cv.notify_one();
         });
         {
@@ -661,6 +670,7 @@ impl Drop for SsdIoPool {
 struct CacheMeta {
     tag: u32,
     score: u8,
+    valid: bool,
 }
 
 struct CacheShard {
@@ -680,8 +690,9 @@ impl CacheShard {
             hands: vec![0u8; n_sets],
             meta: vec![
                 CacheMeta {
-                    tag: u32::MAX,
+                    tag: 0,
                     score: 0,
+                    valid: false,
                 };
                 slots
             ],
@@ -693,7 +704,7 @@ impl CacheShard {
         let base = set_idx * CACHE_WAYS;
         for w in 0..CACHE_WAYS {
             let m = &mut self.meta[base + w];
-            if m.tag == row_idx {
+            if m.valid && m.tag == row_idx {
                 m.score = m.score.saturating_add(1).min(3);
                 let off = (base + w) * self.row_bytes;
                 dst.copy_from_slice(&self.slab[off..off + self.row_bytes]);
@@ -708,9 +719,10 @@ impl CacheShard {
         // 1. Update in-place or fill an empty slot first.
         for w in 0..CACHE_WAYS {
             let m = &mut self.meta[base + w];
-            if m.tag == row_idx || m.tag == u32::MAX {
+            if (m.valid && m.tag == row_idx) || !m.valid {
                 m.tag = row_idx;
                 m.score = 1;
+                m.valid = true;
                 let off = (base + w) * self.row_bytes;
                 self.slab[off..off + self.row_bytes].copy_from_slice(src);
                 return;
@@ -723,6 +735,7 @@ impl CacheShard {
             if m.score == 0 {
                 m.tag = row_idx;
                 m.score = 1;
+                m.valid = true;
                 let off = (base + hand) * self.row_bytes;
                 self.slab[off..off + self.row_bytes].copy_from_slice(src);
                 self.hands[set_idx] = ((hand + 1) % CACHE_WAYS) as u8;

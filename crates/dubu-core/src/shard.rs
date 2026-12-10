@@ -36,7 +36,9 @@ pub struct DubuShardTensorEntry {
 
 impl DubuShardTensorEntry {
     pub fn total_bytes(&self) -> u64 {
-        self.planes.iter().map(|p| p.byte_len).sum()
+        self.planes
+            .iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.byte_len))
     }
 }
 
@@ -248,8 +250,17 @@ impl DubuShardFile {
                 "unsupported dubu-shard version {version}"
             )));
         }
-        let header_offset = u64::from_le_bytes(mmap[8..16].try_into().unwrap()) as usize;
-        let header_len = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
+        let header_offset_u64 = u64::from_le_bytes(mmap[8..16].try_into().unwrap());
+        let header_len_u64 = u64::from_le_bytes(mmap[16..24].try_into().unwrap());
+        const MAX_SHARD_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+        if header_len_u64 > MAX_SHARD_HEADER_BYTES {
+            return Err(CoreError::CacheError(format!(
+                "dubu-shard header_len {header_len_u64} exceeds {MAX_SHARD_HEADER_BYTES} bytes"
+            )));
+        }
+        let header_offset = usize::try_from(header_offset_u64)
+            .map_err(|_| CoreError::CacheError("dubu-shard header offset overflow".into()))?;
+        let header_len = header_len_u64 as usize;
         let header_end = header_offset
             .checked_add(header_len)
             .ok_or_else(|| CoreError::CacheError("dubu-shard header overflow".into()))?;
@@ -260,6 +271,12 @@ impl DubuShardFile {
         }
         let header: DubuShardHeader = serde_json::from_slice(&mmap[header_offset..header_end])
             .map_err(|e| CoreError::CacheError(format!("invalid dubu-shard header json: {e}")))?;
+        if header.format_version != version {
+            return Err(CoreError::CacheError(format!(
+                "dubu-shard header version {} mismatches preamble version {version}",
+                header.format_version
+            )));
+        }
         let mut index = HashMap::with_capacity(header.tensors.len());
         for (i, t) in header.tensors.iter().enumerate() {
             index.insert(t.name.clone(), i);
@@ -411,6 +428,9 @@ impl DubuShardFile {
     }
 
     pub fn total_payload_bytes(&self) -> u64 {
-        self.header.tensors.iter().map(|t| t.total_bytes()).sum()
+        self.header
+            .tensors
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(t.total_bytes()))
     }
 }

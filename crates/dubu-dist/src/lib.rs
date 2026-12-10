@@ -231,13 +231,27 @@ pub trait CommBackend: Send + Sync {
 
     /// Broadcast a variable-length frame from `root` to all peers (`rank == root` supplies `data`).
     fn broadcast_vec(&self, root: usize, data: Vec<u8>) -> Result<Vec<u8>> {
+        if self.rank() == root && data.len() > MAX_BROADCAST_BYTES {
+            return Err(DistError::Protocol(format!(
+                "broadcast payload {} exceeds max {MAX_BROADCAST_BYTES}",
+                data.len()
+            )));
+        }
         let mut len_buf = if self.rank() == root {
             (data.len() as u64).to_le_bytes()
         } else {
             [0u8; 8]
         };
         self.broadcast_bytes(root, &mut len_buf)?;
-        let len = u64::from_le_bytes(len_buf) as usize;
+        let len_u64 = u64::from_le_bytes(len_buf);
+        let len = usize::try_from(len_u64).map_err(|_| {
+            DistError::Protocol(format!("broadcast frame length {len_u64} overflows usize"))
+        })?;
+        if len > MAX_BROADCAST_BYTES {
+            return Err(DistError::Protocol(format!(
+                "broadcast frame length {len} exceeds max {MAX_BROADCAST_BYTES}"
+            )));
+        }
         let mut out = if self.rank() == root {
             data
         } else {
@@ -253,7 +267,50 @@ pub trait CommBackend: Send + Sync {
     /// Idle worker ranks block waiting for the length header without a fixed idle timeout,
     /// while still returning transport disconnect/reset errors immediately.
     fn broadcast_cmd_vec(&self, root: usize, data: Vec<u8>) -> Result<Vec<u8>> {
-        self.broadcast_vec(root, data)
+        if self.rank() == root && data.len() > MAX_CMD_FRAME_BYTES {
+            return Err(DistError::Protocol(format!(
+                "command frame {} exceeds max {MAX_CMD_FRAME_BYTES}",
+                data.len()
+            )));
+        }
+        let mut len_buf = if self.rank() == root {
+            (data.len() as u64).to_le_bytes()
+        } else {
+            [0u8; 8]
+        };
+        self.broadcast_bytes(root, &mut len_buf)?;
+        let len_u64 = u64::from_le_bytes(len_buf);
+        let len = usize::try_from(len_u64).map_err(|_| {
+            DistError::Protocol(format!("command frame length {len_u64} overflows usize"))
+        })?;
+        if len > MAX_CMD_FRAME_BYTES {
+            return Err(DistError::Protocol(format!(
+                "command frame too large: {len}"
+            )));
+        }
+        let mut out = if self.rank() == root {
+            data
+        } else {
+            vec![0u8; len]
+        };
+        if len > 0 {
+            self.broadcast_bytes(root, &mut out)?;
+        }
+        Ok(out)
+    }
+}
+
+const MAX_BROADCAST_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CMD_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Deterministic NaN-safe argmax comparison shared across all collective backends.
+#[inline]
+pub fn argmax_better(cand_v: f32, cand_i: u32, best_v: f32, best_i: u32) -> bool {
+    match (cand_v.is_nan(), best_v.is_nan()) {
+        (true, true) => cand_i < best_i,
+        (true, false) => false,
+        (false, true) => true,
+        (false, false) => cand_v > best_v || (cand_v == best_v && cand_i < best_i),
     }
 }
 
@@ -485,7 +542,11 @@ impl WorkerCommand {
                 }
                 let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
                 let n_tok = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
-                if bytes.len() != 13 + n_tok * 4 {
+                let expected = n_tok
+                    .checked_mul(4)
+                    .and_then(|v| 13usize.checked_add(v))
+                    .ok_or_else(|| DistError::Protocol("ProfilePrefill length overflow".into()))?;
+                if bytes.len() != expected {
                     return Err(DistError::Protocol(
                         "ProfilePrefill token length mismatch".into(),
                     ));
@@ -496,8 +557,18 @@ impl WorkerCommand {
                 }
                 Ok(Self::ProfilePrefill { tokens, start_pos })
             }
-            4 => Ok(Self::ResetKv),
-            5 => Ok(Self::Shutdown),
+            4 => {
+                if bytes.len() != 1 {
+                    return Err(DistError::Protocol("invalid ResetKv command".into()));
+                }
+                Ok(Self::ResetKv)
+            }
+            5 => {
+                if bytes.len() != 1 {
+                    return Err(DistError::Protocol("invalid Shutdown command".into()));
+                }
+                Ok(Self::Shutdown)
+            }
             6 => {
                 if bytes.len() < 18 {
                     return Err(DistError::Protocol(
@@ -508,7 +579,11 @@ impl WorkerCommand {
                 let k_return = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
                 let need_logits = bytes[13] != 0;
                 let n_tok = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
-                if bytes.len() != 18 + n_tok * 4 {
+                let expected = n_tok
+                    .checked_mul(4)
+                    .and_then(|v| 18usize.checked_add(v))
+                    .ok_or_else(|| DistError::Protocol("ForwardVerify length overflow".into()))?;
+                if bytes.len() != expected {
                     return Err(DistError::Protocol(
                         "ForwardVerify token length mismatch".into(),
                     ));
@@ -536,7 +611,11 @@ impl WorkerCommand {
                     return Err(DistError::Protocol("truncated MatchPrefix command".into()));
                 }
                 let n_hashes = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
-                if bytes.len() != 5 + n_hashes * 8 {
+                let expected = n_hashes
+                    .checked_mul(8)
+                    .and_then(|v| 5usize.checked_add(v))
+                    .ok_or_else(|| DistError::Protocol("MatchPrefix length overflow".into()))?;
+                if bytes.len() != expected {
                     return Err(DistError::Protocol(
                         "MatchPrefix hash length mismatch".into(),
                     ));
@@ -552,7 +631,11 @@ impl WorkerCommand {
                     return Err(DistError::Protocol("truncated CommitPrefix command".into()));
                 }
                 let n_tok = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
-                if bytes.len() != 5 + n_tok * 4 {
+                let expected = n_tok
+                    .checked_mul(4)
+                    .and_then(|v| 5usize.checked_add(v))
+                    .ok_or_else(|| DistError::Protocol("CommitPrefix length overflow".into()))?;
+                if bytes.len() != expected {
                     return Err(DistError::Protocol(
                         "CommitPrefix token length mismatch".into(),
                     ));

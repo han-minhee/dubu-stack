@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::{
     AtomicCommStats, CommBackend, CommStats, DistError, Result, WireDType, add_wire_floats,
-    pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
+    argmax_better, pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
 };
 
 type MsgQueue = Mutex<VecDeque<(u64, Vec<u8>)>>;
@@ -14,6 +16,7 @@ struct InProcMailbox {
     lock: Mutex<()>,
     barrier_gen: Mutex<(usize, usize)>,
     barrier_cvar: Condvar,
+    closed: AtomicBool,
 }
 
 /// Multi-threaded in-process `CommBackend` for unit & end-to-end TP/PP parity tests.
@@ -22,7 +25,16 @@ pub struct InProcessComm {
     world_size: usize,
     wire: WireDType,
     shared: Arc<InProcMailbox>,
+    collective_lock: Mutex<()>,
     stats: AtomicCommStats,
+}
+
+impl Drop for InProcessComm {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.cvar.notify_all();
+        self.shared.barrier_cvar.notify_all();
+    }
 }
 
 pub fn create_inproc_world(world_size: usize, wire: WireDType) -> Vec<Arc<InProcessComm>> {
@@ -40,6 +52,7 @@ pub fn create_inproc_world(world_size: usize, wire: WireDType) -> Vec<Arc<InProc
         lock: Mutex::new(()),
         barrier_gen: Mutex::new((0, 0)),
         barrier_cvar: Condvar::new(),
+        closed: AtomicBool::new(false),
     });
     (0..world_size)
         .map(|rank| {
@@ -48,6 +61,7 @@ pub fn create_inproc_world(world_size: usize, wire: WireDType) -> Vec<Arc<InProc
                 world_size,
                 wire,
                 shared: shared.clone(),
+                collective_lock: Mutex::new(()),
                 stats: AtomicCommStats::default(),
             })
         })
@@ -55,25 +69,61 @@ pub fn create_inproc_world(world_size: usize, wire: WireDType) -> Vec<Arc<InProc
 }
 
 impl InProcessComm {
-    fn push_msg(&self, dst: usize, tag: u64, bytes: Vec<u8>) {
-        let _guard = self.shared.lock.lock().unwrap();
+    fn check_peer(&self, peer: usize) -> Result<()> {
+        if peer >= self.world_size {
+            return Err(DistError::InvalidArg(format!(
+                "inproc peer {peer} out of bounds (world_size={})",
+                self.world_size
+            )));
+        }
+        Ok(())
+    }
+
+    fn push_msg(&self, dst: usize, tag: u64, bytes: Vec<u8>) -> Result<()> {
+        self.check_peer(dst)?;
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(DistError::Protocol("inproc peer disconnected".into()));
+        }
+        let _guard = self
+            .shared
+            .lock
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc mailbox mutex poisoned".into()))?;
         {
-            let mut q = self.shared.queues[dst][self.rank].lock().unwrap();
+            let mut q = self.shared.queues[dst][self.rank]
+                .lock()
+                .map_err(|_| DistError::Protocol("inproc queue mutex poisoned".into()))?;
             q.push_back((tag, bytes));
         }
         self.shared.cvar.notify_all();
+        Ok(())
     }
 
-    fn pop_msg(&self, src: usize, tag: u64) -> Vec<u8> {
-        let mut guard = self.shared.lock.lock().unwrap();
+    fn pop_msg(&self, src: usize, tag: u64) -> Result<Vec<u8>> {
+        self.check_peer(src)?;
+        let mut guard = self
+            .shared
+            .lock
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc mailbox mutex poisoned".into()))?;
         loop {
             {
-                let mut q = self.shared.queues[self.rank][src].lock().unwrap();
+                let mut q = self.shared.queues[self.rank][src]
+                    .lock()
+                    .map_err(|_| DistError::Protocol("inproc queue mutex poisoned".into()))?;
                 if let Some(pos) = q.iter().position(|(t, _)| *t == tag) {
-                    return q.remove(pos).unwrap().1;
+                    return Ok(q.remove(pos).expect("checked").1);
                 }
             }
-            guard = self.shared.cvar.wait(guard).unwrap();
+            if self.shared.closed.load(Ordering::Acquire) {
+                return Err(DistError::Protocol("inproc peer disconnected".into()));
+            }
+            let (next_guard, _) = self
+                .shared
+                .cvar
+                .wait_timeout(guard, Duration::from_millis(50))
+                .map_err(|_| DistError::Protocol("inproc mailbox condvar poisoned".into()))?;
+            guard = next_guard;
         }
     }
 }
@@ -96,40 +146,50 @@ impl CommBackend for InProcessComm {
     }
 
     fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()> {
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc collective mutex poisoned".into()))?;
         let t0 = std::time::Instant::now();
         let n = data.len();
         let elem_sz = wire_elem_bytes(self.wire);
         let mut local_wire = vec![0u8; n * elem_sz];
         pack_wire_floats(data, self.wire, &mut local_wire);
-        unpack_wire_floats(&local_wire, self.wire, data);
+        let mut acc = vec![0.0f32; n];
+        unpack_wire_floats(&local_wire, self.wire, &mut acc);
 
         let mut tx = 0u64;
         let mut rx = 0u64;
         let tag = 0xA110_0001u64;
         for peer in 0..self.world_size {
             if peer != self.rank {
-                self.push_msg(peer, tag, local_wire.clone());
+                self.push_msg(peer, tag, local_wire.clone())?;
                 tx += local_wire.len() as u64;
             }
         }
         for peer in 0..self.world_size {
             if peer != self.rank {
-                let msg = self.pop_msg(peer, tag);
+                let msg = self.pop_msg(peer, tag)?;
                 if msg.len() != local_wire.len() {
                     return Err(DistError::Protocol(
                         "inproc allreduce length mismatch".into(),
                     ));
                 }
-                add_wire_floats(&msg, self.wire, data);
+                add_wire_floats(&msg, self.wire, &mut acc);
                 rx += msg.len() as u64;
             }
         }
+        data.copy_from_slice(&acc);
         self.stats
             .record(true, tx, rx, t0.elapsed().as_micros() as u64);
         Ok(())
     }
 
     fn all_reduce_argmax(&self, val: f32, idx: u32) -> Result<(f32, u32)> {
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc collective mutex poisoned".into()))?;
         let t0 = std::time::Instant::now();
         let mut buf = [0u8; 8];
         buf[0..4].copy_from_slice(&val.to_le_bytes());
@@ -139,7 +199,7 @@ impl CommBackend for InProcessComm {
         let mut rx = 0u64;
         for peer in 0..self.world_size {
             if peer != self.rank {
-                self.push_msg(peer, tag, buf.to_vec());
+                self.push_msg(peer, tag, buf.to_vec())?;
                 tx += 8;
             }
         }
@@ -147,10 +207,16 @@ impl CommBackend for InProcessComm {
         let mut best_i = idx;
         for peer in 0..self.world_size {
             if peer != self.rank {
-                let msg = self.pop_msg(peer, tag);
+                let msg = self.pop_msg(peer, tag)?;
+                if msg.len() != 8 {
+                    return Err(DistError::Protocol(format!(
+                        "inproc argmax length mismatch: expected 8, got {}",
+                        msg.len()
+                    )));
+                }
                 let pv = f32::from_le_bytes(msg[0..4].try_into().unwrap());
                 let pi = u32::from_le_bytes(msg[4..8].try_into().unwrap());
-                if pv > best_v || (pv == best_v && pi < best_i) {
+                if argmax_better(pv, pi, best_v, best_i) {
                     best_v = pv;
                     best_i = pi;
                 }
@@ -181,6 +247,10 @@ impl CommBackend for InProcessComm {
             out[0] = self.all_reduce_argmax(vals[0], idxs[0])?;
             return Ok(());
         }
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc collective mutex poisoned".into()))?;
         let t0 = std::time::Instant::now();
         let bytes_len = n * 8;
         let mut msg = vec![0u8; bytes_len];
@@ -193,18 +263,24 @@ impl CommBackend for InProcessComm {
         let mut tx = 0u64;
         for peer in 0..self.world_size {
             if peer != self.rank {
-                self.push_msg(peer, tag, msg.clone());
+                self.push_msg(peer, tag, msg.clone())?;
                 tx += bytes_len as u64;
             }
         }
         let mut rx = 0u64;
         for peer in 0..self.world_size {
             if peer != self.rank {
-                let pmsg = self.pop_msg(peer, tag);
+                let pmsg = self.pop_msg(peer, tag)?;
+                if pmsg.len() != bytes_len {
+                    return Err(DistError::Protocol(format!(
+                        "inproc argmax_batch length mismatch: expected {bytes_len}, got {}",
+                        pmsg.len()
+                    )));
+                }
                 for i in 0..n {
                     let pv = f32::from_le_bytes(pmsg[i * 8..i * 8 + 4].try_into().unwrap());
                     let pi = u32::from_le_bytes(pmsg[i * 8 + 4..i * 8 + 8].try_into().unwrap());
-                    if pv > out[i].0 || (pv == out[i].0 && pi < out[i].1) {
+                    if argmax_better(pv, pi, out[i].0, out[i].1) {
                         out[i] = (pv, pi);
                     }
                 }
@@ -223,6 +299,10 @@ impl CommBackend for InProcessComm {
                 "all_gather recv length mismatch".into(),
             ));
         }
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc collective mutex poisoned".into()))?;
         let elem_sz = wire_elem_bytes(self.wire);
         let mut local_wire = vec![0u8; n * elem_sz];
         pack_wire_floats(send, self.wire, &mut local_wire);
@@ -234,12 +314,19 @@ impl CommBackend for InProcessComm {
         let tag = 0xA110_0003u64;
         for peer in 0..self.world_size {
             if peer != self.rank {
-                self.push_msg(peer, tag, local_wire.clone());
+                self.push_msg(peer, tag, local_wire.clone())?;
             }
         }
         for peer in 0..self.world_size {
             if peer != self.rank {
-                let msg = self.pop_msg(peer, tag);
+                let msg = self.pop_msg(peer, tag)?;
+                if msg.len() != local_wire.len() {
+                    return Err(DistError::Protocol(format!(
+                        "inproc all_gather length mismatch: expected {}, got {}",
+                        local_wire.len(),
+                        msg.len()
+                    )));
+                }
                 unpack_wire_floats(&msg, self.wire, &mut recv[peer * n..(peer + 1) * n]);
             }
         }
@@ -247,15 +334,20 @@ impl CommBackend for InProcessComm {
     }
 
     fn broadcast_bytes(&self, root: usize, buf: &mut [u8]) -> Result<()> {
+        self.check_peer(root)?;
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc collective mutex poisoned".into()))?;
         let tag = 0xB000_0001u64;
         if self.rank == root {
             for peer in 0..self.world_size {
                 if peer != root {
-                    self.push_msg(peer, tag, buf.to_vec());
+                    self.push_msg(peer, tag, buf.to_vec())?;
                 }
             }
         } else {
-            let msg = self.pop_msg(root, tag);
+            let msg = self.pop_msg(root, tag)?;
             if msg.len() != buf.len() {
                 return Err(DistError::Protocol(
                     "inproc broadcast length mismatch".into(),
@@ -267,13 +359,13 @@ impl CommBackend for InProcessComm {
     }
 
     fn send_bytes(&self, dst_rank: usize, tag: u64, data: &[u8]) -> Result<()> {
-        self.push_msg(dst_rank, tag, data.to_vec());
+        self.push_msg(dst_rank, tag, data.to_vec())?;
         self.stats.record(false, data.len() as u64, 0, 0);
         Ok(())
     }
 
     fn recv_bytes(&self, src_rank: usize, tag: u64, buf: &mut [u8]) -> Result<()> {
-        let msg = self.pop_msg(src_rank, tag);
+        let msg = self.pop_msg(src_rank, tag)?;
         if msg.len() != buf.len() {
             return Err(DistError::Protocol(format!(
                 "inproc recv length mismatch: expected {}, got {}",
@@ -287,7 +379,14 @@ impl CommBackend for InProcessComm {
     }
 
     fn barrier(&self) -> Result<()> {
-        let mut g = self.shared.barrier_gen.lock().unwrap();
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(DistError::Protocol("inproc peer disconnected".into()));
+        }
+        let mut g = self
+            .shared
+            .barrier_gen
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc barrier mutex poisoned".into()))?;
         let my_gen = g.0;
         g.1 += 1;
         if g.1 == self.world_size {
@@ -296,7 +395,15 @@ impl CommBackend for InProcessComm {
             self.shared.barrier_cvar.notify_all();
         } else {
             while g.0 == my_gen {
-                g = self.shared.barrier_cvar.wait(g).unwrap();
+                if self.shared.closed.load(Ordering::Acquire) {
+                    return Err(DistError::Protocol("inproc peer disconnected".into()));
+                }
+                let (next_g, _) = self
+                    .shared
+                    .barrier_cvar
+                    .wait_timeout(g, Duration::from_millis(50))
+                    .map_err(|_| DistError::Protocol("inproc barrier condvar poisoned".into()))?;
+                g = next_g;
             }
         }
         Ok(())

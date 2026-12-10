@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, to_bytes};
@@ -127,6 +127,14 @@ pub(super) async fn handle(State(state): State<Arc<Gateway>>, request: Request<B
             json!({"id":model,"object":"model","created":0,"owned_by":"dubu"})).collect::<Vec<_>>() })).into_response();
     }
     if route == Route::Media {
+        let Ok(_active) = state.active.clone().try_acquire_owned() else {
+            return route.error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_exceeded",
+                "Too many requests in progress",
+                None,
+            );
+        };
         if let Some(media_svc) = &state.media_service {
             return dubu_media::handle_with_state(media_svc, None, request).await;
         }
@@ -311,10 +319,25 @@ pub(super) async fn handle(State(state): State<Arc<Gateway>>, request: Request<B
         }
     }
     let status = proxy.status();
+    let max_stream_deadline = Instant::now()
+        + request_timeout
+            .saturating_mul(20)
+            .max(Duration::from_secs(300));
     let result = futures_util::stream::unfold(
         (proxy, lease, active),
         move |(mut proxy, lease, active)| async move {
-            let value = match tokio::time::timeout(request_timeout, proxy.chunk()).await {
+            let remaining = max_stream_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream stream lifetime exceeded",
+                    )),
+                    (proxy, lease, active),
+                ));
+            }
+            let chunk_timeout = request_timeout.min(remaining);
+            let value = match tokio::time::timeout(chunk_timeout, proxy.chunk()).await {
                 Ok(Ok(Some(chunk))) => Ok(chunk),
                 Ok(Ok(None)) => return None,
                 Ok(Err(error)) => Err(std::io::Error::other(error)),

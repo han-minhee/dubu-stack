@@ -16,6 +16,39 @@ pub struct RenderedMedia {
     pub mime: String,
 }
 
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MEDIA_BYTES: usize = 256 * 1024 * 1024;
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    code: &'static str,
+) -> Result<Vec<u8>, MediaError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(MediaError::bad_gateway(
+            code,
+            format!("ComfyUI response {len} bytes exceeds limit {max_bytes}"),
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| MediaError::bad_gateway(code, err.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MediaError::bad_gateway(
+                code,
+                format!("ComfyUI response exceeded limit {max_bytes}"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Async HTTP client for a local ComfyUI server.
 #[derive(Debug, Clone)]
 pub struct ComfyClient {
@@ -73,8 +106,8 @@ impl ComfyClient {
                 format!("ComfyUI GET {path} returned {}", resp.status()),
             ));
         }
-        resp.json::<Value>()
-            .await
+        let raw = read_bounded_bytes(resp, MAX_JSON_BYTES, "comfy_invalid_json").await?;
+        serde_json::from_slice(&raw)
             .map_err(|err| MediaError::bad_gateway("comfy_invalid_json", err.to_string()))
     }
 
@@ -98,8 +131,8 @@ impl ComfyClient {
                 format!("ComfyUI POST {path} returned {}", resp.status()),
             ));
         }
-        resp.json::<Value>()
-            .await
+        let raw = read_bounded_bytes(resp, MAX_JSON_BYTES, "comfy_invalid_json").await?;
+        serde_json::from_slice(&raw)
             .map_err(|err| MediaError::bad_gateway("comfy_invalid_json", err.to_string()))
     }
 
@@ -152,9 +185,8 @@ impl ComfyClient {
                 format!("ComfyUI upload returned {}", resp.status()),
             ));
         }
-        let body: Value = resp
-            .json()
-            .await
+        let raw = read_bounded_bytes(resp, MAX_JSON_BYTES, "comfy_upload_failed").await?;
+        let body: Value = serde_json::from_slice(&raw)
             .map_err(|err| MediaError::bad_gateway("comfy_upload_failed", err.to_string()))?;
         let returned = body.get("name").and_then(Value::as_str).unwrap_or_default();
         let subfolder = body
@@ -212,6 +244,7 @@ impl ComfyClient {
         }
 
         let deadline = Instant::now() + self.timeout;
+        let mut consecutive_poll_errors = 0u32;
         while Instant::now() < deadline {
             if cancel_check() {
                 self.cancel_queued(prompt_id).await;
@@ -223,9 +256,25 @@ impl ComfyClient {
                 ));
             }
 
-            let history = self
+            let history = match self
                 .json_get(&format!("/history/{prompt_id}"), Duration::from_secs(30))
-                .await?;
+                .await
+            {
+                Ok(h) => {
+                    consecutive_poll_errors = 0;
+                    h
+                }
+                Err(err) => {
+                    consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                    if consecutive_poll_errors >= 5 {
+                        self.cancel_queued(prompt_id).await;
+                        self.interrupt().await;
+                        return Err(err);
+                    }
+                    tokio::time::sleep(self.poll_interval).await;
+                    continue;
+                }
+            };
             if let Some(entry) = history.get(prompt_id).filter(|v| v.is_object()) {
                 let status_str = entry
                     .get("status")
@@ -293,11 +342,7 @@ impl ComfyClient {
                         format!("ComfyUI /view returned {}", resp.status()),
                     ));
                 }
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|err| MediaError::bad_gateway("comfy_view_failed", err.to_string()))?
-                    .to_vec();
+                let bytes = read_bounded_bytes(resp, MAX_MEDIA_BYTES, "comfy_view_failed").await?;
                 let mime = Self::mime_for_filename(&filename).to_owned();
                 return Ok(RenderedMedia {
                     bytes,
@@ -308,6 +353,8 @@ impl ComfyClient {
             tokio::time::sleep(self.poll_interval).await;
         }
 
+        self.cancel_queued(prompt_id).await;
+        self.interrupt().await;
         Err(MediaError::new(
             StatusCode::GATEWAY_TIMEOUT,
             "comfy_render_timeout",

@@ -154,10 +154,10 @@ impl KvCacheConfig {
                 continue;
             }
             if let Some(src) = spec.shared_source
-                && src >= idx
+                && (src >= idx || layer_specs[src].is_recurrent)
             {
                 return Err(KvError::InvalidConfig(format!(
-                    "layer {idx} shared_source={src} must precede layer"
+                    "layer {idx} shared_source={src} invalid or references a recurrent layer"
                 )));
             }
             let hd = spec.head_dim;
@@ -249,13 +249,15 @@ impl KvCacheConfig {
             if spec.is_recurrent || spec.shared_source.is_some() {
                 continue;
             }
-            let per_layer_words = (self.max_blocks * self.layer_block_words(idx)) as u64;
+            let per_layer_words =
+                (self.max_blocks as u64).saturating_mul(self.layer_block_words(idx) as u64);
             let n_bufs = if spec.kv_tied_k_v { 1u64 } else { 2u64 };
-            total += n_bufs * per_layer_words * 4;
+            total = total.saturating_add(n_bufs.saturating_mul(per_layer_words).saturating_mul(4));
             if spec.indexer_k_dim > 0 {
-                let ik_words =
-                    (self.max_blocks * self.block_size * self.indexer_row_stride_u32(idx)) as u64;
-                total += ik_words * 4;
+                let ik_words = (self.max_blocks as u64)
+                    .saturating_mul(self.block_size as u64)
+                    .saturating_mul(self.indexer_row_stride_u32(idx) as u64);
+                total = total.saturating_add(ik_words.saturating_mul(4));
             }
         }
         total
@@ -595,12 +597,14 @@ impl KvSsdSpillStore {
             return Ok(false);
         };
 
-        pwrite_all(
+        if let Err(err) = pwrite_all(
             &self.file,
             (slot * self.slot_bytes) as u64,
             &self.host_buf[..self.record_bytes],
-        )
-        .map_err(|e| KvError::SpillIo(e.to_string()))?;
+        ) {
+            self.free_slots.push(slot);
+            return Err(KvError::SpillIo(err.to_string()));
+        }
         self.map.insert(hash, slot);
         self.lru.push_back(hash);
         Ok(true)
@@ -818,11 +822,22 @@ impl PagedKvCache {
                     dst_off += layout.ik_words;
                 }
             }
-            dev.read_bytes_into(&store.staging_buf, store.record_bytes, &mut store.host_buf)
-                .map_err(|e| KvError::SpillIo(e.to_string()))?;
-            if store.write_block(hash)? {
-                self.offload_stats.ssd_spills += 1;
-                self.offload_stats.ssd_bytes_written += store.record_bytes as u64;
+            if let Err(e) =
+                dev.read_bytes_into(&store.staging_buf, store.record_bytes, &mut store.host_buf)
+            {
+                self.free_blocks.push(phys);
+                return Err(KvError::SpillIo(e.to_string()));
+            }
+            match store.write_block(hash) {
+                Ok(true) => {
+                    self.offload_stats.ssd_spills += 1;
+                    self.offload_stats.ssd_bytes_written += store.record_bytes as u64;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.free_blocks.push(phys);
+                    return Err(err);
+                }
             }
         }
 
@@ -938,6 +953,7 @@ impl PagedKvCache {
             None
         };
 
+        let expected_reused = candidate_hashes.len() * bs;
         let mut reused_tokens = 0usize;
         for h in candidate_hashes {
             if let Some(&phys) = self.prefix_map.get(&h) {
@@ -1013,15 +1029,16 @@ impl PagedKvCache {
         }
         if reused_tokens > 0
             && let Some(ckpt_h) = target_ckpt_hash
-            && seq.block_table.len() * bs == reused_tokens
+            && seq.prefix_hashes.last().copied() == Some(ckpt_h)
+            && reused_tokens == expected_reused
         {
             if let Some(ckpt) = self.recurrent_checkpoints.get(&ckpt_h) {
                 seq.restore_recurrent_states(dev, ckpt);
                 self.recurrent_lru.touch(ckpt_h);
             }
         } else if has_recurrent
-            && target_ckpt_hash.is_some()
-            && seq.block_table.len() * bs != reused_tokens
+            && let Some(ckpt_h) = target_ckpt_hash
+            && seq.prefix_hashes.last().copied() != Some(ckpt_h)
         {
             self.rollback(seq, 0);
             reused_tokens = 0;
@@ -1106,7 +1123,104 @@ impl PagedKvCache {
         seq: &mut SequenceKv,
         needed_tokens: usize,
     ) -> Result<()> {
-        let needed_blocks = needed_tokens.div_ceil(self.config.block_size);
+        // Copy-on-Write if the caller is appending into a partial tail block shared by another ref.
+        let bs = self.config.block_size;
+        if needed_tokens > seq.seq_len && !seq.seq_len.is_multiple_of(bs) {
+            let tail_idx = seq.seq_len / bs;
+            if tail_idx < seq.block_table.len() {
+                let phys = seq.block_table[tail_idx];
+                if self.ref_counts[phys as usize] > 1 {
+                    let new_phys = self.alloc_block(dev)?;
+                    let max_bw = self
+                        .config
+                        .layer_specs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| !s.is_recurrent && s.shared_source.is_none())
+                        .map(|(l, _)| self.config.layer_block_words(l))
+                        .max()
+                        .unwrap_or(0);
+                    let tmp = if max_bw > 0 {
+                        Some(dev.empty_u32(max_bw))
+                    } else {
+                        None
+                    };
+                    for (l, spec) in self.config.layer_specs.iter().enumerate() {
+                        if spec.is_recurrent || spec.shared_source.is_some() {
+                            continue;
+                        }
+                        let bw = self.config.layer_block_words(l);
+                        let src_off = (phys as usize) * bw;
+                        let dst_off = (new_phys as usize) * bw;
+                        if let Some(ref tmp_buf) = tmp
+                            && bw > 0
+                        {
+                            sampling::copy_u32_range(
+                                dev,
+                                &self.k_layers[l],
+                                tmp_buf,
+                                src_off,
+                                0,
+                                bw,
+                            );
+                            sampling::copy_u32_range(
+                                dev,
+                                tmp_buf,
+                                &self.k_layers[l],
+                                0,
+                                dst_off,
+                                bw,
+                            );
+                            if !spec.kv_tied_k_v {
+                                sampling::copy_u32_range(
+                                    dev,
+                                    &self.v_layers[l],
+                                    tmp_buf,
+                                    src_off,
+                                    0,
+                                    bw,
+                                );
+                                sampling::copy_u32_range(
+                                    dev,
+                                    tmp_buf,
+                                    &self.v_layers[l],
+                                    0,
+                                    dst_off,
+                                    bw,
+                                );
+                            }
+                        }
+                        let ik_stride = self.config.indexer_row_stride_u32(l);
+                        if ik_stride > 0 {
+                            let ik_words = bs * ik_stride;
+                            let ik_tmp = dev.empty_u32(ik_words);
+                            sampling::copy_u32_range(
+                                dev,
+                                &self.indexer_k_layers[l],
+                                &ik_tmp,
+                                (phys as usize) * ik_words,
+                                0,
+                                ik_words,
+                            );
+                            sampling::copy_u32_range(
+                                dev,
+                                &ik_tmp,
+                                &self.indexer_k_layers[l],
+                                0,
+                                (new_phys as usize) * ik_words,
+                                ik_words,
+                            );
+                        }
+                    }
+                    self.ref_counts[phys as usize] -= 1;
+                    self.ref_counts[new_phys as usize] = 1;
+                    seq.block_table[tail_idx] = new_phys;
+                    Self::sync_gpu_table_range(dev, seq, tail_idx);
+                }
+            }
+        }
+
+        let needed_blocks = needed_tokens.div_ceil(bs);
         let old_len = seq.block_table.len();
         if needed_blocks > old_len {
             let add = needed_blocks - old_len;
@@ -1117,15 +1231,18 @@ impl PagedKvCache {
                         self.ref_counts[blk as usize] = 1;
                         allocated.push(blk);
                     }
-                    Err(_) => {
+                    Err(err) => {
                         for blk in allocated {
                             self.ref_counts[blk as usize] = 0;
                             self.free_blocks.push(blk);
                         }
-                        return Err(KvError::OutOfBlocks {
-                            requested: add,
-                            free: self.free_blocks.len(),
-                        });
+                        return match err {
+                            KvError::SpillIo(_) => Err(err),
+                            _ => Err(KvError::OutOfBlocks {
+                                requested: add,
+                                free: self.free_blocks.len(),
+                            }),
+                        };
                     }
                 }
             }
@@ -1149,7 +1266,7 @@ impl PagedKvCache {
             }
             h = hash_block(h, &tokens[b * bs..(b + 1) * bs]);
             let phys = seq.block_table[b];
-            if !self.prefix_map.contains_key(&h) {
+            if !self.prefix_map.contains_key(&h) && !self.prefix_phys_to_hash.contains_key(&phys) {
                 self.ref_counts[phys as usize] += 1;
                 self.prefix_map.insert(h, phys);
                 self.prefix_phys_to_hash.insert(phys, h);
@@ -1199,7 +1316,9 @@ impl PagedKvCache {
     /// Rollback sequence length to `checkpoint_len` (for speculative decoding draft rejection).
     pub fn rollback(&mut self, seq: &mut SequenceKv, checkpoint_len: usize) {
         let keep_blocks = checkpoint_len.div_ceil(self.config.block_size);
+        let full_prefix_blocks = checkpoint_len / self.config.block_size;
         if checkpoint_len >= seq.seq_len && seq.block_table.len() <= keep_blocks {
+            seq.prefix_hashes.truncate(full_prefix_blocks);
             return;
         }
         if checkpoint_len < seq.seq_len {
@@ -1208,6 +1327,18 @@ impl PagedKvCache {
             seq.indexer_k_pooled_blocks.clear();
         }
         self.truncate_blocks(seq, keep_blocks);
+        seq.prefix_hashes.truncate(full_prefix_blocks);
+        // Unpin partial tail block from prefix_map if solely owned by prefix_map + this sequence.
+        if !checkpoint_len.is_multiple_of(self.config.block_size) && keep_blocks > 0 {
+            let tail_phys = seq.block_table[keep_blocks - 1];
+            if self.ref_counts[tail_phys as usize] == 2
+                && let Some(h) = self.prefix_phys_to_hash.remove(&tail_phys)
+            {
+                self.prefix_map.remove(&h);
+                self.prefix_lru.remove(h);
+                self.ref_counts[tail_phys as usize] = 1;
+            }
+        }
     }
 
     fn truncate_blocks(&mut self, seq: &mut SequenceKv, keep_blocks: usize) {

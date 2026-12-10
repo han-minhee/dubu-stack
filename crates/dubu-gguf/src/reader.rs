@@ -9,6 +9,9 @@ use memmap2::Mmap;
 use crate::types::{GgmlType, GgufError, GgufMetadata, GgufTensorInfo, GgufValue, Result};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+const MAX_ARRAY_DEPTH: usize = 16;
+const MAX_GGUF_DIMS: usize = 8;
+const MAX_SHARD_DISCOVERY: usize = 1024;
 
 struct Cursor<'a> {
     buf: &'a [u8],
@@ -20,16 +23,27 @@ impl<'a> Cursor<'a> {
         Self { buf, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.pos + n > self.buf.len() {
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            GgufError::InvalidFormat(format!(
+                "offset overflow at {} (need {n} bytes, len {})",
+                self.pos,
+                self.buf.len()
+            ))
+        })?;
+        if end > self.buf.len() {
             return Err(GgufError::InvalidFormat(format!(
                 "unexpected EOF at offset {} (need {n} bytes, len {})",
                 self.pos,
                 self.buf.len()
             )));
         }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
 
@@ -88,12 +102,20 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_string(&mut self) -> Result<String> {
-        let len = self.read_u64()? as usize;
+        let len_u64 = self.read_u64()?;
+        let len = usize::try_from(len_u64).map_err(|_| {
+            GgufError::InvalidFormat(format!("string length {len_u64} overflows usize"))
+        })?;
         let bytes = self.read_bytes(len)?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
-    fn read_value(&mut self, ty: u32) -> Result<GgufValue> {
+    fn read_value(&mut self, ty: u32, depth: usize) -> Result<GgufValue> {
+        if depth > MAX_ARRAY_DEPTH {
+            return Err(GgufError::InvalidFormat(format!(
+                "gguf nested array depth exceeds {MAX_ARRAY_DEPTH}"
+            )));
+        }
         match ty {
             0 => Ok(GgufValue::U8(self.read_u8()?)),
             1 => Ok(GgufValue::I8(self.read_i8()?)),
@@ -106,10 +128,19 @@ impl<'a> Cursor<'a> {
             8 => Ok(GgufValue::String(self.read_string()?)),
             9 => {
                 let elem_ty = self.read_u32()?;
-                let count = self.read_u64()? as usize;
-                let mut arr = Vec::with_capacity(count.min(1_048_576));
+                let count_u64 = self.read_u64()?;
+                let count = usize::try_from(count_u64).map_err(|_| {
+                    GgufError::InvalidFormat(format!("array count {count_u64} overflows usize"))
+                })?;
+                if count > self.remaining() {
+                    return Err(GgufError::InvalidFormat(format!(
+                        "array count {count} exceeds remaining {} bytes",
+                        self.remaining()
+                    )));
+                }
+                let mut arr = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    arr.push(self.read_value(elem_ty)?);
+                    arr.push(self.read_value(elem_ty, depth + 1)?);
                 }
                 Ok(GgufValue::Array(arr))
             }
@@ -245,8 +276,13 @@ impl GgufFile {
             .shards
             .get(info.shard_index)
             .ok_or_else(|| GgufError::InvalidFormat("bad shard index".into()))?;
-        let start = shard.data_offset + info.offset;
-        let end = start + info.byte_len;
+        let start = shard
+            .data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| GgufError::InvalidFormat(format!("tensor {name} offset overflow")))?;
+        let end = start
+            .checked_add(info.byte_len)
+            .ok_or_else(|| GgufError::InvalidFormat(format!("tensor {name} end overflow")))?;
         if end > shard.mmap.len() {
             return Err(GgufError::InvalidFormat(format!(
                 "tensor {name} [{start}..{end}] exceeds shard length {}",
@@ -264,8 +300,13 @@ impl GgufFile {
             .shards
             .get(info.shard_index)
             .ok_or_else(|| GgufError::InvalidFormat("bad shard index".into()))?;
-        let start = shard.data_offset + info.offset;
-        let end = start + info.byte_len;
+        let start = shard
+            .data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| GgufError::InvalidFormat(format!("tensor {name} offset overflow")))?;
+        let end = start
+            .checked_add(info.byte_len)
+            .ok_or_else(|| GgufError::InvalidFormat(format!("tensor {name} end overflow")))?;
         if end > shard.mmap.len() {
             return Err(GgufError::InvalidFormat(format!(
                 "tensor {name} [{start}..{end}] exceeds shard length {}",
@@ -290,8 +331,13 @@ impl GgufFile {
             .shards
             .get(info.shard_index)
             .ok_or_else(|| GgufError::InvalidFormat("bad shard index".into()))?;
-        let start = shard.data_offset + info.offset;
-        let end = start + info.byte_len;
+        let start = shard
+            .data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| GgufError::InvalidFormat(format!("tensor {name} offset overflow")))?;
+        let end = start
+            .checked_add(info.byte_len)
+            .ok_or_else(|| GgufError::InvalidFormat(format!("tensor {name} end overflow")))?;
         if end > shard.mmap.len() {
             return Err(GgufError::InvalidFormat(format!(
                 "tensor {name} [{start}..{end}] exceeds shard length {}",
@@ -320,12 +366,24 @@ impl GgufFile {
         }
         let slice_bytes = info.slice_byte_size()?;
         let raw = self.tensor_bytes(name)?;
-        let start = slice_idx * slice_bytes;
-        Ok(&raw[start..start + slice_bytes])
+        let start = slice_idx
+            .checked_mul(slice_bytes)
+            .ok_or_else(|| GgufError::InvalidFormat("tensor 3d slice offset overflow".into()))?;
+        let end = start
+            .checked_add(slice_bytes)
+            .ok_or_else(|| GgufError::InvalidFormat("tensor 3d slice end overflow".into()))?;
+        if end > raw.len() {
+            return Err(GgufError::InvalidFormat(format!(
+                "tensor {name} slice {slice_idx} exceeds tensor payload"
+            )));
+        }
+        Ok(&raw[start..end])
     }
 
     pub fn total_tensor_bytes(&self) -> usize {
-        self.tensors.values().map(|t| t.byte_len).sum()
+        self.tensors
+            .values()
+            .fold(0usize, |acc, t| acc.saturating_add(t.byte_len))
     }
 
     /// Compute a lightweight fingerprint for `.dubu-cache` invalidation without hashing gigabytes.
@@ -356,10 +414,11 @@ fn discover_shards(first: &Path) -> Vec<PathBuf> {
         && let Some(count_str) = suffix.strip_suffix(".gguf")
         && let Ok(total) = count_str.parse::<usize>()
         && total > 1
+        && total <= MAX_SHARD_DISCOVERY
     {
         let prefix = &name[..pos];
         let parent = first.parent().unwrap_or_else(|| Path::new("."));
-        let mut out = Vec::with_capacity(total);
+        let mut out = Vec::with_capacity(total.min(64));
         for i in 1..=total {
             let candidate = parent.join(format!("{prefix}-{i:05}-of-{total:05}.gguf"));
             if candidate.exists() {
@@ -383,14 +442,26 @@ fn parse_shard(buf: &[u8], shard_idx: usize) -> Result<(GgufMetadata, Vec<GgufTe
     if version != 2 && version != 3 {
         return Err(GgufError::Unsupported(format!("GGUF version {version}")));
     }
-    let tensor_count = c.read_u64()? as usize;
-    let kv_count = c.read_u64()? as usize;
+    let tensor_count_u64 = c.read_u64()?;
+    let kv_count_u64 = c.read_u64()?;
+    let tensor_count = usize::try_from(tensor_count_u64).map_err(|_| {
+        GgufError::InvalidFormat(format!("tensor_count {tensor_count_u64} overflows usize"))
+    })?;
+    let kv_count = usize::try_from(kv_count_u64).map_err(|_| {
+        GgufError::InvalidFormat(format!("kv_count {kv_count_u64} overflows usize"))
+    })?;
+    if kv_count > c.remaining() {
+        return Err(GgufError::InvalidFormat(format!(
+            "kv_count {kv_count} exceeds remaining {} bytes",
+            c.remaining()
+        )));
+    }
 
     let mut kv = BTreeMap::new();
     for _ in 0..kv_count {
         let key = c.read_string()?;
         let vtype = c.read_u32()?;
-        let val = c.read_value(vtype)?;
+        let val = c.read_value(vtype, 0)?;
         kv.insert(key, val);
     }
 
@@ -404,25 +475,63 @@ fn parse_shard(buf: &[u8], shard_idx: usize) -> Result<(GgufMetadata, Vec<GgufTe
         )));
     }
 
-    let mut tensors = Vec::with_capacity(tensor_count);
+    // Each tensor descriptor requires at least 20 bytes (name len + n_dims + ggml_type + offset).
+    if tensor_count > c.remaining() / 16 {
+        return Err(GgufError::InvalidFormat(format!(
+            "tensor_count {tensor_count} exceeds remaining {} bytes",
+            c.remaining()
+        )));
+    }
+    let mut tensors = Vec::with_capacity(tensor_count.min(4096));
     for _ in 0..tensor_count {
         let name = c.read_string()?;
         let n_dims = c.read_u32()? as usize;
+        if n_dims > MAX_GGUF_DIMS {
+            return Err(GgufError::InvalidFormat(format!(
+                "tensor {name} n_dims {n_dims} exceeds {MAX_GGUF_DIMS}"
+            )));
+        }
         let mut dims = Vec::with_capacity(n_dims);
         for _ in 0..n_dims {
-            dims.push(c.read_u64()? as usize);
+            let d_u64 = c.read_u64()?;
+            let d = usize::try_from(d_u64).map_err(|_| {
+                GgufError::InvalidFormat(format!("tensor {name} dim {d_u64} overflows usize"))
+            })?;
+            dims.push(d);
         }
         let ggml_type = GgmlType::from_u32(c.read_u32()?)?;
-        let offset = c.read_u64()? as usize;
+        let offset_u64 = c.read_u64()?;
+        let offset = usize::try_from(offset_u64).map_err(|_| {
+            GgufError::InvalidFormat(format!("tensor {name} offset {offset_u64} overflows usize"))
+        })?;
         let dtype = ggml_type.to_dtype()?;
-        let n_elems: usize = dims.iter().copied().product::<usize>().max(1);
+        let n_elems: usize = if dims.is_empty() {
+            1
+        } else {
+            dims.iter()
+                .try_fold(1usize, |acc, &d| {
+                    if d == 0 {
+                        return None;
+                    }
+                    acc.checked_mul(d)
+                })
+                .ok_or_else(|| {
+                    GgufError::InvalidFormat(format!(
+                        "tensor {name} dims {dims:?} invalid or overflow"
+                    ))
+                })?
+        };
         let bs = dtype.block_size();
         if !n_elems.is_multiple_of(bs) {
             return Err(GgufError::InvalidFormat(format!(
                 "tensor {name} elements {n_elems} not divisible by block size {bs}"
             )));
         }
-        let byte_len = (n_elems / bs) * dtype.block_bytes();
+        let byte_len = (n_elems / bs)
+            .checked_mul(dtype.block_bytes())
+            .ok_or_else(|| {
+                GgufError::InvalidFormat(format!("tensor {name} byte_len overflows usize"))
+            })?;
         tensors.push(GgufTensorInfo {
             name,
             dims,
@@ -434,6 +543,12 @@ fn parse_shard(buf: &[u8], shard_idx: usize) -> Result<(GgufMetadata, Vec<GgufTe
     }
 
     let data_offset = align_up(c.pos, alignment);
+    if data_offset > buf.len() {
+        return Err(GgufError::InvalidFormat(format!(
+            "gguf data_offset {data_offset} exceeds file length {}",
+            buf.len()
+        )));
+    }
     Ok((
         GgufMetadata {
             version,

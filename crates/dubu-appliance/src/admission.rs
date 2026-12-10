@@ -109,6 +109,8 @@ pub fn evaluate_admission(
     }
 }
 
+static COORD_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Atomically persist node-local coordination state for co-located media workers.
 pub fn write_coordination_state(path: &Path, state: &CoordinationState) -> Result<()> {
     if let Some(parent) = path.parent()
@@ -120,10 +122,17 @@ pub fn write_coordination_state(path: &Path, state: &CoordinationState) -> Resul
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("coordination.json");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    let seq = COORD_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let payload = serde_json::to_vec(state)?;
-    fs::write(&tmp, payload)?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::write(&tmp, payload) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

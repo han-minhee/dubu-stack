@@ -200,8 +200,20 @@ impl DType {
     }
 }
 
-/// Align `val` up to `align` (must be power of two).
+/// Align `val` up to `align` (safe for `align == 0`, non-power-of-two, and overflow).
 #[inline]
 pub const fn align_up(val: usize, align: usize) -> usize {
-    (val + align - 1) & !(align - 1)
+    if align <= 1 {
+        return val;
+    }
+    let rem = if align.is_power_of_two() {
+        val & (align - 1)
+    } else {
+        val % align
+    };
+    if rem == 0 {
+        val
+    } else {
+        val.saturating_add(align - rem)
+    }
 }

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::path::Path;
 
 use dubu_gguf::GgufMetadata;
@@ -225,15 +226,26 @@ impl Tokenizer {
                 TokenizerError::MissingMetadata("tokenizer.json missing model.vocab".into())
             })?;
 
+        const MAX_HF_VOCAB_ID: u64 = 16_000_000;
         let mut max_id = 0usize;
         for v in vocab_obj.values() {
             if let Some(id) = v.as_u64() {
+                if id > MAX_HF_VOCAB_ID {
+                    return Err(TokenizerError::Invalid(format!(
+                        "tokenizer.json vocab id {id} exceeds max {MAX_HF_VOCAB_ID}"
+                    )));
+                }
                 max_id = max_id.max(id as usize);
             }
         }
         if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
             for item in added {
                 if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                    if id > MAX_HF_VOCAB_ID {
+                        return Err(TokenizerError::Invalid(format!(
+                            "tokenizer.json added token id {id} exceeds max {MAX_HF_VOCAB_ID}"
+                        )));
+                    }
                     max_id = max_id.max(id as usize);
                 }
             }
@@ -407,32 +419,17 @@ impl Tokenizer {
             }
 
             if !self.merges.is_empty() {
-                loop {
-                    let mut best_rank = usize::MAX;
-                    let mut best_idx = None;
-                    for i in 0..symbols.len().saturating_sub(1) {
-                        if let Some(&rank) = self
-                            .merges
-                            .get(&(symbols[i].clone(), symbols[i + 1].clone()))
-                            && rank < best_rank
-                        {
-                            best_rank = rank;
-                            best_idx = Some(i);
-                        }
-                    }
-                    let Some(idx) = best_idx else { break };
-                    let merged = format!("{}{}", symbols[idx], symbols[idx + 1]);
-                    symbols.splice(idx..=idx + 1, std::iter::once(merged));
-                }
+                symbols = merge_symbols_by_rank(symbols, &self.merges);
             }
 
+            let mut ch_buf = [0u8; 4];
             for sym in symbols {
                 if let Some(&id) = self.token_to_id.get(&sym) {
                     out.push(id);
                 } else {
-                    for b in sym.as_bytes() {
-                        let ch_str = self.byte_encoder[*b as usize].to_string();
-                        if let Some(&id) = self.token_to_id.get(&ch_str) {
+                    for ch in sym.chars() {
+                        let ch_str = ch.encode_utf8(&mut ch_buf);
+                        if let Some(&id) = self.token_to_id.get(ch_str) {
                             out.push(id);
                         }
                     }
@@ -449,41 +446,9 @@ impl Tokenizer {
         let mut symbols: Vec<String> = replaced.chars().map(|c| c.to_string()).collect();
 
         if !self.merges.is_empty() {
-            loop {
-                let mut best_rank = usize::MAX;
-                let mut best_idx = None;
-                for i in 0..symbols.len().saturating_sub(1) {
-                    if let Some(&rank) = self
-                        .merges
-                        .get(&(symbols[i].clone(), symbols[i + 1].clone()))
-                        && rank < best_rank
-                    {
-                        best_rank = rank;
-                        best_idx = Some(i);
-                    }
-                }
-                let Some(idx) = best_idx else { break };
-                let merged = format!("{}{}", symbols[idx], symbols[idx + 1]);
-                symbols.splice(idx..=idx + 1, std::iter::once(merged));
-            }
+            symbols = merge_symbols_by_rank(symbols, &self.merges);
         } else {
-            loop {
-                let mut best_score = f32::NEG_INFINITY;
-                let mut best_idx = None;
-                for i in 0..symbols.len().saturating_sub(1) {
-                    let candidate = format!("{}{}", symbols[i], symbols[i + 1]);
-                    if let Some(&id) = self.token_to_id.get(&candidate) {
-                        let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
-                        if score > best_score {
-                            best_score = score;
-                            best_idx = Some(i);
-                        }
-                    }
-                }
-                let Some(idx) = best_idx else { break };
-                let merged = format!("{}{}", symbols[idx], symbols[idx + 1]);
-                symbols.splice(idx..=idx + 1, std::iter::once(merged));
-            }
+            symbols = merge_symbols_by_score(symbols, &self.token_to_id, &self.scores);
         }
 
         for sym in symbols {
@@ -729,6 +694,191 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
         dec.insert(ch, b as u8);
     }
     (enc, dec)
+}
+
+fn merge_symbols_by_rank(
+    mut symbols: Vec<String>,
+    merges: &HashMap<(String, String), usize>,
+) -> Vec<String> {
+    let n = symbols.len();
+    if n <= 1 || merges.is_empty() {
+        return symbols;
+    }
+    let mut alive = vec![true; n];
+    let mut ver = vec![0usize; n];
+    let mut prev: Vec<Option<usize>> = (0..n).map(|i| i.checked_sub(1)).collect();
+    let mut next: Vec<Option<usize>> = (0..n).map(|i| (i + 1 < n).then_some(i + 1)).collect();
+    let mut heap: BinaryHeap<Reverse<(usize, usize, usize, usize)>> = BinaryHeap::new();
+
+    for i in 0..n - 1 {
+        if let Some(&rank) = merges.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
+            heap.push(Reverse((rank, i, 0, 0)));
+        }
+    }
+
+    while let Some(Reverse((_rank, l, l_ver, r_ver))) = heap.pop() {
+        if !alive[l] || ver[l] != l_ver {
+            continue;
+        }
+        let Some(r) = next[l] else {
+            continue;
+        };
+        if !alive[r] || ver[r] != r_ver {
+            continue;
+        }
+        let r_sym = std::mem::take(&mut symbols[r]);
+        symbols[l].push_str(&r_sym);
+        alive[r] = false;
+        ver[l] += 1;
+        next[l] = next[r];
+        if let Some(nr) = next[r] {
+            prev[nr] = Some(l);
+        }
+
+        if let Some(pl) = prev[l]
+            && let Some(&rank) = merges.get(&(symbols[pl].clone(), symbols[l].clone()))
+        {
+            heap.push(Reverse((rank, pl, ver[pl], ver[l])));
+        }
+        if let Some(nl) = next[l]
+            && let Some(&rank) = merges.get(&(symbols[l].clone(), symbols[nl].clone()))
+        {
+            heap.push(Reverse((rank, l, ver[l], ver[nl])));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut cur = Some(0usize);
+    while let Some(idx) = cur {
+        if alive[idx] {
+            out.push(std::mem::take(&mut symbols[idx]));
+        }
+        cur = next[idx];
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct ScoreCandidate {
+    score: f32,
+    left: usize,
+    l_ver: usize,
+    r_ver: usize,
+}
+
+impl PartialEq for ScoreCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits()
+            && self.left == other.left
+            && self.l_ver == other.l_ver
+            && self.r_ver == other.r_ver
+    }
+}
+
+impl Eq for ScoreCandidate {}
+
+impl PartialOrd for ScoreCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScoreCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.left.cmp(&self.left))
+            .then_with(|| self.l_ver.cmp(&other.l_ver))
+            .then_with(|| self.r_ver.cmp(&other.r_ver))
+    }
+}
+
+fn merge_symbols_by_score(
+    mut symbols: Vec<String>,
+    token_to_id: &HashMap<String, u32>,
+    scores: &[f32],
+) -> Vec<String> {
+    let n = symbols.len();
+    if n <= 1 {
+        return symbols;
+    }
+    let mut alive = vec![true; n];
+    let mut ver = vec![0usize; n];
+    let mut prev: Vec<Option<usize>> = (0..n).map(|i| i.checked_sub(1)).collect();
+    let mut next: Vec<Option<usize>> = (0..n).map(|i| (i + 1 < n).then_some(i + 1)).collect();
+    let mut heap: BinaryHeap<ScoreCandidate> = BinaryHeap::new();
+
+    let pair_score = |a: &str, b: &str| -> Option<f32> {
+        let mut cand = String::with_capacity(a.len() + b.len());
+        cand.push_str(a);
+        cand.push_str(b);
+        let &id = token_to_id.get(&cand)?;
+        let s = scores.get(id as usize).copied().unwrap_or(0.0);
+        (!s.is_nan()).then_some(s)
+    };
+
+    for i in 0..n - 1 {
+        if let Some(score) = pair_score(&symbols[i], &symbols[i + 1]) {
+            heap.push(ScoreCandidate {
+                score,
+                left: i,
+                l_ver: 0,
+                r_ver: 0,
+            });
+        }
+    }
+
+    while let Some(cand) = heap.pop() {
+        let l = cand.left;
+        if !alive[l] || ver[l] != cand.l_ver {
+            continue;
+        }
+        let Some(r) = next[l] else {
+            continue;
+        };
+        if !alive[r] || ver[r] != cand.r_ver {
+            continue;
+        }
+        let r_sym = std::mem::take(&mut symbols[r]);
+        symbols[l].push_str(&r_sym);
+        alive[r] = false;
+        ver[l] += 1;
+        next[l] = next[r];
+        if let Some(nr) = next[r] {
+            prev[nr] = Some(l);
+        }
+
+        if let Some(pl) = prev[l]
+            && let Some(score) = pair_score(&symbols[pl], &symbols[l])
+        {
+            heap.push(ScoreCandidate {
+                score,
+                left: pl,
+                l_ver: ver[pl],
+                r_ver: ver[l],
+            });
+        }
+        if let Some(nl) = next[l]
+            && let Some(score) = pair_score(&symbols[l], &symbols[nl])
+        {
+            heap.push(ScoreCandidate {
+                score,
+                left: l,
+                l_ver: ver[l],
+                r_ver: ver[nl],
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut cur = Some(0usize);
+    while let Some(idx) = cur {
+        if alive[idx] {
+            out.push(std::mem::take(&mut symbols[idx]));
+        }
+        cur = next[idx];
+    }
+    out
 }
 
 #[cfg(test)]

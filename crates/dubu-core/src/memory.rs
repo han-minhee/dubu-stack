@@ -24,7 +24,12 @@ pub struct UmaMemoryBudget {
 impl UmaMemoryBudget {
     /// Construct a budget reserving `reserve_fraction` (typically 0.10 = 10%, matching `dubu-llm`).
     pub fn new(total_system_bytes: u64, reserve_fraction: f64) -> Self {
-        let clamped = reserve_fraction.clamp(0.05, 0.50);
+        let safe_fraction = if reserve_fraction.is_finite() {
+            reserve_fraction
+        } else {
+            0.15
+        };
+        let clamped = safe_fraction.clamp(0.05, 0.50);
         let reserve_bytes = ((total_system_bytes as f64) * clamped) as u64;
         Self {
             total_system_bytes,
@@ -150,7 +155,10 @@ impl UmaMemoryBudget {
     }
 
     pub fn allocated_bytes(&self) -> u64 {
-        self.weights_bytes + self.host_weights_bytes + self.kv_cache_bytes + self.scratch_bytes
+        self.weights_bytes
+            .saturating_add(self.host_weights_bytes)
+            .saturating_add(self.kv_cache_bytes)
+            .saturating_add(self.scratch_bytes)
     }
 
     pub fn remaining_bytes(&self) -> u64 {
@@ -180,7 +188,13 @@ impl UmaMemoryBudget {
         kv_cache: u64,
         scratch: u64,
     ) -> Result<()> {
-        let needed = gpu_weights + host_weights + kv_cache + scratch;
+        let needed = gpu_weights
+            .checked_add(host_weights)
+            .and_then(|v| v.checked_add(kv_cache))
+            .and_then(|v| v.checked_add(scratch))
+            .ok_or_else(|| {
+                CoreError::OutOfUmaMemory("requested UMA memory total overflows u64".into())
+            })?;
         if needed > self.allocatable_bytes() {
             return Err(CoreError::OutOfUmaMemory(format!(
                 "requested {:.2} GiB (gpu_weights={:.2} GiB, host_weights={:.2} GiB, kv={:.2} GiB, scratch={:.2} GiB; ssd_offload={:.2} GiB) exceeds UMA allocatable {:.2} GiB (total {:.2} GiB, reserve {:.2} GiB)",
