@@ -10505,4 +10505,360 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn gpu_roofline_b5_8_gemv_and_uq4_u3_uprog24_parity() {
+        let dev = test_device();
+        let rows = 128usize;
+        let cols = 256usize;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 23 + 5) % 89) as f32 - 44.0) * 0.012)
+            .collect();
+
+        // 1. Q8_0 x Q8_1 B=5, 8 (gemv_q8_0_q8_1_b5_8_kernel)
+        if dev.supports_f16 {
+            let mut raw = Vec::new();
+            let mut w_deq = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let rb = quantize_q8_0_row(&w[r * cols..(r + 1) * cols]).unwrap();
+                dequantize_row(DType::Q8_0, &rb, &mut w_deq[r * cols..(r + 1) * cols]).unwrap();
+                raw.extend_from_slice(&rb);
+            }
+            let rep = dubu_core::repack_q8_0_bytes(&raw, rows, cols, true).unwrap();
+            let g_qs = dev.create_u32_from_vec_u8(rep.qs);
+            let g_sc = dev.create_u32_from_vec_u8(rep.scales);
+            for &batch in &[5usize, 8] {
+                let x: Vec<f32> = (0..batch * cols)
+                    .map(|i| ((i as f32) * 0.029).sin() * 0.5)
+                    .collect();
+                let gx = dev.create_f32(&x);
+                let gx_qs = dev.empty_u32((batch * cols / 4).max(4));
+                let gx_sc = dev.empty_f32((batch * cols / 32).max(1));
+                let gout = dev.empty_f32(batch * rows);
+                gemv::quantize_f32_to_q8_1(&dev, &gx, &gx_qs, &gx_sc, batch, cols);
+                gemv::gemv_q8_0_q8_1_small_batch(
+                    &dev,
+                    &g_qs,
+                    &g_sc,
+                    &gx_qs,
+                    &gx_sc,
+                    &gout,
+                    rows,
+                    cols,
+                    rep.qs_row_stride_u32 as usize,
+                    rep.scales_per_row_u32 as usize,
+                    batch,
+                );
+                let got = dev.read_f32(&gout).unwrap();
+                let exp = dubu_core::cpu_matvec_f32(&w_deq, &x, rows, cols, batch);
+                let diff = max_abs_diff(&got, &exp);
+                assert!(diff < 0.08, "Q8_0xQ8_1 B={batch} diff={diff}");
+            }
+        }
+
+        // 2. U_PROG24 B=5, 8
+        {
+            let up = dubu_core::quantize_uprog24(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                dubu_core::dequantize_uprog24_row(
+                    &up,
+                    r,
+                    &mut rec[r * cols..(r + 1) * cols],
+                    false,
+                )
+                .unwrap();
+            }
+            let g_hi = dev.create_u32(&up.plane_hi);
+            let g_lo = dev.create_u32(&up.plane_lo);
+            let g_sc = dev.create_u32(&up.scales);
+            for &batch in &[5usize, 8] {
+                let x: Vec<f32> = (0..batch * cols)
+                    .map(|i| ((i as f32) * 0.037).cos() * 0.6)
+                    .collect();
+                let mut x_rot = x.clone();
+                dubu_core::fwht_blocks32(&mut x_rot).unwrap();
+                let gx = dev.create_f32(&x_rot);
+                let gout = dev.empty_f32(batch * rows);
+                uma_quant_kernels::gemv_uprog24_batched_b2_8(
+                    &dev, &g_hi, &g_lo, &g_sc, &gx, &gout, rows, cols, batch,
+                );
+                let got = dev.read_f32(&gout).unwrap();
+                let exp = dubu_core::cpu_matvec_f32(&rec, &x, rows, cols, batch);
+                let diff = max_abs_diff(&got, &exp);
+                assert!(diff < 1e-2, "uprog24 B={batch} diff={diff}");
+            }
+        }
+
+        // 3. U3_TMAC_64 B=2, 5, 8
+        {
+            let u3 = dubu_core::quantize_u3_tmac_64(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                dubu_core::dequantize_u3_tmac_64_row(&u3, r, &mut rec[r * cols..(r + 1) * cols])
+                    .unwrap();
+            }
+            let g_bp = dev.create_u32(&u3.bitplanes);
+            let g_sc = dev.create_u32(&u3.scales);
+            for &batch in &[2usize, 5, 8] {
+                let x: Vec<f32> = (0..batch * cols)
+                    .map(|i| ((i as f32) * 0.041).sin() * 0.5)
+                    .collect();
+                let mut x_rot = x.clone();
+                dubu_core::fwht_blocks32(&mut x_rot).unwrap();
+                let gx = dev.create_f32(&x_rot);
+                let gout = dev.empty_f32(batch * rows);
+                uma_quant_kernels::gemv_u3_tmac_64_batched_b2_8(
+                    &dev, &g_bp, &g_sc, &gx, &gout, rows, cols, batch,
+                );
+                let got = dev.read_f32(&gout).unwrap();
+                let exp = dubu_core::cpu_matvec_f32(&rec, &x, rows, cols, batch);
+                let diff = max_abs_diff(&got, &exp);
+                assert!(diff < 1e-2, "u3_tmac_64 B={batch} diff={diff}");
+            }
+        }
+
+        // 4. UQ4_BF B=2, 5, 8
+        {
+            let u4 = dubu_core::quantize_uq4_bf(&w, rows, cols).unwrap();
+            let mut rec = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                dubu_core::dequantize_uq4_bf_row(&u4, r, &mut rec[r * cols..(r + 1) * cols])
+                    .unwrap();
+            }
+            let g_qs = dev.create_u32(&u4.qs);
+            let g_sm = dev.create_u32(&u4.scales_mins);
+            for &batch in &[2usize, 5, 8] {
+                let x: Vec<f32> = (0..batch * cols)
+                    .map(|i| ((i as f32) * 0.033).cos() * 0.5)
+                    .collect();
+                let gx = dev.create_f32(&x);
+                let gout = dev.empty_f32(batch * rows);
+                uma_quant_kernels::gemv_uq4_bf_batched_b2_8(
+                    &dev, &g_qs, &g_sm, &gx, &gout, rows, cols, batch,
+                );
+                let got = dev.read_f32(&gout).unwrap();
+                let exp = dubu_core::cpu_matvec_f32(&rec, &x, rows, cols, batch);
+                let diff = max_abs_diff(&got, &exp);
+                assert!(diff < 2e-2, "uq4_bf B={batch} diff={diff}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_roofline_fused_norm_fwht_q8_1_and_router_topk_parity() {
+        let dev = test_device();
+        let rows = 2usize;
+        let cols = 256usize;
+        let eps = 1e-5f32;
+
+        let res: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.8)
+            .collect();
+        let delta: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.031).cos() * 0.4)
+            .collect();
+        let w: Vec<f32> = (0..cols)
+            .map(|i| 0.9 + 0.2 * ((i as f32) * 0.02).sin())
+            .collect();
+        let gw = dev.create_f32(&w);
+
+        // 1. rms_norm_fwht_q8_1 vs rms_norm_fwht + quantize_f32_to_q8_1
+        {
+            let gx = dev.create_f32(&res);
+            let gn_ref = dev.empty_f32(rows * cols);
+            let gf_ref = dev.empty_f32(rows * cols);
+            let gqs_ref = dev.empty_u32(rows * cols / 4);
+            let gsc_ref = dev.empty_f32(rows * cols / 32);
+            norm::rms_norm_fwht(&dev, &gx, &gw, &gn_ref, &gf_ref, rows, cols, eps);
+            gemv::quantize_f32_to_q8_1(&dev, &gf_ref, &gqs_ref, &gsc_ref, rows, cols);
+
+            let gn = dev.empty_f32(rows * cols);
+            let gf = dev.empty_f32(rows * cols);
+            let gqs = dev.empty_u32(rows * cols / 4);
+            let gsc = dev.empty_f32(rows * cols / 32);
+            norm::rms_norm_fwht_q8_1(&dev, &gx, &gw, &gn, &gf, &gqs, &gsc, rows, cols, eps);
+
+            assert!(
+                max_abs_diff(&dev.read_f32(&gn).unwrap(), &dev.read_f32(&gn_ref).unwrap()) < 1e-4
+            );
+            assert!(
+                max_abs_diff(&dev.read_f32(&gf).unwrap(), &dev.read_f32(&gf_ref).unwrap()) < 1e-4
+            );
+            assert!(
+                max_abs_diff(
+                    &dev.read_f32(&gsc).unwrap(),
+                    &dev.read_f32(&gsc_ref).unwrap()
+                ) < 1e-4
+            );
+            assert_eq!(dev.read_u32(&gqs).unwrap(), dev.read_u32(&gqs_ref).unwrap());
+        }
+
+        // 2. fused_add_rms_norm_fwht_q8_1 + fused_add_comm_bf16_rms_norm_fwht_q8_1
+        {
+            let peer: Vec<f32> = (0..rows * cols)
+                .map(|i| half::bf16::from_f32(((i as f32) * 0.043).sin() * 0.3).to_f32())
+                .collect();
+            let peer_packed: Vec<u32> = peer
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| {
+                    let lo = half::bf16::from_f32(p[0]).to_bits() as u32;
+                    let hi = half::bf16::from_f32(p[1]).to_bits() as u32;
+                    lo | (hi << 16)
+                })
+                .collect();
+            let combined_delta: Vec<f32> = delta.iter().zip(&peer).map(|(a, b)| a + b).collect();
+
+            let gres1 = dev.create_f32(&res);
+            let gd1 = dev.create_f32(&combined_delta);
+            let gn1 = dev.empty_f32(rows * cols);
+            let gf1 = dev.empty_f32(rows * cols);
+            let gqs1 = dev.empty_u32(rows * cols / 4);
+            let gsc1 = dev.empty_f32(rows * cols / 32);
+            norm::fused_add_rms_norm_fwht_q8_1(
+                &dev, &gres1, &gd1, &gw, &gn1, &gf1, &gqs1, &gsc1, rows, cols, eps,
+            );
+
+            let gres2 = dev.create_f32(&res);
+            let gd2 = dev.create_f32(&delta);
+            let gp2 = dev.create_u32(&peer_packed);
+            let gn2 = dev.empty_f32(rows * cols);
+            let gf2 = dev.empty_f32(rows * cols);
+            let gqs2 = dev.empty_u32(rows * cols / 4);
+            let gsc2 = dev.empty_f32(rows * cols / 32);
+            norm::fused_add_comm_bf16_rms_norm_fwht_q8_1(
+                &dev, &gres2, &gd2, &gp2, &gw, &gn2, &gf2, &gqs2, &gsc2, rows, cols, eps,
+            );
+
+            assert!(
+                max_abs_diff(
+                    &dev.read_f32(&gres1).unwrap(),
+                    &dev.read_f32(&gres2).unwrap()
+                ) < 1e-4
+            );
+            assert!(
+                max_abs_diff(&dev.read_f32(&gn1).unwrap(), &dev.read_f32(&gn2).unwrap()) < 1e-4
+            );
+            assert!(
+                max_abs_diff(&dev.read_f32(&gf1).unwrap(), &dev.read_f32(&gf2).unwrap()) < 1e-4
+            );
+            assert!(
+                max_abs_diff(&dev.read_f32(&gsc1).unwrap(), &dev.read_f32(&gsc2).unwrap()) < 1e-4
+            );
+        }
+
+        // 3. Fused router GEMV + TopK (sigmoid+bias & softmax) B=1
+        {
+            let n_exp = 64usize;
+            let k_used = 4usize;
+            let rw: Vec<f32> = (0..n_exp * cols)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.25)
+                .collect();
+            let rx: Vec<f32> = (0..cols)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.6)
+                .collect();
+            let bias: Vec<f32> = (0..n_exp).map(|i| (i as f32) * 0.005).collect();
+            let grw = dev.create_f32(&rw);
+            let grx = dev.create_f32(&rx);
+            let gbias = dev.create_f32(&bias);
+            let logits_cpu = dubu_core::cpu_matvec_f32(&rw, &rx, n_exp, cols, 1);
+            let glogits = dev.create_f32(&logits_cpu);
+
+            let ref_idx = dev.empty_u32(k_used);
+            let ref_w = dev.empty_f32(k_used);
+            let fused_idx = dev.empty_u32(k_used);
+            let fused_w = dev.empty_f32(k_used);
+
+            moe::moe_topk_sigmoid_bias(
+                &dev,
+                &glogits,
+                Some(&gbias),
+                &ref_idx,
+                &ref_w,
+                1,
+                n_exp,
+                k_used,
+                true,
+                1.0,
+            );
+            moe::moe_router_gemv_topk_sigmoid_bias_b1(
+                &dev,
+                &grw,
+                &grx,
+                Some(&gbias),
+                &fused_idx,
+                &fused_w,
+                n_exp,
+                cols,
+                k_used,
+                true,
+                1.0,
+            );
+            assert_eq!(
+                dev.read_u32(&fused_idx).unwrap(),
+                dev.read_u32(&ref_idx).unwrap()
+            );
+            assert!(
+                max_abs_diff(
+                    &dev.read_f32(&fused_w).unwrap(),
+                    &dev.read_f32(&ref_w).unwrap()
+                ) < 1e-4
+            );
+
+            moe::moe_topk_softmax(
+                &dev, &glogits, &ref_idx, &ref_w, 1, n_exp, k_used, true, 1.0,
+            );
+            moe::moe_router_gemv_topk_softmax_b1(
+                &dev, &grw, &grx, &fused_idx, &fused_w, n_exp, cols, k_used, true, 1.0, 0.0,
+            );
+            assert_eq!(
+                dev.read_u32(&fused_idx).unwrap(),
+                dev.read_u32(&ref_idx).unwrap()
+            );
+            assert!(
+                max_abs_diff(
+                    &dev.read_f32(&fused_w).unwrap(),
+                    &dev.read_f32(&ref_w).unwrap()
+                ) < 1e-4
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_roofline_512_expert_tiles_parity() {
+        let dev = test_device();
+
+        // 512-expert moe_build_tiles16_gpu (HY4-Flash scale)
+        let batch_512 = 4usize;
+        let k_512 = 16usize;
+        let top_512: Vec<u32> = (0..batch_512 * k_512)
+            .map(|i| ((i * 37 + 15) % 512) as u32)
+            .collect();
+        let g_top512 = dev.create_u32(&top_512);
+        let g_tile_meta = dev.empty_u32(512 * 34);
+        let g_tile_count = dev.empty_u32(1);
+        moe::moe_build_tiles16_gpu(
+            &dev,
+            &g_top512,
+            &g_tile_meta,
+            &g_tile_count,
+            batch_512 * k_512,
+            k_512,
+        );
+        let tc = dev.read_u32(&g_tile_count).unwrap()[0] as usize;
+        assert!(tc > 0 && tc <= 512, "unexpected tile_count={tc}");
+        let meta = dev.read_u32(&g_tile_meta).unwrap();
+        let mut covered_slots = 0usize;
+        for tile in 0..tc {
+            let mbase = tile * 34;
+            let ex = meta[mbase] as usize;
+            let m = meta[mbase + 1] as usize;
+            assert!(ex < 512, "tile expert oob {ex}");
+            assert!((1..=16).contains(&m), "invalid tile m={m}");
+            covered_slots += m;
+        }
+        assert_eq!(covered_slots, batch_512 * k_512);
+    }
 }

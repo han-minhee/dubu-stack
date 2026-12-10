@@ -315,6 +315,31 @@ impl UmaDevice {
         self.create_u32(&zeros)
     }
 
+    /// Write bytes in place into an existing GPU allocation (zero GPU memory allocation).
+    pub fn write_bytes(&self, buf: &GpuBuffer, bytes: &[u8]) {
+        let pad = (4 - (bytes.len() % 4)) % 4;
+        if pad == 0 {
+            self.client.write(
+                &buf.handle,
+                cubecl::bytes::Bytes::from_bytes_vec(bytes.to_vec()),
+            );
+        } else {
+            let mut padded = Vec::with_capacity(bytes.len() + pad);
+            padded.extend_from_slice(bytes);
+            padded.resize(bytes.len() + pad, 0);
+            self.client
+                .write(&buf.handle, cubecl::bytes::Bytes::from_bytes_vec(padded));
+        }
+    }
+
+    /// Write `u32` words in place into an existing GPU allocation (zero GPU memory allocation).
+    pub fn write_u32(&self, buf: &GpuBuffer, data: &[u32]) {
+        self.client.write(
+            &buf.handle,
+            cubecl::bytes::Bytes::from_bytes_vec(u32::as_bytes(data).to_vec()),
+        );
+    }
+
     pub fn read_f32(&self, buf: &GpuBuffer) -> Result<Vec<f32>> {
         let bytes = self
             .client

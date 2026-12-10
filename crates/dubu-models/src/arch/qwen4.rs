@@ -3166,51 +3166,72 @@ pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
 
     // 1. Router logits -> 100% GPU top-k softmax
     let t_rt = profile.as_ref().map(|_| Instant::now());
-    if cur_already_q8_1 && batch == 1 && dev.supports_f16 && ffn.router.can_gemv_q8_0_b1() {
-        ffn.router.linear_prequantized_q8_1(
+    if batch == 1
+        && !ffn.router_has_shared_gate
+        && n_exp <= 512
+        && n_exp * h <= 524_288
+        && let WeightMatrix::F32 { buf: rw_buf, .. } = &ffn.router
+    {
+        moe::moe_router_gemv_topk_softmax_b1(
             dev,
-            &scratch.x_q8_qs,
-            &scratch.x_q8_scales,
-            &scratch.moe_router_logits,
-        );
-    } else {
-        ffn.router.linear_with_q8_1(
-            dev,
+            rw_buf,
             &scratch.q4_cur,
-            &scratch.moe_router_logits,
-            &scratch.partial_scratch,
-            &scratch.x_q8_qs_alt,
-            &scratch.x_q8_scales_alt,
-            batch,
-        );
-    }
-    if ffn.router_has_shared_gate {
-        moe::moe_topk_softmax_with_skip_and_shared_gate(
-            dev,
-            &scratch.moe_router_logits,
             &scratch.q4_moe_top_idx,
             &scratch.q4_moe_top_w,
-            &scratch.q4_moe_sh_gate,
-            batch,
             n_exp,
+            h,
             k_used,
             renorm,
             scale,
             qwen4_moe_tail_skip_ratio(),
         );
     } else {
-        moe::moe_topk_softmax_with_skip(
-            dev,
-            &scratch.moe_router_logits,
-            &scratch.q4_moe_top_idx,
-            &scratch.q4_moe_top_w,
-            batch,
-            n_exp,
-            k_used,
-            renorm,
-            scale,
-            qwen4_moe_tail_skip_ratio(),
-        );
+        if cur_already_q8_1 && batch == 1 && dev.supports_f16 && ffn.router.can_gemv_q8_0_b1() {
+            ffn.router.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.moe_router_logits,
+            );
+        } else {
+            ffn.router.linear_with_q8_1(
+                dev,
+                &scratch.q4_cur,
+                &scratch.moe_router_logits,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                batch,
+            );
+        }
+        if ffn.router_has_shared_gate {
+            moe::moe_topk_softmax_with_skip_and_shared_gate(
+                dev,
+                &scratch.moe_router_logits,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                &scratch.q4_moe_sh_gate,
+                batch,
+                n_exp,
+                k_used,
+                renorm,
+                scale,
+                qwen4_moe_tail_skip_ratio(),
+            );
+        } else {
+            moe::moe_topk_softmax_with_skip(
+                dev,
+                &scratch.moe_router_logits,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                batch,
+                n_exp,
+                k_used,
+                renorm,
+                scale,
+                qwen4_moe_tail_skip_ratio(),
+            );
+        }
     }
     if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_rt) {
         let _ = dev.sync();
@@ -3659,7 +3680,7 @@ pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
                         h,
                     );
                 }
-                if batch <= 16 {
+                if batch == 1 || (batch <= 16 && (n_exp > 512 || moe_d_lora.is_some())) {
                     moe::moe_forward_q8_0_direct(
                         dev,
                         g_qs,
@@ -3708,6 +3729,40 @@ pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
                             true,
                         );
                     }
+                } else if batch <= 16 {
+                    moe::moe_forward_q8_0_grouped_no_wmma(
+                        dev,
+                        g_qs,
+                        g_sc,
+                        u_qs,
+                        u_sc,
+                        d_qs,
+                        d_sc,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        &scratch.q4_moe_expert_offsets,
+                        &scratch.q4_moe_sorted_tok,
+                        &scratch.q4_moe_sorted_w,
+                        &scratch.q4_moe_slot_to_sorted,
+                        &scratch.q4_moe_grouped_x_qs,
+                        &scratch.q4_moe_grouped_x_sc,
+                        &scratch.q4_moe_act_qs,
+                        &scratch.q4_moe_act_sc,
+                        &scratch.q4_moe_grouped_out,
+                        shared_opt,
+                        &scratch.q4_block_out,
+                        batch,
+                        n_exp,
+                        h,
+                        d_ff,
+                        k_used,
+                        *gu_qstride,
+                        *gu_sstride,
+                        *dn_qstride,
+                        *dn_sstride,
+                    );
                 } else {
                     moe::moe_forward_q8_0_grouped(
                         dev,
