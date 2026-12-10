@@ -2664,11 +2664,49 @@ pub fn gemm_bf16_packed(
     dev.record_launch();
 }
 
+#[cfg(test)]
+pub(crate) fn swizzle_tile_index(bx: usize, by: usize, n_tiles: usize, m_tiles: usize) -> usize {
+    if n_tiles >= 8 && m_tiles >= 2 {
+        let linear = by * n_tiles + bx;
+        let group_tiles = m_tiles * 8;
+        let group_idx = linear / group_tiles;
+        let in_group = linear % group_tiles;
+        let n_start = group_idx * 8;
+        let width = (n_tiles - n_start).min(8);
+        let tm = in_group / width;
+        let tn = n_start + (in_group % width);
+        tm * n_tiles + tn
+    } else if n_tiles >= 4 && m_tiles >= 2 {
+        let linear = by * n_tiles + bx;
+        let group_tiles = m_tiles * 4;
+        let group_idx = linear / group_tiles;
+        let in_group = linear % group_tiles;
+        let n_start = group_idx * 4;
+        let width = (n_tiles - n_start).min(4);
+        let tm = in_group / width;
+        let tn = n_start + (in_group % width);
+        tm * n_tiles + tn
+    } else {
+        by * n_tiles + bx
+    }
+}
+
 #[cube]
 pub(crate) fn swizzle_tile_packed() -> usize {
     let n_tiles = CUBE_COUNT_X as usize;
     let m_tiles = CUBE_COUNT_Y as usize;
-    if n_tiles >= 4usize && m_tiles >= 2usize {
+    if n_tiles >= 8usize && m_tiles >= 2usize {
+        let linear = (CUBE_POS_Y as usize) * n_tiles + (CUBE_POS_X as usize);
+        let group_tiles = m_tiles * 8usize;
+        let group_idx = linear / group_tiles;
+        let in_group = linear % group_tiles;
+        let n_start = group_idx * 8usize;
+        let rem_n = n_tiles - n_start;
+        let width = select(rem_n < 8usize, rem_n, 8usize);
+        let tm = in_group / width;
+        let tn = n_start + (in_group % width);
+        tm * n_tiles + tn
+    } else if n_tiles >= 4usize && m_tiles >= 2usize {
         let linear = (CUBE_POS_Y as usize) * n_tiles + (CUBE_POS_X as usize);
         let group_tiles = m_tiles * 4usize;
         let group_idx = linear / group_tiles;
@@ -8162,4 +8200,35 @@ pub fn gemm_q6k_soa(
         );
     }
     dev.record_launch();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::swizzle_tile_index;
+
+    #[test]
+    fn swizzle_tile_packed_is_bijection_and_uses_group8() {
+        for &(m_tiles, n_tiles) in &[(1usize, 10usize), (2, 4), (4, 6), (5, 8), (7, 19), (13, 33)] {
+            let total = m_tiles * n_tiles;
+            let mut seen = vec![false; total];
+            for by in 0..m_tiles {
+                for bx in 0..n_tiles {
+                    let lin = swizzle_tile_index(bx, by, n_tiles, m_tiles);
+                    assert!(lin < total, "oob lin={lin} total={total}");
+                    assert!(!seen[lin], "duplicate tile {lin} at ({bx},{by})");
+                    seen[lin] = true;
+                }
+            }
+            assert!(seen.into_iter().all(|v| v));
+        }
+        // Verify GroupSize=8 grouping keeps first 8*m_tiles launches inside tn in 0..8.
+        let (m, n) = (4usize, 19usize);
+        for linear in 0..(m * 8) {
+            let bx = linear % n;
+            let by = linear / n;
+            let lin = swizzle_tile_index(bx, by, n, m);
+            let tn = lin % n;
+            assert!(tn < 8, "expected first GroupSize=8 block tn<8, got {tn}");
+        }
+    }
 }

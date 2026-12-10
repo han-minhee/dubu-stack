@@ -846,14 +846,19 @@ fn tp_all_reduce_gpu_x_inplace(
         uma_quant_kernels::pack_f32_to_bf16_u32(dev, &scratch.x, &scratch.mm_comm_bf16_tx, len);
         let n_bytes = len * 2;
         let tx_bytes = dev.read_bytes(&scratch.mm_comm_bf16_tx)?;
-        let mut peer_gpu_opt: Option<GpuBuffer> = None;
+        let mut received = false;
         match comm.exchange_peer_bytes_in_place_recv(&tx_bytes[..n_bytes], &mut |rmr| {
-            peer_gpu_opt = Some(dev.create_u32_from_bytes(rmr));
+            dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
+            received = true;
         }) {
             Ok(()) => {
-                if let Some(peer_gpu) = peer_gpu_opt {
+                if received {
                     uma_quant_kernels::add_f32_with_bf16_u32(
-                        dev, &scratch.x, &peer_gpu, &scratch.x, len,
+                        dev,
+                        &scratch.x,
+                        &scratch.mm_comm_bf16_rx,
+                        &scratch.x,
+                        len,
                     );
                 }
                 return Ok(());

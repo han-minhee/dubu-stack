@@ -1702,6 +1702,152 @@ pub fn gemv_uprog24_draft(
     dev.record_launch();
 }
 
+/// Single-pass `U_PROG24` batched GEMV (`batch = 5..=8`):
+/// Reads each packed `plane_hi`/`plane_lo`/`scales` weight block once across all `batch_c` tokens in registers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_uprog24_b5_8_kernel(
+    plane_hi: &[u32],
+    plane_lo: &[u32],
+    scales: &[u32],
+    x_rot: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] batch_c: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let r0 = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 32usize;
+    let bc = comptime!(batch_c as usize);
+
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut a4 = 0.0f32;
+    let mut a5 = 0.0f32;
+    let mut a6 = 0.0f32;
+    let mut a7 = 0.0f32;
+
+    if r0 < rows_u {
+        let r0_off = r0 * blocks_per_row * 2usize;
+        let rq = r0 / 4usize;
+        let r_in_q = r0 % 4usize;
+
+        let mut b_idx = lane;
+        while b_idx < blocks_per_row {
+            let s_packed = scales[rq * blocks_per_row + b_idx];
+            let s0 = unpack_ue5m3(s_packed >> ((r_in_q * 8usize) as u32));
+            let off = b_idx * 2usize;
+
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            let mut d2 = 0.0f32;
+            let mut d3 = 0.0f32;
+            let mut d4 = 0.0f32;
+            let mut d5 = 0.0f32;
+            let mut d6 = 0.0f32;
+            let mut d7 = 0.0f32;
+            let mut sx0 = 0.0f32;
+            let mut sx1 = 0.0f32;
+            let mut sx2 = 0.0f32;
+            let mut sx3 = 0.0f32;
+            let mut sx4 = 0.0f32;
+            let mut sx5 = 0.0f32;
+            let mut sx6 = 0.0f32;
+            let mut sx7 = 0.0f32;
+
+            for half in 0..2usize {
+                let h0 = plane_hi[r0_off + off + half];
+                let l0 = plane_lo[r0_off + off + half];
+                let k_base = b_idx * 32usize + half * 16usize;
+                for i in 0..16usize {
+                    let sh = (i * 2usize) as u32;
+                    let q0 = f32::cast_from((((h0 >> sh) & 3u32) << 2u32) | ((l0 >> sh) & 3u32));
+                    let kb = k_base + i;
+                    let x0 = x_rot[kb];
+                    let x1 = x_rot[cols_u + kb];
+                    let x2 = x_rot[2usize * cols_u + kb];
+                    let x3 = x_rot[3usize * cols_u + kb];
+                    let x4 = x_rot[4usize * cols_u + kb];
+                    sx0 += x0;
+                    sx1 += x1;
+                    sx2 += x2;
+                    sx3 += x3;
+                    sx4 += x4;
+                    d0 = fma(q0, x0, d0);
+                    d1 = fma(q0, x1, d1);
+                    d2 = fma(q0, x2, d2);
+                    d3 = fma(q0, x3, d3);
+                    d4 = fma(q0, x4, d4);
+                    if bc >= 6usize {
+                        let x5 = x_rot[5usize * cols_u + kb];
+                        sx5 += x5;
+                        d5 = fma(q0, x5, d5);
+                    }
+                    if bc >= 7usize {
+                        let x6 = x_rot[6usize * cols_u + kb];
+                        sx6 += x6;
+                        d6 = fma(q0, x6, d6);
+                    }
+                    if bc == 8usize {
+                        let x7 = x_rot[7usize * cols_u + kb];
+                        sx7 += x7;
+                        d7 = fma(q0, x7, d7);
+                    }
+                }
+            }
+
+            a0 = fma(s0, d0 - 7.5f32 * sx0, a0);
+            a1 = fma(s0, d1 - 7.5f32 * sx1, a1);
+            a2 = fma(s0, d2 - 7.5f32 * sx2, a2);
+            a3 = fma(s0, d3 - 7.5f32 * sx3, a3);
+            a4 = fma(s0, d4 - 7.5f32 * sx4, a4);
+            if bc >= 6usize {
+                a5 = fma(s0, d5 - 7.5f32 * sx5, a5);
+            }
+            if bc >= 7usize {
+                a6 = fma(s0, d6 - 7.5f32 * sx6, a6);
+            }
+            if bc == 8usize {
+                a7 = fma(s0, d7 - 7.5f32 * sx7, a7);
+            }
+            b_idx += stride;
+        }
+    }
+
+    let r_0 = plane_sum(a0);
+    let r_1 = plane_sum(a1);
+    let r_2 = plane_sum(a2);
+    let r_3 = plane_sum(a3);
+    let r_4 = plane_sum(a4);
+    let r_5 = plane_sum(a5);
+    let r_6 = plane_sum(a6);
+    let r_7 = plane_sum(a7);
+    if UNIT_POS_PLANE == 0u32 && r0 < rows_u {
+        out[r0] = r_0;
+        out[rows_u + r0] = r_1;
+        out[2usize * rows_u + r0] = r_2;
+        out[3usize * rows_u + r0] = r_3;
+        out[4usize * rows_u + r0] = r_4;
+        if bc >= 6usize {
+            out[5usize * rows_u + r0] = r_5;
+        }
+        if bc >= 7usize {
+            out[6usize * rows_u + r0] = r_6;
+        }
+        if bc == 8usize {
+            out[7usize * rows_u + r0] = r_7;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_uprog24_verify(
     dev: &UmaDevice,
@@ -1719,6 +1865,45 @@ pub fn gemv_uprog24_verify(
     let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_pairs);
     unsafe {
         gemv_uprog24_verify_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            plane_hi.as_arg(),
+            plane_lo.as_arg(),
+            scales.as_arg(),
+            x_rot.as_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+            batch as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_uprog24_batched_b2_8(
+    dev: &UmaDevice,
+    plane_hi: &GpuBuffer,
+    plane_lo: &GpuBuffer,
+    scales: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+) {
+    assert!((2..=8).contains(&batch));
+    if batch <= MAX_VERIFY_BATCH {
+        gemv_uprog24_verify(
+            dev, plane_hi, plane_lo, scales, x_rot, out, rows, cols, batch,
+        );
+        return;
+    }
+    let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, rows);
+    unsafe {
+        gemv_uprog24_b5_8_kernel::launch_unchecked(
             &dev.client,
             CubeCount::Static(cubes_x, cubes_y, 1),
             CubeDim::new_1d(cube_dim),
@@ -3857,8 +4042,10 @@ fn gemm_bf16_wmma_tile16_kernel(
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
     let lane = tid % 32usize;
-    let r_base = (CUBE_POS_X as usize) * 64usize;
-    let t_base = (CUBE_POS_Y as usize) * 64usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let t_base = (swz / n_tiles) * 64usize;
 
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -4111,8 +4298,10 @@ fn gemm_bf16_wmma_tile32_k64_kernel(
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
     let lane = tid % 32usize;
-    let r_base = (CUBE_POS_X as usize) * 32usize;
-    let t_base = (CUBE_POS_Y as usize) * 32usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 32usize;
+    let t_base = (swz / n_tiles) * 32usize;
 
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -5090,6 +5279,184 @@ fn gemm_u3_tmac_64_tile4_kernel(
     }
 }
 
+/// Single-pass **U3_TMAC_64 (3.125 bpw)** batched GEMV (`1 row` per subgroup, `batch = 2..=8` in registers).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_u3_tmac_64_b2_8_kernel(
+    bitplanes: &[u32],
+    scales: &[u32],
+    x_rot: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] batch_c: u32,
+) {
+    let cube_idx = (CUBE_POS_Y as usize) * (cubes_x as usize) + (CUBE_POS_X as usize);
+    let plane_in_cube = (UNIT_POS_X as usize) / (PLANE_DIM as usize);
+    let planes_per_cube = (CUBE_DIM_X as usize) / (PLANE_DIM as usize);
+    let r0 = cube_idx * planes_per_cube + plane_in_cube;
+
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 64usize;
+    let bc = comptime!(batch_c as usize);
+
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut a4 = 0.0f32;
+    let mut a5 = 0.0f32;
+    let mut a6 = 0.0f32;
+    let mut a7 = 0.0f32;
+
+    if r0 < rows_u {
+        let r0_off = r0 * blocks_per_row * 6usize;
+        let rq = r0 / 4usize;
+        let r_in_q = r0 % 4usize;
+
+        let mut b_idx = lane;
+        while b_idx < blocks_per_row {
+            let s_packed = scales[rq * blocks_per_row + b_idx];
+            let s0 = unpack_ue5m3(s_packed >> ((r_in_q * 8usize) as u32));
+            let bp_off = b_idx * 6usize;
+
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            let mut d2 = 0.0f32;
+            let mut d3 = 0.0f32;
+            let mut d4 = 0.0f32;
+            let mut d5 = 0.0f32;
+            let mut d6 = 0.0f32;
+            let mut d7 = 0.0f32;
+
+            for half in 0..2usize {
+                let ho = bp_off + half * 3usize;
+                let mut m2 = bitplanes[r0_off + ho];
+                let mut m1 = bitplanes[r0_off + ho + 1usize];
+                let mut m0 = bitplanes[r0_off + ho + 2usize];
+                let x_base = b_idx * 64usize + half * 32usize;
+                for i in 0..32usize {
+                    let w =
+                        f32::cast_from(((m2 & 1u32) << 2u32) | ((m1 & 1u32) << 1u32) | (m0 & 1u32))
+                            - 3.5f32;
+                    let kb = x_base + i;
+                    d0 = fma(w, x_rot[kb], d0);
+                    d1 = fma(w, x_rot[cols_u + kb], d1);
+                    if bc >= 3usize {
+                        d2 = fma(w, x_rot[2usize * cols_u + kb], d2);
+                    }
+                    if bc >= 4usize {
+                        d3 = fma(w, x_rot[3usize * cols_u + kb], d3);
+                    }
+                    if bc >= 5usize {
+                        d4 = fma(w, x_rot[4usize * cols_u + kb], d4);
+                    }
+                    if bc >= 6usize {
+                        d5 = fma(w, x_rot[5usize * cols_u + kb], d5);
+                    }
+                    if bc >= 7usize {
+                        d6 = fma(w, x_rot[6usize * cols_u + kb], d6);
+                    }
+                    if bc == 8usize {
+                        d7 = fma(w, x_rot[7usize * cols_u + kb], d7);
+                    }
+                    m2 >>= 1u32;
+                    m1 >>= 1u32;
+                    m0 >>= 1u32;
+                }
+            }
+
+            a0 = fma(s0, d0, a0);
+            a1 = fma(s0, d1, a1);
+            if bc >= 3usize {
+                a2 = fma(s0, d2, a2);
+            }
+            if bc >= 4usize {
+                a3 = fma(s0, d3, a3);
+            }
+            if bc >= 5usize {
+                a4 = fma(s0, d4, a4);
+            }
+            if bc >= 6usize {
+                a5 = fma(s0, d5, a5);
+            }
+            if bc >= 7usize {
+                a6 = fma(s0, d6, a6);
+            }
+            if bc == 8usize {
+                a7 = fma(s0, d7, a7);
+            }
+            b_idx += stride;
+        }
+    }
+
+    let s_0 = plane_sum(a0);
+    let s_1 = plane_sum(a1);
+    let s_2 = plane_sum(a2);
+    let s_3 = plane_sum(a3);
+    let s_4 = plane_sum(a4);
+    let s_5 = plane_sum(a5);
+    let s_6 = plane_sum(a6);
+    let s_7 = plane_sum(a7);
+    if UNIT_POS_PLANE == 0u32 && r0 < rows_u {
+        out[r0] = s_0;
+        out[rows_u + r0] = s_1;
+        if bc >= 3usize {
+            out[2usize * rows_u + r0] = s_2;
+        }
+        if bc >= 4usize {
+            out[3usize * rows_u + r0] = s_3;
+        }
+        if bc >= 5usize {
+            out[4usize * rows_u + r0] = s_4;
+        }
+        if bc >= 6usize {
+            out[5usize * rows_u + r0] = s_5;
+        }
+        if bc >= 7usize {
+            out[6usize * rows_u + r0] = s_6;
+        }
+        if bc == 8usize {
+            out[7usize * rows_u + r0] = s_7;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_u3_tmac_64_batched_b2_8(
+    dev: &UmaDevice,
+    bitplanes: &GpuBuffer,
+    scales: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+) {
+    assert!((2..=8).contains(&batch));
+    let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, rows);
+    unsafe {
+        gemv_u3_tmac_64_b2_8_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            bitplanes.as_arg(),
+            scales.as_arg(),
+            x_rot.as_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+            batch as u32,
+        );
+    }
+    dev.record_launch();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_u3_tmac_64(
     dev: &UmaDevice,
@@ -5104,9 +5471,9 @@ pub fn gemm_u3_tmac_64(
     if batch == 0 || rows == 0 {
         return;
     }
-    let row_quads = rows.div_ceil(4);
-    let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
     if batch == 1 {
+        let row_quads = rows.div_ceil(4);
+        let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
         unsafe {
             gemv_u3_tmac_64_row4_kernel::launch_unchecked(
                 &dev.client,
@@ -5124,6 +5491,12 @@ pub fn gemm_u3_tmac_64(
         dev.record_launch();
         return;
     }
+    if batch <= 8 {
+        gemv_u3_tmac_64_batched_b2_8(dev, bitplanes, scales, x_rot, out, rows, cols, batch);
+        return;
+    }
+    let row_quads = rows.div_ceil(4);
+    let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, row_quads);
     let cubes_z = batch.div_ceil(4) as u32;
     unsafe {
         gemm_u3_tmac_64_tile4_kernel::launch_unchecked(
@@ -5576,8 +5949,10 @@ fn gemm_uprog24_full_wmma_tile16_kernel(
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
     let lane = tid % 32usize;
-    let r_base = (CUBE_POS_X as usize) * 64usize;
-    let t_base = (CUBE_POS_Y as usize) * 64usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let t_base = (swz / n_tiles) * 64usize;
 
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -5879,8 +6254,10 @@ fn gemm_uprog24_full_wmma_tile64_k64_kernel(
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
     let lane = tid % 32usize;
-    let r_base = (CUBE_POS_X as usize) * 64usize;
-    let t_base = (CUBE_POS_Y as usize) * 64usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let t_base = (swz / n_tiles) * 64usize;
 
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -6113,8 +6490,10 @@ fn gemm_uprog24_full_wmma_tile32_k64_kernel(
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
     let lane = tid % 32usize;
-    let r_base = (CUBE_POS_X as usize) * 32usize;
-    let t_base = (CUBE_POS_Y as usize) * 32usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = crate::gemm::swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 32usize;
+    let t_base = (swz / n_tiles) * 32usize;
 
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -6603,8 +6982,8 @@ pub fn gemm_uprog24_full(
         dev.record_launch();
         return;
     }
-    if batch <= MAX_VERIFY_BATCH {
-        gemv_uprog24_verify(
+    if batch <= 8 {
+        gemv_uprog24_batched_b2_8(
             dev, plane_hi, plane_lo, scales, x_rot, out, rows, cols, batch,
         );
         return;
@@ -6956,6 +7335,213 @@ fn gemm_uq4_bf_wmma_64x128_w32_kernel(
     );
 }
 
+/// Single-pass **UQ4_BF (4.50 bpw)** batched GEMV (`1 row` per subgroup, `batch = 2..=8` in registers).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_uq4_bf_b2_8_kernel(
+    qs: &[u32],
+    scales_mins: &[u32],
+    x: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] batch_c: u32,
+) {
+    let cube_idx = (CUBE_POS_Y as usize) * (cubes_x as usize) + (CUBE_POS_X as usize);
+    let plane_in_cube = (UNIT_POS_X as usize) / (PLANE_DIM as usize);
+    let planes_per_cube = (CUBE_DIM_X as usize) / (PLANE_DIM as usize);
+    let r0 = cube_idx * planes_per_cube + plane_in_cube;
+
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 64usize;
+    let bc = comptime!(batch_c as usize);
+
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut a4 = 0.0f32;
+    let mut a5 = 0.0f32;
+    let mut a6 = 0.0f32;
+    let mut a7 = 0.0f32;
+
+    if r0 < rows_u {
+        let mut b_idx = lane;
+        while b_idx < blocks_per_row {
+            let sm = scales_mins[r0 * blocks_per_row + b_idx];
+            let sc = unpack_bf16_lo(sm);
+            let mn = unpack_bf16_hi(sm);
+
+            let mut dq0 = 0.0f32;
+            let mut dq1 = 0.0f32;
+            let mut dq2 = 0.0f32;
+            let mut dq3 = 0.0f32;
+            let mut dq4 = 0.0f32;
+            let mut dq5 = 0.0f32;
+            let mut dq6 = 0.0f32;
+            let mut dq7 = 0.0f32;
+            let mut sx0 = 0.0f32;
+            let mut sx1 = 0.0f32;
+            let mut sx2 = 0.0f32;
+            let mut sx3 = 0.0f32;
+            let mut sx4 = 0.0f32;
+            let mut sx5 = 0.0f32;
+            let mut sx6 = 0.0f32;
+            let mut sx7 = 0.0f32;
+
+            for half_blk in 0..2usize {
+                let qbase = (r0 * blocks_per_row + b_idx) * 8usize + half_blk * 4usize;
+                for wi in 0..4usize {
+                    let w = qs[qbase + wi];
+                    let k_base = b_idx * 64usize + (half_blk * 4usize + wi) * 4usize;
+                    for bi in 0..4usize {
+                        let sh_lo = (bi * 8usize) as u32;
+                        let sh_hi = sh_lo + 4u32;
+                        let f_lo = u4_to_f32_magic((w >> sh_lo) & 0xFu32);
+                        let f_hi = u4_to_f32_magic((w >> sh_hi) & 0xFu32);
+                        let kb = k_base + bi;
+
+                        let x0_lo = x[kb];
+                        let x0_hi = x[kb + 32usize];
+                        sx0 += x0_lo + x0_hi;
+                        dq0 = fma(f_lo, x0_lo, fma(f_hi, x0_hi, dq0));
+
+                        let x1_lo = x[cols_u + kb];
+                        let x1_hi = x[cols_u + kb + 32usize];
+                        sx1 += x1_lo + x1_hi;
+                        dq1 = fma(f_lo, x1_lo, fma(f_hi, x1_hi, dq1));
+
+                        if bc >= 3usize {
+                            let x2_lo = x[2usize * cols_u + kb];
+                            let x2_hi = x[2usize * cols_u + kb + 32usize];
+                            sx2 += x2_lo + x2_hi;
+                            dq2 = fma(f_lo, x2_lo, fma(f_hi, x2_hi, dq2));
+                        }
+                        if bc >= 4usize {
+                            let x3_lo = x[3usize * cols_u + kb];
+                            let x3_hi = x[3usize * cols_u + kb + 32usize];
+                            sx3 += x3_lo + x3_hi;
+                            dq3 = fma(f_lo, x3_lo, fma(f_hi, x3_hi, dq3));
+                        }
+                        if bc >= 5usize {
+                            let x4_lo = x[4usize * cols_u + kb];
+                            let x4_hi = x[4usize * cols_u + kb + 32usize];
+                            sx4 += x4_lo + x4_hi;
+                            dq4 = fma(f_lo, x4_lo, fma(f_hi, x4_hi, dq4));
+                        }
+                        if bc >= 6usize {
+                            let x5_lo = x[5usize * cols_u + kb];
+                            let x5_hi = x[5usize * cols_u + kb + 32usize];
+                            sx5 += x5_lo + x5_hi;
+                            dq5 = fma(f_lo, x5_lo, fma(f_hi, x5_hi, dq5));
+                        }
+                        if bc >= 7usize {
+                            let x6_lo = x[6usize * cols_u + kb];
+                            let x6_hi = x[6usize * cols_u + kb + 32usize];
+                            sx6 += x6_lo + x6_hi;
+                            dq6 = fma(f_lo, x6_lo, fma(f_hi, x6_hi, dq6));
+                        }
+                        if bc == 8usize {
+                            let x7_lo = x[7usize * cols_u + kb];
+                            let x7_hi = x[7usize * cols_u + kb + 32usize];
+                            sx7 += x7_lo + x7_hi;
+                            dq7 = fma(f_lo, x7_lo, fma(f_hi, x7_hi, dq7));
+                        }
+                    }
+                }
+            }
+
+            a0 = fma(sc, dq0, a0) - mn * sx0;
+            a1 = fma(sc, dq1, a1) - mn * sx1;
+            if bc >= 3usize {
+                a2 = fma(sc, dq2, a2) - mn * sx2;
+            }
+            if bc >= 4usize {
+                a3 = fma(sc, dq3, a3) - mn * sx3;
+            }
+            if bc >= 5usize {
+                a4 = fma(sc, dq4, a4) - mn * sx4;
+            }
+            if bc >= 6usize {
+                a5 = fma(sc, dq5, a5) - mn * sx5;
+            }
+            if bc >= 7usize {
+                a6 = fma(sc, dq6, a6) - mn * sx6;
+            }
+            if bc == 8usize {
+                a7 = fma(sc, dq7, a7) - mn * sx7;
+            }
+            b_idx += stride;
+        }
+    }
+
+    let s_0 = plane_sum(a0);
+    let s_1 = plane_sum(a1);
+    let s_2 = plane_sum(a2);
+    let s_3 = plane_sum(a3);
+    let s_4 = plane_sum(a4);
+    let s_5 = plane_sum(a5);
+    let s_6 = plane_sum(a6);
+    let s_7 = plane_sum(a7);
+    if UNIT_POS_PLANE == 0u32 && r0 < rows_u {
+        out[r0] = s_0;
+        out[rows_u + r0] = s_1;
+        if bc >= 3usize {
+            out[2usize * rows_u + r0] = s_2;
+        }
+        if bc >= 4usize {
+            out[3usize * rows_u + r0] = s_3;
+        }
+        if bc >= 5usize {
+            out[4usize * rows_u + r0] = s_4;
+        }
+        if bc >= 6usize {
+            out[5usize * rows_u + r0] = s_5;
+        }
+        if bc >= 7usize {
+            out[6usize * rows_u + r0] = s_6;
+        }
+        if bc == 8usize {
+            out[7usize * rows_u + r0] = s_7;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_uq4_bf_batched_b2_8(
+    dev: &UmaDevice,
+    qs: &GpuBuffer,
+    scales_mins: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+) {
+    assert!((2..=8).contains(&batch));
+    let (cube_dim, cubes_x, cubes_y) = rq_grid(dev, rows);
+    unsafe {
+        gemv_uq4_bf_b2_8_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            qs.as_arg(),
+            scales_mins.as_arg(),
+            x.as_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+            batch as u32,
+        );
+    }
+    dev.record_launch();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_uq4_bf(
     dev: &UmaDevice,
@@ -6972,6 +7558,10 @@ pub fn gemm_uq4_bf(
     }
     if batch == 1 {
         gemv_uq4_bf_rowquad(dev, qs, scales_mins, x, out, rows, cols);
+        return;
+    }
+    if batch <= 8 {
+        gemv_uq4_bf_batched_b2_8(dev, qs, scales_mins, x, out, rows, cols, batch);
         return;
     }
     if dev.supports_cmma_f16_f32

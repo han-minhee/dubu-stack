@@ -645,7 +645,7 @@ fn exchange_mm_comm_peer_bf16(
     comm: &dyn CommBackend,
     scratch: &mut ExecutionScratch,
     len: usize,
-) -> Result<Option<GpuBuffer>> {
+) -> Result<bool> {
     if len > 0
         && comm.wire_dtype() == dubu_dist::WireDType::Bf16
         && comm.world_size() == 2
@@ -659,16 +659,17 @@ fn exchange_mm_comm_peer_bf16(
         );
         let n_bytes = len * 2;
         let tx_bytes = dev.read_bytes(&scratch.mm_comm_bf16_tx)?;
-        let mut peer_gpu_opt: Option<GpuBuffer> = None;
+        let mut received = false;
         match comm.exchange_peer_bytes_in_place_recv(&tx_bytes[..n_bytes], &mut |rmr| {
-            peer_gpu_opt = Some(dev.create_u32_from_bytes(rmr));
+            dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
+            received = true;
         }) {
-            Ok(()) => return Ok(peer_gpu_opt),
+            Ok(()) => return Ok(received),
             Err(dubu_dist::DistError::Unsupported(_)) => {}
             Err(e) => return Err(ModelError::Unsupported(e.to_string())),
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 pub(super) fn all_reduce_mm_comm_inplace(
@@ -680,11 +681,11 @@ pub(super) fn all_reduce_mm_comm_inplace(
     if len == 0 {
         return Ok(None);
     }
-    if let Some(peer_gpu) = exchange_mm_comm_peer_bf16(dev, comm, scratch, len)? {
+    if exchange_mm_comm_peer_bf16(dev, comm, scratch, len)? {
         uma_quant_kernels::add_f32_with_bf16_u32(
             dev,
             &scratch.mm_comm_buf,
-            &peer_gpu,
+            &scratch.mm_comm_bf16_rx,
             &scratch.mm_comm_buf,
             len,
         );
@@ -952,6 +953,9 @@ fn gpu_forward_minimax_m3_core(
     let is_pp = dist.is_some_and(|d| d.is_pp());
     let rank = dist.map_or(0, |d| d.rank());
     let world_size = dist.map_or(1, |d| d.world_size());
+    let is_q4h = kv.config.dtype == KvDType::Q4H;
+    let bsize = mm.msa_block_size.max(1);
+    let total_tokens = start_pos + batch;
 
     if is_tp || is_pp {
         scratch.ensure_mm_comm_buf(dev, batch * h);
@@ -975,7 +979,7 @@ fn gpu_forward_minimax_m3_core(
             let up = dev.create_f32(vals);
             copy_slice(dev, &up, &scratch.residual, 0, 0, batch * h);
         } else {
-            let tok_buf = dev.create_u32(tokens);
+            let tok_buf = scratch.upload_tokens_in_place(dev, tokens);
             if let Some(d) = dist
                 && d.vocab_sharded
             {
@@ -1007,14 +1011,11 @@ fn gpu_forward_minimax_m3_core(
 
     let rot_dim = cfg.frontier.rope_dim.min(hd);
     let attn_scale = cfg.frontier.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
-    let bsize = mm.msa_block_size.max(1);
-    let total_tokens = start_pos + batch;
     let n_blocks = total_tokens.div_ceil(bsize);
-    let is_q4h = kv.config.dtype == KvDType::Q4H;
     let alpha = cfg.frontier.swiglu_oai_alpha;
     let limit = cfg.frontier.swiglu_oai_limit;
 
-    let mut prev_ffn_peer_bf16: Option<GpuBuffer> = None;
+    let mut prev_ffn_peer_bf16 = false;
 
     for layer in &weights.layers {
         let gl = layer.global_layer_idx;
@@ -1036,13 +1037,14 @@ fn gpu_forward_minimax_m3_core(
         let any_qkv_fwht = layer.wq.expects_fwht_input()
             || layer.wk.expects_fwht_input()
             || layer.wv.expects_fwht_input();
-        if let Some(prev_peer_gpu) = prev_ffn_peer_bf16.take() {
+        if prev_ffn_peer_bf16 {
+            prev_ffn_peer_bf16 = false;
             if any_qkv_fwht {
                 norm::fused_add_comm_bf16_rms_norm_fwht(
                     dev,
                     &scratch.residual,
                     &scratch.mm_comm_buf,
-                    &prev_peer_gpu,
+                    &scratch.mm_comm_bf16_rx,
                     &layer.attn_norm,
                     &scratch.normed,
                     &scratch.mm_normed_fwht,
@@ -1055,7 +1057,7 @@ fn gpu_forward_minimax_m3_core(
                     dev,
                     &scratch.residual,
                     &scratch.mm_comm_buf,
-                    &prev_peer_gpu,
+                    &scratch.mm_comm_bf16_rx,
                     &layer.attn_norm,
                     &scratch.normed,
                     batch,
@@ -1753,13 +1755,13 @@ fn gpu_forward_minimax_m3_core(
 
         // Step D: TP AllReduce #1 (Attention output)
         let ffn_needs_fwht = layer.ffn.expects_fwht_input();
-        let mut attn_peer_bf16: Option<GpuBuffer> = None;
+        let mut attn_peer_bf16 = false;
         let attn_delta_buf = if is_tp {
             let t_c = Instant::now();
             let d = dist.unwrap();
             let reduced_fb = if ffn_needs_fwht {
-                if let Some(peer) = exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)? {
-                    attn_peer_bf16 = Some(peer);
+                if exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)? {
+                    attn_peer_bf16 = true;
                     None
                 } else {
                     all_reduce_mm_comm_inplace(dev, &*d.comm, scratch, batch * h)?
@@ -1783,12 +1785,12 @@ fn gpu_forward_minimax_m3_core(
         // Step E: Fused Residual Add + FFN Norm (+ FWHT)
         let t_fn = Instant::now();
         if ffn_needs_fwht {
-            if let Some(peer_gpu) = &attn_peer_bf16 {
+            if attn_peer_bf16 {
                 norm::fused_add_comm_bf16_rms_norm_fwht(
                     dev,
                     &scratch.residual,
                     &scratch.mm_comm_buf,
-                    peer_gpu,
+                    &scratch.mm_comm_bf16_rx,
                     &layer.ffn_norm,
                     &scratch.normed,
                     &scratch.mm_normed_fwht,
@@ -1829,8 +1831,8 @@ fn gpu_forward_minimax_m3_core(
         }
 
         // Step F: Dense Lead or Packed MoE + Shared Expert
-        let wmma_min = moe::moe_wmma_min_batch();
-        if batch >= wmma_min && cfg.n_experts > 0 {
+        let _wmma_min = moe::moe_wmma_min_batch();
+        if batch >= 2 && cfg.n_experts > 0 {
             scratch.ensure_mm_moe_slot_out(dev, batch * cfg.n_experts_used * h);
         }
         let ffn_dst = if is_tp {
@@ -2056,13 +2058,6 @@ fn gpu_forward_minimax_m3_core(
 
                 let _ = ffn_q8_ready;
                 let t_rt = Instant::now();
-                router.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.moe_router_logits,
-                    &scratch.partial_scratch,
-                    batch,
-                );
                 let active_k = if draft_only {
                     std::env::var("DUBU_SELF_DRAFT_TOP_K")
                         .ok()
@@ -2072,18 +2067,45 @@ fn gpu_forward_minimax_m3_core(
                 } else {
                     cfg.n_experts_used
                 };
-                moe::moe_topk_sigmoid_bias(
-                    dev,
-                    &scratch.moe_router_logits,
-                    exp_probs_b.as_ref(),
-                    &scratch.mm_moe_top_idx,
-                    &scratch.mm_moe_top_w,
-                    batch,
-                    cfg.n_experts,
-                    active_k,
-                    cfg.frontier.expert_weights_norm,
-                    cfg.frontier.expert_weights_scale,
-                );
+                if batch == 1
+                    && cfg.n_experts <= 512
+                    && cfg.n_experts * h <= 524_288
+                    && let WeightMatrix::F32 { buf: rw_buf, .. } = router
+                {
+                    moe::moe_router_gemv_topk_sigmoid_bias_b1(
+                        dev,
+                        rw_buf,
+                        &scratch.normed,
+                        exp_probs_b.as_ref(),
+                        &scratch.mm_moe_top_idx,
+                        &scratch.mm_moe_top_w,
+                        cfg.n_experts,
+                        h,
+                        active_k,
+                        cfg.frontier.expert_weights_norm,
+                        cfg.frontier.expert_weights_scale,
+                    );
+                } else {
+                    router.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.moe_router_logits,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                    moe::moe_topk_sigmoid_bias(
+                        dev,
+                        &scratch.moe_router_logits,
+                        exp_probs_b.as_ref(),
+                        &scratch.mm_moe_top_idx,
+                        &scratch.mm_moe_top_w,
+                        batch,
+                        cfg.n_experts,
+                        active_k,
+                        cfg.frontier.expert_weights_norm,
+                        cfg.frontier.expert_weights_scale,
+                    );
+                }
                 if profile.is_some() {
                     let _ = dev.sync();
                     if let Some(p) = profile.as_mut() {
@@ -2095,7 +2117,7 @@ fn gpu_forward_minimax_m3_core(
                 let t_ex = Instant::now();
                 let d_ff_local = gate_exps.rows_per_expert();
                 let shared_opt = has_shared.then_some(&scratch.mm_shared_out);
-                let slot_opt = (batch >= wmma_min).then_some(&scratch.mm_moe_slot_out);
+                let slot_opt = (batch >= 2).then_some(&scratch.mm_moe_slot_out);
                 match (gate_exps, up_exps, down_exps) {
                     (
                         PackedMoeProj::U3Tmac64 {
@@ -2434,14 +2456,12 @@ fn gpu_forward_minimax_m3_core(
         }
 
         // Step G: TP AllReduce #2 (FFN output) + Step H: Residual Add (fused into next attn_norm / output_norm)
-        let mut ffn_peer_bf16: Option<GpuBuffer> = None;
+        let mut ffn_peer_bf16 = false;
         let ffn_delta_buf = if is_tp {
             let t_c = Instant::now();
             let d = dist.unwrap();
-            let reduced_fb = if let Some(peer) =
-                exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)?
-            {
-                ffn_peer_bf16 = Some(peer);
+            let reduced_fb = if exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)? {
+                ffn_peer_bf16 = true;
                 None
             } else {
                 all_reduce_mm_comm_inplace(dev, &*d.comm, scratch, batch * h)?
@@ -2453,17 +2473,17 @@ fn gpu_forward_minimax_m3_core(
         } else {
             None
         };
-        if let Some(peer_gpu) = ffn_peer_bf16 {
+        if ffn_peer_bf16 {
             if capture_hidden {
                 uma_quant_kernels::add_residual_comm_bf16_u32(
                     dev,
                     &scratch.residual,
                     &scratch.mm_comm_buf,
-                    &peer_gpu,
+                    &scratch.mm_comm_bf16_rx,
                     batch * h,
                 );
             } else {
-                prev_ffn_peer_bf16 = Some(peer_gpu);
+                prev_ffn_peer_bf16 = true;
             }
         } else {
             let ffn_delta = ffn_delta_buf.as_ref().unwrap_or(if is_tp {
@@ -2530,12 +2550,12 @@ fn gpu_forward_minimax_m3_core(
 
     // Pipeline Parallel handoff for non-final stages
     if is_pp && rank + 1 < world_size {
-        if let Some(peer_gpu) = prev_ffn_peer_bf16.take() {
+        if prev_ffn_peer_bf16 {
             uma_quant_kernels::add_residual_comm_bf16_u32(
                 dev,
                 &scratch.residual,
                 &scratch.mm_comm_buf,
-                &peer_gpu,
+                &scratch.mm_comm_bf16_rx,
                 batch * h,
             );
         }
@@ -2573,13 +2593,13 @@ fn gpu_forward_minimax_m3_core(
     if run_lm_head {
         let t_lm = Instant::now();
         let lm_batch = if verify_k > 0 { verify_k.min(batch) } else { 1 };
-        if let Some(peer_gpu) = prev_ffn_peer_bf16.take() {
+        if prev_ffn_peer_bf16 {
             if batch == 1 {
                 norm::fused_add_comm_bf16_rms_norm(
                     dev,
                     &scratch.residual,
                     &scratch.mm_comm_buf,
-                    &peer_gpu,
+                    &scratch.mm_comm_bf16_rx,
                     output_norm,
                     &scratch.normed,
                     1,
@@ -2591,7 +2611,7 @@ fn gpu_forward_minimax_m3_core(
                     dev,
                     &scratch.residual,
                     &scratch.mm_comm_buf,
-                    &peer_gpu,
+                    &scratch.mm_comm_bf16_rx,
                     batch * h,
                 );
                 let norm_src = if lm_batch == batch {
@@ -2666,12 +2686,12 @@ fn gpu_forward_minimax_m3_core(
         if let Some(sc) = scoped.as_mut() {
             sc.profile.active_bytes += output_head.gpu_bytes();
         }
-    } else if let Some(peer_gpu) = prev_ffn_peer_bf16.take() {
+    } else if prev_ffn_peer_bf16 {
         uma_quant_kernels::add_residual_comm_bf16_u32(
             dev,
             &scratch.residual,
             &scratch.mm_comm_buf,
-            &peer_gpu,
+            &scratch.mm_comm_bf16_rx,
             batch * h,
         );
     }

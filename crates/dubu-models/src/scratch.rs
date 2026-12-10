@@ -121,6 +121,7 @@ pub struct ExecutionScratch {
     pub mm_dense_act_rot: GpuBuffer,
     pub mm_comm_buf: GpuBuffer,
     pub mm_comm_bf16_tx: GpuBuffer,
+    pub mm_comm_bf16_rx: GpuBuffer,
     pub mm_comm_bf16_tx_host: Vec<u8>,
     pub mm_comm_bf16_rx_host: Vec<u8>,
     pub mm_moe_slot_out: GpuBuffer,
@@ -383,6 +384,11 @@ impl ExecutionScratch {
             } else {
                 mm_len(cfg.hidden_size.div_ceil(2))
             }),
+            mm_comm_bf16_rx: dev.empty_u32(if is_hy4 {
+                (max_batch * cfg.hidden_size).div_ceil(2)
+            } else {
+                mm_len(cfg.hidden_size.div_ceil(2))
+            }),
             mm_comm_bf16_tx_host: if is_mm || is_hy4 {
                 Vec::with_capacity(max_batch * cfg.hidden_size * 2)
             } else {
@@ -443,6 +449,16 @@ impl ExecutionScratch {
             self.token_ids_buf.clone()
         } else {
             dev.create_u32(tokens)
+        }
+    }
+
+    /// Write token IDs into the persistent `token_ids_buf` without allocating or launching a kernel.
+    pub fn upload_tokens_in_place(&self, dev: &UmaDevice, tokens: &[u32]) -> GpuBuffer {
+        if !tokens.is_empty() && tokens.len() <= self.token_ids_buf.len {
+            dev.write_u32(&self.token_ids_buf, tokens);
+            self.token_ids_buf.clone()
+        } else {
+            self.upload_tokens(dev, tokens)
         }
     }
 
@@ -550,6 +566,9 @@ impl ExecutionScratch {
         if self.mm_comm_buf.len != exact {
             self.mm_comm_buf = dev.empty_f32(exact);
             self.mm_comm_bf16_tx = dev.empty_u32(exact.div_ceil(2));
+            self.mm_comm_bf16_rx = dev.empty_u32(exact.div_ceil(2));
+        } else if self.mm_comm_bf16_rx.len != exact.div_ceil(2) {
+            self.mm_comm_bf16_rx = dev.empty_u32(exact.div_ceil(2));
         }
         if self.mm_comm_bf16_tx_host.capacity() < exact * 2 {
             self.mm_comm_bf16_tx_host.reserve(exact * 2);
@@ -696,9 +715,41 @@ impl ExecutionScratch {
             + self.mm_dense_act_rot.byte_len()
             + self.mm_comm_buf.byte_len()
             + self.mm_comm_bf16_tx.byte_len()
+            + self.mm_comm_bf16_rx.byte_len()
             + self.mm_moe_slot_out.byte_len()
             + self.mm_moe_tile_meta.byte_len()
-            + self.mm_moe_tile_count.byte_len()) as u64
+            + self.mm_moe_tile_count.byte_len()
+            + self.hy4_hc_mixes.byte_len()
+            + self.hy4_hc_pre.byte_len()
+            + self.hy4_hc_post.byte_len()
+            + self.hy4_cur.byte_len()
+            + self.hy4_block_out.byte_len()
+            + self.hy4_q_a.byte_len()
+            + self.hy4_q_nope.byte_len()
+            + self.hy4_q_pe.byte_len()
+            + self.hy4_q_abs.byte_len()
+            + self.hy4_q_gate.byte_len()
+            + self.hy4_idx_q.byte_len()
+            + self.hy4_idx_w.byte_len()
+            + self.hy4_idx_k.byte_len()
+            + self.hy4_idx_iv.byte_len()
+            + self.hy4_idx_ig.byte_len()
+            + self.hy4_idx_scores.byte_len()
+            + self.hy4_idx_sel_pos.byte_len()
+            + self.hy4_idx_sel_cnt.byte_len()
+            + self.hy4_moe_top_idx.byte_len()
+            + self.hy4_moe_top_w.byte_len()
+            + self.hy4_moe_act.byte_len()
+            + self.hy4_latent_in.byte_len()
+            + self.hy4_latent_out.byte_len()
+            + self.hy4_shexp_out.byte_len()
+            + self.hy4_engram_rows.byte_len()
+            + self.hy4_engram_valid.byte_len()
+            + self.hy4_engram_normed.byte_len()
+            + self.hy4_engram_kv.byte_len()
+            + self.hy4_engram_bias.byte_len()
+            + self.hy4_engram_gate.byte_len()
+            + self.hy4_mtp_h.byte_len()) as u64
     }
 }
 
@@ -1029,7 +1080,7 @@ impl WeightMatrix {
             scales_per_row_u32,
         } = self
         {
-            if (1..=4).contains(&batch)
+            if (1..=gemv_max).contains(&batch)
                 && use_dp4a_unfused_gemv(dev)
                 && *rows >= 64
                 && cols.is_multiple_of(32)
@@ -1113,7 +1164,7 @@ impl WeightMatrix {
             scales_per_row_u32,
         } = self
         {
-            if (1..=4).contains(&batch)
+            if (1..=gemv_max).contains(&batch)
                 && use_dp4a_unfused_gemv(dev)
                 && *rows >= 64
                 && cols.is_multiple_of(32)
@@ -1859,5 +1910,49 @@ impl WeightMatrix {
                 panic!("unsupported embedding dtype {:?}", self.dtype());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dubu_kernels::BackendPreference;
+
+    #[test]
+    fn scratch_byte_len_includes_comm_and_hy4_buffers() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let mut frontier = crate::config::FrontierConfig::default();
+        frontier.hy4.hc_mult = 4;
+        frontier.hy4.kv_lora_rank = 64;
+        frontier.hy4.q_lora_rank = 64;
+        let cfg = ModelConfig {
+            arch: crate::config::ModelArch::Hy4Flash,
+            n_layers: 2,
+            hidden_size: 128,
+            intermediate_size: 256,
+            expert_intermediate_size: 128,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 32,
+            vocab_size: 256,
+            max_context_len: 512,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            rope_neox: true,
+            tie_word_embeddings: false,
+            has_qkv_bias: false,
+            has_qk_norm: false,
+            n_experts: 8,
+            n_experts_used: 2,
+            frontier,
+        };
+
+        let scratch = ExecutionScratch::new(&dev, &cfg, 2);
+        let min_expected = (scratch.mm_comm_bf16_rx.byte_len()
+            + scratch.hy4_cur.byte_len()
+            + scratch.hy4_block_out.byte_len()
+            + scratch.hy4_engram_gate.byte_len()
+            + scratch.hy4_mtp_h.byte_len()) as u64;
+        assert!(scratch.byte_len() >= min_expected);
     }
 }

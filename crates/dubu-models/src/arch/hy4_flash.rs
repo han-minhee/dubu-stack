@@ -8,7 +8,7 @@ use dubu_kernels::{
     backend::{GpuBuffer, UmaDevice},
     gemv, hyperconn, indexer, moe, norm, rope,
     rope::RopeConfig,
-    sampling,
+    sampling, uma_quant_kernels,
 };
 use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
 
@@ -1113,7 +1113,45 @@ fn hy4_all_reduce_block_out(
     let Some(d) = tp_dist else {
         return Ok(());
     };
+    if len == 0 {
+        return Ok(());
+    }
     scratch.ensure_mm_comm_buf(dev, len);
+    if d.comm.wire_dtype() == dubu_dist::WireDType::Bf16
+        && d.comm.world_size() == 2
+        && len.is_multiple_of(2)
+    {
+        uma_quant_kernels::pack_f32_to_bf16_u32(
+            dev,
+            &scratch.hy4_block_out,
+            &scratch.mm_comm_bf16_tx,
+            len,
+        );
+        let n_bytes = len * 2;
+        let tx_bytes = dev.read_bytes(&scratch.mm_comm_bf16_tx)?;
+        let mut received = false;
+        match d
+            .comm
+            .exchange_peer_bytes_in_place_recv(&tx_bytes[..n_bytes], &mut |rmr| {
+                dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
+                received = true;
+            }) {
+            Ok(()) => {
+                if received {
+                    uma_quant_kernels::add_f32_with_bf16_u32(
+                        dev,
+                        &scratch.hy4_block_out,
+                        &scratch.mm_comm_bf16_rx,
+                        &scratch.hy4_block_out,
+                        len,
+                    );
+                }
+                return Ok(());
+            }
+            Err(dubu_dist::DistError::Unsupported(_)) => {}
+            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
+        }
+    }
     copy_slice(dev, &scratch.hy4_block_out, &scratch.mm_comm_buf, 0, 0, len);
     if let Some(reduced_host) = all_reduce_mm_comm_inplace(dev, d.comm.as_ref(), scratch, len)? {
         copy_slice(dev, &reduced_host, &scratch.hy4_block_out, 0, 0, len);
@@ -1880,25 +1918,45 @@ fn gpu_forward_hy4_ffn(
             };
 
             let t_r = Instant::now();
-            gate_inp.linear(
-                dev,
-                &scratch.normed,
-                &scratch.moe_router_logits,
-                &scratch.partial_scratch,
-                batch,
-            );
-            moe::moe_topk_sigmoid_bias(
-                dev,
-                &scratch.moe_router_logits,
-                exp_probs_b.as_ref(),
-                &scratch.hy4_moe_top_idx,
-                &scratch.hy4_moe_top_w,
-                batch,
-                cfg.n_experts,
-                k_used,
-                cfg.frontier.expert_weights_norm,
-                cfg.frontier.expert_weights_scale,
-            );
+            if batch == 1
+                && cfg.n_experts <= 512
+                && cfg.n_experts * h <= 524_288
+                && let WeightMatrix::F32 { buf: rw_buf, .. } = gate_inp
+            {
+                moe::moe_router_gemv_topk_sigmoid_bias_b1(
+                    dev,
+                    rw_buf,
+                    &scratch.normed,
+                    exp_probs_b.as_ref(),
+                    &scratch.hy4_moe_top_idx,
+                    &scratch.hy4_moe_top_w,
+                    cfg.n_experts,
+                    h,
+                    k_used,
+                    cfg.frontier.expert_weights_norm,
+                    cfg.frontier.expert_weights_scale,
+                );
+            } else {
+                gate_inp.linear(
+                    dev,
+                    &scratch.normed,
+                    &scratch.moe_router_logits,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                moe::moe_topk_sigmoid_bias(
+                    dev,
+                    &scratch.moe_router_logits,
+                    exp_probs_b.as_ref(),
+                    &scratch.hy4_moe_top_idx,
+                    &scratch.hy4_moe_top_w,
+                    batch,
+                    cfg.n_experts,
+                    k_used,
+                    cfg.frontier.expert_weights_norm,
+                    cfg.frontier.expert_weights_scale,
+                );
+            }
             if let Some(p) = prof.as_deref_mut() {
                 let _ = dev.sync();
                 p.moe_router_ms += t_r.elapsed().as_secs_f64() * 1e3;

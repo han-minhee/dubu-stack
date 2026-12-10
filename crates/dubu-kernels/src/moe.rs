@@ -2880,6 +2880,76 @@ pub fn moe_forward_q8_0_grouped(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn moe_forward_q8_0_grouped_no_wmma(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_scales: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_scales: &GpuBuffer,
+    down_qs: &GpuBuffer,
+    down_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    expert_offsets: &GpuBuffer,
+    sorted_tok: &GpuBuffer,
+    sorted_w: &GpuBuffer,
+    slot_to_sorted: &GpuBuffer,
+    grouped_x_qs: &GpuBuffer,
+    grouped_x_scales: &GpuBuffer,
+    grouped_act_qs: &GpuBuffer,
+    grouped_act_scales: &GpuBuffer,
+    grouped_out: &GpuBuffer,
+    shared_out: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    gu_qs_row_stride_u32: usize,
+    gu_scales_per_row_u32: usize,
+    down_qs_row_stride_u32: usize,
+    down_scales_per_row_u32: usize,
+) {
+    moe_forward_q8_0_grouped_impl(
+        dev,
+        gate_qs,
+        gate_scales,
+        up_qs,
+        up_scales,
+        down_qs,
+        down_scales,
+        x_qs,
+        x_scales,
+        top_idx,
+        top_w,
+        expert_offsets,
+        sorted_tok,
+        sorted_w,
+        slot_to_sorted,
+        grouped_x_qs,
+        grouped_x_scales,
+        grouped_act_qs,
+        grouped_act_scales,
+        grouped_out,
+        shared_out,
+        out,
+        batch,
+        n_experts,
+        h,
+        d_ff,
+        k_used,
+        gu_qs_row_stride_u32,
+        gu_scales_per_row_u32,
+        down_qs_row_stride_u32,
+        down_scales_per_row_u32,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn moe_forward_q8_0_grouped_force_wmma(
     dev: &UmaDevice,
     gate_qs: &GpuBuffer,
@@ -3468,6 +3538,310 @@ fn moe_topk_sigmoid_bias_w32_kernel(
             top_w[out_base + slot] = sel_w[slot] * scale;
         }
     }
+}
+
+/// Fused `B=1` F32 Router-GEMV + Sigmoid+Bias + Top-K selection (`n_experts <= 512`, 1 launch).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_router_gemv_topk_sigmoid_bias_b1_kernel(
+    router_w: &[f32],
+    x: &[f32],
+    bias: &[f32],
+    top_idx: &mut [u32],
+    top_w: &mut [f32],
+    n_experts: u32,
+    h: u32,
+    k_used: u32,
+    weight_scale: f32,
+    #[comptime] has_bias: bool,
+    #[comptime] renorm: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let n_exp = n_experts as usize;
+    let h_u = h as usize;
+    let k_u = k_used as usize;
+
+    let mut sh_scores = Shared::<[f32]>::new_slice(MAX_EXPERTS_GPU);
+    let mut sh_probs = Shared::<[f32]>::new_slice(MAX_EXPERTS_GPU);
+    let mut sh_bval = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_bidx = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_pick_w = Shared::<[f32]>::new_slice(MAX_TOPK_GPU);
+    let mut sh_pick_i = Shared::<[u32]>::new_slice(MAX_TOPK_GPU);
+
+    let mut e = p;
+    while e < n_exp {
+        let row_off = e * h_u;
+        let mut acc = 0.0f32;
+        let mut k = lane;
+        while k < h_u {
+            acc = fma(router_w[row_off + k], x[k], acc);
+            k += stride;
+        }
+        let logit = plane_sum(acc);
+        if lane == 0usize {
+            let pr = 1.0f32 / (1.0f32 + f32::exp(-logit));
+            sh_probs[e] = pr;
+            sh_scores[e] = if has_bias { pr + bias[e] } else { pr };
+        }
+        e += n_planes;
+    }
+    sync_cube();
+
+    for slot in 0..k_u {
+        let mut best_v = f32::new(-1.0e30_f32);
+        let mut best_i = 0u32;
+        let mut ei = tid;
+        while ei < n_exp {
+            let v = sh_scores[ei];
+            let i_u = ei as u32;
+            if v > best_v || (v == best_v && i_u < best_i) {
+                best_v = v;
+                best_i = i_u;
+            }
+            ei += cdim;
+        }
+        sh_bval[tid] = best_v;
+        sh_bidx[tid] = best_i;
+        sync_cube();
+
+        let mut st = cdim / 2usize;
+        while st > 0usize {
+            if tid < st {
+                let rv = sh_bval[tid + st];
+                let lv = sh_bval[tid];
+                let ri = sh_bidx[tid + st];
+                let li = sh_bidx[tid];
+                if rv > lv || (rv == lv && ri < li) {
+                    sh_bval[tid] = rv;
+                    sh_bidx[tid] = ri;
+                }
+            }
+            sync_cube();
+            st /= 2usize;
+        }
+
+        if tid == 0usize {
+            let chosen_i = sh_bidx[0] as usize;
+            sh_pick_i[slot] = sh_bidx[0];
+            sh_pick_w[slot] = sh_probs[chosen_i];
+            sh_scores[chosen_i] = f32::new(-1.0e30_f32);
+        }
+        sync_cube();
+    }
+
+    if tid == 0usize {
+        let mut w_sum = 0.0f32;
+        for slot in 0..k_u {
+            w_sum += sh_pick_w[slot];
+        }
+        let scale = if renorm && k_u > 1usize {
+            weight_scale / f32::max(w_sum, 1.0e-9_f32)
+        } else {
+            weight_scale
+        };
+        for slot in 0..k_u {
+            top_idx[slot] = sh_pick_i[slot];
+            top_w[slot] = sh_pick_w[slot] * scale;
+        }
+    }
+}
+
+/// Fused `B=1` F32 Router-GEMV + Top-K Softmax selection (`n_experts <= 512`, 1 launch).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_router_gemv_topk_softmax_b1_kernel(
+    router_w: &[f32],
+    x: &[f32],
+    top_idx: &mut [u32],
+    top_w: &mut [f32],
+    n_experts: u32,
+    h: u32,
+    k_used: u32,
+    weight_scale: f32,
+    tail_skip_ratio: f32,
+    #[comptime] renorm: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let n_exp = n_experts as usize;
+    let h_u = h as usize;
+    let k_u = k_used as usize;
+
+    let mut sh_logits = Shared::<[f32]>::new_slice(MAX_EXPERTS_GPU);
+    let mut sh_bval = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_bidx = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_pick_w = Shared::<[f32]>::new_slice(MAX_TOPK_GPU);
+    let mut sh_pick_i = Shared::<[u32]>::new_slice(MAX_TOPK_GPU);
+
+    let mut e = p;
+    while e < n_exp {
+        let row_off = e * h_u;
+        let mut acc = 0.0f32;
+        let mut k = lane;
+        while k < h_u {
+            acc = fma(router_w[row_off + k], x[k], acc);
+            k += stride;
+        }
+        let logit = plane_sum(acc);
+        if lane == 0usize {
+            sh_logits[e] = logit;
+        }
+        e += n_planes;
+    }
+    sync_cube();
+
+    for slot in 0..k_u {
+        let mut best_v = f32::new(-1.0e30_f32);
+        let mut best_i = 0u32;
+        let mut ei = tid;
+        while ei < n_exp {
+            let v = sh_logits[ei];
+            let i_u = ei as u32;
+            if v > best_v || (v == best_v && i_u < best_i) {
+                best_v = v;
+                best_i = i_u;
+            }
+            ei += cdim;
+        }
+        sh_bval[tid] = best_v;
+        sh_bidx[tid] = best_i;
+        sync_cube();
+
+        let mut st = cdim / 2usize;
+        while st > 0usize {
+            if tid < st {
+                let rv = sh_bval[tid + st];
+                let lv = sh_bval[tid];
+                let ri = sh_bidx[tid + st];
+                let li = sh_bidx[tid];
+                if rv > lv || (rv == lv && ri < li) {
+                    sh_bval[tid] = rv;
+                    sh_bidx[tid] = ri;
+                }
+            }
+            sync_cube();
+            st /= 2usize;
+        }
+
+        if tid == 0usize {
+            let chosen_i = sh_bidx[0] as usize;
+            sh_pick_i[slot] = sh_bidx[0];
+            sh_pick_w[slot] = sh_bval[0];
+            sh_logits[chosen_i] = f32::new(-1.0e30_f32);
+        }
+        sync_cube();
+    }
+
+    if tid == 0usize {
+        let max_l = sh_pick_w[0];
+        let mut exp_sum = 0.0f32;
+        for slot in 0..k_u {
+            let ev = f32::exp(sh_pick_w[slot] - max_l);
+            sh_pick_w[slot] = ev;
+            exp_sum += ev;
+        }
+        let thresh = sh_pick_w[0] * tail_skip_ratio;
+        let mut active_sum = 0.0f32;
+        for slot in 0..k_u {
+            if slot > 0usize && tail_skip_ratio > 0.0f32 && sh_pick_w[slot] < thresh {
+                sh_pick_w[slot] = 0.0f32;
+            }
+            active_sum += sh_pick_w[slot];
+        }
+        let denom = if renorm {
+            f32::max(active_sum, 1.0e-9_f32)
+        } else {
+            f32::max(exp_sum, 1.0e-9_f32)
+        };
+        for slot in 0..k_u {
+            top_idx[slot] = sh_pick_i[slot];
+            top_w[slot] = (sh_pick_w[slot] / denom) * weight_scale;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_gemv_topk_sigmoid_bias_b1(
+    dev: &UmaDevice,
+    router_w_f32: &GpuBuffer,
+    x: &GpuBuffer,
+    bias: Option<&GpuBuffer>,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    n_experts: usize,
+    h: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+) {
+    assert!(n_experts <= MAX_EXPERTS_GPU && k_used <= MAX_TOPK_GPU && k_used <= n_experts);
+    let has_bias = bias.is_some();
+    let bias_arg = bias.unwrap_or(x);
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        moe_router_gemv_topk_sigmoid_bias_b1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            router_w_f32.as_arg(),
+            x.as_arg(),
+            bias_arg.as_arg(),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            n_experts as u32,
+            h as u32,
+            k_used as u32,
+            weight_scale,
+            has_bias,
+            renorm,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_gemv_topk_softmax_b1(
+    dev: &UmaDevice,
+    router_w_f32: &GpuBuffer,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    n_experts: usize,
+    h: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+    tail_skip_ratio: f32,
+) {
+    assert!(n_experts <= MAX_EXPERTS_GPU && k_used <= MAX_TOPK_GPU && k_used <= n_experts);
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        moe_router_gemv_topk_softmax_b1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            router_w_f32.as_arg(),
+            x.as_arg(),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            n_experts as u32,
+            h as u32,
+            k_used as u32,
+            weight_scale,
+            tail_skip_ratio,
+            renorm,
+        );
+    }
+    dev.record_launch();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5389,7 +5763,8 @@ fn write_swiglu_splitk_elem(
     }
 }
 
-/// Builds up to 16-slot expert tile metadata directly on GPU (`CubeDim=128`, 1 WG) via LDS `sh_top` (`n_slots <= 6144`).
+/// Builds up to 16-slot expert tile metadata directly on GPU (`CubeDim=256`, 1 WG, up to 512 experts)
+/// via LDS `sh_top` (`n_slots <= 6144`).
 #[cube(launch_unchecked)]
 #[allow(clippy::manual_div_ceil)]
 fn moe_build_tiles16_gpu_kernel(
@@ -5402,31 +5777,39 @@ fn moe_build_tiles16_gpu_kernel(
     let tid = UNIT_POS_X as usize;
     let ns = n_slots as usize;
     let ku = k_used as usize;
-    let exp_u = tid as u32;
+    let e0 = tid;
+    let e1 = tid + 256usize;
+    let e0_u = e0 as u32;
+    let e1_u = e1 as u32;
 
     let mut sh_top = Shared::<[u32]>::new_slice(6144usize);
-    let mut sh_cnt = Shared::<[u32]>::new_slice(128usize);
-    let mut sh_off = Shared::<[u32]>::new_slice(128usize);
+    let mut sh_cnt = Shared::<[u32]>::new_slice(512usize);
+    let mut sh_off = Shared::<[u32]>::new_slice(512usize);
 
     let mut li = tid;
     while li < ns {
         sh_top[li] = top_idx[li];
-        li += 128usize;
+        li += 256usize;
     }
     sync_cube();
 
-    let mut cnt = 0usize;
+    let mut cnt0 = 0usize;
+    let mut cnt1 = 0usize;
     for i in 0..ns {
-        if sh_top[i] == exp_u {
-            cnt += 1usize;
+        let ex = sh_top[i];
+        if ex == e0_u {
+            cnt0 += 1usize;
+        } else if ex == e1_u {
+            cnt1 += 1usize;
         }
     }
-    sh_cnt[tid] = ((cnt + 15usize) / 16usize) as u32;
+    sh_cnt[e0] = ((cnt0 + 15usize) / 16usize) as u32;
+    sh_cnt[e1] = ((cnt1 + 15usize) / 16usize) as u32;
     sync_cube();
 
     if tid == 0usize {
         let mut acc = 0u32;
-        for e in 0..128usize {
+        for e in 0..512usize {
             sh_off[e] = acc;
             acc += sh_cnt[e];
         }
@@ -5434,18 +5817,18 @@ fn moe_build_tiles16_gpu_kernel(
     }
     sync_cube();
 
-    if cnt > 0usize {
-        let base_tile = sh_off[tid] as usize;
+    if cnt0 > 0usize {
+        let base_tile = sh_off[e0] as usize;
         let mut seen = 0usize;
         for i in 0..ns {
-            if sh_top[i] == exp_u {
+            if sh_top[i] == e0_u {
                 let tile_idx = base_tile + (seen / 16usize);
                 let pos = seen % 16usize;
                 let tm = tile_idx * 34usize;
                 if pos == 0usize {
-                    let rem = cnt - seen;
+                    let rem = cnt0 - seen;
                     let tcnt = if rem >= 16usize { 16u32 } else { rem as u32 };
-                    tile_meta[tm] = exp_u;
+                    tile_meta[tm] = e0_u;
                     tile_meta[tm + 1usize] = tcnt;
                 }
                 tile_meta[tm + 2usize + pos * 2usize] = (i / ku) as u32;
@@ -5453,6 +5836,1720 @@ fn moe_build_tiles16_gpu_kernel(
                 seen += 1usize;
             }
         }
+    }
+    if cnt1 > 0usize {
+        let base_tile = sh_off[e1] as usize;
+        let mut seen = 0usize;
+        for i in 0..ns {
+            if sh_top[i] == e1_u {
+                let tile_idx = base_tile + (seen / 16usize);
+                let pos = seen % 16usize;
+                let tm = tile_idx * 34usize;
+                if pos == 0usize {
+                    let rem = cnt1 - seen;
+                    let tcnt = if rem >= 16usize { 16u32 } else { rem as u32 };
+                    tile_meta[tm] = e1_u;
+                    tile_meta[tm + 1usize] = tcnt;
+                }
+                tile_meta[tm + 2usize + pos * 2usize] = (i / ku) as u32;
+                tile_meta[tm + 3usize + pos * 2usize] = (i % ku) as u32;
+                seen += 1usize;
+            }
+        }
+    }
+}
+
+pub fn moe_build_tiles16_gpu(
+    dev: &UmaDevice,
+    top_idx: &GpuBuffer,
+    tile_meta: &GpuBuffer,
+    tile_count: &GpuBuffer,
+    n_slots: usize,
+    k_used: usize,
+) {
+    assert!(n_slots <= 6144);
+    unsafe {
+        moe_build_tiles16_gpu_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(256),
+            top_idx.as_arg(),
+            tile_meta.as_arg(),
+            tile_count.as_arg(),
+            n_slots as u32,
+            k_used as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Sparse multi-token grouped Stage 1 GEMV for `U3_TMAC_64` (`B = 2..wmma_min-1`):
+/// reads each active expert's weight block ONCE per 4-token chunk inside a tile (no WMMA lane waste).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_gate_up_u3_tmac_64_sparse_tile16_kernel(
+    gate_bp: &[u32],
+    gate_sc: &[u32],
+    up_bp: &[u32],
+    up_sc: &[u32],
+    x_rot: &[f32],
+    tile_meta: &[u32],
+    tile_count: &[u32],
+    act_out: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    bp_exp_stride: u32,
+    sc_exp_stride: u32,
+    alpha: f32,
+    limit: f32,
+    #[comptime] fuse_fwht: bool,
+) {
+    let tile = CUBE_POS_Y as usize;
+    if tile >= (tile_count[0] as usize) {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let plane_in_cube = PLANE_POS as usize;
+    let n_planes = (CUBE_DIM_X as usize) / (PLANE_DIM as usize);
+    let rq = (CUBE_POS_X as usize) * n_planes + plane_in_cube;
+    let row0 = rq * 4usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+
+    let dff_u = d_ff as usize;
+    let h_u = h as usize;
+    let ku = k_used as usize;
+    let bpr = h_u / 64usize;
+
+    let tm = tile * 34usize;
+    let exp_id = tile_meta[tm] as usize;
+    let cnt = tile_meta[tm + 1usize] as usize;
+    let bp_base = exp_id * (bp_exp_stride as usize);
+    let sc_base = exp_id * (sc_exp_stride as usize);
+
+    let mut sh_fwht = Shared::<[f32]>::new_slice(32usize);
+
+    let mut p0 = 0usize;
+    while p0 < cnt {
+        let rem = cnt - p0;
+        let sub = if rem >= 4usize { 4usize } else { rem };
+        let t0 = tile_meta[tm + 2usize + p0 * 2usize] as usize;
+        let k0 = tile_meta[tm + 3usize + p0 * 2usize] as usize;
+        let t1 = if sub >= 2usize {
+            tile_meta[tm + 4usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k1 = if sub >= 2usize {
+            tile_meta[tm + 5usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let t2 = if sub >= 3usize {
+            tile_meta[tm + 6usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k2 = if sub >= 3usize {
+            tile_meta[tm + 7usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let t3 = if sub == 4usize {
+            tile_meta[tm + 8usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k3 = if sub == 4usize {
+            tile_meta[tm + 9usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+
+        // Process 1 row/plane per sub-iteration? No, 1 row per token pass or 2 rows?
+        // Accumulate 4 rows x 4 tokens = 16 f32s for gate + 16 f32s for up = 32 accumulators (fits well in Wave32 VGPRs).
+        let mut g00 = 0.0f32;
+        let mut g01 = 0.0f32;
+        let mut g02 = 0.0f32;
+        let mut g03 = 0.0f32;
+        let mut g10 = 0.0f32;
+        let mut g11 = 0.0f32;
+        let mut g12 = 0.0f32;
+        let mut g13 = 0.0f32;
+        let mut g20 = 0.0f32;
+        let mut g21 = 0.0f32;
+        let mut g22 = 0.0f32;
+        let mut g23 = 0.0f32;
+        let mut g30 = 0.0f32;
+        let mut g31 = 0.0f32;
+        let mut g32 = 0.0f32;
+        let mut g33 = 0.0f32;
+
+        let mut u00 = 0.0f32;
+        let mut u01 = 0.0f32;
+        let mut u02 = 0.0f32;
+        let mut u03 = 0.0f32;
+        let mut u10 = 0.0f32;
+        let mut u11 = 0.0f32;
+        let mut u12 = 0.0f32;
+        let mut u13 = 0.0f32;
+        let mut u20 = 0.0f32;
+        let mut u21 = 0.0f32;
+        let mut u22 = 0.0f32;
+        let mut u23 = 0.0f32;
+        let mut u30 = 0.0f32;
+        let mut u31 = 0.0f32;
+        let mut u32 = 0.0f32;
+        let mut u33 = 0.0f32;
+
+        if row0 < dff_u {
+            let r0_off = row0 * bpr * 6usize;
+            let r1_off = if row0 + 1usize < dff_u {
+                (row0 + 1usize) * bpr * 6usize
+            } else {
+                r0_off
+            };
+            let r2_off = if row0 + 2usize < dff_u {
+                (row0 + 2usize) * bpr * 6usize
+            } else {
+                r0_off
+            };
+            let r3_off = if row0 + 3usize < dff_u {
+                (row0 + 3usize) * bpr * 6usize
+            } else {
+                r0_off
+            };
+
+            let mut b_idx = lane;
+            while b_idx < bpr {
+                let g_sp = gate_sc[sc_base + rq * bpr + b_idx];
+                let u_sp = up_sc[sc_base + rq * bpr + b_idx];
+                let gs0 = unpack_ue5m3(g_sp);
+                let gs1 = unpack_ue5m3(g_sp >> 8u32);
+                let gs2 = unpack_ue5m3(g_sp >> 16u32);
+                let gs3 = unpack_ue5m3(g_sp >> 24u32);
+                let us0 = unpack_ue5m3(u_sp);
+                let us1 = unpack_ue5m3(u_sp >> 8u32);
+                let us2 = unpack_ue5m3(u_sp >> 16u32);
+                let us3 = unpack_ue5m3(u_sp >> 24u32);
+
+                let mut dg00 = 0.0f32;
+                let mut dg01 = 0.0f32;
+                let mut dg02 = 0.0f32;
+                let mut dg03 = 0.0f32;
+                let mut dg10 = 0.0f32;
+                let mut dg11 = 0.0f32;
+                let mut dg12 = 0.0f32;
+                let mut dg13 = 0.0f32;
+                let mut dg20 = 0.0f32;
+                let mut dg21 = 0.0f32;
+                let mut dg22 = 0.0f32;
+                let mut dg23 = 0.0f32;
+                let mut dg30 = 0.0f32;
+                let mut dg31 = 0.0f32;
+                let mut dg32 = 0.0f32;
+                let mut dg33 = 0.0f32;
+
+                let mut du00 = 0.0f32;
+                let mut du01 = 0.0f32;
+                let mut du02 = 0.0f32;
+                let mut du03 = 0.0f32;
+                let mut du10 = 0.0f32;
+                let mut du11 = 0.0f32;
+                let mut du12 = 0.0f32;
+                let mut du13 = 0.0f32;
+                let mut du20 = 0.0f32;
+                let mut du21 = 0.0f32;
+                let mut du22 = 0.0f32;
+                let mut du23 = 0.0f32;
+                let mut du30 = 0.0f32;
+                let mut du31 = 0.0f32;
+                let mut du32 = 0.0f32;
+                let mut du33 = 0.0f32;
+
+                for half in 0..2usize {
+                    let bp_off = b_idx * 6usize + half * 3usize;
+                    let mut gm2_0 = gate_bp[bp_base + r0_off + bp_off];
+                    let mut gm1_0 = gate_bp[bp_base + r0_off + bp_off + 1usize];
+                    let mut gm0_0 = gate_bp[bp_base + r0_off + bp_off + 2usize];
+                    let mut gm2_1 = gate_bp[bp_base + r1_off + bp_off];
+                    let mut gm1_1 = gate_bp[bp_base + r1_off + bp_off + 1usize];
+                    let mut gm0_1 = gate_bp[bp_base + r1_off + bp_off + 2usize];
+                    let mut gm2_2 = gate_bp[bp_base + r2_off + bp_off];
+                    let mut gm1_2 = gate_bp[bp_base + r2_off + bp_off + 1usize];
+                    let mut gm0_2 = gate_bp[bp_base + r2_off + bp_off + 2usize];
+                    let mut gm2_3 = gate_bp[bp_base + r3_off + bp_off];
+                    let mut gm1_3 = gate_bp[bp_base + r3_off + bp_off + 1usize];
+                    let mut gm0_3 = gate_bp[bp_base + r3_off + bp_off + 2usize];
+
+                    let mut um2_0 = up_bp[bp_base + r0_off + bp_off];
+                    let mut um1_0 = up_bp[bp_base + r0_off + bp_off + 1usize];
+                    let mut um0_0 = up_bp[bp_base + r0_off + bp_off + 2usize];
+                    let mut um2_1 = up_bp[bp_base + r1_off + bp_off];
+                    let mut um1_1 = up_bp[bp_base + r1_off + bp_off + 1usize];
+                    let mut um0_1 = up_bp[bp_base + r1_off + bp_off + 2usize];
+                    let mut um2_2 = up_bp[bp_base + r2_off + bp_off];
+                    let mut um1_2 = up_bp[bp_base + r2_off + bp_off + 1usize];
+                    let mut um0_2 = up_bp[bp_base + r2_off + bp_off + 2usize];
+                    let mut um2_3 = up_bp[bp_base + r3_off + bp_off];
+                    let mut um1_3 = up_bp[bp_base + r3_off + bp_off + 1usize];
+                    let mut um0_3 = up_bp[bp_base + r3_off + bp_off + 2usize];
+
+                    let k_base = b_idx * 64usize + half * 32usize;
+                    for i in 0..32usize {
+                        let gw0 = f32::cast_from(
+                            ((gm2_0 & 1u32) << 2u32) | ((gm1_0 & 1u32) << 1u32) | (gm0_0 & 1u32),
+                        ) - 3.5f32;
+                        let gw1 = f32::cast_from(
+                            ((gm2_1 & 1u32) << 2u32) | ((gm1_1 & 1u32) << 1u32) | (gm0_1 & 1u32),
+                        ) - 3.5f32;
+                        let gw2 = f32::cast_from(
+                            ((gm2_2 & 1u32) << 2u32) | ((gm1_2 & 1u32) << 1u32) | (gm0_2 & 1u32),
+                        ) - 3.5f32;
+                        let gw3 = f32::cast_from(
+                            ((gm2_3 & 1u32) << 2u32) | ((gm1_3 & 1u32) << 1u32) | (gm0_3 & 1u32),
+                        ) - 3.5f32;
+                        let uw0 = f32::cast_from(
+                            ((um2_0 & 1u32) << 2u32) | ((um1_0 & 1u32) << 1u32) | (um0_0 & 1u32),
+                        ) - 3.5f32;
+                        let uw1 = f32::cast_from(
+                            ((um2_1 & 1u32) << 2u32) | ((um1_1 & 1u32) << 1u32) | (um0_1 & 1u32),
+                        ) - 3.5f32;
+                        let uw2 = f32::cast_from(
+                            ((um2_2 & 1u32) << 2u32) | ((um1_2 & 1u32) << 1u32) | (um0_2 & 1u32),
+                        ) - 3.5f32;
+                        let uw3 = f32::cast_from(
+                            ((um2_3 & 1u32) << 2u32) | ((um1_3 & 1u32) << 1u32) | (um0_3 & 1u32),
+                        ) - 3.5f32;
+
+                        let xv0 = x_rot[t0 * h_u + k_base + i];
+                        dg00 = fma(gw0, xv0, dg00);
+                        dg10 = fma(gw1, xv0, dg10);
+                        dg20 = fma(gw2, xv0, dg20);
+                        dg30 = fma(gw3, xv0, dg30);
+                        du00 = fma(uw0, xv0, du00);
+                        du10 = fma(uw1, xv0, du10);
+                        du20 = fma(uw2, xv0, du20);
+                        du30 = fma(uw3, xv0, du30);
+
+                        if sub >= 2usize {
+                            let xv1 = x_rot[t1 * h_u + k_base + i];
+                            dg01 = fma(gw0, xv1, dg01);
+                            dg11 = fma(gw1, xv1, dg11);
+                            dg21 = fma(gw2, xv1, dg21);
+                            dg31 = fma(gw3, xv1, dg31);
+                            du01 = fma(uw0, xv1, du01);
+                            du11 = fma(uw1, xv1, du11);
+                            du21 = fma(uw2, xv1, du21);
+                            du31 = fma(uw3, xv1, du31);
+                        }
+                        if sub >= 3usize {
+                            let xv2 = x_rot[t2 * h_u + k_base + i];
+                            dg02 = fma(gw0, xv2, dg02);
+                            dg12 = fma(gw1, xv2, dg12);
+                            dg22 = fma(gw2, xv2, dg22);
+                            dg32 = fma(gw3, xv2, dg32);
+                            du02 = fma(uw0, xv2, du02);
+                            du12 = fma(uw1, xv2, du12);
+                            du22 = fma(uw2, xv2, du22);
+                            du32 = fma(uw3, xv2, du32);
+                        }
+                        if sub == 4usize {
+                            let xv3 = x_rot[t3 * h_u + k_base + i];
+                            dg03 = fma(gw0, xv3, dg03);
+                            dg13 = fma(gw1, xv3, dg13);
+                            dg23 = fma(gw2, xv3, dg23);
+                            dg33 = fma(gw3, xv3, dg33);
+                            du03 = fma(uw0, xv3, du03);
+                            du13 = fma(uw1, xv3, du13);
+                            du23 = fma(uw2, xv3, du23);
+                            du33 = fma(uw3, xv3, du33);
+                        }
+
+                        gm2_0 >>= 1u32;
+                        gm1_0 >>= 1u32;
+                        gm0_0 >>= 1u32;
+                        gm2_1 >>= 1u32;
+                        gm1_1 >>= 1u32;
+                        gm0_1 >>= 1u32;
+                        gm2_2 >>= 1u32;
+                        gm1_2 >>= 1u32;
+                        gm0_2 >>= 1u32;
+                        gm2_3 >>= 1u32;
+                        gm1_3 >>= 1u32;
+                        gm0_3 >>= 1u32;
+                        um2_0 >>= 1u32;
+                        um1_0 >>= 1u32;
+                        um0_0 >>= 1u32;
+                        um2_1 >>= 1u32;
+                        um1_1 >>= 1u32;
+                        um0_1 >>= 1u32;
+                        um2_2 >>= 1u32;
+                        um1_2 >>= 1u32;
+                        um0_2 >>= 1u32;
+                        um2_3 >>= 1u32;
+                        um1_3 >>= 1u32;
+                        um0_3 >>= 1u32;
+                    }
+                }
+
+                g00 += gs0 * dg00;
+                g10 += gs1 * dg10;
+                g20 += gs2 * dg20;
+                g30 += gs3 * dg30;
+                u00 += us0 * du00;
+                u10 += us1 * du10;
+                u20 += us2 * du20;
+                u30 += us3 * du30;
+                if sub >= 2usize {
+                    g01 += gs0 * dg01;
+                    g11 += gs1 * dg11;
+                    g21 += gs2 * dg21;
+                    g31 += gs3 * dg31;
+                    u01 += us0 * du01;
+                    u11 += us1 * du11;
+                    u21 += us2 * du21;
+                    u31 += us3 * du31;
+                }
+                if sub >= 3usize {
+                    g02 += gs0 * dg02;
+                    g12 += gs1 * dg12;
+                    g22 += gs2 * dg22;
+                    g32 += gs3 * dg32;
+                    u02 += us0 * du02;
+                    u12 += us1 * du12;
+                    u22 += us2 * du22;
+                    u32 += us3 * du32;
+                }
+                if sub == 4usize {
+                    g03 += gs0 * dg03;
+                    g13 += gs1 * dg13;
+                    g23 += gs2 * dg23;
+                    g33 += gs3 * dg33;
+                    u03 += us0 * du03;
+                    u13 += us1 * du13;
+                    u23 += us2 * du23;
+                    u33 += us3 * du33;
+                }
+                b_idx += stride;
+            }
+        }
+
+        let sg00 = plane_sum(g00);
+        let sg10 = plane_sum(g10);
+        let sg20 = plane_sum(g20);
+        let sg30 = plane_sum(g30);
+        let su00 = plane_sum(u00);
+        let su10 = plane_sum(u10);
+        let su20 = plane_sum(u20);
+        let su30 = plane_sum(u30);
+        let sg01 = plane_sum(g01);
+        let sg11 = plane_sum(g11);
+        let sg21 = plane_sum(g21);
+        let sg31 = plane_sum(g31);
+        let su01 = plane_sum(u01);
+        let su11 = plane_sum(u11);
+        let su21 = plane_sum(u21);
+        let su31 = plane_sum(u31);
+        let sg02 = plane_sum(g02);
+        let sg12 = plane_sum(g12);
+        let sg22 = plane_sum(g22);
+        let sg32 = plane_sum(g32);
+        let su02 = plane_sum(u02);
+        let su12 = plane_sum(u12);
+        let su22 = plane_sum(u22);
+        let su32 = plane_sum(u32);
+        let sg03 = plane_sum(g03);
+        let sg13 = plane_sum(g13);
+        let sg23 = plane_sum(g23);
+        let sg33 = plane_sum(g33);
+        let su03 = plane_sum(u03);
+        let su13 = plane_sum(u13);
+        let su23 = plane_sum(u23);
+        let su33 = plane_sum(u33);
+
+        if comptime!(fuse_fwht) {
+            let block_row0 = (CUBE_POS_X as usize) * 32usize;
+            let sl0 = (t0 * ku + k0) * dff_u + block_row0;
+            if lane == 0usize {
+                let p_off = plane_in_cube * 4usize;
+                if row0 < dff_u {
+                    sh_fwht[p_off] = swiglu_act_val(sg00, su00, alpha, limit, true);
+                }
+                if row0 + 1usize < dff_u {
+                    sh_fwht[p_off + 1usize] = swiglu_act_val(sg10, su10, alpha, limit, true);
+                }
+                if row0 + 2usize < dff_u {
+                    sh_fwht[p_off + 2usize] = swiglu_act_val(sg20, su20, alpha, limit, true);
+                }
+                if row0 + 3usize < dff_u {
+                    sh_fwht[p_off + 3usize] = swiglu_act_val(sg30, su30, alpha, limit, true);
+                }
+            }
+            sync_cube();
+            if tid < 32usize && block_row0 + tid < dff_u {
+                let rot = moe_shuffle_fwht32_lane(sh_fwht[tid], tid as u32);
+                act_out[sl0 + tid] = rot;
+            }
+            sync_cube();
+            if sub >= 2usize {
+                let sl1 = (t1 * ku + k1) * dff_u + block_row0;
+                if lane == 0usize {
+                    let p_off = plane_in_cube * 4usize;
+                    if row0 < dff_u {
+                        sh_fwht[p_off] = swiglu_act_val(sg01, su01, alpha, limit, true);
+                    }
+                    if row0 + 1usize < dff_u {
+                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg11, su11, alpha, limit, true);
+                    }
+                    if row0 + 2usize < dff_u {
+                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg21, su21, alpha, limit, true);
+                    }
+                    if row0 + 3usize < dff_u {
+                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg31, su31, alpha, limit, true);
+                    }
+                }
+                sync_cube();
+                if tid < 32usize && block_row0 + tid < dff_u {
+                    let rot = moe_shuffle_fwht32_lane(sh_fwht[tid], tid as u32);
+                    act_out[sl1 + tid] = rot;
+                }
+                sync_cube();
+            }
+            if sub >= 3usize {
+                let sl2 = (t2 * ku + k2) * dff_u + block_row0;
+                if lane == 0usize {
+                    let p_off = plane_in_cube * 4usize;
+                    if row0 < dff_u {
+                        sh_fwht[p_off] = swiglu_act_val(sg02, su02, alpha, limit, true);
+                    }
+                    if row0 + 1usize < dff_u {
+                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg12, su12, alpha, limit, true);
+                    }
+                    if row0 + 2usize < dff_u {
+                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg22, su22, alpha, limit, true);
+                    }
+                    if row0 + 3usize < dff_u {
+                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg32, su32, alpha, limit, true);
+                    }
+                }
+                sync_cube();
+                if tid < 32usize && block_row0 + tid < dff_u {
+                    let rot = moe_shuffle_fwht32_lane(sh_fwht[tid], tid as u32);
+                    act_out[sl2 + tid] = rot;
+                }
+                sync_cube();
+            }
+            if sub == 4usize {
+                let sl3 = (t3 * ku + k3) * dff_u + block_row0;
+                if lane == 0usize {
+                    let p_off = plane_in_cube * 4usize;
+                    if row0 < dff_u {
+                        sh_fwht[p_off] = swiglu_act_val(sg03, su03, alpha, limit, true);
+                    }
+                    if row0 + 1usize < dff_u {
+                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg13, su13, alpha, limit, true);
+                    }
+                    if row0 + 2usize < dff_u {
+                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg23, su23, alpha, limit, true);
+                    }
+                    if row0 + 3usize < dff_u {
+                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg33, su33, alpha, limit, true);
+                    }
+                }
+                sync_cube();
+                if tid < 32usize && block_row0 + tid < dff_u {
+                    let rot = moe_shuffle_fwht32_lane(sh_fwht[tid], tid as u32);
+                    act_out[sl3 + tid] = rot;
+                }
+                sync_cube();
+            }
+        } else if lane == 0usize && row0 < dff_u {
+            let sl0 = (t0 * ku + k0) * dff_u + row0;
+            act_out[sl0] = swiglu_act_val(sg00, su00, alpha, limit, true);
+            if row0 + 1usize < dff_u {
+                act_out[sl0 + 1usize] = swiglu_act_val(sg10, su10, alpha, limit, true);
+            }
+            if row0 + 2usize < dff_u {
+                act_out[sl0 + 2usize] = swiglu_act_val(sg20, su20, alpha, limit, true);
+            }
+            if row0 + 3usize < dff_u {
+                act_out[sl0 + 3usize] = swiglu_act_val(sg30, su30, alpha, limit, true);
+            }
+            if sub >= 2usize {
+                let sl1 = (t1 * ku + k1) * dff_u + row0;
+                act_out[sl1] = swiglu_act_val(sg01, su01, alpha, limit, true);
+                if row0 + 1usize < dff_u {
+                    act_out[sl1 + 1usize] = swiglu_act_val(sg11, su11, alpha, limit, true);
+                }
+                if row0 + 2usize < dff_u {
+                    act_out[sl1 + 2usize] = swiglu_act_val(sg21, su21, alpha, limit, true);
+                }
+                if row0 + 3usize < dff_u {
+                    act_out[sl1 + 3usize] = swiglu_act_val(sg31, su31, alpha, limit, true);
+                }
+            }
+            if sub >= 3usize {
+                let sl2 = (t2 * ku + k2) * dff_u + row0;
+                act_out[sl2] = swiglu_act_val(sg02, su02, alpha, limit, true);
+                if row0 + 1usize < dff_u {
+                    act_out[sl2 + 1usize] = swiglu_act_val(sg12, su12, alpha, limit, true);
+                }
+                if row0 + 2usize < dff_u {
+                    act_out[sl2 + 2usize] = swiglu_act_val(sg22, su22, alpha, limit, true);
+                }
+                if row0 + 3usize < dff_u {
+                    act_out[sl2 + 3usize] = swiglu_act_val(sg32, su32, alpha, limit, true);
+                }
+            }
+            if sub == 4usize {
+                let sl3 = (t3 * ku + k3) * dff_u + row0;
+                act_out[sl3] = swiglu_act_val(sg03, su03, alpha, limit, true);
+                if row0 + 1usize < dff_u {
+                    act_out[sl3 + 1usize] = swiglu_act_val(sg13, su13, alpha, limit, true);
+                }
+                if row0 + 2usize < dff_u {
+                    act_out[sl3 + 2usize] = swiglu_act_val(sg23, su23, alpha, limit, true);
+                }
+                if row0 + 3usize < dff_u {
+                    act_out[sl3 + 3usize] = swiglu_act_val(sg33, su33, alpha, limit, true);
+                }
+            }
+        }
+        p0 += 4usize;
+    }
+}
+
+/// Sparse multi-token grouped Stage 2 GEMV for `U3_TMAC_64` (`B = 2..wmma_min-1`):
+/// writes per-slot projections to `slot_out` reading each expert's Down weights once per 4-token chunk.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_down_u3_tmac_64_sparse_tile16_kernel(
+    down_bp: &[u32],
+    down_sc: &[u32],
+    act_rot: &[f32],
+    tile_meta: &[u32],
+    tile_count: &[u32],
+    slot_out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    bp_exp_stride: u32,
+    sc_exp_stride: u32,
+) {
+    let tile = CUBE_POS_Y as usize;
+    if tile >= (tile_count[0] as usize) {
+        terminate!();
+    }
+    let plane_in_cube = PLANE_POS as usize;
+    let n_planes = (CUBE_DIM_X as usize) / (PLANE_DIM as usize);
+    let rq = (CUBE_POS_X as usize) * n_planes + plane_in_cube;
+    let row0 = rq * 4usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+
+    let h_u = h as usize;
+    if row0 >= h_u {
+        terminate!();
+    }
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+    let bpr = dff_u / 64usize;
+
+    let tm = tile * 34usize;
+    let exp_id = tile_meta[tm] as usize;
+    let cnt = tile_meta[tm + 1usize] as usize;
+    let bp_base = exp_id * (bp_exp_stride as usize);
+    let sc_base = exp_id * (sc_exp_stride as usize);
+
+    let r0_off = row0 * bpr * 6usize;
+    let r1_off = if row0 + 1usize < h_u {
+        (row0 + 1usize) * bpr * 6usize
+    } else {
+        r0_off
+    };
+    let r2_off = if row0 + 2usize < h_u {
+        (row0 + 2usize) * bpr * 6usize
+    } else {
+        r0_off
+    };
+    let r3_off = if row0 + 3usize < h_u {
+        (row0 + 3usize) * bpr * 6usize
+    } else {
+        r0_off
+    };
+
+    let mut p0 = 0usize;
+    while p0 < cnt {
+        let rem = cnt - p0;
+        let sub = if rem >= 4usize { 4usize } else { rem };
+        let t0 = tile_meta[tm + 2usize + p0 * 2usize] as usize;
+        let k0 = tile_meta[tm + 3usize + p0 * 2usize] as usize;
+        let t1 = if sub >= 2usize {
+            tile_meta[tm + 4usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k1 = if sub >= 2usize {
+            tile_meta[tm + 5usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let t2 = if sub >= 3usize {
+            tile_meta[tm + 6usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k2 = if sub >= 3usize {
+            tile_meta[tm + 7usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let t3 = if sub == 4usize {
+            tile_meta[tm + 8usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k3 = if sub == 4usize {
+            tile_meta[tm + 9usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+
+        let sl0 = t0 * ku + k0;
+        let sl1 = t1 * ku + k1;
+        let sl2 = t2 * ku + k2;
+        let sl3 = t3 * ku + k3;
+
+        let mut a00 = 0.0f32;
+        let mut a01 = 0.0f32;
+        let mut a02 = 0.0f32;
+        let mut a03 = 0.0f32;
+        let mut a10 = 0.0f32;
+        let mut a11 = 0.0f32;
+        let mut a12 = 0.0f32;
+        let mut a13 = 0.0f32;
+        let mut a20 = 0.0f32;
+        let mut a21 = 0.0f32;
+        let mut a22 = 0.0f32;
+        let mut a23 = 0.0f32;
+        let mut a30 = 0.0f32;
+        let mut a31 = 0.0f32;
+        let mut a32 = 0.0f32;
+        let mut a33 = 0.0f32;
+
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let sp = down_sc[sc_base + rq * bpr + b_idx];
+            let s0 = unpack_ue5m3(sp);
+            let s1 = unpack_ue5m3(sp >> 8u32);
+            let s2 = unpack_ue5m3(sp >> 16u32);
+            let s3 = unpack_ue5m3(sp >> 24u32);
+
+            let mut d00 = 0.0f32;
+            let mut d01 = 0.0f32;
+            let mut d02 = 0.0f32;
+            let mut d03 = 0.0f32;
+            let mut d10 = 0.0f32;
+            let mut d11 = 0.0f32;
+            let mut d12 = 0.0f32;
+            let mut d13 = 0.0f32;
+            let mut d20 = 0.0f32;
+            let mut d21 = 0.0f32;
+            let mut d22 = 0.0f32;
+            let mut d23 = 0.0f32;
+            let mut d30 = 0.0f32;
+            let mut d31 = 0.0f32;
+            let mut d32 = 0.0f32;
+            let mut d33 = 0.0f32;
+
+            for half in 0..2usize {
+                let bp_off = b_idx * 6usize + half * 3usize;
+                let mut m2_0 = down_bp[bp_base + r0_off + bp_off];
+                let mut m1_0 = down_bp[bp_base + r0_off + bp_off + 1usize];
+                let mut m0_0 = down_bp[bp_base + r0_off + bp_off + 2usize];
+                let mut m2_1 = down_bp[bp_base + r1_off + bp_off];
+                let mut m1_1 = down_bp[bp_base + r1_off + bp_off + 1usize];
+                let mut m0_1 = down_bp[bp_base + r1_off + bp_off + 2usize];
+                let mut m2_2 = down_bp[bp_base + r2_off + bp_off];
+                let mut m1_2 = down_bp[bp_base + r2_off + bp_off + 1usize];
+                let mut m0_2 = down_bp[bp_base + r2_off + bp_off + 2usize];
+                let mut m2_3 = down_bp[bp_base + r3_off + bp_off];
+                let mut m1_3 = down_bp[bp_base + r3_off + bp_off + 1usize];
+                let mut m0_3 = down_bp[bp_base + r3_off + bp_off + 2usize];
+
+                let k_base = b_idx * 64usize + half * 32usize;
+                for i in 0..32usize {
+                    let w0 = f32::cast_from(
+                        ((m2_0 & 1u32) << 2u32) | ((m1_0 & 1u32) << 1u32) | (m0_0 & 1u32),
+                    ) - 3.5f32;
+                    let w1 = f32::cast_from(
+                        ((m2_1 & 1u32) << 2u32) | ((m1_1 & 1u32) << 1u32) | (m0_1 & 1u32),
+                    ) - 3.5f32;
+                    let w2 = f32::cast_from(
+                        ((m2_2 & 1u32) << 2u32) | ((m1_2 & 1u32) << 1u32) | (m0_2 & 1u32),
+                    ) - 3.5f32;
+                    let w3 = f32::cast_from(
+                        ((m2_3 & 1u32) << 2u32) | ((m1_3 & 1u32) << 1u32) | (m0_3 & 1u32),
+                    ) - 3.5f32;
+
+                    let xv0 = act_rot[sl0 * dff_u + k_base + i];
+                    d00 = fma(w0, xv0, d00);
+                    d10 = fma(w1, xv0, d10);
+                    d20 = fma(w2, xv0, d20);
+                    d30 = fma(w3, xv0, d30);
+                    if sub >= 2usize {
+                        let xv1 = act_rot[sl1 * dff_u + k_base + i];
+                        d01 = fma(w0, xv1, d01);
+                        d11 = fma(w1, xv1, d11);
+                        d21 = fma(w2, xv1, d21);
+                        d31 = fma(w3, xv1, d31);
+                    }
+                    if sub >= 3usize {
+                        let xv2 = act_rot[sl2 * dff_u + k_base + i];
+                        d02 = fma(w0, xv2, d02);
+                        d12 = fma(w1, xv2, d12);
+                        d22 = fma(w2, xv2, d22);
+                        d32 = fma(w3, xv2, d32);
+                    }
+                    if sub == 4usize {
+                        let xv3 = act_rot[sl3 * dff_u + k_base + i];
+                        d03 = fma(w0, xv3, d03);
+                        d13 = fma(w1, xv3, d13);
+                        d23 = fma(w2, xv3, d23);
+                        d33 = fma(w3, xv3, d33);
+                    }
+                    m2_0 >>= 1u32;
+                    m1_0 >>= 1u32;
+                    m0_0 >>= 1u32;
+                    m2_1 >>= 1u32;
+                    m1_1 >>= 1u32;
+                    m0_1 >>= 1u32;
+                    m2_2 >>= 1u32;
+                    m1_2 >>= 1u32;
+                    m0_2 >>= 1u32;
+                    m2_3 >>= 1u32;
+                    m1_3 >>= 1u32;
+                    m0_3 >>= 1u32;
+                }
+            }
+
+            a00 += s0 * d00;
+            a10 += s1 * d10;
+            a20 += s2 * d20;
+            a30 += s3 * d30;
+            if sub >= 2usize {
+                a01 += s0 * d01;
+                a11 += s1 * d11;
+                a21 += s2 * d21;
+                a31 += s3 * d31;
+            }
+            if sub >= 3usize {
+                a02 += s0 * d02;
+                a12 += s1 * d12;
+                a22 += s2 * d22;
+                a32 += s3 * d32;
+            }
+            if sub == 4usize {
+                a03 += s0 * d03;
+                a13 += s1 * d13;
+                a23 += s2 * d23;
+                a33 += s3 * d33;
+            }
+            b_idx += stride;
+        }
+
+        let r00 = plane_sum(a00);
+        let r10 = plane_sum(a10);
+        let r20 = plane_sum(a20);
+        let r30 = plane_sum(a30);
+        let r01 = plane_sum(a01);
+        let r11 = plane_sum(a11);
+        let r21 = plane_sum(a21);
+        let r31 = plane_sum(a31);
+        let r02 = plane_sum(a02);
+        let r12 = plane_sum(a12);
+        let r22 = plane_sum(a22);
+        let r32 = plane_sum(a32);
+        let r03 = plane_sum(a03);
+        let r13 = plane_sum(a13);
+        let r23 = plane_sum(a23);
+        let r33 = plane_sum(a33);
+
+        if lane == 0usize {
+            let ob0 = sl0 * h_u + row0;
+            slot_out[ob0] = r00;
+            if row0 + 1usize < h_u {
+                slot_out[ob0 + 1usize] = r10;
+            }
+            if row0 + 2usize < h_u {
+                slot_out[ob0 + 2usize] = r20;
+            }
+            if row0 + 3usize < h_u {
+                slot_out[ob0 + 3usize] = r30;
+            }
+            if sub >= 2usize {
+                let ob1 = sl1 * h_u + row0;
+                slot_out[ob1] = r01;
+                if row0 + 1usize < h_u {
+                    slot_out[ob1 + 1usize] = r11;
+                }
+                if row0 + 2usize < h_u {
+                    slot_out[ob1 + 2usize] = r21;
+                }
+                if row0 + 3usize < h_u {
+                    slot_out[ob1 + 3usize] = r31;
+                }
+            }
+            if sub >= 3usize {
+                let ob2 = sl2 * h_u + row0;
+                slot_out[ob2] = r02;
+                if row0 + 1usize < h_u {
+                    slot_out[ob2 + 1usize] = r12;
+                }
+                if row0 + 2usize < h_u {
+                    slot_out[ob2 + 2usize] = r22;
+                }
+                if row0 + 3usize < h_u {
+                    slot_out[ob2 + 3usize] = r32;
+                }
+            }
+            if sub == 4usize {
+                let ob3 = sl3 * h_u + row0;
+                slot_out[ob3] = r03;
+                if row0 + 1usize < h_u {
+                    slot_out[ob3 + 1usize] = r13;
+                }
+                if row0 + 2usize < h_u {
+                    slot_out[ob3 + 2usize] = r23;
+                }
+                if row0 + 3usize < h_u {
+                    slot_out[ob3 + 3usize] = r33;
+                }
+            }
+        }
+        p0 += 4usize;
+    }
+}
+
+/// Sparse multi-token grouped Stage 1 GEMV for `U_PROG24` (`B = 2..wmma_min-1`).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_gate_up_uprog24_sparse_tile16_kernel(
+    gate_hi: &[u32],
+    gate_lo: &[u32],
+    gate_sc: &[u32],
+    up_hi: &[u32],
+    up_lo: &[u32],
+    up_sc: &[u32],
+    x_rot: &[f32],
+    tile_meta: &[u32],
+    tile_count: &[u32],
+    act_out: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    bp_exp_stride: u32,
+    sc_exp_stride: u32,
+    alpha: f32,
+    limit: f32,
+    #[comptime] use_oai: bool,
+    #[comptime] fuse_fwht: bool,
+) {
+    let tile = CUBE_POS_Y as usize;
+    if tile >= (tile_count[0] as usize) {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let plane_in_cube = PLANE_POS as usize;
+    let n_planes = (CUBE_DIM_X as usize) / (PLANE_DIM as usize);
+    let rq = (CUBE_POS_X as usize) * n_planes + plane_in_cube;
+    let row0 = rq * 4usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+
+    let dff_u = d_ff as usize;
+    let h_u = h as usize;
+    let ku = k_used as usize;
+    let bpr = h_u / 32usize;
+
+    let tm = tile * 34usize;
+    let exp_id = tile_meta[tm] as usize;
+    let cnt = tile_meta[tm + 1usize] as usize;
+    let bp_base = exp_id * (bp_exp_stride as usize);
+    let sc_base = exp_id * (sc_exp_stride as usize);
+
+    let mut sh_fwht = Shared::<[f32]>::new_slice(32usize);
+
+    let mut p0 = 0usize;
+    while p0 < cnt {
+        let rem = cnt - p0;
+        let sub = if rem >= 4usize { 4usize } else { rem };
+        let t0 = tile_meta[tm + 2usize + p0 * 2usize] as usize;
+        let k0 = tile_meta[tm + 3usize + p0 * 2usize] as usize;
+        let t1 = if sub >= 2usize {
+            tile_meta[tm + 4usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k1 = if sub >= 2usize {
+            tile_meta[tm + 5usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let t2 = if sub >= 3usize {
+            tile_meta[tm + 6usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k2 = if sub >= 3usize {
+            tile_meta[tm + 7usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let t3 = if sub == 4usize {
+            tile_meta[tm + 8usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k3 = if sub == 4usize {
+            tile_meta[tm + 9usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+
+        let mut g00 = 0.0f32;
+        let mut g01 = 0.0f32;
+        let mut g02 = 0.0f32;
+        let mut g03 = 0.0f32;
+        let mut g10 = 0.0f32;
+        let mut g11 = 0.0f32;
+        let mut g12 = 0.0f32;
+        let mut g13 = 0.0f32;
+        let mut g20 = 0.0f32;
+        let mut g21 = 0.0f32;
+        let mut g22 = 0.0f32;
+        let mut g23 = 0.0f32;
+        let mut g30 = 0.0f32;
+        let mut g31 = 0.0f32;
+        let mut g32 = 0.0f32;
+        let mut g33 = 0.0f32;
+        let mut u00 = 0.0f32;
+        let mut u01 = 0.0f32;
+        let mut u02 = 0.0f32;
+        let mut u03 = 0.0f32;
+        let mut u10 = 0.0f32;
+        let mut u11 = 0.0f32;
+        let mut u12 = 0.0f32;
+        let mut u13 = 0.0f32;
+        let mut u20 = 0.0f32;
+        let mut u21 = 0.0f32;
+        let mut u22 = 0.0f32;
+        let mut u23 = 0.0f32;
+        let mut u30 = 0.0f32;
+        let mut u31 = 0.0f32;
+        let mut u32 = 0.0f32;
+        let mut u33 = 0.0f32;
+
+        if row0 < dff_u {
+            let r0_off = row0 * bpr * 2usize;
+            let r1_off = if row0 + 1usize < dff_u {
+                (row0 + 1usize) * bpr * 2usize
+            } else {
+                r0_off
+            };
+            let r2_off = if row0 + 2usize < dff_u {
+                (row0 + 2usize) * bpr * 2usize
+            } else {
+                r0_off
+            };
+            let r3_off = if row0 + 3usize < dff_u {
+                (row0 + 3usize) * bpr * 2usize
+            } else {
+                r0_off
+            };
+
+            let mut b_idx = lane;
+            while b_idx < bpr {
+                let g_sp = gate_sc[sc_base + rq * bpr + b_idx];
+                let u_sp = up_sc[sc_base + rq * bpr + b_idx];
+                let gs0 = unpack_ue5m3(g_sp);
+                let gs1 = unpack_ue5m3(g_sp >> 8u32);
+                let gs2 = unpack_ue5m3(g_sp >> 16u32);
+                let gs3 = unpack_ue5m3(g_sp >> 24u32);
+                let us0 = unpack_ue5m3(u_sp);
+                let us1 = unpack_ue5m3(u_sp >> 8u32);
+                let us2 = unpack_ue5m3(u_sp >> 16u32);
+                let us3 = unpack_ue5m3(u_sp >> 24u32);
+
+                let mut dg00 = 0.0f32;
+                let mut dg01 = 0.0f32;
+                let mut dg02 = 0.0f32;
+                let mut dg03 = 0.0f32;
+                let mut dg10 = 0.0f32;
+                let mut dg11 = 0.0f32;
+                let mut dg12 = 0.0f32;
+                let mut dg13 = 0.0f32;
+                let mut dg20 = 0.0f32;
+                let mut dg21 = 0.0f32;
+                let mut dg22 = 0.0f32;
+                let mut dg23 = 0.0f32;
+                let mut dg30 = 0.0f32;
+                let mut dg31 = 0.0f32;
+                let mut dg32 = 0.0f32;
+                let mut dg33 = 0.0f32;
+                let mut du00 = 0.0f32;
+                let mut du01 = 0.0f32;
+                let mut du02 = 0.0f32;
+                let mut du03 = 0.0f32;
+                let mut du10 = 0.0f32;
+                let mut du11 = 0.0f32;
+                let mut du12 = 0.0f32;
+                let mut du13 = 0.0f32;
+                let mut du20 = 0.0f32;
+                let mut du21 = 0.0f32;
+                let mut du22 = 0.0f32;
+                let mut du23 = 0.0f32;
+                let mut du30 = 0.0f32;
+                let mut du31 = 0.0f32;
+                let mut du32 = 0.0f32;
+                let mut du33 = 0.0f32;
+                let mut sx0 = 0.0f32;
+                let mut sx1 = 0.0f32;
+                let mut sx2 = 0.0f32;
+                let mut sx3 = 0.0f32;
+
+                for half in 0..2usize {
+                    let bp_off = b_idx * 2usize + half;
+                    let mut gh0 = gate_hi[bp_base + r0_off + bp_off];
+                    let mut gl0 = gate_lo[bp_base + r0_off + bp_off];
+                    let mut gh1 = gate_hi[bp_base + r1_off + bp_off];
+                    let mut gl1 = gate_lo[bp_base + r1_off + bp_off];
+                    let mut gh2 = gate_hi[bp_base + r2_off + bp_off];
+                    let mut gl2 = gate_lo[bp_base + r2_off + bp_off];
+                    let mut gh3 = gate_hi[bp_base + r3_off + bp_off];
+                    let mut gl3 = gate_lo[bp_base + r3_off + bp_off];
+
+                    let mut uh0 = up_hi[bp_base + r0_off + bp_off];
+                    let mut ul0 = up_lo[bp_base + r0_off + bp_off];
+                    let mut uh1 = up_hi[bp_base + r1_off + bp_off];
+                    let mut ul1 = up_lo[bp_base + r1_off + bp_off];
+                    let mut uh2 = up_hi[bp_base + r2_off + bp_off];
+                    let mut ul2 = up_lo[bp_base + r2_off + bp_off];
+                    let mut uh3 = up_hi[bp_base + r3_off + bp_off];
+                    let mut ul3 = up_lo[bp_base + r3_off + bp_off];
+
+                    let k_base = b_idx * 32usize + half * 16usize;
+                    for i in 0..16usize {
+                        let gw0 = f32::cast_from(((gh0 & 3u32) << 2u32) | (gl0 & 3u32));
+                        let gw1 = f32::cast_from(((gh1 & 3u32) << 2u32) | (gl1 & 3u32));
+                        let gw2 = f32::cast_from(((gh2 & 3u32) << 2u32) | (gl2 & 3u32));
+                        let gw3 = f32::cast_from(((gh3 & 3u32) << 2u32) | (gl3 & 3u32));
+                        let uw0 = f32::cast_from(((uh0 & 3u32) << 2u32) | (ul0 & 3u32));
+                        let uw1 = f32::cast_from(((uh1 & 3u32) << 2u32) | (ul1 & 3u32));
+                        let uw2 = f32::cast_from(((uh2 & 3u32) << 2u32) | (ul2 & 3u32));
+                        let uw3 = f32::cast_from(((uh3 & 3u32) << 2u32) | (ul3 & 3u32));
+
+                        let xv0 = x_rot[t0 * h_u + k_base + i];
+                        sx0 += xv0;
+                        dg00 = fma(gw0, xv0, dg00);
+                        dg10 = fma(gw1, xv0, dg10);
+                        dg20 = fma(gw2, xv0, dg20);
+                        dg30 = fma(gw3, xv0, dg30);
+                        du00 = fma(uw0, xv0, du00);
+                        du10 = fma(uw1, xv0, du10);
+                        du20 = fma(uw2, xv0, du20);
+                        du30 = fma(uw3, xv0, du30);
+
+                        if sub >= 2usize {
+                            let xv1 = x_rot[t1 * h_u + k_base + i];
+                            sx1 += xv1;
+                            dg01 = fma(gw0, xv1, dg01);
+                            dg11 = fma(gw1, xv1, dg11);
+                            dg21 = fma(gw2, xv1, dg21);
+                            dg31 = fma(gw3, xv1, dg31);
+                            du01 = fma(uw0, xv1, du01);
+                            du11 = fma(uw1, xv1, du11);
+                            du21 = fma(uw2, xv1, du21);
+                            du31 = fma(uw3, xv1, du31);
+                        }
+                        if sub >= 3usize {
+                            let xv2 = x_rot[t2 * h_u + k_base + i];
+                            sx2 += xv2;
+                            dg02 = fma(gw0, xv2, dg02);
+                            dg12 = fma(gw1, xv2, dg12);
+                            dg22 = fma(gw2, xv2, dg22);
+                            dg32 = fma(gw3, xv2, dg32);
+                            du02 = fma(uw0, xv2, du02);
+                            du12 = fma(uw1, xv2, du12);
+                            du22 = fma(uw2, xv2, du22);
+                            du32 = fma(uw3, xv2, du32);
+                        }
+                        if sub == 4usize {
+                            let xv3 = x_rot[t3 * h_u + k_base + i];
+                            sx3 += xv3;
+                            dg03 = fma(gw0, xv3, dg03);
+                            dg13 = fma(gw1, xv3, dg13);
+                            dg23 = fma(gw2, xv3, dg23);
+                            dg33 = fma(gw3, xv3, dg33);
+                            du03 = fma(uw0, xv3, du03);
+                            du13 = fma(uw1, xv3, du13);
+                            du23 = fma(uw2, xv3, du23);
+                            du33 = fma(uw3, xv3, du33);
+                        }
+
+                        gh0 >>= 2u32;
+                        gl0 >>= 2u32;
+                        gh1 >>= 2u32;
+                        gl1 >>= 2u32;
+                        gh2 >>= 2u32;
+                        gl2 >>= 2u32;
+                        gh3 >>= 2u32;
+                        gl3 >>= 2u32;
+                        uh0 >>= 2u32;
+                        ul0 >>= 2u32;
+                        uh1 >>= 2u32;
+                        ul1 >>= 2u32;
+                        uh2 >>= 2u32;
+                        ul2 >>= 2u32;
+                        uh3 >>= 2u32;
+                        ul3 >>= 2u32;
+                    }
+                }
+
+                let bx0 = 7.5f32 * sx0;
+                g00 = fma(gs0, dg00 - bx0, g00);
+                g10 = fma(gs1, dg10 - bx0, g10);
+                g20 = fma(gs2, dg20 - bx0, g20);
+                g30 = fma(gs3, dg30 - bx0, g30);
+                u00 = fma(us0, du00 - bx0, u00);
+                u10 = fma(us1, du10 - bx0, u10);
+                u20 = fma(us2, du20 - bx0, u20);
+                u30 = fma(us3, du30 - bx0, u30);
+                if sub >= 2usize {
+                    let bx1 = 7.5f32 * sx1;
+                    g01 = fma(gs0, dg01 - bx1, g01);
+                    g11 = fma(gs1, dg11 - bx1, g11);
+                    g21 = fma(gs2, dg21 - bx1, g21);
+                    g31 = fma(gs3, dg31 - bx1, g31);
+                    u01 = fma(us0, du01 - bx1, u01);
+                    u11 = fma(us1, du11 - bx1, u11);
+                    u21 = fma(us2, du21 - bx1, u21);
+                    u31 = fma(us3, du31 - bx1, u31);
+                }
+                if sub >= 3usize {
+                    let bx2 = 7.5f32 * sx2;
+                    g02 = fma(gs0, dg02 - bx2, g02);
+                    g12 = fma(gs1, dg12 - bx2, g12);
+                    g22 = fma(gs2, dg22 - bx2, g22);
+                    g32 = fma(gs3, dg32 - bx2, g32);
+                    u02 = fma(us0, du02 - bx2, u02);
+                    u12 = fma(us1, du12 - bx2, u12);
+                    u22 = fma(us2, du22 - bx2, u22);
+                    u32 = fma(us3, du32 - bx2, u32);
+                }
+                if sub == 4usize {
+                    let bx3 = 7.5f32 * sx3;
+                    g03 = fma(gs0, dg03 - bx3, g03);
+                    g13 = fma(gs1, dg13 - bx3, g13);
+                    g23 = fma(gs2, dg23 - bx3, g23);
+                    g33 = fma(gs3, dg33 - bx3, g33);
+                    u03 = fma(us0, du03 - bx3, u03);
+                    u13 = fma(us1, du13 - bx3, u13);
+                    u23 = fma(us2, du23 - bx3, u23);
+                    u33 = fma(us3, du33 - bx3, u33);
+                }
+                b_idx += stride;
+            }
+        }
+
+        let sg00 = plane_sum(g00);
+        let sg10 = plane_sum(g10);
+        let sg20 = plane_sum(g20);
+        let sg30 = plane_sum(g30);
+        let su00 = plane_sum(u00);
+        let su10 = plane_sum(u10);
+        let su20 = plane_sum(u20);
+        let su30 = plane_sum(u30);
+        let sg01 = plane_sum(g01);
+        let sg11 = plane_sum(g11);
+        let sg21 = plane_sum(g21);
+        let sg31 = plane_sum(g31);
+        let su01 = plane_sum(u01);
+        let su11 = plane_sum(u11);
+        let su21 = plane_sum(u21);
+        let su31 = plane_sum(u31);
+        let sg02 = plane_sum(g02);
+        let sg12 = plane_sum(g12);
+        let sg22 = plane_sum(g22);
+        let sg32 = plane_sum(g32);
+        let su02 = plane_sum(u02);
+        let su12 = plane_sum(u12);
+        let su22 = plane_sum(u22);
+        let su32 = plane_sum(u32);
+        let sg03 = plane_sum(g03);
+        let sg13 = plane_sum(g13);
+        let sg23 = plane_sum(g23);
+        let sg33 = plane_sum(g33);
+        let su03 = plane_sum(u03);
+        let su13 = plane_sum(u13);
+        let su23 = plane_sum(u23);
+        let su33 = plane_sum(u33);
+
+        if comptime!(fuse_fwht) {
+            let block_row0 = (CUBE_POS_X as usize) * 32usize;
+            let sl0 = (t0 * ku + k0) * dff_u + block_row0;
+            if lane == 0usize {
+                let p_off = plane_in_cube * 4usize;
+                if row0 < dff_u {
+                    sh_fwht[p_off] = swiglu_act_val(sg00, su00, alpha, limit, use_oai);
+                }
+                if row0 + 1usize < dff_u {
+                    sh_fwht[p_off + 1usize] = swiglu_act_val(sg10, su10, alpha, limit, use_oai);
+                }
+                if row0 + 2usize < dff_u {
+                    sh_fwht[p_off + 2usize] = swiglu_act_val(sg20, su20, alpha, limit, use_oai);
+                }
+                if row0 + 3usize < dff_u {
+                    sh_fwht[p_off + 3usize] = swiglu_act_val(sg30, su30, alpha, limit, use_oai);
+                }
+            }
+            sync_cube();
+            if tid < 32usize && block_row0 + tid < dff_u {
+                act_out[sl0 + tid] = moe_shuffle_fwht32_lane(sh_fwht[tid], tid as u32);
+            }
+            sync_cube();
+            if sub >= 2usize {
+                let sl1 = (t1 * ku + k1) * dff_u + block_row0;
+                if lane == 0usize {
+                    let p_off = plane_in_cube * 4usize;
+                    if row0 < dff_u {
+                        sh_fwht[p_off] = swiglu_act_val(sg01, su01, alpha, limit, use_oai);
+                    }
+                    if row0 + 1usize < dff_u {
+                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg11, su11, alpha, limit, use_oai);
+                    }
+                    if row0 + 2usize < dff_u {
+                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg21, su21, alpha, limit, use_oai);
+                    }
+                    if row0 + 3usize < dff_u {
+                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg31, su31, alpha, limit, use_oai);
+                    }
+                }
+                sync_cube();
+                if tid < 32usize && block_row0 + tid < dff_u {
+                    act_out[sl1 + tid] = moe_shuffle_fwht32_lane(sh_fwht[tid], tid as u32);
+                }
+                sync_cube();
+            }
+            if sub >= 3usize {
+                let sl2 = (t2 * ku + k2) * dff_u + block_row0;
+                if lane == 0usize {
+                    let p_off = plane_in_cube * 4usize;
+                    if row0 < dff_u {
+                        sh_fwht[p_off] = swiglu_act_val(sg02, su02, alpha, limit, use_oai);
+                    }
+                    if row0 + 1usize < dff_u {
+                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg12, su12, alpha, limit, use_oai);
+                    }
+                    if row0 + 2usize < dff_u {
+                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg22, su22, alpha, limit, use_oai);
+                    }
+                    if row0 + 3usize < dff_u {
+                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg32, su32, alpha, limit, use_oai);
+                    }
+                }
+                sync_cube();
+                if tid < 32usize && block_row0 + tid < dff_u {
+                    act_out[sl2 + tid] = moe_shuffle_fwht32_lane(sh_fwht[tid], tid as u32);
+                }
+                sync_cube();
+            }
+            if sub == 4usize {
+                let sl3 = (t3 * ku + k3) * dff_u + block_row0;
+                if lane == 0usize {
+                    let p_off = plane_in_cube * 4usize;
+                    if row0 < dff_u {
+                        sh_fwht[p_off] = swiglu_act_val(sg03, su03, alpha, limit, use_oai);
+                    }
+                    if row0 + 1usize < dff_u {
+                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg13, su13, alpha, limit, use_oai);
+                    }
+                    if row0 + 2usize < dff_u {
+                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg23, su23, alpha, limit, use_oai);
+                    }
+                    if row0 + 3usize < dff_u {
+                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg33, su33, alpha, limit, use_oai);
+                    }
+                }
+                sync_cube();
+                if tid < 32usize && block_row0 + tid < dff_u {
+                    act_out[sl3 + tid] = moe_shuffle_fwht32_lane(sh_fwht[tid], tid as u32);
+                }
+                sync_cube();
+            }
+        } else if lane == 0usize && row0 < dff_u {
+            let sl0 = (t0 * ku + k0) * dff_u + row0;
+            act_out[sl0] = swiglu_act_val(sg00, su00, alpha, limit, use_oai);
+            if row0 + 1usize < dff_u {
+                act_out[sl0 + 1usize] = swiglu_act_val(sg10, su10, alpha, limit, use_oai);
+            }
+            if row0 + 2usize < dff_u {
+                act_out[sl0 + 2usize] = swiglu_act_val(sg20, su20, alpha, limit, use_oai);
+            }
+            if row0 + 3usize < dff_u {
+                act_out[sl0 + 3usize] = swiglu_act_val(sg30, su30, alpha, limit, use_oai);
+            }
+            if sub >= 2usize {
+                let sl1 = (t1 * ku + k1) * dff_u + row0;
+                act_out[sl1] = swiglu_act_val(sg01, su01, alpha, limit, use_oai);
+                if row0 + 1usize < dff_u {
+                    act_out[sl1 + 1usize] = swiglu_act_val(sg11, su11, alpha, limit, use_oai);
+                }
+                if row0 + 2usize < dff_u {
+                    act_out[sl1 + 2usize] = swiglu_act_val(sg21, su21, alpha, limit, use_oai);
+                }
+                if row0 + 3usize < dff_u {
+                    act_out[sl1 + 3usize] = swiglu_act_val(sg31, su31, alpha, limit, use_oai);
+                }
+            }
+            if sub >= 3usize {
+                let sl2 = (t2 * ku + k2) * dff_u + row0;
+                act_out[sl2] = swiglu_act_val(sg02, su02, alpha, limit, use_oai);
+                if row0 + 1usize < dff_u {
+                    act_out[sl2 + 1usize] = swiglu_act_val(sg12, su12, alpha, limit, use_oai);
+                }
+                if row0 + 2usize < dff_u {
+                    act_out[sl2 + 2usize] = swiglu_act_val(sg22, su22, alpha, limit, use_oai);
+                }
+                if row0 + 3usize < dff_u {
+                    act_out[sl2 + 3usize] = swiglu_act_val(sg32, su32, alpha, limit, use_oai);
+                }
+            }
+            if sub == 4usize {
+                let sl3 = (t3 * ku + k3) * dff_u + row0;
+                act_out[sl3] = swiglu_act_val(sg03, su03, alpha, limit, use_oai);
+                if row0 + 1usize < dff_u {
+                    act_out[sl3 + 1usize] = swiglu_act_val(sg13, su13, alpha, limit, use_oai);
+                }
+                if row0 + 2usize < dff_u {
+                    act_out[sl3 + 2usize] = swiglu_act_val(sg23, su23, alpha, limit, use_oai);
+                }
+                if row0 + 3usize < dff_u {
+                    act_out[sl3 + 3usize] = swiglu_act_val(sg33, su33, alpha, limit, use_oai);
+                }
+            }
+        }
+        p0 += 4usize;
+    }
+}
+
+/// Sparse multi-token grouped Stage 2 GEMV for `U_PROG24` (`B = 2..wmma_min-1`).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_down_uprog24_sparse_tile16_kernel(
+    down_hi: &[u32],
+    down_lo: &[u32],
+    down_sc: &[u32],
+    act_rot: &[f32],
+    tile_meta: &[u32],
+    tile_count: &[u32],
+    slot_out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    bp_exp_stride: u32,
+    sc_exp_stride: u32,
+) {
+    let tile = CUBE_POS_Y as usize;
+    if tile >= (tile_count[0] as usize) {
+        terminate!();
+    }
+    let plane_in_cube = PLANE_POS as usize;
+    let n_planes = (CUBE_DIM_X as usize) / (PLANE_DIM as usize);
+    let rq = (CUBE_POS_X as usize) * n_planes + plane_in_cube;
+    let row0 = rq * 4usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+
+    let h_u = h as usize;
+    if row0 >= h_u {
+        terminate!();
+    }
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+    let bpr = dff_u / 32usize;
+
+    let tm = tile * 34usize;
+    let exp_id = tile_meta[tm] as usize;
+    let cnt = tile_meta[tm + 1usize] as usize;
+    let bp_base = exp_id * (bp_exp_stride as usize);
+    let sc_base = exp_id * (sc_exp_stride as usize);
+
+    let r0_off = row0 * bpr * 2usize;
+    let r1_off = if row0 + 1usize < h_u {
+        (row0 + 1usize) * bpr * 2usize
+    } else {
+        r0_off
+    };
+    let r2_off = if row0 + 2usize < h_u {
+        (row0 + 2usize) * bpr * 2usize
+    } else {
+        r0_off
+    };
+    let r3_off = if row0 + 3usize < h_u {
+        (row0 + 3usize) * bpr * 2usize
+    } else {
+        r0_off
+    };
+
+    let mut p0 = 0usize;
+    while p0 < cnt {
+        let rem = cnt - p0;
+        let sub = if rem >= 4usize { 4usize } else { rem };
+        let t0 = tile_meta[tm + 2usize + p0 * 2usize] as usize;
+        let k0 = tile_meta[tm + 3usize + p0 * 2usize] as usize;
+        let t1 = if sub >= 2usize {
+            tile_meta[tm + 4usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k1 = if sub >= 2usize {
+            tile_meta[tm + 5usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let t2 = if sub >= 3usize {
+            tile_meta[tm + 6usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k2 = if sub >= 3usize {
+            tile_meta[tm + 7usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let t3 = if sub == 4usize {
+            tile_meta[tm + 8usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+        let k3 = if sub == 4usize {
+            tile_meta[tm + 9usize + p0 * 2usize] as usize
+        } else {
+            0usize
+        };
+
+        let sl0 = t0 * ku + k0;
+        let sl1 = t1 * ku + k1;
+        let sl2 = t2 * ku + k2;
+        let sl3 = t3 * ku + k3;
+
+        let mut a00 = 0.0f32;
+        let mut a01 = 0.0f32;
+        let mut a02 = 0.0f32;
+        let mut a03 = 0.0f32;
+        let mut a10 = 0.0f32;
+        let mut a11 = 0.0f32;
+        let mut a12 = 0.0f32;
+        let mut a13 = 0.0f32;
+        let mut a20 = 0.0f32;
+        let mut a21 = 0.0f32;
+        let mut a22 = 0.0f32;
+        let mut a23 = 0.0f32;
+        let mut a30 = 0.0f32;
+        let mut a31 = 0.0f32;
+        let mut a32 = 0.0f32;
+        let mut a33 = 0.0f32;
+
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let sp = down_sc[sc_base + rq * bpr + b_idx];
+            let s0 = unpack_ue5m3(sp);
+            let s1 = unpack_ue5m3(sp >> 8u32);
+            let s2 = unpack_ue5m3(sp >> 16u32);
+            let s3 = unpack_ue5m3(sp >> 24u32);
+
+            let mut d00 = 0.0f32;
+            let mut d01 = 0.0f32;
+            let mut d02 = 0.0f32;
+            let mut d03 = 0.0f32;
+            let mut d10 = 0.0f32;
+            let mut d11 = 0.0f32;
+            let mut d12 = 0.0f32;
+            let mut d13 = 0.0f32;
+            let mut d20 = 0.0f32;
+            let mut d21 = 0.0f32;
+            let mut d22 = 0.0f32;
+            let mut d23 = 0.0f32;
+            let mut d30 = 0.0f32;
+            let mut d31 = 0.0f32;
+            let mut d32 = 0.0f32;
+            let mut d33 = 0.0f32;
+            let mut sx0 = 0.0f32;
+            let mut sx1 = 0.0f32;
+            let mut sx2 = 0.0f32;
+            let mut sx3 = 0.0f32;
+
+            for half in 0..2usize {
+                let bp_off = b_idx * 2usize + half;
+                let mut h0 = down_hi[bp_base + r0_off + bp_off];
+                let mut l0 = down_lo[bp_base + r0_off + bp_off];
+                let mut h1 = down_hi[bp_base + r1_off + bp_off];
+                let mut l1 = down_lo[bp_base + r1_off + bp_off];
+                let mut h2 = down_hi[bp_base + r2_off + bp_off];
+                let mut l2 = down_lo[bp_base + r2_off + bp_off];
+                let mut h3 = down_hi[bp_base + r3_off + bp_off];
+                let mut l3 = down_lo[bp_base + r3_off + bp_off];
+
+                let k_base = b_idx * 32usize + half * 16usize;
+                for i in 0..16usize {
+                    let w0 = f32::cast_from(((h0 & 3u32) << 2u32) | (l0 & 3u32));
+                    let w1 = f32::cast_from(((h1 & 3u32) << 2u32) | (l1 & 3u32));
+                    let w2 = f32::cast_from(((h2 & 3u32) << 2u32) | (l2 & 3u32));
+                    let w3 = f32::cast_from(((h3 & 3u32) << 2u32) | (l3 & 3u32));
+
+                    let xv0 = act_rot[sl0 * dff_u + k_base + i];
+                    sx0 += xv0;
+                    d00 = fma(w0, xv0, d00);
+                    d10 = fma(w1, xv0, d10);
+                    d20 = fma(w2, xv0, d20);
+                    d30 = fma(w3, xv0, d30);
+                    if sub >= 2usize {
+                        let xv1 = act_rot[sl1 * dff_u + k_base + i];
+                        sx1 += xv1;
+                        d01 = fma(w0, xv1, d01);
+                        d11 = fma(w1, xv1, d11);
+                        d21 = fma(w2, xv1, d21);
+                        d31 = fma(w3, xv1, d31);
+                    }
+                    if sub >= 3usize {
+                        let xv2 = act_rot[sl2 * dff_u + k_base + i];
+                        sx2 += xv2;
+                        d02 = fma(w0, xv2, d02);
+                        d12 = fma(w1, xv2, d12);
+                        d22 = fma(w2, xv2, d22);
+                        d32 = fma(w3, xv2, d32);
+                    }
+                    if sub == 4usize {
+                        let xv3 = act_rot[sl3 * dff_u + k_base + i];
+                        sx3 += xv3;
+                        d03 = fma(w0, xv3, d03);
+                        d13 = fma(w1, xv3, d13);
+                        d23 = fma(w2, xv3, d23);
+                        d33 = fma(w3, xv3, d33);
+                    }
+                    h0 >>= 2u32;
+                    l0 >>= 2u32;
+                    h1 >>= 2u32;
+                    l1 >>= 2u32;
+                    h2 >>= 2u32;
+                    l2 >>= 2u32;
+                    h3 >>= 2u32;
+                    l3 >>= 2u32;
+                }
+            }
+
+            let bx0 = 7.5f32 * sx0;
+            a00 = fma(s0, d00 - bx0, a00);
+            a10 = fma(s1, d10 - bx0, a10);
+            a20 = fma(s2, d20 - bx0, a20);
+            a30 = fma(s3, d30 - bx0, a30);
+            if sub >= 2usize {
+                let bx1 = 7.5f32 * sx1;
+                a01 = fma(s0, d01 - bx1, a01);
+                a11 = fma(s1, d11 - bx1, a11);
+                a21 = fma(s2, d21 - bx1, a21);
+                a31 = fma(s3, d31 - bx1, a31);
+            }
+            if sub >= 3usize {
+                let bx2 = 7.5f32 * sx2;
+                a02 = fma(s0, d02 - bx2, a02);
+                a12 = fma(s1, d12 - bx2, a12);
+                a22 = fma(s2, d22 - bx2, a22);
+                a32 = fma(s3, d32 - bx2, a32);
+            }
+            if sub == 4usize {
+                let bx3 = 7.5f32 * sx3;
+                a03 = fma(s0, d03 - bx3, a03);
+                a13 = fma(s1, d13 - bx3, a13);
+                a23 = fma(s2, d23 - bx3, a23);
+                a33 = fma(s3, d33 - bx3, a33);
+            }
+            b_idx += stride;
+        }
+
+        let r00 = plane_sum(a00);
+        let r10 = plane_sum(a10);
+        let r20 = plane_sum(a20);
+        let r30 = plane_sum(a30);
+        let r01 = plane_sum(a01);
+        let r11 = plane_sum(a11);
+        let r21 = plane_sum(a21);
+        let r31 = plane_sum(a31);
+        let r02 = plane_sum(a02);
+        let r12 = plane_sum(a12);
+        let r22 = plane_sum(a22);
+        let r32 = plane_sum(a32);
+        let r03 = plane_sum(a03);
+        let r13 = plane_sum(a13);
+        let r23 = plane_sum(a23);
+        let r33 = plane_sum(a33);
+
+        if lane == 0usize {
+            let ob0 = sl0 * h_u + row0;
+            slot_out[ob0] = r00;
+            if row0 + 1usize < h_u {
+                slot_out[ob0 + 1usize] = r10;
+            }
+            if row0 + 2usize < h_u {
+                slot_out[ob0 + 2usize] = r20;
+            }
+            if row0 + 3usize < h_u {
+                slot_out[ob0 + 3usize] = r30;
+            }
+            if sub >= 2usize {
+                let ob1 = sl1 * h_u + row0;
+                slot_out[ob1] = r01;
+                if row0 + 1usize < h_u {
+                    slot_out[ob1 + 1usize] = r11;
+                }
+                if row0 + 2usize < h_u {
+                    slot_out[ob1 + 2usize] = r21;
+                }
+                if row0 + 3usize < h_u {
+                    slot_out[ob1 + 3usize] = r31;
+                }
+            }
+            if sub >= 3usize {
+                let ob2 = sl2 * h_u + row0;
+                slot_out[ob2] = r02;
+                if row0 + 1usize < h_u {
+                    slot_out[ob2 + 1usize] = r12;
+                }
+                if row0 + 2usize < h_u {
+                    slot_out[ob2 + 2usize] = r22;
+                }
+                if row0 + 3usize < h_u {
+                    slot_out[ob2 + 3usize] = r32;
+                }
+            }
+            if sub == 4usize {
+                let ob3 = sl3 * h_u + row0;
+                slot_out[ob3] = r03;
+                if row0 + 1usize < h_u {
+                    slot_out[ob3 + 1usize] = r13;
+                }
+                if row0 + 2usize < h_u {
+                    slot_out[ob3 + 2usize] = r23;
+                }
+                if row0 + 3usize < h_u {
+                    slot_out[ob3 + 3usize] = r33;
+                }
+            }
+        }
+        p0 += 4usize;
     }
 }
 
@@ -7120,7 +9217,7 @@ fn moe_down_u3_tmac_64_wmma_tile32_k128_kernel(
     }
 }
 
-/// Minimum batch size for GPU tile16 WMMA MoE weight-reuse (tunable via `DUBU_MOE_WMMA_MIN_BATCH`, default 4).
+/// Minimum batch size for GPU tile16 WMMA MoE weight-reuse (tunable via `DUBU_MOE_WMMA_MIN_BATCH`, default 8).
 pub fn moe_wmma_min_batch() -> usize {
     static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VAL.get_or_init(|| {
@@ -7128,7 +9225,7 @@ pub fn moe_wmma_min_batch() -> usize {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(2, 64))
-            .unwrap_or(4)
+            .unwrap_or(8)
     })
 }
 
@@ -7271,6 +9368,111 @@ pub fn moe_forward_u3_tmac_64_zero_drain(
     };
 
     let wmma_min = moe_wmma_min_batch();
+    let n_slots = batch * k_used;
+    if batch >= 2
+        && batch < wmma_min
+        && n_slots <= 6144
+        && dev.profile.plane_dim == 32
+        && dev.cube_dim_1d(256) >= 32
+    {
+        let needed_slots = n_slots * h;
+        let owned_slot_out;
+        let slot_out = match slot_scratch {
+            Some(s) if s.len >= needed_slots => s,
+            _ => {
+                owned_slot_out = dev.empty_f32(needed_slots);
+                &owned_slot_out
+            }
+        };
+        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let needed_meta = max_tiles * 34;
+        let owned_tm;
+        let owned_tc;
+        let (tm_buf, tc_buf) = match tile_scratch {
+            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc),
+            _ => {
+                owned_tm = dev.empty_u32(needed_meta);
+                owned_tc = dev.empty_u32(1);
+                (&owned_tm, &owned_tc)
+            }
+        };
+        moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+
+        let fuse_fwht = d_ff.is_multiple_of(32);
+        let cube_dim_s1 = if fuse_fwht { 256 } else { dev.cube_dim_1d(256) };
+        let planes_s1 = (cube_dim_s1 / pdim).max(1);
+        let cubes_x_s1 = if fuse_fwht {
+            d_ff.div_ceil(32) as u32
+        } else {
+            (d_ff.div_ceil(4) as u32).div_ceil(planes_s1).max(1)
+        };
+        let s1_dst = if fuse_fwht {
+            act_rot_scratch
+        } else {
+            act_scratch
+        };
+        unsafe {
+            moe_gate_up_u3_tmac_64_sparse_tile16_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x_s1, max_tiles as u32, 1),
+                CubeDim::new_1d(cube_dim_s1),
+                gate_bp.as_arg(),
+                gate_sc.as_arg(),
+                up_bp.as_arg(),
+                up_sc.as_arg(),
+                x_rot.as_arg(),
+                tm_buf.as_arg(),
+                tc_buf.as_arg(),
+                s1_dst.as_arg(),
+                d_ff as u32,
+                h as u32,
+                k_used as u32,
+                gu_bp_stride as u32,
+                gu_sc_stride as u32,
+                alpha,
+                limit,
+                fuse_fwht,
+            );
+        }
+        dev.record_launch();
+        if !fuse_fwht {
+            crate::uma_quant_kernels::fwht_rows_block32(
+                dev,
+                act_scratch,
+                act_rot_scratch,
+                n_slots * d_ff,
+            );
+        }
+
+        let cube_dim_s2 = dev.cube_dim_1d(256);
+        let planes_s2 = (cube_dim_s2 / pdim).max(1);
+        let cubes_x_s2 = (h.div_ceil(4) as u32).div_ceil(planes_s2).max(1);
+        unsafe {
+            moe_down_u3_tmac_64_sparse_tile16_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x_s2, max_tiles as u32, 1),
+                CubeDim::new_1d(cube_dim_s2),
+                down_bp.as_arg(),
+                down_sc.as_arg(),
+                act_rot_scratch.as_arg(),
+                tm_buf.as_arg(),
+                tc_buf.as_arg(),
+                slot_out.as_arg(),
+                h as u32,
+                d_ff as u32,
+                k_used as u32,
+                dn_bp_stride as u32,
+                dn_sc_stride as u32,
+            );
+        }
+        dev.record_launch();
+
+        launch_moe_reduce_slots_with_shared(
+            dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+        );
+        return;
+    }
+
     if batch >= wmma_min && dev.supports_cmma_f16_f32 && dev.profile.plane_dim == 32 {
         let needed_slots = batch * k_used * h;
         let owned_slot_out;
@@ -7289,7 +9491,7 @@ pub fn moe_forward_u3_tmac_64_zero_drain(
             && act_rot_scratch.len.is_multiple_of(4)
         {
             let n_slots = batch * k_used;
-            let max_tiles = (n_slots / 16 + 128).min(n_slots).max(1);
+            let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
             let needed_meta = max_tiles * 34;
             let owned_tm;
             let owned_tc;
@@ -7301,19 +9503,7 @@ pub fn moe_forward_u3_tmac_64_zero_drain(
                     (&owned_tm, &owned_tc)
                 }
             };
-            unsafe {
-                moe_build_tiles16_gpu_kernel::launch_unchecked(
-                    &dev.client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(128),
-                    top_idx.as_arg(),
-                    tm_buf.as_arg(),
-                    tc_buf.as_arg(),
-                    n_slots as u32,
-                    k_used as u32,
-                );
-            }
-            dev.record_launch();
+            moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
             unsafe {
                 moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel::launch_unchecked(
                     &dev.client,
@@ -8787,6 +10977,55 @@ pub fn moe_stage1_uprog24_ex(
     draft_hi_only: bool,
     fuse_fwht: bool,
 ) {
+    moe_stage1_uprog24_with_tiles(
+        dev,
+        gate_hi,
+        gate_lo,
+        gate_sc,
+        up_hi,
+        up_lo,
+        up_sc,
+        x_rot,
+        top_idx,
+        tile_scratch,
+        false,
+        act_scratch,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        use_oai,
+        alpha,
+        limit,
+        draft_hi_only,
+        fuse_fwht,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_stage1_uprog24_with_tiles(
+    dev: &UmaDevice,
+    gate_hi: &GpuBuffer,
+    gate_lo: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_lo: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    tiles_prebuilt: bool,
+    act_scratch: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    use_oai: bool,
+    alpha: f32,
+    limit: f32,
+    draft_hi_only: bool,
+    fuse_fwht: bool,
+) {
     assert!(
         h.is_multiple_of(32) && d_ff.is_multiple_of(32),
         "moe_stage1_uprog24 requires h % 32 == 0 and d_ff % 32 == 0"
@@ -8795,8 +11034,68 @@ pub fn moe_stage1_uprog24_ex(
     let gu_bp_stride = d_ff.div_ceil(4) * 4 * (h / 32) * 2;
     let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
     let n_slots = batch * k_used;
+    let wmma_min = moe_wmma_min_batch();
     if !draft_hi_only
-        && batch >= moe_wmma_min_batch()
+        && batch >= 2
+        && batch < wmma_min
+        && n_slots <= 6144
+        && dev.profile.plane_dim == 32
+        && dev.cube_dim_1d(256) >= 32
+    {
+        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let needed_meta = max_tiles * 34;
+        let owned_tm;
+        let owned_tc;
+        let (tm_buf, tc_buf, build_now) = match tile_scratch {
+            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc, !tiles_prebuilt),
+            _ => {
+                owned_tm = dev.empty_u32(needed_meta);
+                owned_tc = dev.empty_u32(1);
+                (&owned_tm, &owned_tc, true)
+            }
+        };
+        if build_now {
+            moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+        }
+        let do_fuse = fuse_fwht && d_ff.is_multiple_of(32);
+        let cube_dim = if do_fuse { 256 } else { dev.cube_dim_1d(256) };
+        let planes_per_cube = (cube_dim / pdim).max(1);
+        let cubes_x = if do_fuse {
+            d_ff.div_ceil(32) as u32
+        } else {
+            (d_ff.div_ceil(4) as u32).div_ceil(planes_per_cube).max(1)
+        };
+        unsafe {
+            moe_gate_up_uprog24_sparse_tile16_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, max_tiles as u32, 1),
+                CubeDim::new_1d(cube_dim),
+                gate_hi.as_arg(),
+                gate_lo.as_arg(),
+                gate_sc.as_arg(),
+                up_hi.as_arg(),
+                up_lo.as_arg(),
+                up_sc.as_arg(),
+                x_rot.as_arg(),
+                tm_buf.as_arg(),
+                tc_buf.as_arg(),
+                act_scratch.as_arg(),
+                d_ff as u32,
+                h as u32,
+                k_used as u32,
+                gu_bp_stride as u32,
+                gu_sc_stride as u32,
+                alpha,
+                limit,
+                use_oai,
+                do_fuse,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if !draft_hi_only
+        && batch >= wmma_min
         && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && n_slots <= 6144
@@ -8804,29 +11103,22 @@ pub fn moe_stage1_uprog24_ex(
         && d_ff.is_multiple_of(64)
         && x_rot.len.is_multiple_of(4)
     {
-        let max_tiles = (n_slots / 16 + 128).min(n_slots).max(1);
+        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
         let needed_meta = max_tiles * 34;
         let owned_tm;
         let owned_tc;
-        let (tm_buf, tc_buf) = match tile_scratch {
-            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc),
+        let (tm_buf, tc_buf, build_now) = match tile_scratch {
+            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc, !tiles_prebuilt),
             _ => {
                 owned_tm = dev.empty_u32(needed_meta);
                 owned_tc = dev.empty_u32(1);
-                (&owned_tm, &owned_tc)
+                (&owned_tm, &owned_tc, true)
             }
         };
+        if build_now {
+            moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+        }
         unsafe {
-            moe_build_tiles16_gpu_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(128),
-                top_idx.as_arg(),
-                tm_buf.as_arg(),
-                tc_buf.as_arg(),
-                n_slots as u32,
-                k_used as u32,
-            );
             moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(d_ff.div_ceil(64) as u32, max_tiles as u32, 1),
@@ -8852,7 +11144,6 @@ pub fn moe_stage1_uprog24_ex(
                 fuse_fwht,
             );
         }
-        dev.record_launch();
         dev.record_launch();
         return;
     }
@@ -8987,6 +11278,47 @@ pub fn moe_stage2_uprog24_ex(
     k_used: usize,
     draft_hi_only: bool,
 ) {
+    moe_stage2_uprog24_with_tiles(
+        dev,
+        down_hi,
+        down_lo,
+        down_sc,
+        act_rot_scratch,
+        top_idx,
+        top_w,
+        shared_out,
+        slot_scratch,
+        tile_scratch,
+        false,
+        out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        draft_hi_only,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_stage2_uprog24_with_tiles(
+    dev: &UmaDevice,
+    down_hi: &GpuBuffer,
+    down_lo: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot_scratch: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    slot_scratch: Option<&GpuBuffer>,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    tiles_prebuilt: bool,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    draft_hi_only: bool,
+) {
     assert!(
         h.is_multiple_of(32) && d_ff.is_multiple_of(32),
         "moe_stage2_uprog24 requires h % 32 == 0 and d_ff % 32 == 0"
@@ -8999,8 +11331,68 @@ pub fn moe_stage2_uprog24_ex(
         None => (false, out),
     };
     let n_slots = batch * k_used;
+    let wmma_min = moe_wmma_min_batch();
     if !draft_hi_only
-        && batch >= moe_wmma_min_batch()
+        && batch >= 2
+        && batch < wmma_min
+        && n_slots <= 6144
+        && dev.profile.plane_dim == 32
+        && dev.cube_dim_1d(256) >= 32
+    {
+        let needed_slots = n_slots * h;
+        let owned_slot_out;
+        let slot_out = match slot_scratch {
+            Some(s) if s.len >= needed_slots => s,
+            _ => {
+                owned_slot_out = dev.empty_f32(needed_slots);
+                &owned_slot_out
+            }
+        };
+        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let needed_meta = max_tiles * 34;
+        let owned_tm;
+        let owned_tc;
+        let (tm_buf, tc_buf, build_now) = match tile_scratch {
+            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc, !tiles_prebuilt),
+            _ => {
+                owned_tm = dev.empty_u32(needed_meta);
+                owned_tc = dev.empty_u32(1);
+                (&owned_tm, &owned_tc, true)
+            }
+        };
+        if build_now {
+            moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+        }
+        let cube_dim = dev.cube_dim_1d(256);
+        let planes_per_cube = (cube_dim / pdim).max(1);
+        let cubes_x = (h.div_ceil(4) as u32).div_ceil(planes_per_cube).max(1);
+        unsafe {
+            moe_down_uprog24_sparse_tile16_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, max_tiles as u32, 1),
+                CubeDim::new_1d(cube_dim),
+                down_hi.as_arg(),
+                down_lo.as_arg(),
+                down_sc.as_arg(),
+                act_rot_scratch.as_arg(),
+                tm_buf.as_arg(),
+                tc_buf.as_arg(),
+                slot_out.as_arg(),
+                h as u32,
+                d_ff as u32,
+                k_used as u32,
+                dn_bp_stride as u32,
+                dn_sc_stride as u32,
+            );
+        }
+        dev.record_launch();
+        launch_moe_reduce_slots_with_shared(
+            dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+        );
+        return;
+    }
+    if !draft_hi_only
+        && batch >= wmma_min
         && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && n_slots <= 6144
@@ -9017,29 +11409,22 @@ pub fn moe_stage2_uprog24_ex(
                 &owned_slot_out
             }
         };
-        let max_tiles = (n_slots / 16 + 128).min(n_slots).max(1);
+        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
         let needed_meta = max_tiles * 34;
         let owned_tm;
         let owned_tc;
-        let (tm_buf, tc_buf) = match tile_scratch {
-            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc),
+        let (tm_buf, tc_buf, build_now) = match tile_scratch {
+            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc, !tiles_prebuilt),
             _ => {
                 owned_tm = dev.empty_u32(needed_meta);
                 owned_tc = dev.empty_u32(1);
-                (&owned_tm, &owned_tc)
+                (&owned_tm, &owned_tc, true)
             }
         };
+        if build_now {
+            moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+        }
         unsafe {
-            moe_build_tiles16_gpu_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(128),
-                top_idx.as_arg(),
-                tm_buf.as_arg(),
-                tc_buf.as_arg(),
-                n_slots as u32,
-                k_used as u32,
-            );
             moe_down_uprog24_wmma_tile16_k128_w256_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(h.div_ceil(64) as u32, max_tiles as u32, 1),
@@ -9058,7 +11443,6 @@ pub fn moe_stage2_uprog24_ex(
                 dn_sc_stride as u32,
             );
         }
-        dev.record_launch();
         dev.record_launch();
         launch_moe_reduce_slots_with_shared(
             dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
@@ -9195,7 +11579,33 @@ pub fn moe_forward_uprog24_ex(
     } else {
         act_scratch
     };
-    moe_stage1_uprog24_ex(
+    let n_slots = batch * k_used;
+    let mut owned_tm_opt: Option<GpuBuffer> = None;
+    let mut owned_tc_opt: Option<GpuBuffer> = None;
+    let prebuilt = if !draft_hi_only && batch >= 2 && n_slots <= 6144 && dev.profile.plane_dim == 32
+    {
+        let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+        let needed_meta = max_tiles * 34;
+        let use_scratch =
+            matches!(tile_scratch, Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1);
+        if !use_scratch {
+            owned_tm_opt = Some(dev.empty_u32(needed_meta));
+            owned_tc_opt = Some(dev.empty_u32(1));
+        }
+        let (tm_buf, tc_buf) = match (&owned_tm_opt, &owned_tc_opt) {
+            (Some(tm), Some(tc)) => (tm, tc),
+            _ => tile_scratch.unwrap(),
+        };
+        moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
+        true
+    } else {
+        false
+    };
+    let shared_tiles = match (&owned_tm_opt, &owned_tc_opt) {
+        (Some(tm), Some(tc)) => Some((tm, tc)),
+        _ => tile_scratch,
+    };
+    moe_stage1_uprog24_with_tiles(
         dev,
         gate_hi,
         gate_lo,
@@ -9205,7 +11615,8 @@ pub fn moe_forward_uprog24_ex(
         up_sc,
         x_rot,
         top_idx,
-        tile_scratch,
+        shared_tiles,
+        prebuilt,
         s1_dst,
         batch,
         h,
@@ -9225,7 +11636,7 @@ pub fn moe_forward_uprog24_ex(
             batch * k_used * d_ff,
         );
     }
-    moe_stage2_uprog24_ex(
+    moe_stage2_uprog24_with_tiles(
         dev,
         down_hi,
         down_lo,
@@ -9235,7 +11646,8 @@ pub fn moe_forward_uprog24_ex(
         top_w,
         shared_out,
         slot_scratch,
-        tile_scratch,
+        shared_tiles,
+        prebuilt,
         out,
         batch,
         h,
