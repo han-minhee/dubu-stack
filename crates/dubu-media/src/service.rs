@@ -15,7 +15,7 @@ use crate::comfyui::ComfyClient;
 use crate::errors::MediaError;
 use crate::jobs::{
     JobStatus, MediaJob, MediaJobStore, PublicMediaJob, StoreError, TransitionPatch,
-    atomic_write_bytes,
+    atomic_write_bytes, validate_job_id,
 };
 use crate::models::{ModelLock, load_lock};
 use crate::video::{VCN_CODEC_ORDER, transcode_to_mp4_atomic};
@@ -82,6 +82,74 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn parse_bounded_u32(
+    val: Option<&Value>,
+    default: u32,
+    min: u32,
+    max: u32,
+    code: &'static str,
+    msg: &str,
+) -> Result<u32, MediaError> {
+    match val {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .filter(|n| (min..=max).contains(n))
+                .ok_or_else(|| MediaError::bad_request(code, msg.to_owned()))?;
+            Ok(n)
+        }
+    }
+}
+
+fn parse_bounded_f64(
+    val: Option<&Value>,
+    default: f64,
+    min: f64,
+    max: f64,
+    code: &'static str,
+    msg: &str,
+) -> Result<f64, MediaError> {
+    match val {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let x = v
+                .as_f64()
+                .filter(|x| x.is_finite() && (min..=max).contains(x))
+                .ok_or_else(|| MediaError::bad_request(code, msg.to_owned()))?;
+            Ok(x)
+        }
+    }
+}
+
+struct SyncRenderDropGuard {
+    comfy: ComfyClient,
+    prompt_id: String,
+    armed: bool,
+}
+
+impl SyncRenderDropGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SyncRenderDropGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.prompt_id.is_empty() {
+            let comfy = self.comfy.clone();
+            let prompt_id = std::mem::take(&mut self.prompt_id);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    comfy.cancel_queued(&prompt_id).await;
+                    comfy.interrupt().await;
+                });
+            }
+        }
+    }
 }
 
 impl MediaService {
@@ -266,10 +334,14 @@ impl MediaService {
                         format!("LoRA {name:?} is not staged"),
                     ));
                 }
-                let strength = item
-                    .get("strength")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(spec.scale);
+                let strength = parse_bounded_f64(
+                    item.get("strength"),
+                    spec.scale,
+                    -5.0,
+                    5.0,
+                    "invalid_lora_strength",
+                    "lora strength must be a finite number between -5.0 and 5.0",
+                )?;
                 let file = Path::new(&spec.target)
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -371,8 +443,22 @@ impl MediaService {
                     .as_u64()
                     .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
             };
-            let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(8) as u32;
-            let cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(1.0);
+            let steps = parse_bounded_u32(
+                obj.get("steps"),
+                8,
+                1,
+                200,
+                "invalid_steps",
+                "steps must be an integer between 1 and 200",
+            )?;
+            let cfg = parse_bounded_f64(
+                obj.get("cfg"),
+                1.0,
+                0.0,
+                30.0,
+                "invalid_cfg",
+                "cfg must be a finite number between 0.0 and 30.0",
+            )?;
             let (lora_file, lora_strength) = self.resolve_krea_lora(body)?;
             let key = request_id.unwrap_or(payload_hash.as_str());
             let prompt_id = Uuid::new_v5(
@@ -507,6 +593,45 @@ impl MediaService {
         Ok(())
     }
 
+    fn read_cached_sync_generation(
+        &self,
+        req_id: &str,
+        payload_hash: &str,
+    ) -> Result<Option<Value>, MediaError> {
+        let record_path = self.config.state_dir.join(format!("{req_id}.json"));
+        let image_path = self.config.state_dir.join(format!("{req_id}.png"));
+        if !record_path.is_file() {
+            return Ok(None);
+        }
+        let record: Value = serde_json::from_str(
+            &std::fs::read_to_string(&record_path)
+                .map_err(|e| MediaError::bad_gateway("state_read_error", e.to_string()))?,
+        )
+        .map_err(|e| MediaError::bad_gateway("state_read_error", e.to_string()))?;
+        if record.get("payload_sha256").and_then(Value::as_str) != Some(payload_hash) {
+            return Err(MediaError::conflict("image_request_id_conflict", ""));
+        }
+        if record.get("state").and_then(Value::as_str) == Some("completed") && image_path.is_file()
+        {
+            let raw = std::fs::read(&image_path)
+                .map_err(|e| MediaError::bad_gateway("state_read_error", e.to_string()))?;
+            let digest = sha256_bytes(&raw);
+            if Some(digest.as_str()) != record.get("output_sha256").and_then(Value::as_str) {
+                return Err(MediaError::conflict("image_output_changed", ""));
+            }
+            return Ok(Some(json!({
+                "data": [{
+                    "b64_json": BASE64.encode(&raw),
+                    "seed": record["seed"],
+                    "sha256": digest,
+                    "prompt_id": record["prompt_id"],
+                    "request_id": req_id,
+                }]
+            })));
+        }
+        Ok(None)
+    }
+
     pub async fn generate(&self, body: Value) -> Result<Value, MediaError> {
         let request_id = body
             .get("request_id")
@@ -515,42 +640,18 @@ impl MediaService {
             .map(str::to_owned);
         let payload_hash = canonical_digest(&body);
 
-        if let Some(ref req_id) = request_id {
-            let record_path = self.config.state_dir.join(format!("{req_id}.json"));
-            let image_path = self.config.state_dir.join(format!("{req_id}.png"));
-            if record_path.is_file() {
-                let record: Value = serde_json::from_str(
-                    &std::fs::read_to_string(&record_path)
-                        .map_err(|e| MediaError::bad_gateway("state_read_error", e.to_string()))?,
-                )
-                .map_err(|e| MediaError::bad_gateway("state_read_error", e.to_string()))?;
-                if record.get("payload_sha256").and_then(Value::as_str) != Some(&payload_hash) {
-                    return Err(MediaError::conflict("image_request_id_conflict", ""));
-                }
-                if record.get("state").and_then(Value::as_str) == Some("completed")
-                    && image_path.is_file()
-                {
-                    let raw = std::fs::read(&image_path)
-                        .map_err(|e| MediaError::bad_gateway("state_read_error", e.to_string()))?;
-                    let digest = sha256_bytes(&raw);
-                    if Some(digest.as_str()) != record.get("output_sha256").and_then(Value::as_str)
-                    {
-                        return Err(MediaError::conflict("image_output_changed", ""));
-                    }
-                    return Ok(json!({
-                        "data": [{
-                            "b64_json": BASE64.encode(&raw),
-                            "seed": record["seed"],
-                            "sha256": digest,
-                            "prompt_id": record["prompt_id"],
-                            "request_id": req_id,
-                        }]
-                    }));
-                }
-            }
+        if let Some(ref req_id) = request_id
+            && let Some(cached) = self.read_cached_sync_generation(req_id, &payload_hash)?
+        {
+            return Ok(cached);
         }
 
         let _guard = self.render_lock.lock().await;
+        if let Some(ref req_id) = request_id
+            && let Some(cached) = self.read_cached_sync_generation(req_id, &payload_hash)?
+        {
+            return Ok(cached);
+        }
         let model_for_admission = body
             .get("model")
             .and_then(Value::as_str)
@@ -576,10 +677,16 @@ impl MediaService {
             )
             .map_err(|e| MediaError::bad_gateway("state_write_error", e.to_string()))?;
         }
+        let mut drop_guard = SyncRenderDropGuard {
+            comfy: self.comfy.clone(),
+            prompt_id: prompt_id.clone(),
+            armed: true,
+        };
         let rendered = self
             .comfy
             .render_media(&prompt_id, &graph, || false)
             .await?;
+        drop_guard.disarm();
         let out_sha = sha256_bytes(&rendered.bytes);
         if let Some(ref req_id) = request_id {
             atomic_write_bytes(
@@ -644,10 +751,38 @@ impl MediaService {
                     format!("Unsupported Wan 2.2 size: {size_str}"),
                 )
             })?;
-            let frames = obj.get("frames").and_then(Value::as_u64).unwrap_or(121) as u32;
-            let fps = obj.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32;
-            let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(24) as u32;
-            let cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(5.0);
+            let frames = parse_bounded_u32(
+                obj.get("frames"),
+                121,
+                1,
+                512,
+                "invalid_frames",
+                "frames must be an integer between 1 and 512",
+            )?;
+            let fps = parse_bounded_u32(
+                obj.get("fps"),
+                24,
+                1,
+                120,
+                "invalid_fps",
+                "fps must be an integer between 1 and 120",
+            )?;
+            let steps = parse_bounded_u32(
+                obj.get("steps"),
+                24,
+                1,
+                200,
+                "invalid_steps",
+                "steps must be an integer between 1 and 200",
+            )?;
+            let cfg = parse_bounded_f64(
+                obj.get("cfg"),
+                5.0,
+                0.0,
+                30.0,
+                "invalid_cfg",
+                "cfg must be a finite number between 0.0 and 30.0",
+            )?;
             let seed = match obj.get("seed") {
                 None | Some(Value::Null) => 42u64,
                 Some(v) => v
@@ -702,7 +837,22 @@ impl MediaService {
                     format!("Unsupported Krea size: {size_str}"),
                 ));
             }
-            let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(8) as u32;
+            let steps = parse_bounded_u32(
+                obj.get("steps"),
+                8,
+                1,
+                200,
+                "invalid_steps",
+                "steps must be an integer between 1 and 200",
+            )?;
+            let _ = parse_bounded_f64(
+                obj.get("cfg"),
+                1.0,
+                0.0,
+                30.0,
+                "invalid_cfg",
+                "cfg must be a finite number between 0.0 and 30.0",
+            )?;
             self.resolve_krea_lora(body)?;
             let priority = obj
                 .get("priority")
@@ -740,6 +890,12 @@ impl MediaService {
                     format!("Unsupported MiniMax H3 {kind} size: {size_str}"),
                 ));
             }
+            if let Some(v) = obj.get("seed")
+                && !v.is_null()
+                && v.as_u64().is_none()
+            {
+                return Err(MediaError::bad_request("invalid_seed", "invalid_seed"));
+            }
             if kind == "portrait" {
                 let s = obj
                     .get("reference_b64")
@@ -754,6 +910,11 @@ impl MediaService {
                 BASE64
                     .decode(s)
                     .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
+            } else if obj.get("reference_b64").is_some_and(|v| !v.is_null()) {
+                return Err(MediaError::bad_request(
+                    "unexpected_reference",
+                    "Covers do not accept reference_b64",
+                ));
             }
             let priority = obj
                 .get("priority")
@@ -801,6 +962,8 @@ impl MediaService {
     }
 
     pub fn get_media_job(&self, job_id: &str) -> Result<PublicMediaJob, MediaError> {
+        validate_job_id(job_id)
+            .map_err(|_| MediaError::bad_request("invalid_job_id", "Invalid job_id"))?;
         let job = self
             .job_store
             .get_job(job_id)
@@ -818,6 +981,8 @@ impl MediaService {
     }
 
     pub fn cancel_media_job(&self, job_id: &str) -> Result<PublicMediaJob, MediaError> {
+        validate_job_id(job_id)
+            .map_err(|_| MediaError::bad_request("invalid_job_id", "Invalid job_id"))?;
         let job = self
             .job_store
             .request_cancel(job_id)
@@ -831,6 +996,8 @@ impl MediaService {
         &self,
         job_id: &str,
     ) -> Result<(Vec<u8>, String, String), MediaError> {
+        validate_job_id(job_id)
+            .map_err(|_| MediaError::bad_request("invalid_job_id", "Invalid job_id"))?;
         let job = self
             .job_store
             .get_job(job_id)
@@ -905,9 +1072,21 @@ impl MediaService {
                 prompt,
                 dims.0,
                 dims.1,
-                payload.get("frames").and_then(Value::as_u64).unwrap_or(121) as u32,
-                payload.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32,
-                payload.get("steps").and_then(Value::as_u64).unwrap_or(24) as u32,
+                payload
+                    .get("frames")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(121),
+                payload
+                    .get("fps")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(24),
+                payload
+                    .get("steps")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(24),
                 payload.get("cfg").and_then(Value::as_f64).unwrap_or(5.0),
                 payload.get("seed").and_then(Value::as_u64).unwrap_or(42),
                 ref_uploaded.as_deref(),
@@ -960,6 +1139,9 @@ impl MediaService {
             );
             return;
         }
+        if self.stop_flag.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(ref hook) = self.admission_hook
             && let Err((reason, gtt)) = hook(&job.model)
         {
@@ -1006,6 +1188,9 @@ impl MediaService {
                 JobStatus::Cancelled,
                 TransitionPatch::default(),
             );
+            return;
+        }
+        if self.stop_flag.load(Ordering::SeqCst) {
             return;
         }
 
@@ -1074,8 +1259,20 @@ impl MediaService {
                 JobStatus::Transcoding,
                 TransitionPatch::default(),
             );
-            let Ok(scratch) = self.job_store.scratch_dir(&job_id) else {
-                return;
+            let scratch = match self.job_store.scratch_dir(&job_id) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let _ = self.job_store.transition(
+                        &job_id,
+                        JobStatus::Failed,
+                        TransitionPatch {
+                            error_code: Some("transcode_scratch_failed".into()),
+                            error_message: Some(err.to_string()),
+                            ..TransitionPatch::default()
+                        },
+                    );
+                    return;
+                }
             };
             let raw_ext = Path::new(&rendered.filename)
                 .extension()
@@ -1095,17 +1292,40 @@ impl MediaService {
                 return;
             }
             let final_mp4 = self.job_store.artifacts_root.join(format!("{job_id}.mp4"));
-            let fps = job.payload.get("fps").and_then(Value::as_u64).unwrap_or(24) as u32;
-            match transcode_to_mp4_atomic(
-                &raw_path,
-                &scratch,
-                &final_mp4,
-                &self.config.render_device,
-                VCN_CODEC_ORDER,
-                fps,
-                22,
-            ) {
-                Ok(report) => {
+            let fps = job
+                .payload
+                .get("fps")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(24)
+                .clamp(1, 120);
+            let render_device = self.config.render_device.clone();
+            let transcode_res = tokio::time::timeout(
+                Duration::from_secs(600),
+                tokio::task::spawn_blocking(move || {
+                    transcode_to_mp4_atomic(
+                        &raw_path,
+                        &scratch,
+                        &final_mp4,
+                        &render_device,
+                        VCN_CODEC_ORDER,
+                        fps,
+                        22,
+                    )
+                }),
+            )
+            .await;
+            match transcode_res {
+                Ok(Ok(Ok(report))) => {
+                    if self.job_store.is_cancel_requested(&job_id) {
+                        let _ = std::fs::remove_file(&report.path);
+                        let _ = self.job_store.transition(
+                            &job_id,
+                            JobStatus::Cancelled,
+                            TransitionPatch::default(),
+                        );
+                        return;
+                    }
                     let _ = self.job_store.transition(
                         &job_id,
                         JobStatus::Succeeded,
@@ -1117,7 +1337,7 @@ impl MediaService {
                         },
                     );
                 }
-                Err(err) => {
+                Ok(Ok(Err(err))) => {
                     let _ = self.job_store.transition(
                         &job_id,
                         JobStatus::Failed,
@@ -1128,7 +1348,38 @@ impl MediaService {
                         },
                     );
                 }
+                Ok(Err(join_err)) => {
+                    let _ = self.job_store.transition(
+                        &job_id,
+                        JobStatus::Failed,
+                        TransitionPatch {
+                            error_code: Some("transcode_panicked".into()),
+                            error_message: Some(join_err.to_string()),
+                            ..TransitionPatch::default()
+                        },
+                    );
+                }
+                Err(_) => {
+                    let _ = self.job_store.transition(
+                        &job_id,
+                        JobStatus::Failed,
+                        TransitionPatch {
+                            error_code: Some("transcode_timeout".into()),
+                            error_message: Some("ffmpeg transcode timed out after 600s".into()),
+                            ..TransitionPatch::default()
+                        },
+                    );
+                }
             }
+            return;
+        }
+
+        if self.job_store.is_cancel_requested(&job_id) {
+            let _ = self.job_store.transition(
+                &job_id,
+                JobStatus::Cancelled,
+                TransitionPatch::default(),
+            );
             return;
         }
 

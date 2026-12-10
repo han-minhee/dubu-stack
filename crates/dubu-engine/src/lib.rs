@@ -1004,7 +1004,7 @@ impl Engine {
                 prompt_ids.to_vec()
             };
 
-            let greedy = params.temperature <= 0.0;
+            let greedy = !params.temperature.is_finite() || params.temperature <= 0.0;
             let q4_commit_pos =
                 if is_qwen4 && use_prefix_cache && !is_dist && !prompt_ids.is_empty() {
                     let bs = kv.config.block_size.max(1);
@@ -1556,10 +1556,31 @@ impl Engine {
                 },
             ));
         }
+        let vocab_size = self.model.config.vocab_size;
+        if vocab_size > 0 {
+            for prompt in prompts {
+                if let Some(&bad_tok) = prompt.iter().find(|&&t| (t as usize) >= vocab_size) {
+                    return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                        format!(
+                            "prompt token id {bad_tok} out of vocab bounds (vocab_size={vocab_size})"
+                        ),
+                    )));
+                }
+            }
+        }
         let mut kv = self
             .kv
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_len = kv.config.max_blocks * kv.config.block_size;
+        for prompt in prompts {
+            let prompt_len = prompt.len().max(1);
+            if prompt_len > max_len {
+                return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                    format!("prompt length {prompt_len} exceeds max context length {max_len}"),
+                )));
+            }
+        }
         let mut scratch = self
             .scratch
             .lock()
@@ -1577,85 +1598,100 @@ impl Engine {
             let slot_offset = base_idx * max_slots;
             let n = chunk_prompts.len();
             let mut seqs: Vec<_> = (0..n).map(|_| kv.new_sequence(&self.dev)).collect();
-            let mut last_toks = vec![0u32; n];
-            let mut stopped = vec![max_tokens == 0; n];
+            let chunk_res = (|| -> Result<()> {
+                let mut last_toks = vec![0u32; n];
+                let mut stopped = vec![max_tokens == 0; n];
 
-            let t_prefill = Instant::now();
-            for (s_idx, prompt) in chunk_prompts.iter().enumerate() {
-                let toks: Vec<u32> = if prompt.is_empty() {
-                    vec![bos]
-                } else {
-                    prompt.clone()
-                };
-                total_prompt_tokens += prompt.len().max(1);
-                kv.ensure_capacity(&self.dev, &mut seqs[s_idx], toks.len())?;
-                let mut pos = 0usize;
-                while pos < toks.len() {
-                    let chunk_end = (pos + scratch.max_batch).min(toks.len());
-                    let is_last = chunk_end == toks.len();
-                    self.model.forward_tokens_gpu(
-                        &toks[pos..chunk_end],
-                        &mut kv,
-                        &mut seqs[s_idx],
-                        pos,
-                        &mut scratch,
-                        is_last,
-                    )?;
-                    pos = chunk_end;
-                }
-                if max_tokens > 0 {
-                    let first_tok = self.model.argmax_next_token(&scratch)?;
-                    results[slot_offset + s_idx].push(first_tok);
-                    last_toks[s_idx] = first_tok;
-                    stopped[s_idx] = self.tokenizer.is_stop_token(first_tok) || max_tokens == 1;
-                }
-            }
-            total_prefill_secs += t_prefill.elapsed().as_secs_f64();
-
-            let t_decode = Instant::now();
-            while (0..n).any(|i| !stopped[i] && results[slot_offset + i].len() < max_tokens) {
-                let active_mask: Vec<bool> = (0..n)
-                    .map(|i| !stopped[i] && results[slot_offset + i].len() < max_tokens)
-                    .collect();
-                let active_toks: Vec<u32> = active_mask
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &on)| on)
-                    .map(|(i, _)| last_toks[i])
-                    .collect();
-                let mut active_seqs: Vec<&mut dubu_kv::SequenceKv> = seqs
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(i, _)| active_mask[*i])
-                    .map(|(_, s)| s)
-                    .collect();
-                let next_toks = self.model.forward_decode_batch_gpu(
-                    &active_toks,
-                    &mut kv,
-                    &mut active_seqs,
-                    &mut scratch,
-                )?;
-                let active_indices: Vec<usize> = active_mask
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &on)| on.then_some(i))
-                    .collect();
-                for (&s_idx, &nt) in active_indices.iter().zip(next_toks.iter()) {
-                    results[slot_offset + s_idx].push(nt);
-                    last_toks[s_idx] = nt;
-                    if self.tokenizer.is_stop_token(nt)
-                        || results[slot_offset + s_idx].len() >= max_tokens
-                    {
-                        stopped[s_idx] = true;
+                let t_prefill = Instant::now();
+                for (s_idx, prompt) in chunk_prompts.iter().enumerate() {
+                    let toks: Vec<u32> = if prompt.is_empty() {
+                        vec![bos]
+                    } else {
+                        prompt.clone()
+                    };
+                    total_prompt_tokens += prompt.len().max(1);
+                    kv.ensure_capacity(&self.dev, &mut seqs[s_idx], toks.len())?;
+                    let mut pos = 0usize;
+                    while pos < toks.len() {
+                        let chunk_end = (pos + scratch.max_batch).min(toks.len());
+                        let is_last = chunk_end == toks.len();
+                        self.model.forward_tokens_gpu(
+                            &toks[pos..chunk_end],
+                            &mut kv,
+                            &mut seqs[s_idx],
+                            pos,
+                            &mut scratch,
+                            is_last,
+                        )?;
+                        pos = chunk_end;
                     }
-                    total_decode_tokens += 1;
+                    if max_tokens > 0 {
+                        let first_tok = self.model.argmax_next_token(&scratch)?;
+                        results[slot_offset + s_idx].push(first_tok);
+                        last_toks[s_idx] = first_tok;
+                        stopped[s_idx] = self.tokenizer.is_stop_token(first_tok)
+                            || max_tokens == 1
+                            || seqs[s_idx].seq_len >= max_len;
+                    }
                 }
-            }
-            total_decode_secs += t_decode.elapsed().as_secs_f64();
+                total_prefill_secs += t_prefill.elapsed().as_secs_f64();
+
+                let t_decode = Instant::now();
+                while (0..n).any(|i| {
+                    !stopped[i]
+                        && results[slot_offset + i].len() < max_tokens
+                        && seqs[i].seq_len < max_len
+                }) {
+                    let active_mask: Vec<bool> = (0..n)
+                        .map(|i| {
+                            !stopped[i]
+                                && results[slot_offset + i].len() < max_tokens
+                                && seqs[i].seq_len < max_len
+                        })
+                        .collect();
+                    let active_toks: Vec<u32> = active_mask
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &on)| on)
+                        .map(|(i, _)| last_toks[i])
+                        .collect();
+                    let mut active_seqs: Vec<&mut dubu_kv::SequenceKv> = seqs
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(i, _)| active_mask[*i])
+                        .map(|(_, s)| s)
+                        .collect();
+                    let next_toks = self.model.forward_decode_batch_gpu(
+                        &active_toks,
+                        &mut kv,
+                        &mut active_seqs,
+                        &mut scratch,
+                    )?;
+                    let active_indices: Vec<usize> = active_mask
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &on)| on.then_some(i))
+                        .collect();
+                    for (&s_idx, &nt) in active_indices.iter().zip(next_toks.iter()) {
+                        results[slot_offset + s_idx].push(nt);
+                        last_toks[s_idx] = nt;
+                        if self.tokenizer.is_stop_token(nt)
+                            || results[slot_offset + s_idx].len() >= max_tokens
+                            || seqs[s_idx].seq_len >= max_len
+                        {
+                            stopped[s_idx] = true;
+                        }
+                        total_decode_tokens += 1;
+                    }
+                }
+                total_decode_secs += t_decode.elapsed().as_secs_f64();
+                Ok(())
+            })();
 
             for s in &mut seqs {
                 kv.free_sequence(s);
             }
+            chunk_res?;
         }
 
         let prefill_tok_s = if total_prefill_secs > 0.0 {
@@ -1996,11 +2032,11 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
         let chunk = &tokens[..tokens.len().min(scratch.max_batch)];
-        let emb = self
+        let res = self
             .model
-            .forward_embeddings(chunk, &mut kv, &mut seq, &mut scratch)?;
+            .forward_embeddings(chunk, &mut kv, &mut seq, &mut scratch);
         kv.free_sequence(&mut seq);
-        Ok(emb)
+        Ok(res?)
     }
 
     pub fn profile_decode(&self) -> Result<Option<Gemma4DecodeProfile>> {
@@ -2014,13 +2050,15 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
         // Warm up once at pos=0, then profile pos=1 decode step.
-        self.model
-            .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
-        let prof = self
-            .model
-            .profile_gemma4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?;
+        let res = (|| -> Result<Option<Gemma4DecodeProfile>> {
+            self.model
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            Ok(self
+                .model
+                .profile_gemma4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
+        })();
         kv.free_sequence(&mut seq);
-        Ok(prof)
+        res
     }
 
     pub fn profile_prefill(&self, n_tokens: usize) -> Result<Option<Gemma4DecodeProfile>> {
@@ -2036,11 +2074,11 @@ impl Engine {
         let mut seq = kv.new_sequence(&self.dev);
         let vocab = self.tokenizer.vocab_size().max(1);
         let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
-        let prof = self
+        let res = self
             .model
-            .profile_gemma4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
+            .profile_gemma4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch);
         kv.free_sequence(&mut seq);
-        Ok(prof)
+        Ok(res?)
     }
 
     pub fn profile_qwen4_decode(&self) -> Result<Option<Qwen4DecodeProfile>> {
@@ -2053,13 +2091,15 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
-        self.model
-            .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
-        let prof = self
-            .model
-            .profile_qwen4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?;
+        let res = (|| -> Result<Option<Qwen4DecodeProfile>> {
+            self.model
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            Ok(self
+                .model
+                .profile_qwen4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
+        })();
         kv.free_sequence(&mut seq);
-        Ok(prof)
+        res
     }
 
     pub fn profile_qwen4_prefill(&self, n_tokens: usize) -> Result<Option<Qwen4DecodeProfile>> {
@@ -2075,11 +2115,11 @@ impl Engine {
         let mut seq = kv.new_sequence(&self.dev);
         let vocab = self.tokenizer.vocab_size().max(1);
         let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
-        let prof = self
+        let res = self
             .model
-            .profile_qwen4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
+            .profile_qwen4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch);
         kv.free_sequence(&mut seq);
-        Ok(prof)
+        Ok(res?)
     }
 
     pub fn profile_minimax_m3_decode(&self) -> Result<Option<MiniMaxM3DecodeProfile>> {
@@ -2092,24 +2132,32 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
-        self.broadcast_cmd(&WorkerCommand::Forward {
-            tokens: vec![1u32],
-            start_pos: 0,
-            need_logits: false,
-            need_argmax: false,
-        })?;
-        self.model
-            .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
-        self.broadcast_cmd(&WorkerCommand::ProfileDecode {
-            token: 2u32,
-            start_pos: 1,
-        })?;
-        let prof =
+        let res = (|| -> Result<Option<MiniMaxM3DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
             self.model
-                .profile_minimax_m3_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?;
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+                token: 2u32,
+                start_pos: 1,
+            })?;
+            Ok(self
+                .model
+                .profile_minimax_m3_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
+        })();
         kv.free_sequence(&mut seq);
-        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
-        Ok(prof)
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn profile_minimax_m3_prefill(
@@ -2128,16 +2176,24 @@ impl Engine {
         let mut seq = kv.new_sequence(&self.dev);
         let vocab = self.tokenizer.vocab_size().max(1);
         let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
-        self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
-            tokens: tokens.clone(),
-            start_pos: 0,
-        })?;
-        let prof =
-            self.model
-                .profile_minimax_m3_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
+        let res = (|| -> Result<Option<MiniMaxM3DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+                tokens: tokens.clone(),
+                start_pos: 0,
+            })?;
+            Ok(self
+                .model
+                .profile_minimax_m3_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?)
+        })();
         kv.free_sequence(&mut seq);
-        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
-        Ok(prof)
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn profile_hy4_flash_decode(&self) -> Result<Option<Hy4FlashDecodeProfile>> {
@@ -2150,24 +2206,32 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
-        self.broadcast_cmd(&WorkerCommand::Forward {
-            tokens: vec![1u32],
-            start_pos: 0,
-            need_logits: false,
-            need_argmax: false,
-        })?;
-        self.model
-            .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
-        self.broadcast_cmd(&WorkerCommand::ProfileDecode {
-            token: 2u32,
-            start_pos: 1,
-        })?;
-        let prof = self
-            .model
-            .profile_hy4_flash_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?;
+        let res = (|| -> Result<Option<Hy4FlashDecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
+            self.model
+                .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+                token: 2u32,
+                start_pos: 1,
+            })?;
+            Ok(self
+                .model
+                .profile_hy4_flash_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
+        })();
         kv.free_sequence(&mut seq);
-        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
-        Ok(prof)
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn profile_hy4_flash_prefill(
@@ -2186,16 +2250,24 @@ impl Engine {
         let mut seq = kv.new_sequence(&self.dev);
         let vocab = self.tokenizer.vocab_size().max(1);
         let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
-        self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
-            tokens: tokens.clone(),
-            start_pos: 0,
-        })?;
-        let prof =
-            self.model
-                .profile_hy4_flash_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?;
+        let res = (|| -> Result<Option<Hy4FlashDecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+                tokens: tokens.clone(),
+                start_pos: 0,
+            })?;
+            Ok(self
+                .model
+                .profile_hy4_flash_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?)
+        })();
         kv.free_sequence(&mut seq);
-        self.broadcast_cmd(&WorkerCommand::ResetKv)?;
-        Ok(prof)
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn ssd_offload_stats(&self) -> Option<SsdOffloadStats> {
@@ -2215,28 +2287,35 @@ impl Engine {
         params: &GenerateParams,
         rng: &mut LcgRng,
     ) -> Result<u32> {
-        if params.temperature <= 0.0 {
+        if !params.temperature.is_finite() || params.temperature <= 0.0 {
             return Ok(self.model.argmax_next_token(scratch)?);
         }
-        if params.top_k == 0
-            && params.top_p >= 1.0
-            && let Some(tok) =
-                self.model
-                    .sample_gumbel_next_token(scratch, params.temperature, rng.next_u32())?
-        {
-            return Ok(tok);
-        }
-        let window = 16.0 * params.temperature.max(1e-5);
-        if let Some(mut pairs) = self.model.filter_top_candidates(scratch, window)?
-            && (params.top_k == 0 || pairs.len() >= params.top_k)
-        {
-            return Ok(sample_top_k_p_pairs(
-                &mut pairs,
-                params.temperature,
-                params.top_k,
-                params.top_p,
-                rng,
-            ));
+        // In distributed TP/PP mode, workers received `need_logits: true` and unconditionally
+        // enter `model.read_logits`; rank 0 must match that collective call instead of taking
+        // single-rank Gumbel or top-candidate fast paths.
+        if self.model.dist.is_none() {
+            if params.top_k == 0
+                && params.top_p >= 1.0
+                && let Some(tok) = self.model.sample_gumbel_next_token(
+                    scratch,
+                    params.temperature,
+                    rng.next_u32(),
+                )?
+            {
+                return Ok(tok);
+            }
+            let window = 16.0 * params.temperature.max(1e-5);
+            if let Some(mut pairs) = self.model.filter_top_candidates(scratch, window)?
+                && (params.top_k == 0 || pairs.len() >= params.top_k)
+            {
+                return Ok(sample_top_k_p_pairs(
+                    &mut pairs,
+                    params.temperature,
+                    params.top_k,
+                    params.top_p,
+                    rng,
+                ));
+            }
         }
         let logits = self.model.read_logits(scratch)?;
         Ok(sample_top_k_p(
@@ -2276,10 +2355,10 @@ fn ngram_draft_smart(tokens: &[u32], max_draft: usize) -> Option<Vec<u32>> {
     None
 }
 
-struct LcgRng(u64);
+pub struct LcgRng(u64);
 
 impl LcgRng {
-    fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         Self(seed ^ 0x9E37_79B9_7F4A_7C15)
     }
 
@@ -2294,33 +2373,69 @@ impl LcgRng {
     }
 }
 
-fn sample_top_k_p_pairs(
-    pairs: &mut Vec<(u32, f32)>,
+pub fn sample_top_k_p_pairs(
+    pairs: &mut [(u32, f32)],
     temp: f32,
     top_k: usize,
     top_p: f32,
     rng: &mut LcgRng,
 ) -> u32 {
-    let inv_t = 1.0 / temp.max(1e-5);
-    for (_, v) in pairs.iter_mut() {
-        *v *= inv_t;
+    if pairs.is_empty() {
+        return 0;
     }
-    if top_k > 0 && top_k < pairs.len() {
-        pairs.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(top_k);
+    // Any +Inf logit dominates all finite logits without Inf - Inf = NaN.
+    if let Some(&(pos_inf_id, _)) = pairs
+        .iter()
+        .filter(|(_, v)| v.is_infinite() && v.is_sign_positive())
+        .min_by_key(|(id, _)| *id)
+    {
+        return pos_inf_id;
     }
-    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let mx = pairs[0].1;
-    let mut probs: Vec<(u32, f32)> = pairs.iter().map(|&(i, v)| (i, (v - mx).exp())).collect();
+    // Filter out NaN and -Inf so NaN never wins via total_cmp.
+    let mut finite: Vec<(u32, f32)> = pairs
+        .iter()
+        .copied()
+        .filter(|&(_, v)| v.is_finite())
+        .collect();
+    if finite.is_empty() {
+        return pairs[0].0;
+    }
+
+    if top_k > 0 && top_k < finite.len() {
+        finite.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        finite.truncate(top_k);
+    }
+    finite.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let eff_temp = if temp.is_finite() {
+        temp.max(1e-5)
+    } else {
+        1.0
+    };
+    let inv_t = 1.0 / eff_temp;
+    let mx = finite[0].1;
+    // Subtract mx BEFORE scaling by inv_t so huge logits * large inv_t never overflow to Inf/NaN.
+    let mut probs: Vec<(u32, f32)> = finite
+        .iter()
+        .map(|&(i, v)| (i, ((v - mx) * inv_t).exp()))
+        .collect();
     let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return finite[0].0;
+    }
     for (_, p) in &mut probs {
         *p /= sum;
     }
+    let eff_top_p = if top_p.is_finite() {
+        top_p.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let mut cum = 0.0f32;
     let mut cutoff = probs.len();
     for (idx, (_, p)) in probs.iter().enumerate() {
         cum += *p;
-        if cum >= top_p {
+        if cum >= eff_top_p {
             cutoff = idx + 1;
             break;
         }
@@ -2338,7 +2453,13 @@ fn sample_top_k_p_pairs(
     probs[0].0
 }
 
-fn sample_top_k_p(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut LcgRng) -> u32 {
+pub fn sample_top_k_p(
+    logits: &[f32],
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut LcgRng,
+) -> u32 {
     let mut pairs: Vec<(u32, f32)> = logits
         .iter()
         .enumerate()

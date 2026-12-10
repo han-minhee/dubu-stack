@@ -58,8 +58,45 @@ struct ModelSlot {
     spec: CatalogModel,
     state: ModelLoadState,
     failed: bool,
+    generation: u64,
     engine: Option<Arc<Engine>>,
     batcher: Option<Arc<ContinuousBatcher>>,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+struct LoadGuard {
+    slots: Arc<Mutex<BTreeMap<String, ModelSlot>>>,
+    id: String,
+    start_gen: u64,
+    armed: bool,
+}
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = slots.get_mut(&self.id)
+            && slot.generation == self.start_gen
+            && slot.state == ModelLoadState::Loading
+        {
+            slot.engine = None;
+            slot.batcher = None;
+            slot.state = ModelLoadState::Unloaded;
+            slot.failed = true;
+        }
+    }
 }
 
 fn batcher_for_engine(engine: &Arc<Engine>) -> Option<Arc<ContinuousBatcher>> {
@@ -76,14 +113,30 @@ async fn run_text_generation(
     prompt: String,
     params: GenerateParams,
 ) -> Result<(String, Vec<u32>, GenerationStats)> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     if let Some(ref b) = batcher
         && !params.speculative_ngram
         && !params.speculative_mtp
         && !params.speculative_self_draft
     {
-        return Ok(b.generate_text(&prompt, &params).await?);
+        let ids = engine
+            .tokenizer
+            .encode(&prompt, engine.tokenizer.add_bos_token);
+        let (out_ids, stats) = b.generate_tokens(ids, params, None, Some(cancel)).await?;
+        let text = engine.tokenizer.decode(&out_ids, true);
+        return Ok((text, out_ids, stats));
     }
-    Ok(tokio::task::spawn_blocking(move || engine.generate_text(&prompt, &params)).await??)
+    Ok(tokio::task::spawn_blocking(move || {
+        let ids = engine
+            .tokenizer
+            .encode(&prompt, engine.tokenizer.add_bos_token);
+        let (out_ids, stats) =
+            engine.generate_tokens_cancellable(&ids, &params, None, Some(cancel))?;
+        let text = engine.tokenizer.decode(&out_ids, true);
+        Ok::<_, dubu_engine::EngineError>((text, out_ids, stats))
+    })
+    .await??)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,8 +149,8 @@ pub struct ServerDefaults {
 
 pub struct ServerState {
     pub dev: UmaDevice,
-    slots: Mutex<BTreeMap<String, ModelSlot>>,
-    load_lock: AsyncMutex<()>,
+    slots: Arc<Mutex<BTreeMap<String, ModelSlot>>>,
+    load_lock: Arc<AsyncMutex<()>>,
     fixed_model: bool,
     defaults: ServerDefaults,
     device_lost: AtomicBool,
@@ -108,7 +161,6 @@ fn is_fatal_device_error(msg: &str) -> bool {
     lower.contains("device was lost")
         || lower.contains("device is lost")
         || lower.contains("device_poison")
-        || lower.contains("poisoned")
         || lower.contains("vkallocatememory")
         || lower.contains("error_device_lost")
         || lower.contains("hsa_status_error")
@@ -122,7 +174,6 @@ fn is_fatal_device_error(msg: &str) -> bool {
         || lower.contains("usb4 recv timed out")
         || lower.contains("connectionclosed")
         || lower.contains("transportreset")
-        || lower.contains("broken pipe")
 }
 
 fn validate_sampling_params(temperature: f32, top_p: f32) -> std::result::Result<(), HttpError> {
@@ -157,7 +208,20 @@ impl ServerState {
                 eprintln!(
                     "[dubu-server] FATAL GPU device loss detected; marking unhealthy and exiting for supervisor restart"
                 );
-                tokio::spawn(async {
+                let slots = Arc::clone(&self.slots);
+                tokio::spawn(async move {
+                    let engines: Vec<Arc<Engine>> = {
+                        let guard = slots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard
+                            .values()
+                            .filter_map(|s| s.engine.as_ref().map(Arc::clone))
+                            .collect()
+                    };
+                    for eng in engines {
+                        let _ = eng.shutdown_workers();
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     std::process::exit(86);
                 });
@@ -182,6 +246,7 @@ impl ServerState {
                     spec,
                     state: ModelLoadState::Unloaded,
                     failed: false,
+                    generation: 0,
                     engine: None,
                     batcher: None,
                 },
@@ -189,8 +254,8 @@ impl ServerState {
         }
         Self {
             dev,
-            slots: Mutex::new(slots),
-            load_lock: AsyncMutex::new(()),
+            slots: Arc::new(Mutex::new(slots)),
+            load_lock: Arc::new(AsyncMutex::new(())),
             fixed_model: false,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
@@ -219,14 +284,15 @@ impl ServerState {
                 },
                 state: ModelLoadState::Loaded,
                 failed: false,
+                generation: 0,
                 engine: Some(engine),
                 batcher,
             },
         );
         Self {
             dev,
-            slots: Mutex::new(slots),
-            load_lock: AsyncMutex::new(()),
+            slots: Arc::new(Mutex::new(slots)),
+            load_lock: Arc::new(AsyncMutex::new(())),
             fixed_model: false,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
@@ -238,17 +304,18 @@ impl ServerState {
         let batcher = batcher_for_engine(&engine);
         Self {
             dev,
-            slots: Mutex::new(BTreeMap::from([(
+            slots: Arc::new(Mutex::new(BTreeMap::from([(
                 spec.id.clone(),
                 ModelSlot {
                     spec,
                     state: ModelLoadState::Loaded,
                     failed: false,
+                    generation: 0,
                     engine: Some(engine),
                     batcher,
                 },
-            )])),
-            load_lock: AsyncMutex::new(()),
+            )]))),
+            load_lock: Arc::new(AsyncMutex::new(())),
             fixed_model: true,
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
@@ -256,63 +323,123 @@ impl ServerState {
     }
 
     pub async fn load_model(&self, id: &str) -> Result<()> {
-        let _guard = self.load_lock.lock().await;
-        let spec = {
+        self.load_model_with_mode(id, false).await?;
+        Ok(())
+    }
+
+    pub async fn load_model_with_mode(&self, id: &str, async_load: bool) -> Result<ModelLoadState> {
+        {
             let mut slots = self
                 .slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let slot = slots.get_mut(id).context("unknown model")?;
             if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
-                return Ok(());
+                return Ok(ModelLoadState::Loaded);
             }
             slot.state = ModelLoadState::Loading;
             slot.failed = false;
-            slot.spec.clone()
-        };
+        }
 
         let dev = self.dev.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            Engine::load(
-                dev,
-                &spec.path,
-                EngineConfig {
-                    load_options: LoadOptions {
-                        repack_soa: spec.repack_soa,
-                        use_cache: true,
-                        ssd_offload: spec.ssd_offload,
-                    },
-                    max_context_len: spec.max_context_len,
-                    kv_dtype: spec.kv_dtype,
-                    max_batch: 64,
-                    ..EngineConfig::default()
-                },
-            )
-        })
-        .await?;
+        let slots_arc = Arc::clone(&self.slots);
+        let load_lock = Arc::clone(&self.load_lock);
+        let model_id = id.to_owned();
 
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = slots.get_mut(id).context("unknown model")?;
-        match res {
-            Ok(engine) => {
-                let engine = Arc::new(engine);
-                slot.batcher = batcher_for_engine(&engine);
-                slot.engine = Some(engine);
-                slot.state = ModelLoadState::Loaded;
+        let task = tokio::spawn(async move {
+            let _lock = load_lock.lock().await;
+            let (spec, start_gen) = {
+                let mut slots = slots_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let slot = slots.get_mut(&model_id).context("unknown model")?;
+                if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
+                    return Ok(());
+                }
+                slot.state = ModelLoadState::Loading;
                 slot.failed = false;
-                Ok(())
+                (slot.spec.clone(), slot.generation)
+            };
+
+            let mut guard = LoadGuard {
+                slots: Arc::clone(&slots_arc),
+                id: model_id.clone(),
+                start_gen,
+                armed: true,
+            };
+
+            let join_res = tokio::task::spawn_blocking(move || {
+                Engine::load(
+                    dev,
+                    &spec.path,
+                    EngineConfig {
+                        load_options: LoadOptions {
+                            repack_soa: spec.repack_soa,
+                            use_cache: true,
+                            ssd_offload: spec.ssd_offload,
+                        },
+                        max_context_len: spec.max_context_len,
+                        kv_dtype: spec.kv_dtype,
+                        max_batch: 64,
+                        ..EngineConfig::default()
+                    },
+                )
+            })
+            .await;
+
+            match join_res {
+                Ok(Ok(engine)) => {
+                    let engine = Arc::new(engine);
+                    let batcher = batcher_for_engine(&engine);
+                    let mut dropped_res = None;
+                    {
+                        let mut slots = slots_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let slot = slots.get_mut(&model_id).context("unknown model")?;
+                        guard.armed = false;
+                        if slot.generation == start_gen {
+                            slot.batcher = batcher;
+                            slot.engine = Some(engine);
+                            slot.state = ModelLoadState::Loaded;
+                            slot.failed = false;
+                        } else {
+                            // Unload raced while loading; drop newly loaded engine outside lock.
+                            dropped_res = Some((engine, batcher));
+                        }
+                    }
+                    drop(dropped_res);
+                    Ok(())
+                }
+                Ok(Err(err)) => {
+                    {
+                        let mut slots = slots_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(slot) = slots.get_mut(&model_id)
+                            && slot.generation == start_gen
+                        {
+                            slot.engine = None;
+                            slot.batcher = None;
+                            slot.state = ModelLoadState::Unloaded;
+                            slot.failed = true;
+                        }
+                        guard.armed = false;
+                    }
+                    Err(err.into())
+                }
+                Err(join_err) => {
+                    drop(guard);
+                    Err(anyhow::anyhow!("model load task failed: {join_err}"))
+                }
             }
-            Err(err) => {
-                slot.engine = None;
-                slot.batcher = None;
-                slot.state = ModelLoadState::Unloaded;
-                slot.failed = true;
-                Err(err.into())
-            }
+        });
+
+        if async_load {
+            return Ok(ModelLoadState::Loading);
         }
+        task.await??;
+        Ok(ModelLoadState::Loaded)
     }
 
     pub fn unload_model(&self, id: &str) -> Result<()> {
@@ -320,15 +447,19 @@ impl ServerState {
             !self.fixed_model,
             "restart all ranks to unload the distributed model"
         );
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = slots.get_mut(id).context("unknown model")?;
-        slot.engine = None;
-        slot.batcher = None;
-        slot.state = ModelLoadState::Unloaded;
-        slot.failed = false;
+        let dropped = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = slots.get_mut(id).context("unknown model")?;
+            slot.generation = slot.generation.wrapping_add(1);
+            let old = (slot.engine.take(), slot.batcher.take());
+            slot.state = ModelLoadState::Unloaded;
+            slot.failed = false;
+            old
+        };
+        drop(dropped);
         Ok(())
     }
 
@@ -364,13 +495,26 @@ impl ServerState {
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(id) = model
-            && let Some(slot) = slots.get(id)
-            && let Some(ref eng) = slot.engine
-        {
+        if let Some(id) = model.filter(|s| !s.is_empty()) {
+            let Some(slot) = slots.get(id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(
+                        json!({"error": {"message": format!("unknown model '{id}'"), "type": "invalid_request_error"}}),
+                    ),
+                ));
+            };
+            let Some(ref eng) = slot.engine else {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(
+                        json!({"error": {"message": format!("model '{id}' is not loaded"), "type": "server_error"}}),
+                    ),
+                ));
+            };
             return Ok((id.to_owned(), eng.clone(), slot.batcher.clone()));
         }
-        // Fallback to first loaded model if caller omitted or sent alias.
+        // Fallback to first loaded model only when caller omitted model.
         for (id, slot) in slots.iter() {
             if let Some(ref eng) = slot.engine {
                 return Ok((id.clone(), eng.clone(), slot.batcher.clone()));
@@ -511,14 +655,21 @@ async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
 #[derive(Deserialize)]
 struct ModelControlReq {
     model: String,
+    #[serde(default, rename = "async")]
+    async_load: bool,
 }
 
 async fn load_model_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ModelControlReq>,
 ) -> Response {
-    match state.load_model(&req.model).await {
-        Ok(()) => (StatusCode::OK, Json(json!({"success": true}))).into_response(),
+    match state.load_model_with_mode(&req.model, req.async_load).await {
+        Ok(ModelLoadState::Loading) => (
+            StatusCode::OK,
+            Json(json!({"success": true, "status": "loading"})),
+        )
+            .into_response(),
+        Ok(_) => (StatusCode::OK, Json(json!({"success": true}))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"success": false, "error": err.to_string()})),
@@ -618,6 +769,13 @@ async fn load_lora_handler(
     let path = PathBuf::from(&req.path);
     let name = req.name;
     let scale = req.scale;
+    if !scale.is_finite() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success": false, "error": "lora scale must be finite"})),
+        )
+            .into_response();
+    }
     let res = tokio::task::spawn_blocking(move || {
         engine.load_lora_runtime(&path, name, scale, mode, dtype)
     })
@@ -846,6 +1004,34 @@ fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
     }
 }
 
+fn validate_stops(stops: &[String]) -> std::result::Result<(), HttpError> {
+    const MAX_STOP_STRINGS: usize = 16;
+    const MAX_STOP_LEN: usize = 256;
+    if stops.len() > MAX_STOP_STRINGS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": {"message": format!("too many stop sequences (max {MAX_STOP_STRINGS})"), "type": "invalid_request_error"}}),
+            ),
+        ));
+    }
+    if stops.iter().any(|s| s.len() > MAX_STOP_LEN) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error": {"message": format!("stop sequence exceeds max length {MAX_STOP_LEN} bytes"), "type": "invalid_request_error"}}),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn find_earliest_tag(s: &str, tags: &[&str]) -> Option<(usize, usize)> {
+    tags.iter()
+        .filter_map(|tag| s.find(tag).map(|pos| (pos, tag.len())))
+        .min_by_key(|&(pos, len)| (pos, std::cmp::Reverse(len)))
+}
+
 struct SseStreamParser {
     in_think: bool,
     pending: String,
@@ -886,22 +1072,16 @@ impl SseStreamParser {
 
         loop {
             if self.in_think {
-                if let Some((idx, tag_len)) = self
-                    .pending
-                    .find("</mm:think>")
-                    .map(|p| (p, "</mm:think>".len()))
-                    .or_else(|| self.pending.find("</think>").map(|p| (p, "</think>".len())))
+                if let Some((idx, tag_len)) =
+                    find_earliest_tag(&self.pending, &["</mm:think>", "</think>"])
                 {
                     reasoning.push_str(&self.pending[..idx]);
                     self.pending.drain(..idx + tag_len);
                     self.in_think = false;
                     continue;
                 }
-            } else if let Some((idx, tag_len)) = self
-                .pending
-                .find("<mm:think>")
-                .map(|p| (p, "<mm:think>".len()))
-                .or_else(|| self.pending.find("<think>").map(|p| (p, "<think>".len())))
+            } else if let Some((idx, tag_len)) =
+                find_earliest_tag(&self.pending, &["<mm:think>", "<think>"])
             {
                 content.push_str(&self.pending[..idx]);
                 self.pending.drain(..idx + tag_len);
@@ -969,12 +1149,15 @@ async fn chat_completions(
     if let Err(err_resp) = validate_sampling_params(temperature, top_p) {
         return err_resp.into_response();
     }
+    let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
+    if let Err(err_resp) = validate_stops(&stops) {
+        return err_resp.into_response();
+    }
     let (model_id, engine, batcher, lora_adapter) =
         match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
             Ok(v) => v,
             Err(e) => return e.into_response(),
         };
-    let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let prompt = engine.format_chat(&req.messages);
     let params = GenerateParams {
         max_tokens: req.max_tokens.unwrap_or(256),
@@ -1176,11 +1359,14 @@ fn stream_chat_sse(
                                 "finish_reason": Value::Null,
                             }]
                         });
-                        if ev_tx
-                            .send(Ok(Event::default().data(chunk.to_string())))
-                            .await
-                            .is_err()
-                        {
+                        let send_res = tokio::select! {
+                            _ = ev_tx.closed() => {
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
+                            res = ev_tx.send(Ok(Event::default().data(chunk.to_string()))) => res,
+                        };
+                        if send_res.is_err() {
                             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                             return;
                         }
@@ -1196,7 +1382,14 @@ fn stream_chat_sse(
                 }
             }
         }
-        let final_chunk = match stats_rx.await {
+        let final_stats = tokio::select! {
+            _ = ev_tx.closed() => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            res = stats_rx => res,
+        };
+        let final_chunk = match final_stats {
             Ok(Ok(stats)) => {
                 eprintln!(
                     "[dubu-server] POST /v1/chat/completions (stream) 200 model={model_id} prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
@@ -1276,15 +1469,22 @@ async fn openai_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CompletionReq>,
 ) -> Response {
+    let temperature = req.temperature.unwrap_or(0.0);
+    if let Err(err_resp) = validate_sampling_params(temperature, 1.0) {
+        return err_resp.into_response();
+    }
+    let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
+    if let Err(err_resp) = validate_stops(&stops) {
+        return err_resp.into_response();
+    }
     let (model_id, engine, batcher, lora_adapter) =
         match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
             Ok(v) => v,
             Err(e) => return e.into_response(),
         };
-    let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let params = GenerateParams {
         max_tokens: req.max_tokens.unwrap_or(128),
-        temperature: req.temperature.unwrap_or(0.0),
+        temperature,
         seed: req.seed.unwrap_or(42),
         speculative_ngram: state.defaults.speculative_ngram,
         speculative_mtp: state.defaults.speculative_mtp,
@@ -1356,6 +1556,10 @@ async fn llama_completion(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<LlamaCompletionReq>,
 ) -> Response {
+    let temperature = req.temperature.unwrap_or(0.0);
+    if let Err(err_resp) = validate_sampling_params(temperature, 1.0) {
+        return err_resp.into_response();
+    }
     let (_model_id, engine, batcher, lora_adapter) =
         match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
             Ok(v) => v,
@@ -1363,7 +1567,7 @@ async fn llama_completion(
         };
     let params = GenerateParams {
         max_tokens: req.n_predict.unwrap_or(128),
-        temperature: req.temperature.unwrap_or(0.0),
+        temperature,
         seed: req.seed.unwrap_or(42),
         speculative_ngram: state.defaults.speculative_ngram,
         speculative_mtp: state.defaults.speculative_mtp,
@@ -1922,5 +2126,49 @@ mod tests {
             "chat_resp={chat_resp}"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn sse_parser_handles_mixed_think_tag_ordering_and_partial_flush() {
+        for input in [
+            "<think>first</think> mid <mm:think>second</mm:think> answer",
+            "<mm:think>first</mm:think> mid <think>second</think> answer",
+        ] {
+            let mut sse = SseStreamParser::new(vec![]);
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            for chunk in input.as_bytes().chunks(3) {
+                let s = std::str::from_utf8(chunk).unwrap();
+                let (r, c, hit) = sse.push(s, false);
+                assert!(!hit);
+                reasoning.push_str(&r);
+                content.push_str(&c);
+            }
+            let (r, c, hit) = sse.push("", true);
+            assert!(!hit);
+            reasoning.push_str(&r);
+            content.push_str(&c);
+            assert_eq!(reasoning, "firstsecond", "input={input}");
+            assert_eq!(content, " mid  answer", "input={input}");
+        }
+
+        let mut sse = SseStreamParser::new(vec![]);
+        let (r1, c1, _) = sse.push("hello world, partial <", false);
+        assert!(r1.is_empty());
+        let (r2, c2, _) = sse.push("", true);
+        assert!(r2.is_empty());
+        assert_eq!(format!("{c1}{c2}"), "hello world, partial <");
+    }
+
+    #[test]
+    fn fatal_error_classification_excludes_benign_strings() {
+        assert!(!is_fatal_device_error(
+            "client closed connection: broken pipe"
+        ));
+        assert!(!is_fatal_device_error("worker channel poisoned"));
+        assert!(is_fatal_device_error(
+            "VK_ERROR_DEVICE_LOST on queue submit"
+        ));
+        assert!(is_fatal_device_error("device_poison detected on queue"));
     }
 }

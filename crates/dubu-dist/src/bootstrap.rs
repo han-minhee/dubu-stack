@@ -86,20 +86,38 @@ impl BootstrapCtrl {
     /// Synchronize all ranks over the retained bootstrap TCP sockets without short RDMA op timeouts.
     pub fn barrier(&self) -> Result<()> {
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        let mut byte = [0xA5u8; 1];
+        let io_timeout = Duration::from_secs(60);
+        let byte = [0xA5u8; 1];
         if self.rank == 0 {
             let mut ack = [0u8; 1];
             for stream in streams.iter_mut() {
+                stream.set_read_timeout(Some(io_timeout))?;
                 stream.read_exact(&mut ack)?;
+                if ack[0] != 0xA5 {
+                    return Err(DistError::Protocol(format!(
+                        "unexpected bootstrap barrier ack byte 0x{:02X}",
+                        ack[0]
+                    )));
+                }
             }
             for stream in streams.iter_mut() {
+                stream.set_write_timeout(Some(io_timeout))?;
                 stream.write_all(&byte)?;
                 stream.flush()?;
             }
         } else if let Some(stream) = streams.first_mut() {
+            stream.set_write_timeout(Some(io_timeout))?;
             stream.write_all(&byte)?;
             stream.flush()?;
-            stream.read_exact(&mut byte)?;
+            let mut resp = [0u8; 1];
+            stream.set_read_timeout(Some(io_timeout))?;
+            stream.read_exact(&mut resp)?;
+            if resp[0] != 0xA5 {
+                return Err(DistError::Protocol(format!(
+                    "unexpected bootstrap barrier response byte 0x{:02X}",
+                    resp[0]
+                )));
+            }
         }
         Ok(())
     }
@@ -119,7 +137,7 @@ fn bootstrap_connect_timeout() -> Duration {
     let secs = std::env::var("DUBU_BOOTSTRAP_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .map(|s| s.max(5))
+        .map(|s| s.max(1))
         .unwrap_or(180);
     Duration::from_secs(secs)
 }
@@ -131,8 +149,10 @@ pub fn exchange_peers_with_ctrl(
     bootstrap_addr: &str,
     local: BootstrapPeer,
 ) -> Result<(Vec<BootstrapPeer>, BootstrapCtrl)> {
+    let deadline = Instant::now() + bootstrap_connect_timeout();
     if rank == 0 {
         let listener = TcpListener::bind(bootstrap_addr)?;
+        listener.set_nonblocking(true)?;
         let mut peers: Vec<Option<BootstrapPeer>> = vec![None; world_size];
         peers[0] = Some(local);
         let mut conns = Vec::with_capacity(world_size.saturating_sub(1));
@@ -140,7 +160,20 @@ pub fn exchange_peers_with_ctrl(
         let expected = world_size.saturating_sub(1);
 
         while accepted < expected {
-            let (mut stream, peer_addr) = listener.accept()?;
+            let (mut stream, peer_addr) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(DistError::Timeout(format!(
+                            "bootstrap coordinator timed out waiting for {expected} peers (got {accepted})"
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            stream.set_nonblocking(false)?;
             stream.set_nodelay(true)?;
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             let frame = match read_frame(&mut stream) {
@@ -164,9 +197,10 @@ pub fn exchange_peers_with_ctrl(
             stream.set_read_timeout(None)?;
             let peer_rank = peer.rank;
             if peer_rank == 0 || peer_rank >= world_size || peers[peer_rank].is_some() {
-                return Err(DistError::Protocol(format!(
-                    "duplicate or invalid bootstrap rank {peer_rank}"
-                )));
+                eprintln!(
+                    "[dubu-dist] ignoring duplicate/invalid bootstrap rank {peer_rank} from {peer_addr}"
+                );
+                continue;
             }
             peers[peer_rank] = Some(peer);
             conns.push(stream);
@@ -183,8 +217,13 @@ pub fn exchange_peers_with_ctrl(
         for p in &ordered {
             payload.extend_from_slice(&p.encode());
         }
+        let write_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(5));
         for stream in &mut conns {
+            stream.set_write_timeout(Some(write_timeout))?;
             write_frame(stream, &payload)?;
+            stream.set_write_timeout(None)?;
         }
         Ok((
             ordered,
@@ -194,7 +233,6 @@ pub fn exchange_peers_with_ctrl(
             },
         ))
     } else {
-        let deadline = Instant::now() + bootstrap_connect_timeout();
         let mut stream = loop {
             match TcpStream::connect(bootstrap_addr) {
                 Ok(s) => break s,
@@ -209,8 +247,15 @@ pub fn exchange_peers_with_ctrl(
             }
         };
         stream.set_nodelay(true)?;
+        let io_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(5));
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
         write_frame(&mut stream, &local.encode())?;
         let payload = read_frame(&mut stream)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         if payload.len() < 4 {
             return Err(DistError::Protocol("truncated peer list".into()));
         }

@@ -34,7 +34,12 @@ impl ImatrixFile {
 fn read_tensor_as_f32(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
     let info = gguf.tensor_info(name)?;
     let bytes = gguf.tensor_bytes(name)?;
-    let n_elem: usize = info.dims.iter().copied().product();
+    let n_elem: usize = info
+        .dims
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or_else(|| GgufError::InvalidFormat(format!("imatrix tensor {name} dims overflow")))?;
     let dtype = match info.ggml_type {
         GgmlType::F32 => DType::F32,
         GgmlType::F16 => DType::F16,

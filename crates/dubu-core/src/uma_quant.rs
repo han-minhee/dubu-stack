@@ -183,17 +183,36 @@ impl RepackedUQ4Bf {
     }
 }
 
-pub fn quantize_uq4_bf(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUQ4Bf> {
-    if !cols.is_multiple_of(64) {
+fn validate_quant_shape(
+    name: &str,
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    col_align: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 {
         return Err(CoreError::ShapeMismatch(format!(
-            "uq4_bf cols {cols} must be divisible by 64"
+            "{name} requires non-zero rows ({rows}) and cols ({cols})"
         )));
     }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "uq4_bf weights length mismatch".into(),
-        ));
+    if col_align > 1 && !cols.is_multiple_of(col_align) {
+        return Err(CoreError::ShapeMismatch(format!(
+            "{name} cols {cols} must be divisible by {col_align}"
+        )));
     }
+    let expected = rows.checked_mul(cols).ok_or_else(|| {
+        CoreError::ShapeMismatch(format!("{name} shape {rows}x{cols} overflows usize"))
+    })?;
+    if weights.len() != expected {
+        return Err(CoreError::ShapeMismatch(format!(
+            "{name} weights length mismatch"
+        )));
+    }
+    Ok(())
+}
+
+pub fn quantize_uq4_bf(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUQ4Bf> {
+    validate_quant_shape("uq4_bf", weights, rows, cols, 64)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 64;
     let mut qs = vec![0u32; padded_rows * blocks_per_row * 8];
@@ -328,16 +347,7 @@ impl RepackedUMx4H {
 }
 
 pub fn quantize_umx4_h(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUMx4H> {
-    if !cols.is_multiple_of(32) {
-        return Err(CoreError::ShapeMismatch(format!(
-            "umx4_h cols {cols} must be divisible by 32"
-        )));
-    }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "umx4_h weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("umx4_h", weights, rows, cols, 32)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 32;
     let mut qs = vec![0u32; padded_rows * blocks_per_row * 4];
@@ -474,16 +484,7 @@ pub fn quantize_u3_bp_internal(
     cols: usize,
     apply_fwht: bool,
 ) -> Result<RepackedU3Bp> {
-    if !cols.is_multiple_of(32) {
-        return Err(CoreError::ShapeMismatch(format!(
-            "u3_bp cols {cols} must be divisible by 32"
-        )));
-    }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "u3_bp weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("u3_bp", weights, rows, cols, 32)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 32;
     let mut bitplanes = vec![0u32; padded_rows * blocks_per_row * 3];
@@ -585,16 +586,7 @@ pub fn dequantize_u3_bp_row(q: &RepackedU3Bp, row: usize, dst: &mut [f32]) -> Re
 /// `s_k in {-1, +1}`, yielding 8 uniform mid-riser levels `{-3.5, -2.5, -1.5, -0.5, +0.5, +1.5, +2.5, +3.5}`).
 /// Uses the exact same `RepackedU3Bp` 3.25 bpw storage (`[bp_s2, bp_s1, bp_s0]` + UE5M3 scale).
 pub fn quantize_u3_tmac(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedU3Bp> {
-    if !cols.is_multiple_of(32) {
-        return Err(CoreError::ShapeMismatch(format!(
-            "u3_tmac cols {cols} must be divisible by 32"
-        )));
-    }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "u3_tmac weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("u3_tmac", weights, rows, cols, 32)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 32;
     let mut bitplanes = vec![0u32; padded_rows * blocks_per_row * 3];
@@ -770,16 +762,7 @@ pub fn quantize_u3_tmac_with_imatrix(
     cols: usize,
     imp: Option<&[f32]>,
 ) -> Result<RepackedU3Bp> {
-    if !cols.is_multiple_of(32) {
-        return Err(CoreError::ShapeMismatch(format!(
-            "u3_tmac cols {cols} must be divisible by 32"
-        )));
-    }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "u3_tmac weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("u3_tmac", weights, rows, cols, 32)?;
     if let Some(im) = imp
         && im.len() != cols
     {
@@ -873,16 +856,7 @@ pub fn quantize_u3_tmac_64_with_imatrix(
     cols: usize,
     imp: Option<&[f32]>,
 ) -> Result<RepackedU3Tmac64> {
-    if !cols.is_multiple_of(64) {
-        return Err(CoreError::ShapeMismatch(format!(
-            "u3_tmac_64 cols {cols} must be divisible by 64"
-        )));
-    }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "u3_tmac_64 weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("u3_tmac_64", weights, rows, cols, 64)?;
     if let Some(im) = imp
         && im.len() != cols
     {
@@ -1061,16 +1035,7 @@ pub fn quantize_u2_tmac_with_imatrix(
     cols: usize,
     imp: Option<&[f32]>,
 ) -> Result<RepackedU2Tmac> {
-    if !cols.is_multiple_of(32) {
-        return Err(CoreError::ShapeMismatch(format!(
-            "u2_tmac cols {cols} must be divisible by 32"
-        )));
-    }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "u2_tmac weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("u2_tmac", weights, rows, cols, 32)?;
     if let Some(im) = imp
         && im.len() != cols
     {
@@ -1281,16 +1246,7 @@ impl RepackedU4dLat {
 }
 
 pub fn quantize_u4d_lat(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedU4dLat> {
-    if !cols.is_multiple_of(32) {
-        return Err(CoreError::ShapeMismatch(format!(
-            "u4d_lat cols {cols} must be divisible by 32"
-        )));
-    }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "u4d_lat weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("u4d_lat", weights, rows, cols, 32)?;
     let cb = codebook_4d();
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols / 32;
@@ -1436,16 +1392,7 @@ pub fn quantize_uprog24_with_imatrix(
     cols: usize,
     imp: Option<&[f32]>,
 ) -> Result<RepackedUProg24> {
-    if !cols.is_multiple_of(32) {
-        return Err(CoreError::ShapeMismatch(format!(
-            "uprog24 cols {cols} must be divisible by 32"
-        )));
-    }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "uprog24 weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("uprog24", weights, rows, cols, 32)?;
     if let Some(im) = imp
         && im.len() != cols
     {
@@ -1673,11 +1620,7 @@ impl RepackedUTq16 {
 }
 
 pub fn quantize_utq16(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUTq16> {
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "utq16 weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("utq16", weights, rows, cols, 1)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols.div_ceil(40);
     let mut trits = vec![0u32; padded_rows * blocks_per_row * 2];
@@ -1771,11 +1714,7 @@ impl RepackedUDtq34 {
 }
 
 pub fn quantize_udtq34(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUDtq34> {
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "udtq34 weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("udtq34", weights, rows, cols, 1)?;
     let padded_rows = rows.div_ceil(4) * 4;
     let blocks_per_row = cols.div_ceil(40);
     let mut trits1 = vec![0u32; padded_rows * blocks_per_row * 2];
@@ -1889,29 +1828,25 @@ impl RepackedUSpq3 {
 }
 
 pub fn quantize_uspq3(weights: &[f32], rows: usize, cols: usize) -> Result<RepackedUSpq3> {
-    if !cols.is_multiple_of(32) || cols > 65535 {
+    if cols > 65535 {
         return Err(CoreError::ShapeMismatch(format!(
-            "uspq3 cols {cols} must be divisible by 32 and < 65536"
+            "uspq3 cols {cols} must be <= 65535"
         )));
     }
-    if weights.len() != rows * cols {
-        return Err(CoreError::ShapeMismatch(
-            "uspq3 weights length mismatch".into(),
-        ));
-    }
+    validate_quant_shape("uspq3", weights, rows, cols, 32)?;
 
     let mut scrubbed = weights.to_vec();
     let padded_rows = rows.div_ceil(4) * 4;
+    let k_keep = SPQ3_OUTLIERS_PER_ROW.min(cols);
     let mut outlier_cols = vec![0usize; rows * SPQ3_OUTLIERS_PER_ROW];
     let mut top_idx = Vec::with_capacity(cols);
 
-    // 1. Identify top 64 largest-magnitude weights per row and scrub them before dense quantization
+    // 1. Identify top `k_keep` largest-magnitude weights per row and scrub them before dense quantization
     //    so outliers don't inflate the dense block RMS scales.
     for row in 0..rows {
         let r_slice = &mut scrubbed[row * cols..(row + 1) * cols];
         top_idx.clear();
         top_idx.extend(0..cols);
-        let k_keep = SPQ3_OUTLIERS_PER_ROW.min(cols);
         top_idx.select_nth_unstable_by(k_keep - 1, |&a, &b| {
             r_slice[b].abs().total_cmp(&r_slice[a].abs())
         });
@@ -1924,13 +1859,13 @@ pub fn quantize_uspq3(weights: &[f32], rows: usize, cols: usize) -> Result<Repac
     // 2. Quantize scrubbed matrix with un-rotated 3-bit bit-planes.
     let dense = quantize_u3_bp_internal(&scrubbed, rows, cols, false)?;
 
-    // 3. Dequantize dense row and encode exact BF16 residuals `(w_orig - w_dense)` for the 64 outliers.
+    // 3. Dequantize dense row and encode exact BF16 residuals `(w_orig - w_dense)` for `0..k_keep`.
     let mut outliers = vec![0u32; padded_rows * SPQ3_OUTLIERS_PER_ROW];
     let mut dense_row = vec![0.0f32; cols];
     for row in 0..rows {
         dequantize_u3_bp_row_internal(&dense, row, &mut dense_row, false)?;
         let orig_row = &weights[row * cols..(row + 1) * cols];
-        for slot in 0..SPQ3_OUTLIERS_PER_ROW {
+        for slot in 0..k_keep {
             let c = outlier_cols[row * SPQ3_OUTLIERS_PER_ROW + slot];
             let delta = orig_row[c] - dense_row[c];
             let bf_bits = f32_to_bf16_bits(delta) as u32;

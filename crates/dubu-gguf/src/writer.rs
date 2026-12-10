@@ -4,7 +4,7 @@ use std::path::Path;
 
 use dubu_core::align_up;
 
-use crate::types::{GgmlType, GgufValue, Result};
+use crate::types::{GgmlType, GgufError, GgufValue, Result};
 
 struct PendingTensor<'a> {
     name: String,
@@ -30,7 +30,15 @@ impl<'a> GgufWriter<'a> {
     }
 
     pub fn add_kv(&mut self, key: impl Into<String>, val: GgufValue) {
-        self.kv.push((key.into(), val));
+        let key = key.into();
+        if key == "general.alignment"
+            && let Some(align) = val.as_u32()
+            && align > 0
+            && align.is_power_of_two()
+        {
+            self.alignment = align as usize;
+        }
+        self.kv.push((key, val));
     }
 
     pub fn add_bool(&mut self, key: impl Into<String>, val: bool) {
@@ -149,16 +157,15 @@ impl<'a> GgufWriter<'a> {
         }
 
         let data_base = align_up(cursor, self.alignment);
-        let pad = [0u8; 64];
         if data_base > cursor {
-            w.write_all(&pad[..data_base - cursor])?;
+            write_zero_pad(&mut w, data_base - cursor)?;
             cursor = data_base;
         }
 
         for (t, off) in self.tensors.iter().zip(offsets.iter()) {
             let target = data_base + *off;
             if target > cursor {
-                w.write_all(&pad[..target - cursor])?;
+                write_zero_pad(&mut w, target - cursor)?;
                 cursor = target;
             }
             w.write_all(t.data)?;
@@ -173,6 +180,16 @@ impl<'a> Default for GgufWriter<'a> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn write_zero_pad<W: Write>(w: &mut W, mut count: usize) -> Result<()> {
+    let pad = [0u8; 64];
+    while count > 0 {
+        let chunk = count.min(pad.len());
+        w.write_all(&pad[..chunk])?;
+        count -= chunk;
+    }
+    Ok(())
 }
 
 fn write_str<W: Write>(w: &mut W, s: &str) -> Result<usize> {
@@ -241,6 +258,11 @@ fn write_value_payload<W: Write>(w: &mut W, v: &GgufValue) -> Result<usize> {
             w.write_all(&(arr.len() as u64).to_le_bytes())?;
             let mut n = 12usize;
             for item in arr {
+                if value_type_code(item) != elem_ty {
+                    return Err(GgufError::InvalidFormat(
+                        "gguf array contains heterogeneous element types".into(),
+                    ));
+                }
                 n += write_value_payload(w, item)?;
             }
             Ok(n)

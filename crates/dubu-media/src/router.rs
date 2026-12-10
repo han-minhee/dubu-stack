@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -9,9 +10,11 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+use crate::jobs::validate_job_id;
 use crate::service::MediaService;
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct MediaRouterState {
@@ -113,6 +116,13 @@ pub async fn handle_with_state(
                     return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
                         .into_response();
                 }
+                if validate_job_id(job_id).is_err() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "invalid_job_id" })),
+                    )
+                        .into_response();
+                }
                 return match service.get_media_artifact(job_id) {
                     Ok((raw, mime, sha)) => {
                         let mut headers = HeaderMap::new();
@@ -134,6 +144,13 @@ pub async fn handle_with_state(
                 return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
                     .into_response();
             }
+            if validate_job_id(rest).is_err() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_job_id" })),
+                )
+                    .into_response();
+            }
             match service.get_media_job(rest) {
                 Ok(job) => (StatusCode::OK, Json(job)).into_response(),
                 Err(err) => err.into_response(),
@@ -145,19 +162,38 @@ pub async fn handle_with_state(
                 return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
                     .into_response();
             }
+            if validate_job_id(job_id).is_err() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_job_id" })),
+                )
+                    .into_response();
+            }
             match service.cancel_media_job(job_id) {
                 Ok(job) => (StatusCode::OK, Json(job)).into_response(),
                 Err(err) => err.into_response(),
             }
         }
         (Method::POST, "/images/generations" | "/media/jobs") => {
-            let Ok(bytes) = to_bytes(body, MAX_BODY_BYTES).await else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_body_size" })),
-                )
-                    .into_response();
-            };
+            let bytes =
+                match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_BODY_BYTES)).await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(_)) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": "invalid_body_size" })),
+                        )
+                            .into_response();
+                    }
+                    Err(_) => {
+                        return (
+                            StatusCode::REQUEST_TIMEOUT,
+                            Json(json!({ "error": "request_body_timeout" })),
+                        )
+                            .into_response();
+                    }
+                };
             if bytes.is_empty() {
                 return (
                     StatusCode::BAD_REQUEST,

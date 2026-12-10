@@ -6,8 +6,24 @@ use std::time::{Duration, Instant};
 use crate::bootstrap::{BootstrapPeer, exchange_peers};
 use crate::{
     AtomicCommStats, CommBackend, CommStats, DistError, Result, WireDType, add_wire_floats,
-    pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
+    argmax_better, pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
 };
+
+const TCP_TAG_ALLREDUCE_SUM: u64 = 0x7C90_0001;
+const TCP_TAG_ALLREDUCE_ARGMAX: u64 = 0x7C90_0002;
+const TCP_TAG_ALLREDUCE_ARGMAX_BATCH: u64 = 0x7C90_0003;
+const TCP_TAG_ALLGATHER: u64 = 0x7C90_0004;
+const TCP_TAG_BROADCAST: u64 = 0x7C90_0005;
+const TCP_TAG_BARRIER: u64 = 0x7C90_0006;
+
+fn dist_io_timeout() -> Duration {
+    let secs = std::env::var("DUBU_DIST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|s| s.max(1))
+        .unwrap_or(60);
+    Duration::from_secs(secs)
+}
 
 struct PeerChannel {
     stream: Mutex<TcpStream>,
@@ -19,6 +35,7 @@ pub struct TcpComm {
     world_size: usize,
     wire: WireDType,
     peers: Vec<Option<PeerChannel>>,
+    collective_lock: Mutex<()>,
     stats: AtomicCommStats,
 }
 
@@ -68,12 +85,15 @@ impl TcpComm {
         )?;
 
         let mut channels: Vec<Option<PeerChannel>> = (0..world_size).map(|_| None).collect();
+        let io_timeout = dist_io_timeout();
 
         // Lower rank connects to higher rank; higher rank accepts from lower rank.
         for peer in &all_peers {
             if peer.rank > rank {
                 let mut s = connect_retry(&peer.tcp_addr)?;
                 s.set_nodelay(true)?;
+                s.set_read_timeout(Some(io_timeout))?;
+                s.set_write_timeout(Some(io_timeout))?;
                 s.write_all(&(rank as u32).to_le_bytes())?;
                 s.flush()?;
                 channels[peer.rank] = Some(PeerChannel {
@@ -81,15 +101,46 @@ impl TcpComm {
                 });
             }
         }
-        for _ in 0..rank {
-            let (mut s, _) = listener.accept()?;
-            s.set_nodelay(true)?;
-            let mut rb = [0u8; 4];
-            s.read_exact(&mut rb)?;
-            let peer_rank = u32::from_le_bytes(rb) as usize;
-            channels[peer_rank] = Some(PeerChannel {
-                stream: Mutex::new(s),
-            });
+        if rank > 0 {
+            listener.set_nonblocking(true)?;
+            let accept_deadline = Instant::now() + io_timeout;
+            let mut accepted = 0usize;
+            while accepted < rank {
+                let (mut s, peer_addr) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= accept_deadline {
+                            return Err(DistError::Timeout(format!(
+                                "tcp rank {rank} timed out waiting for {rank} peers (got {accepted})"
+                            )));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                s.set_nonblocking(false)?;
+                s.set_nodelay(true)?;
+                s.set_read_timeout(Some(Duration::from_secs(10)))?;
+                let mut rb = [0u8; 4];
+                if let Err(err) = s.read_exact(&mut rb) {
+                    eprintln!("[dubu-dist] ignoring invalid tcp probe from {peer_addr}: {err}");
+                    continue;
+                }
+                let peer_rank = u32::from_le_bytes(rb) as usize;
+                if peer_rank >= rank || peer_rank >= world_size || channels[peer_rank].is_some() {
+                    eprintln!(
+                        "[dubu-dist] ignoring unexpected/duplicate tcp peer rank {peer_rank} from {peer_addr}"
+                    );
+                    continue;
+                }
+                s.set_read_timeout(Some(io_timeout))?;
+                s.set_write_timeout(Some(io_timeout))?;
+                channels[peer_rank] = Some(PeerChannel {
+                    stream: Mutex::new(s),
+                });
+                accepted += 1;
+            }
         }
 
         Ok(Self {
@@ -97,26 +148,107 @@ impl TcpComm {
             world_size,
             wire,
             peers: channels,
+            collective_lock: Mutex::new(()),
             stats: AtomicCommStats::default(),
         })
     }
 
-    fn peer_send(&self, dst: usize, data: &[u8]) -> Result<()> {
-        let ch = self.peers[dst]
-            .as_ref()
-            .ok_or_else(|| DistError::InvalidArg(format!("no tcp peer {dst}")))?;
-        let mut s = ch.stream.lock().unwrap();
-        s.write_all(data)?;
+    fn peer_channel(&self, peer: usize) -> Result<&PeerChannel> {
+        self.peers
+            .get(peer)
+            .and_then(|p| p.as_ref())
+            .ok_or_else(|| DistError::InvalidArg(format!("no tcp peer {peer}")))
+    }
+
+    fn peer_send_tagged(&self, dst: usize, tag: u64, data: &[u8]) -> Result<()> {
+        let ch = self.peer_channel(dst)?;
+        let mut s = ch
+            .stream
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp peer mutex poisoned".into()))?;
+        let mut hdr = [0u8; 16];
+        hdr[0..8].copy_from_slice(&tag.to_le_bytes());
+        hdr[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        s.write_all(&hdr)?;
+        if !data.is_empty() {
+            s.write_all(data)?;
+        }
         s.flush()?;
         Ok(())
     }
 
-    fn peer_recv(&self, src: usize, out: &mut [u8]) -> Result<()> {
-        let ch = self.peers[src]
-            .as_ref()
-            .ok_or_else(|| DistError::InvalidArg(format!("no tcp peer {src}")))?;
-        let mut s = ch.stream.lock().unwrap();
-        s.read_exact(out)?;
+    fn peer_recv_tagged_opt_timeout(
+        &self,
+        src: usize,
+        expected_tag: u64,
+        out: &mut [u8],
+        idle_wait: bool,
+    ) -> Result<()> {
+        let ch = self.peer_channel(src)?;
+        let mut s = ch
+            .stream
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp peer mutex poisoned".into()))?;
+        if idle_wait {
+            s.set_read_timeout(None)?;
+        }
+        let mut hdr = [0u8; 16];
+        let hdr_res = s.read_exact(&mut hdr);
+        if idle_wait {
+            let _ = s.set_read_timeout(Some(dist_io_timeout()));
+        }
+        hdr_res?;
+        let got_tag = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let got_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if got_tag != expected_tag {
+            return Err(DistError::Protocol(format!(
+                "tcp tag mismatch from peer {src}: expected 0x{expected_tag:X}, got 0x{got_tag:X}"
+            )));
+        }
+        if got_len != out.len() as u64 {
+            return Err(DistError::Protocol(format!(
+                "tcp frame length mismatch from peer {src} (tag 0x{expected_tag:X}): expected {}, got {got_len}",
+                out.len()
+            )));
+        }
+        if !out.is_empty() {
+            s.read_exact(out)?;
+        }
+        Ok(())
+    }
+
+    fn peer_recv_tagged(&self, src: usize, expected_tag: u64, out: &mut [u8]) -> Result<()> {
+        self.peer_recv_tagged_opt_timeout(src, expected_tag, out, false)
+    }
+
+    /// Symmetric collective pre-flight: send our `[tag, len]` and read peer's `[tag, len]`
+    /// before transmitting payload bytes so mismatches fail immediately on both ranks
+    /// without leaving unread payload bytes or waiting for read timeout.
+    fn peer_exchange_header(&self, peer: usize, tag: u64, len: usize) -> Result<()> {
+        let ch = self.peer_channel(peer)?;
+        let mut s = ch
+            .stream
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp peer mutex poisoned".into()))?;
+        let mut hdr = [0u8; 16];
+        hdr[0..8].copy_from_slice(&tag.to_le_bytes());
+        hdr[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+        s.write_all(&hdr)?;
+        s.flush()?;
+        let mut peer_hdr = [0u8; 16];
+        s.read_exact(&mut peer_hdr)?;
+        let got_tag = u64::from_le_bytes(peer_hdr[0..8].try_into().unwrap());
+        let got_len = u64::from_le_bytes(peer_hdr[8..16].try_into().unwrap());
+        if got_tag != tag {
+            return Err(DistError::Protocol(format!(
+                "tcp collective tag mismatch with peer {peer}: expected 0x{tag:X}, got 0x{got_tag:X}"
+            )));
+        }
+        if got_len != len as u64 {
+            return Err(DistError::Protocol(format!(
+                "tcp collective length mismatch with peer {peer} (tag 0x{tag:X}): expected {len}, got {got_len}"
+            )));
+        }
         Ok(())
     }
 }
@@ -162,13 +294,18 @@ impl CommBackend for TcpComm {
     }
 
     fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()> {
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
         let t0 = Instant::now();
         let n = data.len();
         let elem_sz = wire_elem_bytes(self.wire);
         let bytes_len = n * elem_sz;
         let mut send_buf = vec![0u8; bytes_len];
         pack_wire_floats(data, self.wire, &mut send_buf);
-        unpack_wire_floats(&send_buf, self.wire, data);
+        let mut acc = vec![0.0f32; n];
+        unpack_wire_floats(&send_buf, self.wire, &mut acc);
 
         let mut recv_buf = vec![0u8; bytes_len];
         let mut tx = 0u64;
@@ -177,23 +314,29 @@ impl CommBackend for TcpComm {
             if peer == self.rank {
                 continue;
             }
+            self.peer_exchange_header(peer, TCP_TAG_ALLREDUCE_SUM, bytes_len)?;
             if self.rank < peer {
-                self.peer_send(peer, &send_buf)?;
-                self.peer_recv(peer, &mut recv_buf)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_SUM, &send_buf)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_SUM, &mut recv_buf)?;
             } else {
-                self.peer_recv(peer, &mut recv_buf)?;
-                self.peer_send(peer, &send_buf)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_SUM, &mut recv_buf)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_SUM, &send_buf)?;
             }
-            add_wire_floats(&recv_buf, self.wire, data);
+            add_wire_floats(&recv_buf, self.wire, &mut acc);
             tx += bytes_len as u64;
             rx += bytes_len as u64;
         }
+        data.copy_from_slice(&acc);
         self.stats
             .record(true, tx, rx, t0.elapsed().as_micros() as u64);
         Ok(())
     }
 
     fn all_reduce_argmax(&self, val: f32, idx: u32) -> Result<(f32, u32)> {
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
         let t0 = Instant::now();
         let mut send = [0u8; 8];
         send[0..4].copy_from_slice(&val.to_le_bytes());
@@ -206,15 +349,15 @@ impl CommBackend for TcpComm {
                 continue;
             }
             if self.rank < peer {
-                self.peer_send(peer, &send)?;
-                self.peer_recv(peer, &mut recv)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX, &send)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX, &mut recv)?;
             } else {
-                self.peer_recv(peer, &mut recv)?;
-                self.peer_send(peer, &send)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX, &mut recv)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX, &send)?;
             }
             let pv = f32::from_le_bytes(recv[0..4].try_into().unwrap());
             let pi = u32::from_le_bytes(recv[4..8].try_into().unwrap());
-            if pv > best_v || (pv == best_v && pi < best_i) {
+            if argmax_better(pv, pi, best_v, best_i) {
                 best_v = pv;
                 best_i = pi;
             }
@@ -248,6 +391,10 @@ impl CommBackend for TcpComm {
             out[0] = self.all_reduce_argmax(vals[0], idxs[0])?;
             return Ok(());
         }
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
         let t0 = Instant::now();
         let bytes_len = n * 8;
         let mut send = vec![0u8; bytes_len];
@@ -261,17 +408,18 @@ impl CommBackend for TcpComm {
             if peer == self.rank {
                 continue;
             }
+            self.peer_exchange_header(peer, TCP_TAG_ALLREDUCE_ARGMAX_BATCH, bytes_len)?;
             if self.rank < peer {
-                self.peer_send(peer, &send)?;
-                self.peer_recv(peer, &mut recv)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX_BATCH, &send)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX_BATCH, &mut recv)?;
             } else {
-                self.peer_recv(peer, &mut recv)?;
-                self.peer_send(peer, &send)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX_BATCH, &mut recv)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX_BATCH, &send)?;
             }
             for i in 0..n {
                 let pv = f32::from_le_bytes(recv[i * 8..i * 8 + 4].try_into().unwrap());
                 let pi = u32::from_le_bytes(recv[i * 8 + 4..i * 8 + 8].try_into().unwrap());
-                if pv > out[i].0 || (pv == out[i].0 && pi < out[i].1) {
+                if argmax_better(pv, pi, out[i].0, out[i].1) {
                     out[i] = (pv, pi);
                 }
             }
@@ -293,6 +441,10 @@ impl CommBackend for TcpComm {
                 "all_gather recv length mismatch".into(),
             ));
         }
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
         let elem_sz = wire_elem_bytes(self.wire);
         let bytes_len = n * elem_sz;
         let mut send_buf = vec![0u8; bytes_len];
@@ -307,12 +459,13 @@ impl CommBackend for TcpComm {
             if peer == self.rank {
                 continue;
             }
+            self.peer_exchange_header(peer, TCP_TAG_ALLGATHER, bytes_len)?;
             if self.rank < peer {
-                self.peer_send(peer, &send_buf)?;
-                self.peer_recv(peer, &mut recv_buf)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLGATHER, &send_buf)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLGATHER, &mut recv_buf)?;
             } else {
-                self.peer_recv(peer, &mut recv_buf)?;
-                self.peer_send(peer, &send_buf)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLGATHER, &mut recv_buf)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLGATHER, &send_buf)?;
             }
             unpack_wire_floats(&recv_buf, self.wire, &mut recv[peer * n..(peer + 1) * n]);
         }
@@ -320,43 +473,91 @@ impl CommBackend for TcpComm {
     }
 
     fn broadcast_bytes(&self, root: usize, buf: &mut [u8]) -> Result<()> {
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
         if self.rank == root {
             for peer in 0..self.world_size {
                 if peer != root {
-                    self.peer_send(peer, buf)?;
+                    self.peer_send_tagged(peer, TCP_TAG_BROADCAST, buf)?;
                 }
             }
         } else {
-            self.peer_recv(root, buf)?;
+            self.peer_recv_tagged(root, TCP_TAG_BROADCAST, buf)?;
         }
         Ok(())
     }
 
-    fn send_bytes(&self, dst_rank: usize, _tag: u64, data: &[u8]) -> Result<()> {
-        self.peer_send(dst_rank, data)?;
+    fn broadcast_cmd_vec(&self, root: usize, data: Vec<u8>) -> Result<Vec<u8>> {
+        if self.rank == root {
+            return self.broadcast_vec(root, data);
+        }
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
+        let mut len_buf = [0u8; 8];
+        self.peer_recv_tagged_opt_timeout(root, TCP_TAG_BROADCAST, &mut len_buf, true)?;
+        let len_u64 = u64::from_le_bytes(len_buf);
+        let len = usize::try_from(len_u64).map_err(|_| {
+            DistError::Protocol(format!("command frame length {len_u64} overflows usize"))
+        })?;
+        const MAX_CMD_BYTES: usize = 64 * 1024 * 1024;
+        if len > MAX_CMD_BYTES {
+            return Err(DistError::Protocol(format!(
+                "command frame too large: {len}"
+            )));
+        }
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            self.peer_recv_tagged(root, TCP_TAG_BROADCAST, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn send_bytes(&self, dst_rank: usize, tag: u64, data: &[u8]) -> Result<()> {
+        self.peer_send_tagged(dst_rank, tag, data)?;
         self.stats.record(false, data.len() as u64, 0, 0);
         Ok(())
     }
 
-    fn recv_bytes(&self, src_rank: usize, _tag: u64, buf: &mut [u8]) -> Result<()> {
-        self.peer_recv(src_rank, buf)?;
+    fn recv_bytes(&self, src_rank: usize, tag: u64, buf: &mut [u8]) -> Result<()> {
+        self.peer_recv_tagged(src_rank, tag, buf)?;
         self.stats.record(false, 0, buf.len() as u64, 0);
         Ok(())
     }
 
     fn barrier(&self) -> Result<()> {
-        let mut b = [0x5Au8; 1];
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
+        let b = [0x5Au8; 1];
         if self.rank == 0 {
             let mut ack = [0u8; 1];
             for peer in 1..self.world_size {
-                self.peer_recv(peer, &mut ack)?;
+                self.peer_recv_tagged(peer, TCP_TAG_BARRIER, &mut ack)?;
+                if ack[0] != 0x5A {
+                    return Err(DistError::Protocol(format!(
+                        "unexpected tcp barrier ack 0x{:02X} from peer {peer}",
+                        ack[0]
+                    )));
+                }
             }
             for peer in 1..self.world_size {
-                self.peer_send(peer, &b)?;
+                self.peer_send_tagged(peer, TCP_TAG_BARRIER, &b)?;
             }
         } else {
-            self.peer_send(0, &b)?;
-            self.peer_recv(0, &mut b)?;
+            let mut ack = [0u8; 1];
+            self.peer_send_tagged(0, TCP_TAG_BARRIER, &b)?;
+            self.peer_recv_tagged(0, TCP_TAG_BARRIER, &mut ack)?;
+            if ack[0] != 0x5A {
+                return Err(DistError::Protocol(format!(
+                    "unexpected tcp barrier ack 0x{:02X} from rank 0",
+                    ack[0]
+                )));
+            }
         }
         Ok(())
     }

@@ -2,9 +2,10 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -181,18 +182,43 @@ fn now_secs() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Validates that `job_id` is a safe single-segment identifier without path traversal characters.
+pub fn validate_job_id(job_id: &str) -> Result<()> {
+    ensure!(
+        !job_id.is_empty()
+            && job_id != "."
+            && job_id != ".."
+            && job_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "invalid job_id {job_id:?}"
+    );
+    Ok(())
+}
+
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{file_name}.part"));
-    {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.part", std::process::id()));
+    let write_res = (|| -> Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -237,16 +263,36 @@ impl MediaJobStore {
             if !name.ends_with(".json") || name.starts_with('.') {
                 continue;
             }
-            let raw =
-                fs::read(&path).with_context(|| format!("read job file {}", path.display()))?;
-            let job: MediaJob = serde_json::from_slice(&raw)
-                .with_context(|| format!("parse job file {}", path.display()))?;
+            let raw = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    eprintln!(
+                        "warning: failed reading job file {}: {err}; skipping",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let job: MediaJob = match serde_json::from_slice(&raw) {
+                Ok(job) => job,
+                Err(err) => {
+                    let corrupt_path = path.with_extension("json.corrupt");
+                    eprintln!(
+                        "warning: quarantining corrupt job file {} -> {}: {err}",
+                        path.display(),
+                        corrupt_path.display()
+                    );
+                    let _ = fs::rename(&path, &corrupt_path);
+                    continue;
+                }
+            };
             jobs.push(job);
         }
         Ok(jobs)
     }
 
     fn read_job_locked(&self, job_id: &str) -> Result<Option<MediaJob>> {
+        validate_job_id(job_id)?;
         let path = self.job_path(job_id);
         if !path.is_file() {
             return Ok(None);
@@ -256,17 +302,22 @@ impl MediaJobStore {
     }
 
     fn write_job_locked(&self, job: &MediaJob) -> Result<()> {
+        validate_job_id(&job.job_id)?;
         let bytes = serde_json::to_vec_pretty(job)?;
         atomic_write_bytes(&self.job_path(&job.job_id), &bytes)
     }
 
     pub fn scratch_dir(&self, job_id: &str) -> Result<PathBuf> {
+        validate_job_id(job_id)?;
         let path = self.scratch_root.join(job_id);
         fs::create_dir_all(&path)?;
         Ok(path)
     }
 
     pub fn purge_scratch(&self, job_id: &str) {
+        if validate_job_id(job_id).is_err() {
+            return;
+        }
         let path = self.scratch_root.join(job_id);
         if path.exists() {
             let _ = fs::remove_dir_all(&path);
@@ -324,6 +375,7 @@ impl MediaJobStore {
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<MediaJob>> {
+        validate_job_id(job_id)?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.read_job_locked(job_id)
     }
@@ -348,20 +400,20 @@ impl MediaJobStore {
                 .cmp(&b.priority_rank)
                 .then_with(|| a.created_at.total_cmp(&b.created_at))
         });
-        let Some(mut job) = queued.into_iter().next() else {
-            return Ok(None);
-        };
-        let now = now_secs();
-        if job.cancel_requested {
-            job.status = JobStatus::Cancelled;
+        for mut job in queued {
+            let now = now_secs();
+            if job.cancel_requested {
+                job.status = JobStatus::Cancelled;
+                job.updated_at = now;
+                self.write_job_locked(&job)?;
+                continue;
+            }
+            job.status = JobStatus::Scheduled;
             job.updated_at = now;
             self.write_job_locked(&job)?;
-            return Ok(None);
+            return Ok(Some(job));
         }
-        job.status = JobStatus::Scheduled;
-        job.updated_at = now;
-        self.write_job_locked(&job)?;
-        Ok(Some(job))
+        Ok(None)
     }
 
     pub fn transition(
@@ -370,6 +422,7 @@ impl MediaJobStore {
         new_status: JobStatus,
         patch: TransitionPatch,
     ) -> Result<MediaJob, StoreError> {
+        validate_job_id(job_id).map_err(|e| StoreError::Invalid(e.to_string()))?;
         let result = {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut job = self
@@ -417,6 +470,7 @@ impl MediaJobStore {
     }
 
     pub fn request_cancel(&self, job_id: &str) -> Result<Option<MediaJob>> {
+        validate_job_id(job_id)?;
         let (result, purge) = {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let Some(mut job) = self.read_job_locked(job_id)? else {
@@ -443,6 +497,9 @@ impl MediaJobStore {
     }
 
     pub fn is_cancel_requested(&self, job_id: &str) -> bool {
+        if validate_job_id(job_id).is_err() {
+            return false;
+        }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.read_job_locked(job_id)
             .ok()
@@ -486,8 +543,12 @@ impl MediaJobStore {
         raw_bytes: &[u8],
         ext: &str,
     ) -> Result<(PathBuf, String)> {
+        validate_job_id(job_id)?;
         let ext_clean = ext.trim_start_matches('.');
-        ensure!(!ext_clean.is_empty(), "empty artifact extension");
+        ensure!(
+            !ext_clean.is_empty() && ext_clean.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "invalid artifact extension: {ext:?}"
+        );
         let scratch = self.scratch_dir(job_id)?;
         let tmp_path = scratch.join(format!("out.tmp.{ext_clean}"));
         let final_path = self.artifacts_root.join(format!("{job_id}.{ext_clean}"));

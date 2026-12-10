@@ -20,6 +20,7 @@ struct Resident {
 
 pub(super) struct Generation {
     state: Mutex<Resident>,
+    publish_lock: Mutex<()>,
     drained: Notify,
     coordination_file: Option<PathBuf>,
     telemetry: Option<TelemetryHook>,
@@ -40,6 +41,7 @@ impl Generation {
                 readers: 0,
                 failures: BTreeMap::new(),
             }),
+            publish_lock: Mutex::new(()),
             drained: Notify::new(),
             coordination_file,
             telemetry,
@@ -47,7 +49,20 @@ impl Generation {
         }
     }
 
-    pub(super) fn publish_coordination(&self, readers: usize, active: Option<String>) {
+    pub(super) fn publish_coordination(&self, _readers: usize, _active: Option<String>) {
+        // Serialize file publishes and re-read latest state so out-of-order tasks cannot
+        // overwrite `readers = 0` with a stale `readers > 0` snapshot.
+        let _pub = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (readers, active) = {
+            let slot = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (slot.readers, slot.active.clone())
+        };
         if let Some(watch) = &self.active_model_watch {
             *watch
                 .lock()
@@ -56,7 +71,15 @@ impl Generation {
         let Some(path) = &self.coordination_file else {
             return;
         };
-        let snapshot = self.telemetry.as_ref().and_then(|probe| probe());
+        let snapshot = self.telemetry.as_ref().and_then(|probe| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe())) {
+                Ok(snap) => snap,
+                Err(_) => {
+                    eprintln!("Dubu telemetry probe panicked; skipping snapshot");
+                    None
+                }
+            }
+        });
         let state = CoordinationState {
             schema: 1,
             service: "dubu-llm".to_owned(),
@@ -128,6 +151,27 @@ impl Gateway {
                 let target = model.to_owned();
                 let gateway = self.clone();
                 tokio::spawn(async move {
+                    struct PendingGuard {
+                        gen_state: Arc<Generation>,
+                        armed: bool,
+                    }
+                    impl Drop for PendingGuard {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let mut slot = self
+                                    .gen_state
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                slot.pending = false;
+                            }
+                        }
+                    }
+
+                    let mut guard = PendingGuard {
+                        gen_state: gateway.generation.clone(),
+                        armed: true,
+                    };
                     let drained = tokio::time::timeout(SWITCH_TIMEOUT, async {
                         loop {
                             if gateway
@@ -174,6 +218,7 @@ impl Gateway {
                         }
                         slot.active = active;
                         slot.pending = false;
+                        guard.armed = false;
                         (slot.readers, slot.active.clone())
                     };
                     gateway

@@ -600,12 +600,26 @@ pub fn quantize_q8_0_row(src: &[f32]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(blocks * 34);
     for b in 0..blocks {
         let slice = &src[b * 32..(b + 1) * 32];
-        let amax = slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let d = if amax == 0.0 { 0.0 } else { amax / 127.0 };
-        let id = if d == 0.0 { 0.0 } else { 1.0 / d };
-        out.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+        let amax = slice
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, |m, &v| m.max(v.abs()));
+        let d_raw = if amax == 0.0 {
+            0.0
+        } else {
+            (amax / 127.0).min(65504.0)
+        };
+        let d_bits = f32_to_f16_bits(d_raw);
+        let d = f16_bits_to_f32(d_bits);
+        let id = if d > 0.0 && d.is_finite() {
+            1.0 / d
+        } else {
+            0.0
+        };
+        out.extend_from_slice(&d_bits.to_le_bytes());
         for &v in slice {
-            let q = (v * id).round().clamp(-127.0, 127.0) as i8;
+            let finite = if v.is_finite() { v } else { 0.0 };
+            let q = (finite * id).round().clamp(-127.0, 127.0) as i8;
             out.push(q as u8);
         }
     }
@@ -666,8 +680,14 @@ pub fn quantize_q4_k_row(src: &[f32]) -> Result<Vec<u8>> {
             let mut vmin = f32::INFINITY;
             let mut vmax = f32::NEG_INFINITY;
             for &v in sub {
-                vmin = vmin.min(v);
-                vmax = vmax.max(v);
+                if v.is_finite() {
+                    vmin = vmin.min(v);
+                    vmax = vmax.max(v);
+                }
+            }
+            if !vmin.is_finite() || !vmax.is_finite() {
+                vmin = 0.0;
+                vmax = 0.0;
             }
             let min_shift = (-vmin).max(0.0);
             let span = (vmax + min_shift).max(0.0);
@@ -679,11 +699,15 @@ pub fn quantize_q4_k_row(src: &[f32]) -> Result<Vec<u8>> {
         }
 
         let d = if max_scale > 0.0 {
-            max_scale / 63.0
+            (max_scale / 63.0).min(65504.0)
         } else {
             0.0
         };
-        let dmin = if max_min > 0.0 { max_min / 63.0 } else { 0.0 };
+        let dmin = if max_min > 0.0 {
+            (max_min / 63.0).min(65504.0)
+        } else {
+            0.0
+        };
         let d_eff = f16_bits_to_f32(f32_to_f16_bits(d));
         let dmin_eff = f16_bits_to_f32(f32_to_f16_bits(dmin));
 

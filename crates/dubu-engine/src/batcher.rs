@@ -64,7 +64,7 @@ impl Drop for ContinuousBatcher {
 impl ContinuousBatcher {
     /// Spawn a background continuous-batching worker for `engine` up to `max_batch` concurrent slots.
     pub fn new(engine: Arc<Engine>, max_batch: usize) -> Self {
-        let clamped_batch = max_batch.clamp(1, MAX_SPEC_VERIFY_K);
+        let clamped_batch = max_batch.clamp(1, engine.max_batch().clamp(1, MAX_SPEC_VERIFY_K));
         let (tx, rx) = std_mpsc::channel::<PendingRequest>();
         let worker_engine = Arc::clone(&engine);
         std::thread::Builder::new()
@@ -275,13 +275,21 @@ fn send_token(
     .is_err()
 }
 
-fn cpu_argmax(logits: &[f32]) -> u32 {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0)
+pub fn cpu_argmax(logits: &[f32]) -> u32 {
+    let mut best_idx = 0u32;
+    let mut best_val = f32::NEG_INFINITY;
+    let mut has_best = false;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        if !has_best || v > best_val {
+            best_val = v;
+            best_idx = i as u32;
+            has_best = true;
+        }
+    }
+    best_idx
 }
 
 fn single_lora_ctx<'a>(
@@ -330,7 +338,23 @@ fn worker_loop(engine: Arc<Engine>, rx: std_mpsc::Receiver<PendingRequest>, max_
         }
 
         if !active.is_empty() {
-            step_active_batch(&engine, &mut active);
+            let step_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                step_active_batch(&engine, &mut active);
+            }));
+            if step_panic.is_err() {
+                let mut kv = engine
+                    .kv
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for mut slot in active.drain(..) {
+                    kv.free_sequence(&mut slot.seq);
+                    let _ = slot
+                        .reply_tx
+                        .send(Err(EngineError::Model(ModelError::Unsupported(
+                            "continuous batcher step panicked".into(),
+                        ))));
+                }
+            }
         }
     }
 
@@ -350,8 +374,17 @@ fn worker_loop(engine: Arc<Engine>, rx: std_mpsc::Receiver<PendingRequest>, max_
     }
 }
 
+fn slot_dropped_or_cancelled(slot: &ActiveSlot) -> bool {
+    is_cancelled(&slot.cancel)
+        || slot.reply_tx.is_closed()
+        || slot
+            .stream_tx
+            .as_ref()
+            .is_some_and(mpsc::UnboundedSender::is_closed)
+}
+
 fn prune_cancelled(engine: &Engine, active: &mut Vec<ActiveSlot>) {
-    if !active.iter().any(|s| is_cancelled(&s.cancel)) {
+    if !active.iter().any(slot_dropped_or_cancelled) {
         return;
     }
     let mut kv = engine
@@ -360,7 +393,7 @@ fn prune_cancelled(engine: &Engine, active: &mut Vec<ActiveSlot>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut keep = Vec::with_capacity(active.len());
     for mut slot in active.drain(..) {
-        if is_cancelled(&slot.cancel) {
+        if slot_dropped_or_cancelled(&slot) {
             kv.free_sequence(&mut slot.seq);
             let stats = build_stats(
                 engine,
@@ -380,9 +413,29 @@ fn prune_cancelled(engine: &Engine, active: &mut Vec<ActiveSlot>) {
 }
 
 fn admit_request(engine: &Engine, req: PendingRequest) -> Option<ActiveSlot> {
+    if engine.model.dist.is_some() {
+        let _ = req
+            .reply_tx
+            .send(Err(EngineError::Model(ModelError::Unsupported(
+                "continuous batcher does not support distributed inference".into(),
+            ))));
+        return None;
+    }
     if is_cancelled(&req.cancel) || req.params.max_tokens == 0 {
         let stats = build_stats(engine, req.prompt_ids.len(), 0, 0.0, 0.0, 0.0, Vec::new());
         let _ = req.reply_tx.send(Ok((Vec::new(), stats)));
+        return None;
+    }
+
+    let vocab_size = engine.model.config.vocab_size;
+    if vocab_size > 0
+        && let Some(&bad_tok) = req.prompt_ids.iter().find(|&&t| (t as usize) >= vocab_size)
+    {
+        let _ = req.reply_tx.send(Err(EngineError::Kernel(
+            dubu_kernels::KernelError::InvalidArg(format!(
+                "prompt token id {bad_tok} out of vocab bounds (vocab_size={vocab_size})"
+            )),
+        )));
         return None;
     }
 
@@ -400,6 +453,15 @@ fn admit_request(engine: &Engine, req: PendingRequest) -> Option<ActiveSlot> {
         req.prompt_ids
     };
     let prompt_tokens = prompt.len();
+    let max_len = engine.max_context_len();
+    if prompt_tokens > max_len {
+        let _ = req.reply_tx.send(Err(EngineError::Kernel(
+            dubu_kernels::KernelError::InvalidArg(format!(
+                "prompt length {prompt_tokens} exceeds max context length {max_len}"
+            )),
+        )));
+        return None;
+    }
     let mut rng = LcgRng::new(req.params.seed);
 
     let t_prefill = Instant::now();
@@ -441,7 +503,7 @@ fn admit_request(engine: &Engine, req: PendingRequest) -> Option<ActiveSlot> {
         if is_cancelled(&req.cancel) {
             return Ok(0);
         }
-        if req.params.temperature <= 0.0 {
+        if !req.params.temperature.is_finite() || req.params.temperature <= 0.0 {
             Ok(engine.model.argmax_next_token(&scratch)?)
         } else {
             let vocab = engine.model.config.vocab_size;
@@ -605,6 +667,45 @@ fn plan_batch_adapters(active: &[ActiveSlot]) -> BatchAdapterPlan {
 }
 
 fn step_active_batch(engine: &Engine, active: &mut Vec<ActiveSlot>) {
+    let max_len = engine.max_context_len();
+    // Pre-flight per-slot capacity & context bounds so one failing/full slot never kills others.
+    {
+        let mut kv = engine
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut keep = Vec::with_capacity(active.len());
+        for mut slot in active.drain(..) {
+            if slot.seq.seq_len >= max_len {
+                kv.free_sequence(&mut slot.seq);
+                let stats = build_stats(
+                    engine,
+                    slot.prompt_tokens,
+                    slot.generated.len(),
+                    slot.ttft_ms,
+                    slot.prefill_tok_s,
+                    slot.decode_start.elapsed().as_secs_f64(),
+                    slot.itl_ms,
+                );
+                let _ = slot.reply_tx.send(Ok((slot.generated, stats)));
+                continue;
+            }
+            let needed = slot.seq.seq_len + 1;
+            if let Err(err) = kv.ensure_capacity(&engine.dev, &mut slot.seq, needed) {
+                kv.free_sequence(&mut slot.seq);
+                let _ = slot
+                    .reply_tx
+                    .send(Err(EngineError::Model(ModelError::Kv(err))));
+                continue;
+            }
+            keep.push(slot);
+        }
+        *active = keep;
+    }
+    if active.is_empty() {
+        return;
+    }
+
     let batch = active.len();
     let tokens: Vec<u32> = active.iter().map(|s| s.next_input_token).collect();
     let plan = plan_batch_adapters(active);
@@ -622,56 +723,55 @@ fn step_active_batch(engine: &Engine, active: &mut Vec<ActiveSlot>) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let step_res: Result<Vec<u32>> = match &plan {
+    enum StepOutcome {
+        Batch(Result<Vec<u32>>),
+        PerSlot(Vec<Result<u32>>),
+    }
+
+    let outcome = match &plan {
         BatchAdapterPlan::PerSlotFallback => {
-            let mut next_toks = Vec::with_capacity(batch);
+            let mut per_slot = Vec::with_capacity(batch);
             let vocab = engine.model.config.vocab_size;
-            let mut err_opt = None;
             for slot in active.iter_mut() {
                 let start_pos = slot.seq.seq_len;
                 let ctx = single_lora_ctx(&slot.adapter, &dyn_guard, &engine.model.lora);
-                if let Err(e) = engine.model.forward_tokens_gpu_with_lora(
-                    &[slot.next_input_token],
-                    &mut kv,
-                    &mut slot.seq,
-                    start_pos,
-                    &mut scratch,
-                    true,
-                    ctx,
-                ) {
-                    err_opt = Some(EngineError::Model(e));
-                    break;
-                }
-                let tok = if slot.params.temperature <= 0.0 {
-                    match engine.model.argmax_next_token(&scratch) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            err_opt = Some(EngineError::Model(e));
-                            break;
+                let tok_res = engine
+                    .model
+                    .forward_tokens_gpu_with_lora(
+                        &[slot.next_input_token],
+                        &mut kv,
+                        &mut slot.seq,
+                        start_pos,
+                        &mut scratch,
+                        true,
+                        ctx,
+                    )
+                    .map_err(EngineError::Model)
+                    .and_then(|()| {
+                        if !slot.params.temperature.is_finite() || slot.params.temperature <= 0.0 {
+                            engine
+                                .model
+                                .argmax_next_token(&scratch)
+                                .map_err(EngineError::Model)
+                        } else {
+                            engine
+                                .model
+                                .read_logits(&scratch)
+                                .map(|logits| {
+                                    sample_top_k_p(
+                                        &logits[..vocab],
+                                        slot.params.temperature,
+                                        slot.params.top_k,
+                                        slot.params.top_p,
+                                        &mut slot.rng,
+                                    )
+                                })
+                                .map_err(EngineError::Model)
                         }
-                    }
-                } else {
-                    match engine.model.read_logits(&scratch) {
-                        Ok(logits) => sample_top_k_p(
-                            &logits[..vocab],
-                            slot.params.temperature,
-                            slot.params.top_k,
-                            slot.params.top_p,
-                            &mut slot.rng,
-                        ),
-                        Err(e) => {
-                            err_opt = Some(EngineError::Model(e));
-                            break;
-                        }
-                    }
-                };
-                next_toks.push(tok);
+                    });
+                per_slot.push(tok_res);
             }
-            if let Some(e) = err_opt {
-                Err(e)
-            } else {
-                Ok(next_toks)
-            }
+            StepOutcome::PerSlot(per_slot)
         }
         _ => {
             let lora_ctx: Option<LoraRuntimeContext<'_>> = match &plan {
@@ -695,7 +795,7 @@ fn step_active_batch(engine: &Engine, active: &mut Vec<ActiveSlot>) {
 
             let mut seq_refs: Vec<&mut SequenceKv> =
                 active.iter_mut().map(|s| &mut s.seq).collect();
-            engine
+            let step_res = engine
                 .model
                 .forward_decode_batch_logits_gpu_with_lora(
                     &tokens,
@@ -706,7 +806,9 @@ fn step_active_batch(engine: &Engine, active: &mut Vec<ActiveSlot>) {
                 )
                 .map_err(EngineError::Model)
                 .and_then(|()| {
-                    let all_greedy = active.iter().all(|s| s.params.temperature <= 0.0);
+                    let all_greedy = active
+                        .iter()
+                        .all(|s| !s.params.temperature.is_finite() || s.params.temperature <= 0.0);
                     if all_greedy {
                         engine
                             .model
@@ -721,7 +823,9 @@ fn step_active_batch(engine: &Engine, active: &mut Vec<ActiveSlot>) {
                         let mut out = Vec::with_capacity(batch);
                         for (i, slot) in active.iter_mut().enumerate() {
                             let row = &all_logits[i * vocab..(i + 1) * vocab];
-                            if slot.params.temperature <= 0.0 {
+                            if !slot.params.temperature.is_finite()
+                                || slot.params.temperature <= 0.0
+                            {
                                 out.push(cpu_argmax(row));
                             } else {
                                 out.push(sample_top_k_p(
@@ -735,49 +839,18 @@ fn step_active_batch(engine: &Engine, active: &mut Vec<ActiveSlot>) {
                         }
                         Ok(out)
                     }
-                })
+                });
+            StepOutcome::Batch(step_res)
         }
     };
 
     drop(scratch);
     drop(dyn_guard);
 
-    match step_res {
-        Ok(next_toks) => {
-            let mut keep = Vec::with_capacity(active.len());
-            for (mut slot, tok) in active.drain(..).zip(next_toks) {
-                let itl = slot.last_tok_time.elapsed().as_secs_f64() * 1000.0;
-                slot.last_tok_time = Instant::now();
-                slot.itl_ms.push(itl);
-                slot.generated.push(tok);
-                slot.next_input_token = tok;
-
-                let stop_now =
-                    engine.tokenizer.is_stop_token(tok) || slot.params.stop_tokens.contains(&tok);
-                let cancelled = is_cancelled(&slot.cancel);
-                let finished =
-                    stop_now || slot.generated.len() >= slot.params.max_tokens || cancelled;
-                let stream_closed = send_token(engine, &slot.stream_tx, tok, finished);
-
-                if finished || stream_closed {
-                    kv.free_sequence(&mut slot.seq);
-                    let stats = build_stats(
-                        engine,
-                        slot.prompt_tokens,
-                        slot.generated.len(),
-                        slot.ttft_ms,
-                        slot.prefill_tok_s,
-                        slot.decode_start.elapsed().as_secs_f64(),
-                        slot.itl_ms,
-                    );
-                    let _ = slot.reply_tx.send(Ok((slot.generated, stats)));
-                } else {
-                    keep.push(slot);
-                }
-            }
-            *active = keep;
-        }
-        Err(e) => {
+    let per_slot_results: Vec<Result<u32>> = match outcome {
+        StepOutcome::PerSlot(v) => v,
+        StepOutcome::Batch(Ok(toks)) => toks.into_iter().map(Ok).collect(),
+        StepOutcome::Batch(Err(e)) => {
             let msg = e.to_string();
             for mut slot in active.drain(..) {
                 kv.free_sequence(&mut slot.seq);
@@ -787,8 +860,52 @@ fn step_active_batch(engine: &Engine, active: &mut Vec<ActiveSlot>) {
                         msg.clone(),
                     ))));
             }
+            return;
+        }
+    };
+
+    let mut keep = Vec::with_capacity(active.len());
+    for (mut slot, tok_res) in active.drain(..).zip(per_slot_results) {
+        let tok = match tok_res {
+            Ok(t) => t,
+            Err(err) => {
+                kv.free_sequence(&mut slot.seq);
+                let _ = slot.reply_tx.send(Err(err));
+                continue;
+            }
+        };
+        let itl = slot.last_tok_time.elapsed().as_secs_f64() * 1000.0;
+        slot.last_tok_time = Instant::now();
+        slot.itl_ms.push(itl);
+        slot.generated.push(tok);
+        slot.next_input_token = tok;
+
+        let stop_now =
+            engine.tokenizer.is_stop_token(tok) || slot.params.stop_tokens.contains(&tok);
+        let cancelled = slot_dropped_or_cancelled(&slot);
+        let finished = stop_now
+            || slot.generated.len() >= slot.params.max_tokens
+            || slot.seq.seq_len >= max_len
+            || cancelled;
+        let stream_closed = send_token(engine, &slot.stream_tx, tok, finished);
+
+        if finished || stream_closed {
+            kv.free_sequence(&mut slot.seq);
+            let stats = build_stats(
+                engine,
+                slot.prompt_tokens,
+                slot.generated.len(),
+                slot.ttft_ms,
+                slot.prefill_tok_s,
+                slot.decode_start.elapsed().as_secs_f64(),
+                slot.itl_ms,
+            );
+            let _ = slot.reply_tx.send(Ok((slot.generated, stats)));
+        } else {
+            keep.push(slot);
         }
     }
+    *active = keep;
 }
 
 #[cfg(test)]
@@ -798,6 +915,13 @@ mod tests {
     use dubu_kernels::BackendPreference;
     use dubu_models::{LoraDtype, LoraExecMode, LoraTargetPreset, generate_synthetic_lora_gguf};
     use std::path::PathBuf;
+
+    #[test]
+    fn cpu_argmax_ignores_nan() {
+        assert_eq!(cpu_argmax(&[10.0, f32::NAN, 5.0]), 0);
+        assert_eq!(cpu_argmax(&[f32::NAN, 3.0, f32::NAN]), 1);
+        assert_eq!(cpu_argmax(&[]), 0);
+    }
 
     fn f32_bytes(v: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(v.len() * 4);
@@ -1192,5 +1316,72 @@ mod tests {
         let _ = std::fs::remove_file(model_path);
         let _ = std::fs::remove_file(lora_a_path);
         let _ = std::fs::remove_file(lora_b_path);
+    }
+
+    #[test]
+    fn continuous_batcher_isolates_bad_requests_and_clamps_max_batch() {
+        let model_path = write_synthetic_qwen4_engine_gguf("batcher_chaos");
+        let dev = dubu_kernels::UmaDevice::init(BackendPreference::Auto).unwrap();
+        let cfg = crate::EngineConfig {
+            kv_dtype: dubu_kv::KvDType::F16,
+            max_context_len: 64,
+            max_batch: 4,
+            ..crate::EngineConfig::default()
+        };
+        let engine = Arc::new(Engine::load(dev, &model_path, cfg).unwrap());
+        let batcher = ContinuousBatcher::new(Arc::clone(&engine), 64);
+        assert_eq!(batcher.max_batch(), 4);
+
+        let rx_bad_tok = batcher.submit_tokens(
+            vec![999],
+            GenerateParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                ..GenerateParams::default()
+            },
+            None,
+            None,
+        );
+        let rx_bad_len = batcher.submit_tokens(
+            vec![1; 128],
+            GenerateParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                ..GenerateParams::default()
+            },
+            None,
+            None,
+        );
+        let rx_ok_1 = batcher.submit_tokens(
+            vec![1, 2, 3],
+            GenerateParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                ..GenerateParams::default()
+            },
+            None,
+            None,
+        );
+        let rx_ok_2 = batcher.submit_tokens(
+            vec![2, 3, 4],
+            GenerateParams {
+                max_tokens: 4,
+                temperature: 0.7,
+                top_k: 4,
+                top_p: 0.9,
+                ..GenerateParams::default()
+            },
+            None,
+            None,
+        );
+
+        assert!(rx_bad_tok.blocking_recv().unwrap().is_err());
+        assert!(rx_bad_len.blocking_recv().unwrap().is_err());
+        assert!(!rx_ok_1.blocking_recv().unwrap().unwrap().0.is_empty());
+        assert!(!rx_ok_2.blocking_recv().unwrap().unwrap().0.is_empty());
+        drop(batcher);
+        assert_eq!(engine.kv_used_blocks(), 0);
+
+        let _ = std::fs::remove_file(model_path);
     }
 }
