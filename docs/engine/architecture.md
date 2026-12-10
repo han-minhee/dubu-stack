@@ -8,4 +8,4 @@ Text and media jobs can compete for the same RAM and GPU. The Linux appliance ru
 
 A second machine adds a separate memory budget. Dubu can assign part of the model to each host and pass activations between them. With USB4, each rank connects to the local `usb4-rdma` daemon and the daemons move the data over the cable. [Two hosts over USB4](../usb4.md)
 
-These choices target shared-memory machines. Use the [benchmark guide](../../benchmarks/README.md) to compare their effect on a specific model and GPU.
+These choices target shared-memory machines. See [NPU Offloading on UMA](npu.md) for heterogeneous speculative drafting and prefill offload, and use the [benchmark guide](../../benchmarks/README.md) to compare their effect on a specific model and GPU.

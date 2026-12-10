@@ -18,3 +18,4 @@ dubu-dist.workspace = true
 dubu-gguf.workspace = true
 dubu-kernels.workspace = true
 dubu-kv.workspace = true
+dubu-npu.workspace = true

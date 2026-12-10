@@ -4,18 +4,22 @@ mod responses;
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-pub use dubu_core::{SsdOffloadConfig, SsdOffloadMode};
+pub use dubu_core::{
+    NpuCapability, NpuMode, NpuOffloadConfig, ServerStackConfig, SsdOffloadConfig, SsdOffloadMode,
+    StackConfig, UmaMemoryBudget,
+};
 use dubu_engine::{
     ContinuousBatcher, Engine, EngineConfig, GenerateParams, GenerationStats, KvCompactionMode,
     KvCompactionParams, LoraDtype, LoraExecMode, TokenEvent,
@@ -26,7 +30,7 @@ use dubu_models::LoadOptions;
 use dubu_tokenizer::ChatMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -45,9 +49,13 @@ pub struct CatalogModel {
     pub kv_dtype: KvDType,
     pub repack_soa: bool,
     #[serde(default)]
+    pub max_batch: Option<usize>,
+    #[serde(default)]
     pub ssd_offload: SsdOffloadConfig,
     #[serde(default)]
     pub role: ModelRole,
+    #[serde(default)]
+    pub npu_offload: NpuOffloadConfig,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +81,7 @@ struct ModelSlot {
     state: ModelLoadState,
     failed: bool,
     generation: u64,
+    last_used_seq: u64,
     engine: Option<Arc<Engine>>,
     batcher: Option<Arc<ContinuousBatcher>>,
 }
@@ -171,6 +180,12 @@ const MAX_RESPONSE_HISTORY: usize = 256;
 
 pub struct ServerState {
     pub dev: UmaDevice,
+    pub server_cfg: ServerStackConfig,
+    pub cached_npu: NpuCapability,
+    pub default_max_batch: usize,
+    pub reserve_ram_fraction: Option<f64>,
+    concurrency: Arc<Semaphore>,
+    lru_seq: Arc<AtomicU64>,
     slots: Arc<Mutex<BTreeMap<String, ModelSlot>>>,
     load_lock: Arc<AsyncMutex<()>>,
     fixed_model: bool,
@@ -226,6 +241,16 @@ pub(crate) fn validate_sampling_params(
     Ok(())
 }
 
+fn hardware_default_stack(dev: &UmaDevice) -> (StackConfig, NpuCapability) {
+    let npu = dubu_npu::probe_npu();
+    let ram = UmaMemoryBudget::detect_system_ram();
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let stack = StackConfig::for_hardware(&dev.profile, &npu, ram, cores);
+    (stack, npu)
+}
+
 impl ServerState {
     pub(crate) fn note_error(&self, route: &str, err: &str) -> StatusCode {
         eprintln!("[dubu-server] ERROR {route}: {err}");
@@ -268,6 +293,21 @@ impl ServerState {
     }
 
     pub fn new(dev: UmaDevice, catalog: Vec<CatalogModel>) -> Self {
+        let (stack, npu) = hardware_default_stack(&dev);
+        Self::with_stack_and_npu(dev, catalog, stack, npu)
+    }
+
+    pub fn with_config(dev: UmaDevice, catalog: Vec<CatalogModel>, stack: StackConfig) -> Self {
+        let npu = dubu_npu::probe_npu();
+        Self::with_stack_and_npu(dev, catalog, stack, npu)
+    }
+
+    fn with_stack_and_npu(
+        dev: UmaDevice,
+        catalog: Vec<CatalogModel>,
+        stack: StackConfig,
+        npu: NpuCapability,
+    ) -> Self {
         let mut slots = BTreeMap::new();
         for spec in catalog {
             slots.insert(
@@ -277,13 +317,21 @@ impl ServerState {
                     state: ModelLoadState::Unloaded,
                     failed: false,
                     generation: 0,
+                    last_used_seq: 0,
                     engine: None,
                     batcher: None,
                 },
             );
         }
+        let max_concurrent = stack.server.max_concurrent_requests.max(1);
         Self {
             dev,
+            server_cfg: stack.server,
+            cached_npu: npu,
+            default_max_batch: stack.engine.default_max_batch.max(1),
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            concurrency: Arc::new(Semaphore::new(max_concurrent)),
+            lru_seq: Arc::new(AtomicU64::new(1)),
             slots: Arc::new(Mutex::new(slots)),
             load_lock: Arc::new(AsyncMutex::new(())),
             fixed_model: false,
@@ -299,6 +347,18 @@ impl ServerState {
         path: PathBuf,
         engine: Arc<Engine>,
     ) -> Self {
+        let (stack, npu) = hardware_default_stack(&dev);
+        Self::with_loaded_engine_config(dev, id, path, engine, stack, npu)
+    }
+
+    pub fn with_loaded_engine_config(
+        dev: UmaDevice,
+        id: impl Into<String>,
+        path: PathBuf,
+        engine: Arc<Engine>,
+        stack: StackConfig,
+        npu: NpuCapability,
+    ) -> Self {
         let id = id.into();
         let mut slots = BTreeMap::new();
         let batcher = batcher_for_engine(&engine);
@@ -308,21 +368,31 @@ impl ServerState {
                 spec: CatalogModel {
                     id,
                     path,
-                    max_context_len: engine.max_context_len(),
-                    kv_dtype: KvDType::Q8_0,
+                    max_context_len: engine.model.config.max_context_len,
+                    kv_dtype: engine.kv_dtype(),
                     repack_soa: true,
-                    ssd_offload: SsdOffloadConfig::default(),
+                    max_batch: Some(engine.max_batch()),
+                    ssd_offload: stack.ssd,
                     role: ModelRole::default(),
+                    npu_offload: engine.npu.config.clone(),
                 },
                 state: ModelLoadState::Loaded,
                 failed: false,
                 generation: 0,
+                last_used_seq: 1,
                 engine: Some(engine),
                 batcher,
             },
         );
+        let max_concurrent = stack.server.max_concurrent_requests.max(1);
         Self {
             dev,
+            server_cfg: stack.server,
+            cached_npu: npu,
+            default_max_batch: stack.engine.default_max_batch.max(1),
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            concurrency: Arc::new(Semaphore::new(max_concurrent)),
+            lru_seq: Arc::new(AtomicU64::new(2)),
             slots: Arc::new(Mutex::new(slots)),
             load_lock: Arc::new(AsyncMutex::new(())),
             fixed_model: false,
@@ -334,9 +404,27 @@ impl ServerState {
 
     /// Keep the distributed engine resident for the lifetime of its workers.
     pub fn with_fixed_engine(dev: UmaDevice, spec: CatalogModel, engine: Arc<Engine>) -> Self {
+        let (stack, npu) = hardware_default_stack(&dev);
+        Self::with_fixed_engine_config(dev, spec, engine, stack, npu)
+    }
+
+    pub fn with_fixed_engine_config(
+        dev: UmaDevice,
+        spec: CatalogModel,
+        engine: Arc<Engine>,
+        stack: StackConfig,
+        npu: NpuCapability,
+    ) -> Self {
         let batcher = batcher_for_engine(&engine);
+        let max_concurrent = stack.server.max_concurrent_requests.max(1);
         Self {
             dev,
+            server_cfg: stack.server,
+            cached_npu: npu,
+            default_max_batch: stack.engine.default_max_batch.max(1),
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            concurrency: Arc::new(Semaphore::new(max_concurrent)),
+            lru_seq: Arc::new(AtomicU64::new(2)),
             slots: Arc::new(Mutex::new(BTreeMap::from([(
                 spec.id.clone(),
                 ModelSlot {
@@ -344,6 +432,7 @@ impl ServerState {
                     state: ModelLoadState::Loaded,
                     failed: false,
                     generation: 0,
+                    last_used_seq: 1,
                     engine: Some(engine),
                     batcher,
                 },
@@ -362,15 +451,21 @@ impl ServerState {
     }
 
     pub async fn load_model_with_mode(&self, id: &str, async_load: bool) -> Result<ModelLoadState> {
+        let max_loaded = self.server_cfg.max_loaded_models.max(1);
+        let fixed_model = self.fixed_model;
         {
             let mut slots = self
                 .slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let slot = slots.get_mut(id).context("unknown model")?;
-            if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
-                return Ok(ModelLoadState::Loaded);
+            {
+                let slot = slots.get_mut(id).context("unknown model")?;
+                if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
+                    slot.last_used_seq = self.lru_seq.fetch_add(1, Ordering::Relaxed);
+                    return Ok(ModelLoadState::Loaded);
+                }
             }
+            let slot = slots.get_mut(id).context("unknown model")?;
             slot.state = ModelLoadState::Loading;
             slot.failed = false;
         }
@@ -378,6 +473,9 @@ impl ServerState {
         let dev = self.dev.clone();
         let slots_arc = Arc::clone(&self.slots);
         let load_lock = Arc::clone(&self.load_lock);
+        let lru_seq = Arc::clone(&self.lru_seq);
+        let default_max_batch = self.default_max_batch;
+        let reserve_ram_fraction = self.reserve_ram_fraction;
         let model_id = id.to_owned();
 
         let task = tokio::spawn(async move {
@@ -386,10 +484,46 @@ impl ServerState {
                 let mut slots = slots_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let slot = slots.get_mut(&model_id).context("unknown model")?;
-                if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
-                    return Ok(());
+                {
+                    let slot = slots.get_mut(&model_id).context("unknown model")?;
+                    if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
+                        slot.last_used_seq = lru_seq.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
                 }
+                if !fixed_model {
+                    loop {
+                        let loaded_count = slots
+                            .iter()
+                            .filter(|(k, s)| k.as_str() != model_id && s.engine.is_some())
+                            .count();
+                        if loaded_count < max_loaded {
+                            break;
+                        }
+                        let victim = slots
+                            .iter()
+                            .filter(|(k, s)| k.as_str() != model_id && s.engine.is_some())
+                            .min_by_key(|(_, s)| s.last_used_seq)
+                            .map(|(k, _)| k.clone());
+                        if let Some(victim_id) = victim
+                            && let Some(vslot) = slots.get_mut(&victim_id)
+                        {
+                            tracing::info!(
+                                evicted_model = %victim_id,
+                                loading_model = %model_id,
+                                max_loaded_models = max_loaded,
+                                "evicting LRU model slot to respect max_loaded_models"
+                            );
+                            vslot.engine = None;
+                            vslot.batcher = None;
+                            vslot.state = ModelLoadState::Unloaded;
+                            vslot.failed = false;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let slot = slots.get_mut(&model_id).context("unknown model")?;
                 slot.state = ModelLoadState::Loading;
                 slot.failed = false;
                 (slot.spec.clone(), slot.generation)
@@ -402,6 +536,7 @@ impl ServerState {
                 armed: true,
             };
 
+            let max_batch = spec.max_batch.unwrap_or(default_max_batch).max(1);
             let join_res = tokio::task::spawn_blocking(move || {
                 Engine::load(
                     dev,
@@ -414,7 +549,9 @@ impl ServerState {
                         },
                         max_context_len: spec.max_context_len,
                         kv_dtype: spec.kv_dtype,
-                        max_batch: 64,
+                        max_batch,
+                        npu_offload: spec.npu_offload,
+                        reserve_ram_fraction,
                         ..EngineConfig::default()
                     },
                 )
@@ -437,6 +574,7 @@ impl ServerState {
                             slot.engine = Some(engine);
                             slot.state = ModelLoadState::Loaded;
                             slot.failed = false;
+                            slot.last_used_seq = lru_seq.fetch_add(1, Ordering::Relaxed);
                         } else {
                             // Unload raced while loading; drop newly loaded engine outside lock.
                             dropped_res = Some((engine, batcher));
@@ -513,6 +651,22 @@ impl ServerState {
         }
     }
 
+    pub fn acquire_request_slot(&self) -> std::result::Result<OwnedSemaphorePermit, Response> {
+        self.concurrency.clone().try_acquire_owned().map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(RETRY_AFTER, "1")],
+                Json(json!({
+                    "error": {
+                        "message": "server busy: max_concurrent_requests reached",
+                        "type": "server_busy",
+                    }
+                })),
+            )
+                .into_response()
+        })
+    }
+
     fn resolve_slot(&self, model: Option<&str>) -> std::result::Result<ResolvedSlot, HttpError> {
         if self.device_lost.load(Ordering::Relaxed) {
             return Err((
@@ -525,12 +679,12 @@ impl ServerState {
                 })),
             ));
         }
-        let slots = self
+        let mut slots = self
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(id) = model.filter(|s| !s.is_empty()) {
-            let Some(slot) = slots.get(id) else {
+            let Some(slot) = slots.get_mut(id) else {
                 return Err((
                     StatusCode::NOT_FOUND,
                     Json(
@@ -546,11 +700,13 @@ impl ServerState {
                     ),
                 ));
             };
+            slot.last_used_seq = self.lru_seq.fetch_add(1, Ordering::Relaxed);
             return Ok((id.to_owned(), eng.clone(), slot.batcher.clone()));
         }
         // Fallback to first loaded model only when caller omitted model.
-        for (id, slot) in slots.iter() {
+        for (id, slot) in slots.iter_mut() {
             if let Some(ref eng) = slot.engine {
+                slot.last_used_seq = self.lru_seq.fetch_add(1, Ordering::Relaxed);
                 return Ok((id.clone(), eng.clone(), slot.batcher.clone()));
             }
         }
@@ -671,6 +827,7 @@ impl ServerState {
 }
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
+    let max_body = state.server_cfg.max_body_bytes.max(1024);
     Router::new()
         .route("/health", get(health))
         .route("/models", get(list_models))
@@ -688,6 +845,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/responses/compact", post(compact_context_handler))
         .route("/v1/embeddings", post(embeddings))
         .route("/completion", post(llama_completion))
+        .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
 
@@ -733,7 +891,29 @@ async fn health(State(state): State<Arc<ServerState>>) -> Response {
         )
             .into_response();
     }
-    (StatusCode::OK, Json(json!({"status": "ok"}))).into_response()
+    let npu = &state.cached_npu;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "npu": {
+                "available": npu.available,
+                "vendor": npu.vendor,
+                "backend": npu.backend,
+                "device": npu.device_name,
+                "arch": npu.arch_id,
+                "estimated_tops": npu.estimated_tops,
+            },
+            "stack": {
+                "max_concurrent_requests": state.server_cfg.max_concurrent_requests,
+                "available_request_slots": state.concurrency.available_permits(),
+                "max_loaded_models": state.server_cfg.max_loaded_models,
+                "default_max_batch": state.default_max_batch,
+                "request_timeout_secs": state.server_cfg.request_timeout_secs,
+            }
+        })),
+    )
+        .into_response()
 }
 
 async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
@@ -1253,6 +1433,10 @@ async fn chat_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ChatCompletionReq>,
 ) -> Response {
+    let permit = match state.acquire_request_slot() {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     if req.messages.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1276,7 +1460,9 @@ async fn chat_completions(
         };
     let prompt = engine.format_chat(&req.messages);
     let params = GenerateParams {
-        max_tokens: req.max_tokens.unwrap_or(256),
+        max_tokens: req
+            .max_tokens
+            .unwrap_or(state.server_cfg.default_max_tokens),
         temperature,
         top_k: req.top_k.unwrap_or(40),
         top_p,
@@ -1293,11 +1479,14 @@ async fn chat_completions(
     };
 
     if req.stream {
-        return stream_chat_sse(state, engine, batcher, model_id, prompt, params, stops)
-            .into_response();
+        return stream_chat_sse(
+            state, engine, batcher, model_id, prompt, params, stops, permit,
+        )
+        .into_response();
     }
 
     let max_tokens = params.max_tokens;
+    let _permit = permit;
     let res = run_text_generation(engine, batcher, prompt, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
@@ -1359,6 +1548,7 @@ async fn chat_completions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_chat_sse(
     state: Arc<ServerState>,
     engine: Arc<Engine>,
@@ -1367,6 +1557,7 @@ fn stream_chat_sse(
     prompt: String,
     params: GenerateParams,
     stops: Vec<String>,
+    permit: OwnedSemaphorePermit,
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
     let (stats_tx, stats_rx) =
@@ -1425,6 +1616,7 @@ fn stream_chat_sse(
     }
 
     tokio::spawn(async move {
+        let _permit = permit;
         let mut parser = SseStreamParser::new(stops);
         let mut stopped_by_seq = false;
         loop {
@@ -1591,6 +1783,10 @@ async fn openai_completions(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CompletionReq>,
 ) -> Response {
+    let permit = match state.acquire_request_slot() {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let temperature = req.temperature.unwrap_or(0.0);
     if let Err(err_resp) = validate_sampling_params(temperature, 1.0) {
         return err_resp.into_response();
@@ -1605,7 +1801,9 @@ async fn openai_completions(
             Err(e) => return e.into_response(),
         };
     let params = GenerateParams {
-        max_tokens: req.max_tokens.unwrap_or(128),
+        max_tokens: req
+            .max_tokens
+            .unwrap_or(state.server_cfg.default_max_tokens),
         temperature,
         seed: req.seed.unwrap_or(42),
         speculative_ngram: state.defaults.speculative_ngram,
@@ -1618,6 +1816,7 @@ async fn openai_completions(
             .unwrap_or_else(|| state.defaults.kv_compaction.clone()),
         ..GenerateParams::default()
     };
+    let _permit = permit;
     let res = run_text_generation(engine, batcher, req.prompt, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
@@ -1683,6 +1882,10 @@ async fn llama_completion(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<LlamaCompletionReq>,
 ) -> Response {
+    let permit = match state.acquire_request_slot() {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let temperature = req.temperature.unwrap_or(0.0);
     if let Err(err_resp) = validate_sampling_params(temperature, 1.0) {
         return err_resp.into_response();
@@ -1693,7 +1896,7 @@ async fn llama_completion(
             Err(e) => return e.into_response(),
         };
     let params = GenerateParams {
-        max_tokens: req.n_predict.unwrap_or(128),
+        max_tokens: req.n_predict.unwrap_or(state.server_cfg.default_max_tokens),
         temperature,
         seed: req.seed.unwrap_or(42),
         speculative_ngram: state.defaults.speculative_ngram,
@@ -1706,6 +1909,7 @@ async fn llama_completion(
             .unwrap_or_else(|| state.defaults.kv_compaction.clone()),
         ..GenerateParams::default()
     };
+    let _permit = permit;
     let res = run_text_generation(engine, batcher, req.prompt, params).await;
     match res {
         Ok((text, ids, stats)) => {
@@ -1750,6 +1954,10 @@ async fn embeddings(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<EmbeddingReq>,
 ) -> Response {
+    let permit = match state.acquire_request_slot() {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let (model_id, engine) = match state.resolve_engine(req.model.as_deref()) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
@@ -1771,6 +1979,7 @@ async fn embeddings(
     }
 
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Vec<f32>>> {
+        let _permit = permit;
         let mut out = Vec::with_capacity(texts.len());
         for t in &texts {
             out.push(engine.embed(t)?);
@@ -2300,8 +2509,10 @@ mod tests {
                 max_context_len: 256,
                 kv_dtype: KvDType::Q8_0,
                 repack_soa: true,
+                max_batch: None,
                 ssd_offload: SsdOffloadConfig::default(),
                 role: ModelRole::default(),
+                npu_offload: NpuOffloadConfig::default(),
             }],
         ));
 
@@ -2313,7 +2524,11 @@ mod tests {
         });
 
         let health_resp = http_req(addr, "GET", "/health", None).await;
-        assert!(health_resp.contains("200 OK") && health_resp.contains("\"ok\""));
+        assert!(
+            health_resp.contains("200 OK")
+                && health_resp.contains("\"ok\"")
+                && health_resp.contains("\"stack\"")
+        );
 
         let models_before = http_req(addr, "GET", "/models", None).await;
         assert!(models_before.contains("unloaded"));
@@ -2465,8 +2680,10 @@ mod tests {
                 max_context_len: 64,
                 kv_dtype: KvDType::F16,
                 repack_soa: true,
+                max_batch: None,
                 ssd_offload: SsdOffloadConfig::default(),
                 role: ModelRole::default(),
+                npu_offload: NpuOffloadConfig::default(),
             }],
         ));
 
@@ -2553,6 +2770,82 @@ mod tests {
         let _ = std::fs::remove_file(&gguf_path);
         let _ = std::fs::remove_file(
             gguf_path.with_file_name("dubu_server_compact_test_model.gguf.dubu-cache"),
+        );
+    }
+
+    #[tokio::test]
+    async fn server_enforces_backpressure_and_lru_model_eviction() {
+        let gguf_path = std::env::temp_dir().join("dubu_server_lru_test_model.gguf");
+        write_tiny_qwen3_gguf(&gguf_path);
+
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let mut stack = StackConfig::default();
+        stack.server.max_concurrent_requests = 1;
+        stack.server.max_loaded_models = 1;
+        let state = Arc::new(ServerState::with_config(
+            dev,
+            vec![
+                CatalogModel {
+                    id: "m1".into(),
+                    path: gguf_path.clone(),
+                    max_context_len: 128,
+                    kv_dtype: KvDType::Q8_0,
+                    repack_soa: true,
+                    max_batch: Some(16),
+                    ssd_offload: SsdOffloadConfig::default(),
+                    role: ModelRole::default(),
+                    npu_offload: NpuOffloadConfig::default(),
+                },
+                CatalogModel {
+                    id: "m2".into(),
+                    path: gguf_path.clone(),
+                    max_context_len: 128,
+                    kv_dtype: KvDType::Q8_0,
+                    repack_soa: true,
+                    max_batch: Some(16),
+                    ssd_offload: SsdOffloadConfig::default(),
+                    role: ModelRole::default(),
+                    npu_offload: NpuOffloadConfig::default(),
+                },
+            ],
+            stack,
+        ));
+
+        state.load_model("m1").await.unwrap();
+        state.load_model("m2").await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let models_json = http_req(addr, "GET", "/models", None).await;
+        assert!(
+            models_json.contains(r#""id":"m1""#) && models_json.contains(r#""value":"unloaded""#),
+            "m1 should have been LRU-evicted when m2 loaded: {models_json}"
+        );
+
+        // Hold the sole concurrency permit to verify HTTP 503 backpressure.
+        let held = state.acquire_request_slot().unwrap();
+        let busy_resp = http_req(
+            addr,
+            "POST",
+            "/v1/completions",
+            Some(r#"{"prompt":"t2","max_tokens":2}"#),
+        )
+        .await;
+        assert!(
+            busy_resp.contains("503 Service Unavailable") && busy_resp.contains("server_busy"),
+            "expected 503 backpressure when saturated, got: {busy_resp}"
+        );
+        drop(held);
+
+        srv.abort();
+        let _ = std::fs::remove_file(&gguf_path);
+        let _ = std::fs::remove_file(
+            gguf_path.with_file_name("dubu_server_lru_test_model.gguf.dubu-cache"),
         );
     }
 
@@ -2749,8 +3042,10 @@ mod tests {
                     max_context_len: 256,
                     kv_dtype: KvDType::Q8_0,
                     repack_soa: true,
+                    max_batch: None,
                     ssd_offload: SsdOffloadConfig::default(),
                     role: ModelRole::Live,
+                    npu_offload: NpuOffloadConfig::default(),
                 }],
             )
             .with_defaults(ServerDefaults {

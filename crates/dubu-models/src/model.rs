@@ -96,6 +96,7 @@ pub struct TransformerModel {
     pub config: ModelConfig,
     pub weights: TransformerWeights,
     pub dist: Option<DistContext>,
+    pub npu: Option<Arc<dubu_npu::NpuSession>>,
     pub original_n_layers: usize,
     pub lora: LoraRegistry,
 }
@@ -142,6 +143,7 @@ impl TransformerModel {
             config,
             weights,
             dist,
+            npu: None,
             original_n_layers,
             lora: LoraRegistry::new(),
         })
@@ -183,9 +185,18 @@ impl TransformerModel {
             config,
             weights,
             dist,
+            npu: None,
             original_n_layers,
             lora: LoraRegistry::new(),
         })
+    }
+
+    pub fn set_npu_session(&mut self, npu: Option<Arc<dubu_npu::NpuSession>>) {
+        self.npu = npu;
+    }
+
+    pub fn supports_batch_verify(&self) -> bool {
+        matches!(self.weights.variant, ModelWeightsVariant::Standard) && self.dist.is_none()
     }
 
     /// Structural & weight-footprint metadata for every loaded layer.
@@ -477,22 +488,26 @@ impl TransformerModel {
             attn_norm_ready = false;
 
             // 2. Q, K, V projections
-            layer.q_proj.linear(
+            let npu_ref = self.npu.as_deref();
+            layer.q_proj.linear_maybe_npu(
                 &self.dev,
+                npu_ref,
                 &scratch.normed,
                 &scratch.q,
                 &scratch.partial_scratch,
                 batch,
             );
-            layer.k_proj.linear(
+            layer.k_proj.linear_maybe_npu(
                 &self.dev,
+                npu_ref,
                 &scratch.normed,
                 &scratch.k,
                 &scratch.partial_scratch,
                 batch,
             );
-            layer.v_proj.linear(
+            layer.v_proj.linear_maybe_npu(
                 &self.dev,
+                npu_ref,
                 &scratch.normed,
                 &scratch.v,
                 &scratch.partial_scratch,
@@ -552,8 +567,9 @@ impl TransformerModel {
             );
 
             // 5. O_proj + Fused Residual Add & FFN RMSNorm
-            layer.o_proj.linear(
+            layer.o_proj.linear_maybe_npu(
                 &self.dev,
+                npu_ref,
                 &scratch.attn_out,
                 &scratch.x,
                 &scratch.partial_scratch,
@@ -573,15 +589,17 @@ impl TransformerModel {
             // 6. FFN (Dense SwiGLU or MoE top-k SwiGLU)
             match &layer.ffn {
                 FfnWeights::Dense { gate, up, down } => {
-                    gate.linear(
+                    gate.linear_maybe_npu(
                         &self.dev,
+                        npu_ref,
                         &scratch.normed,
                         &scratch.gate,
                         &scratch.partial_scratch,
                         batch,
                     );
-                    up.linear(
+                    up.linear_maybe_npu(
                         &self.dev,
+                        npu_ref,
                         &scratch.normed,
                         &scratch.up,
                         &scratch.partial_scratch,
@@ -594,8 +612,9 @@ impl TransformerModel {
                         &scratch.gate,
                         batch * self.config.intermediate_size,
                     );
-                    down.linear(
+                    down.linear_maybe_npu(
                         &self.dev,
+                        npu_ref,
                         &scratch.gate,
                         &scratch.ffn_out,
                         &scratch.partial_scratch,

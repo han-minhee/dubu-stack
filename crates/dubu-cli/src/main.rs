@@ -4,15 +4,16 @@ mod media;
 mod ops;
 mod quantize;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dubu_core::{
-    DType, SsdOffloadConfig, SsdOffloadMode, TargetFamily, UmaMemoryBudget, dequantize_q4_k_row,
-    dequantize_q8_0_row, quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
+    DType, NpuCapability, NpuMode, NpuOffloadConfig, NpuVendor, SsdOffloadConfig, SsdOffloadMode,
+    StackConfig, TargetFamily, UmaMemoryBudget, dequantize_q4_k_row, dequantize_q8_0_row,
+    quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
 };
 use dubu_dist::{DistConfig, ParallelMode, TransportKind, WireDType};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
@@ -34,6 +35,9 @@ struct Cli {
     /// Compute backend: auto, wgpu, vulkan, dx12, metal, metal-native, hip, cpu
     #[arg(long, global = true, default_value = "auto")]
     backend: String,
+    /// Optional JSON StackConfig file (layered over hardware defaults, before DUBU_* env and CLI flags)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -95,14 +99,14 @@ impl DistArgs {
 #[derive(Args, Clone, Debug)]
 struct SsdOffloadArgs {
     /// Engram/PLE SSD offload mode: auto, ssd, mmap, resident
-    #[arg(long, default_value = "auto")]
-    ssd_offload: String,
+    #[arg(long)]
+    ssd_offload: Option<String>,
     /// DRAM hot-row cache budget in MiB for each SSD-offloaded table
-    #[arg(long, default_value_t = 256)]
-    ssd_cache_mb: u64,
+    #[arg(long)]
+    ssd_cache_mb: Option<u64>,
     /// Parallel worker threads for positional SSD reads and prefetching
-    #[arg(long, default_value_t = 4)]
-    ssd_io_threads: usize,
+    #[arg(long)]
+    ssd_io_threads: Option<usize>,
     /// Disable Linux O_DIRECT and use buffered pread + POSIX_FADV_DONTNEED
     #[arg(long, default_value_t = false)]
     no_direct_io: bool,
@@ -110,21 +114,114 @@ struct SsdOffloadArgs {
     #[arg(long)]
     kv_spill_dir: Option<PathBuf>,
     /// Maximum SSD spill capacity in MiB for cold paged KV prefix blocks
-    #[arg(long, default_value_t = 4096)]
-    kv_spill_max_mb: u64,
+    #[arg(long)]
+    kv_spill_max_mb: Option<u64>,
 }
 
 impl SsdOffloadArgs {
+    fn apply_to(&self, dst: &mut SsdOffloadConfig) -> Result<()> {
+        if let Some(ref mode) = self.ssd_offload {
+            dst.mode = SsdOffloadMode::parse(mode)?;
+        }
+        if let Some(mb) = self.ssd_cache_mb {
+            dst.dram_cache_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Some(threads) = self.ssd_io_threads {
+            dst.io_threads = threads.clamp(1, 16);
+        }
+        if self.no_direct_io {
+            dst.use_direct_io = false;
+        }
+        if let Some(ref dir) = self.kv_spill_dir {
+            dst.kv_spill_dir = Some(dir.clone());
+        }
+        if let Some(mb) = self.kv_spill_max_mb {
+            dst.kv_spill_max_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn to_config(&self) -> Result<SsdOffloadConfig> {
-        Ok(SsdOffloadConfig {
-            mode: SsdOffloadMode::parse(&self.ssd_offload)?,
-            dram_cache_bytes: self.ssd_cache_mb.saturating_mul(1024 * 1024),
-            io_threads: self.ssd_io_threads.clamp(1, 16),
-            use_direct_io: !self.no_direct_io,
-            kv_spill_dir: self.kv_spill_dir.clone(),
-            kv_spill_max_bytes: self.kv_spill_max_mb.saturating_mul(1024 * 1024),
-            ..SsdOffloadConfig::default()
-        })
+        let mut cfg = SsdOffloadConfig::default();
+        self.apply_to(&mut cfg)?;
+        Ok(cfg)
+    }
+}
+
+#[derive(Args, Clone, Debug)]
+struct NpuOffloadArgs {
+    /// NPU offload mode: auto, off, draft, prefill, hybrid, eco
+    #[arg(long)]
+    npu_mode: Option<String>,
+    /// Preferred NPU vendor: auto, qualcomm, apple, intel, amd
+    #[arg(long)]
+    npu_vendor: Option<String>,
+    /// Optional small GGUF / shard draft model for heterogeneous speculative decoding
+    #[arg(long)]
+    npu_draft_model: Option<PathBuf>,
+    /// Number of speculative draft tokens proposed per step (1..=16)
+    #[arg(long)]
+    npu_draft_tokens: Option<usize>,
+    /// Minimum batch size before NPU prefill offload is considered
+    #[arg(long)]
+    npu_prefill_min_batch: Option<usize>,
+    /// Minimum estimated NPU/GPU speedup ratio required to offload prefill GEMMs (1.0..=5.0)
+    #[arg(long)]
+    npu_min_speedup: Option<f64>,
+    /// Maximum consecutive NPU fallbacks before opening the circuit breaker (0 = disabled)
+    #[arg(long)]
+    npu_max_fallbacks: Option<u32>,
+    /// Optional cache directory for compiled NPU artifacts and calibration
+    #[arg(long)]
+    npu_cache_dir: Option<PathBuf>,
+    /// Maximum persistent NPU cache size in MiB before oldest-entry eviction
+    #[arg(long)]
+    npu_max_cache_mb: Option<u64>,
+    /// Maximum concurrent background NPU compilation/dispatch jobs (1..=8)
+    #[arg(long)]
+    npu_max_jobs: Option<usize>,
+    /// Wait synchronously for NPU compilation instead of serving GPU-first in the background
+    #[arg(long, default_value_t = false)]
+    npu_wait_compile: bool,
+}
+
+impl NpuOffloadArgs {
+    fn apply_to(&self, dst: &mut NpuOffloadConfig) -> Result<()> {
+        if let Some(ref mode) = self.npu_mode {
+            dst.mode = NpuMode::parse(mode)?;
+        }
+        if let Some(ref vendor) = self.npu_vendor {
+            dst.preferred_vendor = NpuVendor::parse(vendor)?;
+        }
+        if let Some(ref path) = self.npu_draft_model {
+            dst.draft_model = Some(path.clone());
+        }
+        if let Some(tokens) = self.npu_draft_tokens {
+            dst.draft_tokens = tokens.clamp(1, 16);
+        }
+        if let Some(min_b) = self.npu_prefill_min_batch {
+            dst.prefill_min_batch = min_b.max(16);
+        }
+        if let Some(ratio) = self.npu_min_speedup {
+            dst.min_speedup_ratio = ratio.clamp(1.0, 5.0);
+        }
+        if let Some(max_fb) = self.npu_max_fallbacks {
+            dst.max_consecutive_fallbacks = max_fb;
+        }
+        if let Some(ref dir) = self.npu_cache_dir {
+            dst.cache_dir = Some(dir.clone());
+        }
+        if let Some(mb) = self.npu_max_cache_mb {
+            dst.max_cache_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Some(jobs) = self.npu_max_jobs {
+            dst.max_concurrent_jobs = jobs.clamp(1, 8);
+        }
+        if self.npu_wait_compile {
+            dst.wait_compile = true;
+        }
+        Ok(())
     }
 }
 
@@ -132,6 +229,12 @@ impl SsdOffloadArgs {
 enum Commands {
     /// Print detected UMA device, CubeCL properties, and hardware tuning profile
     Info,
+    /// Print effective layered StackConfig (hardware defaults -> --config -> DUBU_* env)
+    Config {
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Generate text from a GGUF model
     Run {
         #[arg(short = 'm', long)]
@@ -142,10 +245,12 @@ enum Commands {
         max_tokens: usize,
         #[arg(short = 't', long, default_value_t = 0.0)]
         temperature: f32,
-        #[arg(long, default_value_t = 4096)]
-        ctx: usize,
-        #[arg(long, default_value = "q8_0")]
-        kv_dtype: String,
+        #[arg(long)]
+        ctx: Option<usize>,
+        #[arg(long)]
+        max_batch: Option<usize>,
+        #[arg(long)]
+        kv_dtype: Option<String>,
         #[arg(long, default_value_t = false)]
         no_repack: bool,
         #[arg(long, default_value_t = false)]
@@ -162,6 +267,8 @@ enum Commands {
         ssd: SsdOffloadArgs,
         #[command(flatten)]
         lora: lora_cmd::LoraCliArgs,
+        #[command(flatten)]
+        npu: NpuOffloadArgs,
     },
     /// Run UMA roofline microbenchmarks (--synthetic) or end-to-end GGUF benchmarks (-m)
     Bench {
@@ -177,10 +284,12 @@ enum Commands {
         no_repack: bool,
         #[arg(long, default_value_t = 20)]
         iters: usize,
-        #[arg(long, default_value_t = 4096)]
-        ctx: usize,
-        #[arg(long, default_value = "q8_0")]
-        kv_dtype: String,
+        #[arg(long)]
+        ctx: Option<usize>,
+        #[arg(long)]
+        max_batch: Option<usize>,
+        #[arg(long)]
+        kv_dtype: Option<String>,
         #[arg(long, default_value_t = 1)]
         batch_decode: usize,
         #[arg(long)]
@@ -201,6 +310,8 @@ enum Commands {
         ssd: SsdOffloadArgs,
         #[command(flatten)]
         lora: lora_cmd::LoraCliArgs,
+        #[command(flatten)]
+        npu: NpuOffloadArgs,
     },
     /// Ahead-of-time repack GGUF weights into a zero-copy .dubu-cache file
     Repack {
@@ -225,10 +336,12 @@ enum Commands {
         host: String,
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        #[arg(long, default_value_t = 4096)]
-        ctx: usize,
-        #[arg(long, default_value = "q8_0")]
-        kv_dtype: String,
+        #[arg(long)]
+        ctx: Option<usize>,
+        #[arg(long)]
+        max_batch: Option<usize>,
+        #[arg(long)]
+        kv_dtype: Option<String>,
         #[arg(long, default_value_t = false)]
         no_repack: bool,
         /// Start with model unloaded until /models/load is called
@@ -251,27 +364,42 @@ enum Commands {
         /// Optional OpenAI-compatible STT upstream URL for /v1/realtime audio transcription
         #[arg(long)]
         stt_url: Option<String>,
+        /// Maximum concurrent inference requests before returning HTTP 503 backpressure
+        #[arg(long)]
+        max_concurrent: Option<usize>,
+        /// Maximum resident catalog models held simultaneously before LRU eviction
+        #[arg(long)]
+        max_loaded_models: Option<usize>,
+        /// Per-request HTTP inference timeout in seconds
+        #[arg(long)]
+        request_timeout: Option<u64>,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
         ssd: SsdOffloadArgs,
         #[command(flatten)]
         lora: lora_cmd::LoraCliArgs,
+        #[command(flatten)]
+        npu: NpuOffloadArgs,
     },
     /// Run lockstep distributed worker node (rank > 0)
     Worker {
         #[arg(short = 'm', long)]
         model: PathBuf,
-        #[arg(long, default_value_t = 4096)]
-        ctx: usize,
-        #[arg(long, default_value = "q8_0")]
-        kv_dtype: String,
+        #[arg(long)]
+        ctx: Option<usize>,
+        #[arg(long)]
+        max_batch: Option<usize>,
+        #[arg(long)]
+        kv_dtype: Option<String>,
         #[arg(long, default_value_t = false)]
         no_repack: bool,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
         ssd: SsdOffloadArgs,
+        #[command(flatten)]
+        npu: NpuOffloadArgs,
     },
     /// Benchmark collective AllReduce latency and bandwidth over usb4-rdma vs tcp
     RdmaBench {
@@ -435,13 +563,21 @@ async fn async_main() -> Result<()> {
         | Commands::Lora { .. } => {
             unreachable!()
         }
-        Commands::Info => cmd_info(&dev),
+        Commands::Info => {
+            let (stack, npu) = resolve_stack_config(&dev, cli.config.as_deref())?;
+            cmd_info(&dev, Some(&stack), Some(&npu))
+        }
+        Commands::Config { json } => {
+            let (stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
+            cmd_config(&stack, json)
+        }
         Commands::Run {
             model,
             prompt,
             max_tokens,
             temperature,
             ctx,
+            max_batch,
             kv_dtype,
             no_repack,
             speculative_ngram,
@@ -451,23 +587,36 @@ async fn async_main() -> Result<()> {
             dist,
             ssd,
             lora,
-        } => cmd_run(
-            dev,
-            model,
-            &prompt,
-            max_tokens,
-            temperature,
-            ctx,
-            parse_kv_dtype(&kv_dtype)?,
-            !no_repack,
-            speculative_ngram,
-            speculative_mtp,
-            speculative_self_draft,
-            speculative_k,
-            dist.to_config()?,
-            ssd.to_config()?,
-            lora.parse_specs()?,
-        ),
+            npu,
+        } => {
+            let (mut stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
+            ssd.apply_to(&mut stack.ssd)?;
+            npu.apply_to(&mut stack.npu)?;
+            if let Some(c) = ctx {
+                stack.engine.default_context_len = c;
+            }
+            if let Some(b) = max_batch {
+                stack.engine.default_max_batch = b;
+            }
+            stack.validate()?;
+            let kv_dt = resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+            cmd_run(
+                dev,
+                model,
+                &prompt,
+                max_tokens,
+                temperature,
+                &stack,
+                kv_dt,
+                !no_repack,
+                speculative_ngram,
+                speculative_mtp,
+                speculative_self_draft,
+                speculative_k,
+                dist.to_config()?,
+                lora.parse_specs()?,
+            )
+        }
         Commands::Bench {
             model,
             synthetic,
@@ -476,6 +625,7 @@ async fn async_main() -> Result<()> {
             no_repack,
             iters,
             ctx,
+            max_batch,
             kv_dtype,
             batch_decode,
             prompt_len,
@@ -487,27 +637,41 @@ async fn async_main() -> Result<()> {
             dist,
             ssd,
             lora,
-        } => cmd_bench(
-            dev,
-            model,
-            synthetic,
-            quant_lab,
-            profile,
-            !no_repack,
-            iters,
-            ctx,
-            parse_kv_dtype(&kv_dtype)?,
-            batch_decode,
-            prompt_len,
-            gen_len,
-            speculative_ngram,
-            speculative_mtp,
-            speculative_self_draft,
-            speculative_k,
-            dist.to_config()?,
-            ssd.to_config()?,
-            lora.parse_specs()?,
-        ),
+            npu,
+        } => {
+            let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
+            ssd.apply_to(&mut stack.ssd)?;
+            npu.apply_to(&mut stack.npu)?;
+            if let Some(c) = ctx {
+                stack.engine.default_context_len = c;
+            }
+            if let Some(b) = max_batch {
+                stack.engine.default_max_batch = b;
+            }
+            stack.validate()?;
+            let kv_dt = resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+            cmd_bench(
+                dev,
+                model,
+                synthetic,
+                quant_lab,
+                profile,
+                !no_repack,
+                iters,
+                &stack,
+                &npu_probe,
+                kv_dt,
+                batch_decode,
+                prompt_len,
+                gen_len,
+                speculative_ngram,
+                speculative_mtp,
+                speculative_self_draft,
+                speculative_k,
+                dist.to_config()?,
+                lora.parse_specs()?,
+            )
+        }
         Commands::Repack { model } => cmd_repack(dev, model),
         Commands::Serve {
             model,
@@ -516,6 +680,7 @@ async fn async_main() -> Result<()> {
             host,
             port,
             ctx,
+            max_batch,
             kv_dtype,
             no_repack,
             lazy,
@@ -526,9 +691,13 @@ async fn async_main() -> Result<()> {
             live_model,
             tts_url,
             stt_url,
+            max_concurrent,
+            max_loaded_models,
+            request_timeout,
             dist,
             ssd,
             lora,
+            npu,
         } => {
             let live_model = live_model.or_else(|| {
                 std::env::var("DUBU_LIVE_MODEL")
@@ -548,9 +717,27 @@ async fn async_main() -> Result<()> {
                 stt_url: stt_url.filter(|s| !s.trim().is_empty()),
                 ..ServerDefaults::default()
             };
-            let dist_cfg = dist.to_config()?;
-            let ssd_cfg = ssd.to_config()?;
             let lora_specs = lora.parse_specs()?;
+            let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
+            let dist_cfg = dist.to_config()?;
+            ssd.apply_to(&mut stack.ssd)?;
+            npu.apply_to(&mut stack.npu)?;
+            if let Some(c) = ctx {
+                stack.engine.default_context_len = c;
+            }
+            if let Some(b) = max_batch {
+                stack.engine.default_max_batch = b;
+            }
+            if let Some(m) = max_concurrent {
+                stack.server.max_concurrent_requests = m;
+            }
+            if let Some(m) = max_loaded_models {
+                stack.server.max_loaded_models = m;
+            }
+            if let Some(t) = request_timeout {
+                stack.server.request_timeout_secs = t;
+            }
+            stack.validate()?;
             if let Some(catalog) = catalog {
                 let specs: Vec<CatalogModel> =
                     serde_json::from_reader(std::fs::File::open(&catalog)?)
@@ -571,7 +758,7 @@ async fn async_main() -> Result<()> {
                         dist_cfg.world_size == 1 && dist_cfg.rank == 0,
                         "local serving requires one rank"
                     );
-                    ServerState::new(dev, specs).with_defaults(server_defaults)
+                    ServerState::with_config(dev, specs, stack).with_defaults(server_defaults)
                 } else {
                     anyhow::ensure!(
                         dist_cfg.mode == ParallelMode::PipelineParallel
@@ -595,13 +782,21 @@ async fn async_main() -> Result<()> {
                             },
                             max_context_len: spec.max_context_len,
                             kv_dtype: spec.kv_dtype,
-                            max_batch: 64,
+                            max_batch: spec.max_batch.unwrap_or(stack.engine.default_max_batch),
                             loras: lora_specs.clone(),
+                            npu_offload: spec.npu_offload.clone(),
+                            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                         },
                         &dist_cfg,
                     )?;
-                    ServerState::with_fixed_engine(dev, spec, Arc::new(engine))
-                        .with_defaults(server_defaults)
+                    ServerState::with_fixed_engine_config(
+                        dev,
+                        spec,
+                        Arc::new(engine),
+                        stack,
+                        npu_probe,
+                    )
+                    .with_defaults(server_defaults)
                 };
                 return dubu_server::serve(Arc::new(state), &format!("{host}:{port}")).await;
             }
@@ -613,14 +808,14 @@ async fn async_main() -> Result<()> {
                     .unwrap_or("dubu-model")
                     .to_owned()
             });
-            let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let kv_dt = resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
             let state = if lazy {
                 anyhow::ensure!(
                     dist_cfg.mode == ParallelMode::None && dist_cfg.world_size == 1,
                     "--lazy requires local serving"
                 );
                 Arc::new(
-                    ServerState::new(
+                    ServerState::with_config(
                         dev,
                         vec![CatalogModel {
                             role: if live_model.as_deref() == Some(id.as_str()) {
@@ -630,11 +825,14 @@ async fn async_main() -> Result<()> {
                             },
                             id,
                             path: model,
-                            max_context_len: ctx,
+                            max_context_len: stack.engine.default_context_len,
                             kv_dtype: kv_dt,
+                            max_batch: Some(stack.engine.default_max_batch),
                             repack_soa: !no_repack,
-                            ssd_offload: ssd_cfg,
+                            ssd_offload: stack.ssd.clone(),
+                            npu_offload: stack.npu.clone(),
                         }],
+                        stack,
                     )
                     .with_defaults(server_defaults),
                 )
@@ -646,12 +844,14 @@ async fn async_main() -> Result<()> {
                         load_options: LoadOptions {
                             repack_soa: !no_repack,
                             use_cache: true,
-                            ssd_offload: ssd_cfg,
+                            ssd_offload: stack.ssd.clone(),
                         },
-                        max_context_len: ctx,
+                        max_context_len: stack.engine.default_context_len,
                         kv_dtype: kv_dt,
-                        max_batch: default_max_batch_for_ctx(&dev, ctx),
+                        max_batch: stack.engine.default_max_batch,
                         loras: lora_specs,
+                        npu_offload: stack.npu.clone(),
+                        reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                     },
                     &dist_cfg,
                 )?;
@@ -675,8 +875,15 @@ async fn async_main() -> Result<()> {
                     let _ = engine.generate_tokens_isolated(&vec![1u32; 304], &warmup_p304, None);
                 }
                 Arc::new(
-                    ServerState::with_loaded_engine(dev, id, model, Arc::new(engine))
-                        .with_defaults(server_defaults),
+                    ServerState::with_loaded_engine_config(
+                        dev,
+                        id,
+                        model,
+                        Arc::new(engine),
+                        stack,
+                        npu_probe,
+                    )
+                    .with_defaults(server_defaults),
                 )
             };
             dubu_server::serve(state, &format!("{host}:{port}")).await
@@ -684,40 +891,150 @@ async fn async_main() -> Result<()> {
         Commands::Worker {
             model,
             ctx,
+            max_batch,
             kv_dtype,
             no_repack,
             dist,
             ssd,
-        } => cmd_worker(
-            dev,
-            model,
-            ctx,
-            parse_kv_dtype(&kv_dtype)?,
-            !no_repack,
-            dist.to_config()?,
-            ssd.to_config()?,
-        ),
+            npu,
+        } => {
+            let (mut stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
+            ssd.apply_to(&mut stack.ssd)?;
+            npu.apply_to(&mut stack.npu)?;
+            if let Some(c) = ctx {
+                stack.engine.default_context_len = c;
+            }
+            if let Some(b) = max_batch {
+                stack.engine.default_max_batch = b;
+            }
+            stack.validate()?;
+            let kv_dt = resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+            cmd_worker(dev, model, &stack, kv_dt, !no_repack, dist.to_config()?)
+        }
     }
 }
 
-fn default_max_batch_for_ctx(dev: &UmaDevice, ctx: usize) -> usize {
-    if let Some(v) = std::env::var("DUBU_MAX_BATCH")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n >= 1)
-    {
-        return v;
-    }
-    if dev.profile.family == TargetFamily::AmdRdnaUma {
-        if ctx >= 524_288 { 512 } else { 1536 }
-    } else if UmaMemoryBudget::detect_system_ram() <= 24 * 1024 * 1024 * 1024 {
-        64
-    } else {
-        128
+fn resolve_stack_config(
+    dev: &UmaDevice,
+    config_path: Option<&Path>,
+) -> Result<(StackConfig, NpuCapability)> {
+    let npu = dubu_npu::probe_npu();
+    let ram = UmaMemoryBudget::detect_system_ram();
+    let cores = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4);
+    let mut stack = match config_path {
+        Some(path) => StackConfig::load_from_file(path)?,
+        None => StackConfig::for_hardware(&dev.profile, &npu, ram, cores),
+    };
+    stack.apply_env()?;
+    stack.validate()?;
+    Ok((stack, npu))
+}
+
+fn resolve_kv_dtype(explicit: Option<&str>, prefer_q8_kv: bool) -> Result<KvDType> {
+    match explicit {
+        Some(s) => parse_kv_dtype(s),
+        None => Ok(if prefer_q8_kv {
+            KvDType::Q8_0
+        } else {
+            KvDType::F16
+        }),
     }
 }
 
-fn cmd_info(dev: &UmaDevice) -> Result<()> {
+fn cmd_config(stack: &StackConfig, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(stack)?);
+        return Ok(());
+    }
+    println!("dubu stack config (resolved)");
+    println!("  [engine]");
+    println!(
+        "    default_max_batch    : {}",
+        stack.engine.default_max_batch
+    );
+    println!(
+        "    default_context_len  : {}",
+        stack.engine.default_context_len
+    );
+    println!("    prefer_q8_kv         : {}", stack.engine.prefer_q8_kv);
+    println!(
+        "    reserve_ram_fraction : {}",
+        stack
+            .engine
+            .reserve_ram_fraction
+            .map_or_else(|| "auto".to_owned(), |f| format!("{f:.3}"))
+    );
+    println!("  [ssd]");
+    println!("    mode                 : {:?}", stack.ssd.mode);
+    println!(
+        "    dram_cache_mib       : {:.1}",
+        stack.ssd.dram_cache_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!("    io_threads           : {}", stack.ssd.io_threads);
+    println!(
+        "    kv_spill_max_mib     : {:.1}",
+        stack.ssd.kv_spill_max_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!("  [npu]");
+    println!("    mode                 : {}", stack.npu.mode.as_str());
+    println!(
+        "    preferred_vendor     : {}",
+        stack.npu.preferred_vendor.map_or("auto", |v| v.as_str())
+    );
+    println!("    draft_tokens         : {}", stack.npu.draft_tokens);
+    println!(
+        "    draft_max_batch      : {}",
+        stack.npu.effective_draft_max_batch()
+    );
+    println!(
+        "    ngram_n              : {}",
+        stack.npu.effective_ngram_n()
+    );
+    println!("    prefill_min_batch    : {}", stack.npu.prefill_min_batch);
+    println!(
+        "    min_speedup_ratio    : {:.2}",
+        stack.npu.effective_min_speedup_ratio()
+    );
+    println!(
+        "    max_fallbacks        : {}",
+        stack.npu.max_consecutive_fallbacks
+    );
+    println!(
+        "    max_cache_mib        : {:.1}",
+        stack.npu.max_cache_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "    max_concurrent_jobs  : {}",
+        stack.npu.effective_max_concurrent_jobs()
+    );
+    println!("  [server]");
+    println!(
+        "    max_concurrent_reqs  : {}",
+        stack.server.max_concurrent_requests
+    );
+    println!(
+        "    max_loaded_models    : {}",
+        stack.server.max_loaded_models
+    );
+    println!("    max_body_bytes       : {}", stack.server.max_body_bytes);
+    println!(
+        "    request_timeout_secs : {}",
+        stack.server.request_timeout_secs
+    );
+    println!(
+        "    default_max_tokens   : {}",
+        stack.server.default_max_tokens
+    );
+    Ok(())
+}
+
+fn cmd_info(
+    dev: &UmaDevice,
+    stack: Option<&StackConfig>,
+    npu_override: Option<&NpuCapability>,
+) -> Result<()> {
     let p = &dev.profile;
     let ram = UmaMemoryBudget::detect_system_ram();
     let budget = UmaMemoryBudget::for_system_uma(ram);
@@ -756,6 +1073,64 @@ fn cmd_info(dev: &UmaDevice) -> Result<()> {
         "  Tuning knobs     : dense_gemv_max_batch={}, q4k_ksplit={}, kv_row_pad={}B, prefer_q8_kv={}",
         p.dense_gemv_max_batch, p.q4k_ksplit, p.kv_row_pad_bytes, p.prefer_q8_kv
     );
+    let probed;
+    let npu = match npu_override {
+        Some(n) => n,
+        None => {
+            probed = dubu_npu::probe_npu();
+            &probed
+        }
+    };
+    println!("dubu-npu probe");
+    println!("  Available        : {}", npu.available);
+    println!("  Vendor           : {:?}", npu.vendor);
+    println!("  Backend          : {:?}", npu.backend);
+    println!("  Device           : {}", npu.device_name);
+    println!("  Architecture     : {}", npu.arch_id);
+    println!("  Est. peak TOPS   : {:.1}", npu.estimated_tops);
+    println!("  Zero-copy UMA    : {:?}", npu.zero_copy);
+    if let Some(ref rt) = npu.runtime_path {
+        println!("  Runtime path     : {}", rt.display());
+    }
+    if let Some(ref reason) = npu.unavailable_reason {
+        println!("  Note             : {reason}");
+    }
+    if let Some(cfg) = stack {
+        println!("dubu stack defaults");
+        println!(
+            "  Engine           : max_batch={}, ctx={}, kv={}, reserve_ram={}",
+            cfg.engine.default_max_batch,
+            cfg.engine.default_context_len,
+            if cfg.engine.prefer_q8_kv {
+                "q8_0"
+            } else {
+                "f16"
+            },
+            cfg.engine
+                .reserve_ram_fraction
+                .map_or_else(|| "auto".to_owned(), |f| format!("{:.0}%", f * 100.0))
+        );
+        println!(
+            "  NPU              : mode={}, draft_tokens={}, prefill_min_batch={}, max_cache={:.0} MiB",
+            cfg.npu.mode.as_str(),
+            cfg.npu.draft_tokens,
+            cfg.npu.prefill_min_batch,
+            cfg.npu.max_cache_bytes as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "  SSD              : mode={:?}, cache={:.0} MiB, threads={}, spill={:.0} MiB",
+            cfg.ssd.mode,
+            cfg.ssd.dram_cache_bytes as f64 / (1024.0 * 1024.0),
+            cfg.ssd.io_threads,
+            cfg.ssd.kv_spill_max_bytes as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "  Server           : max_concurrent={}, max_loaded_models={}, timeout={}s",
+            cfg.server.max_concurrent_requests,
+            cfg.server.max_loaded_models,
+            cfg.server.request_timeout_secs
+        );
+    }
     Ok(())
 }
 
@@ -766,7 +1141,7 @@ fn cmd_run(
     prompt: &str,
     max_tokens: usize,
     temperature: f32,
-    ctx: usize,
+    stack: &StackConfig,
     kv_dtype: KvDType,
     repack_soa: bool,
     speculative_ngram: bool,
@@ -774,11 +1149,9 @@ fn cmd_run(
     speculative_self_draft: bool,
     speculative_k: usize,
     dist_cfg: DistConfig,
-    ssd_offload: SsdOffloadConfig,
     loras: Vec<dubu_engine::LoraLoadSpec>,
 ) -> Result<()> {
     let t_load = Instant::now();
-    let max_batch = default_max_batch_for_ctx(&dev, ctx);
     let engine = Engine::load_dist(
         dev,
         &model_path,
@@ -786,12 +1159,14 @@ fn cmd_run(
             load_options: LoadOptions {
                 repack_soa,
                 use_cache: true,
-                ssd_offload,
+                ssd_offload: stack.ssd.clone(),
             },
-            max_context_len: ctx,
+            max_context_len: stack.engine.default_context_len,
             kv_dtype,
-            max_batch,
+            max_batch: stack.engine.default_max_batch,
             loras,
+            npu_offload: stack.npu.clone(),
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
         },
         &dist_cfg,
     )?;
@@ -870,6 +1245,25 @@ fn cmd_run(
             stats.rdma_rx_bytes as f64 / (1024.0 * 1024.0),
         );
     }
+    if let Some(ref npu) = stats.npu
+        && (npu.gemm_ops_offloaded > 0
+            || npu.prefill_chunks_offloaded > 0
+            || npu.draft_steps > 0
+            || npu.fallback_count > 0)
+    {
+        eprintln!(
+            "npu offload: backend={} mode={} gemm_ops={} prefill_chunks={} ({:.2} ms) draft={}/{} ({:.2} ms) fallbacks={}",
+            npu.backend,
+            npu.mode.as_str(),
+            npu.gemm_ops_offloaded,
+            npu.prefill_chunks_offloaded,
+            npu.prefill_ms,
+            npu.draft_tokens_accepted,
+            npu.draft_tokens_proposed,
+            npu.draft_ms,
+            npu.fallback_count,
+        );
+    }
     Ok(())
 }
 
@@ -887,14 +1281,14 @@ pub(crate) fn run_if_worker_rank(engine: &Engine, dist_cfg: &DistConfig) -> Resu
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_worker(
     dev: UmaDevice,
     model_path: PathBuf,
-    ctx: usize,
+    stack: &StackConfig,
     kv_dtype: KvDType,
     repack_soa: bool,
     dist_cfg: DistConfig,
-    ssd_offload: SsdOffloadConfig,
 ) -> Result<()> {
     let engine = Engine::load_dist(
         dev.clone(),
@@ -903,11 +1297,13 @@ fn cmd_worker(
             load_options: LoadOptions {
                 repack_soa,
                 use_cache: true,
-                ssd_offload,
+                ssd_offload: stack.ssd.clone(),
             },
-            max_context_len: ctx,
+            max_context_len: stack.engine.default_context_len,
             kv_dtype,
-            max_batch: default_max_batch_for_ctx(&dev, ctx),
+            max_batch: stack.engine.default_max_batch,
+            npu_offload: stack.npu.clone(),
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             ..EngineConfig::default()
         },
         &dist_cfg,
@@ -981,7 +1377,8 @@ fn cmd_bench(
     profile: bool,
     repack_soa: bool,
     iters: usize,
-    ctx: usize,
+    stack: &StackConfig,
+    npu_probe: &NpuCapability,
     kv_dtype: KvDType,
     batch_decode: usize,
     prompt_len: Option<usize>,
@@ -991,10 +1388,9 @@ fn cmd_bench(
     speculative_self_draft: bool,
     speculative_k: usize,
     dist_cfg: DistConfig,
-    ssd_offload: SsdOffloadConfig,
     loras: Vec<dubu_engine::LoraLoadSpec>,
 ) -> Result<()> {
-    cmd_info(&dev)?;
+    cmd_info(&dev, Some(stack), Some(npu_probe))?;
     println!();
     if quant_lab {
         run_quant_lab(&dev, iters)?;
@@ -1011,7 +1407,6 @@ fn cmd_bench(
             model_path.display()
         );
         let is_amd_uma = dev.profile.family == TargetFamily::AmdRdnaUma;
-        let max_batch = default_max_batch_for_ctx(&dev, ctx);
         let t_load = Instant::now();
         let engine = Engine::load_dist(
             dev,
@@ -1020,12 +1415,14 @@ fn cmd_bench(
                 load_options: LoadOptions {
                     repack_soa,
                     use_cache: true,
-                    ssd_offload,
+                    ssd_offload: stack.ssd.clone(),
                 },
-                max_context_len: ctx,
+                max_context_len: stack.engine.default_context_len,
                 kv_dtype,
-                max_batch,
+                max_batch: stack.engine.default_max_batch,
                 loras,
+                npu_offload: stack.npu.clone(),
+                reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             },
             &dist_cfg,
         )?;
@@ -3034,6 +3431,65 @@ mod launch_tests {
         assert!(!cfg.use_direct_io);
         assert_eq!(cfg.kv_spill_dir, Some(PathBuf::from("/tmp/kv")));
         assert_eq!(cfg.kv_spill_max_bytes, 2048 * 1024 * 1024);
+
+        let stack_cli = Cli::try_parse_from([
+            "dubu",
+            "--config",
+            "stack.json",
+            "serve",
+            "--model",
+            "fixture.gguf",
+            "--max-concurrent",
+            "12",
+            "--max-loaded-models",
+            "3",
+            "--request-timeout",
+            "600",
+            "--max-batch",
+            "256",
+            "--npu-vendor",
+            "qualcomm",
+            "--npu-min-speedup",
+            "1.25",
+            "--npu-max-fallbacks",
+            "5",
+            "--npu-max-cache-mb",
+            "1024",
+            "--npu-max-jobs",
+            "4",
+        ])?;
+        assert_eq!(stack_cli.config, Some(PathBuf::from("stack.json")));
+        let Commands::Serve {
+            max_concurrent,
+            max_loaded_models,
+            request_timeout,
+            max_batch,
+            npu,
+            ..
+        } = stack_cli.command
+        else {
+            anyhow::bail!("expected Serve command");
+        };
+        assert_eq!(max_concurrent, Some(12));
+        assert_eq!(max_loaded_models, Some(3));
+        assert_eq!(request_timeout, Some(600));
+        assert_eq!(max_batch, Some(256));
+        let mut npu_cfg = NpuOffloadConfig {
+            draft_tokens: 6,
+            prefill_min_batch: 32,
+            ..NpuOffloadConfig::default()
+        };
+        npu.apply_to(&mut npu_cfg)?;
+        assert_eq!(npu_cfg.preferred_vendor, Some(NpuVendor::QualcommHexagon));
+        assert_eq!(npu_cfg.draft_tokens, 6);
+        assert_eq!(npu_cfg.prefill_min_batch, 32);
+        assert_eq!(npu_cfg.min_speedup_ratio, 1.25);
+        assert_eq!(npu_cfg.max_consecutive_fallbacks, 5);
+        assert_eq!(npu_cfg.max_cache_bytes, 1024 * 1024 * 1024);
+        assert_eq!(npu_cfg.max_concurrent_jobs, 4);
+
+        let cfg_cmd = Cli::try_parse_from(["dubu", "config", "--json"])?;
+        assert!(matches!(cfg_cmd.command, Commands::Config { json: true }));
         Ok(())
     }
 }

@@ -54,6 +54,8 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
         repack_soa: false,
         ssd_offload: SsdOffloadConfig::default(),
         role: ModelRole::default(),
+        max_batch: None,
+        npu_offload: dubu_server::NpuOffloadConfig::default(),
     }];
     let (addr, srv) = spawn_server(catalog).await;
 
@@ -138,6 +140,8 @@ async fn strict_model_resolution_rejects_unknown_and_unloaded_explicit_models() 
         repack_soa: false,
         ssd_offload: SsdOffloadConfig::default(),
         role: ModelRole::default(),
+        max_batch: None,
+        npu_offload: dubu_server::NpuOffloadConfig::default(),
     }];
     let (addr, srv) = spawn_server(catalog).await;
 

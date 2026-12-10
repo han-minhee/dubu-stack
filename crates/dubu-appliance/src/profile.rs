@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail, ensure};
 use dubu_kv::KvDType;
-use dubu_server::{CatalogModel, ModelRole, SsdOffloadConfig, SsdOffloadMode};
+use dubu_server::{CatalogModel, ModelRole, NpuOffloadConfig, SsdOffloadConfig, SsdOffloadMode};
 
 use crate::catalog::{Cache, Model};
 
@@ -37,9 +37,11 @@ pub fn native_model_with_role(
         path,
         max_context_len: usize::try_from(model.context)?,
         kv_dtype,
+        max_batch: model.microbatch.and_then(|m| usize::try_from(m).ok()),
         repack_soa: true,
         ssd_offload,
         role,
+        npu_offload: NpuOffloadConfig::default(),
     })
 }
 

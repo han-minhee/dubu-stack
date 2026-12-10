@@ -12,6 +12,7 @@ members = [
     "crates/dubu-kv",
     "crates/dubu-media",
     "crates/dubu-models",
+    "crates/dubu-npu",
     "crates/dubu-ops",
     "crates/dubu-server",
     "crates/dubu-tokenizer",
@@ -63,6 +64,7 @@ dubu-kernels = { path = "crates/dubu-kernels" }
 dubu-kv = { path = "crates/dubu-kv" }
 dubu-media = { path = "crates/dubu-media" }
 dubu-models = { path = "crates/dubu-models" }
+dubu-npu = { path = "crates/dubu-npu" }
 dubu-ops = { path = "crates/dubu-ops" }
 dubu-server = { path = "crates/dubu-server" }
 dubu-tokenizer = { path = "crates/dubu-tokenizer" }
