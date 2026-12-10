@@ -367,6 +367,12 @@ pub enum WorkerCommand {
         run_embed: bool,
         run_lm_head: bool,
     },
+    CompactKv {
+        sink_tokens: usize,
+        recent_tokens: usize,
+        budget_tokens: usize,
+        policy: u8,
+    },
 }
 
 impl WorkerCommand {
@@ -485,6 +491,18 @@ impl WorkerCommand {
                         }
                     }
                 }
+            }
+            Self::CompactKv {
+                sink_tokens,
+                recent_tokens,
+                budget_tokens,
+                policy,
+            } => {
+                out.push(14);
+                out.push(*policy);
+                out.extend_from_slice(&(*sink_tokens as u64).to_le_bytes());
+                out.extend_from_slice(&(*recent_tokens as u64).to_le_bytes());
+                out.extend_from_slice(&(*budget_tokens as u64).to_le_bytes());
             }
         }
         out
@@ -711,6 +729,21 @@ impl WorkerCommand {
                     layer_indices,
                     run_embed,
                     run_lm_head,
+                })
+            }
+            14 => {
+                if bytes.len() != 26 {
+                    return Err(DistError::Protocol("invalid CompactKv command".into()));
+                }
+                let policy = bytes[1];
+                let sink_tokens = u64::from_le_bytes(bytes[2..10].try_into().unwrap()) as usize;
+                let recent_tokens = u64::from_le_bytes(bytes[10..18].try_into().unwrap()) as usize;
+                let budget_tokens = u64::from_le_bytes(bytes[18..26].try_into().unwrap()) as usize;
+                Ok(Self::CompactKv {
+                    sink_tokens,
+                    recent_tokens,
+                    budget_tokens,
+                    policy,
                 })
             }
             other => Err(DistError::Protocol(format!(

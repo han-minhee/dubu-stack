@@ -8,7 +8,10 @@ use dubu_core::{DeviceProfile, SsdOffloadStats, UmaMemoryBudget};
 use dubu_dist::{CommBackend, DistConfig, ParallelMode, WorkerCommand};
 use dubu_gguf::GgufFile;
 use dubu_kernels::UmaDevice;
-use dubu_kv::{KvDType, KvOffloadStats, PagedKvCache, RecurrentStateSnapshot};
+use dubu_kv::{
+    KvCompactionPolicy, KvCompactionStats, KvDType, KvOffloadStats, KvRopeShiftSpec, PagedKvCache,
+    RecurrentStateSnapshot,
+};
 use dubu_models::{
     ExecutionScratch, Gemma4DecodeProfile, Hy4FlashDecodeProfile, LayerSpec, LoadOptions,
     MAX_SPEC_VERIFY_K, MiniMaxM3DecodeProfile, ModelArch, Qwen4DecodeProfile, ScopedForwardOptions,
@@ -45,6 +48,37 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCompactionMode {
+    #[default]
+    Off,
+    SinkSliding,
+    AttentionMatching,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KvCompactionParams {
+    pub mode: KvCompactionMode,
+    pub sink_tokens: usize,
+    pub recent_tokens: usize,
+    pub target_tokens: usize,
+    pub trigger_tokens: usize,
+}
+
+impl Default for KvCompactionParams {
+    fn default() -> Self {
+        Self {
+            mode: KvCompactionMode::Off,
+            sink_tokens: 64,
+            recent_tokens: 256,
+            target_tokens: 0,
+            trigger_tokens: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerateParams {
     pub max_tokens: usize,
@@ -59,6 +93,8 @@ pub struct GenerateParams {
     pub speculative_draft_k: usize,
     #[serde(default)]
     pub lora_adapter: Option<String>,
+    #[serde(default)]
+    pub kv_compaction: KvCompactionParams,
 }
 
 impl Default for GenerateParams {
@@ -75,6 +111,7 @@ impl Default for GenerateParams {
             speculative_self_draft: false,
             speculative_draft_k: 0,
             lora_adapter: None,
+            kv_compaction: KvCompactionParams::default(),
         }
     }
 }
@@ -100,6 +137,10 @@ pub struct GenerationStats {
     pub rdma_tx_bytes: u64,
     pub rdma_rx_bytes: u64,
     pub allreduce_calls: u64,
+    #[serde(default)]
+    pub kv_compactions: usize,
+    #[serde(default)]
+    pub kv_tokens_evicted: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -804,6 +845,32 @@ impl Engine {
                     kv.free_sequence(&mut seq);
                     seq = kv.new_sequence(&self.dev);
                 }
+                WorkerCommand::CompactKv {
+                    sink_tokens,
+                    recent_tokens,
+                    budget_tokens,
+                    policy,
+                } => {
+                    let pol = if policy == 0 {
+                        KvCompactionPolicy::SinkSliding {
+                            sink_tokens,
+                            recent_tokens,
+                        }
+                    } else {
+                        KvCompactionPolicy::AttentionMatching {
+                            sink_tokens,
+                            recent_tokens,
+                            budget_tokens,
+                        }
+                    };
+                    let _ = kv.compact_sequence(
+                        &self.dev,
+                        &mut seq,
+                        pol,
+                        self.kv_rope_shift_spec(),
+                        None,
+                    )?;
+                }
                 WorkerCommand::Shutdown => {
                     kv.free_sequence(&mut seq);
                     break;
@@ -902,11 +969,53 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let max_len = kv.config.max_blocks * kv.config.block_size;
         let prompt_len = prompt_ids.len().max(1);
-        if prompt_len > max_len {
+        let compact_enabled = params.kv_compaction.mode != KvCompactionMode::Off;
+        if !compact_enabled && prompt_len > max_len {
             return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
                 format!("prompt length {prompt_len} exceeds max context length {max_len}"),
             )));
         }
+        let trigger_tokens = if compact_enabled {
+            if params.kv_compaction.trigger_tokens > 0 {
+                params.kv_compaction.trigger_tokens.clamp(4, max_len)
+            } else {
+                max_len.saturating_sub(1).max(4)
+            }
+        } else {
+            max_len
+        };
+        let target_tokens = if compact_enabled {
+            let raw = if params.kv_compaction.target_tokens > 0 {
+                params.kv_compaction.target_tokens
+            } else {
+                (max_len * 3) / 4
+            };
+            raw.clamp(2, trigger_tokens.saturating_sub(1).max(2))
+        } else {
+            max_len
+        };
+        let sink_toks = params.kv_compaction.sink_tokens.min(target_tokens / 2);
+        let recent_toks = params
+            .kv_compaction
+            .recent_tokens
+            .min(target_tokens.saturating_sub(sink_toks).max(1))
+            .max(1);
+        let compact_policy = match params.kv_compaction.mode {
+            KvCompactionMode::Off | KvCompactionMode::SinkSliding => {
+                KvCompactionPolicy::SinkSliding {
+                    sink_tokens: sink_toks,
+                    recent_tokens: recent_toks,
+                }
+            }
+            KvCompactionMode::AttentionMatching => KvCompactionPolicy::AttentionMatching {
+                sink_tokens: sink_toks,
+                recent_tokens: recent_toks,
+                budget_tokens: target_tokens,
+            },
+        };
+        let compact_policy_code: u8 =
+            u8::from(params.kv_compaction.mode == KvCompactionMode::AttentionMatching);
+        let rope_shift_spec = self.kv_rope_shift_spec();
         let mut scratch = self
             .scratch
             .lock()
@@ -922,9 +1031,10 @@ impl Engine {
                     && kv.config.dtype != KvDType::Q4H);
             let reused = if !use_prefix_cache
                 || prompt_ids.is_empty()
+                || (compact_enabled && prompt_len > max_len)
                 || (is_dist && !supports_dist_prefix_cache)
             {
-                kv.ensure_capacity(&self.dev, &mut seq, prompt_len)?;
+                kv.ensure_capacity(&self.dev, &mut seq, prompt_len.min(max_len))?;
                 0
             } else if is_qwen4 {
                 let kv_reused =
@@ -1028,23 +1138,58 @@ impl Engine {
             };
             // Chunked prefill for uncached prompt tail.
             let mut pos = reused;
+            let mut kv_compactions = 0usize;
+            let mut kv_tokens_evicted = 0usize;
             let mut was_cancelled = false;
             while pos < all_tokens.len() {
                 if is_cancelled() {
                     was_cancelled = true;
                     break;
                 }
-                let mut chunk_end = (pos + scratch.max_batch).min(all_tokens.len());
+                if compact_enabled && seq.seq_len >= trigger_tokens {
+                    if is_dist {
+                        self.broadcast_cmd(&WorkerCommand::CompactKv {
+                            sink_tokens: sink_toks,
+                            recent_tokens: recent_toks,
+                            budget_tokens: target_tokens,
+                            policy: compact_policy_code,
+                        })?;
+                    }
+                    let rep = kv.compact_sequence(
+                        &self.dev,
+                        &mut seq,
+                        compact_policy,
+                        rope_shift_spec,
+                        None,
+                    )?;
+                    if rep.tokens_evicted > 0 {
+                        kv_compactions += 1;
+                        kv_tokens_evicted += rep.tokens_evicted;
+                    }
+                }
+                let max_step = if compact_enabled {
+                    scratch
+                        .max_batch
+                        .min(max_len.saturating_sub(seq.seq_len).max(1))
+                } else {
+                    scratch.max_batch
+                };
+                let mut chunk_end = (pos + max_step).min(all_tokens.len());
                 if q4_base_pos > pos && chunk_end > q4_base_pos {
                     chunk_end = q4_base_pos;
                 }
                 if q4_commit_pos > pos && chunk_end > q4_commit_pos {
                     chunk_end = q4_commit_pos;
                 }
+                if compact_enabled {
+                    let need_len = seq.seq_len + (chunk_end - pos);
+                    kv.ensure_capacity(&self.dev, &mut seq, need_len)?;
+                }
+                let kv_start_pos = seq.seq_len;
                 let is_last_chunk = chunk_end == all_tokens.len();
                 self.broadcast_cmd(&WorkerCommand::Forward {
                     tokens: all_tokens[pos..chunk_end].to_vec(),
-                    start_pos: pos,
+                    start_pos: kv_start_pos,
                     need_logits: is_last_chunk && !greedy,
                     need_argmax: is_last_chunk && greedy,
                 })?;
@@ -1052,7 +1197,7 @@ impl Engine {
                     &all_tokens[pos..chunk_end],
                     &mut kv,
                     &mut seq,
-                    pos,
+                    kv_start_pos,
                     &mut scratch,
                     is_last_chunk,
                     lora_ctx,
@@ -1180,16 +1325,53 @@ impl Engine {
                         was_cancelled = true;
                     }
                     if !stop_now && !was_cancelled {
-                        while generated.len() < params.max_tokens && all_tokens.len() < max_len {
+                        while generated.len() < params.max_tokens
+                            && (compact_enabled || all_tokens.len() < max_len)
+                        {
                             if is_cancelled() {
                                 was_cancelled = true;
                                 break;
                             }
+                            let mut just_compacted = false;
+                            if compact_enabled && seq.seq_len >= trigger_tokens {
+                                if is_dist {
+                                    self.broadcast_cmd(&WorkerCommand::CompactKv {
+                                        sink_tokens: sink_toks,
+                                        recent_tokens: recent_toks,
+                                        budget_tokens: target_tokens,
+                                        policy: compact_policy_code,
+                                    })?;
+                                }
+                                let rep = kv.compact_sequence(
+                                    &self.dev,
+                                    &mut seq,
+                                    compact_policy,
+                                    rope_shift_spec,
+                                    None,
+                                )?;
+                                if rep.tokens_evicted > 0 {
+                                    kv_compactions += 1;
+                                    kv_tokens_evicted += rep.tokens_evicted;
+                                }
+                                just_compacted = true;
+                            }
+                            if compact_enabled {
+                                let need_len = seq.seq_len + 1;
+                                kv.ensure_capacity(&self.dev, &mut seq, need_len)?;
+                            }
                             let step_t0 = Instant::now();
-                            let cur_pos = all_tokens.len() - 1;
-                            let remaining = (params.max_tokens - generated.len())
-                                .min(max_len - all_tokens.len());
-                            if (use_mtp || use_ngram || use_self_draft) && remaining >= 2 {
+                            let cur_pos = seq.seq_len;
+                            let avail_kv = if compact_enabled {
+                                usize::MAX
+                            } else {
+                                max_len.saturating_sub(seq.seq_len)
+                            };
+                            let remaining = (params.max_tokens - generated.len()).min(avail_kv);
+                            if !just_compacted
+                                && (!compact_enabled || seq.seq_len + 2 < trigger_tokens)
+                                && (use_mtp || use_ngram || use_self_draft)
+                                && remaining >= 2
+                            {
                                 let want_k = if params.speculative_draft_k > 0 {
                                     params.speculative_draft_k
                                 } else if use_mtp {
@@ -1481,6 +1663,7 @@ impl Engine {
                 * 100.0;
 
             if use_prefix_cache
+                && kv_compactions == 0
                 && !was_cancelled
                 && !is_qwen4
                 && (!is_dist || supports_dist_prefix_cache)
@@ -1520,6 +1703,8 @@ impl Engine {
                     rdma_tx_bytes: comm_stats.tx_bytes,
                     rdma_rx_bytes: comm_stats.rx_bytes,
                     allreduce_calls: comm_stats.allreduce_calls,
+                    kv_compactions,
+                    kv_tokens_evicted,
                 },
             ))
         })();
@@ -1838,6 +2023,40 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         kv.config.max_blocks * kv.config.block_size
+    }
+
+    pub fn kv_compaction_stats(&self) -> KvCompactionStats {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .compaction_stats()
+    }
+
+    pub fn count_chat_tokens(&self, messages: &[ChatMessage]) -> usize {
+        let prompt = self.format_chat(messages);
+        self.tokenizer
+            .encode(&prompt, self.tokenizer.add_bos_token)
+            .len()
+    }
+
+    fn kv_rope_shift_spec(&self) -> Option<KvRopeShiftSpec> {
+        match self.model.config.arch {
+            ModelArch::DeepSeekV41 | ModelArch::MiniMaxM3 | ModelArch::Gemma4 => None,
+            _ => {
+                let raw_rot = self.model.config.frontier.rope_dim;
+                let rot_dim = if raw_rot == 0 {
+                    self.model.config.head_dim
+                } else {
+                    raw_rot.min(self.model.config.head_dim)
+                };
+                Some(KvRopeShiftSpec {
+                    rot_dim,
+                    rope_offset: self.model.config.frontier.rope_offset,
+                    theta: self.model.config.rope_theta,
+                    neox: self.model.config.rope_neox,
+                })
+            }
+        }
     }
 
     pub fn scratch_bytes(&self) -> u64 {
@@ -3957,5 +4176,147 @@ mod tests {
         eng0.shutdown_workers().unwrap();
         worker_handle.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn kv_compaction_allows_oversized_prompt_and_long_decode_without_leaks() {
+        let h = 32usize;
+        let vocab = 16usize;
+        let nh = 2usize;
+        let nkv = 2usize;
+        let hd = 16usize;
+        let inter = 32usize;
+
+        let mut w = GgufWriter::new();
+        w.add_str("general.architecture", "qwen3");
+        w.add_u32("qwen3.block_count", 1);
+        w.add_u32("qwen3.embedding_length", h as u32);
+        w.add_u32("qwen3.feed_forward_length", inter as u32);
+        w.add_u32("qwen3.attention.head_count", nh as u32);
+        w.add_u32("qwen3.attention.head_count_kv", nkv as u32);
+        w.add_u32("qwen3.attention.key_length", hd as u32);
+        w.add_u32("qwen3.rope.dimension_count", hd as u32);
+        w.add_f32("qwen3.rope.freq_base", 10_000.0);
+        w.add_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+        let toks: Vec<GgufValue> = (0..vocab)
+            .map(|i| {
+                GgufValue::String(if i == 0 {
+                    "<bos>".into()
+                } else if i == 15 {
+                    "<eos>".into()
+                } else {
+                    format!("t{i}")
+                })
+            })
+            .collect();
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(toks));
+        w.add_str("tokenizer.ggml.model", "gpt2");
+        w.add_u32("tokenizer.ggml.bos_token_id", 0);
+        w.add_u32("tokenizer.ggml.eos_token_id", 15);
+
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let add_f =
+            |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: &str, len: usize, v: f32| {
+                let mut bytes = Vec::with_capacity(len * 4);
+                for _ in 0..len {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                ts.push((name.to_owned(), vec![len], bytes));
+            };
+        let add_m = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
+                     name: &str,
+                     in_d: usize,
+                     out_d: usize,
+                     seed: usize| {
+            let mut bytes = Vec::with_capacity(in_d * out_d * 4);
+            for o in 0..out_d {
+                for i in 0..in_d {
+                    let v = (((o * 37 + i * 13 + seed) % 19) as f32 - 9.0) * 0.02;
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ts.push((name.to_owned(), vec![in_d, out_d], bytes));
+        };
+
+        add_m(&mut tensors, "token_embd.weight", h, vocab, 1);
+        add_m(&mut tensors, "output.weight", h, vocab, 2);
+        add_f(&mut tensors, "output_norm.weight", h, 1.0);
+        add_f(&mut tensors, "blk.0.attn_norm.weight", h, 1.0);
+        add_f(&mut tensors, "blk.0.ffn_norm.weight", h, 1.0);
+        add_f(&mut tensors, "blk.0.attn_q_norm.weight", hd, 1.0);
+        add_f(&mut tensors, "blk.0.attn_k_norm.weight", hd, 1.0);
+        add_m(&mut tensors, "blk.0.attn_q.weight", h, nh * hd, 3);
+        add_m(&mut tensors, "blk.0.attn_k.weight", h, nkv * hd, 4);
+        add_m(&mut tensors, "blk.0.attn_v.weight", h, nkv * hd, 5);
+        add_m(&mut tensors, "blk.0.attn_output.weight", nh * hd, h, 6);
+        add_m(&mut tensors, "blk.0.ffn_gate.weight", h, inter, 7);
+        add_m(&mut tensors, "blk.0.ffn_up.weight", h, inter, 8);
+        add_m(&mut tensors, "blk.0.ffn_down.weight", inter, h, 9);
+        for (name, dims, bytes) in &tensors {
+            w.add_tensor(name, dims.clone(), GgmlType::F32, bytes);
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "dubu_engine_kv_compact_e2e_{}.gguf",
+            std::process::id()
+        ));
+        w.write_to(&path).unwrap();
+
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let cfg = EngineConfig {
+            load_options: LoadOptions {
+                repack_soa: true,
+                use_cache: false,
+                ..LoadOptions::default()
+            },
+            max_context_len: 64,
+            kv_dtype: KvDType::F16,
+            max_batch: 8,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::load(dev, &path, cfg).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(engine.max_context_len(), 64);
+
+        let oversized_prompt: Vec<u32> = (0..80).map(|i| (i % 14) as u32).collect();
+        let err = engine
+            .generate_tokens_isolated(&oversized_prompt, &GenerateParams::default(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds max context length"));
+
+        for mode in [
+            KvCompactionMode::SinkSliding,
+            KvCompactionMode::AttentionMatching,
+        ] {
+            let (out, stats) = engine
+                .generate_tokens_isolated(
+                    &oversized_prompt,
+                    &GenerateParams {
+                        max_tokens: 12,
+                        temperature: 0.0,
+                        kv_compaction: KvCompactionParams {
+                            mode,
+                            sink_tokens: 8,
+                            recent_tokens: 16,
+                            target_tokens: 40,
+                            trigger_tokens: 56,
+                        },
+                        ..GenerateParams::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(!out.is_empty());
+            assert!(
+                stats.kv_compactions >= 1,
+                "expected kv_compactions >= 1 for {mode:?}"
+            );
+            assert!(
+                stats.kv_tokens_evicted > 0,
+                "expected kv_tokens_evicted > 0 for {mode:?}"
+            );
+            assert_eq!(engine.kv_used_blocks(), 0, "KV blocks leaked for {mode:?}");
+        }
     }
 }

@@ -255,6 +255,8 @@ fn build_stats(
         rdma_tx_bytes: 0,
         rdma_rx_bytes: 0,
         allreduce_calls: 0,
+        kv_compactions: 0,
+        kv_tokens_evicted: 0,
     }
 }
 
@@ -473,6 +475,15 @@ fn admit_request(engine: &Engine, req: PendingRequest) -> Option<ActiveSlot> {
         .kv
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let max_len = kv.config.max_blocks * kv.config.block_size;
+    if prompt_tokens > max_len {
+        let _ = req.reply_tx.send(Err(EngineError::Kernel(
+            dubu_kernels::KernelError::InvalidArg(format!(
+                "prompt length {prompt_tokens} exceeds max context length {max_len}"
+            )),
+        )));
+        return None;
+    }
     let mut scratch = engine
         .scratch
         .lock()
