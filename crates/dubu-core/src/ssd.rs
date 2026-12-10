@@ -18,6 +18,7 @@ use crate::dtype::{CoreError, Result};
 
 #[cfg(target_os = "linux")]
 const PAGE_BYTES: usize = 4096;
+pub const KV_BLOCK_ALIGN_BYTES: usize = 4096;
 const CACHE_SHARDS: usize = 16;
 const CACHE_WAYS: usize = 4;
 
@@ -426,29 +427,221 @@ impl DirectFileReader {
 
     #[cfg(target_os = "linux")]
     fn read_direct_aligned(&self, file: &File, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
-        let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
-        let head_pad = (offset - aligned_off) as usize;
-        let needed_end = head_pad + dst.len();
-        let aligned_len = align_up(needed_end, PAGE_BYTES);
-        let mut scratch = AlignedBuf::new(aligned_len);
-        let buf = scratch.as_mut_slice();
-        let mut filled = 0usize;
-        while filled < needed_end {
-            let n = file.read_at(&mut buf[filled..], aligned_off + filled as u64)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF during O_DIRECT read",
-                ));
+        read_direct_aligned_file(file, &self.buffered, offset, dst)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_direct_aligned_file(
+    file: &File,
+    buffered: &File,
+    offset: u64,
+    dst: &mut [u8],
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
+    let head_pad = (offset - aligned_off) as usize;
+    let needed_end = head_pad + dst.len();
+    let aligned_len = align_up(needed_end, PAGE_BYTES);
+    let mut scratch = AlignedBuf::new(aligned_len);
+    let buf = scratch.as_mut_slice();
+    let mut filled = 0usize;
+    while filled < needed_end {
+        let n = file.read_at(&mut buf[filled..], aligned_off + filled as u64)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during O_DIRECT read",
+            ));
+        }
+        filled += n;
+        if filled < needed_end && !n.is_multiple_of(PAGE_BYTES) {
+            return pread_exact(buffered, offset, dst);
+        }
+    }
+    dst.copy_from_slice(&buf[head_pad..head_pad + dst.len()]);
+    Ok(())
+}
+
+/// 4 KiB-aligned read/write SSD block file using Linux `O_DIRECT` (with automatic `EINVAL` fallback
+/// to positional I/O + `POSIX_FADV_DONTNEED`) so KV spills and tiering do not pollute UMA page cache.
+pub struct DirectBlockFile {
+    buffered: Arc<File>,
+    #[cfg(target_os = "linux")]
+    direct: Option<Arc<File>>,
+    direct_active: AtomicBool,
+    advise_dontneed: bool,
+}
+
+impl DirectBlockFile {
+    pub fn create_new(path: &Path, use_direct_io: bool) -> io::Result<Self> {
+        let buffered = Arc::new(
+            OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(path)?,
+        );
+        #[cfg(target_os = "linux")]
+        let (direct, direct_active) = if use_direct_io && linux_o_direct_flag() != 0 {
+            use std::os::unix::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(linux_o_direct_flag())
+                .open(path)
+            {
+                Ok(f) => (Some(Arc::new(f)), true),
+                Err(_) => (None, false),
             }
-            filled += n;
-            if filled < needed_end && !n.is_multiple_of(PAGE_BYTES) {
-                return pread_exact(&self.buffered, offset, dst);
+        } else {
+            (None, false)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let direct_active = {
+            let _ = use_direct_io;
+            false
+        };
+
+        Ok(Self {
+            buffered,
+            #[cfg(target_os = "linux")]
+            direct,
+            direct_active: AtomicBool::new(direct_active),
+            advise_dontneed: true,
+        })
+    }
+
+    pub fn is_direct_io(&self) -> bool {
+        self.direct_active.load(Ordering::Relaxed)
+    }
+
+    pub fn write_block_at(&self, offset: u64, src: &[u8]) -> io::Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if self.direct_active.load(Ordering::Relaxed)
+            && offset.is_multiple_of(PAGE_BYTES as u64)
+            && let Some(direct_file) = &self.direct
+        {
+            let aligned_len = align_up(src.len(), PAGE_BYTES);
+            let mut scratch = AlignedBuf::new(aligned_len);
+            let buf = scratch.as_mut_slice();
+            buf[..src.len()].copy_from_slice(src);
+            buf[src.len()..].fill(0);
+            match pwrite_all(direct_file, offset, buf) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(22) => {
+                    self.direct_active.store(false, Ordering::Relaxed);
+                }
+                Err(err) => return Err(err),
             }
         }
-        dst.copy_from_slice(&buf[head_pad..head_pad + dst.len()]);
+
+        pwrite_all(&self.buffered, offset, src)?;
+        if self.advise_dontneed {
+            linux_advise_dontneed(&self.buffered, offset, src.len());
+        }
         Ok(())
+    }
+
+    pub fn read_block_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if self.direct_active.load(Ordering::Relaxed)
+            && let Some(direct_file) = &self.direct
+        {
+            match read_direct_aligned_file(direct_file, &self.buffered, offset, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(22) => {
+                    self.direct_active.store(false, Ordering::Relaxed);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        pread_exact(&self.buffered, offset, dst)?;
+        if self.advise_dontneed {
+            linux_advise_dontneed(&self.buffered, offset, dst.len());
+        }
+        Ok(())
+    }
+}
+
+/// Descriptor for one SSD block read in a two-phase `BlockIoEngine` wave.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockReadOp {
+    pub offset: u64,
+    pub byte_len: usize,
+}
+
+/// In-flight read batch returned by `BlockIoEngine::submit_reads`.
+pub struct BlockReadBatch {
+    handles: Vec<PrefetchHandle<io::Result<Vec<u8>>>>,
+}
+
+impl BlockReadBatch {
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    pub fn finish(self) -> Vec<io::Result<Vec<u8>>> {
+        self.handles.into_iter().map(|h| h.wait()).collect()
+    }
+}
+
+/// Priority-separated two-phase block I/O engine with dedicated read and background write pools.
+pub struct BlockIoEngine {
+    read_pool: Arc<SsdIoPool>,
+    write_pool: Arc<SsdIoPool>,
+}
+
+impl BlockIoEngine {
+    pub fn new(read_threads: usize, write_threads: usize) -> Self {
+        Self {
+            read_pool: Arc::new(SsdIoPool::new_named(
+                read_threads.clamp(1, 16),
+                "dubu-ssd-read",
+            )),
+            write_pool: Arc::new(SsdIoPool::new_named(
+                write_threads.clamp(1, 4),
+                "dubu-ssd-write",
+            )),
+        }
+    }
+
+    pub fn submit_reads(&self, file: &Arc<DirectBlockFile>, ops: &[BlockReadOp]) -> BlockReadBatch {
+        let handles = ops
+            .iter()
+            .map(|&op| {
+                let f = Arc::clone(file);
+                self.read_pool.spawn_job(move || {
+                    let mut buf = vec![0u8; op.byte_len];
+                    f.read_block_at(op.offset, &mut buf)?;
+                    Ok(buf)
+                })
+            })
+            .collect();
+        BlockReadBatch { handles }
+    }
+
+    pub fn submit_write(
+        &self,
+        file: &Arc<DirectBlockFile>,
+        offset: u64,
+        data: Arc<Vec<u8>>,
+    ) -> PrefetchHandle<io::Result<()>> {
+        let f = Arc::clone(file);
+        self.write_pool
+            .spawn_job(move || f.write_block_at(offset, &data))
     }
 }
 
@@ -527,6 +720,25 @@ pub struct PrefetchHandle<T> {
 }
 
 impl<T> PrefetchHandle<T> {
+    pub fn is_ready(&self) -> bool {
+        let (lock, _) = &*self.slot;
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.is_some()
+    }
+
+    pub fn try_take(&self) -> Option<T> {
+        let (lock, _) = &*self.slot;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.take()? {
+            Ok(val) => Some(val),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     pub fn wait(self) -> T {
         let (lock, cv) = &*self.slot;
         let mut guard = lock
@@ -559,6 +771,10 @@ pub struct SsdIoPool {
 
 impl SsdIoPool {
     pub fn new(num_threads: usize) -> Self {
+        Self::new_named(num_threads, "dubu-ssd-io")
+    }
+
+    pub fn new_named(num_threads: usize, prefix: &str) -> Self {
         let n = num_threads.clamp(1, 16);
         let shared = Arc::new(IoPoolShared {
             queue: Mutex::new((VecDeque::new(), false)),
@@ -568,7 +784,7 @@ impl SsdIoPool {
         for idx in 0..n {
             let st = Arc::clone(&shared);
             let handle = thread::Builder::new()
-                .name(format!("dubu-ssd-io-{idx}"))
+                .name(format!("{prefix}-{idx}"))
                 .spawn(move || {
                     loop {
                         let job = {
@@ -928,5 +1144,56 @@ mod tests {
             (0..8usize).map(|i| Box::new(move || i * i) as _).collect();
         let res = pool.execute_parallel(jobs);
         assert_eq!(res, vec![0, 1, 4, 9, 16, 25, 36, 49]);
+    }
+
+    #[test]
+    fn direct_block_file_and_two_phase_batch_io_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "dubu_core_direct_block_test_{}.bin",
+            std::process::id()
+        ));
+        let file = Arc::new(DirectBlockFile::create_new(&path, true).unwrap());
+        let engine = BlockIoEngine::new(2, 1);
+
+        // Include non-4KiB-multiple payload sizes to exercise 4 KiB-aligned padding/tail handling.
+        let rec_bytes = 5000usize;
+        let slot_bytes = crate::dtype::align_up(rec_bytes, KV_BLOCK_ALIGN_BYTES);
+        assert_eq!(slot_bytes, 8192);
+
+        let payloads: Vec<Vec<u8>> = (0..4usize)
+            .map(|b| {
+                (0..rec_bytes)
+                    .map(|i| ((b * 37 + i * 13) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let mut write_handles = Vec::new();
+        for (b, data) in payloads.iter().enumerate() {
+            let off = (b * slot_bytes) as u64;
+            write_handles.push(engine.submit_write(&file, off, Arc::new(data.clone())));
+        }
+        for h in write_handles {
+            h.wait().unwrap();
+        }
+
+        let ops: Vec<BlockReadOp> = (0..4usize)
+            .rev()
+            .map(|b| BlockReadOp {
+                offset: (b * slot_bytes) as u64,
+                byte_len: rec_bytes,
+            })
+            .collect();
+        let batch = engine.submit_reads(&file, &ops);
+        assert_eq!(batch.len(), 4);
+        let results = batch.finish();
+        for (idx, res) in results.into_iter().enumerate() {
+            let b = 3 - idx;
+            assert_eq!(res.unwrap(), payloads[b]);
+        }
+
+        drop(engine);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }

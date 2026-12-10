@@ -38,7 +38,8 @@ pub use shard::{
     DubuShardTensorEntry, DubuShardWriter, SHARD_FORMAT_VERSION, SHARD_MAGIC,
 };
 pub use ssd::{
-    CoalescedGroup, CoalescedSlice, DirectFileReader, PrefetchHandle, RowHotCache, SsdIoPool,
+    BlockIoEngine, BlockReadBatch, BlockReadOp, CoalescedGroup, CoalescedSlice, DirectBlockFile,
+    DirectFileReader, KV_BLOCK_ALIGN_BYTES, PrefetchHandle, RowHotCache, SsdIoPool,
     SsdOffloadConfig, SsdOffloadCounters, SsdOffloadMode, SsdOffloadStats, plan_coalesced_reads,
     pread_exact, pwrite_all,
 };

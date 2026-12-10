@@ -1,15 +1,24 @@
-use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dubu_core::{DeviceProfile, align_up, pread_exact, pwrite_all};
+use dubu_core::{
+    BlockIoEngine, BlockReadOp, DeviceProfile, DirectBlockFile, KV_BLOCK_ALIGN_BYTES,
+    PrefetchHandle, SsdOffloadConfig, align_up,
+};
 use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod compact;
 pub use compact::{KvCompactionPolicy, KvCompactionReport, KvCompactionStats, KvRopeShiftSpec};
+pub mod sparse_ssd;
+pub use sparse_ssd::{
+    SparseKvSsdConfig, SparseKvSsdStats, SparseKvSsdStore, SparseLayerReadReq, SparseReadBatch,
+    SparseReadSummary,
+};
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +41,46 @@ pub struct KvOffloadStats {
     pub ssd_bytes_written: u64,
     pub ssd_bytes_read: u64,
     pub ssd_cached_blocks: usize,
+    #[serde(default)]
+    pub ssd_direct_io_active: bool,
+    #[serde(default)]
+    pub ssd_async_writes_inflight: usize,
+    #[serde(default)]
+    pub ssd_inflight_hits: u64,
+    #[serde(default)]
+    pub ssd_batch_restores: u64,
+}
+
+/// Configuration for `PagedKvCache` SSD prefix block spilling and async writeback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KvSsdSpillOptions {
+    pub max_bytes: u64,
+    pub io_threads: usize,
+    pub use_direct_io: bool,
+    pub max_inflight_writes: usize,
+}
+
+impl Default for KvSsdSpillOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: 0,
+            io_threads: 4,
+            use_direct_io: true,
+            max_inflight_writes: 16,
+        }
+    }
+}
+
+impl KvSsdSpillOptions {
+    pub fn from_offload_config(cfg: &SsdOffloadConfig) -> Self {
+        Self {
+            max_bytes: cfg.kv_spill_max_bytes,
+            io_threads: cfg.effective_io_threads(),
+            use_direct_io: cfg.use_direct_io,
+            max_inflight_writes: 16,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, KvError>;
@@ -422,16 +471,25 @@ fn clone_gpu_state_map(
     }
 }
 
-/// Amortized O(1) generation-stamped LRU index keyed by `u64` prefix hash.
-#[derive(Default)]
-struct LruIndex {
+/// Amortized O(1) generation-stamped LRU index keyed by `K`.
+pub(crate) struct LruIndex<K = u64> {
     seq: u64,
-    gen_map: HashMap<u64, u64>,
-    queue: VecDeque<(u64, u64)>,
+    gen_map: HashMap<K, u64>,
+    queue: VecDeque<(K, u64)>,
 }
 
-impl LruIndex {
-    fn touch(&mut self, key: u64) {
+impl<K: Eq + Hash + Copy> Default for LruIndex<K> {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            gen_map: HashMap::new(),
+            queue: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Copy> LruIndex<K> {
+    pub(crate) fn touch(&mut self, key: K) {
         self.seq = self.seq.wrapping_add(1);
         self.gen_map.insert(key, self.seq);
         self.queue.push_back((key, self.seq));
@@ -441,13 +499,13 @@ impl LruIndex {
         }
     }
 
-    fn remove(&mut self, key: u64) {
+    pub(crate) fn remove(&mut self, key: K) {
         self.gen_map.remove(&key);
     }
 
-    fn pop_oldest_matching<F>(&mut self, mut pred: F) -> Option<u64>
+    pub(crate) fn pop_oldest_matching<F>(&mut self, mut pred: F) -> Option<K>
     where
-        F: FnMut(u64) -> bool,
+        F: FnMut(K) -> bool,
     {
         let mut skipped_live = Vec::new();
         let mut chosen = None;
@@ -468,12 +526,12 @@ impl LruIndex {
         chosen
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.gen_map.len()
     }
 }
 
-struct SpillFileGuard(PathBuf);
+pub(crate) struct SpillFileGuard(pub(crate) PathBuf);
 
 impl Drop for SpillFileGuard {
     fn drop(&mut self) {
@@ -489,20 +547,37 @@ struct LayerBlockLayout {
     ik_words: usize,
 }
 
+struct InflightWrite {
+    slot: usize,
+    payload: Arc<Vec<u8>>,
+    handle: PrefetchHandle<std::io::Result<()>>,
+}
+
 struct KvSsdSpillStore {
-    file: File,
+    file: Arc<DirectBlockFile>,
+    engine: BlockIoEngine,
     layouts: Vec<LayerBlockLayout>,
     record_bytes: usize,
     slot_bytes: usize,
     max_slots: usize,
     next_slot: usize,
     free_slots: Vec<usize>,
-    lru: VecDeque<u64>,
+    lru: LruIndex<u64>,
     map: HashMap<u64, usize>,
+    inflight_writes: HashMap<u64, InflightWrite>,
+    inflight_order: VecDeque<u64>,
+    slot_writers: HashMap<usize, PrefetchHandle<std::io::Result<()>>>,
+    max_inflight_writes: usize,
     staging_buf: GpuBuffer,
     host_buf: Vec<u8>,
-    // Declared last so `file` closes before `SpillFileGuard` deletes the file on Windows.
+    // Declared last so `Drop::drop` flushes writes and `file` closes before `SpillFileGuard` unlinks on Windows.
     _guard: SpillFileGuard,
+}
+
+impl Drop for KvSsdSpillStore {
+    fn drop(&mut self) {
+        let _ = self.flush_writes();
+    }
 }
 
 impl KvSsdSpillStore {
@@ -512,20 +587,19 @@ impl KvSsdSpillStore {
         layer_row_strides: &[usize],
         indexer_row_strides: &[usize],
         spill_dir: &Path,
-        max_bytes: u64,
+        opts: &KvSsdSpillOptions,
     ) -> Result<Self> {
         std::fs::create_dir_all(spill_dir).map_err(|e| {
             KvError::SpillIo(format!("create spill dir {}: {e}", spill_dir.display()))
         })?;
         let seq_id = SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = spill_dir.join(format!("dubu-kv-spill-{}-{seq_id}.bin", std::process::id()));
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| KvError::SpillIo(format!("open spill file {}: {e}", path.display())))?;
+        let file = Arc::new(
+            DirectBlockFile::create_new(&path, opts.use_direct_io).map_err(|e| {
+                KvError::SpillIo(format!("open spill file {}: {e}", path.display()))
+            })?,
+        );
+        let engine = BlockIoEngine::new(opts.io_threads, 1);
 
         let mut layouts = Vec::new();
         let mut total_words = 0usize;
@@ -549,85 +623,212 @@ impl KvSsdSpillStore {
             });
         }
         let record_bytes = total_words * 4;
-        let slot_bytes = align_up(record_bytes.max(1), 4096);
-        let max_slots = (max_bytes as usize) / slot_bytes;
+        let slot_bytes = align_up(record_bytes.max(1), KV_BLOCK_ALIGN_BYTES);
+        let max_slots = (opts.max_bytes as usize) / slot_bytes;
         let staging_buf = dev.empty_u32(total_words.max(1));
 
         Ok(Self {
             file,
+            engine,
             layouts,
             record_bytes,
             slot_bytes,
             max_slots,
             next_slot: 0,
             free_slots: Vec::new(),
-            lru: VecDeque::new(),
+            lru: LruIndex::default(),
             map: HashMap::new(),
+            inflight_writes: HashMap::new(),
+            inflight_order: VecDeque::new(),
+            slot_writers: HashMap::new(),
+            max_inflight_writes: opts.max_inflight_writes.max(1),
             staging_buf,
             host_buf: vec![0u8; record_bytes],
             _guard: SpillFileGuard(path),
         })
     }
 
-    fn touch(&mut self, hash: u64) {
-        self.lru.retain(|&h| h != hash);
-        self.lru.push_back(hash);
+    fn reap_completed_writes(&mut self) -> Result<()> {
+        let mut first_err: Option<KvError> = None;
+
+        let ready_slots: Vec<usize> = self
+            .slot_writers
+            .iter()
+            .filter_map(|(&slot, h)| h.try_take().map(|res| (slot, res)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(slot, res)| {
+                if let Err(e) = res
+                    && first_err.is_none()
+                {
+                    first_err = Some(KvError::SpillIo(e.to_string()));
+                }
+                slot
+            })
+            .collect();
+        for slot in ready_slots {
+            self.slot_writers.remove(&slot);
+        }
+
+        let ready_hashes: Vec<(u64, std::io::Result<()>)> = self
+            .inflight_writes
+            .iter()
+            .filter_map(|(&hash, iw)| iw.handle.try_take().map(|res| (hash, res)))
+            .collect();
+        if !ready_hashes.is_empty() {
+            for (hash, res) in ready_hashes {
+                if let Some(iw) = self.inflight_writes.remove(&hash)
+                    && let Err(e) = res
+                {
+                    if self.map.get(&hash) == Some(&iw.slot) {
+                        self.map.remove(&hash);
+                        self.lru.remove(hash);
+                        self.free_slots.push(iw.slot);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(KvError::SpillIo(e.to_string()));
+                    }
+                }
+            }
+            let inflight = &self.inflight_writes;
+            self.inflight_order.retain(|h| inflight.contains_key(h));
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
-    fn write_block(&mut self, hash: u64) -> Result<bool> {
+    fn wait_slot_idle(&mut self, slot: usize) -> Result<()> {
+        if let Some(handle) = self.slot_writers.remove(&slot) {
+            handle.wait().map_err(|e| KvError::SpillIo(e.to_string()))?;
+        }
+        let matching_hash = self
+            .inflight_writes
+            .iter()
+            .find(|(_, iw)| iw.slot == slot)
+            .map(|(&h, _)| h);
+        if let Some(h) = matching_hash
+            && let Some(iw) = self.inflight_writes.remove(&h)
+        {
+            self.inflight_order.retain(|&x| x != h);
+            if let Err(e) = iw.handle.wait() {
+                if self.map.get(&h) == Some(&iw.slot) {
+                    self.map.remove(&h);
+                    self.lru.remove(h);
+                    self.free_slots.push(iw.slot);
+                }
+                return Err(KvError::SpillIo(e.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_oldest_inflight(&mut self) -> Result<()> {
+        while let Some(hash) = self.inflight_order.pop_front() {
+            if let Some(iw) = self.inflight_writes.remove(&hash) {
+                if let Err(e) = iw.handle.wait() {
+                    if self.map.get(&hash) == Some(&iw.slot) {
+                        self.map.remove(&hash);
+                        self.lru.remove(hash);
+                        self.free_slots.push(iw.slot);
+                    }
+                    return Err(KvError::SpillIo(e.to_string()));
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_writes(&mut self) -> Result<()> {
+        let mut first_err: Option<KvError> = None;
+        for (_, handle) in self.slot_writers.drain() {
+            if let Err(e) = handle.wait()
+                && first_err.is_none()
+            {
+                first_err = Some(KvError::SpillIo(e.to_string()));
+            }
+        }
+        self.inflight_order.clear();
+        for (hash, iw) in self.inflight_writes.drain() {
+            if let Err(e) = iw.handle.wait() {
+                if self.map.get(&hash) == Some(&iw.slot) {
+                    self.map.remove(&hash);
+                    self.lru.remove(hash);
+                    self.free_slots.push(iw.slot);
+                }
+                if first_err.is_none() {
+                    first_err = Some(KvError::SpillIo(e.to_string()));
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn write_block_async(&mut self, hash: u64, payload: Vec<u8>) -> Result<bool> {
         if self.max_slots == 0 || self.record_bytes == 0 {
             return Ok(false);
         }
-        if let Some(&slot) = self.map.get(&hash) {
-            pwrite_all(
-                &self.file,
-                (slot * self.slot_bytes) as u64,
-                &self.host_buf[..self.record_bytes],
-            )
-            .map_err(|e| KvError::SpillIo(e.to_string()))?;
-            self.touch(hash);
-            return Ok(true);
+        self.reap_completed_writes()?;
+        while self.inflight_writes.len() >= self.max_inflight_writes {
+            self.drain_oldest_inflight()?;
         }
-        let slot = if let Some(s) = self.free_slots.pop() {
+
+        let slot = if let Some(&existing_slot) = self.map.get(&hash) {
+            if let Some(old) = self.inflight_writes.remove(&hash) {
+                self.inflight_order.retain(|&h| h != hash);
+                let _ = old.handle.wait();
+            }
+            self.wait_slot_idle(existing_slot)?;
+            existing_slot
+        } else if let Some(s) = self.free_slots.pop() {
+            self.wait_slot_idle(s)?;
             s
         } else if self.next_slot < self.max_slots {
             let s = self.next_slot;
             self.next_slot += 1;
             s
-        } else if let Some(old_hash) = self.lru.pop_front() {
-            self.map.remove(&old_hash).unwrap_or(0)
         } else {
-            return Ok(false);
+            let map = &self.map;
+            let Some(old_hash) = self.lru.pop_oldest_matching(|h| map.contains_key(&h)) else {
+                return Ok(false);
+            };
+            let s = self.map.remove(&old_hash).expect("matched in map");
+            if let Some(old) = self.inflight_writes.remove(&old_hash) {
+                self.inflight_order.retain(|&h| h != old_hash);
+                let _ = old.handle.wait();
+            }
+            self.wait_slot_idle(s)?;
+            s
         };
 
-        if let Err(err) = pwrite_all(
+        let data = Arc::new(payload);
+        let handle = self.engine.submit_write(
             &self.file,
             (slot * self.slot_bytes) as u64,
-            &self.host_buf[..self.record_bytes],
-        ) {
-            self.free_slots.push(slot);
-            return Err(KvError::SpillIo(err.to_string()));
-        }
+            Arc::clone(&data),
+        );
         self.map.insert(hash, slot);
-        self.lru.push_back(hash);
+        self.lru.touch(hash);
+        self.inflight_writes.insert(
+            hash,
+            InflightWrite {
+                slot,
+                payload: data,
+                handle,
+            },
+        );
+        self.inflight_order.push_back(hash);
         Ok(true)
     }
 
-    fn take_slot(&mut self, hash: u64) -> Option<usize> {
-        if let Some(slot) = self.map.remove(&hash) {
-            self.lru.retain(|&h| h != hash);
-            self.free_slots.push(slot);
-            Some(slot)
-        } else {
-            None
-        }
-    }
-
-    fn read_slot_vec(&self, slot: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; self.record_bytes];
-        pread_exact(&self.file, (slot * self.slot_bytes) as u64, &mut buf)
-            .map_err(|e| KvError::SpillIo(e.to_string()))?;
-        Ok(buf)
+    fn contains_hash(&self, hash: u64) -> bool {
+        self.map.contains_key(&hash)
     }
 }
 
@@ -665,13 +866,33 @@ impl PagedKvCache {
         spill_dir: impl AsRef<Path>,
         max_bytes: u64,
     ) -> Result<Self> {
-        Self::create_inner(dev, config, Some((spill_dir.as_ref(), max_bytes)))
+        let opts = KvSsdSpillOptions {
+            max_bytes,
+            ..Default::default()
+        };
+        Self::with_ssd_spill_options(dev, config, spill_dir, opts)
+    }
+
+    pub fn with_ssd_spill_options(
+        dev: &UmaDevice,
+        config: KvCacheConfig,
+        spill_dir: impl AsRef<Path>,
+        opts: KvSsdSpillOptions,
+    ) -> Result<Self> {
+        Self::create_inner(dev, config, Some((spill_dir.as_ref(), &opts)))
+    }
+
+    pub fn flush_ssd_spills(&mut self) -> Result<()> {
+        if let Some(store) = &mut self.ssd_spill {
+            store.flush_writes()?;
+        }
+        Ok(())
     }
 
     fn create_inner(
         dev: &UmaDevice,
         config: KvCacheConfig,
-        spill: Option<(&Path, u64)>,
+        spill: Option<(&Path, &KvSsdSpillOptions)>,
     ) -> Result<Self> {
         let row_stride_u32 = config.row_stride_u32();
         let mut layer_row_strides = Vec::with_capacity(config.n_layers);
@@ -720,13 +941,13 @@ impl PagedKvCache {
         let free_blocks = (0..config.max_blocks as u32).rev().collect();
         let ref_counts = vec![0usize; config.max_blocks];
         let ssd_spill = match spill {
-            Some((dir, max_bytes)) if max_bytes > 0 => Some(KvSsdSpillStore::new(
+            Some((dir, opts)) if opts.max_bytes > 0 => Some(KvSsdSpillStore::new(
                 dev,
                 &config,
                 &layer_row_strides,
                 &indexer_row_strides,
                 dir,
-                max_bytes,
+                opts,
             )?),
             _ => None,
         };
@@ -756,7 +977,15 @@ impl PagedKvCache {
 
     pub fn offload_stats(&self) -> KvOffloadStats {
         let mut st = self.offload_stats.clone();
-        st.ssd_cached_blocks = self.ssd_spill.as_ref().map_or(0, |s| s.map.len());
+        if let Some(store) = &self.ssd_spill {
+            st.ssd_cached_blocks = store.map.len();
+            st.ssd_direct_io_active = store.file.is_direct_io();
+            st.ssd_async_writes_inflight = store
+                .inflight_writes
+                .values()
+                .filter(|iw| !iw.handle.is_ready())
+                .count();
+        }
         st
     }
 
@@ -837,10 +1066,12 @@ impl PagedKvCache {
                 self.free_blocks.push(phys);
                 return Err(KvError::SpillIo(e.to_string()));
             }
-            match store.write_block(hash) {
+            let payload = store.host_buf[..store.record_bytes].to_vec();
+            let written_bytes = store.record_bytes as u64;
+            match store.write_block_async(hash, payload) {
                 Ok(true) => {
                     self.offload_stats.ssd_spills += 1;
-                    self.offload_stats.ssd_bytes_written += store.record_bytes as u64;
+                    self.offload_stats.ssd_bytes_written += written_bytes;
                 }
                 Ok(false) => {}
                 Err(err) => {
@@ -962,8 +1193,102 @@ impl PagedKvCache {
             None
         };
 
+        let ram_candidate_phys: HashSet<u32> = candidate_hashes
+            .iter()
+            .filter_map(|h| self.prefix_map.get(h).copied())
+            .collect();
+        let evictable = self
+            .prefix_map
+            .values()
+            .filter(|&&phys| {
+                self.ref_counts[phys as usize] == 1 && !ram_candidate_phys.contains(&phys)
+            })
+            .count();
+        let max_ssd_restore = self.free_blocks.len() + evictable;
+
+        let mut ssd_hashes_to_restore: Vec<u64> = Vec::new();
+        let mut seen_ssd: HashSet<u64> = HashSet::new();
+        for &h in &candidate_hashes {
+            if self.prefix_map.contains_key(&h) || seen_ssd.contains(&h) {
+                continue;
+            }
+            if self.ssd_spill.as_ref().is_some_and(|s| s.contains_hash(h)) {
+                if ssd_hashes_to_restore.len() >= max_ssd_restore {
+                    break;
+                }
+                seen_ssd.insert(h);
+                ssd_hashes_to_restore.push(h);
+            }
+        }
+
+        let mut restored_payloads: HashMap<u64, Arc<Vec<u8>>> = HashMap::new();
+        let mut ssd_layouts: Vec<LayerBlockLayout> = Vec::new();
+        let mut ssd_record_bytes = 0usize;
+        if !ssd_hashes_to_restore.is_empty()
+            && let Some(store) = &mut self.ssd_spill
+        {
+            store.reap_completed_writes()?;
+            ssd_layouts = store.layouts.clone();
+            ssd_record_bytes = store.record_bytes;
+
+            let mut disk_reqs: Vec<(u64, usize)> = Vec::new();
+            let mut read_ops: Vec<BlockReadOp> = Vec::new();
+            let mut released_slots: Vec<usize> = Vec::new();
+
+            let mut first_err: Option<KvError> = None;
+            for h in ssd_hashes_to_restore {
+                if let Some(iw) = store.inflight_writes.remove(&h) {
+                    store.inflight_order.retain(|&x| x != h);
+                    store.map.remove(&h);
+                    store.lru.remove(h);
+                    if let Some(prev) = store.slot_writers.insert(iw.slot, iw.handle) {
+                        let _ = prev.wait();
+                    }
+                    released_slots.push(iw.slot);
+                    restored_payloads.insert(h, iw.payload);
+                    self.offload_stats.ssd_inflight_hits += 1;
+                } else if let Some(slot) = store.map.remove(&h) {
+                    store.lru.remove(h);
+                    released_slots.push(slot);
+                    if let Some(handle) = store.slot_writers.remove(&slot)
+                        && let Err(e) = handle.wait()
+                        && first_err.is_none()
+                    {
+                        first_err = Some(KvError::SpillIo(e.to_string()));
+                        continue;
+                    }
+                    read_ops.push(BlockReadOp {
+                        offset: (slot * store.slot_bytes) as u64,
+                        byte_len: store.record_bytes,
+                    });
+                    disk_reqs.push((h, slot));
+                }
+            }
+
+            if !read_ops.is_empty() {
+                let batch = store.engine.submit_reads(&store.file, &read_ops);
+                let results = batch.finish();
+                for ((h, _slot), res) in disk_reqs.into_iter().zip(results) {
+                    match res {
+                        Ok(bytes) => {
+                            restored_payloads.insert(h, Arc::new(bytes));
+                        }
+                        Err(e) if first_err.is_none() => {
+                            first_err = Some(KvError::SpillIo(e.to_string()));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            store.free_slots.extend(released_slots);
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+
         let expected_reused = candidate_hashes.len() * bs;
         let mut reused_tokens = 0usize;
+        let mut restored_uploads: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
         for h in candidate_hashes {
             if let Some(&phys) = self.prefix_map.get(&h) {
                 self.ref_counts[phys as usize] += 1;
@@ -971,22 +1296,34 @@ impl PagedKvCache {
                 seq.block_table.push(phys);
                 seq.prefix_hashes.push(h);
                 reused_tokens += bs;
-            } else if let Some(slot) = self.ssd_spill.as_ref().and_then(|s| s.map.get(&h).copied())
-            {
-                let (local_buf, layouts, record_bytes) = {
-                    let store = self.ssd_spill.as_ref().expect("checked");
-                    let buf = store.read_slot_vec(slot)?;
-                    (buf, store.layouts.clone(), store.record_bytes)
-                };
+            } else if let Some(payload) = restored_payloads.get(&h).cloned() {
                 let Ok(phys) = self.alloc_block(dev) else {
                     break;
                 };
-                if let Some(store) = &mut self.ssd_spill {
-                    let _ = store.take_slot(h);
-                }
-                let upload = dev.create_u32_from_bytes(&local_buf);
-                let mut src_off = 0usize;
-                for layout in &layouts {
+                restored_uploads.push((phys, payload));
+                // Pinned once by `prefix_map` and once by `seq`.
+                self.ref_counts[phys as usize] = 2;
+                self.prefix_map.insert(h, phys);
+                self.prefix_phys_to_hash.insert(phys, h);
+                self.touch_prefix(h);
+                seq.block_table.push(phys);
+                seq.prefix_hashes.push(h);
+                reused_tokens += bs;
+            } else {
+                break;
+            }
+        }
+
+        if !restored_uploads.is_empty() && ssd_record_bytes > 0 {
+            let record_words = ssd_record_bytes / 4;
+            let mut combined = Vec::with_capacity(restored_uploads.len() * ssd_record_bytes);
+            for (_, payload) in &restored_uploads {
+                combined.extend_from_slice(&payload[..ssd_record_bytes]);
+            }
+            let upload = dev.create_u32_from_bytes(&combined);
+            for (blk_idx, &(phys, _)) in restored_uploads.iter().enumerate() {
+                let mut src_off = blk_idx * record_words;
+                for layout in &ssd_layouts {
                     let l = layout.layer_idx;
                     let k_off = (phys as usize) * layout.k_words;
                     sampling::copy_u32_range(
@@ -1022,20 +1359,13 @@ impl PagedKvCache {
                         src_off += layout.ik_words;
                     }
                 }
-                self.offload_stats.ssd_restores += 1;
-                self.offload_stats.ssd_bytes_read += record_bytes as u64;
-                // Pinned once by `prefix_map` and once by `seq`.
-                self.ref_counts[phys as usize] = 2;
-                self.prefix_map.insert(h, phys);
-                self.prefix_phys_to_hash.insert(phys, h);
-                self.touch_prefix(h);
-                seq.block_table.push(phys);
-                seq.prefix_hashes.push(h);
-                reused_tokens += bs;
-            } else {
-                break;
             }
+            let restored_cnt = restored_uploads.len() as u64;
+            self.offload_stats.ssd_restores += restored_cnt;
+            self.offload_stats.ssd_bytes_read += restored_cnt * (ssd_record_bytes as u64);
+            self.offload_stats.ssd_batch_restores += 1;
         }
+
         if reused_tokens > 0
             && let Some(ckpt_h) = target_ckpt_hash
             && seq.prefix_hashes.last().copied() == Some(ckpt_h)
@@ -1099,10 +1429,7 @@ impl PagedKvCache {
                 let chunk = &all_tokens[b * bs..(b + 1) * bs];
                 h = hash_block(h, chunk);
                 let in_ram = self.prefix_map.contains_key(&h);
-                let in_ssd = self
-                    .ssd_spill
-                    .as_ref()
-                    .is_some_and(|s| s.map.contains_key(&h));
+                let in_ssd = self.ssd_spill.as_ref().is_some_and(|s| s.contains_hash(h));
                 if in_ram || in_ssd {
                     candidate_hashes.push(h);
                 } else {
@@ -2023,5 +2350,144 @@ mod tests {
 
         cache.free_sequence(&mut s2);
         cache.free_sequence(&mut s1);
+    }
+
+    #[test]
+    fn paged_kv_ssd_batched_parallel_restore_and_async_writeback() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let specs = vec![LayerKvSpec::standard(1, 32).with_indexer_k(32)];
+        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8_0).unwrap();
+        assert_eq!(cfg.max_blocks, 4);
+
+        let spill_dir = std::env::temp_dir().join(format!(
+            "dubu_kv_batch_spill_test_dir_{}",
+            std::process::id()
+        ));
+        let mut cache = PagedKvCache::with_ssd_spill_options(
+            &dev,
+            cfg,
+            &spill_dir,
+            KvSsdSpillOptions {
+                max_bytes: 64 * 1024 * 1024,
+                io_threads: 2,
+                use_direct_io: true,
+                max_inflight_writes: 8,
+            },
+        )
+        .unwrap();
+
+        let k_words = cache.config.layer_block_words(0);
+        let ik_words = cache.config.block_size * cache.indexer_row_strides[0];
+
+        let fill_seq = |cache: &mut PagedKvCache, tokens: &[u32], seed: u32| {
+            let mut s = cache.new_sequence(&dev);
+            assert_eq!(cache.prepare_for_tokens(&dev, &mut s, tokens).unwrap(), 0);
+            let mut exp = Vec::new();
+            for (bi, &phys) in s.block_table.iter().enumerate() {
+                let k_pat: Vec<u32> = (0..k_words)
+                    .map(|i| seed + 0x1000_0000 + (bi as u32) * 1000 + i as u32)
+                    .collect();
+                let v_pat: Vec<u32> = (0..k_words)
+                    .map(|i| seed + 0x2000_0000 + (bi as u32) * 1000 + i as u32)
+                    .collect();
+                let ik_pat: Vec<u32> = (0..ik_words)
+                    .map(|i| seed + 0x3000_0000 + (bi as u32) * 1000 + i as u32)
+                    .collect();
+                sampling::copy_u32_range(
+                    &dev,
+                    &dev.create_u32(&k_pat),
+                    &cache.k_layers[0],
+                    0,
+                    (phys as usize) * k_words,
+                    k_words,
+                );
+                sampling::copy_u32_range(
+                    &dev,
+                    &dev.create_u32(&v_pat),
+                    &cache.v_layers[0],
+                    0,
+                    (phys as usize) * k_words,
+                    k_words,
+                );
+                sampling::copy_u32_range(
+                    &dev,
+                    &dev.create_u32(&ik_pat),
+                    &cache.indexer_k_layers[0],
+                    0,
+                    (phys as usize) * ik_words,
+                    ik_words,
+                );
+                exp.push((k_pat, v_pat, ik_pat));
+            }
+            dev.sync().unwrap();
+            s.seq_len = tokens.len();
+            cache.commit_prefix_blocks(&mut s, tokens);
+            cache.free_sequence(&mut s);
+            exp
+        };
+
+        // Seq A commits 3 prefix blocks, then Seq B allocates 4 blocks -> spills A's 3 blocks asynchronously.
+        let p_a: Vec<u32> = (100..150).collect();
+        let exp_a = fill_seq(&mut cache, &p_a, 0x0100_0000);
+        let p_b: Vec<u32> = (1000..1060).collect();
+        let _exp_b = fill_seq(&mut cache, &p_b, 0x0200_0000);
+
+        // Immediate restore without explicit flush exercises both in-flight coherency and batched restore.
+        let mut p_a_next = p_a[..48].to_vec();
+        p_a_next.push(777);
+        let mut s_a2 = cache.new_sequence(&dev);
+        assert_eq!(
+            cache
+                .prepare_for_tokens(&dev, &mut s_a2, &p_a_next)
+                .unwrap(),
+            48
+        );
+        dev.sync().unwrap();
+        let all_k = dev.read_u32(&cache.k_layers[0]).unwrap();
+        let all_v = dev.read_u32(&cache.v_layers[0]).unwrap();
+        let all_ik = dev.read_u32(&cache.indexer_k_layers[0]).unwrap();
+        for bi in 0..3 {
+            let phys = s_a2.block_table[bi] as usize;
+            assert_eq!(
+                &all_k[phys * k_words..(phys + 1) * k_words],
+                &exp_a[bi].0[..]
+            );
+            assert_eq!(
+                &all_v[phys * k_words..(phys + 1) * k_words],
+                &exp_a[bi].1[..]
+            );
+            assert_eq!(
+                &all_ik[phys * ik_words..(phys + 1) * ik_words],
+                &exp_a[bi].2[..]
+            );
+        }
+        cache.free_sequence(&mut s_a2);
+
+        // Now force Seq B's 3 prefix blocks to spill, flush async writes to disk, and verify batched parallel restore.
+        let p_c: Vec<u32> = (2000..2060).collect();
+        let _ = fill_seq(&mut cache, &p_c, 0x0300_0000);
+        cache.flush_ssd_spills().unwrap();
+        assert_eq!(cache.offload_stats().ssd_async_writes_inflight, 0);
+
+        let mut p_b_next = p_b[..48].to_vec();
+        p_b_next.push(888);
+        let mut s_b2 = cache.new_sequence(&dev);
+        assert_eq!(
+            cache
+                .prepare_for_tokens(&dev, &mut s_b2, &p_b_next)
+                .unwrap(),
+            48
+        );
+        cache.free_sequence(&mut s_b2);
+        cache.flush_ssd_spills().unwrap();
+
+        let st = cache.offload_stats();
+        assert!(st.ssd_spills >= 6);
+        assert!(st.ssd_restores >= 6);
+        assert!(st.ssd_batch_restores >= 2);
+        assert_eq!(st.ssd_async_writes_inflight, 0);
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }

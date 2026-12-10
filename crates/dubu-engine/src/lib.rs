@@ -9,8 +9,8 @@ use dubu_dist::{CommBackend, DistConfig, ParallelMode, WorkerCommand};
 use dubu_gguf::GgufFile;
 use dubu_kernels::UmaDevice;
 use dubu_kv::{
-    KvCompactionPolicy, KvCompactionStats, KvDType, KvOffloadStats, KvRopeShiftSpec, PagedKvCache,
-    RecurrentStateSnapshot,
+    KvCompactionPolicy, KvCompactionStats, KvDType, KvOffloadStats, KvRopeShiftSpec,
+    KvSsdSpillOptions, PagedKvCache, RecurrentStateSnapshot,
 };
 use dubu_models::{
     ExecutionScratch, Gemma4DecodeProfile, Hy4FlashDecodeProfile, LayerSpec, LoadOptions,
@@ -451,11 +451,11 @@ impl Engine {
         let kv = if let Some(dir) = &cfg.load_options.ssd_offload.kv_spill_dir
             && cfg.load_options.ssd_offload.kv_spill_max_bytes > 0
         {
-            PagedKvCache::with_ssd_spill(
+            PagedKvCache::with_ssd_spill_options(
                 &dev,
                 kv_cfg,
                 dir,
-                cfg.load_options.ssd_offload.kv_spill_max_bytes,
+                KvSsdSpillOptions::from_offload_config(&cfg.load_options.ssd_offload),
             )?
         } else {
             PagedKvCache::new(&dev, kv_cfg)?
