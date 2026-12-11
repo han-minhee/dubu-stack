@@ -7,16 +7,20 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use dubu_engine::{ContinuousBatcher, Engine, GenerateParams, GenerationStats, TokenEvent};
+use dubu_engine::{
+    ContinuousBatcher, Engine, GenerateParams, GenerationStats, KvCompactionMode,
+    KvCompactionParams, TokenEvent,
+};
 use dubu_tokenizer::ChatMessage;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use uuid::Uuid;
 
 use crate::{
-    ReceiverStream, ServerState, SseStreamParser, StopParam, apply_stop_strings, epoch_secs,
-    parse_minimax_output, run_text_generation, validate_sampling_params,
+    GenerationCallError, ReceiverStream, ServerState, SseStreamParser, StopParam,
+    apply_stop_strings, epoch_secs, parse_minimax_output, run_text_generation_with_timeout,
+    timeout_error_response, validate_sampling_params, validate_stops,
 };
 
 #[derive(Deserialize)]
@@ -43,6 +47,8 @@ pub(crate) struct ResponsesReq {
     stop: Option<StopParam>,
     #[serde(default)]
     lora_adapter: Option<String>,
+    #[serde(default)]
+    kv_compaction: Option<KvCompactionParams>,
 }
 
 fn extract_item_text(content: &Value) -> String {
@@ -156,6 +162,10 @@ pub(crate) async fn responses_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ResponsesReq>,
 ) -> Response {
+    let permit = match state.acquire_request_slot() {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let temperature = req.temperature.unwrap_or(0.0);
     let top_p = req.top_p.unwrap_or(0.95);
     if let Err(err_resp) = validate_sampling_params(temperature, top_p) {
@@ -165,15 +175,20 @@ pub(crate) async fn responses_handler(
         Ok(m) => m,
         Err(err_resp) => return err_resp.into_response(),
     };
+    let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
+    if let Err(err_resp) = validate_stops(&stops) {
+        return err_resp.into_response();
+    }
     let (model_id, engine, batcher, lora_adapter) =
         match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
             Ok(v) => v,
             Err(e) => return e.into_response(),
         };
-    let stops = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let prompt = engine.format_chat(&messages);
     let params = GenerateParams {
-        max_tokens: req.max_output_tokens.unwrap_or(256),
+        max_tokens: req
+            .max_output_tokens
+            .unwrap_or(state.server_cfg.default_max_tokens),
         temperature,
         top_k: req.top_k.unwrap_or(40),
         top_p,
@@ -183,6 +198,9 @@ pub(crate) async fn responses_handler(
         speculative_self_draft: state.defaults.speculative_self_draft,
         speculative_draft_k: state.defaults.speculative_draft_k,
         lora_adapter,
+        kv_compaction: req
+            .kv_compaction
+            .unwrap_or_else(|| state.defaults.kv_compaction.clone()),
         ..GenerateParams::default()
     };
 
@@ -197,12 +215,15 @@ pub(crate) async fn responses_handler(
             params,
             stops,
             req.previous_response_id,
+            permit,
         )
         .into_response();
     }
 
     let max_tokens = params.max_tokens;
-    match run_text_generation(engine, batcher, prompt, params).await {
+    let _permit = permit;
+    let _in_flight = state.enter_request();
+    match run_text_generation_with_timeout(&state, engine, batcher, prompt, params).await {
         Ok((raw_text, _ids, stats)) => {
             let now = epoch_secs();
             let resp_id = format!("resp_dubu_{}", Uuid::new_v4().simple());
@@ -255,7 +276,8 @@ pub(crate) async fn responses_handler(
             }
             Json(body).into_response()
         }
-        Err(e) => {
+        Err(GenerationCallError::Timeout) => timeout_error_response(),
+        Err(GenerationCallError::Other(e)) => {
             let msg = e.to_string();
             let status = state.note_error("POST /v1/responses", &msg);
             (status, Json(json!({"error": msg}))).into_response()
@@ -278,6 +300,7 @@ fn stream_responses_sse(
     params: GenerateParams,
     stops: Vec<String>,
     previous_response_id: Option<String>,
+    permit: OwnedSemaphorePermit,
 ) -> impl IntoResponse {
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
     let (stats_tx, stats_rx) =
@@ -290,17 +313,22 @@ fn stream_responses_sse(
     let item_id = format!("msg_dubu_{}", Uuid::new_v4().simple());
     let max_tokens = params.max_tokens;
     let state_err = Arc::clone(&state);
+    let in_flight = state.enter_request();
+    let deadline = tokio::time::Instant::now() + state.request_timeout();
 
     if let Some(batcher) = batcher
         && !params.speculative_ngram
         && !params.speculative_mtp
         && !params.speculative_self_draft
+        && params.kv_compaction.mode == KvCompactionMode::Off
     {
         let ids = engine
             .tokenizer
             .encode(&prompt, engine.tokenizer.add_bos_token);
         let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
         tokio::spawn(async move {
+            let _permit = permit;
+            let _in_flight = in_flight;
             match reply_rx.await {
                 Ok(Ok((_, stats))) => {
                     let _ = stats_tx.send(Ok(stats));
@@ -319,6 +347,8 @@ fn stream_responses_sse(
         });
     } else {
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _in_flight = in_flight;
             let ids = engine
                 .tokenizer
                 .encode(&prompt, engine.tokenizer.add_bos_token);
@@ -377,6 +407,10 @@ fn stream_responses_sse(
         ] {
             if ev_tx.send(Ok(sse_event(name, payload))).await.is_err() {
                 cancel.store(true, Ordering::Relaxed);
+                state
+                    .metrics
+                    .requests_cancelled
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
@@ -388,6 +422,19 @@ fn stream_responses_sse(
             tokio::select! {
                 _ = ev_tx.closed() => {
                     cancel.store(true, Ordering::Relaxed);
+                    state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                    let _ = ev_tx.send(Ok(sse_event(
+                        "error",
+                        json!({
+                            "type": "error",
+                            "error": { "message": "request timed out", "type": "timeout_error" },
+                        }),
+                    ))).await;
                     return;
                 }
                 maybe = rx.recv() => {
@@ -432,6 +479,7 @@ fn stream_responses_sse(
                         ))).await.is_err()
                     {
                         cancel.store(true, Ordering::Relaxed);
+                        state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     if !c_delta.is_empty() {
@@ -447,6 +495,7 @@ fn stream_responses_sse(
                             }),
                         ))).await.is_err() {
                             cancel.store(true, Ordering::Relaxed);
+                            state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
                             return;
                         }
                     }
@@ -469,7 +518,28 @@ fn stream_responses_sse(
         });
         state.record_response_history(resp_id.clone(), full_history);
 
-        let (status, usage) = match stats_rx.await {
+        let stats_res = tokio::select! {
+            _ = ev_tx.closed() => {
+                cancel.store(true, Ordering::Relaxed);
+                state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                cancel.store(true, Ordering::Relaxed);
+                state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                let _ = ev_tx.send(Ok(sse_event(
+                    "error",
+                    json!({
+                        "type": "error",
+                        "error": { "message": "request timed out", "type": "timeout_error" },
+                    }),
+                ))).await;
+                return;
+            }
+            res = stats_rx => res,
+        };
+
+        let (status, usage) = match stats_res {
             Ok(Ok(stats)) => {
                 let st = if !stopped_by_seq && stats.generated_tokens >= max_tokens {
                     "incomplete"

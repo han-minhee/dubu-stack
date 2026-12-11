@@ -31,7 +31,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 mod batcher;
-pub use batcher::ContinuousBatcher;
+pub use batcher::{BatcherConfig, BatcherStats, ContinuousBatcher};
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -1102,6 +1102,22 @@ impl Engine {
             .used_blocks()
     }
 
+    /// Number of KV blocks immediately available for new allocations (free + evictable prefix blocks).
+    pub fn kv_available_blocks(&self) -> usize {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .available_block_count()
+    }
+
+    /// Total physical KV blocks configured for this engine.
+    pub fn kv_max_blocks(&self) -> usize {
+        self.kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_blocks()
+    }
+
     fn generate_tokens_inner(
         &self,
         prompt_ids: &[u32],
@@ -1197,70 +1213,16 @@ impl Engine {
             {
                 kv.ensure_capacity(&self.dev, &mut seq, prompt_len.min(max_len))?;
                 0
-            } else if is_qwen4 {
-                let kv_reused =
-                    kv.prepare_for_tokens_with_recurrent(&self.dev, &mut seq, prompt_ids)?;
-                let matched = if kv_reused > 0 {
-                    let mut cache = self
-                        .qwen4_prefix_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let best_pos = cache
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, snap)| {
-                            snap.prefix_tokens < prompt_ids.len()
-                                && snap.prefix_hashes.len() <= seq.prefix_hashes.len()
-                                && seq.prefix_hashes[..snap.prefix_hashes.len()]
-                                    == snap.prefix_hashes[..]
-                        })
-                        .max_by_key(|(_, snap)| snap.prefix_tokens)
-                        .map(|(i, _)| i);
-                    best_pos.map(|idx| {
-                        let snap = cache.remove(idx).expect("checked index");
-                        let blocks = snap.prefix_tokens;
-                        if blocks < kv_reused {
-                            kv.rollback(&mut seq, blocks);
-                        }
-                        for &(k, ref data) in &snap.conv_states {
-                            seq.conv_states.insert(k, self.dev.create_f32(data));
-                        }
-                        for &(k, ref data) in &snap.ssm_states {
-                            seq.ssm_states.insert(k, self.dev.create_f32(data));
-                        }
-                        for &(k, ref data) in &snap.indexer_k_raw {
-                            seq.indexer_k_raw.insert(k, self.dev.create_f32(data));
-                        }
-                        for &(k, ref data) in &snap.indexer_k_pool {
-                            seq.indexer_k_pool.insert(k, self.dev.create_f32(data));
-                        }
-                        for &(k, v) in &snap.indexer_k_pooled_blocks {
-                            seq.indexer_k_pooled_blocks.insert(k, v);
-                        }
-                        cache.push_back(snap);
-                        blocks
-                    })
-                } else {
-                    None
-                };
-                match matched {
-                    Some(tokens) => tokens,
-                    None => {
-                        if kv_reused > 0 {
-                            kv.rollback(&mut seq, 0);
-                        }
-                        kv.ensure_capacity(&self.dev, &mut seq, prompt_len)?;
-                        0
-                    }
-                }
-            } else {
+            } else if is_dist {
                 let r = kv.prepare_for_tokens(&self.dev, &mut seq, prompt_ids)?;
-                if is_dist && r > 0 {
+                if r > 0 {
                     self.broadcast_cmd(&WorkerCommand::MatchPrefix {
                         hashes: seq.prefix_hashes.clone(),
                     })?;
                 }
                 r
+            } else {
+                self.try_reuse_prefix(&mut kv, &mut seq, prompt_ids, true)?
             };
 
             if let Some(d) = &self.model.dist {
@@ -1365,65 +1327,19 @@ impl Engine {
                     lora_ctx,
                 )?;
                 pos = chunk_end;
-                let save_q4_snap = |kv_ref: &mut PagedKvCache,
-                                    seq_ref: &mut dubu_kv::SequenceKv,
-                                    snap_tokens: usize,
-                                    pinned: bool|
-                 -> Result<()> {
-                    kv_ref.commit_prefix_blocks(seq_ref, &all_tokens[..snap_tokens]);
-                    let snap_bufs = |map: &std::collections::HashMap<
-                        usize,
-                        dubu_kernels::GpuBuffer,
-                    >|
-                     -> Result<Vec<(usize, Vec<f32>)>> {
-                        let mut out = Vec::with_capacity(map.len());
-                        for (&k, buf) in map {
-                            out.push((k, self.dev.read_f32(buf)?));
-                        }
-                        Ok(out)
-                    };
-                    let pooled_blocks: Vec<(usize, usize)> = seq_ref
-                        .indexer_k_pooled_blocks
-                        .iter()
-                        .map(|(&k, &v)| (k, v))
-                        .collect();
-                    let snap = Qwen4PrefixSnapshot {
-                        prefix_hashes: seq_ref.prefix_hashes.clone(),
-                        prefix_tokens: snap_tokens,
-                        pinned,
-                        conv_states: snap_bufs(&seq_ref.conv_states)?,
-                        ssm_states: snap_bufs(&seq_ref.ssm_states)?,
-                        indexer_k_raw: snap_bufs(&seq_ref.indexer_k_raw)?,
-                        indexer_k_pool: snap_bufs(&seq_ref.indexer_k_pool)?,
-                        indexer_k_pooled_blocks: pooled_blocks,
-                    };
-                    let mut cache = self
-                        .qwen4_prefix_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(existing) = cache
-                        .iter()
-                        .position(|s| s.prefix_hashes == snap.prefix_hashes)
-                    {
-                        cache.remove(existing);
-                    }
-                    while cache.len() >= 3 {
-                        if let Some(evict_idx) = cache.iter().position(|s| !s.pinned) {
-                            cache.remove(evict_idx);
-                        } else {
-                            cache.pop_front();
-                        }
-                    }
-                    cache.push_back(snap);
-                    Ok(())
-                };
                 if is_qwen4
                     && use_prefix_cache
                     && !is_dist
                     && q4_base_pos > reused
                     && pos == q4_base_pos
                 {
-                    save_q4_snap(&mut kv, &mut seq, q4_base_pos, true)?;
+                    self.save_qwen4_prefix_snapshot(
+                        &mut kv,
+                        &mut seq,
+                        &all_tokens,
+                        q4_base_pos,
+                        true,
+                    )?;
                 }
                 if is_qwen4
                     && use_prefix_cache
@@ -1431,7 +1347,13 @@ impl Engine {
                     && q4_commit_pos > reused
                     && pos == q4_commit_pos
                 {
-                    save_q4_snap(&mut kv, &mut seq, q4_commit_pos, false)?;
+                    self.save_qwen4_prefix_snapshot(
+                        &mut kv,
+                        &mut seq,
+                        &all_tokens,
+                        q4_commit_pos,
+                        false,
+                    )?;
                 }
             }
 
@@ -2465,7 +2387,8 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
-        let chunk = &tokens[..tokens.len().min(scratch.max_batch)];
+        let max_len = (kv.config.max_blocks * kv.config.block_size).max(1);
+        let chunk = &tokens[..tokens.len().min(scratch.max_batch).min(max_len).max(1)];
         let res = self
             .model
             .forward_embeddings(chunk, &mut kv, &mut seq, &mut scratch);
@@ -2775,6 +2698,137 @@ impl Engine {
             .offload_stats()
     }
 
+    pub(crate) fn try_reuse_prefix(
+        &self,
+        kv: &mut PagedKvCache,
+        seq: &mut dubu_kv::SequenceKv,
+        prompt_ids: &[u32],
+        allow_prefix_cache: bool,
+    ) -> Result<usize> {
+        if !allow_prefix_cache || prompt_ids.is_empty() {
+            kv.ensure_capacity(&self.dev, seq, prompt_ids.len().max(1))?;
+            return Ok(0);
+        }
+        if self.model.config.arch == ModelArch::Qwen4 {
+            let kv_reused = kv.prepare_for_tokens_with_recurrent(&self.dev, seq, prompt_ids)?;
+            let matched = if kv_reused > 0 {
+                let mut cache = self
+                    .qwen4_prefix_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let best_pos = cache
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, snap)| {
+                        snap.prefix_tokens < prompt_ids.len()
+                            && snap.prefix_hashes.len() <= seq.prefix_hashes.len()
+                            && seq.prefix_hashes[..snap.prefix_hashes.len()]
+                                == snap.prefix_hashes[..]
+                    })
+                    .max_by_key(|(_, snap)| snap.prefix_tokens)
+                    .map(|(i, _)| i);
+                best_pos.map(|idx| {
+                    let snap = cache.remove(idx).expect("checked index");
+                    let blocks = snap.prefix_tokens;
+                    if blocks < kv_reused {
+                        kv.rollback(seq, blocks);
+                    }
+                    for &(k, ref data) in &snap.conv_states {
+                        seq.conv_states.insert(k, self.dev.create_f32(data));
+                    }
+                    for &(k, ref data) in &snap.ssm_states {
+                        seq.ssm_states.insert(k, self.dev.create_f32(data));
+                    }
+                    for &(k, ref data) in &snap.indexer_k_raw {
+                        seq.indexer_k_raw.insert(k, self.dev.create_f32(data));
+                    }
+                    for &(k, ref data) in &snap.indexer_k_pool {
+                        seq.indexer_k_pool.insert(k, self.dev.create_f32(data));
+                    }
+                    for &(k, v) in &snap.indexer_k_pooled_blocks {
+                        seq.indexer_k_pooled_blocks.insert(k, v);
+                    }
+                    cache.push_back(snap);
+                    blocks
+                })
+            } else {
+                None
+            };
+            return match matched {
+                Some(tokens) => Ok(tokens),
+                None => {
+                    if kv_reused > 0 {
+                        kv.rollback(seq, 0);
+                    }
+                    kv.ensure_capacity(&self.dev, seq, prompt_ids.len())?;
+                    Ok(0)
+                }
+            };
+        }
+        Ok(kv.prepare_for_tokens(&self.dev, seq, prompt_ids)?)
+    }
+
+    pub(crate) fn save_qwen4_prefix_snapshot(
+        &self,
+        kv: &mut PagedKvCache,
+        seq: &mut dubu_kv::SequenceKv,
+        tokens: &[u32],
+        snap_tokens: usize,
+        pinned: bool,
+    ) -> Result<()> {
+        kv.commit_prefix_blocks(seq, &tokens[..snap_tokens]);
+        let snap_bufs = |map: &std::collections::HashMap<usize, dubu_kernels::GpuBuffer>| -> Result<Vec<(usize, Vec<f32>)>> {
+            let mut out = Vec::with_capacity(map.len());
+            for (&k, buf) in map {
+                out.push((k, self.dev.read_f32(buf)?));
+            }
+            Ok(out)
+        };
+        let pooled_blocks: Vec<(usize, usize)> = seq
+            .indexer_k_pooled_blocks
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        let snap = Qwen4PrefixSnapshot {
+            prefix_hashes: seq.prefix_hashes.clone(),
+            prefix_tokens: snap_tokens,
+            pinned,
+            conv_states: snap_bufs(&seq.conv_states)?,
+            ssm_states: snap_bufs(&seq.ssm_states)?,
+            indexer_k_raw: snap_bufs(&seq.indexer_k_raw)?,
+            indexer_k_pool: snap_bufs(&seq.indexer_k_pool)?,
+            indexer_k_pooled_blocks: pooled_blocks,
+        };
+        let mut cache = self
+            .qwen4_prefix_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache
+            .iter()
+            .position(|s| s.prefix_hashes == snap.prefix_hashes)
+        {
+            cache.remove(existing);
+        }
+        while cache.len() >= 3 {
+            if let Some(evict_idx) = cache.iter().position(|s| !s.pinned) {
+                cache.remove(evict_idx);
+            } else {
+                cache.pop_front();
+            }
+        }
+        cache.push_back(snap);
+        Ok(())
+    }
+
+    pub(crate) fn sample_next_token(
+        &self,
+        scratch: &ExecutionScratch,
+        params: &GenerateParams,
+        rng: &mut LcgRng,
+    ) -> Result<u32> {
+        self.sample_next(scratch, params, rng)
+    }
+
     fn sample_next(
         &self,
         scratch: &ExecutionScratch,
@@ -2885,21 +2939,32 @@ pub fn sample_top_k_p_pairs(
     {
         return pos_inf_id;
     }
-    // Filter out NaN and -Inf so NaN never wins via total_cmp.
-    let mut finite: Vec<(u32, f32)> = pairs
-        .iter()
-        .copied()
-        .filter(|&(_, v)| v.is_finite())
-        .collect();
-    if finite.is_empty() {
+    // Partition finite entries in-place so NaN and -Inf never win via total_cmp, without full-vocab Vec copy.
+    let mut n_finite = 0usize;
+    for idx in 0..pairs.len() {
+        if pairs[idx].1.is_finite() {
+            if idx != n_finite {
+                pairs.swap(idx, n_finite);
+            }
+            n_finite += 1;
+        }
+    }
+    if n_finite == 0 {
         return pairs[0].0;
     }
-
+    let finite = &mut pairs[..n_finite];
     if top_k > 0 && top_k < finite.len() {
-        finite.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
-        finite.truncate(top_k);
+        finite.select_nth_unstable_by(top_k - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
     }
-    finite.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let kept_len = if top_k > 0 {
+        top_k.min(finite.len())
+    } else {
+        finite.len()
+    };
+    let kept = &mut finite[..kept_len];
+    kept.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let eff_temp = if temp.is_finite() {
         temp.max(1e-5)
@@ -2907,15 +2972,15 @@ pub fn sample_top_k_p_pairs(
         1.0
     };
     let inv_t = 1.0 / eff_temp;
-    let mx = finite[0].1;
+    let mx = kept[0].1;
     // Subtract mx BEFORE scaling by inv_t so huge logits * large inv_t never overflow to Inf/NaN.
-    let mut probs: Vec<(u32, f32)> = finite
+    let mut probs: Vec<(u32, f32)> = kept
         .iter()
         .map(|&(i, v)| (i, ((v - mx) * inv_t).exp()))
         .collect();
     let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
     if !sum.is_finite() || sum <= 0.0 {
-        return finite[0].0;
+        return kept[0].0;
     }
     for (_, p) in &mut probs {
         *p /= sum;
@@ -2954,11 +3019,25 @@ pub fn sample_top_k_p(
     top_p: f32,
     rng: &mut LcgRng,
 ) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if let Some((pos_inf_id, _)) = logits
+        .iter()
+        .enumerate()
+        .find(|&(_, v)| v.is_infinite() && v.is_sign_positive())
+    {
+        return pos_inf_id as u32;
+    }
     let mut pairs: Vec<(u32, f32)> = logits
         .iter()
         .enumerate()
+        .filter(|&(_, v)| v.is_finite())
         .map(|(i, &v)| (i as u32, v))
         .collect();
+    if pairs.is_empty() {
+        return 0;
+    }
     sample_top_k_p_pairs(&mut pairs, temp, top_k, top_p, rng)
 }
 

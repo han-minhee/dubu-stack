@@ -1101,6 +1101,21 @@ impl PagedKvCache {
         self.free_blocks.len()
     }
 
+    pub fn max_blocks(&self) -> usize {
+        self.config.max_blocks
+    }
+
+    pub fn evictable_prefix_block_count(&self) -> usize {
+        self.prefix_map
+            .values()
+            .filter(|&&phys| self.ref_counts[phys as usize] == 1)
+            .count()
+    }
+
+    pub fn available_block_count(&self) -> usize {
+        self.free_blocks.len() + self.evictable_prefix_block_count()
+    }
+
     pub fn new_sequence(&self, dev: &UmaDevice) -> SequenceKv {
         let gpu_table = dev.empty_u32(self.config.max_blocks.max(1));
         SequenceKv {
