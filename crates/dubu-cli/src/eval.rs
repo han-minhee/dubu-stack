@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -30,7 +30,7 @@ use dubu_kernels::{BackendPreference, UmaDevice};
 use dubu_kv::KvDType;
 use dubu_models::LoadOptions;
 
-use crate::{DistArgs, parse_kv_dtype};
+use crate::{DistArgs, SsdOffloadArgs, parse_kv_dtype};
 
 #[derive(Subcommand)]
 pub enum EvalAction {
@@ -41,7 +41,7 @@ pub enum EvalAction {
     /// Capture a portable .dubu-acts per-layer hidden-state reference snapshot
     SnapshotActs(Box<SnapshotActsArgs>),
     /// Capture a portable .dubu-logits reference snapshot from a baseline model
-    SnapshotLogits(SnapshotLogitsArgs),
+    SnapshotLogits(Box<SnapshotLogitsArgs>),
     /// Compare baseline and candidate benchmark runs against a promotion gate
     Compare(CompareArgs),
     /// Compute the multi-objective Pareto frontier across 2+ benchmark run artifacts
@@ -202,6 +202,11 @@ pub struct EvalRunArgs {
     /// Optional Markdown summary output path
     #[arg(long)]
     pub markdown: Option<PathBuf>,
+    /// Optional max batch capacity override (defaults to resolved StackConfig)
+    #[arg(long)]
+    pub max_batch: Option<usize>,
+    #[command(flatten)]
+    pub ssd: SsdOffloadArgs,
     #[command(flatten)]
     pub dist: DistArgs,
 }
@@ -274,6 +279,11 @@ pub struct EvalLayersArgs {
     /// Optional Markdown report path
     #[arg(long)]
     pub markdown: Option<PathBuf>,
+    /// Optional max batch capacity override (defaults to resolved StackConfig)
+    #[arg(long)]
+    pub max_batch: Option<usize>,
+    #[command(flatten)]
+    pub ssd: SsdOffloadArgs,
     #[command(flatten)]
     pub dist: DistArgs,
 }
@@ -305,6 +315,11 @@ pub struct SnapshotActsArgs {
     pub skip_model_hash: bool,
     #[arg(short = 'o', long)]
     pub output: PathBuf,
+    /// Optional max batch capacity override (defaults to resolved StackConfig)
+    #[arg(long)]
+    pub max_batch: Option<usize>,
+    #[command(flatten)]
+    pub ssd: SsdOffloadArgs,
     #[command(flatten)]
     pub dist: DistArgs,
 }
@@ -337,6 +352,11 @@ pub struct SnapshotLogitsArgs {
     pub skip_model_hash: bool,
     #[arg(short = 'o', long)]
     pub output: PathBuf,
+    /// Optional max batch capacity override (defaults to resolved StackConfig)
+    #[arg(long)]
+    pub max_batch: Option<usize>,
+    #[command(flatten)]
+    pub ssd: SsdOffloadArgs,
     #[command(flatten)]
     pub dist: DistArgs,
 }
@@ -395,7 +415,11 @@ pub struct IngestArgs {
     pub output: Option<PathBuf>,
 }
 
-pub fn run_eval_command(action: EvalAction, backend_arg: &str) -> Result<()> {
+pub fn run_eval_command(
+    action: EvalAction,
+    backend_arg: &str,
+    config_path: Option<&Path>,
+) -> Result<()> {
     match action {
         EvalAction::Compare(args) => cmd_compare(args),
         EvalAction::Frontier(args) => cmd_frontier(args),
@@ -403,19 +427,19 @@ pub fn run_eval_command(action: EvalAction, backend_arg: &str) -> Result<()> {
         EvalAction::SnapshotLogits(args) => {
             let pref = BackendPreference::parse(backend_arg)?;
             let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
-            cmd_snapshot_logits(dev, args)
+            cmd_snapshot_logits(dev, *args, config_path)
         }
         EvalAction::SnapshotActs(args) => {
             let pref = BackendPreference::parse(backend_arg)?;
             let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
-            cmd_snapshot_acts(dev, *args)
+            cmd_snapshot_acts(dev, *args, config_path)
         }
-        EvalAction::Layers(args) => cmd_layers(*args, backend_arg),
-        EvalAction::Run(args) => cmd_run_eval(*args, backend_arg),
+        EvalAction::Layers(args) => cmd_layers(*args, backend_arg, config_path),
+        EvalAction::Run(args) => cmd_run_eval(*args, backend_arg, config_path),
     }
 }
 
-fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str) -> Result<()> {
+fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>) -> Result<()> {
     if args.model.is_none() && args.endpoint.is_none() {
         bail!("either -m <model> or --endpoint <http://...> must be specified");
     }
@@ -529,8 +553,14 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str) -> Result<()> {
     let run = if let Some(model_path) = args.model {
         let pref = BackendPreference::parse(backend_arg)?;
         let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
+        let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
+        args.ssd.apply_to(&mut stack.ssd)?;
         let kv_dtype = parse_kv_dtype(&args.kv_dtype)?;
         let dist_cfg: DistConfig = args.dist.to_config()?;
+        let eff_max_batch = args
+            .max_batch
+            .unwrap_or(stack.engine.default_max_batch)
+            .max(1);
         let label = args.label.unwrap_or_else(|| {
             model_path
                 .file_stem()
@@ -545,12 +575,14 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str) -> Result<()> {
                 load_options: LoadOptions {
                     repack_soa: !args.no_repack,
                     use_cache: true,
-                    ..LoadOptions::default()
+                    ssd_offload: stack.ssd,
                 },
                 max_context_len: args.ctx,
                 kv_dtype,
-                max_batch: 128,
-                ..EngineConfig::default()
+                max_batch: eff_max_batch,
+                npu_offload: stack.npu,
+                reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+                loras: Vec::new(),
             },
             &dist_cfg,
             load_layers,
@@ -602,7 +634,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_layers(args: EvalLayersArgs, backend_arg: &str) -> Result<()> {
+fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path>) -> Result<()> {
     let scope = EvalScope::parse(&args.scope)?;
     let layer_selection = LayerSelection::parse(&args.layers)?;
     let include_embed = resolve_tri_flag(args.include_embed, args.no_embed, "embed")?;
@@ -614,6 +646,12 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str) -> Result<()> {
 
     let pref = BackendPreference::parse(backend_arg)?;
     let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
+    let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
+    args.ssd.apply_to(&mut stack.ssd)?;
+    let eff_max_batch = args
+        .max_batch
+        .unwrap_or(stack.engine.default_max_batch)
+        .max(1);
     let label = args.label.unwrap_or_else(|| {
         args.model
             .file_stem()
@@ -628,12 +666,14 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str) -> Result<()> {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
                 use_cache: true,
-                ..LoadOptions::default()
+                ssd_offload: stack.ssd,
             },
             max_context_len: args.ctx,
             kv_dtype,
-            max_batch: 128,
-            ..EngineConfig::default()
+            max_batch: eff_max_batch,
+            npu_offload: stack.npu,
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            loras: Vec::new(),
         },
         &dist_cfg,
         args.load_layers,
@@ -704,9 +744,19 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_snapshot_acts(dev: UmaDevice, args: SnapshotActsArgs) -> Result<()> {
+fn cmd_snapshot_acts(
+    dev: UmaDevice,
+    args: SnapshotActsArgs,
+    config_path: Option<&Path>,
+) -> Result<()> {
+    let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
+    args.ssd.apply_to(&mut stack.ssd)?;
     let kv_dtype: KvDType = parse_kv_dtype(&args.kv_dtype)?;
     let dist_cfg = args.dist.to_config()?;
+    let eff_max_batch = args
+        .max_batch
+        .unwrap_or(stack.engine.default_max_batch)
+        .max(1);
     let layer_selection = LayerSelection::parse(&args.layers)?;
     let label = args.label.unwrap_or_else(|| {
         args.model
@@ -722,12 +772,14 @@ fn cmd_snapshot_acts(dev: UmaDevice, args: SnapshotActsArgs) -> Result<()> {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
                 use_cache: true,
-                ..LoadOptions::default()
+                ssd_offload: stack.ssd,
             },
             max_context_len: args.ctx,
             kv_dtype,
-            max_batch: 128,
-            ..EngineConfig::default()
+            max_batch: eff_max_batch,
+            npu_offload: stack.npu,
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            loras: Vec::new(),
         },
         &dist_cfg,
         args.load_layers,
@@ -773,9 +825,19 @@ fn resolve_tri_flag(yes: bool, no: bool, name: &str) -> Result<Option<bool>> {
     }
 }
 
-fn cmd_snapshot_logits(dev: UmaDevice, args: SnapshotLogitsArgs) -> Result<()> {
+fn cmd_snapshot_logits(
+    dev: UmaDevice,
+    args: SnapshotLogitsArgs,
+    config_path: Option<&Path>,
+) -> Result<()> {
+    let (mut stack, _npu) = crate::resolve_stack_config(&dev, config_path)?;
+    args.ssd.apply_to(&mut stack.ssd)?;
     let kv_dtype: KvDType = parse_kv_dtype(&args.kv_dtype)?;
     let dist_cfg = args.dist.to_config()?;
+    let eff_max_batch = args
+        .max_batch
+        .unwrap_or(stack.engine.default_max_batch)
+        .max(1);
     let corpus_specs = parse_corpus_specs(args.corpora.as_deref())?;
     let corpora = resolve_corpora(&corpus_specs)?;
     let storage_mode = parse_logit_mode(&args.mode, args.topk)?;
@@ -794,12 +856,14 @@ fn cmd_snapshot_logits(dev: UmaDevice, args: SnapshotLogitsArgs) -> Result<()> {
             load_options: LoadOptions {
                 repack_soa: !args.no_repack,
                 use_cache: true,
-                ..LoadOptions::default()
+                ssd_offload: stack.ssd,
             },
             max_context_len: args.ctx,
             kv_dtype,
-            max_batch: 128,
-            ..EngineConfig::default()
+            max_batch: eff_max_batch,
+            npu_offload: stack.npu,
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            loras: Vec::new(),
         },
         &dist_cfg,
     )?);
@@ -949,5 +1013,43 @@ fn parse_logit_mode(mode: &str, topk: u16) -> Result<LogitStorageMode> {
         "topk" | "top-k" => Ok(LogitStorageMode::TopKTail { k: topk.max(1) }),
         "full" | "full-f16" | "f16" => Ok(LogitStorageMode::FullF16),
         other => bail!("unknown logits-mode '{other}' (expected topk or full-f16)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use dubu_core::SsdOffloadConfig;
+    use dubu_core::ssd::SsdOffloadMode;
+
+    #[derive(Parser)]
+    struct TestEvalCli {
+        #[command(subcommand)]
+        action: EvalAction,
+    }
+
+    #[test]
+    fn eval_run_parses_max_batch_and_ssd_offload_flags() {
+        let cli = TestEvalCli::try_parse_from([
+            "eval",
+            "run",
+            "-m",
+            "dummy.gguf",
+            "--max-batch",
+            "64",
+            "--ssd-offload",
+            "resident",
+        ])
+        .expect("eval run should accept --max-batch and --ssd-offload");
+        match cli.action {
+            EvalAction::Run(args) => {
+                assert_eq!(args.max_batch, Some(64));
+                let mut ssd = SsdOffloadConfig::default();
+                args.ssd.apply_to(&mut ssd).expect("apply ssd args");
+                assert_eq!(ssd.mode, SsdOffloadMode::Resident);
+            }
+            _ => panic!("expected EvalAction::Run"),
+        }
     }
 }

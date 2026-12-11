@@ -827,8 +827,52 @@ impl DeviceProfile {
 
     /// Override `estimated_bandwidth_gbs` using measured/SMBIOS multi-channel topology when available.
     pub fn calibrate_bandwidth_from_topology(&mut self, topo: &crate::memory::MemoryTopology) {
-        if self.unified_memory && topo.peak_interleaved_bandwidth_gbs > 0.0 {
+        if !self.unified_memory || topo.peak_interleaved_bandwidth_gbs <= 0.0 {
+            return;
+        }
+        // Windows SMBIOS on soldered LPDDR5x UMA systems often reports a single aggregated Type 17
+        // DIMM entry whose naive 64-bit/4-byte-width calculation severely under-reports true multi-channel BW.
+        let is_explicit_override = topo.source == "env:DUBU_MEMORY_CHANNELS";
+        let single_bank_underreport = topo.populated_channels <= 1
+            && !is_explicit_override
+            && topo.peak_interleaved_bandwidth_gbs < self.estimated_bandwidth_gbs * 0.5;
+        if !single_bank_underreport {
             self.estimated_bandwidth_gbs = topo.peak_interleaved_bandwidth_gbs;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceProfile;
+    use crate::memory::MemoryTopology;
+
+    #[test]
+    fn smbios_single_bank_underreport_preserves_builtin_uma_bandwidth() {
+        let mut prof =
+            DeviceProfile::for_adreno("Qualcomm Adreno X2-90 GPU", "wgpu", 64, 32768, false);
+        let built_in = prof.estimated_bandwidth_gbs;
+        let single_bank = MemoryTopology::from_dimms(
+            vec![crate::memory::MemoryDimmInfo {
+                device_locator: "DIMM0".into(),
+                bank_locator: "BANK 0".into(),
+                channel_key: "ch0".into(),
+                capacity_bytes: 48 * 1024 * 1024 * 1024,
+                speed_mts: 9523,
+                data_width_bits: 32,
+            }],
+            48 * 1024 * 1024 * 1024,
+            "windows-smbios-rsmb",
+        );
+        prof.calibrate_bandwidth_from_topology(&single_bank);
+        assert_eq!(prof.estimated_bandwidth_gbs, built_in);
+
+        let explicit = MemoryTopology::from_channels_with_source(
+            &[(24 * 1024 * 1024 * 1024, 9523)],
+            24 * 1024 * 1024 * 1024,
+            "env:DUBU_MEMORY_CHANNELS",
+        );
+        prof.calibrate_bandwidth_from_topology(&explicit);
+        assert_ne!(prof.estimated_bandwidth_gbs, built_in);
     }
 }

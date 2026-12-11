@@ -11850,12 +11850,13 @@ mod tests {
         dev.supports_cmma_f16_f32 = true;
         dev.profile.plane_dim = 32;
         dev.profile.max_shared_mem_bytes = 64 * 1024;
-        // Small sparse batch should keep vector/dp4a grouped path unless intense enough.
+        // Small/medium sparse batches (< 24 avg tokens/expert) stay on the vector/dp4a grouped path.
         assert!(!moe::should_use_wmma_grouped_moe(&dev, 8, 64, 8));
-        assert!(moe::should_use_wmma_grouped_moe(&dev, 64, 64, 8));
+        assert!(!moe::should_use_wmma_grouped_moe(&dev, 64, 64, 8));
+        assert!(moe::should_use_wmma_grouped_moe(&dev, 256, 64, 8));
         // Insufficient LDS (32 KiB Apple) must not engage 48 KiB WMMA grouped MoE.
         dev.profile.max_shared_mem_bytes = 32 * 1024;
-        assert!(!moe::should_use_wmma_grouped_moe(&dev, 64, 64, 8));
+        assert!(!moe::should_use_wmma_grouped_moe(&dev, 256, 64, 8));
     }
 
     #[test]
@@ -12301,6 +12302,339 @@ mod tests {
                 diff < 0.12 && rmse < 0.03,
                 "moe uprog24 tiled dp4a batch={batch} diff={diff} rmse={rmse}"
             );
+        }
+    }
+
+    #[test]
+    fn fleet_opt_q4k_q6k_and_ggml_raw_moe_parity() {
+        let dev = test_device();
+        let rows = 128usize;
+        let cols = 512usize;
+
+        // 1. Q4_K row_pair / row4 + fused gate_up_geglu & gate_up_swiglu parity
+        {
+            let mut g_raw = Vec::new();
+            let mut u_raw = Vec::new();
+            let mut g_deq = vec![0.0f32; rows * cols];
+            let mut u_deq = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let vg: Vec<f32> = (0..cols)
+                    .map(|c| ((((r * 13 + c * 7) % 89) as f32) - 44.0) * 0.015)
+                    .collect();
+                let vu: Vec<f32> = (0..cols)
+                    .map(|c| ((((r * 17 + c * 11) % 79) as f32) - 39.0) * 0.015)
+                    .collect();
+                let rg = quantize_q4_k_row(&vg).unwrap();
+                let ru = quantize_q4_k_row(&vu).unwrap();
+                dequantize_row(DType::Q4_K, &rg, &mut g_deq[r * cols..(r + 1) * cols]).unwrap();
+                dequantize_row(DType::Q4_K, &ru, &mut u_deq[r * cols..(r + 1) * cols]).unwrap();
+                g_raw.extend_from_slice(&rg);
+                u_raw.extend_from_slice(&ru);
+            }
+            let rep_g = repack_q4_k(&g_raw, rows, cols).unwrap();
+            let rep_u = repack_q4_k(&u_raw, rows, cols).unwrap();
+            let gg_qs = dev.create_u32(&rep_g.qs);
+            let gg_sm = dev.create_u32(&rep_g.scales_mins);
+            let gu_qs = dev.create_u32(&rep_u.qs);
+            let gu_sm = dev.create_u32(&rep_u.scales_mins);
+
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+                .collect();
+            let gx = dev.create_f32(&x);
+
+            let exp_g_raw = dubu_core::cpu_matvec_f32(&g_deq, &x, rows, cols, 1);
+            let exp_u_raw = dubu_core::cpu_matvec_f32(&u_deq, &x, rows, cols, 1);
+
+            let g_partial = dev.empty_f32(rows * 2);
+            let gout_ref_g = dev.empty_f32(rows);
+            gemv::gemv_q4k_soa(
+                &dev,
+                &gg_qs,
+                &gg_sm,
+                &gx,
+                &gout_ref_g,
+                Some(&g_partial),
+                rows,
+                cols,
+                1,
+                2,
+            );
+            let exp_g = dev.read_f32(&gout_ref_g).unwrap();
+            let gout_ref_u = dev.empty_f32(rows);
+            gemv::gemv_q4k_soa(
+                &dev,
+                &gu_qs,
+                &gu_sm,
+                &gx,
+                &gout_ref_u,
+                Some(&g_partial),
+                rows,
+                cols,
+                1,
+                2,
+            );
+            let exp_u = dev.read_f32(&gout_ref_u).unwrap();
+            assert!(max_abs_diff(&exp_g, &exp_g_raw) < 5e-2);
+            assert!(max_abs_diff(&exp_u, &exp_u_raw) < 5e-2);
+
+            let gout_soa = dev.empty_f32(rows);
+            gemv::gemv_q4k_soa(&dev, &gg_qs, &gg_sm, &gx, &gout_soa, None, rows, cols, 1, 1);
+            let got_soa = dev.read_f32(&gout_soa).unwrap();
+            assert!(
+                max_abs_diff(&got_soa, &exp_g) < 1e-3,
+                "q4k soa diff={}",
+                max_abs_diff(&got_soa, &exp_g)
+            );
+
+            let gout_pair = dev.empty_f32(rows);
+            gemv::gemv_q4k_soa_row_pair(&dev, &gg_qs, &gg_sm, &gx, &gout_pair, rows, cols, 1);
+            let got_pair = dev.read_f32(&gout_pair).unwrap();
+            assert!(
+                max_abs_diff(&got_pair, &exp_g) < 1e-3,
+                "q4k row_pair diff={}",
+                max_abs_diff(&got_pair, &exp_g)
+            );
+
+            let c_gelu = 0.797_884_6_f32;
+            let exp_geglu: Vec<f32> = exp_g
+                .iter()
+                .zip(exp_u.iter())
+                .map(|(&g, &u)| {
+                    let gelu = 0.5 * g * (1.0 + (c_gelu * (g + 0.044715 * g * g * g)).tanh());
+                    gelu * u
+                })
+                .collect();
+            let gout_geglu = dev.empty_f32(rows);
+            gemv::gemv_q4k_soa_gate_up_geglu_b1(
+                &dev,
+                &gg_qs,
+                &gg_sm,
+                &gu_qs,
+                &gu_sm,
+                &gx,
+                &gout_geglu,
+                rows,
+                cols,
+            );
+            let got_geglu = dev.read_f32(&gout_geglu).unwrap();
+            assert!(
+                max_abs_diff(&got_geglu, &exp_geglu) < 1e-3,
+                "q4k fused geglu diff={}",
+                max_abs_diff(&got_geglu, &exp_geglu)
+            );
+
+            let exp_swiglu: Vec<f32> = exp_g
+                .iter()
+                .zip(exp_u.iter())
+                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                .collect();
+            let gout_swiglu = dev.empty_f32(rows);
+            gemv::gemv_q4k_soa_gate_up_swiglu_b1(
+                &dev,
+                &gg_qs,
+                &gg_sm,
+                &gu_qs,
+                &gu_sm,
+                &gx,
+                &gout_swiglu,
+                rows,
+                cols,
+            );
+            let got_swiglu = dev.read_f32(&gout_swiglu).unwrap();
+            assert!(
+                max_abs_diff(&got_swiglu, &exp_swiglu) < 1e-3,
+                "q4k fused swiglu diff={}",
+                max_abs_diff(&got_swiglu, &exp_swiglu)
+            );
+        }
+
+        // 2. Q6_K row4 / factored row_pair parity
+        {
+            let blocks_per_row = cols / 256;
+            let raw_blocks = rows * blocks_per_row;
+            let mut raw = vec![0u8; raw_blocks * 210];
+            for b in 0..raw_blocks {
+                let base = b * 210;
+                for i in 0..128 {
+                    raw[base + i] = ((b * 13 + i * 7) & 0xFF) as u8;
+                }
+                for i in 0..64 {
+                    raw[base + 128 + i] = ((b * 11 + i * 5) & 0xFF) as u8;
+                }
+                for i in 0..16 {
+                    raw[base + 192 + i] = (((i as i32 * 5 + b as i32) % 21) - 10) as i8 as u8;
+                }
+                let d = half::f16::from_f32(0.05 + ((b % 7) as f32) * 0.015).to_le_bytes();
+                raw[base + 208] = d[0];
+                raw[base + 209] = d[1];
+            }
+            let soa = repack_q6_k(&raw, rows, cols).unwrap();
+            let mut w_deq = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                dubu_core::dequantize_repacked_q6_k_row(
+                    &soa,
+                    r,
+                    &mut w_deq[r * cols..(r + 1) * cols],
+                )
+                .unwrap();
+            }
+            let gql = dev.create_u32(&soa.ql);
+            let gqh = dev.create_u32(&soa.qh);
+            let gsc = dev.create_u32(&soa.scales);
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.4)
+                .collect();
+            let gx = dev.create_f32(&x);
+            let gout = dev.empty_f32(rows);
+            gemv::gemv_q6k_soa(&dev, &gql, &gqh, &gsc, &gx, &gout, rows, cols, 1);
+            let got = dev.read_f32(&gout).unwrap();
+            let exp = dubu_core::cpu_matvec_f32(&w_deq, &x, rows, cols, 1);
+            assert!(
+                max_abs_diff(&got, &exp) < 1e-3,
+                "q6k soa gemv diff={}",
+                max_abs_diff(&got, &exp)
+            );
+        }
+
+        // 3. Unclamped moe_forward_ggml_raw_grouped with fused shared-expert add parity
+        {
+            let h = 256usize;
+            let d_ff = 256usize;
+            let n_exp = 6usize;
+            let k_used = 2usize;
+            let batch = 8usize;
+            let mut g_bytes = Vec::new();
+            let mut u_bytes = Vec::new();
+            let mut d_bytes = Vec::new();
+            let mut g_deq = vec![0.0f32; n_exp * d_ff * h];
+            let mut u_deq = vec![0.0f32; n_exp * d_ff * h];
+            let mut d_deq = vec![0.0f32; n_exp * h * d_ff];
+            for r in 0..(n_exp * d_ff) {
+                let vg: Vec<f32> = (0..h)
+                    .map(|c| ((((r * 13 + c * 7) % 89) as f32) - 44.0) * 0.015)
+                    .collect();
+                let vu: Vec<f32> = (0..h)
+                    .map(|c| ((((r * 17 + c * 11) % 79) as f32) - 39.0) * 0.015)
+                    .collect();
+                let rg = quantize_q4_k_row(&vg).unwrap();
+                let ru = quantize_q4_k_row(&vu).unwrap();
+                dequantize_row(DType::Q4_K, &rg, &mut g_deq[r * h..(r + 1) * h]).unwrap();
+                dequantize_row(DType::Q4_K, &ru, &mut u_deq[r * h..(r + 1) * h]).unwrap();
+                g_bytes.extend_from_slice(&rg);
+                u_bytes.extend_from_slice(&ru);
+            }
+            for r in 0..(n_exp * h) {
+                let vd: Vec<f32> = (0..d_ff)
+                    .map(|c| ((((r * 19 + c * 5) % 83) as f32) - 41.0) * 0.015)
+                    .collect();
+                let rd = quantize_q4_k_row(&vd).unwrap();
+                dequantize_row(DType::Q4_K, &rd, &mut d_deq[r * d_ff..(r + 1) * d_ff]).unwrap();
+                d_bytes.extend_from_slice(&rd);
+            }
+            let bytes_to_u32 = |b: &[u8]| -> Vec<u32> {
+                b.chunks(4)
+                    .map(|c| {
+                        let mut a = [0u8; 4];
+                        a[..c.len()].copy_from_slice(c);
+                        u32::from_le_bytes(a)
+                    })
+                    .collect()
+            };
+            let gg_raw = dev.create_u32(&bytes_to_u32(&g_bytes));
+            let gu_raw = dev.create_u32(&bytes_to_u32(&u_bytes));
+            let gd_raw = dev.create_u32(&bytes_to_u32(&d_bytes));
+
+            let x: Vec<f32> = (0..batch * h)
+                .map(|i| (((i * 23 + 5) % 67) as f32 - 33.0) * 0.04)
+                .collect();
+            let sh_out: Vec<f32> = (0..batch * h)
+                .map(|i| ((i as f32) * 0.037).sin() * 0.3)
+                .collect();
+            let sh_gate: Vec<f32> = (0..batch).map(|t| (t as f32 - 3.5) * 0.25).collect();
+            let mut top_idx = Vec::with_capacity(batch * k_used);
+            let mut top_w = Vec::with_capacity(batch * k_used);
+            for t in 0..batch {
+                for s in 0..k_used {
+                    top_idx.push(((t * 3 + s * 2) % n_exp) as u32);
+                    top_w.push(0.15 + 0.05 * (s as f32));
+                }
+            }
+            let gx = dev.create_f32(&x);
+            let gti = dev.create_u32(&top_idx);
+            let gtw = dev.create_f32(&top_w);
+            let g_off = dev.empty_u32(n_exp + 1);
+            let g_st = dev.empty_u32(batch * k_used);
+            let g_sw = dev.empty_f32(batch * k_used);
+            let g_sts = dev.empty_u32(batch * k_used);
+            let g_act = dev.empty_f32(batch * k_used * d_ff);
+            let g_go = dev.empty_f32(batch * k_used * h);
+            let g_sh_out = dev.create_f32(&sh_out);
+            let g_sh_gate = dev.create_f32(&sh_gate);
+            let gout = dev.empty_f32(batch * h);
+
+            moe::moe_forward_ggml_raw_grouped(
+                &dev,
+                &gg_raw,
+                DType::Q4_K,
+                &gu_raw,
+                DType::Q4_K,
+                &gd_raw,
+                DType::Q4_K,
+                &gx,
+                &gti,
+                &gtw,
+                &g_off,
+                &g_st,
+                &g_sw,
+                &g_sts,
+                &g_act,
+                &g_go,
+                Some((&g_sh_out, &g_sh_gate)),
+                &gout,
+                batch,
+                n_exp,
+                h,
+                d_ff,
+                k_used,
+            );
+            let got = dev.read_f32(&gout).unwrap();
+            for t in 0..batch {
+                let xt = &x[t * h..(t + 1) * h];
+                let sig = 1.0f32 / (1.0f32 + (-sh_gate[t]).exp());
+                let mut exp = vec![0.0f32; h];
+                for r in 0..h {
+                    exp[r] = sig * sh_out[t * h + r];
+                }
+                for s in 0..k_used {
+                    let ex = top_idx[t * k_used + s] as usize;
+                    let w = top_w[t * k_used + s];
+                    let mut act = vec![0.0f32; d_ff];
+                    for r in 0..d_ff {
+                        let gr: f32 = g_deq[(ex * d_ff + r) * h..(ex * d_ff + r + 1) * h]
+                            .iter()
+                            .zip(xt)
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        let ur: f32 = u_deq[(ex * d_ff + r) * h..(ex * d_ff + r + 1) * h]
+                            .iter()
+                            .zip(xt)
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        act[r] = (gr / (1.0 + (-gr).exp())) * ur;
+                    }
+                    for r in 0..h {
+                        let dr: f32 = d_deq[(ex * h + r) * d_ff..(ex * h + r + 1) * d_ff]
+                            .iter()
+                            .zip(&act)
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        exp[r] += w * dr;
+                    }
+                }
+                let diff = max_abs_diff(&got[t * h..(t + 1) * h], &exp);
+                assert!(diff < 1e-3, "ggml_raw grouped + shared t={t} diff={diff}");
+            }
         }
     }
 }
