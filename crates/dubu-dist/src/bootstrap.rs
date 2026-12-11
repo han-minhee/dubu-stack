@@ -86,7 +86,7 @@ impl BootstrapCtrl {
     /// Synchronize all ranks over the retained bootstrap TCP sockets without short RDMA op timeouts.
     pub fn barrier(&self) -> Result<()> {
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        let io_timeout = Duration::from_secs(60);
+        let io_timeout = bootstrap_connect_timeout();
         let byte = [0xA5u8; 1];
         if self.rank == 0 {
             let mut ack = [0u8; 1];

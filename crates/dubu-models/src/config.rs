@@ -303,6 +303,7 @@ pub struct Hy4FlashConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct FrontierConfig {
     pub rope_dim: usize,
     pub rope_offset: usize,

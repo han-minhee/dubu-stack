@@ -2856,6 +2856,179 @@ fn flash_attention_split_kv_narrow_kernel(
     }
 }
 
+/// Pass 1 of Split-KV FlashDecoding for Wave64 `head_dim == 128` (`elems_per_lane == 2`)
+/// sharing each K/V row fetch across 4 GQA query heads (4x DRAM KV BW reduction).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn flash_attention_split_kv_gqa4_w64_kernel(
+    q: &[f32],
+    block_table: &[u32],
+    k_cache: &[u32],
+    v_cache: &[u32],
+    sinks: &[f32],
+    split_buf: &mut [f32],
+    pos_start: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    row_stride_u32: u32,
+    window_size: u32,
+    scale: f32,
+    #[comptime] has_sinks: bool,
+    #[comptime] kv_q8: bool,
+    #[comptime] split_kv: u32,
+) {
+    let split_kv_u = comptime!(split_kv as usize);
+    let h0 = (CUBE_POS_X as usize) * 4usize;
+    let h1 = h0 + 1usize;
+    let h2 = h0 + 2usize;
+    let h3 = h0 + 3usize;
+    let split_id = CUBE_POS_Y as usize;
+    let lane = UNIT_POS_X as usize;
+    let hd = head_dim as usize;
+    let nh = n_heads as usize;
+    let nkv = n_kv_heads as usize;
+    let kv_h = h0 / (nh / nkv);
+    let kv_len = (pos_start as usize) + 1usize;
+    let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
+        kv_len - (window_size as usize)
+    } else {
+        0usize
+    };
+    let total_len = kv_len - t_start;
+    let chunk = total_len.div_ceil(split_kv_u);
+    let s_start = t_start + split_id * chunk;
+    let s_end_raw = s_start + chunk;
+    let s_end = select(s_end_raw < kv_len, s_end_raw, kv_len);
+
+    let d0 = lane * 2usize;
+    let qb0 = h0 * hd + d0;
+    let qb1 = h1 * hd + d0;
+    let qb2 = h2 * hd + d0;
+    let qb3 = h3 * hd + d0;
+
+    let q0a = q[qb0];
+    let q0b = q[qb0 + 1usize];
+    let q1a = q[qb1];
+    let q1b = q[qb1 + 1usize];
+    let q2a = q[qb2];
+    let q2b = q[qb2 + 1usize];
+    let q3a = q[qb3];
+    let q3b = q[qb3 + 1usize];
+
+    let mut m0 = f32::new(-1.0e30_f32);
+    let mut l0 = f32::new(0.0f32);
+    let mut m1 = f32::new(-1.0e30_f32);
+    let mut l1 = f32::new(0.0f32);
+    let mut m2 = f32::new(-1.0e30_f32);
+    let mut l2 = f32::new(0.0f32);
+    let mut m3 = f32::new(-1.0e30_f32);
+    let mut l3 = f32::new(0.0f32);
+    if has_sinks && split_id == 0usize {
+        m0 = sinks[h0];
+        l0 = f32::new(1.0f32);
+        m1 = sinks[h1];
+        l1 = f32::new(1.0f32);
+        m2 = sinks[h2];
+        l2 = f32::new(1.0f32);
+        m3 = sinks[h3];
+        l3 = f32::new(1.0f32);
+    }
+
+    let mut a0a = 0.0f32;
+    let mut a0b = 0.0f32;
+    let mut a1a = 0.0f32;
+    let mut a1b = 0.0f32;
+    let mut a2a = 0.0f32;
+    let mut a2b = 0.0f32;
+    let mut a3a = 0.0f32;
+    let mut a3b = 0.0f32;
+
+    let sub0 = d0 / 32usize;
+    let in_sub_w0 = (d0 % 32usize) / 4usize;
+    let q8_off0 = sub0 * 9usize;
+    let shift0 = ((d0 % 4usize) * 8usize) as u32;
+
+    if s_start < s_end {
+        for t in s_start..s_end {
+            let blk_idx = t / (block_size as usize);
+            let slot = t % (block_size as usize);
+            let phys_blk = block_table[blk_idx] as usize;
+            let row_base = ((phys_blk * (block_size as usize) + slot) * nkv + kv_h)
+                * (row_stride_u32 as usize);
+
+            let kp = read_kv_pair(k_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
+            let ka = kp.extract(0usize);
+            let kb = kp.extract(1usize);
+
+            let sc0 = plane_sum(q0a * ka + q0b * kb) * scale;
+            let sc1 = plane_sum(q1a * ka + q1b * kb) * scale;
+            let sc2 = plane_sum(q2a * ka + q2b * kb) * scale;
+            let sc3 = plane_sum(q3a * ka + q3b * kb) * scale;
+
+            let m0n = f32::max(m0, sc0);
+            let al0 = f32::exp(m0 - m0n);
+            let p0 = f32::exp(sc0 - m0n);
+            let m1n = f32::max(m1, sc1);
+            let al1 = f32::exp(m1 - m1n);
+            let p1 = f32::exp(sc1 - m1n);
+            let m2n = f32::max(m2, sc2);
+            let al2 = f32::exp(m2 - m2n);
+            let p2 = f32::exp(sc2 - m2n);
+            let m3n = f32::max(m3, sc3);
+            let al3 = f32::exp(m3 - m3n);
+            let p3 = f32::exp(sc3 - m3n);
+
+            let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
+            let va = vp.extract(0usize);
+            let vb = vp.extract(1usize);
+
+            a0a = fma(p0, va, a0a * al0);
+            a0b = fma(p0, vb, a0b * al0);
+            a1a = fma(p1, va, a1a * al1);
+            a1b = fma(p1, vb, a1b * al1);
+            a2a = fma(p2, va, a2a * al2);
+            a2b = fma(p2, vb, a2b * al2);
+            a3a = fma(p3, va, a3a * al3);
+            a3b = fma(p3, vb, a3b * al3);
+
+            l0 = l0 * al0 + p0;
+            m0 = m0n;
+            l1 = l1 * al1 + p1;
+            m1 = m1n;
+            l2 = l2 * al2 + p2;
+            m2 = m2n;
+            l3 = l3 * al3 + p3;
+            m3 = m3n;
+        }
+    }
+
+    let split_stride = hd + 2usize;
+    let sl0 = (h0 * split_kv_u + split_id) * split_stride;
+    let sl1 = (h1 * split_kv_u + split_id) * split_stride;
+    let sl2 = (h2 * split_kv_u + split_id) * split_stride;
+    let sl3 = (h3 * split_kv_u + split_id) * split_stride;
+    split_buf[sl0 + d0] = a0a;
+    split_buf[sl0 + d0 + 1usize] = a0b;
+    split_buf[sl1 + d0] = a1a;
+    split_buf[sl1 + d0 + 1usize] = a1b;
+    split_buf[sl2 + d0] = a2a;
+    split_buf[sl2 + d0 + 1usize] = a2b;
+    split_buf[sl3 + d0] = a3a;
+    split_buf[sl3 + d0 + 1usize] = a3b;
+    if lane == 0usize {
+        split_buf[sl0 + hd] = m0;
+        split_buf[sl0 + hd + 1usize] = l0;
+        split_buf[sl1 + hd] = m1;
+        split_buf[sl1 + hd + 1usize] = l1;
+        split_buf[sl2 + hd] = m2;
+        split_buf[sl2 + hd + 1usize] = l2;
+        split_buf[sl3 + hd] = m3;
+        split_buf[sl3 + hd + 1usize] = l3;
+    }
+}
+
 /// Pass 2 of Split-KV FlashDecoding for narrow head dims (`elems_per_lane` in `{1, 2}`).
 #[cube(launch_unchecked)]
 fn flash_attention_split_reduce_narrow_kernel(
@@ -3127,9 +3300,9 @@ fn choose_split_kv(
         return None;
     }
     let sb = split_buf?;
-    let desired = if kv_span > 8192 {
+    let desired = if kv_span > 4096 {
         32usize
-    } else if kv_span > 2048 {
+    } else if kv_span >= 1024 {
         16usize
     } else if kv_span > 256 || n_heads <= 8 {
         8usize
@@ -3394,10 +3567,26 @@ pub fn flash_attention_ex_with_split(
     } else {
         usize::MAX
     });
+    let owned_split: GpuBuffer;
+    let eff_split_buf = if split_buf.is_some() {
+        split_buf
+    } else if batch == 1 && kv_span >= 128 {
+        let splits_needed = if kv_span > 4096 {
+            32usize
+        } else if kv_span >= 1024 {
+            16usize
+        } else {
+            8usize
+        };
+        owned_split = dev.empty_f32(n_heads * splits_needed * (head_dim + 2));
+        Some(&owned_split)
+    } else {
+        None
+    };
     if head_dim == 4 * plane_dim || head_dim == 8 * plane_dim || head_dim == 16 * plane_dim {
         let words_per_lane = (head_dim / (4 * plane_dim)) as u32;
         if batch == 1
-            && let Some((sb, split_kv)) = choose_split_kv(kv_span, n_heads, head_dim, split_buf)
+            && let Some((sb, split_kv)) = choose_split_kv(kv_span, n_heads, head_dim, eff_split_buf)
         {
             launch_split_kv_pass1(
                 dev,
@@ -3468,32 +3657,62 @@ pub fn flash_attention_ex_with_split(
     if plane_dim >= 32 && (head_dim == plane_dim || head_dim == 2 * plane_dim) {
         let elems_per_lane = (head_dim / plane_dim) as u32;
         if batch == 1
-            && let Some((sb, split_kv)) = choose_split_kv(kv_span, n_heads, head_dim, split_buf)
+            && let Some((sb, split_kv)) = choose_split_kv(kv_span, n_heads, head_dim, eff_split_buf)
         {
-            unsafe {
-                flash_attention_split_kv_narrow_kernel::launch_unchecked(
-                    &dev.client,
-                    CubeCount::Static(n_heads as u32, split_kv, 1),
-                    CubeDim::new_1d(dev.plane_size_min),
-                    q.as_arg(),
-                    block_table.as_arg(),
-                    k_cache.as_arg(),
-                    v_cache.as_arg(),
-                    sinks_buf.as_arg(),
-                    sb.as_arg(),
-                    pos_start as u32,
-                    n_heads as u32,
-                    n_kv_heads as u32,
-                    head_dim as u32,
-                    block_size as u32,
-                    row_stride_u32 as u32,
-                    cfg.window_size as u32,
-                    cfg.scale,
-                    has_sinks,
-                    kv_q8,
-                    elems_per_lane,
-                    split_kv,
-                );
+            if elems_per_lane == 2u32
+                && n_heads.is_multiple_of(n_kv_heads)
+                && (n_heads / n_kv_heads).is_multiple_of(4)
+            {
+                unsafe {
+                    flash_attention_split_kv_gqa4_w64_kernel::launch_unchecked(
+                        &dev.client,
+                        CubeCount::Static((n_heads / 4) as u32, split_kv, 1),
+                        CubeDim::new_1d(dev.plane_size_min),
+                        q.as_arg(),
+                        block_table.as_arg(),
+                        k_cache.as_arg(),
+                        v_cache.as_arg(),
+                        sinks_buf.as_arg(),
+                        sb.as_arg(),
+                        pos_start as u32,
+                        n_heads as u32,
+                        n_kv_heads as u32,
+                        head_dim as u32,
+                        block_size as u32,
+                        row_stride_u32 as u32,
+                        cfg.window_size as u32,
+                        cfg.scale,
+                        has_sinks,
+                        kv_q8,
+                        split_kv,
+                    );
+                }
+            } else {
+                unsafe {
+                    flash_attention_split_kv_narrow_kernel::launch_unchecked(
+                        &dev.client,
+                        CubeCount::Static(n_heads as u32, split_kv, 1),
+                        CubeDim::new_1d(dev.plane_size_min),
+                        q.as_arg(),
+                        block_table.as_arg(),
+                        k_cache.as_arg(),
+                        v_cache.as_arg(),
+                        sinks_buf.as_arg(),
+                        sb.as_arg(),
+                        pos_start as u32,
+                        n_heads as u32,
+                        n_kv_heads as u32,
+                        head_dim as u32,
+                        block_size as u32,
+                        row_stride_u32 as u32,
+                        cfg.window_size as u32,
+                        cfg.scale,
+                        has_sinks,
+                        kv_q8,
+                        elems_per_lane,
+                        split_kv,
+                    );
+                }
             }
             dev.record_launch();
             unsafe {
@@ -3754,6 +3973,44 @@ pub fn flash_attention_decode_q8_1(
     }
     dev.record_launch();
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_with_split(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    block_table: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    out: &GpuBuffer,
+    split_buf: Option<&GpuBuffer>,
+    pos_start: usize,
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    kv_q8: bool,
+) {
+    flash_attention_ex_with_split(
+        dev,
+        q,
+        block_table,
+        k_cache,
+        v_cache,
+        out,
+        split_buf,
+        pos_start,
+        batch,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        kv_q8,
+        AttnConfig::standard(head_dim),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

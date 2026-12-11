@@ -58,6 +58,7 @@ pub struct UmaDevice {
     pub plane_size_min: u32,
     pub supports_f16: bool,
     pub supports_cmma_f16_f32: bool,
+    pub supports_cmma8_f16_f32: bool,
     pub supports_cmma_bf16_f32: bool,
     pub supports_cmma_i8_i32: bool,
     pub supports_native_dp4a: bool,
@@ -135,19 +136,22 @@ impl UmaDevice {
         let i8_ty = cubecl::ir::ElemType::Int(cubecl::ir::IntKind::I8);
         let i32_ty = cubecl::ir::ElemType::Int(cubecl::ir::IntKind::I32);
         let supports_f16 = props.supports_type(f16_ty);
-        let has_cmma_16 = |ab_ty, cd_ty| {
+        let has_cmma_shape = |ab_ty, cd_ty, m, n, k| {
             props.features.matmul.cmma.iter().any(|c| {
                 c.a_type == ab_ty
                     && c.b_type == ab_ty
                     && c.cd_type == cd_ty
-                    && c.m == 16
-                    && c.n == 16
-                    && c.k == 16
+                    && c.m == m
+                    && c.n == n
+                    && c.k == k
             })
         };
-        let supports_cmma_f16_f32 = has_cmma_16(f16_ty, f32_ty);
-        let supports_cmma_bf16_f32 = props.supports_type(bf16_ty) && has_cmma_16(bf16_ty, f32_ty);
-        let supports_cmma_i8_i32 = props.supports_type(i8_ty) && has_cmma_16(i8_ty, i32_ty);
+        let supports_cmma_f16_f32 = has_cmma_shape(f16_ty, f32_ty, 16, 16, 16);
+        let supports_cmma8_f16_f32 = has_cmma_shape(f16_ty, f32_ty, 8, 8, 8);
+        let supports_cmma_bf16_f32 =
+            props.supports_type(bf16_ty) && has_cmma_shape(bf16_ty, f32_ty, 16, 16, 16);
+        let supports_cmma_i8_i32 =
+            props.supports_type(i8_ty) && has_cmma_shape(i8_ty, i32_ty, 16, 16, 16);
         let supports_native_dp4a = backend_label == "wgpu-vulkan" && supports_f16;
         let unified_memory =
             !matches!(pref, BackendPreference::Cpu) && !matches!(device, cubecl::Device::Cpu(_));
@@ -174,6 +178,7 @@ impl UmaDevice {
             plane_size_min,
             supports_f16,
             supports_cmma_f16_f32,
+            supports_cmma8_f16_f32,
             supports_cmma_bf16_f32,
             supports_cmma_i8_i32,
             supports_native_dp4a,

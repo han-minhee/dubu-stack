@@ -1104,6 +1104,95 @@ pub fn hy4_engram_hash(
     (ids, valid)
 }
 
+fn hy4_exchange_block_out_peer_bf16(
+    dev: &UmaDevice,
+    comm: &dyn dubu_dist::CommBackend,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<bool> {
+    if len > 0
+        && comm.wire_dtype() == dubu_dist::WireDType::Bf16
+        && comm.world_size() == 2
+        && len.is_multiple_of(2)
+    {
+        scratch.ensure_mm_comm_buf(dev, len);
+        uma_quant_kernels::pack_f32_to_bf16_u32(
+            dev,
+            &scratch.hy4_block_out,
+            &scratch.mm_comm_bf16_tx,
+            len,
+        );
+        let n_bytes = len * 2;
+        dev.read_bytes_into(
+            &scratch.mm_comm_bf16_tx,
+            n_bytes,
+            &mut scratch.mm_comm_bf16_tx_host,
+        )?;
+        let mut received = false;
+        match comm.exchange_peer_bytes_in_place_recv(
+            &scratch.mm_comm_bf16_tx_host[..n_bytes],
+            &mut |rmr| {
+                dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
+                received = true;
+            },
+        ) {
+            Ok(()) => return Ok(received),
+            Err(dubu_dist::DistError::Unsupported(_)) => {}
+            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
+        }
+    }
+    Ok(false)
+}
+
+fn hy4_all_reduce_block_out_and_rms_norm(
+    dev: &UmaDevice,
+    tp_dist: Option<&DistContext>,
+    scratch: &mut ExecutionScratch,
+    post_norm: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    eps: f32,
+    mut prof: Option<&mut Hy4FlashDecodeProfile>,
+) -> Result<()> {
+    let len = batch * h;
+    if let Some(d) = tp_dist
+        && len > 0
+    {
+        let t_c = Instant::now();
+        if hy4_exchange_block_out_peer_bf16(dev, d.comm.as_ref(), scratch, len)? {
+            if let Some(p) = prof.as_deref_mut() {
+                let _ = dev.sync();
+                p.comm_ms += t_c.elapsed().as_secs_f64() * 1e3;
+            }
+            norm::fused_add_comm_bf16_rms_norm_inplace(
+                dev,
+                &scratch.hy4_block_out,
+                &scratch.mm_comm_bf16_rx,
+                post_norm,
+                batch,
+                h,
+                eps,
+            );
+            return Ok(());
+        }
+        hy4_all_reduce_block_out(dev, Some(d), scratch, len)?;
+        if let Some(p) = prof {
+            let _ = dev.sync();
+            p.comm_ms += t_c.elapsed().as_secs_f64() * 1e3;
+        }
+    }
+    norm::rms_norm(
+        dev,
+        &scratch.hy4_block_out,
+        post_norm,
+        &scratch.hy4_block_out,
+        batch,
+        h,
+        eps,
+    );
+    Ok(())
+}
+
 fn hy4_all_reduce_block_out(
     dev: &UmaDevice,
     tp_dist: Option<&DistContext>,
@@ -1117,40 +1206,15 @@ fn hy4_all_reduce_block_out(
         return Ok(());
     }
     scratch.ensure_mm_comm_buf(dev, len);
-    if d.comm.wire_dtype() == dubu_dist::WireDType::Bf16
-        && d.comm.world_size() == 2
-        && len.is_multiple_of(2)
-    {
-        uma_quant_kernels::pack_f32_to_bf16_u32(
+    if hy4_exchange_block_out_peer_bf16(dev, d.comm.as_ref(), scratch, len)? {
+        uma_quant_kernels::add_f32_with_bf16_u32(
             dev,
             &scratch.hy4_block_out,
-            &scratch.mm_comm_bf16_tx,
+            &scratch.mm_comm_bf16_rx,
+            &scratch.hy4_block_out,
             len,
         );
-        let n_bytes = len * 2;
-        let tx_bytes = dev.read_bytes(&scratch.mm_comm_bf16_tx)?;
-        let mut received = false;
-        match d
-            .comm
-            .exchange_peer_bytes_in_place_recv(&tx_bytes[..n_bytes], &mut |rmr| {
-                dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
-                received = true;
-            }) {
-            Ok(()) => {
-                if received {
-                    uma_quant_kernels::add_f32_with_bf16_u32(
-                        dev,
-                        &scratch.hy4_block_out,
-                        &scratch.mm_comm_bf16_rx,
-                        &scratch.hy4_block_out,
-                        len,
-                    );
-                }
-                return Ok(());
-            }
-            Err(dubu_dist::DistError::Unsupported(_)) => {}
-            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
-        }
+        return Ok(());
     }
     copy_slice(dev, &scratch.hy4_block_out, &scratch.mm_comm_buf, 0, 0, len);
     if let Some(reduced_host) = all_reduce_mm_comm_inplace(dev, d.comm.as_ref(), scratch, len)? {
@@ -1804,22 +1868,16 @@ fn gpu_forward_hy4_mla(
         p.attn_out_ms += t_out.elapsed().as_secs_f64() * 1e3;
     }
 
-    let t_c = Instant::now();
-    hy4_all_reduce_block_out(dev, tp_dist, scratch, batch * h)?;
-    if let Some(p) = prof {
-        let _ = dev.sync();
-        p.comm_ms += t_c.elapsed().as_secs_f64() * 1e3;
-    }
-
-    norm::rms_norm(
+    hy4_all_reduce_block_out_and_rms_norm(
         dev,
-        &scratch.hy4_block_out,
+        tp_dist,
+        scratch,
         &mla.post_norm,
-        &scratch.hy4_block_out,
         batch,
         h,
         eps,
-    );
+        prof,
+    )?;
     Ok(())
 }
 
@@ -2289,22 +2347,7 @@ fn gpu_forward_hy4_ffn(
         }
     }
 
-    let t_c = Instant::now();
-    hy4_all_reduce_block_out(dev, tp_dist, scratch, batch * h)?;
-    if let Some(p) = prof {
-        let _ = dev.sync();
-        p.comm_ms += t_c.elapsed().as_secs_f64() * 1e3;
-    }
-
-    norm::rms_norm(
-        dev,
-        &scratch.hy4_block_out,
-        post_norm,
-        &scratch.hy4_block_out,
-        batch,
-        h,
-        eps,
-    );
+    hy4_all_reduce_block_out_and_rms_norm(dev, tp_dist, scratch, post_norm, batch, h, eps, prof)?;
     Ok(())
 }
 
