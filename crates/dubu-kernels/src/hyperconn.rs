@@ -80,6 +80,7 @@ fn grouped_rms_norm_kernel(
 
     let plane_ss = plane_sum(local_ss);
     let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_amax = Shared::<[f32]>::new_slice(16usize);
     if UNIT_POS_PLANE == 0u32 {
         shared[PLANE_POS as usize] = plane_ss;
     }
@@ -134,15 +135,17 @@ fn grouped_rms_norm_kernel(
             } else {
                 0.0f32
             };
-            quantize_subblock32_q8_1(
+            quantize_subblock32_q8_1_sh(
                 val,
                 active,
+                tid,
                 blk_lane,
                 b,
                 row,
                 blocks_per_row,
                 x_q8_qs,
                 x_q8_scales,
+                &mut sh_amax,
             );
         }
     }
@@ -168,6 +171,55 @@ pub(crate) fn quantize_subblock32_q8_1(
     amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
     amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
     amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+
+    let d = amax / 127.0f32;
+    let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+    let q = i32::cast_from(f32::clamp(f32::round(val * inv_d), -127.0f32, 127.0f32));
+    let b0 = u32::reinterpret(q) & 0xFFu32;
+    let b1 = plane_shuffle_xor(b0, 1u32);
+    let pair = b0 | (b1 << 8u32);
+    let pair_hi = plane_shuffle_xor(pair, 2u32);
+
+    if active && (blk_lane % 4usize) == 0usize {
+        if blk_lane == 0usize {
+            q8_scales[row * blocks_per_row + b] = d;
+        }
+        q8_qs[(row * blocks_per_row + b) * 8usize + blk_lane / 4usize] = pair | (pair_hi << 16u32);
+    }
+}
+
+/// Subgroup-invariant Q8_1 quantization over 32-element sub-blocks (`CubeDim = 256`, `plane_size_min >= 16`).
+/// Uses zero barriers when runtime `PLANE_DIM >= 32` and a 16-float shared exchange when `PLANE_DIM < 32`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_subblock32_q8_1_sh(
+    val: f32,
+    active: bool,
+    tid: usize,
+    blk_lane: usize,
+    b: usize,
+    row: usize,
+    blocks_per_row: usize,
+    q8_qs: &mut [u32],
+    q8_scales: &mut [f32],
+    sh_amax: &mut Shared<[f32]>,
+) {
+    let mut amax = select(active, f32::abs(val), 0.0f32);
+    amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+    if PLANE_DIM >= 32u32 {
+        amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+    } else {
+        let half_slot = tid / 16usize;
+        if (tid % 16usize) == 0usize {
+            sh_amax[half_slot] = amax;
+        }
+        sync_cube();
+        amax = f32::max(amax, sh_amax[half_slot ^ 1usize]);
+        sync_cube();
+    }
 
     let d = amax / 127.0f32;
     let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
@@ -383,6 +435,7 @@ fn qwen4_hc_add2_and_grouped_rms_norm_kernel(
 
     let plane_ss = plane_sum(local_ss);
     let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_amax = Shared::<[f32]>::new_slice(16usize);
     if UNIT_POS_PLANE == 0u32 {
         shared[PLANE_POS as usize] = plane_ss;
     }
@@ -437,15 +490,17 @@ fn qwen4_hc_add2_and_grouped_rms_norm_kernel(
             } else {
                 0.0f32
             };
-            quantize_subblock32_q8_1(
+            quantize_subblock32_q8_1_sh(
                 val,
                 active,
+                tid,
                 blk_lane,
                 b,
                 row,
                 blocks_per_row,
                 x_q8_qs,
                 x_q8_scales,
+                &mut sh_amax,
             );
         }
     }
@@ -510,6 +565,7 @@ fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
 
     let plane_ss = plane_sum(local_ss);
     let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_amax = Shared::<[f32]>::new_slice(16usize);
     if UNIT_POS_PLANE == 0u32 {
         shared[PLANE_POS as usize] = plane_ss;
     }
@@ -564,15 +620,17 @@ fn qwen4_hc_inject_and_grouped_rms_norm_kernel(
             } else {
                 0.0f32
             };
-            quantize_subblock32_q8_1(
+            quantize_subblock32_q8_1_sh(
                 val,
                 active,
+                tid,
                 blk_lane,
                 b,
                 row,
                 blocks_per_row,
                 x_q8_qs,
                 x_q8_scales,
+                &mut sh_amax,
             );
         }
     }
@@ -614,6 +672,7 @@ fn qwen4_hc_silu_scale_q8_1_kernel(
         }
     }
 
+    let mut sh_amax = Shared::<[f32]>::new_slice(16usize);
     if write_q8_1 {
         let blocks_per_row = lr / 32usize;
         let n_iters = blocks_per_row.div_ceil(8usize);
@@ -634,15 +693,17 @@ fn qwen4_hc_silu_scale_q8_1_kernel(
             } else {
                 0.0f32
             };
-            quantize_subblock32_q8_1(
+            quantize_subblock32_q8_1_sh(
                 val,
                 active,
+                tid,
                 blk_lane,
                 b,
                 t,
                 blocks_per_row,
                 lo_q8_qs,
                 lo_q8_scales,
+                &mut sh_amax,
             );
         }
     }
@@ -704,6 +765,7 @@ fn qwen4_hc_collapse_gated_q8_1_kernel(
     let inv_hc = 1.0f32 / f32::cast_from(hc);
 
     let blocks_per_row = h_u / 32usize;
+    let mut sh_amax = Shared::<[f32]>::new_slice(16usize);
     let n_iters = blocks_per_row.div_ceil(8usize);
     let blk_group = tid / 32usize;
     let blk_lane = tid % 32usize;
@@ -731,15 +793,17 @@ fn qwen4_hc_collapse_gated_q8_1_kernel(
         } else {
             0.0f32
         };
-        quantize_subblock32_q8_1(
+        quantize_subblock32_q8_1_sh(
             val,
             active,
+            tid,
             blk_lane,
             b,
             t,
             blocks_per_row,
             out_q8_qs,
             out_q8_scales,
+            &mut sh_amax,
         );
     }
 }

@@ -590,23 +590,23 @@ fn gemm_64x64_q_f16_kernel(
     let mut buf_w = Shared::<[Vector<f16, Const<4>>]>::new_slice(512usize);
     let mut buf_x = Shared::<[Vector<f16, Const<4>>]>::new_slice(512usize);
 
-    let mut c00 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c01 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c02 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c03 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c04 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c05 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c06 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c07 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
+    let mut c00 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c01 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c02 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c03 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c04 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c05 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c06 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c07 = Vector::<f32, Const<4>>::new(0.0f32);
 
-    let mut c10 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c11 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c12 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c13 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c14 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c15 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c16 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c17 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
+    let mut c10 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c11 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c12 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c13 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c14 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c15 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c16 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c17 = Vector::<f32, Const<4>>::new(0.0f32);
 
     let mg = tid / 4usize;
     let kc = tid % 4usize;
@@ -746,10 +746,10 @@ fn gemm_64x64_q_f16_kernel(
             #[unroll]
             for dk in 0..4usize {
                 let kk = k + dk;
-                let w0 = buf_w[kk * 16usize + mg0];
-                let w1 = buf_w[kk * 16usize + mg1];
-                let x0 = buf_x[kk * 16usize + bg0];
-                let x1 = buf_x[kk * 16usize + bg1];
+                let w0 = unpack_f16_vec4(buf_w[kk * 16usize + mg0]);
+                let w1 = unpack_f16_vec4(buf_w[kk * 16usize + mg1]);
+                let x0 = unpack_f16_vec4(buf_x[kk * 16usize + bg0]);
+                let x1 = unpack_f16_vec4(buf_x[kk * 16usize + bg1]);
 
                 let xv0 = Vector::new(x0.extract(0usize));
                 let xv1 = Vector::new(x0.extract(1usize));
@@ -787,10 +787,10 @@ fn gemm_64x64_q_f16_kernel(
     let m_out1 = m_base + mg1 * 4usize;
     let b_out0 = b_base + bg0 * 4usize;
     let b_out1 = b_base + bg1 * 4usize;
-    store_tile_64x64_f16(
+    store_tile_64x64_f32(
         out, b_out0, m_out0, batch_u, rows_u, c00, c01, c02, c03, c04, c05, c06, c07,
     );
-    store_tile_64x64_f16(
+    store_tile_64x64_f32(
         out, b_out0, m_out1, batch_u, rows_u, c10, c11, c12, c13, c14, c15, c16, c17,
     );
     let _ = b_out1;
@@ -1041,23 +1041,23 @@ fn gemm_64x64_f16_packed_kernel(
     let mut buf_w = Shared::<[Vector<f16, Const<4>>]>::new_slice(512usize);
     let mut buf_x = Shared::<[Vector<f16, Const<4>>]>::new_slice(512usize);
 
-    let mut c00 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c01 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c02 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c03 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c04 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c05 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c06 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c07 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
+    let mut c00 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c01 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c02 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c03 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c04 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c05 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c06 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c07 = Vector::<f32, Const<4>>::new(0.0f32);
 
-    let mut c10 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c11 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c12 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c13 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c14 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c15 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c16 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
-    let mut c17 = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
+    let mut c10 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c11 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c12 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c13 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c14 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c15 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c16 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c17 = Vector::<f32, Const<4>>::new(0.0f32);
 
     let mg = tid / 4usize;
     let kc = tid % 4usize;
@@ -1114,19 +1114,19 @@ fn gemm_64x64_f16_packed_kernel(
             #[unroll]
             for dk in 0..4usize {
                 let kk = k + dk;
-                let w0 = buf_w[kk * 16usize + mg0];
-                let w1 = buf_w[kk * 16usize + mg1];
+                let w0 = unpack_f16_vec4(buf_w[kk * 16usize + mg0]);
+                let w1 = unpack_f16_vec4(buf_w[kk * 16usize + mg1]);
                 let x0 = buf_x[kk * 16usize + bg0];
                 let x1 = buf_x[kk * 16usize + bg0 + 1usize];
 
-                let xv0 = Vector::new(x0.extract(0usize));
-                let xv1 = Vector::new(x0.extract(1usize));
-                let xv2 = Vector::new(x0.extract(2usize));
-                let xv3 = Vector::new(x0.extract(3usize));
-                let xv4 = Vector::new(x1.extract(0usize));
-                let xv5 = Vector::new(x1.extract(1usize));
-                let xv6 = Vector::new(x1.extract(2usize));
-                let xv7 = Vector::new(x1.extract(3usize));
+                let xv0 = Vector::new(f32::cast_from(x0.extract(0usize)));
+                let xv1 = Vector::new(f32::cast_from(x0.extract(1usize)));
+                let xv2 = Vector::new(f32::cast_from(x0.extract(2usize)));
+                let xv3 = Vector::new(f32::cast_from(x0.extract(3usize)));
+                let xv4 = Vector::new(f32::cast_from(x1.extract(0usize)));
+                let xv5 = Vector::new(f32::cast_from(x1.extract(1usize)));
+                let xv6 = Vector::new(f32::cast_from(x1.extract(2usize)));
+                let xv7 = Vector::new(f32::cast_from(x1.extract(3usize)));
 
                 c00 = fma(w0, xv0, c00);
                 c01 = fma(w0, xv1, c01);
@@ -1154,10 +1154,10 @@ fn gemm_64x64_f16_packed_kernel(
     let m_out0 = m_base + mg0 * 4usize;
     let m_out1 = m_base + mg1 * 4usize;
     let b_out0 = b_base + bg0 * 4usize;
-    store_tile_64x64_f16(
+    store_tile_64x64_f32(
         out, b_out0, m_out0, batch_u, rows_u, c00, c01, c02, c03, c04, c05, c06, c07,
     );
-    store_tile_64x64_f16(
+    store_tile_64x64_f32(
         out, b_out0, m_out1, batch_u, rows_u, c10, c11, c12, c13, c14, c15, c16, c17,
     );
 }
@@ -7179,16 +7179,27 @@ fn gemm_q8_0_q8_1_dp4a_64x64_kernel(
     let t_end_raw = t_start + chunk;
     let t_end = select(t_end_raw < blocks_per_row, t_end_raw, blocks_per_row);
 
-    let mut sh_xq = Shared::<[u32]>::new_slice(512usize);
-    let mut sh_wq = Shared::<[u32]>::new_slice(512usize);
+    let mut sh_xq = Shared::<[u32]>::new_slice(576usize);
+    let mut sh_wq = Shared::<[u32]>::new_slice(576usize);
     let mut sh_xd = Shared::<[f32]>::new_slice(64usize);
     let mut sh_wd = Shared::<[f32]>::new_slice(64usize);
 
-    let mut acc = Array::<f32>::new(16usize);
-    #[unroll]
-    for i in 0..16usize {
-        acc[i] = 0.0f32;
-    }
+    let mut acc00 = 0.0f32;
+    let mut acc01 = 0.0f32;
+    let mut acc02 = 0.0f32;
+    let mut acc03 = 0.0f32;
+    let mut acc10 = 0.0f32;
+    let mut acc11 = 0.0f32;
+    let mut acc12 = 0.0f32;
+    let mut acc13 = 0.0f32;
+    let mut acc20 = 0.0f32;
+    let mut acc21 = 0.0f32;
+    let mut acc22 = 0.0f32;
+    let mut acc23 = 0.0f32;
+    let mut acc30 = 0.0f32;
+    let mut acc31 = 0.0f32;
+    let mut acc32 = 0.0f32;
+    let mut acc33 = 0.0f32;
 
     let row_load = tid / 8usize;
     let kw_load = tid % 8usize;
@@ -7198,24 +7209,24 @@ fn gemm_q8_0_q8_1_dp4a_64x64_kernel(
             let blk_w = blk * 8usize + kw_load;
             let gb0 = b_base + row_load;
             let gb1 = gb0 + 32usize;
-            sh_xq[tid] = if gb0 < batch_u {
+            sh_xq[row_load * 9usize + kw_load] = if gb0 < batch_u {
                 x_qs[gb0 * x_words_per_row + blk_w]
             } else {
                 0u32
             };
-            sh_xq[256usize + tid] = if gb1 < batch_u {
+            sh_xq[(row_load + 32usize) * 9usize + kw_load] = if gb1 < batch_u {
                 x_qs[gb1 * x_words_per_row + blk_w]
             } else {
                 0u32
             };
             let gr0 = r_base + row_load;
             let gr1 = gr0 + 32usize;
-            sh_wq[tid] = if gr0 < rows_u {
+            sh_wq[row_load * 9usize + kw_load] = if gr0 < rows_u {
                 qs[gr0 * qs_stride + blk_w]
             } else {
                 0u32
             };
-            sh_wq[256usize + tid] = if gr1 < rows_u {
+            sh_wq[(row_load + 32usize) * 9usize + kw_load] = if gr1 < rows_u {
                 qs[gr1 * qs_stride + blk_w]
             } else {
                 0u32
@@ -7236,75 +7247,150 @@ fn gemm_q8_0_q8_1_dp4a_64x64_kernel(
             }
             sync_cube();
 
-            let mut q_sums = Array::<i32>::new(16usize);
-            #[unroll]
-            for i in 0..16usize {
-                q_sums[i] = 0i32;
-            }
+            let mut q00 = 0i32;
+            let mut q01 = 0i32;
+            let mut q02 = 0i32;
+            let mut q03 = 0i32;
+            let mut q10 = 0i32;
+            let mut q11 = 0i32;
+            let mut q12 = 0i32;
+            let mut q13 = 0i32;
+            let mut q20 = 0i32;
+            let mut q21 = 0i32;
+            let mut q22 = 0i32;
+            let mut q23 = 0i32;
+            let mut q30 = 0i32;
+            let mut q31 = 0i32;
+            let mut q32 = 0i32;
+            let mut q33 = 0i32;
             let x_row0 = ty * 4usize;
             let w_row0 = tx * 4usize;
             #[unroll]
             for k_w in 0..8usize {
-                let x0 = i32::reinterpret(sh_xq[x_row0 * 8usize + k_w]);
-                let x1 = i32::reinterpret(sh_xq[(x_row0 + 1usize) * 8usize + k_w]);
-                let x2 = i32::reinterpret(sh_xq[(x_row0 + 2usize) * 8usize + k_w]);
-                let x3 = i32::reinterpret(sh_xq[(x_row0 + 3usize) * 8usize + k_w]);
+                let x0 = i32::reinterpret(sh_xq[x_row0 * 9usize + k_w]);
+                let x1 = i32::reinterpret(sh_xq[(x_row0 + 1usize) * 9usize + k_w]);
+                let x2 = i32::reinterpret(sh_xq[(x_row0 + 2usize) * 9usize + k_w]);
+                let x3 = i32::reinterpret(sh_xq[(x_row0 + 3usize) * 9usize + k_w]);
 
-                let w0 = i32::reinterpret(sh_wq[w_row0 * 8usize + k_w]);
-                let w1 = i32::reinterpret(sh_wq[(w_row0 + 1usize) * 8usize + k_w]);
-                let w2 = i32::reinterpret(sh_wq[(w_row0 + 2usize) * 8usize + k_w]);
-                let w3 = i32::reinterpret(sh_wq[(w_row0 + 3usize) * 8usize + k_w]);
+                let w0 = i32::reinterpret(sh_wq[w_row0 * 9usize + k_w]);
+                let w1 = i32::reinterpret(sh_wq[(w_row0 + 1usize) * 9usize + k_w]);
+                let w2 = i32::reinterpret(sh_wq[(w_row0 + 2usize) * 9usize + k_w]);
+                let w3 = i32::reinterpret(sh_wq[(w_row0 + 3usize) * 9usize + k_w]);
 
-                q_sums[0] = dp4a(x0, w0, q_sums[0]);
-                q_sums[1] = dp4a(x0, w1, q_sums[1]);
-                q_sums[2] = dp4a(x0, w2, q_sums[2]);
-                q_sums[3] = dp4a(x0, w3, q_sums[3]);
+                q00 = dp4a(x0, w0, q00);
+                q01 = dp4a(x0, w1, q01);
+                q02 = dp4a(x0, w2, q02);
+                q03 = dp4a(x0, w3, q03);
 
-                q_sums[4] = dp4a(x1, w0, q_sums[4]);
-                q_sums[5] = dp4a(x1, w1, q_sums[5]);
-                q_sums[6] = dp4a(x1, w2, q_sums[6]);
-                q_sums[7] = dp4a(x1, w3, q_sums[7]);
+                q10 = dp4a(x1, w0, q10);
+                q11 = dp4a(x1, w1, q11);
+                q12 = dp4a(x1, w2, q12);
+                q13 = dp4a(x1, w3, q13);
 
-                q_sums[8] = dp4a(x2, w0, q_sums[8]);
-                q_sums[9] = dp4a(x2, w1, q_sums[9]);
-                q_sums[10] = dp4a(x2, w2, q_sums[10]);
-                q_sums[11] = dp4a(x2, w3, q_sums[11]);
+                q20 = dp4a(x2, w0, q20);
+                q21 = dp4a(x2, w1, q21);
+                q22 = dp4a(x2, w2, q22);
+                q23 = dp4a(x2, w3, q23);
 
-                q_sums[12] = dp4a(x3, w0, q_sums[12]);
-                q_sums[13] = dp4a(x3, w1, q_sums[13]);
-                q_sums[14] = dp4a(x3, w2, q_sums[14]);
-                q_sums[15] = dp4a(x3, w3, q_sums[15]);
+                q30 = dp4a(x3, w0, q30);
+                q31 = dp4a(x3, w1, q31);
+                q32 = dp4a(x3, w2, q32);
+                q33 = dp4a(x3, w3, q33);
             }
 
-            #[unroll]
-            for rm in 0..4usize {
-                let dx = sh_xd[x_row0 + rm];
-                #[unroll]
-                for rn in 0..4usize {
-                    let dw = sh_wd[w_row0 + rn];
-                    acc[rm * 4usize + rn] = fma(
-                        f32::cast_from(q_sums[rm * 4usize + rn]),
-                        dx * dw,
-                        acc[rm * 4usize + rn],
-                    );
-                }
-            }
+            let dw0 = sh_wd[w_row0];
+            let dw1 = sh_wd[w_row0 + 1usize];
+            let dw2 = sh_wd[w_row0 + 2usize];
+            let dw3 = sh_wd[w_row0 + 3usize];
+
+            let dx0 = sh_xd[x_row0];
+            acc00 = fma(f32::cast_from(q00), dx0 * dw0, acc00);
+            acc01 = fma(f32::cast_from(q01), dx0 * dw1, acc01);
+            acc02 = fma(f32::cast_from(q02), dx0 * dw2, acc02);
+            acc03 = fma(f32::cast_from(q03), dx0 * dw3, acc03);
+
+            let dx1 = sh_xd[x_row0 + 1usize];
+            acc10 = fma(f32::cast_from(q10), dx1 * dw0, acc10);
+            acc11 = fma(f32::cast_from(q11), dx1 * dw1, acc11);
+            acc12 = fma(f32::cast_from(q12), dx1 * dw2, acc12);
+            acc13 = fma(f32::cast_from(q13), dx1 * dw3, acc13);
+
+            let dx2 = sh_xd[x_row0 + 2usize];
+            acc20 = fma(f32::cast_from(q20), dx2 * dw0, acc20);
+            acc21 = fma(f32::cast_from(q21), dx2 * dw1, acc21);
+            acc22 = fma(f32::cast_from(q22), dx2 * dw2, acc22);
+            acc23 = fma(f32::cast_from(q23), dx2 * dw3, acc23);
+
+            let dx3 = sh_xd[x_row0 + 3usize];
+            acc30 = fma(f32::cast_from(q30), dx3 * dw0, acc30);
+            acc31 = fma(f32::cast_from(q31), dx3 * dw1, acc31);
+            acc32 = fma(f32::cast_from(q32), dx3 * dw2, acc32);
+            acc33 = fma(f32::cast_from(q33), dx3 * dw3, acc33);
             sync_cube();
         }
     }
 
     let out_base = split_id * batch_u * rows_u;
-    #[unroll]
-    for rm in 0..4usize {
-        let gm = b_base + ty * 4usize + rm;
-        if gm < batch_u {
-            #[unroll]
-            for rn in 0..4usize {
-                let gn = r_base + tx * 4usize + rn;
-                if gn < rows_u {
-                    out[out_base + gm * rows_u + gn] = acc[rm * 4usize + rn];
-                }
-            }
+    let gm0 = b_base + ty * 4usize;
+    let gn0 = r_base + tx * 4usize;
+    if gm0 < batch_u {
+        let off = out_base + gm0 * rows_u + gn0;
+        if gn0 < rows_u {
+            out[off] = acc00;
+        }
+        if gn0 + 1usize < rows_u {
+            out[off + 1usize] = acc01;
+        }
+        if gn0 + 2usize < rows_u {
+            out[off + 2usize] = acc02;
+        }
+        if gn0 + 3usize < rows_u {
+            out[off + 3usize] = acc03;
+        }
+    }
+    if gm0 + 1usize < batch_u {
+        let off = out_base + (gm0 + 1usize) * rows_u + gn0;
+        if gn0 < rows_u {
+            out[off] = acc10;
+        }
+        if gn0 + 1usize < rows_u {
+            out[off + 1usize] = acc11;
+        }
+        if gn0 + 2usize < rows_u {
+            out[off + 2usize] = acc12;
+        }
+        if gn0 + 3usize < rows_u {
+            out[off + 3usize] = acc13;
+        }
+    }
+    if gm0 + 2usize < batch_u {
+        let off = out_base + (gm0 + 2usize) * rows_u + gn0;
+        if gn0 < rows_u {
+            out[off] = acc20;
+        }
+        if gn0 + 1usize < rows_u {
+            out[off + 1usize] = acc21;
+        }
+        if gn0 + 2usize < rows_u {
+            out[off + 2usize] = acc22;
+        }
+        if gn0 + 3usize < rows_u {
+            out[off + 3usize] = acc23;
+        }
+    }
+    if gm0 + 3usize < batch_u {
+        let off = out_base + (gm0 + 3usize) * rows_u + gn0;
+        if gn0 < rows_u {
+            out[off] = acc30;
+        }
+        if gn0 + 1usize < rows_u {
+            out[off + 1usize] = acc31;
+        }
+        if gn0 + 2usize < rows_u {
+            out[off + 2usize] = acc32;
+        }
+        if gn0 + 3usize < rows_u {
+            out[off + 3usize] = acc33;
         }
     }
 }

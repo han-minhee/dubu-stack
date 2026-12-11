@@ -18,7 +18,10 @@ pub use budget::{
 };
 pub use dtype::{CoreError, DType, Result, align_up};
 pub use imatrix::{ImatrixEntry, ImatrixTable};
-pub use memory::UmaMemoryBudget;
+pub use memory::{
+    MemoryChannelInfo, MemoryDimmInfo, MemoryTopology, UmaMemoryBudget,
+    parse_memory_channels_override, parse_smbios_type17,
+};
 pub use npu::{
     NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig, NpuRuntimeStats,
     NpuVendor, NpuZeroCopyKind,

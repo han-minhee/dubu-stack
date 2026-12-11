@@ -3500,7 +3500,7 @@ fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
     assert_eq!(gpu.config.n_layers, n_trunk);
     let kv_cfg = gpu
         .config
-        .kv_cache_config(&dev.profile, 64, KvDType::F16)
+        .kv_cache_config(&dev.profile, 128, KvDType::F16)
         .unwrap();
     let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
     let mut scratch = ExecutionScratch::new(&dev, &gpu.config, 24);
@@ -3536,6 +3536,106 @@ fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
     let m2: f32 = cpu_mtp_v.iter().map(|v| v * v).sum::<f32>().sqrt();
     let cos_m = dot_m / (m1 * m2).max(1e-6);
     assert!(cos_m > 0.96, "qwen4 shard uprog24 mtp cos={cos_m}");
+    kv.free_sequence(&mut seq);
+
+    // Regression: batch = 3..=4 speculative verify + verify_ckpts rollback must match sequential decode.
+    for verify_batch in [3usize, 4usize] {
+        let verify_seq: Vec<u32> = (0..verify_batch)
+            .map(|i| ((nt as usize + i * 5) % vocab) as u32)
+            .collect();
+        let mut seq_ref = kv.new_sequence(&dev);
+        let mut seq_ver = kv.new_sequence(&dev);
+        let mut seq_chk = kv.new_sequence(&dev);
+        gpu.forward_tokens_gpu(&short_prompt, &mut kv, &mut seq_ref, 0, &mut scratch, false)
+            .unwrap();
+        gpu.forward_tokens_gpu(&short_prompt, &mut kv, &mut seq_ver, 0, &mut scratch, false)
+            .unwrap();
+        gpu.forward_tokens_gpu(&short_prompt, &mut kv, &mut seq_chk, 0, &mut scratch, false)
+            .unwrap();
+
+        let mut seq_toks = Vec::with_capacity(verify_batch);
+        let mut seq_logits = Vec::with_capacity(verify_batch * vocab);
+        for (i, &tok) in verify_seq.iter().enumerate() {
+            gpu.forward_tokens_gpu(
+                &[tok],
+                &mut kv,
+                &mut seq_ref,
+                short_prompt.len() + i,
+                &mut scratch,
+                true,
+            )
+            .unwrap();
+            let l = dev.read_f32(&scratch.logits).unwrap();
+            seq_toks.push(argmax(&l) as u32);
+            seq_logits.extend_from_slice(&l);
+        }
+
+        let mut ckpts: Vec<dubu_kv::RecurrentStateSnapshot> =
+            (0..verify_batch - 1).map(|_| Default::default()).collect();
+        let got_ver_toks = gpu
+            .forward_verify_last_k_with_ckpts(
+                &verify_seq,
+                &mut kv,
+                &mut seq_ver,
+                short_prompt.len(),
+                &mut scratch,
+                Some(&mut ckpts),
+            )
+            .unwrap();
+        let ver_logits = dev.read_f32(&scratch.verify_logits).unwrap();
+        let mad_v: f32 = ver_logits[..verify_batch * vocab]
+            .iter()
+            .zip(seq_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            mad_v < 0.1,
+            "qwen4 verify batch={verify_batch} logit mad={mad_v}"
+        );
+        assert_eq!(
+            got_ver_toks, seq_toks,
+            "qwen4 verify batch={verify_batch} argmax mismatch"
+        );
+
+        // Rollback after accepting 1 draft token (kept verify_seq[0..=1]) and decode bonus token 17.
+        seq_ver.restore_recurrent_states(&dev, &ckpts[1]);
+        kv.rollback(&mut seq_ver, short_prompt.len() + 2);
+        gpu.forward_tokens_gpu(
+            &[17u32],
+            &mut kv,
+            &mut seq_ver,
+            short_prompt.len() + 2,
+            &mut scratch,
+            true,
+        )
+        .unwrap();
+        let resumed_logits = dev.read_f32(&scratch.logits).unwrap();
+
+        for (i, &tok) in [verify_seq[0], verify_seq[1], 17u32].iter().enumerate() {
+            gpu.forward_tokens_gpu(
+                &[tok],
+                &mut kv,
+                &mut seq_chk,
+                short_prompt.len() + i,
+                &mut scratch,
+                true,
+            )
+            .unwrap();
+        }
+        let chk_logits = dev.read_f32(&scratch.logits).unwrap();
+        let mad_r: f32 = resumed_logits
+            .iter()
+            .zip(chk_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            mad_r < 0.05 && argmax(&resumed_logits) == argmax(&chk_logits),
+            "qwen4 verify rollback resume mismatch batch={verify_batch} mad={mad_r}"
+        );
+        kv.free_sequence(&mut seq_ref);
+        kv.free_sequence(&mut seq_ver);
+        kv.free_sequence(&mut seq_chk);
+    }
 
     let _ = std::fs::remove_file(&shard_path);
 }
@@ -3721,6 +3821,7 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
         &ffn_uprog_q8,
         batch,
         false,
+        false,
         None,
         &scratch,
         0,
@@ -3828,7 +3929,9 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
         shared: None,
         router_has_shared_gate: false,
     };
-    gpu_run_qwen4_ffn_into_scratch(&dev, &cfg, &ffn_ggml, batch, false, None, &scratch, 0, None);
+    gpu_run_qwen4_ffn_into_scratch(
+        &dev, &cfg, &ffn_ggml, batch, false, false, None, &scratch, 0, None,
+    );
     let got_ggml = dev.read_f32(&scratch.q4_block_out).unwrap();
     let ref_ggml = cpu_moe_ref(&q5k_gate_f32, &q5k_up_f32, &q6k_down_f32);
     let mad = got_ggml[..batch * h]
@@ -4876,11 +4979,12 @@ fn synthetic_hy4_flash_mla_swa_kpool_engram_latent_moe_parity() {
             )
             .unwrap();
         let gpu_mtp_logits = model.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+        // Allow minor Q8_1 activation rounding under native SPIR-V DP4A; argmax parity remains strict.
         assert_logits_close(
             &format!("hy4 mtp step {mtp_pos}"),
             &gpu_mtp_logits,
             &cpu_mtp_logits,
-            2e-2,
+            3e-2,
         );
         assert_eq!(gpu_dt, argmax(&cpu_mtp_logits) as u32);
         cpu_h_nextn = next_h;

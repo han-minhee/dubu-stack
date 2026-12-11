@@ -1608,6 +1608,9 @@ impl Engine {
                                     } else {
                                         max_draft.min(3)
                                     };
+                                    if has_recurrent && !is_dist {
+                                        seq.snapshot_recurrent_states(&self.dev, &mut spec_snap);
+                                    }
                                     let mut d = Vec::with_capacity(draft_k);
                                     let mut prev_tok = *all_tokens.last().unwrap();
                                     for j in 0..draft_k {
@@ -1629,6 +1632,9 @@ impl Engine {
                                         prev_tok = dt;
                                     }
                                     kv.rollback(&mut seq, checkpoint);
+                                    if has_recurrent && !is_dist {
+                                        seq.restore_recurrent_states(&self.dev, &spec_snap);
+                                    }
                                     if is_dist {
                                         self.broadcast_cmd(&WorkerCommand::RollbackKv {
                                             target_len: checkpoint,
