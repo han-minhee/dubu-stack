@@ -5677,15 +5677,17 @@ pub fn gemv_q4_0_soa(
             dev.record_launch();
             return;
         }
-        let is_apple = dev.profile.family == TargetFamily::AppleSilicon;
-        let is_adreno = dev.profile.family == TargetFamily::QualcommAdreno;
-        let vec4_ok = if is_apple || is_adreno {
+        let short_vec4 = !matches!(
+            dev.profile.family,
+            TargetFamily::AmdRdnaUma | TargetFamily::AmdDiscrete
+        );
+        let vec4_ok = if short_vec4 {
             cols >= 1024 && cols.is_multiple_of(32) && qs.len.is_multiple_of(4)
         } else {
             cols >= 2048 && (cols / 32).is_multiple_of(64) && qs.len.is_multiple_of(4)
         };
+        let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
         if vec4_ok {
-            let desired_cdim = if is_apple || rows <= 512 { 128 } else { 256 };
             let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 4);
             unsafe {
                 gemv_q4_0_soa_row_quad_vec4_b1_kernel::launch_unchecked(
@@ -5705,7 +5707,6 @@ pub fn gemv_q4_0_soa(
             dev.record_launch();
             return;
         }
-        let desired_cdim = if is_apple || rows <= 512 { 128 } else { 256 };
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 4);
         unsafe {
             gemv_q4_0_soa_row_quad_b1_kernel::launch_unchecked(
@@ -5763,8 +5764,7 @@ pub fn gemv_q4_0_soa_gate_up_geglu_b1(
     } else {
         panic!("gemv_q4_0_soa_gate_up_geglu_b1 requires x.len multiple of 4");
     };
-    let is_apple = dev.profile.family == TargetFamily::AppleSilicon;
-    let desired_cdim = if is_apple { 128 } else { 256 };
+    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
     if g_qs.len.is_multiple_of(4) && u_qs.len.is_multiple_of(4) && cols >= 1024 {
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {
@@ -5821,11 +5821,7 @@ pub fn gemv_q4_0_soa_ple_gate_mul_b1(
     scales_per_row_u32: usize,
     ple_offset: usize,
 ) {
-    let desired_cdim = if dev.profile.family == TargetFamily::AppleSilicon || rows <= 512 {
-        128
-    } else {
-        256
-    };
+    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
     let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 4);
     unsafe {
         gemv_q4_0_soa_ple_gate_mul_b1_kernel::launch_unchecked(
@@ -6933,11 +6929,7 @@ pub fn gemv_q4k_soa(
         && x.len.is_multiple_of(4)
         && cols >= 256
     {
-        let desired_cdim = if dev.profile.family == TargetFamily::QualcommAdreno {
-            128
-        } else {
-            256
-        };
+        let desired_cdim = dev.profile.preferred_row4_cube_dim();
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 4);
         unsafe {
             gemv_q4k_soa_row4_b1_vec4_kernel::launch_unchecked(
@@ -6989,11 +6981,7 @@ pub fn gemv_q4k_soa_row_pair(
     batch: usize,
 ) {
     assert!((1..=4).contains(&batch));
-    let desired_cdim = if dev.profile.family == TargetFamily::AppleSilicon {
-        128
-    } else {
-        256
-    };
+    let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
     if batch == 1 && qs.len.is_multiple_of(4) && x.len.is_multiple_of(4) && cols >= 256 {
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {
@@ -7514,11 +7502,7 @@ pub fn gemv_q5k_soa(
         && x.len.is_multiple_of(4)
         && cols >= 256
     {
-        let desired_cdim = if dev.profile.family == TargetFamily::AppleSilicon {
-            128
-        } else {
-            256
-        };
+        let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {
             gemv_q5k_soa_row_pair_b1_vec4_kernel::launch_unchecked(
@@ -7539,7 +7523,7 @@ pub fn gemv_q5k_soa(
         return;
     }
     if batch >= 2
-        && dev.profile.family == TargetFamily::QualcommAdreno
+        && !dev.supports_f16
         && cols >= 256
         && qs.len.is_multiple_of(4)
         && x.len.is_multiple_of(4)
@@ -7586,11 +7570,7 @@ pub fn gemv_q6k_soa(
         && x.len.is_multiple_of(4)
         && cols >= 256
     {
-        let desired_cdim = if dev.profile.family == TargetFamily::AppleSilicon {
-            128
-        } else {
-            256
-        };
+        let desired_cdim = dev.profile.preferred_gemv_cube_dim(rows);
         let (cube_dim, cubes_x, cubes_y) = gemv_grid_rows_per_plane(dev, rows, desired_cdim, 2);
         unsafe {
             gemv_q6k_soa_row_pair_b1_vec4_kernel::launch_unchecked(
@@ -7610,11 +7590,7 @@ pub fn gemv_q6k_soa(
         dev.record_launch();
         return;
     }
-    if batch >= 2
-        && dev.profile.family == TargetFamily::QualcommAdreno
-        && cols >= 256
-        && x.len.is_multiple_of(4)
-    {
+    if batch >= 2 && !dev.supports_f16 && cols >= 256 && x.len.is_multiple_of(4) {
         crate::gemm::gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, rows, cols);
         return;
     }

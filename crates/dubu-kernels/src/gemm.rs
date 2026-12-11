@@ -7406,18 +7406,17 @@ fn launch_wmma_q8_0<F: Float + CubeElement>(
     inv_x_scale: f32,
 ) {
     let is_w32_hip = dev.plane_size_min == 32 && dev.profile.plane_dim == 32;
-    let is_w64_uma = dev.profile.plane_dim == 64
-        && matches!(
-            dev.profile.family,
-            TargetFamily::AmdRdnaUma | TargetFamily::QualcommAdreno
-        );
+    let is_w64_uma = dev.profile.plane_dim == 64;
     let use_128 = if is_w32_hip {
         batch >= 192
     } else {
         batch >= 65 && is_w64_uma
     };
     let tile_m = if use_128 { 128 } else { 64 };
-    let use_bk64 = !use_128 && is_w32_hip && cols.is_multiple_of(64);
+    let use_bk64 = !use_128
+        && is_w32_hip
+        && cols.is_multiple_of(64)
+        && dev.profile.max_shared_mem_bytes >= 48 * 1024;
     let m_tiles = batch.div_ceil(tile_m);
     let n_tiles = rows.div_ceil(128);
     let k_units = if use_bk64 { cols / 64 } else { cols / 32 };
@@ -7594,10 +7593,7 @@ fn try_cmma_i8_gemm(
             crate::gemv::quantize_f32_to_q8_1(dev, x, xqs, xsc, batch, cols);
         }
         let use_w64_bk64 = dev.profile.plane_dim == 64
-            && matches!(
-                dev.profile.family,
-                TargetFamily::AmdRdnaUma | TargetFamily::QualcommAdreno
-            )
+            && dev.profile.max_shared_mem_bytes >= 32 * 1024
             && cols.is_multiple_of(64)
             && qs.len.is_multiple_of(4)
             && xqs.len.is_multiple_of(4)
@@ -9799,11 +9795,11 @@ pub fn gemm_q4k_soa(
 
 fn gemm_plane_grid(dev: &UmaDevice, rows: usize) -> (u32, u32, u32) {
     let plane_dim = dev.profile.plane_dim.max(1);
-    let cube_dim = if dev.profile.family == TargetFamily::AppleSilicon {
-        128u32.max(plane_dim).min(dev.max_units_per_cube)
-    } else {
-        256u32.max(plane_dim).min(dev.max_units_per_cube)
-    };
+    let cube_dim = dev
+        .profile
+        .preferred_gemv_cube_dim(rows)
+        .max(plane_dim)
+        .min(dev.max_units_per_cube);
     let rows_per_cube = (cube_dim / plane_dim).max(1);
     let total_cubes = (rows as u32).div_ceil(rows_per_cube).max(1);
     let cubes_x = total_cubes.min(65535);

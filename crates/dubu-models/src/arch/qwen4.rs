@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use dubu_core::{DubuShardFile, TargetFamily};
+use dubu_core::DubuShardFile;
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
     GpuBuffer, UmaDevice, activation, attention, deltanet, gemm, gemv, hyperconn, indexer, lora,
@@ -2037,11 +2037,7 @@ fn gpu_q4_hc_mix_from_xn(
             && mix.full_channel_gate
             && h.is_multiple_of(128)
             && hc_lr.is_multiple_of(64)
-            && dev.profile.plane_dim == 64
-            && matches!(
-                dev.profile.family,
-                TargetFamily::AmdRdnaUma | TargetFamily::QualcommAdreno
-            ))
+            && dev.profile.plane_dim == 64)
             || use_prefill_wmma_w32)
             && let WeightMatrix::Q8_0SoA {
                 qs: up_qs,

@@ -195,9 +195,10 @@ impl NpuOffloadConfig {
         };
 
         let (prefill_min_batch, draft_tokens, max_concurrent_jobs) = if !npu.available {
-            match gpu.family {
-                TargetFamily::AmdRdnaUma => (128, 4, 1),
-                _ => (64, 4, 1),
+            if gpu.is_high_throughput_gpu() {
+                (128, 4, 1)
+            } else {
+                (64, 4, 1)
             }
         } else {
             match npu.vendor {
@@ -347,9 +348,32 @@ impl NpuCalibration {
         prefill_min_batch: usize,
     ) -> Self {
         let gpu_prefill_gflops = match gpu.family {
-            TargetFamily::AmdRdnaUma => 12_000.0,
+            TargetFamily::AmdRdnaUma => {
+                if gpu.estimated_bandwidth_gbs >= 250.0 {
+                    12_000.0
+                } else {
+                    4_000.0
+                }
+            }
+            TargetFamily::AmdDiscrete => 25_000.0,
+            TargetFamily::NvidiaGpu => {
+                if gpu.estimated_bandwidth_gbs >= 800.0 {
+                    40_000.0
+                } else {
+                    15_000.0
+                }
+            }
+            TargetFamily::IntelGpu => {
+                if gpu.estimated_bandwidth_gbs >= 300.0 {
+                    8_000.0
+                } else {
+                    3_000.0
+                }
+            }
             TargetFamily::AppleSilicon => {
-                if gpu.estimated_bandwidth_gbs >= 400.0 {
+                if gpu.estimated_bandwidth_gbs >= 750.0 {
+                    28_000.0
+                } else if gpu.estimated_bandwidth_gbs >= 400.0 {
                     14_000.0
                 } else if gpu.estimated_bandwidth_gbs >= 250.0 {
                     7_000.0
@@ -364,6 +388,7 @@ impl NpuCalibration {
                     2_000.0
                 }
             }
+            TargetFamily::ArmMali => 1_200.0,
             TargetFamily::GenericGpu => 2_000.0,
             TargetFamily::Cpu => 250.0,
         };
