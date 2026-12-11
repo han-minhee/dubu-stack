@@ -30,7 +30,7 @@ pub(crate) fn should_use_wmma_grouped_moe(
         && dev.profile.plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= 48 * 1024
         && batch >= 32
-        && batch.saturating_mul(k_used) >= n_experts.saturating_mul(4).max(32)
+        && batch.saturating_mul(k_used) >= n_experts.saturating_mul(24).max(64)
 }
 
 const MAX_EXPERTS_GPU: usize = 512;
@@ -17196,9 +17196,8 @@ pub fn moe_stage2_ggml_raw_with_scratch(
     dev.record_launch();
 }
 
-/// Bucket-sorted, 8-token register-tiled GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE prefill forward.
 #[allow(clippy::too_many_arguments)]
-pub fn moe_forward_ggml_raw_grouped_clamped(
+fn moe_forward_ggml_raw_grouped_impl(
     dev: &UmaDevice,
     gate_raw: &GpuBuffer,
     gate_dtype: DType,
@@ -17215,6 +17214,7 @@ pub fn moe_forward_ggml_raw_grouped_clamped(
     slot_to_sorted: &GpuBuffer,
     grouped_act: &GpuBuffer,
     grouped_out: &GpuBuffer,
+    shared_out: Option<(&GpuBuffer, &GpuBuffer)>,
     out: &GpuBuffer,
     batch: usize,
     n_experts: usize,
@@ -17225,13 +17225,13 @@ pub fn moe_forward_ggml_raw_grouped_clamped(
 ) {
     assert!(
         n_experts <= MAX_EXPERTS_GPU && k_used <= MAX_TOPK_GPU && k_used <= n_experts,
-        "moe_forward_ggml_raw_grouped_clamped: invalid config n_experts={n_experts}, k_used={k_used}"
+        "moe_forward_ggml_raw_grouped: invalid config n_experts={n_experts}, k_used={k_used}"
     );
     assert!(
         h.is_multiple_of(gate_dtype.block_size())
             && h.is_multiple_of(up_dtype.block_size())
             && d_ff.is_multiple_of(down_dtype.block_size()),
-        "moe_forward_ggml_raw_grouped_clamped: dimensions must align to GGML block sizes"
+        "moe_forward_ggml_raw_grouped: dimensions must align to GGML block sizes"
     );
     let total_slots = batch * k_used;
     let pdim = dev.profile.plane_dim.clamp(16, 64);
@@ -17240,6 +17240,10 @@ pub fn moe_forward_ggml_raw_grouped_clamped(
     let gate_fmt = ggml_raw_fmt_code(gate_dtype);
     let up_fmt = ggml_raw_fmt_code(up_dtype);
     let down_fmt = ggml_raw_fmt_code(down_dtype);
+    let (sh_out_buf, sh_gate_buf, has_shared) = match shared_out {
+        Some((s_out, s_gate)) => (s_out, s_gate, true),
+        None => (grouped_out, grouped_out, false),
+    };
 
     unsafe {
         moe_bucket_sort_kernel::launch_unchecked(
@@ -17291,17 +17295,127 @@ pub fn moe_forward_ggml_raw_grouped_clamped(
             CubeDim::new_1d(256),
             grouped_out.as_arg(),
             slot_to_sorted.as_arg(),
-            grouped_out.as_arg(),
-            grouped_out.as_arg(),
+            sh_out_buf.as_arg(),
+            sh_gate_buf.as_arg(),
             out.as_arg(),
             batch as u32,
             h as u32,
             k_used as u32,
-            false,
+            has_shared,
         );
     }
     dev.record_launch();
     dev.record_launch();
     dev.record_launch();
     dev.record_launch();
+}
+
+/// Bucket-sorted, 8-token register-tiled GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE prefill forward.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_ggml_raw_grouped_clamped(
+    dev: &UmaDevice,
+    gate_raw: &GpuBuffer,
+    gate_dtype: DType,
+    up_raw: &GpuBuffer,
+    up_dtype: DType,
+    down_raw: &GpuBuffer,
+    down_dtype: DType,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    expert_offsets: &GpuBuffer,
+    sorted_tok: &GpuBuffer,
+    sorted_w: &GpuBuffer,
+    slot_to_sorted: &GpuBuffer,
+    grouped_act: &GpuBuffer,
+    grouped_out: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    clamp_limit: f32,
+) {
+    moe_forward_ggml_raw_grouped_impl(
+        dev,
+        gate_raw,
+        gate_dtype,
+        up_raw,
+        up_dtype,
+        down_raw,
+        down_dtype,
+        x,
+        top_idx,
+        top_w,
+        expert_offsets,
+        sorted_tok,
+        sorted_w,
+        slot_to_sorted,
+        grouped_act,
+        grouped_out,
+        None,
+        out,
+        batch,
+        n_experts,
+        h,
+        d_ff,
+        k_used,
+        clamp_limit,
+    );
+}
+
+/// Unclamped bucket-sorted GGML raw MoE prefill forward with optional fused shared-expert residual add.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_ggml_raw_grouped(
+    dev: &UmaDevice,
+    gate_raw: &GpuBuffer,
+    gate_dtype: DType,
+    up_raw: &GpuBuffer,
+    up_dtype: DType,
+    down_raw: &GpuBuffer,
+    down_dtype: DType,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    expert_offsets: &GpuBuffer,
+    sorted_tok: &GpuBuffer,
+    sorted_w: &GpuBuffer,
+    slot_to_sorted: &GpuBuffer,
+    grouped_act: &GpuBuffer,
+    grouped_out: &GpuBuffer,
+    shared_out: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) {
+    moe_forward_ggml_raw_grouped_impl(
+        dev,
+        gate_raw,
+        gate_dtype,
+        up_raw,
+        up_dtype,
+        down_raw,
+        down_dtype,
+        x,
+        top_idx,
+        top_w,
+        expert_offsets,
+        sorted_tok,
+        sorted_w,
+        slot_to_sorted,
+        grouped_act,
+        grouped_out,
+        shared_out,
+        out,
+        batch,
+        n_experts,
+        h,
+        d_ff,
+        k_used,
+        0.0,
+    );
 }

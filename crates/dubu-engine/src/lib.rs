@@ -2485,14 +2485,31 @@ impl Engine {
         let mut seq = kv.new_sequence(&self.dev);
         // Warm up once at pos=0, then profile pos=1 decode step.
         let res = (|| -> Result<Option<Gemma4DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
             self.model
                 .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+                token: 2u32,
+                start_pos: 1,
+            })?;
             Ok(self
                 .model
                 .profile_gemma4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
         })();
         kv.free_sequence(&mut seq);
-        res
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn profile_prefill(&self, n_tokens: usize) -> Result<Option<Gemma4DecodeProfile>> {
@@ -2508,11 +2525,24 @@ impl Engine {
         let mut seq = kv.new_sequence(&self.dev);
         let vocab = self.tokenizer.vocab_size().max(1);
         let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
-        let res = self
-            .model
-            .profile_gemma4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch);
+        let res = (|| -> Result<Option<Gemma4DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+                tokens: tokens.clone(),
+                start_pos: 0,
+            })?;
+            Ok(self
+                .model
+                .profile_gemma4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?)
+        })();
         kv.free_sequence(&mut seq);
-        Ok(res?)
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn profile_qwen4_decode(&self) -> Result<Option<Qwen4DecodeProfile>> {
@@ -2526,14 +2556,31 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
         let res = (|| -> Result<Option<Qwen4DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::Forward {
+                tokens: vec![1u32],
+                start_pos: 0,
+                need_logits: false,
+                need_argmax: false,
+            })?;
             self.model
                 .forward_logits_gpu(&[1u32], &mut kv, &mut seq, 0, &mut scratch)?;
+            self.broadcast_cmd(&WorkerCommand::ProfileDecode {
+                token: 2u32,
+                start_pos: 1,
+            })?;
             Ok(self
                 .model
                 .profile_qwen4_decode(2u32, &mut kv, &mut seq, 1, &mut scratch)?)
         })();
         kv.free_sequence(&mut seq);
-        res
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn profile_qwen4_prefill(&self, n_tokens: usize) -> Result<Option<Qwen4DecodeProfile>> {
@@ -2549,11 +2596,24 @@ impl Engine {
         let mut seq = kv.new_sequence(&self.dev);
         let vocab = self.tokenizer.vocab_size().max(1);
         let tokens: Vec<u32> = (0..chunk).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
-        let res = self
-            .model
-            .profile_qwen4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch);
+        let res = (|| -> Result<Option<Qwen4DecodeProfile>> {
+            self.broadcast_cmd(&WorkerCommand::ProfilePrefill {
+                tokens: tokens.clone(),
+                start_pos: 0,
+            })?;
+            Ok(self
+                .model
+                .profile_qwen4_batch(&tokens, &mut kv, &mut seq, 0, &mut scratch)?)
+        })();
         kv.free_sequence(&mut seq);
-        Ok(res?)
+        let reset_res = self.broadcast_cmd(&WorkerCommand::ResetKv);
+        match res {
+            Ok(prof) => {
+                reset_res?;
+                Ok(prof)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn profile_minimax_m3_decode(&self) -> Result<Option<MiniMaxM3DecodeProfile>> {

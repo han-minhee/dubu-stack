@@ -100,7 +100,7 @@ impl DistArgs {
 }
 
 #[derive(Args, Clone, Debug)]
-struct SsdOffloadArgs {
+pub(crate) struct SsdOffloadArgs {
     /// Engram/PLE SSD offload mode: auto, ssd, mmap, resident
     #[arg(long)]
     ssd_offload: Option<String>,
@@ -122,7 +122,7 @@ struct SsdOffloadArgs {
 }
 
 impl SsdOffloadArgs {
-    fn apply_to(&self, dst: &mut SsdOffloadConfig) -> Result<()> {
+    pub(crate) fn apply_to(&self, dst: &mut SsdOffloadConfig) -> Result<()> {
         if let Some(ref mode) = self.ssd_offload {
             dst.mode = SsdOffloadMode::parse(mode)?;
         }
@@ -542,7 +542,7 @@ async fn async_main() -> Result<()> {
             return cmd_rdma_bench(iters, dist.to_config()?);
         }
         Commands::Eval { action } => {
-            return eval::run_eval_command(*action, &cli.backend);
+            return eval::run_eval_command(*action, &cli.backend, cli.config.as_deref());
         }
         Commands::Media { action } => {
             return media::run_media_command(*action).await;
@@ -925,7 +925,7 @@ async fn async_main() -> Result<()> {
     }
 }
 
-fn resolve_stack_config(
+pub(crate) fn resolve_stack_config(
     dev: &UmaDevice,
     config_path: Option<&Path>,
 ) -> Result<(StackConfig, NpuCapability)> {

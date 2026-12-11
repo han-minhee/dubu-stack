@@ -1547,10 +1547,12 @@ impl ModelConfig {
             + 2 * h.saturating_mul(self.kv_dim().max(1) as u64)
             + (self.q_dim().max(self.hidden_size) as u64).saturating_mul(h);
         let ffn_params = if self.n_experts > 0 {
-            let exp_inter = self
-                .expert_intermediate_size
-                .max(self.intermediate_size)
-                .max(1) as u64;
+            let exp_inter = if self.expert_intermediate_size > 0 {
+                self.expert_intermediate_size
+            } else {
+                self.intermediate_size
+            }
+            .max(1) as u64;
             let n_exp = self.n_experts as u64;
             let dense_inter = self.frontier.shared_intermediate_size as u64;
             n_exp.saturating_mul(3 * h * exp_inter) + 3 * h * dense_inter
@@ -1612,5 +1614,46 @@ impl Inkling2Config {
         } else {
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_memory_for_pp_uses_expert_intermediate_for_moe() {
+        let mut cfg = ModelConfig {
+            arch: ModelArch::Qwen4,
+            n_layers: 40,
+            hidden_size: 2048,
+            intermediate_size: 6144,
+            expert_intermediate_size: 512,
+            n_heads: 16,
+            n_kv_heads: 2,
+            head_dim: 256,
+            vocab_size: 248_320,
+            max_context_len: 16384,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            rope_neox: true,
+            n_experts: 256,
+            n_experts_used: 8,
+            tie_word_embeddings: false,
+            has_qkv_bias: false,
+            has_qk_norm: false,
+            frontier: FrontierConfig::default(),
+        };
+        cfg.frontier.shared_intermediate_size = 512;
+        let est = cfg.estimate_memory_for_pp(16384);
+        let total_gib = (est.embed_bytes as f64
+            + est.lm_head_bytes as f64
+            + (est.n_layers as f64)
+                * ((est.per_layer_weight_bytes + est.kv_bytes_per_layer) as f64))
+            / (1024.0 * 1024.0 * 1024.0);
+        assert!(
+            total_gib < 60.0,
+            "Qwen4-35B PP estimate should be <60 GiB, got {total_gib:.2} GiB"
+        );
     }
 }

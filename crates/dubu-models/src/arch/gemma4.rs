@@ -2262,6 +2262,43 @@ fn gpu_forward_gemma4_core(
                         *g_spr,
                     );
                 }
+            } else if cur_batch == 1
+                && dev.supports_f16
+                && let (
+                    WeightMatrix::Q4KSoA {
+                        qs: g_qs,
+                        scales_mins: g_sm,
+                        rows: g_rows,
+                        cols: g_cols,
+                    },
+                    WeightMatrix::Q4KSoA {
+                        qs: u_qs,
+                        scales_mins: u_sm,
+                        rows: u_rows,
+                        cols: u_cols,
+                    },
+                ) = (dg, du)
+                && *g_rows == inter
+                && *u_rows == inter
+                && *g_cols == h
+                && *u_cols == h
+                && h >= 256
+                && h.is_multiple_of(256)
+                && g_qs.len.is_multiple_of(4)
+                && u_qs.len.is_multiple_of(4)
+                && scratch.normed.len.is_multiple_of(4)
+            {
+                gemv::gemv_q4k_soa_gate_up_geglu_b1(
+                    dev,
+                    g_qs,
+                    g_sm,
+                    u_qs,
+                    u_sm,
+                    &scratch.normed,
+                    &scratch.gate,
+                    inter,
+                    h,
+                );
             } else {
                 dg.linear_with_q8_1(
                     dev,
@@ -3274,6 +3311,43 @@ pub fn gpu_profile_gemma4_batch_dist(
                         *g_spr,
                     );
                 }
+            } else if cur_batch == 1
+                && dev.supports_f16
+                && let (
+                    WeightMatrix::Q4KSoA {
+                        qs: g_qs,
+                        scales_mins: g_sm,
+                        rows: g_rows,
+                        cols: g_cols,
+                    },
+                    WeightMatrix::Q4KSoA {
+                        qs: u_qs,
+                        scales_mins: u_sm,
+                        rows: u_rows,
+                        cols: u_cols,
+                    },
+                ) = (dg, du)
+                && *g_rows == inter
+                && *u_rows == inter
+                && *g_cols == h
+                && *u_cols == h
+                && h >= 256
+                && h.is_multiple_of(256)
+                && g_qs.len.is_multiple_of(4)
+                && u_qs.len.is_multiple_of(4)
+                && scratch.normed.len.is_multiple_of(4)
+            {
+                gemv::gemv_q4k_soa_gate_up_geglu_b1(
+                    dev,
+                    g_qs,
+                    g_sm,
+                    u_qs,
+                    u_sm,
+                    &scratch.normed,
+                    &scratch.gate,
+                    inter,
+                    h,
+                );
             } else {
                 dg.linear_with_q8_1(
                     dev,

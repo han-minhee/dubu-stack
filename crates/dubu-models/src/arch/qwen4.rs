@@ -3858,93 +3858,131 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                 );
             }
         } else {
-            if cur_already_q8_1 {
-                sh.gate.linear_with_q8_1_reuse_x(
+            if batch == 1
+                && !sh_has_lora
+                && let (
+                    WeightMatrix::Q4KSoA {
+                        qs: g_qs,
+                        scales_mins: g_sm,
+                        rows: g_rows,
+                        cols: g_cols,
+                    },
+                    WeightMatrix::Q4KSoA {
+                        qs: u_qs,
+                        scales_mins: u_sm,
+                        rows: u_rows,
+                        cols: u_cols,
+                    },
+                ) = (&sh.gate, &sh.up)
+                && *g_rows == *u_rows
+                && *g_cols == h
+                && *u_cols == h
+                && h >= 256
+                && h.is_multiple_of(256)
+                && g_qs.len.is_multiple_of(4)
+                && u_qs.len.is_multiple_of(4)
+                && scratch.q4_cur.len.is_multiple_of(4)
+            {
+                gemv::gemv_q4k_soa_gate_up_swiglu_b1(
                     dev,
+                    g_qs,
+                    g_sm,
+                    u_qs,
+                    u_sm,
                     &scratch.q4_cur,
                     &scratch.gate,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    batch,
-                );
-                sh.up.linear_with_q8_1_reuse_x(
-                    dev,
-                    &scratch.q4_cur,
-                    &scratch.up,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    batch,
+                    *g_rows,
+                    h,
                 );
             } else {
-                sh.gate.linear_with_q8_1(
+                if cur_already_q8_1 {
+                    sh.gate.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.q4_cur,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        batch,
+                    );
+                    sh.up.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.q4_cur,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        batch,
+                    );
+                } else {
+                    sh.gate.linear_with_q8_1(
+                        dev,
+                        &scratch.q4_cur,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        batch,
+                    );
+                    sh.up.linear_with_q8_1(
+                        dev,
+                        &scratch.q4_cur,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        batch,
+                    );
+                }
+                if let Some(LoraRuntimeContext::Single(adapter)) = lora
+                    && !adapter.exec_mode.is_merged()
+                    && matches!(
+                        adapter.exec_mode,
+                        LoraExecMode::PackedMultiTarget | LoraExecMode::Auto
+                    )
+                    && (adapter.exec_mode == LoraExecMode::PackedMultiTarget || batch > 4)
+                    && let Some(grp) = adapter.packed_sh_gu.get(&layer_idx)
+                {
+                    grp.apply_2(
+                        dev,
+                        &scratch.q4_cur,
+                        &scratch.lora_h,
+                        &scratch.gate,
+                        &scratch.up,
+                        batch,
+                        adapter.user_scale,
+                    );
+                } else if sh_has_lora {
+                    let sh_dim = sh.gate.rows();
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &sh_g_name,
+                        &scratch.q4_cur,
+                        &scratch.gate,
+                        &scratch.lora_h,
+                        batch,
+                        sh_dim,
+                    );
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &sh_u_name,
+                        &scratch.q4_cur,
+                        &scratch.up,
+                        &scratch.lora_h,
+                        batch,
+                        sh_dim,
+                    );
+                }
+                activation::fused_swiglu(
                     dev,
-                    &scratch.q4_cur,
                     &scratch.gate,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    batch,
-                );
-                sh.up.linear_with_q8_1(
-                    dev,
-                    &scratch.q4_cur,
                     &scratch.up,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    batch,
+                    &scratch.gate,
+                    batch * sh.gate.rows(),
                 );
             }
-            if let Some(LoraRuntimeContext::Single(adapter)) = lora
-                && !adapter.exec_mode.is_merged()
-                && matches!(
-                    adapter.exec_mode,
-                    LoraExecMode::PackedMultiTarget | LoraExecMode::Auto
-                )
-                && (adapter.exec_mode == LoraExecMode::PackedMultiTarget || batch > 4)
-                && let Some(grp) = adapter.packed_sh_gu.get(&layer_idx)
-            {
-                grp.apply_2(
-                    dev,
-                    &scratch.q4_cur,
-                    &scratch.lora_h,
-                    &scratch.gate,
-                    &scratch.up,
-                    batch,
-                    adapter.user_scale,
-                );
-            } else if sh_has_lora {
-                let sh_dim = sh.gate.rows();
-                apply_lora_2d(
-                    dev,
-                    lora,
-                    &sh_g_name,
-                    &scratch.q4_cur,
-                    &scratch.gate,
-                    &scratch.lora_h,
-                    batch,
-                    sh_dim,
-                );
-                apply_lora_2d(
-                    dev,
-                    lora,
-                    &sh_u_name,
-                    &scratch.q4_cur,
-                    &scratch.up,
-                    &scratch.lora_h,
-                    batch,
-                    sh_dim,
-                );
-            }
-            activation::fused_swiglu(
-                dev,
-                &scratch.gate,
-                &scratch.up,
-                &scratch.gate,
-                batch * sh.gate.rows(),
-            );
             sh.down.linear_with_q8_1(
                 dev,
                 &scratch.gate,
@@ -4467,6 +4505,61 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         0.0,
                         false,
                     );
+                } else if batch >= 8
+                    && n_exp <= 512
+                    && let (
+                        PackedMoeProj::GgmlRaw {
+                            raw_u32: g_raw,
+                            dtype: g_dt,
+                            ..
+                        },
+                        PackedMoeProj::GgmlRaw {
+                            raw_u32: u_raw,
+                            dtype: u_dt,
+                            ..
+                        },
+                        PackedMoeProj::GgmlRaw {
+                            raw_u32: d_raw,
+                            dtype: d_dt,
+                            ..
+                        },
+                    ) = (&ffn.gate_exps, &ffn.up_exps, &ffn.down_exps)
+                    && h.is_multiple_of(g_dt.block_size())
+                    && h.is_multiple_of(u_dt.block_size())
+                    && d_ff.is_multiple_of(d_dt.block_size())
+                    && scratch.q4_moe_expert_offsets.len > n_exp
+                    && scratch.q4_moe_sorted_tok.len >= batch * k_used
+                    && scratch.q4_moe_sorted_w.len >= batch * k_used
+                    && scratch.q4_moe_slot_to_sorted.len >= batch * k_used
+                    && scratch.q4_moe_act.len >= batch * k_used * d_ff
+                    && scratch.q4_moe_grouped_out.len >= batch * k_used * h
+                {
+                    moe::moe_forward_ggml_raw_grouped(
+                        dev,
+                        g_raw,
+                        *g_dt,
+                        u_raw,
+                        *u_dt,
+                        d_raw,
+                        *d_dt,
+                        &scratch.q4_cur,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        &scratch.q4_moe_expert_offsets,
+                        &scratch.q4_moe_sorted_tok,
+                        &scratch.q4_moe_sorted_w,
+                        &scratch.q4_moe_slot_to_sorted,
+                        &scratch.q4_moe_act,
+                        &scratch.q4_moe_grouped_out,
+                        shared_opt,
+                        &scratch.q4_block_out,
+                        batch,
+                        n_exp,
+                        h,
+                        d_ff,
+                        k_used,
+                    );
+                    fused_shared_add = shared_opt.is_some();
                 } else {
                     match (&ffn.gate_exps, &ffn.up_exps) {
                         (
