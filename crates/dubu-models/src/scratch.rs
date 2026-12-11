@@ -394,8 +394,8 @@ impl ExecutionScratch {
                 Vec::new()
             },
             mm_moe_slot_out: dev.empty_f32(1),
-            mm_moe_tile_meta: dev.empty_u32(mm_len(512 * 34)),
-            mm_moe_tile_count: dev.empty_u32(mm_len(1)),
+            mm_moe_tile_meta: dev.empty_u32(if is_mm || is_qwen4 { 896 * 34 } else { 1 }),
+            mm_moe_tile_count: dev.empty_u32(1),
             mm_comm_host: if is_mm || is_hy4 {
                 Vec::with_capacity(max_batch * cfg.hidden_size)
             } else {
@@ -1006,6 +1006,162 @@ impl WeightMatrix {
         false
     }
 
+    /// Execute `batch == 1` `U_PROG24` `dp4a` GEMV consuming pre-FWHT-quantized `(x_q8_qs, x_q8_scales)`.
+    pub fn linear_prequantized_fwht_q8_1(
+        &self,
+        dev: &UmaDevice,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        out: &GpuBuffer,
+    ) -> bool {
+        if let Self::UProg24 {
+            plane_hi,
+            plane_lo,
+            scales,
+            rows,
+            cols,
+            ..
+        } = self
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && dev.plane_size_min >= 16
+            && cols.is_multiple_of(32)
+            && plane_hi.len.is_multiple_of(2)
+            && plane_lo.len.is_multiple_of(2)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+                dev,
+                plane_hi,
+                plane_lo,
+                scales,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                *rows,
+                *cols,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Dispatch pre-FWHT `Q8_1` linear projection for `UProg24` across `batch == 1` (GEMV),
+    /// `batch in 2..=15` (multi-token verify GEMV), or `batch >= 16` (`64×64` DP4A GEMM).
+    pub fn linear_prequantized_fwht_q8_1_batch(
+        &self,
+        dev: &UmaDevice,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        out: &GpuBuffer,
+        batch: usize,
+    ) -> bool {
+        if let Self::UProg24 {
+            plane_hi,
+            plane_lo,
+            scales,
+            rows,
+            cols,
+            ..
+        } = self
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && dev.plane_size_min >= 16
+            && cols.is_multiple_of(32)
+        {
+            if batch == 1
+                && plane_hi.len.is_multiple_of(2)
+                && plane_lo.len.is_multiple_of(2)
+                && x_q8_qs.len.is_multiple_of(4)
+            {
+                uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+                    dev,
+                    plane_hi,
+                    plane_lo,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    *rows,
+                    *cols,
+                );
+                return true;
+            }
+            if (2..=15).contains(&batch)
+                && plane_hi.len.is_multiple_of(2)
+                && plane_lo.len.is_multiple_of(2)
+                && x_q8_qs.len.is_multiple_of(4)
+            {
+                uma_quant_kernels::gemv_uprog24_verify_q8_1_dp4a(
+                    dev,
+                    plane_hi,
+                    plane_lo,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    *rows,
+                    *cols,
+                    batch,
+                );
+                return true;
+            }
+            if batch >= 16 {
+                uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+                    dev,
+                    plane_hi,
+                    plane_lo,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    batch,
+                    *rows,
+                    *cols,
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Dispatch pre-FWHT `Q8_1` `2.25 bpw` draft (`plane_hi` only) GEMV for `UProg24` (`batch == 1`).
+    pub fn linear_prequantized_fwht_q8_1_draft(
+        &self,
+        dev: &UmaDevice,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        out: &GpuBuffer,
+    ) -> bool {
+        if let Self::UProg24 {
+            plane_hi,
+            scales,
+            rows,
+            cols,
+            ..
+        } = self
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && dev.plane_size_min >= 16
+            && cols.is_multiple_of(32)
+            && plane_hi.len.is_multiple_of(2)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            uma_quant_kernels::gemv_uprog24_draft_q8_1_dp4a(
+                dev,
+                plane_hi,
+                scales,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                *rows,
+                *cols,
+            );
+            return true;
+        }
+        false
+    }
+
     /// Dispatch linear projection using `Q8_1` activation quantization for `Q8_0` weights
     /// on `batch == 1` (`dp4a` GEMV) and `batch > gemv_max` (WMMA / Split-K `dp4a` GEMM).
     #[allow(clippy::too_many_arguments)]
@@ -1086,6 +1242,54 @@ impl WeightMatrix {
                 );
                 return;
             }
+        }
+        if let Self::UProg24 { cols, .. } = self
+            && dev.supports_native_dp4a
+            && !dev.supports_cmma_f16_f32
+            && dev.supports_f16
+            && dev.plane_size_min >= 16
+            && cols.is_multiple_of(32)
+            && x.len.is_multiple_of(4)
+            && x_q8_qs.len >= (batch * cols / 4).next_multiple_of(4)
+            && x_q8_scales.len >= batch * cols / 32
+        {
+            uma_quant_kernels::fwht_rows_block32_q8_1(dev, x, x_q8_qs, x_q8_scales, batch * *cols);
+            if self.linear_prequantized_fwht_q8_1_batch(dev, x_q8_qs, x_q8_scales, out, batch) {
+                return;
+            }
+        }
+        if let Self::UProg24 {
+            plane_hi,
+            plane_lo,
+            scales,
+            rows,
+            cols,
+            ..
+        } = self
+            && batch == 1
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && dev.plane_size_min >= 16
+            && cols.is_multiple_of(32)
+            && x.len.is_multiple_of(4)
+            && plane_hi.len.is_multiple_of(2)
+            && plane_lo.len.is_multiple_of(2)
+            && x_q8_qs.len >= (cols / 4).next_multiple_of(4)
+            && x_q8_scales.len >= cols / 32
+        {
+            uma_quant_kernels::fwht_rows_block32_q8_1(dev, x, x_q8_qs, x_q8_scales, *cols);
+            uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+                dev,
+                plane_hi,
+                plane_lo,
+                scales,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                *rows,
+                *cols,
+            );
+            return;
         }
         self.linear(dev, x, out, partial_scratch, batch);
     }

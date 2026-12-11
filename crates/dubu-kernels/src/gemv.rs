@@ -4083,12 +4083,15 @@ fn gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel(
     out: &mut [f32],
     out_q8_qs: &mut [u32],
     out_q8_scales: &mut [f32],
+    out_fwht_qs: &mut [u32],
+    out_fwht_scales: &mut [f32],
     hc: u32,
     h: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
     #[comptime] write_f32: bool,
     #[comptime] write_q8_1: bool,
+    #[comptime] write_fwht_q8_1: bool,
 ) {
     let blk = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -4107,6 +4110,7 @@ fn gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel(
     let xd = x_scales[b_blk];
 
     let mut sh_cur = Shared::<[f32]>::new_slice(32usize);
+    let mut sh_amax = Shared::<[f32]>::new_slice(2usize);
     let mut acc = 0.0f32;
     for s in 0..hc_u {
         let row = s * h_u + d;
@@ -4129,25 +4133,102 @@ fn gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel(
     }
     sync_cube();
 
-    if PLANE_POS == 0u32 {
-        let lane = UNIT_POS_PLANE as usize;
-        let active = lane < 32usize;
-        let idx = select(active, lane, 0usize);
+    if write_f32 && !write_q8_1 && tid < 32usize {
+        out[blk * 32usize + tid] = sh_cur[tid];
+    }
+    if write_q8_1 {
+        let active = tid < 32usize;
+        let idx = select(active, tid, 0usize);
         let val = select(active, sh_cur[idx], 0.0f32);
         if write_f32 && active {
             out[blk * 32usize + idx] = val;
         }
-        if write_q8_1 {
-            crate::hyperconn::quantize_subblock32_q8_1(
-                val,
-                active,
-                lane,
-                blk,
-                0usize,
-                h_u / 32usize,
-                out_q8_qs,
-                out_q8_scales,
-            );
+        let mut amax = select(active, f32::abs(val), 0.0f32);
+        amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+        if PLANE_DIM >= 32u32 {
+            amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+        } else {
+            if tid == 0usize {
+                sh_amax[0usize] = amax;
+            }
+            if tid == 16usize {
+                sh_amax[1usize] = amax;
+            }
+            sync_cube();
+            amax = f32::max(sh_amax[0usize], sh_amax[1usize]);
+        }
+        if active {
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            let q = i32::cast_from(f32::clamp(f32::round(val * inv_d), -127.0f32, 127.0f32));
+            let b0 = u32::reinterpret(q) & 0xFFu32;
+            let b1 = plane_shuffle_xor(b0, 1u32);
+            let pair = b0 | (b1 << 8u32);
+            let pair_hi = plane_shuffle_xor(pair, 2u32);
+            if (tid % 4usize) == 0usize {
+                if tid == 0usize {
+                    out_q8_scales[blk] = d;
+                }
+                out_q8_qs[blk * 8usize + tid / 4usize] = pair | (pair_hi << 16u32);
+            }
+        }
+    }
+    if write_fwht_q8_1 {
+        let active = tid < 32usize;
+        let idx = select(active, tid, 0usize);
+        let mut fw = select(active, sh_cur[idx], 0.0f32);
+        let p1 = plane_shuffle_xor(fw, 1u32);
+        fw = select((tid & 1usize) != 0usize, p1 - fw, fw + p1);
+        let p2 = plane_shuffle_xor(fw, 2u32);
+        fw = select((tid & 2usize) != 0usize, p2 - fw, fw + p2);
+        let p4 = plane_shuffle_xor(fw, 4u32);
+        fw = select((tid & 4usize) != 0usize, p4 - fw, fw + p4);
+        let p8 = plane_shuffle_xor(fw, 8u32);
+        fw = select((tid & 8usize) != 0usize, p8 - fw, fw + p8);
+        if active {
+            sh_cur[idx] = fw;
+        }
+        sync_cube();
+        let v16 = if active {
+            let peer = sh_cur[idx ^ 16usize];
+            select((tid & 16usize) != 0usize, peer - fw, fw + peer) * 0.176_776_7_f32
+        } else {
+            0.0f32
+        };
+        let mut amax = f32::abs(v16);
+        amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+        if PLANE_DIM >= 32u32 {
+            amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+        } else {
+            if tid == 0usize {
+                sh_amax[0usize] = amax;
+            }
+            if tid == 16usize {
+                sh_amax[1usize] = amax;
+            }
+            sync_cube();
+            amax = f32::max(sh_amax[0usize], sh_amax[1usize]);
+        }
+        if active {
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            let q = i32::cast_from(f32::clamp(f32::round(v16 * inv_d), -127.0f32, 127.0f32));
+            let b0 = u32::reinterpret(q) & 0xFFu32;
+            let b1 = plane_shuffle_xor(b0, 1u32);
+            let pair = b0 | (b1 << 8u32);
+            let pair_hi = plane_shuffle_xor(pair, 2u32);
+            if (tid % 4usize) == 0usize {
+                if tid == 0usize {
+                    out_fwht_scales[blk] = d;
+                }
+                out_fwht_qs[blk * 8usize + tid / 4usize] = pair | (pair_hi << 16u32);
+            }
         }
     }
 }
@@ -4166,6 +4247,8 @@ fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1_kernel(
     out: &mut [f32],
     out_q8_qs: &mut [u32],
     out_q8_scales: &mut [f32],
+    out_fwht_qs: &mut [u32],
+    out_fwht_scales: &mut [f32],
     hc: u32,
     h: u32,
     cols: u32,
@@ -4173,6 +4256,7 @@ fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1_kernel(
     scales_per_row_u32: u32,
     #[comptime] write_f32: bool,
     #[comptime] write_q8_1: bool,
+    #[comptime] write_fwht_q8_1: bool,
 ) {
     let blk = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -4187,6 +4271,7 @@ fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1_kernel(
     let b_lane = tid % 16usize;
 
     let mut sh_cur = Shared::<[f32]>::new_slice(32usize);
+    let mut sh_amax = Shared::<[f32]>::new_slice(2usize);
 
     for pass in 0..2usize {
         let c = pass * 16usize + sub_id;
@@ -4227,25 +4312,102 @@ fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1_kernel(
     }
     sync_cube();
 
-    if PLANE_POS == 0u32 {
-        let lane = UNIT_POS_PLANE as usize;
-        let active = lane < 32usize;
-        let idx = select(active, lane, 0usize);
+    if write_f32 && !write_q8_1 && tid < 32usize {
+        out[blk * 32usize + tid] = sh_cur[tid];
+    }
+    if write_q8_1 {
+        let active = tid < 32usize;
+        let idx = select(active, tid, 0usize);
         let val = select(active, sh_cur[idx], 0.0f32);
         if write_f32 && active {
             out[blk * 32usize + idx] = val;
         }
-        if write_q8_1 {
-            crate::hyperconn::quantize_subblock32_q8_1(
-                val,
-                active,
-                lane,
-                blk,
-                0usize,
-                h_u / 32usize,
-                out_q8_qs,
-                out_q8_scales,
-            );
+        let mut amax = select(active, f32::abs(val), 0.0f32);
+        amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+        if PLANE_DIM >= 32u32 {
+            amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+        } else {
+            if tid == 0usize {
+                sh_amax[0usize] = amax;
+            }
+            if tid == 16usize {
+                sh_amax[1usize] = amax;
+            }
+            sync_cube();
+            amax = f32::max(sh_amax[0usize], sh_amax[1usize]);
+        }
+        if active {
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            let q = i32::cast_from(f32::clamp(f32::round(val * inv_d), -127.0f32, 127.0f32));
+            let b0 = u32::reinterpret(q) & 0xFFu32;
+            let b1 = plane_shuffle_xor(b0, 1u32);
+            let pair = b0 | (b1 << 8u32);
+            let pair_hi = plane_shuffle_xor(pair, 2u32);
+            if (tid % 4usize) == 0usize {
+                if tid == 0usize {
+                    out_q8_scales[blk] = d;
+                }
+                out_q8_qs[blk * 8usize + tid / 4usize] = pair | (pair_hi << 16u32);
+            }
+        }
+    }
+    if write_fwht_q8_1 {
+        let active = tid < 32usize;
+        let idx = select(active, tid, 0usize);
+        let mut fw = select(active, sh_cur[idx], 0.0f32);
+        let p1 = plane_shuffle_xor(fw, 1u32);
+        fw = select((tid & 1usize) != 0usize, p1 - fw, fw + p1);
+        let p2 = plane_shuffle_xor(fw, 2u32);
+        fw = select((tid & 2usize) != 0usize, p2 - fw, fw + p2);
+        let p4 = plane_shuffle_xor(fw, 4u32);
+        fw = select((tid & 4usize) != 0usize, p4 - fw, fw + p4);
+        let p8 = plane_shuffle_xor(fw, 8u32);
+        fw = select((tid & 8usize) != 0usize, p8 - fw, fw + p8);
+        if active {
+            sh_cur[idx] = fw;
+        }
+        sync_cube();
+        let v16 = if active {
+            let peer = sh_cur[idx ^ 16usize];
+            select((tid & 16usize) != 0usize, peer - fw, fw + peer) * 0.176_776_7_f32
+        } else {
+            0.0f32
+        };
+        let mut amax = f32::abs(v16);
+        amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+        if PLANE_DIM >= 32u32 {
+            amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+        } else {
+            if tid == 0usize {
+                sh_amax[0usize] = amax;
+            }
+            if tid == 16usize {
+                sh_amax[1usize] = amax;
+            }
+            sync_cube();
+            amax = f32::max(sh_amax[0usize], sh_amax[1usize]);
+        }
+        if active {
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            let q = i32::cast_from(f32::clamp(f32::round(v16 * inv_d), -127.0f32, 127.0f32));
+            let b0 = u32::reinterpret(q) & 0xFFu32;
+            let b1 = plane_shuffle_xor(b0, 1u32);
+            let pair = b0 | (b1 << 8u32);
+            let pair_hi = plane_shuffle_xor(pair, 2u32);
+            if (tid % 4usize) == 0usize {
+                if tid == 0usize {
+                    out_fwht_scales[blk] = d;
+                }
+                out_fwht_qs[blk * 8usize + tid / 4usize] = pair | (pair_hi << 16u32);
+            }
         }
     }
 }
@@ -5415,8 +5577,13 @@ fn gemv_q8_b1_tuning(dev: &UmaDevice, _rows: usize, _cols: usize) -> (u32, u32) 
             .filter(|&v| matches!(v, 1 | 2 | 4))
     });
     let plane_dim = dev.profile.plane_dim.max(1);
-    let rpp = rpp_ov.unwrap_or(1);
-    let wpg = wpg_ov.unwrap_or(1);
+    let (default_rpp, default_wpg) = if dev.profile.family == dubu_core::TargetFamily::IntelArcUma {
+        (2, 2)
+    } else {
+        (1, 1)
+    };
+    let rpp = rpp_ov.unwrap_or(default_rpp);
+    let wpg = wpg_ov.unwrap_or(default_wpg);
     let desired_cdim = (plane_dim * wpg).clamp(plane_dim, 256);
     (rpp, desired_cdim)
 }
@@ -5580,6 +5747,7 @@ fn gemv_q8_0_q8_1_hc_down_inject_q8_1_b1_kernel(
     let sub_id = tid / 16usize;
     let b_lane = tid % 16usize;
     let mut sh_cur = Shared::<[f32]>::new_slice(32usize);
+    let mut sh_amax = Shared::<[f32]>::new_slice(2usize);
 
     for pass in 0..2usize {
         let c = pass * 16usize + sub_id;
@@ -5619,25 +5787,47 @@ fn gemv_q8_0_q8_1_hc_down_inject_q8_1_b1_kernel(
     }
     sync_cube();
 
-    if !is_inj_blk && PLANE_POS == 0u32 {
-        let lane = UNIT_POS_PLANE as usize;
-        let active = lane < 32usize;
-        let idx = select(active, lane, 0usize);
+    if !is_inj_blk && write_f32 && !write_q8_1 && tid < 32usize {
+        lo_out[blk * 32usize + tid] = sh_cur[tid];
+    }
+    if !is_inj_blk && write_q8_1 {
+        let active = tid < 32usize;
+        let idx = select(active, tid, 0usize);
         let val = select(active, sh_cur[idx], 0.0f32);
         if write_f32 && active {
             lo_out[blk * 32usize + idx] = val;
         }
-        if write_q8_1 {
-            crate::hyperconn::quantize_subblock32_q8_1(
-                val,
-                active,
-                lane,
-                blk,
-                0usize,
-                lr / 32usize,
-                lo_q8_qs,
-                lo_q8_scales,
-            );
+        let mut amax = select(active, f32::abs(val), 0.0f32);
+        amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+        if PLANE_DIM >= 32u32 {
+            amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+        } else {
+            if tid == 0usize {
+                sh_amax[0usize] = amax;
+            }
+            if tid == 16usize {
+                sh_amax[1usize] = amax;
+            }
+            sync_cube();
+            amax = f32::max(sh_amax[0usize], sh_amax[1usize]);
+        }
+        if active {
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            let q = i32::cast_from(f32::clamp(f32::round(val * inv_d), -127.0f32, 127.0f32));
+            let b0 = u32::reinterpret(q) & 0xFFu32;
+            let b1 = plane_shuffle_xor(b0, 1u32);
+            let pair = b0 | (b1 << 8u32);
+            let pair_hi = plane_shuffle_xor(pair, 2u32);
+            if (tid % 4usize) == 0usize {
+                if tid == 0usize {
+                    lo_q8_scales[blk] = d;
+                }
+                lo_q8_qs[blk * 8usize + tid / 4usize] = pair | (pair_hi << 16u32);
+            }
         }
     }
 }
@@ -5660,19 +5850,59 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) {
+    gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
+        dev,
+        up_qs,
+        up_scales,
+        x_qs,
+        x_scales,
+        xn,
+        out_opt,
+        out_q8_qs,
+        out_q8_scales,
+        None,
+        hc,
+        h,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+    );
+}
+
+/// Host wrapper for fused `B=1` `hc_up` + sigmoid collapse + optional `Q8_1` + pre-FWHT `Q8_1` quantization.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
+    dev: &UmaDevice,
+    up_qs: &GpuBuffer,
+    up_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    xn: &GpuBuffer,
+    out_opt: Option<&GpuBuffer>,
+    out_q8_qs: Option<&GpuBuffer>,
+    out_q8_scales: Option<&GpuBuffer>,
+    out_fwht_q8: Option<(&GpuBuffer, &GpuBuffer)>,
+    hc: usize,
+    h: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
     assert!(
         h.is_multiple_of(32) && cols.is_multiple_of(32) && dev.profile.plane_dim >= 32,
         "gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1 requires h%32==0, cols%32==0, plane_dim>=32"
     );
     let write_f32 = out_opt.is_some();
     let write_q8_1 = out_q8_qs.is_some() && out_q8_scales.is_some();
+    let write_fwht_q8_1 = out_fwht_q8.is_some();
     assert!(
-        write_f32 || write_q8_1,
+        write_f32 || write_q8_1 || write_fwht_q8_1,
         "gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1 needs at least one output"
     );
     let out = out_opt.unwrap_or(xn);
     let q8_qs = out_q8_qs.unwrap_or(x_qs);
     let q8_sc = out_q8_scales.unwrap_or(x_scales);
+    let (fw_qs, fw_sc) = out_fwht_q8.unwrap_or((q8_qs, q8_sc));
     if cols == 256 {
         unsafe {
             gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel::launch_unchecked(
@@ -5687,12 +5917,15 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
                 out.as_arg(),
                 q8_qs.as_arg(),
                 q8_sc.as_arg(),
+                fw_qs.as_arg(),
+                fw_sc.as_arg(),
                 hc as u32,
                 h as u32,
                 qs_row_stride_u32 as u32,
                 scales_per_row_u32 as u32,
                 write_f32,
                 write_q8_1,
+                write_fwht_q8_1,
             );
         }
         dev.record_launch();
@@ -5711,6 +5944,8 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
             out.as_arg(),
             q8_qs.as_arg(),
             q8_sc.as_arg(),
+            fw_qs.as_arg(),
+            fw_sc.as_arg(),
             hc as u32,
             h as u32,
             cols as u32,
@@ -5718,6 +5953,7 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1(
             scales_per_row_u32 as u32,
             write_f32,
             write_q8_1,
+            write_fwht_q8_1,
         );
     }
     dev.record_launch();

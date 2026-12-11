@@ -4,9 +4,10 @@ use dubu_core::DType;
 use half::f16;
 
 use crate::backend::{GpuBuffer, UmaDevice};
+use crate::deltanet::shuffle_sum_16;
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use crate::gemv::q8_0_q8_1_vec4_dot_acc;
-use crate::uma_quant_kernels::unpack_ue5m3;
+use crate::uma_quant_kernels::{unpack_ue5m3, uprog24_dot4, uprog24_draft_u8x4, uprog24_u8x4};
 
 fn use_wmma_grouped_moe() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2652,7 +2653,7 @@ fn moe_topk_softmax_dispatch(
         dev.record_launch();
         return;
     }
-    if dev.profile.plane_dim == 32 && n_experts <= 256 {
+    if dev.has_fixed_plane_dim(32) && n_experts <= 256 {
         unsafe {
             moe_topk_softmax_w32_kernel::launch_unchecked(
                 &dev.client,
@@ -3489,7 +3490,7 @@ pub fn moe_topk_sigmoid_bias(
     );
     let has_bias = bias.is_some();
     let bias_buf = bias.unwrap_or(router_logits);
-    if dev.profile.plane_dim == 32 && n_experts <= 256 {
+    if dev.has_fixed_plane_dim(32) && n_experts <= 256 {
         unsafe {
             moe_topk_sigmoid_bias_w32_kernel::launch_unchecked(
                 &dev.client,
@@ -8177,15 +8178,671 @@ fn moe_down_weighted_uprog24_kernel(
     }
 }
 
-/// Multi-plane vectorized Stage 1 for `U_PROG24` MoE with 128-bit `vec4` `x_rot` loads.
+#[cube]
+fn uprog24_draft_dot4(hh: u32, xf0: f32, xf1: f32, xf2: f32, xf3: f32, acc: f32) -> f32 {
+    fma(
+        f32::cast_from((hh >> 6u32) & 3u32),
+        xf3,
+        fma(
+            f32::cast_from((hh >> 4u32) & 3u32),
+            xf2,
+            fma(
+                f32::cast_from((hh >> 2u32) & 3u32),
+                xf1,
+                fma(f32::cast_from(hh & 3u32), xf0, acc),
+            ),
+        ),
+    )
+}
+
+/// GPU tile-16 builder supporting up to `MAX_EXPERTS_GPU` (512) experts (used by Qwen4 256-expert tiled MoE).
+#[allow(clippy::manual_div_ceil)]
+#[cube(launch_unchecked)]
+fn moe_build_tiles16_any_gpu_kernel(
+    top_idx: &[u32],
+    tile_meta: &mut [u32],
+    tile_count: &mut [u32],
+    n_slots: u32,
+    k_used: u32,
+    n_experts: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let ns = n_slots as usize;
+    let ku = k_used as usize;
+    let n_exp = n_experts as usize;
+
+    let mut sh_top = Shared::<[u32]>::new_slice(6144usize);
+    let mut sh_cnt = Shared::<[u32]>::new_slice(MAX_EXPERTS_GPU);
+    let mut sh_off = Shared::<[u32]>::new_slice(MAX_EXPERTS_GPU);
+
+    let mut li = tid;
+    while li < ns {
+        sh_top[li] = top_idx[li];
+        li += 256usize;
+    }
+    sync_cube();
+
+    let mut e = tid;
+    while e < n_exp {
+        let exp_u = e as u32;
+        let mut cnt = 0usize;
+        for i in 0..ns {
+            if sh_top[i] == exp_u {
+                cnt += 1usize;
+            }
+        }
+        sh_cnt[e] = ((cnt + 15usize) / 16usize) as u32;
+        e += 256usize;
+    }
+    sync_cube();
+
+    if tid == 0usize {
+        let mut acc = 0u32;
+        for ex in 0..n_exp {
+            sh_off[ex] = acc;
+            acc += sh_cnt[ex];
+        }
+        tile_count[0] = acc;
+    }
+    sync_cube();
+
+    let mut ew = tid;
+    while ew < n_exp {
+        let n_tiles_e = sh_cnt[ew] as usize;
+        if n_tiles_e > 0usize {
+            let exp_u = ew as u32;
+            let mut cnt = 0usize;
+            for i in 0..ns {
+                if sh_top[i] == exp_u {
+                    cnt += 1usize;
+                }
+            }
+            let base_tile = sh_off[ew] as usize;
+            let mut seen = 0usize;
+            for i in 0..ns {
+                if sh_top[i] == exp_u {
+                    let tile_idx = base_tile + (seen / 16usize);
+                    let pos = seen % 16usize;
+                    let tm = tile_idx * 34usize;
+                    if pos == 0usize {
+                        let rem = cnt - seen;
+                        let tcnt = if rem >= 16usize { 16u32 } else { rem as u32 };
+                        tile_meta[tm] = exp_u;
+                        tile_meta[tm + 1usize] = tcnt;
+                    }
+                    tile_meta[tm + 2usize + pos * 2usize] = (i / ku) as u32;
+                    tile_meta[tm + 3usize + pos * 2usize] = (i % ku) as u32;
+                    seen += 1usize;
+                }
+            }
+        }
+        ew += 256usize;
+    }
+}
+
+/// Token-grouped (`M <= 16` per expert tile) non-WMMA Stage 1 for `U_PROG24` MoE (`CubeDim = 128`, 8 Wave16s x 2 rows).
+/// Reuses `gate_hi/lo/sc` and `up_hi/lo/sc` `vec2` loads across up to 4 active tokens per inner pass.
 #[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
-fn moe_gate_up_swiglu_uprog24_vec4_kernel(
-    gate_hi: &[u32],
-    gate_lo: &[u32],
+fn moe_gate_up_swiglu_uprog24_tiled_vec2_kernel(
+    gate_hi: &[Vector<u32, Const<2>>],
+    gate_lo: &[Vector<u32, Const<2>>],
     gate_sc: &[u32],
-    up_hi: &[u32],
-    up_lo: &[u32],
+    up_hi: &[Vector<u32, Const<2>>],
+    up_lo: &[Vector<u32, Const<2>>],
+    up_sc: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    tile_meta: &[u32],
+    tile_count: &[u32],
+    act_out: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+    alpha: f32,
+    limit: f32,
+    #[comptime] use_oai: bool,
+) {
+    let tile = CUBE_POS_Y as usize;
+    if tile >= (tile_count[0] as usize) {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let dff_u = d_ff as usize;
+    let h_u = h as usize;
+    let ku = k_used as usize;
+    let bpr = h_u / 32usize;
+    let vec4_h = h_u / 4usize;
+
+    let row0 = (CUBE_POS_X as usize) * 16usize + wave * 2usize;
+    if row0 >= dff_u {
+        terminate!();
+    }
+    let row1 = row0 + 1usize;
+    let has_r1 = row1 < dff_u;
+    let rq = row0 / 4usize;
+    let sc_sh0 = ((row0 % 4usize) * 8usize) as u32;
+    let sc_sh1 = sc_sh0 + 8u32;
+
+    let tm = tile * 34usize;
+    let exp_id = tile_meta[tm] as usize;
+    let cnt = tile_meta[tm + 1usize] as usize;
+    let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+    let sc_base = exp_id * (sc_exp_stride as usize);
+
+    let r0_off = row0 * bpr;
+    let r1_off = if has_r1 { row1 * bpr } else { r0_off };
+
+    let mut t_off = 0usize;
+    while t_off < cnt {
+        let tok0 = tile_meta[tm + 2usize + t_off * 2usize] as usize;
+        let sl0 = tile_meta[tm + 3usize + t_off * 2usize] as usize;
+        let has1 = t_off + 1usize < cnt;
+        let has2 = t_off + 2usize < cnt;
+        let has3 = t_off + 3usize < cnt;
+        let tok1 = if has1 {
+            tile_meta[tm + 2usize + (t_off + 1usize) * 2usize] as usize
+        } else {
+            tok0
+        };
+        let sl1 = if has1 {
+            tile_meta[tm + 3usize + (t_off + 1usize) * 2usize] as usize
+        } else {
+            sl0
+        };
+        let tok2 = if has2 {
+            tile_meta[tm + 2usize + (t_off + 2usize) * 2usize] as usize
+        } else {
+            tok0
+        };
+        let sl2 = if has2 {
+            tile_meta[tm + 3usize + (t_off + 2usize) * 2usize] as usize
+        } else {
+            sl0
+        };
+        let tok3 = if has3 {
+            tile_meta[tm + 2usize + (t_off + 3usize) * 2usize] as usize
+        } else {
+            tok0
+        };
+        let sl3 = if has3 {
+            tile_meta[tm + 3usize + (t_off + 3usize) * 2usize] as usize
+        } else {
+            sl0
+        };
+
+        let xb0_base = tok0 * vec4_h;
+        let xb1_base = tok1 * vec4_h;
+        let xb2_base = tok2 * vec4_h;
+        let xb3_base = tok3 * vec4_h;
+
+        let mut g0_0 = 0.0f32;
+        let mut g0_1 = 0.0f32;
+        let mut g0_2 = 0.0f32;
+        let mut g0_3 = 0.0f32;
+        let mut g1_0 = 0.0f32;
+        let mut g1_1 = 0.0f32;
+        let mut g1_2 = 0.0f32;
+        let mut g1_3 = 0.0f32;
+
+        let mut u0_0 = 0.0f32;
+        let mut u0_1 = 0.0f32;
+        let mut u0_2 = 0.0f32;
+        let mut u0_3 = 0.0f32;
+        let mut u1_0 = 0.0f32;
+        let mut u1_1 = 0.0f32;
+        let mut u1_2 = 0.0f32;
+        let mut u1_3 = 0.0f32;
+
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let g_sp = gate_sc[sc_base + rq * bpr + b_idx];
+            let u_sp = up_sc[sc_base + rq * bpr + b_idx];
+            let gs0 = unpack_ue5m3(g_sp >> sc_sh0);
+            let gs1 = unpack_ue5m3(g_sp >> sc_sh1);
+            let us0 = unpack_ue5m3(u_sp >> sc_sh0);
+            let us1 = unpack_ue5m3(u_sp >> sc_sh1);
+
+            let ghv0 = gate_hi[bp_base + r0_off + b_idx];
+            let glv0 = gate_lo[bp_base + r0_off + b_idx];
+            let ghv1 = gate_hi[bp_base + r1_off + b_idx];
+            let glv1 = gate_lo[bp_base + r1_off + b_idx];
+            let uhv0 = up_hi[bp_base + r0_off + b_idx];
+            let ulv0 = up_lo[bp_base + r0_off + b_idx];
+            let uhv1 = up_hi[bp_base + r1_off + b_idx];
+            let ulv1 = up_lo[bp_base + r1_off + b_idx];
+
+            let mut dg0_0 = 0.0f32;
+            let mut dg0_1 = 0.0f32;
+            let mut dg0_2 = 0.0f32;
+            let mut dg0_3 = 0.0f32;
+            let mut dg1_0 = 0.0f32;
+            let mut dg1_1 = 0.0f32;
+            let mut dg1_2 = 0.0f32;
+            let mut dg1_3 = 0.0f32;
+
+            let mut du0_0 = 0.0f32;
+            let mut du0_1 = 0.0f32;
+            let mut du0_2 = 0.0f32;
+            let mut du0_3 = 0.0f32;
+            let mut du1_0 = 0.0f32;
+            let mut du1_1 = 0.0f32;
+            let mut du1_2 = 0.0f32;
+            let mut du1_3 = 0.0f32;
+
+            let mut sx0 = 0.0f32;
+            let mut sx1 = 0.0f32;
+            let mut sx2 = 0.0f32;
+            let mut sx3 = 0.0f32;
+
+            #[unroll]
+            for half in 0..2usize {
+                let gh0 = ghv0.extract(half);
+                let gl0 = glv0.extract(half);
+                let gh1 = ghv1.extract(half);
+                let gl1 = glv1.extract(half);
+                let uh0 = uhv0.extract(half);
+                let ul0 = ulv0.extract(half);
+                let uh1 = uhv1.extract(half);
+                let ul1 = ulv1.extract(half);
+                let xb = b_idx * 8usize + half * 4usize;
+
+                #[unroll]
+                for k4 in 0..4usize {
+                    let sh8 = (k4 * 8usize) as u32;
+                    let ghh0 = gh0 >> sh8;
+                    let gll0 = gl0 >> sh8;
+                    let ghh1 = gh1 >> sh8;
+                    let gll1 = gl1 >> sh8;
+                    let uhh0 = uh0 >> sh8;
+                    let ull0 = ul0 >> sh8;
+                    let uhh1 = uh1 >> sh8;
+                    let ull1 = ul1 >> sh8;
+
+                    let xv0 = x_rot[xb0_base + xb + k4];
+                    let x00 = xv0.extract(0usize);
+                    let x01 = xv0.extract(1usize);
+                    let x02 = xv0.extract(2usize);
+                    let x03 = xv0.extract(3usize);
+                    sx0 += x00 + x01 + x02 + x03;
+                    dg0_0 = uprog24_dot4(ghh0, gll0, x00, x01, x02, x03, dg0_0);
+                    dg1_0 = uprog24_dot4(ghh1, gll1, x00, x01, x02, x03, dg1_0);
+                    du0_0 = uprog24_dot4(uhh0, ull0, x00, x01, x02, x03, du0_0);
+                    du1_0 = uprog24_dot4(uhh1, ull1, x00, x01, x02, x03, du1_0);
+
+                    if has1 {
+                        let xv1 = x_rot[xb1_base + xb + k4];
+                        let x10 = xv1.extract(0usize);
+                        let x11 = xv1.extract(1usize);
+                        let x12 = xv1.extract(2usize);
+                        let x13 = xv1.extract(3usize);
+                        sx1 += x10 + x11 + x12 + x13;
+                        dg0_1 = uprog24_dot4(ghh0, gll0, x10, x11, x12, x13, dg0_1);
+                        dg1_1 = uprog24_dot4(ghh1, gll1, x10, x11, x12, x13, dg1_1);
+                        du0_1 = uprog24_dot4(uhh0, ull0, x10, x11, x12, x13, du0_1);
+                        du1_1 = uprog24_dot4(uhh1, ull1, x10, x11, x12, x13, du1_1);
+                    }
+                    if has2 {
+                        let xv2 = x_rot[xb2_base + xb + k4];
+                        let x20 = xv2.extract(0usize);
+                        let x21 = xv2.extract(1usize);
+                        let x22 = xv2.extract(2usize);
+                        let x23 = xv2.extract(3usize);
+                        sx2 += x20 + x21 + x22 + x23;
+                        dg0_2 = uprog24_dot4(ghh0, gll0, x20, x21, x22, x23, dg0_2);
+                        dg1_2 = uprog24_dot4(ghh1, gll1, x20, x21, x22, x23, dg1_2);
+                        du0_2 = uprog24_dot4(uhh0, ull0, x20, x21, x22, x23, du0_2);
+                        du1_2 = uprog24_dot4(uhh1, ull1, x20, x21, x22, x23, du1_2);
+                    }
+                    if has3 {
+                        let xv3 = x_rot[xb3_base + xb + k4];
+                        let x30 = xv3.extract(0usize);
+                        let x31 = xv3.extract(1usize);
+                        let x32 = xv3.extract(2usize);
+                        let x33 = xv3.extract(3usize);
+                        sx3 += x30 + x31 + x32 + x33;
+                        dg0_3 = uprog24_dot4(ghh0, gll0, x30, x31, x32, x33, dg0_3);
+                        dg1_3 = uprog24_dot4(ghh1, gll1, x30, x31, x32, x33, dg1_3);
+                        du0_3 = uprog24_dot4(uhh0, ull0, x30, x31, x32, x33, du0_3);
+                        du1_3 = uprog24_dot4(uhh1, ull1, x30, x31, x32, x33, du1_3);
+                    }
+                }
+            }
+
+            let bx0 = 7.5f32 * sx0;
+            g0_0 = fma(gs0, dg0_0 - bx0, g0_0);
+            g1_0 = fma(gs1, dg1_0 - bx0, g1_0);
+            u0_0 = fma(us0, du0_0 - bx0, u0_0);
+            u1_0 = fma(us1, du1_0 - bx0, u1_0);
+            if has1 {
+                let bx1 = 7.5f32 * sx1;
+                g0_1 = fma(gs0, dg0_1 - bx1, g0_1);
+                g1_1 = fma(gs1, dg1_1 - bx1, g1_1);
+                u0_1 = fma(us0, du0_1 - bx1, u0_1);
+                u1_1 = fma(us1, du1_1 - bx1, u1_1);
+            }
+            if has2 {
+                let bx2 = 7.5f32 * sx2;
+                g0_2 = fma(gs0, dg0_2 - bx2, g0_2);
+                g1_2 = fma(gs1, dg1_2 - bx2, g1_2);
+                u0_2 = fma(us0, du0_2 - bx2, u0_2);
+                u1_2 = fma(us1, du1_2 - bx2, u1_2);
+            }
+            if has3 {
+                let bx3 = 7.5f32 * sx3;
+                g0_3 = fma(gs0, dg0_3 - bx3, g0_3);
+                g1_3 = fma(gs1, dg1_3 - bx3, g1_3);
+                u0_3 = fma(us0, du0_3 - bx3, u0_3);
+                u1_3 = fma(us1, du1_3 - bx3, u1_3);
+            }
+
+            b_idx += 16usize;
+        }
+
+        let sg0_0 = shuffle_sum_16(g0_0);
+        let su0_0 = shuffle_sum_16(u0_0);
+        let sg1_0 = shuffle_sum_16(g1_0);
+        let su1_0 = shuffle_sum_16(u1_0);
+        if lane == 0usize {
+            let b = (tok0 * ku + sl0) * dff_u + row0;
+            act_out[b] = swiglu_act_val(sg0_0, su0_0, alpha, limit, use_oai);
+            if has_r1 {
+                act_out[b + 1usize] = swiglu_act_val(sg1_0, su1_0, alpha, limit, use_oai);
+            }
+        }
+        if has1 {
+            let sg0_1 = shuffle_sum_16(g0_1);
+            let su0_1 = shuffle_sum_16(u0_1);
+            let sg1_1 = shuffle_sum_16(g1_1);
+            let su1_1 = shuffle_sum_16(u1_1);
+            if lane == 0usize {
+                let b = (tok1 * ku + sl1) * dff_u + row0;
+                act_out[b] = swiglu_act_val(sg0_1, su0_1, alpha, limit, use_oai);
+                if has_r1 {
+                    act_out[b + 1usize] = swiglu_act_val(sg1_1, su1_1, alpha, limit, use_oai);
+                }
+            }
+        }
+        if has2 {
+            let sg0_2 = shuffle_sum_16(g0_2);
+            let su0_2 = shuffle_sum_16(u0_2);
+            let sg1_2 = shuffle_sum_16(g1_2);
+            let su1_2 = shuffle_sum_16(u1_2);
+            if lane == 0usize {
+                let b = (tok2 * ku + sl2) * dff_u + row0;
+                act_out[b] = swiglu_act_val(sg0_2, su0_2, alpha, limit, use_oai);
+                if has_r1 {
+                    act_out[b + 1usize] = swiglu_act_val(sg1_2, su1_2, alpha, limit, use_oai);
+                }
+            }
+        }
+        if has3 {
+            let sg0_3 = shuffle_sum_16(g0_3);
+            let su0_3 = shuffle_sum_16(u0_3);
+            let sg1_3 = shuffle_sum_16(g1_3);
+            let su1_3 = shuffle_sum_16(u1_3);
+            if lane == 0usize {
+                let b = (tok3 * ku + sl3) * dff_u + row0;
+                act_out[b] = swiglu_act_val(sg0_3, su0_3, alpha, limit, use_oai);
+                if has_r1 {
+                    act_out[b + 1usize] = swiglu_act_val(sg1_3, su1_3, alpha, limit, use_oai);
+                }
+            }
+        }
+        t_off += 4usize;
+    }
+}
+
+/// Token-grouped (`M <= 16` per expert tile) non-WMMA Stage 2 for `U_PROG24` MoE (`CubeDim = 128`, 8 Wave16s x 2 rows).
+/// Reuses `down_hi/lo/sc` `vec2` loads across up to 4 active tokens per inner pass, writing unweighted `slot_out`.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_down_uprog24_tiled_vec2_kernel(
+    down_hi: &[Vector<u32, Const<2>>],
+    down_lo: &[Vector<u32, Const<2>>],
+    down_sc: &[u32],
+    act_rot: &[Vector<f32, Const<4>>],
+    tile_meta: &[u32],
+    tile_count: &[u32],
+    slot_out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+) {
+    let tile = CUBE_POS_Y as usize;
+    if tile >= (tile_count[0] as usize) {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let h_u = h as usize;
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+    let bpr = dff_u / 32usize;
+    let vec4_dff = dff_u / 4usize;
+
+    let row0 = (CUBE_POS_X as usize) * 16usize + wave * 2usize;
+    if row0 >= h_u {
+        terminate!();
+    }
+    let row1 = row0 + 1usize;
+    let has_r1 = row1 < h_u;
+    let rq = row0 / 4usize;
+    let sc_sh0 = ((row0 % 4usize) * 8usize) as u32;
+    let sc_sh1 = sc_sh0 + 8u32;
+
+    let tm = tile * 34usize;
+    let exp_id = tile_meta[tm] as usize;
+    let cnt = tile_meta[tm + 1usize] as usize;
+    let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+    let sc_base = exp_id * (sc_exp_stride as usize);
+
+    let r0_off = row0 * bpr;
+    let r1_off = if has_r1 { row1 * bpr } else { r0_off };
+
+    let mut t_off = 0usize;
+    while t_off < cnt {
+        let tok0 = tile_meta[tm + 2usize + t_off * 2usize] as usize;
+        let sl0 = tile_meta[tm + 3usize + t_off * 2usize] as usize;
+        let has1 = t_off + 1usize < cnt;
+        let has2 = t_off + 2usize < cnt;
+        let has3 = t_off + 3usize < cnt;
+        let slot0_idx = tok0 * ku + sl0;
+        let slot1_idx = if has1 {
+            (tile_meta[tm + 2usize + (t_off + 1usize) * 2usize] as usize) * ku
+                + (tile_meta[tm + 3usize + (t_off + 1usize) * 2usize] as usize)
+        } else {
+            slot0_idx
+        };
+        let slot2_idx = if has2 {
+            (tile_meta[tm + 2usize + (t_off + 2usize) * 2usize] as usize) * ku
+                + (tile_meta[tm + 3usize + (t_off + 2usize) * 2usize] as usize)
+        } else {
+            slot0_idx
+        };
+        let slot3_idx = if has3 {
+            (tile_meta[tm + 2usize + (t_off + 3usize) * 2usize] as usize) * ku
+                + (tile_meta[tm + 3usize + (t_off + 3usize) * 2usize] as usize)
+        } else {
+            slot0_idx
+        };
+
+        let ab0_base = slot0_idx * vec4_dff;
+        let ab1_base = slot1_idx * vec4_dff;
+        let ab2_base = slot2_idx * vec4_dff;
+        let ab3_base = slot3_idx * vec4_dff;
+
+        let mut a0_0 = 0.0f32;
+        let mut a0_1 = 0.0f32;
+        let mut a0_2 = 0.0f32;
+        let mut a0_3 = 0.0f32;
+        let mut a1_0 = 0.0f32;
+        let mut a1_1 = 0.0f32;
+        let mut a1_2 = 0.0f32;
+        let mut a1_3 = 0.0f32;
+
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let sp = down_sc[sc_base + rq * bpr + b_idx];
+            let s0 = unpack_ue5m3(sp >> sc_sh0);
+            let s1 = unpack_ue5m3(sp >> sc_sh1);
+
+            let hv0 = down_hi[bp_base + r0_off + b_idx];
+            let lv0 = down_lo[bp_base + r0_off + b_idx];
+            let hv1 = down_hi[bp_base + r1_off + b_idx];
+            let lv1 = down_lo[bp_base + r1_off + b_idx];
+
+            let mut d0_0 = 0.0f32;
+            let mut d0_1 = 0.0f32;
+            let mut d0_2 = 0.0f32;
+            let mut d0_3 = 0.0f32;
+            let mut d1_0 = 0.0f32;
+            let mut d1_1 = 0.0f32;
+            let mut d1_2 = 0.0f32;
+            let mut d1_3 = 0.0f32;
+
+            let mut sx0 = 0.0f32;
+            let mut sx1 = 0.0f32;
+            let mut sx2 = 0.0f32;
+            let mut sx3 = 0.0f32;
+
+            #[unroll]
+            for half in 0..2usize {
+                let h0 = hv0.extract(half);
+                let l0 = lv0.extract(half);
+                let h1 = hv1.extract(half);
+                let l1 = lv1.extract(half);
+                let ab = b_idx * 8usize + half * 4usize;
+
+                #[unroll]
+                for k4 in 0..4usize {
+                    let sh8 = (k4 * 8usize) as u32;
+                    let hh0 = h0 >> sh8;
+                    let ll0 = l0 >> sh8;
+                    let hh1 = h1 >> sh8;
+                    let ll1 = l1 >> sh8;
+
+                    let av0 = act_rot[ab0_base + ab + k4];
+                    let a00 = av0.extract(0usize);
+                    let a01 = av0.extract(1usize);
+                    let a02 = av0.extract(2usize);
+                    let a03 = av0.extract(3usize);
+                    sx0 += a00 + a01 + a02 + a03;
+                    d0_0 = uprog24_dot4(hh0, ll0, a00, a01, a02, a03, d0_0);
+                    d1_0 = uprog24_dot4(hh1, ll1, a00, a01, a02, a03, d1_0);
+
+                    if has1 {
+                        let av1 = act_rot[ab1_base + ab + k4];
+                        let a10 = av1.extract(0usize);
+                        let a11 = av1.extract(1usize);
+                        let a12 = av1.extract(2usize);
+                        let a13 = av1.extract(3usize);
+                        sx1 += a10 + a11 + a12 + a13;
+                        d0_1 = uprog24_dot4(hh0, ll0, a10, a11, a12, a13, d0_1);
+                        d1_1 = uprog24_dot4(hh1, ll1, a10, a11, a12, a13, d1_1);
+                    }
+                    if has2 {
+                        let av2 = act_rot[ab2_base + ab + k4];
+                        let a20 = av2.extract(0usize);
+                        let a21 = av2.extract(1usize);
+                        let a22 = av2.extract(2usize);
+                        let a23 = av2.extract(3usize);
+                        sx2 += a20 + a21 + a22 + a23;
+                        d0_2 = uprog24_dot4(hh0, ll0, a20, a21, a22, a23, d0_2);
+                        d1_2 = uprog24_dot4(hh1, ll1, a20, a21, a22, a23, d1_2);
+                    }
+                    if has3 {
+                        let av3 = act_rot[ab3_base + ab + k4];
+                        let a30 = av3.extract(0usize);
+                        let a31 = av3.extract(1usize);
+                        let a32 = av3.extract(2usize);
+                        let a33 = av3.extract(3usize);
+                        sx3 += a30 + a31 + a32 + a33;
+                        d0_3 = uprog24_dot4(hh0, ll0, a30, a31, a32, a33, d0_3);
+                        d1_3 = uprog24_dot4(hh1, ll1, a30, a31, a32, a33, d1_3);
+                    }
+                }
+            }
+
+            a0_0 = fma(s0, d0_0 - 7.5f32 * sx0, a0_0);
+            a1_0 = fma(s1, d1_0 - 7.5f32 * sx0, a1_0);
+            if has1 {
+                let bx1 = 7.5f32 * sx1;
+                a0_1 = fma(s0, d0_1 - bx1, a0_1);
+                a1_1 = fma(s1, d1_1 - bx1, a1_1);
+            }
+            if has2 {
+                let bx2 = 7.5f32 * sx2;
+                a0_2 = fma(s0, d0_2 - bx2, a0_2);
+                a1_2 = fma(s1, d1_2 - bx2, a1_2);
+            }
+            if has3 {
+                let bx3 = 7.5f32 * sx3;
+                a0_3 = fma(s0, d0_3 - bx3, a0_3);
+                a1_3 = fma(s1, d1_3 - bx3, a1_3);
+            }
+
+            b_idx += 16usize;
+        }
+
+        let r0_0 = shuffle_sum_16(a0_0);
+        let r1_0 = shuffle_sum_16(a1_0);
+        if lane == 0usize {
+            slot_out[slot0_idx * h_u + row0] = r0_0;
+            if has_r1 {
+                slot_out[slot0_idx * h_u + row1] = r1_0;
+            }
+        }
+        if has1 {
+            let r0_1 = shuffle_sum_16(a0_1);
+            let r1_1 = shuffle_sum_16(a1_1);
+            if lane == 0usize {
+                slot_out[slot1_idx * h_u + row0] = r0_1;
+                if has_r1 {
+                    slot_out[slot1_idx * h_u + row1] = r1_1;
+                }
+            }
+        }
+        if has2 {
+            let r0_2 = shuffle_sum_16(a0_2);
+            let r1_2 = shuffle_sum_16(a1_2);
+            if lane == 0usize {
+                slot_out[slot2_idx * h_u + row0] = r0_2;
+                if has_r1 {
+                    slot_out[slot2_idx * h_u + row1] = r1_2;
+                }
+            }
+        }
+        if has3 {
+            let r0_3 = shuffle_sum_16(a0_3);
+            let r1_3 = shuffle_sum_16(a1_3);
+            if lane == 0usize {
+                slot_out[slot3_idx * h_u + row0] = r0_3;
+                if has_r1 {
+                    slot_out[slot3_idx * h_u + row1] = r1_3;
+                }
+            }
+        }
+        t_off += 4usize;
+    }
+}
+
+/// Subgroup-invariant Wave16 (`CubeDim::new_1d(128)`, 8 Wave16s = 32 rows/WG) Stage 1 for `U_PROG24` MoE
+/// with coalesced `vec2` loads, branchless `u4_to_f32_magic` FMA, and 1-barrier fused block-32 FWHT.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_gate_up_swiglu_uprog24_w16_vec2_kernel(
+    gate_hi: &[Vector<u32, Const<2>>],
+    gate_lo: &[Vector<u32, Const<2>>],
+    gate_sc: &[u32],
+    up_hi: &[Vector<u32, Const<2>>],
+    up_lo: &[Vector<u32, Const<2>>],
     up_sc: &[u32],
     x_rot: &[Vector<f32, Const<4>>],
     top_idx: &[u32],
@@ -8193,7 +8850,338 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
     d_ff: u32,
     h: u32,
     k_used: u32,
-    bp_exp_stride: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+    alpha: f32,
+    limit: f32,
+    #[comptime] use_oai: bool,
+    #[comptime] draft_hi_only: bool,
+    #[comptime] fuse_fwht: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let rq = (CUBE_POS_X as usize) * 8usize + wave;
+    let slot = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
+
+    let dff_u = d_ff as usize;
+    let h_u = h as usize;
+    let ku = k_used as usize;
+    let bpr = h_u / 32usize;
+    let row0 = rq * 4usize;
+
+    let mut sh_fwht = Shared::<[f32]>::new_slice(32usize);
+
+    let mut g0 = 0.0f32;
+    let mut g1 = 0.0f32;
+    let mut g2 = 0.0f32;
+    let mut g3 = 0.0f32;
+    let mut u0 = 0.0f32;
+    let mut u1 = 0.0f32;
+    let mut u2 = 0.0f32;
+    let mut u3 = 0.0f32;
+
+    if row0 < dff_u {
+        let exp_id = top_idx[t * ku + slot] as usize;
+        let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+        let sc_base = exp_id * (sc_exp_stride as usize);
+        let x_vec_base = t * (h_u / 4usize);
+
+        let r0_off = row0 * bpr;
+        let r1_off = if row0 + 1usize < dff_u {
+            (row0 + 1usize) * bpr
+        } else {
+            r0_off
+        };
+        let r2_off = if row0 + 2usize < dff_u {
+            (row0 + 2usize) * bpr
+        } else {
+            r0_off
+        };
+        let r3_off = if row0 + 3usize < dff_u {
+            (row0 + 3usize) * bpr
+        } else {
+            r0_off
+        };
+
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let g_sp = gate_sc[sc_base + rq * bpr + b_idx];
+            let u_sp = up_sc[sc_base + rq * bpr + b_idx];
+            let gs0 = unpack_ue5m3(g_sp);
+            let gs1 = unpack_ue5m3(g_sp >> 8u32);
+            let gs2 = unpack_ue5m3(g_sp >> 16u32);
+            let gs3 = unpack_ue5m3(g_sp >> 24u32);
+            let us0 = unpack_ue5m3(u_sp);
+            let us1 = unpack_ue5m3(u_sp >> 8u32);
+            let us2 = unpack_ue5m3(u_sp >> 16u32);
+            let us3 = unpack_ue5m3(u_sp >> 24u32);
+
+            let mut dg0 = 0.0f32;
+            let mut dg1 = 0.0f32;
+            let mut dg2 = 0.0f32;
+            let mut dg3 = 0.0f32;
+            let mut du0 = 0.0f32;
+            let mut du1 = 0.0f32;
+            let mut du2 = 0.0f32;
+            let mut du3 = 0.0f32;
+            let mut sum_x = 0.0f32;
+
+            #[unroll]
+            for half in 0..2usize {
+                let xb = x_vec_base + b_idx * 8usize + half * 4usize;
+                let xv0 = x_rot[xb];
+                let xv1 = x_rot[xb + 1usize];
+                let xv2 = x_rot[xb + 2usize];
+                let xv3 = x_rot[xb + 3usize];
+                sum_x += xv0.extract(0usize)
+                    + xv0.extract(1usize)
+                    + xv0.extract(2usize)
+                    + xv0.extract(3usize)
+                    + xv1.extract(0usize)
+                    + xv1.extract(1usize)
+                    + xv1.extract(2usize)
+                    + xv1.extract(3usize)
+                    + xv2.extract(0usize)
+                    + xv2.extract(1usize)
+                    + xv2.extract(2usize)
+                    + xv2.extract(3usize)
+                    + xv3.extract(0usize)
+                    + xv3.extract(1usize)
+                    + xv3.extract(2usize)
+                    + xv3.extract(3usize);
+
+                let gh0 = gate_hi[bp_base + r0_off + b_idx].extract(half);
+                let gl0 = gate_lo[bp_base + r0_off + b_idx].extract(half);
+                let gh1 = gate_hi[bp_base + r1_off + b_idx].extract(half);
+                let gl1 = gate_lo[bp_base + r1_off + b_idx].extract(half);
+                #[unroll]
+                for k4 in 0..4usize {
+                    let xv = if k4 == 0usize {
+                        xv0
+                    } else if k4 == 1usize {
+                        xv1
+                    } else if k4 == 2usize {
+                        xv2
+                    } else {
+                        xv3
+                    };
+                    let xf0 = xv.extract(0usize);
+                    let xf1 = xv.extract(1usize);
+                    let xf2 = xv.extract(2usize);
+                    let xf3 = xv.extract(3usize);
+                    let sh8 = (k4 * 8usize) as u32;
+                    if comptime!(draft_hi_only) {
+                        dg0 = uprog24_draft_dot4(gh0 >> sh8, xf0, xf1, xf2, xf3, dg0);
+                        dg1 = uprog24_draft_dot4(gh1 >> sh8, xf0, xf1, xf2, xf3, dg1);
+                    } else {
+                        dg0 = uprog24_dot4(gh0 >> sh8, gl0 >> sh8, xf0, xf1, xf2, xf3, dg0);
+                        dg1 = uprog24_dot4(gh1 >> sh8, gl1 >> sh8, xf0, xf1, xf2, xf3, dg1);
+                    }
+                }
+
+                let gh2 = gate_hi[bp_base + r2_off + b_idx].extract(half);
+                let gl2 = gate_lo[bp_base + r2_off + b_idx].extract(half);
+                let gh3 = gate_hi[bp_base + r3_off + b_idx].extract(half);
+                let gl3 = gate_lo[bp_base + r3_off + b_idx].extract(half);
+                #[unroll]
+                for k4 in 0..4usize {
+                    let xv = if k4 == 0usize {
+                        xv0
+                    } else if k4 == 1usize {
+                        xv1
+                    } else if k4 == 2usize {
+                        xv2
+                    } else {
+                        xv3
+                    };
+                    let xf0 = xv.extract(0usize);
+                    let xf1 = xv.extract(1usize);
+                    let xf2 = xv.extract(2usize);
+                    let xf3 = xv.extract(3usize);
+                    let sh8 = (k4 * 8usize) as u32;
+                    if comptime!(draft_hi_only) {
+                        dg2 = uprog24_draft_dot4(gh2 >> sh8, xf0, xf1, xf2, xf3, dg2);
+                        dg3 = uprog24_draft_dot4(gh3 >> sh8, xf0, xf1, xf2, xf3, dg3);
+                    } else {
+                        dg2 = uprog24_dot4(gh2 >> sh8, gl2 >> sh8, xf0, xf1, xf2, xf3, dg2);
+                        dg3 = uprog24_dot4(gh3 >> sh8, gl3 >> sh8, xf0, xf1, xf2, xf3, dg3);
+                    }
+                }
+
+                let uh0 = up_hi[bp_base + r0_off + b_idx].extract(half);
+                let ul0 = up_lo[bp_base + r0_off + b_idx].extract(half);
+                let uh1 = up_hi[bp_base + r1_off + b_idx].extract(half);
+                let ul1 = up_lo[bp_base + r1_off + b_idx].extract(half);
+                #[unroll]
+                for k4 in 0..4usize {
+                    let xv = if k4 == 0usize {
+                        xv0
+                    } else if k4 == 1usize {
+                        xv1
+                    } else if k4 == 2usize {
+                        xv2
+                    } else {
+                        xv3
+                    };
+                    let xf0 = xv.extract(0usize);
+                    let xf1 = xv.extract(1usize);
+                    let xf2 = xv.extract(2usize);
+                    let xf3 = xv.extract(3usize);
+                    let sh8 = (k4 * 8usize) as u32;
+                    if comptime!(draft_hi_only) {
+                        du0 = uprog24_draft_dot4(uh0 >> sh8, xf0, xf1, xf2, xf3, du0);
+                        du1 = uprog24_draft_dot4(uh1 >> sh8, xf0, xf1, xf2, xf3, du1);
+                    } else {
+                        du0 = uprog24_dot4(uh0 >> sh8, ul0 >> sh8, xf0, xf1, xf2, xf3, du0);
+                        du1 = uprog24_dot4(uh1 >> sh8, ul1 >> sh8, xf0, xf1, xf2, xf3, du1);
+                    }
+                }
+
+                let uh2 = up_hi[bp_base + r2_off + b_idx].extract(half);
+                let ul2 = up_lo[bp_base + r2_off + b_idx].extract(half);
+                let uh3 = up_hi[bp_base + r3_off + b_idx].extract(half);
+                let ul3 = up_lo[bp_base + r3_off + b_idx].extract(half);
+                #[unroll]
+                for k4 in 0..4usize {
+                    let xv = if k4 == 0usize {
+                        xv0
+                    } else if k4 == 1usize {
+                        xv1
+                    } else if k4 == 2usize {
+                        xv2
+                    } else {
+                        xv3
+                    };
+                    let xf0 = xv.extract(0usize);
+                    let xf1 = xv.extract(1usize);
+                    let xf2 = xv.extract(2usize);
+                    let xf3 = xv.extract(3usize);
+                    let sh8 = (k4 * 8usize) as u32;
+                    if comptime!(draft_hi_only) {
+                        du2 = uprog24_draft_dot4(uh2 >> sh8, xf0, xf1, xf2, xf3, du2);
+                        du3 = uprog24_draft_dot4(uh3 >> sh8, xf0, xf1, xf2, xf3, du3);
+                    } else {
+                        du2 = uprog24_dot4(uh2 >> sh8, ul2 >> sh8, xf0, xf1, xf2, xf3, du2);
+                        du3 = uprog24_dot4(uh3 >> sh8, ul3 >> sh8, xf0, xf1, xf2, xf3, du3);
+                    }
+                }
+            }
+            if comptime!(draft_hi_only) {
+                let x_bias = 6.0f32 * sum_x;
+                g0 = fma(gs0, 4.0f32 * dg0 - x_bias, g0);
+                g1 = fma(gs1, 4.0f32 * dg1 - x_bias, g1);
+                g2 = fma(gs2, 4.0f32 * dg2 - x_bias, g2);
+                g3 = fma(gs3, 4.0f32 * dg3 - x_bias, g3);
+                u0 = fma(us0, 4.0f32 * du0 - x_bias, u0);
+                u1 = fma(us1, 4.0f32 * du1 - x_bias, u1);
+                u2 = fma(us2, 4.0f32 * du2 - x_bias, u2);
+                u3 = fma(us3, 4.0f32 * du3 - x_bias, u3);
+            } else {
+                let x_bias = 7.5f32 * sum_x;
+                g0 = fma(gs0, dg0 - x_bias, g0);
+                g1 = fma(gs1, dg1 - x_bias, g1);
+                g2 = fma(gs2, dg2 - x_bias, g2);
+                g3 = fma(gs3, dg3 - x_bias, g3);
+                u0 = fma(us0, du0 - x_bias, u0);
+                u1 = fma(us1, du1 - x_bias, u1);
+                u2 = fma(us2, du2 - x_bias, u2);
+                u3 = fma(us3, du3 - x_bias, u3);
+            }
+            b_idx += 16usize;
+        }
+    }
+
+    let sg0 = shuffle_sum_16(g0);
+    let sg1 = shuffle_sum_16(g1);
+    let sg2 = shuffle_sum_16(g2);
+    let sg3 = shuffle_sum_16(g3);
+    let su0 = shuffle_sum_16(u0);
+    let su1 = shuffle_sum_16(u1);
+    let su2 = shuffle_sum_16(u2);
+    let su3 = shuffle_sum_16(u3);
+    if comptime!(fuse_fwht) {
+        if lane == 0usize {
+            let f_base = wave * 4usize;
+            sh_fwht[f_base] = if row0 < dff_u {
+                swiglu_act_val(sg0, su0, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[f_base + 1usize] = if row0 + 1usize < dff_u {
+                swiglu_act_val(sg1, su1, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[f_base + 2usize] = if row0 + 2usize < dff_u {
+                swiglu_act_val(sg2, su2, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[f_base + 3usize] = if row0 + 3usize < dff_u {
+                swiglu_act_val(sg3, su3, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+        }
+        sync_cube();
+        if tid < 32usize {
+            let mut v = sh_fwht[tid];
+            let p1 = plane_shuffle_xor(v, 1u32);
+            v = select((tid & 1usize) != 0usize, p1 - v, v + p1);
+            let p2 = plane_shuffle_xor(v, 2u32);
+            v = select((tid & 2usize) != 0usize, p2 - v, v + p2);
+            let p4 = plane_shuffle_xor(v, 4u32);
+            v = select((tid & 4usize) != 0usize, p4 - v, v + p4);
+            let p8 = plane_shuffle_xor(v, 8u32);
+            v = select((tid & 8usize) != 0usize, p8 - v, v + p8);
+            sh_fwht[tid] = v;
+        }
+        sync_cube();
+        if tid < 32usize {
+            let v_self = sh_fwht[tid];
+            let v_peer = sh_fwht[tid ^ 16usize];
+            let res = select((tid & 16usize) != 0usize, v_peer - v_self, v_self + v_peer)
+                * 0.176_776_7_f32;
+            let out_c = (CUBE_POS_X as usize) * 32usize + tid;
+            if out_c < dff_u {
+                act_out[(t * ku + slot) * dff_u + out_c] = res;
+            }
+        }
+    } else if lane == 0usize && row0 < dff_u {
+        let out_base = (t * ku + slot) * dff_u + row0;
+        act_out[out_base] = swiglu_act_val(sg0, su0, alpha, limit, use_oai);
+        if row0 + 1usize < dff_u {
+            act_out[out_base + 1usize] = swiglu_act_val(sg1, su1, alpha, limit, use_oai);
+        }
+        if row0 + 2usize < dff_u {
+            act_out[out_base + 2usize] = swiglu_act_val(sg2, su2, alpha, limit, use_oai);
+        }
+        if row0 + 3usize < dff_u {
+            act_out[out_base + 3usize] = swiglu_act_val(sg3, su3, alpha, limit, use_oai);
+        }
+    }
+}
+
+/// Multi-plane vectorized Stage 1 for `U_PROG24` MoE with coalesced 64-bit `vec2` weight loads,
+/// 128-bit `vec4` `x_rot` loads, and branchless `u4_to_f32_magic` + `fma`.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_gate_up_swiglu_uprog24_vec4_kernel(
+    gate_hi: &[Vector<u32, Const<2>>],
+    gate_lo: &[Vector<u32, Const<2>>],
+    gate_sc: &[u32],
+    up_hi: &[Vector<u32, Const<2>>],
+    up_lo: &[Vector<u32, Const<2>>],
+    up_sc: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    top_idx: &[u32],
+    act_out: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
@@ -8228,23 +9216,23 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
 
     if row0 < dff_u {
         let exp_id = top_idx[t * ku + slot] as usize;
-        let bp_base = exp_id * (bp_exp_stride as usize);
+        let bp_base = exp_id * (bp_exp_stride_v2 as usize);
         let sc_base = exp_id * (sc_exp_stride as usize);
         let x_vec_base = t * (h_u / 4usize);
 
-        let r0_off = row0 * bpr * 2usize;
+        let r0_off = row0 * bpr;
         let r1_off = if row0 + 1usize < dff_u {
-            (row0 + 1usize) * bpr * 2usize
+            (row0 + 1usize) * bpr
         } else {
             r0_off
         };
         let r2_off = if row0 + 2usize < dff_u {
-            (row0 + 2usize) * bpr * 2usize
+            (row0 + 2usize) * bpr
         } else {
             r0_off
         };
         let r3_off = if row0 + 3usize < dff_u {
-            (row0 + 3usize) * bpr * 2usize
+            (row0 + 3usize) * bpr
         } else {
             r0_off
         };
@@ -8262,6 +9250,23 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
             let us2 = unpack_ue5m3(u_sp >> 16u32);
             let us3 = unpack_ue5m3(u_sp >> 24u32);
 
+            let ghv0 = gate_hi[bp_base + r0_off + b_idx];
+            let ghv1 = gate_hi[bp_base + r1_off + b_idx];
+            let ghv2 = gate_hi[bp_base + r2_off + b_idx];
+            let ghv3 = gate_hi[bp_base + r3_off + b_idx];
+            let uhv0 = up_hi[bp_base + r0_off + b_idx];
+            let uhv1 = up_hi[bp_base + r1_off + b_idx];
+            let uhv2 = up_hi[bp_base + r2_off + b_idx];
+            let uhv3 = up_hi[bp_base + r3_off + b_idx];
+            let glv0 = gate_lo[bp_base + r0_off + b_idx];
+            let glv1 = gate_lo[bp_base + r1_off + b_idx];
+            let glv2 = gate_lo[bp_base + r2_off + b_idx];
+            let glv3 = gate_lo[bp_base + r3_off + b_idx];
+            let ulv0 = up_lo[bp_base + r0_off + b_idx];
+            let ulv1 = up_lo[bp_base + r1_off + b_idx];
+            let ulv2 = up_lo[bp_base + r2_off + b_idx];
+            let ulv3 = up_lo[bp_base + r3_off + b_idx];
+
             let mut dg0 = 0.0f32;
             let mut dg1 = 0.0f32;
             let mut dg2 = 0.0f32;
@@ -8274,33 +9279,22 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
 
             #[unroll]
             for half in 0..2usize {
-                let bp_off = b_idx * 2usize + half;
-                let gh0 = gate_hi[bp_base + r0_off + bp_off];
-                let gh1 = gate_hi[bp_base + r1_off + bp_off];
-                let gh2 = gate_hi[bp_base + r2_off + bp_off];
-                let gh3 = gate_hi[bp_base + r3_off + bp_off];
-                let uh0 = up_hi[bp_base + r0_off + bp_off];
-                let uh1 = up_hi[bp_base + r1_off + bp_off];
-                let uh2 = up_hi[bp_base + r2_off + bp_off];
-                let uh3 = up_hi[bp_base + r3_off + bp_off];
-                let mut gl0 = 0u32;
-                let mut gl1 = 0u32;
-                let mut gl2 = 0u32;
-                let mut gl3 = 0u32;
-                let mut ul0 = 0u32;
-                let mut ul1 = 0u32;
-                let mut ul2 = 0u32;
-                let mut ul3 = 0u32;
-                if !comptime!(draft_hi_only) {
-                    gl0 = gate_lo[bp_base + r0_off + bp_off];
-                    gl1 = gate_lo[bp_base + r1_off + bp_off];
-                    gl2 = gate_lo[bp_base + r2_off + bp_off];
-                    gl3 = gate_lo[bp_base + r3_off + bp_off];
-                    ul0 = up_lo[bp_base + r0_off + bp_off];
-                    ul1 = up_lo[bp_base + r1_off + bp_off];
-                    ul2 = up_lo[bp_base + r2_off + bp_off];
-                    ul3 = up_lo[bp_base + r3_off + bp_off];
-                }
+                let gh0 = ghv0.extract(half);
+                let gh1 = ghv1.extract(half);
+                let gh2 = ghv2.extract(half);
+                let gh3 = ghv3.extract(half);
+                let uh0 = uhv0.extract(half);
+                let uh1 = uhv1.extract(half);
+                let uh2 = uhv2.extract(half);
+                let uh3 = uhv3.extract(half);
+                let gl0 = glv0.extract(half);
+                let gl1 = glv1.extract(half);
+                let gl2 = glv2.extract(half);
+                let gl3 = glv3.extract(half);
+                let ul0 = ulv0.extract(half);
+                let ul1 = ulv1.extract(half);
+                let ul2 = ulv2.extract(half);
+                let ul3 = ulv3.extract(half);
 
                 let xb = x_vec_base + b_idx * 8usize + half * 4usize;
 
@@ -8314,161 +9308,47 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
                     sum_x += xf0 + xf1 + xf2 + xf3;
                     let sh8 = (k4 * 8usize) as u32;
 
-                    let ghh0 = gh0 >> sh8;
-                    let ghh1 = gh1 >> sh8;
-                    let ghh2 = gh2 >> sh8;
-                    let ghh3 = gh3 >> sh8;
-                    let uhh0 = uh0 >> sh8;
-                    let uhh1 = uh1 >> sh8;
-                    let uhh2 = uh2 >> sh8;
-                    let uhh3 = uh3 >> sh8;
-
                     if comptime!(draft_hi_only) {
-                        dg0 += f32::cast_from(ghh0 & 3u32) * xf0
-                            + f32::cast_from((ghh0 >> 2u32) & 3u32) * xf1
-                            + f32::cast_from((ghh0 >> 4u32) & 3u32) * xf2
-                            + f32::cast_from((ghh0 >> 6u32) & 3u32) * xf3;
-                        dg1 += f32::cast_from(ghh1 & 3u32) * xf0
-                            + f32::cast_from((ghh1 >> 2u32) & 3u32) * xf1
-                            + f32::cast_from((ghh1 >> 4u32) & 3u32) * xf2
-                            + f32::cast_from((ghh1 >> 6u32) & 3u32) * xf3;
-                        dg2 += f32::cast_from(ghh2 & 3u32) * xf0
-                            + f32::cast_from((ghh2 >> 2u32) & 3u32) * xf1
-                            + f32::cast_from((ghh2 >> 4u32) & 3u32) * xf2
-                            + f32::cast_from((ghh2 >> 6u32) & 3u32) * xf3;
-                        dg3 += f32::cast_from(ghh3 & 3u32) * xf0
-                            + f32::cast_from((ghh3 >> 2u32) & 3u32) * xf1
-                            + f32::cast_from((ghh3 >> 4u32) & 3u32) * xf2
-                            + f32::cast_from((ghh3 >> 6u32) & 3u32) * xf3;
-                        du0 += f32::cast_from(uhh0 & 3u32) * xf0
-                            + f32::cast_from((uhh0 >> 2u32) & 3u32) * xf1
-                            + f32::cast_from((uhh0 >> 4u32) & 3u32) * xf2
-                            + f32::cast_from((uhh0 >> 6u32) & 3u32) * xf3;
-                        du1 += f32::cast_from(uhh1 & 3u32) * xf0
-                            + f32::cast_from((uhh1 >> 2u32) & 3u32) * xf1
-                            + f32::cast_from((uhh1 >> 4u32) & 3u32) * xf2
-                            + f32::cast_from((uhh1 >> 6u32) & 3u32) * xf3;
-                        du2 += f32::cast_from(uhh2 & 3u32) * xf0
-                            + f32::cast_from((uhh2 >> 2u32) & 3u32) * xf1
-                            + f32::cast_from((uhh2 >> 4u32) & 3u32) * xf2
-                            + f32::cast_from((uhh2 >> 6u32) & 3u32) * xf3;
-                        du3 += f32::cast_from(uhh3 & 3u32) * xf0
-                            + f32::cast_from((uhh3 >> 2u32) & 3u32) * xf1
-                            + f32::cast_from((uhh3 >> 4u32) & 3u32) * xf2
-                            + f32::cast_from((uhh3 >> 6u32) & 3u32) * xf3;
+                        dg0 = uprog24_draft_dot4(gh0 >> sh8, xf0, xf1, xf2, xf3, dg0);
+                        dg1 = uprog24_draft_dot4(gh1 >> sh8, xf0, xf1, xf2, xf3, dg1);
+                        dg2 = uprog24_draft_dot4(gh2 >> sh8, xf0, xf1, xf2, xf3, dg2);
+                        dg3 = uprog24_draft_dot4(gh3 >> sh8, xf0, xf1, xf2, xf3, dg3);
+                        du0 = uprog24_draft_dot4(uh0 >> sh8, xf0, xf1, xf2, xf3, du0);
+                        du1 = uprog24_draft_dot4(uh1 >> sh8, xf0, xf1, xf2, xf3, du1);
+                        du2 = uprog24_draft_dot4(uh2 >> sh8, xf0, xf1, xf2, xf3, du2);
+                        du3 = uprog24_draft_dot4(uh3 >> sh8, xf0, xf1, xf2, xf3, du3);
                     } else {
-                        let gll0 = gl0 >> sh8;
-                        dg0 += f32::cast_from(((ghh0 & 3u32) << 2u32) | (gll0 & 3u32)) * xf0
-                            + f32::cast_from(
-                                (((ghh0 >> 2u32) & 3u32) << 2u32) | ((gll0 >> 2u32) & 3u32),
-                            ) * xf1
-                            + f32::cast_from(
-                                (((ghh0 >> 4u32) & 3u32) << 2u32) | ((gll0 >> 4u32) & 3u32),
-                            ) * xf2
-                            + f32::cast_from(
-                                (((ghh0 >> 6u32) & 3u32) << 2u32) | ((gll0 >> 6u32) & 3u32),
-                            ) * xf3;
-                        let gll1 = gl1 >> sh8;
-                        dg1 += f32::cast_from(((ghh1 & 3u32) << 2u32) | (gll1 & 3u32)) * xf0
-                            + f32::cast_from(
-                                (((ghh1 >> 2u32) & 3u32) << 2u32) | ((gll1 >> 2u32) & 3u32),
-                            ) * xf1
-                            + f32::cast_from(
-                                (((ghh1 >> 4u32) & 3u32) << 2u32) | ((gll1 >> 4u32) & 3u32),
-                            ) * xf2
-                            + f32::cast_from(
-                                (((ghh1 >> 6u32) & 3u32) << 2u32) | ((gll1 >> 6u32) & 3u32),
-                            ) * xf3;
-                        let gll2 = gl2 >> sh8;
-                        dg2 += f32::cast_from(((ghh2 & 3u32) << 2u32) | (gll2 & 3u32)) * xf0
-                            + f32::cast_from(
-                                (((ghh2 >> 2u32) & 3u32) << 2u32) | ((gll2 >> 2u32) & 3u32),
-                            ) * xf1
-                            + f32::cast_from(
-                                (((ghh2 >> 4u32) & 3u32) << 2u32) | ((gll2 >> 4u32) & 3u32),
-                            ) * xf2
-                            + f32::cast_from(
-                                (((ghh2 >> 6u32) & 3u32) << 2u32) | ((gll2 >> 6u32) & 3u32),
-                            ) * xf3;
-                        let gll3 = gl3 >> sh8;
-                        dg3 += f32::cast_from(((ghh3 & 3u32) << 2u32) | (gll3 & 3u32)) * xf0
-                            + f32::cast_from(
-                                (((ghh3 >> 2u32) & 3u32) << 2u32) | ((gll3 >> 2u32) & 3u32),
-                            ) * xf1
-                            + f32::cast_from(
-                                (((ghh3 >> 4u32) & 3u32) << 2u32) | ((gll3 >> 4u32) & 3u32),
-                            ) * xf2
-                            + f32::cast_from(
-                                (((ghh3 >> 6u32) & 3u32) << 2u32) | ((gll3 >> 6u32) & 3u32),
-                            ) * xf3;
-
-                        let ull0 = ul0 >> sh8;
-                        du0 += f32::cast_from(((uhh0 & 3u32) << 2u32) | (ull0 & 3u32)) * xf0
-                            + f32::cast_from(
-                                (((uhh0 >> 2u32) & 3u32) << 2u32) | ((ull0 >> 2u32) & 3u32),
-                            ) * xf1
-                            + f32::cast_from(
-                                (((uhh0 >> 4u32) & 3u32) << 2u32) | ((ull0 >> 4u32) & 3u32),
-                            ) * xf2
-                            + f32::cast_from(
-                                (((uhh0 >> 6u32) & 3u32) << 2u32) | ((ull0 >> 6u32) & 3u32),
-                            ) * xf3;
-                        let ull1 = ul1 >> sh8;
-                        du1 += f32::cast_from(((uhh1 & 3u32) << 2u32) | (ull1 & 3u32)) * xf0
-                            + f32::cast_from(
-                                (((uhh1 >> 2u32) & 3u32) << 2u32) | ((ull1 >> 2u32) & 3u32),
-                            ) * xf1
-                            + f32::cast_from(
-                                (((uhh1 >> 4u32) & 3u32) << 2u32) | ((ull1 >> 4u32) & 3u32),
-                            ) * xf2
-                            + f32::cast_from(
-                                (((uhh1 >> 6u32) & 3u32) << 2u32) | ((ull1 >> 6u32) & 3u32),
-                            ) * xf3;
-                        let ull2 = ul2 >> sh8;
-                        du2 += f32::cast_from(((uhh2 & 3u32) << 2u32) | (ull2 & 3u32)) * xf0
-                            + f32::cast_from(
-                                (((uhh2 >> 2u32) & 3u32) << 2u32) | ((ull2 >> 2u32) & 3u32),
-                            ) * xf1
-                            + f32::cast_from(
-                                (((uhh2 >> 4u32) & 3u32) << 2u32) | ((ull2 >> 4u32) & 3u32),
-                            ) * xf2
-                            + f32::cast_from(
-                                (((uhh2 >> 6u32) & 3u32) << 2u32) | ((ull2 >> 6u32) & 3u32),
-                            ) * xf3;
-                        let ull3 = ul3 >> sh8;
-                        du3 += f32::cast_from(((uhh3 & 3u32) << 2u32) | (ull3 & 3u32)) * xf0
-                            + f32::cast_from(
-                                (((uhh3 >> 2u32) & 3u32) << 2u32) | ((ull3 >> 2u32) & 3u32),
-                            ) * xf1
-                            + f32::cast_from(
-                                (((uhh3 >> 4u32) & 3u32) << 2u32) | ((ull3 >> 4u32) & 3u32),
-                            ) * xf2
-                            + f32::cast_from(
-                                (((uhh3 >> 6u32) & 3u32) << 2u32) | ((ull3 >> 6u32) & 3u32),
-                            ) * xf3;
+                        dg0 = uprog24_dot4(gh0 >> sh8, gl0 >> sh8, xf0, xf1, xf2, xf3, dg0);
+                        dg1 = uprog24_dot4(gh1 >> sh8, gl1 >> sh8, xf0, xf1, xf2, xf3, dg1);
+                        dg2 = uprog24_dot4(gh2 >> sh8, gl2 >> sh8, xf0, xf1, xf2, xf3, dg2);
+                        dg3 = uprog24_dot4(gh3 >> sh8, gl3 >> sh8, xf0, xf1, xf2, xf3, dg3);
+                        du0 = uprog24_dot4(uh0 >> sh8, ul0 >> sh8, xf0, xf1, xf2, xf3, du0);
+                        du1 = uprog24_dot4(uh1 >> sh8, ul1 >> sh8, xf0, xf1, xf2, xf3, du1);
+                        du2 = uprog24_dot4(uh2 >> sh8, ul2 >> sh8, xf0, xf1, xf2, xf3, du2);
+                        du3 = uprog24_dot4(uh3 >> sh8, ul3 >> sh8, xf0, xf1, xf2, xf3, du3);
                     }
                 }
             }
             if comptime!(draft_hi_only) {
                 let x_bias = 6.0f32 * sum_x;
-                g0 += gs0 * (4.0f32 * dg0 - x_bias);
-                g1 += gs1 * (4.0f32 * dg1 - x_bias);
-                g2 += gs2 * (4.0f32 * dg2 - x_bias);
-                g3 += gs3 * (4.0f32 * dg3 - x_bias);
-                u0 += us0 * (4.0f32 * du0 - x_bias);
-                u1 += us1 * (4.0f32 * du1 - x_bias);
-                u2 += us2 * (4.0f32 * du2 - x_bias);
-                u3 += us3 * (4.0f32 * du3 - x_bias);
+                g0 = fma(gs0, 4.0f32 * dg0 - x_bias, g0);
+                g1 = fma(gs1, 4.0f32 * dg1 - x_bias, g1);
+                g2 = fma(gs2, 4.0f32 * dg2 - x_bias, g2);
+                g3 = fma(gs3, 4.0f32 * dg3 - x_bias, g3);
+                u0 = fma(us0, 4.0f32 * du0 - x_bias, u0);
+                u1 = fma(us1, 4.0f32 * du1 - x_bias, u1);
+                u2 = fma(us2, 4.0f32 * du2 - x_bias, u2);
+                u3 = fma(us3, 4.0f32 * du3 - x_bias, u3);
             } else {
                 let x_bias = 7.5f32 * sum_x;
-                g0 += gs0 * (dg0 - x_bias);
-                g1 += gs1 * (dg1 - x_bias);
-                g2 += gs2 * (dg2 - x_bias);
-                g3 += gs3 * (dg3 - x_bias);
-                u0 += us0 * (du0 - x_bias);
-                u1 += us1 * (du1 - x_bias);
-                u2 += us2 * (du2 - x_bias);
-                u3 += us3 * (du3 - x_bias);
+                g0 = fma(gs0, dg0 - x_bias, g0);
+                g1 = fma(gs1, dg1 - x_bias, g1);
+                g2 = fma(gs2, dg2 - x_bias, g2);
+                g3 = fma(gs3, dg3 - x_bias, g3);
+                u0 = fma(us0, du0 - x_bias, u0);
+                u1 = fma(us1, du1 - x_bias, u1);
+                u2 = fma(us2, du2 - x_bias, u2);
+                u3 = fma(us3, du3 - x_bias, u3);
             }
             b_idx += stride;
         }
@@ -8530,12 +9410,13 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
     }
 }
 
-/// Multi-plane vectorized Stage 2 for `U_PROG24` MoE with 128-bit `vec4` `act_rot` loads.
+/// Multi-plane vectorized Stage 2 for `U_PROG24` MoE with coalesced 64-bit `vec2` weight loads
+/// and 128-bit `vec4` `act_rot` loads.
 #[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 fn moe_down_weighted_uprog24_vec4_kernel(
-    down_hi: &[u32],
-    down_lo: &[u32],
+    down_hi: &[Vector<u32, Const<2>>],
+    down_lo: &[Vector<u32, Const<2>>],
     down_sc: &[u32],
     act_rot: &[Vector<f32, Const<4>>],
     top_idx: &[u32],
@@ -8545,7 +9426,7 @@ fn moe_down_weighted_uprog24_vec4_kernel(
     h: u32,
     d_ff: u32,
     k_used: u32,
-    bp_exp_stride: u32,
+    bp_exp_stride_v2: u32,
     sc_exp_stride: u32,
     #[comptime] has_shared: bool,
     #[comptime] draft_hi_only: bool,
@@ -8568,19 +9449,19 @@ fn moe_down_weighted_uprog24_vec4_kernel(
     let mut total3 = 0.0f32;
 
     if row0 < h_u {
-        let r0_off = row0 * bpr * 2usize;
+        let r0_off = row0 * bpr;
         let r1_off = if row0 + 1usize < h_u {
-            (row0 + 1usize) * bpr * 2usize
+            (row0 + 1usize) * bpr
         } else {
             r0_off
         };
         let r2_off = if row0 + 2usize < h_u {
-            (row0 + 2usize) * bpr * 2usize
+            (row0 + 2usize) * bpr
         } else {
             r0_off
         };
         let r3_off = if row0 + 3usize < h_u {
-            (row0 + 3usize) * bpr * 2usize
+            (row0 + 3usize) * bpr
         } else {
             r0_off
         };
@@ -8593,7 +9474,7 @@ fn moe_down_weighted_uprog24_vec4_kernel(
             if w_exp > 0.0f32 {
                 let b_idx = idx - slot * bpr;
                 let exp_id = top_idx[t * ku + slot] as usize;
-                let bp_base = exp_id * (bp_exp_stride as usize);
+                let bp_base = exp_id * (bp_exp_stride_v2 as usize);
                 let sc_base = exp_id * (sc_exp_stride as usize);
                 let a_vec_base = (t * ku + slot) * (dff_u / 4usize);
 
@@ -8611,116 +9492,98 @@ fn moe_down_weighted_uprog24_vec4_kernel(
 
                 #[unroll]
                 for half in 0..2usize {
-                    let bp_off = b_idx * 2usize + half;
-                    let h0 = down_hi[bp_base + r0_off + bp_off];
-                    let h1 = down_hi[bp_base + r1_off + bp_off];
-                    let h2 = down_hi[bp_base + r2_off + bp_off];
-                    let h3 = down_hi[bp_base + r3_off + bp_off];
-                    let mut l0 = 0u32;
-                    let mut l1 = 0u32;
-                    let mut l2 = 0u32;
-                    let mut l3 = 0u32;
-                    if !comptime!(draft_hi_only) {
-                        l0 = down_lo[bp_base + r0_off + bp_off];
-                        l1 = down_lo[bp_base + r1_off + bp_off];
-                        l2 = down_lo[bp_base + r2_off + bp_off];
-                        l3 = down_lo[bp_base + r3_off + bp_off];
-                    }
-
                     let ab = a_vec_base + b_idx * 8usize + half * 4usize;
+                    let av0 = act_rot[ab];
+                    let av1 = act_rot[ab + 1usize];
+                    let av2 = act_rot[ab + 2usize];
+                    let av3 = act_rot[ab + 3usize];
+                    sum_x += av0.extract(0usize)
+                        + av0.extract(1usize)
+                        + av0.extract(2usize)
+                        + av0.extract(3usize)
+                        + av1.extract(0usize)
+                        + av1.extract(1usize)
+                        + av1.extract(2usize)
+                        + av1.extract(3usize)
+                        + av2.extract(0usize)
+                        + av2.extract(1usize)
+                        + av2.extract(2usize)
+                        + av2.extract(3usize)
+                        + av3.extract(0usize)
+                        + av3.extract(1usize)
+                        + av3.extract(2usize)
+                        + av3.extract(3usize);
 
+                    let h0 = down_hi[bp_base + r0_off + b_idx].extract(half);
+                    let l0 = down_lo[bp_base + r0_off + b_idx].extract(half);
+                    let h1 = down_hi[bp_base + r1_off + b_idx].extract(half);
+                    let l1 = down_lo[bp_base + r1_off + b_idx].extract(half);
                     #[unroll]
                     for k4 in 0..4usize {
-                        let av = act_rot[ab + k4];
+                        let av = if k4 == 0usize {
+                            av0
+                        } else if k4 == 1usize {
+                            av1
+                        } else if k4 == 2usize {
+                            av2
+                        } else {
+                            av3
+                        };
                         let af0 = av.extract(0usize);
                         let af1 = av.extract(1usize);
                         let af2 = av.extract(2usize);
                         let af3 = av.extract(3usize);
-                        sum_x += af0 + af1 + af2 + af3;
                         let sh8 = (k4 * 8usize) as u32;
-
-                        let hh0 = h0 >> sh8;
-                        let hh1 = h1 >> sh8;
-                        let hh2 = h2 >> sh8;
-                        let hh3 = h3 >> sh8;
-
                         if comptime!(draft_hi_only) {
-                            d0 += f32::cast_from(hh0 & 3u32) * af0
-                                + f32::cast_from((hh0 >> 2u32) & 3u32) * af1
-                                + f32::cast_from((hh0 >> 4u32) & 3u32) * af2
-                                + f32::cast_from((hh0 >> 6u32) & 3u32) * af3;
-                            d1 += f32::cast_from(hh1 & 3u32) * af0
-                                + f32::cast_from((hh1 >> 2u32) & 3u32) * af1
-                                + f32::cast_from((hh1 >> 4u32) & 3u32) * af2
-                                + f32::cast_from((hh1 >> 6u32) & 3u32) * af3;
-                            d2 += f32::cast_from(hh2 & 3u32) * af0
-                                + f32::cast_from((hh2 >> 2u32) & 3u32) * af1
-                                + f32::cast_from((hh2 >> 4u32) & 3u32) * af2
-                                + f32::cast_from((hh2 >> 6u32) & 3u32) * af3;
-                            d3 += f32::cast_from(hh3 & 3u32) * af0
-                                + f32::cast_from((hh3 >> 2u32) & 3u32) * af1
-                                + f32::cast_from((hh3 >> 4u32) & 3u32) * af2
-                                + f32::cast_from((hh3 >> 6u32) & 3u32) * af3;
+                            d0 = uprog24_draft_dot4(h0 >> sh8, af0, af1, af2, af3, d0);
+                            d1 = uprog24_draft_dot4(h1 >> sh8, af0, af1, af2, af3, d1);
                         } else {
-                            let ll0 = l0 >> sh8;
-                            d0 += f32::cast_from(((hh0 & 3u32) << 2u32) | (ll0 & 3u32)) * af0
-                                + f32::cast_from(
-                                    (((hh0 >> 2u32) & 3u32) << 2u32) | ((ll0 >> 2u32) & 3u32),
-                                ) * af1
-                                + f32::cast_from(
-                                    (((hh0 >> 4u32) & 3u32) << 2u32) | ((ll0 >> 4u32) & 3u32),
-                                ) * af2
-                                + f32::cast_from(
-                                    (((hh0 >> 6u32) & 3u32) << 2u32) | ((ll0 >> 6u32) & 3u32),
-                                ) * af3;
-                            let ll1 = l1 >> sh8;
-                            d1 += f32::cast_from(((hh1 & 3u32) << 2u32) | (ll1 & 3u32)) * af0
-                                + f32::cast_from(
-                                    (((hh1 >> 2u32) & 3u32) << 2u32) | ((ll1 >> 2u32) & 3u32),
-                                ) * af1
-                                + f32::cast_from(
-                                    (((hh1 >> 4u32) & 3u32) << 2u32) | ((ll1 >> 4u32) & 3u32),
-                                ) * af2
-                                + f32::cast_from(
-                                    (((hh1 >> 6u32) & 3u32) << 2u32) | ((ll1 >> 6u32) & 3u32),
-                                ) * af3;
-                            let ll2 = l2 >> sh8;
-                            d2 += f32::cast_from(((hh2 & 3u32) << 2u32) | (ll2 & 3u32)) * af0
-                                + f32::cast_from(
-                                    (((hh2 >> 2u32) & 3u32) << 2u32) | ((ll2 >> 2u32) & 3u32),
-                                ) * af1
-                                + f32::cast_from(
-                                    (((hh2 >> 4u32) & 3u32) << 2u32) | ((ll2 >> 4u32) & 3u32),
-                                ) * af2
-                                + f32::cast_from(
-                                    (((hh2 >> 6u32) & 3u32) << 2u32) | ((ll2 >> 6u32) & 3u32),
-                                ) * af3;
-                            let ll3 = l3 >> sh8;
-                            d3 += f32::cast_from(((hh3 & 3u32) << 2u32) | (ll3 & 3u32)) * af0
-                                + f32::cast_from(
-                                    (((hh3 >> 2u32) & 3u32) << 2u32) | ((ll3 >> 2u32) & 3u32),
-                                ) * af1
-                                + f32::cast_from(
-                                    (((hh3 >> 4u32) & 3u32) << 2u32) | ((ll3 >> 4u32) & 3u32),
-                                ) * af2
-                                + f32::cast_from(
-                                    (((hh3 >> 6u32) & 3u32) << 2u32) | ((ll3 >> 6u32) & 3u32),
-                                ) * af3;
+                            d0 = uprog24_dot4(h0 >> sh8, l0 >> sh8, af0, af1, af2, af3, d0);
+                            d1 = uprog24_dot4(h1 >> sh8, l1 >> sh8, af0, af1, af2, af3, d1);
+                        }
+                    }
+
+                    let h2 = down_hi[bp_base + r2_off + b_idx].extract(half);
+                    let l2 = down_lo[bp_base + r2_off + b_idx].extract(half);
+                    let h3 = down_hi[bp_base + r3_off + b_idx].extract(half);
+                    let l3 = down_lo[bp_base + r3_off + b_idx].extract(half);
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let av = if k4 == 0usize {
+                            av0
+                        } else if k4 == 1usize {
+                            av1
+                        } else if k4 == 2usize {
+                            av2
+                        } else {
+                            av3
+                        };
+                        let af0 = av.extract(0usize);
+                        let af1 = av.extract(1usize);
+                        let af2 = av.extract(2usize);
+                        let af3 = av.extract(3usize);
+                        let sh8 = (k4 * 8usize) as u32;
+                        if comptime!(draft_hi_only) {
+                            d2 = uprog24_draft_dot4(h2 >> sh8, af0, af1, af2, af3, d2);
+                            d3 = uprog24_draft_dot4(h3 >> sh8, af0, af1, af2, af3, d3);
+                        } else {
+                            d2 = uprog24_dot4(h2 >> sh8, l2 >> sh8, af0, af1, af2, af3, d2);
+                            d3 = uprog24_dot4(h3 >> sh8, l3 >> sh8, af0, af1, af2, af3, d3);
                         }
                     }
                 }
                 if comptime!(draft_hi_only) {
                     let x_bias = 6.0f32 * sum_x;
-                    total0 += ws0 * (4.0f32 * d0 - x_bias);
-                    total1 += ws1 * (4.0f32 * d1 - x_bias);
-                    total2 += ws2 * (4.0f32 * d2 - x_bias);
-                    total3 += ws3 * (4.0f32 * d3 - x_bias);
+                    total0 = fma(ws0, 4.0f32 * d0 - x_bias, total0);
+                    total1 = fma(ws1, 4.0f32 * d1 - x_bias, total1);
+                    total2 = fma(ws2, 4.0f32 * d2 - x_bias, total2);
+                    total3 = fma(ws3, 4.0f32 * d3 - x_bias, total3);
                 } else {
                     let x_bias = 7.5f32 * sum_x;
-                    total0 += ws0 * (d0 - x_bias);
-                    total1 += ws1 * (d1 - x_bias);
-                    total2 += ws2 * (d2 - x_bias);
-                    total3 += ws3 * (d3 - x_bias);
+                    total0 = fma(ws0, d0 - x_bias, total0);
+                    total1 = fma(ws1, d1 - x_bias, total1);
+                    total2 = fma(ws2, d2 - x_bias, total2);
+                    total3 = fma(ws3, d3 - x_bias, total3);
                 }
             }
             idx += stride;
@@ -8757,6 +9620,1408 @@ fn moe_down_weighted_uprog24_vec4_kernel(
                 r3 + shared_out[out_off + 3usize]
             } else {
                 r3
+            };
+        }
+    }
+}
+
+/// Wave16-invariant native `dp4a` Stage 1 (`gate` + `up` + `SwiGLU` + fused block-32 FWHT + `Q8_1`) for `U_PROG24` MoE.
+/// `CubeCount = (d_ff/32, k_used, batch)`, `CubeDim = 128` (8 logical Wave16s × 4 rows = 32 rows/WG).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_gate_up_swiglu_uprog24_w16_dp4a_kernel(
+    gate_hi: &[Vector<u32, Const<2>>],
+    gate_lo: &[Vector<u32, Const<2>>],
+    gate_sc: &[u32],
+    up_hi: &[Vector<u32, Const<2>>],
+    up_lo: &[Vector<u32, Const<2>>],
+    up_sc: &[u32],
+    x_q8_qs: &[Vector<u32, Const<4>>],
+    x_q8_scales: &[f32],
+    top_idx: &[u32],
+    act_q8_qs: &mut [u32],
+    act_q8_scales: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+    alpha: f32,
+    limit: f32,
+    #[comptime] use_oai: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let rq = (CUBE_POS_X as usize) * 8usize + wave;
+    let slot = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
+
+    let dff_u = d_ff as usize;
+    let h_u = h as usize;
+    let ku = k_used as usize;
+    let bpr = h_u / 32usize;
+    let row0 = rq * 4usize;
+
+    let mut sh_fwht = Shared::<[f32]>::new_slice(32usize);
+    let mut sh_amax = Shared::<[f32]>::new_slice(2usize);
+
+    let mut g0 = 0.0f32;
+    let mut g1 = 0.0f32;
+    let mut g2 = 0.0f32;
+    let mut g3 = 0.0f32;
+    let mut u0 = 0.0f32;
+    let mut u1 = 0.0f32;
+    let mut u2 = 0.0f32;
+    let mut u3 = 0.0f32;
+
+    if row0 < dff_u {
+        let exp_id = top_idx[t * ku + slot] as usize;
+        let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+        let sc_base = exp_id * (sc_exp_stride as usize);
+        let x_blk_base = t * bpr;
+
+        let r0_off = row0 * bpr;
+        let r1_off = if row0 + 1usize < dff_u {
+            (row0 + 1usize) * bpr
+        } else {
+            r0_off
+        };
+        let r2_off = if row0 + 2usize < dff_u {
+            (row0 + 2usize) * bpr
+        } else {
+            r0_off
+        };
+        let r3_off = if row0 + 3usize < dff_u {
+            (row0 + 3usize) * bpr
+        } else {
+            r0_off
+        };
+        let ones = 0x0101_0101i32;
+
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let g_sp = gate_sc[sc_base + rq * bpr + b_idx];
+            let u_sp = up_sc[sc_base + rq * bpr + b_idx];
+            let gs0 = unpack_ue5m3(g_sp);
+            let gs1 = unpack_ue5m3(g_sp >> 8u32);
+            let gs2 = unpack_ue5m3(g_sp >> 16u32);
+            let gs3 = unpack_ue5m3(g_sp >> 24u32);
+            let us0 = unpack_ue5m3(u_sp);
+            let us1 = unpack_ue5m3(u_sp >> 8u32);
+            let us2 = unpack_ue5m3(u_sp >> 16u32);
+            let us3 = unpack_ue5m3(u_sp >> 24u32);
+
+            let xb = x_blk_base + b_idx;
+            let xq0 = x_q8_qs[xb * 2usize];
+            let xq1 = x_q8_qs[xb * 2usize + 1usize];
+            let xd = x_q8_scales[xb];
+
+            let mut sx_i = 0i32;
+            #[unroll]
+            for k4 in 0..4usize {
+                sx_i = dp4a(ones, i32::reinterpret(xq0.extract(k4)), sx_i);
+                sx_i = dp4a(ones, i32::reinterpret(xq1.extract(k4)), sx_i);
+            }
+            let x_bias = 7.5f32 * f32::cast_from(sx_i);
+
+            // Gate rows 0, 1
+            {
+                let gh0 = gate_hi[bp_base + r0_off + b_idx];
+                let gl0 = gate_lo[bp_base + r0_off + b_idx];
+                let gh1 = gate_hi[bp_base + r1_off + b_idx];
+                let gl1 = gate_lo[bp_base + r1_off + b_idx];
+                let mut d0 = 0i32;
+                let mut d1 = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h0 = gh0.extract(half);
+                    let l0 = gl0.extract(half);
+                    let h1 = gh1.extract(half);
+                    let l1 = gl1.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        d0 = dp4a(uprog24_u8x4(h0 >> sh8, l0 >> sh8), xw, d0);
+                        d1 = dp4a(uprog24_u8x4(h1 >> sh8, l1 >> sh8), xw, d1);
+                    }
+                }
+                g0 = fma(gs0 * xd, f32::cast_from(d0) - x_bias, g0);
+                g1 = fma(gs1 * xd, f32::cast_from(d1) - x_bias, g1);
+            }
+
+            // Gate rows 2, 3
+            {
+                let gh2 = gate_hi[bp_base + r2_off + b_idx];
+                let gl2 = gate_lo[bp_base + r2_off + b_idx];
+                let gh3 = gate_hi[bp_base + r3_off + b_idx];
+                let gl3 = gate_lo[bp_base + r3_off + b_idx];
+                let mut d2 = 0i32;
+                let mut d3 = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h2 = gh2.extract(half);
+                    let l2 = gl2.extract(half);
+                    let h3 = gh3.extract(half);
+                    let l3 = gl3.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        d2 = dp4a(uprog24_u8x4(h2 >> sh8, l2 >> sh8), xw, d2);
+                        d3 = dp4a(uprog24_u8x4(h3 >> sh8, l3 >> sh8), xw, d3);
+                    }
+                }
+                g2 = fma(gs2 * xd, f32::cast_from(d2) - x_bias, g2);
+                g3 = fma(gs3 * xd, f32::cast_from(d3) - x_bias, g3);
+            }
+
+            // Up rows 0, 1
+            {
+                let uh0 = up_hi[bp_base + r0_off + b_idx];
+                let ul0 = up_lo[bp_base + r0_off + b_idx];
+                let uh1 = up_hi[bp_base + r1_off + b_idx];
+                let ul1 = up_lo[bp_base + r1_off + b_idx];
+                let mut d0 = 0i32;
+                let mut d1 = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h0 = uh0.extract(half);
+                    let l0 = ul0.extract(half);
+                    let h1 = uh1.extract(half);
+                    let l1 = ul1.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        d0 = dp4a(uprog24_u8x4(h0 >> sh8, l0 >> sh8), xw, d0);
+                        d1 = dp4a(uprog24_u8x4(h1 >> sh8, l1 >> sh8), xw, d1);
+                    }
+                }
+                u0 = fma(us0 * xd, f32::cast_from(d0) - x_bias, u0);
+                u1 = fma(us1 * xd, f32::cast_from(d1) - x_bias, u1);
+            }
+
+            // Up rows 2, 3
+            {
+                let uh2 = up_hi[bp_base + r2_off + b_idx];
+                let ul2 = up_lo[bp_base + r2_off + b_idx];
+                let uh3 = up_hi[bp_base + r3_off + b_idx];
+                let ul3 = up_lo[bp_base + r3_off + b_idx];
+                let mut d2 = 0i32;
+                let mut d3 = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h2 = uh2.extract(half);
+                    let l2 = ul2.extract(half);
+                    let h3 = uh3.extract(half);
+                    let l3 = ul3.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        d2 = dp4a(uprog24_u8x4(h2 >> sh8, l2 >> sh8), xw, d2);
+                        d3 = dp4a(uprog24_u8x4(h3 >> sh8, l3 >> sh8), xw, d3);
+                    }
+                }
+                u2 = fma(us2 * xd, f32::cast_from(d2) - x_bias, u2);
+                u3 = fma(us3 * xd, f32::cast_from(d3) - x_bias, u3);
+            }
+
+            b_idx += 16usize;
+        }
+    }
+
+    let sg0 = shuffle_sum_16(g0);
+    let sg1 = shuffle_sum_16(g1);
+    let sg2 = shuffle_sum_16(g2);
+    let sg3 = shuffle_sum_16(g3);
+    let su0 = shuffle_sum_16(u0);
+    let su1 = shuffle_sum_16(u1);
+    let su2 = shuffle_sum_16(u2);
+    let su3 = shuffle_sum_16(u3);
+    if lane == 0usize {
+        let f_base = wave * 4usize;
+        sh_fwht[f_base] = if row0 < dff_u {
+            swiglu_act_val(sg0, su0, alpha, limit, use_oai)
+        } else {
+            0.0f32
+        };
+        sh_fwht[f_base + 1usize] = if row0 + 1usize < dff_u {
+            swiglu_act_val(sg1, su1, alpha, limit, use_oai)
+        } else {
+            0.0f32
+        };
+        sh_fwht[f_base + 2usize] = if row0 + 2usize < dff_u {
+            swiglu_act_val(sg2, su2, alpha, limit, use_oai)
+        } else {
+            0.0f32
+        };
+        sh_fwht[f_base + 3usize] = if row0 + 3usize < dff_u {
+            swiglu_act_val(sg3, su3, alpha, limit, use_oai)
+        } else {
+            0.0f32
+        };
+    }
+    sync_cube();
+    if tid < 32usize {
+        let mut v = sh_fwht[tid];
+        let p1 = plane_shuffle_xor(v, 1u32);
+        v = select((tid & 1usize) != 0usize, p1 - v, v + p1);
+        let p2 = plane_shuffle_xor(v, 2u32);
+        v = select((tid & 2usize) != 0usize, p2 - v, v + p2);
+        let p4 = plane_shuffle_xor(v, 4u32);
+        v = select((tid & 4usize) != 0usize, p4 - v, v + p4);
+        let p8 = plane_shuffle_xor(v, 8u32);
+        v = select((tid & 8usize) != 0usize, p8 - v, v + p8);
+        sh_fwht[tid] = v;
+    }
+    sync_cube();
+    let res = if tid < 32usize {
+        let v_self = sh_fwht[tid];
+        let v_peer = sh_fwht[tid ^ 16usize];
+        select((tid & 16usize) != 0usize, v_peer - v_self, v_self + v_peer) * 0.176_776_7_f32
+    } else {
+        0.0f32
+    };
+    let mut amax = f32::abs(res);
+    amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+    if lane == 0usize && wave < 2usize {
+        sh_amax[wave] = amax;
+    }
+    sync_cube();
+    if tid < 32usize {
+        let bmax = f32::max(sh_amax[0usize], sh_amax[1usize]);
+        let d = bmax / 127.0f32;
+        let inv_d = select(bmax > 0.0f32, 127.0f32 / bmax, 0.0f32);
+        let q = i32::cast_from(f32::clamp(f32::round(res * inv_d), -127.0f32, 127.0f32));
+        let b0 = u32::reinterpret(q) & 0xFFu32;
+        let b1 = plane_shuffle_xor(b0, 1u32);
+        let pair = b0 | (b1 << 8u32);
+        let pair_hi = plane_shuffle_xor(pair, 2u32);
+        let out_blk = (t * ku + slot) * (dff_u / 32usize) + (CUBE_POS_X as usize);
+        if tid == 0usize {
+            act_q8_scales[out_blk] = d;
+        }
+        if (tid % 4usize) == 0usize {
+            act_q8_qs[out_blk * 8usize + tid / 4usize] = pair | (pair_hi << 16u32);
+        }
+    }
+}
+
+/// High-occupancy `dp4a` Stage 2 (`down` weighted across `k_used` slots) for `U_PROG24` MoE.
+/// `CubeDim = 64` (4 logical Wave16s × 2 rows = 8 rows/WG), invariant to subgroup width `16..32`.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_down_weighted_uprog24_w16_dp4a_kernel(
+    down_hi: &[Vector<u32, Const<2>>],
+    down_lo: &[Vector<u32, Const<2>>],
+    down_sc: &[u32],
+    act_q8_qs: &[Vector<u32, Const<4>>],
+    act_q8_scales: &[f32],
+    top_idx: &[u32],
+    top_w: &[f32],
+    shared_out: &[f32],
+    shared_gate: &[f32],
+    out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+    #[comptime] has_shared: bool,
+    #[comptime] has_shared_gate: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let sub16 = tid / 16usize;
+    let lane = tid % 16usize;
+    let n_sub16 = (CUBE_DIM_X as usize) / 16usize;
+    let row0 = ((CUBE_POS_X as usize) * n_sub16 + sub16) * 2usize;
+    let row1 = row0 + 1usize;
+    let t = CUBE_POS_Y as usize;
+
+    let h_u = h as usize;
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+    let bpr = dff_u / 32usize;
+
+    let mut total0 = 0.0f32;
+    let mut total1 = 0.0f32;
+
+    if row0 < h_u {
+        let r1 = if row1 < h_u { row1 } else { row0 };
+        let o0 = row0 * bpr;
+        let o1 = r1 * bpr;
+        let rq = row0 / 4usize;
+        let sh_lo = ((row0 % 4usize) * 8usize) as u32;
+        let ones = 0x0101_0101i32;
+
+        let total_blocks = ku * bpr;
+        let mut idx = lane;
+        while idx < total_blocks {
+            let slot = idx / bpr;
+            let w_exp = top_w[t * ku + slot];
+            if w_exp > 0.0f32 {
+                let b_idx = idx - slot * bpr;
+                let exp_id = top_idx[t * ku + slot] as usize;
+                let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+                let sc_base = exp_id * (sc_exp_stride as usize);
+                let a_blk = (t * ku + slot) * bpr + b_idx;
+
+                let sp = down_sc[sc_base + rq * bpr + b_idx];
+                let ws0 = w_exp * unpack_ue5m3(sp >> sh_lo);
+                let ws1 = w_exp * unpack_ue5m3(sp >> (sh_lo + 8u32));
+
+                let xq0 = act_q8_qs[a_blk * 2usize];
+                let xq1 = act_q8_qs[a_blk * 2usize + 1usize];
+                let xd = act_q8_scales[a_blk];
+
+                let hv0 = down_hi[bp_base + o0 + b_idx];
+                let lv0 = down_lo[bp_base + o0 + b_idx];
+                let hv1 = down_hi[bp_base + o1 + b_idx];
+                let lv1 = down_lo[bp_base + o1 + b_idx];
+
+                let mut d0 = 0i32;
+                let mut d1 = 0i32;
+                let mut sx_i = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h0 = hv0.extract(half);
+                    let l0 = lv0.extract(half);
+                    let h1 = hv1.extract(half);
+                    let l1 = lv1.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        sx_i = dp4a(ones, xw, sx_i);
+                        d0 = dp4a(uprog24_u8x4(h0 >> sh8, l0 >> sh8), xw, d0);
+                        d1 = dp4a(uprog24_u8x4(h1 >> sh8, l1 >> sh8), xw, d1);
+                    }
+                }
+                let x_bias = 7.5f32 * f32::cast_from(sx_i);
+                total0 = fma(ws0 * xd, f32::cast_from(d0) - x_bias, total0);
+                total1 = fma(ws1 * xd, f32::cast_from(d1) - x_bias, total1);
+            }
+            idx += 16usize;
+        }
+    }
+
+    let r0 = shuffle_sum_16(total0);
+    let r1 = shuffle_sum_16(total1);
+    if lane == 0usize && row0 < h_u {
+        let out_off = t * h_u + row0;
+        let sg = if has_shared && has_shared_gate {
+            1.0f32 / (1.0f32 + f32::exp(-shared_gate[t]))
+        } else {
+            f32::new(1.0f32)
+        };
+        out[out_off] = if has_shared {
+            r0 + shared_out[out_off] * sg
+        } else {
+            r0
+        };
+        if row1 < h_u {
+            out[out_off + 1usize] = if has_shared {
+                r1 + shared_out[out_off + 1usize] * sg
+            } else {
+                r1
+            };
+        }
+    }
+}
+
+/// Expert-tiled `dp4a` Stage 1 (`gate` & `up` + `SwiGLU` + `FWHT_32` + `Q8_1`) for `U_PROG24` MoE prefill/verify (`batch >= 2`).
+/// Processes 32 rows (`8` Wave16s × 4 rows) per cube across up to 4 active tokens per tile pass, reusing every weight load
+/// across tokens and emitting `(act_q8_qs, act_q8_scales)` directly with zero intermediate FP32 round-trip.
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_gate_up_swiglu_uprog24_tiled_dp4a_kernel(
+    gate_hi: &[Vector<u32, Const<2>>],
+    gate_lo: &[Vector<u32, Const<2>>],
+    gate_sc: &[u32],
+    up_hi: &[Vector<u32, Const<2>>],
+    up_lo: &[Vector<u32, Const<2>>],
+    up_sc: &[u32],
+    x_q8_qs: &[Vector<u32, Const<4>>],
+    x_q8_scales: &[f32],
+    tile_meta: &[u32],
+    tile_count: &[u32],
+    act_q8_qs: &mut [u32],
+    act_q8_scales: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+    alpha: f32,
+    limit: f32,
+    #[comptime] use_oai: bool,
+) {
+    let tile = CUBE_POS_Y as usize;
+    if tile >= (tile_count[0] as usize) {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let dff_u = d_ff as usize;
+    let row0 = (CUBE_POS_X as usize) * 32usize + wave * 2usize;
+    let row1 = row0 + 1usize;
+    let has_r1 = row1 < dff_u;
+    let rq = row0 / 4usize;
+    let sc_sh0 = ((row0 % 4usize) * 8usize) as u32;
+    let sc_sh1 = sc_sh0 + 8u32;
+
+    let h_u = h as usize;
+    let ku = k_used as usize;
+    let bpr = h_u / 32usize;
+    let dff_blocks = dff_u / 32usize;
+
+    let tm = tile * 34usize;
+    let exp_id = tile_meta[tm] as usize;
+    let cnt = tile_meta[tm + 1usize] as usize;
+    let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+    let sc_base = exp_id * (sc_exp_stride as usize);
+
+    let r0_off = row0 * bpr;
+    let r1_off = if has_r1 { row1 * bpr } else { r0_off };
+    let ones = 0x0101_0101i32;
+
+    let mut sh_fwht = Shared::<[f32]>::new_slice(128usize);
+    let mut sh_amax = Shared::<[f32]>::new_slice(8usize);
+
+    let mut t_off = 0usize;
+    while t_off < cnt {
+        let tok0 = tile_meta[tm + 2usize + t_off * 2usize] as usize;
+        let tok1 = if t_off + 1usize < cnt {
+            tile_meta[tm + 2usize + (t_off + 1usize) * 2usize] as usize
+        } else {
+            tok0
+        };
+        let tok2 = if t_off + 2usize < cnt {
+            tile_meta[tm + 2usize + (t_off + 2usize) * 2usize] as usize
+        } else {
+            tok0
+        };
+        let tok3 = if t_off + 3usize < cnt {
+            tile_meta[tm + 2usize + (t_off + 3usize) * 2usize] as usize
+        } else {
+            tok0
+        };
+
+        let xb0_base = tok0 * bpr;
+        let xb1_base = tok1 * bpr;
+        let xb2_base = tok2 * bpr;
+        let xb3_base = tok3 * bpr;
+
+        let mut g0_0 = 0.0f32;
+        let mut g0_1 = 0.0f32;
+        let mut g0_2 = 0.0f32;
+        let mut g0_3 = 0.0f32;
+        let mut g1_0 = 0.0f32;
+        let mut g1_1 = 0.0f32;
+        let mut g1_2 = 0.0f32;
+        let mut g1_3 = 0.0f32;
+        let mut u0_0 = 0.0f32;
+        let mut u0_1 = 0.0f32;
+        let mut u0_2 = 0.0f32;
+        let mut u0_3 = 0.0f32;
+        let mut u1_0 = 0.0f32;
+        let mut u1_1 = 0.0f32;
+        let mut u1_2 = 0.0f32;
+        let mut u1_3 = 0.0f32;
+
+        if row0 < dff_u {
+            let mut b_idx = lane;
+            while b_idx < bpr {
+                let g_sp = gate_sc[sc_base + rq * bpr + b_idx];
+                let u_sp = up_sc[sc_base + rq * bpr + b_idx];
+                let gs0 = unpack_ue5m3(g_sp >> sc_sh0);
+                let gs1 = unpack_ue5m3(g_sp >> sc_sh1);
+                let us0 = unpack_ue5m3(u_sp >> sc_sh0);
+                let us1 = unpack_ue5m3(u_sp >> sc_sh1);
+
+                let xq0a = x_q8_qs[(xb0_base + b_idx) * 2usize];
+                let xq0b = x_q8_qs[(xb0_base + b_idx) * 2usize + 1usize];
+                let xd0 = x_q8_scales[xb0_base + b_idx];
+                let xq1a = x_q8_qs[(xb1_base + b_idx) * 2usize];
+                let xq1b = x_q8_qs[(xb1_base + b_idx) * 2usize + 1usize];
+                let xd1 = x_q8_scales[xb1_base + b_idx];
+                let xq2a = x_q8_qs[(xb2_base + b_idx) * 2usize];
+                let xq2b = x_q8_qs[(xb2_base + b_idx) * 2usize + 1usize];
+                let xd2 = x_q8_scales[xb2_base + b_idx];
+                let xq3a = x_q8_qs[(xb3_base + b_idx) * 2usize];
+                let xq3b = x_q8_qs[(xb3_base + b_idx) * 2usize + 1usize];
+                let xd3 = x_q8_scales[xb3_base + b_idx];
+
+                let mut sx0 = 0i32;
+                let mut sx1 = 0i32;
+                let mut sx2 = 0i32;
+                let mut sx3 = 0i32;
+                #[unroll]
+                for k4 in 0..4usize {
+                    sx0 = dp4a(ones, i32::reinterpret(xq0a.extract(k4)), sx0);
+                    sx0 = dp4a(ones, i32::reinterpret(xq0b.extract(k4)), sx0);
+                    sx1 = dp4a(ones, i32::reinterpret(xq1a.extract(k4)), sx1);
+                    sx1 = dp4a(ones, i32::reinterpret(xq1b.extract(k4)), sx1);
+                    sx2 = dp4a(ones, i32::reinterpret(xq2a.extract(k4)), sx2);
+                    sx2 = dp4a(ones, i32::reinterpret(xq2b.extract(k4)), sx2);
+                    sx3 = dp4a(ones, i32::reinterpret(xq3a.extract(k4)), sx3);
+                    sx3 = dp4a(ones, i32::reinterpret(xq3b.extract(k4)), sx3);
+                }
+                let xb0 = 7.5f32 * f32::cast_from(sx0);
+                let xb1 = 7.5f32 * f32::cast_from(sx1);
+                let xb2 = 7.5f32 * f32::cast_from(sx2);
+                let xb3 = 7.5f32 * f32::cast_from(sx3);
+
+                // Gate rows 0, 1
+                {
+                    let gh0 = gate_hi[bp_base + r0_off + b_idx];
+                    let gl0 = gate_lo[bp_base + r0_off + b_idx];
+                    let gh1 = gate_hi[bp_base + r1_off + b_idx];
+                    let gl1 = gate_lo[bp_base + r1_off + b_idx];
+                    let mut dg0 = 0i32;
+                    let mut dg1 = 0i32;
+                    let mut dg2 = 0i32;
+                    let mut dg3 = 0i32;
+                    let mut dh0 = 0i32;
+                    let mut dh1 = 0i32;
+                    let mut dh2 = 0i32;
+                    let mut dh3 = 0i32;
+                    #[unroll]
+                    for half in 0..2usize {
+                        let h0 = gh0.extract(half);
+                        let l0 = gl0.extract(half);
+                        let h1 = gh1.extract(half);
+                        let l1 = gl1.extract(half);
+                        let xv0 = if half == 0usize { xq0a } else { xq0b };
+                        let xv1 = if half == 0usize { xq1a } else { xq1b };
+                        let xv2 = if half == 0usize { xq2a } else { xq2b };
+                        let xv3 = if half == 0usize { xq3a } else { xq3b };
+                        #[unroll]
+                        for k4 in 0..4usize {
+                            let sh8 = (k4 * 8usize) as u32;
+                            let w0 = uprog24_u8x4(h0 >> sh8, l0 >> sh8);
+                            let w1 = uprog24_u8x4(h1 >> sh8, l1 >> sh8);
+                            let xw0 = i32::reinterpret(xv0.extract(k4));
+                            let xw1 = i32::reinterpret(xv1.extract(k4));
+                            let xw2 = i32::reinterpret(xv2.extract(k4));
+                            let xw3 = i32::reinterpret(xv3.extract(k4));
+                            dg0 = dp4a(w0, xw0, dg0);
+                            dg1 = dp4a(w0, xw1, dg1);
+                            dg2 = dp4a(w0, xw2, dg2);
+                            dg3 = dp4a(w0, xw3, dg3);
+                            dh0 = dp4a(w1, xw0, dh0);
+                            dh1 = dp4a(w1, xw1, dh1);
+                            dh2 = dp4a(w1, xw2, dh2);
+                            dh3 = dp4a(w1, xw3, dh3);
+                        }
+                    }
+                    g0_0 = fma(gs0 * xd0, f32::cast_from(dg0) - xb0, g0_0);
+                    g0_1 = fma(gs0 * xd1, f32::cast_from(dg1) - xb1, g0_1);
+                    g0_2 = fma(gs0 * xd2, f32::cast_from(dg2) - xb2, g0_2);
+                    g0_3 = fma(gs0 * xd3, f32::cast_from(dg3) - xb3, g0_3);
+                    g1_0 = fma(gs1 * xd0, f32::cast_from(dh0) - xb0, g1_0);
+                    g1_1 = fma(gs1 * xd1, f32::cast_from(dh1) - xb1, g1_1);
+                    g1_2 = fma(gs1 * xd2, f32::cast_from(dh2) - xb2, g1_2);
+                    g1_3 = fma(gs1 * xd3, f32::cast_from(dh3) - xb3, g1_3);
+                }
+
+                // Up rows 0, 1
+                {
+                    let uh0 = up_hi[bp_base + r0_off + b_idx];
+                    let ul0 = up_lo[bp_base + r0_off + b_idx];
+                    let uh1 = up_hi[bp_base + r1_off + b_idx];
+                    let ul1 = up_lo[bp_base + r1_off + b_idx];
+                    let mut du0 = 0i32;
+                    let mut du1 = 0i32;
+                    let mut du2 = 0i32;
+                    let mut du3 = 0i32;
+                    let mut dv0 = 0i32;
+                    let mut dv1 = 0i32;
+                    let mut dv2 = 0i32;
+                    let mut dv3 = 0i32;
+                    #[unroll]
+                    for half in 0..2usize {
+                        let h0 = uh0.extract(half);
+                        let l0 = ul0.extract(half);
+                        let h1 = uh1.extract(half);
+                        let l1 = ul1.extract(half);
+                        let xv0 = if half == 0usize { xq0a } else { xq0b };
+                        let xv1 = if half == 0usize { xq1a } else { xq1b };
+                        let xv2 = if half == 0usize { xq2a } else { xq2b };
+                        let xv3 = if half == 0usize { xq3a } else { xq3b };
+                        #[unroll]
+                        for k4 in 0..4usize {
+                            let sh8 = (k4 * 8usize) as u32;
+                            let w0 = uprog24_u8x4(h0 >> sh8, l0 >> sh8);
+                            let w1 = uprog24_u8x4(h1 >> sh8, l1 >> sh8);
+                            let xw0 = i32::reinterpret(xv0.extract(k4));
+                            let xw1 = i32::reinterpret(xv1.extract(k4));
+                            let xw2 = i32::reinterpret(xv2.extract(k4));
+                            let xw3 = i32::reinterpret(xv3.extract(k4));
+                            du0 = dp4a(w0, xw0, du0);
+                            du1 = dp4a(w0, xw1, du1);
+                            du2 = dp4a(w0, xw2, du2);
+                            du3 = dp4a(w0, xw3, du3);
+                            dv0 = dp4a(w1, xw0, dv0);
+                            dv1 = dp4a(w1, xw1, dv1);
+                            dv2 = dp4a(w1, xw2, dv2);
+                            dv3 = dp4a(w1, xw3, dv3);
+                        }
+                    }
+                    u0_0 = fma(us0 * xd0, f32::cast_from(du0) - xb0, u0_0);
+                    u0_1 = fma(us0 * xd1, f32::cast_from(du1) - xb1, u0_1);
+                    u0_2 = fma(us0 * xd2, f32::cast_from(du2) - xb2, u0_2);
+                    u0_3 = fma(us0 * xd3, f32::cast_from(du3) - xb3, u0_3);
+                    u1_0 = fma(us1 * xd0, f32::cast_from(dv0) - xb0, u1_0);
+                    u1_1 = fma(us1 * xd1, f32::cast_from(dv1) - xb1, u1_1);
+                    u1_2 = fma(us1 * xd2, f32::cast_from(dv2) - xb2, u1_2);
+                    u1_3 = fma(us1 * xd3, f32::cast_from(dv3) - xb3, u1_3);
+                }
+
+                b_idx += 16usize;
+            }
+        }
+
+        let sg0_0 = shuffle_sum_16(g0_0);
+        let sg0_1 = shuffle_sum_16(g0_1);
+        let sg0_2 = shuffle_sum_16(g0_2);
+        let sg0_3 = shuffle_sum_16(g0_3);
+        let sg1_0 = shuffle_sum_16(g1_0);
+        let sg1_1 = shuffle_sum_16(g1_1);
+        let sg1_2 = shuffle_sum_16(g1_2);
+        let sg1_3 = shuffle_sum_16(g1_3);
+        let su0_0 = shuffle_sum_16(u0_0);
+        let su0_1 = shuffle_sum_16(u0_1);
+        let su0_2 = shuffle_sum_16(u0_2);
+        let su0_3 = shuffle_sum_16(u0_3);
+        let su1_0 = shuffle_sum_16(u1_0);
+        let su1_1 = shuffle_sum_16(u1_1);
+        let su1_2 = shuffle_sum_16(u1_2);
+        let su1_3 = shuffle_sum_16(u1_3);
+
+        if lane == 0usize {
+            let valid0 = row0 < dff_u;
+            let dst0 = wave * 2usize;
+            sh_fwht[dst0] = if valid0 {
+                swiglu_act_val(sg0_0, su0_0, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[32usize + dst0] = if valid0 {
+                swiglu_act_val(sg0_1, su0_1, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[64usize + dst0] = if valid0 {
+                swiglu_act_val(sg0_2, su0_2, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[96usize + dst0] = if valid0 {
+                swiglu_act_val(sg0_3, su0_3, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+
+            let dst1 = dst0 + 1usize;
+            sh_fwht[dst1] = if has_r1 {
+                swiglu_act_val(sg1_0, su1_0, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[32usize + dst1] = if has_r1 {
+                swiglu_act_val(sg1_1, su1_1, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[64usize + dst1] = if has_r1 {
+                swiglu_act_val(sg1_2, su1_2, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+            sh_fwht[96usize + dst1] = if has_r1 {
+                swiglu_act_val(sg1_3, su1_3, alpha, limit, use_oai)
+            } else {
+                0.0f32
+            };
+        }
+        sync_cube();
+
+        // First 128 threads (8 uniform 16-lane waves) compute 4 parallel 32-point FWHT + Q8_1 blocks.
+        let mut fw = 0.0f32;
+        if tid < 128usize {
+            let l32 = (tid % 32usize) as u32;
+            let mut v = sh_fwht[tid];
+            let p1 = plane_shuffle_xor(v, 1u32);
+            v = select((l32 & 1u32) != 0u32, p1 - v, v + p1);
+            let p2 = plane_shuffle_xor(v, 2u32);
+            v = select((l32 & 2u32) != 0u32, p2 - v, v + p2);
+            let p4 = plane_shuffle_xor(v, 4u32);
+            v = select((l32 & 4u32) != 0u32, p4 - v, v + p4);
+            let p8 = plane_shuffle_xor(v, 8u32);
+            v = select((l32 & 8u32) != 0u32, p8 - v, v + p8);
+            sh_fwht[tid] = v;
+            fw = v;
+        }
+        sync_cube();
+
+        let mut v16 = 0.0f32;
+        if tid < 128usize {
+            let j = tid / 32usize;
+            let l32 = (tid % 32usize) as u32;
+            let v_peer = sh_fwht[j * 32usize + ((l32 as usize) ^ 16usize)];
+            v16 = select((l32 & 16u32) != 0u32, v_peer - fw, fw + v_peer) * 0.176_776_7_f32;
+            let mut amax = f32::abs(v16);
+            amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+            amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+            amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+            amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+            if lane == 0usize {
+                sh_amax[wave] = amax;
+            }
+        }
+        sync_cube();
+
+        if tid < 128usize {
+            let j = tid / 32usize;
+            let l32 = (tid % 32usize) as u32;
+            let bmax = f32::max(sh_amax[j * 2usize], sh_amax[j * 2usize + 1usize]);
+            let d = bmax / 127.0f32;
+            let inv_d = select(bmax > 0.0f32, 127.0f32 / bmax, 0.0f32);
+            let q = i32::cast_from(f32::clamp(f32::round(v16 * inv_d), -127.0f32, 127.0f32));
+            let b0 = u32::reinterpret(q) & 0xFFu32;
+            let b1 = plane_shuffle_xor(b0, 1u32);
+            let pair = b0 | (b1 << 8u32);
+            let pair_hi = plane_shuffle_xor(pair, 2u32);
+
+            if t_off + j < cnt {
+                let tok_j = tile_meta[tm + 2usize + (t_off + j) * 2usize] as usize;
+                let sl_j = tile_meta[tm + 3usize + (t_off + j) * 2usize] as usize;
+                let out_blk = (tok_j * ku + sl_j) * dff_blocks + (CUBE_POS_X as usize);
+                if l32 == 0u32 {
+                    act_q8_scales[out_blk] = d;
+                }
+                if (l32 % 4u32) == 0u32 {
+                    act_q8_qs[out_blk * 8usize + (l32 as usize) / 4usize] =
+                        pair | (pair_hi << 16u32);
+                }
+            }
+        }
+        sync_cube();
+
+        t_off += 4usize;
+    }
+}
+
+/// Expert-tiled `dp4a` Stage 2 (`down` unweighted into `slot_out`) for `U_PROG24` MoE prefill/verify (`batch >= 2`).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_down_uprog24_tiled_dp4a_kernel(
+    down_hi: &[Vector<u32, Const<2>>],
+    down_lo: &[Vector<u32, Const<2>>],
+    down_sc: &[u32],
+    act_q8_qs: &[Vector<u32, Const<4>>],
+    act_q8_scales: &[f32],
+    tile_meta: &[u32],
+    tile_count: &[u32],
+    slot_out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+) {
+    let tile = CUBE_POS_Y as usize;
+    if tile >= (tile_count[0] as usize) {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let h_u = h as usize;
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+    let bpr = dff_u / 32usize;
+
+    let row0 = (CUBE_POS_X as usize) * 16usize + wave * 2usize;
+    let row1 = row0 + 1usize;
+    let has_r1 = row1 < h_u;
+    let rq = row0 / 4usize;
+    let sc_sh0 = ((row0 % 4usize) * 8usize) as u32;
+    let sc_sh1 = sc_sh0 + 8u32;
+
+    let tm = tile * 34usize;
+    let exp_id = tile_meta[tm] as usize;
+    let cnt = tile_meta[tm + 1usize] as usize;
+    let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+    let sc_base = exp_id * (sc_exp_stride as usize);
+
+    let r0_off = row0 * bpr;
+    let r1_off = if has_r1 { row1 * bpr } else { r0_off };
+    let ones = 0x0101_0101i32;
+
+    let mut t_off = 0usize;
+    while t_off < cnt {
+        let tok0 = tile_meta[tm + 2usize + t_off * 2usize] as usize;
+        let sl0 = tile_meta[tm + 3usize + t_off * 2usize] as usize;
+        let has1 = t_off + 1usize < cnt;
+        let has2 = t_off + 2usize < cnt;
+        let has3 = t_off + 3usize < cnt;
+        let slot0_idx = tok0 * ku + sl0;
+        let slot1_idx = if has1 {
+            (tile_meta[tm + 2usize + (t_off + 1usize) * 2usize] as usize) * ku
+                + (tile_meta[tm + 3usize + (t_off + 1usize) * 2usize] as usize)
+        } else {
+            slot0_idx
+        };
+        let slot2_idx = if has2 {
+            (tile_meta[tm + 2usize + (t_off + 2usize) * 2usize] as usize) * ku
+                + (tile_meta[tm + 3usize + (t_off + 2usize) * 2usize] as usize)
+        } else {
+            slot0_idx
+        };
+        let slot3_idx = if has3 {
+            (tile_meta[tm + 2usize + (t_off + 3usize) * 2usize] as usize) * ku
+                + (tile_meta[tm + 3usize + (t_off + 3usize) * 2usize] as usize)
+        } else {
+            slot0_idx
+        };
+
+        let ab0_base = slot0_idx * bpr;
+        let ab1_base = slot1_idx * bpr;
+        let ab2_base = slot2_idx * bpr;
+        let ab3_base = slot3_idx * bpr;
+
+        let mut a0_0 = 0.0f32;
+        let mut a0_1 = 0.0f32;
+        let mut a0_2 = 0.0f32;
+        let mut a0_3 = 0.0f32;
+        let mut a1_0 = 0.0f32;
+        let mut a1_1 = 0.0f32;
+        let mut a1_2 = 0.0f32;
+        let mut a1_3 = 0.0f32;
+
+        if row0 < h_u {
+            let mut b_idx = lane;
+            while b_idx < bpr {
+                let sp = down_sc[sc_base + rq * bpr + b_idx];
+                let s0 = unpack_ue5m3(sp >> sc_sh0);
+                let s1 = unpack_ue5m3(sp >> sc_sh1);
+
+                let hv0 = down_hi[bp_base + r0_off + b_idx];
+                let lv0 = down_lo[bp_base + r0_off + b_idx];
+                let hv1 = down_hi[bp_base + r1_off + b_idx];
+                let lv1 = down_lo[bp_base + r1_off + b_idx];
+
+                let xq0a = act_q8_qs[(ab0_base + b_idx) * 2usize];
+                let xq0b = act_q8_qs[(ab0_base + b_idx) * 2usize + 1usize];
+                let xd0 = act_q8_scales[ab0_base + b_idx];
+                let xq1a = act_q8_qs[(ab1_base + b_idx) * 2usize];
+                let xq1b = act_q8_qs[(ab1_base + b_idx) * 2usize + 1usize];
+                let xd1 = act_q8_scales[ab1_base + b_idx];
+                let xq2a = act_q8_qs[(ab2_base + b_idx) * 2usize];
+                let xq2b = act_q8_qs[(ab2_base + b_idx) * 2usize + 1usize];
+                let xd2 = act_q8_scales[ab2_base + b_idx];
+                let xq3a = act_q8_qs[(ab3_base + b_idx) * 2usize];
+                let xq3b = act_q8_qs[(ab3_base + b_idx) * 2usize + 1usize];
+                let xd3 = act_q8_scales[ab3_base + b_idx];
+
+                let mut sx0 = 0i32;
+                let mut sx1 = 0i32;
+                let mut sx2 = 0i32;
+                let mut sx3 = 0i32;
+                let mut d0_0 = 0i32;
+                let mut d0_1 = 0i32;
+                let mut d0_2 = 0i32;
+                let mut d0_3 = 0i32;
+                let mut d1_0 = 0i32;
+                let mut d1_1 = 0i32;
+                let mut d1_2 = 0i32;
+                let mut d1_3 = 0i32;
+
+                #[unroll]
+                for half in 0..2usize {
+                    let h0 = hv0.extract(half);
+                    let l0 = lv0.extract(half);
+                    let h1 = hv1.extract(half);
+                    let l1 = lv1.extract(half);
+                    let xv0 = if half == 0usize { xq0a } else { xq0b };
+                    let xv1 = if half == 0usize { xq1a } else { xq1b };
+                    let xv2 = if half == 0usize { xq2a } else { xq2b };
+                    let xv3 = if half == 0usize { xq3a } else { xq3b };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let sh8 = (k4 * 8usize) as u32;
+                        let w0 = uprog24_u8x4(h0 >> sh8, l0 >> sh8);
+                        let w1 = uprog24_u8x4(h1 >> sh8, l1 >> sh8);
+                        let xw0 = i32::reinterpret(xv0.extract(k4));
+                        let xw1 = i32::reinterpret(xv1.extract(k4));
+                        let xw2 = i32::reinterpret(xv2.extract(k4));
+                        let xw3 = i32::reinterpret(xv3.extract(k4));
+                        sx0 = dp4a(ones, xw0, sx0);
+                        sx1 = dp4a(ones, xw1, sx1);
+                        sx2 = dp4a(ones, xw2, sx2);
+                        sx3 = dp4a(ones, xw3, sx3);
+                        d0_0 = dp4a(w0, xw0, d0_0);
+                        d0_1 = dp4a(w0, xw1, d0_1);
+                        d0_2 = dp4a(w0, xw2, d0_2);
+                        d0_3 = dp4a(w0, xw3, d0_3);
+                        d1_0 = dp4a(w1, xw0, d1_0);
+                        d1_1 = dp4a(w1, xw1, d1_1);
+                        d1_2 = dp4a(w1, xw2, d1_2);
+                        d1_3 = dp4a(w1, xw3, d1_3);
+                    }
+                }
+                let xb0 = 7.5f32 * f32::cast_from(sx0);
+                let xb1 = 7.5f32 * f32::cast_from(sx1);
+                let xb2 = 7.5f32 * f32::cast_from(sx2);
+                let xb3 = 7.5f32 * f32::cast_from(sx3);
+                a0_0 = fma(s0 * xd0, f32::cast_from(d0_0) - xb0, a0_0);
+                a0_1 = fma(s0 * xd1, f32::cast_from(d0_1) - xb1, a0_1);
+                a0_2 = fma(s0 * xd2, f32::cast_from(d0_2) - xb2, a0_2);
+                a0_3 = fma(s0 * xd3, f32::cast_from(d0_3) - xb3, a0_3);
+                a1_0 = fma(s1 * xd0, f32::cast_from(d1_0) - xb0, a1_0);
+                a1_1 = fma(s1 * xd1, f32::cast_from(d1_1) - xb1, a1_1);
+                a1_2 = fma(s1 * xd2, f32::cast_from(d1_2) - xb2, a1_2);
+                a1_3 = fma(s1 * xd3, f32::cast_from(d1_3) - xb3, a1_3);
+                b_idx += 16usize;
+            }
+        }
+
+        let r0_0 = shuffle_sum_16(a0_0);
+        let r0_1 = shuffle_sum_16(a0_1);
+        let r0_2 = shuffle_sum_16(a0_2);
+        let r0_3 = shuffle_sum_16(a0_3);
+        let r1_0 = shuffle_sum_16(a1_0);
+        let r1_1 = shuffle_sum_16(a1_1);
+        let r1_2 = shuffle_sum_16(a1_2);
+        let r1_3 = shuffle_sum_16(a1_3);
+        if lane == 0usize && row0 < h_u {
+            let b0 = slot0_idx * h_u + row0;
+            slot_out[b0] = r0_0;
+            if has_r1 {
+                slot_out[b0 + 1usize] = r1_0;
+            }
+            if has1 {
+                let b1 = slot1_idx * h_u + row0;
+                slot_out[b1] = r0_1;
+                if has_r1 {
+                    slot_out[b1 + 1usize] = r1_1;
+                }
+            }
+            if has2 {
+                let b2 = slot2_idx * h_u + row0;
+                slot_out[b2] = r0_2;
+                if has_r1 {
+                    slot_out[b2 + 1usize] = r1_2;
+                }
+            }
+            if has3 {
+                let b3 = slot3_idx * h_u + row0;
+                slot_out[b3] = r0_3;
+                if has_r1 {
+                    slot_out[b3 + 1usize] = r1_3;
+                }
+            }
+        }
+        t_off += 4usize;
+    }
+}
+
+/// Self-draft `2.25 bpw` (`plane_hi` only) `dp4a` Stage 1 (`gate` & `up` + `SwiGLU` + `FWHT_32` + `Q8_1`).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel(
+    gate_hi: &[Vector<u32, Const<2>>],
+    gate_sc: &[u32],
+    up_hi: &[Vector<u32, Const<2>>],
+    up_sc: &[u32],
+    x_q8_qs: &[Vector<u32, Const<4>>],
+    x_q8_scales: &[f32],
+    top_idx: &[u32],
+    act_q8_qs: &mut [u32],
+    act_q8_scales: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+    alpha: f32,
+    limit: f32,
+    #[comptime] use_oai: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let rq = (CUBE_POS_X as usize) * 8usize + wave;
+    let slot = CUBE_POS_Y as usize;
+    let t = CUBE_POS_Z as usize;
+
+    let dff_u = d_ff as usize;
+    let h_u = h as usize;
+    let ku = k_used as usize;
+    let bpr = h_u / 32usize;
+    let row0 = rq * 4usize;
+
+    let mut sh_fwht = Shared::<[f32]>::new_slice(32usize);
+    let mut sh_amax = Shared::<[f32]>::new_slice(2usize);
+
+    let mut g0 = 0.0f32;
+    let mut g1 = 0.0f32;
+    let mut g2 = 0.0f32;
+    let mut g3 = 0.0f32;
+    let mut u0 = 0.0f32;
+    let mut u1 = 0.0f32;
+    let mut u2 = 0.0f32;
+    let mut u3 = 0.0f32;
+
+    if row0 < dff_u {
+        let exp_id = top_idx[t * ku + slot] as usize;
+        let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+        let sc_base = exp_id * (sc_exp_stride as usize);
+        let x_blk_base = t * bpr;
+
+        let r0_off = row0 * bpr;
+        let r1_off = if row0 + 1usize < dff_u {
+            (row0 + 1usize) * bpr
+        } else {
+            r0_off
+        };
+        let r2_off = if row0 + 2usize < dff_u {
+            (row0 + 2usize) * bpr
+        } else {
+            r0_off
+        };
+        let r3_off = if row0 + 3usize < dff_u {
+            (row0 + 3usize) * bpr
+        } else {
+            r0_off
+        };
+        let ones = 0x0101_0101i32;
+
+        let mut b_idx = lane;
+        while b_idx < bpr {
+            let g_sp = gate_sc[sc_base + rq * bpr + b_idx];
+            let u_sp = up_sc[sc_base + rq * bpr + b_idx];
+            let gs0 = unpack_ue5m3(g_sp);
+            let gs1 = unpack_ue5m3(g_sp >> 8u32);
+            let gs2 = unpack_ue5m3(g_sp >> 16u32);
+            let gs3 = unpack_ue5m3(g_sp >> 24u32);
+            let us0 = unpack_ue5m3(u_sp);
+            let us1 = unpack_ue5m3(u_sp >> 8u32);
+            let us2 = unpack_ue5m3(u_sp >> 16u32);
+            let us3 = unpack_ue5m3(u_sp >> 24u32);
+
+            let xb = x_blk_base + b_idx;
+            let xq0 = x_q8_qs[xb * 2usize];
+            let xq1 = x_q8_qs[xb * 2usize + 1usize];
+            let xd = x_q8_scales[xb];
+
+            let mut sx_i = 0i32;
+            #[unroll]
+            for k4 in 0..4usize {
+                sx_i = dp4a(ones, i32::reinterpret(xq0.extract(k4)), sx_i);
+                sx_i = dp4a(ones, i32::reinterpret(xq1.extract(k4)), sx_i);
+            }
+            let x_bias = 6.0f32 * f32::cast_from(sx_i);
+
+            // Gate rows 0, 1
+            {
+                let gh0 = gate_hi[bp_base + r0_off + b_idx];
+                let gh1 = gate_hi[bp_base + r1_off + b_idx];
+                let mut d0 = 0i32;
+                let mut d1 = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h0 = gh0.extract(half);
+                    let h1 = gh1.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        d0 = dp4a(uprog24_draft_u8x4(h0 >> sh8), xw, d0);
+                        d1 = dp4a(uprog24_draft_u8x4(h1 >> sh8), xw, d1);
+                    }
+                }
+                g0 = fma(gs0 * xd, f32::cast_from(d0) - x_bias, g0);
+                g1 = fma(gs1 * xd, f32::cast_from(d1) - x_bias, g1);
+            }
+            // Gate rows 2, 3
+            {
+                let gh2 = gate_hi[bp_base + r2_off + b_idx];
+                let gh3 = gate_hi[bp_base + r3_off + b_idx];
+                let mut d2 = 0i32;
+                let mut d3 = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h2 = gh2.extract(half);
+                    let h3 = gh3.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        d2 = dp4a(uprog24_draft_u8x4(h2 >> sh8), xw, d2);
+                        d3 = dp4a(uprog24_draft_u8x4(h3 >> sh8), xw, d3);
+                    }
+                }
+                g2 = fma(gs2 * xd, f32::cast_from(d2) - x_bias, g2);
+                g3 = fma(gs3 * xd, f32::cast_from(d3) - x_bias, g3);
+            }
+            // Up rows 0, 1
+            {
+                let uh0 = up_hi[bp_base + r0_off + b_idx];
+                let uh1 = up_hi[bp_base + r1_off + b_idx];
+                let mut d0 = 0i32;
+                let mut d1 = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h0 = uh0.extract(half);
+                    let h1 = uh1.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        d0 = dp4a(uprog24_draft_u8x4(h0 >> sh8), xw, d0);
+                        d1 = dp4a(uprog24_draft_u8x4(h1 >> sh8), xw, d1);
+                    }
+                }
+                u0 = fma(us0 * xd, f32::cast_from(d0) - x_bias, u0);
+                u1 = fma(us1 * xd, f32::cast_from(d1) - x_bias, u1);
+            }
+            // Up rows 2, 3
+            {
+                let uh2 = up_hi[bp_base + r2_off + b_idx];
+                let uh3 = up_hi[bp_base + r3_off + b_idx];
+                let mut d2 = 0i32;
+                let mut d3 = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h2 = uh2.extract(half);
+                    let h3 = uh3.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        d2 = dp4a(uprog24_draft_u8x4(h2 >> sh8), xw, d2);
+                        d3 = dp4a(uprog24_draft_u8x4(h3 >> sh8), xw, d3);
+                    }
+                }
+                u2 = fma(us2 * xd, f32::cast_from(d2) - x_bias, u2);
+                u3 = fma(us3 * xd, f32::cast_from(d3) - x_bias, u3);
+            }
+
+            b_idx += 16usize;
+        }
+    }
+
+    let sg0 = shuffle_sum_16(g0);
+    let sg1 = shuffle_sum_16(g1);
+    let sg2 = shuffle_sum_16(g2);
+    let sg3 = shuffle_sum_16(g3);
+    let su0 = shuffle_sum_16(u0);
+    let su1 = shuffle_sum_16(u1);
+    let su2 = shuffle_sum_16(u2);
+    let su3 = shuffle_sum_16(u3);
+    if lane == 0usize {
+        let f_base = wave * 4usize;
+        sh_fwht[f_base] = if row0 < dff_u {
+            swiglu_act_val(sg0, su0, alpha, limit, use_oai)
+        } else {
+            0.0f32
+        };
+        sh_fwht[f_base + 1usize] = if row0 + 1usize < dff_u {
+            swiglu_act_val(sg1, su1, alpha, limit, use_oai)
+        } else {
+            0.0f32
+        };
+        sh_fwht[f_base + 2usize] = if row0 + 2usize < dff_u {
+            swiglu_act_val(sg2, su2, alpha, limit, use_oai)
+        } else {
+            0.0f32
+        };
+        sh_fwht[f_base + 3usize] = if row0 + 3usize < dff_u {
+            swiglu_act_val(sg3, su3, alpha, limit, use_oai)
+        } else {
+            0.0f32
+        };
+    }
+    sync_cube();
+    if tid < 32usize {
+        let mut v = sh_fwht[tid];
+        let p1 = plane_shuffle_xor(v, 1u32);
+        v = select((tid & 1usize) != 0usize, p1 - v, v + p1);
+        let p2 = plane_shuffle_xor(v, 2u32);
+        v = select((tid & 2usize) != 0usize, p2 - v, v + p2);
+        let p4 = plane_shuffle_xor(v, 4u32);
+        v = select((tid & 4usize) != 0usize, p4 - v, v + p4);
+        let p8 = plane_shuffle_xor(v, 8u32);
+        v = select((tid & 8usize) != 0usize, p8 - v, v + p8);
+        sh_fwht[tid] = v;
+    }
+    sync_cube();
+    let res = if tid < 32usize {
+        let v_self = sh_fwht[tid];
+        let v_peer = sh_fwht[tid ^ 16usize];
+        select((tid & 16usize) != 0usize, v_peer - v_self, v_self + v_peer) * 0.176_776_7_f32
+    } else {
+        0.0f32
+    };
+    let mut amax = f32::abs(res);
+    amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+    if lane == 0usize && wave < 2usize {
+        sh_amax[wave] = amax;
+    }
+    sync_cube();
+    if tid < 32usize {
+        let bmax = f32::max(sh_amax[0usize], sh_amax[1usize]);
+        let d = bmax / 127.0f32;
+        let inv_d = select(bmax > 0.0f32, 127.0f32 / bmax, 0.0f32);
+        let q = i32::cast_from(f32::clamp(f32::round(res * inv_d), -127.0f32, 127.0f32));
+        let b0 = u32::reinterpret(q) & 0xFFu32;
+        let b1 = plane_shuffle_xor(b0, 1u32);
+        let pair = b0 | (b1 << 8u32);
+        let pair_hi = plane_shuffle_xor(pair, 2u32);
+        let out_blk = (t * ku + slot) * (dff_u / 32usize) + (CUBE_POS_X as usize);
+        if tid == 0usize {
+            act_q8_scales[out_blk] = d;
+        }
+        if (tid % 4usize) == 0usize {
+            act_q8_qs[out_blk * 8usize + tid / 4usize] = pair | (pair_hi << 16u32);
+        }
+    }
+}
+
+/// Self-draft `2.25 bpw` (`plane_hi` only) `dp4a` Stage 2 (`down` weighted across `k_used` slots).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn moe_down_weighted_uprog24_draft_w16_dp4a_kernel(
+    down_hi: &[Vector<u32, Const<2>>],
+    down_sc: &[u32],
+    act_q8_qs: &[Vector<u32, Const<4>>],
+    act_q8_scales: &[f32],
+    top_idx: &[u32],
+    top_w: &[f32],
+    shared_out: &[f32],
+    shared_gate: &[f32],
+    out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    bp_exp_stride_v2: u32,
+    sc_exp_stride: u32,
+    #[comptime] has_shared: bool,
+    #[comptime] has_shared_gate: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let sub16 = tid / 16usize;
+    let lane = tid % 16usize;
+    let n_sub16 = (CUBE_DIM_X as usize) / 16usize;
+    let row0 = ((CUBE_POS_X as usize) * n_sub16 + sub16) * 2usize;
+    let row1 = row0 + 1usize;
+    let t = CUBE_POS_Y as usize;
+
+    let h_u = h as usize;
+    let dff_u = d_ff as usize;
+    let ku = k_used as usize;
+    let bpr = dff_u / 32usize;
+
+    let mut total0 = 0.0f32;
+    let mut total1 = 0.0f32;
+
+    if row0 < h_u {
+        let r1 = if row1 < h_u { row1 } else { row0 };
+        let o0 = row0 * bpr;
+        let o1 = r1 * bpr;
+        let rq = row0 / 4usize;
+        let sh_lo = ((row0 % 4usize) * 8usize) as u32;
+        let ones = 0x0101_0101i32;
+
+        let total_blocks = ku * bpr;
+        let mut idx = lane;
+        while idx < total_blocks {
+            let slot = idx / bpr;
+            let w_exp = top_w[t * ku + slot];
+            if w_exp > 0.0f32 {
+                let b_idx = idx - slot * bpr;
+                let exp_id = top_idx[t * ku + slot] as usize;
+                let bp_base = exp_id * (bp_exp_stride_v2 as usize);
+                let sc_base = exp_id * (sc_exp_stride as usize);
+                let a_blk = (t * ku + slot) * bpr + b_idx;
+
+                let sp = down_sc[sc_base + rq * bpr + b_idx];
+                let ws0 = w_exp * unpack_ue5m3(sp >> sh_lo);
+                let ws1 = w_exp * unpack_ue5m3(sp >> (sh_lo + 8u32));
+
+                let xq0 = act_q8_qs[a_blk * 2usize];
+                let xq1 = act_q8_qs[a_blk * 2usize + 1usize];
+                let xd = act_q8_scales[a_blk];
+
+                let hv0 = down_hi[bp_base + o0 + b_idx];
+                let hv1 = down_hi[bp_base + o1 + b_idx];
+
+                let mut d0 = 0i32;
+                let mut d1 = 0i32;
+                let mut sx_i = 0i32;
+                #[unroll]
+                for half in 0..2usize {
+                    let h0 = hv0.extract(half);
+                    let h1 = hv1.extract(half);
+                    let xv = if half == 0usize { xq0 } else { xq1 };
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xw = i32::reinterpret(xv.extract(k4));
+                        let sh8 = (k4 * 8usize) as u32;
+                        sx_i = dp4a(ones, xw, sx_i);
+                        d0 = dp4a(uprog24_draft_u8x4(h0 >> sh8), xw, d0);
+                        d1 = dp4a(uprog24_draft_u8x4(h1 >> sh8), xw, d1);
+                    }
+                }
+                let x_bias = 6.0f32 * f32::cast_from(sx_i);
+                total0 = fma(ws0 * xd, f32::cast_from(d0) - x_bias, total0);
+                total1 = fma(ws1 * xd, f32::cast_from(d1) - x_bias, total1);
+            }
+            idx += 16usize;
+        }
+    }
+
+    let r0 = shuffle_sum_16(total0);
+    let r1 = shuffle_sum_16(total1);
+    if lane == 0usize && row0 < h_u {
+        let out_off = t * h_u + row0;
+        let sg = if has_shared && has_shared_gate {
+            1.0f32 / (1.0f32 + f32::exp(-shared_gate[t]))
+        } else {
+            f32::new(1.0f32)
+        };
+        out[out_off] = if has_shared {
+            r0 + shared_out[out_off] * sg
+        } else {
+            r0
+        };
+        if row1 < h_u {
+            out[out_off + 1usize] = if has_shared {
+                r1 + shared_out[out_off + 1usize] * sg
+            } else {
+                r1
             };
         }
     }
@@ -8856,8 +11121,121 @@ pub fn moe_stage1_uprog24_ex(
         dev.record_launch();
         return;
     }
-    if x_rot.len.is_multiple_of(4) && dev.cube_dim_1d(256) >= pdim {
-        let do_fuse = fuse_fwht && pdim == 32 && d_ff.is_multiple_of(32);
+    let n_experts = gate_sc.len / gu_sc_stride.max(1);
+    if !draft_hi_only
+        && !dev.supports_cmma_f16_f32
+        && dev.plane_size_min >= 16
+        && batch >= 8
+        && n_slots <= 6144
+        && (1..=MAX_EXPERTS_GPU).contains(&n_experts)
+        && h.is_multiple_of(32)
+        && d_ff.is_multiple_of(32)
+        && x_rot.len.is_multiple_of(4)
+        && gate_hi.len.is_multiple_of(2)
+        && gate_lo.len.is_multiple_of(2)
+        && up_hi.len.is_multiple_of(2)
+        && up_lo.len.is_multiple_of(2)
+    {
+        let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
+        let needed_meta = max_tiles * 34;
+        let owned_tm;
+        let owned_tc;
+        let (tm_buf, tc_buf) = match tile_scratch {
+            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc),
+            _ => {
+                owned_tm = dev.empty_u32(needed_meta);
+                owned_tc = dev.empty_u32(1);
+                (&owned_tm, &owned_tc)
+            }
+        };
+        unsafe {
+            moe_build_tiles16_any_gpu_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(256),
+                top_idx.as_arg(),
+                tm_buf.as_arg(),
+                tc_buf.as_arg(),
+                n_slots as u32,
+                k_used as u32,
+                n_experts as u32,
+            );
+            moe_gate_up_swiglu_uprog24_tiled_vec2_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(d_ff.div_ceil(16) as u32, max_tiles as u32, 1),
+                CubeDim::new_1d(128),
+                gate_hi.as_vec2_arg(),
+                gate_lo.as_vec2_arg(),
+                gate_sc.as_arg(),
+                up_hi.as_vec2_arg(),
+                up_lo.as_vec2_arg(),
+                up_sc.as_arg(),
+                x_rot.as_vec4_arg(),
+                tm_buf.as_arg(),
+                tc_buf.as_arg(),
+                act_scratch.as_arg(),
+                d_ff as u32,
+                h as u32,
+                k_used as u32,
+                (gu_bp_stride / 2) as u32,
+                gu_sc_stride as u32,
+                alpha,
+                limit,
+                use_oai,
+            );
+        }
+        dev.record_launch();
+        dev.record_launch();
+        return;
+    }
+    if x_rot.len.is_multiple_of(4)
+        && gate_hi.len.is_multiple_of(2)
+        && gate_lo.len.is_multiple_of(2)
+        && up_hi.len.is_multiple_of(2)
+        && up_lo.len.is_multiple_of(2)
+        && !dev.has_fixed_plane_dim(32)
+        && dev.plane_size_min >= 16
+        && dev.profile.plane_dim != 64
+        && (!fuse_fwht || d_ff.is_multiple_of(32))
+    {
+        let cubes_x = d_ff.div_ceil(32) as u32;
+        unsafe {
+            moe_gate_up_swiglu_uprog24_w16_vec2_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, k_used as u32, batch as u32),
+                CubeDim::new_1d(128),
+                gate_hi.as_vec2_arg(),
+                gate_lo.as_vec2_arg(),
+                gate_sc.as_arg(),
+                up_hi.as_vec2_arg(),
+                up_lo.as_vec2_arg(),
+                up_sc.as_arg(),
+                x_rot.as_vec4_arg(),
+                top_idx.as_arg(),
+                act_scratch.as_arg(),
+                d_ff as u32,
+                h as u32,
+                k_used as u32,
+                (gu_bp_stride / 2) as u32,
+                gu_sc_stride as u32,
+                alpha,
+                limit,
+                use_oai,
+                draft_hi_only,
+                fuse_fwht,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if x_rot.len.is_multiple_of(4)
+        && gate_hi.len.is_multiple_of(2)
+        && gate_lo.len.is_multiple_of(2)
+        && up_hi.len.is_multiple_of(2)
+        && up_lo.len.is_multiple_of(2)
+        && dev.cube_dim_1d(256) >= pdim
+    {
+        let do_fuse = fuse_fwht && dev.has_fixed_plane_dim(32) && d_ff.is_multiple_of(32);
         let cube_dim = if do_fuse { 256 } else { dev.cube_dim_1d(256) };
         let planes_per_cube = (cube_dim / pdim).max(1);
         let rq_count = d_ff.div_ceil(4) as u32;
@@ -8871,11 +11249,11 @@ pub fn moe_stage1_uprog24_ex(
                 &dev.client,
                 CubeCount::Static(cubes_x, k_used as u32, batch as u32),
                 CubeDim::new_1d(cube_dim),
-                gate_hi.as_arg(),
-                gate_lo.as_arg(),
+                gate_hi.as_vec2_arg(),
+                gate_lo.as_vec2_arg(),
                 gate_sc.as_arg(),
-                up_hi.as_arg(),
-                up_lo.as_arg(),
+                up_hi.as_vec2_arg(),
+                up_lo.as_vec2_arg(),
                 up_sc.as_arg(),
                 x_rot.as_vec4_arg(),
                 top_idx.as_arg(),
@@ -8883,7 +11261,7 @@ pub fn moe_stage1_uprog24_ex(
                 d_ff as u32,
                 h as u32,
                 k_used as u32,
-                gu_bp_stride as u32,
+                (gu_bp_stride / 2) as u32,
                 gu_sc_stride as u32,
                 alpha,
                 limit,
@@ -8987,6 +11365,47 @@ pub fn moe_stage2_uprog24_ex(
     k_used: usize,
     draft_hi_only: bool,
 ) {
+    moe_stage2_uprog24_inner(
+        dev,
+        down_hi,
+        down_lo,
+        down_sc,
+        act_rot_scratch,
+        top_idx,
+        top_w,
+        shared_out,
+        slot_scratch,
+        tile_scratch,
+        out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        draft_hi_only,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_stage2_uprog24_inner(
+    dev: &UmaDevice,
+    down_hi: &GpuBuffer,
+    down_lo: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot_scratch: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    slot_scratch: Option<&GpuBuffer>,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    draft_hi_only: bool,
+    tiles_prebuilt: bool,
+) {
     assert!(
         h.is_multiple_of(32) && d_ff.is_multiple_of(32),
         "moe_stage2_uprog24 requires h % 32 == 0 and d_ff % 32 == 0"
@@ -9029,17 +11448,21 @@ pub fn moe_stage2_uprog24_ex(
                 (&owned_tm, &owned_tc)
             }
         };
+        let has_pre_tiles =
+            tile_scratch.is_some_and(|(tm, tc)| tm.len >= needed_meta && tc.len >= 1);
         unsafe {
-            moe_build_tiles16_gpu_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(128),
-                top_idx.as_arg(),
-                tm_buf.as_arg(),
-                tc_buf.as_arg(),
-                n_slots as u32,
-                k_used as u32,
-            );
+            if !tiles_prebuilt || !has_pre_tiles {
+                moe_build_tiles16_gpu_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(128),
+                    top_idx.as_arg(),
+                    tm_buf.as_arg(),
+                    tc_buf.as_arg(),
+                    n_slots as u32,
+                    k_used as u32,
+                );
+            }
             moe_down_uprog24_wmma_tile16_k128_w256_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(h.div_ceil(64) as u32, max_tiles as u32, 1),
@@ -9058,14 +11481,97 @@ pub fn moe_stage2_uprog24_ex(
                 dn_sc_stride as u32,
             );
         }
-        dev.record_launch();
+        if !tiles_prebuilt || !has_pre_tiles {
+            dev.record_launch();
+        }
         dev.record_launch();
         launch_moe_reduce_slots_with_shared(
             dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
         );
         return;
     }
-    if act_rot_scratch.len.is_multiple_of(4) && dev.cube_dim_1d(256) >= pdim {
+    let n_experts = down_sc.len / dn_sc_stride.max(1);
+    if !draft_hi_only
+        && !dev.supports_cmma_f16_f32
+        && dev.plane_size_min >= 16
+        && batch >= 8
+        && n_slots <= 6144
+        && (1..=MAX_EXPERTS_GPU).contains(&n_experts)
+        && h.is_multiple_of(32)
+        && d_ff.is_multiple_of(32)
+        && act_rot_scratch.len.is_multiple_of(4)
+        && down_hi.len.is_multiple_of(2)
+        && down_lo.len.is_multiple_of(2)
+    {
+        let needed_slots = batch * k_used * h;
+        let owned_slot_out;
+        let slot_out = match slot_scratch {
+            Some(s) if s.len >= needed_slots => s,
+            _ => {
+                owned_slot_out = dev.empty_f32(needed_slots);
+                &owned_slot_out
+            }
+        };
+        let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
+        let needed_meta = max_tiles * 34;
+        let owned_tm;
+        let owned_tc;
+        let (tm_buf, tc_buf) = match tile_scratch {
+            Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc),
+            _ => {
+                owned_tm = dev.empty_u32(needed_meta);
+                owned_tc = dev.empty_u32(1);
+                (&owned_tm, &owned_tc)
+            }
+        };
+        let has_pre_tiles =
+            tile_scratch.is_some_and(|(tm, tc)| tm.len >= needed_meta && tc.len >= 1);
+        unsafe {
+            if !tiles_prebuilt || !has_pre_tiles {
+                moe_build_tiles16_any_gpu_kernel::launch_unchecked(
+                    &dev.client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(256),
+                    top_idx.as_arg(),
+                    tm_buf.as_arg(),
+                    tc_buf.as_arg(),
+                    n_slots as u32,
+                    k_used as u32,
+                    n_experts as u32,
+                );
+            }
+            moe_down_uprog24_tiled_vec2_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(h.div_ceil(16) as u32, max_tiles as u32, 1),
+                CubeDim::new_1d(128),
+                down_hi.as_vec2_arg(),
+                down_lo.as_vec2_arg(),
+                down_sc.as_arg(),
+                act_rot_scratch.as_vec4_arg(),
+                tm_buf.as_arg(),
+                tc_buf.as_arg(),
+                slot_out.as_arg(),
+                h as u32,
+                d_ff as u32,
+                k_used as u32,
+                (dn_bp_stride / 2) as u32,
+                dn_sc_stride as u32,
+            );
+        }
+        if !tiles_prebuilt || !has_pre_tiles {
+            dev.record_launch();
+        }
+        dev.record_launch();
+        launch_moe_reduce_slots_with_shared(
+            dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+        );
+        return;
+    }
+    if act_rot_scratch.len.is_multiple_of(4)
+        && down_hi.len.is_multiple_of(2)
+        && down_lo.len.is_multiple_of(2)
+        && dev.cube_dim_1d(256) >= pdim
+    {
         let cube_dim = dev.cube_dim_1d(256);
         let planes_per_cube = (cube_dim / pdim).max(1);
         let rq_count = h.div_ceil(4) as u32;
@@ -9075,8 +11581,8 @@ pub fn moe_stage2_uprog24_ex(
                 &dev.client,
                 CubeCount::Static(cubes_x, batch as u32, 1),
                 CubeDim::new_1d(cube_dim),
-                down_hi.as_arg(),
-                down_lo.as_arg(),
+                down_hi.as_vec2_arg(),
+                down_lo.as_vec2_arg(),
                 down_sc.as_arg(),
                 act_rot_scratch.as_vec4_arg(),
                 top_idx.as_arg(),
@@ -9086,7 +11592,7 @@ pub fn moe_stage2_uprog24_ex(
                 h as u32,
                 d_ff as u32,
                 k_used as u32,
-                dn_bp_stride as u32,
+                (dn_bp_stride / 2) as u32,
                 dn_sc_stride as u32,
                 has_shared,
                 draft_hi_only,
@@ -9156,6 +11662,357 @@ pub fn moe_stage2_uprog24(
     );
 }
 
+/// Zero-drain `B=1` `U_PROG24` `dp4a` MoE forward consuming pre-FWHT `Q8_1` input `(x_q8_qs, x_q8_scales)`.
+/// `act_q8_qs` (`>= k_used * d_ff / 4` u32s) and `act_q8_scales` (`>= k_used * d_ff / 32` f32s) must be distinct buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_uprog24_q8_1(
+    dev: &UmaDevice,
+    gate_hi: &GpuBuffer,
+    gate_lo: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_lo: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_hi: &GpuBuffer,
+    down_lo: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    shared_gate: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    use_oai: bool,
+    alpha: f32,
+    limit: f32,
+) {
+    assert!(
+        h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32)
+            && dev.plane_size_min >= 16
+            && gate_hi.len.is_multiple_of(2)
+            && gate_lo.len.is_multiple_of(2)
+            && up_hi.len.is_multiple_of(2)
+            && up_lo.len.is_multiple_of(2)
+            && down_hi.len.is_multiple_of(2)
+            && down_lo.len.is_multiple_of(2)
+            && x_q8_qs.len.is_multiple_of(4)
+            && act_q8_qs.len.is_multiple_of(4),
+        "moe_forward_uprog24_q8_1 requires h%32==0, d_ff%32==0, plane_size_min>=16, vec2 weights, vec4 q8_1"
+    );
+    let gu_bp_stride = d_ff.div_ceil(4) * 4 * (h / 32) * 2;
+    let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+    let dn_bp_stride = h.div_ceil(4) * 4 * (d_ff / 32) * 2;
+    let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
+    let (has_shared, sh_buf) = match shared_out {
+        Some(s) => (true, s),
+        None => (false, out),
+    };
+    let (has_shared_gate, sh_gate_buf) = match shared_gate {
+        Some(g) => (true, g),
+        None => (false, top_w),
+    };
+    unsafe {
+        moe_gate_up_swiglu_uprog24_w16_dp4a_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(32) as u32, k_used as u32, 1),
+            CubeDim::new_1d(128),
+            gate_hi.as_vec2_arg(),
+            gate_lo.as_vec2_arg(),
+            gate_sc.as_arg(),
+            up_hi.as_vec2_arg(),
+            up_lo.as_vec2_arg(),
+            up_sc.as_arg(),
+            x_q8_qs.as_vec4_arg(),
+            x_q8_scales.as_arg(),
+            top_idx.as_arg(),
+            act_q8_qs.as_arg(),
+            act_q8_scales.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            (gu_bp_stride / 2) as u32,
+            gu_sc_stride as u32,
+            alpha,
+            limit,
+            use_oai,
+        );
+        moe_down_weighted_uprog24_w16_dp4a_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(8).max(1) as u32, 1, 1),
+            CubeDim::new_1d(64),
+            down_hi.as_vec2_arg(),
+            down_lo.as_vec2_arg(),
+            down_sc.as_arg(),
+            act_q8_qs.as_vec4_arg(),
+            act_q8_scales.as_arg(),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            sh_buf.as_arg(),
+            sh_gate_buf.as_arg(),
+            out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k_used as u32,
+            (dn_bp_stride / 2) as u32,
+            dn_sc_stride as u32,
+            has_shared,
+            has_shared_gate,
+        );
+    }
+    dev.record_launch();
+    dev.record_launch();
+}
+
+/// Self-draft `B=1` `2.25 bpw` (`plane_hi` only) `dp4a` MoE forward consuming pre-FWHT `Q8_1` input `(x_q8_qs, x_q8_scales)`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_uprog24_draft_q8_1(
+    dev: &UmaDevice,
+    gate_hi: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_hi: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    shared_gate: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    use_oai: bool,
+    alpha: f32,
+    limit: f32,
+) {
+    assert!(
+        h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32)
+            && dev.plane_size_min >= 16
+            && gate_hi.len.is_multiple_of(2)
+            && up_hi.len.is_multiple_of(2)
+            && down_hi.len.is_multiple_of(2)
+            && x_q8_qs.len.is_multiple_of(4)
+            && act_q8_qs.len.is_multiple_of(4),
+        "moe_forward_uprog24_draft_q8_1 requires h%32==0, d_ff%32==0, plane_size_min>=16, vec2 weights, vec4 q8_1"
+    );
+    let gu_bp_stride = d_ff.div_ceil(4) * 4 * (h / 32) * 2;
+    let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+    let dn_bp_stride = h.div_ceil(4) * 4 * (d_ff / 32) * 2;
+    let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
+    let (has_shared, sh_buf) = match shared_out {
+        Some(s) => (true, s),
+        None => (false, out),
+    };
+    let (has_shared_gate, sh_gate_buf) = match shared_gate {
+        Some(g) => (true, g),
+        None => (false, top_w),
+    };
+    unsafe {
+        moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(32) as u32, k_used as u32, 1),
+            CubeDim::new_1d(128),
+            gate_hi.as_vec2_arg(),
+            gate_sc.as_arg(),
+            up_hi.as_vec2_arg(),
+            up_sc.as_arg(),
+            x_q8_qs.as_vec4_arg(),
+            x_q8_scales.as_arg(),
+            top_idx.as_arg(),
+            act_q8_qs.as_arg(),
+            act_q8_scales.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            (gu_bp_stride / 2) as u32,
+            gu_sc_stride as u32,
+            alpha,
+            limit,
+            use_oai,
+        );
+        moe_down_weighted_uprog24_draft_w16_dp4a_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(8).max(1) as u32, 1, 1),
+            CubeDim::new_1d(64),
+            down_hi.as_vec2_arg(),
+            down_sc.as_arg(),
+            act_q8_qs.as_vec4_arg(),
+            act_q8_scales.as_arg(),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            sh_buf.as_arg(),
+            sh_gate_buf.as_arg(),
+            out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k_used as u32,
+            (dn_bp_stride / 2) as u32,
+            dn_sc_stride as u32,
+            has_shared,
+            has_shared_gate,
+        );
+    }
+    dev.record_launch();
+    dev.record_launch();
+}
+
+/// Expert-tiled `dp4a` `U_PROG24` MoE forward for prefill/verify (`batch >= 2`) consuming pre-FWHT `Q8_1` input.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_uprog24_q8_1_batch(
+    dev: &UmaDevice,
+    gate_hi: &GpuBuffer,
+    gate_lo: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_lo: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_hi: &GpuBuffer,
+    down_lo: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_q8_qs: &GpuBuffer,
+    act_q8_scales: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    slot_scratch: Option<&GpuBuffer>,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    use_oai: bool,
+    alpha: f32,
+    limit: f32,
+) {
+    let n_slots = batch * k_used;
+    let n_experts = gate_sc.len / (d_ff.div_ceil(4) * (h / 32)).max(1);
+    assert!(
+        batch >= 2
+            && h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32)
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && dev.plane_size_min >= 16
+            && n_slots <= 6144
+            && (1..=MAX_EXPERTS_GPU).contains(&n_experts)
+            && gate_hi.len.is_multiple_of(2)
+            && gate_lo.len.is_multiple_of(2)
+            && up_hi.len.is_multiple_of(2)
+            && up_lo.len.is_multiple_of(2)
+            && down_hi.len.is_multiple_of(2)
+            && down_lo.len.is_multiple_of(2)
+            && x_q8_qs.len.is_multiple_of(4)
+            && act_q8_qs.len.is_multiple_of(4),
+        "moe_forward_uprog24_q8_1_batch requirements not met"
+    );
+    let gu_bp_stride = d_ff.div_ceil(4) * 4 * (h / 32) * 2;
+    let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+    let dn_bp_stride = h.div_ceil(4) * 4 * (d_ff / 32) * 2;
+    let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
+    let (has_shared, sh_buf) = match shared_out {
+        Some(s) => (true, s),
+        None => (false, out),
+    };
+    let needed_slots = n_slots * h;
+    let owned_slot_out;
+    let slot_out = match slot_scratch {
+        Some(s) if s.len >= needed_slots => s,
+        _ => {
+            owned_slot_out = dev.empty_f32(needed_slots);
+            &owned_slot_out
+        }
+    };
+    let max_tiles = (n_slots / 16 + n_experts).min(n_slots).max(1);
+    let needed_meta = max_tiles * 34;
+    let owned_tm;
+    let owned_tc;
+    let (tm_buf, tc_buf) = match tile_scratch {
+        Some((tm, tc)) if tm.len >= needed_meta && tc.len >= 1 => (tm, tc),
+        _ => {
+            owned_tm = dev.empty_u32(needed_meta);
+            owned_tc = dev.empty_u32(1);
+            (&owned_tm, &owned_tc)
+        }
+    };
+    unsafe {
+        moe_build_tiles16_any_gpu_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(256),
+            top_idx.as_arg(),
+            tm_buf.as_arg(),
+            tc_buf.as_arg(),
+            n_slots as u32,
+            k_used as u32,
+            n_experts as u32,
+        );
+        moe_gate_up_swiglu_uprog24_tiled_dp4a_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static((d_ff / 32) as u32, max_tiles as u32, 1),
+            CubeDim::new_1d(256),
+            gate_hi.as_vec2_arg(),
+            gate_lo.as_vec2_arg(),
+            gate_sc.as_arg(),
+            up_hi.as_vec2_arg(),
+            up_lo.as_vec2_arg(),
+            up_sc.as_arg(),
+            x_q8_qs.as_vec4_arg(),
+            x_q8_scales.as_arg(),
+            tm_buf.as_arg(),
+            tc_buf.as_arg(),
+            act_q8_qs.as_arg(),
+            act_q8_scales.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            (gu_bp_stride / 2) as u32,
+            gu_sc_stride as u32,
+            alpha,
+            limit,
+            use_oai,
+        );
+        moe_down_uprog24_tiled_dp4a_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(16) as u32, max_tiles as u32, 1),
+            CubeDim::new_1d(128),
+            down_hi.as_vec2_arg(),
+            down_lo.as_vec2_arg(),
+            down_sc.as_arg(),
+            act_q8_qs.as_vec4_arg(),
+            act_q8_scales.as_arg(),
+            tm_buf.as_arg(),
+            tc_buf.as_arg(),
+            slot_out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k_used as u32,
+            (dn_bp_stride / 2) as u32,
+            dn_sc_stride as u32,
+        );
+    }
+    dev.record_launch();
+    dev.record_launch();
+    dev.record_launch();
+    launch_moe_reduce_slots_with_shared(
+        dev, slot_out, top_w, sh_buf, out, batch, h, k_used, has_shared,
+    );
+}
+
 /// Zero-drain GPU MoE forward for `U_PROG24` (4.25 bpw) with fused FWHT, WMMA prefill, and optional `draft_hi_only`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_uprog24_ex(
@@ -9187,9 +12044,77 @@ pub fn moe_forward_uprog24_ex(
     limit: f32,
     draft_hi_only: bool,
 ) {
-    let can_fuse = dev.profile.plane_dim == 32
+    if !draft_hi_only
+        && batch == 1
+        && dev.supports_native_dp4a
+        && dev.supports_f16
+        && dev.plane_size_min >= 16
+        && h.is_multiple_of(32)
         && d_ff.is_multiple_of(32)
-        && (act_rot_scratch.len.is_multiple_of(4) && dev.cube_dim_1d(256) >= 32);
+        && x_rot.len.is_multiple_of(4)
+        && gate_hi.len.is_multiple_of(2)
+        && gate_lo.len.is_multiple_of(2)
+        && up_hi.len.is_multiple_of(2)
+        && up_lo.len.is_multiple_of(2)
+        && down_hi.len.is_multiple_of(2)
+        && down_lo.len.is_multiple_of(2)
+        && act_scratch.len >= (k_used * d_ff / 4).next_multiple_of(4)
+        && act_rot_scratch.len >= k_used * d_ff / 32
+        && let (Some(s_slot), Some((tm, _))) = (slot_scratch, tile_scratch)
+        && tm.len >= (h / 4).next_multiple_of(4)
+        && s_slot.len >= h / 32
+    {
+        crate::gemv::quantize_f32_to_q8_1(dev, x_rot, tm, s_slot, 1, h);
+        moe_forward_uprog24_q8_1(
+            dev,
+            gate_hi,
+            gate_lo,
+            gate_sc,
+            up_hi,
+            up_lo,
+            up_sc,
+            down_hi,
+            down_lo,
+            down_sc,
+            tm,
+            s_slot,
+            top_idx,
+            top_w,
+            act_scratch,
+            act_rot_scratch,
+            shared_out,
+            None,
+            out,
+            h,
+            d_ff,
+            k_used,
+            use_oai,
+            alpha,
+            limit,
+        );
+        return;
+    }
+    let n_experts = gate_sc.len / (d_ff.div_ceil(4) * (h / 32)).max(1);
+    let will_tile_stage1 = !draft_hi_only
+        && ((!dev.supports_cmma_f16_f32
+            && dev.plane_size_min >= 16
+            && batch >= 8
+            && batch * k_used <= 6144
+            && (1..=MAX_EXPERTS_GPU).contains(&n_experts)
+            && h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32))
+            || (dev.supports_cmma_f16_f32
+                && dev.profile.plane_dim == 32
+                && batch >= moe_wmma_min_batch()
+                && batch * k_used <= 6144
+                && h.is_multiple_of(128)
+                && d_ff.is_multiple_of(64)));
+    let can_fuse = !will_tile_stage1
+        && (dev.has_fixed_plane_dim(32)
+            || (dev.plane_size_min >= 16 && dev.profile.plane_dim != 64))
+        && d_ff.is_multiple_of(32)
+        && act_rot_scratch.len.is_multiple_of(4)
+        && dev.cube_dim_1d(256) >= 32;
     let s1_dst = if can_fuse {
         act_rot_scratch
     } else {
@@ -9225,7 +12150,7 @@ pub fn moe_forward_uprog24_ex(
             batch * k_used * d_ff,
         );
     }
-    moe_stage2_uprog24_ex(
+    moe_stage2_uprog24_inner(
         dev,
         down_hi,
         down_lo,
@@ -9242,6 +12167,7 @@ pub fn moe_forward_uprog24_ex(
         d_ff,
         k_used,
         draft_hi_only,
+        will_tile_stage1,
     );
 }
 
