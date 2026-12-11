@@ -364,6 +364,7 @@ impl NpuCalibration {
                     2_000.0
                 }
             }
+            TargetFamily::IntelArcUma => 3_000.0,
             TargetFamily::GenericGpu => 2_000.0,
             TargetFamily::Cpu => 250.0,
         };

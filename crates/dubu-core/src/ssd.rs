@@ -108,10 +108,51 @@ impl SsdOffloadConfig {
         other_resident_bytes: u64,
         allocatable_uma_bytes: u64,
     ) -> bool {
+        self.should_offload_table_with_ceiling(
+            table_bytes,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+        )
+    }
+
+    /// Topology-aware SSD offload decision. On asymmetrical (Flex Mode) memory systems,
+    /// `Auto` bounds host-mapped table residency by the fast dual/multi-channel interleaved
+    /// memory ceiling instead of total OS RAM so large tables (e.g. 20 GiB Qwen4 PLE) do not
+    /// evict hot GPU weights out of the fast interleaved zone.
+    pub fn should_offload_table_for_topology(
+        &self,
+        table_bytes: u64,
+        other_resident_bytes: u64,
+        allocatable_uma_bytes: u64,
+        topology: &crate::memory::MemoryTopology,
+    ) -> bool {
+        let effective_ram_budget =
+            if topology.is_asymmetrical && topology.fast_interleaved_bytes > 0 {
+                if allocatable_uma_bytes > 0 {
+                    allocatable_uma_bytes.min(topology.fast_interleaved_bytes)
+                } else {
+                    topology.fast_interleaved_bytes
+                }
+            } else {
+                allocatable_uma_bytes
+            };
+        self.should_offload_table_with_ceiling(
+            table_bytes,
+            other_resident_bytes,
+            effective_ram_budget,
+        )
+    }
+
+    fn should_offload_table_with_ceiling(
+        &self,
+        table_bytes: u64,
+        other_resident_bytes: u64,
+        ram_budget_bytes: u64,
+    ) -> bool {
         match self.mode {
             SsdOffloadMode::Auto => {
-                if allocatable_uma_bytes > 0 {
-                    let ceiling = (allocatable_uma_bytes / 100).saturating_mul(85);
+                if ram_budget_bytes > 0 {
+                    let ceiling = (ram_budget_bytes / 100).saturating_mul(85);
                     if other_resident_bytes.saturating_add(table_bytes) <= ceiling {
                         return false;
                     }

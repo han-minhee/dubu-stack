@@ -9,6 +9,8 @@ pub enum TargetFamily {
     AppleSilicon,
     /// Qualcomm Snapdragon X / X2 Adreno X1-85 / X2-90
     QualcommAdreno,
+    /// Intel Arc / Graphics unified memory GPU (Core Ultra Meteor/Lunar/Arrow/Panther Lake)
+    IntelArcUma,
     /// Generic Vulkan/WGPU/CUDA/ROCm GPU fallback
     GenericGpu,
     /// CPU fallback runtime
@@ -95,6 +97,21 @@ impl DeviceProfile {
             || lower.contains("x1-85")
         {
             return Self::for_adreno(
+                adapter_name,
+                backend_name,
+                plane_dim,
+                max_shared_mem_bytes,
+                supports_cmma,
+            );
+        }
+
+        if unified_memory
+            && (lower.contains("intel")
+                || lower.contains("arc")
+                || lower.contains("iris")
+                || lower.contains("spirv_32902_"))
+        {
+            return Self::for_intel_arc_uma(
                 adapter_name,
                 backend_name,
                 plane_dim,
@@ -211,6 +228,40 @@ impl DeviceProfile {
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
+        }
+    }
+
+    /// Intel Core Ultra Arc / Graphics UMA (Xe / Xe2 / Xe3, 16-32 variable subgroup, 48 KiB SLM).
+    pub fn for_intel_arc_uma(
+        name: &str,
+        backend_name: &str,
+        plane_dim: u32,
+        max_shared_mem_bytes: usize,
+        supports_cmma: bool,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            family: TargetFamily::IntelArcUma,
+            backend_name: backend_name.to_owned(),
+            plane_dim: if plane_dim == 0 { 32 } else { plane_dim },
+            max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
+            estimated_bandwidth_gbs: 89.6,
+            last_level_cache_bytes: 8 * 1024 * 1024,
+            supports_f16: true,
+            supports_cmma,
+            unified_memory: true,
+            dense_gemv_max_batch: 8,
+            q4k_ksplit: 1,
+            gemv_rows_per_cube: 4,
+            kv_row_pad_bytes: 64,
+            prefer_q8_kv: true,
+        }
+    }
+
+    /// Override `estimated_bandwidth_gbs` using measured/SMBIOS multi-channel topology when available.
+    pub fn calibrate_bandwidth_from_topology(&mut self, topo: &crate::memory::MemoryTopology) {
+        if self.unified_memory && topo.peak_interleaved_bandwidth_gbs > 0.0 {
+            self.estimated_bandwidth_gbs = topo.peak_interleaved_bandwidth_gbs;
         }
     }
 }

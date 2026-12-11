@@ -210,6 +210,172 @@ fn try_load_dll_symbol(
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Clone, Debug)]
+struct WindowsL0Vpu {
+    device_id: u32,
+    name: String,
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_intel_l0_vpu(
+    path: &std::path::Path,
+) -> std::result::Result<Option<WindowsL0Vpu>, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+    const ZE_RESULT_SUCCESS: i32 = 0;
+    const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES: u32 = 0x3;
+    const ZE_DEVICE_TYPE_VPU: u32 = 5;
+    const INTEL_VENDOR_ID: u32 = 0x8086;
+
+    #[repr(C)]
+    struct ZeDeviceProperties {
+        stype: u32,
+        p_next: *mut core::ffi::c_void,
+        device_type: u32,
+        vendor_id: u32,
+        device_id: u32,
+        flags: u32,
+        subdevice_id: u32,
+        core_clock_rate: u32,
+        max_mem_alloc_size: u64,
+        max_hardware_contexts: u32,
+        max_command_queue_priority: u32,
+        num_threads_per_eu: u32,
+        physical_eu_simd_width: u32,
+        num_eus_per_subslice: u32,
+        num_subslices_per_slice: u32,
+        num_slices: u32,
+        timer_resolution: u64,
+        timestamp_valid_bits: u32,
+        kernel_timestamp_valid_bits: u32,
+        uuid: [u8; 16],
+        name: [u8; 256],
+    }
+
+    type ZeInitFn = unsafe extern "system" fn(u32) -> i32;
+    type ZeDriverGetFn = unsafe extern "system" fn(*mut u32, *mut *mut core::ffi::c_void) -> i32;
+    type ZeDeviceGetFn = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut u32,
+        *mut *mut core::ffi::c_void,
+    ) -> i32;
+    type ZeDeviceGetPropsFn =
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut ZeDeviceProperties) -> i32;
+
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lpLibFileName: *const u16,
+            hFile: *mut core::ffi::c_void,
+            dwFlags: u32,
+        ) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            hModule: *mut core::ffi::c_void,
+            lpProcName: *const core::ffi::c_char,
+        ) -> *mut core::ffi::c_void;
+        fn FreeLibrary(hLibModule: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let wide: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and flags are standard Windows DLL search flags.
+    let mut handle = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            core::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+    };
+    if handle.is_null() {
+        // SAFETY: same valid NUL-terminated path.
+        handle = unsafe { LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), 0) };
+        if handle.is_null() {
+            return Err(format!("Win32 error {}", unsafe { GetLastError() }));
+        }
+    }
+
+    let result = (|| {
+        let p_init = unsafe { GetProcAddress(handle, c"zeInit".as_ptr()) };
+        let p_drv_get = unsafe { GetProcAddress(handle, c"zeDriverGet".as_ptr()) };
+        let p_dev_get = unsafe { GetProcAddress(handle, c"zeDeviceGet".as_ptr()) };
+        let p_dev_props = unsafe { GetProcAddress(handle, c"zeDeviceGetProperties".as_ptr()) };
+        if p_init.is_null() || p_drv_get.is_null() || p_dev_get.is_null() || p_dev_props.is_null() {
+            return Err("missing Level Zero enumeration exports".to_owned());
+        }
+        // SAFETY: function pointers match `ze_api.h` signatures in `ze_loader.dll`.
+        let ze_init: ZeInitFn = unsafe { core::mem::transmute(p_init) };
+        let ze_driver_get: ZeDriverGetFn = unsafe { core::mem::transmute(p_drv_get) };
+        let ze_device_get: ZeDeviceGetFn = unsafe { core::mem::transmute(p_dev_get) };
+        let ze_device_get_props: ZeDeviceGetPropsFn = unsafe { core::mem::transmute(p_dev_props) };
+
+        let rc = unsafe { ze_init(0) };
+        if rc != ZE_RESULT_SUCCESS {
+            return Err(format!("zeInit returned 0x{:08x}", rc as u32));
+        }
+
+        let mut drv_count: u32 = 0;
+        if unsafe { ze_driver_get(&raw mut drv_count, core::ptr::null_mut()) } != ZE_RESULT_SUCCESS
+            || drv_count == 0
+        {
+            return Ok(None);
+        }
+        let mut drivers = vec![core::ptr::null_mut(); drv_count as usize];
+        if unsafe { ze_driver_get(&raw mut drv_count, drivers.as_mut_ptr()) } != ZE_RESULT_SUCCESS {
+            return Ok(None);
+        }
+
+        for drv in drivers.into_iter().take(drv_count as usize) {
+            let mut dev_count: u32 = 0;
+            if unsafe { ze_device_get(drv, &raw mut dev_count, core::ptr::null_mut()) }
+                != ZE_RESULT_SUCCESS
+                || dev_count == 0
+            {
+                continue;
+            }
+            let mut devs = vec![core::ptr::null_mut(); dev_count as usize];
+            if unsafe { ze_device_get(drv, &raw mut dev_count, devs.as_mut_ptr()) }
+                != ZE_RESULT_SUCCESS
+            {
+                continue;
+            }
+            for dev in devs.into_iter().take(dev_count as usize) {
+                // SAFETY: all-zero initialized C struct with `stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES`.
+                let mut props: ZeDeviceProperties = unsafe { core::mem::zeroed() };
+                props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+                if unsafe { ze_device_get_props(dev, &raw mut props) } == ZE_RESULT_SUCCESS
+                    && props.device_type == ZE_DEVICE_TYPE_VPU
+                    && (props.vendor_id == INTEL_VENDOR_ID || props.vendor_id == 0)
+                {
+                    let end = props
+                        .name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(props.name.len());
+                    let name = String::from_utf8_lossy(&props.name[..end])
+                        .trim()
+                        .to_owned();
+                    return Ok(Some(WindowsL0Vpu {
+                        device_id: props.device_id,
+                        name,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    })();
+
+    unsafe {
+        let _ = FreeLibrary(handle);
+    }
+    result
+}
+
+#[cfg(target_os = "windows")]
 struct WindowsProbeResult {
     found: Vec<NpuCapability>,
     note: String,
@@ -428,13 +594,28 @@ fn probe_windows_internal() -> WindowsProbeResult {
         }
     }
 
-    // 2. Intel NPU (Level Zero / OpenVINO)
-    let (intel_name, intel_arch, intel_tops) = classify_intel_npu_hint(&intel_hints.join(" "));
+    // 2. Intel NPU (Level Zero VPU enumeration / OpenVINO)
+    let (hint_name, hint_arch, hint_tops) = classify_intel_npu_hint(&intel_hints.join(" "));
     let mut intel_loaded = false;
     for cand in &intel_lz_candidates {
-        match try_load_dll_symbol(cand, c"zeInit") {
-            Ok(()) => {
-                let fp = short_fingerprint(&["intel-l0", intel_arch, &cand.to_string_lossy()]);
+        match probe_windows_intel_l0_vpu(cand) {
+            Ok(Some(vpu)) => {
+                let id_hex = format!("0x{:04x}", vpu.device_id);
+                let (intel_name, intel_arch, intel_tops) =
+                    classify_intel_npu_pci_id("0x8086", &id_hex).unwrap_or_else(|| {
+                        if !vpu.name.is_empty() {
+                            let (n, a, t) = classify_intel_npu_hint(&vpu.name);
+                            if intel_hints.is_empty() {
+                                (n, a, t)
+                            } else {
+                                (hint_name, hint_arch, hint_tops)
+                            }
+                        } else {
+                            (hint_name, hint_arch, hint_tops)
+                        }
+                    });
+                let fp =
+                    short_fingerprint(&["intel-l0", intel_arch, &id_hex, &cand.to_string_lossy()]);
                 found.push(NpuCapability {
                     available: true,
                     vendor: NpuVendor::IntelNpu,
@@ -453,21 +634,25 @@ fn probe_windows_internal() -> WindowsProbeResult {
                 intel_loaded = true;
                 break;
             }
-            Err(code) => errors.push(format!("Intel L0 {}: Win32 error {code}", cand.display())),
+            Ok(None) => errors.push(format!(
+                "Intel L0 {}: initialized with no active ZE_DEVICE_TYPE_VPU (NPU) device",
+                cand.display()
+            )),
+            Err(reason) => errors.push(format!("Intel L0 {}: {reason}", cand.display())),
         }
     }
     if !intel_loaded {
         for cand in &intel_ov_candidates {
             match try_load_dll_symbol(cand, c"ov_core_create") {
                 Ok(()) => {
-                    let fp = short_fingerprint(&["intel-ov", intel_arch, &cand.to_string_lossy()]);
+                    let fp = short_fingerprint(&["intel-ov", hint_arch, &cand.to_string_lossy()]);
                     found.push(NpuCapability {
                         available: true,
                         vendor: NpuVendor::IntelNpu,
                         backend: NpuBackendKind::IntelOpenVino,
-                        device_name: intel_name.to_owned(),
-                        arch_id: intel_arch.to_owned(),
-                        estimated_tops: intel_tops,
+                        device_name: hint_name.to_owned(),
+                        arch_id: hint_arch.to_owned(),
+                        estimated_tops: hint_tops,
                         supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
                         supports_raw_gemm: false,
                         supports_stateful_kv: true,

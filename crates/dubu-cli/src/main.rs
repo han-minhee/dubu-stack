@@ -11,9 +11,9 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dubu_core::{
-    DType, NpuCapability, NpuMode, NpuOffloadConfig, NpuVendor, SsdOffloadConfig, SsdOffloadMode,
-    StackConfig, TargetFamily, UmaMemoryBudget, dequantize_q4_k_row, dequantize_q8_0_row,
-    quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
+    DType, MemoryTopology, NpuCapability, NpuMode, NpuOffloadConfig, NpuVendor, SsdOffloadConfig,
+    SsdOffloadMode, StackConfig, TargetFamily, UmaMemoryBudget, dequantize_q4_k_row,
+    dequantize_q8_0_row, quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
 };
 use dubu_dist::{DistConfig, ParallelMode, TransportKind, WireDType};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
@@ -919,13 +919,13 @@ fn resolve_stack_config(
     config_path: Option<&Path>,
 ) -> Result<(StackConfig, NpuCapability)> {
     let npu = dubu_npu::probe_npu();
-    let ram = UmaMemoryBudget::detect_system_ram();
+    let topo = MemoryTopology::detect();
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
     let mut stack = match config_path {
         Some(path) => StackConfig::load_from_file(path)?,
-        None => StackConfig::for_hardware(&dev.profile, &npu, ram, cores),
+        None => StackConfig::for_hardware_with_topology(&dev.profile, &npu, &topo, cores),
     };
     stack.apply_env()?;
     stack.validate()?;
@@ -1035,9 +1035,11 @@ fn cmd_info(
     stack: Option<&StackConfig>,
     npu_override: Option<&NpuCapability>,
 ) -> Result<()> {
+    const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
     let p = &dev.profile;
-    let ram = UmaMemoryBudget::detect_system_ram();
-    let budget = UmaMemoryBudget::for_system_uma(ram);
+    let topo = MemoryTopology::detect();
+    let ram = topo.total_reported_bytes;
+    let budget = UmaMemoryBudget::for_topology(&topo);
     println!("dubu-engine device info");
     println!("  Adapter          : {}", p.name);
     println!("  Fingerprint      : {}", dev.fingerprint);
@@ -1056,7 +1058,7 @@ fn cmd_info(
     println!("  Native DP4A      : {}", dev.supports_native_dp4a);
     println!(
         "  Max buffer alloc : {:.2} GiB",
-        dev.max_alloc_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        dev.max_alloc_bytes as f64 / GIB_F
     );
     println!("  Peak est. BW     : {:.1} GB/s", p.estimated_bandwidth_gbs);
     println!(
@@ -1065,14 +1067,64 @@ fn cmd_info(
     );
     println!(
         "  Detected sys RAM : {:.2} GiB (allocatable {:.2} GiB, reserve {:.2} GiB)",
-        ram as f64 / (1024.0 * 1024.0 * 1024.0),
-        budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-        budget.reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        ram as f64 / GIB_F,
+        budget.allocatable_bytes() as f64 / GIB_F,
+        budget.reserve_bytes as f64 / GIB_F,
     );
     println!(
         "  Tuning knobs     : dense_gemv_max_batch={}, q4k_ksplit={}, kv_row_pad={}B, prefer_q8_kv={}",
         p.dense_gemv_max_batch, p.q4k_ksplit, p.kv_row_pad_bytes, p.prefer_q8_kv
     );
+    println!("dubu-core memory topology ({})", topo.source);
+    if topo.channels.is_empty() {
+        println!("  Channels         : unknown (symmetric UMA fallback)");
+    } else {
+        let ch_desc: Vec<String> = topo
+            .channels
+            .iter()
+            .map(|c| {
+                if c.speed_mts > 0 {
+                    format!(
+                        "{}: {:.1} GiB @ {} MT/s",
+                        c.channel_key,
+                        c.capacity_bytes as f64 / GIB_F,
+                        c.speed_mts
+                    )
+                } else {
+                    format!(
+                        "{}: {:.1} GiB",
+                        c.channel_key,
+                        c.capacity_bytes as f64 / GIB_F
+                    )
+                }
+            })
+            .collect();
+        println!(
+            "  Channels ({})     : {}",
+            topo.populated_channels,
+            ch_desc.join(", ")
+        );
+    }
+    if topo.is_asymmetrical {
+        println!(
+            "  Layout mode      : Asymmetrical (Flex Mode): {:.2} GiB fast interleaved ({:.1} GB/s) + {:.2} GiB slow tail ({:.1} GB/s)",
+            topo.fast_interleaved_bytes as f64 / GIB_F,
+            topo.peak_interleaved_bandwidth_gbs,
+            topo.slow_tail_bytes as f64 / GIB_F,
+            topo.peak_tail_bandwidth_gbs,
+        );
+        println!(
+            "  Fast zone usable : {:.2} GiB (after OS headroom); SSD Auto bounds host tables to fast zone",
+            topo.fast_zone_allocatable_bytes(budget.reserve_bytes) as f64 / GIB_F,
+        );
+    } else if topo.peak_interleaved_bandwidth_gbs > 0.0 {
+        println!(
+            "  Layout mode      : Symmetric {}-channel ({:.1} GB/s peak)",
+            topo.populated_channels, topo.peak_interleaved_bandwidth_gbs
+        );
+    } else {
+        println!("  Layout mode      : Symmetric");
+    }
     let probed;
     let npu = match npu_override {
         Some(n) => n,
@@ -2343,13 +2395,38 @@ fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
         let p_sc = dev.empty_u32(p_sc_u32);
         let p_gx = dev.empty_f32(128 * pc);
         let p_go = dev.empty_f32(128 * pr);
-        uma_quant_kernels::gemm_uprog24_full(dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc);
-        dev.sync()?;
-        let tp = Instant::now();
-        for _ in 0..iters {
+        let use_dp4a_gemm = dev.supports_native_dp4a && !dev.supports_cmma_f16_f32;
+        let p_xq8_qs = dev.empty_u32((128 * pc / 4).max(4));
+        let p_xq8_sc = dev.empty_f32((128 * pc / 32).max(1));
+        if use_dp4a_gemm {
+            uma_quant_kernels::fwht_rows_block32_q8_1(dev, &p_gx, &p_xq8_qs, &p_xq8_sc, 128 * pc);
+            uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+                dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
+            );
+        } else {
             uma_quant_kernels::gemm_uprog24_full(
                 dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
             );
+        }
+        dev.sync()?;
+        let tp = Instant::now();
+        for _ in 0..iters {
+            if use_dp4a_gemm {
+                uma_quant_kernels::fwht_rows_block32_q8_1(
+                    dev,
+                    &p_gx,
+                    &p_xq8_qs,
+                    &p_xq8_sc,
+                    128 * pc,
+                );
+                uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+                    dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
+                );
+            } else {
+                uma_quant_kernels::gemm_uprog24_full(
+                    dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
+                );
+            }
         }
         dev.sync()?;
         let tp_ms = tp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
@@ -2839,6 +2916,21 @@ fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
                     );
                 },
             )?;
+            if dev.supports_native_dp4a && dev.supports_f16 && dev.plane_size_min >= 16 {
+                let g_xq8_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
+                let g_xq8_sc = dev.empty_f32(cols / 32);
+                gemv::quantize_f32_to_q8_1(dev, &gout_rot, &g_xq8_qs, &g_xq8_sc, 1, cols);
+                time_kernel(
+                    "U_PROG24 Full DP4A B=1",
+                    q.full_byte_len(),
+                    q.full_bits_per_weight(),
+                    &mut || {
+                        uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+                            dev, &g_hi, &g_lo, &g_sc, &g_xq8_qs, &g_xq8_sc, &gout, rows, cols,
+                        );
+                    },
+                )?;
+            }
 
             // Verify B=4
             uma_quant_kernels::gemv_uprog24_verify(
@@ -3296,13 +3388,38 @@ fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
         let p_sc = dev.empty_u32(p_sc_u32);
         let p_gx = dev.empty_f32(128 * pc);
         let p_go = dev.empty_f32(128 * pr);
-        uma_quant_kernels::gemm_uprog24_full(dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc);
-        dev.sync()?;
-        let tp = Instant::now();
-        for _ in 0..iters {
+        let use_dp4a_gemm = dev.supports_native_dp4a && !dev.supports_cmma_f16_f32;
+        let p_xq8_qs = dev.empty_u32((128 * pc / 4).max(4));
+        let p_xq8_sc = dev.empty_f32((128 * pc / 32).max(1));
+        if use_dp4a_gemm {
+            uma_quant_kernels::fwht_rows_block32_q8_1(dev, &p_gx, &p_xq8_qs, &p_xq8_sc, 128 * pc);
+            uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+                dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
+            );
+        } else {
             uma_quant_kernels::gemm_uprog24_full(
                 dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
             );
+        }
+        dev.sync()?;
+        let tp = Instant::now();
+        for _ in 0..iters {
+            if use_dp4a_gemm {
+                uma_quant_kernels::fwht_rows_block32_q8_1(
+                    dev,
+                    &p_gx,
+                    &p_xq8_qs,
+                    &p_xq8_sc,
+                    128 * pc,
+                );
+                uma_quant_kernels::gemm_uprog24_full_q8_1_dp4a(
+                    dev, &p_hi, &p_lo, &p_sc, &p_xq8_qs, &p_xq8_sc, &p_go, 128, pr, pc,
+                );
+            } else {
+                uma_quant_kernels::gemm_uprog24_full(
+                    dev, &p_hi, &p_lo, &p_sc, &p_gx, &p_go, 128, pr, pc,
+                );
+            }
         }
         dev.sync()?;
         let tp_ms = tp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
