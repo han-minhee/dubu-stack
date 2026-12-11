@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -124,10 +124,71 @@ impl Drop for LoadGuard {
 
 fn batcher_for_engine(engine: &Arc<Engine>) -> Option<Arc<ContinuousBatcher>> {
     if engine.model.supports_decode_batch() {
-        Some(Arc::new(ContinuousBatcher::new(Arc::clone(engine), 8)))
+        Some(Arc::new(ContinuousBatcher::new(
+            Arc::clone(engine),
+            engine.max_batch(),
+        )))
     } else {
         None
     }
+}
+
+pub(crate) enum GenerationCallError {
+    Timeout,
+    Other(anyhow::Error),
+}
+
+pub(crate) fn timeout_error_response() -> Response {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        Json(json!({
+            "error": {
+                "message": "request timed out",
+                "type": "timeout_error",
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn run_generation_with_timeout<F>(
+    state: &ServerState,
+    fut: F,
+) -> std::result::Result<(String, Vec<u32>, GenerationStats), GenerationCallError>
+where
+    F: std::future::Future<Output = Result<(String, Vec<u32>, GenerationStats)>>,
+{
+    match tokio::time::timeout(state.request_timeout(), fut).await {
+        Ok(Ok(res)) => Ok(res),
+        Ok(Err(e)) => Err(GenerationCallError::Other(e)),
+        Err(_) => {
+            state
+                .metrics
+                .requests_timed_out
+                .fetch_add(1, Ordering::Relaxed);
+            Err(GenerationCallError::Timeout)
+        }
+    }
+}
+
+pub(crate) async fn run_text_generation_with_timeout(
+    state: &ServerState,
+    engine: Arc<Engine>,
+    batcher: Option<Arc<ContinuousBatcher>>,
+    prompt: String,
+    params: GenerateParams,
+) -> std::result::Result<(String, Vec<u32>, GenerationStats), GenerationCallError> {
+    run_generation_with_timeout(state, run_text_generation(engine, batcher, prompt, params)).await
+}
+
+async fn run_token_generation_with_timeout(
+    state: &ServerState,
+    engine: Arc<Engine>,
+    batcher: Option<Arc<ContinuousBatcher>>,
+    ids: Vec<u32>,
+    params: GenerateParams,
+) -> std::result::Result<(String, Vec<u32>, GenerationStats), GenerationCallError> {
+    run_generation_with_timeout(state, run_token_generation(engine, batcher, ids, params)).await
 }
 
 pub(crate) async fn run_text_generation(
@@ -184,6 +245,34 @@ pub struct ServerDefaults {
 
 const MAX_RESPONSE_HISTORY: usize = 256;
 
+#[derive(Default)]
+pub(crate) struct ServerMetrics {
+    pub(crate) requests_total: AtomicU64,
+    pub(crate) requests_in_flight: AtomicU64,
+    pub(crate) requests_rejected_busy: AtomicU64,
+    pub(crate) requests_timed_out: AtomicU64,
+    pub(crate) requests_failed: AtomicU64,
+    pub(crate) requests_cancelled: AtomicU64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ServerMetricsSnapshot {
+    pub requests_total: u64,
+    pub requests_in_flight: u64,
+    pub requests_rejected_busy: u64,
+    pub requests_timed_out: u64,
+    pub requests_failed: u64,
+    pub requests_cancelled: u64,
+}
+
+pub(crate) struct InFlightGuard(Arc<ServerMetrics>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct ServerState {
     pub dev: UmaDevice,
     pub server_cfg: ServerStackConfig,
@@ -198,6 +287,8 @@ pub struct ServerState {
     pub(crate) defaults: ServerDefaults,
     device_lost: AtomicBool,
     responses_history: Mutex<VecDeque<(String, Vec<ChatMessage>)>>,
+    pub(crate) metrics: Arc<ServerMetrics>,
+    request_timeout_ms_override: AtomicU64,
 }
 
 fn is_fatal_device_error(msg: &str) -> bool {
@@ -258,11 +349,58 @@ fn hardware_default_stack(dev: &UmaDevice) -> (StackConfig, NpuCapability) {
 }
 
 impl ServerState {
+    pub fn with_request_timeout(self, timeout: Duration) -> Self {
+        self.set_request_timeout(Some(timeout));
+        self
+    }
+
+    pub fn set_request_timeout(&self, timeout: Option<Duration>) {
+        let ms = timeout.map_or(0, |d| {
+            u64::try_from(d.as_millis().max(1)).unwrap_or(u64::MAX)
+        });
+        self.request_timeout_ms_override
+            .store(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        let override_ms = self.request_timeout_ms_override.load(Ordering::Relaxed);
+        if override_ms > 0 {
+            Duration::from_millis(override_ms)
+        } else {
+            Duration::from_secs(self.server_cfg.request_timeout_secs.max(1))
+        }
+    }
+
+    pub(crate) fn enter_request(&self) -> InFlightGuard {
+        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .requests_in_flight
+            .fetch_add(1, Ordering::Relaxed);
+        InFlightGuard(Arc::clone(&self.metrics))
+    }
+
+    pub fn metrics_snapshot(&self) -> ServerMetricsSnapshot {
+        ServerMetricsSnapshot {
+            requests_total: self.metrics.requests_total.load(Ordering::Relaxed),
+            requests_in_flight: self.metrics.requests_in_flight.load(Ordering::Relaxed),
+            requests_rejected_busy: self.metrics.requests_rejected_busy.load(Ordering::Relaxed),
+            requests_timed_out: self.metrics.requests_timed_out.load(Ordering::Relaxed),
+            requests_failed: self.metrics.requests_failed.load(Ordering::Relaxed),
+            requests_cancelled: self.metrics.requests_cancelled.load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn note_error(&self, route: &str, err: &str) -> StatusCode {
         eprintln!("[dubu-server] ERROR {route}: {err}");
+        self.metrics.requests_failed.fetch_add(1, Ordering::Relaxed);
         let lower = err.to_ascii_lowercase();
         if lower.contains("exceeds max context length") || lower.contains("out of vocab bounds") {
             return StatusCode::BAD_REQUEST;
+        }
+        if lower.contains("out of physical blocks")
+            || lower.contains("continuous batcher queue full")
+        {
+            return StatusCode::SERVICE_UNAVAILABLE;
         }
         if is_fatal_device_error(err) {
             if !self.device_lost.swap(true, Ordering::SeqCst) {
@@ -344,6 +482,8 @@ impl ServerState {
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
             responses_history: Mutex::new(VecDeque::new()),
+            metrics: Arc::new(ServerMetrics::default()),
+            request_timeout_ms_override: AtomicU64::new(0),
         }
     }
 
@@ -405,6 +545,8 @@ impl ServerState {
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
             responses_history: Mutex::new(VecDeque::new()),
+            metrics: Arc::new(ServerMetrics::default()),
+            request_timeout_ms_override: AtomicU64::new(0),
         }
     }
 
@@ -448,6 +590,8 @@ impl ServerState {
             defaults: ServerDefaults::default(),
             device_lost: AtomicBool::new(false),
             responses_history: Mutex::new(VecDeque::new()),
+            metrics: Arc::new(ServerMetrics::default()),
+            request_timeout_ms_override: AtomicU64::new(0),
         }
     }
 
@@ -459,22 +603,23 @@ impl ServerState {
     pub async fn load_model_with_mode(&self, id: &str, async_load: bool) -> Result<ModelLoadState> {
         let max_loaded = self.server_cfg.max_loaded_models.max(1);
         let fixed_model = self.fixed_model;
-        {
+        let start_gen = {
             let mut slots = self
                 .slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            {
-                let slot = slots.get_mut(id).context("unknown model")?;
-                if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
-                    slot.last_used_seq = self.lru_seq.fetch_add(1, Ordering::Relaxed);
-                    return Ok(ModelLoadState::Loaded);
-                }
-            }
             let slot = slots.get_mut(id).context("unknown model")?;
+            if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
+                slot.last_used_seq = self.lru_seq.fetch_add(1, Ordering::Relaxed);
+                return Ok(ModelLoadState::Loaded);
+            }
+            if slot.state == ModelLoadState::Loading && async_load {
+                return Ok(ModelLoadState::Loading);
+            }
             slot.state = ModelLoadState::Loading;
             slot.failed = false;
-        }
+            slot.generation
+        };
 
         let dev = self.dev.clone();
         let slots_arc = Arc::clone(&self.slots);
@@ -486,12 +631,15 @@ impl ServerState {
 
         let task = tokio::spawn(async move {
             let _lock = load_lock.lock().await;
-            let (spec, start_gen) = {
+            let spec = {
                 let mut slots = slots_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 {
                     let slot = slots.get_mut(&model_id).context("unknown model")?;
+                    if slot.generation != start_gen {
+                        anyhow::bail!("model '{model_id}' unloaded during load");
+                    }
                     if slot.state == ModelLoadState::Loaded && slot.engine.is_some() {
                         slot.last_used_seq = lru_seq.fetch_add(1, Ordering::Relaxed);
                         return Ok(());
@@ -532,7 +680,7 @@ impl ServerState {
                 let slot = slots.get_mut(&model_id).context("unknown model")?;
                 slot.state = ModelLoadState::Loading;
                 slot.failed = false;
-                (slot.spec.clone(), slot.generation)
+                slot.spec.clone()
             };
 
             let mut guard = LoadGuard {
@@ -617,7 +765,18 @@ impl ServerState {
             return Ok(ModelLoadState::Loading);
         }
         task.await??;
-        Ok(ModelLoadState::Loaded)
+        let slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slots
+            .get(id)
+            .is_some_and(|s| s.state == ModelLoadState::Loaded && s.engine.is_some())
+        {
+            Ok(ModelLoadState::Loaded)
+        } else {
+            anyhow::bail!("model '{id}' was unloaded during load")
+        }
     }
 
     pub fn unload_model(&self, id: &str) -> Result<()> {
@@ -659,6 +818,9 @@ impl ServerState {
 
     pub fn acquire_request_slot(&self) -> std::result::Result<OwnedSemaphorePermit, Response> {
         self.concurrency.clone().try_acquire_owned().map_err(|_| {
+            self.metrics
+                .requests_rejected_busy
+                .fetch_add(1, Ordering::Relaxed);
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(RETRY_AFTER, "1")],
@@ -673,7 +835,10 @@ impl ServerState {
         })
     }
 
-    fn resolve_slot(&self, model: Option<&str>) -> std::result::Result<ResolvedSlot, HttpError> {
+    pub(crate) fn resolve_slot(
+        &self,
+        model: Option<&str>,
+    ) -> std::result::Result<ResolvedSlot, HttpError> {
         if self.device_lost.load(Ordering::Relaxed) {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -836,6 +1001,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
     let max_body = state.server_cfg.max_body_bytes.max(1024);
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics_handler))
         .route("/models", get(list_models))
         .route("/v1/models", get(list_models))
         .route("/models/load", post(load_model_handler))
@@ -916,10 +1082,43 @@ async fn health(State(state): State<Arc<ServerState>>) -> Response {
                 "max_loaded_models": state.server_cfg.max_loaded_models,
                 "default_max_batch": state.default_max_batch,
                 "request_timeout_secs": state.server_cfg.request_timeout_secs,
-            }
+            },
+            "metrics": state.metrics_snapshot(),
         })),
     )
         .into_response()
+}
+
+async fn metrics_handler(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    let models: Vec<Value> = {
+        let slots = state
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots
+            .values()
+            .map(|s| {
+                json!({
+                    "id": s.spec.id,
+                    "state": s.state,
+                    "kv_used_blocks": s.engine.as_ref().map(|e| e.kv_used_blocks()),
+                    "kv_available_blocks": s.engine.as_ref().map(|e| e.kv_available_blocks()),
+                    "kv_max_blocks": s.engine.as_ref().map(|e| e.kv_max_blocks()),
+                    "kv_compaction_stats": s.engine.as_ref().map(|e| e.kv_compaction_stats()),
+                    "batcher": s.batcher.as_ref().map(|b| b.stats()),
+                })
+            })
+            .collect()
+    };
+    Json(json!({
+        "device_lost": state.device_lost.load(Ordering::Relaxed),
+        "metrics": state.metrics_snapshot(),
+        "concurrency": {
+            "max_concurrent_requests": state.server_cfg.max_concurrent_requests,
+            "available_request_slots": state.concurrency.available_permits(),
+        },
+        "models": models,
+    }))
 }
 
 async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
@@ -943,6 +1142,7 @@ async fn list_models(State(state): State<Arc<ServerState>>) -> Json<Value> {
                 "context_length": context,
                 "supports_compaction": true,
                 "kv_compaction_stats": s.engine.as_ref().and_then(|e| e.try_kv_compaction_stats()),
+                "batcher": s.batcher.as_ref().map(|b| b.stats()),
                 "status": {
                     "value": s.state,
                     "failed": s.failed || unhealthy,
@@ -1308,7 +1508,7 @@ pub(crate) fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
     }
 }
 
-fn validate_stops(stops: &[String]) -> std::result::Result<(), HttpError> {
+pub(crate) fn validate_stops(stops: &[String]) -> std::result::Result<(), HttpError> {
     const MAX_STOP_STRINGS: usize = 16;
     const MAX_STOP_LEN: usize = 256;
     if stops.len() > MAX_STOP_STRINGS {
@@ -1524,7 +1724,8 @@ async fn chat_completions(
 
     let max_tokens = params.max_tokens;
     let _permits = (permit, reservation);
-    let res = run_token_generation(engine, batcher, ids, params).await;
+    let _in_flight = state.enter_request();
+    let res = run_token_generation_with_timeout(&state, engine, batcher, ids, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
             eprintln!(
@@ -1577,7 +1778,8 @@ async fn chat_completions(
             }))
             .into_response()
         }
-        Err(e) => {
+        Err(GenerationCallError::Timeout) => timeout_error_response(),
+        Err(GenerationCallError::Other(e)) => {
             let msg = e.to_string();
             let status = state.note_error("POST /v1/chat/completions", &msg);
             (status, Json(json!({"error": msg}))).into_response()
@@ -1606,6 +1808,8 @@ fn stream_chat_sse(
     let req_id = format!("chatcmpl-dubu-{now}");
     let max_tokens = params.max_tokens;
     let state_err = Arc::clone(&state);
+    let in_flight = state.enter_request();
+    let deadline = tokio::time::Instant::now() + state.request_timeout();
 
     if let Some(batcher) = batcher
         && !params.speculative_ngram
@@ -1615,6 +1819,8 @@ fn stream_chat_sse(
     {
         let reply_rx = batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
         tokio::spawn(async move {
+            let _permit = permit;
+            let _in_flight = in_flight;
             match reply_rx.await {
                 Ok(Ok((_, stats))) => {
                     let _ = stats_tx.send(Ok(stats));
@@ -1633,6 +1839,8 @@ fn stream_chat_sse(
         });
     } else {
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _in_flight = in_flight;
             match engine.generate_tokens_cancellable(&ids, &params, Some(tx), Some(cancel_worker)) {
                 Ok((_, stats)) => {
                     let _ = stats_tx.send(Ok(stats));
@@ -1647,13 +1855,27 @@ fn stream_chat_sse(
     }
 
     tokio::spawn(async move {
-        let _permit = permit;
         let mut parser = SseStreamParser::new(stops);
         let mut stopped_by_seq = false;
         loop {
             tokio::select! {
                 _ = ev_tx.closed() => {
                     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                    let timeout_chunk = json!({
+                        "error": {
+                            "message": "request timed out",
+                            "type": "timeout_error",
+                        }
+                    });
+                    if ev_tx.send(Ok(Event::default().data(timeout_chunk.to_string()))).await.is_ok() {
+                        let _ = ev_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    }
                     return;
                 }
                 maybe = rx.recv() => {
@@ -1705,12 +1927,14 @@ fn stream_chat_sse(
                         let send_res = tokio::select! {
                             _ = ev_tx.closed() => {
                                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
                                 return;
                             }
                             res = ev_tx.send(Ok(Event::default().data(chunk.to_string()))) => res,
                         };
                         if send_res.is_err() {
                             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
                             return;
                         }
                     }
@@ -1728,6 +1952,21 @@ fn stream_chat_sse(
         let final_stats = tokio::select! {
             _ = ev_tx.closed() => {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                let timeout_chunk = json!({
+                    "error": {
+                        "message": "request timed out",
+                        "type": "timeout_error",
+                    }
+                });
+                if ev_tx.send(Ok(Event::default().data(timeout_chunk.to_string()))).await.is_ok() {
+                    let _ = ev_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                }
                 return;
             }
             res = stats_rx => res,
@@ -1848,7 +2087,8 @@ async fn openai_completions(
         ..GenerateParams::default()
     };
     let _permit = permit;
-    let res = run_text_generation(engine, batcher, req.prompt, params).await;
+    let _in_flight = state.enter_request();
+    let res = run_text_generation_with_timeout(&state, engine, batcher, req.prompt, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
             eprintln!(
@@ -1882,7 +2122,8 @@ async fn openai_completions(
             }))
             .into_response()
         }
-        Err(e) => {
+        Err(GenerationCallError::Timeout) => timeout_error_response(),
+        Err(GenerationCallError::Other(e)) => {
             let msg = e.to_string();
             let status = state.note_error("POST /v1/completions", &msg);
             (status, Json(json!({"error": msg}))).into_response()
@@ -1941,7 +2182,8 @@ async fn llama_completion(
         ..GenerateParams::default()
     };
     let _permit = permit;
-    let res = run_text_generation(engine, batcher, req.prompt, params).await;
+    let _in_flight = state.enter_request();
+    let res = run_text_generation_with_timeout(&state, engine, batcher, req.prompt, params).await;
     match res {
         Ok((text, ids, stats)) => {
             eprintln!(
@@ -1967,7 +2209,8 @@ async fn llama_completion(
             }
             Json(body).into_response()
         }
-        Err(e) => {
+        Err(GenerationCallError::Timeout) => timeout_error_response(),
+        Err(GenerationCallError::Other(e)) => {
             let msg = e.to_string();
             let status = state.note_error("POST /completion", &msg);
             (status, Json(json!({"error": msg}))).into_response()
@@ -2009,18 +2252,20 @@ async fn embeddings(
             .into_response();
     }
 
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Vec<f32>>> {
+    let in_flight = state.enter_request();
+    let timeout = state.request_timeout();
+    let fut = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Vec<f32>>> {
         let _permit = permit;
+        let _in_flight = in_flight;
         let mut out = Vec::with_capacity(texts.len());
         for t in &texts {
             out.push(engine.embed(t)?);
         }
         Ok(out)
-    })
-    .await;
+    });
 
-    match res {
-        Ok(Ok(vecs)) => {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(Ok(vecs))) => {
             let data: Vec<Value> = vecs
                 .into_iter()
                 .enumerate()
@@ -2043,16 +2288,29 @@ async fn embeddings(
             }))
             .into_response()
         }
-        Ok(Err(e)) => {
+        Ok(Ok(Err(e))) => {
             let msg = e.to_string();
             let status = state.note_error("POST /v1/embeddings", &msg);
             (status, Json(json!({"error": msg}))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(Err(e)) => {
+            state
+                .metrics
+                .requests_failed
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            state
+                .metrics
+                .requests_timed_out
+                .fetch_add(1, Ordering::Relaxed);
+            timeout_error_response()
+        }
     }
 }
 
@@ -2169,6 +2427,11 @@ async fn compact_context_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CompactContextReq>,
 ) -> Response {
+    let _permit = match state.acquire_request_slot() {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let _in_flight = state.enter_request();
     if req.messages.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -2275,24 +2538,32 @@ async fn compact_context_handler(
             },
             ..GenerateParams::default()
         };
-        let summary_text =
-            match run_text_generation(engine.clone(), batcher, sum_prompt, sum_params).await {
-                Ok((raw, _, _)) => {
-                    let parsed = parse_minimax_output(&raw);
-                    let cleaned = parsed.content.trim();
-                    if cleaned.is_empty() {
-                        method = "deterministic_fallback";
-                        deterministic_digest(&stage1_middle)
-                    } else {
-                        method = "llm_checkpoint";
-                        cleaned.to_owned()
-                    }
-                }
-                Err(_) => {
+        let summary_text = match run_text_generation_with_timeout(
+            &state,
+            engine.clone(),
+            batcher,
+            sum_prompt,
+            sum_params,
+        )
+        .await
+        {
+            Ok((raw, _, _)) => {
+                let parsed = parse_minimax_output(&raw);
+                let cleaned = parsed.content.trim();
+                if cleaned.is_empty() {
                     method = "deterministic_fallback";
                     deterministic_digest(&stage1_middle)
+                } else {
+                    method = "llm_checkpoint";
+                    cleaned.to_owned()
                 }
-            };
+            }
+            Err(GenerationCallError::Timeout) => return timeout_error_response(),
+            Err(GenerationCallError::Other(_)) => {
+                method = "deterministic_fallback";
+                deterministic_digest(&stage1_middle)
+            }
+        };
         checkpoint_summary = Some(summary_text.clone());
         let mut out = Vec::with_capacity(system_msgs.len() + 1 + tail_msgs.len());
         out.extend_from_slice(system_msgs);

@@ -2,12 +2,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use dubu_engine::{GenerateParams, GenerationStats, TokenEvent};
+use dubu_engine::{GenerateParams, GenerationStats, KvCompactionMode, TokenEvent};
 use dubu_tokenizer::ChatMessage;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -21,6 +23,12 @@ use uuid::Uuid;
 use crate::{ServerState, SseStreamParser, epoch_secs};
 
 const MAX_INPUT_AUDIO_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REALTIME_ITEMS: usize = 256;
+const REALTIME_OUT_QUEUE: usize = 256;
+
+async fn send_event(tx: &mpsc::Sender<Value>, ev: Value) -> bool {
+    tx.send(ev).await.is_ok()
+}
 
 #[derive(Deserialize, Default)]
 pub(crate) struct RealtimeQuery {
@@ -72,6 +80,14 @@ impl RealtimeSession {
         })
     }
 
+    fn push_item(&mut self, item: RealtimeItem) {
+        if self.items.len() >= MAX_REALTIME_ITEMS {
+            let overflow = self.items.len() + 1 - MAX_REALTIME_ITEMS;
+            self.items.drain(..overflow);
+        }
+        self.items.push(item);
+    }
+
     async fn cancel_active(&mut self) {
         if let Some(active) = self.active.take() {
             active.cancel.store(true, Ordering::Relaxed);
@@ -85,6 +101,18 @@ pub(crate) async fn realtime_ws_handler(
     State(state): State<Arc<ServerState>>,
     Query(q): Query<RealtimeQuery>,
 ) -> Response {
+    if state.device_lost.load(Ordering::Relaxed) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "message": "inference node unhealthy (GPU/transport fault); awaiting restart",
+                    "type": "server_error",
+                }
+            })),
+        )
+            .into_response();
+    }
     ws.protocols(["realtime"])
         .on_upgrade(move |socket| handle_realtime_socket(socket, state, q.model))
 }
@@ -220,7 +248,7 @@ async fn handle_realtime_socket(
     }));
 
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (out_tx, mut out_rx) = mpsc::channel::<Value>(REALTIME_OUT_QUEUE);
     let writer_task = tokio::spawn(async move {
         while let Some(ev) = out_rx.recv().await {
             if ws_tx
@@ -241,11 +269,15 @@ async fn handle_realtime_socket(
 
     {
         let sess = session.lock().await;
-        let _ = out_tx.send(json!({
-            "event_id": new_id("evt"),
-            "type": "session.created",
-            "session": sess.to_json(),
-        }));
+        let _ = send_event(
+            &out_tx,
+            json!({
+                "event_id": new_id("evt"),
+                "type": "session.created",
+                "session": sess.to_json(),
+            }),
+        )
+        .await;
     }
 
     while let Some(msg_res) = ws_rx.next().await {
@@ -258,11 +290,15 @@ async fn handle_realtime_socket(
             Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
         };
         let Ok(ev) = serde_json::from_str::<Value>(&text) else {
-            let _ = out_tx.send(json!({
-                "event_id": new_id("evt"),
-                "type": "error",
-                "error": { "type": "invalid_request_error", "code": "invalid_json", "message": "Expected JSON event" }
-            }));
+            let _ = send_event(
+                &out_tx,
+                json!({
+                    "event_id": new_id("evt"),
+                    "type": "error",
+                    "error": { "type": "invalid_request_error", "code": "invalid_json", "message": "Expected JSON event" }
+                }),
+            )
+            .await;
             continue;
         };
         let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -328,11 +364,17 @@ async fn handle_realtime_socket(
                         sess.max_response_output_tokens = (max_tok as usize).max(1);
                     }
                 }
-                let _ = out_tx.send(json!({
-                    "event_id": new_id("evt"),
-                    "type": "session.updated",
-                    "session": sess.to_json(),
-                }));
+                let updated = sess.to_json();
+                drop(sess);
+                let _ = send_event(
+                    &out_tx,
+                    json!({
+                        "event_id": new_id("evt"),
+                        "type": "session.updated",
+                        "session": updated,
+                    }),
+                )
+                .await;
             }
             "conversation.item.create" => {
                 let Some(item_obj) = ev.get("item").and_then(Value::as_object) else {
@@ -359,69 +401,126 @@ async fn handle_realtime_socket(
                 } else if let Some(s) = item_obj.get("content").and_then(Value::as_str) {
                     item_text = s.to_owned();
                 }
-                let mut sess = session.lock().await;
-                sess.items.push(RealtimeItem {
-                    id: item_id.clone(),
-                    role: role.clone(),
-                    text: item_text.clone(),
-                });
-                let _ = out_tx.send(json!({
-                    "event_id": new_id("evt"),
-                    "type": "conversation.item.created",
-                    "item": {
-                        "id": item_id,
-                        "type": "message",
-                        "status": "completed",
-                        "role": role,
-                        "content": [{ "type": "input_text", "text": item_text }],
-                    }
-                }));
+                {
+                    let mut sess = session.lock().await;
+                    sess.push_item(RealtimeItem {
+                        id: item_id.clone(),
+                        role: role.clone(),
+                        text: item_text.clone(),
+                    });
+                }
+                let _ = send_event(
+                    &out_tx,
+                    json!({
+                        "event_id": new_id("evt"),
+                        "type": "conversation.item.created",
+                        "item": {
+                            "id": item_id,
+                            "type": "message",
+                            "status": "completed",
+                            "role": role,
+                            "content": [{ "type": "input_text", "text": item_text }],
+                        }
+                    }),
+                )
+                .await;
             }
             "conversation.item.delete" => {
                 if let Some(item_id) = ev.get("item_id").and_then(Value::as_str) {
-                    let mut sess = session.lock().await;
-                    sess.items.retain(|it| it.id != item_id);
-                    let _ = out_tx.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "conversation.item.deleted",
-                        "item_id": item_id,
-                    }));
+                    {
+                        let mut sess = session.lock().await;
+                        sess.items.retain(|it| it.id != item_id);
+                    }
+                    let _ = send_event(
+                        &out_tx,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "conversation.item.deleted",
+                            "item_id": item_id,
+                        }),
+                    )
+                    .await;
                 }
             }
             "conversation.item.truncate" => {
                 if let Some(item_id) = ev.get("item_id").and_then(Value::as_str) {
                     let end = ev.get("audio_end_ms").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let mut sess = session.lock().await;
-                    if let Some(it) = sess.items.iter_mut().find(|it| it.id == item_id)
-                        && end < it.text.len()
-                        && it.text.is_char_boundary(end)
                     {
-                        it.text.truncate(end);
+                        let mut sess = session.lock().await;
+                        if let Some(it) = sess.items.iter_mut().find(|it| it.id == item_id)
+                            && end < it.text.len()
+                            && it.text.is_char_boundary(end)
+                        {
+                            it.text.truncate(end);
+                        }
                     }
-                    let _ = out_tx.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "conversation.item.truncated",
-                        "item_id": item_id,
-                    }));
+                    let _ = send_event(
+                        &out_tx,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "conversation.item.truncated",
+                            "item_id": item_id,
+                        }),
+                    )
+                    .await;
                 }
             }
             "input_audio_buffer.append" => {
-                if let Some(audio_b64) = ev.get("audio").and_then(Value::as_str)
-                    && let Ok(bytes) = BASE64.decode(audio_b64)
-                {
-                    let mut sess = session.lock().await;
-                    if sess.input_audio_buffer.len() + bytes.len() <= MAX_INPUT_AUDIO_BYTES {
-                        sess.input_audio_buffer.extend_from_slice(&bytes);
+                if let Some(audio_b64) = ev.get("audio").and_then(Value::as_str) {
+                    match BASE64.decode(audio_b64) {
+                        Ok(bytes) => {
+                            let mut sess = session.lock().await;
+                            if sess.input_audio_buffer.len() + bytes.len() <= MAX_INPUT_AUDIO_BYTES
+                            {
+                                sess.input_audio_buffer.extend_from_slice(&bytes);
+                            } else {
+                                drop(sess);
+                                let _ = send_event(
+                                    &out_tx,
+                                    json!({
+                                        "event_id": new_id("evt"),
+                                        "type": "error",
+                                        "error": {
+                                            "type": "invalid_request_error",
+                                            "code": "audio_buffer_overflow",
+                                            "message": "input_audio_buffer exceeds max size"
+                                        }
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = send_event(
+                                &out_tx,
+                                json!({
+                                    "event_id": new_id("evt"),
+                                    "type": "error",
+                                    "error": {
+                                        "type": "invalid_request_error",
+                                        "code": "invalid_audio_base64",
+                                        "message": "input_audio_buffer.append audio must be valid base64"
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
                     }
                 }
             }
             "input_audio_buffer.clear" => {
-                let mut sess = session.lock().await;
-                sess.input_audio_buffer.clear();
-                let _ = out_tx.send(json!({
-                    "event_id": new_id("evt"),
-                    "type": "input_audio_buffer.cleared",
-                }));
+                {
+                    let mut sess = session.lock().await;
+                    sess.input_audio_buffer.clear();
+                }
+                let _ = send_event(
+                    &out_tx,
+                    json!({
+                        "event_id": new_id("evt"),
+                        "type": "input_audio_buffer.cleared",
+                    }),
+                )
+                .await;
             }
             "input_audio_buffer.commit" => {
                 let (audio_buf, stt_model) = {
@@ -430,19 +529,27 @@ async fn handle_realtime_socket(
                     (buf, sess.stt_model.clone())
                 };
                 if audio_buf.is_empty() {
-                    let _ = out_tx.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "error",
-                        "error": { "type": "invalid_request_error", "code": "empty_audio_buffer", "message": "input_audio_buffer is empty" }
-                    }));
+                    let _ = send_event(
+                        &out_tx,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "error",
+                            "error": { "type": "invalid_request_error", "code": "empty_audio_buffer", "message": "input_audio_buffer is empty" }
+                        }),
+                    )
+                    .await;
                     continue;
                 }
                 let Some(stt_url) = state.defaults.stt_url.as_deref() else {
-                    let _ = out_tx.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "error",
-                        "error": { "type": "server_error", "code": "stt_not_configured", "message": "Live STT requires --stt-url" }
-                    }));
+                    let _ = send_event(
+                        &out_tx,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "error",
+                            "error": { "type": "server_error", "code": "stt_not_configured", "message": "Live STT requires --stt-url" }
+                        }),
+                    )
+                    .await;
                     continue;
                 };
                 let Some(ref client) = http else {
@@ -461,42 +568,58 @@ async fn handle_realtime_socket(
                         let item_id = new_id("item");
                         {
                             let mut sess = session.lock().await;
-                            sess.items.push(RealtimeItem {
+                            sess.push_item(RealtimeItem {
                                 id: item_id.clone(),
                                 role: "user".to_owned(),
                                 text: transcript.clone(),
                             });
                         }
-                        let _ = out_tx.send(json!({
-                            "event_id": new_id("evt"),
-                            "type": "input_audio_buffer.committed",
-                            "item_id": item_id,
-                        }));
-                        let _ = out_tx.send(json!({
-                            "event_id": new_id("evt"),
-                            "type": "conversation.item.created",
-                            "item": {
-                                "id": item_id,
-                                "type": "message",
-                                "status": "completed",
-                                "role": "user",
-                                "content": [{ "type": "input_audio", "transcript": transcript }],
-                            }
-                        }));
-                        let _ = out_tx.send(json!({
-                            "event_id": new_id("evt"),
-                            "type": "conversation.item.input_audio_transcription.completed",
-                            "item_id": item_id,
-                            "content_index": 0,
-                            "transcript": transcript,
-                        }));
+                        let _ = send_event(
+                            &out_tx,
+                            json!({
+                                "event_id": new_id("evt"),
+                                "type": "input_audio_buffer.committed",
+                                "item_id": item_id,
+                            }),
+                        )
+                        .await;
+                        let _ = send_event(
+                            &out_tx,
+                            json!({
+                                "event_id": new_id("evt"),
+                                "type": "conversation.item.created",
+                                "item": {
+                                    "id": item_id,
+                                    "type": "message",
+                                    "status": "completed",
+                                    "role": "user",
+                                    "content": [{ "type": "input_audio", "transcript": transcript }],
+                                }
+                            }),
+                        )
+                        .await;
+                        let _ = send_event(
+                            &out_tx,
+                            json!({
+                                "event_id": new_id("evt"),
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "item_id": item_id,
+                                "content_index": 0,
+                                "transcript": transcript,
+                            }),
+                        )
+                        .await;
                     }
                     Err(msg) => {
-                        let _ = out_tx.send(json!({
-                            "event_id": new_id("evt"),
-                            "type": "error",
-                            "error": { "type": "server_error", "code": "stt_failed", "message": msg }
-                        }));
+                        let _ = send_event(
+                            &out_tx,
+                            json!({
+                                "event_id": new_id("evt"),
+                                "type": "error",
+                                "error": { "type": "server_error", "code": "stt_failed", "message": msg }
+                            }),
+                        )
+                        .await;
                     }
                 }
             }
@@ -506,7 +629,8 @@ async fn handle_realtime_socket(
             }
             "response.create" => {
                 let (
-                    model_req,
+                    explicit_model,
+                    sess_model,
                     instructions,
                     modalities,
                     voice,
@@ -519,12 +643,11 @@ async fn handle_realtime_socket(
                     sess.cancel_active().await;
 
                     let resp_cfg = ev.get("response").and_then(Value::as_object);
-                    let model_req = resp_cfg
+                    let explicit_model = resp_cfg
                         .and_then(|o| o.get("model"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| sess.model.clone());
+                        .map(str::to_owned);
                     let instructions = resp_cfg
                         .and_then(|o| o.get("instructions"))
                         .and_then(Value::as_str)
@@ -557,7 +680,8 @@ async fn handle_realtime_socket(
                         .and_then(Value::as_u64)
                         .map_or(sess.max_response_output_tokens, |m| (m as usize).max(1));
                     (
-                        model_req,
+                        explicit_model,
+                        sess.model.clone(),
                         instructions,
                         modalities,
                         voice,
@@ -568,14 +692,43 @@ async fn handle_realtime_socket(
                     )
                 };
 
-                let (model_id, engine, batcher) = match state.resolve_live_slot(Some(&model_req)) {
+                let permit = match state.acquire_request_slot() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = send_event(
+                            &out_tx,
+                            json!({
+                                "event_id": new_id("evt"),
+                                "type": "error",
+                                "error": {
+                                    "type": "server_busy",
+                                    "code": "server_busy",
+                                    "message": "server busy: max_concurrent_requests reached"
+                                }
+                            }),
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+
+                let slot_res = match explicit_model.as_deref() {
+                    Some(req_m) if req_m != sess_model => state.resolve_slot(Some(req_m)),
+                    _ => state.resolve_live_slot(Some(&sess_model)),
+                };
+                let (model_id, engine, batcher) = match slot_res {
                     Ok(v) => v,
                     Err((_, axum::Json(err_json))) => {
-                        let _ = out_tx.send(json!({
-                            "event_id": new_id("evt"),
-                            "type": "error",
-                            "error": err_json.get("error").cloned().unwrap_or(err_json),
-                        }));
+                        drop(permit);
+                        let _ = send_event(
+                            &out_tx,
+                            json!({
+                                "event_id": new_id("evt"),
+                                "type": "error",
+                                "error": err_json.get("error").cloned().unwrap_or(err_json),
+                            }),
+                        )
+                        .await;
                         continue;
                     }
                 };
@@ -613,6 +766,7 @@ async fn handle_realtime_socket(
                     speculative_mtp: state.defaults.speculative_mtp,
                     speculative_self_draft: state.defaults.speculative_self_draft,
                     speculative_draft_k: state.defaults.speculative_draft_k,
+                    kv_compaction: state.defaults.kv_compaction.clone(),
                     ..GenerateParams::default()
                 };
 
@@ -622,47 +776,62 @@ async fn handle_realtime_socket(
                 let out_tx_task = out_tx.clone();
                 let session_ref = Arc::clone(&session);
                 let state_ref = Arc::clone(&state);
+                let state_gen = Arc::clone(&state);
                 let http_ref = http.clone();
+                let in_flight = state.enter_request();
+                let deadline = tokio::time::Instant::now() + state.request_timeout();
 
                 let handle = tokio::spawn(async move {
                     let resp_id = new_id("resp_rt");
                     let item_id = new_id("item_rt");
                     let now = epoch_secs();
 
-                    let _ = out_tx_task.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "response.created",
-                        "response": {
-                            "id": resp_id,
-                            "object": "realtime.response",
-                            "status": "in_progress",
-                            "model": model_id,
-                            "created_at": now,
-                            "output": [],
-                        }
-                    }));
-                    let _ = out_tx_task.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "response.output_item.added",
-                        "response_id": resp_id,
-                        "output_index": 0,
-                        "item": {
-                            "id": item_id,
-                            "type": "message",
-                            "status": "in_progress",
-                            "role": "assistant",
-                            "content": [],
-                        }
-                    }));
-                    let _ = out_tx_task.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "response.content_part.added",
-                        "response_id": resp_id,
-                        "item_id": item_id,
-                        "output_index": 0,
-                        "content_index": 0,
-                        "part": { "type": "text", "text": "" }
-                    }));
+                    let _ = send_event(
+                        &out_tx_task,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "response.created",
+                            "response": {
+                                "id": resp_id,
+                                "object": "realtime.response",
+                                "status": "in_progress",
+                                "model": model_id,
+                                "created_at": now,
+                                "output": [],
+                            }
+                        }),
+                    )
+                    .await;
+                    let _ = send_event(
+                        &out_tx_task,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "response.output_item.added",
+                            "response_id": resp_id,
+                            "output_index": 0,
+                            "item": {
+                                "id": item_id,
+                                "type": "message",
+                                "status": "in_progress",
+                                "role": "assistant",
+                                "content": [],
+                            }
+                        }),
+                    )
+                    .await;
+                    let _ = send_event(
+                        &out_tx_task,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "response.content_part.added",
+                            "response_id": resp_id,
+                            "item_id": item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": { "type": "text", "text": "" }
+                        }),
+                    )
+                    .await;
 
                     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
                     let (stats_tx, stats_rx) = tokio::sync::oneshot::channel::<
@@ -672,6 +841,7 @@ async fn handle_realtime_socket(
                         && !params.speculative_ngram
                         && !params.speculative_mtp
                         && !params.speculative_self_draft
+                        && params.kv_compaction.mode == KvCompactionMode::Off
                     {
                         let ids = engine
                             .tokenizer
@@ -679,20 +849,28 @@ async fn handle_realtime_socket(
                         let reply_rx =
                             batcher.submit_tokens(ids, params, Some(tx), Some(cancel_worker));
                         tokio::spawn(async move {
+                            let _permit = permit;
+                            let _in_flight = in_flight;
                             match reply_rx.await {
                                 Ok(Ok((_, stats))) => {
                                     let _ = stats_tx.send(Ok(stats));
                                 }
                                 Ok(Err(e)) => {
-                                    let _ = stats_tx.send(Err(e.to_string()));
+                                    let msg = e.to_string();
+                                    state_gen.note_error("GET /v1/realtime", &msg);
+                                    let _ = stats_tx.send(Err(msg));
                                 }
                                 Err(e) => {
-                                    let _ = stats_tx.send(Err(e.to_string()));
+                                    let msg = e.to_string();
+                                    state_gen.note_error("GET /v1/realtime", &msg);
+                                    let _ = stats_tx.send(Err(msg));
                                 }
                             }
                         });
                     } else {
                         tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let _in_flight = in_flight;
                             let ids = engine
                                 .tokenizer
                                 .encode(&prompt, engine.tokenizer.add_bos_token);
@@ -706,7 +884,9 @@ async fn handle_realtime_socket(
                                     let _ = stats_tx.send(Ok(stats));
                                 }
                                 Err(e) => {
-                                    let _ = stats_tx.send(Err(e.to_string()));
+                                    let msg = e.to_string();
+                                    state_gen.note_error("GET /v1/realtime", &msg);
+                                    let _ = stats_tx.send(Err(msg));
                                 }
                             }
                         });
@@ -715,67 +895,100 @@ async fn handle_realtime_socket(
                     let mut parser = SseStreamParser::new(Vec::new());
                     let mut full_text = String::new();
                     let mut sentence_buf = String::new();
+                    let mut timed_out = false;
                     let want_audio = modalities.iter().any(|m| m == "audio")
                         && state_ref.defaults.tts_url.is_some();
 
-                    while let Some(ev) = rx.recv().await {
-                        if cancel_loop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let (r_delta, c_delta, _) = parser.push(&ev.text, ev.finished);
-                        if !r_delta.is_empty() {
-                            let _ = out_tx_task.send(json!({
-                                "event_id": new_id("evt"),
-                                "type": "response.reasoning.delta",
-                                "response_id": resp_id,
-                                "item_id": item_id,
-                                "output_index": 0,
-                                "delta": r_delta,
-                            }));
-                        }
-                        if !c_delta.is_empty() {
-                            full_text.push_str(&c_delta);
-                            let _ = out_tx_task.send(json!({
-                                "event_id": new_id("evt"),
-                                "type": "response.text.delta",
-                                "response_id": resp_id,
-                                "item_id": item_id,
-                                "output_index": 0,
-                                "content_index": 0,
-                                "delta": c_delta,
-                            }));
-                            if want_audio {
-                                sentence_buf.push_str(&c_delta);
-                                if sentence_buf.ends_with(['.', '!', '?'])
-                                    && let (Some(tts_url), Some(client)) =
-                                        (state_ref.defaults.tts_url.as_deref(), http_ref.as_ref())
-                                {
-                                    let chunk = std::mem::take(&mut sentence_buf);
-                                    if let Ok(audio) = synthesize_tts_chunk(
-                                        client,
-                                        tts_url,
-                                        state_ref.defaults.audio_bearer.as_deref(),
-                                        &tts_model,
-                                        &voice,
-                                        chunk.trim(),
-                                    )
-                                    .await
-                                    {
-                                        let _ = out_tx_task.send(json!({
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => {
+                                timed_out = true;
+                                cancel_loop.store(true, Ordering::Relaxed);
+                                state_ref.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                                let _ = send_event(
+                                    &out_tx_task,
+                                    json!({
+                                        "event_id": new_id("evt"),
+                                        "type": "error",
+                                        "error": { "type": "timeout_error", "code": "request_timeout", "message": "request timed out" }
+                                    }),
+                                )
+                                .await;
+                                break;
+                            }
+                            maybe = rx.recv() => {
+                                let Some(ev) = maybe else { break; };
+                                if cancel_loop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let (r_delta, c_delta, _) = parser.push(&ev.text, ev.finished);
+                                if !r_delta.is_empty() {
+                                    let _ = send_event(
+                                        &out_tx_task,
+                                        json!({
                                             "event_id": new_id("evt"),
-                                            "type": "response.audio.delta",
+                                            "type": "response.reasoning.delta",
+                                            "response_id": resp_id,
+                                            "item_id": item_id,
+                                            "output_index": 0,
+                                            "delta": r_delta,
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                if !c_delta.is_empty() {
+                                    full_text.push_str(&c_delta);
+                                    let _ = send_event(
+                                        &out_tx_task,
+                                        json!({
+                                            "event_id": new_id("evt"),
+                                            "type": "response.text.delta",
                                             "response_id": resp_id,
                                             "item_id": item_id,
                                             "output_index": 0,
                                             "content_index": 0,
-                                            "delta": BASE64.encode(&audio),
-                                        }));
+                                            "delta": c_delta,
+                                        }),
+                                    )
+                                    .await;
+                                    if want_audio {
+                                        sentence_buf.push_str(&c_delta);
+                                        if sentence_buf.ends_with(['.', '!', '?'])
+                                            && let (Some(tts_url), Some(client)) =
+                                                (state_ref.defaults.tts_url.as_deref(), http_ref.as_ref())
+                                        {
+                                            let chunk = std::mem::take(&mut sentence_buf);
+                                            if let Ok(audio) = synthesize_tts_chunk(
+                                                client,
+                                                tts_url,
+                                                state_ref.defaults.audio_bearer.as_deref(),
+                                                &tts_model,
+                                                &voice,
+                                                chunk.trim(),
+                                            )
+                                            .await
+                                            {
+                                                let _ = send_event(
+                                                    &out_tx_task,
+                                                    json!({
+                                                        "event_id": new_id("evt"),
+                                                        "type": "response.audio.delta",
+                                                        "response_id": resp_id,
+                                                        "item_id": item_id,
+                                                        "output_index": 0,
+                                                        "content_index": 0,
+                                                        "delta": BASE64.encode(&audio),
+                                                    }),
+                                                )
+                                                .await;
+                                            }
+                                        }
                                     }
                                 }
+                                if ev.finished {
+                                    break;
+                                }
                             }
-                        }
-                        if ev.finished {
-                            break;
                         }
                     }
 
@@ -784,15 +997,19 @@ async fn handle_realtime_socket(
                         if !c_tail.is_empty() {
                             full_text.push_str(&c_tail);
                             sentence_buf.push_str(&c_tail);
-                            let _ = out_tx_task.send(json!({
-                                "event_id": new_id("evt"),
-                                "type": "response.text.delta",
-                                "response_id": resp_id,
-                                "item_id": item_id,
-                                "output_index": 0,
-                                "content_index": 0,
-                                "delta": c_tail,
-                            }));
+                            let _ = send_event(
+                                &out_tx_task,
+                                json!({
+                                    "event_id": new_id("evt"),
+                                    "type": "response.text.delta",
+                                    "response_id": resp_id,
+                                    "item_id": item_id,
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "delta": c_tail,
+                                }),
+                            )
+                            .await;
                         }
                         if want_audio
                             && !sentence_buf.trim().is_empty()
@@ -808,28 +1025,38 @@ async fn handle_realtime_socket(
                             )
                             .await
                         {
-                            let _ = out_tx_task.send(json!({
-                                "event_id": new_id("evt"),
-                                "type": "response.audio.delta",
-                                "response_id": resp_id,
-                                "item_id": item_id,
-                                "output_index": 0,
-                                "content_index": 0,
-                                "delta": BASE64.encode(&audio),
-                            }));
+                            let _ = send_event(
+                                &out_tx_task,
+                                json!({
+                                    "event_id": new_id("evt"),
+                                    "type": "response.audio.delta",
+                                    "response_id": resp_id,
+                                    "item_id": item_id,
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "delta": BASE64.encode(&audio),
+                                }),
+                            )
+                            .await;
                         }
                     }
 
                     let cancelled = cancel_loop.load(Ordering::Relaxed);
-                    let status = if cancelled { "cancelled" } else { "completed" };
-                    let stats_val = match stats_rx.await {
-                        Ok(Ok(s)) => serde_json::to_value(s).unwrap_or(Value::Null),
+                    let status = if timed_out {
+                        "incomplete"
+                    } else if cancelled {
+                        "cancelled"
+                    } else {
+                        "completed"
+                    };
+                    let stats_val = match tokio::time::timeout_at(deadline, stats_rx).await {
+                        Ok(Ok(Ok(s))) => serde_json::to_value(s).unwrap_or(Value::Null),
                         _ => Value::Null,
                     };
 
                     if !full_text.is_empty() {
                         let mut sess = session_ref.lock().await;
-                        sess.items.push(RealtimeItem {
+                        sess.push_item(RealtimeItem {
                             id: item_id.clone(),
                             role: "assistant".to_owned(),
                             text: full_text.clone(),
@@ -837,79 +1064,103 @@ async fn handle_realtime_socket(
                     }
 
                     if want_audio {
-                        let _ = out_tx_task.send(json!({
+                        let _ = send_event(
+                            &out_tx_task,
+                            json!({
+                                "event_id": new_id("evt"),
+                                "type": "response.audio.done",
+                                "response_id": resp_id,
+                                "item_id": item_id,
+                                "output_index": 0,
+                                "content_index": 0,
+                            }),
+                        )
+                        .await;
+                    }
+                    let _ = send_event(
+                        &out_tx_task,
+                        json!({
                             "event_id": new_id("evt"),
-                            "type": "response.audio.done",
+                            "type": "response.text.done",
                             "response_id": resp_id,
                             "item_id": item_id,
                             "output_index": 0,
                             "content_index": 0,
-                        }));
-                    }
-                    let _ = out_tx_task.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "response.text.done",
-                        "response_id": resp_id,
-                        "item_id": item_id,
-                        "output_index": 0,
-                        "content_index": 0,
-                        "text": full_text,
-                    }));
-                    let _ = out_tx_task.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "response.content_part.done",
-                        "response_id": resp_id,
-                        "item_id": item_id,
-                        "output_index": 0,
-                        "content_index": 0,
-                        "part": { "type": "text", "text": full_text },
-                    }));
-                    let _ = out_tx_task.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "response.output_item.done",
-                        "response_id": resp_id,
-                        "output_index": 0,
-                        "item": {
-                            "id": item_id,
-                            "type": "message",
-                            "status": status,
-                            "role": "assistant",
-                            "content": [{ "type": "text", "text": full_text }],
-                        }
-                    }));
-                    let _ = out_tx_task.send(json!({
-                        "event_id": new_id("evt"),
-                        "type": "response.done",
-                        "response": {
-                            "id": resp_id,
-                            "object": "realtime.response",
-                            "status": status,
-                            "model": model_id,
-                            "output": [{
+                            "text": full_text,
+                        }),
+                    )
+                    .await;
+                    let _ = send_event(
+                        &out_tx_task,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "response.content_part.done",
+                            "response_id": resp_id,
+                            "item_id": item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": { "type": "text", "text": full_text },
+                        }),
+                    )
+                    .await;
+                    let _ = send_event(
+                        &out_tx_task,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "response.output_item.done",
+                            "response_id": resp_id,
+                            "output_index": 0,
+                            "item": {
                                 "id": item_id,
                                 "type": "message",
                                 "status": status,
                                 "role": "assistant",
                                 "content": [{ "type": "text", "text": full_text }],
-                            }],
-                            "dubu_stats": stats_val,
-                        }
-                    }));
+                            }
+                        }),
+                    )
+                    .await;
+                    let _ = send_event(
+                        &out_tx_task,
+                        json!({
+                            "event_id": new_id("evt"),
+                            "type": "response.done",
+                            "response": {
+                                "id": resp_id,
+                                "object": "realtime.response",
+                                "status": status,
+                                "model": model_id,
+                                "output": [{
+                                    "id": item_id,
+                                    "type": "message",
+                                    "status": status,
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": full_text }],
+                                }],
+                                "dubu_stats": stats_val,
+                            }
+                        }),
+                    )
+                    .await;
                 });
 
                 let mut sess = session.lock().await;
                 sess.active = Some(ActiveResponse { cancel, handle });
             }
             other => {
-                let _ = out_tx.send(json!({
-                    "event_id": new_id("evt"),
-                    "type": "error",
-                    "error": {
-                        "type": "invalid_request_error",
-                        "code": "unsupported_event",
-                        "message": format!("Unsupported realtime event: {other:?}"),
-                    }
-                }));
+                let _ = send_event(
+                    &out_tx,
+                    json!({
+                        "event_id": new_id("evt"),
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "unsupported_event",
+                            "message": format!("Unsupported realtime event: {other:?}"),
+                        }
+                    }),
+                )
+                .await;
             }
         }
     }
