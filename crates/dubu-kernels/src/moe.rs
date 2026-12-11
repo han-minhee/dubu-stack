@@ -8,10 +8,28 @@ use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
 use crate::gemv::q8_0_q8_1_vec4_dot_acc;
 use crate::uma_quant_kernels::unpack_ue5m3;
 
-fn use_wmma_grouped_moe() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var("UMA_MOE_WMMA").ok().as_deref().map(str::trim) == Some("1"))
+pub(crate) fn should_use_wmma_grouped_moe(
+    dev: &UmaDevice,
+    batch: usize,
+    n_experts: usize,
+    k_used: usize,
+) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *OVERRIDE.get_or_init(|| {
+        match std::env::var("UMA_MOE_WMMA").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
+    if let Some(forced) = env {
+        return forced;
+    }
+    dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && dev.profile.max_shared_mem_bytes >= 48 * 1024
+        && batch >= 32
+        && batch.saturating_mul(k_used) >= n_experts.saturating_mul(4).max(32)
 }
 
 const MAX_EXPERTS_GPU: usize = 512;
@@ -3263,7 +3281,7 @@ pub fn moe_forward_q8_0_grouped(
         gu_scales_per_row_u32,
         down_qs_row_stride_u32,
         down_scales_per_row_u32,
-        use_wmma_grouped_moe(),
+        should_use_wmma_grouped_moe(dev, batch, n_experts, k_used),
     );
 }
 
@@ -12948,7 +12966,7 @@ pub fn moe_stage1_q8_0_soa_f32_clamped(
         h.is_multiple_of(32) && qs_row_stride_u32.is_multiple_of(4),
         "moe_stage1_q8_0_soa_f32 requires h % 32 == 0 and vec4-aligned qs_row_stride_u32"
     );
-    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let pdim = dev.profile.plane_dim.clamp(16, 64);
     let cube_dim = 256u32;
     let n_planes = (cube_dim / pdim) as usize;
     unsafe {
@@ -12999,7 +13017,7 @@ pub fn moe_stage1_split_q8_0_soa_f32(
         h.is_multiple_of(32) && qs_row_stride_u32.is_multiple_of(4),
         "moe_stage1_split_q8_0_soa_f32 requires h % 32 == 0 and vec4-aligned qs_row_stride_u32"
     );
-    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let pdim = dev.profile.plane_dim.clamp(16, 64);
     let cube_dim = 256u32;
     let n_planes = (cube_dim / pdim) as usize;
     unsafe {
@@ -13048,7 +13066,7 @@ pub fn moe_stage2_q8_0_soa_f32(
         d_ff.is_multiple_of(32) && qs_row_stride_u32.is_multiple_of(4),
         "moe_stage2_q8_0_soa_f32 requires d_ff % 32 == 0 and vec4-aligned qs_row_stride_u32"
     );
-    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let pdim = dev.profile.plane_dim.clamp(16, 64);
     let cube_dim = 256u32;
     let n_planes = (cube_dim / pdim) as usize;
     unsafe {
@@ -14175,7 +14193,7 @@ pub fn moe_stage1_ggml_raw_clamped(
         h.is_multiple_of(gate_dtype.block_size()) && h.is_multiple_of(up_dtype.block_size()),
         "moe_stage1_ggml_raw requires h divisible by block_size (h={h}, gate={gate_dtype:?}, up={up_dtype:?})"
     );
-    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let pdim = dev.profile.plane_dim.clamp(16, 64);
     let cube_dim = 256u32;
     let n_planes = (cube_dim / pdim) as usize;
     let gate_fmt = ggml_raw_fmt_code(gate_dtype);
@@ -14241,7 +14259,7 @@ pub fn moe_stage2_ggml_raw_with_scratch(
         d_ff.is_multiple_of(down_dtype.block_size()),
         "moe_stage2_ggml_raw requires d_ff divisible by block_size (d_ff={d_ff}, down={down_dtype:?})"
     );
-    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let pdim = dev.profile.plane_dim.clamp(16, 64);
     let cube_dim = 256u32;
     let n_planes = (cube_dim / pdim) as usize;
     let down_fmt = ggml_raw_fmt_code(down_dtype);
@@ -14338,7 +14356,7 @@ pub fn moe_forward_ggml_raw_grouped_clamped(
         "moe_forward_ggml_raw_grouped_clamped: dimensions must align to GGML block sizes"
     );
     let total_slots = batch * k_used;
-    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let pdim = dev.profile.plane_dim.clamp(16, 64);
     let cube_dim = 256u32;
     let n_planes = (cube_dim / pdim) as usize;
     let gate_fmt = ggml_raw_fmt_code(gate_dtype);

@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use crate::bootstrap::{BootstrapPeer, exchange_peers};
 use crate::{
-    AtomicCommStats, CommBackend, CommStats, DistError, Result, WireDType, add_wire_floats,
-    argmax_better, pack_wire_floats, sum_bf16_slices_to_bf16, unpack_wire_floats, wire_elem_bytes,
+    AtomicCommStats, CommBackend, CommStats, DistError, NodeCapability, Result, WireDType,
+    add_wire_floats, argmax_better, pack_wire_floats, sum_bf16_slices_to_bf16, unpack_wire_floats,
+    wire_elem_bytes,
 };
 
 const TCP_TAG_ALLREDUCE_SUM: u64 = 0x7C90_0001;
@@ -36,6 +37,7 @@ pub struct TcpComm {
     world_size: usize,
     wire: WireDType,
     peers: Vec<Option<PeerChannel>>,
+    capabilities: Vec<NodeCapability>,
     collective_lock: Mutex<()>,
     stats: AtomicCommStats,
 }
@@ -46,6 +48,16 @@ impl TcpComm {
         world_size: usize,
         bootstrap_addr: &str,
         wire: WireDType,
+    ) -> Result<Self> {
+        Self::connect_with_capability(rank, world_size, bootstrap_addr, wire, None)
+    }
+
+    pub fn connect_with_capability(
+        rank: usize,
+        world_size: usize,
+        bootstrap_addr: &str,
+        wire: WireDType,
+        local_cap: Option<NodeCapability>,
     ) -> Result<Self> {
         let host_ip = bootstrap_addr
             .rsplit_once(':')
@@ -82,8 +94,19 @@ impl TcpComm {
                 mr_rkey: 0,
                 mr_len: 0,
                 tcp_addr: advertised,
+                capability: local_cap,
             },
         )?;
+
+        let capabilities: Vec<NodeCapability> = if all_peers.iter().all(|p| p.capability.is_some())
+        {
+            all_peers
+                .iter()
+                .filter_map(|p| p.capability.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut channels: Vec<Option<PeerChannel>> = (0..world_size).map(|_| None).collect();
         let io_timeout = dist_io_timeout();
@@ -149,6 +172,7 @@ impl TcpComm {
             world_size,
             wire,
             peers: channels,
+            capabilities,
             collective_lock: Mutex::new(()),
             stats: AtomicCommStats::default(),
         })
@@ -161,7 +185,7 @@ impl TcpComm {
             .ok_or_else(|| DistError::InvalidArg(format!("no tcp peer {peer}")))
     }
 
-    fn peer_send_tagged(&self, dst: usize, tag: u64, data: &[u8]) -> Result<()> {
+    pub(crate) fn peer_send_tagged(&self, dst: usize, tag: u64, data: &[u8]) -> Result<()> {
         let ch = self.peer_channel(dst)?;
         let mut s = ch
             .stream
@@ -218,7 +242,12 @@ impl TcpComm {
         Ok(())
     }
 
-    fn peer_recv_tagged(&self, src: usize, expected_tag: u64, out: &mut [u8]) -> Result<()> {
+    pub(crate) fn peer_recv_tagged(
+        &self,
+        src: usize,
+        expected_tag: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
         self.peer_recv_tagged_opt_timeout(src, expected_tag, out, false)
     }
 
@@ -622,6 +651,10 @@ impl CommBackend for TcpComm {
 
     fn reset_stats(&self) {
         self.stats.reset();
+    }
+
+    fn peer_capabilities(&self) -> &[NodeCapability] {
+        &self.capabilities
     }
 }
 

@@ -7,7 +7,9 @@ use std::time::Instant;
 use dubu_core::{
     DeviceProfile, NpuMode, NpuOffloadConfig, NpuRuntimeStats, SsdOffloadStats, UmaMemoryBudget,
 };
-use dubu_dist::{CommBackend, DistConfig, ParallelMode, WorkerCommand};
+use dubu_dist::{
+    CommBackend, DistConfig, HeteroPolicy, NodeCapability, ParallelMode, WorkerCommand,
+};
 use dubu_gguf::GgufFile;
 use dubu_kernels::UmaDevice;
 use dubu_kv::{
@@ -302,8 +304,33 @@ impl Engine {
         dist_cfg: &DistConfig,
         max_layers: Option<usize>,
     ) -> Result<Self> {
-        let comm = dubu_dist::init_comm(dist_cfg)?;
-        Self::load_with_comm_scoped(
+        let sys_ram = UmaMemoryBudget::detect_system_ram().max(8 << 30);
+        let cap_budget = if let Some(frac) = cfg.reserve_ram_fraction {
+            UmaMemoryBudget::new(sys_ram, frac)
+        } else {
+            UmaMemoryBudget::for_system_uma(sys_ram)
+        };
+        let node_name = std::env::var("DUBU_NODE_NAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| format!("rank-{}", dist_cfg.rank));
+        let has_usb4_rdma = dist_cfg
+            .usb4_socket
+            .as_deref()
+            .is_some_and(|p| Path::new(p).exists())
+            || std::env::var_os("DUBU_USB4_SOCKET").is_some_and(|p| Path::new(&p).exists());
+        let local_cap = NodeCapability {
+            node_name,
+            device_name: dev.profile.name.clone(),
+            backend: dev.profile.backend_name.clone(),
+            family: format!("{:?}", dev.profile.family),
+            allocatable_bytes: cap_budget.allocatable_bytes(),
+            bandwidth_gbs: dev.profile.estimated_bandwidth_gbs,
+            compute_tflops: dev.profile.estimated_tflops_fp16,
+            has_usb4_rdma,
+        };
+        let comm = dubu_dist::init_comm_with_capability(dist_cfg, Some(local_cap))?;
+        Self::load_with_comm_scoped_policy(
             dev,
             model_path,
             cfg,
@@ -311,6 +338,7 @@ impl Engine {
             dist_cfg.mode,
             dist_cfg.layer_split.clone(),
             max_layers,
+            dist_cfg.hetero_policy,
         )
     }
 
@@ -334,6 +362,29 @@ impl Engine {
         layer_split: Option<Vec<usize>>,
         max_layers: Option<usize>,
     ) -> Result<Self> {
+        Self::load_with_comm_scoped_policy(
+            dev,
+            model_path,
+            cfg,
+            comm,
+            parallel_mode,
+            layer_split,
+            max_layers,
+            HeteroPolicy::Balanced,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_comm_scoped_policy(
+        dev: UmaDevice,
+        model_path: impl AsRef<Path>,
+        cfg: EngineConfig,
+        comm: Option<Arc<dyn CommBackend>>,
+        parallel_mode: ParallelMode,
+        layer_split: Option<Vec<usize>>,
+        max_layers: Option<usize>,
+        hetero_policy: HeteroPolicy,
+    ) -> Result<Self> {
         let rank = comm.as_ref().map_or(0, |c| c.rank());
         let resolved_path = resolve_model_path(model_path.as_ref(), rank);
         let is_dist_run = comm.as_ref().is_some_and(|c| c.world_size() > 1);
@@ -352,24 +403,28 @@ impl Engine {
                 })?;
             let tokenizer = Tokenizer::from_serializable(snap);
             let dist_arg = comm.map(|c| (c, parallel_mode, layer_split));
-            let model = TransformerModel::from_uma_shard_scoped(
+            let model = TransformerModel::from_uma_shard_scoped_with_policy(
                 dev.clone(),
                 &shard,
                 &cfg.load_options,
                 dist_arg,
                 max_layers,
+                hetero_policy,
+                cfg.max_context_len.max(64),
             )?;
             (tokenizer, model)
         } else {
             let gguf = GgufFile::open(&resolved_path)?;
             let tokenizer = Tokenizer::from_gguf(&gguf.metadata)?;
             let dist_arg = comm.map(|c| (c, parallel_mode, layer_split));
-            let model = TransformerModel::from_gguf_scoped(
+            let model = TransformerModel::from_gguf_scoped_with_policy(
                 dev.clone(),
                 &gguf,
                 &cfg.load_options,
                 dist_arg,
                 max_layers,
+                hetero_policy,
+                cfg.max_context_len.max(64),
             )?;
             (tokenizer, model)
         };
@@ -488,6 +543,29 @@ impl Engine {
         };
         if let Some(d) = &model.dist {
             d.comm.barrier()?;
+            if d.rank() == 0
+                && let Some(plan) = &d.hetero_plan
+            {
+                let caps = d.comm.peer_capabilities();
+                tracing::info!(
+                    mode = ?d.mode,
+                    world_size = d.world_size(),
+                    nodes = ?caps
+                        .iter()
+                        .map(|c| format!(
+                            "{}:{}({:.0}GB/s,{:.1}GiB)",
+                            c.node_name,
+                            c.backend,
+                            c.bandwidth_gbs,
+                            c.allocatable_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                        ))
+                        .collect::<Vec<_>>(),
+                    layer_split = ?plan.counts,
+                    bottleneck_rank = plan.bottleneck_rank,
+                    est_cluster_tok_s = format!("{:.1}", plan.est_cluster_tok_s),
+                    "heterogeneous cluster pipeline plan active"
+                );
+            }
         }
 
         let mut draft_engine = None;

@@ -4,8 +4,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::{
-    AtomicCommStats, CommBackend, CommStats, DistError, Result, WireDType, add_wire_floats,
-    argmax_better, pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
+    AtomicCommStats, CommBackend, CommStats, DistError, NodeCapability, Result, WireDType,
+    add_wire_floats, argmax_better, pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
 };
 
 type MsgQueue = Mutex<VecDeque<(u64, Vec<u8>)>>;
@@ -25,6 +25,7 @@ pub struct InProcessComm {
     world_size: usize,
     wire: WireDType,
     shared: Arc<InProcMailbox>,
+    capabilities: Vec<NodeCapability>,
     collective_lock: Mutex<()>,
     stats: AtomicCommStats,
 }
@@ -38,6 +39,14 @@ impl Drop for InProcessComm {
 }
 
 pub fn create_inproc_world(world_size: usize, wire: WireDType) -> Vec<Arc<InProcessComm>> {
+    create_inproc_world_with_capabilities(world_size, wire, Vec::new())
+}
+
+pub fn create_inproc_world_with_capabilities(
+    world_size: usize,
+    wire: WireDType,
+    capabilities: Vec<NodeCapability>,
+) -> Vec<Arc<InProcessComm>> {
     let mut queues = Vec::with_capacity(world_size);
     for _ in 0..world_size {
         let mut row = Vec::with_capacity(world_size);
@@ -61,6 +70,7 @@ pub fn create_inproc_world(world_size: usize, wire: WireDType) -> Vec<Arc<InProc
                 world_size,
                 wire,
                 shared: shared.clone(),
+                capabilities: capabilities.clone(),
                 collective_lock: Mutex::new(()),
                 stats: AtomicCommStats::default(),
             })
@@ -143,6 +153,10 @@ impl CommBackend for InProcessComm {
 
     fn wire_dtype(&self) -> WireDType {
         self.wire
+    }
+
+    fn peer_capabilities(&self) -> &[NodeCapability] {
+        &self.capabilities
     }
 
     fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()> {

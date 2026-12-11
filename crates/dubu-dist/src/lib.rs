@@ -7,10 +7,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod bootstrap;
+pub mod hetero;
+pub mod hybrid;
 pub mod inproc;
 pub mod tcp;
 #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
 pub mod usb4;
+
+pub use hetero::{
+    HeteroPolicy, LayerSplitPlan, ModelMemoryEstimate, NodeCapability,
+    compute_heterogeneous_layer_split, recommend_parallel_mode,
+};
 
 #[derive(Debug, Error)]
 pub enum DistError {
@@ -34,6 +41,8 @@ pub enum ParallelMode {
     None,
     TensorParallel,
     PipelineParallel,
+    /// Automatically choose TP (homogeneous RDMA) or heterogeneous PP based on cluster specs.
+    Auto,
 }
 
 impl ParallelMode {
@@ -44,8 +53,9 @@ impl ParallelMode {
             "pp" | "pipeline" | "pipeline-parallel" | "pipeline_parallel" => {
                 Ok(Self::PipelineParallel)
             }
+            "auto" => Ok(Self::Auto),
             other => Err(DistError::InvalidArg(format!(
-                "unknown dist-mode '{other}' (expected none, tp, or pp)"
+                "unknown dist-mode '{other}' (expected none, tp, pp, or auto)"
             ))),
         }
     }
@@ -57,22 +67,26 @@ pub enum TransportKind {
     Usb4Rdma,
     Tcp,
     InProcess,
+    /// Automatically bridge Linux `usb4-rdma` links with TCP across heterogeneous OS/HW nodes.
+    Auto,
 }
 
 impl TransportKind {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "auto" | "hybrid" => Ok(Self::Auto),
             "usb4" | "usb4-rdma" | "rdma" => Ok(Self::Usb4Rdma),
             "tcp" | "eth" | "ethernet" => Ok(Self::Tcp),
             "inproc" | "in-process" => Ok(Self::InProcess),
             other => Err(DistError::InvalidArg(format!(
-                "unknown transport '{other}' (expected usb4, tcp, or inproc)"
+                "unknown transport '{other}' (expected auto, usb4, tcp, or inproc)"
             ))),
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "hybrid",
             Self::Usb4Rdma => "usb4-rdma",
             Self::Tcp => "tcp",
             Self::InProcess => "in-process",
@@ -109,6 +123,8 @@ pub struct DistConfig {
     pub bootstrap_addr: String,
     pub usb4_socket: Option<String>,
     pub layer_split: Option<Vec<usize>>,
+    #[serde(default)]
+    pub hetero_policy: HeteroPolicy,
 }
 
 impl Default for DistConfig {
@@ -122,6 +138,7 @@ impl Default for DistConfig {
             bootstrap_addr: "127.0.0.1:42100".to_owned(),
             usb4_socket: None,
             layer_split: None,
+            hetero_policy: HeteroPolicy::Balanced,
         }
     }
 }
@@ -180,6 +197,9 @@ pub trait CommBackend: Send + Sync {
     fn world_size(&self) -> usize;
     fn transport_name(&self) -> &'static str;
     fn wire_dtype(&self) -> WireDType;
+    fn peer_capabilities(&self) -> &[NodeCapability] {
+        &[]
+    }
 
     fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()>;
     fn all_reduce_argmax(&self, val: f32, idx: u32) -> Result<(f32, u32)>;
@@ -883,8 +903,44 @@ pub const fn wire_elem_bytes(wire: WireDType) -> usize {
     }
 }
 
+/// Pack `data` (`f32`) according to `comm.wire_dtype()` and send point-to-point to `dst_rank`.
+pub fn send_activations_f32(
+    comm: &dyn CommBackend,
+    dst_rank: usize,
+    tag: u64,
+    data: &[f32],
+) -> Result<()> {
+    let wire = comm.wire_dtype();
+    let mut packed = vec![0u8; data.len() * wire_elem_bytes(wire)];
+    pack_wire_floats(data, wire, &mut packed);
+    comm.send_bytes(dst_rank, tag, &packed)
+}
+
+/// Receive `n_elems` floats over `comm.wire_dtype()` point-to-point from `src_rank` and unpack to `f32`.
+pub fn recv_activations_f32(
+    comm: &dyn CommBackend,
+    src_rank: usize,
+    tag: u64,
+    n_elems: usize,
+) -> Result<Vec<f32>> {
+    let wire = comm.wire_dtype();
+    let mut raw = vec![0u8; n_elems * wire_elem_bytes(wire)];
+    comm.recv_bytes(src_rank, tag, &mut raw)?;
+    let mut out = vec![0.0f32; n_elems];
+    unpack_wire_floats(&raw, wire, &mut out);
+    Ok(out)
+}
+
 /// Initialize a `CommBackend` from a `DistConfig`.
 pub fn init_comm(cfg: &DistConfig) -> Result<Option<Arc<dyn CommBackend>>> {
+    init_comm_with_capability(cfg, None)
+}
+
+/// Initialize a `CommBackend` from a `DistConfig`, advertising `local_cap` to all cluster ranks.
+pub fn init_comm_with_capability(
+    cfg: &DistConfig,
+    local_cap: Option<NodeCapability>,
+) -> Result<Option<Arc<dyn CommBackend>>> {
     if cfg.world_size <= 1 || cfg.mode == ParallelMode::None {
         return Ok(None);
     }
@@ -895,12 +951,24 @@ pub fn init_comm(cfg: &DistConfig) -> Result<Option<Arc<dyn CommBackend>>> {
         )));
     }
     match cfg.transport {
+        TransportKind::Auto => {
+            let comm = hybrid::HybridComm::connect(
+                cfg.rank,
+                cfg.world_size,
+                cfg.usb4_socket.as_deref(),
+                &cfg.bootstrap_addr,
+                cfg.wire_dtype,
+                local_cap,
+            )?;
+            Ok(Some(Arc::new(comm)))
+        }
         TransportKind::Tcp => {
-            let comm = tcp::TcpComm::connect(
+            let comm = tcp::TcpComm::connect_with_capability(
                 cfg.rank,
                 cfg.world_size,
                 &cfg.bootstrap_addr,
                 cfg.wire_dtype,
+                local_cap,
             )?;
             Ok(Some(Arc::new(comm)))
         }
@@ -916,12 +984,13 @@ pub fn init_comm(cfg: &DistConfig) -> Result<Option<Arc<dyn CommBackend>>> {
                             "usb4 transport requires --usb4-socket or USB4_RDMA_SOCKET".into(),
                         )
                     })?;
-                let comm = usb4::Usb4Comm::connect(
+                let comm = usb4::Usb4Comm::connect_with_capability(
                     cfg.rank,
                     cfg.world_size,
                     &sock,
                     &cfg.bootstrap_addr,
                     cfg.wire_dtype,
+                    local_cap,
                 )?;
                 Ok(Some(Arc::new(comm)))
             }
@@ -1137,6 +1206,285 @@ mod tests {
                     unpack_wire_floats(&got_peer, WireDType::Bf16, &mut peer_floats);
                     let expected = (10 - (r + 1)) as f32;
                     assert_eq!(peer_floats, vec![expected; 4]);
+                    c.barrier().unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn bootstrap_peer_capability_roundtrip_and_legacy_compat() {
+        let cap = NodeCapability {
+            node_name: "gorgon-node".into(),
+            device_name: "AMD Radeon 8060S (Gorgon Halo)".into(),
+            backend: "rocm-hip".into(),
+            family: "AmdRdnaUma".into(),
+            allocatable_bytes: 180 * (1u64 << 30),
+            bandwidth_gbs: 307.2,
+            compute_tflops: 64.0,
+            has_usb4_rdma: true,
+        };
+        let peer = bootstrap::BootstrapPeer {
+            rank: 2,
+            endpoint_handle: [7u8; 20],
+            mr_rkey: 0x1234,
+            mr_len: 4096,
+            tcp_addr: "192.168.1.20:42101".into(),
+            capability: Some(cap.clone()),
+        };
+        let enc = peer.encode();
+        let (dec, used) = bootstrap::BootstrapPeer::decode(&enc).unwrap();
+        assert_eq!(used, enc.len());
+        assert_eq!(dec.rank, 2);
+        assert_eq!(dec.tcp_addr, "192.168.1.20:42101");
+        assert_eq!(dec.capability.as_ref(), Some(&cap));
+
+        // Legacy frame without trailing cap_len u32
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&[3u8; 20]);
+        legacy.extend_from_slice(&99u64.to_le_bytes());
+        legacy.extend_from_slice(&512u64.to_le_bytes());
+        let addr = b"10.0.0.2:42100";
+        legacy.extend_from_slice(&(addr.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(addr);
+        let (leg_dec, leg_used) = bootstrap::BootstrapPeer::decode(&legacy).unwrap();
+        assert_eq!(leg_used, legacy.len());
+        assert_eq!(leg_dec.capability, None);
+    }
+
+    #[test]
+    fn hetero_planner_mixed_gorgon_strix_adreno_mac() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let nodes = vec![
+            NodeCapability {
+                node_name: "gorgon-192g".into(),
+                device_name: "AMD Gorgon Halo".into(),
+                backend: "rocm-hip".into(),
+                family: "AmdRdnaUma".into(),
+                allocatable_bytes: 180 * GIB,
+                bandwidth_gbs: 307.2,
+                compute_tflops: 64.0,
+                has_usb4_rdma: true,
+            },
+            NodeCapability {
+                node_name: "strix-128g".into(),
+                device_name: "AMD Strix Halo".into(),
+                backend: "rocm-hip".into(),
+                family: "AmdRdnaUma".into(),
+                allocatable_bytes: 118 * GIB,
+                bandwidth_gbs: 256.0,
+                compute_tflops: 59.0,
+                has_usb4_rdma: true,
+            },
+            NodeCapability {
+                node_name: "win01-x2-48g".into(),
+                device_name: "Adreno X2-90".into(),
+                backend: "wgpu".into(),
+                family: "QualcommAdreno".into(),
+                allocatable_bytes: 43 * GIB,
+                bandwidth_gbs: 228.0,
+                compute_tflops: 12.0,
+                has_usb4_rdma: false,
+            },
+            NodeCapability {
+                node_name: "mac01-m4-24g".into(),
+                device_name: "Apple M4".into(),
+                backend: "metal-native".into(),
+                family: "AppleSilicon".into(),
+                allocatable_bytes: 20 * GIB,
+                bandwidth_gbs: 120.0,
+                compute_tflops: 9.2,
+                has_usb4_rdma: false,
+            },
+        ];
+        // ~240 GiB 64-layer model (~3.5 GiB/layer)
+        let model = ModelMemoryEstimate {
+            n_layers: 64,
+            embed_bytes: 2 * GIB,
+            lm_head_bytes: 2 * GIB,
+            per_layer_weight_bytes: 3 * GIB,
+            kv_bytes_per_layer: GIB / 2,
+            locked_tail_layers: 0,
+        };
+        let plan =
+            compute_heterogeneous_layer_split(&model, &nodes, HeteroPolicy::Balanced).unwrap();
+        assert_eq!(plan.counts.len(), 4);
+        assert_eq!(plan.counts.iter().sum::<usize>(), 64);
+        assert!(plan.counts.iter().all(|&c| c >= 1));
+        for r in 0..4 {
+            assert!(
+                plan.est_stage_bytes[r] <= nodes[r].allocatable_bytes,
+                "rank {r} exceeded capacity: {} > {}",
+                plan.est_stage_bytes[r],
+                nodes[r].allocatable_bytes
+            );
+        }
+        // Smallest/slowest mac01 gets significantly fewer layers than gorgon-192g.
+        assert!(plan.counts[0] > plan.counts[3]);
+    }
+
+    #[test]
+    fn hetero_planner_m5_ultra_and_gb10_plus_oom_and_locked_tail() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let nodes = vec![
+            NodeCapability {
+                node_name: "m5-ultra".into(),
+                device_name: "Apple M5 Ultra".into(),
+                backend: "metal-native".into(),
+                family: "AppleSilicon".into(),
+                allocatable_bytes: 496 * GIB,
+                bandwidth_gbs: 1200.0,
+                compute_tflops: 260.0,
+                has_usb4_rdma: false,
+            },
+            NodeCapability {
+                node_name: "gb10".into(),
+                device_name: "NVIDIA GB10".into(),
+                backend: "cuda".into(),
+                family: "NvidiaGpu".into(),
+                allocatable_bytes: 118 * GIB,
+                bandwidth_gbs: 273.0,
+                compute_tflops: 250.0,
+                has_usb4_rdma: false,
+            },
+        ];
+        // Gemma4-like model with 10 locked shared-KV tail layers
+        let model = ModelMemoryEstimate {
+            n_layers: 60,
+            embed_bytes: 2 * GIB,
+            lm_head_bytes: 2 * GIB,
+            per_layer_weight_bytes: 4 * GIB,
+            kv_bytes_per_layer: GIB / 4,
+            locked_tail_layers: 10,
+        };
+        let plan =
+            compute_heterogeneous_layer_split(&model, &nodes, HeteroPolicy::Bandwidth).unwrap();
+        assert_eq!(plan.counts.iter().sum::<usize>(), 60);
+        // Locked tail layers + donor KV layer stay co-located on final rank.
+        assert!(plan.counts[1] >= 11);
+        assert!(plan.counts[0] > plan.counts[1]);
+
+        // OOM check when model doesn't fit anywhere
+        let huge = ModelMemoryEstimate {
+            n_layers: 200,
+            embed_bytes: 4 * GIB,
+            lm_head_bytes: 4 * GIB,
+            per_layer_weight_bytes: 8 * GIB,
+            kv_bytes_per_layer: GIB,
+            locked_tail_layers: 0,
+        };
+        assert!(compute_heterogeneous_layer_split(&huge, &nodes, HeteroPolicy::Memory).is_err());
+    }
+
+    #[test]
+    fn recommend_parallel_mode_homogeneous_vs_heterogeneous() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let strix_a = NodeCapability {
+            node_name: "gpu01".into(),
+            device_name: "Strix Halo".into(),
+            backend: "rocm-hip".into(),
+            family: "AmdRdnaUma".into(),
+            allocatable_bytes: 118 * GIB,
+            bandwidth_gbs: 256.0,
+            compute_tflops: 59.0,
+            has_usb4_rdma: true,
+        };
+        let strix_b = strix_a.clone();
+        assert_eq!(
+            recommend_parallel_mode(&[strix_a.clone(), strix_b], 100 * GIB),
+            ParallelMode::TensorParallel
+        );
+
+        let mac = NodeCapability {
+            node_name: "mac01".into(),
+            device_name: "Apple M4".into(),
+            backend: "metal-native".into(),
+            family: "AppleSilicon".into(),
+            allocatable_bytes: 20 * GIB,
+            bandwidth_gbs: 120.0,
+            compute_tflops: 9.2,
+            has_usb4_rdma: false,
+        };
+        assert_eq!(
+            recommend_parallel_mode(&[strix_a, mac], 100 * GIB),
+            ParallelMode::PipelineParallel
+        );
+    }
+
+    #[test]
+    fn tcp_3node_hetero_capability_exchange_and_bf16_activations() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let addr = format!("127.0.0.1:{port}");
+        let caps = vec![
+            NodeCapability {
+                node_name: "node0".into(),
+                device_name: "Gorgon".into(),
+                backend: "rocm-hip".into(),
+                family: "AmdRdnaUma".into(),
+                allocatable_bytes: 180 * GIB,
+                bandwidth_gbs: 307.2,
+                compute_tflops: 64.0,
+                has_usb4_rdma: false,
+            },
+            NodeCapability {
+                node_name: "node1".into(),
+                device_name: "M4".into(),
+                backend: "metal-native".into(),
+                family: "AppleSilicon".into(),
+                allocatable_bytes: 20 * GIB,
+                bandwidth_gbs: 120.0,
+                compute_tflops: 9.2,
+                has_usb4_rdma: false,
+            },
+            NodeCapability {
+                node_name: "node2".into(),
+                device_name: "X2-90".into(),
+                backend: "wgpu".into(),
+                family: "QualcommAdreno".into(),
+                allocatable_bytes: 40 * GIB,
+                bandwidth_gbs: 228.0,
+                compute_tflops: 12.0,
+                has_usb4_rdma: false,
+            },
+        ];
+
+        let handles: Vec<_> = (0..3usize)
+            .map(|r| {
+                let addr = addr.clone();
+                let my_cap = caps[r].clone();
+                let exp_caps = caps.clone();
+                std::thread::spawn(move || {
+                    let c = hybrid::HybridComm::connect(
+                        r,
+                        3,
+                        None,
+                        &addr,
+                        WireDType::Bf16,
+                        Some(my_cap),
+                    )
+                    .unwrap();
+                    assert_eq!(c.peer_capabilities(), exp_caps.as_slice());
+                    if r == 0 {
+                        send_activations_f32(&c, 1, 0x77, &[1.5, -2.5, 3.0, 0.25]).unwrap();
+                    } else if r == 1 {
+                        let mut rx = recv_activations_f32(&c, 0, 0x77, 4).unwrap();
+                        for v in &mut rx {
+                            *v += 1.0;
+                        }
+                        send_activations_f32(&c, 2, 0x77, &rx).unwrap();
+                    } else {
+                        let rx = recv_activations_f32(&c, 1, 0x77, 4).unwrap();
+                        for (g, e) in rx.iter().zip([2.5f32, -1.5, 4.0, 1.25]) {
+                            assert!((g - e).abs() < 2e-2, "got {g} exp {e}");
+                        }
+                    }
                     c.barrier().unwrap();
                 })
             })

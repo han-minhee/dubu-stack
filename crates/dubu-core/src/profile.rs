@@ -40,6 +40,9 @@ pub struct DeviceProfile {
     pub max_shared_mem_bytes: usize,
     /// Peak theoretical/practical LPDDR5x / GDDR / HBM / unified memory bandwidth in GB/s.
     pub estimated_bandwidth_gbs: f64,
+    /// Peak FP16 / tensor TFLOPS estimated for compute-bound prefill and cluster scheduling.
+    #[serde(default)]
+    pub estimated_tflops_fp16: f64,
     /// Last-level cache / MALL / SLC / L2 capacity in bytes.
     pub last_level_cache_bytes: usize,
     pub supports_f16: bool,
@@ -197,6 +200,7 @@ impl DeviceProfile {
                 plane_dim: 1,
                 max_shared_mem_bytes: max_shared_mem_bytes.max(16384),
                 estimated_bandwidth_gbs: 50.0,
+                estimated_tflops_fp16: 1.5,
                 last_level_cache_bytes: 32 * 1024 * 1024,
                 supports_f16: false,
                 supports_cmma: false,
@@ -213,8 +217,25 @@ impl DeviceProfile {
         if contains_any(
             &lower,
             &[
-                "nvidia", "geforce", "rtx", "gtx", "quadro", "tesla", "gb10", "gh200", "h100",
-                "h200", "b100", "b200", "l40", "a100", "orin", "thor", "jetson", "tegra",
+                "nvidia",
+                "geforce",
+                "rtx",
+                "gtx",
+                "quadro",
+                "tesla",
+                "gb10",
+                "dgx spark",
+                "gh200",
+                "h100",
+                "h200",
+                "b100",
+                "b200",
+                "l40",
+                "a100",
+                "orin",
+                "thor",
+                "jetson",
+                "tegra",
             ],
         ) {
             return Self::for_nvidia(
@@ -316,6 +337,7 @@ impl DeviceProfile {
             plane_dim: effective_plane,
             max_shared_mem_bytes: max_shared_mem_bytes.max(16384),
             estimated_bandwidth_gbs: 100.0,
+            estimated_tflops_fp16: 10.0,
             last_level_cache_bytes: 8 * 1024 * 1024,
             supports_f16: true,
             supports_cmma,
@@ -351,10 +373,10 @@ impl DeviceProfile {
             ],
         );
         if is_halo {
-            let bw = if contains_any(&lower, &["gorgon", "gfx1152", "gfx1153"]) {
-                307.2
+            let (bw, tflops) = if contains_any(&lower, &["gorgon", "gfx1152", "gfx1153"]) {
+                (307.2, 64.0)
             } else {
-                256.0
+                (256.0, 59.0)
             };
             return Self {
                 name: name.to_owned(),
@@ -363,6 +385,7 @@ impl DeviceProfile {
                 plane_dim: if plane_dim == 0 { 64 } else { plane_dim },
                 max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
                 estimated_bandwidth_gbs: bw,
+                estimated_tflops_fp16: tflops,
                 last_level_cache_bytes: 32 * 1024 * 1024,
                 supports_f16: true,
                 supports_cmma,
@@ -393,18 +416,21 @@ impl DeviceProfile {
             ],
         );
         if is_cdna || is_rdna_discrete {
-            let bw = if contains_any(&lower, &["mi350", "mi325", "mi300", "gfx942", "gfx950"]) {
-                5300.0
-            } else if contains_any(&lower, &["7900", "gfx1100"]) {
-                960.0
-            } else if contains_any(&lower, &["9070", "gfx120"]) {
-                640.0
-            } else {
-                480.0
-            };
+            let (bw, tflops) =
+                if contains_any(&lower, &["mi350", "mi325", "mi300", "gfx942", "gfx950"]) {
+                    (5300.0, 1300.0)
+                } else if contains_any(&lower, &["7900", "gfx1100"]) {
+                    (960.0, 122.0)
+                } else if contains_any(&lower, &["9070", "gfx120"]) {
+                    (640.0, 97.0)
+                } else {
+                    (480.0, 52.0)
+                };
             let default_plane = if is_cdna { 64 } else { 32 };
             let llc = if is_cdna {
                 256 * 1024 * 1024
+            } else if contains_any(&lower, &["7900", "gfx1100"]) {
+                96 * 1024 * 1024
             } else {
                 64 * 1024 * 1024
             };
@@ -419,6 +445,7 @@ impl DeviceProfile {
                 },
                 max_shared_mem_bytes: max_shared_mem_bytes.max(65536),
                 estimated_bandwidth_gbs: bw,
+                estimated_tflops_fp16: tflops,
                 last_level_cache_bytes: llc,
                 supports_f16: true,
                 supports_cmma,
@@ -455,6 +482,7 @@ impl DeviceProfile {
                 plane_dim: if plane_dim == 0 { 64 } else { plane_dim },
                 max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
                 estimated_bandwidth_gbs: 120.0,
+                estimated_tflops_fp16: 18.0,
                 last_level_cache_bytes: 16 * 1024 * 1024,
                 supports_f16: true,
                 supports_cmma,
@@ -474,6 +502,7 @@ impl DeviceProfile {
             plane_dim: if plane_dim == 0 { 32 } else { plane_dim },
             max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
             estimated_bandwidth_gbs: 384.0,
+            estimated_tflops_fp16: 45.0,
             last_level_cache_bytes: 32 * 1024 * 1024,
             supports_f16: true,
             supports_cmma,
@@ -513,22 +542,39 @@ impl DeviceProfile {
         supports_cmma: bool,
     ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let is_new_gen = contains_any(&lower, &["m4", "m5", "m6"]);
+        let is_m4 = lower.contains("m4");
         let is_m5_plus = contains_any(&lower, &["m5", "m6"]);
-        let (bw, llc, max_gemv_b) = if lower.contains("ultra") {
-            let bw = if is_new_gen { 1092.0 } else { 800.0 };
-            (bw, 64 * 1024 * 1024, 8)
+        let (bw, tflops, llc, max_gemv_b) = if lower.contains("ultra") {
+            let (bw, tflops) = if is_m5_plus {
+                (1200.0, 260.0)
+            } else if is_m4 {
+                (1092.0, 72.0)
+            } else {
+                (800.0, 54.0)
+            };
+            (bw, tflops, 64 * 1024 * 1024, 8)
         } else if lower.contains("max") {
-            let bw = if is_new_gen { 546.0 } else { 400.0 };
-            (bw, 32 * 1024 * 1024, 8)
+            let (bw, tflops) = if is_m5_plus {
+                (614.4, 130.0)
+            } else if is_m4 {
+                (546.0, 36.0)
+            } else {
+                (400.0, 27.0)
+            };
+            (bw, tflops, 32 * 1024 * 1024, 8)
         } else if lower.contains("pro") {
-            (273.0, 24 * 1024 * 1024, 6)
+            let (bw, tflops) = if is_m5_plus {
+                (307.2, 65.0)
+            } else {
+                (273.0, 18.0)
+            };
+            (bw, tflops, 24 * 1024 * 1024, 6)
         } else if is_m5_plus {
-            (153.6, 16 * 1024 * 1024, 6)
-        } else if lower.contains("m4") {
-            (120.0, 16 * 1024 * 1024, 6)
+            (153.6, 32.0, 16 * 1024 * 1024, 6)
+        } else if is_m4 {
+            (120.0, 9.2, 16 * 1024 * 1024, 6)
         } else {
-            (100.0, 16 * 1024 * 1024, 6)
+            (100.0, 7.0, 16 * 1024 * 1024, 6)
         };
         Self {
             name: name.to_owned(),
@@ -537,6 +583,7 @@ impl DeviceProfile {
             plane_dim: if plane_dim == 0 { 32 } else { plane_dim },
             max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
             estimated_bandwidth_gbs: bw,
+            estimated_tflops_fp16: tflops,
             last_level_cache_bytes: llc,
             supports_f16: true,
             supports_cmma,
@@ -558,12 +605,12 @@ impl DeviceProfile {
         supports_cmma: bool,
     ) -> Self {
         let lower = name.to_ascii_lowercase();
-        let bw = if contains_any(&lower, &["x3-", "x3 "]) {
-            256.0
+        let (bw, tflops, ahpm) = if contains_any(&lower, &["x3-", "x3 "]) {
+            (256.0, 16.0, 24 * 1024 * 1024)
         } else if lower.contains("x2") {
-            228.0
+            (228.0, 12.0, 21 * 1024 * 1024)
         } else {
-            134.4
+            (134.4, 4.6, 12 * 1024 * 1024)
         };
         Self {
             name: name.to_owned(),
@@ -572,7 +619,8 @@ impl DeviceProfile {
             plane_dim: if plane_dim == 0 { 64 } else { plane_dim },
             max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
             estimated_bandwidth_gbs: bw,
-            last_level_cache_bytes: 12 * 1024 * 1024,
+            estimated_tflops_fp16: tflops,
+            last_level_cache_bytes: ahpm,
             supports_f16: true,
             supports_cmma,
             unified_memory: true,
@@ -595,28 +643,38 @@ impl DeviceProfile {
         let lower = name.to_ascii_lowercase();
         let unified = contains_any(
             &lower,
-            &["gb10", "grace", "orin", "thor", "jetson", "tegra"],
+            &[
+                "gb10",
+                "dgx spark",
+                "grace",
+                "orin",
+                "thor",
+                "jetson",
+                "tegra",
+            ],
         );
-        let bw = if unified {
+        let (bw, tflops) = if unified {
             if lower.contains("gh200") {
-                4000.0
+                (4000.0, 989.0)
+            } else if contains_any(&lower, &["gb10", "dgx spark", "thor"]) {
+                (273.0, 250.0)
             } else {
-                273.0
+                (273.0, 100.0)
             }
         } else if contains_any(&lower, &["b200", "b100"]) {
-            8000.0
+            (8000.0, 2250.0)
         } else if lower.contains("h200") {
-            4800.0
+            (4800.0, 989.0)
         } else if lower.contains("h100") {
-            3350.0
+            (3350.0, 989.0)
         } else if lower.contains("5090") {
-            1792.0
+            (1792.0, 419.0)
         } else if lower.contains("4090") {
-            1008.0
+            (1008.0, 330.0)
         } else if contains_any(&lower, &["5080", "4080"]) {
-            960.0
+            (960.0, 220.0)
         } else {
-            504.0
+            (504.0, 110.0)
         };
         let llc = if unified {
             32 * 1024 * 1024
@@ -630,6 +688,7 @@ impl DeviceProfile {
             plane_dim: if plane_dim == 0 { 32 } else { plane_dim },
             max_shared_mem_bytes: max_shared_mem_bytes.max(49152),
             estimated_bandwidth_gbs: bw,
+            estimated_tflops_fp16: tflops,
             last_level_cache_bytes: llc,
             supports_f16: true,
             supports_cmma,
@@ -657,25 +716,21 @@ impl DeviceProfile {
                 "b770", "b580", "b570", "a770", "a750", "a580", "pro b", "pro a",
             ],
         );
-        let bw = if discrete {
-            456.0
+        let (bw, tflops, llc, shared_floor) = if discrete {
+            (456.0, 58.0, 18 * 1024 * 1024, 65536)
         } else if lower.contains("panther") {
-            153.6
+            (153.6, 24.0, 16 * 1024 * 1024, 65536)
         } else {
-            136.0
-        };
-        let llc = if discrete {
-            16 * 1024 * 1024
-        } else {
-            8 * 1024 * 1024
+            (136.0, 16.0, 8 * 1024 * 1024, 32768)
         };
         Self {
             name: name.to_owned(),
             family: TargetFamily::IntelGpu,
             backend_name: backend_name.to_owned(),
             plane_dim: if plane_dim == 0 { 16 } else { plane_dim },
-            max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
+            max_shared_mem_bytes: max_shared_mem_bytes.max(shared_floor),
             estimated_bandwidth_gbs: bw,
+            estimated_tflops_fp16: tflops,
             last_level_cache_bytes: llc,
             supports_f16: true,
             supports_cmma,
@@ -703,6 +758,7 @@ impl DeviceProfile {
             plane_dim: if plane_dim == 0 { 16 } else { plane_dim },
             max_shared_mem_bytes: max_shared_mem_bytes.max(16384),
             estimated_bandwidth_gbs: 68.0,
+            estimated_tflops_fp16: 3.5,
             last_level_cache_bytes: 8 * 1024 * 1024,
             supports_f16: true,
             supports_cmma,

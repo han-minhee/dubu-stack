@@ -1,7 +1,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use dubu_dist::{CommBackend, ParallelMode};
+use dubu_dist::{
+    CommBackend, HeteroPolicy, LayerSplitPlan, ParallelMode, compute_heterogeneous_layer_split,
+    recommend_parallel_mode,
+};
 
 use crate::config::{ModelConfig, ModelError, Result};
 
@@ -14,6 +17,23 @@ pub struct DistContext {
     pub vocab_offset: usize,
     pub local_vocab: usize,
     pub vocab_sharded: bool,
+    pub hetero_plan: Option<LayerSplitPlan>,
+}
+
+fn tp_heads_supported(cfg: &ModelConfig, ws: usize) -> bool {
+    if cfg.arch == crate::config::ModelArch::Hy4Flash {
+        let hy = &cfg.frontier.hy4;
+        cfg.n_heads.is_multiple_of(ws)
+            && hy.head_counts.iter().all(|&nh| nh.is_multiple_of(ws))
+            && (!hy.has_mtp || hy.nextn_head_count == 0 || hy.nextn_head_count.is_multiple_of(ws))
+    } else if !cfg.n_heads.is_multiple_of(ws) || !cfg.n_kv_heads.is_multiple_of(ws) {
+        false
+    } else if cfg.arch == crate::config::ModelArch::Gemma4 {
+        let g4 = &cfg.frontier.gemma4;
+        g4.n_kv_heads_swa.is_multiple_of(ws) && g4.n_kv_heads_global.is_multiple_of(ws)
+    } else {
+        true
+    }
 }
 
 impl DistContext {
@@ -22,6 +42,24 @@ impl DistContext {
         mode: ParallelMode,
         cfg: &ModelConfig,
         layer_split: Option<&[usize]>,
+    ) -> Result<Self> {
+        Self::new_with_policy(
+            comm,
+            mode,
+            cfg,
+            layer_split,
+            HeteroPolicy::Balanced,
+            cfg.max_context_len.clamp(512, 8192),
+        )
+    }
+
+    pub fn new_with_policy(
+        comm: Arc<dyn CommBackend>,
+        mode: ParallelMode,
+        cfg: &ModelConfig,
+        layer_split: Option<&[usize]>,
+        policy: HeteroPolicy,
+        kv_context_len: usize,
     ) -> Result<Self> {
         let rank = comm.rank();
         let ws = comm.world_size();
@@ -33,10 +71,36 @@ impl DistContext {
                 vocab_offset: 0,
                 local_vocab: cfg.vocab_size,
                 vocab_sharded: false,
+                hetero_plan: None,
             });
         }
 
-        match mode {
+        let resolved_mode = match mode {
+            ParallelMode::Auto => {
+                let est = cfg.estimate_memory_for_pp(kv_context_len);
+                let total_bytes = est
+                    .embed_bytes
+                    .saturating_add(est.lm_head_bytes)
+                    .saturating_add(
+                        (est.n_layers as u64)
+                            .saturating_mul(est.per_layer_weight_bytes + est.kv_bytes_per_layer),
+                    );
+                let caps = comm.peer_capabilities();
+                let rec = if caps.len() == ws {
+                    recommend_parallel_mode(caps, total_bytes)
+                } else {
+                    ParallelMode::PipelineParallel
+                };
+                if rec == ParallelMode::TensorParallel && tp_heads_supported(cfg, ws) {
+                    ParallelMode::TensorParallel
+                } else {
+                    ParallelMode::PipelineParallel
+                }
+            }
+            other => other,
+        };
+
+        match resolved_mode {
             ParallelMode::TensorParallel => {
                 if cfg.arch == crate::config::ModelArch::Hy4Flash {
                     let hy = &cfg.frontier.hy4;
@@ -78,25 +142,41 @@ impl DistContext {
                 let vocab_offset = if vocab_sharded { rank * local_vocab } else { 0 };
                 Ok(Self {
                     comm,
-                    mode,
+                    mode: resolved_mode,
                     layer_range: 0..cfg.n_layers,
                     vocab_offset,
                     local_vocab,
                     vocab_sharded,
+                    hetero_plan: None,
                 })
             }
             ParallelMode::PipelineParallel => {
-                let range = compute_layer_range(cfg.n_layers, rank, ws, layer_split)?;
+                let (range, hetero_plan) = if let Some(split) = layer_split {
+                    (
+                        compute_layer_range(cfg.n_layers, rank, ws, Some(split))?,
+                        None,
+                    )
+                } else if comm.peer_capabilities().len() == ws {
+                    let est = cfg.estimate_memory_for_pp(kv_context_len);
+                    let plan =
+                        compute_heterogeneous_layer_split(&est, comm.peer_capabilities(), policy)
+                            .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+                    let range = compute_layer_range(cfg.n_layers, rank, ws, Some(&plan.counts))?;
+                    (range, Some(plan))
+                } else {
+                    (compute_layer_range(cfg.n_layers, rank, ws, None)?, None)
+                };
                 Ok(Self {
                     comm,
-                    mode,
+                    mode: resolved_mode,
                     layer_range: range,
                     vocab_offset: 0,
                     local_vocab: cfg.vocab_size,
                     vocab_sharded: false,
+                    hetero_plan,
                 })
             }
-            ParallelMode::None => unreachable!(),
+            ParallelMode::None | ParallelMode::Auto => unreachable!(),
         }
     }
 

@@ -381,13 +381,16 @@ mod tests {
         assert_eq!(gorgon.family, TargetFamily::AmdRdnaUma);
         assert!(gorgon.unified_memory);
         assert!(gorgon.estimated_bandwidth_gbs >= 300.0);
+        assert!(gorgon.estimated_tflops_fp16 >= 60.0);
+        assert_eq!(gorgon.last_level_cache_bytes, 32 * 1024 * 1024);
         assert!(gorgon.is_high_throughput_gpu());
 
         let m5_ultra =
             DeviceProfile::detect("Apple M5 Ultra", "metal-native", 32, 32768, true, true);
         assert_eq!(m5_ultra.family, TargetFamily::AppleSilicon);
         assert!(m5_ultra.unified_memory);
-        assert!(m5_ultra.estimated_bandwidth_gbs >= 1000.0);
+        assert!((m5_ultra.estimated_bandwidth_gbs - 1200.0).abs() < 1e-6);
+        assert!(m5_ultra.estimated_tflops_fp16 >= 200.0);
         assert_eq!(m5_ultra.preferred_gemv_cube_dim(4096), 128);
 
         let tesla_m4 =
@@ -395,9 +398,11 @@ mod tests {
         assert_eq!(tesla_m4.family, TargetFamily::NvidiaGpu);
         assert!(!tesla_m4.unified_memory);
 
-        let gb10 = DeviceProfile::detect("NVIDIA GB10", "wgpu-vulkan", 32, 49152, true, true);
+        let gb10 = DeviceProfile::detect("NVIDIA GB10", "cuda", 32, 49152, true, true);
         assert_eq!(gb10.family, TargetFamily::NvidiaGpu);
         assert!(gb10.unified_memory);
+        assert!((gb10.estimated_bandwidth_gbs - 273.0).abs() < 1e-6);
+        assert!(gb10.estimated_tflops_fp16 >= 200.0);
 
         let intel_lnl = DeviceProfile::detect(
             "Intel(R) Arc(TM) 140V GPU (Lunar Lake)",
@@ -411,6 +416,29 @@ mod tests {
         assert!(intel_lnl.unified_memory);
         assert_eq!(intel_lnl.plane_dim, 16);
 
+        let intel_ptl = DeviceProfile::detect(
+            "Intel(R) Arc(TM) Graphics (Panther Lake)",
+            "wgpu-vulkan",
+            16,
+            65536,
+            true,
+            true,
+        );
+        assert_eq!(intel_ptl.family, TargetFamily::IntelGpu);
+        assert!(intel_ptl.unified_memory);
+        assert_eq!(intel_ptl.last_level_cache_bytes, 16 * 1024 * 1024);
+
+        let adreno_x2 = DeviceProfile::detect(
+            "Qualcomm(R) Adreno(TM) X2-90 GPU",
+            "wgpu",
+            64,
+            32768,
+            false,
+            true,
+        );
+        assert_eq!(adreno_x2.family, TargetFamily::QualcommAdreno);
+        assert_eq!(adreno_x2.last_level_cache_bytes, 21 * 1024 * 1024);
+
         let intel_b580 = DeviceProfile::detect(
             "Intel(R) Arc(TM) B580 Graphics",
             "wgpu-vulkan",
@@ -421,6 +449,7 @@ mod tests {
         );
         assert_eq!(intel_b580.family, TargetFamily::IntelGpu);
         assert!(!intel_b580.unified_memory);
+        assert_eq!(intel_b580.last_level_cache_bytes, 18 * 1024 * 1024);
 
         let rdna4 =
             DeviceProfile::detect("AMD Radeon RX 9070 XT", "rocm-hip", 32, 65536, true, true);

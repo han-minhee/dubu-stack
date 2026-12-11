@@ -11457,4 +11457,115 @@ mod tests {
         );
         assert!(d3s < 1e-6, "fused q8_1 scale diff={d3s}");
     }
+
+    #[test]
+    fn wmma_lds_requirements_and_auto_grouped_moe_thresholds() {
+        assert_eq!(attention::wmma_flash_attn_required_lds(128), 24 * 1024);
+        assert_eq!(attention::wmma_flash_attn_required_lds(256), 40 * 1024);
+        assert_eq!(attention::wmma_flash_attn_required_lds(512), 62 * 1024);
+
+        let mut dev = test_device();
+        dev.supports_cmma_f16_f32 = true;
+        dev.profile.plane_dim = 32;
+        dev.profile.max_shared_mem_bytes = 64 * 1024;
+        // Small sparse batch should keep vector/dp4a grouped path unless intense enough.
+        assert!(!moe::should_use_wmma_grouped_moe(&dev, 8, 64, 8));
+        assert!(moe::should_use_wmma_grouped_moe(&dev, 64, 64, 8));
+        // Insufficient LDS (32 KiB Apple) must not engage 48 KiB WMMA grouped MoE.
+        dev.profile.max_shared_mem_bytes = 32 * 1024;
+        assert!(!moe::should_use_wmma_grouped_moe(&dev, 64, 64, 8));
+    }
+
+    #[test]
+    fn gpu_flash_attention_prefill_cmma8_matches_cpu_ref() {
+        let dev = test_device();
+        if dev.supports_cmma_f16_f32 || !dev.supports_cmma8_f16_f32 || dev.profile.plane_dim != 32 {
+            return;
+        }
+        let batch = 16usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let block_size = 16usize;
+        let row_stride_u32 = head_dim / 2;
+
+        let q: Vec<f32> = (0..batch * n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.4)
+            .collect();
+        let k_f16: Vec<half::f16> = (0..batch * n_kv_heads * head_dim)
+            .map(|i| half::f16::from_f32(((i as f32) * 0.07).cos() * 0.4))
+            .collect();
+        let v_f16: Vec<half::f16> = (0..batch * n_kv_heads * head_dim)
+            .map(|i| half::f16::from_f32(((i as f32) * 0.11).sin() * 0.4))
+            .collect();
+        let pack_f16_u32 = |vals: &[half::f16]| -> Vec<u32> {
+            vals.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| (c[0].to_bits() as u32) | ((c[1].to_bits() as u32) << 16))
+                .collect()
+        };
+        let block_table: Vec<u32> = (0..batch.div_ceil(block_size) as u32).collect();
+        let gq = dev.create_f32(&q);
+        let gbt = dev.create_u32(&block_table);
+        let gk = dev.create_u32(&pack_f16_u32(&k_f16));
+        let gv = dev.create_u32(&pack_f16_u32(&v_f16));
+        let gout = dev.empty_f32(batch * n_heads * head_dim);
+
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        attention::flash_attention_ex(
+            &dev,
+            &gq,
+            &gbt,
+            &gk,
+            &gv,
+            &gout,
+            0,
+            batch,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            block_size,
+            row_stride_u32,
+            false,
+            attention::AttnConfig::standard(head_dim),
+        );
+        let got = dev.read_f32(&gout).unwrap();
+
+        let mut exp = vec![0.0f32; batch * n_heads * head_dim];
+        let gqa = n_heads / n_kv_heads;
+        for b in 0..batch {
+            for h in 0..n_heads {
+                let kvh = h / gqa;
+                let q_off = (b * n_heads + h) * head_dim;
+                let mut scores = vec![0.0f32; b + 1];
+                let mut max_s = f32::NEG_INFINITY;
+                for (t, sc_out) in scores.iter_mut().enumerate() {
+                    let k_off = (t * n_kv_heads + kvh) * head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q[q_off + d] * k_f16[k_off + d].to_f32();
+                    }
+                    let s = dot * scale;
+                    *sc_out = s;
+                    max_s = max_s.max(s);
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                for d in 0..head_dim {
+                    let mut acc = 0.0f32;
+                    for (t, &p) in scores.iter().enumerate() {
+                        let v_off = (t * n_kv_heads + kvh) * head_dim;
+                        acc += p * v_f16[v_off + d].to_f32();
+                    }
+                    exp[q_off + d] = acc / denom;
+                }
+            }
+        }
+        let diff = max_abs_diff(&got, &exp);
+        assert!(diff < 2e-2, "cmma8 flash attention diff={diff}");
+    }
 }

@@ -22,6 +22,7 @@ fn bootstrap_ignores_stray_http_and_invalid_rank_frames() {
         mr_rkey: rank as u64 + 1,
         mr_len: 1024,
         tcp_addr: String::new(),
+        capability: None,
     };
 
     let addr0 = addr.clone();

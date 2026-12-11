@@ -1297,7 +1297,10 @@ impl ModelConfig {
             ModelArch::Qwen4 => {
                 let q4 = &self.frontier.qwen4;
                 for il in 0..self.n_layers {
-                    let is_recr = q4.is_recurrent_layer(il);
+                    let owned_layer = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.layer_range.contains(&il));
+                    let is_recr = q4.is_recurrent_layer(il) || !owned_layer;
                     specs.push(LayerKvSpec {
                         n_kv_heads: self.n_kv_heads,
                         head_dim: self.head_dim,
@@ -1309,7 +1312,18 @@ impl ModelConfig {
                     });
                 }
                 if q4.has_mtp {
-                    specs.push(LayerKvSpec::standard(self.n_kv_heads, self.head_dim));
+                    let owns_last = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.rank() + 1 == d.world_size());
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: self.n_kv_heads,
+                        head_dim: self.head_dim,
+                        shared_source: None,
+                        kv_tied_k_v: false,
+                        is_recurrent: !owns_last,
+                        window_size: 0,
+                        indexer_k_dim: 0,
+                    });
                 }
             }
             ModelArch::Gemma4 => {
@@ -1318,6 +1332,9 @@ impl ModelConfig {
                 let mut last_swa_src = None;
                 let mut last_global_src = None;
                 for il in 0..self.n_layers {
+                    let owned_layer = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.layer_range.contains(&il));
                     let is_swa = self
                         .frontier
                         .sliding_window_pattern
@@ -1354,7 +1371,7 @@ impl ModelConfig {
                         head_dim: hd,
                         shared_source,
                         kv_tied_k_v: g4.has_alternative_attn,
-                        is_recurrent: false,
+                        is_recurrent: !owned_layer,
                         window_size: if is_swa {
                             self.frontier.sliding_window
                         } else {
@@ -1392,6 +1409,9 @@ impl ModelConfig {
             ModelArch::Hy4Flash => {
                 let hy = &self.frontier.hy4;
                 for il in 0..self.n_layers {
+                    let owned_layer = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.layer_range.contains(&il));
                     let is_swa = self
                         .frontier
                         .sliding_window_pattern
@@ -1404,7 +1424,7 @@ impl ModelConfig {
                         head_dim: self.head_dim,
                         shared_source: None,
                         kv_tied_k_v: true,
-                        is_recurrent: false,
+                        is_recurrent: !owned_layer,
                         window_size: if is_swa {
                             self.frontier.sliding_window
                         } else {
@@ -1414,12 +1434,15 @@ impl ModelConfig {
                     });
                 }
                 if hy.has_mtp {
+                    let owns_last = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.rank() + 1 == d.world_size());
                     specs.push(LayerKvSpec {
                         n_kv_heads: 1,
                         head_dim: self.head_dim,
                         shared_source: None,
                         kv_tied_k_v: true,
-                        is_recurrent: false,
+                        is_recurrent: !owns_last,
                         window_size: if hy.nextn_is_swa {
                             self.frontier.sliding_window
                         } else {
@@ -1510,6 +1533,49 @@ impl ModelConfig {
         self.frontier.hy4.has_mtp = false;
         self.frontier.sliding_window_pattern.truncate(max_layers);
         original
+    }
+
+    /// Estimate per-component memory footprint for automatic heterogeneous pipeline stage sizing.
+    pub fn estimate_memory_for_pp(&self, kv_context_len: usize) -> dubu_dist::ModelMemoryEstimate {
+        let h = self.hidden_size.max(1) as u64;
+        let vocab = self.vocab_size.max(1) as u64;
+        // Assume ~0.75 B/param avg across quantized GPU weights (Q4_K / Q8_0 mixed).
+        let embed_bytes = (vocab.saturating_mul(h) * 3) / 4;
+        // With PP, both rank 0 (embedding) and last rank (lm_head, even when tied) hold vocab weights.
+        let lm_head_bytes = embed_bytes;
+        let attn_params = h.saturating_mul(self.q_dim().max(self.hidden_size) as u64)
+            + 2 * h.saturating_mul(self.kv_dim().max(1) as u64)
+            + (self.q_dim().max(self.hidden_size) as u64).saturating_mul(h);
+        let ffn_params = if self.n_experts > 0 {
+            let exp_inter = self
+                .expert_intermediate_size
+                .max(self.intermediate_size)
+                .max(1) as u64;
+            let n_exp = self.n_experts as u64;
+            let dense_inter = self.frontier.shared_intermediate_size as u64;
+            n_exp.saturating_mul(3 * h * exp_inter) + 3 * h * dense_inter
+        } else {
+            let inter = self.intermediate_size.max(1) as u64;
+            3 * h * inter
+        };
+        let per_layer_weight_bytes = (((attn_params + ffn_params) * 3) / 4).max(1024 * 1024);
+        let kv_per_tok = 2u64
+            .saturating_mul(self.n_kv_heads.max(1) as u64)
+            .saturating_mul(self.head_dim.max(1) as u64);
+        let kv_bytes_per_layer = kv_per_tok.saturating_mul(kv_context_len as u64);
+        let locked_tail_layers = if self.arch == ModelArch::Gemma4 {
+            self.frontier.gemma4.n_kv_shared_layers
+        } else {
+            0
+        };
+        dubu_dist::ModelMemoryEstimate {
+            n_layers: self.n_layers,
+            embed_bytes,
+            lm_head_bytes,
+            per_layer_weight_bytes,
+            kv_bytes_per_layer,
+            locked_tail_layers,
+        }
     }
 }
 
