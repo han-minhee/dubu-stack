@@ -457,7 +457,7 @@ async fn http_concurrent_mixed_workload_chat_completions_responses_embeddings_ze
         vec![CatalogModel {
             id: "stress-qwen3".into(),
             path: model.0.clone(),
-            max_context_len: 256,
+            max_context_len: 2048,
             kv_dtype: KvDType::F16,
             repack_soa: true,
             max_batch: Some(8),
