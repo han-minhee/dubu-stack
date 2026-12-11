@@ -11,6 +11,7 @@ usb4-rdma = ["dep:usb4-rdma-core"]
 [dependencies]
 half.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

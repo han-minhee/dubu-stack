@@ -84,6 +84,8 @@ pub struct TransformerWeights {
     pub output: Option<WeightMatrix>,
     pub total_gpu_bytes: u64,
     pub variant: ModelWeightsVariant,
+    /// Global layer index offset (`> 0` for non-first Pipeline Parallel stages).
+    pub layer_offset: usize,
 }
 
 impl TransformerWeights {
@@ -541,6 +543,7 @@ impl TransformerWeights {
                 output,
                 total_gpu_bytes,
                 variant,
+                layer_offset: 0,
             });
         }
 
@@ -560,6 +563,7 @@ impl TransformerWeights {
                 output,
                 total_gpu_bytes,
                 variant,
+                layer_offset: 0,
             });
         }
 
@@ -717,6 +721,7 @@ impl TransformerWeights {
             output,
             total_gpu_bytes,
             variant: ModelWeightsVariant::Standard,
+            layer_offset: 0,
         })
     }
 
@@ -758,12 +763,25 @@ impl TransformerWeights {
             Ok(buf)
         };
 
+        let is_pp = dist.is_some_and(|d| d.is_pp());
+        let pp_rank = dist.map_or(0, |d| d.rank());
+        let pp_ws = dist.map_or(1, |d| d.world_size());
+        let layer_range = dist
+            .filter(|d| d.is_pp())
+            .map_or(0..cfg.n_layers, |d| d.layer_range.clone());
+        let need_embed =
+            !is_pp || pp_rank == 0 || (pp_rank + 1 == pp_ws && cfg.tie_word_embeddings);
+        let need_output = !is_pp || pp_rank + 1 == pp_ws;
+
         // Collect all 2D matrix tensor names to prepare/repack in parallel via Rayon.
-        let mut matrix_names = vec!["token_embd.weight".to_owned()];
-        if !cfg.tie_word_embeddings {
+        let mut matrix_names = Vec::new();
+        if need_embed {
+            matrix_names.push("token_embd.weight".to_owned());
+        }
+        if !cfg.tie_word_embeddings && need_output {
             matrix_names.push("output.weight".to_owned());
         }
-        for l in 0..cfg.n_layers {
+        for l in layer_range.clone() {
             matrix_names.push(format!("blk.{l}.attn_q.weight"));
             matrix_names.push(format!("blk.{l}.attn_k.weight"));
             matrix_names.push(format!("blk.{l}.attn_v.weight"));
@@ -913,16 +931,28 @@ impl TransformerWeights {
                 .ok_or_else(|| ModelError::Unsupported(format!("missing matrix {name}")))
         };
 
-        let token_embd = take_mat("token_embd.weight")?;
-        let output = if cfg.tie_word_embeddings {
+        let token_embd = if need_embed {
+            take_mat("token_embd.weight")?
+        } else {
+            WeightMatrix::F32 {
+                buf: dev.zeros_f32(1),
+                rows: 1,
+                cols: 1,
+            }
+        };
+        let output = if cfg.tie_word_embeddings || !need_output {
             None
         } else {
             Some(take_mat("output.weight")?)
         };
-        let output_norm = load_vec_f32("output_norm.weight", &mut total_gpu_bytes)?;
+        let output_norm = if need_output {
+            load_vec_f32("output_norm.weight", &mut total_gpu_bytes)?
+        } else {
+            dev.zeros_f32(1)
+        };
 
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        for l in 0..cfg.n_layers {
+        let mut layers = Vec::with_capacity(layer_range.len());
+        for l in layer_range.clone() {
             let attn_norm =
                 load_vec_f32(&format!("blk.{l}.attn_norm.weight"), &mut total_gpu_bytes)?;
             let q_proj = take_mat(&format!("blk.{l}.attn_q.weight"))?;
@@ -1020,6 +1050,7 @@ impl TransformerWeights {
             output,
             total_gpu_bytes,
             variant: ModelWeightsVariant::Standard,
+            layer_offset: layer_range.start,
         })
     }
 
@@ -1031,9 +1062,25 @@ impl TransformerWeights {
         dist: Option<&crate::dist::DistContext>,
     ) -> Result<Self> {
         let _alloc_guard = linux_alloc::LinuxLoadAllocGuard::enter();
+        let is_pp = dist.is_some_and(|d| d.is_pp());
+        let pp_rank = dist.map_or(0, |d| d.rank());
+        let pp_ws = dist.map_or(1, |d| d.world_size());
+        let layer_offset = dist
+            .filter(|d| d.is_pp())
+            .map_or(0, |d| d.layer_range.start);
+        let need_embed =
+            !is_pp || pp_rank == 0 || (pp_rank + 1 == pp_ws && cfg.tie_word_embeddings);
+        let need_output = !is_pp || pp_rank + 1 == pp_ws;
+
         let mut total_gpu_bytes = 0u64;
         let (token_embd, output) = dev.with_persistent_allocations(|| -> Result<_> {
-            let token_embd = if let Some(d) = dist
+            let token_embd = if !need_embed {
+                WeightMatrix::F32 {
+                    buf: dev.zeros_f32(1),
+                    rows: 1,
+                    cols: 1,
+                }
+            } else if let Some(d) = dist
                 && d.vocab_sharded
                 && matches!(cfg.arch, ModelArch::MiniMaxM3 | ModelArch::Hy4Flash)
             {
@@ -1068,7 +1115,9 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?
             };
-            let output = if cfg.tie_word_embeddings {
+            let output = if !need_output {
+                None
+            } else if cfg.tie_word_embeddings {
                 if let Some(d) = dist
                     && d.vocab_sharded
                     && cfg.arch == ModelArch::Gemma4
@@ -1111,16 +1160,23 @@ impl TransformerWeights {
             };
             Ok((token_embd, output))
         })?;
-        let output_norm = if gguf.tensors.contains_key("output_norm.weight") {
+        let output_norm = if need_output && gguf.tensors.contains_key("output_norm.weight") {
             crate::arch::load_vec(dev, gguf, "output_norm.weight", &mut total_gpu_bytes)?
         } else {
             dev.zeros_f32(cfg.hidden_size)
         };
 
         let variant = match cfg.arch {
-            ModelArch::Qwen4 => ModelWeightsVariant::Qwen4(Box::new(
-                crate::arch::qwen4::load_qwen4_weights(dev, gguf, cfg, opts, &mut total_gpu_bytes)?,
-            )),
+            ModelArch::Qwen4 => {
+                ModelWeightsVariant::Qwen4(Box::new(crate::arch::qwen4::load_qwen4_weights_dist(
+                    dev,
+                    gguf,
+                    cfg,
+                    opts,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?))
+            }
             ModelArch::Gemma4 => ModelWeightsVariant::Gemma4(Box::new(
                 crate::arch::gemma4::load_gemma4_weights_dist(
                     dev,
@@ -1179,6 +1235,7 @@ impl TransformerWeights {
             output,
             total_gpu_bytes,
             variant,
+            layer_offset,
         })
     }
 }

@@ -21,6 +21,7 @@ use crate::arch::{
     cpu_sigmoid, load_matrix, load_opt_matrix, load_packed_moe_proj, split_deltanet_qkv,
 };
 use crate::config::{ModelConfig, ModelError, Result};
+use crate::dist::DistContext;
 use crate::lora::{
     LoraAdapter, LoraExecMode, LoraPair, LoraRuntimeContext, merge_moe_proj_q8_0,
     merge_weight_matrix_bf16, merge_weight_matrix_q8_0,
@@ -242,6 +243,7 @@ pub struct Qwen4MtpWeights {
 
 pub struct Qwen4Weights {
     pub layers: Vec<Qwen4LayerWeights>,
+    pub layer_offset: usize,
     pub per_layer_tok_embd: Option<HostEmbeddingTable>,
     pub per_layer_tok_embd_scale: f32,
     pub hc_head_norm: GpuBuffer,
@@ -983,12 +985,29 @@ pub fn load_qwen4_weights(
     opts: &LoadOptions,
     bytes: &mut u64,
 ) -> Result<Qwen4Weights> {
+    load_qwen4_weights_dist(dev, gguf, cfg, opts, None, bytes)
+}
+
+pub fn load_qwen4_weights_dist(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    opts: &LoadOptions,
+    dist: Option<&DistContext>,
+    bytes: &mut u64,
+) -> Result<Qwen4Weights> {
     let q4 = &cfg.frontier.qwen4;
     let hc = q4.hc_mult.max(1);
     let h = cfg.hidden_size;
+    let is_pp = dist.is_some_and(|d| d.is_pp());
+    let pp_rank = dist.map_or(0, DistContext::rank);
+    let pp_ws = dist.map_or(1, DistContext::world_size);
+    let layer_range = dist
+        .filter(|d| d.is_pp())
+        .map_or(0..cfg.n_layers, |d| d.layer_range.clone());
 
-    let mut layers = Vec::with_capacity(cfg.n_layers);
-    for l in 0..cfg.n_layers {
+    let mut layers = Vec::with_capacity(layer_range.len());
+    for l in layer_range.clone() {
         let attn_hc = load_hc_mix(
             dev,
             gguf,
@@ -1144,46 +1163,71 @@ pub fn load_qwen4_weights(
     );
     let _ = &mut uma_budget;
     let allocatable_uma = uma_budget.allocatable_bytes();
-    let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_budget(
-        gguf,
-        &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
-        &opts.ssd_offload,
-        *bytes,
-        allocatable_uma,
-    )?;
-    let per_layer_tok_embd_scale = if gguf.tensors.contains_key("per_layer_token_embd.scale") {
-        read_f32_vector(gguf, "per_layer_token_embd.scale")?
-            .into_iter()
-            .next()
-            .unwrap_or(1.0)
+    let has_local_ple = layer_range.clone().any(|l| q4.ple_layers.contains(&l));
+    let per_layer_tok_embd = if has_local_ple {
+        HostEmbeddingTable::load_opt_any_with_budget(
+            gguf,
+            &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
+            &opts.ssd_offload,
+            *bytes,
+            allocatable_uma,
+        )?
     } else {
-        1.0
+        None
+    };
+    let per_layer_tok_embd_scale =
+        if has_local_ple && gguf.tensors.contains_key("per_layer_token_embd.scale") {
+            read_f32_vector(gguf, "per_layer_token_embd.scale")?
+                .into_iter()
+                .next()
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+
+    let need_head = !is_pp || pp_rank + 1 == pp_ws;
+    let (hc_head_norm, hc_head_down, hc_head_up) = if need_head {
+        (
+            load_hc_norm_any(
+                dev,
+                gguf,
+                &["output_hc_norm.weight", "hc_head_norm.weight"],
+                h,
+                hc,
+                bytes,
+            )?,
+            load_matrix_any(
+                dev,
+                gguf,
+                &["output_hc_down.weight", "hc_head_down.weight"],
+                opts,
+                bytes,
+            )?,
+            load_matrix_any(
+                dev,
+                gguf,
+                &["output_hc_up.weight", "hc_head_up.weight"],
+                opts,
+                bytes,
+            )?,
+        )
+    } else {
+        (
+            dev.zeros_f32(1),
+            WeightMatrix::F32 {
+                buf: dev.zeros_f32(1),
+                rows: 1,
+                cols: 1,
+            },
+            WeightMatrix::F32 {
+                buf: dev.zeros_f32(1),
+                rows: 1,
+                cols: 1,
+            },
+        )
     };
 
-    let hc_head_norm = load_hc_norm_any(
-        dev,
-        gguf,
-        &["output_hc_norm.weight", "hc_head_norm.weight"],
-        h,
-        hc,
-        bytes,
-    )?;
-    let hc_head_down = load_matrix_any(
-        dev,
-        gguf,
-        &["output_hc_down.weight", "hc_head_down.weight"],
-        opts,
-        bytes,
-    )?;
-    let hc_head_up = load_matrix_any(
-        dev,
-        gguf,
-        &["output_hc_up.weight", "hc_head_up.weight"],
-        opts,
-        bytes,
-    )?;
-
-    let mtp = if q4.has_mtp {
+    let mtp = if need_head && q4.has_mtp {
         let ml = cfg.n_layers;
         let eh_proj_name = format!("blk.{ml}.nextn.eh_proj.weight");
         if gguf.tensors.contains_key(&eh_proj_name) {
@@ -1262,6 +1306,7 @@ pub fn load_qwen4_weights(
 
     Ok(Qwen4Weights {
         layers,
+        layer_offset: layer_range.start,
         per_layer_tok_embd,
         per_layer_tok_embd_scale,
         hc_head_norm,
@@ -1909,6 +1954,7 @@ pub fn load_qwen4_weights_shard(
 
         Ok(Qwen4Weights {
             layers,
+            layer_offset: 0,
             per_layer_tok_embd,
             per_layer_tok_embd_scale,
             hc_head_norm,
@@ -4133,6 +4179,26 @@ pub fn gpu_forward_qwen4_into_scratch(
     scratch: &mut ExecutionScratch,
     profile: Option<&mut Qwen4DecodeProfile>,
 ) -> Result<()> {
+    gpu_forward_qwen4_into_scratch_dist(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, profile, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_into_scratch_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    profile: Option<&mut Qwen4DecodeProfile>,
+    dist: Option<&DistContext>,
+) -> Result<()> {
     gpu_forward_qwen4_core(
         dev,
         cfg,
@@ -4150,6 +4216,7 @@ pub fn gpu_forward_qwen4_into_scratch(
         None,
         None,
         None,
+        dist,
     )
 }
 
@@ -4169,6 +4236,28 @@ pub fn gpu_forward_qwen4_into_scratch_with_lora(
     profile: Option<&mut Qwen4DecodeProfile>,
     lora: Option<LoraRuntimeContext<'_>>,
 ) -> Result<()> {
+    gpu_forward_qwen4_into_scratch_with_lora_dist(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, profile, lora,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_into_scratch_with_lora_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    profile: Option<&mut Qwen4DecodeProfile>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    dist: Option<&DistContext>,
+) -> Result<()> {
     gpu_forward_qwen4_core(
         dev,
         cfg,
@@ -4186,6 +4275,7 @@ pub fn gpu_forward_qwen4_into_scratch_with_lora(
         lora,
         None,
         None,
+        dist,
     )
 }
 
@@ -4204,6 +4294,25 @@ pub fn gpu_forward_qwen4_decode_batch_logits_with_lora(
     seqs: &mut [&mut SequenceKv],
     scratch: &mut ExecutionScratch,
     lora: Option<LoraRuntimeContext<'_>>,
+) -> Result<()> {
+    gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seqs, scratch, lora, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seqs: &mut [&mut SequenceKv],
+    scratch: &mut ExecutionScratch,
+    lora: Option<LoraRuntimeContext<'_>>,
+    dist: Option<&DistContext>,
 ) -> Result<()> {
     let batch = tokens.len();
     if batch != seqs.len() || !(1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&batch) {
@@ -4253,6 +4362,7 @@ pub fn gpu_forward_qwen4_decode_batch_logits_with_lora(
         lora,
         Some(binfo),
         None,
+        dist,
     )
 }
 
@@ -4307,6 +4417,26 @@ pub fn gpu_forward_qwen4_verify_last_k_into_scratch(
     scratch: &mut ExecutionScratch,
     verify_k: usize,
 ) -> Result<()> {
+    gpu_forward_qwen4_verify_last_k_into_scratch_dist(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, verify_k, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_verify_last_k_into_scratch_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    verify_k: usize,
+    dist: Option<&DistContext>,
+) -> Result<()> {
     gpu_forward_qwen4_core(
         dev,
         cfg,
@@ -4324,6 +4454,7 @@ pub fn gpu_forward_qwen4_verify_last_k_into_scratch(
         None,
         None,
         None,
+        dist,
     )
 }
 
@@ -4363,6 +4494,37 @@ pub fn gpu_forward_qwen4_verify_last_k_with_ckpts(
     scratch: &mut ExecutionScratch,
     verify_ckpts: Option<&mut [dubu_kv::RecurrentStateSnapshot]>,
 ) -> Result<Vec<u32>> {
+    gpu_forward_qwen4_verify_last_k_with_ckpts_dist(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        lm_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        verify_ckpts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_verify_last_k_with_ckpts_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    verify_ckpts: Option<&mut [dubu_kv::RecurrentStateSnapshot]>,
+    dist: Option<&DistContext>,
+) -> Result<Vec<u32>> {
     let k = tokens.len();
     assert!(
         (1..=crate::scratch::MAX_SPEC_VERIFY_K).contains(&k),
@@ -4385,7 +4547,36 @@ pub fn gpu_forward_qwen4_verify_last_k_with_ckpts(
         None,
         None,
         verify_ckpts,
+        dist,
     )?;
+    if let Some(d) = dist
+        && d.is_pp()
+    {
+        let last_rank = d.world_size() - 1;
+        let mut flat = vec![0u32; k];
+        if d.rank() == last_rank {
+            let logits_buf = if k == 1 {
+                &scratch.logits
+            } else {
+                &scratch.verify_logits
+            };
+            sampling::argmax_f32_batch_with_scratch(
+                dev,
+                logits_buf,
+                &scratch.argmax_stage1_vals,
+                &scratch.argmax_stage1_idxs,
+                &scratch.batch_argmax_out,
+                k,
+                cfg.vocab_size,
+            );
+            let ids = dev.read_u32(&scratch.batch_argmax_out)?;
+            flat.copy_from_slice(&ids[..k]);
+        }
+        d.comm
+            .broadcast_bytes(last_rank, bytemuck::cast_slice_mut(&mut flat))
+            .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+        return Ok(flat);
+    }
     let logits_buf = if k == 1 {
         &scratch.logits
     } else {
@@ -4437,6 +4628,26 @@ pub fn gpu_forward_qwen4_scoped(
     scratch: &mut ExecutionScratch,
     scoped: &mut ScopedRunControl<'_>,
 ) -> Result<()> {
+    gpu_forward_qwen4_scoped_dist(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, scoped, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_scoped_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    scoped: &mut ScopedRunControl<'_>,
+    dist: Option<&DistContext>,
+) -> Result<()> {
     gpu_forward_qwen4_core(
         dev,
         cfg,
@@ -4454,6 +4665,7 @@ pub fn gpu_forward_qwen4_scoped(
         None,
         None,
         None,
+        dist,
     )
 }
 
@@ -4475,7 +4687,12 @@ fn gpu_forward_qwen4_core(
     lora: Option<LoraRuntimeContext<'_>>,
     batched: Option<BatchedSeqs<'_>>,
     mut verify_ckpts: Option<&mut [dubu_kv::RecurrentStateSnapshot]>,
+    dist: Option<&DistContext>,
 ) -> Result<()> {
+    let pp_dist = dist.filter(|d| d.is_pp());
+    let pp_rank = pp_dist.map_or(0, DistContext::rank);
+    let pp_ws = pp_dist.map_or(1, DistContext::world_size);
+    const PP_TAG_QWEN4: u64 = 0x5134_0001;
     let batch = tokens.len();
     let is_batched = batched.is_some();
     let verify_k = verify_k.clamp(1, batch);
@@ -4569,28 +4786,43 @@ fn gpu_forward_qwen4_core(
             let _ = dev.sync();
         }
         let t_emb = profile.as_ref().map(|_| Instant::now());
-        token_embd.embed_gather_tokens(dev, tokens, &scratch.x);
-        hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
+        if let Some(d) = pp_dist
+            && pp_rank > 0
+        {
+            let vals = dubu_dist::recv_activations_f32(
+                &*d.comm,
+                pp_rank - 1,
+                PP_TAG_QWEN4,
+                batch * hc_dim,
+            )
+            .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+            let up = dev.create_f32(&vals);
+            copy_slice(dev, &up, &scratch.residual, 0, 0, batch * hc_dim);
+        } else {
+            token_embd.embed_gather_tokens(dev, tokens, &scratch.x);
+            hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
+            if let Some(sc) = scoped.as_mut() {
+                sc.profile.active_bytes += token_embd.gpu_bytes();
+            }
+        }
         if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_emb) {
             let _ = dev.sync();
             prof.embed_ms += t0.elapsed().as_secs_f64() * 1000.0;
-        }
-        if let Some(sc) = scoped.as_mut() {
-            sc.profile.active_bytes += token_embd.gpu_bytes();
         }
     }
 
     let mut ple_emb_gpu: Option<GpuBuffer> = None;
 
     let layer_has_ple = |idx: usize| -> bool {
-        idx < weights.layers.len()
-            && weights.layers[idx].ple.is_some()
-            && weights.per_layer_tok_embd.is_some()
+        idx.checked_sub(weights.layer_offset).is_some_and(|local| {
+            local < weights.layers.len() && weights.layers[local].ple.is_some()
+        }) && weights.per_layer_tok_embd.is_some()
     };
 
     let mut xn_ready = false;
 
-    for (il, layer) in weights.layers.iter().enumerate() {
+    for (local_il, layer) in weights.layers.iter().enumerate() {
+        let il = weights.layer_offset + local_il;
         if let Some(sc) = scoped.as_ref()
             && !sc.should_run_layer(il)
         {
@@ -5709,10 +5941,10 @@ fn gpu_forward_qwen4_core(
         );
 
         // Fuse FFN HC inject + next HC norm (or head HC norm after final trunk layer) unless next layer has PLE
-        let next_runs = il + 1 < weights.layers.len()
+        let next_runs = local_il + 1 < weights.layers.len()
             && scoped.as_ref().is_none_or(|s| s.should_run_layer(il + 1));
         let t_hc3 = profile.as_ref().map(|_| Instant::now());
-        if il + 1 < weights.layers.len() {
+        if local_il + 1 < weights.layers.len() {
             if !next_runs || layer_has_ple(il + 1) {
                 hyperconn::qwen4_hc_inject(
                     dev,
@@ -5734,7 +5966,7 @@ fn gpu_forward_qwen4_core(
                     &scratch.residual,
                     &scratch.q4_block_out,
                     &scratch.q4_hc_inj,
-                    &weights.layers[il + 1].attn_hc.norm,
+                    &weights.layers[local_il + 1].attn_hc.norm,
                     Some(&scratch.q4_xn),
                     if next_quant {
                         Some(&scratch.x_q8_qs)
@@ -5753,7 +5985,7 @@ fn gpu_forward_qwen4_core(
                 );
                 xn_ready = true;
             }
-        } else if !run_lm_head || batch > 1 {
+        } else if !run_lm_head || batch > 1 || (pp_dist.is_some() && pp_rank + 1 < pp_ws) {
             hyperconn::qwen4_hc_inject(
                 dev,
                 &scratch.residual,
@@ -5834,6 +6066,37 @@ fn gpu_forward_qwen4_core(
                 sc.layer_hidden.push((il, full[start..start + h].to_vec()));
             }
         }
+    }
+
+    if let Some(d) = pp_dist
+        && pp_rank + 1 < pp_ws
+    {
+        let vals = dev.read_f32(&scratch.residual)?;
+        dubu_dist::send_activations_f32(
+            &*d.comm,
+            pp_rank + 1,
+            PP_TAG_QWEN4,
+            &vals[..batch * hc_dim],
+        )
+        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+        if is_batched {
+            for (b, s) in seqs.iter_mut().enumerate() {
+                s.seq_len += 1;
+                s.token_history.push(tokens[b]);
+            }
+        } else {
+            let seq = &mut seqs[0];
+            if start_pos < seq.token_history.len() {
+                seq.token_history.truncate(start_pos);
+            }
+            seq.token_history.extend_from_slice(tokens);
+            seq.seq_len = start_pos + batch;
+        }
+        if let Some(sc) = scoped.as_mut() {
+            sc.profile.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+            sc.profile.total_kernel_launches = dev.launch_count().saturating_sub(launches_before);
+        }
+        return Ok(());
     }
 
     // Output HC Head + LM Head on final `verify_k` token(s)

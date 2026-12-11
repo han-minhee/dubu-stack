@@ -9,9 +9,9 @@ use usb4_rdma_core::{
 
 use crate::bootstrap::{BootstrapCtrl, BootstrapPeer, exchange_peers_with_ctrl};
 use crate::{
-    AtomicCommStats, CommBackend, CommStats, DistError, Result, WireDType, add_wire_floats,
-    argmax_better, pack_wire_floats, peer_slot_layout, peer_slot_offset, sum_bf16_slices_to_bf16,
-    unpack_wire_floats, wire_elem_bytes,
+    AtomicCommStats, CommBackend, CommStats, DistError, NodeCapability, Result, WireDType,
+    add_wire_floats, argmax_better, pack_wire_floats, peer_slot_layout, peer_slot_offset,
+    sum_bf16_slices_to_bf16, unpack_wire_floats, wire_elem_bytes,
 };
 
 const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
@@ -39,6 +39,7 @@ pub struct Usb4Comm {
     send_mr: OwnedMr,
     recv_mr: OwnedMr,
     peers: Vec<Option<PeerRdma>>,
+    capabilities: Vec<NodeCapability>,
     ctrl: BootstrapCtrl,
     next_wr_id: AtomicU64,
     recv_slot: AtomicU64,
@@ -69,6 +70,17 @@ impl Usb4Comm {
         bootstrap_addr: &str,
         wire: WireDType,
     ) -> Result<Self> {
+        Self::connect_with_capability(rank, world_size, socket_path, bootstrap_addr, wire, None)
+    }
+
+    pub fn connect_with_capability(
+        rank: usize,
+        world_size: usize,
+        socket_path: &str,
+        bootstrap_addr: &str,
+        wire: WireDType,
+        local_cap: Option<NodeCapability>,
+    ) -> Result<Self> {
         let mr_bytes = std::env::var("UMA_RDMA_MR_BYTES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -86,6 +98,10 @@ impl Usb4Comm {
         let listener = pd.listen().map_err(map_rdma_err)?;
         let local_handle = listener.handle();
 
+        let advertised_cap = local_cap.map(|mut c| {
+            c.has_usb4_rdma = true;
+            c
+        });
         let (all_peers, ctrl) = exchange_peers_with_ctrl(
             rank,
             world_size,
@@ -96,8 +112,19 @@ impl Usb4Comm {
                 mr_rkey: recv_mr.rkey(),
                 mr_len: recv_mr.len() as u64,
                 tcp_addr: String::new(),
+                capability: advertised_cap,
             },
         )?;
+
+        let capabilities: Vec<NodeCapability> = if all_peers.iter().all(|p| p.capability.is_some())
+        {
+            all_peers
+                .iter()
+                .filter_map(|p| p.capability.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut peers: Vec<Option<PeerRdma>> = (0..world_size).map(|_| None).collect();
 
@@ -174,6 +201,7 @@ impl Usb4Comm {
             send_mr,
             recv_mr,
             peers,
+            capabilities,
             ctrl,
             next_wr_id: AtomicU64::new(10),
             recv_slot: AtomicU64::new(0),
@@ -340,6 +368,10 @@ impl CommBackend for Usb4Comm {
 
     fn wire_dtype(&self) -> WireDType {
         self.wire
+    }
+
+    fn peer_capabilities(&self) -> &[NodeCapability] {
+        &self.capabilities
     }
 
     fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()> {

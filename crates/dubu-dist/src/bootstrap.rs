@@ -3,6 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::hetero::NodeCapability;
 use crate::{DistError, Result};
 
 /// Metadata exchanged during rank bootstrap.
@@ -13,18 +14,27 @@ pub struct BootstrapPeer {
     pub mr_rkey: u64,
     pub mr_len: u64,
     pub tcp_addr: String,
+    pub capability: Option<NodeCapability>,
 }
 
 impl BootstrapPeer {
     pub fn encode(&self) -> Vec<u8> {
         let addr_bytes = self.tcp_addr.as_bytes();
-        let mut out = Vec::with_capacity(4 + 20 + 8 + 8 + 4 + addr_bytes.len());
+        let cap_bytes = self
+            .capability
+            .as_ref()
+            .and_then(|c| serde_json::to_vec(c).ok())
+            .unwrap_or_default();
+        let mut out =
+            Vec::with_capacity(4 + 20 + 8 + 8 + 4 + addr_bytes.len() + 4 + cap_bytes.len());
         out.extend_from_slice(&(self.rank as u32).to_le_bytes());
         out.extend_from_slice(&self.endpoint_handle);
         out.extend_from_slice(&self.mr_rkey.to_le_bytes());
         out.extend_from_slice(&self.mr_len.to_le_bytes());
         out.extend_from_slice(&(addr_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(addr_bytes);
+        out.extend_from_slice(&(cap_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cap_bytes);
         out
     }
 
@@ -38,12 +48,30 @@ impl BootstrapPeer {
         let mr_rkey = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
         let mr_len = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
         let addr_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
-        if bytes.len() < 44 + addr_len {
+        let base_end = 44 + addr_len;
+        if bytes.len() < base_end {
             return Err(DistError::Protocol("bootstrap addr truncated".into()));
         }
-        let tcp_addr = std::str::from_utf8(&bytes[44..44 + addr_len])
+        let tcp_addr = std::str::from_utf8(&bytes[44..base_end])
             .map_err(|e| DistError::Protocol(format!("invalid bootstrap utf8: {e}")))?
             .to_owned();
+        let (capability, consumed) = if bytes.len() >= base_end + 4 {
+            let cap_len =
+                u32::from_le_bytes(bytes[base_end..base_end + 4].try_into().unwrap()) as usize;
+            if cap_len == 0 {
+                (None, base_end + 4)
+            } else {
+                let cap_end = base_end + 4 + cap_len;
+                if bytes.len() < cap_end {
+                    return Err(DistError::Protocol("bootstrap capability truncated".into()));
+                }
+                let cap: NodeCapability = serde_json::from_slice(&bytes[base_end + 4..cap_end])
+                    .map_err(|e| DistError::Protocol(format!("invalid capability json: {e}")))?;
+                (Some(cap), cap_end)
+            }
+        } else {
+            (None, base_end)
+        };
         Ok((
             Self {
                 rank,
@@ -51,8 +79,9 @@ impl BootstrapPeer {
                 mr_rkey,
                 mr_len,
                 tcp_addr,
+                capability,
             },
-            44 + addr_len,
+            consumed,
         ))
     }
 }
@@ -298,6 +327,7 @@ mod tests {
             mr_rkey: rank as u64 + 1,
             mr_len: 1024,
             tcp_addr: String::new(),
+            capability: None,
         };
 
         let addr0 = addr.clone();
@@ -330,6 +360,7 @@ mod tests {
             mr_rkey: rank as u64 + 1,
             mr_len: 1024,
             tcp_addr: String::new(),
+            capability: None,
         };
 
         let addr0 = addr.clone();

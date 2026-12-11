@@ -5020,3 +5020,213 @@ fn synthetic_hy4_flash_tp2_parity() {
         }
     }
 }
+
+#[test]
+fn heterogeneous_3node_pp_standard_transformer_matches_single_node() {
+    use dubu_dist::{
+        NodeCapability, ParallelMode, WireDType, inproc::create_inproc_world_with_capabilities,
+    };
+
+    let mut rng = Rng::new(7777);
+    let n_layers = 4usize;
+    let h = 32usize;
+    let inter = 64usize;
+    let n_heads = 4usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 8usize;
+    let vocab = 32usize;
+
+    let mut w = GgufBuilder::new();
+    w.add_str("general.architecture", "qwen3");
+    w.add_u32("qwen3.block_count", n_layers as u32);
+    w.add_u32("qwen3.embedding_length", h as u32);
+    w.add_u32("qwen3.feed_forward_length", inter as u32);
+    w.add_u32("qwen3.attention.head_count", n_heads as u32);
+    w.add_u32("qwen3.attention.head_count_kv", n_kv_heads as u32);
+    w.add_u32("qwen3.attention.key_length", head_dim as u32);
+    w.add_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+    w.add_f32("qwen3.rope.freq_base", 1_000_000.0);
+
+    w.add_mat("token_embd.weight", h, vocab, &mut rng, 0.25);
+    w.add_mat("output.weight", h, vocab, &mut rng, 0.25);
+    w.add_vec("output_norm.weight", &rng.norm_vec(h));
+
+    for l in 0..n_layers {
+        w.add_vec(&format!("blk.{l}.attn_norm.weight"), &rng.norm_vec(h));
+        w.add_mat(
+            &format!("blk.{l}.attn_q.weight"),
+            h,
+            n_heads * head_dim,
+            &mut rng,
+            0.2,
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_k.weight"),
+            h,
+            n_kv_heads * head_dim,
+            &mut rng,
+            0.2,
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_v.weight"),
+            h,
+            n_kv_heads * head_dim,
+            &mut rng,
+            0.2,
+        );
+        w.add_vec(
+            &format!("blk.{l}.attn_q_norm.weight"),
+            &rng.norm_vec(head_dim),
+        );
+        w.add_vec(
+            &format!("blk.{l}.attn_k_norm.weight"),
+            &rng.norm_vec(head_dim),
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_output.weight"),
+            n_heads * head_dim,
+            h,
+            &mut rng,
+            0.2,
+        );
+        w.add_vec(&format!("blk.{l}.ffn_norm.weight"), &rng.norm_vec(h));
+        w.add_mat(&format!("blk.{l}.ffn_gate.weight"), h, inter, &mut rng, 0.2);
+        w.add_mat(&format!("blk.{l}.ffn_up.weight"), h, inter, &mut rng, 0.2);
+        w.add_mat(&format!("blk.{l}.ffn_down.weight"), inter, h, &mut rng, 0.2);
+    }
+    let (_tmp, gguf) = w.open("hetero_std_pp3");
+
+    let dev = gpu_device();
+    let prompt = [1u32, 4, 9];
+    let dec_tok = 7u32;
+
+    let single = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default())
+        .expect("load single");
+    let mut s_kv = PagedKvCache::new(
+        &dev,
+        single
+            .config
+            .kv_cache_config(&dev.profile, 64, KvDType::F16)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut s_seq = s_kv.new_sequence(&dev);
+    let mut s_scr = ExecutionScratch::new(&dev, &single.config, 8);
+    s_kv.ensure_capacity(&dev, &mut s_seq, prompt.len() + 4)
+        .unwrap();
+    single
+        .forward_logits_gpu(&prompt, &mut s_kv, &mut s_seq, 0, &mut s_scr)
+        .unwrap();
+    let ref_pre = single.read_logits(&s_scr).unwrap()[..vocab].to_vec();
+    single
+        .forward_logits_gpu(&[dec_tok], &mut s_kv, &mut s_seq, prompt.len(), &mut s_scr)
+        .unwrap();
+    let ref_dec = single.read_logits(&s_scr).unwrap()[..vocab].to_vec();
+
+    let caps = vec![
+        NodeCapability {
+            node_name: "mac-ultra".into(),
+            device_name: "Apple M5 Ultra".into(),
+            backend: "metal-native".into(),
+            family: "AppleSilicon".into(),
+            allocatable_bytes: 128 << 30,
+            bandwidth_gbs: 800.0,
+            compute_tflops: 120.0,
+            has_usb4_rdma: false,
+        },
+        NodeCapability {
+            node_name: "linux-halo".into(),
+            device_name: "AMD Strix Halo".into(),
+            backend: "rocm-hip".into(),
+            family: "AmdRdnaUma".into(),
+            allocatable_bytes: 64 << 30,
+            bandwidth_gbs: 256.0,
+            compute_tflops: 59.0,
+            has_usb4_rdma: false,
+        },
+        NodeCapability {
+            node_name: "win-client".into(),
+            device_name: "Qualcomm Adreno X2".into(),
+            backend: "wgpu".into(),
+            family: "QualcommAdreno".into(),
+            allocatable_bytes: 32 << 30,
+            bandwidth_gbs: 228.0,
+            compute_tflops: 18.0,
+            has_usb4_rdma: false,
+        },
+    ];
+
+    for (wire, tol) in [(WireDType::F32, 1e-3f32), (WireDType::Bf16, 1.5e-1f32)] {
+        let comms = create_inproc_world_with_capabilities(3, wire, caps.clone());
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let comm: std::sync::Arc<dyn dubu_dist::CommBackend> = comms[r].clone();
+                    let d = dev.clone();
+                    let gf = &gguf;
+                    let pr = &prompt;
+                    s.spawn(move || {
+                        let model = TransformerModel::from_gguf_dist(
+                            d.clone(),
+                            gf,
+                            &LoadOptions::default(),
+                            Some((comm, ParallelMode::Auto, None)),
+                        )
+                        .unwrap();
+                        let dist = model.dist.as_ref().expect("dist active");
+                        assert_eq!(dist.mode, ParallelMode::PipelineParallel);
+                        let plan = dist.hetero_plan.as_ref().expect("hetero plan");
+                        assert_eq!(plan.counts.len(), 3);
+                        assert_eq!(plan.counts.iter().sum::<usize>(), n_layers);
+                        assert!(
+                            plan.counts.iter().any(|&c| c != plan.counts[0]),
+                            "expected unequal layer split for hetero cluster, got {:?}",
+                            plan.counts
+                        );
+
+                        let mut kv = PagedKvCache::new(
+                            &d,
+                            model
+                                .config
+                                .kv_cache_config_dist(
+                                    &d.profile,
+                                    64,
+                                    KvDType::F16,
+                                    model.dist.as_ref(),
+                                )
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        let mut seq = kv.new_sequence(&d);
+                        let mut scr = ExecutionScratch::new(&d, &model.config, 8);
+                        kv.ensure_capacity(&d, &mut seq, pr.len() + 4).unwrap();
+                        model
+                            .forward_logits_gpu(pr, &mut kv, &mut seq, 0, &mut scr)
+                            .unwrap();
+                        let pre = model.read_logits(&scr).unwrap()[..vocab].to_vec();
+                        model
+                            .forward_logits_gpu(&[dec_tok], &mut kv, &mut seq, pr.len(), &mut scr)
+                            .unwrap();
+                        let dec = model.read_logits(&scr).unwrap()[..vocab].to_vec();
+                        (pre, dec)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let (last_pre, last_dec) = &results[2];
+        assert_logits_close(
+            &format!("hetero 3-node PP {wire:?} prefill"),
+            last_pre,
+            &ref_pre,
+            tol,
+        );
+        assert_logits_close(
+            &format!("hetero 3-node PP {wire:?} decode"),
+            last_dec,
+            &ref_dec,
+            tol,
+        );
+    }
+}

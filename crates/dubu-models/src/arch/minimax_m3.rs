@@ -977,13 +977,9 @@ fn gpu_forward_minimax_m3_core(
         let t_emb = Instant::now();
         if is_pp && rank > 0 {
             let d = dist.unwrap();
-            let byte_len = batch * h * 4;
-            let mut raw = vec![0u8; byte_len];
-            d.comm
-                .recv_bytes(rank - 1, 0x4D4D_0001, &mut raw)
+            let vals = dubu_dist::recv_activations_f32(&*d.comm, rank - 1, 0x4D4D_0001, batch * h)
                 .map_err(|e| ModelError::Unsupported(e.to_string()))?;
-            let vals: &[f32] = bytemuck::cast_slice(&raw);
-            let up = dev.create_f32(vals);
+            let up = dev.create_f32(&vals);
             copy_slice(dev, &up, &scratch.residual, 0, 0, batch * h);
         } else {
             let tok_buf = scratch.upload_tokens_in_place(dev, tokens);
@@ -2584,9 +2580,7 @@ fn gpu_forward_minimax_m3_core(
             batch * h,
         );
         let vals = dev.read_f32(&scratch.mm_comm_buf)?;
-        let raw: &[u8] = bytemuck::cast_slice(&vals[..batch * h]);
-        d.comm
-            .send_bytes(rank + 1, 0x4D4D_0001, raw)
+        dubu_dist::send_activations_f32(&*d.comm, rank + 1, 0x4D4D_0001, &vals[..batch * h])
             .map_err(|e| ModelError::Unsupported(e.to_string()))?;
         seq.seq_len = total_tokens;
         seq.token_history.extend_from_slice(tokens);

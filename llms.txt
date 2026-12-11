@@ -6,3 +6,4 @@ Pure-Rust text inference and media serving on unified-memory hardware.
 - [Single-host serving](docs/deployment.md) covers the appliance and its model catalog.
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and one authenticated ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.
+- [Hardware & heterogeneous cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous multi-node clustering.

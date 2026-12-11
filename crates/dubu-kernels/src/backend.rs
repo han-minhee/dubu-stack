@@ -26,6 +26,7 @@ pub enum BackendPreference {
     Metal,
     MetalNative,
     Hip,
+    Cuda,
     Wgpu,
     Cpu,
 }
@@ -39,6 +40,7 @@ impl BackendPreference {
             "metal" | "msl" => Ok(Self::Metal),
             "metal-native" => Ok(Self::MetalNative),
             "hip" | "rocm" => Ok(Self::Hip),
+            "cuda" | "ptx" => Ok(Self::Cuda),
             "wgpu" => Ok(Self::Wgpu),
             "cpu" => Ok(Self::Cpu),
             other => Err(KernelError::InvalidArg(format!(
@@ -61,6 +63,7 @@ pub struct UmaDevice {
     pub supports_cmma8_f16_f32: bool,
     pub supports_cmma_bf16_f32: bool,
     pub supports_cmma_i8_i32: bool,
+    pub supports_cmma_xmx_f16_f32: bool,
     pub supports_native_dp4a: bool,
     pub fingerprint: String,
     pub launch_count: Arc<std::sync::atomic::AtomicU64>,
@@ -99,6 +102,10 @@ impl UmaDevice {
             BackendPreference::Hip => (
                 cubecl::Device::rocm(0).map_err(|e| KernelError::NoDevice(e.to_string()))?,
                 "rocm-hip",
+            ),
+            BackendPreference::Cuda => (
+                cubecl::Device::cuda(0).map_err(|e| KernelError::NoDevice(e.to_string()))?,
+                "cuda",
             ),
             BackendPreference::Wgpu => (
                 cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
@@ -152,7 +159,9 @@ impl UmaDevice {
             props.supports_type(bf16_ty) && has_cmma_shape(bf16_ty, f32_ty, 16, 16, 16);
         let supports_cmma_i8_i32 =
             props.supports_type(i8_ty) && has_cmma_shape(i8_ty, i32_ty, 16, 16, 16);
-        let supports_native_dp4a = backend_label == "wgpu-vulkan" && supports_f16;
+        let supports_cmma_xmx_f16_f32 = has_cmma_shape(f16_ty, f32_ty, 8, 16, 16);
+        let supports_native_dp4a =
+            supports_f16 && matches!(backend_label, "wgpu-vulkan" | "rocm-hip" | "cuda");
         let unified_memory =
             !matches!(pref, BackendPreference::Cpu) && !matches!(device, cubecl::Device::Cpu(_));
 
@@ -187,6 +196,7 @@ impl UmaDevice {
             supports_cmma8_f16_f32,
             supports_cmma_bf16_f32,
             supports_cmma_i8_i32,
+            supports_cmma_xmx_f16_f32,
             supports_native_dp4a,
             fingerprint: props.identity.fingerprint,
             launch_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -204,6 +214,9 @@ impl UmaDevice {
     fn select_auto() -> Result<(cubecl::Device, &'static str)> {
         if let Ok(d) = cubecl::Device::rocm(0) {
             return Ok((d, "rocm-hip"));
+        }
+        if let Ok(d) = cubecl::Device::cuda(0) {
+            return Ok((d, "cuda"));
         }
         if let Ok(d) = cubecl::Device::metal(cubecl::device::MetalDevice::IntegratedGpu(0))
             .or_else(|_| cubecl::Device::metal(cubecl::device::MetalDevice::DiscreteGpu(0)))

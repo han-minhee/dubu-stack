@@ -129,6 +129,7 @@ pub struct Gemma4LayerWeights {
 
 pub struct Gemma4Weights {
     pub layers: Vec<Gemma4LayerWeights>,
+    pub layer_offset: usize,
     pub rope_freqs: Option<GpuBuffer>,
     pub per_layer_tok_embd: Option<HostEmbeddingTable>,
     pub per_layer_model_proj: Option<WeightMatrix>,
@@ -194,6 +195,10 @@ pub fn load_gemma4_weights_dist(
     bytes: &mut u64,
 ) -> Result<Gemma4Weights> {
     let g4 = &cfg.frontier.gemma4;
+    let is_pp = dist.is_some_and(|d| d.is_pp());
+    let layer_range = dist
+        .filter(|d| d.is_pp())
+        .map_or(0..cfg.n_layers, |d| d.layer_range.clone());
     let (tp_rank, tp_ws) = dist
         .filter(|d| d.is_tp())
         .map_or((0, 1), |d| (d.rank(), d.world_size()));
@@ -203,6 +208,39 @@ pub fn load_gemma4_weights_dist(
         ));
     }
     let swa_start_shared = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
+    if is_pp && g4.n_kv_shared_layers > 0 {
+        let mut last_swa_donor = None;
+        let mut last_global_donor = None;
+        for il in 0..cfg.n_layers {
+            let is_swa = cfg
+                .frontier
+                .sliding_window_pattern
+                .get(il)
+                .copied()
+                .unwrap_or(false);
+            if il < swa_start_shared {
+                if is_swa {
+                    last_swa_donor = Some(il);
+                } else {
+                    last_global_donor = Some(il);
+                }
+            } else if layer_range.contains(&il) {
+                let donor = if is_swa {
+                    last_swa_donor
+                } else {
+                    last_global_donor
+                };
+                if let Some(d_layer) = donor
+                    && !layer_range.contains(&d_layer)
+                {
+                    return Err(ModelError::Unsupported(format!(
+                        "PP Gemma4 layer {il} shares KV cache with layer {d_layer}, which must reside on the same pipeline stage ({:?})",
+                        layer_range
+                    )));
+                }
+            }
+        }
+    }
     let rope_freqs = load_opt_vec(dev, gguf, "rope_freqs.weight", bytes)?;
     let per_layer_tok_embd = HostEmbeddingTable::load_opt_any_with_opts(
         gguf,
@@ -254,9 +292,9 @@ pub fn load_gemma4_weights_dist(
         },
     }
 
-    let mut jobs = Vec::with_capacity(cfg.n_layers * 5);
-    let mut has_dense_mlp = Vec::with_capacity(cfg.n_layers);
-    for l in 0..cfg.n_layers {
+    let mut jobs = Vec::with_capacity(layer_range.len() * 5);
+    let mut layer_dense_mlp = Vec::with_capacity(layer_range.len());
+    for l in layer_range.clone() {
         let has_kv_write = l < swa_start_shared;
         jobs.push(Gemma4TensorJob::Qkv {
             layer: l,
@@ -266,7 +304,7 @@ pub fn load_gemma4_weights_dist(
         let dense = gguf
             .tensors
             .contains_key(&format!("blk.{l}.ffn_gate.weight"));
-        has_dense_mlp.push(dense);
+        layer_dense_mlp.push((l, dense));
         if dense {
             jobs.push(Gemma4TensorJob::FfnGate { layer: l });
             jobs.push(Gemma4TensorJob::FfnUp { layer: l });
@@ -274,7 +312,7 @@ pub fn load_gemma4_weights_dist(
         }
     }
 
-    let mut layers = Vec::with_capacity(cfg.n_layers);
+    let mut layers = Vec::with_capacity(layer_range.len());
 
     dev.with_persistent_allocations(|| {
         std::thread::scope(|scope| -> Result<()> {
@@ -426,7 +464,7 @@ pub fn load_gemma4_weights_dist(
                 Ok(item)
             };
 
-            for (l, &dense_mlp) in has_dense_mlp.iter().enumerate() {
+            for &(l, dense_mlp) in &layer_dense_mlp {
                 let is_swa = cfg
                     .frontier
                     .sliding_window_pattern
@@ -637,6 +675,7 @@ pub fn load_gemma4_weights_dist(
 
     Ok(Gemma4Weights {
         layers,
+        layer_offset: layer_range.start,
         rope_freqs,
         per_layer_tok_embd,
         per_layer_model_proj,
@@ -1465,6 +1504,10 @@ fn gpu_forward_gemma4_core(
 ) -> Result<()> {
     let tp_dist = dist.filter(|d| d.is_tp());
     let tp_ws = tp_dist.map_or(1, DistContext::world_size);
+    let pp_dist = dist.filter(|d| d.is_pp());
+    let pp_rank = pp_dist.map_or(0, DistContext::rank);
+    let pp_ws = pp_dist.map_or(1, DistContext::world_size);
+    const PP_TAG_GEMMA4: u64 = 0x4734_0001;
     let local_vocab = tp_dist
         .filter(|d| d.vocab_sharded)
         .map_or(cfg.vocab_size, |d| d.local_vocab);
@@ -1496,10 +1539,20 @@ fn gpu_forward_gemma4_core(
 
     let t_emb = Instant::now();
     if run_embed {
-        token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
-        activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
-        if let Some(sc) = scoped.as_mut() {
-            sc.profile.active_bytes += token_embd.gpu_bytes();
+        if let Some(d) = pp_dist
+            && pp_rank > 0
+        {
+            let vals =
+                dubu_dist::recv_activations_f32(&*d.comm, pp_rank - 1, PP_TAG_GEMMA4, batch * h)
+                    .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+            let up = dev.create_f32(&vals);
+            copy_slice(dev, &up, &scratch.residual, 0, 0, batch * h);
+        } else {
+            token_embd.embed_gather_tokens(dev, tokens, &scratch.residual);
+            activation::scale_inplace(dev, &scratch.residual, batch * h, g4.embed_scale);
+            if let Some(sc) = scoped.as_mut() {
+                sc.profile.active_bytes += token_embd.gpu_bytes();
+            }
         }
     }
 
@@ -1547,6 +1600,7 @@ fn gpu_forward_gemma4_core(
     let shared_start = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
     let verify_k = verify_k.clamp(1, batch);
     let can_prune_shared = verify_k == 1
+        && pp_dist.is_none()
         && batched_decode.is_none()
         && scoped.as_ref().is_none_or(|s| {
             s.opts.layer_indices.is_none() && !s.opts.capture_layer_hidden && s.opts.run_lm_head
@@ -1564,7 +1618,8 @@ fn gpu_forward_gemma4_core(
     let mut pre_normed_ready = false;
     let mut pre_q8_1_ready = false;
 
-    for (l_idx, layer) in weights.layers.iter().enumerate() {
+    for (local_l_idx, layer) in weights.layers.iter().enumerate() {
+        let l_idx = weights.layer_offset + local_l_idx;
         if let Some(sc) = scoped.as_ref()
             && !sc.should_run_layer(l_idx)
         {
@@ -2259,21 +2314,21 @@ fn gpu_forward_gemma4_core(
             && layer.ple_inp_gate.is_some()
             && layer.ple_proj.is_some()
             && layer.ple_post_norm.is_some();
-        let next_runs = l_idx + 1 < weights.layers.len()
+        let next_runs = local_l_idx + 1 < weights.layers.len()
             && scoped
                 .as_ref()
                 .is_none_or(|s| s.should_run_layer(l_idx + 1));
-        let (next_pre_w, next_can_q8_1) = if l_idx + 1 < weights.layers.len() {
+        let (next_pre_w, next_can_q8_1) = if local_l_idx + 1 < weights.layers.len() {
             if !next_runs || (can_prune_shared && l_idx + 1 == shared_start) {
                 (None, false)
             } else {
-                let nl = &weights.layers[l_idx + 1];
+                let nl = &weights.layers[local_l_idx + 1];
                 (
                     Some(&nl.attn_norm),
                     nl.wqkv.as_ref().is_some_and(|w| w.can_gemv_q8_0_b1()),
                 )
             }
-        } else if cur_batch == 1 && run_lm_head {
+        } else if cur_batch == 1 && run_lm_head && !(pp_dist.is_some() && pp_rank + 1 < pp_ws) {
             (Some(output_norm), output_head.can_gemv_q8_0_b1())
         } else {
             (None, false)
@@ -2428,6 +2483,30 @@ fn gpu_forward_gemma4_core(
         {
             let _ = dev.sync();
         }
+    }
+
+    if let Some(d) = pp_dist
+        && pp_rank + 1 < pp_ws
+    {
+        let vals = dev.read_f32(&scratch.residual)?;
+        dubu_dist::send_activations_f32(
+            &*d.comm,
+            pp_rank + 1,
+            PP_TAG_GEMMA4,
+            &vals[..cur_batch * h],
+        )
+        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+        if batched_decode.is_none() {
+            seq.seq_len = cur_start_pos + cur_batch;
+        }
+        if let Some(sc) = scoped.as_mut() {
+            if sync_prof {
+                let _ = dev.sync();
+            }
+            sc.profile.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+            sc.profile.total_kernel_launches = dev.launch_count().saturating_sub(launches_start);
+        }
+        return Ok(());
     }
 
     // Extract last `verify_k` token rows, output_norm, lm_head, softcap
@@ -2725,7 +2804,8 @@ pub fn gpu_profile_gemma4_batch_dist(
     let mut pre_normed_ready = false;
     let mut pre_q8_1_ready = false;
 
-    for (l_idx, layer) in weights.layers.iter().enumerate() {
+    for (local_l_idx, layer) in weights.layers.iter().enumerate() {
+        let l_idx = weights.layer_offset + local_l_idx;
         if can_prune_shared && l_idx == shared_start {
             copy_slice(dev, &scratch.residual, &scratch.x, (batch - 1) * h, 0, h);
             copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, h);
@@ -3248,11 +3328,11 @@ pub fn gpu_profile_gemma4_batch_dist(
             && layer.ple_inp_gate.is_some()
             && layer.ple_proj.is_some()
             && layer.ple_post_norm.is_some();
-        let (next_pre_w, next_can_q8_1) = if l_idx + 1 < weights.layers.len() {
+        let (next_pre_w, next_can_q8_1) = if local_l_idx + 1 < weights.layers.len() {
             if can_prune_shared && l_idx + 1 == shared_start {
                 (None, false)
             } else {
-                let nl = &weights.layers[l_idx + 1];
+                let nl = &weights.layers[local_l_idx + 1];
                 (
                     Some(&nl.attn_norm),
                     nl.wqkv.as_ref().is_some_and(|w| w.can_gemv_q8_0_b1()),

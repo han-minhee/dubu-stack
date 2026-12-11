@@ -11,6 +11,7 @@ vulkan = ["dubu-kernels/vulkan"]
 metal = ["dubu-kernels/metal"]
 metal-native = ["dubu-kernels/metal-native"]
 hip = ["dubu-kernels/hip"]
+cuda = ["dubu-kernels/cuda"]
 cpu = ["dubu-kernels/cpu"]
 usb4-rdma = ["dubu-dist/usb4-rdma"]
 

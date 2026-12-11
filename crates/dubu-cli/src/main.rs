@@ -15,7 +15,7 @@ use dubu_core::{
     SsdOffloadConfig, SsdOffloadMode, StackConfig, UmaMemoryBudget, dequantize_q4_k_row,
     dequantize_q8_0_row, quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
 };
-use dubu_dist::{DistConfig, ParallelMode, TransportKind, WireDType};
+use dubu_dist::{DistConfig, HeteroPolicy, ParallelMode, TransportKind, WireDType};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
@@ -32,7 +32,7 @@ use dubu_server::{CatalogModel, ServerDefaults, ServerState};
     about = "Dubu: Pure Rust Unified Memory Architecture AI inference & media stack"
 )]
 struct Cli {
-    /// Compute backend: auto, wgpu, vulkan, dx12, metal, metal-native, hip, cpu
+    /// Compute backend: auto, wgpu, vulkan, dx12, metal, metal-native, hip, cuda, cpu
     #[arg(long, global = true, default_value = "auto")]
     backend: String,
     /// Optional JSON StackConfig file (layered over hardware defaults, before DUBU_* env and CLI flags)
@@ -45,7 +45,7 @@ struct Cli {
 
 #[derive(Args, Clone, Debug)]
 struct DistArgs {
-    /// Distributed mode: none, tp, pp
+    /// Distributed mode: none, tp, pp, auto
     #[arg(long, default_value = "none")]
     dist_mode: String,
     /// Total distributed ranks
@@ -54,8 +54,8 @@ struct DistArgs {
     /// This node's rank (0..world_size)
     #[arg(long, default_value_t = 0)]
     rank: usize,
-    /// Transport: usb4, tcp
-    #[arg(long, default_value = "usb4")]
+    /// Transport: auto, usb4, tcp
+    #[arg(long, default_value = "auto")]
     transport: String,
     /// Path to usb4-rdma daemon Unix socket
     #[arg(long)]
@@ -66,23 +66,25 @@ struct DistArgs {
     /// Collective wire dtype: bf16 or f32
     #[arg(long, default_value = "bf16")]
     wire_dtype: String,
-    /// Comma-separated pipeline layer counts per rank (e.g. 30,30)
+    /// Comma-separated pipeline layer counts per rank (e.g. 30,30) or `auto`
     #[arg(long)]
     layer_split: Option<String>,
+    /// Heterogeneous placement policy: balanced, memory, bandwidth
+    #[arg(long, default_value = "balanced")]
+    hetero_policy: String,
 }
 
 impl DistArgs {
     fn to_config(&self) -> Result<DistConfig> {
-        let split = self
-            .layer_split
-            .as_ref()
-            .map(|s| {
+        let split = match self.layer_split.as_deref().map(str::trim) {
+            None | Some("") | Some("auto") | Some("AUTO") => None,
+            Some(s) => Some(
                 s.split(',')
                     .map(|p| p.trim().parse::<usize>())
                     .collect::<std::result::Result<Vec<_>, _>>()
-            })
-            .transpose()
-            .context("invalid --layer-split")?;
+                    .context("invalid --layer-split")?,
+            ),
+        };
         Ok(DistConfig {
             mode: ParallelMode::parse(&self.dist_mode)?,
             transport: TransportKind::parse(&self.transport)?,
@@ -92,6 +94,7 @@ impl DistArgs {
             bootstrap_addr: self.bootstrap.clone(),
             usb4_socket: self.usb4_socket.clone(),
             layer_split: split,
+            hetero_policy: HeteroPolicy::parse(&self.hetero_policy)?,
         })
     }
 }
@@ -767,7 +770,9 @@ async fn async_main() -> Result<()> {
                     anyhow::ensure!(
                         matches!(
                             dist_cfg.mode,
-                            ParallelMode::PipelineParallel | ParallelMode::TensorParallel
+                            ParallelMode::PipelineParallel
+                                | ParallelMode::TensorParallel
+                                | ParallelMode::Auto
                         ) && dist_cfg.world_size >= 2
                             && dist_cfg.rank == 0
                             && specs.len() == 1,
@@ -3551,6 +3556,36 @@ mod launch_tests {
 
         let cfg_cmd = Cli::try_parse_from(["dubu", "config", "--json"])?;
         assert!(matches!(cfg_cmd.command, Commands::Config { json: true }));
+
+        let hetero_cli = Cli::try_parse_from([
+            "dubu",
+            "--backend",
+            "auto",
+            "serve",
+            "--model",
+            "fixture.gguf",
+            "--dist-mode",
+            "auto",
+            "--transport",
+            "auto",
+            "--layer-split",
+            "auto",
+            "--hetero-policy",
+            "memory",
+            "--world-size",
+            "3",
+            "--rank",
+            "0",
+        ])?;
+        let Commands::Serve { dist, .. } = hetero_cli.command else {
+            anyhow::bail!("expected Serve command");
+        };
+        let hetero_cfg = dist.to_config()?;
+        assert_eq!(hetero_cfg.mode, ParallelMode::Auto);
+        assert_eq!(hetero_cfg.transport, TransportKind::Auto);
+        assert_eq!(hetero_cfg.layer_split, None);
+        assert_eq!(hetero_cfg.hetero_policy, HeteroPolicy::Memory);
+        assert_eq!(hetero_cfg.world_size, 3);
         Ok(())
     }
 }

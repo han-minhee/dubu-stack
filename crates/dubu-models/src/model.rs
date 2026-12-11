@@ -129,11 +129,38 @@ impl TransformerModel {
         dist_cfg: Option<DistLoadSpec>,
         max_layers: Option<usize>,
     ) -> Result<Self> {
+        Self::from_gguf_scoped_with_policy(
+            dev,
+            gguf,
+            opts,
+            dist_cfg,
+            max_layers,
+            dubu_dist::HeteroPolicy::Balanced,
+            4096,
+        )
+    }
+
+    pub fn from_gguf_scoped_with_policy(
+        dev: UmaDevice,
+        gguf: &dubu_gguf::GgufFile,
+        opts: &LoadOptions,
+        dist_cfg: Option<DistLoadSpec>,
+        max_layers: Option<usize>,
+        hetero_policy: dubu_dist::HeteroPolicy,
+        kv_context_len: usize,
+    ) -> Result<Self> {
         let mut config = ModelConfig::from_gguf(gguf)?;
         let original_n_layers = max_layers.map_or(config.n_layers, |k| config.truncate_layers(k));
         let dist = match dist_cfg {
             Some((comm, mode, split)) if comm.world_size() > 1 && mode != ParallelMode::None => {
-                Some(DistContext::new(comm, mode, &config, split.as_deref())?)
+                Some(DistContext::new_with_policy(
+                    comm,
+                    mode,
+                    &config,
+                    split.as_deref(),
+                    hetero_policy,
+                    kv_context_len,
+                )?)
             }
             _ => None,
         };
@@ -165,6 +192,26 @@ impl TransformerModel {
         dist_cfg: Option<DistLoadSpec>,
         max_layers: Option<usize>,
     ) -> Result<Self> {
+        Self::from_uma_shard_scoped_with_policy(
+            dev,
+            shard,
+            opts,
+            dist_cfg,
+            max_layers,
+            dubu_dist::HeteroPolicy::Balanced,
+            4096,
+        )
+    }
+
+    pub fn from_uma_shard_scoped_with_policy(
+        dev: UmaDevice,
+        shard: &dubu_core::DubuShardFile,
+        opts: &LoadOptions,
+        dist_cfg: Option<DistLoadSpec>,
+        max_layers: Option<usize>,
+        hetero_policy: dubu_dist::HeteroPolicy,
+        kv_context_len: usize,
+    ) -> Result<Self> {
         let cfg_val = shard.header.metadata_json.get("config").ok_or_else(|| {
             crate::config::ModelError::Unsupported("dubu-shard missing metadata config".into())
         })?;
@@ -174,7 +221,14 @@ impl TransformerModel {
         let original_n_layers = max_layers.map_or(config.n_layers, |k| config.truncate_layers(k));
         let dist = match dist_cfg {
             Some((comm, mode, split)) if comm.world_size() > 1 && mode != ParallelMode::None => {
-                Some(DistContext::new(comm, mode, &config, split.as_deref())?)
+                Some(DistContext::new_with_policy(
+                    comm,
+                    mode,
+                    &config,
+                    split.as_deref(),
+                    hetero_policy,
+                    kv_context_len,
+                )?)
             }
             _ => None,
         };
@@ -472,7 +526,8 @@ impl TransformerModel {
         let row_stride_u32 = kv.row_stride_u32;
         let mut attn_norm_ready = false;
 
-        for (l_idx, layer) in self.weights.layers.iter().enumerate() {
+        for (local_l_idx, layer) in self.weights.layers.iter().enumerate() {
+            let l_idx = self.weights.layer_offset + local_l_idx;
             // 1. Attention RMSNorm (skipped when fused with previous layer's post-FFN residual add)
             if !attn_norm_ready {
                 norm::rms_norm(
@@ -621,7 +676,7 @@ impl TransformerModel {
                         &scratch.partial_scratch,
                         batch,
                     );
-                    if let Some(next_layer) = self.weights.layers.get(l_idx + 1) {
+                    if let Some(next_layer) = self.weights.layers.get(local_l_idx + 1) {
                         norm::fused_add_rms_norm(
                             &self.dev,
                             &scratch.residual,
@@ -871,7 +926,7 @@ impl TransformerModel {
                     .output
                     .as_ref()
                     .unwrap_or(&self.weights.token_embd);
-                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora(
+                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -884,6 +939,7 @@ impl TransformerModel {
                     scratch,
                     None,
                     lora,
+                    self.dist.as_ref(),
                 )?;
                 return Ok(());
             }
@@ -901,9 +957,17 @@ impl TransformerModel {
             .unwrap_or(&self.weights.token_embd);
 
         match &self.weights.variant {
-            ModelWeightsVariant::Standard => {}
+            ModelWeightsVariant::Standard => {
+                if self.dist.as_ref().is_some_and(|d| d.is_pp()) {
+                    let opts = ScopedForwardOptions::default();
+                    let mut ctrl = ScopedRunControl::new(&opts);
+                    return self.forward_standard_scoped(
+                        tokens, kv, seq, start_pos, scratch, &mut ctrl, false, None,
+                    );
+                }
+            }
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora(
+                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -916,6 +980,7 @@ impl TransformerModel {
                     scratch,
                     None,
                     lora,
+                    self.dist.as_ref(),
                 )?;
                 return Ok(());
             }
@@ -1270,7 +1335,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_verify_last_k_into_scratch(
+                crate::arch::qwen4::gpu_forward_qwen4_verify_last_k_into_scratch_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -1282,6 +1347,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     verify_k,
+                    self.dist.as_ref(),
                 )?;
             }
             ModelWeightsVariant::MiniMaxM3(w) => {
@@ -1398,7 +1464,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_scoped(
+                crate::arch::qwen4::gpu_forward_qwen4_scoped_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -1410,6 +1476,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     &mut ctrl,
+                    self.dist.as_ref(),
                 )?;
             }
             ModelWeightsVariant::Gemma4(w) => {
@@ -1479,19 +1546,38 @@ impl TransformerModel {
             kv.ensure_capacity(&self.dev, seq, start_pos + batch)?;
         }
 
+        let pp_dist = self.dist.as_ref().filter(|d| d.is_pp());
+        let pp_rank = pp_dist.map_or(0, DistContext::rank);
+        let pp_ws = pp_dist.map_or(1, DistContext::world_size);
+        let h = self.config.hidden_size;
+        const PP_TAG_STANDARD: u64 = 0x5354_0001;
+
         if ctrl.opts.run_embed {
             let t_e = Instant::now();
-            self.weights
-                .token_embd
-                .embed_gather_tokens(&self.dev, tokens, &scratch.residual);
-            ctrl.profile.active_bytes += self.weights.token_embd.gpu_bytes();
+            if let Some(d) = pp_dist
+                && pp_rank > 0
+            {
+                let vals = dubu_dist::recv_activations_f32(
+                    &*d.comm,
+                    pp_rank - 1,
+                    PP_TAG_STANDARD,
+                    batch * h,
+                )
+                .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+                let up = self.dev.create_f32(&vals);
+                crate::arch::copy_slice(&self.dev, &up, &scratch.residual, 0, 0, batch * h);
+            } else {
+                self.weights
+                    .token_embd
+                    .embed_gather_tokens(&self.dev, tokens, &scratch.residual);
+                ctrl.profile.active_bytes += self.weights.token_embd.gpu_bytes();
+            }
             if sync_prof {
                 self.dev.sync()?;
                 ctrl.profile.embed_ms = t_e.elapsed().as_secs_f64() * 1000.0;
             }
         }
 
-        let h = self.config.hidden_size;
         let eps = self.config.rms_norm_eps;
         let q_dim = self.config.q_dim();
         let kv_dim = self.config.kv_dim();
@@ -1500,7 +1586,8 @@ impl TransformerModel {
         let row_stride_u32 = kv.row_stride_u32;
         let mut attn_norm_ready = false;
 
-        for (l_idx, layer) in self.weights.layers.iter().enumerate() {
+        for (local_l_idx, layer) in self.weights.layers.iter().enumerate() {
+            let l_idx = self.weights.layer_offset + local_l_idx;
             if !ctrl.should_run_layer(l_idx) {
                 attn_norm_ready = false;
                 continue;
@@ -1730,14 +1817,14 @@ impl TransformerModel {
                         &scratch.partial_scratch,
                         batch,
                     );
-                    let next_runs =
-                        l_idx + 1 < self.weights.layers.len() && ctrl.should_run_layer(l_idx + 1);
+                    let next_runs = local_l_idx + 1 < self.weights.layers.len()
+                        && ctrl.should_run_layer(l_idx + 1);
                     if next_runs && !ctrl.opts.capture_layer_hidden {
                         norm::fused_add_rms_norm(
                             &self.dev,
                             &scratch.residual,
                             &scratch.ffn_out,
-                            &self.weights.layers[l_idx + 1].attn_norm,
+                            &self.weights.layers[local_l_idx + 1].attn_norm,
                             &scratch.normed,
                             batch,
                             h,
@@ -1895,6 +1982,27 @@ impl TransformerModel {
             seq.seq_len = start_pos + batch;
         }
 
+        if let Some(d) = pp_dist
+            && pp_rank + 1 < pp_ws
+        {
+            let vals = self.dev.read_f32(&scratch.residual)?;
+            dubu_dist::send_activations_f32(
+                &*d.comm,
+                pp_rank + 1,
+                PP_TAG_STANDARD,
+                &vals[..batch * h],
+            )
+            .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+            if sync_prof {
+                self.dev.sync()?;
+            }
+            ctrl.profile.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+            ctrl.profile.total_kernel_launches =
+                self.dev.launch_count().saturating_sub(launches_start);
+            ctrl.profile.active_bytes += (batch * h * 4) as u64;
+            return Ok(());
+        }
+
         if ctrl.opts.run_lm_head {
             let t_lm = Instant::now();
             let lm_head = self
@@ -2023,7 +2131,7 @@ impl TransformerModel {
             .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_verify_last_k_with_ckpts(
+                crate::arch::qwen4::gpu_forward_qwen4_verify_last_k_with_ckpts_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -2035,6 +2143,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     verify_ckpts,
+                    self.dist.as_ref(),
                 )
             }
             ModelWeightsVariant::Gemma4(w) => {
@@ -2226,7 +2335,7 @@ impl TransformerModel {
                 )
             }
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_decode_batch_logits_with_lora(
+                crate::arch::qwen4::gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -2237,6 +2346,7 @@ impl TransformerModel {
                     seqs,
                     scratch,
                     lora,
+                    self.dist.as_ref(),
                 )
             }
             ModelWeightsVariant::Standard => {
@@ -2659,7 +2769,7 @@ impl TransformerModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         let mut prof = crate::arch::qwen4::Qwen4DecodeProfile::default();
-        crate::arch::qwen4::gpu_forward_qwen4_into_scratch(
+        crate::arch::qwen4::gpu_forward_qwen4_into_scratch_dist(
             &self.dev,
             &self.config,
             w,
@@ -2671,6 +2781,7 @@ impl TransformerModel {
             start_pos,
             scratch,
             Some(&mut prof),
+            self.dist.as_ref(),
         )?;
         Ok(Some(prof))
     }
