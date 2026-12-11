@@ -8,3 +8,7 @@ Pure-Rust monorepo for Unified Memory Architecture (UMA) AI inference and ComfyU
 - Keep model weights, API keys, TLS private keys, and private host state out of Git.
 - Verify changes with `cargo fmt --all --check`, `cargo clippy`, and `cargo test` (`scripts/check.sh`); report build, GPU, and physical transport evidence independently.
 - The [Qwen4 replica guide](docs/qwen4-replicas.md) owns the Q8 worker and TLS ingress setup.
+- Record optimization research, verbatim hardware benchmarks, and sprint worklogs in Linear under project **DUBU / Strix Halo UMA Inference** (`P-MIN-1`, team `Infrastructure`, section **DUBU Engineering Docs**) inside **DUBU — Engineering Knowledge Base**:
+  - `Research/` — competitor/literature surveys, quantization findings, kernel trade-offs (`YYYY-MM-DD — <Topic>`).
+  - `Benchmarks/` — verbatim hardware baselines, roofline/Quant Lab sweeps, end-to-end throughput tables (`YYYY-MM-DD — <Host / Scope>`). Keep raw result dumps out of Git.
+  - `Worklogs/` — chronological change logs, root-cause bug fixes, landed commit SHAs, and build/test/GPU verification matrices (`YYYY-MM-DD — <Sprint / Milestone>`).
