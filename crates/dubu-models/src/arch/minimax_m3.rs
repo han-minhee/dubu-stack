@@ -648,7 +648,7 @@ fn exchange_mm_comm_peer_bf16(
 ) -> Result<bool> {
     if len > 0
         && comm.wire_dtype() == dubu_dist::WireDType::Bf16
-        && comm.world_size() == 2
+        && comm.world_size() >= 2
         && len.is_multiple_of(2)
     {
         uma_quant_kernels::pack_f32_to_bf16_u32(
@@ -664,7 +664,7 @@ fn exchange_mm_comm_peer_bf16(
             &mut scratch.mm_comm_bf16_tx_host,
         )?;
         let mut received = false;
-        match comm.exchange_peer_bytes_in_place_recv(
+        match comm.exchange_all_peers_bf16_sum_in_place(
             &scratch.mm_comm_bf16_tx_host[..n_bytes],
             &mut |rmr| {
                 dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);

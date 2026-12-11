@@ -52,20 +52,39 @@ impl UmaMemoryBudget {
 
     /// Construct a single-device UMA budget tuned for the host's physical memory tier.
     ///
-    /// On <=24 GiB UMA devices (such as 24 GiB Apple Silicon Macs) or macOS desktops,
-    /// reserves at least 15% (min 3.5 GiB, capped at 50%) for the OS/compositor/Metal driver
-    /// to avoid swap thrashing; >=64 GiB compute nodes keep min(10%, 10 GiB).
+    /// Covers compact 16–24 GiB systems up through 64 GiB / 128 GiB / 192 GiB / 512 GiB
+    /// workstations (e.g. Gorgon Halo, Strix Halo, Apple M3/M5 Ultra) without over-reserving RAM.
     pub fn for_system_uma(total_system_bytes: u64) -> Self {
         const GIB: u64 = 1024 * 1024 * 1024;
-        let is_compact_or_macos = cfg!(target_os = "macos") || total_system_bytes <= 24 * GIB;
-        let reserve_bytes = if is_compact_or_macos {
+        let is_macos = cfg!(target_os = "macos");
+        let reserve_bytes = if total_system_bytes <= 24 * GIB {
             let frac = ((total_system_bytes as f64) * 0.15) as u64;
             let floor = (7 * GIB) / 2; // 3.5 GiB
             frac.max(floor).min(total_system_bytes / 2)
-        } else if total_system_bytes >= 64 * GIB {
-            (((total_system_bytes as f64) * 0.10) as u64).min(10 * GIB)
+        } else if total_system_bytes < 64 * GIB {
+            if is_macos {
+                let frac = ((total_system_bytes as f64) * 0.15) as u64;
+                frac.clamp(4 * GIB, 6 * GIB)
+            } else {
+                (((total_system_bytes as f64) * 0.10) as u64).max(4 * GIB)
+            }
+        } else if total_system_bytes < 96 * GIB {
+            // 64 GiB tier (e.g. 64 GiB Gorgon Halo, M4/M5 Pro): reserve up to 8 GiB.
+            if is_macos {
+                8 * GIB
+            } else {
+                (((total_system_bytes as f64) * 0.10) as u64).min(8 * GIB)
+            }
+        } else if total_system_bytes < 160 * GIB {
+            // 96–128 GiB tier (Strix/Gorgon Halo 128 GiB, M4/M5 Max, NVIDIA GB10).
+            if is_macos {
+                12 * GIB
+            } else {
+                (((total_system_bytes as f64) * 0.10) as u64).min(10 * GIB)
+            }
         } else {
-            ((total_system_bytes as f64) * 0.10) as u64
+            // >= 160 GiB tier (192 GiB Gorgon Halo, 192–512 GiB M3/M5 Ultra).
+            if is_macos { 16 * GIB } else { 12 * GIB }
         };
         Self {
             total_system_bytes,
@@ -287,11 +306,20 @@ mod tests {
 
     #[test]
     fn uma_budget_tier_reserve_scales_for_large_uma() {
+        let budget_64 = UmaMemoryBudget::for_system_uma(64 * GIB);
         let budget_128 = UmaMemoryBudget::for_system_uma(128 * GIB);
+        let budget_192 = UmaMemoryBudget::for_system_uma(192 * GIB);
+        let budget_512 = UmaMemoryBudget::for_system_uma(512 * GIB);
         if cfg!(target_os = "macos") {
-            assert_eq!(budget_128.reserve_bytes, ((128 * GIB) as f64 * 0.15) as u64);
+            assert_eq!(budget_64.reserve_bytes, 8 * GIB);
+            assert_eq!(budget_128.reserve_bytes, 12 * GIB);
+            assert_eq!(budget_192.reserve_bytes, 16 * GIB);
+            assert_eq!(budget_512.reserve_bytes, 16 * GIB);
         } else {
+            assert!(budget_64.reserve_bytes <= 8 * GIB);
             assert_eq!(budget_128.reserve_bytes, 10 * GIB);
+            assert_eq!(budget_192.reserve_bytes, 12 * GIB);
+            assert_eq!(budget_512.reserve_bytes, 12 * GIB);
         }
     }
 

@@ -409,6 +409,61 @@ impl CommBackend for InProcessComm {
         Ok(())
     }
 
+    fn exchange_all_peers_bf16_sum_in_place(
+        &self,
+        send_bf16: &[u8],
+        on_peer_sum: &mut dyn FnMut(&[u8]),
+    ) -> Result<()> {
+        if send_bf16.is_empty() {
+            on_peer_sum(&[]);
+            return Ok(());
+        }
+        if !send_bf16.len().is_multiple_of(2) {
+            return Err(DistError::InvalidArg(
+                "exchange_all_peers_bf16_sum_in_place payload must be even length".into(),
+            ));
+        }
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("inproc collective mutex poisoned".into()))?;
+        let t0 = std::time::Instant::now();
+        let tag = 0xA110_0019u64;
+        let nbytes = send_bf16.len();
+        let mut tx = 0u64;
+        let mut rx = 0u64;
+        for peer in 0..self.world_size {
+            if peer != self.rank {
+                self.push_msg(peer, tag, send_bf16.to_vec())?;
+                tx += nbytes as u64;
+            }
+        }
+        let mut peer_msgs = Vec::with_capacity(self.world_size.saturating_sub(1));
+        for peer in 0..self.world_size {
+            if peer != self.rank {
+                let msg = self.pop_msg(peer, tag)?;
+                if msg.len() != nbytes {
+                    return Err(DistError::Protocol(
+                        "inproc bf16 peer exchange length mismatch".into(),
+                    ));
+                }
+                rx += msg.len() as u64;
+                peer_msgs.push(msg);
+            }
+        }
+        self.stats
+            .record(true, tx, rx, t0.elapsed().as_micros() as u64);
+        if peer_msgs.len() == 1 {
+            on_peer_sum(&peer_msgs[0]);
+        } else {
+            let mut sum_buf = vec![0u8; nbytes];
+            let slices: Vec<&[u8]> = peer_msgs.iter().map(Vec::as_slice).collect();
+            crate::sum_bf16_slices_to_bf16(&slices, &mut sum_buf);
+            on_peer_sum(&sum_buf);
+        }
+        Ok(())
+    }
+
     fn stats(&self) -> CommStats {
         self.stats.snapshot()
     }

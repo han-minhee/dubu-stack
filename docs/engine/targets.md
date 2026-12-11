@@ -9,7 +9,7 @@ Dubu's text engine uses CubeCL. Start with `dubu info` to check the adapter and 
 | Apple Silicon | macOS | Metal | Engine target. Use native Metal or the WGPU build |
 | Snapdragon X / X2 | Windows Arm64 | WGPU | Engine target. The Qwen3-0.6B Q8_0 quickstart ran on Adreno X2-90 |
 
-The table lists intended workloads. See [benchmark results](../../benchmarks/README.md) for the devices, models, and runtimes used in each measurement.
+The table lists intended workloads. See [comprehensive device & multi-node matrix](device-matrix.md) for all supported/unseen silicon (including `64`/`128`/`192 GiB` Gorgon Halo, `M5 Ultra`, NVIDIA, Intel, and `4`-node clusters) and [benchmark results](../../benchmarks/README.md) for the devices, models, and runtimes used in each measurement.
 
 ## Build for a specific backend
 

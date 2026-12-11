@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use dubu_core::{DType, DeviceProfile};
+use dubu_core::{DType, DeviceProfile, HardwareCalibration};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -165,6 +165,12 @@ impl UmaDevice {
             unified_memory,
         );
         profile.name = identity_name;
+        profile.supports_f16 = supports_f16;
+        if std::env::var_os("DUBU_NO_HW_CACHE").is_none()
+            && let Some(cal) = HardwareCalibration::load_cached(&props.identity.fingerprint)
+        {
+            profile.apply_calibration(&cal);
+        }
 
         let max_alloc_bytes = props.memory.max_page_size;
         let max_units_per_cube = props.hardware.max_units_per_cube.max(256);
@@ -199,12 +205,22 @@ impl UmaDevice {
         if let Ok(d) = cubecl::Device::rocm(0) {
             return Ok((d, "rocm-hip"));
         }
-        if let Ok(d) = cubecl::Device::metal(cubecl::device::MetalDevice::IntegratedGpu(0)) {
+        if let Ok(d) = cubecl::Device::metal(cubecl::device::MetalDevice::IntegratedGpu(0))
+            .or_else(|_| cubecl::Device::metal(cubecl::device::MetalDevice::DiscreteGpu(0)))
+        {
             return Ok((d, "metal-native"));
         }
-        if let Ok(d) = cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
-            .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0)))
-        {
+        let prefer_igpu = std::env::var_os("DUBU_PREFER_IGPU").is_some();
+        let wgpu_dev = if prefer_igpu {
+            cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0))
+                .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0)))
+                .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::default()))
+        } else {
+            cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+                .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::IntegratedGpu(0)))
+                .or_else(|_| cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::default()))
+        };
+        if let Ok(d) = wgpu_dev {
             return Ok((d, "wgpu"));
         }
         if let Ok(d) = cubecl::Device::cpu() {

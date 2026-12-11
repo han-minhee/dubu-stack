@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dtype::{CoreError, Result};
 use crate::npu::{NpuCapability, NpuMode, NpuOffloadConfig, NpuVendor};
-use crate::profile::{DeviceProfile, TargetFamily};
+use crate::profile::DeviceProfile;
 use crate::ssd::{SsdOffloadConfig, SsdOffloadMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -80,7 +80,7 @@ impl StackConfig {
         cpu_cores: usize,
     ) -> Self {
         let cores = cpu_cores.max(2);
-        let is_amd = gpu.family == TargetFamily::AmdRdnaUma;
+        let high_tp = gpu.is_high_throughput_gpu() && gpu.supports_cmma;
 
         let (
             default_context_len,
@@ -91,23 +91,44 @@ impl StackConfig {
             ssd_io_threads,
         ) = if system_ram_bytes <= 24 * GIB {
             (4096, 64, 2, 1, 128u64, (cores / 2).clamp(2, 4))
-        } else if system_ram_bytes < 96 * GIB {
+        } else if system_ram_bytes < 64 * GIB {
             (
                 8192,
-                if is_amd { 512 } else { 128 },
+                if high_tp { 512 } else { 128 },
                 4,
                 2,
                 256u64,
                 (cores / 2).clamp(2, 8),
             )
-        } else {
+        } else if system_ram_bytes < 96 * GIB {
+            // 64 GiB tier (64 GiB Gorgon Halo, 64 GiB Pro/Max)
+            (
+                12288,
+                if high_tp { 1024 } else { 192 },
+                6,
+                2,
+                512u64,
+                (cores / 2).clamp(4, 8),
+            )
+        } else if system_ram_bytes < 160 * GIB {
+            // 128 GiB tier (Strix/Gorgon Halo 128 GiB, M4 Max 128 GiB, GB10)
             (
                 16384,
-                if is_amd { 1536 } else { 256 },
+                if high_tp { 1536 } else { 256 },
                 8,
                 4,
                 1024u64,
                 (cores / 2).clamp(4, 8),
+            )
+        } else {
+            // >= 160 GiB tier (192 GiB Gorgon Halo, 192–512 GiB M3/M5 Ultra)
+            (
+                32768,
+                if high_tp { 2048 } else { 512 },
+                12,
+                6,
+                2048u64,
+                (cores / 2).clamp(4, 12),
             )
         };
 

@@ -11,9 +11,9 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dubu_core::{
-    DType, NpuCapability, NpuMode, NpuOffloadConfig, NpuVendor, SsdOffloadConfig, SsdOffloadMode,
-    StackConfig, TargetFamily, UmaMemoryBudget, dequantize_q4_k_row, dequantize_q8_0_row,
-    quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
+    DType, HardwareCalibration, NpuCapability, NpuMode, NpuOffloadConfig, NpuVendor,
+    SsdOffloadConfig, SsdOffloadMode, StackConfig, UmaMemoryBudget, dequantize_q4_k_row,
+    dequantize_q8_0_row, quantize_q4_k_row, quantize_q8_0_row, repack_q4_k, repack_q8_0,
 };
 use dubu_dist::{DistConfig, ParallelMode, TransportKind, WireDType};
 use dubu_engine::{Engine, EngineConfig, GenerateParams};
@@ -276,6 +276,8 @@ enum Commands {
         model: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         synthetic: bool,
+        #[arg(long, default_value_t = false)]
+        save_calibration: bool,
         #[arg(long, default_value_t = false)]
         quant_lab: bool,
         #[arg(long, default_value_t = false)]
@@ -620,6 +622,7 @@ async fn async_main() -> Result<()> {
         Commands::Bench {
             model,
             synthetic,
+            save_calibration,
             quant_lab,
             profile,
             no_repack,
@@ -654,6 +657,7 @@ async fn async_main() -> Result<()> {
                 dev,
                 model,
                 synthetic,
+                save_calibration,
                 quant_lab,
                 profile,
                 !no_repack,
@@ -761,11 +765,13 @@ async fn async_main() -> Result<()> {
                     ServerState::with_config(dev, specs, stack).with_defaults(server_defaults)
                 } else {
                     anyhow::ensure!(
-                        dist_cfg.mode == ParallelMode::PipelineParallel
-                            && dist_cfg.world_size == 2
+                        matches!(
+                            dist_cfg.mode,
+                            ParallelMode::PipelineParallel | ParallelMode::TensorParallel
+                        ) && dist_cfg.world_size >= 2
                             && dist_cfg.rank == 0
                             && specs.len() == 1,
-                        "distributed appliance serving requires rank 0 of a two-rank pipeline and one model"
+                        "distributed appliance serving requires rank 0 of a distributed world_size >= 2 cluster and one model"
                     );
                     let spec = specs
                         .into_iter()
@@ -1374,6 +1380,7 @@ fn cmd_bench(
     dev: UmaDevice,
     model: Option<PathBuf>,
     synthetic: bool,
+    save_calibration: bool,
     quant_lab: bool,
     profile: bool,
     repack_soa: bool,
@@ -1400,14 +1407,28 @@ fn cmd_bench(
         }
     }
     if synthetic || (model.is_none() && !quant_lab) {
-        run_synthetic_bench(&dev, iters)?;
+        let (read_gbs, copy_gbs) = run_synthetic_bench(&dev, iters)?;
+        if save_calibration {
+            let cal = HardwareCalibration {
+                schema_version: HardwareCalibration::CURRENT_SCHEMA_VERSION,
+                fingerprint: dev.fingerprint.clone(),
+                adapter_name: dev.profile.name.clone(),
+                measured_stream_read_gbs: read_gbs,
+                measured_stream_copy_gbs: copy_gbs,
+                dense_gemv_max_batch: Some(dev.profile.dense_gemv_max_batch),
+                q4k_ksplit: Some(dev.profile.q4k_ksplit),
+                kv_row_pad_bytes: Some(dev.profile.kv_row_pad_bytes),
+            };
+            let path = cal.save_cached()?;
+            println!("Saved hardware calibration to {}", path.display());
+        }
     }
     if let Some(model_path) = model {
         println!(
             "\n=== End-to-End GGUF Benchmark ({}) ===",
             model_path.display()
         );
-        let is_amd_uma = dev.profile.family == TargetFamily::AmdRdnaUma;
+        let is_amd_uma = dev.profile.is_high_throughput_gpu();
         let t_load = Instant::now();
         let engine = Engine::load_dist(
             dev,
@@ -1870,12 +1891,12 @@ fn cmd_bench(
     Ok(())
 }
 
-fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
+fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<(f64, f64)> {
     println!("=== UMA Roofline Microbenchmarks (iters={iters}) ===");
     let peak_bw = dev.profile.estimated_bandwidth_gbs;
 
     // 0. STREAM DRAM Bandwidth Ceiling (128 MiB buffer > all LLC/MALL caches)
-    {
+    let (stream_read_gbs, stream_copy_gbs) = {
         let stream_bytes = 128usize * 1024 * 1024;
         let stream_len = stream_bytes / 4;
         let g_src = dev.empty_f32(stream_len);
@@ -1907,7 +1928,8 @@ fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
             (read_gbs / peak_bw) * 100.0,
             (copy_gbs / peak_bw) * 100.0,
         );
-    }
+        (read_gbs, copy_gbs)
+    };
 
     // 1. Q4_K Direct vs Q4_K SoA GEMV across real LLM layer shapes
     // Including 14336x6144 (Qwen/Llama-27B MLP down/gate = 47.25 MiB > Strix Halo 32 MiB MALL!)
@@ -2400,7 +2422,7 @@ fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
         );
     }
 
-    Ok(())
+    Ok((stream_read_gbs, stream_copy_gbs))
 }
 
 fn gen_normal_vec(len: usize, seed: u64, std_dev: f32) -> Vec<f32> {

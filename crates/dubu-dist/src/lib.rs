@@ -226,6 +226,22 @@ pub trait CommBackend: Send + Sync {
         Ok(())
     }
 
+    /// Exchange BF16 partials across all `world_size >= 2` ranks and invoke `on_peer_sum`
+    /// with the summed BF16 contributions from all remote peers (`N - 1` peers, excluding self).
+    fn exchange_all_peers_bf16_sum_in_place(
+        &self,
+        send_bf16: &[u8],
+        on_peer_sum: &mut dyn FnMut(&[u8]),
+    ) -> Result<()> {
+        if self.world_size() == 2 {
+            return self.exchange_peer_bytes_in_place_recv(send_bf16, on_peer_sum);
+        }
+        Err(DistError::Unsupported(format!(
+            "{} does not implement multi-peer exchange_all_peers_bf16_sum_in_place",
+            self.transport_name()
+        )))
+    }
+
     fn stats(&self) -> CommStats;
     fn reset_stats(&self);
 
@@ -753,6 +769,53 @@ impl WorkerCommand {
     }
 }
 
+/// Compute `(half_cap, slot_cap)` non-overlapping ping-pong RDMA receive layout for `world_size` ranks.
+#[inline]
+pub fn peer_slot_layout(
+    recv_mr_len: usize,
+    peer_mr_len: usize,
+    world_size: usize,
+) -> (usize, usize) {
+    let half_cap = recv_mr_len.min(peer_mr_len) / 2;
+    let slot_cap = if world_size <= 2 {
+        half_cap
+    } else {
+        (half_cap / world_size.max(1)) & !1usize
+    };
+    (half_cap, slot_cap)
+}
+
+/// Non-overlapping receive-buffer byte offset for `(rank_idx, slot ∈ {0, 1})`.
+#[inline]
+pub fn peer_slot_offset(rank_idx: usize, slot: usize, slot_cap: usize) -> usize {
+    (rank_idx * 2 + (slot & 1)) * slot_cap
+}
+
+/// Sum zero or more peer BF16 byte slices in F32 precision and pack the result into `out` as BF16.
+pub fn sum_bf16_slices_to_bf16(slices: &[&[u8]], out: &mut [u8]) {
+    if out.is_empty() || slices.is_empty() {
+        out.fill(0);
+        return;
+    }
+    if slices.len() == 1 {
+        let copy_len = out.len().min(slices[0].len());
+        out[..copy_len].copy_from_slice(&slices[0][..copy_len]);
+        return;
+    }
+    let n_elems = out.len() / 2;
+    let mut acc = vec![0.0f32; n_elems];
+    for s in slices {
+        debug_assert_eq!(s.len(), n_elems * 2);
+        for (c, a) in s.as_chunks::<2>().0.iter().zip(acc.iter_mut()) {
+            let bits = u16::from_le_bytes(*c);
+            *a += f32::from_bits((bits as u32) << 16);
+        }
+    }
+    for (c, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(acc.iter()) {
+        *c = bf16::from_f32(v).to_bits().to_le_bytes();
+    }
+}
+
 /// Encode `[f32]` into wire bytes (`F32` or `BF16` little-endian).
 #[inline]
 pub fn pack_wire_floats(src: &[f32], wire: WireDType, dst: &mut [u8]) {
@@ -986,6 +1049,100 @@ mod tests {
             let enc = c.encode();
             let dec = WorkerCommand::decode(&enc).unwrap();
             assert_eq!(dec, c);
+        }
+    }
+
+    #[test]
+    fn usb4_slot_layout_non_overlapping_4_and_8_ranks() {
+        let recv_len = 64 * 1024 * 1024;
+        for ws in [2usize, 4, 8] {
+            let (half_cap, slot_cap) = peer_slot_layout(recv_len, recv_len, ws);
+            assert_eq!(half_cap, recv_len / 2);
+            assert_eq!(slot_cap % 2, 0);
+            if ws >= 3 {
+                let mut intervals = Vec::new();
+                for r in 0..ws {
+                    for slot in 0..2 {
+                        let start = peer_slot_offset(r, slot, slot_cap);
+                        let end = start + slot_cap;
+                        assert!(end <= recv_len);
+                        intervals.push((start, end));
+                    }
+                }
+                intervals.sort_unstable();
+                for w in intervals.windows(2) {
+                    assert!(w[0].1 <= w[1].0, "overlapping slots: {w:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inproc_4node_allreduce_and_bf16_peer_sum() {
+        let comms = inproc::create_inproc_world(4, WireDType::Bf16);
+        let handles: Vec<_> = comms
+            .into_iter()
+            .enumerate()
+            .map(|(r, c)| {
+                std::thread::spawn(move || {
+                    let mut v = vec![(r + 1) as f32; 8];
+                    c.all_reduce_sum_f32(&mut v).unwrap();
+                    assert_eq!(v, vec![10.0f32; 8]);
+
+                    let send_vals = [(r + 1) as f32; 6];
+                    let mut send_bf16 = vec![0u8; 12];
+                    pack_wire_floats(&send_vals, WireDType::Bf16, &mut send_bf16);
+                    let mut got_peer = Vec::new();
+                    c.exchange_all_peers_bf16_sum_in_place(&send_bf16, &mut |b| {
+                        got_peer.extend_from_slice(b);
+                    })
+                    .unwrap();
+                    let mut peer_floats = vec![0.0f32; 6];
+                    unpack_wire_floats(&got_peer, WireDType::Bf16, &mut peer_floats);
+                    let expected = (10 - (r + 1)) as f32;
+                    assert_eq!(peer_floats, vec![expected; 6]);
+                    c.barrier().unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn tcp_4node_allreduce_and_bf16_peer_sum() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let addr = format!("127.0.0.1:{port}");
+        let handles: Vec<_> = (0..4usize)
+            .map(|r| {
+                let addr = addr.clone();
+                std::thread::spawn(move || {
+                    let c = tcp::TcpComm::connect(r, 4, &addr, WireDType::Bf16).unwrap();
+                    let mut v = vec![(r + 1) as f32; 8];
+                    c.all_reduce_sum_f32(&mut v).unwrap();
+                    assert_eq!(v, vec![10.0f32; 8]);
+
+                    let send_vals = [(r + 1) as f32; 4];
+                    let mut send_bf16 = vec![0u8; 8];
+                    pack_wire_floats(&send_vals, WireDType::Bf16, &mut send_bf16);
+                    let mut got_peer = Vec::new();
+                    c.exchange_all_peers_bf16_sum_in_place(&send_bf16, &mut |b| {
+                        got_peer.extend_from_slice(b);
+                    })
+                    .unwrap();
+                    let mut peer_floats = vec![0.0f32; 4];
+                    unpack_wire_floats(&got_peer, WireDType::Bf16, &mut peer_floats);
+                    let expected = (10 - (r + 1)) as f32;
+                    assert_eq!(peer_floats, vec![expected; 4]);
+                    c.barrier().unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
     }
 }

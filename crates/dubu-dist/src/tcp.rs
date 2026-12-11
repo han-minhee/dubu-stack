@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::bootstrap::{BootstrapPeer, exchange_peers};
 use crate::{
     AtomicCommStats, CommBackend, CommStats, DistError, Result, WireDType, add_wire_floats,
-    argmax_better, pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
+    argmax_better, pack_wire_floats, sum_bf16_slices_to_bf16, unpack_wire_floats, wire_elem_bytes,
 };
 
 const TCP_TAG_ALLREDUCE_SUM: u64 = 0x7C90_0001;
@@ -15,6 +15,7 @@ const TCP_TAG_ALLREDUCE_ARGMAX_BATCH: u64 = 0x7C90_0003;
 const TCP_TAG_ALLGATHER: u64 = 0x7C90_0004;
 const TCP_TAG_BROADCAST: u64 = 0x7C90_0005;
 const TCP_TAG_BARRIER: u64 = 0x7C90_0006;
+const TCP_TAG_ALLREDUCE_BF16_PEERS: u64 = 0x7C90_0007;
 
 fn dist_io_timeout() -> Duration {
     let secs = std::env::var("DUBU_DIST_TIMEOUT_SECS")
@@ -558,6 +559,59 @@ impl CommBackend for TcpComm {
                     ack[0]
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn exchange_all_peers_bf16_sum_in_place(
+        &self,
+        send_bf16: &[u8],
+        on_peer_sum: &mut dyn FnMut(&[u8]),
+    ) -> Result<()> {
+        if send_bf16.is_empty() {
+            on_peer_sum(&[]);
+            return Ok(());
+        }
+        if !send_bf16.len().is_multiple_of(2) {
+            return Err(DistError::InvalidArg(
+                "exchange_all_peers_bf16_sum_in_place payload must be even length".into(),
+            ));
+        }
+        let _coll = self
+            .collective_lock
+            .lock()
+            .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
+        let t0 = Instant::now();
+        let nbytes = send_bf16.len();
+        let mut peer_bufs = Vec::with_capacity(self.world_size.saturating_sub(1));
+        let mut tx = 0u64;
+        let mut rx = 0u64;
+        for peer in 0..self.world_size {
+            if peer == self.rank {
+                continue;
+            }
+            let mut rbuf = vec![0u8; nbytes];
+            self.peer_exchange_header(peer, TCP_TAG_ALLREDUCE_BF16_PEERS, nbytes)?;
+            if self.rank < peer {
+                self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_BF16_PEERS, send_bf16)?;
+                self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_BF16_PEERS, &mut rbuf)?;
+            } else {
+                self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_BF16_PEERS, &mut rbuf)?;
+                self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_BF16_PEERS, send_bf16)?;
+            }
+            peer_bufs.push(rbuf);
+            tx += nbytes as u64;
+            rx += nbytes as u64;
+        }
+        self.stats
+            .record(true, tx, rx, t0.elapsed().as_micros() as u64);
+        if peer_bufs.len() == 1 {
+            on_peer_sum(&peer_bufs[0]);
+        } else {
+            let mut sum_buf = vec![0u8; nbytes];
+            let slices: Vec<&[u8]> = peer_bufs.iter().map(Vec::as_slice).collect();
+            sum_bf16_slices_to_bf16(&slices, &mut sum_buf);
+            on_peer_sum(&sum_buf);
         }
         Ok(())
     }

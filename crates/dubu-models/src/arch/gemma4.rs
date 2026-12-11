@@ -839,7 +839,7 @@ fn tp_exchange_gpu_x_peer_bf16(
     len: usize,
 ) -> Result<bool> {
     if len > 0
-        && comm.world_size() == 2
+        && comm.world_size() >= 2
         && matches!(comm.wire_dtype(), dubu_dist::WireDType::Bf16)
         && len.is_multiple_of(2)
     {
@@ -852,7 +852,7 @@ fn tp_exchange_gpu_x_peer_bf16(
             &mut scratch.mm_comm_bf16_tx_host,
         )?;
         let mut received = false;
-        match comm.exchange_peer_bytes_in_place_recv(
+        match comm.exchange_all_peers_bf16_sum_in_place(
             &scratch.mm_comm_bf16_tx_host[..n_bytes],
             &mut |rmr| {
                 dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
@@ -2423,7 +2423,7 @@ fn gpu_forward_gemma4_core(
         }
         if batch > 1
             && !sync_prof
-            && dev.profile.family == dubu_core::TargetFamily::QualcommAdreno
+            && dev.profile.needs_periodic_batch_sync()
             && (l_idx + 1).is_multiple_of(12)
         {
             let _ = dev.sync();

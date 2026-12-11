@@ -23,7 +23,7 @@ pub use npu::{
     NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig, NpuRuntimeStats,
     NpuVendor, NpuZeroCopyKind,
 };
-pub use profile::{DeviceProfile, TargetFamily};
+pub use profile::{DeviceProfile, HardwareCalibration, TargetFamily};
 pub use quant::{
     BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, KVALUES_FP4,
     dequantize_f8_e4m3_byte, dequantize_f8_e4m3_row, dequantize_q4_0_row, dequantize_q4_k_row,
@@ -366,5 +366,135 @@ mod tests {
         assert_eq!(out[3], -448.0);
         assert!((out[4] - (1.0f32 / 512.0f32)).abs() < 1e-8);
         assert!(out[5].is_nan());
+    }
+
+    #[test]
+    fn profile_detection_comprehensive_device_matrix() {
+        let gorgon = DeviceProfile::detect(
+            "AMD Radeon 8060S Graphics (Gorgon Halo gfx1152)",
+            "rocm-hip",
+            32,
+            65536,
+            true,
+            true,
+        );
+        assert_eq!(gorgon.family, TargetFamily::AmdRdnaUma);
+        assert!(gorgon.unified_memory);
+        assert!(gorgon.estimated_bandwidth_gbs >= 300.0);
+        assert!(gorgon.is_high_throughput_gpu());
+
+        let m5_ultra =
+            DeviceProfile::detect("Apple M5 Ultra", "metal-native", 32, 32768, true, true);
+        assert_eq!(m5_ultra.family, TargetFamily::AppleSilicon);
+        assert!(m5_ultra.unified_memory);
+        assert!(m5_ultra.estimated_bandwidth_gbs >= 1000.0);
+        assert_eq!(m5_ultra.preferred_gemv_cube_dim(4096), 128);
+
+        let tesla_m4 =
+            DeviceProfile::detect("NVIDIA Tesla M4", "wgpu-vulkan", 32, 49152, true, true);
+        assert_eq!(tesla_m4.family, TargetFamily::NvidiaGpu);
+        assert!(!tesla_m4.unified_memory);
+
+        let gb10 = DeviceProfile::detect("NVIDIA GB10", "wgpu-vulkan", 32, 49152, true, true);
+        assert_eq!(gb10.family, TargetFamily::NvidiaGpu);
+        assert!(gb10.unified_memory);
+
+        let intel_lnl = DeviceProfile::detect(
+            "Intel(R) Arc(TM) 140V GPU (Lunar Lake)",
+            "wgpu-vulkan",
+            16,
+            32768,
+            true,
+            true,
+        );
+        assert_eq!(intel_lnl.family, TargetFamily::IntelGpu);
+        assert!(intel_lnl.unified_memory);
+        assert_eq!(intel_lnl.plane_dim, 16);
+
+        let intel_b580 = DeviceProfile::detect(
+            "Intel(R) Arc(TM) B580 Graphics",
+            "wgpu-vulkan",
+            16,
+            32768,
+            true,
+            true,
+        );
+        assert_eq!(intel_b580.family, TargetFamily::IntelGpu);
+        assert!(!intel_b580.unified_memory);
+
+        let rdna4 =
+            DeviceProfile::detect("AMD Radeon RX 9070 XT", "rocm-hip", 32, 65536, true, true);
+        assert_eq!(rdna4.family, TargetFamily::AmdDiscrete);
+        assert!(!rdna4.unified_memory);
+
+        let mali =
+            DeviceProfile::detect("ARM Immortalis-G720", "wgpu-vulkan", 16, 32768, false, true);
+        assert_eq!(mali.family, TargetFamily::ArmMali);
+        assert!(mali.unified_memory);
+
+        let cpu = DeviceProfile::detect("CPU", "cpu", 1, 16384, false, false);
+        assert_eq!(cpu.family, TargetFamily::Cpu);
+        assert!(!cpu.unified_memory);
+    }
+
+    #[test]
+    fn memory_budget_and_stack_tiers_64g_192g_512g() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let gorgon = DeviceProfile::detect(
+            "AMD Gorgon Halo (gfx1152)",
+            "rocm-hip",
+            32,
+            65536,
+            true,
+            true,
+        );
+        let no_npu = NpuCapability::unavailable("none");
+
+        let cfg_64 = StackConfig::for_hardware(&gorgon, &no_npu, 64 * GIB, 16);
+        assert_eq!(cfg_64.engine.default_context_len, 12288);
+        assert_eq!(cfg_64.engine.default_max_batch, 1024);
+
+        let cfg_192 = StackConfig::for_hardware(&gorgon, &no_npu, 192 * GIB, 16);
+        assert_eq!(cfg_192.engine.default_context_len, 32768);
+        assert_eq!(cfg_192.engine.default_max_batch, 2048);
+        assert_eq!(cfg_192.server.max_loaded_models, 6);
+
+        let m5_ultra =
+            DeviceProfile::detect("Apple M5 Ultra", "metal-native", 32, 32768, true, true);
+        let b_512 = UmaMemoryBudget::for_system_uma(512 * GIB);
+        assert!(b_512.allocatable_bytes() >= 496 * GIB);
+        let cfg_512 = StackConfig::for_hardware(&m5_ultra, &no_npu, 512 * GIB, 32);
+        assert_eq!(cfg_512.engine.default_context_len, 32768);
+        assert_eq!(cfg_512.engine.default_max_batch, 2048);
+    }
+
+    #[test]
+    fn hardware_calibration_roundtrip_and_apply() {
+        let dir = std::env::temp_dir().join("dubu_hw_cal_test");
+        let path = dir.join(format!(
+            "{}.json",
+            HardwareCalibration::sanitized_fingerprint("spirv/test:123")
+        ));
+        let cal = HardwareCalibration {
+            schema_version: HardwareCalibration::CURRENT_SCHEMA_VERSION,
+            fingerprint: "spirv/test:123".into(),
+            adapter_name: "Test GPU".into(),
+            measured_stream_read_gbs: 295.5,
+            measured_stream_copy_gbs: 280.1,
+            dense_gemv_max_batch: Some(12),
+            q4k_ksplit: Some(2),
+            kv_row_pad_bytes: Some(128),
+        };
+        cal.save_to_path(&path).unwrap();
+        let loaded = HardwareCalibration::load_from_path(&path).unwrap();
+        assert_eq!(loaded, cal);
+
+        let mut prof = DeviceProfile::detect("Test GPU", "wgpu", 32, 32768, false, true);
+        prof.apply_calibration(&loaded);
+        assert!((prof.estimated_bandwidth_gbs - 295.5).abs() < 1e-6);
+        assert_eq!(prof.dense_gemv_max_batch, 12);
+        assert_eq!(prof.q4k_ksplit, 2);
+        assert_eq!(prof.kv_row_pad_bytes, 128);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
