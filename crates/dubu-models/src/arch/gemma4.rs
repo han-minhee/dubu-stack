@@ -832,6 +832,57 @@ fn use_fused_geglu_q8_1() -> bool {
     })
 }
 
+fn tp_exchange_gpu_x_peer_bf16(
+    dev: &UmaDevice,
+    comm: &dyn CommBackend,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<bool> {
+    if len > 0
+        && comm.world_size() == 2
+        && matches!(comm.wire_dtype(), dubu_dist::WireDType::Bf16)
+        && len.is_multiple_of(2)
+    {
+        scratch.ensure_mm_comm_buf(dev, len);
+        uma_quant_kernels::pack_f32_to_bf16_u32(dev, &scratch.x, &scratch.mm_comm_bf16_tx, len);
+        let n_bytes = len * 2;
+        dev.read_bytes_into(
+            &scratch.mm_comm_bf16_tx,
+            n_bytes,
+            &mut scratch.mm_comm_bf16_tx_host,
+        )?;
+        let mut received = false;
+        match comm.exchange_peer_bytes_in_place_recv(
+            &scratch.mm_comm_bf16_tx_host[..n_bytes],
+            &mut |rmr| {
+                dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
+                received = true;
+            },
+        ) {
+            Ok(()) => return Ok(received),
+            Err(dubu_dist::DistError::Unsupported(_)) => {}
+            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
+        }
+    }
+    Ok(false)
+}
+
+fn tp_all_reduce_gpu_x_fallback(
+    dev: &UmaDevice,
+    comm: &dyn CommBackend,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<()> {
+    let vals = dev.read_f32(&scratch.x)?;
+    scratch.mm_comm_host.clear();
+    scratch.mm_comm_host.extend_from_slice(&vals[..len]);
+    comm.all_reduce_sum_f32(&mut scratch.mm_comm_host)
+        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+    let reduced = dev.create_f32(&scratch.mm_comm_host[..len]);
+    copy_slice(dev, &reduced, &scratch.x, 0, 0, len);
+    Ok(())
+}
+
 fn tp_all_reduce_gpu_x_inplace(
     dev: &UmaDevice,
     comm: &dyn CommBackend,
@@ -841,40 +892,172 @@ fn tp_all_reduce_gpu_x_inplace(
     if len == 0 {
         return Ok(());
     }
-    if comm.world_size() == 2 && matches!(comm.wire_dtype(), dubu_dist::WireDType::Bf16) {
-        scratch.ensure_mm_comm_buf(dev, len);
-        uma_quant_kernels::pack_f32_to_bf16_u32(dev, &scratch.x, &scratch.mm_comm_bf16_tx, len);
-        let n_bytes = len * 2;
-        let tx_bytes = dev.read_bytes(&scratch.mm_comm_bf16_tx)?;
-        let mut received = false;
-        match comm.exchange_peer_bytes_in_place_recv(&tx_bytes[..n_bytes], &mut |rmr| {
-            dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
-            received = true;
-        }) {
-            Ok(()) => {
-                if received {
-                    uma_quant_kernels::add_f32_with_bf16_u32(
-                        dev,
-                        &scratch.x,
-                        &scratch.mm_comm_bf16_rx,
-                        &scratch.x,
-                        len,
-                    );
-                }
-                return Ok(());
-            }
-            Err(dubu_dist::DistError::Unsupported(_)) => {}
-            Err(e) => return Err(ModelError::Unsupported(e.to_string())),
-        }
+    if tp_exchange_gpu_x_peer_bf16(dev, comm, scratch, len)? {
+        uma_quant_kernels::add_f32_with_bf16_u32(
+            dev,
+            &scratch.x,
+            &scratch.mm_comm_bf16_rx,
+            &scratch.x,
+            len,
+        );
+        return Ok(());
     }
-    let vals = dev.read_f32(&scratch.x)?;
-    scratch.mm_comm_host.clear();
-    scratch.mm_comm_host.extend_from_slice(&vals[..len]);
-    comm.all_reduce_sum_f32(&mut scratch.mm_comm_host)
-        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
-    let reduced = dev.create_f32(&scratch.mm_comm_host[..len]);
-    copy_slice(dev, &reduced, &scratch.x, 0, 0, len);
-    Ok(())
+    tp_all_reduce_gpu_x_fallback(dev, comm, scratch, len)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tp_all_reduce_and_attn_post_norm_chain_ffn(
+    dev: &UmaDevice,
+    tp_dist: Option<&DistContext>,
+    layer: &Gemma4LayerWeights,
+    scratch: &mut ExecutionScratch,
+    cur_batch: usize,
+    h: usize,
+    eps: f32,
+    use_dp4a: bool,
+) -> Result<bool> {
+    let Some(d) = tp_dist else {
+        return Ok(apply_attn_post_norm_and_chain_ffn(
+            dev, layer, scratch, cur_batch, h, eps, use_dp4a,
+        ));
+    };
+    let len = cur_batch * h;
+    let dense_only = layer.ffn_moe.is_none() && layer.ffn_dense_mlp.is_some();
+    if dense_only && tp_exchange_gpu_x_peer_bf16(dev, &*d.comm, scratch, len)? {
+        if cur_batch == 1
+            && use_dp4a
+            && scratch.normed.len.is_multiple_of(4)
+            && scratch.x_q8_qs.len.is_multiple_of(4)
+            && is_geglu_dp4a_eligible(layer, h)
+        {
+            norm::fused_post_add_comm_bf16_scale_pre_rms_norm_q8_1(
+                dev,
+                &scratch.x,
+                &scratch.mm_comm_bf16_rx,
+                &layer.attn_post_norm,
+                &scratch.residual,
+                &layer.ffn_norm,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                1,
+                h,
+                eps,
+                1.0f32,
+            );
+            return Ok(true);
+        }
+        norm::fused_post_add_comm_bf16_scale_pre_rms_norm(
+            dev,
+            &scratch.x,
+            &scratch.mm_comm_bf16_rx,
+            &layer.attn_post_norm,
+            &scratch.residual,
+            &layer.ffn_norm,
+            &scratch.normed,
+            cur_batch,
+            h,
+            eps,
+            1.0f32,
+        );
+        return Ok(false);
+    }
+    if len > 0 {
+        tp_all_reduce_gpu_x_fallback(dev, &*d.comm, scratch, len)?;
+    }
+    Ok(apply_attn_post_norm_and_chain_ffn(
+        dev, layer, scratch, cur_batch, h, eps, use_dp4a,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tp_all_reduce_and_post_norm_chain_next(
+    dev: &UmaDevice,
+    tp_dist: Option<&DistContext>,
+    post_w: &GpuBuffer,
+    scratch: &mut ExecutionScratch,
+    next_pre_w: Option<&GpuBuffer>,
+    chain_q8_1: bool,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+    out_scale: Option<f32>,
+) -> Result<(bool, bool)> {
+    let Some(d) = tp_dist else {
+        return Ok(apply_post_norm_and_chain_next(
+            dev,
+            &scratch.x,
+            post_w,
+            &scratch.residual,
+            &scratch.normed,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            next_pre_w,
+            chain_q8_1,
+            rows,
+            cols,
+            eps,
+            out_scale,
+        ));
+    };
+    let len = rows * cols;
+    if let Some(pre_w) = next_pre_w
+        && tp_exchange_gpu_x_peer_bf16(dev, &*d.comm, scratch, len)?
+    {
+        let sc = out_scale.unwrap_or(1.0f32);
+        if chain_q8_1
+            && rows == 1
+            && cols.is_multiple_of(32)
+            && scratch.x_q8_qs.len.is_multiple_of(4)
+        {
+            norm::fused_post_add_comm_bf16_scale_pre_rms_norm_q8_1(
+                dev,
+                &scratch.x,
+                &scratch.mm_comm_bf16_rx,
+                post_w,
+                &scratch.residual,
+                pre_w,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                rows,
+                cols,
+                eps,
+                sc,
+            );
+            return Ok((false, true));
+        }
+        norm::fused_post_add_comm_bf16_scale_pre_rms_norm(
+            dev,
+            &scratch.x,
+            &scratch.mm_comm_bf16_rx,
+            post_w,
+            &scratch.residual,
+            pre_w,
+            &scratch.normed,
+            rows,
+            cols,
+            eps,
+            sc,
+        );
+        return Ok((true, false));
+    }
+    if len > 0 {
+        tp_all_reduce_gpu_x_fallback(dev, &*d.comm, scratch, len)?;
+    }
+    Ok(apply_post_norm_and_chain_next(
+        dev,
+        &scratch.x,
+        post_w,
+        &scratch.residual,
+        &scratch.normed,
+        &scratch.x_q8_qs,
+        &scratch.x_q8_scales,
+        next_pre_w,
+        chain_q8_1,
+        rows,
+        cols,
+        eps,
+        out_scale,
+    ))
 }
 
 /// Per-step batched multi-slot KV metadata (`B <= MAX_SPEC_VERIFY_K`).
@@ -1802,11 +1985,9 @@ fn gpu_forward_gemma4_core(
                 cur_batch,
             );
         }
-        if let Some(d) = tp_dist {
-            tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
-        }
-        let ffn_q8_1_ready =
-            apply_attn_post_norm_and_chain_ffn(dev, layer, scratch, cur_batch, h, eps, use_dp4a);
+        let ffn_q8_1_ready = tp_all_reduce_and_attn_post_norm_chain_ffn(
+            dev, tp_dist, layer, scratch, cur_batch, h, eps, use_dp4a,
+        )?;
 
         let attn_ms = if sync_prof {
             let _ = dev.sync();
@@ -2072,9 +2253,6 @@ fn gpu_forward_gemma4_core(
                     cur_batch,
                 );
             }
-            if let Some(d) = tp_dist {
-                tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
-            }
         }
 
         let has_ple = ple_per_layer.is_some()
@@ -2102,22 +2280,22 @@ fn gpu_forward_gemma4_core(
         };
         let chain_q8_1 = cur_batch == 1 && use_dp4a && next_can_q8_1;
         if !has_ple {
-            (pre_normed_ready, pre_q8_1_ready) = apply_post_norm_and_chain_next(
+            (pre_normed_ready, pre_q8_1_ready) = tp_all_reduce_and_post_norm_chain_next(
                 dev,
-                &scratch.x,
+                tp_dist,
                 &layer.ffn_post_norm,
-                &scratch.residual,
-                &scratch.normed,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
+                scratch,
                 next_pre_w,
                 chain_q8_1,
                 cur_batch,
                 h,
                 eps,
                 layer.out_scale,
-            );
+            )?;
         } else {
+            if let Some(d) = tp_dist {
+                tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
+            }
             norm::rms_norm_add_residual(
                 dev,
                 &scratch.x,
@@ -2882,11 +3060,9 @@ pub fn gpu_profile_gemma4_batch_dist(
                 cur_batch,
             );
         }
-        if let Some(d) = tp_dist {
-            tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
-        }
-        let ffn_q8_1_ready =
-            apply_attn_post_norm_and_chain_ffn(dev, layer, scratch, cur_batch, h, eps, use_dp4a);
+        let ffn_q8_1_ready = tp_all_reduce_and_attn_post_norm_chain_ffn(
+            dev, tp_dist, layer, scratch, cur_batch, h, eps, use_dp4a,
+        )?;
         dev.sync()?;
         prof.o_proj_ms += to.elapsed().as_secs_f64() * 1000.0;
 
@@ -3089,22 +3265,22 @@ pub fn gpu_profile_gemma4_batch_dist(
         };
         let chain_q8_1 = cur_batch == 1 && use_dp4a && next_can_q8_1;
         if !has_ple {
-            (pre_normed_ready, pre_q8_1_ready) = apply_post_norm_and_chain_next(
+            (pre_normed_ready, pre_q8_1_ready) = tp_all_reduce_and_post_norm_chain_next(
                 dev,
-                &scratch.x,
+                tp_dist,
                 &layer.ffn_post_norm,
-                &scratch.residual,
-                &scratch.normed,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
+                scratch,
                 next_pre_w,
                 chain_q8_1,
                 cur_batch,
                 h,
                 eps,
                 layer.out_scale,
-            );
+            )?;
         } else {
+            if let Some(d) = tp_dist {
+                tp_all_reduce_gpu_x_inplace(dev, &*d.comm, scratch, cur_batch * h)?;
+            }
             norm::rms_norm_add_residual(
                 dev,
                 &scratch.x,

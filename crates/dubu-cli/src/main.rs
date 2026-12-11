@@ -1051,6 +1051,7 @@ fn cmd_info(
     println!("  Shared memory    : {} bytes", p.max_shared_mem_bytes);
     println!("  FP16 shader ALU  : {}", dev.supports_f16);
     println!("  WMMA / CMMA f16  : {}", dev.supports_cmma_f16_f32);
+    println!("  WMMA / CMMA8 f16 : {}", dev.supports_cmma8_f16_f32);
     println!("  WMMA / CMMA bf16 : {}", dev.supports_cmma_bf16_f32);
     println!("  WMMA / CMMA i8   : {}", dev.supports_cmma_i8_i32);
     println!("  Native DP4A      : {}", dev.supports_native_dp4a);
@@ -1873,6 +1874,41 @@ fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
     println!("=== UMA Roofline Microbenchmarks (iters={iters}) ===");
     let peak_bw = dev.profile.estimated_bandwidth_gbs;
 
+    // 0. STREAM DRAM Bandwidth Ceiling (128 MiB buffer > all LLC/MALL caches)
+    {
+        let stream_bytes = 128usize * 1024 * 1024;
+        let stream_len = stream_bytes / 4;
+        let g_src = dev.empty_f32(stream_len);
+        let g_dst = dev.empty_f32(stream_len);
+        let g_red = dev.empty_f32(262_144);
+
+        dubu_kernels::stream_read_vec4(dev, &g_src, &g_red, stream_len);
+        dev.sync()?;
+        let t_r = Instant::now();
+        for _ in 0..iters {
+            dubu_kernels::stream_read_vec4(dev, &g_src, &g_red, stream_len);
+        }
+        dev.sync()?;
+        let read_ms = t_r.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let read_gbs = (stream_bytes as f64 / (read_ms / 1000.0)) / 1e9;
+
+        dubu_kernels::stream_copy_vec4(dev, &g_src, &g_dst, stream_len);
+        dev.sync()?;
+        let t_c = Instant::now();
+        for _ in 0..iters {
+            dubu_kernels::stream_copy_vec4(dev, &g_src, &g_dst, stream_len);
+        }
+        dev.sync()?;
+        let copy_ms = t_c.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let copy_gbs = ((stream_bytes * 2) as f64 / (copy_ms / 1000.0)) / 1e9;
+
+        println!(
+            "STREAM 128MiB (>LLC)         | Read: {read_ms:6.3} ms ({read_gbs:6.1} GB/s, {:.1}% peak) | Copy: {copy_ms:6.3} ms ({copy_gbs:6.1} GB/s, {:.1}% peak)",
+            (read_gbs / peak_bw) * 100.0,
+            (copy_gbs / peak_bw) * 100.0,
+        );
+    }
+
     // 1. Q4_K Direct vs Q4_K SoA GEMV across real LLM layer shapes
     // Including 14336x6144 (Qwen/Llama-27B MLP down/gate = 47.25 MiB > Strix Halo 32 MiB MALL!)
     for (rows, cols, label) in [
@@ -2089,6 +2125,7 @@ fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
         let g_table = dev.create_u32(&table);
         let g_q = dev.empty_f32(n_heads * head_dim);
         let g_out = dev.empty_f32(n_heads * head_dim);
+        let g_split = dev.empty_f32(n_heads * 16 * (head_dim + 2));
 
         for kv_q8 in [false, true] {
             let stride_u32 = if kv_q8 {
@@ -2099,13 +2136,14 @@ fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
             let words = n_blocks * block_size * n_kv_heads * stride_u32;
             let k_c = dev.empty_u32(words);
             let v_c = dev.empty_u32(words);
-            attention::flash_attention(
+            attention::flash_attention_with_split(
                 dev,
                 &g_q,
                 &g_table,
                 &k_c,
                 &v_c,
                 &g_out,
+                Some(&g_split),
                 ctx_len - 1,
                 1,
                 n_heads,
@@ -2118,13 +2156,14 @@ fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<()> {
             dev.sync()?;
             let t = Instant::now();
             for _ in 0..iters {
-                attention::flash_attention(
+                attention::flash_attention_with_split(
                     dev,
                     &g_q,
                     &g_table,
                     &k_c,
                     &v_c,
                     &g_out,
+                    Some(&g_split),
                     ctx_len - 1,
                     1,
                     n_heads,

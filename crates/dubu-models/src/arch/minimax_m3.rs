@@ -658,12 +658,19 @@ fn exchange_mm_comm_peer_bf16(
             len,
         );
         let n_bytes = len * 2;
-        let tx_bytes = dev.read_bytes(&scratch.mm_comm_bf16_tx)?;
+        dev.read_bytes_into(
+            &scratch.mm_comm_bf16_tx,
+            n_bytes,
+            &mut scratch.mm_comm_bf16_tx_host,
+        )?;
         let mut received = false;
-        match comm.exchange_peer_bytes_in_place_recv(&tx_bytes[..n_bytes], &mut |rmr| {
-            dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
-            received = true;
-        }) {
+        match comm.exchange_peer_bytes_in_place_recv(
+            &scratch.mm_comm_bf16_tx_host[..n_bytes],
+            &mut |rmr| {
+                dev.write_bytes(&scratch.mm_comm_bf16_rx, rmr);
+                received = true;
+            },
+        ) {
             Ok(()) => return Ok(received),
             Err(dubu_dist::DistError::Unsupported(_)) => {}
             Err(e) => return Err(ModelError::Unsupported(e.to_string())),
@@ -1759,13 +1766,9 @@ fn gpu_forward_minimax_m3_core(
         let attn_delta_buf = if is_tp {
             let t_c = Instant::now();
             let d = dist.unwrap();
-            let reduced_fb = if ffn_needs_fwht {
-                if exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)? {
-                    attn_peer_bf16 = true;
-                    None
-                } else {
-                    all_reduce_mm_comm_inplace(dev, &*d.comm, scratch, batch * h)?
-                }
+            let reduced_fb = if exchange_mm_comm_peer_bf16(dev, &*d.comm, scratch, batch * h)? {
+                attn_peer_bf16 = true;
+                None
             } else {
                 all_reduce_mm_comm_inplace(dev, &*d.comm, scratch, batch * h)?
             };
@@ -1811,6 +1814,18 @@ fn gpu_forward_minimax_m3_core(
                     eps,
                 );
             }
+        } else if attn_peer_bf16 {
+            norm::fused_add_comm_bf16_rms_norm(
+                dev,
+                &scratch.residual,
+                &scratch.mm_comm_buf,
+                &scratch.mm_comm_bf16_rx,
+                &layer.ffn_norm,
+                &scratch.normed,
+                batch,
+                h,
+                eps,
+            );
         } else {
             norm::fused_add_rms_norm(
                 dev,

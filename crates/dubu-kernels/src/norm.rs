@@ -221,6 +221,277 @@ fn rms_norm_add_residual_and_scale_kernel(
     }
 }
 
+#[cube]
+fn read_bf16_u32_elem(peer_bf16: &[u32], elem_idx: usize) -> f32 {
+    let p_word = peer_bf16[elem_idx / 2usize];
+    select(
+        (elem_idx & 1usize) == 0usize,
+        f32::reinterpret((p_word & 0xFFFFu32) << 16u32),
+        f32::reinterpret(p_word & 0xFFFF_0000u32),
+    )
+}
+
+/// Fused AllReduce BF16 add + in-place RMSNorm:
+/// `x_io = rms_norm(x_io + peer_bf16, weight, eps)`.
+#[cube(launch_unchecked)]
+fn fused_add_comm_bf16_rms_norm_inplace_kernel(
+    x_io: &mut [f32],
+    peer_bf16: &[u32],
+    weight: &[f32],
+    cols: u32,
+    eps: f32,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+
+    let mut local_ss = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        let elem_idx = row_off + c;
+        let v = x_io[elem_idx] + read_bf16_u32_elem(peer_bf16, elem_idx);
+        x_io[elem_idx] = v;
+        local_ss += v * v;
+        c += cube_dim;
+    }
+
+    let plane_ss = plane_sum(local_ss);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += shared[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(cols) + eps);
+
+    let mut c2 = tid;
+    while c2 < cols_usize {
+        let elem_idx = row_off + c2;
+        x_io[elem_idx] = x_io[elem_idx] * inv_rms * weight[c2];
+        c2 += cube_dim;
+    }
+}
+
+/// Fused BF16 Comm Add + Post-RMSNorm + Residual Add + Optional Output Scale + Pre-RMSNorm.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn fused_post_add_comm_bf16_scale_pre_rms_norm_kernel(
+    delta_local: &mut [f32],
+    peer_bf16: &[u32],
+    post_w: &[f32],
+    residual: &mut [f32],
+    pre_w: &[f32],
+    normed: &mut [f32],
+    cols: u32,
+    eps: f32,
+    out_scale: f32,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+
+    let mut local_ss_d = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        let elem_idx = row_off + c;
+        let v = delta_local[elem_idx] + read_bf16_u32_elem(peer_bf16, elem_idx);
+        delta_local[elem_idx] = v;
+        local_ss_d += v * v;
+        c += cube_dim;
+    }
+
+    let plane_ss_d = plane_sum(local_ss_d);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss_d;
+    }
+    sync_cube();
+
+    let mut total_ss_d = 0.0f32;
+    for p in 0..n_planes {
+        total_ss_d += shared[p];
+    }
+    let inv_rms_d = 1.0f32 / f32::sqrt(total_ss_d / f32::cast_from(cols) + eps);
+
+    let mut local_ss_r = 0.0f32;
+    let mut c2 = tid;
+    while c2 < cols_usize {
+        let r = (residual[row_off + c2] + delta_local[row_off + c2] * inv_rms_d * post_w[c2])
+            * out_scale;
+        residual[row_off + c2] = r;
+        local_ss_r += r * r;
+        c2 += cube_dim;
+    }
+
+    let plane_ss_r = plane_sum(local_ss_r);
+    sync_cube();
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss_r;
+    }
+    sync_cube();
+
+    let mut total_ss_r = 0.0f32;
+    for p in 0..n_planes {
+        total_ss_r += shared[p];
+    }
+    let inv_rms_r = 1.0f32 / f32::sqrt(total_ss_r / f32::cast_from(cols) + eps);
+
+    let mut c3 = tid;
+    while c3 < cols_usize {
+        normed[row_off + c3] = residual[row_off + c3] * inv_rms_r * pre_w[c3];
+        c3 += cube_dim;
+    }
+}
+
+/// Fused BF16 Comm Add + Post-RMSNorm + Residual Add + Optional Output Scale + Pre-RMSNorm + Q8_1 (`cols % 32 == 0`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn fused_post_add_comm_bf16_scale_pre_rms_norm_q8_1_kernel(
+    delta_local: &mut [f32],
+    peer_bf16: &[u32],
+    post_w: &[f32],
+    residual: &mut [f32],
+    pre_w: &[f32],
+    x_q8_qs: &mut [u32],
+    x_q8_scales: &mut [f32],
+    cols: u32,
+    eps: f32,
+    out_scale: f32,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+
+    let mut local_ss_d = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        let elem_idx = row_off + c;
+        let v = delta_local[elem_idx] + read_bf16_u32_elem(peer_bf16, elem_idx);
+        delta_local[elem_idx] = v;
+        local_ss_d += v * v;
+        c += cube_dim;
+    }
+
+    let plane_ss_d = plane_sum(local_ss_d);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss_d;
+    }
+    sync_cube();
+
+    let mut total_ss_d = 0.0f32;
+    for p in 0..n_planes {
+        total_ss_d += shared[p];
+    }
+    let inv_rms_d = 1.0f32 / f32::sqrt(total_ss_d / f32::cast_from(cols) + eps);
+
+    let mut local_ss_r = 0.0f32;
+    let mut c2 = tid;
+    while c2 < cols_usize {
+        let r = (residual[row_off + c2] + delta_local[row_off + c2] * inv_rms_d * post_w[c2])
+            * out_scale;
+        residual[row_off + c2] = r;
+        local_ss_r += r * r;
+        c2 += cube_dim;
+    }
+
+    let plane_ss_r = plane_sum(local_ss_r);
+    sync_cube();
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss_r;
+    }
+    sync_cube();
+
+    let mut total_ss_r = 0.0f32;
+    for p in 0..n_planes {
+        total_ss_r += shared[p];
+    }
+    let inv_rms_r = 1.0f32 / f32::sqrt(total_ss_r / f32::cast_from(cols) + eps);
+
+    let blocks_per_row = cols_usize / 32usize;
+    let n_iters = blocks_per_row.div_ceil(8usize);
+    let blk_group = tid / 32usize;
+    let blk_lane = tid % 32usize;
+    let mut sh_vals = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_max = Shared::<[f32]>::new_slice(64usize);
+
+    for it in 0..n_iters {
+        let b = it * 8usize + blk_group;
+        let active = b < blocks_per_row;
+        let c_off = b * 32usize + blk_lane;
+        sh_vals[tid] = if active {
+            residual[row_off + c_off] * inv_rms_r * pre_w[c_off]
+        } else {
+            0.0f32
+        };
+        sync_cube();
+
+        if blk_lane < 8usize {
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let m0 = f32::abs(sh_vals[base]);
+            let m1 = f32::abs(sh_vals[base + 1usize]);
+            let m2 = f32::abs(sh_vals[base + 2usize]);
+            let m3 = f32::abs(sh_vals[base + 3usize]);
+            sh_max[blk_group * 8usize + blk_lane] = f32::max(f32::max(m0, m1), f32::max(m2, m3));
+        }
+        sync_cube();
+
+        if active && blk_lane < 8usize {
+            let mbase = blk_group * 8usize;
+            let mut amax = sh_max[mbase];
+            #[unroll]
+            for j in 1usize..8usize {
+                amax = f32::max(amax, sh_max[mbase + j]);
+            }
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            if blk_lane == 0usize {
+                x_q8_scales[row * blocks_per_row + b] = d;
+            }
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let q0 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q1 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 1usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q2 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 2usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q3 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 3usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let packed = (u32::reinterpret(q0) & 0xFFu32)
+                | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+                | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+                | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+            x_q8_qs[(row * blocks_per_row + b) * 8usize + blk_lane] = packed;
+        }
+        sync_cube();
+    }
+}
+
 /// Fused Post-RMSNorm + Residual Add + Optional Output Scale + Pre-RMSNorm:
 /// `residual = (residual + rms_norm(delta, post_w, eps)) * out_scale`, then `normed = rms_norm(residual, pre_w, eps)`.
 #[cube(launch_unchecked)]
@@ -528,6 +799,102 @@ pub fn rms_norm_add_residual_and_scale(
             x.as_arg(),
             weight.as_arg(),
             residual.as_arg(),
+            cols as u32,
+            eps,
+            out_scale,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_add_comm_bf16_rms_norm_inplace(
+    dev: &UmaDevice,
+    x_io: &GpuBuffer,
+    peer_bf16_u32: &GpuBuffer,
+    weight: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        fused_add_comm_bf16_rms_norm_inplace_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            x_io.as_arg(),
+            peer_bf16_u32.as_arg(),
+            weight.as_arg(),
+            cols as u32,
+            eps,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_post_add_comm_bf16_scale_pre_rms_norm_q8_1(
+    dev: &UmaDevice,
+    delta_local: &GpuBuffer,
+    peer_bf16_u32: &GpuBuffer,
+    post_w: &GpuBuffer,
+    residual: &GpuBuffer,
+    pre_w: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+    out_scale: f32,
+) {
+    debug_assert!(cols.is_multiple_of(32));
+    unsafe {
+        fused_post_add_comm_bf16_scale_pre_rms_norm_q8_1_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(256),
+            delta_local.as_arg(),
+            peer_bf16_u32.as_arg(),
+            post_w.as_arg(),
+            residual.as_arg(),
+            pre_w.as_arg(),
+            x_q8_qs.as_arg(),
+            x_q8_scales.as_arg(),
+            cols as u32,
+            eps,
+            out_scale,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_post_add_comm_bf16_scale_pre_rms_norm(
+    dev: &UmaDevice,
+    delta_local: &GpuBuffer,
+    peer_bf16_u32: &GpuBuffer,
+    post_w: &GpuBuffer,
+    residual: &GpuBuffer,
+    pre_w: &GpuBuffer,
+    normed: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+    out_scale: f32,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        fused_post_add_comm_bf16_scale_pre_rms_norm_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            delta_local.as_arg(),
+            peer_bf16_u32.as_arg(),
+            post_w.as_arg(),
+            residual.as_arg(),
+            pre_w.as_arg(),
+            normed.as_arg(),
             cols as u32,
             eps,
             out_scale,

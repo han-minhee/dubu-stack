@@ -31,6 +31,16 @@ fn pack_f32_vec4(a: f32, b: f32, c: f32, d: f32) -> Vector<f32, Const<4>> {
 }
 
 #[cube]
+fn u6_to_f32_signed_magic(q: u32) -> f32 {
+    f32::reinterpret(0x4B00_0000u32 | (q & 0x3Fu32)) - 8388640.0f32
+}
+
+#[cube]
+fn u4_to_f32_unsigned_magic(nib: u32) -> f32 {
+    f32::reinterpret(0x4B00_0000u32 | (nib & 0x0Fu32)) - 8388608.0f32
+}
+
+#[cube]
 #[allow(clippy::too_many_arguments)]
 fn load_x_tile_64x32_f32_vec4(
     x: &[Vector<f32, Const<4>>],
@@ -2557,6 +2567,1133 @@ pub fn gemm_f32(
     dev.record_launch();
 }
 
+/// Load `64 x 32` `X` tile (`f32 vec4 -> f16`) into `sh_x` (`stride = 40`) using 256 threads.
+#[cube]
+pub(crate) fn cmma8_load_x_64x32(
+    x: &[Vector<f32, Const<4>>],
+    sh_x: &mut Shared<[f16]>,
+    tid: usize,
+    k_blk: usize,
+    b_base: usize,
+    batch_u: usize,
+    vec4_cols: usize,
+    x_scale: f32,
+) {
+    let x_kv = tid % 8usize;
+    let x_r0 = tid / 8usize;
+    #[unroll]
+    for pass in 0..2usize {
+        let m = pass * 32usize + x_r0;
+        let gb = b_base + m;
+        let xv = if gb < batch_u {
+            x[gb * vec4_cols + k_blk * 8usize + x_kv]
+        } else {
+            Vector::new(0.0f32)
+        };
+        let sh_off = m * 40usize + x_kv * 4usize;
+        #[unroll]
+        for c in 0..4usize {
+            sh_x[sh_off + c] = f16::cast_from(xv.extract(c) * x_scale);
+        }
+    }
+}
+
+/// Execute `BK=32` (`4 x 8`) step for an `8x8x8` CMMA warp owning a `32 x 16` output subtile (`4 x 2` tiles).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmma8_64x64_step_bk32(
+    sh_x: &Shared<[f16]>,
+    sh_w: &Shared<[f16]>,
+    c00: &cmma::Matrix<f32>,
+    c01: &cmma::Matrix<f32>,
+    c10: &cmma::Matrix<f32>,
+    c11: &cmma::Matrix<f32>,
+    c20: &cmma::Matrix<f32>,
+    c21: &cmma::Matrix<f32>,
+    c30: &cmma::Matrix<f32>,
+    c31: &cmma::Matrix<f32>,
+    wm: usize,
+    wn: usize,
+) {
+    let mut a0 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a1 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a2 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a3 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::A,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b0 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+    let mut b1 = unsafe {
+        cmma::Matrix::<f16>::uninitialized(
+            MatrixIdent::B,
+            8usize,
+            8usize,
+            8usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+    #[unroll]
+    for k_sub in 0..4usize {
+        let k_off = k_sub * 8usize;
+        cmma::load(
+            &mut a0,
+            sh_x.slice((wm * 32usize) * 40usize + k_off, 2560usize),
+            40u32,
+        );
+        cmma::load(
+            &mut a1,
+            sh_x.slice((wm * 32usize + 8usize) * 40usize + k_off, 2560usize),
+            40u32,
+        );
+        cmma::load(
+            &mut a2,
+            sh_x.slice((wm * 32usize + 16usize) * 40usize + k_off, 2560usize),
+            40u32,
+        );
+        cmma::load(
+            &mut a3,
+            sh_x.slice((wm * 32usize + 24usize) * 40usize + k_off, 2560usize),
+            40u32,
+        );
+        cmma::load(
+            &mut b0,
+            sh_w.slice((wn * 16usize) * 40usize + k_off, 2560usize),
+            40u32,
+        );
+        cmma::load(
+            &mut b1,
+            sh_w.slice((wn * 16usize + 8usize) * 40usize + k_off, 2560usize),
+            40u32,
+        );
+
+        cmma::execute(&a0, &b0, c00, c00);
+        cmma::execute(&a1, &b0, c10, c10);
+        cmma::execute(&a2, &b0, c20, c20);
+        cmma::execute(&a3, &b0, c30, c30);
+
+        cmma::execute(&a0, &b1, c01, c01);
+        cmma::execute(&a1, &b1, c11, c11);
+        cmma::execute(&a2, &b1, c21, c21);
+        cmma::execute(&a3, &b1, c31, c31);
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn store_cmma8_tile_8x8(
+    sh_out: &mut Shared<[f32]>,
+    out: &mut [f32],
+    c_mat: &cmma::Matrix<f32>,
+    p: usize,
+    lane: usize,
+    b_tile: usize,
+    r_tile: usize,
+    batch_u: usize,
+    rows_u: usize,
+    inv_x_scale: f32,
+) {
+    let sh_base = p * 64usize;
+    cmma::store(
+        sh_out.slice_mut(sh_base, sh_base + 64usize),
+        c_mat,
+        8u32,
+        MatrixLayout::RowMajor,
+    );
+    sync_plane();
+    let mut idx = lane;
+    while idx < 64usize {
+        let gm = b_tile + (idx / 8usize);
+        let gn = r_tile + (idx % 8usize);
+        if gm < batch_u && gn < rows_u {
+            out[gm * rows_u + gn] = sh_out[sh_base + idx] * inv_x_scale;
+        }
+        idx += 32usize;
+    }
+    sync_plane();
+}
+
+/// Store all 8 `8x8` tiles owned by one warp in a `64x64` (`2x4` warp) CMMA8 workgroup.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_cmma8_64x64_tiles(
+    sh_out: &mut Shared<[f32]>,
+    out: &mut [f32],
+    c00: &cmma::Matrix<f32>,
+    c01: &cmma::Matrix<f32>,
+    c10: &cmma::Matrix<f32>,
+    c11: &cmma::Matrix<f32>,
+    c20: &cmma::Matrix<f32>,
+    c21: &cmma::Matrix<f32>,
+    c30: &cmma::Matrix<f32>,
+    c31: &cmma::Matrix<f32>,
+    p: usize,
+    lane: usize,
+    b_warp: usize,
+    r_warp: usize,
+    batch_u: usize,
+    rows_u: usize,
+    inv_x_scale: f32,
+) {
+    store_cmma8_tile_8x8(
+        sh_out,
+        out,
+        c00,
+        p,
+        lane,
+        b_warp,
+        r_warp,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_cmma8_tile_8x8(
+        sh_out,
+        out,
+        c01,
+        p,
+        lane,
+        b_warp,
+        r_warp + 8usize,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_cmma8_tile_8x8(
+        sh_out,
+        out,
+        c10,
+        p,
+        lane,
+        b_warp + 8usize,
+        r_warp,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_cmma8_tile_8x8(
+        sh_out,
+        out,
+        c11,
+        p,
+        lane,
+        b_warp + 8usize,
+        r_warp + 8usize,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_cmma8_tile_8x8(
+        sh_out,
+        out,
+        c20,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_cmma8_tile_8x8(
+        sh_out,
+        out,
+        c21,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp + 8usize,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_cmma8_tile_8x8(
+        sh_out,
+        out,
+        c30,
+        p,
+        lane,
+        b_warp + 24usize,
+        r_warp,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+    store_cmma8_tile_8x8(
+        sh_out,
+        out,
+        c31,
+        p,
+        lane,
+        b_warp + 24usize,
+        r_warp + 8usize,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+}
+
+/// Wave32 `64x64x32` Apple CMMA `8x8x8` kernel for `F16Packed` weights.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_f16_packed_cmma8_64x64_metal_kernel(
+    w: &[Vector<f16, Const<4>>],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 32usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let w_r = tid / 4usize;
+    let w_kc = tid % 4usize;
+    let gr = r_base + w_r;
+    let row_valid = gr < rows_u;
+    let sh_w_off = w_r * 40usize + w_kc * 8usize;
+
+    for blk in 0..k_tiles {
+        cmma8_load_x_64x32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        #[unroll]
+        for sub in 0..2usize {
+            let kv = blk * 8usize + w_kc * 2usize + sub;
+            let wv = if row_valid {
+                w[gr * vec4_cols + kv]
+            } else {
+                Vector::new(f16::new(0.0f32))
+            };
+            let dst = sh_w_off + sub * 4usize;
+            #[unroll]
+            for c in 0..4usize {
+                sh_w[dst + c] = wv.extract(c);
+            }
+        }
+        sync_cube();
+        cmma8_64x64_step_bk32(
+            &sh_x,
+            &sh_w,
+            &c00,
+            &c01,
+            &c10,
+            &c11,
+            &c20,
+            &c21,
+            &c30,
+            &c31,
+            p / 4usize,
+            p % 4usize,
+        );
+        sync_cube();
+    }
+    store_cmma8_64x64_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        &c20,
+        &c21,
+        &c30,
+        &c31,
+        p,
+        lane,
+        b_base + (p / 4usize) * 32usize,
+        r_base + (p % 4usize) * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
+/// Wave32 `64x64x32` Apple CMMA `8x8x8` kernel for `Q8_0` SoA weights.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q8_0_cmma8_64x64_metal_kernel(
+    qs: &[u32],
+    scales: &[f16],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+    qs_row_stride_u32: u32,
+    scales_per_row_u32: u32,
+    x_scale: f32,
+    inv_x_scale: f32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 32usize;
+    let qs_stride = qs_row_stride_u32 as usize;
+    let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let w_r = tid / 4usize;
+    let w_kc = tid % 4usize;
+    let gr = r_base + w_r;
+    let row_valid = gr < rows_u;
+    let sh_w_off = w_r * 40usize + w_kc * 8usize;
+
+    for blk in 0..k_tiles {
+        cmma8_load_x_64x32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, x_scale);
+        let d = if row_valid {
+            f32::cast_from(scales[gr * spr_f16 + blk])
+        } else {
+            0.0f32
+        };
+        #[unroll]
+        for sub in 0..2usize {
+            let qw = if row_valid {
+                qs[gr * qs_stride + blk * 8usize + w_kc * 2usize + sub]
+            } else {
+                0u32
+            };
+            let dst = sh_w_off + sub * 4usize;
+            #[unroll]
+            for byte_i in 0..4usize {
+                let q = sign_extend_i8((qw >> ((byte_i * 8usize) as u32)) & 0xFFu32);
+                sh_w[dst + byte_i] = f16::cast_from(q * d);
+            }
+        }
+        sync_cube();
+        cmma8_64x64_step_bk32(
+            &sh_x,
+            &sh_w,
+            &c00,
+            &c01,
+            &c10,
+            &c11,
+            &c20,
+            &c21,
+            &c30,
+            &c31,
+            p / 4usize,
+            p % 4usize,
+        );
+        sync_cube();
+    }
+    store_cmma8_64x64_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        &c20,
+        &c21,
+        &c30,
+        &c31,
+        p,
+        lane,
+        b_base + (p / 4usize) * 32usize,
+        r_base + (p % 4usize) * 16usize,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+    );
+}
+
+/// Wave32 `64x64x32` Apple CMMA `8x8x8` kernel for `Q4_0` SoA weights.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q4_0_cmma8_64x64_metal_kernel(
+    qs: &[u32],
+    scales: &[f16],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+    scales_per_row_u32: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 32usize;
+    let qs_stride = k_tiles * 4usize;
+    let spr_f16 = (scales_per_row_u32 as usize) * 2usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let w_r = tid / 4usize;
+    let w_kc = tid % 4usize;
+    let gr = r_base + w_r;
+    let row_valid = gr < rows_u;
+    let sh_row = w_r * 40usize + w_kc * 4usize;
+
+    for blk in 0..k_tiles {
+        cmma8_load_x_64x32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        let d = if row_valid {
+            f32::cast_from(scales[gr * spr_f16 + blk])
+        } else {
+            0.0f32
+        };
+        let qw = if row_valid {
+            qs[gr * qs_stride + blk * 4usize + w_kc]
+        } else {
+            0u32
+        };
+        #[unroll]
+        for byte_i in 0..4usize {
+            let b = (qw >> ((byte_i * 8usize) as u32)) & 0xFFu32;
+            sh_w[sh_row + byte_i] = f16::cast_from((f32::cast_from(b & 0x0Fu32) - 8.0f32) * d);
+            sh_w[sh_row + 16usize + byte_i] =
+                f16::cast_from((f32::cast_from(b >> 4u32) - 8.0f32) * d);
+        }
+        sync_cube();
+        cmma8_64x64_step_bk32(
+            &sh_x,
+            &sh_w,
+            &c00,
+            &c01,
+            &c10,
+            &c11,
+            &c20,
+            &c21,
+            &c30,
+            &c31,
+            p / 4usize,
+            p % 4usize,
+        );
+        sync_cube();
+    }
+    store_cmma8_64x64_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        &c20,
+        &c21,
+        &c30,
+        &c31,
+        p,
+        lane,
+        b_base + (p / 4usize) * 32usize,
+        r_base + (p % 4usize) * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
+/// Wave32 `64x64x32` Apple CMMA `8x8x8` kernel for `Q4_K` SoA weights.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q4k_cmma8_64x64_metal_kernel(
+    qs: &[u32],
+    scales_mins: &[f16],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 32usize;
+    let qs_stride = (cols_u / 256usize) * 32usize;
+    let spr_f16 = (cols_u / 256usize) * 16usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let w_r = tid / 4usize;
+    let w_kc = tid % 4usize;
+    let gr = r_base + w_r;
+    let row_valid = gr < rows_u;
+    let sh_w_off = w_r * 40usize + w_kc * 8usize;
+
+    for blk in 0..k_tiles {
+        cmma8_load_x_64x32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        let sb = blk / 8usize;
+        let kt = blk % 8usize;
+        let chunk = kt / 2usize;
+        let use_hi = (kt % 2usize) != 0usize;
+        let sm_off = blk * 2usize;
+        let d = if row_valid {
+            f32::cast_from(scales_mins[gr * spr_f16 + sm_off])
+        } else {
+            0.0f32
+        };
+        let m = if row_valid {
+            f32::cast_from(scales_mins[gr * spr_f16 + sm_off + 1usize])
+        } else {
+            0.0f32
+        };
+        let q_base = sb * 32usize + chunk * 8usize + w_kc * 2usize;
+        #[unroll]
+        for sub in 0..2usize {
+            let qw = if row_valid {
+                qs[gr * qs_stride + q_base + sub]
+            } else {
+                0u32
+            };
+            let dst = sh_w_off + sub * 4usize;
+            #[unroll]
+            for byte_i in 0..4usize {
+                let b = (qw >> ((byte_i * 8usize) as u32)) & 0xFFu32;
+                let nib = select(use_hi, b >> 4u32, b & 0x0Fu32);
+                sh_w[dst + byte_i] = f16::cast_from(f32::cast_from(nib) * d - m);
+            }
+        }
+        sync_cube();
+        cmma8_64x64_step_bk32(
+            &sh_x,
+            &sh_w,
+            &c00,
+            &c01,
+            &c10,
+            &c11,
+            &c20,
+            &c21,
+            &c30,
+            &c31,
+            p / 4usize,
+            p % 4usize,
+        );
+        sync_cube();
+    }
+    store_cmma8_64x64_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        &c20,
+        &c21,
+        &c30,
+        &c31,
+        p,
+        lane,
+        b_base + (p / 4usize) * 32usize,
+        r_base + (p % 4usize) * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
+/// Wave32 `64x64x32` Apple CMMA `8x8x8` kernel for `Q6_K` SoA weights.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q6k_cmma8_64x64_metal_kernel(
+    ql: &[u32],
+    qh: &[u32],
+    scales: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let n_sub = (cols_u / 256usize) * 16usize;
+    let k_tiles = n_sub / 2usize;
+    let ql_stride = n_sub * 2usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(2560usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(512usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let w_r = tid / 4usize;
+    let w_kc = tid % 4usize;
+    let sub_off = w_kc / 2usize;
+    let wi = w_kc % 2usize;
+    let qh_shift_base = (wi * 16usize) as u32;
+    let gr = r_base + w_r;
+    let row_valid = gr < rows_u;
+    let sh_w_off = w_r * 40usize + w_kc * 8usize;
+
+    for blk in 0..k_tiles {
+        cmma8_load_x_64x32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        let sc_w = if row_valid {
+            scales[gr * k_tiles + blk]
+        } else {
+            0u32
+        };
+        let d = if sub_off == 0usize {
+            unpack_f16_lo(sc_w)
+        } else {
+            unpack_f16_hi(sc_w)
+        };
+        let s_idx = blk * 2usize + sub_off;
+        let qh_w = if row_valid {
+            qh[gr * n_sub + s_idx]
+        } else {
+            0u32
+        };
+        let ql_w = if row_valid {
+            ql[gr * ql_stride + s_idx * 2usize + wi]
+        } else {
+            0u32
+        };
+        #[unroll]
+        for w_i in 0..8usize {
+            let l_sh = (w_i * 4usize) as u32;
+            let h_sh = qh_shift_base + (w_i * 2usize) as u32;
+            let q = ((ql_w >> l_sh) & 0x0Fu32) | (((qh_w >> h_sh) & 0x03u32) << 4u32);
+            sh_w[sh_w_off + w_i] = f16::cast_from((f32::cast_from(q) - 32.0f32) * d);
+        }
+        sync_cube();
+        cmma8_64x64_step_bk32(
+            &sh_x,
+            &sh_w,
+            &c00,
+            &c01,
+            &c10,
+            &c11,
+            &c20,
+            &c21,
+            &c30,
+            &c31,
+            p / 4usize,
+            p % 4usize,
+        );
+        sync_cube();
+    }
+    store_cmma8_64x64_tiles(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        &c20,
+        &c21,
+        &c30,
+        &c31,
+        p,
+        lane,
+        b_base + (p / 4usize) * 32usize,
+        r_base + (p % 4usize) * 16usize,
+        batch_u,
+        rows_u,
+        1.0f32,
+    );
+}
+
 pub fn gemm_f16_packed(
     dev: &UmaDevice,
     w_packed: &GpuBuffer,
@@ -2566,6 +3703,31 @@ pub fn gemm_f16_packed(
     rows: usize,
     cols: usize,
 ) {
+    if !dev.supports_cmma_f16_f32
+        && dev.supports_cmma8_f16_f32
+        && dev.profile.plane_dim == 32
+        && batch >= 8
+        && cols.is_multiple_of(32)
+        && x.len.is_multiple_of(4)
+        && w_packed.len.is_multiple_of(2)
+    {
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_f16_packed_cmma8_64x64_metal_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                w_packed.as_f16_vec4_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if dev.supports_f16
         && cols.is_multiple_of(32)
         && x.len.is_multiple_of(4)
@@ -6853,6 +8015,35 @@ fn gemm_q8_0_soa_with_scratch_inner(
     ) {
         return;
     }
+    if !dev.supports_cmma_f16_f32
+        && dev.supports_cmma8_f16_f32
+        && dev.profile.plane_dim == 32
+        && batch >= 8
+        && cols.is_multiple_of(32)
+        && x.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_q8_0_cmma8_64x64_metal_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                qs.as_arg(),
+                scales.as_f16_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                qs_row_stride_u32 as u32,
+                scales_per_row_u32 as u32,
+                x_scale_f16,
+                inv_x_scale_f16,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if dev.supports_f16 && cols <= 8192 && cols.is_multiple_of(32) && x.len.is_multiple_of(4) {
         let (count, dim) = gemm_grid_64x64_wave(batch, rows);
         unsafe {
@@ -7406,6 +8597,442 @@ pub(crate) fn wmma_64x128_step_w32<F: Float>(
     }
 }
 
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn wmma_64x128_load_x_bk64<F: Float>(
+    x: &[Vector<f32, Const<4>>],
+    sh_x: &mut Shared<[F]>,
+    tid: usize,
+    k_blk: usize,
+    b_base: usize,
+    batch_u: usize,
+    vec4_cols: usize,
+) {
+    let x_kv = tid % 16usize;
+    let x_r0 = tid / 16usize;
+    #[unroll]
+    for pass in 0..4usize {
+        let m = pass * 16usize + x_r0;
+        let gb = b_base + m;
+        let xv = if gb < batch_u {
+            x[gb * vec4_cols + k_blk * 16usize + x_kv]
+        } else {
+            Vector::new(0.0f32)
+        };
+        let sh_off = m * 72usize + x_kv * 4usize;
+        #[unroll]
+        for c in 0..4usize {
+            sh_x[sh_off + c] = F::cast_from(xv.extract(c));
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn wmma_64x128_step_bk64_w32<F: Float>(
+    sh_x: &Shared<[F]>,
+    sh_w: &Shared<[F]>,
+    c00: &cmma::Matrix<f32>,
+    c01: &cmma::Matrix<f32>,
+    c10: &cmma::Matrix<f32>,
+    c11: &cmma::Matrix<f32>,
+    wm: usize,
+    wn: usize,
+) {
+    let mut a0 = unsafe {
+        cmma::Matrix::<F>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut a1 = unsafe {
+        cmma::Matrix::<F>::uninitialized(
+            MatrixIdent::A,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::RowMajor,
+        )
+    };
+    let mut b_mat = unsafe {
+        cmma::Matrix::<F>::uninitialized(
+            MatrixIdent::B,
+            16usize,
+            16usize,
+            16usize,
+            MatrixLayout::ColMajor,
+        )
+    };
+    #[unroll]
+    for k_sub in 0..4usize {
+        let k_off = k_sub * 16usize;
+        cmma::load(
+            &mut a0,
+            sh_x.slice((wm * 32usize) * 72usize + k_off, 4608usize),
+            72u32,
+        );
+        cmma::load(
+            &mut a1,
+            sh_x.slice((wm * 32usize + 16usize) * 72usize + k_off, 4608usize),
+            72u32,
+        );
+        cmma::load(
+            &mut b_mat,
+            sh_w.slice((wn * 32usize) * 72usize + k_off, 9216usize),
+            72u32,
+        );
+        cmma::execute(&a0, &b_mat, c00, c00);
+        cmma::execute(&a1, &b_mat, c10, c10);
+        cmma::load(
+            &mut b_mat,
+            sh_w.slice((wn * 32usize + 16usize) * 72usize + k_off, 9216usize),
+            72u32,
+        );
+        cmma::execute(&a0, &b_mat, c01, c01);
+        cmma::execute(&a1, &b_mat, c11, c11);
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn store_wmma_64x128_tiles_half(
+    sh_out: &mut Shared<[f32]>,
+    out: &mut [f32],
+    c00: &cmma::Matrix<f32>,
+    c01: &cmma::Matrix<f32>,
+    c10: &cmma::Matrix<f32>,
+    c11: &cmma::Matrix<f32>,
+    p: usize,
+    lane: usize,
+    b_base: usize,
+    r_base: usize,
+    wm: usize,
+    wn: usize,
+    batch_u: usize,
+    rows_u: usize,
+) {
+    let b_warp = b_base + wm * 32usize;
+    let r_warp = r_base + wn * 32usize;
+    store_wmma_tile_f32_half(
+        sh_out, out, c00, p, lane, b_warp, r_warp, batch_u, rows_u, 0usize, 1.0f32,
+    );
+    store_wmma_tile_f32_half(
+        sh_out,
+        out,
+        c01,
+        p,
+        lane,
+        b_warp,
+        r_warp + 16usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32_half(
+        sh_out,
+        out,
+        c10,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+    store_wmma_tile_f32_half(
+        sh_out,
+        out,
+        c11,
+        p,
+        lane,
+        b_warp + 16usize,
+        r_warp + 16usize,
+        batch_u,
+        rows_u,
+        0usize,
+        1.0f32,
+    );
+}
+
+/// Wave32 `64x128x64` WMMA `Q4_K` SoA GEMM (`31.0 KiB` LDS -> 2 WGs/CU on `gfx1151`, halves `sync_cube()` and `qs` loads).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q4k_wmma_64x128_bk64_w32_kernel(
+    qs: &[u32],
+    scales_mins: &[f16],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 128usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 64usize;
+    let qs_stride = (cols_u / 256usize) * 32usize;
+    let spr_f16 = (cols_u / 256usize) * 16usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(9216usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(1024usize);
+
+    let wm = p / 4usize;
+    let wn = p % 4usize;
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let w_u32 = tid % 8usize;
+    let w_r0 = tid / 8usize;
+    for blk in 0..k_tiles {
+        wmma_64x128_load_x_bk64(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        let sb = blk / 4usize;
+        let chunk = blk % 4usize;
+        let sm_base = sb * 16usize + chunk * 4usize;
+        let q_off = sb * 32usize + chunk * 8usize + w_u32;
+
+        #[unroll]
+        for pass in 0..4usize {
+            let lr = pass * 32usize + w_r0;
+            let gr = r_base + lr;
+            let valid = gr < rows_u;
+            let d0 = if valid {
+                f32::cast_from(scales_mins[gr * spr_f16 + sm_base])
+            } else {
+                0.0f32
+            };
+            let m0 = if valid {
+                f32::cast_from(scales_mins[gr * spr_f16 + sm_base + 1usize])
+            } else {
+                0.0f32
+            };
+            let d1 = if valid {
+                f32::cast_from(scales_mins[gr * spr_f16 + sm_base + 2usize])
+            } else {
+                0.0f32
+            };
+            let m1 = if valid {
+                f32::cast_from(scales_mins[gr * spr_f16 + sm_base + 3usize])
+            } else {
+                0.0f32
+            };
+            let qw = if valid {
+                qs[gr * qs_stride + q_off]
+            } else {
+                0u32
+            };
+            let sh_row = lr * 72usize + w_u32 * 4usize;
+            #[unroll]
+            for byte_i in 0..4usize {
+                let b = (qw >> ((byte_i * 8usize) as u32)) & 0xFFu32;
+                let nib_lo = b & 0x0Fu32;
+                let nib_hi = b >> 4u32;
+                sh_w[sh_row + byte_i] = f16::cast_from(f32::cast_from(nib_lo) * d0 - m0);
+                sh_w[sh_row + 32usize + byte_i] = f16::cast_from(f32::cast_from(nib_hi) * d1 - m1);
+            }
+        }
+        sync_cube();
+        wmma_64x128_step_bk64_w32(&sh_x, &sh_w, &c00, &c01, &c10, &c11, wm, wn);
+        sync_cube();
+    }
+
+    store_wmma_64x128_tiles_half(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        p,
+        lane,
+        b_base,
+        r_base,
+        wm,
+        wn,
+        batch_u,
+        rows_u,
+    );
+}
+
+/// Wave32 `64x128x64` WMMA `Q6_K` SoA GEMM (`31.0 KiB` LDS -> 2 WGs/CU on `gfx1151`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q6k_wmma_64x128_bk64_w32_kernel(
+    ql: &[u32],
+    qh: &[u32],
+    scales: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 128usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 64usize;
+    let n_sub = (cols_u / 256usize) * 16usize;
+    let ql_stride = n_sub * 2usize;
+    let sc_stride = n_sub / 2usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(9216usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(1024usize);
+
+    let wm = p / 4usize;
+    let wn = p % 4usize;
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let kc = tid % 8usize;
+    let w_r0 = tid / 8usize;
+    let s_off = kc / 2usize;
+    let wi = kc % 2usize;
+    let hi_sc = (s_off % 2usize) != 0usize;
+    let qh_shift_base = (wi * 16usize) as u32;
+
+    for blk in 0..k_tiles {
+        wmma_64x128_load_x_bk64(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        let s_idx = blk * 4usize + s_off;
+        let sc_idx = s_idx / 2usize;
+        let ql_idx = s_idx * 2usize + wi;
+
+        #[unroll]
+        for pass in 0..4usize {
+            let lr = pass * 32usize + w_r0;
+            let gr = r_base + lr;
+            let valid = gr < rows_u;
+            let sc_w = if valid {
+                scales[gr * sc_stride + sc_idx]
+            } else {
+                0u32
+            };
+            let d = if valid {
+                select(hi_sc, unpack_f16_hi(sc_w), unpack_f16_lo(sc_w))
+            } else {
+                0.0f32
+            };
+            let qh_w = if valid { qh[gr * n_sub + s_idx] } else { 0u32 };
+            let ql_w = if valid {
+                ql[gr * ql_stride + ql_idx]
+            } else {
+                0u32
+            };
+            let sh_row = lr * 72usize + kc * 8usize;
+            #[unroll]
+            for w_i in 0..8usize {
+                let l_sh = (w_i * 4usize) as u32;
+                let h_sh = qh_shift_base + (w_i * 2usize) as u32;
+                let q_u6 = ((ql_w >> l_sh) & 0x0Fu32) | (((qh_w >> h_sh) & 0x03u32) << 4u32);
+                sh_w[sh_row + w_i] = f16::cast_from(u6_to_f32_signed_magic(q_u6) * d);
+            }
+        }
+        sync_cube();
+        wmma_64x128_step_bk64_w32(&sh_x, &sh_w, &c00, &c01, &c10, &c11, wm, wn);
+        sync_cube();
+    }
+
+    store_wmma_64x128_tiles_half(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        p,
+        lane,
+        b_base,
+        r_base,
+        wm,
+        wn,
+        batch_u,
+        rows_u,
+    );
+}
+
 /// Wave32 `64x128x32` WMMA `Q4_0` SoA GEMM (`f16 -> f32` tensor cores).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -7765,6 +9392,32 @@ pub fn gemm_q4_0_soa(
         dev.record_launch();
         return;
     }
+    if !dev.supports_cmma_f16_f32
+        && dev.supports_cmma8_f16_f32
+        && dev.profile.plane_dim == 32
+        && batch >= 8
+        && cols.is_multiple_of(32)
+        && x.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_q4_0_cmma8_64x64_metal_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                qs.as_arg(),
+                scales.as_f16_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                scales_per_row_u32 as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if dev.supports_f16 && cols.is_multiple_of(32) && x.len.is_multiple_of(4) {
         let (count, dim) = gemm_grid_64x64_wave(batch, rows);
         unsafe {
@@ -7822,6 +9475,197 @@ pub fn gemm_q4_0_soa(
     dev.record_launch();
 }
 
+/// `64x64x32` F32 `vec4`-shared register-tiled prefill GEMM (`4x8` tile/thread, `CubeDim = 128`)
+/// for UMA-SoA `Q4_K` on non-F16 backends (e.g., Qualcomm Adreno / `wgpu`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_64x64_q4k_f32_vec4_kernel(
+    qs: &[u32],
+    scales_mins: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let m_base = (CUBE_POS_X as usize) * BLK64_N;
+    let b_base = (CUBE_POS_Y as usize) * BLK64_M;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let batch_u = batch as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 32usize;
+    let qs_stride = (cols_u / 256usize) * 32usize;
+
+    let mut buf_w = Shared::<[Vector<f32, Const<4>>]>::new_slice(512usize);
+    let mut buf_x = Shared::<[Vector<f32, Const<4>>]>::new_slice(512usize);
+
+    let mut c0 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c4 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c5 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c6 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c7 = Vector::<f32, Const<4>>::new(0.0f32);
+
+    let th_r = tid % 16usize;
+    let th_c = tid / 16usize;
+    let bg0 = th_c * 2usize;
+    let bg1 = bg0 + 1usize;
+
+    let mg = tid / 4usize;
+    let kc = tid % 4usize;
+    let gm0 = m_base + mg * 4usize;
+    let gm1 = gm0 + 1usize;
+    let gm2 = gm0 + 2usize;
+    let gm3 = gm0 + 3usize;
+    let v0 = gm0 < rows_u;
+    let v1 = gm1 < rows_u;
+    let v2 = gm2 < rows_u;
+    let v3 = gm3 < rows_u;
+
+    for blk in 0..k_tiles {
+        if tid < 64usize {
+            let sb = blk / 8usize;
+            let kt = blk % 8usize;
+            let chunk = kt / 2usize;
+            let use_hi = (kt % 2usize) != 0usize;
+
+            let sm0 = if v0 {
+                scales_mins[gm0 * k_tiles + blk]
+            } else {
+                0u32
+            };
+            let sm1 = if v1 {
+                scales_mins[gm1 * k_tiles + blk]
+            } else {
+                0u32
+            };
+            let sm2 = if v2 {
+                scales_mins[gm2 * k_tiles + blk]
+            } else {
+                0u32
+            };
+            let sm3 = if v3 {
+                scales_mins[gm3 * k_tiles + blk]
+            } else {
+                0u32
+            };
+
+            let d_vec = pack_f32_vec4(
+                if v0 { unpack_f16_lo(sm0) } else { 0.0f32 },
+                if v1 { unpack_f16_lo(sm1) } else { 0.0f32 },
+                if v2 { unpack_f16_lo(sm2) } else { 0.0f32 },
+                if v3 { unpack_f16_lo(sm3) } else { 0.0f32 },
+            );
+            let m_vec = pack_f32_vec4(
+                if v0 { unpack_f16_hi(sm0) } else { 0.0f32 },
+                if v1 { unpack_f16_hi(sm1) } else { 0.0f32 },
+                if v2 { unpack_f16_hi(sm2) } else { 0.0f32 },
+                if v3 { unpack_f16_hi(sm3) } else { 0.0f32 },
+            );
+
+            let q_base = sb * 32usize + chunk * 8usize + kc * 2usize;
+            #[unroll]
+            for sub in 0..2usize {
+                let q_off = q_base + sub;
+                let q0 = if v0 {
+                    qs[gm0 * qs_stride + q_off]
+                } else {
+                    0u32
+                };
+                let q1 = if v1 {
+                    qs[gm1 * qs_stride + q_off]
+                } else {
+                    0u32
+                };
+                let q2 = if v2 {
+                    qs[gm2 * qs_stride + q_off]
+                } else {
+                    0u32
+                };
+                let q3 = if v3 {
+                    qs[gm3 * qs_stride + q_off]
+                } else {
+                    0u32
+                };
+                let k_base = kc * 8usize + sub * 4usize;
+
+                #[unroll]
+                for byte_i in 0..4usize {
+                    let sh = (byte_i * 8usize) as u32;
+                    let b0 = (q0 >> sh) & 0xFFu32;
+                    let b1 = (q1 >> sh) & 0xFFu32;
+                    let b2 = (q2 >> sh) & 0xFFu32;
+                    let b3 = (q3 >> sh) & 0xFFu32;
+                    let n0 = select(use_hi, b0 >> 4u32, b0 & 0x0Fu32);
+                    let n1 = select(use_hi, b1 >> 4u32, b1 & 0x0Fu32);
+                    let n2 = select(use_hi, b2 >> 4u32, b2 & 0x0Fu32);
+                    let n3 = select(use_hi, b3 >> 4u32, b3 & 0x0Fu32);
+                    let nv = pack_f32_vec4(
+                        u4_to_f32_unsigned_magic(n0),
+                        u4_to_f32_unsigned_magic(n1),
+                        u4_to_f32_unsigned_magic(n2),
+                        u4_to_f32_unsigned_magic(n3),
+                    );
+                    buf_w[(k_base + byte_i) * 16usize + mg] =
+                        fma(nv, d_vec, Vector::new(0.0f32) - m_vec);
+                }
+            }
+        } else {
+            load_x_tile_64x32_f32_vec4(
+                x,
+                &mut buf_x,
+                blk,
+                b_base,
+                batch_u,
+                vec4_cols,
+                tid - 64usize,
+            );
+        }
+        sync_cube();
+
+        let mut k = 0usize;
+        while k < BLK64_K {
+            #[unroll]
+            for dk in 0..4usize {
+                let kk = k + dk;
+                let wv = buf_w[kk * 16usize + th_r];
+                let x0 = buf_x[kk * 16usize + bg0];
+                let x1 = buf_x[kk * 16usize + bg1];
+                c0 = fma(wv, Vector::new(x0.extract(0usize)), c0);
+                c1 = fma(wv, Vector::new(x0.extract(1usize)), c1);
+                c2 = fma(wv, Vector::new(x0.extract(2usize)), c2);
+                c3 = fma(wv, Vector::new(x0.extract(3usize)), c3);
+                c4 = fma(wv, Vector::new(x1.extract(0usize)), c4);
+                c5 = fma(wv, Vector::new(x1.extract(1usize)), c5);
+                c6 = fma(wv, Vector::new(x1.extract(2usize)), c6);
+                c7 = fma(wv, Vector::new(x1.extract(3usize)), c7);
+            }
+            k += 4usize;
+        }
+        sync_cube();
+    }
+
+    store_tile_64x64(
+        out,
+        b_base + th_c * 8usize,
+        m_base + th_r * 4usize,
+        batch_u,
+        rows_u,
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q4k_soa(
     dev: &UmaDevice,
@@ -7841,7 +9685,47 @@ pub fn gemm_q4k_soa(
     {
         let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(64) as u32, 1);
         unsafe {
-            gemm_q4k_wmma_64x128_w32_kernel::launch_unchecked(
+            if dev.profile.max_shared_mem_bytes >= 48 * 1024 {
+                gemm_q4k_wmma_64x128_bk64_w32_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    qs.as_arg(),
+                    scales_mins.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                );
+            } else {
+                gemm_q4k_wmma_64x128_w32_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    qs.as_arg(),
+                    scales_mins.as_f16_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                );
+            }
+        }
+        dev.record_launch();
+        return;
+    }
+    if !dev.supports_cmma_f16_f32
+        && dev.supports_cmma8_f16_f32
+        && dev.profile.plane_dim == 32
+        && batch >= 8
+        && cols.is_multiple_of(256)
+        && x.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_q4k_cmma8_64x64_metal_kernel::launch_unchecked(
                 &dev.client,
                 count,
                 CubeDim::new_1d(256),
@@ -7866,6 +9750,25 @@ pub fn gemm_q4k_soa(
                 dim,
                 qs.as_arg(),
                 scales_mins.as_f16_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if !dev.supports_f16 && batch >= 8 && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
+        let (count, dim) = gemm_grid_64x64(batch, rows);
+        unsafe {
+            gemm_64x64_q4k_f32_vec4_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                dim,
+                qs.as_arg(),
+                scales_mins.as_arg(),
                 x.as_vec4_arg(),
                 out.as_arg(),
                 batch as u32,
@@ -8165,6 +10068,196 @@ pub fn gemm_q5k_soa(
     dev.record_launch();
 }
 
+/// High-throughput `64x64x32` `vec4`-shared `f32` `Q6_K` SoA GEMM (`CubeDim = 128`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_64x64_q6k_f32_vec4_kernel(
+    ql: &[u32],
+    qh: &[u32],
+    scales: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let m_base = (CUBE_POS_X as usize) * BLK64_N;
+    let b_base = (CUBE_POS_Y as usize) * BLK64_M;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let batch_u = batch as usize;
+    let vec4_cols = cols_u / 4usize;
+    let n_sub = (cols_u / 256usize) * 16usize;
+    let k_tiles = n_sub / 2usize;
+    let ql_stride = n_sub * 2usize;
+
+    let mut buf_w = Shared::<[Vector<f32, Const<4>>]>::new_slice(512usize);
+    let mut buf_x = Shared::<[Vector<f32, Const<4>>]>::new_slice(512usize);
+
+    let mut c0 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c1 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c2 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c3 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c4 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c5 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c6 = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut c7 = Vector::<f32, Const<4>>::new(0.0f32);
+
+    let th_r = tid % 16usize;
+    let th_c = tid / 16usize;
+    let bg0 = th_c * 2usize;
+    let bg1 = bg0 + 1usize;
+
+    let mg = tid / 4usize;
+    let kc = tid % 4usize;
+    let sub_off = kc / 2usize;
+    let wi = kc % 2usize;
+    let qh_shift_base = (wi * 16usize) as u32;
+    let gm0 = m_base + mg * 4usize;
+    let gm1 = gm0 + 1usize;
+    let gm2 = gm0 + 2usize;
+    let gm3 = gm0 + 3usize;
+    let v0 = gm0 < rows_u;
+    let v1 = gm1 < rows_u;
+    let v2 = gm2 < rows_u;
+    let v3 = gm3 < rows_u;
+
+    for blk in 0..k_tiles {
+        if tid < 64usize {
+            let sc0 = if v0 {
+                scales[gm0 * k_tiles + blk]
+            } else {
+                0u32
+            };
+            let sc1 = if v1 {
+                scales[gm1 * k_tiles + blk]
+            } else {
+                0u32
+            };
+            let sc2 = if v2 {
+                scales[gm2 * k_tiles + blk]
+            } else {
+                0u32
+            };
+            let sc3 = if v3 {
+                scales[gm3 * k_tiles + blk]
+            } else {
+                0u32
+            };
+            let d_vec = if sub_off == 0usize {
+                pack_f32_vec4(
+                    if v0 { unpack_f16_lo(sc0) } else { 0.0f32 },
+                    if v1 { unpack_f16_lo(sc1) } else { 0.0f32 },
+                    if v2 { unpack_f16_lo(sc2) } else { 0.0f32 },
+                    if v3 { unpack_f16_lo(sc3) } else { 0.0f32 },
+                )
+            } else {
+                pack_f32_vec4(
+                    if v0 { unpack_f16_hi(sc0) } else { 0.0f32 },
+                    if v1 { unpack_f16_hi(sc1) } else { 0.0f32 },
+                    if v2 { unpack_f16_hi(sc2) } else { 0.0f32 },
+                    if v3 { unpack_f16_hi(sc3) } else { 0.0f32 },
+                )
+            };
+
+            let s_idx = blk * 2usize + sub_off;
+            let qh0 = if v0 { qh[gm0 * n_sub + s_idx] } else { 0u32 };
+            let qh1 = if v1 { qh[gm1 * n_sub + s_idx] } else { 0u32 };
+            let qh2 = if v2 { qh[gm2 * n_sub + s_idx] } else { 0u32 };
+            let qh3 = if v3 { qh[gm3 * n_sub + s_idx] } else { 0u32 };
+
+            let ql_idx = s_idx * 2usize + wi;
+            let ql0 = if v0 {
+                ql[gm0 * ql_stride + ql_idx]
+            } else {
+                0u32
+            };
+            let ql1 = if v1 {
+                ql[gm1 * ql_stride + ql_idx]
+            } else {
+                0u32
+            };
+            let ql2 = if v2 {
+                ql[gm2 * ql_stride + ql_idx]
+            } else {
+                0u32
+            };
+            let ql3 = if v3 {
+                ql[gm3 * ql_stride + ql_idx]
+            } else {
+                0u32
+            };
+
+            let k_base = kc * 8usize;
+            #[unroll]
+            for w_i in 0..8usize {
+                let l_sh = (w_i * 4usize) as u32;
+                let h_sh = qh_shift_base + (w_i * 2usize) as u32;
+                let q0 = ((ql0 >> l_sh) & 0x0Fu32) | (((qh0 >> h_sh) & 0x03u32) << 4u32);
+                let q1 = ((ql1 >> l_sh) & 0x0Fu32) | (((qh1 >> h_sh) & 0x03u32) << 4u32);
+                let q2 = ((ql2 >> l_sh) & 0x0Fu32) | (((qh2 >> h_sh) & 0x03u32) << 4u32);
+                let q3 = ((ql3 >> l_sh) & 0x0Fu32) | (((qh3 >> h_sh) & 0x03u32) << 4u32);
+                let wv = pack_f32_vec4(
+                    u6_to_f32_signed_magic(q0),
+                    u6_to_f32_signed_magic(q1),
+                    u6_to_f32_signed_magic(q2),
+                    u6_to_f32_signed_magic(q3),
+                );
+                buf_w[(k_base + w_i) * 16usize + mg] = wv * d_vec;
+            }
+        } else {
+            load_x_tile_64x32_f32_vec4(
+                x,
+                &mut buf_x,
+                blk,
+                b_base,
+                batch_u,
+                vec4_cols,
+                tid - 64usize,
+            );
+        }
+        sync_cube();
+
+        let mut k = 0usize;
+        while k < BLK64_K {
+            #[unroll]
+            for dk in 0..4usize {
+                let kk = k + dk;
+                let wv = buf_w[kk * 16usize + th_r];
+                let x0 = buf_x[kk * 16usize + bg0];
+                let x1 = buf_x[kk * 16usize + bg1];
+                c0 = fma(wv, Vector::new(x0.extract(0usize)), c0);
+                c1 = fma(wv, Vector::new(x0.extract(1usize)), c1);
+                c2 = fma(wv, Vector::new(x0.extract(2usize)), c2);
+                c3 = fma(wv, Vector::new(x0.extract(3usize)), c3);
+                c4 = fma(wv, Vector::new(x1.extract(0usize)), c4);
+                c5 = fma(wv, Vector::new(x1.extract(1usize)), c5);
+                c6 = fma(wv, Vector::new(x1.extract(2usize)), c6);
+                c7 = fma(wv, Vector::new(x1.extract(3usize)), c7);
+            }
+            k += 4usize;
+        }
+        sync_cube();
+    }
+
+    store_tile_64x64(
+        out,
+        b_base + th_c * 8usize,
+        m_base + th_r * 4usize,
+        batch_u,
+        rows_u,
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q6k_soa(
     dev: &UmaDevice,
@@ -8181,6 +10274,78 @@ pub fn gemm_q6k_soa(
         x.len.is_multiple_of(4) && cols >= 256,
         "gemm_q6k_soa requires vec4-aligned x and cols >= 256"
     );
+    if dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && dev.profile.max_shared_mem_bytes >= 48 * 1024
+        && batch >= 16
+        && cols.is_multiple_of(256)
+        && x.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_q6k_wmma_64x128_bk64_w32_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                ql.as_arg(),
+                qh.as_arg(),
+                scales.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if !dev.supports_cmma_f16_f32
+        && dev.supports_cmma8_f16_f32
+        && dev.profile.plane_dim == 32
+        && batch >= 16
+        && cols.is_multiple_of(256)
+        && x.len.is_multiple_of(4)
+    {
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_q6k_cmma8_64x64_metal_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                ql.as_arg(),
+                qh.as_arg(),
+                scales.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if batch >= 8 && cols.is_multiple_of(256) && x.len.is_multiple_of(4) {
+        let (count, dim) = gemm_grid_64x64(batch, rows);
+        unsafe {
+            gemm_64x64_q6k_f32_vec4_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                dim,
+                ql.as_arg(),
+                qh.as_arg(),
+                scales.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemm_plane_grid(dev, rows);
     let cubes_z = (batch as u32).div_ceil(4).max(1);
     unsafe {

@@ -549,13 +549,14 @@ impl TransformerModel {
             );
 
             // 4. FlashAttention
-            attention::flash_attention(
+            attention::flash_attention_with_split(
                 &self.dev,
                 &scratch.q,
                 &seq.gpu_table,
                 &kv.k_layers[l_idx],
                 &kv.v_layers[l_idx],
                 &scratch.attn_out,
+                Some(&scratch.attn_split_out),
                 start_pos,
                 batch,
                 self.config.n_heads,
@@ -1648,13 +1649,14 @@ impl TransformerModel {
                     acfg,
                 );
             } else {
-                attention::flash_attention(
+                attention::flash_attention_with_split(
                     &self.dev,
                     &scratch.q,
                     &seq.gpu_table,
                     &kv.k_layers[l_idx],
                     &kv.v_layers[l_idx],
                     &scratch.attn_out,
+                    Some(&scratch.attn_split_out),
                     start_pos,
                     batch,
                     self.config.n_heads,

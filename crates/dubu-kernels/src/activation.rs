@@ -31,12 +31,55 @@ fn fused_swiglu_kernel(gate: &[f32], up: &[f32], out: &mut [f32], total: u32) {
     }
 }
 
+/// Vectorized `vec4` Fused SwiGLU (`total % 4 == 0`).
+#[cube(launch_unchecked)]
+fn fused_swiglu_vec4_kernel(
+    gate: &[Vector<f32, Const<4>>],
+    up: &[Vector<f32, Const<4>>],
+    out: &mut [Vector<f32, Const<4>>],
+    n_vec4: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (n_vec4 as usize) {
+        let g = gate[idx];
+        let u = up[idx];
+        let mut r = Vector::<f32, Const<4>>::empty();
+        #[unroll]
+        for j in 0..4usize {
+            let gj = g.extract(j);
+            r.insert(j, (gj / (1.0f32 + f32::exp(-gj))) * u.extract(j));
+        }
+        out[idx] = r;
+    }
+}
+
 /// Fused GeGLU (Gemma 4 tanh-GELU): `out[i] = gelu_tanh(gate[i]) * up[i]`.
 #[cube(launch_unchecked)]
 fn fused_geglu_kernel(gate: &[f32], up: &[f32], out: &mut [f32], total: u32) {
     let idx = ABSOLUTE_POS as usize;
     if idx < (total as usize) {
         out[idx] = gelu_tanh_scalar(gate[idx]) * up[idx];
+    }
+}
+
+/// Vectorized `vec4` Fused GeGLU (`total % 4 == 0`).
+#[cube(launch_unchecked)]
+fn fused_geglu_vec4_kernel(
+    gate: &[Vector<f32, Const<4>>],
+    up: &[Vector<f32, Const<4>>],
+    out: &mut [Vector<f32, Const<4>>],
+    n_vec4: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (n_vec4 as usize) {
+        let g = gate[idx];
+        let u = up[idx];
+        let mut r = Vector::<f32, Const<4>>::empty();
+        #[unroll]
+        for j in 0..4usize {
+            r.insert(j, gelu_tanh_scalar(g.extract(j)) * u.extract(j));
+        }
+        out[idx] = r;
     }
 }
 
@@ -117,6 +160,21 @@ fn silu_inplace_kernel(buf: &mut [f32], total: u32) {
     if idx < (total as usize) {
         let v = buf[idx];
         buf[idx] = v / (1.0f32 + f32::exp(-v));
+    }
+}
+
+#[cube(launch_unchecked)]
+fn silu_inplace_vec4_kernel(buf: &mut [Vector<f32, Const<4>>], n_vec4: u32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (n_vec4 as usize) {
+        let v = buf[idx];
+        let mut r = Vector::<f32, Const<4>>::empty();
+        #[unroll]
+        for j in 0..4usize {
+            let vj = v.extract(j);
+            r.insert(j, vj / (1.0f32 + f32::exp(-vj)));
+        }
+        buf[idx] = r;
     }
 }
 
@@ -215,6 +273,29 @@ pub fn fused_swiglu(
     out: &GpuBuffer,
     total_elems: usize,
 ) {
+    if total_elems >= 32768
+        && total_elems.is_multiple_of(4)
+        && gate.len.is_multiple_of(4)
+        && up.len.is_multiple_of(4)
+        && out.len.is_multiple_of(4)
+    {
+        let n_vec4 = (total_elems / 4) as u32;
+        let cube_dim = 256u32;
+        let cubes = n_vec4.div_ceil(cube_dim).max(1);
+        unsafe {
+            fused_swiglu_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes, 1, 1),
+                CubeDim::new_1d(cube_dim),
+                gate.as_vec4_arg(),
+                up.as_vec4_arg(),
+                out.as_vec4_arg(),
+                n_vec4,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let cube_dim = 256u32;
     let cubes = (total_elems as u32).div_ceil(cube_dim);
     unsafe {
@@ -259,6 +340,29 @@ pub fn fused_geglu(
     out: &GpuBuffer,
     total_elems: usize,
 ) {
+    if total_elems >= 32768
+        && total_elems.is_multiple_of(4)
+        && gate.len.is_multiple_of(4)
+        && up.len.is_multiple_of(4)
+        && out.len.is_multiple_of(4)
+    {
+        let n_vec4 = (total_elems / 4) as u32;
+        let cube_dim = 256u32;
+        let cubes = n_vec4.div_ceil(cube_dim).max(1);
+        unsafe {
+            fused_geglu_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes, 1, 1),
+                CubeDim::new_1d(cube_dim),
+                gate.as_vec4_arg(),
+                up.as_vec4_arg(),
+                out.as_vec4_arg(),
+                n_vec4,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let cube_dim = 256u32;
     let cubes = (total_elems as u32).div_ceil(cube_dim);
     unsafe {
@@ -569,6 +673,22 @@ pub fn scale_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize, scale
 }
 
 pub fn silu_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize) {
+    if total_elems >= 32768 && total_elems.is_multiple_of(4) && buf.len.is_multiple_of(4) {
+        let n_vec4 = (total_elems / 4) as u32;
+        let cube_dim = 256u32;
+        let cubes = n_vec4.div_ceil(cube_dim).max(1);
+        unsafe {
+            silu_inplace_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes, 1, 1),
+                CubeDim::new_1d(cube_dim),
+                buf.as_vec4_arg(),
+                n_vec4,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     let cube_dim = 256u32;
     let cubes = (total_elems as u32).div_ceil(cube_dim);
     unsafe {
