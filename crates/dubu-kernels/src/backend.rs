@@ -160,8 +160,10 @@ impl UmaDevice {
         let supports_cmma_i8_i32 =
             props.supports_type(i8_ty) && has_cmma_shape(i8_ty, i32_ty, 16, 16, 16);
         let supports_cmma_xmx_f16_f32 = has_cmma_shape(f16_ty, f32_ty, 8, 16, 16);
+        let is_vulkan_spirv = backend_label == "wgpu-vulkan"
+            || (backend_label == "wgpu" && props.identity.fingerprint.starts_with("spirv_"));
         let supports_native_dp4a =
-            supports_f16 && matches!(backend_label, "wgpu-vulkan" | "rocm-hip" | "cuda");
+            supports_f16 && (is_vulkan_spirv || matches!(backend_label, "rocm-hip" | "cuda"));
         let unified_memory =
             !matches!(pref, BackendPreference::Cpu) && !matches!(device, cubecl::Device::Cpu(_));
 
@@ -175,6 +177,10 @@ impl UmaDevice {
         );
         profile.name = identity_name;
         profile.supports_f16 = supports_f16;
+        if unified_memory {
+            let topo = dubu_core::MemoryTopology::detect();
+            profile.calibrate_bandwidth_from_topology(&topo);
+        }
         if std::env::var_os("DUBU_NO_HW_CACHE").is_none()
             && let Some(cal) = HardwareCalibration::load_cached(&props.identity.fingerprint)
         {
@@ -240,6 +246,13 @@ impl UmaDevice {
             return Ok((d, "cpu"));
         }
         Ok((cubecl::Device::default(), "default"))
+    }
+
+    /// True only when hardware guarantees a fixed subgroup/wavefront width equal to `dim`
+    /// (excluding variable-subgroup GPUs such as Intel Arc `16..32` where shaders may compile SIMD16).
+    #[inline]
+    pub fn has_fixed_plane_dim(&self, dim: u32) -> bool {
+        self.plane_size_min == dim && self.profile.plane_dim == dim
     }
 
     #[inline]
@@ -443,6 +456,16 @@ impl GpuBuffer {
 
     pub fn as_arg(&self) -> BufferArg {
         unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len) }
+    }
+
+    /// View this buffer as a slice of 64-bit `Vector<T, Const<2>>` elements.
+    pub fn as_vec2_arg(&self) -> BufferArg {
+        debug_assert!(
+            self.len.is_multiple_of(2),
+            "vec2 buffer len {} not divisible by 2",
+            self.len
+        );
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len / 2) }
     }
 
     /// View this buffer as a slice of 128-bit `Vector<T, Const<4>>` elements.

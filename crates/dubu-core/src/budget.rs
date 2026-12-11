@@ -219,6 +219,9 @@ pub struct BudgetPlanInput {
     pub context_len: usize,
     pub concurrency: usize,
     pub overtraining_d_over_n: Option<f64>,
+    /// Optional fast interleaved memory ceiling (e.g. Intel Flex Mode dual-channel capacity).
+    #[serde(default)]
+    pub fast_interleaved_bytes: Option<u64>,
     pub tensors: Vec<TensorPlanSpec>,
 }
 
@@ -246,6 +249,9 @@ pub struct BudgetQuantPlan {
     pub effective_bpw: f64,
     pub protected_param_fraction: f64,
     pub below_4_2_gib_threshold: bool,
+    /// True when total planned resident bytes exceed `fast_interleaved_bytes` on an asymmetrical host.
+    #[serde(default)]
+    pub exceeds_fast_interleaved: bool,
     pub tensor_dtypes: HashMap<String, DType>,
     pub dtype_param_counts: BTreeMap<String, u64>,
     pub advisories: Vec<String>,
@@ -603,6 +609,18 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
             "Static weights < ~4.2 GiB threshold: allocate extra memory to higher-precision weights and use KV token eviction rather than sub-8-bit KV quantization.".to_owned(),
         );
     }
+    let exceeds_fast_interleaved = input
+        .fast_interleaved_bytes
+        .is_some_and(|fast| fast > 0 && total_bytes > fast);
+    if let Some(fast) = input.fast_interleaved_bytes
+        && exceeds_fast_interleaved
+    {
+        advisories.push(format!(
+            "Asymmetrical / Flex Mode notice: planned resident footprint ({:.2} GiB) exceeds fast interleaved zone ({:.2} GiB); cold expert tail will spill into lower-bandwidth single-channel RAM.",
+            total_bytes as f64 / (GIB as f64),
+            fast as f64 / (GIB as f64),
+        ));
+    }
 
     BudgetQuantPlan {
         fits,
@@ -617,6 +635,7 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
         effective_bpw,
         protected_param_fraction,
         below_4_2_gib_threshold,
+        exceeds_fast_interleaved,
         tensor_dtypes,
         dtype_param_counts,
         advisories,
@@ -720,6 +739,7 @@ mod tests {
             context_len: 32768,
             concurrency: 1,
             overtraining_d_over_n: Some(1800.0),
+            fast_interleaved_bytes: None,
             tensors: specs.clone(),
         });
         assert!(plan_16.fits, "16 GiB plan should fit 8B model");
@@ -738,6 +758,7 @@ mod tests {
             context_len: 65536,
             concurrency: 1,
             overtraining_d_over_n: Some(1800.0),
+            fast_interleaved_bytes: None,
             tensors: specs.clone(),
         });
         assert!(plan_8.fits, "8 GiB plan should fit 8B model with Q4_H KV");
@@ -766,11 +787,33 @@ mod tests {
             context_len: 16384,
             concurrency: 1,
             overtraining_d_over_n: None,
+            fast_interleaved_bytes: None,
             tensors: specs,
         });
         assert!(plan.fits);
         assert!(plan.below_4_2_gib_threshold);
         assert!(plan.kv.eviction_preferred);
         assert_eq!(plan.kv.dtype_name, "q8_0");
+    }
+
+    #[test]
+    fn flex_mode_budget_flags_fast_zone_spill() {
+        let specs = synthetic_dense_8b_specs(32, 4096, 14336);
+        let plan = solve_budget_quant_plan(&BudgetPlanInput {
+            budget_bytes_per_node: 56 * GIB,
+            reserve_bytes_per_node: Some(6 * GIB),
+            scratch_bytes_per_node: Some(GIB),
+            kv_bytes_q8_per_node: 2 * GIB,
+            kv_bytes_q4h_per_node: GIB,
+            workload: WorkloadClass::Reasoning,
+            context_len: 8192,
+            concurrency: 1,
+            overtraining_d_over_n: None,
+            fast_interleaved_bytes: Some(16 * GIB),
+            tensors: specs,
+        });
+        assert!(plan.fits);
+        assert!(plan.exceeds_fast_interleaved);
+        assert!(plan.advisories.iter().any(|a| a.contains("Flex Mode")));
     }
 }

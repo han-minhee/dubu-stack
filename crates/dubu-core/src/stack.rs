@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::dtype::{CoreError, Result};
+use crate::memory::MemoryTopology;
 use crate::npu::{NpuCapability, NpuMode, NpuOffloadConfig, NpuVendor};
 use crate::profile::DeviceProfile;
 use crate::ssd::{SsdOffloadConfig, SsdOffloadMode};
@@ -161,6 +162,17 @@ impl StackConfig {
             npu: npu_cfg,
             server,
         }
+    }
+
+    /// Compute hardware-aware defaults tailored to GPU, NPU, multi-channel/asymmetrical memory
+    /// topology, and CPU core count.
+    pub fn for_hardware_with_topology(
+        gpu: &DeviceProfile,
+        npu: &NpuCapability,
+        topo: &MemoryTopology,
+        cpu_cores: usize,
+    ) -> Self {
+        Self::for_hardware(gpu, npu, topo.total_reported_bytes, cpu_cores)
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self> {

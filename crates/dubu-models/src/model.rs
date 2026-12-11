@@ -1136,17 +1136,18 @@ impl TransformerModel {
     }
 
     /// True when the loaded model supports zero-VRAM self-draft forward steps (e.g. `UProg24` hi-plane
-    /// / reduced-topK routing on MiniMax M3).
+    /// / reduced-topK routing on MiniMax M3 or Qwen 4).
     pub fn supports_self_draft(&self) -> bool {
-        matches!(
-            &self.weights.variant,
-            ModelWeightsVariant::MiniMaxM3(w) if w.supports_self_draft()
-        )
+        match &self.weights.variant {
+            ModelWeightsVariant::MiniMaxM3(w) => w.supports_self_draft(),
+            ModelWeightsVariant::Qwen4(w) => w.supports_self_draft(),
+            _ => false,
+        }
     }
 
-    /// Draft-mode single-token/batch forward pass: on `MiniMaxM3`, reads only `UProg24` hi-planes and
-    /// reduced MoE experts for faster speculative drafting with zero extra VRAM; falls back to
-    /// normal `forward_logits_gpu` on other architectures.
+    /// Draft-mode single-token/batch forward pass: on `MiniMaxM3` / `Qwen4`, reads only `UProg24`
+    /// hi-planes and reduced MoE experts for faster speculative drafting with zero extra VRAM;
+    /// falls back to normal `forward_logits_gpu` on other architectures.
     pub fn forward_draft_token_gpu(
         &self,
         tokens: &[u32],
@@ -1155,28 +1156,44 @@ impl TransformerModel {
         start_pos: usize,
         scratch: &mut ExecutionScratch,
     ) -> Result<()> {
-        if let ModelWeightsVariant::MiniMaxM3(w) = &self.weights.variant {
-            let lm_head = self
-                .weights
-                .output
-                .as_ref()
-                .unwrap_or(&self.weights.token_embd);
-            return crate::arch::minimax_m3::gpu_forward_minimax_m3_draft_into_scratch(
-                &self.dev,
-                &self.config,
-                w,
-                &self.weights.token_embd,
-                &self.weights.output_norm,
-                lm_head,
-                tokens,
-                kv,
-                seq,
-                start_pos,
-                scratch,
-                self.dist.as_ref(),
-            );
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        match &self.weights.variant {
+            ModelWeightsVariant::MiniMaxM3(w) => {
+                crate::arch::minimax_m3::gpu_forward_minimax_m3_draft_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                )
+            }
+            ModelWeightsVariant::Qwen4(w) => {
+                crate::arch::qwen4::gpu_forward_qwen4_draft_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                )
+            }
+            _ => self.forward_logits_gpu(tokens, kv, seq, start_pos, scratch),
         }
-        self.forward_logits_gpu(tokens, kv, seq, start_pos, scratch)
     }
 
     fn resolve_verify_argmax(

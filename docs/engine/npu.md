@@ -5,7 +5,7 @@ Every target platform supported by Dubu pairs an integrated GPU with an on-die N
 | Target | GPU (`CubeCL`) | On-die NPU | Zero-copy UMA path |
 | --- | --- | --- | --- |
 | AMD Strix / Gorgon Halo (`Linux` / `Windows`) | RDNA 3.5 `gfx1151` (HIP / WGPU) | AMD XDNA / XDNA 2 (`/dev/accel/accel*`, XRT) | `dma-buf` / IOMMU SVA |
-| Intel Core Ultra (`Linux` / `Windows`) | Intel Arc / UHD (WGPU / Vulkan) | Intel NPU 3720 / 4000 / 5000 (`intel_vpu`, Level Zero / OpenVINO) | Level Zero USM / `dma-buf` |
+| Intel Core Ultra (`Linux` / `Windows`) | Intel Arc / UHD (WGPU / Vulkan) | Intel NPU 3720 / 4000 / 5000 (`intel_vpu`, Level Zero VPU enumeration / OpenVINO) | Level Zero USM / `dma-buf` |
 | Snapdragon X / X2 (`Windows Arm64`) | Adreno X1-85 / X2-90 (WGPU) | Qualcomm Hexagon HTP (V73 / V81) | FastRPC shared memory |
 | Apple Silicon (`macOS`) | Apple GPU (Metal) | Apple Neural Engine (ANE) | `IOSurface` (64B-aligned) |
 

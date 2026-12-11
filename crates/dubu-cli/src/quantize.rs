@@ -32,6 +32,8 @@ pub enum QuantRecipe {
     Qwen4Q8,
     Qwen4UProg24Hq,
     Qwen4UProg24,
+    Qwen4Flex16,
+    Qwen4FlexFast,
     Qwen4_24Gb,
     Qwen4_32Gb,
     Budget,
@@ -52,11 +54,13 @@ impl QuantRecipe {
             "qwen4-q8" => Ok(Self::Qwen4Q8),
             "qwen4-uprog24-hq" => Ok(Self::Qwen4UProg24Hq),
             "qwen4-uprog24" => Ok(Self::Qwen4UProg24),
+            "qwen4-flex16" | "flex16" => Ok(Self::Qwen4Flex16),
+            "qwen4-flex-fast" | "flex-fast" => Ok(Self::Qwen4FlexFast),
             "qwen4-24gb" => Ok(Self::Qwen4_24Gb),
             "qwen4-32gb" => Ok(Self::Qwen4_32Gb),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected auto, budget, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-24gb, qwen4-32gb)"
+                    "unknown recipe '{other}' (expected auto, budget, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-flex16, qwen4-flex-fast, qwen4-24gb, qwen4-32gb)"
                 )
             }
         }
@@ -75,6 +79,8 @@ impl QuantRecipe {
             Self::Qwen4Q8 => "qwen4-q8",
             Self::Qwen4UProg24Hq => "qwen4-uprog24-hq",
             Self::Qwen4UProg24 => "qwen4-uprog24",
+            Self::Qwen4Flex16 => "qwen4-flex16",
+            Self::Qwen4FlexFast => "qwen4-flex-fast",
             Self::Qwen4_24Gb => "qwen4-24gb",
             Self::Qwen4_32Gb => "qwen4-32gb",
             Self::Budget => "budget",
@@ -110,6 +116,8 @@ impl QuantRecipe {
                 | Self::M31UProg24All
                 | Self::Qwen4Q8
                 | Self::Qwen4UProg24Hq
+                | Self::Qwen4Flex16
+                | Self::Qwen4FlexFast
                 | Self::Qwen4_24Gb
                 | Self::Qwen4_32Gb => DType::Q8_0,
                 _ => DType::BF16,
@@ -128,6 +136,8 @@ impl QuantRecipe {
                 | Self::M31MaxQual256k
                 | Self::M31MaxQualTight
                 | Self::M31UProg24All
+                | Self::Qwen4Flex16
+                | Self::Qwen4FlexFast
                 | Self::Qwen4_24Gb
                 | Self::Budget => DType::Q8_0,
                 Self::M31U364 => DType::UQ4_BF,
@@ -135,9 +145,11 @@ impl QuantRecipe {
         }
         if name == "output.weight" {
             return match self {
-                Self::M31MaxCtx | Self::M31Quality2Node | Self::M31U2 | Self::Qwen4UProg24 => {
-                    DType::UQ4_BF
-                }
+                Self::M31MaxCtx
+                | Self::M31Quality2Node
+                | Self::M31U2
+                | Self::Qwen4UProg24
+                | Self::Qwen4FlexFast => DType::UQ4_BF,
                 Self::M31U364 => DType::U_PROG24,
                 Self::M31_1mHq
                 | Self::M31MaxQual256k
@@ -145,6 +157,7 @@ impl QuantRecipe {
                 | Self::M31UProg24All
                 | Self::Qwen4Q8
                 | Self::Qwen4UProg24Hq
+                | Self::Qwen4Flex16
                 | Self::Qwen4_24Gb
                 | Self::Qwen4_32Gb
                 | Self::Budget => DType::Q8_0,
@@ -200,7 +213,16 @@ impl QuantRecipe {
                 }
                 Self::M31MaxCtx | Self::M31U364 => DType::U3_TMAC_64,
                 Self::Qwen4Q8 => DType::Q8_0,
-                Self::Qwen4UProg24Hq | Self::Qwen4UProg24 => DType::U_PROG24,
+                Self::Qwen4UProg24Hq | Self::Qwen4UProg24 | Self::Qwen4FlexFast => DType::U_PROG24,
+                Self::Qwen4Flex16 => {
+                    if layer_idx.is_some_and(|l| !(2..38).contains(&l))
+                        || (name.contains("ffn_down_exps") && layer_idx.is_some_and(|l| l % 3 == 0))
+                    {
+                        DType::U_PROG24
+                    } else {
+                        DType::U3_TMAC_64
+                    }
+                }
                 Self::Qwen4_24Gb => {
                     if layer_idx.is_some_and(|l| !(2..38).contains(&l))
                         || (name.contains("ffn_down_exps")
@@ -250,6 +272,36 @@ impl QuantRecipe {
                 }
                 Self::Qwen4Q8 | Self::Qwen4UProg24Hq | Self::Qwen4_24Gb | Self::Qwen4_32Gb => {
                     DType::Q8_0
+                }
+                Self::Qwen4Flex16 => {
+                    if name.contains(".attn_v.")
+                        || name.contains(".attn_output.")
+                        || name.contains(".ssm_out.")
+                        || name.contains(".ffn_gate_shexp.")
+                        || name.contains(".ffn_up_shexp.")
+                        || name.contains(".ffn_down_shexp.")
+                    {
+                        DType::Q8_0
+                    } else {
+                        DType::U_PROG24
+                    }
+                }
+                Self::Qwen4FlexFast => {
+                    if name.contains(".hc_")
+                        || name.starts_with("output_hc_")
+                        || name.starts_with("hc_head_")
+                        || name.ends_with("ffn_gate_shexp.weight")
+                        || name.ends_with("ffn_up_shexp.weight")
+                        || name.ends_with("ffn_down_shexp.weight")
+                        || name.contains(".attn_ba.")
+                        || name.contains(".ple_key")
+                        || name.contains(".ple_value")
+                        || name.contains(".nextn.eh_proj")
+                    {
+                        DType::Q8_0
+                    } else {
+                        DType::U_PROG24
+                    }
                 }
                 _ => DType::U_PROG24,
             };
@@ -863,6 +915,12 @@ pub fn build_model_budget_plan(
 
     let batch_mult = batch.max(1) as u64;
     let budget_bytes_per_node = (budget_gb.max(0.5) * 1024.0 * 1024.0 * 1024.0) as u64;
+    let topo = dubu_core::MemoryTopology::detect();
+    let fast_interleaved_bytes = if topo.is_asymmetrical {
+        Some(topo.fast_interleaved_bytes)
+    } else {
+        None
+    };
 
     Ok(solve_budget_quant_plan(&BudgetPlanInput {
         budget_bytes_per_node,
@@ -874,6 +932,7 @@ pub fn build_model_budget_plan(
         context_len: eff_ctx,
         concurrency: batch.max(1),
         overtraining_d_over_n: d_over_n,
+        fast_interleaved_bytes,
         tensors,
     }))
 }

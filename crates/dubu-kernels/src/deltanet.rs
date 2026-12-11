@@ -362,6 +362,26 @@ fn shuffle_sum_8(val: f32) -> f32 {
 }
 
 #[cube]
+pub(crate) fn shuffle_sum_16(val: f32) -> f32 {
+    let mut x = val;
+    x += plane_shuffle_xor(x, 8u32);
+    x += plane_shuffle_xor(x, 4u32);
+    x += plane_shuffle_xor(x, 2u32);
+    x += plane_shuffle_xor(x, 1u32);
+    x
+}
+
+#[cube]
+fn shuffle_max_16(val: f32) -> f32 {
+    let mut x = val;
+    x = f32::max(x, plane_shuffle_xor(x, 8u32));
+    x = f32::max(x, plane_shuffle_xor(x, 4u32));
+    x = f32::max(x, plane_shuffle_xor(x, 2u32));
+    x = f32::max(x, plane_shuffle_xor(x, 1u32));
+    x
+}
+
+#[cube]
 fn dn_vec4_dot(a: Vector<f32, Const<4>>, b: Vector<f32, Const<4>>) -> f32 {
     fma(
         a.extract(0usize),
@@ -557,6 +577,299 @@ fn gated_delta_rule_step_128_w32_vec4_kernel(
     ssm_state[p1] = s_b;
 }
 
+/// Subgroup-invariant Wave16 (`CubeDim::new_1d(64)`, 4 waves x 16 lanes) Gated DeltaNet kernel (`d_k == 128`, `d_v % 8 == 0`).
+/// Uses `shuffle_sum_16` (`xor 8,4,2,1`) across 2 `Vector<f32, 4>` elements per lane (`lane` and `lane + 16`),
+/// which is invariant across SIMD16, SIMD32, and SIMD64 hardware (including Intel Xe2/Xe3 variable subgroups).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_rule_step_128_w16_vec4_kernel(
+    q: &[Vector<f32, Const<4>>],
+    k: &[Vector<f32, Const<4>>],
+    v: &[f32],
+    beta_in: &[f32],
+    g_or_dt: &[f32],
+    ssm_a: &[f32],
+    ssm_state: &mut [Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    row_offset: u32,
+    n_k_heads: u32,
+    n_v_heads: u32,
+    d_v: u32,
+    q_scale: f32,
+    ba_offset: u32,
+    ba_stride: u32,
+    #[comptime] fused_gates: bool,
+) {
+    let tile_id = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let dv = d_v as usize;
+    let nkh = n_k_heads as usize;
+    let nvh = n_v_heads as usize;
+    let n_tiles_v = dv / 8usize;
+    let vh = tile_id / n_tiles_v;
+    let kh = vh % nkh;
+    let j0 = (tile_id % n_tiles_v) * 8usize + wave * 2usize;
+    let j1 = j0 + 1usize;
+    let batch_u = batch as usize;
+    let roff = row_offset as usize;
+
+    let p0_lo = (vh * dv + j0) * 32usize + lane;
+    let p0_hi = p0_lo + 16usize;
+    let p1_lo = (vh * dv + j1) * 32usize + lane;
+    let p1_hi = p1_lo + 16usize;
+    let mut s_a0 = ssm_state[p0_lo];
+    let mut s_a1 = ssm_state[p0_hi];
+    let mut s_b0 = ssm_state[p1_lo];
+    let mut s_b1 = ssm_state[p1_hi];
+
+    let ba_off = ba_offset as usize;
+    let ba_str = ba_stride as usize;
+    for t in 0..batch_u {
+        let r = roff + t;
+        let qk_lo = (r * nkh + kh) * 32usize + lane;
+        let qk_hi = qk_lo + 16usize;
+        let v_row = (r * nvh + vh) * dv;
+
+        let b_val = if fused_gates {
+            let b_raw = beta_in[r * ba_str + ba_off + vh];
+            1.0f32 / (1.0f32 + f32::exp(-b_raw))
+        } else {
+            beta_in[r * nvh + vh]
+        };
+        let g_val = if fused_gates {
+            let a_raw = beta_in[r * ba_str + ba_off + nvh + vh];
+            let a_in = a_raw + g_or_dt[vh];
+            let sp = f32::max(a_in, 0.0f32) + f32::ln(1.0f32 + f32::exp(-f32::abs(a_in)));
+            f32::exp(sp * ssm_a[vh])
+        } else {
+            f32::exp(g_or_dt[r * nvh + vh])
+        };
+        let gv = Vector::<f32, Const<4>>::new(g_val);
+
+        let k_lo = k[qk_lo];
+        let k_hi = k[qk_hi];
+        let q_lo = q[qk_lo];
+        let q_hi = q[qk_hi];
+
+        s_a0 *= gv;
+        s_a1 *= gv;
+        s_b0 *= gv;
+        s_b1 *= gv;
+
+        let pred_a = shuffle_sum_16(dn_vec4_dot(s_a0, k_lo) + dn_vec4_dot(s_a1, k_hi));
+        let pred_b = shuffle_sum_16(dn_vec4_dot(s_b0, k_lo) + dn_vec4_dot(s_b1, k_hi));
+        let da = b_val * (v[v_row + j0] - pred_a);
+        let db = b_val * (v[v_row + j1] - pred_b);
+        let dva = Vector::<f32, Const<4>>::new(da);
+        let dvb = Vector::<f32, Const<4>>::new(db);
+
+        s_a0 = fma(k_lo, dva, s_a0);
+        s_a1 = fma(k_hi, dva, s_a1);
+        s_b0 = fma(k_lo, dvb, s_b0);
+        s_b1 = fma(k_hi, dvb, s_b1);
+
+        let y_a = shuffle_sum_16(dn_vec4_dot(s_a0, q_lo) + dn_vec4_dot(s_a1, q_hi)) * q_scale;
+        let y_b = shuffle_sum_16(dn_vec4_dot(s_b0, q_lo) + dn_vec4_dot(s_b1, q_hi)) * q_scale;
+        if lane == 0usize {
+            out[v_row + j0] = y_a;
+            out[v_row + j1] = y_b;
+        }
+    }
+
+    ssm_state[p0_lo] = s_a0;
+    ssm_state[p0_hi] = s_a1;
+    ssm_state[p1_lo] = s_b0;
+    ssm_state[p1_hi] = s_b1;
+}
+
+/// Subgroup-invariant Wave16 (`CubeDim::new_1d(128)`, 8 waves x 16 lanes) fused `B=1` Gated DeltaNet step +
+/// per-head RMSNorm * sigmoid(z) + `Q8_1` quantization (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_rule_step_128_w16_vec4_norm_q8_1_b1_kernel(
+    q: &[Vector<f32, Const<4>>],
+    k: &[Vector<f32, Const<4>>],
+    v: &[f32],
+    beta_in: &[f32],
+    dt_bias: &[f32],
+    ssm_a: &[f32],
+    ssm_state: &mut [Vector<f32, Const<4>>],
+    norm_w: &[f32],
+    z: &[f32],
+    x_q8_qs: &mut [u32],
+    x_q8_scales: &mut [f32],
+    n_k_heads: u32,
+    n_v_heads: u32,
+    d_v: u32,
+    q_scale: f32,
+    ba_offset: u32,
+    z_offset: u32,
+    eps: f32,
+    #[comptime] apply_fwht: bool,
+) {
+    let vh = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let grp = tid / 16usize;
+    let nkh = n_k_heads as usize;
+    let nvh = n_v_heads as usize;
+    let kh = vh % nkh;
+    let dv = d_v as usize;
+
+    let ba_off = ba_offset as usize;
+    let b_raw = beta_in[ba_off + vh];
+    let b_val = 1.0f32 / (1.0f32 + f32::exp(-b_raw));
+    let a_in = beta_in[ba_off + nvh + vh] + dt_bias[vh];
+    let sp = f32::max(a_in, 0.0f32) + f32::ln(1.0f32 + f32::exp(-f32::abs(a_in)));
+    let gv = Vector::<f32, Const<4>>::new(f32::exp(sp * ssm_a[vh]));
+
+    let qk_lo = kh * 32usize + lane;
+    let qk_hi = qk_lo + 16usize;
+    let k_lo = k[qk_lo];
+    let k_hi = k[qk_hi];
+    let q_lo = q[qk_lo];
+    let q_hi = q[qk_hi];
+    let v_row = vh * dv;
+
+    let mut sh_o = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_red = Shared::<[f32]>::new_slice(8usize);
+
+    let cols_per_grp = dv / 8usize;
+    let n_passes = cols_per_grp / 2usize;
+    let w_base = grp * cols_per_grp;
+    for pass in 0..n_passes {
+        let j0 = w_base + pass * 2usize;
+        let j1 = j0 + 1usize;
+        let p0_lo = (vh * dv + j0) * 32usize + lane;
+        let p0_hi = p0_lo + 16usize;
+        let p1_lo = (vh * dv + j1) * 32usize + lane;
+        let p1_hi = p1_lo + 16usize;
+        let mut s_a0 = ssm_state[p0_lo] * gv;
+        let mut s_a1 = ssm_state[p0_hi] * gv;
+        let mut s_b0 = ssm_state[p1_lo] * gv;
+        let mut s_b1 = ssm_state[p1_hi] * gv;
+
+        let pred_a = shuffle_sum_16(dn_vec4_dot(s_a0, k_lo) + dn_vec4_dot(s_a1, k_hi));
+        let pred_b = shuffle_sum_16(dn_vec4_dot(s_b0, k_lo) + dn_vec4_dot(s_b1, k_hi));
+        let da = b_val * (v[v_row + j0] - pred_a);
+        let db = b_val * (v[v_row + j1] - pred_b);
+        let dva = Vector::<f32, Const<4>>::new(da);
+        let dvb = Vector::<f32, Const<4>>::new(db);
+
+        s_a0 = fma(k_lo, dva, s_a0);
+        s_a1 = fma(k_hi, dva, s_a1);
+        s_b0 = fma(k_lo, dvb, s_b0);
+        s_b1 = fma(k_hi, dvb, s_b1);
+        ssm_state[p0_lo] = s_a0;
+        ssm_state[p0_hi] = s_a1;
+        ssm_state[p1_lo] = s_b0;
+        ssm_state[p1_hi] = s_b1;
+
+        let y_a = shuffle_sum_16(dn_vec4_dot(s_a0, q_lo) + dn_vec4_dot(s_a1, q_hi)) * q_scale;
+        let y_b = shuffle_sum_16(dn_vec4_dot(s_b0, q_lo) + dn_vec4_dot(s_b1, q_hi)) * q_scale;
+        if lane == 0usize {
+            sh_o[j0] = y_a;
+            sh_o[j1] = y_b;
+        }
+    }
+    sync_cube();
+
+    let ve0 = if tid < dv { sh_o[tid] } else { 0.0f32 };
+    let ve1 = if tid + 128usize < dv {
+        sh_o[tid + 128usize]
+    } else {
+        0.0f32
+    };
+    let p_ss = shuffle_sum_16(ve0 * ve0 + ve1 * ve1);
+    if lane == 0usize {
+        sh_red[grp] = p_ss;
+    }
+    sync_cube();
+
+    let mut total_ss = 0.0f32;
+    #[unroll]
+    for p in 0..8usize {
+        total_ss += sh_red[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(d_v) + eps);
+
+    let blocks_per_head = dv / 32usize;
+    let active = grp < blocks_per_head;
+    let c0 = grp * 32usize + lane;
+    let c1 = c0 + 16usize;
+    let z_off_u = z_offset as usize;
+    let mut val0 = if active {
+        let zv0 = z[z_off_u + v_row + c0];
+        let sig_z0 = 1.0f32 / (1.0f32 + f32::exp(-zv0));
+        sh_o[c0] * inv_rms * norm_w[c0] * sig_z0
+    } else {
+        0.0f32
+    };
+    let mut val1 = if active {
+        let zv1 = z[z_off_u + v_row + c1];
+        let sig_z1 = 1.0f32 / (1.0f32 + f32::exp(-zv1));
+        sh_o[c1] * inv_rms * norm_w[c1] * sig_z1
+    } else {
+        0.0f32
+    };
+    if comptime!(apply_fwht) {
+        let mut w0 = val0 + val1;
+        let mut w1 = val0 - val1;
+        let p1a = plane_shuffle_xor(w0, 1u32);
+        w0 = select((lane & 1usize) != 0usize, p1a - w0, w0 + p1a);
+        let p1b = plane_shuffle_xor(w1, 1u32);
+        w1 = select((lane & 1usize) != 0usize, p1b - w1, w1 + p1b);
+        let p2a = plane_shuffle_xor(w0, 2u32);
+        w0 = select((lane & 2usize) != 0usize, p2a - w0, w0 + p2a);
+        let p2b = plane_shuffle_xor(w1, 2u32);
+        w1 = select((lane & 2usize) != 0usize, p2b - w1, w1 + p2b);
+        let p4a = plane_shuffle_xor(w0, 4u32);
+        w0 = select((lane & 4usize) != 0usize, p4a - w0, w0 + p4a);
+        let p4b = plane_shuffle_xor(w1, 4u32);
+        w1 = select((lane & 4usize) != 0usize, p4b - w1, w1 + p4b);
+        let p8a = plane_shuffle_xor(w0, 8u32);
+        w0 = select((lane & 8usize) != 0usize, p8a - w0, w0 + p8a);
+        let p8b = plane_shuffle_xor(w1, 8u32);
+        w1 = select((lane & 8usize) != 0usize, p8b - w1, w1 + p8b);
+        val0 = w0 * 0.176_776_7_f32;
+        val1 = w1 * 0.176_776_7_f32;
+    }
+
+    let amax = shuffle_max_16(select(
+        active,
+        f32::max(f32::abs(val0), f32::abs(val1)),
+        0.0f32,
+    ));
+    let d = amax / 127.0f32;
+    let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+
+    let q0 = i32::cast_from(f32::clamp(f32::round(val0 * inv_d), -127.0f32, 127.0f32));
+    let b0_lo = u32::reinterpret(q0) & 0xFFu32;
+    let b1_lo = plane_shuffle_xor(b0_lo, 1u32);
+    let pair_lo = b0_lo | (b1_lo << 8u32);
+    let pair_hi_lo = plane_shuffle_xor(pair_lo, 2u32);
+    let word_lo = pair_lo | (pair_hi_lo << 16u32);
+
+    let q1 = i32::cast_from(f32::clamp(f32::round(val1 * inv_d), -127.0f32, 127.0f32));
+    let b0_hi = u32::reinterpret(q1) & 0xFFu32;
+    let b1_hi = plane_shuffle_xor(b0_hi, 1u32);
+    let pair_hi = b0_hi | (b1_hi << 8u32);
+    let pair_hi_hi = plane_shuffle_xor(pair_hi, 2u32);
+    let word_hi = pair_hi | (pair_hi_hi << 16u32);
+
+    if active && (lane % 4usize) == 0usize {
+        let blk_idx = vh * blocks_per_head + grp;
+        if lane == 0usize {
+            x_q8_scales[blk_idx] = d;
+        }
+        x_q8_qs[blk_idx * 8usize + lane / 4usize] = word_lo;
+        x_q8_qs[blk_idx * 8usize + 4usize + lane / 4usize] = word_hi;
+    }
+}
+
 /// Fused Wave32 `B=1` Gated DeltaNet step + per-head RMSNorm * sigmoid(z) + `Q8_1` quantization
 /// (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`). One WG per value head (`CubeDim::new_1d(256)`).
 #[cube(launch_unchecked)]
@@ -580,6 +893,7 @@ fn gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel(
     ba_offset: u32,
     z_offset: u32,
     eps: f32,
+    #[comptime] apply_fwht: bool,
 ) {
     let vh = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -652,13 +966,26 @@ fn gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel(
     let blocks_per_head = dv / 32usize;
     let active = wave < blocks_per_head;
     let c_off = wave * 32usize + lane;
-    let val = if active {
+    let mut val = if active {
         let zv = z[(z_offset as usize) + v_row + c_off];
         let sig_z = 1.0f32 / (1.0f32 + f32::exp(-zv));
         sh_o[c_off] * inv_rms * norm_w[c_off] * sig_z
     } else {
         0.0f32
     };
+    if comptime!(apply_fwht) {
+        let p1 = plane_shuffle_xor(val, 1u32);
+        val = select((lane & 1usize) != 0usize, p1 - val, val + p1);
+        let p2 = plane_shuffle_xor(val, 2u32);
+        val = select((lane & 2usize) != 0usize, p2 - val, val + p2);
+        let p4 = plane_shuffle_xor(val, 4u32);
+        val = select((lane & 4usize) != 0usize, p4 - val, val + p4);
+        let p8 = plane_shuffle_xor(val, 8u32);
+        val = select((lane & 8usize) != 0usize, p8 - val, val + p8);
+        let p16 = plane_shuffle_xor(val, 16u32);
+        val = select((lane & 16usize) != 0usize, p16 - val, val + p16);
+        val *= 0.176_776_7_f32;
+    }
     crate::hyperconn::quantize_subblock32_q8_1(
         val,
         active,
@@ -1572,7 +1899,7 @@ pub fn gated_delta_rule_step(
 
     if d_k == 128
         && d_v.is_multiple_of(8)
-        && dev.profile.plane_dim == 32
+        && dev.has_fixed_plane_dim(32)
         && q.len.is_multiple_of(4)
         && k.len.is_multiple_of(4)
         && ssm_state.len.is_multiple_of(4)
@@ -1584,6 +1911,43 @@ pub fn gated_delta_rule_step(
                 &dev.client,
                 CubeCount::Static(total_wgs, 1, 1),
                 CubeDim::new_2d(32, 4),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                v.as_arg(),
+                beta.as_arg(),
+                g.as_arg(),
+                g.as_arg(),
+                ssm_state.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                0u32,
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+                0,
+                0,
+                false,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+
+    if d_k == 128
+        && d_v.is_multiple_of(8)
+        && dev.plane_size_min >= 16
+        && q.len.is_multiple_of(4)
+        && k.len.is_multiple_of(4)
+        && ssm_state.len.is_multiple_of(4)
+    {
+        let tiles_v = d_v / 8;
+        let total_wgs = (n_v_heads * tiles_v) as u32;
+        unsafe {
+            gated_delta_rule_step_128_w16_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(total_wgs, 1, 1),
+                CubeDim::new_1d(64),
                 q.as_vec4_arg(),
                 k.as_vec4_arg(),
                 v.as_arg(),
@@ -1767,40 +2131,169 @@ pub fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1(
     z_offset: usize,
     eps: f32,
 ) {
+    gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
+        dev,
+        q,
+        k,
+        v,
+        beta_alpha,
+        dt_bias,
+        ssm_a,
+        ssm_state,
+        norm_w,
+        z,
+        x_q8_qs,
+        x_q8_scales,
+        n_k_heads,
+        n_v_heads,
+        d_k,
+        d_v,
+        q_scale,
+        ba_offset,
+        z_offset,
+        eps,
+        false,
+    );
+}
+
+/// Fused `B=1` Gated DeltaNet step + per-head RMSNorm * sigmoid(z) + block-32 FWHT + `Q8_1`
+/// quantization for `U_PROG24` `ssm_out` projections (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`).
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_strided_b1(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    norm_w: &GpuBuffer,
+    z: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    z_offset: usize,
+    eps: f32,
+) {
+    gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
+        dev,
+        q,
+        k,
+        v,
+        beta_alpha,
+        dt_bias,
+        ssm_a,
+        ssm_state,
+        norm_w,
+        z,
+        x_q8_qs,
+        x_q8_scales,
+        n_k_heads,
+        n_v_heads,
+        d_k,
+        d_v,
+        q_scale,
+        ba_offset,
+        z_offset,
+        eps,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    norm_w: &GpuBuffer,
+    z: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    z_offset: usize,
+    eps: f32,
+    apply_fwht: bool,
+) {
     assert!(
         d_k == 128
             && d_v.is_multiple_of(32)
             && d_v <= 256
-            && dev.profile.plane_dim == 32
+            && dev.plane_size_min >= 16
             && q.len.is_multiple_of(4)
             && k.len.is_multiple_of(4)
             && ssm_state.len.is_multiple_of(4),
-        "gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1 requires dk=128, dv%32==0, dv<=256, plane_dim=32, vec4 alignment"
+        "gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1 requires dk=128, dv%32==0, dv<=256, plane_size_min>=16, vec4 alignment"
     );
-    unsafe {
-        gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel::launch_unchecked(
-            &dev.client,
-            CubeCount::Static(n_v_heads as u32, 1, 1),
-            CubeDim::new_1d(256),
-            q.as_vec4_arg(),
-            k.as_vec4_arg(),
-            v.as_arg(),
-            beta_alpha.as_arg(),
-            dt_bias.as_arg(),
-            ssm_a.as_arg(),
-            ssm_state.as_vec4_arg(),
-            norm_w.as_arg(),
-            z.as_arg(),
-            x_q8_qs.as_arg(),
-            x_q8_scales.as_arg(),
-            n_k_heads as u32,
-            n_v_heads as u32,
-            d_v as u32,
-            q_scale,
-            ba_offset as u32,
-            z_offset as u32,
-            eps,
-        );
+    if dev.has_fixed_plane_dim(32) {
+        unsafe {
+            gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_v_heads as u32, 1, 1),
+                CubeDim::new_1d(256),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                v.as_arg(),
+                beta_alpha.as_arg(),
+                dt_bias.as_arg(),
+                ssm_a.as_arg(),
+                ssm_state.as_vec4_arg(),
+                norm_w.as_arg(),
+                z.as_arg(),
+                x_q8_qs.as_arg(),
+                x_q8_scales.as_arg(),
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+                ba_offset as u32,
+                z_offset as u32,
+                eps,
+                apply_fwht,
+            );
+        }
+    } else {
+        unsafe {
+            gated_delta_rule_step_128_w16_vec4_norm_q8_1_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_v_heads as u32, 1, 1),
+                CubeDim::new_1d(128),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                v.as_arg(),
+                beta_alpha.as_arg(),
+                dt_bias.as_arg(),
+                ssm_a.as_arg(),
+                ssm_state.as_vec4_arg(),
+                norm_w.as_arg(),
+                z.as_arg(),
+                x_q8_qs.as_arg(),
+                x_q8_scales.as_arg(),
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+                ba_offset as u32,
+                z_offset as u32,
+                eps,
+                apply_fwht,
+            );
+        }
     }
     dev.record_launch();
 }
@@ -1855,22 +2348,58 @@ fn gated_delta_rule_step_fused_gates_inner(
 ) {
     let can_w32_vec4 = d_k == 128
         && d_v.is_multiple_of(8)
-        && dev.profile.plane_dim == 32
+        && dev.has_fixed_plane_dim(32)
+        && q.len.is_multiple_of(4)
+        && k.len.is_multiple_of(4)
+        && ssm_state.len.is_multiple_of(4);
+    let can_w16_vec4 = d_k == 128
+        && d_v.is_multiple_of(8)
+        && dev.plane_size_min >= 16
         && q.len.is_multiple_of(4)
         && k.len.is_multiple_of(4)
         && ssm_state.len.is_multiple_of(4);
     assert!(
-        (d_k == 128 && d_v.is_multiple_of(8) && dev.profile.plane_dim == 64) || can_w32_vec4,
-        "gated_delta_rule_step_fused_gates requires dk=128, dv%8==0, plane_dim=64 or 32(vec4)"
+        (d_k == 128 && d_v.is_multiple_of(8) && dev.profile.plane_dim == 64)
+            || can_w32_vec4
+            || can_w16_vec4,
+        "gated_delta_rule_step_fused_gates requires dk=128, dv%8==0, plane_dim=64 or plane_size_min>=16(vec4)"
     );
     let tiles_v = d_v / 8;
     let total_wgs = (n_v_heads * tiles_v) as u32;
-    if dev.profile.plane_dim == 32 {
+    if can_w32_vec4 {
         unsafe {
             gated_delta_rule_step_128_w32_vec4_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(total_wgs, 1, 1),
                 CubeDim::new_2d(32, 4),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                v.as_arg(),
+                beta_alpha.as_arg(),
+                dt_bias.as_arg(),
+                ssm_a.as_arg(),
+                ssm_state.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                row_offset as u32,
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+                ba_offset as u32,
+                ba_stride as u32,
+                true,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if can_w16_vec4 && dev.profile.plane_dim != 64 {
+        unsafe {
+            gated_delta_rule_step_128_w16_vec4_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(total_wgs, 1, 1),
+                CubeDim::new_1d(64),
                 q.as_vec4_arg(),
                 k.as_vec4_arg(),
                 v.as_arg(),
@@ -2145,24 +2674,10 @@ fn deltanet_wy_chunk_prep_kernel(
     let mut sh_a = Shared::<[f32]>::new_slice(1024usize);
     let mut sh_beta = Shared::<[f32]>::new_slice(32usize);
     let mut sh_gcum = Shared::<[f32]>::new_slice(32usize);
-    let mut sh_k_f16 = Shared::<[f16]>::new_slice(4352usize);
-    let mut sh_q_f16 = Shared::<[f16]>::new_slice(4352usize);
-    let mut sh_tmp = Shared::<[f32]>::new_slice(1024usize);
 
     for r in 0..len {
         let kv = k[((t_base + r) * nkh + kh) * 128usize + tid];
         sh_k[r * 128usize + tid] = kv;
-        if write_m_wmma {
-            sh_k_f16[r * 136usize + tid] = f16::cast_from(kv);
-            sh_q_f16[r * 136usize + tid] =
-                f16::cast_from(q[((t_base + r) * nkh + kh) * 128usize + tid]);
-        }
-    }
-    if write_m_wmma {
-        for r in len..32usize {
-            sh_k_f16[r * 136usize + tid] = f16::new(0.0f32);
-            sh_q_f16[r * 136usize + tid] = f16::new(0.0f32);
-        }
     }
     if tid < 32usize {
         if tid < len {
@@ -2196,6 +2711,19 @@ fn deltanet_wy_chunk_prep_kernel(
     sync_cube();
 
     if write_m_wmma {
+        let mut sh_k_f16 = Shared::<[f16]>::new_slice(4352usize);
+        let mut sh_q_f16 = Shared::<[f16]>::new_slice(4352usize);
+        let mut sh_tmp = Shared::<[f32]>::new_slice(1024usize);
+        for r in 0..len {
+            sh_k_f16[r * 136usize + tid] = f16::cast_from(sh_k[r * 128usize + tid]);
+            sh_q_f16[r * 136usize + tid] =
+                f16::cast_from(q[((t_base + r) * nkh + kh) * 128usize + tid]);
+        }
+        for r in len..32usize {
+            sh_k_f16[r * 136usize + tid] = f16::new(0.0f32);
+            sh_q_f16[r * 136usize + tid] = f16::new(0.0f32);
+        }
+        sync_cube();
         let qm = p / 2usize;
         let qn = p % 2usize;
         let mut a_mat = unsafe {
@@ -2319,25 +2847,21 @@ fn deltanet_wy_chunk_prep_kernel(
         sync_cube();
     }
 
-    // Invert (I + A) in-place in `sh_a` row-by-row using Wave 0 (`tid < 32`).
-    if tid < 32usize {
-        let j = tid;
-        for r in 1..len {
-            let mut sum = 0.0f32;
-            if j < r {
-                sum = -sh_a[r * 32usize + j];
-                for m in (j + 1usize)..r {
-                    sum -= sh_a[r * 32usize + m] * sh_a[m * 32usize + j];
-                }
+    // Invert (I + A) in-place in `sh_a` row-by-row using threads `0..32` with uniform cube barriers.
+    for r in 1..len {
+        let mut sum = 0.0f32;
+        if tid < r {
+            sum = -sh_a[r * 32usize + tid];
+            for m in (tid + 1usize)..r {
+                sum -= sh_a[r * 32usize + m] * sh_a[m * 32usize + tid];
             }
-            sync_plane();
-            if j < r {
-                sh_a[r * 32usize + j] = sum;
-            }
-            sync_plane();
         }
+        sync_cube();
+        if tid < r {
+            sh_a[r * 32usize + tid] = sum;
+        }
+        sync_cube();
     }
-    sync_cube();
 
     // Compute W = T @ (beta * exp(g_cum) * K), one thread per d_k column `tid in 0..128`.
     for r in 0..len {
@@ -2858,7 +3382,192 @@ fn deltanet_wy_chunk_recurrence_kernel(
     ssm_state[p1] = s_b;
 }
 
-/// Chunked WY-Transform (`C = 32`) parallel Gated DeltaNet prefill for `d_k == 128, d_v % 8 == 0` on Wave32.
+/// Subgroup-invariant Wave16 Stage 2 of Chunked WY-Transform (`C = 32, d_k = 128`) Gated DeltaNet prefill.
+/// Grid: `(n_v_heads, d_v / 8, 1)`, `CubeDim::new_1d(64)` (4 Wave16 waves, 2 columns/wave, 2 vec4/lane).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn deltanet_wy_chunk_recurrence_w16_kernel(
+    q: &[Vector<f32, Const<4>>],
+    k: &[Vector<f32, Const<4>>],
+    wy_w: &[Vector<f32, Const<4>>],
+    wy_u: &[f32],
+    wy_gcum: &[f32],
+    ssm_state: &mut [Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    n_k_heads: u32,
+    n_v_heads: u32,
+    d_v: u32,
+    q_scale: f32,
+) {
+    let vh = CUBE_POS_X as usize;
+    let tv = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 16usize;
+    let wave = tid / 16usize;
+    let nkh = n_k_heads as usize;
+    let nvh = n_v_heads as usize;
+    let kh = vh % nkh;
+    let dv = d_v as usize;
+    let batch_u = batch as usize;
+    let n_chunks = batch_u.div_ceil(32usize);
+
+    let v_tile_base = tv * 8usize;
+    let j0 = v_tile_base + wave * 2usize;
+    let j1 = j0 + 1usize;
+
+    let p0_lo = (vh * dv + j0) * 32usize + lane;
+    let p0_hi = p0_lo + 16usize;
+    let p1_lo = (vh * dv + j1) * 32usize + lane;
+    let p1_hi = p1_lo + 16usize;
+    let mut s_a0 = ssm_state[p0_lo];
+    let mut s_a1 = ssm_state[p0_hi];
+    let mut s_b0 = ssm_state[p1_lo];
+    let mut s_b1 = ssm_state[p1_hi];
+
+    let mut sh_mat = Shared::<[Vector<f32, Const<4>>]>::new_slice(1024usize);
+    let mut sh_m = Shared::<[f32]>::new_slice(1024usize);
+    let mut sh_u = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_o = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_gcum = Shared::<[f32]>::new_slice(32usize);
+
+    for c in 0..n_chunks {
+        let t_base = c * 32usize;
+        let len = (batch_u - t_base).min(32usize);
+
+        if tid < len {
+            sh_gcum[tid] = wy_gcum[(t_base + tid) * nvh + vh];
+        }
+        let total_u = len * 8usize;
+        let mut idx = tid;
+        while idx < total_u {
+            let r = idx / 8usize;
+            let lc = idx % 8usize;
+            sh_u[idx] = wy_u[((t_base + r) * nvh + vh) * dv + v_tile_base + lc];
+            idx += 64usize;
+        }
+        let mut r_base = 0usize;
+        while r_base < len {
+            let r = r_base + wave;
+            if r < len {
+                let g_base = ((t_base + r) * nvh + vh) * 32usize + lane;
+                sh_mat[r * 32usize + lane] = wy_w[g_base];
+                sh_mat[r * 32usize + lane + 16usize] = wy_w[g_base + 16usize];
+            }
+            r_base += 4usize;
+        }
+        sync_cube();
+
+        // U_new = U_c - W_c @ S
+        for r in 0..len {
+            let wv0 = sh_mat[r * 32usize + lane];
+            let wv1 = sh_mat[r * 32usize + lane + 16usize];
+            let d_a = shuffle_sum_16(dn_vec4_dot(wv0, s_a0) + dn_vec4_dot(wv1, s_a1));
+            let d_b = shuffle_sum_16(dn_vec4_dot(wv0, s_b0) + dn_vec4_dot(wv1, s_b1));
+            if lane == 0usize {
+                sh_u[r * 8usize + wave * 2usize] -= d_a;
+                sh_u[r * 8usize + wave * 2usize + 1usize] -= d_b;
+            }
+        }
+        sync_cube();
+
+        // Load Q_c into sh_mat
+        let mut rq_base = 0usize;
+        while rq_base < len {
+            let r = rq_base + wave;
+            if r < len {
+                let q_base = ((t_base + r) * nkh + kh) * 32usize + lane;
+                sh_mat[r * 32usize + lane] = q[q_base];
+                sh_mat[r * 32usize + lane + 16usize] = q[q_base + 16usize];
+            }
+            rq_base += 4usize;
+        }
+        sync_cube();
+
+        // State output: (q_r * exp(g_cum[r]) * q_scale) @ S
+        for r in 0..len {
+            let qv0 = sh_mat[r * 32usize + lane];
+            let qv1 = sh_mat[r * 32usize + lane + 16usize];
+            let coeff = f32::exp(sh_gcum[r]) * q_scale;
+            let y_a = shuffle_sum_16(dn_vec4_dot(qv0, s_a0) + dn_vec4_dot(qv1, s_a1)) * coeff;
+            let y_b = shuffle_sum_16(dn_vec4_dot(qv0, s_b0) + dn_vec4_dot(qv1, s_b1)) * coeff;
+            if lane == 0usize {
+                sh_o[r * 8usize + wave * 2usize] = y_a;
+                sh_o[r * 8usize + wave * 2usize + 1usize] = y_b;
+            }
+        }
+
+        // Intra-chunk strictly/lower-triangular M[r, j] = exp(g_cum[r] - g_cum[j]) * q_scale * <q_r, k_j>
+        let mut j = wave;
+        while j < len {
+            let k_base = ((t_base + j) * nkh + kh) * 32usize + lane;
+            let kv0 = k[k_base];
+            let kv1 = k[k_base + 16usize];
+            let g_j = sh_gcum[j];
+            for r in j..len {
+                let qv0 = sh_mat[r * 32usize + lane];
+                let qv1 = sh_mat[r * 32usize + lane + 16usize];
+                let qk = shuffle_sum_16(dn_vec4_dot(qv0, kv0) + dn_vec4_dot(qv1, kv1));
+                if lane == 0usize {
+                    sh_m[r * 32usize + j] = qk * q_scale * f32::exp(sh_gcum[r] - g_j);
+                }
+            }
+            j += 4usize;
+        }
+        sync_cube();
+
+        // Combine state + intra-chunk outputs into `out` and load K_scaled into `sh_mat`.
+        let mut o_idx = tid;
+        while o_idx < total_u {
+            let r = o_idx / 8usize;
+            let lc = o_idx % 8usize;
+            let mut acc = sh_o[o_idx];
+            for jj in 0..(r + 1usize) {
+                acc += sh_m[r * 32usize + jj] * sh_u[jj * 8usize + lc];
+            }
+            out[((t_base + r) * nvh + vh) * dv + v_tile_base + lc] = acc;
+            o_idx += 64usize;
+        }
+
+        let g_end = sh_gcum[len - 1usize];
+        let mut rk_base = 0usize;
+        while rk_base < len {
+            let r = rk_base + wave;
+            if r < len {
+                let decay_v = Vector::<f32, Const<4>>::new(f32::exp(g_end - sh_gcum[r]));
+                let k_base = ((t_base + r) * nkh + kh) * 32usize + lane;
+                sh_mat[r * 32usize + lane] = k[k_base] * decay_v;
+                sh_mat[r * 32usize + lane + 16usize] = k[k_base + 16usize] * decay_v;
+            }
+            rk_base += 4usize;
+        }
+        sync_cube();
+
+        let ge_v = Vector::<f32, Const<4>>::new(f32::exp(g_end));
+        s_a0 *= ge_v;
+        s_a1 *= ge_v;
+        s_b0 *= ge_v;
+        s_b1 *= ge_v;
+        for jj in 0..len {
+            let kv0 = sh_mat[jj * 32usize + lane];
+            let kv1 = sh_mat[jj * 32usize + lane + 16usize];
+            let u_a = Vector::<f32, Const<4>>::new(sh_u[jj * 8usize + wave * 2usize]);
+            let u_b = Vector::<f32, Const<4>>::new(sh_u[jj * 8usize + wave * 2usize + 1usize]);
+            s_a0 = fma(kv0, u_a, s_a0);
+            s_a1 = fma(kv1, u_a, s_a1);
+            s_b0 = fma(kv0, u_b, s_b0);
+            s_b1 = fma(kv1, u_b, s_b1);
+        }
+        sync_cube();
+    }
+
+    ssm_state[p0_lo] = s_a0;
+    ssm_state[p0_hi] = s_a1;
+    ssm_state[p1_lo] = s_b0;
+    ssm_state[p1_hi] = s_b1;
+}
+
+/// Chunked WY-Transform (`C = 32`) parallel Gated DeltaNet prefill for `d_k == 128, d_v % 8 == 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_prefill_chunked_wy(
     dev: &UmaDevice,
@@ -2882,12 +3591,12 @@ pub fn gated_delta_rule_prefill_chunked_wy(
     assert!(
         d_k == 128
             && d_v.is_multiple_of(8)
-            && dev.profile.plane_dim == 32
+            && dev.plane_size_min >= 16
             && q.len.is_multiple_of(4)
             && k.len.is_multiple_of(4)
             && wy_w.len.is_multiple_of(4)
             && ssm_state.len.is_multiple_of(4),
-        "gated_delta_rule_prefill_chunked_wy requires dk=128, dv%8==0, plane_dim=32, vec4 alignment"
+        "gated_delta_rule_prefill_chunked_wy requires dk=128, dv%8==0, plane_size_min>=16, vec4 alignment"
     );
     let n_chunks = batch.div_ceil(32) as u32;
     let tiles_v = (d_v / 8) as u32;
@@ -2916,23 +3625,43 @@ pub fn gated_delta_rule_prefill_chunked_wy(
             false,
             false,
         );
-        deltanet_wy_chunk_recurrence_kernel::launch_unchecked(
-            &dev.client,
-            CubeCount::Static(n_v_heads as u32, tiles_v, 1),
-            CubeDim::new_2d(32, 4),
-            q.as_vec4_arg(),
-            k.as_vec4_arg(),
-            wy_w.as_vec4_arg(),
-            wy_u.as_arg(),
-            wy_gcum.as_arg(),
-            ssm_state.as_vec4_arg(),
-            out.as_arg(),
-            batch as u32,
-            n_k_heads as u32,
-            n_v_heads as u32,
-            d_v as u32,
-            q_scale,
-        );
+        if dev.has_fixed_plane_dim(32) {
+            deltanet_wy_chunk_recurrence_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_v_heads as u32, tiles_v, 1),
+                CubeDim::new_2d(32, 4),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                wy_w.as_vec4_arg(),
+                wy_u.as_arg(),
+                wy_gcum.as_arg(),
+                ssm_state.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+            );
+        } else {
+            deltanet_wy_chunk_recurrence_w16_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_v_heads as u32, tiles_v, 1),
+                CubeDim::new_1d(64),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                wy_w.as_vec4_arg(),
+                wy_u.as_arg(),
+                wy_gcum.as_arg(),
+                ssm_state.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+            );
+        }
     }
     dev.record_launch();
     dev.record_launch();
@@ -3018,15 +3747,15 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
     assert!(
         d_k == 128
             && d_v.is_multiple_of(8)
-            && dev.profile.plane_dim == 32
+            && dev.plane_size_min >= 16
             && q.len.is_multiple_of(4)
             && k.len.is_multiple_of(4)
             && wy_w.len.is_multiple_of(4)
             && ssm_state.len.is_multiple_of(4),
-        "gated_delta_rule_prefill_chunked_wy_fused_gates requires dk=128, dv%8==0, plane_dim=32, vec4 alignment"
+        "gated_delta_rule_prefill_chunked_wy_fused_gates requires dk=128, dv%8==0, plane_size_min>=16, vec4 alignment"
     );
     let n_chunks = batch.div_ceil(32) as u32;
-    if dev.supports_cmma_f16_f32 && d_v.is_multiple_of(32) {
+    if dev.has_fixed_plane_dim(32) && dev.supports_cmma_f16_f32 && d_v.is_multiple_of(32) {
         let tiles_v = (d_v / 32) as u32;
         unsafe {
             deltanet_wy_chunk_prep_kernel::launch_unchecked(
@@ -3102,23 +3831,43 @@ pub fn gated_delta_rule_prefill_chunked_wy_fused_gates_strided(
             true,
             false,
         );
-        deltanet_wy_chunk_recurrence_kernel::launch_unchecked(
-            &dev.client,
-            CubeCount::Static(n_v_heads as u32, tiles_v, 1),
-            CubeDim::new_2d(32, 4),
-            q.as_vec4_arg(),
-            k.as_vec4_arg(),
-            wy_w.as_vec4_arg(),
-            wy_u.as_arg(),
-            wy_gcum.as_arg(),
-            ssm_state.as_vec4_arg(),
-            out.as_arg(),
-            batch as u32,
-            n_k_heads as u32,
-            n_v_heads as u32,
-            d_v as u32,
-            q_scale,
-        );
+        if dev.has_fixed_plane_dim(32) {
+            deltanet_wy_chunk_recurrence_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_v_heads as u32, tiles_v, 1),
+                CubeDim::new_2d(32, 4),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                wy_w.as_vec4_arg(),
+                wy_u.as_arg(),
+                wy_gcum.as_arg(),
+                ssm_state.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+            );
+        } else {
+            deltanet_wy_chunk_recurrence_w16_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(n_v_heads as u32, tiles_v, 1),
+                CubeDim::new_1d(64),
+                q.as_vec4_arg(),
+                k.as_vec4_arg(),
+                wy_w.as_vec4_arg(),
+                wy_u.as_arg(),
+                wy_gcum.as_arg(),
+                ssm_state.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                n_k_heads as u32,
+                n_v_heads as u32,
+                d_v as u32,
+                q_scale,
+            );
+        }
     }
     dev.record_launch();
     dev.record_launch();

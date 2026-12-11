@@ -824,4 +824,11 @@ impl DeviceProfile {
             self.kv_row_pad_bytes = pad;
         }
     }
+
+    /// Override `estimated_bandwidth_gbs` using measured/SMBIOS multi-channel topology when available.
+    pub fn calibrate_bandwidth_from_topology(&mut self, topo: &crate::memory::MemoryTopology) {
+        if self.unified_memory && topo.peak_interleaved_bandwidth_gbs > 0.0 {
+            self.estimated_bandwidth_gbs = topo.peak_interleaved_bandwidth_gbs;
+        }
+    }
 }

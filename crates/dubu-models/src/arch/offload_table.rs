@@ -4,8 +4,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use dubu_core::{
-    DType, DirectFileReader, DubuShardFile, DubuShardPlaneView, PrefetchHandle, RowHotCache,
-    SsdIoPool, SsdOffloadConfig, SsdOffloadCounters, SsdOffloadStats, plan_coalesced_reads,
+    DType, DirectFileReader, DubuShardFile, DubuShardPlaneView, MemoryTopology, PrefetchHandle,
+    RowHotCache, SsdIoPool, SsdOffloadConfig, SsdOffloadCounters, SsdOffloadStats,
+    plan_coalesced_reads,
 };
 use dubu_gguf::{GgufFile, MappedTensorView};
 use half::f16;
@@ -131,6 +132,24 @@ impl HostEmbeddingTable {
         other_resident_bytes: u64,
         allocatable_uma_bytes: u64,
     ) -> Result<Option<Self>> {
+        Self::load_opt_any_with_topology(
+            gguf,
+            names,
+            cfg,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+            None,
+        )
+    }
+
+    pub fn load_opt_any_with_topology(
+        gguf: &GgufFile,
+        names: &[&str],
+        cfg: &SsdOffloadConfig,
+        other_resident_bytes: u64,
+        allocatable_uma_bytes: u64,
+        topology: Option<&MemoryTopology>,
+    ) -> Result<Option<Self>> {
         for &name in names {
             if gguf.tensors.contains_key(name) {
                 let view = gguf.mapped_tensor_view(name)?;
@@ -138,11 +157,20 @@ impl HostEmbeddingTable {
                 let row_bytes = dtype.row_bytes(view.cols)?;
                 let table_bytes = view.bytes().len() as u64;
 
-                if cfg.should_offload_table_with_headroom(
-                    table_bytes,
-                    other_resident_bytes,
-                    allocatable_uma_bytes,
-                ) {
+                let should_offload = match topology {
+                    Some(topo) => cfg.should_offload_table_for_topology(
+                        table_bytes,
+                        other_resident_bytes,
+                        allocatable_uma_bytes,
+                        topo,
+                    ),
+                    None => cfg.should_offload_table_with_headroom(
+                        table_bytes,
+                        other_resident_bytes,
+                        allocatable_uma_bytes,
+                    ),
+                };
+                if should_offload {
                     let region = gguf.file_tensor_region(name)?;
                     let reader =
                         DirectFileReader::open(&region.path, cfg.use_direct_io).map_err(|e| {
@@ -208,6 +236,37 @@ impl HostEmbeddingTable {
         other_resident_bytes: u64,
         allocatable_uma_bytes: u64,
     ) -> Result<Option<Self>> {
+        Self::load_shard_opt_any_with_topology(
+            shard,
+            names,
+            cfg,
+            other_resident_bytes,
+            allocatable_uma_bytes,
+            None,
+        )
+    }
+
+    pub fn load_shard_opt_any_with_topology(
+        shard: &DubuShardFile,
+        names: &[&str],
+        cfg: &SsdOffloadConfig,
+        other_resident_bytes: u64,
+        allocatable_uma_bytes: u64,
+        topology: Option<&MemoryTopology>,
+    ) -> Result<Option<Self>> {
+        let pick_offload = |table_bytes: u64| match topology {
+            Some(topo) => cfg.should_offload_table_for_topology(
+                table_bytes,
+                other_resident_bytes,
+                allocatable_uma_bytes,
+                topo,
+            ),
+            None => cfg.should_offload_table_with_headroom(
+                table_bytes,
+                other_resident_bytes,
+                allocatable_uma_bytes,
+            ),
+        };
         for &name in names {
             if shard.has_tensor(name) {
                 let entry = shard.tensor(name)?;
@@ -227,11 +286,7 @@ impl HostEmbeddingTable {
                     let scales_row_bytes = sc_u32 * 4;
                     let table_bytes = qs_region.byte_len + sc_region.byte_len;
 
-                    if cfg.should_offload_table_with_headroom(
-                        table_bytes,
-                        other_resident_bytes,
-                        allocatable_uma_bytes,
-                    ) {
+                    if pick_offload(table_bytes) {
                         let slot_bytes = qs_row_bytes + scales_row_bytes;
                         let reader = DirectFileReader::open(&qs_region.path, cfg.use_direct_io)
                             .map_err(|e| {
@@ -285,11 +340,7 @@ impl HostEmbeddingTable {
                 let region = shard.plane_region(entry, "data")?;
                 let row_bytes = entry.dtype.row_bytes(cols)?;
                 let table_bytes = region.byte_len;
-                if cfg.should_offload_table_with_headroom(
-                    table_bytes,
-                    other_resident_bytes,
-                    allocatable_uma_bytes,
-                ) {
+                if pick_offload(table_bytes) {
                     let reader =
                         DirectFileReader::open(&region.path, cfg.use_direct_io).map_err(|e| {
                             ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
