@@ -3,6 +3,7 @@ use cubecl::prelude::*;
 use dubu_core::DType;
 use half::f16;
 
+use crate::activation::tanh_safe;
 use crate::backend::{GpuBuffer, UmaDevice};
 use crate::deltanet::shuffle_sum_16;
 use crate::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo};
@@ -15599,7 +15600,7 @@ pub fn moe_forward_u2_tmac(
 }
 
 // ============================================================================
-// Portable Q8_0SoA (f32 ALU) & Direct GGML Q4_K / Q5_K / Q6_K / Q5_0 MoE Kernels
+// Portable Q8_0SoA (f32 ALU) & Direct packed GGML MoE kernels
 // ============================================================================
 
 #[cube]
@@ -16000,6 +16001,10 @@ const GGML_FMT_Q4_K: u32 = 0;
 const GGML_FMT_Q5_K: u32 = 1;
 const GGML_FMT_Q6_K: u32 = 2;
 const GGML_FMT_Q5_0: u32 = 3;
+const GGML_FMT_IQ3_XXS: u32 = 4;
+const GGML_FMT_IQ4_NL: u32 = 5;
+const GGML_FMT_Q5_1: u32 = 6;
+const GGML_FMT_Q8_0: u32 = 7;
 
 fn ggml_raw_fmt_code(dt: DType) -> u32 {
     match dt {
@@ -16007,6 +16012,10 @@ fn ggml_raw_fmt_code(dt: DType) -> u32 {
         DType::Q5_K => GGML_FMT_Q5_K,
         DType::Q6_K => GGML_FMT_Q6_K,
         DType::Q5_0 => GGML_FMT_Q5_0,
+        DType::IQ3_XXS => GGML_FMT_IQ3_XXS,
+        DType::IQ4_NL => GGML_FMT_IQ4_NL,
+        DType::Q5_1 => GGML_FMT_Q5_1,
+        DType::Q8_0 => GGML_FMT_Q8_0,
         other => panic!("unsupported GgmlRaw MoE dtype {other:?}"),
     }
 }
@@ -16129,20 +16138,28 @@ fn moe_q4k_lane_weights(
 }
 
 #[cube]
-fn moe_q4k_token_dot(
+fn moe_octet_dot(
     x: &[f32],
     x_base: usize,
     k0: usize,
     w_lo: Vector<f32, Const<4>>,
     w_hi: Vector<f32, Const<4>>,
     acc: f32,
+    #[comptime] fmt: u32,
 ) -> f32 {
     let p0 = x_base + k0;
     let mut a = fma(w_lo.extract(0usize), x[p0], acc);
     a = fma(w_lo.extract(1usize), x[p0 + 1usize], a);
     a = fma(w_lo.extract(2usize), x[p0 + 2usize], a);
     a = fma(w_lo.extract(3usize), x[p0 + 3usize], a);
-    let p1 = p0 + 32usize;
+    let p1 = p0
+        + if fmt == GGML_FMT_Q4_K {
+            32usize
+        } else if fmt == GGML_FMT_Q5_1 || fmt == GGML_FMT_IQ4_NL {
+            16usize
+        } else {
+            4usize
+        };
     a = fma(w_hi.extract(0usize), x[p1], a);
     a = fma(w_hi.extract(1usize), x[p1 + 1usize], a);
     a = fma(w_hi.extract(2usize), x[p1 + 2usize], a);
@@ -16172,7 +16189,7 @@ fn moe_q4k_row_dot(
     while b_idx < blocks {
         let sb_u32 = row_u32 + b_idx * 36usize;
         let (w_lo, w_hi, k0) = moe_q4k_lane_weights(raw, sb_u32, b_idx, lane_32);
-        partial = moe_q4k_token_dot(x, x_base, k0, w_lo, w_hi, partial);
+        partial = moe_octet_dot(x, x_base, k0, w_lo, w_hi, partial, GGML_FMT_Q4_K);
         b_idx += n_sub;
     }
     partial
@@ -16180,7 +16197,8 @@ fn moe_q4k_row_dot(
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn moe_q4k_row_dot_tile8(
+fn moe_octet_row_dot_tile8(
+    tables: &[u32],
     raw: &[u32],
     x: &[f32],
     exp_row: usize,
@@ -16196,68 +16214,61 @@ fn moe_q4k_row_dot_tile8(
     cols_u: usize,
     lane: usize,
     stride: usize,
+    #[comptime] fmt: u32,
 ) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
     let mut lo = Vector::<f32, Const<4>>::new(0.0f32);
     let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
-    let blocks = cols_u / 256usize;
-    let row_u32 = exp_row * blocks * 36usize;
-    let lane_32 = lane % 32usize;
-    let n_sub = if stride >= 64usize {
-        stride / 32usize
-    } else {
-        1usize
-    };
-    let mut b_idx = lane / 32usize;
-    while b_idx < blocks {
-        let sb_u32 = row_u32 + b_idx * 36usize;
-        let (w_lo, w_hi, k0) = moe_q4k_lane_weights(raw, sb_u32, b_idx, lane_32);
+    // Decode once per lane and reuse the weights across up to eight tokens.
+    let mut octet = lane;
+    while octet < cols_u / 8usize {
+        let (w_lo, w_hi, k0) = moe_octet_weights(tables, raw, exp_row, cols_u, octet, fmt);
         lo.insert(
             0usize,
-            moe_q4k_token_dot(x, xb0, k0, w_lo, w_hi, lo.extract(0usize)),
+            moe_octet_dot(x, xb0, k0, w_lo, w_hi, lo.extract(0usize), fmt),
         );
         if cnt > 1usize {
             lo.insert(
                 1usize,
-                moe_q4k_token_dot(x, xb1, k0, w_lo, w_hi, lo.extract(1usize)),
+                moe_octet_dot(x, xb1, k0, w_lo, w_hi, lo.extract(1usize), fmt),
             );
         }
         if cnt > 2usize {
             lo.insert(
                 2usize,
-                moe_q4k_token_dot(x, xb2, k0, w_lo, w_hi, lo.extract(2usize)),
+                moe_octet_dot(x, xb2, k0, w_lo, w_hi, lo.extract(2usize), fmt),
             );
         }
         if cnt > 3usize {
             lo.insert(
                 3usize,
-                moe_q4k_token_dot(x, xb3, k0, w_lo, w_hi, lo.extract(3usize)),
+                moe_octet_dot(x, xb3, k0, w_lo, w_hi, lo.extract(3usize), fmt),
             );
         }
         if cnt > 4usize {
             hi.insert(
                 0usize,
-                moe_q4k_token_dot(x, xb4, k0, w_lo, w_hi, hi.extract(0usize)),
+                moe_octet_dot(x, xb4, k0, w_lo, w_hi, hi.extract(0usize), fmt),
             );
         }
         if cnt > 5usize {
             hi.insert(
                 1usize,
-                moe_q4k_token_dot(x, xb5, k0, w_lo, w_hi, hi.extract(1usize)),
+                moe_octet_dot(x, xb5, k0, w_lo, w_hi, hi.extract(1usize), fmt),
             );
         }
         if cnt > 6usize {
             hi.insert(
                 2usize,
-                moe_q4k_token_dot(x, xb6, k0, w_lo, w_hi, hi.extract(2usize)),
+                moe_octet_dot(x, xb6, k0, w_lo, w_hi, hi.extract(2usize), fmt),
             );
         }
         if cnt > 7usize {
             hi.insert(
                 3usize,
-                moe_q4k_token_dot(x, xb7, k0, w_lo, w_hi, hi.extract(3usize)),
+                moe_octet_dot(x, xb7, k0, w_lo, w_hi, hi.extract(3usize), fmt),
             );
         }
-        b_idx += n_sub;
+        octet += stride;
     }
     (lo, hi)
 }
@@ -16542,8 +16553,106 @@ fn moe_q5_0_row_dot(
     partial
 }
 
+// Four adjacent values in each vector. IQ3 and Q8 store the two halves
+// contiguously. The nibble formats place their high half 16 columns later.
 #[cube]
+fn moe_octet_weights(
+    tables: &[u32],
+    raw: &[u32],
+    row: usize,
+    cols: usize,
+    octet: usize,
+    #[comptime] fmt: u32,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>, usize) {
+    let mut lo = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
+    if fmt == GGML_FMT_IQ3_XXS {
+        let block = (row * (cols / 256usize) + octet / 32usize) * 49usize;
+        let group = (octet % 32usize) / 4usize;
+        let meta = moe_read_u32_u16aligned(raw, block + 33usize + 2usize * group);
+        let d = unpack_f16_lo(moe_read_u16_u16aligned(raw, block));
+        let scale = d * (0.25f32 + 0.5f32 * f32::cast_from(meta >> 28u32));
+        let code = (meta >> (((octet % 4usize) * 7usize) as u32)) & 127u32;
+        let folded = code ^ (code >> 4u32);
+        let pair = folded ^ (folded >> 2u32);
+        let signs = code | (((pair ^ (pair >> 1u32)) & 1u32) << 7u32);
+        let indices = moe_read_u16_u16aligned(raw, block + 1usize + octet % 32usize);
+        let low = tables[(indices & 255u32) as usize];
+        let high = tables[(indices >> 8u32) as usize];
+        #[unroll]
+        for j in 0usize..4usize {
+            let shift = (8usize * j) as u32;
+            let a = f32::cast_from((low >> shift) & 255u32);
+            let b = f32::cast_from((high >> shift) & 255u32);
+            let bits = signs >> (j as u32);
+            lo.insert(j, select(bits & 1u32 != 0u32, -a, a) * scale);
+            hi.insert(j, select(bits & 16u32 != 0u32, -b, b) * scale);
+        }
+        (lo, hi, octet * 8usize)
+    } else if fmt == GGML_FMT_Q4_K {
+        let block = row * (cols / 256usize) + octet / 32usize;
+        moe_q4k_lane_weights(raw, block * 36usize, octet / 32usize, octet % 32usize)
+    } else {
+        let block = row * (cols / 32usize) + octet / 4usize;
+        let word = octet % 4usize;
+        if fmt == GGML_FMT_Q8_0 {
+            let start = block * 17usize;
+            let d = unpack_f16_lo(moe_read_u16_u16aligned(raw, start));
+            let a = moe_read_u32_u16aligned(raw, start + 1usize + word * 4usize);
+            let b = moe_read_u32_u16aligned(raw, start + 3usize + word * 4usize);
+            #[unroll]
+            for j in 0usize..4usize {
+                let shift = (j * 8usize) as u32;
+                lo.insert(j, d * moe_unpack_i8_byte(a >> shift));
+                hi.insert(j, d * moe_unpack_i8_byte(b >> shift));
+            }
+            (lo, hi, octet * 8usize)
+        } else {
+            if fmt == GGML_FMT_Q5_1 {
+                let start = block * 6usize;
+                let d = unpack_f16_lo(raw[start]);
+                let m = unpack_f16_hi(raw[start]);
+                let high = raw[start + 1usize] >> ((word * 4usize) as u32);
+                let packed = raw[start + 2usize + word];
+                #[unroll]
+                for j in 0usize..4usize {
+                    let b = packed >> ((j * 8usize) as u32);
+                    let bits = high >> (j as u32);
+                    lo.insert(
+                        j,
+                        d * f32::cast_from((b & 15u32) | ((bits & 1u32) << 4u32)) + m,
+                    );
+                    hi.insert(
+                        j,
+                        d * f32::cast_from(((b >> 4u32) & 15u32) | ((bits >> 12u32) & 16u32)) + m,
+                    );
+                }
+            } else {
+                let start = block * 9usize;
+                let d = unpack_f16_lo(moe_read_u16_u16aligned(raw, start));
+                let packed = moe_read_u32_u16aligned(raw, start + 1usize + word * 2usize);
+                #[unroll]
+                for j in 0usize..4usize {
+                    let b = packed >> ((j * 8usize) as u32);
+                    lo.insert(
+                        j,
+                        d * moe_unpack_i8_byte(tables[256usize + (b & 15u32) as usize]),
+                    );
+                    hi.insert(
+                        j,
+                        d * moe_unpack_i8_byte(tables[256usize + ((b >> 4u32) & 15u32) as usize]),
+                    );
+                }
+            }
+            (lo, hi, (octet / 4usize) * 32usize + word * 4usize)
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
 fn moe_ggml_row_dot(
+    tables: &[u32],
     raw: &[u32],
     x: &[f32],
     exp_row: usize,
@@ -16553,7 +16662,16 @@ fn moe_ggml_row_dot(
     stride: usize,
     #[comptime] fmt: u32,
 ) -> f32 {
-    if fmt == GGML_FMT_Q4_K {
+    if fmt >= GGML_FMT_IQ3_XXS {
+        let mut sum = 0.0f32;
+        let mut octet = lane;
+        while octet < cols_u / 8usize {
+            let (lo, hi, start) = moe_octet_weights(tables, raw, exp_row, cols_u, octet, fmt);
+            sum = moe_octet_dot(x, x_base, start, lo, hi, sum, fmt);
+            octet += stride;
+        }
+        sum
+    } else if fmt == GGML_FMT_Q4_K {
         moe_q4k_row_dot(raw, x, exp_row, x_base, cols_u, lane, stride)
     } else if fmt == GGML_FMT_Q5_K {
         moe_q5k_row_dot(raw, x, exp_row, x_base, cols_u, lane, stride)
@@ -16567,6 +16685,7 @@ fn moe_ggml_row_dot(
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn moe_ggml_row_dot_tile8(
+    tables: &[u32],
     raw: &[u32],
     x: &[f32],
     exp_row: usize,
@@ -16584,9 +16703,10 @@ fn moe_ggml_row_dot_tile8(
     stride: usize,
     #[comptime] fmt: u32,
 ) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
-    if fmt == GGML_FMT_Q4_K {
-        moe_q4k_row_dot_tile8(
-            raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, cols_u, lane, stride,
+    if fmt == GGML_FMT_Q4_K || fmt >= GGML_FMT_IQ3_XXS {
+        moe_octet_row_dot_tile8(
+            tables, raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, cols_u, lane,
+            stride, fmt,
         )
     } else if fmt == GGML_FMT_Q6_K {
         moe_q6k_row_dot_tile8(
@@ -16597,57 +16717,142 @@ fn moe_ggml_row_dot_tile8(
         let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
         lo.insert(
             0usize,
-            moe_ggml_row_dot(raw, x, exp_row, xb0, cols_u, lane, stride, fmt),
+            moe_ggml_row_dot(tables, raw, x, exp_row, xb0, cols_u, lane, stride, fmt),
         );
         if cnt > 1usize {
             lo.insert(
                 1usize,
-                moe_ggml_row_dot(raw, x, exp_row, xb1, cols_u, lane, stride, fmt),
+                moe_ggml_row_dot(tables, raw, x, exp_row, xb1, cols_u, lane, stride, fmt),
             );
         }
         if cnt > 2usize {
             lo.insert(
                 2usize,
-                moe_ggml_row_dot(raw, x, exp_row, xb2, cols_u, lane, stride, fmt),
+                moe_ggml_row_dot(tables, raw, x, exp_row, xb2, cols_u, lane, stride, fmt),
             );
         }
         if cnt > 3usize {
             lo.insert(
                 3usize,
-                moe_ggml_row_dot(raw, x, exp_row, xb3, cols_u, lane, stride, fmt),
+                moe_ggml_row_dot(tables, raw, x, exp_row, xb3, cols_u, lane, stride, fmt),
             );
         }
         if cnt > 4usize {
             hi.insert(
                 0usize,
-                moe_ggml_row_dot(raw, x, exp_row, xb4, cols_u, lane, stride, fmt),
+                moe_ggml_row_dot(tables, raw, x, exp_row, xb4, cols_u, lane, stride, fmt),
             );
         }
         if cnt > 5usize {
             hi.insert(
                 1usize,
-                moe_ggml_row_dot(raw, x, exp_row, xb5, cols_u, lane, stride, fmt),
+                moe_ggml_row_dot(tables, raw, x, exp_row, xb5, cols_u, lane, stride, fmt),
             );
         }
         if cnt > 6usize {
             hi.insert(
                 2usize,
-                moe_ggml_row_dot(raw, x, exp_row, xb6, cols_u, lane, stride, fmt),
+                moe_ggml_row_dot(tables, raw, x, exp_row, xb6, cols_u, lane, stride, fmt),
             );
         }
         if cnt > 7usize {
             hi.insert(
                 3usize,
-                moe_ggml_row_dot(raw, x, exp_row, xb7, cols_u, lane, stride, fmt),
+                moe_ggml_row_dot(tables, raw, x, exp_row, xb7, cols_u, lane, stride, fmt),
             );
         }
         (lo, hi)
     }
 }
 
+// The fused tensor stores all gate rows followed by all up rows for each expert.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn inkling_gate_up_kernel(
+    weights: &[u32],
+    input: &[f32],
+    indices: &[u32],
+    act: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k: u32,
+    beta: f32,
+    linear_beta: f32,
+) {
+    let row = (CUBE_POS_X as usize) * ((CUBE_DIM_X / PLANE_DIM) as usize) + PLANE_POS as usize;
+    let slot = CUBE_POS_Y as usize;
+    let token = CUBE_POS_Z as usize;
+    let width = d_ff as usize;
+    if row < width {
+        let pick = token * k as usize + slot;
+        let gate_row = indices[pick] as usize * (2usize * width) + row;
+        let base = token * h as usize;
+        let lane = UNIT_POS_PLANE as usize;
+        let stride = PLANE_DIM as usize;
+        let gate = plane_sum(moe_q5k_row_dot(
+            weights, input, gate_row, base, h as usize, lane, stride,
+        ));
+        let up = plane_sum(moe_q5k_row_dot(
+            weights,
+            input,
+            gate_row + width,
+            base,
+            h as usize,
+            lane,
+            stride,
+        ));
+        if lane == 0usize {
+            let sig = 1.0f32 / (1.0f32 + f32::exp(-gate));
+            let linear = if linear_beta > 0.0f32 {
+                linear_beta * tanh_safe(up / linear_beta)
+            } else {
+                up
+            };
+            act[pick * width + row] = beta * tanh_safe(gate / beta) * sig * linear;
+        }
+    }
+}
+
+/// Apply the packed Q5_K gate and up projections and SiTu for the selected experts.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling_gate_up(
+    dev: &UmaDevice,
+    weights: &GpuBuffer,
+    input: &GpuBuffer,
+    indices: &GpuBuffer,
+    act: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k: usize,
+    beta: f32,
+    linear_beta: f32,
+) {
+    assert!(h.is_multiple_of(256) && indices.len >= batch * k && act.len >= batch * k * d_ff);
+    let planes = (256 / dev.profile.plane_dim.clamp(16, 64)) as usize;
+    unsafe {
+        inkling_gate_up_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(planes) as u32, k as u32, batch as u32),
+            CubeDim::new_1d(256),
+            weights.as_arg(),
+            input.as_arg(),
+            indices.as_arg(),
+            act.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k as u32,
+            beta,
+            linear_beta,
+        );
+    }
+    dev.record_launch();
+}
+
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn moe_stage1_ggml_raw_kernel(
+    tables: &[u32],
     gate_raw: &[u32],
     up_raw: &[u32],
     x: &[f32],
@@ -16674,8 +16879,12 @@ fn moe_stage1_ggml_raw_kernel(
         let exp_id = top_idx[t * ku + slot] as usize;
         let exp_row = exp_id * dff_u + row;
         let x_base = t * h_u;
-        let g_p = moe_ggml_row_dot(gate_raw, x, exp_row, x_base, h_u, lane, stride, gate_fmt);
-        let u_p = moe_ggml_row_dot(up_raw, x, exp_row, x_base, h_u, lane, stride, up_fmt);
+        let g_p = moe_ggml_row_dot(
+            tables, gate_raw, x, exp_row, x_base, h_u, lane, stride, gate_fmt,
+        );
+        let u_p = moe_ggml_row_dot(
+            tables, up_raw, x, exp_row, x_base, h_u, lane, stride, up_fmt,
+        );
         let g_raw = plane_sum(g_p);
         let u_raw = plane_sum(u_p);
         if lane == 0usize {
@@ -16694,6 +16903,7 @@ fn moe_stage1_ggml_raw_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn moe_stage2_ggml_raw_kernel(
+    tables: &[u32],
     down_raw: &[u32],
     act_f32: &[f32],
     top_idx: &[u32],
@@ -16722,7 +16932,7 @@ fn moe_stage2_ggml_raw_kernel(
                 let exp_row = exp_id * h_u + row;
                 let a_base = (t * ku + slot) * dff_u;
                 let p = moe_ggml_row_dot(
-                    down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
+                    tables, down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
                 );
                 acc = fma(w_ex, plane_sum(p), acc);
             }
@@ -16736,6 +16946,7 @@ fn moe_stage2_ggml_raw_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn moe_stage2_ggml_raw_split_kernel(
+    tables: &[u32],
     down_raw: &[u32],
     act_f32: &[f32],
     top_idx: &[u32],
@@ -16765,7 +16976,7 @@ fn moe_stage2_ggml_raw_split_kernel(
             let exp_row = exp_id * h_u + row;
             let a_base = idx * dff_u;
             p = moe_ggml_row_dot(
-                down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
+                tables, down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
             );
         }
         let s = plane_sum(p);
@@ -16795,6 +17006,7 @@ fn moe_reduce_slots_kernel(slot_out: &[f32], out: &mut [f32], batch: u32, h: u32
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn moe_stage1_ggml_raw_grouped_kernel(
+    tables: &[u32],
     gate_raw: &[u32],
     up_raw: &[u32],
     x: &[f32],
@@ -16866,12 +17078,12 @@ fn moe_stage1_ggml_raw_grouped_kernel(
         };
 
         let (gp_lo, gp_hi) = moe_ggml_row_dot_tile8(
-            gate_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane, stride,
-            gate_fmt,
+            tables, gate_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane,
+            stride, gate_fmt,
         );
         let (up_lo, up_hi) = moe_ggml_row_dot_tile8(
-            up_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane, stride,
-            up_fmt,
+            tables, up_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane,
+            stride, up_fmt,
         );
 
         let g0 = plane_sum(gp_lo.extract(0usize));
@@ -16937,6 +17149,7 @@ fn moe_stage1_ggml_raw_grouped_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn moe_stage2_ggml_raw_grouped_kernel(
+    tables: &[u32],
     down_raw: &[u32],
     grouped_act: &[f32],
     sorted_w: &[f32],
@@ -16977,6 +17190,7 @@ fn moe_stage2_ggml_raw_grouped_kernel(
         let ab7 = (m_base + 7usize) * dff_u;
 
         let (p_lo, p_hi) = moe_ggml_row_dot_tile8(
+            tables,
             down_raw,
             grouped_act,
             exp_row,
@@ -17027,7 +17241,7 @@ fn moe_stage2_ggml_raw_grouped_kernel(
     }
 }
 
-/// Launch direct GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE Stage 1 (`Gate + Up + SwiGLU -> f32 act`).
+/// Launch direct packed GGML MoE Stage 1 (`Gate + Up + SwiGLU -> f32 act`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_ggml_raw(
     dev: &UmaDevice,
@@ -17049,7 +17263,7 @@ pub fn moe_stage1_ggml_raw(
     );
 }
 
-/// Launch direct GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE Stage 1 with optional SwiGLU clamping
+/// Launch direct packed GGML MoE Stage 1 with optional SwiGLU clamping
 /// (`clamp_limit > 0.0`: `gate = min(gate, limit)`, `up = clamp(up, -limit, limit)`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_ggml_raw_clamped(
@@ -17081,6 +17295,7 @@ pub fn moe_stage1_ggml_raw_clamped(
             &dev.client,
             CubeCount::Static(d_ff.div_ceil(n_planes) as u32, k_used as u32, batch as u32),
             CubeDim::new_1d(cube_dim),
+            dev.iq_tables().as_arg(),
             gate_raw.as_arg(),
             up_raw.as_arg(),
             x.as_arg(),
@@ -17097,7 +17312,7 @@ pub fn moe_stage1_ggml_raw_clamped(
     dev.record_launch();
 }
 
-/// Launch direct GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE Stage 2 (`Down weighted -> out`).
+/// Launch direct packed GGML MoE Stage 2 (`Down weighted -> out`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage2_ggml_raw(
     dev: &UmaDevice,
@@ -17152,6 +17367,7 @@ pub fn moe_stage2_ggml_raw_with_scratch(
                 &dev.client,
                 CubeCount::Static(h.div_ceil(n_planes) as u32, k_used as u32, batch as u32),
                 CubeDim::new_1d(cube_dim),
+                dev.iq_tables().as_arg(),
                 down_raw.as_arg(),
                 act_f32.as_arg(),
                 top_idx.as_arg(),
@@ -17182,6 +17398,7 @@ pub fn moe_stage2_ggml_raw_with_scratch(
             &dev.client,
             CubeCount::Static(h.div_ceil(n_planes) as u32, batch as u32, 1),
             CubeDim::new_1d(cube_dim),
+            dev.iq_tables().as_arg(),
             down_raw.as_arg(),
             act_f32.as_arg(),
             top_idx.as_arg(),
@@ -17264,6 +17481,7 @@ fn moe_forward_ggml_raw_grouped_impl(
             &dev.client,
             CubeCount::Static(d_ff.div_ceil(n_planes) as u32, n_experts as u32, 1),
             CubeDim::new_1d(cube_dim),
+            dev.iq_tables().as_arg(),
             gate_raw.as_arg(),
             up_raw.as_arg(),
             x.as_arg(),
@@ -17280,6 +17498,7 @@ fn moe_forward_ggml_raw_grouped_impl(
             &dev.client,
             CubeCount::Static(h.div_ceil(n_planes) as u32, n_experts as u32, 1),
             CubeDim::new_1d(cube_dim),
+            dev.iq_tables().as_arg(),
             down_raw.as_arg(),
             grouped_act.as_arg(),
             sorted_w.as_arg(),
@@ -17310,7 +17529,7 @@ fn moe_forward_ggml_raw_grouped_impl(
     dev.record_launch();
 }
 
-/// Bucket-sorted, 8-token register-tiled GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` MoE prefill forward.
+/// Bucket-sorted, 8-token register-tiled packed GGML MoE prefill forward.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_forward_ggml_raw_grouped_clamped(
     dev: &UmaDevice,

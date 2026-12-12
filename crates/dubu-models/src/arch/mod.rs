@@ -19,7 +19,7 @@ pub use offload_table::{HostEmbeddingTable, RowPrefetchHandle};
 use cubecl::prelude::*;
 use dubu_core::{DType, dequantize_row};
 use dubu_gguf::GgufFile;
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, sampling};
+use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling};
 use half::{bf16, f16};
 
 use crate::config::{FfnActivation, ModelConfig, Result};
@@ -652,6 +652,13 @@ pub fn load_3d_matrix_slices(
 /// Shared MoE + Dense + Shared Expert FFN block across all frontier architectures.
 #[allow(clippy::large_enum_variant)]
 pub enum FrontierFfnWeights {
+    InklingPacked {
+        router: WeightMatrix,
+        bias: Option<GpuBuffer>,
+        gate_up: GpuBuffer,
+        down: GpuBuffer,
+        down_type: DType,
+    },
     Dense {
         gate: WeightMatrix,
         up: WeightMatrix,
@@ -671,6 +678,18 @@ pub enum FrontierFfnWeights {
 impl FrontierFfnWeights {
     pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
         match self {
+            Self::InklingPacked {
+                router,
+                bias,
+                gate_up,
+                down,
+                ..
+            } => {
+                let per_expert = (gate_up.byte_len() + down.byte_len()) / router.rows();
+                router.gpu_bytes()
+                    + bias.as_ref().map_or(0, |b| b.byte_len() as u64)
+                    + (per_expert * n_experts_used.min(router.rows())) as u64
+            }
             Self::Dense { gate, up, down } => gate.gpu_bytes() + up.gpu_bytes() + down.gpu_bytes(),
             Self::Moe {
                 router,
@@ -742,7 +761,49 @@ pub fn load_frontier_ffn_weights(
         let (slices, total_rows, cols) = gu_info.shape_3d()?;
         let half_rows = total_rows / 2;
         let down_info = gguf.tensor_info(&down_3d)?;
-        let (_, d_rows, d_cols) = down_info.shape_3d()?;
+        let (down_slices, d_rows, d_cols) = down_info.shape_3d()?;
+        // Inkling Mini uses Q5_K gate/up and alternates Q5_1 and Q8_0 down projections.
+        // Keep all expert IDs, weights and activations on device across the entire batch.
+        let down_type = down_info.ggml_type.to_dtype()?;
+        if matches!(cfg.frontier.ffn_activation, FfnActivation::SiTu)
+            && cfg.frontier.expert_gating_sigmoid
+            && !cfg.frontier.has_shared_expert
+            && gu_info.ggml_type.to_dtype()? == DType::Q5_K
+            && matches!(down_type, DType::Q5_1 | DType::Q8_0)
+            && cfg.n_experts <= 512
+            && (1..=32).contains(&cfg.n_experts_used)
+            && cfg.n_experts_used <= cfg.n_experts
+        {
+            if slices != cfg.n_experts
+                || down_slices != slices
+                || router.rows() != slices
+                || router.cols() != cfg.hidden_size
+                || cols != cfg.hidden_size
+                || d_rows != cols
+                || total_rows != 2 * cfg.expert_intermediate_size
+                || d_cols != half_rows
+                || !cols.is_multiple_of(256)
+                || !d_cols.is_multiple_of(32)
+                || exp_probs_b.as_ref().is_some_and(|b| b.len() != slices)
+            {
+                return Err(crate::config::ModelError::Unsupported(format!(
+                    "invalid Inkling expert layout at layer {l}"
+                )));
+            }
+            let gate_up = dev.create_u32_from_bytes(gguf.tensor_bytes(&gate_up_3d)?);
+            let down = dev.create_u32_from_bytes(gguf.tensor_bytes(&down_3d)?);
+            let bias = exp_probs_b.as_deref().map(|b| dev.create_f32(b));
+            *bytes += (gate_up.byte_len()
+                + down.byte_len()
+                + bias.as_ref().map_or(0, GpuBuffer::byte_len)) as u64;
+            return Ok(FrontierFfnWeights::InklingPacked {
+                router,
+                bias,
+                gate_up,
+                down,
+                down_type,
+            });
+        }
         for e in 0..slices.min(cfg.n_experts) {
             let gu_raw = gguf.tensor_3d_slice_bytes(&gate_up_3d, e)?;
             let half_bytes = gu_raw.len() / 2;
@@ -904,6 +965,85 @@ pub fn gpu_forward_ffn(
 ) -> Result<()> {
     let h = cfg.hidden_size;
     match ffn {
+        FrontierFfnWeights::InklingPacked {
+            router,
+            bias,
+            gate_up,
+            down,
+            down_type,
+        } => {
+            let k = cfg.n_experts_used;
+            let width = cfg.expert_intermediate_size;
+            let router_input = router_inp_opt.unwrap_or(inp);
+            let renorm = cfg.frontier.expert_weights_norm && k > 1;
+            let scale = cfg.frontier.expert_weights_scale;
+            if batch == 1
+                && cfg.n_experts * h <= 524_288
+                && let WeightMatrix::F32 { buf, .. } = router
+            {
+                moe::moe_router_gemv_topk_sigmoid_bias_b1(
+                    dev,
+                    buf,
+                    router_input,
+                    bias.as_ref(),
+                    &scratch.q4_moe_top_idx,
+                    &scratch.q4_moe_top_w,
+                    cfg.n_experts,
+                    h,
+                    k,
+                    renorm,
+                    scale,
+                );
+            } else {
+                router.linear(
+                    dev,
+                    router_input,
+                    &scratch.moe_router_logits,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                moe::moe_topk_sigmoid_bias(
+                    dev,
+                    &scratch.moe_router_logits,
+                    bias.as_ref(),
+                    &scratch.q4_moe_top_idx,
+                    &scratch.q4_moe_top_w,
+                    batch,
+                    cfg.n_experts,
+                    k,
+                    renorm,
+                    scale,
+                );
+            }
+            let ink = &cfg.frontier.inkling2;
+            moe::inkling_gate_up(
+                dev,
+                gate_up,
+                inp,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                h,
+                width,
+                k,
+                ink.situ_beta,
+                ink.situ_linear_beta,
+            );
+            moe::moe_stage2_ggml_raw(
+                dev,
+                down,
+                *down_type,
+                &scratch.q4_moe_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                out_buf,
+                batch,
+                h,
+                width,
+                k,
+            );
+            Ok(())
+        }
         FrontierFfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
             gate.linear(dev, inp, &scratch.gate, &scratch.partial_scratch, batch);
@@ -1749,8 +1889,10 @@ pub fn load_packed_moe_proj(
                 bytes_out,
             );
         }
-        if matches!(dtype, DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0)
-            && cols.is_multiple_of(dtype.block_size())
+        if matches!(
+            dtype,
+            DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0 | DType::IQ3_XXS | DType::IQ4_NL
+        ) && cols.is_multiple_of(dtype.block_size())
         {
             *bytes_out += raw.len() as u64;
             return Ok(PackedMoeProj::GgmlRaw {
@@ -1828,7 +1970,10 @@ pub fn load_packed_moe_proj(
         return upload_q8_0_soa_moe(dev, &parts, n_experts, rows_per_expert, cols, bytes_out);
     }
     if let Some(dt) = first_dtype
-        && matches!(dt, DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0)
+        && matches!(
+            dt,
+            DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0 | DType::IQ3_XXS | DType::IQ4_NL
+        )
         && cols.is_multiple_of(dt.block_size())
         && views.iter().all(|(_, d)| *d == dt)
     {

@@ -219,6 +219,18 @@ impl ExecutionScratch {
         let q4_max_pools = cfg.max_context_len.div_ceil(q4_qsa_ratio).max(1);
         let q4_max_sel = (f.qwen4.qsa_top_k + q4_qsa_ratio).max(1);
         let q4_ple_v_dim = (f.qwen4.ple_n_heads * cfg.head_dim).max(stream_hidden);
+        let routed_len = |n: usize| {
+            if is_qwen4
+                || matches!(
+                    cfg.arch,
+                    crate::config::ModelArch::Inkling2 | crate::config::ModelArch::Inkling2Loop
+                )
+            {
+                n.max(1)
+            } else {
+                1
+            }
+        };
         let q4_len = |n: usize| if is_qwen4 { n.max(1) } else { 1 };
         let q4_ple_len = |n: usize| {
             if is_qwen4 && !f.qwen4.ple_layers.is_empty() {
@@ -313,15 +325,15 @@ impl ExecutionScratch {
             q4_qsa_scores: dev.empty_f32(q4_len(max_batch * q4_max_pools)),
             q4_qsa_sel_pos: dev.empty_u32(q4_len(max_batch * q4_max_sel)),
             q4_qsa_sel_cnt: dev.empty_u32(q4_len(max_batch)),
-            q4_moe_top_idx: dev.empty_u32(q4_len(max_batch * q4_k_used)),
-            q4_moe_top_w: dev.empty_f32(q4_len(max_batch * q4_k_used)),
+            q4_moe_top_idx: dev.empty_u32(routed_len(max_batch * q4_k_used)),
+            q4_moe_top_w: dev.empty_f32(routed_len(max_batch * q4_k_used)),
             q4_moe_act_qs: dev.empty_u32(q4_len(
                 (max_batch * q4_k_used * q4_d_ff.div_ceil(32) * 8)
                     .next_multiple_of(4)
                     .max(4),
             )),
             q4_moe_act_sc: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff.div_ceil(32))),
-            q4_moe_act: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff)),
+            q4_moe_act: dev.empty_f32(routed_len(max_batch * q4_k_used * q4_d_ff)),
             q4_moe_act_rot: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff)),
             q4_moe_expert_offsets: dev.empty_u32(q4_len(q4_n_exp + 1)),
             q4_moe_sorted_tok: dev.empty_u32(q4_len(max_batch * q4_k_used)),

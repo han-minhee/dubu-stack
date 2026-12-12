@@ -810,7 +810,8 @@ impl ModelConfig {
                 };
                 frontier.inkling2 = Inkling2Config {
                     attn_res_block_size: meta
-                        .get_u32(&format!("{p}.attention_residual.block_size"))
+                        .get_u32(&format!("{p}.attn_res.block_size"))
+                        .or_else(|| meta.get_u32(&format!("{p}.attention_residual.block_size")))
                         .unwrap_or(1) as usize,
                     n_rel,
                     rel_extent,
@@ -841,7 +842,8 @@ impl ModelConfig {
                         .get_f32(&format!("{p}.activation.situ_linear_beta"))
                         .unwrap_or(2.0),
                     vocab_unpadded: meta
-                        .get_u32(&format!("{p}.vocab_size"))
+                        .get_u32(&format!("{p}.vocab_size_unpadded"))
+                        .or_else(|| meta.get_u32(&format!("{p}.vocab_size")))
                         .map(|v| v as usize)
                         .unwrap_or(vocab_size),
                 };

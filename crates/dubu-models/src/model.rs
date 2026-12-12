@@ -1020,7 +1020,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::Inkling2(w) => {
-                let mut logits = crate::arch::inkling2::gpu_forward_inkling2(
+                crate::arch::inkling2::gpu_forward_inkling2_into_scratch(
                     &self.dev,
                     &self.config,
                     w,
@@ -1033,9 +1033,6 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                 )?;
-                logits.resize(self.config.vocab_size, -1.0e30);
-                let up = self.dev.create_f32(&logits);
-                crate::arch::copy_slice(&self.dev, &up, &scratch.logits, 0, 0, logits.len());
                 return Ok(());
             }
             ModelWeightsVariant::MiniMaxM3(w) => {

@@ -68,6 +68,7 @@ pub struct UmaDevice {
     pub fingerprint: String,
     pub launch_count: Arc<std::sync::atomic::AtomicU64>,
     sync_handle: Handle,
+    iq_tables: Arc<std::sync::OnceLock<GpuBuffer>>,
 }
 
 impl UmaDevice {
@@ -207,6 +208,7 @@ impl UmaDevice {
             fingerprint: props.identity.fingerprint,
             launch_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sync_handle,
+            iq_tables: Arc::default(),
         })
     }
 
@@ -277,6 +279,15 @@ impl UmaDevice {
             len: data.len(),
             dtype: DType::F32,
         }
+    }
+
+    pub(crate) fn iq_tables(&self) -> &GpuBuffer {
+        self.iq_tables.get_or_init(|| {
+            // Four magnitudes per IQ3 index and one signed byte per IQ4 index.
+            let mut words = dubu_core::quant::IQ3_GRID.to_vec();
+            words.extend(dubu_core::quant::IQ4_VALUES.map(|v| v as u8 as u32));
+            self.create_u32(&words)
+        })
     }
 
     pub fn create_u32(&self, data: &[u32]) -> GpuBuffer {
