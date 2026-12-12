@@ -22,7 +22,7 @@ use dubu_gguf::GgufFile;
 use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling};
 use half::{bf16, f16};
 
-use crate::config::{FfnActivation, ModelConfig, Result};
+use crate::config::{FfnActivation, ModelConfig, ModelError, Result};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
 use crate::weights::{
     ExpertWeights, LoadOptions, prepare_raw_slice, read_f32_vector, upload_matrix,
@@ -612,6 +612,70 @@ pub fn load_opt_vec(
     } else {
         Ok(None)
     }
+}
+
+pub fn load_matrix_any(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    names: &[&str],
+    opts: &LoadOptions,
+    bytes: &mut u64,
+) -> Result<WeightMatrix> {
+    for &name in names {
+        if gguf.tensors.contains_key(name) {
+            return load_matrix(dev, gguf, name, opts, bytes);
+        }
+    }
+    Err(ModelError::Unsupported(format!(
+        "missing matrix tensor (tried: {})",
+        names.join(", ")
+    )))
+}
+
+pub fn load_opt_matrix_any(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    names: &[&str],
+    opts: &LoadOptions,
+    bytes: &mut u64,
+) -> Result<Option<WeightMatrix>> {
+    for &name in names {
+        if gguf.tensors.contains_key(name) {
+            return load_opt_matrix(dev, gguf, name, opts, bytes);
+        }
+    }
+    Ok(None)
+}
+
+pub fn load_vec_any(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<GpuBuffer> {
+    for &name in names {
+        if gguf.tensors.contains_key(name) {
+            return load_vec(dev, gguf, name, bytes);
+        }
+    }
+    Err(ModelError::Unsupported(format!(
+        "missing vector tensor (tried: {})",
+        names.join(", ")
+    )))
+}
+
+pub fn load_opt_vec_any(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<Option<GpuBuffer>> {
+    for &name in names {
+        if gguf.tensors.contains_key(name) {
+            return load_opt_vec(dev, gguf, name, bytes);
+        }
+    }
+    Ok(None)
 }
 
 pub fn load_opt_host_vec(gguf: &GgufFile, name: &str) -> Result<Option<Vec<f32>>> {
@@ -1284,6 +1348,36 @@ pub fn cpu_load_opt_matrix(gguf: &GgufFile, name: &str) -> Result<Option<Vec<f32
     } else {
         Ok(None)
     }
+}
+
+pub fn cpu_load_vec_any(gguf: &GgufFile, names: &[&str]) -> Result<Vec<f32>> {
+    for &name in names {
+        if gguf.tensors.contains_key(name) {
+            return read_f32_vector(gguf, name);
+        }
+    }
+    Err(ModelError::Unsupported(format!(
+        "missing tensor (tried: {})",
+        names.join(", ")
+    )))
+}
+
+pub fn cpu_load_opt_vec_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Vec<f32>>> {
+    for &name in names {
+        if gguf.tensors.contains_key(name) {
+            return Ok(Some(read_f32_vector(gguf, name)?));
+        }
+    }
+    Ok(None)
+}
+
+pub fn cpu_load_opt_matrix_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Vec<f32>>> {
+    for &name in names {
+        if gguf.tensors.contains_key(name) {
+            return cpu_load_opt_matrix(gguf, name);
+        }
+    }
+    Ok(None)
 }
 
 pub fn cpu_load_3d_slices(gguf: &GgufFile, name: &str) -> Result<Vec<Vec<f32>>> {

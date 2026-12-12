@@ -3,6 +3,8 @@ pub mod cache;
 pub mod error;
 pub mod probe;
 pub mod registry;
+#[cfg(target_os = "windows")]
+mod win_dll;
 
 pub use backend::{DraftTokenSource, NpuGemmExecutor, NpuSession};
 pub use cache::{BackgroundCompiler, CompiledArtifact, NpuArtifactCache, NpuArtifactKey};

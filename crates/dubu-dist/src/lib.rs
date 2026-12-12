@@ -315,15 +315,7 @@ pub trait CommBackend: Send + Sync {
             [0u8; 8]
         };
         self.broadcast_bytes(root, &mut len_buf)?;
-        let len_u64 = u64::from_le_bytes(len_buf);
-        let len = usize::try_from(len_u64).map_err(|_| {
-            DistError::Protocol(format!("command frame length {len_u64} overflows usize"))
-        })?;
-        if len > MAX_CMD_FRAME_BYTES {
-            return Err(DistError::Protocol(format!(
-                "command frame too large: {len}"
-            )));
-        }
+        let len = decode_cmd_frame_len(len_buf)?;
         let mut out = if self.rank() == root {
             data
         } else {
@@ -337,7 +329,69 @@ pub trait CommBackend: Send + Sync {
 }
 
 const MAX_BROADCAST_BYTES: usize = 256 * 1024 * 1024;
-const MAX_CMD_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_CMD_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn decode_cmd_frame_len(len_buf: [u8; 8]) -> Result<usize> {
+    let len_u64 = u64::from_le_bytes(len_buf);
+    let len = usize::try_from(len_u64).map_err(|_| {
+        DistError::Protocol(format!("command frame length {len_u64} overflows usize"))
+    })?;
+    if len > MAX_CMD_FRAME_BYTES {
+        return Err(DistError::Protocol(format!(
+            "command frame too large: {len}"
+        )));
+    }
+    Ok(len)
+}
+
+#[inline]
+pub(crate) fn encode_argmax_pair(val: f32, idx: u32) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    buf[0..4].copy_from_slice(&val.to_le_bytes());
+    buf[4..8].copy_from_slice(&idx.to_le_bytes());
+    buf
+}
+
+#[inline]
+pub(crate) fn reduce_argmax_pair(bytes: &[u8], best_v: &mut f32, best_i: &mut u32) {
+    let pv = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let pi = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if argmax_better(pv, pi, *best_v, *best_i) {
+        *best_v = pv;
+        *best_i = pi;
+    }
+}
+
+pub(crate) fn validate_argmax_batch(
+    vals: &[f32],
+    idxs: &[u32],
+    out: &[(f32, u32)],
+) -> Result<usize> {
+    if vals.len() != idxs.len() || vals.len() != out.len() {
+        return Err(DistError::InvalidArg(
+            "all_reduce_argmax_batch slice length mismatch".into(),
+        ));
+    }
+    Ok(vals.len())
+}
+
+pub(crate) fn pack_argmax_batch(
+    vals: &[f32],
+    idxs: &[u32],
+    out: &mut [(f32, u32)],
+    buf: &mut [u8],
+) {
+    for i in 0..vals.len() {
+        buf[i * 8..i * 8 + 8].copy_from_slice(&encode_argmax_pair(vals[i], idxs[i]));
+        out[i] = (vals[i], idxs[i]);
+    }
+}
+
+pub(crate) fn reduce_argmax_batch(bytes: &[u8], out: &mut [(f32, u32)]) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        reduce_argmax_pair(&bytes[i * 8..i * 8 + 8], &mut slot.0, &mut slot.1);
+    }
+}
 
 /// Deterministic NaN-safe argmax comparison shared across all collective backends.
 #[inline]

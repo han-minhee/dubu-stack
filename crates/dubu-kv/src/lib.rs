@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dubu_core::{
     BlockIoEngine, BlockReadOp, DeviceProfile, DirectBlockFile, KV_BLOCK_ALIGN_BYTES,
-    PrefetchHandle, SsdOffloadConfig, align_up,
+    SsdOffloadConfig, align_up,
 };
 use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub use sparse_ssd::{
     SparseKvSsdConfig, SparseKvSsdStats, SparseKvSsdStore, SparseLayerReadReq, SparseReadBatch,
     SparseReadSummary,
 };
+mod write_tracker;
+use write_tracker::AsyncWriteTracker;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -547,12 +549,6 @@ struct LayerBlockLayout {
     ik_words: usize,
 }
 
-struct InflightWrite {
-    slot: usize,
-    payload: Arc<Vec<u8>>,
-    handle: PrefetchHandle<std::io::Result<()>>,
-}
-
 struct KvSsdSpillStore {
     file: Arc<DirectBlockFile>,
     engine: BlockIoEngine,
@@ -564,10 +560,7 @@ struct KvSsdSpillStore {
     free_slots: Vec<usize>,
     lru: LruIndex<u64>,
     map: HashMap<u64, usize>,
-    inflight_writes: HashMap<u64, InflightWrite>,
-    inflight_order: VecDeque<u64>,
-    slot_writers: HashMap<usize, PrefetchHandle<std::io::Result<()>>>,
-    max_inflight_writes: usize,
+    writes: AsyncWriteTracker<u64>,
     staging_buf: GpuBuffer,
     host_buf: Vec<u8>,
     // Declared last so `Drop::drop` flushes writes and `file` closes before `SpillFileGuard` unlinks on Windows.
@@ -638,10 +631,7 @@ impl KvSsdSpillStore {
             free_slots: Vec::new(),
             lru: LruIndex::default(),
             map: HashMap::new(),
-            inflight_writes: HashMap::new(),
-            inflight_order: VecDeque::new(),
-            slot_writers: HashMap::new(),
-            max_inflight_writes: opts.max_inflight_writes.max(1),
+            writes: AsyncWriteTracker::new(opts.max_inflight_writes),
             staging_buf,
             host_buf: vec![0u8; record_bytes],
             _guard: SpillFileGuard(path),
@@ -649,141 +639,29 @@ impl KvSsdSpillStore {
     }
 
     fn reap_completed_writes(&mut self) -> Result<()> {
-        let mut first_err: Option<KvError> = None;
-
-        let ready_slots: Vec<usize> = self
-            .slot_writers
-            .iter()
-            .filter_map(|(&slot, h)| h.try_take().map(|res| (slot, res)))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|(slot, res)| {
-                if let Err(e) = res
-                    && first_err.is_none()
-                {
-                    first_err = Some(KvError::SpillIo(e.to_string()));
-                }
-                slot
-            })
-            .collect();
-        for slot in ready_slots {
-            self.slot_writers.remove(&slot);
-        }
-
-        let ready_hashes: Vec<(u64, std::io::Result<()>)> = self
-            .inflight_writes
-            .iter()
-            .filter_map(|(&hash, iw)| iw.handle.try_take().map(|res| (hash, res)))
-            .collect();
-        if !ready_hashes.is_empty() {
-            for (hash, res) in ready_hashes {
-                if let Some(iw) = self.inflight_writes.remove(&hash)
-                    && let Err(e) = res
-                {
-                    if self.map.get(&hash) == Some(&iw.slot) {
-                        self.map.remove(&hash);
-                        self.lru.remove(hash);
-                        self.free_slots.push(iw.slot);
-                    }
-                    if first_err.is_none() {
-                        first_err = Some(KvError::SpillIo(e.to_string()));
-                    }
-                }
-            }
-            let inflight = &self.inflight_writes;
-            self.inflight_order.retain(|h| inflight.contains_key(h));
-        }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.writes
+            .reap_completed(&mut self.map, &mut self.lru, &mut self.free_slots)
     }
 
     fn wait_slot_idle(&mut self, slot: usize) -> Result<()> {
-        if let Some(handle) = self.slot_writers.remove(&slot) {
-            handle.wait().map_err(|e| KvError::SpillIo(e.to_string()))?;
-        }
-        let matching_hash = self
-            .inflight_writes
-            .iter()
-            .find(|(_, iw)| iw.slot == slot)
-            .map(|(&h, _)| h);
-        if let Some(h) = matching_hash
-            && let Some(iw) = self.inflight_writes.remove(&h)
-        {
-            self.inflight_order.retain(|&x| x != h);
-            if let Err(e) = iw.handle.wait() {
-                if self.map.get(&h) == Some(&iw.slot) {
-                    self.map.remove(&h);
-                    self.lru.remove(h);
-                    self.free_slots.push(iw.slot);
-                }
-                return Err(KvError::SpillIo(e.to_string()));
-            }
-        }
-        Ok(())
-    }
-
-    fn drain_oldest_inflight(&mut self) -> Result<()> {
-        while let Some(hash) = self.inflight_order.pop_front() {
-            if let Some(iw) = self.inflight_writes.remove(&hash) {
-                if let Err(e) = iw.handle.wait() {
-                    if self.map.get(&hash) == Some(&iw.slot) {
-                        self.map.remove(&hash);
-                        self.lru.remove(hash);
-                        self.free_slots.push(iw.slot);
-                    }
-                    return Err(KvError::SpillIo(e.to_string()));
-                }
-                return Ok(());
-            }
-        }
-        Ok(())
+        self.writes
+            .wait_slot_idle(slot, &mut self.map, &mut self.lru, &mut self.free_slots)
     }
 
     fn flush_writes(&mut self) -> Result<()> {
-        let mut first_err: Option<KvError> = None;
-        for (_, handle) in self.slot_writers.drain() {
-            if let Err(e) = handle.wait()
-                && first_err.is_none()
-            {
-                first_err = Some(KvError::SpillIo(e.to_string()));
-            }
-        }
-        self.inflight_order.clear();
-        for (hash, iw) in self.inflight_writes.drain() {
-            if let Err(e) = iw.handle.wait() {
-                if self.map.get(&hash) == Some(&iw.slot) {
-                    self.map.remove(&hash);
-                    self.lru.remove(hash);
-                    self.free_slots.push(iw.slot);
-                }
-                if first_err.is_none() {
-                    first_err = Some(KvError::SpillIo(e.to_string()));
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.writes
+            .flush(&mut self.map, &mut self.lru, &mut self.free_slots)
     }
 
     fn write_block_async(&mut self, hash: u64, payload: Vec<u8>) -> Result<bool> {
         if self.max_slots == 0 || self.record_bytes == 0 {
             return Ok(false);
         }
-        self.reap_completed_writes()?;
-        while self.inflight_writes.len() >= self.max_inflight_writes {
-            self.drain_oldest_inflight()?;
-        }
+        self.writes
+            .ensure_capacity(&mut self.map, &mut self.lru, &mut self.free_slots)?;
 
         let slot = if let Some(&existing_slot) = self.map.get(&hash) {
-            if let Some(old) = self.inflight_writes.remove(&hash) {
-                self.inflight_order.retain(|&h| h != hash);
-                let _ = old.handle.wait();
-            }
+            self.writes.cancel_key_and_wait(&hash);
             self.wait_slot_idle(existing_slot)?;
             existing_slot
         } else if let Some(s) = self.free_slots.pop() {
@@ -799,10 +677,7 @@ impl KvSsdSpillStore {
                 return Ok(false);
             };
             let s = self.map.remove(&old_hash).expect("matched in map");
-            if let Some(old) = self.inflight_writes.remove(&old_hash) {
-                self.inflight_order.retain(|&h| h != old_hash);
-                let _ = old.handle.wait();
-            }
+            self.writes.cancel_key_and_wait(&old_hash);
             self.wait_slot_idle(s)?;
             s
         };
@@ -815,15 +690,7 @@ impl KvSsdSpillStore {
         );
         self.map.insert(hash, slot);
         self.lru.touch(hash);
-        self.inflight_writes.insert(
-            hash,
-            InflightWrite {
-                slot,
-                payload: data,
-                handle,
-            },
-        );
-        self.inflight_order.push_back(hash);
+        self.writes.record_write(hash, slot, data, handle);
         Ok(true)
     }
 
@@ -980,11 +847,7 @@ impl PagedKvCache {
         if let Some(store) = &self.ssd_spill {
             st.ssd_cached_blocks = store.map.len();
             st.ssd_direct_io_active = store.file.is_direct_io();
-            st.ssd_async_writes_inflight = store
-                .inflight_writes
-                .values()
-                .filter(|iw| !iw.handle.is_ready())
-                .count();
+            st.ssd_async_writes_inflight = store.writes.active_count();
         }
         st
     }
@@ -1252,24 +1115,19 @@ impl PagedKvCache {
 
             let mut first_err: Option<KvError> = None;
             for h in ssd_hashes_to_restore {
-                if let Some(iw) = store.inflight_writes.remove(&h) {
-                    store.inflight_order.retain(|&x| x != h);
+                if let Some((slot, payload)) = store.writes.take_inflight_for_read(&h) {
                     store.map.remove(&h);
                     store.lru.remove(h);
-                    if let Some(prev) = store.slot_writers.insert(iw.slot, iw.handle) {
-                        let _ = prev.wait();
-                    }
-                    released_slots.push(iw.slot);
-                    restored_payloads.insert(h, iw.payload);
+                    released_slots.push(slot);
+                    restored_payloads.insert(h, payload);
                     self.offload_stats.ssd_inflight_hits += 1;
                 } else if let Some(slot) = store.map.remove(&h) {
                     store.lru.remove(h);
                     released_slots.push(slot);
-                    if let Some(handle) = store.slot_writers.remove(&slot)
-                        && let Err(e) = handle.wait()
-                        && first_err.is_none()
-                    {
-                        first_err = Some(KvError::SpillIo(e.to_string()));
+                    if let Err(e) = store.writes.wait_slot_writer(slot) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                         continue;
                     }
                     read_ops.push(BlockReadOp {

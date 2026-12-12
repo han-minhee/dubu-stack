@@ -1,7 +1,7 @@
-# UMA-Centric Quantization Research & Experimental Kernel Lab (`dubu-engine`)
+# UMA-Centric Quantization Research & Kernel Lab (`dubu`)
 
 > **Date:** December 2026  
-> **Target Stack:** `dubu-engine` (Pure Rust + CubeCL `0.11.4`) across AMD Strix Halo (`gfx1151`), Apple Silicon (`M4` family), and Qualcomm Snapdragon X2 (`Adreno X2-90`)  
+> **Target Stack:** `dubu` (Pure Rust + CubeCL `0.11.4`) across AMD Strix Halo (`gfx1151`), Apple Silicon (`M4` family), and Qualcomm Snapdragon X2 (`Adreno X2-90`)  
 > **Empirical Testbed:** Qualcomm Adreno X2-90 GPU (`wgpu` / DX12 backend, 64-wide subgroup, 32 KiB shared memory, 228.0 GB/s unified LPDDR5x)
 
 ---
@@ -49,7 +49,7 @@ During autoregressive LLM decode (`B = 1..8`), GEMV arithmetic intensity is `~0.
 
 | Family | Key Methods & Citations | Core Mechanism | Fit & Verdict for UMA Engines |
 | --- | --- | --- | --- |
-| **GGML Block & Dynamic Mixed Precision** | `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `TQ1_0`, `TQ2_0`; Unsloth Dynamic 2.0/3.0; `HAWQ-V3` | Non-uniform K/I-quant tables + per-tensor mixed-precision knapsack from KLD sensitivity (`dubu-llm` `quant-search.md` & `strix-quant-frontier.md`) | Unaligned `144 B` `Q4_K` hurts GPUs; SoA repacking fixes alignment but inflates `Q4_K` from `4.50` -> `5.00 bpw`. `IQ3_XXS` LUTs suffer SMEM/gather overhead on portable `wgpu`/DX12. |
+| **GGML Block & Dynamic Mixed Precision** | `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `TQ1_0`, `TQ2_0`; Unsloth Dynamic 2.0/3.0; `HAWQ-V3` | Non-uniform K/I-quant tables + per-tensor mixed-precision knapsack from KLD sensitivity (`crates/dubu-core/src/budget.rs`) | Unaligned `144 B` `Q4_K` hurts GPUs; SoA repacking fixes alignment but inflates `Q4_K` from `4.50` -> `5.00 bpw`. `IQ3_XXS` LUTs suffer SMEM/gather overhead on portable `wgpu`/DX12. |
 | **Microscaling FP4 & Adaptive Scaling** | **OCP `MXFP4`**, **NVIDIA `NVFP4`**, **Four-Over-Six (`4/6`)** (MIT Han Lab 2025/2026), **`MR-GPTQ`**, **`Quartet` / `Quartet II`** | Block-scaled `E2M1` FP4 (`±{0, 0.5, 1, 1.5, 2, 3, 4, 6}`); `4/6` scales block max to `4` or `6` per block to cut near-max step error; `MR-GPTQ` pairs micro-rotations + GPTQ | **High UMA fit!** Even without Blackwell FP4 Tensor Cores, `E2M1` decodes in **4 branchless bitwise ops** (`decode_e2m1_arith`), and replacing `E8M0` with `UE5M3` gives 8x finer scales at the exact same `1 B / 32 weights`. |
 | **Rotation / Incoherence & Lattice VQ** | **`QuaRot`**, **`SpinQuant`**, **`FlatQuant`**, **`QuIP#`** ($E_8$), **`QTIP`** (Trellis), **`HIGGS`** (NAACL 2025), **`NestQuant`** (ICML 2025), **`PolarQuant`** (+ QJL) | Orthogonal Hadamard / learned rotations spread weight & activation outliers into near-Gaussian vectors before low-bit scalar or lattice/trellis VQ | **Mixed on Adreno/WGPU, huge win for scalar/bitplane:** Block-32 FWHT runs in **0.029–0.050 ms** using zero-barrier `plane_shuffle_xor` and slashes LLM-Outlier error! However, 4D codebook lookup (`U4D_LAT`) in `Shared` suffers severe bank conflicts (`0.33–0.44x`), proving pure register arithmetic beats `Shared` VQ tables on Adreno X2-90. |
 | **Lookup-Table & Bit-Plane GEMV** | **`LUT-GEMM`**, **`FLUTE`**, **`T-MAC`**, **`FIGLUT`**, **`BitBLAS`** | Decompose weights into bit-planes and precompute activation partial sums (`T-MAC`) or LUTs (`FLUTE`) to replace multiplications with lookups/adds | **Great for 3-bit on UMA when kept in registers!** Our `U3_TMAC` keeps the 8 half-sums of 4 activations in scalar **registers** (zero SMEM!) and hits **`1.62x`** (`191.10 GW/s`) on `[14336x6144]`. |
@@ -62,7 +62,7 @@ During autoregressive LLM decode (`B = 1..8`), GEMV arithmetic intensity is `~0.
 
 ## Part 2 — Our 8 UMA-Native Inventions & Kernel Hacks
 
-All quantizers/dequantizers live in [`dubu_quant.rs`](file:///c:/Users/han-m/Downloads/GitHub/han-minhee/halo/dubu-engine/crates/dubu-core/src/dubu_quant.rs) and all CubeCL `0.11.4` GPU kernels live in [`dubu_quant_kernels.rs`](file:///c:/Users/han-m/Downloads/GitHub/han-minhee/halo/dubu-engine/crates/dubu-kernels/src/dubu_quant_kernels.rs).
+All quantizers/dequantizers live in [`uma_quant.rs`](../../crates/dubu-core/src/uma_quant.rs) and all CubeCL `0.11.4` GPU kernels live in [`uma_quant_kernels.rs`](../../crates/dubu-kernels/src/uma_quant_kernels.rs).
 
 ### Shared UMA Primitives
 
@@ -180,20 +180,16 @@ Using actual measured primitives (`Q4_K SoA = 0.747 ms`, `UQ4_BF = 0.659 ms`, `D
 
 ---
 
-## Part 4 — Production Roadmap for `dubu-engine` (`.dubu-cache` v2)
+## Part 4 — Production Integration & Cross-Platform Validation
 
-1. **Promote `U_PROG24` (4.25 bpw) + `UQ4_BF` (4.50 bpw) as `.dubu-cache` v2 4-Bit Tier:**  
-   `U_PROG24` outperforms `Q4_K SoA` on **size (`4.25` vs `5.00 bpw`)**, **outlier accuracy (`0.0655` vs `0.1003` RelL2)**, **plain `B=1` decode speed (`1.41x–1.72x`)**, **batched verify (`2.85x eff/tok`)**, AND **enables zero-extra-VRAM self-speculative drafting (`1.15x–1.34x`)**. Amortize `fwht_block32_shuffle` once per RMSNorm (or fuse it directly into `fused_add_rms_norm`).
-2. **Promote `U_SPQ3` (3.58–3.75 bpw) & `U3_TMAC` (3.25 bpw) as Sub-4-Bit Tier:**  
-   When models barely miss memory admission (`e.g., 32B/70B on 16–48 GiB UMA`), `U_SPQ3` delivers **`2.17x` throughput** (`255.91 GW/s`) while matching `Q4_K` accuracy on outlier-heavy weights; `U3_TMAC` hits **`1.62x`** with zero sparse indexing.
-3. **Promote `KV_Q4_H` + Flash-Decoding (`dubu-kv` & `attention.rs`):**  
-   Integrate `flash_attention_kv_q4h_split` (auto-enabling split-K when `kv_len >= 512`) and add split-K to existing `F16` / `Q8_0` `flash_attention_ex` so all KV formats benefit from `4x–6x` long-context decode speedups.
-4. **Cross-Platform Validation Targets:**  
-   Re-run `dubu --backend hip bench --quant-lab --iters 30` on **AMD Strix Halo (`gfx1151`, 32 MiB MALL)** and `uma --backend metal-native bench --quant-lab --iters 30` on **Apple M4/Max** to calibrate `U_PROG24`/`U_SPQ3` `ksplit` and `n_splits` per hardware profile.
+1. **Production Tiering (`.dubu-shard` + `dubu-kv`):**  
+   `U_PROG24` (4.25 bpw, zero-extra-VRAM self-speculative drafting), `UQ4_BF` (4.50 bpw), `U_SPQ3` (3.58–3.75 bpw), `U3_TMAC` (3.25 bpw), and split-K `KV_Q4_H` (`flash_attention_kv_q4h_split` in [`attention.rs`](../../crates/dubu-kernels/src/attention.rs)) are integrated across [`dubu-core`](../../crates/dubu-core/src/uma_quant.rs), [`dubu-kv`](../../crates/dubu-kv/src/lib.rs), and [`dubu-models`](../../crates/dubu-models/src/weights.rs).
+2. **Cross-Platform Validation Targets:**  
+   Re-run `dubu --backend hip bench --quant-lab --iters 30` on **AMD Strix Halo (`gfx1151`, 32 MiB MALL)** and `dubu --backend metal-native bench --quant-lab --iters 30` on **Apple M4/Max** to calibrate `U_PROG24`/`U_SPQ3` `ksplit` and `n_splits` per hardware profile.
 
 ---
 
-## Part 5 — Quality-Preserving Compression & Budget-Constrained Pipeline (Implemented)
+## Part 5 — Quality-Preserving Compression & Budget-Constrained Pipeline
 
 Building on 2025–2026 scaling laws and anti-collapse guidelines, `dubu-core`, `dubu-bench`, and `dubu-cli` now implement the following offline quantization, memory-budgeting, and validation optimizations without changing `.dubu-shard` wire layouts or GPU kernels:
 

@@ -18,7 +18,8 @@ use dubu_kv::{PagedKvCache, SequenceKv};
 use crate::arch::{
     HostEmbeddingTable, PackedMoeProj, add_inplace, compute_ngram_hash_indices, copy_slice,
     cpu_l2_norm, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm, cpu_rope_ex,
-    cpu_sigmoid, load_matrix, load_opt_matrix, load_packed_moe_proj, split_deltanet_qkv,
+    cpu_sigmoid, load_matrix, load_matrix_any, load_opt_matrix, load_opt_matrix_any,
+    load_opt_vec_any, load_packed_moe_proj, load_vec_any, split_deltanet_qkv,
 };
 use crate::config::{ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
@@ -566,74 +567,6 @@ impl Qwen4Weights {
         self.merged_lora_name = Some(adapter.name.clone());
         Ok(())
     }
-}
-
-fn load_matrix_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<WeightMatrix> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            return load_matrix(dev, gguf, name, opts, bytes);
-        }
-    }
-    Err(ModelError::Unsupported(format!(
-        "missing required matrix tensor: {}",
-        names.join(" | ")
-    )))
-}
-
-fn load_opt_matrix_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<Option<WeightMatrix>> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            return load_opt_matrix(dev, gguf, name, opts, bytes);
-        }
-    }
-    Ok(None)
-}
-
-fn load_vec_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    bytes: &mut u64,
-) -> Result<GpuBuffer> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            let v = read_f32_vector(gguf, name)?;
-            *bytes += (v.len() * 4) as u64;
-            return Ok(dev.create_f32(&v));
-        }
-    }
-    Err(ModelError::Unsupported(format!(
-        "missing required vector tensor: {}",
-        names.join(" | ")
-    )))
-}
-
-fn load_opt_vec_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    bytes: &mut u64,
-) -> Result<Option<GpuBuffer>> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            let v = read_f32_vector(gguf, name)?;
-            *bytes += (v.len() * 4) as u64;
-            return Ok(Some(dev.create_f32(&v)));
-        }
-    }
-    Ok(None)
 }
 
 fn expand_hc_norm(

@@ -163,6 +163,49 @@ pub(crate) struct PreparedTensor {
     is_direct_q4k: bool,
 }
 
+impl PreparedTensor {
+    pub(crate) fn from_words_a(
+        name: impl Into<String>,
+        dtype: DType,
+        rows: usize,
+        cols: usize,
+        words_a: Vec<u32>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            dtype,
+            rows,
+            cols,
+            words_a,
+            words_b: Vec::new(),
+            words_c: Vec::new(),
+            bytes_a: Vec::new(),
+            bytes_b: Vec::new(),
+            qs_row_stride_u32: 0,
+            scales_per_row_u32: 0,
+            is_direct_q4k: false,
+        }
+    }
+
+    fn from_q8_bytes(
+        name: impl Into<String>,
+        rows: usize,
+        cols: usize,
+        bytes_a: Vec<u8>,
+        bytes_b: Vec<u8>,
+        qs_row_stride_u32: usize,
+        scales_per_row_u32: usize,
+    ) -> Self {
+        Self {
+            bytes_a,
+            bytes_b,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            ..Self::from_words_a(name, DType::Q8_0, rows, cols, Vec::new())
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod linux_alloc {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1293,11 +1336,6 @@ fn q8_0_pad_pow2() -> bool {
     })
 }
 
-#[allow(dead_code)]
-pub(crate) fn matrix_q8_0_repack_byte_sizes(gguf: &GgufFile, name: &str) -> (usize, usize) {
-    matrix_q8_0_repack_byte_sizes_tp(gguf, name, 1, false)
-}
-
 pub(crate) fn matrix_q8_0_repack_byte_sizes_tp(
     gguf: &GgufFile,
     name: &str,
@@ -1320,17 +1358,6 @@ pub(crate) fn matrix_q8_0_repack_byte_sizes_tp(
         (rows / tp, cols)
     };
     q8_0_repack_byte_sizes(local_rows, local_cols, q8_0_pad_pow2())
-}
-
-#[allow(dead_code)]
-pub(crate) fn qkv_q8_0_repack_byte_sizes(
-    gguf: &GgufFile,
-    q_name: &str,
-    k_name: Option<&str>,
-    v_name: Option<&str>,
-    repack_soa: bool,
-) -> (usize, usize) {
-    qkv_q8_0_repack_byte_sizes_tp(gguf, q_name, k_name, v_name, 1, repack_soa)
 }
 
 pub(crate) fn qkv_q8_0_repack_byte_sizes_tp(
@@ -1548,20 +1575,13 @@ fn prepare_raw_slice_into(
                 .iter()
                 .map(|c| u32::from_le_bytes(*c))
                 .collect();
-            Ok(PreparedTensor {
-                name: name.to_owned(),
-                dtype: DType::F32,
+            Ok(PreparedTensor::from_words_a(
+                name,
+                DType::F32,
                 rows,
                 cols,
-                words_a: words,
-                words_b: Vec::new(),
-                words_c: Vec::new(),
-                bytes_a: Vec::new(),
-                bytes_b: Vec::new(),
-                qs_row_stride_u32: 0,
-                scales_per_row_u32: 0,
-                is_direct_q4k: false,
-            })
+                words,
+            ))
         }
         DType::F16 => {
             if !cols.is_multiple_of(2) {
@@ -1572,20 +1592,13 @@ fn prepare_raw_slice_into(
                     .iter()
                     .map(|c| f16::from_le_bytes(*c).to_f32().to_bits())
                     .collect();
-                return Ok(PreparedTensor {
-                    name: name.to_owned(),
-                    dtype: DType::F32,
+                return Ok(PreparedTensor::from_words_a(
+                    name,
+                    DType::F32,
                     rows,
                     cols,
-                    words_a: words,
-                    words_b: Vec::new(),
-                    words_c: Vec::new(),
-                    bytes_a: Vec::new(),
-                    bytes_b: Vec::new(),
-                    qs_row_stride_u32: 0,
-                    scales_per_row_u32: 0,
-                    is_direct_q4k: false,
-                });
+                    words,
+                ));
             }
             let words: Vec<u32> = raw
                 .as_chunks::<4>()
@@ -1593,20 +1606,13 @@ fn prepare_raw_slice_into(
                 .iter()
                 .map(|c| u32::from_le_bytes(*c))
                 .collect();
-            Ok(PreparedTensor {
-                name: name.to_owned(),
-                dtype: DType::F16,
+            Ok(PreparedTensor::from_words_a(
+                name,
+                DType::F16,
                 rows,
                 cols,
-                words_a: words,
-                words_b: Vec::new(),
-                words_c: Vec::new(),
-                bytes_a: Vec::new(),
-                bytes_b: Vec::new(),
-                qs_row_stride_u32: 0,
-                scales_per_row_u32: 0,
-                is_direct_q4k: false,
-            })
+                words,
+            ))
         }
         DType::BF16 => {
             // Convert BF16 weights to packed F16 on load for fast portable GPU execution.
@@ -1617,72 +1623,41 @@ fn prepare_raw_slice_into(
                 let packed = (f32_to_f16_bits(v0) as u32) | ((f32_to_f16_bits(v1) as u32) << 16);
                 words.push(packed);
             }
-            Ok(PreparedTensor {
-                name: name.to_owned(),
-                dtype: DType::F16,
+            Ok(PreparedTensor::from_words_a(
+                name,
+                DType::F16,
                 rows,
                 cols,
-                words_a: words,
-                words_b: Vec::new(),
-                words_c: Vec::new(),
-                bytes_a: Vec::new(),
-                bytes_b: Vec::new(),
-                qs_row_stride_u32: 0,
-                scales_per_row_u32: 0,
-                is_direct_q4k: false,
-            })
+                words,
+            ))
         }
         DType::Q4_0 => {
             let rep = repack_q4_0(raw, rows, cols)?;
             Ok(PreparedTensor {
-                name: name.to_owned(),
-                dtype: DType::Q4_0,
-                rows,
-                cols,
-                words_a: rep.qs,
                 words_b: rep.scales,
-                words_c: Vec::new(),
-                bytes_a: Vec::new(),
-                bytes_b: Vec::new(),
-                qs_row_stride_u32: 0,
                 scales_per_row_u32: rep.scales_per_row_u32,
-                is_direct_q4k: false,
+                ..PreparedTensor::from_words_a(name, DType::Q4_0, rows, cols, rep.qs)
             })
         }
         DType::Q8_0 => {
             let rep =
                 repack_q8_0_multi_into(&[(raw, rows)], cols, q8_0_pad_pow2(), qs_buf, sc_buf)?;
-            Ok(PreparedTensor {
-                name: name.to_owned(),
-                dtype: DType::Q8_0,
+            Ok(PreparedTensor::from_q8_bytes(
+                name,
                 rows,
                 cols,
-                words_a: Vec::new(),
-                words_b: Vec::new(),
-                words_c: Vec::new(),
-                bytes_a: rep.qs,
-                bytes_b: rep.scales,
-                qs_row_stride_u32: rep.qs_row_stride_u32,
-                scales_per_row_u32: rep.scales_per_row_u32,
-                is_direct_q4k: false,
-            })
+                rep.qs,
+                rep.scales,
+                rep.qs_row_stride_u32,
+                rep.scales_per_row_u32,
+            ))
         }
         DType::Q4_K => {
             if repack_soa {
                 let rep = repack_q4_k(raw, rows, cols)?;
                 Ok(PreparedTensor {
-                    name: name.to_owned(),
-                    dtype: DType::Q4_K,
-                    rows,
-                    cols,
-                    words_a: rep.qs,
                     words_b: rep.scales_mins,
-                    words_c: Vec::new(),
-                    bytes_a: Vec::new(),
-                    bytes_b: Vec::new(),
-                    qs_row_stride_u32: 0,
-                    scales_per_row_u32: 0,
-                    is_direct_q4k: false,
+                    ..PreparedTensor::from_words_a(name, DType::Q4_K, rows, cols, rep.qs)
                 })
             } else {
                 let pad = (4 - (raw.len() % 4)) % 4;
@@ -1693,53 +1668,25 @@ fn prepare_raw_slice_into(
                     words.push(u32::from_le_bytes(b));
                 }
                 Ok(PreparedTensor {
-                    name: name.to_owned(),
-                    dtype: DType::Q4_K,
-                    rows,
-                    cols,
-                    words_a: words,
-                    words_b: Vec::new(),
-                    words_c: Vec::new(),
-                    bytes_a: Vec::new(),
-                    bytes_b: Vec::new(),
-                    qs_row_stride_u32: 0,
-                    scales_per_row_u32: 0,
                     is_direct_q4k: true,
+                    ..PreparedTensor::from_words_a(name, DType::Q4_K, rows, cols, words)
                 })
             }
         }
         DType::Q5_K if repack_soa && cols.is_multiple_of(256) => {
             let rep = repack_q5_k(raw, rows, cols)?;
             Ok(PreparedTensor {
-                name: name.to_owned(),
-                dtype: DType::Q5_K,
-                rows,
-                cols,
-                words_a: rep.qs,
                 words_b: rep.qh,
                 words_c: rep.scales_mins,
-                bytes_a: Vec::new(),
-                bytes_b: Vec::new(),
-                qs_row_stride_u32: 0,
-                scales_per_row_u32: 0,
-                is_direct_q4k: false,
+                ..PreparedTensor::from_words_a(name, DType::Q5_K, rows, cols, rep.qs)
             })
         }
         DType::Q6_K if repack_soa && cols.is_multiple_of(256) => {
             let rep = repack_q6_k(raw, rows, cols)?;
             Ok(PreparedTensor {
-                name: name.to_owned(),
-                dtype: DType::Q6_K,
-                rows,
-                cols,
-                words_a: rep.ql,
                 words_b: rep.qh,
                 words_c: rep.scales,
-                bytes_a: Vec::new(),
-                bytes_b: Vec::new(),
-                qs_row_stride_u32: 0,
-                scales_per_row_u32: 0,
-                is_direct_q4k: false,
+                ..PreparedTensor::from_words_a(name, DType::Q6_K, rows, cols, rep.ql)
             })
         }
         DType::Q3_K
@@ -1779,20 +1726,15 @@ fn prepare_raw_slice_into(
                     qs_buf,
                     sc_buf,
                 )?;
-                Ok(PreparedTensor {
-                    name: name.to_owned(),
-                    dtype: DType::Q8_0,
+                Ok(PreparedTensor::from_q8_bytes(
+                    name,
                     rows,
                     cols,
-                    words_a: Vec::new(),
-                    words_b: Vec::new(),
-                    words_c: Vec::new(),
-                    bytes_a: rep.qs,
-                    bytes_b: rep.scales,
-                    qs_row_stride_u32: rep.qs_row_stride_u32,
-                    scales_per_row_u32: rep.scales_per_row_u32,
-                    is_direct_q4k: false,
-                })
+                    rep.qs,
+                    rep.scales,
+                    rep.qs_row_stride_u32,
+                    rep.scales_per_row_u32,
+                ))
             } else {
                 let row_bytes = dtype.row_bytes(cols)?;
                 let mut f32_row = vec![0.0f32; cols];
@@ -1809,20 +1751,13 @@ fn prepare_raw_slice_into(
                         words.push(packed);
                     }
                 }
-                Ok(PreparedTensor {
-                    name: name.to_owned(),
-                    dtype: DType::F16,
+                Ok(PreparedTensor::from_words_a(
+                    name,
+                    DType::F16,
                     rows,
                     cols,
-                    words_a: words,
-                    words_b: Vec::new(),
-                    words_c: Vec::new(),
-                    bytes_a: Vec::new(),
-                    bytes_b: Vec::new(),
-                    qs_row_stride_u32: 0,
-                    scales_per_row_u32: 0,
-                    is_direct_q4k: false,
-                })
+                    words,
+                ))
             }
         }
         other @ (DType::UQ4_BF
@@ -1927,42 +1862,6 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
     }
 }
 
-#[allow(dead_code, clippy::type_complexity)]
-pub(crate) fn prepare_qkv_or_merge(
-    gguf: &GgufFile,
-    q_name: &str,
-    k_name: Option<&str>,
-    v_name: Option<&str>,
-    opts: &LoadOptions,
-) -> Result<(
-    Option<PreparedTensor>,
-    Option<PreparedTensor>,
-    Option<PreparedTensor>,
-    Option<PreparedTensor>,
-    bool,
-)> {
-    prepare_qkv_or_merge_into(gguf, q_name, k_name, v_name, opts, Vec::new(), Vec::new())
-}
-
-#[allow(clippy::type_complexity)]
-pub(crate) fn prepare_qkv_or_merge_into(
-    gguf: &GgufFile,
-    q_name: &str,
-    k_name: Option<&str>,
-    v_name: Option<&str>,
-    opts: &LoadOptions,
-    qs_buf: Vec<u8>,
-    sc_buf: Vec<u8>,
-) -> Result<(
-    Option<PreparedTensor>,
-    Option<PreparedTensor>,
-    Option<PreparedTensor>,
-    Option<PreparedTensor>,
-    bool,
-)> {
-    prepare_qkv_or_merge_tp_into(gguf, q_name, k_name, v_name, 0, 1, opts, qs_buf, sc_buf)
-}
-
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn prepare_qkv_or_merge_tp_into(
     gguf: &GgufFile,
@@ -2045,20 +1944,15 @@ pub(crate) fn prepare_qkv_or_merge_tp_into(
             parts.push((v_raw, vr));
         }
         let rep = repack_q8_0_multi_into(&parts, q_cols, q8_0_pad_pow2(), qs_buf, sc_buf)?;
-        let merged = PreparedTensor {
-            name: format!("{q_name}+qkv"),
-            dtype: DType::Q8_0,
-            rows: rep.rows,
-            cols: rep.cols,
-            words_a: Vec::new(),
-            words_b: Vec::new(),
-            words_c: Vec::new(),
-            bytes_a: rep.qs,
-            bytes_b: rep.scales,
-            qs_row_stride_u32: rep.qs_row_stride_u32,
-            scales_per_row_u32: rep.scales_per_row_u32,
-            is_direct_q4k: false,
-        };
+        let merged = PreparedTensor::from_q8_bytes(
+            format!("{q_name}+qkv"),
+            rep.rows,
+            rep.cols,
+            rep.qs,
+            rep.scales,
+            rep.qs_row_stride_u32,
+            rep.scales_per_row_u32,
+        );
         return Ok((Some(merged), None, None, None, tie_k_v));
     }
 
@@ -2121,18 +2015,15 @@ pub(crate) fn prepare_qkv_or_merge_tp_into(
             words_b.extend_from_slice(&vp.words_b);
         }
         let merged = PreparedTensor {
-            name: format!("{q_name}+qkv"),
-            dtype: q_prep.dtype,
-            rows: total_rows,
-            cols: q_prep.cols,
-            words_a,
             words_b,
-            words_c: Vec::new(),
-            bytes_a: Vec::new(),
-            bytes_b: Vec::new(),
-            qs_row_stride_u32: 0,
             scales_per_row_u32: q_prep.scales_per_row_u32,
-            is_direct_q4k: false,
+            ..PreparedTensor::from_words_a(
+                format!("{q_name}+qkv"),
+                q_prep.dtype,
+                total_rows,
+                q_prep.cols,
+                words_a,
+            )
         };
         Ok((Some(merged), None, None, None, tie_k_v))
     } else {

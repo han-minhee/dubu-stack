@@ -9,9 +9,10 @@ use dubu_kv::{PagedKvCache, SequenceKv};
 
 use crate::arch::{
     CpuFrontierFfn, FrontierFfnWeights, HostEmbeddingTable, add_into, copy_slice, cpu_forward_ffn,
-    cpu_gelu_tanh, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_rms_norm_no_weight, cpu_rope_ex, load_frontier_ffn_weights, load_opt_matrix,
-    load_opt_vec, load_vec, mul_broadcast_row,
+    cpu_gelu_tanh, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix,
+    cpu_load_opt_matrix_any, cpu_load_opt_vec_any, cpu_load_vec_any, cpu_matmul, cpu_rms_norm,
+    cpu_rms_norm_no_weight, cpu_rope_ex, load_frontier_ffn_weights, load_opt_matrix,
+    load_opt_matrix_any, load_opt_vec, load_opt_vec_any, load_vec, load_vec_any, mul_broadcast_row,
 };
 use crate::config::{ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
@@ -21,82 +22,6 @@ use crate::weights::{
     LoadOptions, PreparedTensor, matrix_q8_0_repack_byte_sizes_tp, prepare_matrix_tp_into,
     prepare_qkv_or_merge_tp_into, qkv_q8_0_repack_byte_sizes_tp, read_f32_vector, upload_matrix,
 };
-
-fn load_vec_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    bytes: &mut u64,
-) -> Result<GpuBuffer> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            return load_vec(dev, gguf, name, bytes);
-        }
-    }
-    Err(ModelError::Unsupported(format!(
-        "missing tensor (tried: {})",
-        names.join(", ")
-    )))
-}
-
-fn load_opt_vec_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    bytes: &mut u64,
-) -> Result<Option<GpuBuffer>> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            return load_opt_vec(dev, gguf, name, bytes);
-        }
-    }
-    Ok(None)
-}
-
-fn load_opt_matrix_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<Option<WeightMatrix>> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            return load_opt_matrix(dev, gguf, name, opts, bytes);
-        }
-    }
-    Ok(None)
-}
-
-fn cpu_load_vec_any(gguf: &GgufFile, names: &[&str]) -> Result<Vec<f32>> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            return read_f32_vector(gguf, name);
-        }
-    }
-    Err(ModelError::Unsupported(format!(
-        "missing tensor (tried: {})",
-        names.join(", ")
-    )))
-}
-
-fn cpu_load_opt_vec_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Vec<f32>>> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            return Ok(Some(read_f32_vector(gguf, name)?));
-        }
-    }
-    Ok(None)
-}
-
-fn cpu_load_opt_matrix_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Vec<f32>>> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            return cpu_load_opt_matrix(gguf, name);
-        }
-    }
-    Ok(None)
-}
 
 pub struct Gemma4LayerWeights {
     pub is_swa: bool,

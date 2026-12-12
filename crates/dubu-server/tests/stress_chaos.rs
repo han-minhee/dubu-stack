@@ -3,8 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dubu_core::{StackConfig, quantize_q4_k_row};
-use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
+use dubu_core::StackConfig;
+use dubu_gguf::test_support::{
+    TempGgufGuard as TempModelGuard, write_synthetic_qwen3_gguf as write_shared_qwen3_gguf,
+};
 use dubu_kernels::{BackendPreference, UmaDevice};
 use dubu_kv::KvDType;
 use dubu_server::{CatalogModel, ModelRole, ServerState, SsdOffloadConfig, build_router};
@@ -15,162 +17,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
-struct TempModelGuard(PathBuf);
-
-impl Drop for TempModelGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let cache = self.0.with_file_name(format!(
-            "{}.dubu-cache",
-            self.0.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        let _ = std::fs::remove_file(cache);
-    }
-}
-
 fn write_synthetic_qwen3_gguf(tag: &str, n_layers: usize, vocab: usize) -> TempModelGuard {
-    let hidden = 256usize;
-    let inter = 512usize;
-    let n_heads = 4usize;
-    let n_kv_heads = 2usize;
-    let head_dim = 64usize;
-
-    let mk = |seed: f32, r: usize, c: usize| -> Vec<u8> {
-        let mut out = Vec::new();
-        for row in 0..r {
-            let vals: Vec<f32> = (0..c)
-                .map(|col| ((row * c + col) as f32 * seed).sin() * 0.1)
-                .collect();
-            out.extend_from_slice(&quantize_q4_k_row(&vals).unwrap());
-        }
-        out
-    };
-    let mv = |len: usize| -> Vec<u8> { bytemuck::cast_slice(&vec![1.0f32; len]).to_vec() };
-
-    let emb = mk(0.02, vocab, hidden);
-    let out_w = mk(0.03, vocab, hidden);
-    let out_n = mv(hidden);
-
-    let eos_id = (vocab - 1) as u32;
-    let tokens: Vec<GgufValue> = (0..vocab)
-        .map(|i| {
-            if i == 0 {
-                GgufValue::String("<|im_start|>".into())
-            } else if i as u32 == eos_id {
-                GgufValue::String("<|im_end|>".into())
-            } else {
-                GgufValue::String(format!("t{i}"))
-            }
-        })
-        .collect();
-
-    let mut w = GgufWriter::new();
-    w.add_kv("general.architecture", GgufValue::String("qwen3".into()));
-    w.add_kv("qwen3.block_count", GgufValue::U32(n_layers as u32));
-    w.add_kv("qwen3.embedding_length", GgufValue::U32(hidden as u32));
-    w.add_kv("qwen3.feed_forward_length", GgufValue::U32(inter as u32));
-    w.add_kv("qwen3.attention.head_count", GgufValue::U32(n_heads as u32));
-    w.add_kv(
-        "qwen3.attention.head_count_kv",
-        GgufValue::U32(n_kv_heads as u32),
-    );
-    w.add_kv(
-        "qwen3.attention.key_length",
-        GgufValue::U32(head_dim as u32),
-    );
-    w.add_kv("tokenizer.ggml.model", GgufValue::String("gpt2".into()));
-    w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(tokens));
-    w.add_kv("tokenizer.ggml.eos_token_id", GgufValue::U32(eos_id));
-
-    w.add_tensor(
-        "token_embd.weight",
-        vec![hidden, vocab],
-        GgmlType::Q4_K,
-        &emb,
-    );
-    w.add_tensor("output.weight", vec![hidden, vocab], GgmlType::Q4_K, &out_w);
-    w.add_tensor("output_norm.weight", vec![hidden], GgmlType::F32, &out_n);
-
-    let mut layer_tensors: Vec<(String, Vec<usize>, GgmlType, Vec<u8>)> = Vec::new();
-    for l in 0..n_layers {
-        let s = 1.0 + l as f32 * 0.13;
-        layer_tensors.push((
-            format!("blk.{l}.attn_norm.weight"),
-            vec![hidden],
-            GgmlType::F32,
-            mv(hidden),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.attn_q.weight"),
-            vec![hidden, n_heads * head_dim],
-            GgmlType::Q4_K,
-            mk(0.011 * s, n_heads * head_dim, hidden),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.attn_k.weight"),
-            vec![hidden, n_kv_heads * head_dim],
-            GgmlType::Q4_K,
-            mk(0.012 * s, n_kv_heads * head_dim, hidden),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.attn_v.weight"),
-            vec![hidden, n_kv_heads * head_dim],
-            GgmlType::Q4_K,
-            mk(0.013 * s, n_kv_heads * head_dim, hidden),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.attn_q_norm.weight"),
-            vec![head_dim],
-            GgmlType::F32,
-            mv(head_dim),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.attn_k_norm.weight"),
-            vec![head_dim],
-            GgmlType::F32,
-            mv(head_dim),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.attn_output.weight"),
-            vec![n_heads * head_dim, hidden],
-            GgmlType::Q4_K,
-            mk(0.014 * s, hidden, n_heads * head_dim),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.ffn_norm.weight"),
-            vec![hidden],
-            GgmlType::F32,
-            mv(hidden),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.ffn_gate.weight"),
-            vec![hidden, inter],
-            GgmlType::Q4_K,
-            mk(0.015 * s, inter, hidden),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.ffn_up.weight"),
-            vec![hidden, inter],
-            GgmlType::Q4_K,
-            mk(0.016 * s, inter, hidden),
-        ));
-        layer_tensors.push((
-            format!("blk.{l}.ffn_down.weight"),
-            vec![inter, hidden],
-            GgmlType::Q4_K,
-            mk(0.017 * s, hidden, inter),
-        ));
-    }
-    for (name, dims, dtype, bytes) in &layer_tensors {
-        w.add_tensor(name, dims.clone(), *dtype, bytes);
-    }
-
-    let path = std::env::temp_dir().join(format!(
-        "dubu_server_chaos_{tag}_{}.gguf",
-        std::process::id()
-    ));
-    w.write_to(&path).unwrap();
-    TempModelGuard(path)
+    write_shared_qwen3_gguf("dubu_server_chaos", tag, n_layers, vocab)
 }
 
 async fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {

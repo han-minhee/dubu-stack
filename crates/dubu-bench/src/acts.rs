@@ -1,13 +1,14 @@
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::snapshot_io::{create_snapshot_writer, finish_snapshot_writer, open_snapshot_reader};
 
 pub const ACT_MAGIC: &[u8; 8] = b"DUBUACT1";
 pub const ACT_FORMAT_VERSION: u32 = 1;
-const ACT_PREAMBLE_BYTES: u64 = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActRecordMeta {
@@ -55,25 +56,11 @@ impl ActSnapshotWriter {
     pub fn create(path: &Path, mut header: ActSnapshotHeader) -> Result<Self> {
         header.version = ACT_FORMAT_VERSION;
         header.records.clear();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .with_context(|| format!("failed to create activation snapshot {}", path.display()))?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-        writer.write_all(ACT_MAGIC)?;
-        writer.write_all(&0u64.to_le_bytes())?;
+        let (writer, cursor) = create_snapshot_writer(path, ACT_MAGIC, "activation")?;
         Ok(Self {
             writer,
             header,
-            cursor: ACT_PREAMBLE_BYTES,
+            cursor,
         })
     }
 
@@ -105,19 +92,8 @@ impl ActSnapshotWriter {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<ActSnapshotHeader> {
-        let header_offset = self.cursor;
-        let json = serde_json::to_vec(&self.header)?;
-        self.writer.write_all(&json)?;
-        self.writer.flush()?;
-
-        let mut file = self
-            .writer
-            .into_inner()
-            .map_err(|e| anyhow::anyhow!("flush failed: {}", e.error()))?;
-        file.seek(SeekFrom::Start(8))?;
-        file.write_all(&header_offset.to_le_bytes())?;
-        file.flush()?;
+    pub fn finish(self) -> Result<ActSnapshotHeader> {
+        finish_snapshot_writer(self.writer, self.cursor, &self.header)?;
         Ok(self.header)
     }
 }
@@ -131,42 +107,15 @@ pub struct ActSnapshotReader {
 
 impl ActSnapshotReader {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)
-            .with_context(|| format!("failed to open activation snapshot {}", path.display()))?;
-        let mut magic = [0u8; 8];
-        file.read_exact(&mut magic)?;
-        if &magic != ACT_MAGIC {
-            bail!(
-                "invalid activation snapshot magic in {} (expected DUBUACT1)",
-                path.display()
-            );
-        }
-        let mut off_bytes = [0u8; 8];
-        file.read_exact(&mut off_bytes)?;
-        let header_offset = u64::from_le_bytes(off_bytes);
-        let file_len = file.metadata()?.len();
-        if header_offset < ACT_PREAMBLE_BYTES || header_offset >= file_len {
-            bail!(
-                "corrupt activation snapshot header offset {} (file_len={})",
-                header_offset,
-                file_len
-            );
-        }
-        file.seek(SeekFrom::Start(header_offset))?;
-        let mut header_bytes = vec![0u8; (file_len - header_offset) as usize];
-        file.read_exact(&mut header_bytes)?;
-        let header: ActSnapshotHeader =
-            serde_json::from_slice(&header_bytes).context("failed to parse .dubu-acts header")?;
-        if header.version != ACT_FORMAT_VERSION {
-            bail!(
-                "unsupported activation snapshot version {} (expected {})",
-                header.version,
-                ACT_FORMAT_VERSION
-            );
-        }
-        file.seek(SeekFrom::Start(ACT_PREAMBLE_BYTES))?;
+        let (reader, header) = open_snapshot_reader::<ActSnapshotHeader>(
+            path,
+            ACT_MAGIC,
+            ACT_FORMAT_VERSION,
+            "activation",
+            |h| h.version,
+        )?;
         Ok(Self {
-            reader: BufReader::with_capacity(1024 * 1024, file),
+            reader,
             header,
             next_idx: 0,
         })

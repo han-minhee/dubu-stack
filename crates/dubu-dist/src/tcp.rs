@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use crate::bootstrap::{BootstrapPeer, exchange_peers};
 use crate::{
     AtomicCommStats, CommBackend, CommStats, DistError, NodeCapability, Result, WireDType,
-    add_wire_floats, argmax_better, pack_wire_floats, sum_bf16_slices_to_bf16, unpack_wire_floats,
-    wire_elem_bytes,
+    add_wire_floats, decode_cmd_frame_len, encode_argmax_pair, pack_argmax_batch, pack_wire_floats,
+    reduce_argmax_batch, reduce_argmax_pair, sum_bf16_slices_to_bf16, unpack_wire_floats,
+    validate_argmax_batch, wire_elem_bytes,
 };
 
 const TCP_TAG_ALLREDUCE_SUM: u64 = 0x7C90_0001;
@@ -368,9 +369,7 @@ impl CommBackend for TcpComm {
             .lock()
             .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
         let t0 = Instant::now();
-        let mut send = [0u8; 8];
-        send[0..4].copy_from_slice(&val.to_le_bytes());
-        send[4..8].copy_from_slice(&idx.to_le_bytes());
+        let send = encode_argmax_pair(val, idx);
         let mut recv = [0u8; 8];
         let mut best_v = val;
         let mut best_i = idx;
@@ -385,12 +384,7 @@ impl CommBackend for TcpComm {
                 self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX, &mut recv)?;
                 self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX, &send)?;
             }
-            let pv = f32::from_le_bytes(recv[0..4].try_into().unwrap());
-            let pi = u32::from_le_bytes(recv[4..8].try_into().unwrap());
-            if argmax_better(pv, pi, best_v, best_i) {
-                best_v = pv;
-                best_i = pi;
-            }
+            reduce_argmax_pair(&recv, &mut best_v, &mut best_i);
         }
         let n_peers = (self.world_size - 1) as u64;
         self.stats.record(
@@ -408,12 +402,7 @@ impl CommBackend for TcpComm {
         idxs: &[u32],
         out: &mut [(f32, u32)],
     ) -> Result<()> {
-        if vals.len() != idxs.len() || vals.len() != out.len() {
-            return Err(DistError::InvalidArg(
-                "all_reduce_argmax_batch slice length mismatch".into(),
-            ));
-        }
-        let n = vals.len();
+        let n = validate_argmax_batch(vals, idxs, out)?;
         if n == 0 {
             return Ok(());
         }
@@ -429,11 +418,7 @@ impl CommBackend for TcpComm {
         let bytes_len = n * 8;
         let mut send = vec![0u8; bytes_len];
         let mut recv = vec![0u8; bytes_len];
-        for i in 0..n {
-            send[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
-            send[i * 8 + 4..i * 8 + 8].copy_from_slice(&idxs[i].to_le_bytes());
-            out[i] = (vals[i], idxs[i]);
-        }
+        pack_argmax_batch(vals, idxs, out, &mut send);
         for peer in 0..self.world_size {
             if peer == self.rank {
                 continue;
@@ -446,13 +431,7 @@ impl CommBackend for TcpComm {
                 self.peer_recv_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX_BATCH, &mut recv)?;
                 self.peer_send_tagged(peer, TCP_TAG_ALLREDUCE_ARGMAX_BATCH, &send)?;
             }
-            for i in 0..n {
-                let pv = f32::from_le_bytes(recv[i * 8..i * 8 + 4].try_into().unwrap());
-                let pi = u32::from_le_bytes(recv[i * 8 + 4..i * 8 + 8].try_into().unwrap());
-                if argmax_better(pv, pi, out[i].0, out[i].1) {
-                    out[i] = (pv, pi);
-                }
-            }
+            reduce_argmax_batch(&recv, out);
         }
         let n_peers = (self.world_size - 1) as u64;
         self.stats.record(
@@ -529,16 +508,7 @@ impl CommBackend for TcpComm {
             .map_err(|_| DistError::Protocol("tcp collective mutex poisoned".into()))?;
         let mut len_buf = [0u8; 8];
         self.peer_recv_tagged_opt_timeout(root, TCP_TAG_BROADCAST, &mut len_buf, true)?;
-        let len_u64 = u64::from_le_bytes(len_buf);
-        let len = usize::try_from(len_u64).map_err(|_| {
-            DistError::Protocol(format!("command frame length {len_u64} overflows usize"))
-        })?;
-        const MAX_CMD_BYTES: usize = 64 * 1024 * 1024;
-        if len > MAX_CMD_BYTES {
-            return Err(DistError::Protocol(format!(
-                "command frame too large: {len}"
-            )));
-        }
+        let len = decode_cmd_frame_len(len_buf)?;
         let mut out = vec![0u8; len];
         if len > 0 {
             self.peer_recv_tagged(root, TCP_TAG_BROADCAST, &mut out)?;

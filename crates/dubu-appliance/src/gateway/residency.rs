@@ -95,14 +95,6 @@ impl Generation {
             eprintln!("Dubu coordination state write: {error:#}");
         }
     }
-
-    #[allow(dead_code)]
-    pub(super) fn active_generation_requests(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .readers
-    }
 }
 
 pub(super) struct Lease(Arc<Generation>);
