@@ -139,10 +139,14 @@ fn sigmoid_mul_kernel(x: &[f32], gate: &[f32], out: &mut [f32], total: u32) {
 
 /// Gemma 4 / Inkling 2 logit softcapping in-place: `buf[i] = cap * tanh(buf[i] / cap)`.
 #[cube(launch_unchecked)]
-fn softcap_tanh_kernel(buf: &mut [f32], total: u32, cap: f32) {
+fn softcap_tanh_kernel(buf: &mut [f32], total: u32, valid: u32, cap: f32) {
     let idx = ABSOLUTE_POS as usize;
     if idx < (total as usize) {
-        buf[idx] = cap * tanh_safe(buf[idx] / cap);
+        if idx >= valid as usize {
+            buf[idx] = -1.0e30f32;
+        } else if cap > 0.0f32 {
+            buf[idx] = cap * tanh_safe(buf[idx] / cap);
+        }
     }
 }
 
@@ -641,6 +645,18 @@ pub fn ple_gate_mul(
 }
 
 pub fn softcap_tanh(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize, cap: f32) {
+    softcap_masked(dev, buf, total_elems, total_elems, cap);
+}
+
+/// Softcap valid logits and exclude the padded tail from sampling in one launch.
+pub fn softcap_masked(
+    dev: &UmaDevice,
+    buf: &GpuBuffer,
+    total_elems: usize,
+    valid: usize,
+    cap: f32,
+) {
+    assert!(valid <= total_elems && total_elems <= buf.len);
     let cube_dim = 256u32;
     let cubes = (total_elems as u32).div_ceil(cube_dim);
     unsafe {
@@ -650,6 +666,7 @@ pub fn softcap_tanh(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize, cap: f
             CubeDim::new_1d(cube_dim),
             buf.as_arg(),
             total_elems as u32,
+            valid as u32,
             cap,
         );
     }

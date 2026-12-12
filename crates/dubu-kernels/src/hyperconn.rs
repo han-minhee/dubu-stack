@@ -1052,7 +1052,8 @@ fn depth_mix_kernel(
 
     let mut sh_inv = Shared::<[f32]>::new_slice(MAX_DEPTH_BLOCKS);
     let mut sh_logits = Shared::<[f32]>::new_slice(MAX_DEPTH_BLOCKS);
-    let mut sh_planes = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_ss = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_dot = Shared::<[f32]>::new_slice(MAX_PLANES);
     let n_planes = cdim / (PLANE_DIM as usize);
 
     // 1. Compute inv_rms and dot(norm(state[s, t]), query[q_idx]) for every state s.
@@ -1067,26 +1068,21 @@ fn depth_mix_kernel(
             dot_local += v * queries[q_idx * h_u + c];
             c += cdim;
         }
+        // Keep both reductions live until the entire workgroup has read them.
         let p_ss = plane_sum(ss_local);
+        let p_dot = plane_sum(dot_local);
         if UNIT_POS_PLANE == 0u32 {
-            sh_planes[PLANE_POS as usize] = p_ss;
+            sh_ss[PLANE_POS as usize] = p_ss;
+            sh_dot[PLANE_POS as usize] = p_dot;
         }
         sync_cube();
         let mut ss_tot = 0.0f32;
-        for p in 0..n_planes {
-            ss_tot += sh_planes[p];
-        }
-        let inv_rms = 1.0f32 / f32::sqrt(ss_tot / f32::cast_from(hidden) + eps);
-
-        let p_dot = plane_sum(dot_local);
-        if UNIT_POS_PLANE == 0u32 {
-            sh_planes[PLANE_POS as usize] = p_dot;
-        }
-        sync_cube();
         let mut dot_tot = 0.0f32;
         for p in 0..n_planes {
-            dot_tot += sh_planes[p];
+            ss_tot += sh_ss[p];
+            dot_tot += sh_dot[p];
         }
+        let inv_rms = 1.0f32 / f32::sqrt(ss_tot / f32::cast_from(hidden) + eps);
         if tid == 0usize {
             sh_inv[s] = inv_rms;
             sh_logits[s] = dot_tot * inv_rms * scale;

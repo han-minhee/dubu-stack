@@ -9,3 +9,19 @@ Text and media jobs can compete for the same RAM and GPU. The Linux appliance ru
 A second machine adds a separate memory budget. Dubu can assign part of the model to each host and pass activations between them. With USB4, each rank connects to the local `usb4-rdma` daemon and the daemons move the data over the cable. [Two hosts over USB4](../usb4.md)
 
 These choices target shared-memory machines. See [NPU Offloading on UMA](npu.md) for heterogeneous speculative drafting and prefill offload, and use the [benchmark guide](../../benchmarks/README.md) to compare their effect on a specific model and GPU.
+
+## Packed experts
+
+Run the format and GPU reference checks from the workspace root on a machine with a supported compute device.
+
+```sh
+cargo test --locked -p dubu-gguf --lib iq_expert_block_layouts_and_codes
+cargo test --locked -p dubu-kernels --lib packed_frontier_experts_match_cpu
+cargo test --locked -p dubu-models --lib -- inkling flash_next_grouped qwen4_mixed_moe
+```
+
+Inkling 2 Mini stores each expert’s Q5_K gate rows followed by its up rows. The packed path selects experts by biased sigmoid score, applies SiTu, and combines Q5_1 or Q8_0 down projections on the device. The final softcap masks the padded vocabulary before sampling.
+
+Qwen3.8 Flash Next uses the Qwen4 loader. Its routed projections keep IQ3_XXS gate and up blocks and IQ4_NL down blocks in GGML order. Grouped prefill shares decoded weights across up to eight tokens routed to the same expert. Dense IQ projections use the existing F16 upload path. Use [GGUF type conversions](../../crates/dubu-gguf/src/types.rs) for wire codes because internal dtype IDs differ.
+
+These tests use synthetic weights. Validate real checkpoints separately with the [benchmark pipeline](benchmark-pipeline.md).

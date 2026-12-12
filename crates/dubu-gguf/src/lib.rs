@@ -14,6 +14,41 @@ mod tests {
     use dubu_core::{DType, dequantize_row, quantize_q4_k_row};
 
     #[test]
+    fn iq_expert_block_layouts_and_codes() {
+        for (code, dtype) in [(18, DType::IQ3_XXS), (20, DType::IQ4_NL)] {
+            assert_eq!(GgmlType::from_u32(code).unwrap().to_dtype().unwrap(), dtype);
+            assert_eq!(GgmlType::from_dtype(dtype).unwrap() as u32, code);
+            let mut row = vec![0.0; dtype.block_size()];
+            assert!(dequantize_row(dtype, &vec![0; dtype.block_bytes() - 1], &mut row).is_err());
+            assert!(dequantize_row(dtype, &vec![0; dtype.block_bytes()], &mut row[1..]).is_err());
+        }
+        let mut iq3 = [0u8; 196];
+        iq3[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // 1
+        iq3[2] = 1;
+        iq3[3] = 255;
+        // Odd parity flips the eighth sign. Group seven has the largest scale.
+        iq3[66] = 1;
+        iq3[97] = 0xf0;
+        iq3[98..100].copy_from_slice(&0x4000u16.to_le_bytes()); // 2
+        let mut decoded = [0.0; 512];
+        dequantize_row(DType::IQ3_XXS, &iq3, &mut decoded).unwrap();
+        assert_eq!(&decoded[..8], &[-5., 1., 1., 1., 1., 7., 13., -15.5]);
+        assert_eq!(decoded[223], 1.);
+        assert_eq!(decoded[255], 31.);
+        assert_eq!(decoded[256], 2.);
+
+        let mut iq4 = [0u8; 18];
+        iq4[..2].copy_from_slice(&0x3800u16.to_le_bytes()); // 0.5
+        iq4[2] = 0xf0;
+        iq4[17] = 0x78;
+        dequantize_row(DType::IQ4_NL, &iq4, &mut decoded[..32]).unwrap();
+        assert_eq!(
+            [decoded[0], decoded[15], decoded[16], decoded[31]],
+            [-63.5, 0.5, 56.5, -5.]
+        );
+    }
+
+    #[test]
     fn gguf_write_and_mmap_read_roundtrip() {
         let mut weights = Vec::new();
         for i in 0..512 {

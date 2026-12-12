@@ -131,6 +131,92 @@ mod tests {
     }
 
     #[test]
+    fn packed_frontier_experts_match_cpu() {
+        let dev = test_device();
+        let (batch, h, width, k) = (2, 512, 96, 2);
+        let x: Vec<_> = (0..batch * h)
+            .map(|i| (i as f32 * 0.731).sin() * 0.3)
+            .collect();
+        let idx = [1u32, 0, 0, 1];
+        let weights = [0.75, 0.25, 0.4, 0.6];
+        let input = dev.create_f32(&x);
+        let indices = dev.create_u32(&idx);
+        let mix = dev.create_f32(&weights);
+        let act = dev.empty_f32(batch * k * width);
+        let output = dev.empty_f32(batch * h);
+        let matrix = |dt: DType, rows: usize, cols: usize, seed: u32| {
+            let bytes = dt.row_bytes(cols).unwrap();
+            let mut raw = vec![0; rows * bytes];
+            let mut decoded = vec![0.0; rows * cols];
+            let mut state = seed;
+            for block in raw.chunks_exact_mut(dt.block_bytes()) {
+                for b in &mut *block {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b = (state >> 24) as u8;
+                }
+                let scale = if dt == DType::Q5_K { 0.0003 } else { 0.002 };
+                block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+                if matches!(dt, DType::Q5_K | DType::Q5_1) {
+                    block[2..4].copy_from_slice(&half::f16::from_f32(-0.01).to_le_bytes());
+                }
+            }
+            for (src, dst) in raw.chunks_exact(bytes).zip(decoded.chunks_exact_mut(cols)) {
+                dequantize_row(dt, src, dst).unwrap();
+            }
+            (dev.create_u32_from_bytes(&raw), decoded)
+        };
+        let dot = |row: &[f32], x: &[f32]| row.iter().zip(x).map(|(a, b)| a * b).sum::<f32>();
+        for down in [DType::IQ4_NL, DType::Q5_1, DType::Q8_0] {
+            let flash = down == DType::IQ4_NL;
+            let dt = if flash { DType::IQ3_XXS } else { DType::Q5_K };
+            let (gate, g) = matrix(dt, if flash { 2 } else { 4 } * width, h, 17);
+            let (up, u) = matrix(dt, 2 * width, h, 29);
+            let (proj, d) = matrix(down, 2 * h, width, 41);
+            if flash {
+                moe::moe_stage1_ggml_raw(
+                    &dev, &gate, dt, &up, dt, &input, &indices, &act, batch, h, width, k,
+                );
+            } else {
+                moe::inkling_gate_up(
+                    &dev, &gate, &input, &indices, &act, batch, h, width, k, 2.0, 3.0,
+                );
+            }
+            moe::moe_stage2_ggml_raw(
+                &dev, &proj, down, &act, &indices, &mix, &output, batch, h, width, k,
+            );
+            let got_act = dev.read_f32(&act).unwrap();
+            let got = dev.read_f32(&output).unwrap();
+            let mut expected = vec![0.0; batch * h];
+            let mut acts = vec![0.0; batch * k * width];
+            for (pick, &e) in idx.iter().enumerate() {
+                let t = pick / k;
+                let xr = &x[t * h..(t + 1) * h];
+                let a = &mut acts[pick * width..(pick + 1) * width];
+                for (r, y) in a.iter_mut().enumerate() {
+                    let offset = (e as usize * width * if flash { 1 } else { 2 } + r) * h;
+                    let gate = dot(&g[offset..offset + h], xr);
+                    let sig = 1.0 / (1.0 + (-gate).exp());
+                    *y = if flash {
+                        gate * sig * dot(&u[offset..offset + h], xr)
+                    } else {
+                        let j = offset + width * h;
+                        2.0 * (gate / 2.0).tanh() * sig * 3.0 * (dot(&g[j..j + h], xr) / 3.0).tanh()
+                    };
+                }
+                for r in 0..h {
+                    let j = (e as usize * h + r) * width;
+                    expected[t * h + r] += weights[pick] * dot(&d[j..j + width], a);
+                }
+            }
+            for (actual, reference) in [(&got_act, &acts), (&got, &expected)] {
+                assert!(actual.iter().all(|v| v.is_finite()));
+                let error = max_abs_diff(actual, reference);
+                assert!(error < 0.001, "{dt:?}/{down:?} error {error}");
+            }
+        }
+    }
+
+    #[test]
     fn gpu_rms_norm_and_fused_add() {
         let dev = test_device();
         let rows = 3;

@@ -1644,11 +1644,34 @@ fn synthetic_inkling2_loop_attnres_relpos_shortconv_situ_moe_parity() {
         );
     }
 
-    let (_guard, gguf) = w.open("inkling2_loop");
+    let (_guard, mut gguf) = w.open("inkling2_loop");
     let cfg = ModelConfig::from_gguf(&gguf).unwrap();
     assert_eq!(cfg.arch, ModelArch::Inkling2Loop);
     assert_eq!(cfg.frontier.inkling2.vocab_unpadded, vocab_unpadded);
 
+    assert_eq!(cfg.frontier.inkling2.attn_res_block_size, 2);
+    CpuInkling2Model::from_gguf(&gguf, cfg).unwrap();
+
+    // The Mini export uses the padded vocabulary size alongside its valid token count.
+    let norm = gguf.tensors.remove("tok_norm.weight").unwrap();
+    gguf.tensors.insert("token_embd_norm.weight".into(), norm);
+    let kv = &mut gguf.metadata.kv;
+    kv.remove("inkling2_loop.attention_residual.block_size");
+    kv.insert(
+        "inkling2_loop.attn_res.block_size".into(),
+        dubu_gguf::GgufValue::U32(2),
+    );
+    kv.insert(
+        "inkling2_loop.vocab_size".into(),
+        dubu_gguf::GgufValue::U32(emb_rows as u32),
+    );
+    kv.insert(
+        "inkling2_loop.vocab_size_unpadded".into(),
+        dubu_gguf::GgufValue::U32(vocab_unpadded as u32),
+    );
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    assert_eq!(cfg.frontier.inkling2.attn_res_block_size, 2);
+    assert_eq!(cfg.frontier.inkling2.vocab_unpadded, vocab_unpadded);
     let cpu = CpuInkling2Model::from_gguf(&gguf, cfg.clone()).unwrap();
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
@@ -1662,7 +1685,13 @@ fn synthetic_inkling2_loop_attnres_relpos_shortconv_situ_moe_parity() {
     let prompt = [1u32, 4, 2];
     gpu.forward_logits_gpu(&prompt, &mut kv, &mut seq, 0, &mut scratch)
         .unwrap();
-    let gpu_prefill = gpu.read_logits(&scratch).unwrap()[..vocab_unpadded].to_vec();
+    let logits = gpu.read_logits(&scratch).unwrap();
+    assert!(
+        logits[vocab_unpadded..emb_rows]
+            .iter()
+            .all(|&x| x == -1.0e30)
+    );
+    let gpu_prefill = logits[..vocab_unpadded].to_vec();
     let cpu_prefill = cpu.forward(&prompt);
     assert_logits_close("inkling2_loop prefill", &gpu_prefill, &cpu_prefill, 5e-2);
 
@@ -3640,17 +3669,169 @@ fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
     let _ = std::fs::remove_file(&shard_path);
 }
 
+fn make_raw_3d(
+    dt: dubu_core::DType,
+    n_exp: usize,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    seed: u8,
+    b: &mut GgufBuilder,
+) -> Vec<f32> {
+    use dubu_core::{DType, dequantize_row};
+    let row_b = dt.row_bytes(cols).unwrap();
+    let total_rows = n_exp * rows;
+    let mut raw = vec![0u8; total_rows * row_b];
+    let mut f32_all = vec![0.0f32; total_rows * cols];
+    let bs = dt.block_bytes();
+    let nb = cols / dt.block_size();
+    for r in 0..total_rows {
+        for blk in 0..nb {
+            let off = r * row_b + blk * bs;
+            for k in 0..bs {
+                raw[off + k] = ((r as u8).wrapping_mul(11)
+                    ^ (blk as u8).wrapping_mul(7)
+                    ^ (k as u8).wrapping_mul(5)
+                    ^ seed)
+                    | 0x01;
+            }
+            let s_bits =
+                half::f16::from_f32(0.002 + (((r + blk) % 5) as f32) * 0.0005).to_le_bytes();
+            match dt {
+                DType::Q6_K => {
+                    raw[off + 208] = s_bits[0];
+                    raw[off + 209] = s_bits[1];
+                }
+                DType::Q4_K | DType::Q5_K | DType::Q5_1 => {
+                    raw[off] = s_bits[0];
+                    raw[off + 1] = s_bits[1];
+                    raw[off + 2] = s_bits[0];
+                    raw[off + 3] = s_bits[1];
+                }
+                DType::IQ3_XXS | DType::IQ4_NL | DType::Q8_0 => {
+                    raw[off..off + 2].copy_from_slice(&s_bits)
+                }
+                _ => {}
+            }
+        }
+        dequantize_row(
+            dt,
+            &raw[r * row_b..(r + 1) * row_b],
+            &mut f32_all[r * cols..(r + 1) * cols],
+        )
+        .unwrap();
+    }
+    b.tensors.push((
+        name.to_owned(),
+        vec![cols, rows, n_exp],
+        GgmlType::from_dtype(dt).unwrap(),
+        raw,
+    ));
+    f32_all
+}
+
+#[test]
+fn inkling_packed_router_and_experts_match_cpu() {
+    use dubu_core::DType;
+    let (h, width, experts) = (256, 96, 4);
+    let mut rng = Rng::new(1212);
+    let mut w = GgufBuilder::new();
+    w.add_str("general.architecture", "inkling2_loop");
+    w.add_u32("inkling2_loop.block_count", 2);
+    w.add_u32("inkling2_loop.embedding_length", h as u32);
+    w.add_u32("inkling2_loop.attention.head_count", 4);
+    w.add_u32("inkling2_loop.expert_feed_forward_length", width as u32);
+    w.add_u32("inkling2_loop.expert_count", experts as u32);
+    w.add_u32("inkling2_loop.expert_used_count", 2);
+    w.add_f32("inkling2_loop.expert_weights_scale", 8.);
+    w.add_mat("token_embd.weight", h, 32, &mut rng, 0.1);
+    for (l, dt) in [DType::Q5_1, DType::Q8_0].into_iter().enumerate() {
+        w.add_mat(
+            &format!("blk.{l}.ffn_gate_inp.weight"),
+            h,
+            experts,
+            &mut rng,
+            0.25,
+        );
+        w.add_vec(
+            &format!("blk.{l}.exp_probs_b.bias"),
+            &[0.2, -0.1, 0.1, 0.05],
+        );
+        make_raw_3d(
+            DType::Q5_K,
+            experts,
+            &format!("blk.{l}.ffn_gate_up_exps.weight"),
+            2 * width,
+            h,
+            11,
+            &mut w,
+        );
+        make_raw_3d(
+            dt,
+            experts,
+            &format!("blk.{l}.ffn_down_exps.weight"),
+            h,
+            width,
+            37,
+            &mut w,
+        );
+    }
+    let (_guard, gguf) = w.open("inkling_packed");
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    let dev = gpu_device();
+    let mut scratch = ExecutionScratch::new(&dev, &cfg, 3);
+    for l in 0..2 {
+        let gpu =
+            super::load_frontier_ffn_weights(&dev, &gguf, l, &cfg, &LoadOptions::default(), &mut 0)
+                .unwrap();
+        assert!(matches!(
+            gpu,
+            super::FrontierFfnWeights::InklingPacked { .. }
+        ));
+        let cpu = super::cpu_load_frontier_ffn(&gguf, l, &cfg).unwrap();
+        for batch in [1, 3] {
+            let input = rng.vec(batch * h, 0.125);
+            let expected = super::cpu_forward_ffn(&cfg, &cpu, &input, None, batch);
+            let x = dev.create_f32(&input);
+            let out = dev.empty_f32(batch * h);
+            super::gpu_forward_ffn(&dev, &cfg, &gpu, &x, None, &out, batch, &mut scratch).unwrap();
+            let got = dev.read_f32(&out).unwrap();
+            for (a, b) in got.iter().zip(&expected) {
+                assert!(
+                    (a - b).abs() < 0.002 + 0.001 * b.abs(),
+                    "layer {l} batch {batch} got {a} expected {b}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn qwen4_mixed_moe_and_ggml_raw_parity() {
+    use dubu_core::DType;
+    check_qwen4_mixed_moe(DType::Q5_K, DType::Q6_K, 2, "qwen4_mixed_moe");
+}
+
+#[test]
+fn flash_next_grouped_iq_moe_parity() {
+    use dubu_core::DType;
+    check_qwen4_mixed_moe(DType::IQ3_XXS, DType::IQ4_NL, 11, "flash_next_iq");
+}
+
+fn check_qwen4_mixed_moe(
+    gate_dt: dubu_core::DType,
+    down_dt: dubu_core::DType,
+    batch: usize,
+    tag: &str,
+) {
     use super::qwen4::{Qwen4FfnWeights, gpu_run_qwen4_ffn_into_scratch};
     use super::{PackedMoeProj, copy_slice, load_matrix, load_packed_moe_proj};
-    use dubu_core::{DType, cpu_matvec_f32, dequantize_row, quantize_uprog24};
+    use dubu_core::{cpu_matvec_f32, quantize_uprog24};
 
     let h = 256usize;
     let d_ff = 256usize;
     let n_exp = 4usize;
     let k_used = 2usize;
-    let batch = 2usize;
 
     let mut rng = Rng::new(0x51E4_0042u64);
     let mut wb = GgufBuilder::new();
@@ -3665,82 +3846,30 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
     wb.add_u32("qwen4exp.attention.head_count_kv", 2);
     wb.add_u32("qwen4exp.attention.key_length", 64);
 
-    // Deterministic GGML helper filling raw blocks + dequantizing CPU f32 matrix [n_exp, rows, cols]
-    let make_raw_3d = |dt: DType,
-                       ggml_t: GgmlType,
-                       name: &str,
-                       rows: usize,
-                       cols: usize,
-                       seed: u8,
-                       b: &mut GgufBuilder| {
-        let row_b = dt.row_bytes(cols).unwrap();
-        let total_rows = n_exp * rows;
-        let mut raw = vec![0u8; total_rows * row_b];
-        let mut f32_all = vec![0.0f32; total_rows * cols];
-        let bs = dt.block_bytes();
-        let nb = cols / dt.block_size();
-        for r in 0..total_rows {
-            for blk in 0..nb {
-                let off = r * row_b + blk * bs;
-                for k in 0..bs {
-                    raw[off + k] = ((r as u8).wrapping_mul(11)
-                        ^ (blk as u8).wrapping_mul(7)
-                        ^ (k as u8).wrapping_mul(5)
-                        ^ seed)
-                        | 0x01;
-                }
-                let s_bits =
-                    half::f16::from_f32(0.002 + (((r + blk) % 5) as f32) * 0.0005).to_le_bytes();
-                match dt {
-                    DType::Q6_K => {
-                        raw[off + 208] = s_bits[0];
-                        raw[off + 209] = s_bits[1];
-                    }
-                    DType::Q4_K | DType::Q5_K => {
-                        raw[off] = s_bits[0];
-                        raw[off + 1] = s_bits[1];
-                        raw[off + 2] = s_bits[0];
-                        raw[off + 3] = s_bits[1];
-                    }
-                    _ => {}
-                }
-            }
-            dequantize_row(
-                dt,
-                &raw[r * row_b..(r + 1) * row_b],
-                &mut f32_all[r * cols..(r + 1) * cols],
-            )
-            .unwrap();
-        }
-        b.tensors
-            .push((name.to_owned(), vec![cols, rows, n_exp], ggml_t, raw));
-        f32_all
-    };
-
     wb.add_mat_q8("token_embd.weight", h, 32, &mut rng, 0.1);
     wb.add_mat("blk.0.ffn_gate_inp.weight", h, n_exp, &mut rng, 0.2);
     wb.add_3d_q8("blk.0.ffn_down_exps.weight", d_ff, h, n_exp, &mut rng, 0.05);
-    let q5k_gate_f32 = make_raw_3d(
-        DType::Q5_K,
-        GgmlType::Q5_K,
+    let gate_f32 = make_raw_3d(
+        gate_dt,
+        n_exp,
         "blk.1.ffn_gate_exps.weight",
         d_ff,
         h,
         13,
         &mut wb,
     );
-    let q5k_up_f32 = make_raw_3d(
-        DType::Q5_K,
-        GgmlType::Q5_K,
+    let up_f32 = make_raw_3d(
+        gate_dt,
+        n_exp,
         "blk.1.ffn_up_exps.weight",
         d_ff,
         h,
         29,
         &mut wb,
     );
-    let q6k_down_f32 = make_raw_3d(
-        DType::Q6_K,
-        GgmlType::Q6_K,
+    let down_f32 = make_raw_3d(
+        down_dt,
+        n_exp,
         "blk.1.ffn_down_exps.weight",
         h,
         d_ff,
@@ -3748,7 +3877,7 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
         &mut wb,
     );
 
-    let (_guard, gguf) = wb.open("qwen4_mixed_moe");
+    let (_guard, gguf) = wb.open(tag);
     let cfg = ModelConfig::from_gguf(&gguf).unwrap();
     let dev = gpu_device();
     let scratch = ExecutionScratch::new(&dev, &cfg, batch);
@@ -3871,7 +4000,7 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
     let cos1 = dot1 / (n1 * n2).max(1e-6);
     assert!(cos1 > 0.96, "uprog24+q8_0_soa mixed MoE cos={cos1}");
 
-    // Case 2: GgmlRaw Q5_K gate/up + Q6_K down loaded directly from GGUF
+    // Case 2: Mixed raw projections loaded directly from GGUF
     let ggml_gate = load_packed_moe_proj(
         &dev,
         &gguf,
@@ -3902,16 +4031,16 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
     assert!(matches!(
         ggml_gate,
         PackedMoeProj::GgmlRaw {
-            dtype: DType::Q5_K,
+            dtype,
             ..
-        }
+        } if dtype == gate_dt
     ));
     assert!(matches!(
         ggml_down,
         PackedMoeProj::GgmlRaw {
-            dtype: DType::Q6_K,
+            dtype,
             ..
-        }
+        } if dtype == down_dt
     ));
     let router2 = load_matrix(
         &dev,
@@ -3933,13 +4062,16 @@ fn qwen4_mixed_moe_and_ggml_raw_parity() {
         &dev, &cfg, &ffn_ggml, batch, false, false, None, &scratch, 0, None,
     );
     let got_ggml = dev.read_f32(&scratch.q4_block_out).unwrap();
-    let ref_ggml = cpu_moe_ref(&q5k_gate_f32, &q5k_up_f32, &q6k_down_f32);
+    let ref_ggml = cpu_moe_ref(&gate_f32, &up_f32, &down_f32);
     let mad = got_ggml[..batch * h]
         .iter()
         .zip(ref_ggml.iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
-    assert!(mad < 5e-2, "qwen4 ggml_raw Q5_K+Q6_K MoE mad={mad}");
+    assert!(
+        mad < 5e-2,
+        "qwen4 ggml_raw {gate_dt:?}+{down_dt:?} MoE mad={mad}"
+    );
 }
 
 #[test]

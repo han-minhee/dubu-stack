@@ -84,6 +84,14 @@ impl Inkling2Weights {
     }
 }
 
+fn token_norm_name(gguf: &GgufFile) -> &'static str {
+    if gguf.tensors.contains_key("token_embd_norm.weight") {
+        "token_embd_norm.weight"
+    } else {
+        "tok_norm.weight"
+    }
+}
+
 pub fn load_inkling2_weights(
     dev: &UmaDevice,
     gguf: &GgufFile,
@@ -92,7 +100,7 @@ pub fn load_inkling2_weights(
     bytes: &mut u64,
 ) -> Result<Inkling2Weights> {
     let ink = &cfg.frontier.inkling2;
-    let tok_norm = load_vec(dev, gguf, "tok_norm.weight", bytes)?;
+    let tok_norm = load_vec(dev, gguf, token_norm_name(gguf), bytes)?;
     let output_res_query = load_opt_vec(dev, gguf, "output_res_query.weight", bytes)?;
 
     let mut layers = Vec::with_capacity(cfg.n_layers);
@@ -258,36 +266,60 @@ pub fn load_inkling2_weights(
     })
 }
 
-fn gpu_depth_mix(
-    dev: &UmaDevice,
-    blocks: &[GpuBuffer],
-    cur: &GpuBuffer,
-    query: &GpuBuffer,
-    n_queries: usize,
-    batch: usize,
-    h: usize,
-    eps: f32,
-) -> GpuBuffer {
-    // Assemble contiguous GPU bank `[blocks.last() .. blocks.first(), cur]` with zero host roundtrip.
-    let stride = batch * h;
-    let g_flat = dev.empty_f32((blocks.len() + 1) * stride);
-    for (idx, blk) in blocks.iter().rev().enumerate() {
-        copy_slice(dev, blk, &g_flat, 0, idx * stride, stride);
+/// Completed blocks are immutable until the next residual boundary. Keep the
+/// query order [newest .. oldest, current] without reassembling every layer.
+#[derive(Default)]
+struct DepthBank {
+    blocks: Vec<GpuBuffer>,
+    flat: Option<GpuBuffer>,
+}
+
+impl DepthBank {
+    fn push(&mut self, block: GpuBuffer) {
+        self.flat = None;
+        self.blocks.push(block);
     }
-    copy_slice(dev, cur, &g_flat, 0, blocks.len() * stride, stride);
-    let out = dev.empty_f32(n_queries * stride);
-    hyperconn::depth_mix(
-        dev,
-        &g_flat,
-        query,
-        &out,
-        blocks.len() + 1,
-        n_queries,
-        batch,
-        h,
-        eps,
-    );
-    out
+
+    fn prepare(&mut self, dev: &UmaDevice, cur: &GpuBuffer, stride: usize) -> GpuBuffer {
+        if self.blocks.is_empty() {
+            return cur.clone();
+        }
+        let flat = self.flat.get_or_insert_with(|| {
+            let buf = dev.empty_f32((self.blocks.len() + 1) * stride);
+            for (idx, block) in self.blocks.iter().rev().enumerate() {
+                copy_slice(dev, block, &buf, 0, idx * stride, stride);
+            }
+            buf
+        });
+        copy_slice(dev, cur, flat, 0, self.blocks.len() * stride, stride);
+        flat.clone()
+    }
+
+    fn mix(
+        &mut self,
+        dev: &UmaDevice,
+        cur: &GpuBuffer,
+        query: &GpuBuffer,
+        n_queries: usize,
+        batch: usize,
+        h: usize,
+        eps: f32,
+    ) -> GpuBuffer {
+        let flat = self.prepare(dev, cur, batch * h);
+        let out = dev.empty_f32(n_queries * batch * h);
+        hyperconn::depth_mix(
+            dev,
+            &flat,
+            query,
+            &out,
+            self.blocks.len() + 1,
+            n_queries,
+            batch,
+            h,
+            eps,
+        );
+        out
+    }
 }
 
 fn gpu_loop_control(
@@ -326,7 +358,7 @@ fn gpu_inkling2_visit(
     visit_idx: usize,
     phys_idx: usize,
     cur_gpu: GpuBuffer,
-    blocks: &mut Vec<GpuBuffer>,
+    blocks: &mut DepthBank,
     messages_opt: Option<&GpuBuffer>,
     loop_ctrl_opt: Option<&Inkling2LoopCtrl>,
     tau_gpu: &GpuBuffer,
@@ -350,12 +382,15 @@ fn gpu_inkling2_visit(
     let mut inputs = [cur_gpu.clone(), cur_gpu.clone(), cur_gpu.clone()];
     if let Some(res_q) = &layer.attn_res_query {
         let n_q = if layer.is_swa { 1 } else { 3 };
-        let mixed = gpu_depth_mix(dev, blocks, &cur_gpu, res_q, n_q, batch, h, eps);
-        for (j, slot) in inputs.iter_mut().enumerate() {
-            let qi = if layer.is_swa { 0 } else { j };
-            let buf = dev.empty_f32(batch * h);
-            copy_slice(dev, &mixed, &buf, qi * batch * h, 0, batch * h);
-            *slot = buf;
+        let mixed = blocks.mix(dev, &cur_gpu, res_q, n_q, batch, h, eps);
+        if layer.is_swa {
+            inputs = [mixed.clone(), mixed.clone(), mixed];
+        } else {
+            for (j, slot) in inputs.iter_mut().enumerate() {
+                let buf = dev.empty_f32(batch * h);
+                copy_slice(dev, &mixed, &buf, j * batch * h, 0, batch * h);
+                *slot = buf;
+            }
         }
     }
 
@@ -378,11 +413,12 @@ fn gpu_inkling2_visit(
         }
     }
 
-    let mut normed_inputs = [
-        dev.empty_f32(batch * h),
-        dev.empty_f32(batch * h),
-        dev.empty_f32(batch * h),
-    ];
+    let normed_inputs = if layer.is_swa && messages_opt.is_none() {
+        let shared = dev.empty_f32(batch * h);
+        [shared.clone(), shared.clone(), shared]
+    } else {
+        std::array::from_fn(|_| dev.empty_f32(batch * h))
+    };
     if layer.is_swa {
         let an = layer.attn_norm.as_ref().unwrap();
         if messages_opt.is_some() {
@@ -391,8 +427,6 @@ fn gpu_inkling2_visit(
             }
         } else {
             norm::rms_norm(dev, &inputs[0], an, &normed_inputs[0], batch, h, eps);
-            normed_inputs[1] = normed_inputs[0].clone();
-            normed_inputs[2] = normed_inputs[0].clone();
         }
     } else {
         norm::rms_norm(
@@ -667,16 +701,7 @@ fn gpu_inkling2_visit(
 
     // FFN Block Attention Residual + Optional Loop Control + SiTU MoE + Post ShortConv (100% GPU)
     let ffn_inp = attn_post_out;
-    let ffn_mixed = gpu_depth_mix(
-        dev,
-        blocks,
-        &ffn_inp,
-        &layer.ffn_res_query,
-        1,
-        batch,
-        h,
-        eps,
-    );
+    let ffn_mixed = blocks.mix(dev, &ffn_inp, &layer.ffn_res_query, 1, batch, h, eps);
     let ffn_ctrl = if let (Some(msgs), Some(lc)) = (messages_opt, loop_ctrl_opt) {
         let m_buf = dev.empty_f32(batch * h);
         copy_slice(dev, msgs, &m_buf, 3 * batch * h, 0, batch * h);
@@ -747,6 +772,36 @@ pub fn gpu_forward_inkling2(
     start_pos: usize,
     scratch: &mut ExecutionScratch,
 ) -> Result<Vec<f32>> {
+    gpu_forward_inkling2_into_scratch(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+    )?;
+    let out_v = cfg.frontier.inkling2.vocab_unpadded.min(cfg.vocab_size);
+    Ok(dev.read_f32(&scratch.logits)?[..out_v].to_vec())
+}
+
+pub(crate) fn gpu_forward_inkling2_into_scratch(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Inkling2Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+) -> Result<()> {
     let batch = tokens.len();
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
@@ -767,7 +822,7 @@ pub fn gpu_forward_inkling2(
         .collect();
     let tau_gpu = dev.create_f32(&tau_host);
 
-    let mut blocks: Vec<GpuBuffer> = Vec::new();
+    let mut blocks = DepthBank::default();
     let is_loop = ink.n_passes > 1 && ink.core_end > ink.core_start;
     let mut visit = 0usize;
 
@@ -814,36 +869,29 @@ pub fn gpu_forward_inkling2(
             visit += 1;
         }
         let prelude_cur = cur.clone();
-        let prelude_blocks = blocks.clone();
-        let mut bank: Vec<GpuBuffer> = Vec::new();
-        let mut bank_out: Option<GpuBuffer> = None;
-
+        let prelude_len = blocks.blocks.len();
         for pass in 0..ink.n_passes {
-            if pass > 0 {
-                bank = blocks
-                    .get(prelude_blocks.len() + 1..)
-                    .unwrap_or(&[])
-                    .to_vec();
-                bank_out = Some(cur);
+            // All message queries in a pass use the same prior-pass states.
+            let previous = if pass > 0 {
+                let mut bank = DepthBank {
+                    blocks: blocks.blocks.get(prelude_len + 1..).unwrap_or(&[]).to_vec(),
+                    flat: None,
+                };
+                let flat = bank.prepare(dev, &cur, batch * h);
                 cur = prelude_cur.clone();
-                blocks = prelude_blocks.clone();
-            }
+                blocks.blocks.truncate(prelude_len);
+                blocks.flat = None;
+                Some((flat, bank.blocks.len() + 1))
+            } else {
+                None
+            };
             for ip in ink.core_start..ink.core_end {
                 let lc = &weights.loop_ctrls[ip - ink.core_start];
-                let msgs = if pass > 0 {
-                    Some(gpu_depth_mix(
-                        dev,
-                        &bank,
-                        bank_out.as_ref().unwrap(),
-                        &lc.msg_query,
-                        4,
-                        batch,
-                        h,
-                        eps,
-                    ))
-                } else {
-                    None
-                };
+                let msgs = previous.as_ref().map(|(flat, count)| {
+                    let out = dev.empty_f32(4 * batch * h);
+                    hyperconn::depth_mix(dev, flat, &lc.msg_query, &out, *count, 4, batch, h, eps);
+                    out
+                });
                 cur = gpu_inkling2_visit(
                     dev,
                     cfg,
@@ -893,7 +941,7 @@ pub fn gpu_forward_inkling2(
     }
 
     let final_cur = if let Some(orq) = &weights.output_res_query {
-        gpu_depth_mix(dev, &blocks, &cur, orq, 1, batch, h, eps)
+        blocks.mix(dev, &cur, orq, 1, batch, h, eps)
     } else {
         cur
     };
@@ -907,19 +955,20 @@ pub fn gpu_forward_inkling2(
         &scratch.partial_scratch,
         1,
     );
-    if cfg.frontier.final_logit_softcap > 0.0 {
-        activation::softcap_tanh(
+    let valid = ink.vocab_unpadded.min(cfg.vocab_size);
+    if valid < cfg.vocab_size || cfg.frontier.final_logit_softcap > 0.0 {
+        activation::softcap_masked(
             dev,
             &scratch.logits,
-            ink.vocab_unpadded.min(cfg.vocab_size),
+            cfg.vocab_size,
+            valid,
             cfg.frontier.final_logit_softcap,
         );
     }
 
     seq.seq_len = start_pos + batch;
     seq.token_history.extend_from_slice(tokens);
-    let out_v = ink.vocab_unpadded.min(cfg.vocab_size);
-    Ok(dev.read_f32(&scratch.logits)?[..out_v].to_vec())
+    Ok(())
 }
 
 // ---------- CPU Reference for Inkling 2 & Inkling 2 Loop ----------
@@ -975,7 +1024,7 @@ impl CpuInkling2Model {
     pub fn from_gguf(gguf: &GgufFile, cfg: ModelConfig) -> Result<Self> {
         let ink = &cfg.frontier.inkling2;
         let token_embd = cpu_load_matrix(gguf, "token_embd.weight")?;
-        let tok_norm = read_f32_vector(gguf, "tok_norm.weight")?;
+        let tok_norm = read_f32_vector(gguf, token_norm_name(gguf))?;
         let output_norm = read_f32_vector(gguf, "output_norm.weight")?;
         let output = if cfg.tie_word_embeddings {
             token_embd.clone()
