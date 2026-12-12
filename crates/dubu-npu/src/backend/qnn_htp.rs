@@ -156,9 +156,6 @@ pub fn pack_q4_0_for_qnn(
 /// Probe `QnnInterface_getProviders` version info on Windows if `QnnHtp.dll` is present.
 #[cfg(target_os = "windows")]
 pub fn query_qnn_api_version(dll_path: &std::path::Path) -> Result<(u32, u32, u32)> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
     #[repr(C)]
     struct QnnVersion {
         major: u32,
@@ -170,59 +167,23 @@ pub fn query_qnn_api_version(dll_path: &std::path::Path) -> Result<(u32, u32, u3
         api_version: QnnVersion,
     }
 
-    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
-    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
-
-    unsafe extern "system" {
-        fn LoadLibraryExW(
-            lpLibFileName: *const u16,
-            hFile: *mut core::ffi::c_void,
-            dwFlags: u32,
-        ) -> *mut core::ffi::c_void;
-        fn GetProcAddress(
-            hModule: *mut core::ffi::c_void,
-            lpProcName: *const core::ffi::c_char,
-        ) -> *mut core::ffi::c_void;
-        fn FreeLibrary(hLibModule: *mut core::ffi::c_void) -> i32;
-    }
-
     type GetProvidersFn = unsafe extern "C" fn(
         provider_list: *mut *const *const QnnInterfaceHeader,
         num: *mut u32,
     ) -> u32;
 
-    let wide: Vec<u16> = OsStr::new(dll_path)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe {
-        LoadLibraryExW(
-            wide.as_ptr(),
-            core::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        )
-    };
-    if handle.is_null() {
-        return Err(NpuError::RuntimeLoad(format!(
-            "failed to load {}",
-            dll_path.display()
-        )));
-    }
-    let sym = unsafe { GetProcAddress(handle, c"QnnInterface_getProviders".as_ptr()) };
-    if sym.is_null() {
-        unsafe {
-            let _ = FreeLibrary(handle);
-        }
-        return Err(NpuError::RuntimeLoad(
-            "QnnInterface_getProviders symbol missing".into(),
-        ));
-    }
+    let dll = crate::win_dll::WinDll::open(dll_path, false)
+        .map_err(|_| NpuError::RuntimeLoad(format!("failed to load {}", dll_path.display())))?;
+    let sym = dll
+        .symbol(c"QnnInterface_getProviders")
+        .ok_or_else(|| NpuError::RuntimeLoad("QnnInterface_getProviders symbol missing".into()))?;
 
+    // SAFETY: symbol matches QNN SDK `QnnInterface_getProviders` signature.
     let get_providers: GetProvidersFn = unsafe { core::mem::transmute(sym) };
     let mut list: *const *const QnnInterfaceHeader = core::ptr::null();
     let mut num: u32 = 0;
     let rc = unsafe { get_providers(&raw mut list, &raw mut num) };
-    let version = if rc == 0 && num > 0 && !list.is_null() {
+    if rc == 0 && num > 0 && !list.is_null() {
         let first = unsafe { *list };
         if !first.is_null() {
             let v = unsafe { &(*first).api_version };
@@ -234,11 +195,7 @@ pub fn query_qnn_api_version(dll_path: &std::path::Path) -> Result<(u32, u32, u3
         Err(NpuError::RuntimeLoad(format!(
             "QnnInterface_getProviders returned status {rc} (count={num})"
         )))
-    };
-    unsafe {
-        let _ = FreeLibrary(handle);
     }
-    version
 }
 
 #[cfg(test)]

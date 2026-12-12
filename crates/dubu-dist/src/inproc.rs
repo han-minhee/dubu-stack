@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::{
     AtomicCommStats, CommBackend, CommStats, DistError, NodeCapability, Result, WireDType,
-    add_wire_floats, argmax_better, pack_wire_floats, unpack_wire_floats, wire_elem_bytes,
+    add_wire_floats, encode_argmax_pair, pack_argmax_batch, pack_wire_floats, reduce_argmax_batch,
+    reduce_argmax_pair, unpack_wire_floats, validate_argmax_batch, wire_elem_bytes,
 };
 
 type MsgQueue = Mutex<VecDeque<(u64, Vec<u8>)>>;
@@ -205,9 +206,7 @@ impl CommBackend for InProcessComm {
             .lock()
             .map_err(|_| DistError::Protocol("inproc collective mutex poisoned".into()))?;
         let t0 = std::time::Instant::now();
-        let mut buf = [0u8; 8];
-        buf[0..4].copy_from_slice(&val.to_le_bytes());
-        buf[4..8].copy_from_slice(&idx.to_le_bytes());
+        let buf = encode_argmax_pair(val, idx);
         let tag = 0xA110_0002u64;
         let mut tx = 0u64;
         let mut rx = 0u64;
@@ -228,12 +227,7 @@ impl CommBackend for InProcessComm {
                         msg.len()
                     )));
                 }
-                let pv = f32::from_le_bytes(msg[0..4].try_into().unwrap());
-                let pi = u32::from_le_bytes(msg[4..8].try_into().unwrap());
-                if argmax_better(pv, pi, best_v, best_i) {
-                    best_v = pv;
-                    best_i = pi;
-                }
+                reduce_argmax_pair(&msg, &mut best_v, &mut best_i);
                 rx += 8;
             }
         }
@@ -248,12 +242,7 @@ impl CommBackend for InProcessComm {
         idxs: &[u32],
         out: &mut [(f32, u32)],
     ) -> Result<()> {
-        if vals.len() != idxs.len() || vals.len() != out.len() {
-            return Err(DistError::InvalidArg(
-                "all_reduce_argmax_batch slice length mismatch".into(),
-            ));
-        }
-        let n = vals.len();
+        let n = validate_argmax_batch(vals, idxs, out)?;
         if n == 0 {
             return Ok(());
         }
@@ -268,11 +257,7 @@ impl CommBackend for InProcessComm {
         let t0 = std::time::Instant::now();
         let bytes_len = n * 8;
         let mut msg = vec![0u8; bytes_len];
-        for i in 0..n {
-            msg[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
-            msg[i * 8 + 4..i * 8 + 8].copy_from_slice(&idxs[i].to_le_bytes());
-            out[i] = (vals[i], idxs[i]);
-        }
+        pack_argmax_batch(vals, idxs, out, &mut msg);
         let tag = 0xA110_0012u64;
         let mut tx = 0u64;
         for peer in 0..self.world_size {
@@ -291,13 +276,7 @@ impl CommBackend for InProcessComm {
                         pmsg.len()
                     )));
                 }
-                for i in 0..n {
-                    let pv = f32::from_le_bytes(pmsg[i * 8..i * 8 + 4].try_into().unwrap());
-                    let pi = u32::from_le_bytes(pmsg[i * 8 + 4..i * 8 + 8].try_into().unwrap());
-                    if argmax_better(pv, pi, out[i].0, out[i].1) {
-                        out[i] = (pv, pi);
-                    }
-                }
+                reduce_argmax_batch(&pmsg, out);
                 rx += bytes_len as u64;
             }
         }

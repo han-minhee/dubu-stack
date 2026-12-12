@@ -2,6 +2,7 @@
 name = "dubu-dist"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
@@ -15,4 +16,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-usb4-rdma-core = { git = "https://github.com/han-minhee/usb4-rdma.git", rev = "35ccdda1db3d15a2fedb4281b4ef09fd2f0d2219", optional = true }
+usb4-rdma-core = { git = "https://github.com/han-minhee/usb4-rdma.git", rev = "1029ef97a1a200fd2287224f37bb48847301ea29", optional = true }

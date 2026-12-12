@@ -1,14 +1,15 @@
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use half::f16;
 use serde::{Deserialize, Serialize};
 
+use crate::snapshot_io::{create_snapshot_writer, finish_snapshot_writer, open_snapshot_reader};
+
 pub const LOGIT_MAGIC: &[u8; 8] = b"DUBULGT1";
 pub const LOGIT_FORMAT_VERSION: u32 = 1;
-const LOGIT_PREAMBLE_BYTES: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogitStorageMode {
@@ -68,25 +69,11 @@ impl LogitSnapshotWriter {
     pub fn create(path: &Path, mut header: LogitSnapshotHeader) -> Result<Self> {
         header.version = LOGIT_FORMAT_VERSION;
         header.chunks.clear();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .with_context(|| format!("failed to create logit snapshot {}", path.display()))?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-        writer.write_all(LOGIT_MAGIC)?;
-        writer.write_all(&0u64.to_le_bytes())?;
+        let (writer, cursor) = create_snapshot_writer(path, LOGIT_MAGIC, "logit")?;
         Ok(Self {
             writer,
             header,
-            cursor: LOGIT_PREAMBLE_BYTES,
+            cursor,
         })
     }
 
@@ -161,19 +148,8 @@ impl LogitSnapshotWriter {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<LogitSnapshotHeader> {
-        let header_offset = self.cursor;
-        let json = serde_json::to_vec(&self.header)?;
-        self.writer.write_all(&json)?;
-        self.writer.flush()?;
-
-        let mut file = self
-            .writer
-            .into_inner()
-            .map_err(|e| anyhow::anyhow!("flush failed: {}", e.error()))?;
-        file.seek(SeekFrom::Start(8))?;
-        file.write_all(&header_offset.to_le_bytes())?;
-        file.flush()?;
+    pub fn finish(self) -> Result<LogitSnapshotHeader> {
+        finish_snapshot_writer(self.writer, self.cursor, &self.header)?;
         Ok(self.header)
     }
 }
@@ -186,38 +162,14 @@ pub struct LogitSnapshotReader {
 
 impl LogitSnapshotReader {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)
-            .with_context(|| format!("failed to open logit snapshot {}", path.display()))?;
-        let mut preamble = [0u8; 16];
-        file.read_exact(&mut preamble)?;
-        if &preamble[0..8] != LOGIT_MAGIC {
-            bail!(
-                "invalid logit snapshot magic in {} (expected DUBULGT1)",
-                path.display()
-            );
-        }
-        let header_offset = u64::from_le_bytes(preamble[8..16].try_into().unwrap());
-        let file_len = file.metadata()?.len();
-        if header_offset < LOGIT_PREAMBLE_BYTES || header_offset > file_len {
-            bail!("corrupt logit snapshot header_offset={header_offset}");
-        }
-        file.seek(SeekFrom::Start(header_offset))?;
-        let mut header_bytes = vec![0u8; (file_len - header_offset) as usize];
-        file.read_exact(&mut header_bytes)?;
-        let header: LogitSnapshotHeader = serde_json::from_slice(&header_bytes)
-            .context("failed to decode logit snapshot header JSON")?;
-        if header.version != LOGIT_FORMAT_VERSION {
-            bail!(
-                "unsupported logit snapshot version {} (expected {})",
-                header.version,
-                LOGIT_FORMAT_VERSION
-            );
-        }
-        file.seek(SeekFrom::Start(LOGIT_PREAMBLE_BYTES))?;
-        Ok(Self {
-            reader: BufReader::with_capacity(1024 * 1024, file),
-            header,
-        })
+        let (reader, header) = open_snapshot_reader::<LogitSnapshotHeader>(
+            path,
+            LOGIT_MAGIC,
+            LOGIT_FORMAT_VERSION,
+            "logit",
+            |h| h.version,
+        )?;
+        Ok(Self { reader, header })
     }
 
     pub fn read_step(&mut self) -> Result<RefStepRecord> {

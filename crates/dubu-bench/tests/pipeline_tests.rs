@@ -41,6 +41,7 @@ use dubu_bench::target::{
 };
 use dubu_bench::{PipelineConfig, PipelineTiers, run_pipeline};
 use dubu_engine::{Engine, EngineConfig};
+use dubu_gguf::test_support::write_synthetic_minimax_gguf as write_shared_minimax_gguf;
 use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
 use dubu_kernels::{BackendPreference, UmaDevice};
 use dubu_kv::KvDType;
@@ -601,98 +602,7 @@ async fn http_openai_target_streaming_concurrency_and_auth() {
 }
 
 fn write_synthetic_minimax_gguf(path: &std::path::Path, perturb: f32) {
-    let h = 16usize;
-    let vocab = 16usize;
-    let nh = 2usize;
-    let nkv = 1usize;
-    let hd = 16usize;
-    let dense_inter = 8usize;
-
-    let mut w = GgufWriter::new();
-    w.add_str("general.architecture", "minimax-m3");
-    w.add_u32("minimax-m3.block_count", 1);
-    w.add_u32("minimax-m3.embedding_length", h as u32);
-    w.add_u32("minimax-m3.feed_forward_length", dense_inter as u32);
-    w.add_u32("minimax-m3.leading_dense_block_count", 1);
-    w.add_u32("minimax-m3.attention.head_count", nh as u32);
-    w.add_u32("minimax-m3.attention.head_count_kv", nkv as u32);
-    w.add_u32("minimax-m3.attention.key_length", hd as u32);
-    w.add_u32("minimax-m3.rope.dimension_count", 8);
-    w.add_f32("minimax-m3.rope.freq_base", 10_000.0);
-    w.add_f32("minimax-m3.attention.layer_norm_rms_epsilon", 1e-6);
-
-    let toks: Vec<GgufValue> = (0..vocab)
-        .map(|i| {
-            let s = match i {
-                0 => "<bos>".to_owned(),
-                1 => "\u{0120}".to_owned(),
-                15 => "<eos>".to_owned(),
-                _ => ((b'a' + (i as u8 - 2)) as char).to_string(),
-            };
-            GgufValue::String(s)
-        })
-        .collect();
-    w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(toks));
-    w.add_str("tokenizer.ggml.model", "gpt2");
-    w.add_u32("tokenizer.ggml.bos_token_id", 0);
-    w.add_u32("tokenizer.ggml.eos_token_id", 15);
-
-    let f32_bytes = |v: &[f32]| -> Vec<u8> {
-        let mut out = Vec::with_capacity(v.len() * 4);
-        for &x in v {
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        out
-    };
-    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
-    let add_m = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
-                 name: &str,
-                 cols: usize,
-                 rows: usize,
-                 seed: usize,
-                 delta: f32| {
-        let data: Vec<f32> = (0..rows * cols)
-            .map(|i| (((i + seed * 7) % 13) as f32 - 6.0) * 0.03 + delta)
-            .collect();
-        ts.push((name.to_owned(), vec![cols, rows], f32_bytes(&data)));
-    };
-    let add_v = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: &str, len: usize| {
-        ts.push((name.to_owned(), vec![len], f32_bytes(&vec![1.0f32; len])));
-    };
-
-    add_m(&mut tensors, "token_embd.weight", h, vocab, 1, 0.0);
-    add_m(&mut tensors, "output.weight", h, vocab, 2, perturb);
-    add_v(&mut tensors, "output_norm.weight", h);
-    add_v(&mut tensors, "blk.0.attn_norm.weight", h);
-    add_m(&mut tensors, "blk.0.attn_q.weight", h, nh * hd, 3, 0.0);
-    add_m(&mut tensors, "blk.0.attn_k.weight", h, nkv * hd, 4, 0.0);
-    add_m(&mut tensors, "blk.0.attn_v.weight", h, nkv * hd, 5, 0.0);
-    add_m(&mut tensors, "blk.0.attn_output.weight", nh * hd, h, 6, 0.0);
-    add_v(&mut tensors, "blk.0.attn_q_norm.weight", hd);
-    add_v(&mut tensors, "blk.0.attn_k_norm.weight", hd);
-    add_v(&mut tensors, "blk.0.ffn_norm.weight", h);
-    add_m(
-        &mut tensors,
-        "blk.0.ffn_gate.weight",
-        h,
-        dense_inter,
-        7,
-        0.0,
-    );
-    add_m(&mut tensors, "blk.0.ffn_up.weight", h, dense_inter, 8, 0.0);
-    add_m(
-        &mut tensors,
-        "blk.0.ffn_down.weight",
-        dense_inter,
-        h,
-        9,
-        perturb,
-    );
-
-    for (name, dims, bytes) in &tensors {
-        w.add_tensor(name, dims.clone(), GgmlType::F32, bytes);
-    }
-    w.write_to(path).unwrap();
+    write_shared_minimax_gguf(path, 16, 16, 1, 16, perturb, true);
 }
 
 #[tokio::test(flavor = "multi_thread")]

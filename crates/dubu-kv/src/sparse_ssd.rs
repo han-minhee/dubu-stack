@@ -1,15 +1,16 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dubu_core::{
     BlockIoEngine, BlockReadBatch, BlockReadOp, DirectBlockFile, KV_BLOCK_ALIGN_BYTES,
-    PrefetchHandle, SsdOffloadConfig, align_up,
+    SsdOffloadConfig, align_up,
 };
 use dubu_kernels::{GpuBuffer, UmaDevice, sampling};
 use serde::{Deserialize, Serialize};
 
+use crate::write_tracker::AsyncWriteTracker;
 use crate::{KvError, LruIndex, PagedKvCache, Result, SPILL_FILE_SEQ, SpillFileGuard};
 
 /// Logical `(layer_idx, block_id)` key for per-layer sparse KV SSD tiering.
@@ -124,14 +125,6 @@ struct LayerLayout {
     record_bytes: usize,
 }
 
-struct InflightSparseWrite {
-    slot: usize,
-    payload: Arc<Vec<u8>>,
-    handle: PrefetchHandle<std::io::Result<()>>,
-}
-
-/// Per-layer 4 KiB-aligned NVMe KV tiering store with a bounded UMA hot block cache
-/// and MFlashKV-style two-phase `submit_layer_reads` / `finish_layer_reads` wave I/O.
 pub struct SparseKvSsdStore {
     file: Arc<DirectBlockFile>,
     engine: BlockIoEngine,
@@ -146,10 +139,7 @@ pub struct SparseKvSsdStore {
     hot_lru: LruIndex<SparseBlockKey>,
     hot_cache_blocks: usize,
     pinned_read_slots: HashMap<usize, usize>,
-    inflight_writes: HashMap<SparseBlockKey, InflightSparseWrite>,
-    inflight_order: VecDeque<SparseBlockKey>,
-    slot_writers: HashMap<usize, PrefetchHandle<std::io::Result<()>>>,
-    max_inflight_writes: usize,
+    writes: AsyncWriteTracker<SparseBlockKey>,
     staging_buf: GpuBuffer,
     host_buf: Vec<u8>,
     stats: SparseKvSsdStats,
@@ -233,10 +223,7 @@ impl SparseKvSsdStore {
             hot_lru: LruIndex::default(),
             hot_cache_blocks: cfg.hot_cache_blocks,
             pinned_read_slots: HashMap::new(),
-            inflight_writes: HashMap::new(),
-            inflight_order: VecDeque::new(),
-            slot_writers: HashMap::new(),
-            max_inflight_writes: cfg.max_inflight_writes.max(1),
+            writes: AsyncWriteTracker::new(cfg.max_inflight_writes),
             staging_buf,
             host_buf: vec![0u8; max_record_bytes],
             stats: SparseKvSsdStats::default(),
@@ -248,11 +235,7 @@ impl SparseKvSsdStore {
         let mut st = self.stats.clone();
         st.ssd_cached_blocks = self.ssd_map.len();
         st.hot_cached_blocks = self.hot_cache.len();
-        st.inflight_writes = self
-            .inflight_writes
-            .values()
-            .filter(|iw| !iw.handle.is_ready())
-            .count();
+        st.inflight_writes = self.writes.active_count();
         st.direct_io_active = self.file.is_direct_io();
         st
     }
@@ -276,120 +259,22 @@ impl SparseKvSsdStore {
     }
 
     fn reap_completed_writes(&mut self) -> Result<()> {
-        let mut first_err: Option<KvError> = None;
-
-        let ready_slots: Vec<(usize, std::io::Result<()>)> = self
-            .slot_writers
-            .iter()
-            .filter_map(|(&slot, h)| h.try_take().map(|res| (slot, res)))
-            .collect();
-        for (slot, res) in ready_slots {
-            self.slot_writers.remove(&slot);
-            if let Err(e) = res
-                && first_err.is_none()
-            {
-                first_err = Some(KvError::SpillIo(e.to_string()));
-            }
-        }
-
-        let ready_keys: Vec<(SparseBlockKey, std::io::Result<()>)> = self
-            .inflight_writes
-            .iter()
-            .filter_map(|(&k, iw)| iw.handle.try_take().map(|res| (k, res)))
-            .collect();
-        if !ready_keys.is_empty() {
-            for (k, res) in ready_keys {
-                if let Some(iw) = self.inflight_writes.remove(&k)
-                    && let Err(e) = res
-                {
-                    if self.ssd_map.get(&k) == Some(&iw.slot) {
-                        self.ssd_map.remove(&k);
-                        self.ssd_lru.remove(k);
-                        self.free_slots.push(iw.slot);
-                    }
-                    if first_err.is_none() {
-                        first_err = Some(KvError::SpillIo(e.to_string()));
-                    }
-                }
-            }
-            let inflight = &self.inflight_writes;
-            self.inflight_order.retain(|k| inflight.contains_key(k));
-        }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.writes
+            .reap_completed(&mut self.ssd_map, &mut self.ssd_lru, &mut self.free_slots)
     }
 
     fn wait_slot_idle(&mut self, slot: usize) -> Result<()> {
-        if let Some(handle) = self.slot_writers.remove(&slot) {
-            handle.wait().map_err(|e| KvError::SpillIo(e.to_string()))?;
-        }
-        let matching = self
-            .inflight_writes
-            .iter()
-            .find(|(_, iw)| iw.slot == slot)
-            .map(|(&k, _)| k);
-        if let Some(k) = matching
-            && let Some(iw) = self.inflight_writes.remove(&k)
-        {
-            self.inflight_order.retain(|&x| x != k);
-            if let Err(e) = iw.handle.wait() {
-                if self.ssd_map.get(&k) == Some(&iw.slot) {
-                    self.ssd_map.remove(&k);
-                    self.ssd_lru.remove(k);
-                    self.free_slots.push(iw.slot);
-                }
-                return Err(KvError::SpillIo(e.to_string()));
-            }
-        }
-        Ok(())
-    }
-
-    fn drain_oldest_inflight(&mut self) -> Result<()> {
-        while let Some(key) = self.inflight_order.pop_front() {
-            if let Some(iw) = self.inflight_writes.remove(&key) {
-                if let Err(e) = iw.handle.wait() {
-                    if self.ssd_map.get(&key) == Some(&iw.slot) {
-                        self.ssd_map.remove(&key);
-                        self.ssd_lru.remove(key);
-                        self.free_slots.push(iw.slot);
-                    }
-                    return Err(KvError::SpillIo(e.to_string()));
-                }
-                return Ok(());
-            }
-        }
-        Ok(())
+        self.writes.wait_slot_idle(
+            slot,
+            &mut self.ssd_map,
+            &mut self.ssd_lru,
+            &mut self.free_slots,
+        )
     }
 
     pub fn flush_writes(&mut self) -> Result<()> {
-        let mut first_err: Option<KvError> = None;
-        for (_, handle) in self.slot_writers.drain() {
-            if let Err(e) = handle.wait()
-                && first_err.is_none()
-            {
-                first_err = Some(KvError::SpillIo(e.to_string()));
-            }
-        }
-        self.inflight_order.clear();
-        for (key, iw) in self.inflight_writes.drain() {
-            if let Err(e) = iw.handle.wait() {
-                if self.ssd_map.get(&key) == Some(&iw.slot) {
-                    self.ssd_map.remove(&key);
-                    self.ssd_lru.remove(key);
-                    self.free_slots.push(iw.slot);
-                }
-                if first_err.is_none() {
-                    first_err = Some(KvError::SpillIo(e.to_string()));
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.writes
+            .flush(&mut self.ssd_map, &mut self.ssd_lru, &mut self.free_slots)
     }
 
     /// Copy one `(layer_idx, src_phys_block)` KV block from GPU and queue an async 4 KiB-aligned SSD write.
@@ -431,10 +316,8 @@ impl SparseKvSsdStore {
             .map_err(|e| KvError::SpillIo(e.to_string()))?;
         let payload = Arc::new(self.host_buf[..layout.record_bytes].to_vec());
 
-        self.reap_completed_writes()?;
-        while self.inflight_writes.len() >= self.max_inflight_writes {
-            self.drain_oldest_inflight()?;
-        }
+        self.writes
+            .ensure_capacity(&mut self.ssd_map, &mut self.ssd_lru, &mut self.free_slots)?;
 
         let key = (layer_idx, block_id);
         self.hot_cache.remove(&key);
@@ -443,10 +326,7 @@ impl SparseKvSsdStore {
             if self.pinned_read_slots.contains_key(&existing_slot) {
                 return Ok(false);
             }
-            if let Some(old) = self.inflight_writes.remove(&key) {
-                self.inflight_order.retain(|&k| k != key);
-                let _ = old.handle.wait();
-            }
+            self.writes.cancel_key_and_wait(&key);
             self.wait_slot_idle(existing_slot)?;
             existing_slot
         } else if let Some(idx) = self
@@ -472,10 +352,7 @@ impl SparseKvSsdStore {
                 return Ok(false);
             };
             let s = self.ssd_map.remove(&old_key).expect("matched in ssd_map");
-            if let Some(old) = self.inflight_writes.remove(&old_key) {
-                self.inflight_order.retain(|&k| k != old_key);
-                let _ = old.handle.wait();
-            }
+            self.writes.cancel_key_and_wait(&old_key);
             self.wait_slot_idle(s)?;
             s
         };
@@ -487,15 +364,7 @@ impl SparseKvSsdStore {
         );
         self.ssd_map.insert(key, slot);
         self.ssd_lru.touch(key);
-        self.inflight_writes.insert(
-            key,
-            InflightSparseWrite {
-                slot,
-                payload,
-                handle,
-            },
-        );
-        self.inflight_order.push_back(key);
+        self.writes.record_write(key, slot, payload, handle);
         self.stats.ssd_writes += 1;
         self.stats.ssd_bytes_written += layout.record_bytes as u64;
         Ok(true)
@@ -529,12 +398,12 @@ impl SparseKvSsdStore {
                     payload,
                     from_inflight: false,
                 });
-            } else if let Some(iw) = self.inflight_writes.get(&key) {
+            } else if let Some(payload) = self.writes.get_payload(&key) {
                 self.ssd_lru.touch(key);
                 immediate.push(PendingImmediate {
                     layer_idx: req.layer_idx,
                     dst_phys_block: req.dst_phys_block,
-                    payload: Arc::clone(&iw.payload),
+                    payload,
                     from_inflight: true,
                 });
             } else if let Some(&slot) = self.ssd_map.get(&key) {
@@ -558,9 +427,7 @@ impl SparseKvSsdStore {
         }
 
         for slot in wait_slots {
-            if let Some(handle) = self.slot_writers.remove(&slot) {
-                handle.wait().map_err(|e| KvError::SpillIo(e.to_string()))?;
-            }
+            self.writes.wait_slot_writer(slot)?;
         }
 
         let read_batch = self.engine.submit_reads(&self.file, &read_ops);

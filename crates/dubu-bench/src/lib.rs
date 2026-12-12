@@ -10,6 +10,7 @@ pub mod perf;
 pub mod quant_metrics;
 pub mod report;
 pub mod schema;
+mod snapshot_io;
 pub mod stats;
 pub mod target;
 

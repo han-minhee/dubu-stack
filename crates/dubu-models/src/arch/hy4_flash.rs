@@ -18,7 +18,8 @@ use super::{
     PackedMoeProj, add_inplace, add_into, copy_slice, cpu_apply_ffn_act, cpu_dequant_slice,
     cpu_load_3d_slices, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
     cpu_rms_norm_no_weight, cpu_rope_ex, cpu_sigmoid, extract_strided_cols, load_matrix,
-    load_opt_vec, load_packed_moe_proj, load_vec, scatter_strided_cols,
+    load_matrix_any, load_opt_vec, load_packed_moe_proj, load_vec, load_vec_any,
+    scatter_strided_cols,
 };
 use crate::config::{ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
@@ -275,50 +276,13 @@ impl Hy4FlashWeights {
     }
 }
 
-fn load_matrix_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<WeightMatrix> {
-    for &n in names {
-        if gguf.tensors.contains_key(n) {
-            return load_matrix(dev, gguf, n, opts, bytes);
-        }
-    }
-    Err(ModelError::Unsupported(format!(
-        "missing GGUF matrix tensor (tried {:?})",
-        names
-    )))
-}
-
-fn load_vec_any(
-    dev: &UmaDevice,
-    gguf: &GgufFile,
-    names: &[&str],
-    bytes: &mut u64,
-) -> Result<GpuBuffer> {
-    for &n in names {
-        if gguf.tensors.contains_key(n) {
-            return load_vec(dev, gguf, n, bytes);
-        }
-    }
-    Err(ModelError::Unsupported(format!(
-        "missing GGUF vector tensor (tried {:?})",
-        names
-    )))
-}
-
 fn load_vec_f32_flat(
     dev: &UmaDevice,
     gguf: &GgufFile,
     name: &str,
     bytes: &mut u64,
 ) -> Result<GpuBuffer> {
-    let vals = read_f32_vector(gguf, name)?;
-    *bytes += (vals.len() * 4) as u64;
-    Ok(dev.create_f32(&vals))
+    load_vec(dev, gguf, name, bytes)
 }
 
 fn load_hy4_3d_head_matrix(

@@ -1,5 +1,7 @@
 pub mod imatrix;
 pub mod reader;
+#[doc(hidden)]
+pub mod test_support;
 pub mod types;
 pub mod writer;
 

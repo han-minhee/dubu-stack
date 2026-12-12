@@ -10,8 +10,9 @@ use usb4_rdma_core::{
 use crate::bootstrap::{BootstrapCtrl, BootstrapPeer, exchange_peers_with_ctrl};
 use crate::{
     AtomicCommStats, CommBackend, CommStats, DistError, NodeCapability, Result, WireDType,
-    add_wire_floats, argmax_better, pack_wire_floats, peer_slot_layout, peer_slot_offset,
-    sum_bf16_slices_to_bf16, unpack_wire_floats, wire_elem_bytes,
+    add_wire_floats, decode_cmd_frame_len, encode_argmax_pair, pack_argmax_batch, pack_wire_floats,
+    peer_slot_layout, peer_slot_offset, reduce_argmax_batch, reduce_argmax_pair,
+    sum_bf16_slices_to_bf16, unpack_wire_floats, validate_argmax_batch, wire_elem_bytes,
 };
 
 const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
@@ -490,8 +491,7 @@ impl CommBackend for Usb4Comm {
         let t0 = Instant::now();
         {
             let smr = self.send_mr_slice_mut(8)?;
-            smr[0..4].copy_from_slice(&val.to_le_bytes());
-            smr[4..8].copy_from_slice(&idx.to_le_bytes());
+            smr.copy_from_slice(&encode_argmax_pair(val, idx));
         }
         let mut best_v = val;
         let mut best_i = idx;
@@ -542,12 +542,7 @@ impl CommBackend for Usb4Comm {
                 remote_off
             };
             let rmr = self.recv_mr_slice(local_off, 8)?;
-            let pv = f32::from_le_bytes(rmr[0..4].try_into().unwrap());
-            let pi = u32::from_le_bytes(rmr[4..8].try_into().unwrap());
-            if argmax_better(pv, pi, best_v, best_i) {
-                best_v = pv;
-                best_i = pi;
-            }
+            reduce_argmax_pair(rmr, &mut best_v, &mut best_i);
             tx += 8;
             rx += 8;
         }
@@ -562,12 +557,7 @@ impl CommBackend for Usb4Comm {
         idxs: &[u32],
         out: &mut [(f32, u32)],
     ) -> Result<()> {
-        if vals.len() != idxs.len() || vals.len() != out.len() {
-            return Err(DistError::InvalidArg(
-                "all_reduce_argmax_batch slice length mismatch".into(),
-            ));
-        }
-        let n = vals.len();
+        let n = validate_argmax_batch(vals, idxs, out)?;
         if n == 0 {
             return Ok(());
         }
@@ -583,11 +573,7 @@ impl CommBackend for Usb4Comm {
         let nbytes = n * 8;
         {
             let smr = self.send_mr_slice_mut(nbytes)?;
-            for i in 0..n {
-                smr[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
-                smr[i * 8 + 4..i * 8 + 8].copy_from_slice(&idxs[i].to_le_bytes());
-                out[i] = (vals[i], idxs[i]);
-            }
+            pack_argmax_batch(vals, idxs, out, smr);
         }
         let mut tx = 0u64;
         let mut rx = 0u64;
@@ -645,13 +631,7 @@ impl CommBackend for Usb4Comm {
                 remote_off
             };
             let rmr = self.recv_mr_slice(local_off, nbytes)?;
-            for i in 0..n {
-                let pv = f32::from_le_bytes(rmr[i * 8..i * 8 + 4].try_into().unwrap());
-                let pi = u32::from_le_bytes(rmr[i * 8 + 4..i * 8 + 8].try_into().unwrap());
-                if argmax_better(pv, pi, out[i].0, out[i].1) {
-                    out[i] = (pv, pi);
-                }
-            }
+            reduce_argmax_batch(rmr, out);
             tx += nbytes as u64;
             rx += nbytes as u64;
         }
@@ -801,17 +781,11 @@ impl CommBackend for Usb4Comm {
         if self.rank == root {
             return self.broadcast_vec(root, data);
         }
-        const MAX_CMD_FRAME_BYTES: usize = 512 * 1024 * 1024;
         let mut len_buf = [0u8; 8];
         // Wait indefinitely for the next command header while idle; peer crashes
         // still surface immediately as ConnectionClosed / TransportReset in CQ.
         self.recv_bytes_with_timeout(root, CTRL_TAG_BASE + 1, &mut len_buf, None)?;
-        let len = u64::from_le_bytes(len_buf) as usize;
-        if len > MAX_CMD_FRAME_BYTES {
-            return Err(DistError::Protocol(format!(
-                "command frame too large: {len}"
-            )));
-        }
+        let len = decode_cmd_frame_len(len_buf)?;
         let mut out = vec![0u8; len];
         if len > 0 {
             self.recv_bytes_with_timeout(
