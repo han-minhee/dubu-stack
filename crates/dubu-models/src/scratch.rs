@@ -5,10 +5,10 @@ use crate::config::ModelConfig;
 
 pub const SAMPLE_MAX_CANDIDATES: usize = 4096;
 pub const SAMPLE_MAX_FILTER_CUBES: usize = 64;
-pub const MAX_SPEC_VERIFY: usize = 8;
+pub const MAX_SPEC_VERIFY: usize = 16;
 
 /// Pre-allocated GPU activation scratch buffers: zero heap/VRAM allocations per generated token!
-pub const MAX_SPEC_VERIFY_K: usize = 8;
+pub const MAX_SPEC_VERIFY_K: usize = 16;
 
 pub struct ExecutionScratch {
     pub max_batch: usize,
@@ -533,6 +533,18 @@ impl ExecutionScratch {
         }
         if self.batch_argmax_out.len < k * 2 {
             self.batch_argmax_out = dev.empty_u32(k * 2);
+        }
+    }
+
+    pub fn ensure_batch_kv(&mut self, dev: &UmaDevice, tables_len: usize, batch: usize) {
+        if self.batch_block_tables.len < tables_len.max(1) {
+            self.batch_block_tables = dev.empty_u32(tables_len.max(1));
+        }
+        if self.batch_positions.len < batch.max(1) {
+            self.batch_positions = dev.empty_u32(batch.max(1));
+        }
+        if self.batch_seq_lens.len < batch.max(1) {
+            self.batch_seq_lens = dev.empty_u32(batch.max(1));
         }
     }
 
@@ -1143,6 +1155,65 @@ impl WeightMatrix {
                 *qs_row_stride_u32,
                 *scales_per_row_u32,
             );
+            return true;
+        }
+        false
+    }
+
+    /// Execute `Q8_0 x Q8_1` `dp4a` GEMV for `batch in 1..=gemv_max` consuming pre-quantized `(x_q8_qs, x_q8_scales)`.
+    pub fn linear_prequantized_q8_1_batch(
+        &self,
+        dev: &UmaDevice,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        out: &GpuBuffer,
+        batch: usize,
+    ) -> bool {
+        let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
+        if (1..=gemv_max).contains(&batch)
+            && dev.supports_f16
+            && let Self::Q8_0SoA {
+                qs,
+                scales,
+                rows,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            } = self
+            && *rows >= 64
+            && cols.is_multiple_of(32)
+            && qs.len.is_multiple_of(4)
+            && qs_row_stride_u32.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            if batch == 1 {
+                gemv::gemv_q8_0_q8_1_b1(
+                    dev,
+                    qs,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    *rows,
+                    *cols,
+                    *qs_row_stride_u32,
+                    *scales_per_row_u32,
+                );
+            } else {
+                gemv::gemv_q8_0_q8_1_small_batch(
+                    dev,
+                    qs,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    *rows,
+                    *cols,
+                    *qs_row_stride_u32,
+                    *scales_per_row_u32,
+                    batch,
+                );
+            }
             return true;
         }
         false
