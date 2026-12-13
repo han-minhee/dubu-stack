@@ -1484,9 +1484,15 @@ pub(crate) fn parse_minimax_output(text: &str) -> ParsedMinimaxOutput {
     let mut think_parts = Vec::new();
     let after_mm = strip_tag_blocks(text, "<mm:think>", "</mm:think>", &mut think_parts);
     let after_think = strip_tag_blocks(&after_mm, "<think>", "</think>", &mut think_parts);
+    let after_ernie_think = strip_tag_blocks(
+        &after_think,
+        "<ernie:think>",
+        "</ernie:think>",
+        &mut think_parts,
+    );
     let mut tool_blocks = Vec::new();
     let visible = strip_tag_blocks(
-        &after_think,
+        &after_ernie_think,
         "<minimax:tool_call>",
         "</minimax:tool_call>",
         &mut tool_blocks,
@@ -3214,6 +3220,18 @@ mod tests {
         assert!(stopped);
         assert_eq!(r_all, "reason");
         assert_eq!(c_all, "answer ");
+    }
+
+    #[test]
+    fn parse_minimax_output_extracts_ernie_think() {
+        let raw = "<ernie:think>Let's compute 180 / 2.5 = 72.</ernie:think>The speed is 72 km/h.";
+        let parsed = parse_minimax_output(raw);
+        assert_eq!(
+            parsed.reasoning_content.as_deref(),
+            Some("Let's compute 180 / 2.5 = 72.")
+        );
+        assert_eq!(parsed.content, "The speed is 72 km/h.");
+        assert!(parsed.tool_calls.is_empty());
     }
 
     #[test]
