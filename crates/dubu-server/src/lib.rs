@@ -1735,8 +1735,9 @@ async fn chat_completions(
     match res {
         Ok((raw_text, _ids, stats)) => {
             eprintln!(
-                "[dubu-server] POST /v1/chat/completions 200 model={model_id} prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
+                "[dubu-server] POST /v1/chat/completions 200 model={model_id} prompt={} cached={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
                 stats.prompt_tokens,
+                stats.prefix_reused_tokens,
                 stats.generated_tokens,
                 stats.ttft_ms,
                 stats.prefill_tok_s,
@@ -1980,8 +1981,9 @@ fn stream_chat_sse(
         let final_chunk = match final_stats {
             Ok(Ok(stats)) => {
                 eprintln!(
-                    "[dubu-server] POST /v1/chat/completions (stream) 200 model={model_id} prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
+                    "[dubu-server] POST /v1/chat/completions (stream) 200 model={model_id} prompt={} cached={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
                     stats.prompt_tokens,
+                    stats.prefix_reused_tokens,
                     stats.generated_tokens,
                     stats.ttft_ms,
                     stats.prefill_tok_s,

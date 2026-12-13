@@ -3227,6 +3227,141 @@ mod tests {
                 );
             }
 
+            for batch in [2usize, 4, 6, 8] {
+                let m_rows = 64usize;
+                let k_cols = 512usize;
+                let d_rows = 64usize;
+                let x_in: Vec<f32> = (0..batch * k_cols)
+                    .map(|i| ((i as f32) * 0.029).cos() * 0.6)
+                    .collect();
+                let wg: Vec<f32> = (0..m_rows * k_cols)
+                    .map(|i| ((i as f32) * 0.013).sin() * 0.35)
+                    .collect();
+                let wu: Vec<f32> = (0..m_rows * k_cols)
+                    .map(|i| ((i as f32) * 0.021).cos() * 0.35)
+                    .collect();
+                let wd: Vec<f32> = (0..d_rows * m_rows)
+                    .map(|i| ((i as f32) * 0.019).sin() * 0.25)
+                    .collect();
+                let quant_m =
+                    |w: &[f32], r_cnt: usize, c_cnt: usize| -> (dubu_core::RepackedQ8_0, Vec<u8>) {
+                        let mut raw = Vec::with_capacity(r_cnt * (c_cnt / 32) * 34);
+                        for r in 0..r_cnt {
+                            raw.extend_from_slice(
+                                &quantize_q8_0_row(&w[r * c_cnt..(r + 1) * c_cnt]).unwrap(),
+                            );
+                        }
+                        (repack_q8_0(&raw, r_cnt, c_cnt).unwrap(), raw)
+                    };
+                let (rep_g, raw_g) = quant_m(&wg, m_rows, k_cols);
+                let (rep_u, raw_u) = quant_m(&wu, m_rows, k_cols);
+                let (rep_d, raw_d) = quant_m(&wd, d_rows, m_rows);
+                let x_qs = dev.empty_u32((batch * k_cols / 4).next_multiple_of(4));
+                let x_scales = dev.empty_f32(batch * (k_cols / 32));
+                gemv::quantize_f32_to_q8_1(
+                    &dev,
+                    &dev.create_f32(&x_in),
+                    &x_qs,
+                    &x_scales,
+                    batch,
+                    k_cols,
+                );
+                let out_qs = dev.empty_u32((batch * m_rows / 4).next_multiple_of(4));
+                let out_scales = dev.empty_f32(batch * (m_rows / 32));
+                gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch(
+                    &dev,
+                    &dev.create_u32(&rep_g.qs),
+                    &dev.create_u32(&rep_g.scales),
+                    &dev.create_u32(&rep_u.qs),
+                    &dev.create_u32(&rep_u.scales),
+                    &x_qs,
+                    &x_scales,
+                    &out_qs,
+                    &out_scales,
+                    m_rows,
+                    k_cols,
+                    k_cols / 4,
+                    rep_g.scales_per_row_u32,
+                    batch,
+                );
+
+                let qs_host = dev.read_u32(&out_qs).unwrap();
+                let sc_host = dev.read_f32(&out_scales).unwrap();
+                let mut deq_act = vec![0.0f32; batch * m_rows];
+                let blks_per_tok = m_rows / 32;
+                for t in 0..batch {
+                    for blk in 0..blks_per_tok {
+                        let gb = t * blks_per_tok + blk;
+                        let d = sc_host[gb];
+                        for w in 0..8 {
+                            let packed = qs_host[gb * 8 + w];
+                            for bi in 0..4 {
+                                let v_i8 = ((packed >> (bi * 8)) & 0xFF) as u8 as i8;
+                                deq_act[t * m_rows + blk * 32 + w * 4 + bi] = (v_i8 as f32) * d;
+                            }
+                        }
+                    }
+                }
+
+                let bpr = (k_cols / 32) * 34;
+                let mut deq_g = vec![0.0f32; k_cols];
+                let mut deq_u = vec![0.0f32; k_cols];
+                let mut cpu_act = vec![0.0f32; batch * m_rows];
+                let mut act_err = 0.0f32;
+                for t in 0..batch {
+                    let x_tok = &x_in[t * k_cols..(t + 1) * k_cols];
+                    for r in 0..m_rows {
+                        dequantize_row(DType::Q8_0, &raw_g[r * bpr..(r + 1) * bpr], &mut deq_g)
+                            .unwrap();
+                        dequantize_row(DType::Q8_0, &raw_u[r * bpr..(r + 1) * bpr], &mut deq_u)
+                            .unwrap();
+                        let dg: f32 = deq_g.iter().zip(x_tok.iter()).map(|(a, b)| a * b).sum();
+                        let du: f32 = deq_u.iter().zip(x_tok.iter()).map(|(a, b)| a * b).sum();
+                        let s = 0.797_884_6_f32 * dg * (1.0 + 0.044_715_f32 * dg * dg);
+                        let cpu_val = 0.5 * dg * (1.0 + s.tanh()) * du;
+                        cpu_act[t * m_rows + r] = cpu_val;
+                        act_err = act_err.max((deq_act[t * m_rows + r] - cpu_val).abs());
+                    }
+                }
+                assert!(
+                    act_err < 2.5e-1,
+                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch b={batch} act_err={act_err}"
+                );
+
+                let gout_down = dev.empty_f32(batch * d_rows);
+                gemv::gemv_q8_0_q8_1_small_batch(
+                    &dev,
+                    &dev.create_u32(&rep_d.qs),
+                    &dev.create_u32(&rep_d.scales),
+                    &out_qs,
+                    &out_scales,
+                    &gout_down,
+                    d_rows,
+                    m_rows,
+                    m_rows / 4,
+                    rep_d.scales_per_row_u32,
+                    batch,
+                );
+                let gpu_down = dev.read_f32(&gout_down).unwrap();
+                let d_bpr = (m_rows / 32) * 34;
+                let mut deq_d = vec![0.0f32; m_rows];
+                let mut down_err = 0.0f32;
+                for t in 0..batch {
+                    let act_tok = &cpu_act[t * m_rows..(t + 1) * m_rows];
+                    for r in 0..d_rows {
+                        dequantize_row(DType::Q8_0, &raw_d[r * d_bpr..(r + 1) * d_bpr], &mut deq_d)
+                            .unwrap();
+                        let cpu_val: f32 =
+                            deq_d.iter().zip(act_tok.iter()).map(|(a, b)| a * b).sum();
+                        down_err = down_err.max((gpu_down[t * d_rows + r] - cpu_val).abs());
+                    }
+                }
+                assert!(
+                    down_err < 5e-1,
+                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch->down b={batch} err={down_err}"
+                );
+            }
+
             {
                 let m_batch = 70usize;
                 let n_rows = 130usize;

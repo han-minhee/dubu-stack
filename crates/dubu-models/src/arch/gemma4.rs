@@ -1204,9 +1204,13 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
         let len = s.block_table.len();
         flat_tables[b * max_blocks..b * max_blocks + len].copy_from_slice(&s.block_table);
     }
-    let g_bt = dev.create_u32(&flat_tables);
-    let g_pos = dev.create_u32(&positions);
-    let g_lens = dev.create_u32(&seq_lens);
+    scratch.ensure_batch_kv(dev, flat_tables.len(), batch);
+    dev.write_u32(&scratch.batch_block_tables, &flat_tables);
+    dev.write_u32(&scratch.batch_positions, &positions);
+    dev.write_u32(&scratch.batch_seq_lens, &seq_lens);
+    let g_bt = scratch.batch_block_tables.clone();
+    let g_pos = scratch.batch_positions.clone();
+    let g_lens = scratch.batch_seq_lens.clone();
     let info = BatchedDecodeInfo {
         block_tables: &g_bt,
         positions: &g_pos,
@@ -2087,7 +2091,7 @@ fn gpu_forward_gemma4_core(
                     h,
                     *g_spr,
                 );
-            } else if cur_batch == 1
+            } else if (1..=dev.profile.dense_gemv_max_batch.min(8)).contains(&cur_batch)
                 && scratch.normed.len.is_multiple_of(4)
                 && h.is_multiple_of(32)
                 && let (
@@ -2116,6 +2120,12 @@ fn gpu_forward_gemma4_core(
                 && *g_spr == *u_spr
                 && g_qs.len.is_multiple_of(4)
                 && u_qs.len.is_multiple_of(4)
+                && (cur_batch == 1
+                    || (use_dp4a
+                        && inter >= 64
+                        && use_fused_geglu_q8_1()
+                        && inter.is_multiple_of(32)
+                        && dd.can_gemv_q8_0_b1()))
             {
                 if use_dp4a && inter >= 64 {
                     if !ffn_q8_1_ready {
@@ -2124,12 +2134,49 @@ fn gpu_forward_gemma4_core(
                             &scratch.normed,
                             &scratch.x_q8_qs,
                             &scratch.x_q8_scales,
-                            1,
+                            cur_batch,
                             h,
                         );
                     }
-                    if use_fused_geglu_q8_1() && inter.is_multiple_of(32) && dd.can_gemv_q8_0_b1() {
-                        gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
+                    if cur_batch == 1 {
+                        if use_fused_geglu_q8_1()
+                            && inter.is_multiple_of(32)
+                            && dd.can_gemv_q8_0_b1()
+                        {
+                            gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
+                                dev,
+                                g_qs,
+                                g_sc,
+                                u_qs,
+                                u_sc,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                inter,
+                                h,
+                                *g_qs_stride,
+                                *g_spr,
+                            );
+                            ffn_down_q8_1_ready = true;
+                        } else {
+                            gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
+                                dev,
+                                g_qs,
+                                g_sc,
+                                u_qs,
+                                u_sc,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.gate,
+                                inter,
+                                h,
+                                *g_qs_stride,
+                                *g_spr,
+                            );
+                        }
+                    } else {
+                        gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch(
                             dev,
                             g_qs,
                             g_sc,
@@ -2143,23 +2190,9 @@ fn gpu_forward_gemma4_core(
                             h,
                             *g_qs_stride,
                             *g_spr,
+                            cur_batch,
                         );
                         ffn_down_q8_1_ready = true;
-                    } else {
-                        gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
-                            dev,
-                            g_qs,
-                            g_sc,
-                            u_qs,
-                            u_sc,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.gate,
-                            inter,
-                            h,
-                            *g_qs_stride,
-                            *g_spr,
-                        );
                     }
                 } else {
                     gemv::gemv_q8_0_soa_gate_up_geglu_b1_strided(
@@ -2241,13 +2274,13 @@ fn gpu_forward_gemma4_core(
                     cur_batch * inter,
                 );
             }
-            if !(cur_batch == 1
-                && ffn_down_q8_1_ready
-                && dd.linear_prequantized_q8_1(
+            if !(ffn_down_q8_1_ready
+                && dd.linear_prequantized_q8_1_batch(
                     dev,
                     &scratch.x_q8_qs_alt,
                     &scratch.x_q8_scales_alt,
                     &scratch.x,
+                    cur_batch,
                 ))
             {
                 dd.linear_with_q8_1(
@@ -3180,7 +3213,7 @@ pub fn gpu_profile_gemma4_batch_dist(
                     h,
                     *g_spr,
                 );
-            } else if cur_batch == 1
+            } else if (1..=dev.profile.dense_gemv_max_batch.min(8)).contains(&cur_batch)
                 && scratch.normed.len.is_multiple_of(4)
                 && h.is_multiple_of(32)
                 && let (
@@ -3209,6 +3242,12 @@ pub fn gpu_profile_gemma4_batch_dist(
                 && *g_spr == *u_spr
                 && g_qs.len.is_multiple_of(4)
                 && u_qs.len.is_multiple_of(4)
+                && (cur_batch == 1
+                    || (use_dp4a
+                        && inter >= 64
+                        && use_fused_geglu_q8_1()
+                        && inter.is_multiple_of(32)
+                        && dd.can_gemv_q8_0_b1()))
             {
                 if use_dp4a && inter >= 64 {
                     if !ffn_q8_1_ready {
@@ -3217,12 +3256,49 @@ pub fn gpu_profile_gemma4_batch_dist(
                             &scratch.normed,
                             &scratch.x_q8_qs,
                             &scratch.x_q8_scales,
-                            1,
+                            cur_batch,
                             h,
                         );
                     }
-                    if use_fused_geglu_q8_1() && inter.is_multiple_of(32) && dd.can_gemv_q8_0_b1() {
-                        gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
+                    if cur_batch == 1 {
+                        if use_fused_geglu_q8_1()
+                            && inter.is_multiple_of(32)
+                            && dd.can_gemv_q8_0_b1()
+                        {
+                            gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
+                                dev,
+                                g_qs,
+                                g_sc,
+                                u_qs,
+                                u_sc,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                inter,
+                                h,
+                                *g_qs_stride,
+                                *g_spr,
+                            );
+                            ffn_down_q8_1_ready = true;
+                        } else {
+                            gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
+                                dev,
+                                g_qs,
+                                g_sc,
+                                u_qs,
+                                u_sc,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                &scratch.gate,
+                                inter,
+                                h,
+                                *g_qs_stride,
+                                *g_spr,
+                            );
+                        }
+                    } else {
+                        gemv::gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch(
                             dev,
                             g_qs,
                             g_sc,
@@ -3236,23 +3312,9 @@ pub fn gpu_profile_gemma4_batch_dist(
                             h,
                             *g_qs_stride,
                             *g_spr,
+                            cur_batch,
                         );
                         ffn_down_q8_1_ready = true;
-                    } else {
-                        gemv::gemv_q8_0_q8_1_gate_up_geglu_b1(
-                            dev,
-                            g_qs,
-                            g_sc,
-                            u_qs,
-                            u_sc,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.gate,
-                            inter,
-                            h,
-                            *g_qs_stride,
-                            *g_spr,
-                        );
                     }
                 } else {
                     gemv::gemv_q8_0_soa_gate_up_geglu_b1_strided(
@@ -3334,13 +3396,13 @@ pub fn gpu_profile_gemma4_batch_dist(
                     cur_batch * inter,
                 );
             }
-            if !(cur_batch == 1
-                && ffn_down_q8_1_ready
-                && dd.linear_prequantized_q8_1(
+            if !(ffn_down_q8_1_ready
+                && dd.linear_prequantized_q8_1_batch(
                     dev,
                     &scratch.x_q8_qs_alt,
                     &scratch.x_q8_scales_alt,
                     &scratch.x,
+                    cur_batch,
                 ))
             {
                 dd.linear_with_q8_1(

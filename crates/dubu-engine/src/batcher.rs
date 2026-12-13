@@ -27,7 +27,7 @@ impl Default for BatcherConfig {
         Self {
             max_batch: 8,
             max_queue_depth: 256,
-            prefill_chunk_size: 64,
+            prefill_chunk_size: 512,
         }
     }
 }
