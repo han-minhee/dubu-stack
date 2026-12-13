@@ -18,7 +18,7 @@ body {
   max-width: 44rem;
   margin-inline: auto;
   padding-block: clamp(2rem, 8vw, 6rem) 2rem;
-  padding-inline: clamp(1.25rem, 5vw, 3rem);
+  padding-inline: clamp(16px, 5vw, 3rem);
 }
 
 header > img { display: block; }
@@ -27,7 +27,7 @@ h1, h2, .intro { text-wrap: balance; }
 p { text-wrap: pretty; }
 
 h1 {
-  font-size: clamp(3.25rem, 13vw, 6.25rem);
+  font-size: clamp(2.25rem, 13vw, 6.25rem);
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.1;
