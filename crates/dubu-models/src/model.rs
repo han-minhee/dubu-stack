@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use cubecl::prelude::*;
 use dubu_dist::{CommBackend, ParallelMode};
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, norm, rope, sampling};
+use dubu_kernels::{
+    GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, sampling, uma_quant_kernels,
+};
 use dubu_kv::{PagedKvCache, SequenceKv};
 
 use crate::config::{ModelConfig, Result};
@@ -14,8 +16,150 @@ use crate::lora::{LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntim
 use crate::scope::{
     LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedRunControl,
 };
-use crate::scratch::ExecutionScratch;
+use crate::scratch::{ExecutionScratch, WeightMatrix};
 use crate::weights::{FfnWeights, LoadOptions, ModelWeightsVariant, TransformerWeights};
+
+fn try_fused_dense_gate_up_swiglu(
+    dev: &UmaDevice,
+    gate: &WeightMatrix,
+    up: &WeightMatrix,
+    normed: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+) -> bool {
+    if dev.supports_f16
+        && batch == 1
+        && let (
+            WeightMatrix::Q4KSoA {
+                qs: g_qs,
+                scales_mins: g_sm,
+                rows: g_rows,
+                cols: g_cols,
+            },
+            WeightMatrix::Q4KSoA {
+                qs: u_qs,
+                scales_mins: u_sm,
+                rows: u_rows,
+                cols: u_cols,
+            },
+        ) = (gate, up)
+        && *g_rows == *u_rows
+        && *g_cols == h
+        && *u_cols == h
+        && h >= 256
+        && h.is_multiple_of(256)
+        && g_qs.len.is_multiple_of(4)
+        && u_qs.len.is_multiple_of(4)
+        && normed.len.is_multiple_of(4)
+    {
+        gemv::gemv_q4k_soa_gate_up_swiglu(
+            dev, g_qs, g_sm, u_qs, u_sm, normed, out, *g_rows, h, batch,
+        );
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fused_qk_proj(
+    dev: &UmaDevice,
+    q_proj: &WeightMatrix,
+    k_proj: &WeightMatrix,
+    x: &GpuBuffer,
+    q_out: &GpuBuffer,
+    k_out: &GpuBuffer,
+    batch: usize,
+    cols: usize,
+) -> bool {
+    if batch == 1
+        && cols >= 256
+        && cols.is_multiple_of(256)
+        && x.len.is_multiple_of(4)
+        && let (
+            WeightMatrix::Q4KSoA {
+                qs: q_qs,
+                scales_mins: q_sm,
+                rows: q_rows,
+                cols: q_cols,
+            },
+            WeightMatrix::Q4KSoA {
+                qs: k_qs,
+                scales_mins: k_sm,
+                rows: k_rows,
+                cols: k_cols,
+            },
+        ) = (q_proj, k_proj)
+        && *q_cols == cols
+        && *k_cols == cols
+        && q_qs.len.is_multiple_of(4)
+        && k_qs.len.is_multiple_of(4)
+    {
+        gemv::gemv_q4k_soa_dual(
+            dev, q_qs, q_sm, *q_rows, k_qs, k_sm, *k_rows, x, q_out, k_out, cols, batch,
+        );
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tp_allreduce_residual_and_optional_norm(
+    dev: &UmaDevice,
+    tp_dist: Option<&DistContext>,
+    delta: &GpuBuffer,
+    next_norm: Option<&GpuBuffer>,
+    scratch: &mut ExecutionScratch,
+    batch: usize,
+    h: usize,
+    eps: f32,
+) -> Result<()> {
+    let len = batch * h;
+    if let Some(d) = tp_dist {
+        if let Some(rx_buf) =
+            crate::arch::dist_exchange_gpu_bf16_peer(dev, &*d.comm, delta, scratch, len)?
+        {
+            if let Some(nw) = next_norm {
+                norm::fused_add_comm_bf16_rms_norm(
+                    dev,
+                    &scratch.residual,
+                    delta,
+                    &rx_buf,
+                    nw,
+                    &scratch.normed,
+                    batch,
+                    h,
+                    eps,
+                );
+            } else {
+                uma_quant_kernels::add_residual_comm_bf16_u32(
+                    dev,
+                    &scratch.residual,
+                    delta,
+                    &rx_buf,
+                    len,
+                );
+            }
+            return Ok(());
+        }
+        crate::arch::dist_tp_allreduce_gpu_inplace(dev, &*d.comm, delta, scratch, len)?;
+    }
+    if let Some(nw) = next_norm {
+        norm::fused_add_rms_norm(
+            dev,
+            &scratch.residual,
+            delta,
+            nw,
+            &scratch.normed,
+            batch,
+            h,
+            eps,
+        );
+    } else {
+        add_residual(dev, &scratch.residual, delta, len);
+    }
+    Ok(())
+}
 
 #[cube(launch_unchecked)]
 fn add_bias_rows_kernel(buf: &mut [f32], bias: &[f32], cols: u32, batch: u32) {
@@ -501,6 +645,36 @@ impl TransformerModel {
         total
     }
 
+    /// Approximate total UMA bytes streamed per decode token across the cluster.
+    pub fn cluster_bytes_per_decode_token(&self) -> u64 {
+        let local_total = self.bytes_per_decode_token();
+        let Some(d) = self.dist.as_ref() else {
+            return local_total;
+        };
+        let ws = d.world_size().max(1) as u64;
+        let lm_head_b = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd)
+            .gpu_bytes();
+        let local_layers_b = local_total.saturating_sub(lm_head_b);
+        if d.is_tp() {
+            local_layers_b * ws
+                + if d.vocab_sharded {
+                    lm_head_b * ws
+                } else {
+                    lm_head_b
+                }
+        } else if d.is_pp() {
+            (local_layers_b * self.config.n_layers.max(1) as u64)
+                / d.layer_range.len().max(1) as u64
+                + lm_head_b
+        } else {
+            local_total
+        }
+    }
+
     fn run_layers(
         &self,
         tokens: &[u32],
@@ -544,22 +718,33 @@ impl TransformerModel {
 
             // 2. Q, K, V projections
             let npu_ref = self.npu.as_deref();
-            layer.q_proj.linear_maybe_npu(
+            if !try_fused_qk_proj(
                 &self.dev,
-                npu_ref,
+                &layer.q_proj,
+                &layer.k_proj,
                 &scratch.normed,
                 &scratch.q,
-                &scratch.partial_scratch,
-                batch,
-            );
-            layer.k_proj.linear_maybe_npu(
-                &self.dev,
-                npu_ref,
-                &scratch.normed,
                 &scratch.k,
-                &scratch.partial_scratch,
                 batch,
-            );
+                h,
+            ) {
+                layer.q_proj.linear_maybe_npu(
+                    &self.dev,
+                    npu_ref,
+                    &scratch.normed,
+                    &scratch.q,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                layer.k_proj.linear_maybe_npu(
+                    &self.dev,
+                    npu_ref,
+                    &scratch.normed,
+                    &scratch.k,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
             layer.v_proj.linear_maybe_npu(
                 &self.dev,
                 npu_ref,
@@ -645,29 +830,39 @@ impl TransformerModel {
             // 6. FFN (Dense SwiGLU or MoE top-k SwiGLU)
             match &layer.ffn {
                 FfnWeights::Dense { gate, up, down } => {
-                    gate.linear_maybe_npu(
+                    if !try_fused_dense_gate_up_swiglu(
                         &self.dev,
-                        npu_ref,
+                        gate,
+                        up,
                         &scratch.normed,
                         &scratch.gate,
-                        &scratch.partial_scratch,
                         batch,
-                    );
-                    up.linear_maybe_npu(
-                        &self.dev,
-                        npu_ref,
-                        &scratch.normed,
-                        &scratch.up,
-                        &scratch.partial_scratch,
-                        batch,
-                    );
-                    activation::fused_swiglu(
-                        &self.dev,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.gate,
-                        batch * self.config.intermediate_size,
-                    );
+                        h,
+                    ) {
+                        gate.linear_maybe_npu(
+                            &self.dev,
+                            npu_ref,
+                            &scratch.normed,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                        up.linear_maybe_npu(
+                            &self.dev,
+                            npu_ref,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                        activation::fused_swiglu(
+                            &self.dev,
+                            &scratch.gate,
+                            &scratch.up,
+                            &scratch.gate,
+                            batch * self.config.intermediate_size,
+                        );
+                    }
                     down.linear_maybe_npu(
                         &self.dev,
                         npu_ref,
@@ -958,7 +1153,7 @@ impl TransformerModel {
 
         match &self.weights.variant {
             ModelWeightsVariant::Standard => {
-                if self.dist.as_ref().is_some_and(|d| d.is_pp()) {
+                if self.dist.is_some() {
                     let opts = ScopedForwardOptions::default();
                     let mut ctrl = ScopedRunControl::new(&opts);
                     return self.forward_standard_scoped(
@@ -1563,6 +1758,8 @@ impl TransformerModel {
         let pp_dist = self.dist.as_ref().filter(|d| d.is_pp());
         let pp_rank = pp_dist.map_or(0, DistContext::rank);
         let pp_ws = pp_dist.map_or(1, DistContext::world_size);
+        let tp_dist = self.dist.as_ref().filter(|d| d.is_tp());
+        let tp_ws = tp_dist.map_or(1, DistContext::world_size);
         let h = self.config.hidden_size;
         const PP_TAG_STANDARD: u64 = 0x5354_0001;
 
@@ -1571,15 +1768,16 @@ impl TransformerModel {
             if let Some(d) = pp_dist
                 && pp_rank > 0
             {
-                let vals = dubu_dist::recv_activations_f32(
+                let res_buf = scratch.residual.clone();
+                crate::arch::dist_pp_recv_residual(
+                    &self.dev,
                     &*d.comm,
                     pp_rank - 1,
                     PP_TAG_STANDARD,
+                    &res_buf,
+                    scratch,
                     batch * h,
-                )
-                .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
-                let up = self.dev.create_f32(&vals);
-                crate::arch::copy_slice(&self.dev, &up, &scratch.residual, 0, 0, batch * h);
+                )?;
             } else {
                 self.weights
                     .token_embd
@@ -1593,8 +1791,10 @@ impl TransformerModel {
         }
 
         let eps = self.config.rms_norm_eps;
-        let q_dim = self.config.q_dim();
-        let kv_dim = self.config.kv_dim();
+        let local_n_heads = self.config.n_heads / tp_ws;
+        let local_n_kv_heads = self.config.n_kv_heads / tp_ws;
+        let q_dim = local_n_heads * self.config.head_dim;
+        let kv_dim = local_n_kv_heads * self.config.head_dim;
         let kv_q8 = kv.config.dtype.is_q8();
         let block_size = kv.config.block_size;
         let row_stride_u32 = kv.row_stride_u32;
@@ -1622,20 +1822,31 @@ impl TransformerModel {
                 );
             }
             attn_norm_ready = false;
-            layer.q_proj.linear(
+            if !try_fused_qk_proj(
                 &self.dev,
+                &layer.q_proj,
+                &layer.k_proj,
                 &scratch.normed,
                 &scratch.q,
-                &scratch.partial_scratch,
-                batch,
-            );
-            layer.k_proj.linear(
-                &self.dev,
-                &scratch.normed,
                 &scratch.k,
-                &scratch.partial_scratch,
                 batch,
-            );
+                h,
+            ) {
+                layer.q_proj.linear(
+                    &self.dev,
+                    &scratch.normed,
+                    &scratch.q,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                layer.k_proj.linear(
+                    &self.dev,
+                    &scratch.normed,
+                    &scratch.k,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
             layer.v_proj.linear(
                 &self.dev,
                 &scratch.normed,
@@ -1679,8 +1890,8 @@ impl TransformerModel {
                     &kv.v_layers[l_idx],
                     batch,
                     bd.max_blocks,
-                    self.config.n_heads,
-                    self.config.n_kv_heads,
+                    local_n_heads,
+                    local_n_kv_heads,
                     self.config.head_dim,
                     block_size,
                     row_stride_u32,
@@ -1701,8 +1912,8 @@ impl TransformerModel {
                     &kv.v_layers[l_idx],
                     start_pos,
                     batch,
-                    self.config.n_heads,
-                    self.config.n_kv_heads,
+                    local_n_heads,
+                    local_n_kv_heads,
                     self.config.head_dim,
                     block_size,
                     row_stride_u32,
@@ -1741,8 +1952,8 @@ impl TransformerModel {
                     &scratch.attn_out,
                     batch,
                     bd.max_blocks,
-                    self.config.n_heads,
-                    self.config.n_kv_heads,
+                    local_n_heads,
+                    local_n_kv_heads,
                     self.config.head_dim,
                     block_size,
                     row_stride_u32,
@@ -1760,8 +1971,8 @@ impl TransformerModel {
                     Some(&scratch.attn_split_out),
                     start_pos,
                     batch,
-                    self.config.n_heads,
-                    self.config.n_kv_heads,
+                    local_n_heads,
+                    local_n_kv_heads,
                     self.config.head_dim,
                     block_size,
                     row_stride_u32,
@@ -1783,16 +1994,17 @@ impl TransformerModel {
                 &scratch.partial_scratch,
                 batch,
             );
-            norm::fused_add_rms_norm(
+            let x_buf = scratch.x.clone();
+            tp_allreduce_residual_and_optional_norm(
                 &self.dev,
-                &scratch.residual,
-                &scratch.x,
-                &layer.ffn_norm,
-                &scratch.normed,
+                tp_dist,
+                &x_buf,
+                Some(&layer.ffn_norm),
+                scratch,
                 batch,
                 h,
                 eps,
-            );
+            )?;
             let o_ms = if sync_prof {
                 self.dev.sync()?;
                 t_o.elapsed().as_secs_f64() * 1000.0
@@ -1803,27 +2015,37 @@ impl TransformerModel {
             let t_ffn = Instant::now();
             let (kind, ffn_active) = match &layer.ffn {
                 FfnWeights::Dense { gate, up, down } => {
-                    gate.linear(
+                    if !try_fused_dense_gate_up_swiglu(
                         &self.dev,
+                        gate,
+                        up,
                         &scratch.normed,
                         &scratch.gate,
-                        &scratch.partial_scratch,
                         batch,
-                    );
-                    up.linear(
-                        &self.dev,
-                        &scratch.normed,
-                        &scratch.up,
-                        &scratch.partial_scratch,
-                        batch,
-                    );
-                    activation::fused_swiglu(
-                        &self.dev,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.gate,
-                        batch * self.config.intermediate_size,
-                    );
+                        h,
+                    ) {
+                        gate.linear(
+                            &self.dev,
+                            &scratch.normed,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                        up.linear(
+                            &self.dev,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                        activation::fused_swiglu(
+                            &self.dev,
+                            &scratch.gate,
+                            &scratch.up,
+                            &scratch.gate,
+                            batch * gate.rows(),
+                        );
+                    }
                     down.linear(
                         &self.dev,
                         &scratch.gate,
@@ -1833,21 +2055,16 @@ impl TransformerModel {
                     );
                     let next_runs = local_l_idx + 1 < self.weights.layers.len()
                         && ctrl.should_run_layer(l_idx + 1);
-                    if next_runs && !ctrl.opts.capture_layer_hidden {
-                        norm::fused_add_rms_norm(
-                            &self.dev,
-                            &scratch.residual,
-                            &scratch.ffn_out,
-                            &self.weights.layers[local_l_idx + 1].attn_norm,
-                            &scratch.normed,
-                            batch,
-                            h,
-                            eps,
-                        );
-                        attn_norm_ready = true;
+                    let next_norm = if next_runs && !ctrl.opts.capture_layer_hidden {
+                        Some(&self.weights.layers[local_l_idx + 1].attn_norm)
                     } else {
-                        add_residual(&self.dev, &scratch.residual, &scratch.ffn_out, batch * h);
-                    }
+                        None
+                    };
+                    let ffn_buf = scratch.ffn_out.clone();
+                    tp_allreduce_residual_and_optional_norm(
+                        &self.dev, tp_dist, &ffn_buf, next_norm, scratch, batch, h, eps,
+                    )?;
+                    attn_norm_ready = next_norm.is_some();
                     (
                         "standard-dense",
                         gate.gpu_bytes() + up.gpu_bytes() + down.gpu_bytes(),
@@ -1999,14 +2216,16 @@ impl TransformerModel {
         if let Some(d) = pp_dist
             && pp_rank + 1 < pp_ws
         {
-            let vals = self.dev.read_f32(&scratch.residual)?;
-            dubu_dist::send_activations_f32(
+            let res_buf = scratch.residual.clone();
+            crate::arch::dist_pp_send_residual(
+                &self.dev,
                 &*d.comm,
                 pp_rank + 1,
                 PP_TAG_STANDARD,
-                &vals[..batch * h],
-            )
-            .map_err(|e| crate::config::ModelError::Unsupported(e.to_string()))?;
+                &res_buf,
+                scratch,
+                batch * h,
+            )?;
             if sync_prof {
                 self.dev.sync()?;
             }
@@ -2379,9 +2598,10 @@ impl TransformerModel {
                     flat_tables[b * max_blocks..b * max_blocks + len]
                         .copy_from_slice(&s.block_table);
                 }
-                let g_bt = self.dev.create_u32(&flat_tables);
-                let g_pos = self.dev.create_u32(&positions);
-                let g_lens = self.dev.create_u32(&seq_lens);
+                scratch.upload_batch_decode_tables(&self.dev, &flat_tables, &positions, &seq_lens);
+                let g_bt = scratch.batch_block_tables.clone();
+                let g_pos = scratch.batch_positions.clone();
+                let g_lens = scratch.batch_seq_lens.clone();
                 let info = crate::arch::gemma4::BatchedDecodeInfo {
                     block_tables: &g_bt,
                     positions: &g_pos,
@@ -2425,6 +2645,30 @@ impl TransformerModel {
             &scratch.verify_logits
         };
         self.resolve_verify_argmax(logits_buf, batch, scratch)
+    }
+
+    /// Local GPU argmax over `[batch, vocab_size]` logits without distributed broadcast.
+    pub fn argmax_batch_logits_local(
+        &self,
+        scratch: &ExecutionScratch,
+        batch: usize,
+    ) -> Result<Vec<u32>> {
+        let logits_buf = if batch == 1 {
+            &scratch.logits
+        } else {
+            &scratch.verify_logits
+        };
+        sampling::argmax_f32_batch_with_scratch(
+            &self.dev,
+            logits_buf,
+            &scratch.argmax_stage1_vals,
+            &scratch.argmax_stage1_idxs,
+            &scratch.batch_argmax_out,
+            batch,
+            self.config.vocab_size,
+        );
+        let ids = self.dev.read_u32(&scratch.batch_argmax_out)?;
+        Ok(ids[..batch].to_vec())
     }
 
     /// Read back `[batch * vocab_size]` logits written by `forward_decode_batch_logits_gpu_with_lora`.

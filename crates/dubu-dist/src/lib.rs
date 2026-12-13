@@ -1,15 +1,14 @@
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-use half::bf16;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod bootstrap;
 pub mod hetero;
 pub mod hybrid;
 pub mod inproc;
+pub mod net;
 pub mod tcp;
 #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
 pub mod usb4;
@@ -18,6 +17,7 @@ pub use hetero::{
     HeteroPolicy, LayerSplitPlan, ModelMemoryEstimate, NodeCapability,
     compute_heterogeneous_layer_split, recommend_parallel_mode,
 };
+pub use net::{PeerLinkInfo, PeerLinkKind, Usb4Interface, Usb4LinkKind};
 
 #[derive(Debug, Error)]
 pub enum DistError {
@@ -65,9 +65,14 @@ impl ParallelMode {
 pub enum TransportKind {
     #[default]
     Usb4Rdma,
+    /// Cross-OS USB4 transport: prefers `usb4-rdma` on Linux when configured, else `usb4-ip`
+    /// (Windows USB4NET / macOS Thunderbolt Bridge / Linux thunderbolt-net).
+    Usb4,
+    /// Direct USB4 / Thunderbolt IP transport (Windows USB4NET, macOS Thunderbolt Bridge, Linux).
+    Usb4Ip,
     Tcp,
     InProcess,
-    /// Automatically bridge Linux `usb4-rdma` links with TCP across heterogeneous OS/HW nodes.
+    /// Automatically bridge Linux `usb4-rdma` links with USB4-IP / TCP across heterogeneous OS/HW nodes.
     Auto,
 }
 
@@ -75,11 +80,13 @@ impl TransportKind {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "auto" | "hybrid" => Ok(Self::Auto),
-            "usb4" | "usb4-rdma" | "rdma" => Ok(Self::Usb4Rdma),
+            "usb4" => Ok(Self::Usb4),
+            "usb4-ip" | "usb4net" | "thunderbolt" | "tb-ip" => Ok(Self::Usb4Ip),
+            "usb4-rdma" | "rdma" => Ok(Self::Usb4Rdma),
             "tcp" | "eth" | "ethernet" => Ok(Self::Tcp),
             "inproc" | "in-process" => Ok(Self::InProcess),
             other => Err(DistError::InvalidArg(format!(
-                "unknown transport '{other}' (expected auto, usb4, tcp, or inproc)"
+                "unknown transport '{other}' (expected auto, usb4, usb4-ip, usb4-rdma, tcp, or inproc)"
             ))),
         }
     }
@@ -87,6 +94,8 @@ impl TransportKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "hybrid",
+            Self::Usb4 => "usb4",
+            Self::Usb4Ip => "usb4-ip",
             Self::Usb4Rdma => "usb4-rdma",
             Self::Tcp => "tcp",
             Self::InProcess => "in-process",
@@ -122,6 +131,8 @@ pub struct DistConfig {
     pub world_size: usize,
     pub bootstrap_addr: String,
     pub usb4_socket: Option<String>,
+    #[serde(default)]
+    pub usb4_addr: Option<String>,
     pub layer_split: Option<Vec<usize>>,
     #[serde(default)]
     pub hetero_policy: HeteroPolicy,
@@ -137,6 +148,7 @@ impl Default for DistConfig {
             world_size: 1,
             bootstrap_addr: "127.0.0.1:42100".to_owned(),
             usb4_socket: None,
+            usb4_addr: None,
             layer_split: None,
             hetero_policy: HeteroPolicy::Balanced,
         }
@@ -198,6 +210,9 @@ pub trait CommBackend: Send + Sync {
     fn transport_name(&self) -> &'static str;
     fn wire_dtype(&self) -> WireDType;
     fn peer_capabilities(&self) -> &[NodeCapability] {
+        &[]
+    }
+    fn peer_links(&self) -> &[PeerLinkInfo] {
         &[]
     }
 
@@ -463,6 +478,82 @@ pub enum WorkerCommand {
         budget_tokens: usize,
         policy: u8,
     },
+    BatchInit {
+        n_slots: usize,
+    },
+    BatchPrefillSlot {
+        slot: usize,
+        tokens: Vec<u32>,
+        start_pos: usize,
+        is_last: bool,
+        need_argmax: bool,
+    },
+    BatchDecodeStep {
+        active_slots: Vec<usize>,
+        tokens: Vec<u32>,
+    },
+    BatchDecodePpMicro {
+        micro0_slots: Vec<usize>,
+        micro0_tokens: Vec<u32>,
+        micro1_slots: Vec<usize>,
+        micro1_tokens: Vec<u32>,
+    },
+    BatchFree,
+    BatchPrefillPpPipeline {
+        prompts: Vec<Vec<u32>>,
+        need_argmax: bool,
+    },
+    BatchDecodePpStream {
+        micro0_slots: Vec<usize>,
+        micro0_tokens: Vec<u32>,
+        micro1_slots: Vec<usize>,
+        micro1_tokens: Vec<u32>,
+        max_steps: usize,
+    },
+}
+
+#[inline]
+fn encode_usize_as_u32_vec(out: &mut Vec<u8>, vals: &[usize]) {
+    out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+    for &v in vals {
+        out.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+}
+
+#[inline]
+fn encode_u32_vec(out: &mut Vec<u8>, vals: &[u32]) {
+    out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn decode_u32_slice(bytes: &[u8], off: &mut usize, what: &str) -> Result<Vec<u32>> {
+    if bytes.len() < *off + 4 {
+        return Err(DistError::Protocol(format!("truncated {what} count")));
+    }
+    let cnt = u32::from_le_bytes(bytes[*off..*off + 4].try_into().unwrap()) as usize;
+    *off += 4;
+    let byte_len = cnt
+        .checked_mul(4)
+        .ok_or_else(|| DistError::Protocol(format!("{what} length overflow")))?;
+    let end = off
+        .checked_add(byte_len)
+        .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
+    if bytes.len() < end {
+        return Err(DistError::Protocol(format!("{what} slice truncated")));
+    }
+    let mut out = Vec::with_capacity(cnt);
+    for c in bytes[*off..end].as_chunks::<4>().0 {
+        out.push(u32::from_le_bytes(*c));
+    }
+    *off = end;
+    Ok(out)
+}
+
+fn decode_usize_slice(bytes: &[u8], off: &mut usize, what: &str) -> Result<Vec<usize>> {
+    let raw = decode_u32_slice(bytes, off, what)?;
+    Ok(raw.into_iter().map(|v| v as usize).collect())
 }
 
 impl WorkerCommand {
@@ -593,6 +684,70 @@ impl WorkerCommand {
                 out.extend_from_slice(&(*sink_tokens as u64).to_le_bytes());
                 out.extend_from_slice(&(*recent_tokens as u64).to_le_bytes());
                 out.extend_from_slice(&(*budget_tokens as u64).to_le_bytes());
+            }
+            Self::BatchInit { n_slots } => {
+                out.push(15);
+                out.extend_from_slice(&(*n_slots as u32).to_le_bytes());
+            }
+            Self::BatchPrefillSlot {
+                slot,
+                tokens,
+                start_pos,
+                is_last,
+                need_argmax,
+            } => {
+                out.push(16);
+                out.extend_from_slice(&(*slot as u32).to_le_bytes());
+                out.extend_from_slice(&(*start_pos as u64).to_le_bytes());
+                out.push(u8::from(*is_last));
+                out.push(u8::from(*need_argmax));
+                encode_u32_vec(&mut out, tokens);
+            }
+            Self::BatchDecodeStep {
+                active_slots,
+                tokens,
+            } => {
+                out.push(17);
+                encode_usize_as_u32_vec(&mut out, active_slots);
+                encode_u32_vec(&mut out, tokens);
+            }
+            Self::BatchDecodePpMicro {
+                micro0_slots,
+                micro0_tokens,
+                micro1_slots,
+                micro1_tokens,
+            } => {
+                out.push(18);
+                encode_usize_as_u32_vec(&mut out, micro0_slots);
+                encode_u32_vec(&mut out, micro0_tokens);
+                encode_usize_as_u32_vec(&mut out, micro1_slots);
+                encode_u32_vec(&mut out, micro1_tokens);
+            }
+            Self::BatchFree => out.push(19),
+            Self::BatchPrefillPpPipeline {
+                prompts,
+                need_argmax,
+            } => {
+                out.push(20);
+                out.push(u8::from(*need_argmax));
+                out.extend_from_slice(&(prompts.len() as u32).to_le_bytes());
+                for p in prompts {
+                    encode_u32_vec(&mut out, p);
+                }
+            }
+            Self::BatchDecodePpStream {
+                micro0_slots,
+                micro0_tokens,
+                micro1_slots,
+                micro1_tokens,
+                max_steps,
+            } => {
+                out.push(21);
+                out.extend_from_slice(&(*max_steps as u32).to_le_bytes());
+                encode_usize_as_u32_vec(&mut out, micro0_slots);
+                encode_u32_vec(&mut out, micro0_tokens);
+                encode_usize_as_u32_vec(&mut out, micro1_slots);
+                encode_u32_vec(&mut out, micro1_tokens);
             }
         }
         out
@@ -836,6 +991,141 @@ impl WorkerCommand {
                     policy,
                 })
             }
+            15 => {
+                if bytes.len() != 5 {
+                    return Err(DistError::Protocol("invalid BatchInit command".into()));
+                }
+                let n_slots = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                Ok(Self::BatchInit { n_slots })
+            }
+            16 => {
+                if bytes.len() < 19 {
+                    return Err(DistError::Protocol(
+                        "truncated BatchPrefillSlot command".into(),
+                    ));
+                }
+                let slot = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                let start_pos = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
+                let is_last = bytes[13] != 0;
+                let need_argmax = bytes[14] != 0;
+                let mut off = 15usize;
+                let tokens = decode_u32_slice(bytes, &mut off, "BatchPrefillSlot tokens")?;
+                if off != bytes.len() {
+                    return Err(DistError::Protocol(
+                        "BatchPrefillSlot trailing bytes".into(),
+                    ));
+                }
+                Ok(Self::BatchPrefillSlot {
+                    slot,
+                    tokens,
+                    start_pos,
+                    is_last,
+                    need_argmax,
+                })
+            }
+            17 => {
+                let mut off = 1usize;
+                let active_slots = decode_usize_slice(bytes, &mut off, "BatchDecodeStep slots")?;
+                let tokens = decode_u32_slice(bytes, &mut off, "BatchDecodeStep tokens")?;
+                if off != bytes.len() {
+                    return Err(DistError::Protocol("BatchDecodeStep trailing bytes".into()));
+                }
+                Ok(Self::BatchDecodeStep {
+                    active_slots,
+                    tokens,
+                })
+            }
+            18 => {
+                let mut off = 1usize;
+                let micro0_slots =
+                    decode_usize_slice(bytes, &mut off, "BatchDecodePpMicro m0_slots")?;
+                let micro0_tokens =
+                    decode_u32_slice(bytes, &mut off, "BatchDecodePpMicro m0_toks")?;
+                let micro1_slots =
+                    decode_usize_slice(bytes, &mut off, "BatchDecodePpMicro m1_slots")?;
+                let micro1_tokens =
+                    decode_u32_slice(bytes, &mut off, "BatchDecodePpMicro m1_toks")?;
+                if off != bytes.len() {
+                    return Err(DistError::Protocol(
+                        "BatchDecodePpMicro trailing bytes".into(),
+                    ));
+                }
+                Ok(Self::BatchDecodePpMicro {
+                    micro0_slots,
+                    micro0_tokens,
+                    micro1_slots,
+                    micro1_tokens,
+                })
+            }
+            19 => {
+                if bytes.len() != 1 {
+                    return Err(DistError::Protocol("invalid BatchFree command".into()));
+                }
+                Ok(Self::BatchFree)
+            }
+            20 => {
+                if bytes.len() < 6 {
+                    return Err(DistError::Protocol(
+                        "truncated BatchPrefillPpPipeline command".into(),
+                    ));
+                }
+                let need_argmax = bytes[1] != 0;
+                let n_prompts = u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize;
+                let mut off = 6usize;
+                let mut prompts = Vec::with_capacity(n_prompts.min(1024));
+                for _ in 0..n_prompts {
+                    prompts.push(decode_u32_slice(
+                        bytes,
+                        &mut off,
+                        "BatchPrefillPpPipeline prompt",
+                    )?);
+                }
+                if off != bytes.len() {
+                    return Err(DistError::Protocol(
+                        "BatchPrefillPpPipeline trailing bytes".into(),
+                    ));
+                }
+                Ok(Self::BatchPrefillPpPipeline {
+                    prompts,
+                    need_argmax,
+                })
+            }
+            21 => {
+                if bytes.len() < 5 {
+                    return Err(DistError::Protocol(
+                        "truncated BatchDecodePpStream command".into(),
+                    ));
+                }
+                let max_steps = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                let mut off = 5usize;
+                let micro0_slots =
+                    decode_usize_slice(bytes, &mut off, "BatchDecodePpStream m0_slots")?;
+                let micro0_tokens =
+                    decode_u32_slice(bytes, &mut off, "BatchDecodePpStream m0_toks")?;
+                let micro1_slots =
+                    decode_usize_slice(bytes, &mut off, "BatchDecodePpStream m1_slots")?;
+                let micro1_tokens =
+                    decode_u32_slice(bytes, &mut off, "BatchDecodePpStream m1_toks")?;
+                if micro0_slots.len() != micro0_tokens.len()
+                    || micro1_slots.len() != micro1_tokens.len()
+                {
+                    return Err(DistError::Protocol(
+                        "BatchDecodePpStream slot/token length mismatch".into(),
+                    ));
+                }
+                if off != bytes.len() {
+                    return Err(DistError::Protocol(
+                        "BatchDecodePpStream trailing bytes".into(),
+                    ));
+                }
+                Ok(Self::BatchDecodePpStream {
+                    micro0_slots,
+                    micro0_tokens,
+                    micro1_slots,
+                    micro1_tokens,
+                    max_steps,
+                })
+            }
             other => Err(DistError::Protocol(format!(
                 "unknown worker command tag {other}"
             ))),
@@ -865,6 +1155,23 @@ pub fn peer_slot_offset(rank_idx: usize, slot: usize, slot_cap: usize) -> usize 
     (rank_idx * 2 + (slot & 1)) * slot_cap
 }
 
+#[inline]
+pub(crate) fn f32_to_bf16_bits_fast(v: f32) -> u16 {
+    let bits = v.to_bits();
+    // Preserve NaN payload with quiet bit forced; match IEEE-754 RNE for finite/inf/subnormal values.
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        ((bits >> 16) as u16) | 0x0040
+    } else {
+        let rounding_bias = 0x7FFFu32.wrapping_add((bits >> 16) & 1);
+        (bits.wrapping_add(rounding_bias) >> 16) as u16
+    }
+}
+
+#[inline]
+pub(crate) fn bf16_bits_to_f32_fast(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
 /// Sum zero or more peer BF16 byte slices in F32 precision and pack the result into `out` as BF16.
 pub fn sum_bf16_slices_to_bf16(slices: &[&[u8]], out: &mut [u8]) {
     if out.is_empty() || slices.is_empty() {
@@ -876,17 +1183,72 @@ pub fn sum_bf16_slices_to_bf16(slices: &[&[u8]], out: &mut [u8]) {
         out[..copy_len].copy_from_slice(&slices[0][..copy_len]);
         return;
     }
+    if slices.len() == 2 {
+        let n_bytes = out.len().min(slices[0].len()).min(slices[1].len());
+        for ((dst, a), b) in out[..n_bytes]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(slices[0][..n_bytes].as_chunks::<2>().0.iter())
+            .zip(slices[1][..n_bytes].as_chunks::<2>().0.iter())
+        {
+            let va = bf16_bits_to_f32_fast(u16::from_le_bytes(*a));
+            let vb = bf16_bits_to_f32_fast(u16::from_le_bytes(*b));
+            *dst = f32_to_bf16_bits_fast(va + vb).to_le_bytes();
+        }
+        return;
+    }
     let n_elems = out.len() / 2;
     let mut acc = vec![0.0f32; n_elems];
     for s in slices {
         debug_assert_eq!(s.len(), n_elems * 2);
         for (c, a) in s.as_chunks::<2>().0.iter().zip(acc.iter_mut()) {
-            let bits = u16::from_le_bytes(*c);
-            *a += f32::from_bits((bits as u32) << 16);
+            *a += bf16_bits_to_f32_fast(u16::from_le_bytes(*c));
         }
     }
     for (c, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(acc.iter()) {
-        *c = bf16::from_f32(v).to_bits().to_le_bytes();
+        *c = f32_to_bf16_bits_fast(v).to_le_bytes();
+    }
+}
+
+/// Encode `[f32]` into wire bytes (`F32` or `BF16` little-endian) and simultaneously write
+/// wire-rounded `[f32]` into `rounded_dst` in a single pass.
+#[inline]
+pub fn pack_and_round_wire_floats(
+    src: &[f32],
+    wire: WireDType,
+    wire_dst: &mut [u8],
+    rounded_dst: &mut [f32],
+) {
+    debug_assert_eq!(src.len(), rounded_dst.len());
+    match wire {
+        WireDType::F32 => {
+            debug_assert_eq!(wire_dst.len(), src.len() * 4);
+            for ((c, &v), r) in wire_dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.iter())
+                .zip(rounded_dst.iter_mut())
+            {
+                *c = v.to_le_bytes();
+                *r = v;
+            }
+        }
+        WireDType::Bf16 => {
+            debug_assert_eq!(wire_dst.len(), src.len() * 2);
+            for ((c, &v), r) in wire_dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.iter())
+                .zip(rounded_dst.iter_mut())
+            {
+                let b = f32_to_bf16_bits_fast(v);
+                *c = b.to_le_bytes();
+                *r = bf16_bits_to_f32_fast(b);
+            }
+        }
     }
 }
 
@@ -903,7 +1265,7 @@ pub fn pack_wire_floats(src: &[f32], wire: WireDType, dst: &mut [u8]) {
         WireDType::Bf16 => {
             debug_assert_eq!(dst.len(), src.len() * 2);
             for (c, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
-                *c = bf16::from_f32(v).to_bits().to_le_bytes();
+                *c = f32_to_bf16_bits_fast(v).to_le_bytes();
             }
         }
     }
@@ -922,8 +1284,7 @@ pub fn add_wire_floats(src: &[u8], wire: WireDType, dst: &mut [f32]) {
         WireDType::Bf16 => {
             debug_assert_eq!(src.len(), dst.len() * 2);
             for (c, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
-                let bits = u16::from_le_bytes(*c);
-                *out += f32::from_bits((bits as u32) << 16);
+                *out += bf16_bits_to_f32_fast(u16::from_le_bytes(*c));
             }
         }
     }
@@ -942,8 +1303,7 @@ pub fn unpack_wire_floats(src: &[u8], wire: WireDType, dst: &mut [f32]) {
         WireDType::Bf16 => {
             debug_assert_eq!(src.len(), dst.len() * 2);
             for (c, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
-                let bits = u16::from_le_bytes(*c);
-                *out = f32::from_bits((bits as u32) << 16);
+                *out = bf16_bits_to_f32_fast(u16::from_le_bytes(*c));
             }
         }
     }
@@ -1006,10 +1366,11 @@ pub fn init_comm_with_capability(
     }
     match cfg.transport {
         TransportKind::Auto => {
-            let comm = hybrid::HybridComm::connect(
+            let comm = hybrid::HybridComm::connect_with_usb4_addr(
                 cfg.rank,
                 cfg.world_size,
                 cfg.usb4_socket.as_deref(),
+                cfg.usb4_addr.as_deref(),
                 &cfg.bootstrap_addr,
                 cfg.wire_dtype,
                 local_cap,
@@ -1017,12 +1378,67 @@ pub fn init_comm_with_capability(
             Ok(Some(Arc::new(comm)))
         }
         TransportKind::Tcp => {
-            let comm = tcp::TcpComm::connect_with_capability(
+            let comm = tcp::TcpComm::connect_with_options(
                 cfg.rank,
                 cfg.world_size,
                 &cfg.bootstrap_addr,
                 cfg.wire_dtype,
                 local_cap,
+                tcp::TcpConnectOptions {
+                    allow_usb4_upgrade: false,
+                    require_usb4_ip: false,
+                    explicit_usb4_addr: None,
+                },
+            )?;
+            Ok(Some(Arc::new(comm)))
+        }
+        TransportKind::Usb4Ip => {
+            let comm = tcp::TcpComm::connect_with_options(
+                cfg.rank,
+                cfg.world_size,
+                &cfg.bootstrap_addr,
+                cfg.wire_dtype,
+                local_cap,
+                tcp::TcpConnectOptions {
+                    allow_usb4_upgrade: true,
+                    require_usb4_ip: true,
+                    explicit_usb4_addr: cfg.usb4_addr.clone(),
+                },
+            )?;
+            Ok(Some(Arc::new(comm)))
+        }
+        TransportKind::Usb4 => {
+            #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
+            {
+                let sock = cfg
+                    .usb4_socket
+                    .clone()
+                    .or_else(|| std::env::var("USB4_RDMA_SOCKET").ok())
+                    .or_else(|| std::env::var("DUBU_USB4_SOCKET").ok())
+                    .filter(|p| !p.is_empty() && std::path::Path::new(p).exists());
+                if let Some(sock) = sock {
+                    let comm = usb4::Usb4Comm::connect_with_capability(
+                        cfg.rank,
+                        cfg.world_size,
+                        &sock,
+                        &cfg.bootstrap_addr,
+                        cfg.wire_dtype,
+                        local_cap,
+                    )?;
+                    return Ok(Some(Arc::new(comm)));
+                }
+            }
+            let comm = tcp::TcpComm::connect_with_options(
+                cfg.rank,
+                cfg.world_size,
+                &cfg.bootstrap_addr,
+                cfg.wire_dtype,
+                local_cap,
+                tcp::TcpConnectOptions {
+                    allow_usb4_upgrade: true,
+                    require_usb4_ip: true,
+                    explicit_usb4_addr: cfg.usb4_addr.clone(),
+                },
             )?;
             Ok(Some(Arc::new(comm)))
         }
@@ -1035,7 +1451,7 @@ pub fn init_comm_with_capability(
                     .or_else(|| std::env::var("USB4_RDMA_SOCKET").ok())
                     .ok_or_else(|| {
                         DistError::InvalidArg(
-                            "usb4 transport requires --usb4-socket or USB4_RDMA_SOCKET".into(),
+                            "usb4-rdma transport requires --usb4-socket or USB4_RDMA_SOCKET".into(),
                         )
                     })?;
                 let comm = usb4::Usb4Comm::connect_with_capability(
@@ -1051,7 +1467,7 @@ pub fn init_comm_with_capability(
             #[cfg(not(all(target_os = "linux", feature = "usb4-rdma")))]
             {
                 Err(DistError::Unsupported(
-                    "usb4-rdma transport requires Linux build with --features usb4-rdma".into(),
+                    "usb4-rdma transport requires Linux build with --features usb4-rdma (use --transport usb4 or --transport usb4-ip on Windows/macOS)".into(),
                 ))
             }
         }
@@ -1108,9 +1524,195 @@ pub fn bench_allreduce(
     Ok(rows)
 }
 
+#[derive(Debug, Clone)]
+pub struct P2pBenchRow {
+    pub bytes: usize,
+    pub half_rtt_us: f64,
+    pub p95_half_rtt_us: f64,
+    pub fwd_bw_gbs: f64,
+    pub rev_bw_gbs: f64,
+}
+
+/// Measure point-to-point activation ping-pong latency (half-RTT) and directional streaming bandwidth
+/// between rank 0 and rank 1 (other ranks participate in barriers).
+pub fn bench_p2p_activations(
+    comm: &dyn CommBackend,
+    byte_sizes: &[usize],
+    iters: usize,
+) -> Result<Vec<P2pBenchRow>> {
+    if comm.world_size() < 2 {
+        return Err(DistError::InvalidArg(
+            "bench_p2p_activations requires world_size >= 2".into(),
+        ));
+    }
+    const P2P_BENCH_TAG: u64 = 0x5032_5042;
+    const P2P_ACK_TAG: u64 = 0x5032_5043;
+    let iters = iters.max(1);
+    let bw_iters = (iters / 4).clamp(4, 16);
+    let rank = comm.rank();
+    let mut rows = Vec::with_capacity(byte_sizes.len());
+
+    for &nbytes in byte_sizes {
+        let mut lats = Vec::with_capacity(iters);
+        let mut fwd_bw_gbs = 0.0f64;
+        let mut rev_bw_gbs = 0.0f64;
+
+        if rank == 0 || rank == 1 {
+            let send = vec![0x5Au8; nbytes];
+            let mut recv = vec![0u8; nbytes];
+            let mut ack = [0u8; 1];
+
+            for _ in 0..3 {
+                if rank == 0 {
+                    comm.send_bytes(1, P2P_BENCH_TAG, &send)?;
+                    comm.recv_bytes(1, P2P_BENCH_TAG, &mut recv)?;
+                } else {
+                    comm.recv_bytes(0, P2P_BENCH_TAG, &mut recv)?;
+                    comm.send_bytes(0, P2P_BENCH_TAG, &send)?;
+                }
+            }
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                if rank == 0 {
+                    comm.send_bytes(1, P2P_BENCH_TAG, &send)?;
+                    comm.recv_bytes(1, P2P_BENCH_TAG, &mut recv)?;
+                } else {
+                    comm.recv_bytes(0, P2P_BENCH_TAG, &mut recv)?;
+                    comm.send_bytes(0, P2P_BENCH_TAG, &send)?;
+                }
+                lats.push((t0.elapsed().as_secs_f64() * 1e6) * 0.5);
+            }
+
+            // Rank 0 -> Rank 1 sustained unidirectional streaming
+            for _ in 0..2 {
+                if rank == 0 {
+                    comm.send_bytes(1, P2P_BENCH_TAG, &send)?;
+                    comm.recv_bytes(1, P2P_ACK_TAG, &mut ack)?;
+                } else {
+                    comm.recv_bytes(0, P2P_BENCH_TAG, &mut recv)?;
+                    comm.send_bytes(0, P2P_ACK_TAG, &[1])?;
+                }
+            }
+            let t_fwd = Instant::now();
+            if rank == 0 {
+                for _ in 0..bw_iters {
+                    comm.send_bytes(1, P2P_BENCH_TAG, &send)?;
+                }
+                comm.recv_bytes(1, P2P_ACK_TAG, &mut ack)?;
+            } else {
+                for _ in 0..bw_iters {
+                    comm.recv_bytes(0, P2P_BENCH_TAG, &mut recv)?;
+                }
+                comm.send_bytes(0, P2P_ACK_TAG, &[1])?;
+            }
+            let fwd_secs = t_fwd.elapsed().as_secs_f64();
+            if fwd_secs > 0.0 {
+                fwd_bw_gbs = ((nbytes * bw_iters) as f64) / fwd_secs / 1e9;
+            }
+
+            // Rank 1 -> Rank 0 sustained unidirectional streaming
+            for _ in 0..2 {
+                if rank == 1 {
+                    comm.send_bytes(0, P2P_BENCH_TAG, &send)?;
+                    comm.recv_bytes(0, P2P_ACK_TAG, &mut ack)?;
+                } else {
+                    comm.recv_bytes(1, P2P_BENCH_TAG, &mut recv)?;
+                    comm.send_bytes(1, P2P_ACK_TAG, &[1])?;
+                }
+            }
+            let t_rev = Instant::now();
+            if rank == 1 {
+                for _ in 0..bw_iters {
+                    comm.send_bytes(0, P2P_BENCH_TAG, &send)?;
+                }
+                comm.recv_bytes(0, P2P_ACK_TAG, &mut ack)?;
+            } else {
+                for _ in 0..bw_iters {
+                    comm.recv_bytes(1, P2P_BENCH_TAG, &mut recv)?;
+                }
+                comm.send_bytes(1, P2P_ACK_TAG, &[1])?;
+            }
+            let rev_secs = t_rev.elapsed().as_secs_f64();
+            if rev_secs > 0.0 {
+                rev_bw_gbs = ((nbytes * bw_iters) as f64) / rev_secs / 1e9;
+            }
+        }
+
+        comm.barrier()?;
+        if rank == 0 {
+            lats.sort_by(f64::total_cmp);
+            let p50 = lats[lats.len() / 2];
+            let p95 = lats[((lats.len() * 95) / 100).min(lats.len() - 1)];
+            rows.push(P2pBenchRow {
+                bytes: nbytes,
+                half_rtt_us: p50,
+                p95_half_rtt_us: p95,
+                fwd_bw_gbs,
+                rev_bw_gbs,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+#[derive(Debug, Clone)]
+pub struct RawExchangeBenchRow {
+    pub bytes: usize,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub bidir_bw_gbs: f64,
+}
+
+/// Measure full-duplex raw-byte `exchange_all_peers_bf16_sum_in_place` latency and bidirectional
+/// wire bandwidth (the exact transport primitive used by GPU Tensor Parallel AllReduce).
+pub fn bench_raw_exchange(
+    comm: &dyn CommBackend,
+    byte_sizes: &[usize],
+    iters: usize,
+) -> Result<Vec<RawExchangeBenchRow>> {
+    let iters = iters.max(1);
+    let mut rows = Vec::with_capacity(byte_sizes.len());
+    for &nbytes in byte_sizes {
+        let send = vec![0x3Cu8; nbytes];
+        let mut sink = 0u8;
+        for _ in 0..5 {
+            comm.exchange_all_peers_bf16_sum_in_place(&send, &mut |rx| {
+                if let Some(&b) = rx.first() {
+                    sink ^= b;
+                }
+            })?;
+        }
+        comm.barrier()?;
+        let mut lats = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            comm.exchange_all_peers_bf16_sum_in_place(&send, &mut |rx| {
+                if let Some(&b) = rx.first() {
+                    sink ^= b;
+                }
+            })?;
+            lats.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        std::hint::black_box(sink);
+        lats.sort_by(f64::total_cmp);
+        let p50 = lats[lats.len() / 2];
+        let p95 = lats[((lats.len() * 95) / 100).min(lats.len() - 1)];
+        // Full-duplex bidirectional aggregate bytes moved per exchange (TX + RX).
+        let bidir_bw_gbs = ((nbytes * 2) as f64) / (p50 * 1e-6) / 1e9;
+        rows.push(RawExchangeBenchRow {
+            bytes: nbytes,
+            p50_us: p50,
+            p95_us: p95,
+            bidir_bw_gbs,
+        });
+    }
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use half::bf16;
 
     #[test]
     fn worker_command_roundtrip() {
@@ -1166,6 +1768,36 @@ mod tests {
                 layer_indices: None,
                 run_embed: false,
                 run_lm_head: true,
+            },
+            WorkerCommand::BatchInit { n_slots: 8 },
+            WorkerCommand::BatchPrefillSlot {
+                slot: 3,
+                tokens: vec![1, 2, 3, 4],
+                start_pos: 16,
+                is_last: true,
+                need_argmax: true,
+            },
+            WorkerCommand::BatchDecodeStep {
+                active_slots: vec![0, 2, 5],
+                tokens: vec![100, 200, 300],
+            },
+            WorkerCommand::BatchDecodePpMicro {
+                micro0_slots: vec![0, 1],
+                micro0_tokens: vec![11, 22],
+                micro1_slots: vec![2, 3],
+                micro1_tokens: vec![33, 44],
+            },
+            WorkerCommand::BatchFree,
+            WorkerCommand::BatchPrefillPpPipeline {
+                prompts: vec![vec![1, 2, 3], vec![4, 5]],
+                need_argmax: true,
+            },
+            WorkerCommand::BatchDecodePpStream {
+                micro0_slots: vec![0, 1],
+                micro0_tokens: vec![11, 22],
+                micro1_slots: vec![2, 3],
+                micro1_tokens: vec![33, 44],
+                max_steps: 16,
             },
         ];
         for c in cmds {
@@ -1280,6 +1912,7 @@ mod tests {
             bandwidth_gbs: 307.2,
             compute_tflops: 64.0,
             has_usb4_rdma: true,
+            ..NodeCapability::default()
         };
         let peer = bootstrap::BootstrapPeer {
             rank: 2,
@@ -1323,6 +1956,7 @@ mod tests {
                 bandwidth_gbs: 307.2,
                 compute_tflops: 64.0,
                 has_usb4_rdma: true,
+                ..NodeCapability::default()
             },
             NodeCapability {
                 node_name: "strix-128g".into(),
@@ -1333,6 +1967,7 @@ mod tests {
                 bandwidth_gbs: 256.0,
                 compute_tflops: 59.0,
                 has_usb4_rdma: true,
+                ..NodeCapability::default()
             },
             NodeCapability {
                 node_name: "win01-x2-48g".into(),
@@ -1343,6 +1978,7 @@ mod tests {
                 bandwidth_gbs: 228.0,
                 compute_tflops: 12.0,
                 has_usb4_rdma: false,
+                ..NodeCapability::default()
             },
             NodeCapability {
                 node_name: "mac01-m4-24g".into(),
@@ -1353,6 +1989,7 @@ mod tests {
                 bandwidth_gbs: 120.0,
                 compute_tflops: 9.2,
                 has_usb4_rdma: false,
+                ..NodeCapability::default()
             },
         ];
         // ~240 GiB 64-layer model (~3.5 GiB/layer)
@@ -1394,6 +2031,7 @@ mod tests {
                 bandwidth_gbs: 1200.0,
                 compute_tflops: 260.0,
                 has_usb4_rdma: false,
+                ..NodeCapability::default()
             },
             NodeCapability {
                 node_name: "gb10".into(),
@@ -1404,6 +2042,7 @@ mod tests {
                 bandwidth_gbs: 273.0,
                 compute_tflops: 250.0,
                 has_usb4_rdma: false,
+                ..NodeCapability::default()
             },
         ];
         // Gemma4-like model with 10 locked shared-KV tail layers
@@ -1446,6 +2085,7 @@ mod tests {
             bandwidth_gbs: 256.0,
             compute_tflops: 59.0,
             has_usb4_rdma: true,
+            ..NodeCapability::default()
         };
         let strix_b = strix_a.clone();
         assert_eq!(
@@ -1459,12 +2099,50 @@ mod tests {
             backend: "metal-native".into(),
             family: "AppleSilicon".into(),
             allocatable_bytes: 20 * GIB,
-            bandwidth_gbs: 120.0,
+            bandwidth_gbs: 100.8,
             compute_tflops: 9.2,
             has_usb4_rdma: false,
+            has_usb4_ip: true,
+            usb4_link_gbps: 40.0,
+            ..NodeCapability::default()
         };
         assert_eq!(
-            recommend_parallel_mode(&[strix_a, mac], 100 * GIB),
+            recommend_parallel_mode(&[strix_a, mac.clone()], 100 * GIB),
+            ParallelMode::PipelineParallel
+        );
+
+        let win = NodeCapability {
+            node_name: "win01".into(),
+            device_name: "Adreno X2-90".into(),
+            backend: "wgpu".into(),
+            family: "QualcommAdreno".into(),
+            allocatable_bytes: 43 * GIB,
+            bandwidth_gbs: 118.6,
+            compute_tflops: 12.0,
+            has_usb4_rdma: false,
+            has_usb4_ip: true,
+            usb4_link_gbps: 20.0,
+            ..NodeCapability::default()
+        };
+        // USB4-IP nodes without kernel-bypass usb4-rdma select PipelineParallel by default for decode speed.
+        assert_eq!(
+            recommend_parallel_mode(&[mac.clone(), win.clone()], 4 * GIB),
+            ParallelMode::PipelineParallel
+        );
+        assert_eq!(
+            recommend_parallel_mode(&[mac.clone(), win.clone()], 20 * GIB),
+            ParallelMode::PipelineParallel
+        );
+        // Exceeding smallest node's per-rank + 15% headroom keeps PP.
+        assert_eq!(
+            recommend_parallel_mode(&[mac.clone(), win.clone()], 50 * GIB),
+            ParallelMode::PipelineParallel
+        );
+        // Slow TCP LAN without USB4-IP keeps PP.
+        let mut mac_lan = mac;
+        mac_lan.has_usb4_ip = false;
+        assert_eq!(
+            recommend_parallel_mode(&[mac_lan, win], 4 * GIB),
             ParallelMode::PipelineParallel
         );
     }
@@ -1486,6 +2164,7 @@ mod tests {
                 bandwidth_gbs: 307.2,
                 compute_tflops: 64.0,
                 has_usb4_rdma: false,
+                ..NodeCapability::default()
             },
             NodeCapability {
                 node_name: "node1".into(),
@@ -1496,6 +2175,7 @@ mod tests {
                 bandwidth_gbs: 120.0,
                 compute_tflops: 9.2,
                 has_usb4_rdma: false,
+                ..NodeCapability::default()
             },
             NodeCapability {
                 node_name: "node2".into(),
@@ -1506,6 +2186,7 @@ mod tests {
                 bandwidth_gbs: 228.0,
                 compute_tflops: 12.0,
                 has_usb4_rdma: false,
+                ..NodeCapability::default()
             },
         ];
 
@@ -1546,5 +2227,79 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn fast_bf16_conversion_matches_half_crate() {
+        let mut samples = vec![
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            1.5,
+            std::f32::consts::PI,
+            1e-6,
+            -1e-6,
+            1e-40,
+            -1e-40,
+            65504.0,
+            -65504.0,
+            65536.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ];
+        // Include exact half-way ties to check RNE tie-breaking (even vs odd LSB).
+        samples.push(f32::from_bits(0x3F80_8000)); // 1.0 + 0.5 ULP (even LSB -> round down)
+        samples.push(f32::from_bits(0x3F81_8000)); // odd LSB -> round up
+        samples.push(f32::from_bits(0x3F81_7FFF));
+        samples.push(f32::from_bits(0x3F81_8001));
+        for i in 0..512 {
+            let v = ((i as f32) - 256.0) * 0.0371;
+            samples.push(v);
+        }
+        for &v in &samples {
+            let fast = f32_to_bf16_bits_fast(v);
+            let ref_bits = bf16::from_f32(v).to_bits();
+            if v.is_nan() {
+                assert!(bf16::from_bits(fast).is_nan());
+            } else {
+                assert_eq!(fast, ref_bits, "mismatch for v={v} ({:#010x})", v.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn transport_kind_parse_and_p2p_bench_smoke() {
+        assert_eq!(TransportKind::parse("auto").unwrap(), TransportKind::Auto);
+        assert_eq!(TransportKind::parse("usb4").unwrap(), TransportKind::Usb4);
+        assert_eq!(
+            TransportKind::parse("usb4-ip").unwrap(),
+            TransportKind::Usb4Ip
+        );
+        assert_eq!(
+            TransportKind::parse("thunderbolt").unwrap(),
+            TransportKind::Usb4Ip
+        );
+        assert_eq!(
+            TransportKind::parse("usb4-rdma").unwrap(),
+            TransportKind::Usb4Rdma
+        );
+        assert_eq!(TransportKind::parse("tcp").unwrap(), TransportKind::Tcp);
+
+        let world = inproc::create_inproc_world(2, WireDType::Bf16);
+        let c1 = std::sync::Arc::clone(&world[1]);
+        let h1 = std::thread::spawn(move || {
+            let rows = bench_p2p_activations(&*c1, &[64, 4096], 2).unwrap();
+            assert!(rows.is_empty());
+        });
+        let rows0 = bench_p2p_activations(&*world[0], &[64, 4096], 2).unwrap();
+        h1.join().unwrap();
+        assert_eq!(rows0.len(), 2);
+        assert_eq!(rows0[0].bytes, 64);
+        assert_eq!(rows0[1].bytes, 4096);
     }
 }

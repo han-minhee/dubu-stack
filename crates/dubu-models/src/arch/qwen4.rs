@@ -5420,15 +5420,16 @@ fn gpu_forward_qwen4_core(
         if let Some(d) = pp_dist
             && pp_rank > 0
         {
-            let vals = dubu_dist::recv_activations_f32(
+            let res_buf = scratch.residual.clone();
+            crate::arch::dist_pp_recv_residual(
+                dev,
                 &*d.comm,
                 pp_rank - 1,
                 PP_TAG_QWEN4,
+                &res_buf,
+                scratch,
                 batch * hc_dim,
-            )
-            .map_err(|e| ModelError::Unsupported(e.to_string()))?;
-            let up = dev.create_f32(&vals);
-            copy_slice(dev, &up, &scratch.residual, 0, 0, batch * hc_dim);
+            )?;
         } else {
             token_embd.embed_gather_tokens(dev, tokens, &scratch.x);
             hyperconn::hc_expand_init(dev, &scratch.x, &scratch.residual, batch, hc, h);
@@ -6849,14 +6850,16 @@ fn gpu_forward_qwen4_core(
     if let Some(d) = pp_dist
         && pp_rank + 1 < pp_ws
     {
-        let vals = dev.read_f32(&scratch.residual)?;
-        dubu_dist::send_activations_f32(
+        let res_buf = scratch.residual.clone();
+        crate::arch::dist_pp_send_residual(
+            dev,
             &*d.comm,
             pp_rank + 1,
             PP_TAG_QWEN4,
-            &vals[..batch * hc_dim],
-        )
-        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+            &res_buf,
+            scratch,
+            batch * hc_dim,
+        )?;
         if is_batched {
             for (b, s) in seqs.iter_mut().enumerate() {
                 s.seq_len += 1;

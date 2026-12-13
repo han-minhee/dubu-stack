@@ -1748,10 +1748,13 @@ name = "dubu-dist"
 version = "0.1.0"
 dependencies = [
  "half",
+ "libc",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
  "usb4-rdma-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

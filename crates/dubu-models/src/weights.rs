@@ -788,8 +788,21 @@ impl TransformerWeights {
         if cfg.arch.is_frontier() {
             return Self::load_frontier_dist(dev, gguf, cfg, opts, dist);
         }
+        let is_pp = dist.is_some_and(|d| d.is_pp());
+        let is_tp = dist.is_some_and(|d| d.is_tp());
+        let tp_rank = if is_tp {
+            dist.map_or(0, |d| d.rank())
+        } else {
+            0
+        };
+        let tp_ws = if is_tp {
+            dist.map_or(1, |d| d.world_size())
+        } else {
+            1
+        };
+        let vocab_sharded = is_tp && dist.is_some_and(|d| d.vocab_sharded);
         let cache_path = cache_path_for(gguf);
-        let cache = if opts.repack_soa && opts.use_cache && cache_path.exists() {
+        let cache = if !is_tp && opts.repack_soa && opts.use_cache && cache_path.exists() {
             DubuCacheFile::open(&cache_path)
                 .ok()
                 .filter(|c| c.header.source_fingerprint == gguf.fingerprint())
@@ -805,8 +818,24 @@ impl TransformerWeights {
             *bytes_acc += buf.byte_len() as u64;
             Ok(buf)
         };
+        let load_vec_f32_tp = |name: &str, bytes_acc: &mut u64| -> Result<GpuBuffer> {
+            let v = read_f32_vector(gguf, name)?;
+            let buf = if is_tp {
+                if !v.len().is_multiple_of(tp_ws) {
+                    return Err(ModelError::Unsupported(format!(
+                        "TP={tp_ws} 1D tensor {name} len ({}) must be divisible by {tp_ws}",
+                        v.len()
+                    )));
+                }
+                let local = v.len() / tp_ws;
+                dev.create_f32(&v[tp_rank * local..(tp_rank + 1) * local])
+            } else {
+                dev.create_f32(&v)
+            };
+            *bytes_acc += buf.byte_len() as u64;
+            Ok(buf)
+        };
 
-        let is_pp = dist.is_some_and(|d| d.is_pp());
         let pp_rank = dist.map_or(0, |d| d.rank());
         let pp_ws = dist.map_or(1, |d| d.world_size());
         let layer_range = dist
@@ -821,7 +850,7 @@ impl TransformerWeights {
         if need_embed {
             matrix_names.push("token_embd.weight".to_owned());
         }
-        if !cfg.tie_word_embeddings && need_output {
+        if !cfg.tie_word_embeddings && need_output && !vocab_sharded {
             matrix_names.push("output.weight".to_owned());
         }
         for l in layer_range.clone() {
@@ -842,6 +871,42 @@ impl TransformerWeights {
                 matrix_names.push(format!("blk.{l}.ffn_down.weight"));
             }
         }
+
+        let prepare_std_matrix = |name: &str| -> Result<PreparedTensor> {
+            if !is_tp {
+                return prepare_matrix_from_gguf(gguf, name, opts.repack_soa);
+            }
+            if name.ends_with("attn_q.weight")
+                || name.ends_with("attn_k.weight")
+                || name.ends_with("attn_v.weight")
+                || name.ends_with("ffn_gate.weight")
+                || name.ends_with("ffn_up.weight")
+            {
+                prepare_matrix_tp_into(
+                    gguf,
+                    name,
+                    tp_rank,
+                    tp_ws,
+                    false,
+                    opts.repack_soa,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else if name.ends_with("attn_output.weight") || name.ends_with("ffn_down.weight") {
+                prepare_matrix_tp_into(
+                    gguf,
+                    name,
+                    tp_rank,
+                    tp_ws,
+                    true,
+                    opts.repack_soa,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else {
+                prepare_matrix_from_gguf(gguf, name, opts.repack_soa)
+            }
+        };
 
         let mut uploaded: std::collections::HashMap<String, WeightMatrix> =
             std::collections::HashMap::with_capacity(matrix_names.len());
@@ -885,7 +950,7 @@ impl TransformerWeights {
                 for chunk in misses.chunks(STREAM_BATCH) {
                     let items = chunk
                         .par_iter()
-                        .map(|name| prepare_matrix_from_gguf(gguf, name, opts.repack_soa))
+                        .map(|name| prepare_std_matrix(name))
                         .collect::<Result<Vec<_>>>()?;
                     for p in items {
                         let name = p.name.clone();
@@ -897,7 +962,7 @@ impl TransformerWeights {
                 Ok(())
             })?;
         } else {
-            let mut cache_writer = if opts.repack_soa && opts.use_cache {
+            let mut cache_writer = if !is_tp && opts.repack_soa && opts.use_cache {
                 let mut specs = Vec::new();
                 for name in &matrix_names {
                     if let Ok(info) = gguf.tensor_info(name)
@@ -944,7 +1009,7 @@ impl TransformerWeights {
                 for chunk in matrix_names.chunks(STREAM_BATCH) {
                     let items = chunk
                         .par_iter()
-                        .map(|name| prepare_matrix_from_gguf(gguf, name, opts.repack_soa))
+                        .map(|name| prepare_std_matrix(name))
                         .collect::<Result<Vec<_>>>()?;
                     for p in items {
                         if let Some(writer) = cache_writer.as_mut()
@@ -983,7 +1048,22 @@ impl TransformerWeights {
                 cols: 1,
             }
         };
-        let output = if cfg.tie_word_embeddings || !need_output {
+        let output = if !need_output {
+            None
+        } else if let Some(d) = dist.filter(|d| d.vocab_sharded) {
+            let src = if cfg.tie_word_embeddings {
+                "token_embd.weight"
+            } else {
+                "output.weight"
+            };
+            let out_p =
+                slice_prepared_rows(gguf, src, d.vocab_offset, d.local_vocab, opts.repack_soa)?;
+            let out_m = dev.with_persistent_allocations(|| -> Result<WeightMatrix> {
+                Ok(upload_matrix(dev, out_p))
+            })?;
+            total_gpu_bytes += out_m.gpu_bytes();
+            Some(out_m)
+        } else if cfg.tie_word_embeddings {
             None
         } else {
             Some(take_mat("output.weight")?)
@@ -1005,7 +1085,7 @@ impl TransformerWeights {
             let ffn_norm = load_vec_f32(&format!("blk.{l}.ffn_norm.weight"), &mut total_gpu_bytes)?;
 
             let q_bias = if gguf.tensors.contains_key(&format!("blk.{l}.attn_q.bias")) {
-                Some(load_vec_f32(
+                Some(load_vec_f32_tp(
                     &format!("blk.{l}.attn_q.bias"),
                     &mut total_gpu_bytes,
                 )?)
@@ -1013,7 +1093,7 @@ impl TransformerWeights {
                 None
             };
             let k_bias = if gguf.tensors.contains_key(&format!("blk.{l}.attn_k.bias")) {
-                Some(load_vec_f32(
+                Some(load_vec_f32_tp(
                     &format!("blk.{l}.attn_k.bias"),
                     &mut total_gpu_bytes,
                 )?)
@@ -1021,7 +1101,7 @@ impl TransformerWeights {
                 None
             };
             let v_bias = if gguf.tensors.contains_key(&format!("blk.{l}.attn_v.bias")) {
-                Some(load_vec_f32(
+                Some(load_vec_f32_tp(
                     &format!("blk.{l}.attn_v.bias"),
                     &mut total_gpu_bytes,
                 )?)

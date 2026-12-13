@@ -977,10 +977,16 @@ fn gpu_forward_minimax_m3_core(
         let t_emb = Instant::now();
         if is_pp && rank > 0 {
             let d = dist.unwrap();
-            let vals = dubu_dist::recv_activations_f32(&*d.comm, rank - 1, 0x4D4D_0001, batch * h)
-                .map_err(|e| ModelError::Unsupported(e.to_string()))?;
-            let up = dev.create_f32(&vals);
-            copy_slice(dev, &up, &scratch.residual, 0, 0, batch * h);
+            let res_buf = scratch.residual.clone();
+            crate::arch::dist_pp_recv_residual(
+                dev,
+                &*d.comm,
+                rank - 1,
+                0x4D4D_0001,
+                &res_buf,
+                scratch,
+                batch * h,
+            )?;
         } else {
             let tok_buf = scratch.upload_tokens_in_place(dev, tokens);
             if let Some(d) = dist
@@ -2571,17 +2577,16 @@ fn gpu_forward_minimax_m3_core(
             );
         }
         let d = dist.unwrap();
-        copy_slice(
+        let res_buf = scratch.residual.clone();
+        crate::arch::dist_pp_send_residual(
             dev,
-            &scratch.residual,
-            &scratch.mm_comm_buf,
-            0,
-            0,
+            &*d.comm,
+            rank + 1,
+            0x4D4D_0001,
+            &res_buf,
+            scratch,
             batch * h,
-        );
-        let vals = dev.read_f32(&scratch.mm_comm_buf)?;
-        dubu_dist::send_activations_f32(&*d.comm, rank + 1, 0x4D4D_0001, &vals[..batch * h])
-            .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+        )?;
         seq.seq_len = total_tokens;
         seq.token_history.extend_from_slice(tokens);
         if let Some(p) = profile.as_deref_mut() {

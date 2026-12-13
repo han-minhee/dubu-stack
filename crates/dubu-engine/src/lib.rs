@@ -267,6 +267,92 @@ impl<'a> ResolvedLora<'a> {
 
 /// Thread-safe UMA inference engine owning the loaded model, paged KV cache,
 /// pre-allocated scratch buffers, and tokenizer.
+fn collect_slot_seqs_mut<'a>(
+    seqs: &'a mut [dubu_kv::SequenceKv],
+    slots: &[usize],
+) -> Result<Vec<&'a mut dubu_kv::SequenceKv>> {
+    let mut out = Vec::with_capacity(slots.len());
+    let mut rem = seqs;
+    let mut offset = 0usize;
+    for &slot in slots {
+        if slot < offset || slot - offset >= rem.len() {
+            return Err(EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(
+                format!(
+                    "batch slot {slot} out of bounds or unsorted (offset={offset}, rem={})",
+                    rem.len()
+                ),
+            )));
+        }
+        let rel = slot - offset;
+        let (_, tail) = rem.split_at_mut(rel);
+        let (first, rest) = tail.split_first_mut().ok_or_else(|| {
+            EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(format!(
+                "missing batch slot {slot}"
+            )))
+        })?;
+        out.push(first);
+        offset = slot + 1;
+        rem = rest;
+    }
+    Ok(out)
+}
+
+fn broadcast_u32_slice(comm: &dyn CommBackend, root: usize, vals: &mut [u32]) -> Result<()> {
+    if vals.is_empty() {
+        return Ok(());
+    }
+    let mut raw = vec![0u8; vals.len() * 4];
+    if comm.rank() == root {
+        for (dst, &v) in raw.as_chunks_mut::<4>().0.iter_mut().zip(vals.iter()) {
+            *dst = v.to_le_bytes();
+        }
+    }
+    comm.broadcast_bytes(root, &mut raw)?;
+    for (&src, dst) in raw.as_chunks::<4>().0.iter().zip(vals.iter_mut()) {
+        *dst = u32::from_le_bytes(src);
+    }
+    Ok(())
+}
+
+fn cluster_min_batch(comm: &dyn CommBackend, local_max_batch: usize) -> Result<usize> {
+    let mut all = vec![0.0f32; comm.world_size()];
+    comm.all_gather_f32(&[local_max_batch as f32], &mut all)?;
+    Ok(all
+        .into_iter()
+        .map(|v| v as usize)
+        .filter(|&v| v > 0)
+        .min()
+        .unwrap_or(local_max_batch)
+        .max(1))
+}
+
+fn send_u32_slice(comm: &dyn CommBackend, dst: usize, tag: u64, vals: &[u32]) -> Result<()> {
+    if vals.is_empty() {
+        return Ok(());
+    }
+    let mut raw = vec![0u8; vals.len() * 4];
+    for (out, &v) in raw.as_chunks_mut::<4>().0.iter_mut().zip(vals.iter()) {
+        *out = v.to_le_bytes();
+    }
+    comm.send_bytes(dst, tag, &raw)?;
+    Ok(())
+}
+
+fn recv_u32_slice(comm: &dyn CommBackend, src: usize, tag: u64, vals: &mut [u32]) -> Result<()> {
+    if vals.is_empty() {
+        return Ok(());
+    }
+    let mut raw = vec![0u8; vals.len() * 4];
+    comm.recv_bytes(src, tag, &mut raw)?;
+    for (&chunk, out) in raw.as_chunks::<4>().0.iter().zip(vals.iter_mut()) {
+        *out = u32::from_le_bytes(chunk);
+    }
+    Ok(())
+}
+
+const PP_TAG_STREAM_TOK0: u64 = 0x5050_5330;
+const PP_TAG_STREAM_TOK1: u64 = 0x5050_5331;
+
 pub struct Engine {
     pub dev: UmaDevice,
     pub model: TransformerModel,
@@ -310,24 +396,37 @@ impl Engine {
         } else {
             UmaMemoryBudget::for_system_uma(sys_ram)
         };
-        let node_name = std::env::var("DUBU_NODE_NAME")
-            .or_else(|_| std::env::var("COMPUTERNAME"))
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| format!("rank-{}", dist_cfg.rank));
+        let node_name = dubu_dist::net::local_hostname(&format!("rank-{}", dist_cfg.rank));
+        #[cfg(target_os = "linux")]
         let has_usb4_rdma = dist_cfg
             .usb4_socket
             .as_deref()
             .is_some_and(|p| Path::new(p).exists())
+            || std::env::var_os("USB4_RDMA_SOCKET").is_some_and(|p| Path::new(&p).exists())
             || std::env::var_os("DUBU_USB4_SOCKET").is_some_and(|p| Path::new(&p).exists());
+        #[cfg(not(target_os = "linux"))]
+        let has_usb4_rdma = false;
+        let usb4_ifaces =
+            dubu_dist::net::discover_usb4_interfaces_with_override(dist_cfg.usb4_addr.as_deref());
+        let has_usb4_ip = !usb4_ifaces.is_empty();
+        let usb4_link_gbps = usb4_ifaces
+            .iter()
+            .map(|i| i.link_speed_gbps)
+            .fold(0.0f64, f64::max);
         let local_cap = NodeCapability {
             node_name,
             device_name: dev.profile.name.clone(),
             backend: dev.profile.backend_name.clone(),
             family: format!("{:?}", dev.profile.family),
             allocatable_bytes: cap_budget.allocatable_bytes(),
-            bandwidth_gbs: dev.profile.estimated_bandwidth_gbs,
+            bandwidth_gbs: dev.profile.effective_bandwidth_gbs(),
             compute_tflops: dev.profile.estimated_tflops_fp16,
             has_usb4_rdma,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            has_usb4_ip,
+            usb4_link_gbps,
+            usb4_addrs: Vec::new(),
         };
         let comm = dubu_dist::init_comm_with_capability(dist_cfg, Some(local_cap))?;
         Self::load_with_comm_scoped_policy(
@@ -543,28 +642,62 @@ impl Engine {
         };
         if let Some(d) = &model.dist {
             d.comm.barrier()?;
-            if d.rank() == 0
-                && let Some(plan) = &d.hetero_plan
-            {
+            if d.rank() == 0 {
                 let caps = d.comm.peer_capabilities();
-                tracing::info!(
-                    mode = ?d.mode,
-                    world_size = d.world_size(),
-                    nodes = ?caps
-                        .iter()
-                        .map(|c| format!(
-                            "{}:{}({:.0}GB/s,{:.1}GiB)",
+                let links = d.comm.peer_links();
+                let links_summary: Vec<String> = links
+                    .iter()
+                    .map(|l| {
+                        format!(
+                            "peer{}:{}({}->{}x{})",
+                            l.peer_rank,
+                            l.kind.as_str(),
+                            l.local_addr,
+                            l.remote_addr,
+                            l.stripes
+                        )
+                    })
+                    .collect();
+                let nodes_summary: Vec<String> = caps
+                    .iter()
+                    .map(|c| {
+                        let os_tag = if c.os.is_empty() { "?" } else { c.os.as_str() };
+                        let arch_tag = if c.arch.is_empty() {
+                            "?"
+                        } else {
+                            c.arch.as_str()
+                        };
+                        format!(
+                            "{}[{os_tag}/{arch_tag}]:{}({:.0}GB/s,{:.1}GiB)",
                             c.node_name,
                             c.backend,
                             c.bandwidth_gbs,
                             c.allocatable_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                        ))
-                        .collect::<Vec<_>>(),
-                    layer_split = ?plan.counts,
-                    bottleneck_rank = plan.bottleneck_rank,
-                    est_cluster_tok_s = format!("{:.1}", plan.est_cluster_tok_s),
-                    "heterogeneous cluster pipeline plan active"
-                );
+                        )
+                    })
+                    .collect();
+                if let Some(plan) = &d.hetero_plan {
+                    tracing::info!(
+                        mode = ?d.mode,
+                        transport = d.comm.transport_name(),
+                        world_size = d.world_size(),
+                        nodes = ?nodes_summary,
+                        links = ?links_summary,
+                        layer_split = ?plan.counts,
+                        bottleneck_rank = plan.bottleneck_rank,
+                        est_cluster_tok_s = format!("{:.1}", plan.est_cluster_tok_s),
+                        "heterogeneous cluster pipeline plan active"
+                    );
+                } else {
+                    tracing::info!(
+                        mode = ?d.mode,
+                        transport = d.comm.transport_name(),
+                        world_size = d.world_size(),
+                        nodes = ?nodes_summary,
+                        links = ?links_summary,
+                        "distributed cluster active"
+                    );
+                }
             }
         }
 
@@ -819,6 +952,7 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut seq = kv.new_sequence(&self.dev);
+        let mut batch_seqs: Vec<dubu_kv::SequenceKv> = Vec::new();
 
         loop {
             let raw = comm.broadcast_cmd_vec(0, Vec::new())?;
@@ -1032,7 +1166,205 @@ impl Engine {
                         None,
                     )?;
                 }
+                WorkerCommand::BatchInit { n_slots } => {
+                    for mut s in batch_seqs.drain(..) {
+                        kv.free_sequence(&mut s);
+                    }
+                    batch_seqs = (0..n_slots).map(|_| kv.new_sequence(&self.dev)).collect();
+                }
+                WorkerCommand::BatchPrefillSlot {
+                    slot,
+                    tokens,
+                    start_pos,
+                    is_last,
+                    need_argmax,
+                } => {
+                    let batch_len = batch_seqs.len();
+                    let s = batch_seqs.get_mut(slot).ok_or_else(|| {
+                        EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(format!(
+                            "BatchPrefillSlot slot {slot} out of range (len={batch_len})"
+                        )))
+                    })?;
+                    kv.ensure_capacity(&self.dev, s, start_pos + tokens.len())?;
+                    self.model.forward_tokens_gpu(
+                        &tokens,
+                        &mut kv,
+                        s,
+                        start_pos,
+                        &mut scratch,
+                        is_last,
+                    )?;
+                    if need_argmax {
+                        let _ = self.model.argmax_next_token(&scratch)?;
+                    }
+                }
+                WorkerCommand::BatchDecodeStep {
+                    active_slots,
+                    tokens,
+                } => {
+                    let mut active_seqs = collect_slot_seqs_mut(&mut batch_seqs, &active_slots)?;
+                    let _ = self.model.forward_decode_batch_gpu(
+                        &tokens,
+                        &mut kv,
+                        &mut active_seqs,
+                        &mut scratch,
+                    )?;
+                }
+                WorkerCommand::BatchDecodePpMicro {
+                    micro0_slots,
+                    micro0_tokens,
+                    micro1_slots,
+                    micro1_tokens,
+                } => {
+                    let is_last = d.rank() + 1 == d.world_size();
+                    {
+                        let mut s0 = collect_slot_seqs_mut(&mut batch_seqs, &micro0_slots)?;
+                        self.model.forward_decode_batch_logits_gpu_with_lora(
+                            &micro0_tokens,
+                            &mut kv,
+                            &mut s0,
+                            &mut scratch,
+                            None,
+                        )?;
+                    }
+                    let next0 = if is_last && !micro0_tokens.is_empty() {
+                        self.model
+                            .argmax_batch_logits_local(&scratch, micro0_tokens.len())?
+                    } else {
+                        Vec::new()
+                    };
+                    if !micro1_tokens.is_empty() {
+                        let mut s1 = collect_slot_seqs_mut(&mut batch_seqs, &micro1_slots)?;
+                        self.model.forward_decode_batch_logits_gpu_with_lora(
+                            &micro1_tokens,
+                            &mut kv,
+                            &mut s1,
+                            &mut scratch,
+                            None,
+                        )?;
+                    }
+                    let next1 = if is_last && !micro1_tokens.is_empty() {
+                        self.model
+                            .argmax_batch_logits_local(&scratch, micro1_tokens.len())?
+                    } else {
+                        Vec::new()
+                    };
+                    let total_b = micro0_tokens.len() + micro1_tokens.len();
+                    let mut combined = vec![0u32; total_b];
+                    if is_last {
+                        combined[..micro0_tokens.len()].copy_from_slice(&next0);
+                        combined[micro0_tokens.len()..].copy_from_slice(&next1);
+                    }
+                    broadcast_u32_slice(&*d.comm, d.world_size() - 1, &mut combined)?;
+                }
+                WorkerCommand::BatchFree => {
+                    for mut s in batch_seqs.drain(..) {
+                        kv.free_sequence(&mut s);
+                    }
+                }
+                WorkerCommand::BatchPrefillPpPipeline {
+                    prompts,
+                    need_argmax,
+                } => {
+                    let is_last_rank = d.rank() + 1 == d.world_size();
+                    let prefill_chunk = cluster_min_batch(&*d.comm, scratch.max_batch)?;
+                    let mut first_toks = vec![0u32; prompts.len()];
+                    for (s_idx, toks) in prompts.iter().enumerate() {
+                        let batch_len = batch_seqs.len();
+                        let s = batch_seqs.get_mut(s_idx).ok_or_else(|| {
+                            EngineError::Kernel(dubu_kernels::KernelError::InvalidArg(format!(
+                                "BatchPrefillPpPipeline slot {s_idx} out of range (len={batch_len})"
+                            )))
+                        })?;
+                        kv.ensure_capacity(&self.dev, s, toks.len())?;
+                        let mut pos = 0usize;
+                        while pos < toks.len() {
+                            let chunk_end = (pos + prefill_chunk).min(toks.len());
+                            let is_last = chunk_end == toks.len();
+                            self.model.forward_tokens_gpu(
+                                &toks[pos..chunk_end],
+                                &mut kv,
+                                s,
+                                pos,
+                                &mut scratch,
+                                is_last,
+                            )?;
+                            pos = chunk_end;
+                        }
+                        if is_last_rank && need_argmax {
+                            first_toks[s_idx] =
+                                self.model.argmax_batch_logits_local(&scratch, 1)?[0];
+                        }
+                    }
+                    if need_argmax && !first_toks.is_empty() {
+                        broadcast_u32_slice(&*d.comm, d.world_size() - 1, &mut first_toks)?;
+                    }
+                }
+                WorkerCommand::BatchDecodePpStream {
+                    micro0_slots,
+                    micro0_tokens,
+                    micro1_slots,
+                    micro1_tokens,
+                    max_steps,
+                } => {
+                    let mut cur0 = micro0_tokens;
+                    let mut cur1 = micro1_tokens;
+                    for step in 0..max_steps {
+                        {
+                            let mut s0 = collect_slot_seqs_mut(&mut batch_seqs, &micro0_slots)?;
+                            self.model.forward_decode_batch_logits_gpu_with_lora(
+                                &cur0,
+                                &mut kv,
+                                &mut s0,
+                                &mut scratch,
+                                None,
+                            )?;
+                        }
+                        let next0 = self.model.argmax_batch_logits_local(&scratch, cur0.len())?;
+                        send_u32_slice(&*d.comm, 0, PP_TAG_STREAM_TOK0, &next0)?;
+                        let stop0 = next0.iter().any(|&t| self.tokenizer.is_stop_token(t));
+                        cur0 = next0;
+
+                        {
+                            let mut s1 = collect_slot_seqs_mut(&mut batch_seqs, &micro1_slots)?;
+                            self.model.forward_decode_batch_logits_gpu_with_lora(
+                                &cur1,
+                                &mut kv,
+                                &mut s1,
+                                &mut scratch,
+                                None,
+                            )?;
+                        }
+                        let next1 = self.model.argmax_batch_logits_local(&scratch, cur1.len())?;
+                        send_u32_slice(&*d.comm, 0, PP_TAG_STREAM_TOK1, &next1)?;
+                        let stop1 = next1.iter().any(|&t| self.tokenizer.is_stop_token(t));
+                        cur1 = next1;
+
+                        if stop0 {
+                            break;
+                        }
+                        if stop1 && step + 1 < max_steps {
+                            {
+                                let mut s0 = collect_slot_seqs_mut(&mut batch_seqs, &micro0_slots)?;
+                                self.model.forward_decode_batch_logits_gpu_with_lora(
+                                    &cur0,
+                                    &mut kv,
+                                    &mut s0,
+                                    &mut scratch,
+                                    None,
+                                )?;
+                            }
+                            let next0 =
+                                self.model.argmax_batch_logits_local(&scratch, cur0.len())?;
+                            send_u32_slice(&*d.comm, 0, PP_TAG_STREAM_TOK0, &next0)?;
+                            break;
+                        }
+                    }
+                }
                 WorkerCommand::Shutdown => {
+                    for mut s in batch_seqs.drain(..) {
+                        kv.free_sequence(&mut s);
+                    }
                     kv.free_sequence(&mut seq);
                     break;
                 }
@@ -1784,12 +2116,23 @@ impl Engine {
             } else {
                 0.0
             };
-            let bytes_per_tok = self.model.bytes_per_decode_token() as f64;
+            let bytes_per_tok = self.model.cluster_bytes_per_decode_token() as f64;
             let world_sz = self.model.dist.as_ref().map_or(1, |d| d.world_size()) as f64;
+            let cluster_peak_bw = self
+                .model
+                .dist
+                .as_ref()
+                .filter(|d| !d.comm.peer_capabilities().is_empty())
+                .map(|d| {
+                    d.comm
+                        .peer_capabilities()
+                        .iter()
+                        .map(|c| c.bandwidth_gbs)
+                        .sum::<f64>()
+                })
+                .unwrap_or_else(|| self.dev.profile.effective_bandwidth_gbs() * world_sz);
             let effective_bandwidth_gbs = (decode_tok_s * bytes_per_tok) / 1.0e9;
-            let peak_bandwidth_pct = (effective_bandwidth_gbs
-                / (self.dev.profile.estimated_bandwidth_gbs * world_sz).max(1.0))
-                * 100.0;
+            let peak_bandwidth_pct = (effective_bandwidth_gbs / cluster_peak_bw.max(1.0)) * 100.0;
 
             if use_prefix_cache
                 && kv_compactions == 0
@@ -1909,44 +2252,111 @@ impl Engine {
         let mut total_prefill_secs = 0.0f64;
         let mut total_decode_secs = 0.0f64;
 
+        let dist = self.model.dist.as_ref();
+        let is_dist = dist.is_some();
+
         for (base_idx, chunk_prompts) in prompts.chunks(max_slots).enumerate() {
             let slot_offset = base_idx * max_slots;
             let n = chunk_prompts.len();
+            if is_dist {
+                self.broadcast_cmd(&WorkerCommand::BatchInit { n_slots: n })?;
+            }
             let mut seqs: Vec<_> = (0..n).map(|_| kv.new_sequence(&self.dev)).collect();
             let chunk_res = (|| -> Result<()> {
                 let mut last_toks = vec![0u32; n];
                 let mut stopped = vec![max_tokens == 0; n];
 
                 let t_prefill = Instant::now();
-                for (s_idx, prompt) in chunk_prompts.iter().enumerate() {
-                    let toks: Vec<u32> = if prompt.is_empty() {
-                        vec![bos]
-                    } else {
-                        prompt.clone()
-                    };
-                    total_prompt_tokens += prompt.len().max(1);
-                    kv.ensure_capacity(&self.dev, &mut seqs[s_idx], toks.len())?;
-                    let mut pos = 0usize;
-                    while pos < toks.len() {
-                        let chunk_end = (pos + scratch.max_batch).min(toks.len());
-                        let is_last = chunk_end == toks.len();
-                        self.model.forward_tokens_gpu(
-                            &toks[pos..chunk_end],
-                            &mut kv,
-                            &mut seqs[s_idx],
-                            pos,
-                            &mut scratch,
-                            is_last,
-                        )?;
-                        pos = chunk_end;
+                if let Some(d) = dist.filter(|d| d.is_pp())
+                    && n >= 2
+                {
+                    let norm_prompts: Vec<Vec<u32>> = chunk_prompts
+                        .iter()
+                        .map(|p| {
+                            total_prompt_tokens += p.len().max(1);
+                            if p.is_empty() { vec![bos] } else { p.clone() }
+                        })
+                        .collect();
+                    let need_argmax = max_tokens > 0;
+                    self.broadcast_cmd(&WorkerCommand::BatchPrefillPpPipeline {
+                        prompts: norm_prompts.clone(),
+                        need_argmax,
+                    })?;
+                    let is_last_rank = d.rank() + 1 == d.world_size();
+                    let prefill_chunk = cluster_min_batch(&*d.comm, scratch.max_batch)?;
+                    let mut first_toks = vec![0u32; n];
+                    for (s_idx, toks) in norm_prompts.iter().enumerate() {
+                        kv.ensure_capacity(&self.dev, &mut seqs[s_idx], toks.len())?;
+                        let mut pos = 0usize;
+                        while pos < toks.len() {
+                            let chunk_end = (pos + prefill_chunk).min(toks.len());
+                            let is_last = chunk_end == toks.len();
+                            self.model.forward_tokens_gpu(
+                                &toks[pos..chunk_end],
+                                &mut kv,
+                                &mut seqs[s_idx],
+                                pos,
+                                &mut scratch,
+                                is_last,
+                            )?;
+                            pos = chunk_end;
+                        }
+                        if is_last_rank && need_argmax {
+                            first_toks[s_idx] =
+                                self.model.argmax_batch_logits_local(&scratch, 1)?[0];
+                        }
                     }
-                    if max_tokens > 0 {
-                        let first_tok = self.model.argmax_next_token(&scratch)?;
-                        results[slot_offset + s_idx].push(first_tok);
-                        last_toks[s_idx] = first_tok;
-                        stopped[s_idx] = self.tokenizer.is_stop_token(first_tok)
-                            || max_tokens == 1
-                            || seqs[s_idx].seq_len >= max_len;
+                    if need_argmax {
+                        broadcast_u32_slice(&*d.comm, d.world_size() - 1, &mut first_toks)?;
+                        for (s_idx, &first_tok) in first_toks.iter().enumerate() {
+                            results[slot_offset + s_idx].push(first_tok);
+                            last_toks[s_idx] = first_tok;
+                            stopped[s_idx] = self.tokenizer.is_stop_token(first_tok)
+                                || max_tokens == 1
+                                || seqs[s_idx].seq_len >= max_len;
+                        }
+                    }
+                } else {
+                    for (s_idx, prompt) in chunk_prompts.iter().enumerate() {
+                        let toks: Vec<u32> = if prompt.is_empty() {
+                            vec![bos]
+                        } else {
+                            prompt.clone()
+                        };
+                        total_prompt_tokens += prompt.len().max(1);
+                        kv.ensure_capacity(&self.dev, &mut seqs[s_idx], toks.len())?;
+                        let mut pos = 0usize;
+                        while pos < toks.len() {
+                            let chunk_end = (pos + scratch.max_batch).min(toks.len());
+                            let is_last = chunk_end == toks.len();
+                            let need_argmax = is_last && max_tokens > 0;
+                            if is_dist {
+                                self.broadcast_cmd(&WorkerCommand::BatchPrefillSlot {
+                                    slot: s_idx,
+                                    tokens: toks[pos..chunk_end].to_vec(),
+                                    start_pos: pos,
+                                    is_last,
+                                    need_argmax,
+                                })?;
+                            }
+                            self.model.forward_tokens_gpu(
+                                &toks[pos..chunk_end],
+                                &mut kv,
+                                &mut seqs[s_idx],
+                                pos,
+                                &mut scratch,
+                                is_last,
+                            )?;
+                            pos = chunk_end;
+                        }
+                        if max_tokens > 0 {
+                            let first_tok = self.model.argmax_next_token(&scratch)?;
+                            results[slot_offset + s_idx].push(first_tok);
+                            last_toks[s_idx] = first_tok;
+                            stopped[s_idx] = self.tokenizer.is_stop_token(first_tok)
+                                || max_tokens == 1
+                                || seqs[s_idx].seq_len >= max_len;
+                        }
                     }
                 }
                 total_prefill_secs += t_prefill.elapsed().as_secs_f64();
@@ -1964,29 +2374,196 @@ impl Engine {
                                 && seqs[i].seq_len < max_len
                         })
                         .collect();
-                    let active_toks: Vec<u32> = active_mask
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &on)| on)
-                        .map(|(i, _)| last_toks[i])
-                        .collect();
-                    let mut active_seqs: Vec<&mut dubu_kv::SequenceKv> = seqs
-                        .iter_mut()
-                        .enumerate()
-                        .filter(|(i, _)| active_mask[*i])
-                        .map(|(_, s)| s)
-                        .collect();
-                    let next_toks = self.model.forward_decode_batch_gpu(
-                        &active_toks,
-                        &mut kv,
-                        &mut active_seqs,
-                        &mut scratch,
-                    )?;
                     let active_indices: Vec<usize> = active_mask
                         .iter()
                         .enumerate()
                         .filter_map(|(i, &on)| on.then_some(i))
                         .collect();
+                    let active_toks: Vec<u32> =
+                        active_indices.iter().map(|&i| last_toks[i]).collect();
+
+                    if let Some(d) = dist.filter(|d| d.is_pp() && d.world_size() == 2)
+                        && active_indices.len() >= 2
+                    {
+                        let stream_steps = active_indices
+                            .iter()
+                            .map(|&i| {
+                                (max_tokens - results[slot_offset + i].len())
+                                    .min(max_len - seqs[i].seq_len)
+                            })
+                            .min()
+                            .unwrap_or(0);
+                        if stream_steps >= 2 {
+                            let mid = active_indices.len() / 2;
+                            let (m0_slots, m1_slots) = active_indices.split_at(mid);
+                            let (m0_toks, m1_toks) = active_toks.split_at(mid);
+                            self.broadcast_cmd(&WorkerCommand::BatchDecodePpStream {
+                                micro0_slots: m0_slots.to_vec(),
+                                micro0_tokens: m0_toks.to_vec(),
+                                micro1_slots: m1_slots.to_vec(),
+                                micro1_tokens: m1_toks.to_vec(),
+                                max_steps: stream_steps,
+                            })?;
+                            {
+                                let mut s0 = collect_slot_seqs_mut(&mut seqs, m0_slots)?;
+                                self.model.forward_decode_batch_logits_gpu_with_lora(
+                                    m0_toks,
+                                    &mut kv,
+                                    &mut s0,
+                                    &mut scratch,
+                                    None,
+                                )?;
+                            }
+                            {
+                                let mut s1 = collect_slot_seqs_mut(&mut seqs, m1_slots)?;
+                                self.model.forward_decode_batch_logits_gpu_with_lora(
+                                    m1_toks,
+                                    &mut kv,
+                                    &mut s1,
+                                    &mut scratch,
+                                    None,
+                                )?;
+                            }
+
+                            let mut next0 = vec![0u32; m0_slots.len()];
+                            let mut next1 = vec![0u32; m1_slots.len()];
+                            let mut drained = false;
+                            let mut record_micro = |seqs_ref: &[dubu_kv::SequenceKv],
+                                                    slots: &[usize],
+                                                    toks: &[u32]|
+                             -> bool {
+                                let mut any_eos = false;
+                                for (&s_idx, &nt) in slots.iter().zip(toks.iter()) {
+                                    results[slot_offset + s_idx].push(nt);
+                                    last_toks[s_idx] = nt;
+                                    let is_eos = self.tokenizer.is_stop_token(nt);
+                                    if is_eos {
+                                        any_eos = true;
+                                    }
+                                    if is_eos
+                                        || results[slot_offset + s_idx].len() >= max_tokens
+                                        || seqs_ref[s_idx].seq_len >= max_len
+                                    {
+                                        stopped[s_idx] = true;
+                                    }
+                                    total_decode_tokens += 1;
+                                }
+                                any_eos
+                            };
+
+                            for _step in 1..stream_steps {
+                                recv_u32_slice(&*d.comm, 1, PP_TAG_STREAM_TOK0, &mut next0)?;
+                                if record_micro(&seqs, m0_slots, &next0) {
+                                    recv_u32_slice(&*d.comm, 1, PP_TAG_STREAM_TOK1, &mut next1)?;
+                                    record_micro(&seqs, m1_slots, &next1);
+                                    drained = true;
+                                    break;
+                                }
+                                {
+                                    let mut s0 = collect_slot_seqs_mut(&mut seqs, m0_slots)?;
+                                    self.model.forward_decode_batch_logits_gpu_with_lora(
+                                        &next0,
+                                        &mut kv,
+                                        &mut s0,
+                                        &mut scratch,
+                                        None,
+                                    )?;
+                                }
+                                recv_u32_slice(&*d.comm, 1, PP_TAG_STREAM_TOK1, &mut next1)?;
+                                if record_micro(&seqs, m1_slots, &next1) {
+                                    recv_u32_slice(&*d.comm, 1, PP_TAG_STREAM_TOK0, &mut next0)?;
+                                    record_micro(&seqs, m0_slots, &next0);
+                                    drained = true;
+                                    break;
+                                }
+                                {
+                                    let mut s1 = collect_slot_seqs_mut(&mut seqs, m1_slots)?;
+                                    self.model.forward_decode_batch_logits_gpu_with_lora(
+                                        &next1,
+                                        &mut kv,
+                                        &mut s1,
+                                        &mut scratch,
+                                        None,
+                                    )?;
+                                }
+                            }
+                            if !drained {
+                                recv_u32_slice(&*d.comm, 1, PP_TAG_STREAM_TOK0, &mut next0)?;
+                                record_micro(&seqs, m0_slots, &next0);
+                                recv_u32_slice(&*d.comm, 1, PP_TAG_STREAM_TOK1, &mut next1)?;
+                                record_micro(&seqs, m1_slots, &next1);
+                            }
+                            continue;
+                        }
+                    }
+
+                    let next_toks = if let Some(d) = dist.filter(|d| d.is_pp())
+                        && active_indices.len() >= 2
+                    {
+                        let mid = active_indices.len() / 2;
+                        let (m0_slots, m1_slots) = active_indices.split_at(mid);
+                        let (m0_toks, m1_toks) = active_toks.split_at(mid);
+                        self.broadcast_cmd(&WorkerCommand::BatchDecodePpMicro {
+                            micro0_slots: m0_slots.to_vec(),
+                            micro0_tokens: m0_toks.to_vec(),
+                            micro1_slots: m1_slots.to_vec(),
+                            micro1_tokens: m1_toks.to_vec(),
+                        })?;
+                        let is_last = d.rank() + 1 == d.world_size();
+                        {
+                            let mut s0 = collect_slot_seqs_mut(&mut seqs, m0_slots)?;
+                            self.model.forward_decode_batch_logits_gpu_with_lora(
+                                m0_toks,
+                                &mut kv,
+                                &mut s0,
+                                &mut scratch,
+                                None,
+                            )?;
+                        }
+                        let next0 = if is_last {
+                            self.model
+                                .argmax_batch_logits_local(&scratch, m0_toks.len())?
+                        } else {
+                            Vec::new()
+                        };
+                        {
+                            let mut s1 = collect_slot_seqs_mut(&mut seqs, m1_slots)?;
+                            self.model.forward_decode_batch_logits_gpu_with_lora(
+                                m1_toks,
+                                &mut kv,
+                                &mut s1,
+                                &mut scratch,
+                                None,
+                            )?;
+                        }
+                        let next1 = if is_last {
+                            self.model
+                                .argmax_batch_logits_local(&scratch, m1_toks.len())?
+                        } else {
+                            Vec::new()
+                        };
+                        let mut combined = vec![0u32; active_toks.len()];
+                        if is_last {
+                            combined[..m0_toks.len()].copy_from_slice(&next0);
+                            combined[m0_toks.len()..].copy_from_slice(&next1);
+                        }
+                        broadcast_u32_slice(&*d.comm, d.world_size() - 1, &mut combined)?;
+                        combined
+                    } else {
+                        if is_dist {
+                            self.broadcast_cmd(&WorkerCommand::BatchDecodeStep {
+                                active_slots: active_indices.clone(),
+                                tokens: active_toks.clone(),
+                            })?;
+                        }
+                        let mut active_seqs = collect_slot_seqs_mut(&mut seqs, &active_indices)?;
+                        self.model.forward_decode_batch_gpu(
+                            &active_toks,
+                            &mut kv,
+                            &mut active_seqs,
+                            &mut scratch,
+                        )?
+                    };
                     for (&s_idx, &nt) in active_indices.iter().zip(next_toks.iter()) {
                         results[slot_offset + s_idx].push(nt);
                         last_toks[s_idx] = nt;
@@ -2006,7 +2583,13 @@ impl Engine {
             for s in &mut seqs {
                 kv.free_sequence(s);
             }
+            let batch_free_res = if is_dist {
+                self.broadcast_cmd(&WorkerCommand::BatchFree)
+            } else {
+                Ok(())
+            };
             chunk_res?;
+            batch_free_res?;
         }
 
         let prefill_tok_s = if total_prefill_secs > 0.0 {
@@ -2020,7 +2603,7 @@ impl Engine {
             0.0
         };
         let per_slot_decode_tok_s = aggregate_decode_tok_s / (prompts.len().max(1) as f64);
-        let bytes_per_tok = self.model.bytes_per_decode_token() as f64;
+        let bytes_per_tok = self.model.cluster_bytes_per_decode_token() as f64;
         let effective_bandwidth_gbs = (aggregate_decode_tok_s * bytes_per_tok) / 1.0e9;
 
         Ok((
@@ -4860,5 +5443,178 @@ mod tests {
         let npu_info = npu_stats.npu.expect("npu stats populated");
         assert!(npu_info.gemm_ops_offloaded > 0);
         let _ = spec_stats;
+    }
+
+    #[test]
+    fn engine_inproc_standard_tp2_and_pp2_batch_parity() {
+        let h = 32usize;
+        let vocab = 32usize;
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 8usize;
+        let inter = 64usize;
+        let n_layers = 2usize;
+
+        let mut w = GgufWriter::new();
+        w.add_str("general.architecture", "qwen3");
+        w.add_u32("qwen3.block_count", n_layers as u32);
+        w.add_u32("qwen3.embedding_length", h as u32);
+        w.add_u32("qwen3.feed_forward_length", inter as u32);
+        w.add_u32("qwen3.attention.head_count", nh as u32);
+        w.add_u32("qwen3.attention.head_count_kv", nkv as u32);
+        w.add_u32("qwen3.attention.key_length", hd as u32);
+        w.add_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+        w.add_f32("qwen3.rope.freq_base", 1_000_000.0);
+
+        let toks: Vec<GgufValue> = (0..vocab)
+            .map(|i| {
+                GgufValue::String(if i == 0 {
+                    "<bos>".into()
+                } else if i == vocab - 1 {
+                    "<eos>".into()
+                } else {
+                    format!("t{i}")
+                })
+            })
+            .collect();
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(toks));
+        w.add_str("tokenizer.ggml.model", "gpt2");
+        w.add_u32("tokenizer.ggml.bos_token_id", 0);
+        w.add_u32("tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
+
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let add_m = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
+                     name: &str,
+                     cols: usize,
+                     rows: usize,
+                     seed: usize| {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 3 + seed * 7) % 19) as f32 - 9.0) * 0.03)
+                .collect();
+            ts.push((name.to_owned(), vec![cols, rows], f32_bytes(&data)));
+        };
+        let add_v = |ts: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: &str, len: usize| {
+            ts.push((name.to_owned(), vec![len], f32_bytes(&vec![1.0f32; len])));
+        };
+        add_m(&mut tensors, "token_embd.weight", h, vocab, 1);
+        add_m(&mut tensors, "output.weight", h, vocab, 2);
+        add_v(&mut tensors, "output_norm.weight", h);
+        for l in 0..n_layers {
+            let s = 10 * l + 3;
+            add_v(&mut tensors, &format!("blk.{l}.attn_norm.weight"), h);
+            add_m(
+                &mut tensors,
+                &format!("blk.{l}.attn_q.weight"),
+                h,
+                nh * hd,
+                s,
+            );
+            add_m(
+                &mut tensors,
+                &format!("blk.{l}.attn_k.weight"),
+                h,
+                nkv * hd,
+                s + 1,
+            );
+            add_m(
+                &mut tensors,
+                &format!("blk.{l}.attn_v.weight"),
+                h,
+                nkv * hd,
+                s + 2,
+            );
+            add_v(&mut tensors, &format!("blk.{l}.attn_q_norm.weight"), hd);
+            add_v(&mut tensors, &format!("blk.{l}.attn_k_norm.weight"), hd);
+            add_m(
+                &mut tensors,
+                &format!("blk.{l}.attn_output.weight"),
+                nh * hd,
+                h,
+                s + 3,
+            );
+            add_v(&mut tensors, &format!("blk.{l}.ffn_norm.weight"), h);
+            add_m(
+                &mut tensors,
+                &format!("blk.{l}.ffn_gate.weight"),
+                h,
+                inter,
+                s + 4,
+            );
+            add_m(
+                &mut tensors,
+                &format!("blk.{l}.ffn_up.weight"),
+                h,
+                inter,
+                s + 5,
+            );
+            add_m(
+                &mut tensors,
+                &format!("blk.{l}.ffn_down.weight"),
+                inter,
+                h,
+                s + 6,
+            );
+        }
+        for (name, dims, bytes) in &tensors {
+            w.add_tensor(name, dims.clone(), GgmlType::F32, bytes);
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "dubu_engine_std_tp2_pp2_batch_{}.gguf",
+            std::process::id()
+        ));
+        w.write_to(&path).unwrap();
+
+        let make_cfg = || EngineConfig {
+            load_options: LoadOptions {
+                repack_soa: true,
+                use_cache: false,
+                ..LoadOptions::default()
+            },
+            max_context_len: 64,
+            kv_dtype: KvDType::F16,
+            max_batch: 16,
+            ..EngineConfig::default()
+        };
+
+        let ref_dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let ref_eng = Engine::load(ref_dev, &path, make_cfg()).unwrap();
+        let prompts = vec![
+            vec![1u32, 2, 3],
+            vec![4u32, 5, 6, 7],
+            vec![8u32, 9],
+            vec![10u32, 11, 12, 13, 14],
+        ];
+        let (expected_batch, _) = ref_eng.generate_batch_greedy(&prompts, 8).unwrap();
+        assert_eq!(ref_eng.kv_used_blocks(), 0);
+
+        for mode in [ParallelMode::TensorParallel, ParallelMode::PipelineParallel] {
+            let mut world = dubu_dist::inproc::create_inproc_world(2, dubu_dist::WireDType::F32);
+            let c0: Arc<dyn CommBackend> = world.remove(0);
+            let c1: Arc<dyn CommBackend> = world.remove(0);
+            let dev0 = UmaDevice::init(BackendPreference::Auto).unwrap();
+            let dev1 = UmaDevice::init(BackendPreference::Auto).unwrap();
+            let path_w = path.clone();
+            let mut cfg0 = make_cfg();
+            cfg0.max_batch = 4;
+            let mut cfg1 = make_cfg();
+            cfg1.max_batch = 8;
+            let worker_handle = std::thread::spawn(move || {
+                let eng1 =
+                    Engine::load_with_comm(dev1, &path_w, cfg1, Some(c1), mode, None).unwrap();
+                eng1.run_worker_loop().unwrap();
+            });
+            let eng0 = Engine::load_with_comm(dev0, &path, cfg0, Some(c0), mode, None).unwrap();
+            let (batched, bst) = eng0.generate_batch_greedy(&prompts, 8).unwrap();
+            assert_eq!(bst.slots, 4);
+            assert_eq!(
+                batched, expected_batch,
+                "mode {mode:?} B=4 batch decode mismatch"
+            );
+            assert_eq!(eng0.kv_used_blocks(), 0);
+            eng0.shutdown_workers().unwrap();
+            worker_handle.join().unwrap();
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

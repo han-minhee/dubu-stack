@@ -3448,39 +3448,90 @@ fn gemm_q4k_cmma8_64x64_metal_kernel(
     let gr = r_base + w_r;
     let row_valid = gr < rows_u;
     let sh_w_off = w_r * 40usize + w_kc * 8usize;
+    let k_pairs = k_tiles / 2usize;
 
-    for blk in 0..k_tiles {
-        cmma8_load_x_64x32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
-        let sb = blk / 8usize;
-        let kt = blk % 8usize;
-        let chunk = kt / 2usize;
-        let use_hi = (kt % 2usize) != 0usize;
-        let sm_off = blk * 2usize;
-        let d = if row_valid {
-            f32::cast_from(scales_mins[gr * spr_f16 + sm_off])
-        } else {
-            0.0f32
-        };
-        let m = if row_valid {
-            f32::cast_from(scales_mins[gr * spr_f16 + sm_off + 1usize])
-        } else {
-            0.0f32
-        };
+    for blk_pair in 0..k_pairs {
+        let blk_lo = blk_pair * 2usize;
+        let blk_hi = blk_lo + 1usize;
+        let sb = blk_pair / 4usize;
+        let chunk = blk_pair % 4usize;
         let q_base = sb * 32usize + chunk * 8usize + w_kc * 2usize;
+        let qw0 = if row_valid {
+            qs[gr * qs_stride + q_base]
+        } else {
+            0u32
+        };
+        let qw1 = if row_valid {
+            qs[gr * qs_stride + q_base + 1usize]
+        } else {
+            0u32
+        };
+
+        let sm_off_lo = blk_lo * 2usize;
+        let d_lo = if row_valid {
+            f32::cast_from(scales_mins[gr * spr_f16 + sm_off_lo])
+        } else {
+            0.0f32
+        };
+        let m_lo = if row_valid {
+            f32::cast_from(scales_mins[gr * spr_f16 + sm_off_lo + 1usize])
+        } else {
+            0.0f32
+        };
+        let sm_off_hi = blk_hi * 2usize;
+        let d_hi = if row_valid {
+            f32::cast_from(scales_mins[gr * spr_f16 + sm_off_hi])
+        } else {
+            0.0f32
+        };
+        let m_hi = if row_valid {
+            f32::cast_from(scales_mins[gr * spr_f16 + sm_off_hi + 1usize])
+        } else {
+            0.0f32
+        };
+
+        // Phase A: low nibbles (`blk_lo`)
+        cmma8_load_x_64x32(
+            x, &mut sh_x, tid, blk_lo, b_base, batch_u, vec4_cols, 1.0f32,
+        );
         #[unroll]
-        for sub in 0..2usize {
-            let qw = if row_valid {
-                qs[gr * qs_stride + q_base + sub]
-            } else {
-                0u32
-            };
-            let dst = sh_w_off + sub * 4usize;
-            #[unroll]
-            for byte_i in 0..4usize {
-                let b = (qw >> ((byte_i * 8usize) as u32)) & 0xFFu32;
-                let nib = select(use_hi, b >> 4u32, b & 0x0Fu32);
-                sh_w[dst + byte_i] = f16::cast_from(f32::cast_from(nib) * d - m);
-            }
+        for byte_i in 0..4usize {
+            let sh = (byte_i * 8usize) as u32;
+            let nib0 = (qw0 >> sh) & 0x0Fu32;
+            let nib1 = (qw1 >> sh) & 0x0Fu32;
+            sh_w[sh_w_off + byte_i] = f16::cast_from(u4_to_f32_unsigned_magic(nib0) * d_lo - m_lo);
+            sh_w[sh_w_off + 4usize + byte_i] =
+                f16::cast_from(u4_to_f32_unsigned_magic(nib1) * d_lo - m_lo);
+        }
+        sync_cube();
+        cmma8_64x64_step_bk32(
+            &sh_x,
+            &sh_w,
+            &c00,
+            &c01,
+            &c10,
+            &c11,
+            &c20,
+            &c21,
+            &c30,
+            &c31,
+            p / 4usize,
+            p % 4usize,
+        );
+        sync_cube();
+
+        // Phase B: high nibbles (`blk_hi`) from already-loaded registers
+        cmma8_load_x_64x32(
+            x, &mut sh_x, tid, blk_hi, b_base, batch_u, vec4_cols, 1.0f32,
+        );
+        #[unroll]
+        for byte_i in 0..4usize {
+            let sh = (byte_i * 8usize + 4usize) as u32;
+            let nib0 = (qw0 >> sh) & 0x0Fu32;
+            let nib1 = (qw1 >> sh) & 0x0Fu32;
+            sh_w[sh_w_off + byte_i] = f16::cast_from(u4_to_f32_unsigned_magic(nib0) * d_hi - m_hi);
+            sh_w[sh_w_off + 4usize + byte_i] =
+                f16::cast_from(u4_to_f32_unsigned_magic(nib1) * d_hi - m_hi);
         }
         sync_cube();
         cmma8_64x64_step_bk32(
@@ -9637,17 +9688,19 @@ fn gemm_64x64_q4k_f32_vec4_kernel(
             };
 
             let d_vec = pack_f32_vec4(
-                if v0 { unpack_f16_lo(sm0) } else { 0.0f32 },
-                if v1 { unpack_f16_lo(sm1) } else { 0.0f32 },
-                if v2 { unpack_f16_lo(sm2) } else { 0.0f32 },
-                if v3 { unpack_f16_lo(sm3) } else { 0.0f32 },
+                unpack_f16_lo(sm0),
+                unpack_f16_lo(sm1),
+                unpack_f16_lo(sm2),
+                unpack_f16_lo(sm3),
             );
             let m_vec = pack_f32_vec4(
-                if v0 { unpack_f16_hi(sm0) } else { 0.0f32 },
-                if v1 { unpack_f16_hi(sm1) } else { 0.0f32 },
-                if v2 { unpack_f16_hi(sm2) } else { 0.0f32 },
-                if v3 { unpack_f16_hi(sm3) } else { 0.0f32 },
+                unpack_f16_hi(sm0),
+                unpack_f16_hi(sm1),
+                unpack_f16_hi(sm2),
+                unpack_f16_hi(sm3),
             );
+            let neg_m_vec = Vector::new(0.0f32) - m_vec;
+            let shift_nib = select(use_hi, 4u32, 0u32);
 
             let q_base = sb * 32usize + chunk * 8usize + kc * 2usize;
             #[unroll]
@@ -9673,27 +9726,22 @@ fn gemm_64x64_q4k_f32_vec4_kernel(
                 } else {
                     0u32
                 };
+                let q0s = q0 >> shift_nib;
+                let q1s = q1 >> shift_nib;
+                let q2s = q2 >> shift_nib;
+                let q3s = q3 >> shift_nib;
                 let k_base = kc * 8usize + sub * 4usize;
 
                 #[unroll]
                 for byte_i in 0..4usize {
                     let sh = (byte_i * 8usize) as u32;
-                    let b0 = (q0 >> sh) & 0xFFu32;
-                    let b1 = (q1 >> sh) & 0xFFu32;
-                    let b2 = (q2 >> sh) & 0xFFu32;
-                    let b3 = (q3 >> sh) & 0xFFu32;
-                    let n0 = select(use_hi, b0 >> 4u32, b0 & 0x0Fu32);
-                    let n1 = select(use_hi, b1 >> 4u32, b1 & 0x0Fu32);
-                    let n2 = select(use_hi, b2 >> 4u32, b2 & 0x0Fu32);
-                    let n3 = select(use_hi, b3 >> 4u32, b3 & 0x0Fu32);
                     let nv = pack_f32_vec4(
-                        u4_to_f32_unsigned_magic(n0),
-                        u4_to_f32_unsigned_magic(n1),
-                        u4_to_f32_unsigned_magic(n2),
-                        u4_to_f32_unsigned_magic(n3),
+                        u4_to_f32_unsigned_magic((q0s >> sh) & 0x0Fu32),
+                        u4_to_f32_unsigned_magic((q1s >> sh) & 0x0Fu32),
+                        u4_to_f32_unsigned_magic((q2s >> sh) & 0x0Fu32),
+                        u4_to_f32_unsigned_magic((q3s >> sh) & 0x0Fu32),
                     );
-                    buf_w[(k_base + byte_i) * 16usize + mg] =
-                        fma(nv, d_vec, Vector::new(0.0f32) - m_vec);
+                    buf_w[(k_base + byte_i) * 16usize + mg] = fma(nv, d_vec, neg_m_vec);
                 }
             }
         } else {

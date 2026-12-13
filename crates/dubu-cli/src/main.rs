@@ -55,12 +55,15 @@ struct DistArgs {
     /// This node's rank (0..world_size)
     #[arg(long, default_value_t = 0)]
     rank: usize,
-    /// Transport: auto, usb4, tcp
+    /// Transport: auto, usb4, usb4-ip, usb4-rdma, tcp
     #[arg(long, default_value = "auto")]
     transport: String,
-    /// Path to usb4-rdma daemon Unix socket
+    /// Path to usb4-rdma daemon Unix socket (Linux)
     #[arg(long)]
     usb4_socket: Option<String>,
+    /// Explicit local USB4/Thunderbolt IPv4 address override (or `DUBU_USB4_IP`)
+    #[arg(long)]
+    usb4_addr: Option<String>,
     /// TCP bootstrap coordinator address (e.g. <host>:<port>)
     #[arg(long, default_value = "127.0.0.1:42100")]
     bootstrap: String,
@@ -94,6 +97,7 @@ impl DistArgs {
             world_size: self.world_size,
             bootstrap_addr: self.bootstrap.clone(),
             usb4_socket: self.usb4_socket.clone(),
+            usb4_addr: self.usb4_addr.clone(),
             layer_split: split,
             hetero_policy: HeteroPolicy::parse(&self.hetero_policy)?,
         })
@@ -1160,6 +1164,33 @@ fn cmd_info(
     if let Some(ref reason) = npu.unavailable_reason {
         println!("  Note             : {reason}");
     }
+    let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces();
+    println!("dubu-dist usb4 / network");
+    println!(
+        "  Host             : {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    if usb4_ifaces.is_empty() {
+        println!(
+            "  USB4-IP links    : none detected (use --usb4-addr or DUBU_USB4_IP to override)"
+        );
+    } else {
+        for iface in &usb4_ifaces {
+            println!(
+                "  USB4-IP link     : {} ({}) ip={} mtu={} speed={:.1} Gbps [{}]",
+                iface.name,
+                iface.description,
+                iface.ipv4,
+                iface.mtu,
+                iface.link_speed_gbps,
+                iface.kind.as_str()
+            );
+            if let Some(ref adv) = iface.advisory {
+                println!("  Advisory         : {adv}");
+            }
+        }
+    }
     if let Some(cfg) = stack {
         println!("dubu stack defaults");
         println!(
@@ -1383,9 +1414,64 @@ fn cmd_worker(
     Ok(())
 }
 
-fn cmd_rdma_bench(iters: usize, dist_cfg: DistConfig) -> Result<()> {
-    let comm = dubu_dist::init_comm(&dist_cfg)?
-        .context("rdma-bench requires --world-size >= 2 and --dist-mode tp|pp")?;
+fn cmd_rdma_bench(iters: usize, mut dist_cfg: DistConfig) -> Result<()> {
+    if dist_cfg.world_size >= 2 && dist_cfg.mode == ParallelMode::None {
+        dist_cfg.mode = ParallelMode::Auto;
+    }
+    let usb4_ifaces =
+        dubu_dist::net::discover_usb4_interfaces_with_override(dist_cfg.usb4_addr.as_deref());
+    let node_name = dubu_dist::net::local_hostname(&format!("rank-{}", dist_cfg.rank));
+    let local_cap = dubu_dist::NodeCapability {
+        node_name,
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        has_usb4_ip: !usb4_ifaces.is_empty(),
+        usb4_link_gbps: usb4_ifaces
+            .iter()
+            .map(|i| i.link_speed_gbps)
+            .fold(0.0f64, f64::max),
+        ..dubu_dist::NodeCapability::default()
+    };
+    let comm = dubu_dist::init_comm_with_capability(&dist_cfg, Some(local_cap))?
+        .context("rdma-bench requires --world-size >= 2")?;
+    if comm.rank() == 0 {
+        println!(
+            "=== Cluster Links (transport={}, wire={:?}, world={}) ===",
+            comm.transport_name(),
+            comm.wire_dtype(),
+            comm.world_size()
+        );
+        for (r, cap) in comm.peer_capabilities().iter().enumerate() {
+            println!(
+                "  rank {r}: {} [{}/{}] usb4_rdma={} usb4_ip={} ({:.1} Gbps)",
+                cap.node_name,
+                if cap.os.is_empty() {
+                    "?"
+                } else {
+                    cap.os.as_str()
+                },
+                if cap.arch.is_empty() {
+                    "?"
+                } else {
+                    cap.arch.as_str()
+                },
+                cap.has_usb4_rdma,
+                cap.has_usb4_ip,
+                cap.usb4_link_gbps
+            );
+        }
+        for link in comm.peer_links() {
+            println!(
+                "  link -> peer {}: kind={} {} -> {} (stripes={}, speed={:.1} Gbps)",
+                link.peer_rank,
+                link.kind.as_str(),
+                link.local_addr,
+                link.remote_addr,
+                link.stripes,
+                link.link_speed_gbps
+            );
+        }
+    }
     let rows = dubu_dist::bench_allreduce(
         &*comm,
         &[3072, 6144, 32768, 262144, 1_572_864, 4_194_304],
@@ -1393,7 +1479,7 @@ fn cmd_rdma_bench(iters: usize, dist_cfg: DistConfig) -> Result<()> {
     )?;
     if comm.rank() == 0 {
         println!(
-            "=== AllReduce Benchmark (transport={}, wire={:?}, world={}) ===",
+            "\n=== AllReduce Benchmark (transport={}, wire={:?}, world={}) ===",
             comm.transport_name(),
             comm.wire_dtype(),
             comm.world_size()
@@ -1402,6 +1488,40 @@ fn cmd_rdma_bench(iters: usize, dist_cfg: DistConfig) -> Result<()> {
             println!(
                 "  elems={:<8} wire={:>9} B | p50={:8.1} us | p95={:8.1} us | bw={:6.2} GB/s",
                 r.elems, r.wire_bytes, r.p50_us, r.p95_us, r.bw_gbs
+            );
+        }
+    }
+    let raw_rows = dubu_dist::bench_raw_exchange(
+        &*comm,
+        &[6144, 20480, 65536, 262144, 1_048_576, 4_194_304, 16_777_216],
+        iters,
+    )?;
+    if comm.rank() == 0 {
+        println!(
+            "\n=== Raw BF16 Full-Duplex Exchange Benchmark (TP wire primitive, transport={}) ===",
+            comm.transport_name()
+        );
+        for r in raw_rows {
+            println!(
+                "  bytes={:>9} B | p50={:8.1} us | p95={:8.1} us | bidir_bw={:6.2} GB/s",
+                r.bytes, r.p50_us, r.p95_us, r.bidir_bw_gbs
+            );
+        }
+    }
+    let p2p_rows = dubu_dist::bench_p2p_activations(
+        &*comm,
+        &[64, 8192, 16384, 262144, 4_194_304, 16_777_216],
+        iters,
+    )?;
+    if comm.rank() == 0 {
+        println!(
+            "\n=== P2P Activation Benchmark (rank 0 <-> rank 1, transport={}) ===",
+            comm.transport_name()
+        );
+        for r in p2p_rows {
+            println!(
+                "  bytes={:>9} B | half_rtt p50={:8.1} us p95={:8.1} us | 0->1={:5.2} GB/s | 1->0={:5.2} GB/s",
+                r.bytes, r.half_rtt_us, r.p95_half_rtt_us, r.fwd_bw_gbs, r.rev_bw_gbs
             );
         }
     }
@@ -2711,6 +2831,27 @@ mod launch_tests {
         assert_eq!(hetero_cfg.layer_split, None);
         assert_eq!(hetero_cfg.hetero_policy, HeteroPolicy::Memory);
         assert_eq!(hetero_cfg.world_size, 3);
+
+        let usb4_ip_cli = Cli::try_parse_from([
+            "dubu",
+            "rdma-bench",
+            "--world-size",
+            "2",
+            "--rank",
+            "0",
+            "--transport",
+            "usb4-ip",
+            "--usb4-addr",
+            "169.254.85.128",
+            "--bootstrap",
+            "192.168.1.42:42100",
+        ])?;
+        let Commands::RdmaBench { dist, .. } = usb4_ip_cli.command else {
+            anyhow::bail!("expected RdmaBench command");
+        };
+        let usb4_cfg = dist.to_config()?;
+        assert_eq!(usb4_cfg.transport, TransportKind::Usb4Ip);
+        assert_eq!(usb4_cfg.usb4_addr.as_deref(), Some("169.254.85.128"));
         Ok(())
     }
 }

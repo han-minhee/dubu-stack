@@ -3098,6 +3098,7 @@ pub fn flash_attention_ex(
 fn flash_attention_plane_narrow_kernel(
     q: &[f32],
     block_table: &[u32],
+    seq_lens: &[u32],
     k_cache: &[u32],
     v_cache: &[u32],
     sinks: &[f32],
@@ -3108,11 +3109,13 @@ fn flash_attention_plane_narrow_kernel(
     head_dim: u32,
     block_size: u32,
     row_stride_u32: u32,
+    max_blocks: u32,
     window_size: u32,
     scale: f32,
     #[comptime] has_sinks: bool,
     #[comptime] kv_q8: bool,
     #[comptime] elems_per_lane: u32,
+    #[comptime] batched: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -3121,7 +3124,16 @@ fn flash_attention_plane_narrow_kernel(
     let nh = n_heads as usize;
     let nkv = n_kv_heads as usize;
     let kv_h = h / (nh / nkv);
-    let kv_len = (pos_start as usize) + b + 1usize;
+    let kv_len = if batched {
+        seq_lens[b] as usize
+    } else {
+        (pos_start as usize) + b + 1usize
+    };
+    let bt_base = if batched {
+        b * (max_blocks as usize)
+    } else {
+        usize::new(0i64)
+    };
     let t_start = if window_size > 0u32 && kv_len > (window_size as usize) {
         kv_len - (window_size as usize)
     } else {
@@ -3155,39 +3167,49 @@ fn flash_attention_plane_narrow_kernel(
     let q8_off0 = sub0 * 9usize;
     let shift0 = ((d0 % 4usize) * 8usize) as u32;
 
-    for t in t_start..kv_len {
-        let blk_idx = t / (block_size as usize);
-        let slot = t % (block_size as usize);
-        let phys_blk = block_table[blk_idx] as usize;
-        let row_base =
-            ((phys_blk * (block_size as usize) + slot) * nkv + kv_h) * (row_stride_u32 as usize);
+    let bs = block_size as usize;
+    let r_stride = row_stride_u32 as usize;
+    let slot_step = nkv * r_stride;
+    if t_start < kv_len {
+        let first_blk = t_start / bs;
+        let last_blk = (kv_len - 1usize) / bs;
+        let mut blk_idx = first_blk;
+        while blk_idx <= last_blk {
+            let phys_blk = block_table[bt_base + blk_idx] as usize;
+            let slot_lo = select(blk_idx == first_blk, t_start % bs, 0usize);
+            let slot_hi = select(blk_idx == last_blk, ((kv_len - 1usize) % bs) + 1usize, bs);
+            let mut row_base = ((phys_blk * bs + slot_lo) * nkv + kv_h) * r_stride;
+            for _slot in slot_lo..slot_hi {
+                let local_dot = if elems_per_lane == 2u32 {
+                    let kp = read_kv_pair(k_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
+                    q0 * kp.extract(0usize) + q1 * kp.extract(1usize)
+                } else {
+                    q0 * read_kv_elem(k_cache, row_base, d0, kv_q8)
+                };
 
-        let local_dot = if elems_per_lane == 2u32 {
-            let kp = read_kv_pair(k_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
-            q0 * kp.extract(0usize) + q1 * kp.extract(1usize)
-        } else {
-            q0 * read_kv_elem(k_cache, row_base, d0, kv_q8)
-        };
+                let score = plane_sum(local_dot) * scale;
+                let m_new = f32::max(m_i, score);
+                let alpha = f32::exp(m_i - m_new);
+                let p = f32::exp(score - m_new);
 
-        let score = plane_sum(local_dot) * scale;
-        let m_new = f32::max(m_i, score);
-        let alpha = f32::exp(m_i - m_new);
-        let p = f32::exp(score - m_new);
+                if elems_per_lane == 2u32 {
+                    let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
+                    acc0 = fma(p, vp.extract(0usize), acc0 * alpha);
+                    acc1 = fma(p, vp.extract(1usize), acc1 * alpha);
+                } else {
+                    let vv = read_kv_elem(v_cache, row_base, d0, kv_q8);
+                    acc0 = fma(p, vv, acc0 * alpha);
+                }
 
-        if elems_per_lane == 2u32 {
-            let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
-            acc0 = fma(p, vp.extract(0usize), acc0 * alpha);
-            acc1 = fma(p, vp.extract(1usize), acc1 * alpha);
-        } else {
-            let vv = read_kv_elem(v_cache, row_base, d0, kv_q8);
-            acc0 = fma(p, vv, acc0 * alpha);
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+                row_base += slot_step;
+            }
+            blk_idx += 1usize;
         }
-
-        l_i = l_i * alpha + p;
-        m_i = m_new;
     }
 
-    let inv_l = 1.0f32 / l_i;
+    let inv_l = select(l_i > 0.0f32, 1.0f32 / l_i, 0.0f32);
     out[q_base + d0] = acc0 * inv_l;
     if elems_per_lane == 2u32 {
         out[q_base + d0 + 1usize] = acc1 * inv_l;
@@ -3264,36 +3286,44 @@ fn flash_attention_split_kv_narrow_kernel(
     let q8_off0 = sub0 * 9usize;
     let shift0 = ((d0 % 4usize) * 8usize) as u32;
 
+    let bs = block_size as usize;
+    let r_stride = row_stride_u32 as usize;
+    let slot_step = nkv * r_stride;
     if s_start < s_end {
-        for t in s_start..s_end {
-            let blk_idx = t / (block_size as usize);
-            let slot = t % (block_size as usize);
+        let first_blk = s_start / bs;
+        let last_blk = (s_end - 1usize) / bs;
+        let mut blk_idx = first_blk;
+        while blk_idx <= last_blk {
             let phys_blk = block_table[blk_idx] as usize;
-            let row_base = ((phys_blk * (block_size as usize) + slot) * nkv + kv_h)
-                * (row_stride_u32 as usize);
+            let slot_lo = select(blk_idx == first_blk, s_start % bs, 0usize);
+            let slot_hi = select(blk_idx == last_blk, ((s_end - 1usize) % bs) + 1usize, bs);
+            let mut row_base = ((phys_blk * bs + slot_lo) * nkv + kv_h) * r_stride;
+            for _slot in slot_lo..slot_hi {
+                let local_dot = if elems_per_lane == 2u32 {
+                    let kp = read_kv_pair(k_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
+                    q0 * kp.extract(0usize) + q1 * kp.extract(1usize)
+                } else {
+                    q0 * read_kv_elem(k_cache, row_base, d0, kv_q8)
+                };
 
-            let local_dot = if elems_per_lane == 2u32 {
-                let kp = read_kv_pair(k_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
-                q0 * kp.extract(0usize) + q1 * kp.extract(1usize)
-            } else {
-                q0 * read_kv_elem(k_cache, row_base, d0, kv_q8)
-            };
+                let score = plane_sum(local_dot) * scale;
+                let m_new = f32::max(m_i, score);
+                let alpha = f32::exp(m_i - m_new);
+                let p = f32::exp(score - m_new);
 
-            let score = plane_sum(local_dot) * scale;
-            let m_new = f32::max(m_i, score);
-            let alpha = f32::exp(m_i - m_new);
-            let p = f32::exp(score - m_new);
-
-            if elems_per_lane == 2u32 {
-                let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
-                acc0 = fma(p, vp.extract(0usize), acc0 * alpha);
-                acc1 = fma(p, vp.extract(1usize), acc1 * alpha);
-            } else {
-                let vv = read_kv_elem(v_cache, row_base, d0, kv_q8);
-                acc0 = fma(p, vv, acc0 * alpha);
+                if elems_per_lane == 2u32 {
+                    let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
+                    acc0 = fma(p, vp.extract(0usize), acc0 * alpha);
+                    acc1 = fma(p, vp.extract(1usize), acc1 * alpha);
+                } else {
+                    let vv = read_kv_elem(v_cache, row_base, d0, kv_q8);
+                    acc0 = fma(p, vv, acc0 * alpha);
+                }
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+                row_base += slot_step;
             }
-            l_i = l_i * alpha + p;
-            m_i = m_new;
+            blk_idx += 1usize;
         }
     }
 
@@ -3403,57 +3433,65 @@ fn flash_attention_split_kv_gqa4_w64_kernel(
     let q8_off0 = sub0 * 9usize;
     let shift0 = ((d0 % 4usize) * 8usize) as u32;
 
+    let bs = block_size as usize;
+    let r_stride = row_stride_u32 as usize;
+    let slot_step = nkv * r_stride;
     if s_start < s_end {
-        for t in s_start..s_end {
-            let blk_idx = t / (block_size as usize);
-            let slot = t % (block_size as usize);
+        let first_blk = s_start / bs;
+        let last_blk = (s_end - 1usize) / bs;
+        let mut blk_idx = first_blk;
+        while blk_idx <= last_blk {
             let phys_blk = block_table[blk_idx] as usize;
-            let row_base = ((phys_blk * (block_size as usize) + slot) * nkv + kv_h)
-                * (row_stride_u32 as usize);
+            let slot_lo = select(blk_idx == first_blk, s_start % bs, 0usize);
+            let slot_hi = select(blk_idx == last_blk, ((s_end - 1usize) % bs) + 1usize, bs);
+            let mut row_base = ((phys_blk * bs + slot_lo) * nkv + kv_h) * r_stride;
+            for _slot in slot_lo..slot_hi {
+                let kp = read_kv_pair(k_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
+                let ka = kp.extract(0usize);
+                let kb = kp.extract(1usize);
 
-            let kp = read_kv_pair(k_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
-            let ka = kp.extract(0usize);
-            let kb = kp.extract(1usize);
+                let sc0 = plane_sum(q0a * ka + q0b * kb) * scale;
+                let sc1 = plane_sum(q1a * ka + q1b * kb) * scale;
+                let sc2 = plane_sum(q2a * ka + q2b * kb) * scale;
+                let sc3 = plane_sum(q3a * ka + q3b * kb) * scale;
 
-            let sc0 = plane_sum(q0a * ka + q0b * kb) * scale;
-            let sc1 = plane_sum(q1a * ka + q1b * kb) * scale;
-            let sc2 = plane_sum(q2a * ka + q2b * kb) * scale;
-            let sc3 = plane_sum(q3a * ka + q3b * kb) * scale;
+                let m0n = f32::max(m0, sc0);
+                let al0 = f32::exp(m0 - m0n);
+                let p0 = f32::exp(sc0 - m0n);
+                let m1n = f32::max(m1, sc1);
+                let al1 = f32::exp(m1 - m1n);
+                let p1 = f32::exp(sc1 - m1n);
+                let m2n = f32::max(m2, sc2);
+                let al2 = f32::exp(m2 - m2n);
+                let p2 = f32::exp(sc2 - m2n);
+                let m3n = f32::max(m3, sc3);
+                let al3 = f32::exp(m3 - m3n);
+                let p3 = f32::exp(sc3 - m3n);
 
-            let m0n = f32::max(m0, sc0);
-            let al0 = f32::exp(m0 - m0n);
-            let p0 = f32::exp(sc0 - m0n);
-            let m1n = f32::max(m1, sc1);
-            let al1 = f32::exp(m1 - m1n);
-            let p1 = f32::exp(sc1 - m1n);
-            let m2n = f32::max(m2, sc2);
-            let al2 = f32::exp(m2 - m2n);
-            let p2 = f32::exp(sc2 - m2n);
-            let m3n = f32::max(m3, sc3);
-            let al3 = f32::exp(m3 - m3n);
-            let p3 = f32::exp(sc3 - m3n);
+                let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
+                let va = vp.extract(0usize);
+                let vb = vp.extract(1usize);
 
-            let vp = read_kv_pair(v_cache, row_base, d0, q8_off0, in_sub_w0, shift0, kv_q8);
-            let va = vp.extract(0usize);
-            let vb = vp.extract(1usize);
+                a0a = fma(p0, va, a0a * al0);
+                a0b = fma(p0, vb, a0b * al0);
+                a1a = fma(p1, va, a1a * al1);
+                a1b = fma(p1, vb, a1b * al1);
+                a2a = fma(p2, va, a2a * al2);
+                a2b = fma(p2, vb, a2b * al2);
+                a3a = fma(p3, va, a3a * al3);
+                a3b = fma(p3, vb, a3b * al3);
 
-            a0a = fma(p0, va, a0a * al0);
-            a0b = fma(p0, vb, a0b * al0);
-            a1a = fma(p1, va, a1a * al1);
-            a1b = fma(p1, vb, a1b * al1);
-            a2a = fma(p2, va, a2a * al2);
-            a2b = fma(p2, vb, a2b * al2);
-            a3a = fma(p3, va, a3a * al3);
-            a3b = fma(p3, vb, a3b * al3);
-
-            l0 = l0 * al0 + p0;
-            m0 = m0n;
-            l1 = l1 * al1 + p1;
-            m1 = m1n;
-            l2 = l2 * al2 + p2;
-            m2 = m2n;
-            l3 = l3 * al3 + p3;
-            m3 = m3n;
+                l0 = l0 * al0 + p0;
+                m0 = m0n;
+                l1 = l1 * al1 + p1;
+                m1 = m1n;
+                l2 = l2 * al2 + p2;
+                m2 = m2n;
+                l3 = l3 * al3 + p3;
+                m3 = m3n;
+                row_base += slot_step;
+            }
+            blk_idx += 1usize;
         }
     }
 
@@ -4227,6 +4265,7 @@ pub fn flash_attention_ex_with_split(
                 CubeDim::new_1d(dev.plane_size_min),
                 q.as_arg(),
                 block_table.as_arg(),
+                block_table.as_arg(),
                 k_cache.as_arg(),
                 v_cache.as_arg(),
                 sinks_buf.as_arg(),
@@ -4237,11 +4276,13 @@ pub fn flash_attention_ex_with_split(
                 head_dim as u32,
                 block_size as u32,
                 row_stride_u32 as u32,
+                0u32,
                 cfg.window_size as u32,
                 cfg.scale,
                 has_sinks,
                 kv_q8,
                 elems_per_lane,
+                false,
             );
         }
         dev.record_launch();
@@ -4329,6 +4370,38 @@ pub fn flash_attention_decode_batched(
                 has_sinks,
                 kv_q8,
                 words_per_lane,
+                true,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
+    if plane_dim >= 8 && (head_dim == plane_dim || head_dim == 2 * plane_dim) {
+        let elems_per_lane = (head_dim / plane_dim) as u32;
+        unsafe {
+            flash_attention_plane_narrow_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(batch as u32, n_heads as u32, 1),
+                CubeDim::new_1d(dev.plane_size_min),
+                q.as_arg(),
+                block_tables.as_arg(),
+                seq_lens.as_arg(),
+                k_cache.as_arg(),
+                v_cache.as_arg(),
+                sinks_buf.as_arg(),
+                out.as_arg(),
+                0u32,
+                n_heads as u32,
+                n_kv_heads as u32,
+                head_dim as u32,
+                block_size as u32,
+                row_stride_u32 as u32,
+                max_blocks as u32,
+                cfg.window_size as u32,
+                cfg.scale,
+                has_sinks,
+                kv_q8,
+                elems_per_lane,
                 true,
             );
         }
