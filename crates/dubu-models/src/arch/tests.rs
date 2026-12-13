@@ -1710,6 +1710,220 @@ fn synthetic_inkling2_loop_attnres_relpos_shortconv_situ_moe_parity() {
 }
 
 #[test]
+fn inkling2_single_node_q8_gguf_loads_packed_moe_and_matches_cpu() {
+    let mut rng = Rng::new(4042);
+    let h = 64usize;
+    let emb_rows = 32usize;
+    let vocab_unpadded = 24usize;
+    let n_layers = 2usize;
+    let nh = 2usize;
+    let nkv = 1usize;
+    let hd = 32usize;
+    let n_rel = 4usize;
+    let rel_extent = 5usize;
+    let k_conv = 3usize;
+    let n_experts = 4usize;
+    let e_inter = 32usize;
+
+    let mut w = GgufBuilder::new();
+    w.add_str("general.architecture", "inkling2_loop");
+    w.add_u32("inkling2_loop.block_count", n_layers as u32);
+    w.add_u32("inkling2_loop.embedding_length", h as u32);
+    w.add_u32("inkling2_loop.feed_forward_length", e_inter as u32);
+    w.add_u32("inkling2_loop.expert_feed_forward_length", e_inter as u32);
+    w.add_u32("inkling2_loop.expert_count", n_experts as u32);
+    w.add_u32("inkling2_loop.expert_used_count", 2);
+    w.add_u32("inkling2_loop.attention.head_count", nh as u32);
+    w.add_u32("inkling2_loop.attention.head_count_kv", nkv as u32);
+    w.add_u32("inkling2_loop.attention.key_length", hd as u32);
+    w.add_f32("inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6);
+    w.add_bool_array("inkling2_loop.sliding_window_pattern", &[true, false]);
+    w.add_u32("inkling2_loop.attention.sliding_window", 4);
+    w.add_u32("inkling2_loop.attention.relative_extent", rel_extent as u32);
+    w.add_u32("inkling2_loop.attention_residual.block_size", 2);
+    w.add_u32("inkling2_loop.shortconv.l_cache", k_conv as u32);
+    w.add_u32("inkling2_loop.vocab_size", emb_rows as u32);
+    w.add_u32("inkling2_loop.vocab_size_unpadded", vocab_unpadded as u32);
+    w.add_f32("inkling2_loop.final_logit_softcapping", 25.0);
+
+    w.add_mat("token_embd.weight", h, emb_rows, &mut rng, 0.2);
+    w.add_mat("output.weight", h, emb_rows, &mut rng, 0.2);
+    w.add_vec("token_embd_norm.weight", &rng.norm_vec(h));
+    w.add_vec("output_norm.weight", &rng.norm_vec(h));
+    w.add_vec("output_res_query.weight", &rng.vec(h, 0.2));
+
+    for l in 0..n_layers {
+        let is_swa = l == 0;
+        w.add_mat(
+            &format!("blk.{l}.attn_q.weight"),
+            h,
+            nh * hd,
+            &mut rng,
+            0.15,
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_k.weight"),
+            h,
+            nkv * hd,
+            &mut rng,
+            0.15,
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_v.weight"),
+            h,
+            nkv * hd,
+            &mut rng,
+            0.15,
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_output.weight"),
+            nh * hd,
+            h,
+            &mut rng,
+            0.15,
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_gate.weight"),
+            h,
+            nh * hd,
+            &mut rng,
+            0.15,
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_sink_proj.weight"),
+            h,
+            nh,
+            &mut rng,
+            0.15,
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_rel.weight"),
+            h,
+            nh * n_rel,
+            &mut rng,
+            0.15,
+        );
+        w.add_vec(
+            &format!("blk.{l}.attn_rel_bias.weight"),
+            &rng.vec(n_rel * (rel_extent - 1), 0.15),
+        );
+        w.add_vec(
+            &format!("blk.{l}.attn_k_conv.weight"),
+            &rng.vec(k_conv * nkv * hd, 0.15),
+        );
+        w.add_vec(
+            &format!("blk.{l}.attn_v_conv.weight"),
+            &rng.vec(k_conv * nkv * hd, 0.15),
+        );
+        w.add_vec(
+            &format!("blk.{l}.attn_post_conv.weight"),
+            &rng.vec(k_conv * h, 0.15),
+        );
+        w.add_vec(
+            &format!("blk.{l}.ffn_post_conv.weight"),
+            &rng.vec(k_conv * h, 0.15),
+        );
+        if is_swa {
+            w.add_vec(&format!("blk.{l}.attn_norm.weight"), &rng.norm_vec(h));
+        } else {
+            w.add_vec(&format!("blk.{l}.attn_q_inp_norm.weight"), &rng.norm_vec(h));
+            w.add_vec(&format!("blk.{l}.attn_k_inp_norm.weight"), &rng.norm_vec(h));
+            w.add_vec(&format!("blk.{l}.attn_v_inp_norm.weight"), &rng.norm_vec(h));
+            w.add_mat(
+                &format!("blk.{l}.attn_k_conv_proj.weight"),
+                h,
+                nkv * k_conv,
+                &mut rng,
+                0.15,
+            );
+            w.add_mat(
+                &format!("blk.{l}.attn_v_conv_proj.weight"),
+                h,
+                nkv * k_conv,
+                &mut rng,
+                0.15,
+            );
+            w.add_vec(
+                &format!("blk.{l}.attn_res_query.weight"),
+                &rng.vec(3 * h, 0.15),
+            );
+        }
+        w.add_vec(&format!("blk.{l}.ffn_res_query.weight"), &rng.vec(h, 0.15));
+        w.add_vec(&format!("blk.{l}.ffn_norm.weight"), &rng.norm_vec(h));
+        w.add_mat(
+            &format!("blk.{l}.ffn_gate_inp.weight"),
+            h,
+            n_experts,
+            &mut rng,
+            0.15,
+        );
+        w.add_3d_q8(
+            &format!("blk.{l}.ffn_gate_up_exps.weight"),
+            h,
+            2 * e_inter,
+            n_experts,
+            &mut rng,
+            0.15,
+        );
+        w.add_3d_q8(
+            &format!("blk.{l}.ffn_down_exps.weight"),
+            e_inter,
+            h,
+            n_experts,
+            &mut rng,
+            0.15,
+        );
+    }
+
+    let (_guard, gguf) = w.open("inkling2_q8_single");
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    let cpu = CpuInkling2Model::from_gguf(&gguf, cfg.clone()).unwrap();
+    let dev = gpu_device();
+    let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
+
+    let crate::ModelWeightsVariant::Inkling2(ref iw) = gpu.weights.variant else {
+        panic!("expected Inkling2 weights");
+    };
+    for (l, layer) in iw.layers.iter().enumerate() {
+        assert!(
+            matches!(
+                layer.ffn,
+                crate::arch::inkling2::Inkling2FfnWeights::PackedMoe {
+                    gate: super::PackedMoeProj::Q8_0SoA { .. },
+                    up: super::PackedMoeProj::Q8_0SoA { .. },
+                    down: super::PackedMoeProj::Q8_0SoA { .. },
+                    ..
+                }
+            ),
+            "layer {l} expected Q8_0SoA PackedMoe fast path"
+        );
+    }
+
+    let kv_cfg = cfg.kv_cache_config(&dev.profile, 64, KvDType::F16).unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut seq = kv.new_sequence(&dev);
+    let mut scratch = ExecutionScratch::new(&dev, &cfg, 8);
+
+    let prompt = [1u32, 4, 2];
+    gpu.forward_logits_gpu(&prompt, &mut kv, &mut seq, 0, &mut scratch)
+        .unwrap();
+    let gpu_prefill = gpu.read_logits(&scratch).unwrap()[..vocab_unpadded].to_vec();
+    let cpu_prefill = cpu.forward(&prompt);
+    assert_logits_close(
+        "inkling2 q8 PackedMoe prefill",
+        &gpu_prefill,
+        &cpu_prefill,
+        2e-2,
+    );
+
+    gpu.forward_logits_gpu(&[5u32], &mut kv, &mut seq, prompt.len(), &mut scratch)
+        .unwrap();
+    let gpu_dec = gpu.read_logits(&scratch).unwrap()[..vocab_unpadded].to_vec();
+    let cpu_dec = cpu.forward(&[1, 4, 2, 5]);
+    assert_logits_close("inkling2 q8 PackedMoe decode", &gpu_dec, &cpu_dec, 2e-2);
+}
+
+#[test]
 fn synthetic_minimax_m3_msa_partial_rope_swiglu_oai_moe_parity() {
     let mut rng = Rng::new(4005);
     let h = 16usize;

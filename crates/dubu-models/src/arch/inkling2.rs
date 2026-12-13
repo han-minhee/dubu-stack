@@ -548,7 +548,29 @@ pub fn load_inkling2_weights_dist(
             .unwrap_or(false);
         let gu_scale = load_opt_host_vec(gguf, &format!("blk.{l}.ffn_gate_up_exps.scale"))?;
         let dn_scale = load_opt_host_vec(gguf, &format!("blk.{l}.ffn_down_exps.scale"))?;
-        let ffn = if is_tp || gu_scale.is_some() || dn_scale.is_some() {
+        let gate_up_3d = format!("blk.{l}.ffn_gate_up_exps.weight");
+        let gate_3d = format!("blk.{l}.ffn_gate_exps.weight");
+        let up_3d = format!("blk.{l}.ffn_up_exps.weight");
+        let down_3d = format!("blk.{l}.ffn_down_exps.weight");
+        let use_q8_packed_moe = cfg.n_experts > 0
+            && l >= cfg.frontier.n_layer_dense_lead
+            && cfg.hidden_size.is_multiple_of(32)
+            && cfg.expert_intermediate_size.is_multiple_of(32)
+            && gguf.tensors.contains_key(&down_3d)
+            && (gguf.tensors.contains_key(&gate_up_3d)
+                || (gguf.tensors.contains_key(&gate_3d) && gguf.tensors.contains_key(&up_3d)))
+            && gguf
+                .tensor_info(&down_3d)
+                .ok()
+                .and_then(|i| i.ggml_type.to_dtype().ok())
+                == Some(DType::Q8_0)
+            && gguf
+                .tensor_info(&gate_up_3d)
+                .or_else(|_| gguf.tensor_info(&gate_3d))
+                .ok()
+                .and_then(|i| i.ggml_type.to_dtype().ok())
+                == Some(DType::Q8_0);
+        let ffn = if is_tp || gu_scale.is_some() || dn_scale.is_some() || use_q8_packed_moe {
             load_inkling2_sharded_moe(
                 dev,
                 gguf,
