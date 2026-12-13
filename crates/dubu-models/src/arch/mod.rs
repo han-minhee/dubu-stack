@@ -2057,7 +2057,7 @@ impl PackedMoeProj {
     }
 }
 
-fn upload_q8_0_soa_moe(
+pub(super) fn upload_q8_0_soa_moe(
     dev: &UmaDevice,
     parts: &[(&[u8], usize)],
     n_experts: usize,

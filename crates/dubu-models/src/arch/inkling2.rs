@@ -1,16 +1,63 @@
+use dubu_core::{DType, DubuShardFile, dequantize_row};
 use dubu_gguf::GgufFile;
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, hyperconn, norm, rope, shortconv};
-use dubu_kv::{PagedKvCache, SequenceKv};
+use dubu_kernels::{
+    GpuBuffer, UmaDevice, activation, attention, hyperconn, moe, norm, rope, shortconv,
+    uma_quant_kernels,
+};
+use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
+use std::time::Instant;
 
 use crate::arch::{
-    CpuFrontierFfn, FrontierFfnWeights, add_inplace, copy_slice, cpu_forward_ffn, cpu_l2_clip,
-    cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul, cpu_rms_norm,
-    cpu_rms_norm_no_weight, cpu_sigmoid, interleave_pair, load_frontier_ffn_weights, load_matrix,
-    load_opt_matrix, load_opt_vec, load_vec, scale_rows_by_vec,
+    CpuFrontierFfn, FrontierFfnWeights, PackedMoeProj, add_inplace, copy_slice, cpu_forward_ffn,
+    cpu_l2_clip, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
+    cpu_rms_norm, cpu_rms_norm_no_weight, cpu_sigmoid, dist_pp_recv_residual,
+    dist_pp_send_residual, dist_tp_allreduce_gpu_inplace, interleave_pair,
+    load_frontier_ffn_weights, load_matrix, load_opt_host_vec, load_opt_vec, load_vec,
+    scale_rows_by_vec, upload_q8_0_soa_moe,
 };
-use crate::config::{ModelConfig, Result};
+use crate::config::{ModelArch, ModelConfig, ModelError, Result};
+use crate::dist::DistContext;
+use crate::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-use crate::weights::{LoadOptions, read_f32_vector};
+use crate::weights::{
+    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
+    load_shard_packed_moe, load_shard_vec, read_f32_vector,
+};
+
+#[allow(clippy::large_enum_variant)]
+pub enum Inkling2FfnWeights {
+    Frontier(FrontierFfnWeights),
+    PackedMoe {
+        router: WeightMatrix,
+        bias: Option<GpuBuffer>,
+        gate: PackedMoeProj,
+        up: PackedMoeProj,
+        down: PackedMoeProj,
+        d_ff: usize,
+    },
+}
+
+impl Inkling2FfnWeights {
+    pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
+        match self {
+            Self::Frontier(f) => f.gpu_bytes(n_experts_used),
+            Self::PackedMoe {
+                router,
+                bias,
+                gate,
+                up,
+                down,
+                ..
+            } => {
+                router.gpu_bytes()
+                    + bias.as_ref().map_or(0, GpuBuffer::byte_len) as u64
+                    + gate.byte_size()
+                    + up.byte_size()
+                    + down.byte_size()
+            }
+        }
+    }
+}
 
 pub struct Inkling2LoopCtrl {
     pub msg_query: GpuBuffer, // [4, hidden_size]
@@ -20,6 +67,7 @@ pub struct Inkling2LoopCtrl {
 }
 
 pub struct Inkling2LayerWeights {
+    pub global_layer_idx: usize,
     pub is_swa: bool,
     pub wq: WeightMatrix,
     pub wk: WeightMatrix,
@@ -44,11 +92,11 @@ pub struct Inkling2LayerWeights {
     pub attn_res_query: Option<GpuBuffer>, // [1 or 3, hidden]
     pub ffn_res_query: GpuBuffer,          // [hidden]
     pub ffn_norm: GpuBuffer,
-    pub ffn: FrontierFfnWeights,
+    pub ffn: Inkling2FfnWeights,
 }
 
 pub struct Inkling2Weights {
-    pub tok_norm: GpuBuffer,
+    pub tok_norm: Option<GpuBuffer>,
     pub layers: Vec<Inkling2LayerWeights>,
     pub loop_ctrls: Vec<Inkling2LoopCtrl>,
     pub output_res_query: Option<GpuBuffer>,
@@ -56,7 +104,7 @@ pub struct Inkling2Weights {
 
 impl Inkling2Weights {
     pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
-        let mut total = self.tok_norm.byte_len() as u64;
+        let mut total = self.tok_norm.as_ref().map_or(0, GpuBuffer::byte_len) as u64;
         for l in &self.layers {
             total += l.wq.gpu_bytes()
                 + l.wk.gpu_bytes()
@@ -92,6 +140,312 @@ fn token_norm_name(gguf: &GgufFile) -> &'static str {
     }
 }
 
+fn quantize_f32_rows_to_q8_0(src: &[f32], cols: usize) -> Vec<u8> {
+    let rb = DType::Q8_0.row_bytes(cols).expect("cols % 32 == 0");
+    let rows = src.len() / cols;
+    let mut out = vec![0u8; rows * rb];
+    for r in 0..rows {
+        let row = &src[r * cols..(r + 1) * cols];
+        for (b, blk) in out[r * rb..(r + 1) * rb]
+            .as_chunks_mut::<34>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let sl = &row[b * 32..(b + 1) * 32];
+            let amax = sl.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            blk[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            for (j, &v) in sl.iter().enumerate() {
+                blk[2 + j] = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+            }
+        }
+    }
+    out
+}
+
+fn load_inkling2_sharded_moe(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    l: usize,
+    cfg: &ModelConfig,
+    opts: &LoadOptions,
+    rank: usize,
+    tp_ws: usize,
+    gu_scale: Option<&[f32]>,
+    dn_scale: Option<&[f32]>,
+    bytes: &mut u64,
+) -> Result<Inkling2FfnWeights> {
+    let h = cfg.hidden_size;
+    let d_ff = cfg.expert_intermediate_size;
+    let n_exp = cfg.n_experts;
+    if !d_ff.is_multiple_of(tp_ws) {
+        return Err(ModelError::Unsupported(format!(
+            "Inkling2 layer {l}: expert_intermediate_size ({d_ff}) not divisible by TP={tp_ws}"
+        )));
+    }
+    let local_d_ff = d_ff / tp_ws;
+    let r0 = rank * local_d_ff;
+
+    let router = load_matrix(
+        dev,
+        gguf,
+        &format!("blk.{l}.ffn_gate_inp.weight"),
+        opts,
+        bytes,
+    )?;
+    let bias = load_opt_vec(dev, gguf, &format!("blk.{l}.exp_probs_b.bias"), bytes)?
+        .or(load_opt_vec(
+            dev,
+            gguf,
+            &format!("blk.{l}.ffn_exp_probs_b.weight"),
+            bytes,
+        )?)
+        .or(load_opt_vec(
+            dev,
+            gguf,
+            &format!("blk.{l}.ffn_exp_probs_b"),
+            bytes,
+        )?);
+
+    let gate_up_3d = format!("blk.{l}.ffn_gate_up_exps.weight");
+    let gate_3d = format!("blk.{l}.ffn_gate_exps.weight");
+    let up_3d = format!("blk.{l}.ffn_up_exps.weight");
+    let down_3d = format!("blk.{l}.ffn_down_exps.weight");
+
+    let dn_info = gguf.tensor_info(&down_3d)?;
+    let (dn_slices, dn_rows, dn_cols) = dn_info.shape_3d()?;
+    let dn_dt = dn_info.ggml_type.to_dtype()?;
+    if dn_slices != n_exp || dn_rows != h || dn_cols != d_ff {
+        return Err(ModelError::Unsupported(format!(
+            "invalid Inkling2 down_exps shape [{dn_slices}, {dn_rows}, {dn_cols}] at layer {l}"
+        )));
+    }
+    let gu_dt = if gguf.tensors.contains_key(&gate_up_3d) {
+        gguf.tensor_info(&gate_up_3d)?.ggml_type.to_dtype()?
+    } else {
+        gguf.tensor_info(&gate_3d)?.ggml_type.to_dtype()?
+    };
+
+    let use_f32_pack = !h.is_multiple_of(32)
+        || !local_d_ff.is_multiple_of(32)
+        || (matches!(gu_dt, DType::F32 | DType::F16 | DType::BF16)
+            && matches!(dn_dt, DType::F32 | DType::F16 | DType::BF16)
+            && h <= 1024
+            && local_d_ff <= 1024);
+
+    let (mut gate_q8, mut up_q8, mut gate_f32, mut up_f32) = if use_f32_pack {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::with_capacity(n_exp * local_d_ff * h),
+            Vec::with_capacity(n_exp * local_d_ff * h),
+        )
+    } else {
+        let rb = DType::Q8_0.row_bytes(h)?;
+        (
+            Vec::with_capacity(n_exp * local_d_ff * rb),
+            Vec::with_capacity(n_exp * local_d_ff * rb),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+
+    if gguf.tensors.contains_key(&gate_up_3d) {
+        let gu_info = gguf.tensor_info(&gate_up_3d)?;
+        let (slices, total_rows, cols) = gu_info.shape_3d()?;
+        if slices != n_exp || total_rows != 2 * d_ff || cols != h {
+            return Err(ModelError::Unsupported(format!(
+                "invalid Inkling2 gate_up_exps shape [{slices}, {total_rows}, {cols}] at layer {l}"
+            )));
+        }
+        let rb = gu_dt.row_bytes(cols)?;
+        let mut tmp_row = vec![0.0f32; cols];
+        for e in 0..n_exp {
+            let exp_bytes = gguf.tensor_3d_slice_bytes(&gate_up_3d, e)?;
+            let sc = gu_scale.and_then(|s| s.get(e).copied()).unwrap_or(1.0);
+            for (dst_q8, dst_f32, base_row) in [
+                (&mut gate_q8, &mut gate_f32, r0),
+                (&mut up_q8, &mut up_f32, d_ff + r0),
+            ] {
+                if !use_f32_pack && gu_dt == DType::Q8_0 && gu_scale.is_none() {
+                    let s0 = base_row * rb;
+                    let s1 = (base_row + local_d_ff) * rb;
+                    dst_q8.extend_from_slice(&exp_bytes[s0..s1]);
+                } else {
+                    let mut exp_f32 = Vec::with_capacity(local_d_ff * cols);
+                    for r in base_row..base_row + local_d_ff {
+                        dequantize_row(gu_dt, &exp_bytes[r * rb..(r + 1) * rb], &mut tmp_row)?;
+                        if sc != 1.0 {
+                            for v in &mut tmp_row {
+                                *v *= sc;
+                            }
+                        }
+                        exp_f32.extend_from_slice(&tmp_row);
+                    }
+                    if use_f32_pack {
+                        dst_f32.extend_from_slice(&exp_f32);
+                    } else {
+                        dst_q8.extend_from_slice(&quantize_f32_rows_to_q8_0(&exp_f32, cols));
+                    }
+                }
+            }
+        }
+    } else if gguf.tensors.contains_key(&gate_3d) && gguf.tensors.contains_key(&up_3d) {
+        for (name, dst_q8, dst_f32) in [
+            (&gate_3d, &mut gate_q8, &mut gate_f32),
+            (&up_3d, &mut up_q8, &mut up_f32),
+        ] {
+            let info = gguf.tensor_info(name)?;
+            let (slices, rows, cols) = info.shape_3d()?;
+            if slices != n_exp || rows != d_ff || cols != h {
+                return Err(ModelError::Unsupported(format!(
+                    "invalid Inkling2 {name} shape [{slices}, {rows}, {cols}]"
+                )));
+            }
+            let dt = info.ggml_type.to_dtype()?;
+            let rb = dt.row_bytes(cols)?;
+            let mut tmp_row = vec![0.0f32; cols];
+            for e in 0..n_exp {
+                let exp_bytes = gguf.tensor_3d_slice_bytes(name, e)?;
+                let sc = gu_scale.and_then(|s| s.get(e).copied()).unwrap_or(1.0);
+                if !use_f32_pack && dt == DType::Q8_0 && gu_scale.is_none() {
+                    dst_q8.extend_from_slice(&exp_bytes[r0 * rb..(r0 + local_d_ff) * rb]);
+                } else {
+                    let mut exp_f32 = Vec::with_capacity(local_d_ff * cols);
+                    for r in r0..r0 + local_d_ff {
+                        dequantize_row(dt, &exp_bytes[r * rb..(r + 1) * rb], &mut tmp_row)?;
+                        if sc != 1.0 {
+                            for v in &mut tmp_row {
+                                *v *= sc;
+                            }
+                        }
+                        exp_f32.extend_from_slice(&tmp_row);
+                    }
+                    if use_f32_pack {
+                        dst_f32.extend_from_slice(&exp_f32);
+                    } else {
+                        dst_q8.extend_from_slice(&quantize_f32_rows_to_q8_0(&exp_f32, cols));
+                    }
+                }
+            }
+        }
+    } else {
+        return Err(ModelError::Unsupported(format!(
+            "missing packed MoE expert tensors for layer {l}"
+        )));
+    }
+
+    let (gate, up) = if use_f32_pack {
+        let g = dev.create_f32(&gate_f32);
+        let u = dev.create_f32(&up_f32);
+        *bytes += (g.byte_len() + u.byte_len()) as u64;
+        (
+            PackedMoeProj::F32 {
+                buf: g,
+                n_experts: n_exp,
+                rows_per_expert: local_d_ff,
+                cols: h,
+            },
+            PackedMoeProj::F32 {
+                buf: u,
+                n_experts: n_exp,
+                rows_per_expert: local_d_ff,
+                cols: h,
+            },
+        )
+    } else {
+        (
+            upload_q8_0_soa_moe(
+                dev,
+                &[(&gate_q8, n_exp * local_d_ff)],
+                n_exp,
+                local_d_ff,
+                h,
+                bytes,
+            )?,
+            upload_q8_0_soa_moe(
+                dev,
+                &[(&up_q8, n_exp * local_d_ff)],
+                n_exp,
+                local_d_ff,
+                h,
+                bytes,
+            )?,
+        )
+    };
+
+    let dn_rb = dn_dt.row_bytes(d_ff)?;
+    let mut down_f32 = if use_f32_pack {
+        Vec::with_capacity(n_exp * h * local_d_ff)
+    } else {
+        Vec::new()
+    };
+    let mut down_q8 = if !use_f32_pack {
+        Vec::with_capacity(n_exp * h * DType::Q8_0.row_bytes(local_d_ff)?)
+    } else {
+        Vec::new()
+    };
+    let mut tmp_dn_row = vec![0.0f32; d_ff];
+    let raw_slice_q8 =
+        !use_f32_pack && dn_dt == DType::Q8_0 && dn_scale.is_none() && r0.is_multiple_of(32);
+    for e in 0..n_exp {
+        let exp_bytes = gguf.tensor_3d_slice_bytes(&down_3d, e)?;
+        let sc = dn_scale.and_then(|s| s.get(e).copied()).unwrap_or(1.0);
+        if raw_slice_q8 {
+            let b0 = (r0 / 32) * 34;
+            let bl = (local_d_ff / 32) * 34;
+            for r in 0..h {
+                let row_raw = &exp_bytes[r * dn_rb..(r + 1) * dn_rb];
+                down_q8.extend_from_slice(&row_raw[b0..b0 + bl]);
+            }
+        } else {
+            let mut exp_f32 = Vec::with_capacity(h * local_d_ff);
+            for r in 0..h {
+                dequantize_row(
+                    dn_dt,
+                    &exp_bytes[r * dn_rb..(r + 1) * dn_rb],
+                    &mut tmp_dn_row,
+                )?;
+                if sc != 1.0 {
+                    for &v in &tmp_dn_row[r0..r0 + local_d_ff] {
+                        exp_f32.push(v * sc);
+                    }
+                } else {
+                    exp_f32.extend_from_slice(&tmp_dn_row[r0..r0 + local_d_ff]);
+                }
+            }
+            if use_f32_pack {
+                down_f32.extend_from_slice(&exp_f32);
+            } else {
+                down_q8.extend_from_slice(&quantize_f32_rows_to_q8_0(&exp_f32, local_d_ff));
+            }
+        }
+    }
+    let down = if use_f32_pack {
+        let d = dev.create_f32(&down_f32);
+        *bytes += d.byte_len() as u64;
+        PackedMoeProj::F32 {
+            buf: d,
+            n_experts: n_exp,
+            rows_per_expert: h,
+            cols: local_d_ff,
+        }
+    } else {
+        upload_q8_0_soa_moe(dev, &[(&down_q8, n_exp * h)], n_exp, h, local_d_ff, bytes)?
+    };
+
+    Ok(Inkling2FfnWeights::PackedMoe {
+        router,
+        bias,
+        gate,
+        up,
+        down,
+        d_ff: local_d_ff,
+    })
+}
+
 pub fn load_inkling2_weights(
     dev: &UmaDevice,
     gguf: &GgufFile,
@@ -99,40 +453,128 @@ pub fn load_inkling2_weights(
     opts: &LoadOptions,
     bytes: &mut u64,
 ) -> Result<Inkling2Weights> {
-    let ink = &cfg.frontier.inkling2;
-    let tok_norm = load_vec(dev, gguf, token_norm_name(gguf), bytes)?;
-    let output_res_query = load_opt_vec(dev, gguf, "output_res_query.weight", bytes)?;
+    load_inkling2_weights_dist(dev, gguf, cfg, opts, None, bytes)
+}
 
-    let mut layers = Vec::with_capacity(cfg.n_layers);
-    for l in 0..cfg.n_layers {
+pub fn load_inkling2_weights_dist(
+    dev: &UmaDevice,
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    opts: &LoadOptions,
+    dist: Option<&DistContext>,
+    bytes: &mut u64,
+) -> Result<Inkling2Weights> {
+    let ink = &cfg.frontier.inkling2;
+    let is_tp = dist.is_some_and(|d| d.is_tp());
+    let is_pp = dist.is_some_and(|d| d.is_pp());
+    let rank = dist.map_or(0, |d| d.rank());
+    let ws = dist.map_or(1, |d| d.world_size());
+    if is_pp
+        && (cfg.arch == ModelArch::Inkling2Loop
+            || (ink.n_passes > 1 && ink.core_end > ink.core_start))
+    {
+        return Err(ModelError::Unsupported(
+            "Pipeline Parallel is not supported for Inkling2Loop recurrent passes; use Tensor Parallel".to_owned(),
+        ));
+    }
+    let layer_range = dist
+        .map(|d| d.layer_range.clone())
+        .unwrap_or(0..cfg.n_layers);
+
+    let tok_norm = if !is_pp || rank == 0 {
+        Some(load_vec(dev, gguf, token_norm_name(gguf), bytes)?)
+    } else {
+        None
+    };
+    let output_res_query = if !is_pp || rank + 1 == ws {
+        load_opt_vec(dev, gguf, "output_res_query.weight", bytes)?
+    } else {
+        None
+    };
+
+    let load_conv_vec = |name: &str, bytes_out: &mut u64| -> Result<GpuBuffer> {
+        if !is_tp {
+            return load_vec(dev, gguf, name, bytes_out);
+        }
+        let v = read_f32_vector(gguf, name)?;
+        if !v.len().is_multiple_of(ws) {
+            return Err(ModelError::Unsupported(format!(
+                "tensor {name} len {} not divisible by TP={ws}",
+                v.len()
+            )));
+        }
+        let slice_len = v.len() / ws;
+        let buf = dev.create_f32(&v[rank * slice_len..(rank + 1) * slice_len]);
+        *bytes_out += buf.byte_len() as u64;
+        Ok(buf)
+    };
+    let sharded = |name: &str, axis: Option<u8>, bytes_out: &mut u64| -> Result<WeightMatrix> {
+        crate::arch::minimax_m3::load_gguf_matrix_sharded(
+            dev,
+            gguf,
+            name,
+            if is_tp { axis } else { None },
+            rank,
+            ws,
+            opts,
+            bytes_out,
+        )
+    };
+    let sharded_opt =
+        |name: &str, axis: Option<u8>, bytes_out: &mut u64| -> Result<Option<WeightMatrix>> {
+            if gguf.tensors.contains_key(name) {
+                Ok(Some(crate::arch::minimax_m3::load_gguf_matrix_sharded(
+                    dev,
+                    gguf,
+                    name,
+                    if is_tp { axis } else { None },
+                    rank,
+                    ws,
+                    opts,
+                    bytes_out,
+                )?))
+            } else {
+                Ok(None)
+            }
+        };
+
+    let mut layers = Vec::with_capacity(layer_range.len());
+    for l in layer_range {
         let is_swa = cfg
             .frontier
             .sliding_window_pattern
             .get(l)
             .copied()
             .unwrap_or(false);
+        let gu_scale = load_opt_host_vec(gguf, &format!("blk.{l}.ffn_gate_up_exps.scale"))?;
+        let dn_scale = load_opt_host_vec(gguf, &format!("blk.{l}.ffn_down_exps.scale"))?;
+        let ffn = if is_tp || gu_scale.is_some() || dn_scale.is_some() {
+            load_inkling2_sharded_moe(
+                dev,
+                gguf,
+                l,
+                cfg,
+                opts,
+                if is_tp { rank } else { 0 },
+                if is_tp { ws } else { 1 },
+                gu_scale.as_deref(),
+                dn_scale.as_deref(),
+                bytes,
+            )?
+        } else {
+            Inkling2FfnWeights::Frontier(load_frontier_ffn_weights(dev, gguf, l, cfg, opts, bytes)?)
+        };
         layers.push(Inkling2LayerWeights {
+            global_layer_idx: l,
             is_swa,
-            wq: load_matrix(dev, gguf, &format!("blk.{l}.attn_q.weight"), opts, bytes)?,
-            wk: load_matrix(dev, gguf, &format!("blk.{l}.attn_k.weight"), opts, bytes)?,
-            wv: load_matrix(dev, gguf, &format!("blk.{l}.attn_v.weight"), opts, bytes)?,
-            wo: load_matrix(
-                dev,
-                gguf,
-                &format!("blk.{l}.attn_output.weight"),
-                opts,
-                bytes,
-            )?,
-            wqkv_gate: load_matrix(dev, gguf, &format!("blk.{l}.attn_gate.weight"), opts, bytes)?,
+            wq: sharded(&format!("blk.{l}.attn_q.weight"), Some(0), bytes)?,
+            wk: sharded(&format!("blk.{l}.attn_k.weight"), Some(0), bytes)?,
+            wv: sharded(&format!("blk.{l}.attn_v.weight"), Some(0), bytes)?,
+            wo: sharded(&format!("blk.{l}.attn_output.weight"), Some(1), bytes)?,
+            wqkv_gate: sharded(&format!("blk.{l}.attn_gate.weight"), Some(0), bytes)?,
             attn_q_clip: load_opt_vec(dev, gguf, &format!("blk.{l}.attn_q_clip.weight"), bytes)?,
-            attn_sink_proj: load_matrix(
-                dev,
-                gguf,
-                &format!("blk.{l}.attn_sink_proj.weight"),
-                opts,
-                bytes,
-            )?,
-            attn_rel: load_matrix(dev, gguf, &format!("blk.{l}.attn_rel.weight"), opts, bytes)?,
+            attn_sink_proj: sharded(&format!("blk.{l}.attn_sink_proj.weight"), Some(0), bytes)?,
+            attn_rel: sharded(&format!("blk.{l}.attn_rel.weight"), Some(0), bytes)?,
             attn_rel_bias: load_vec(dev, gguf, &format!("blk.{l}.attn_rel_bias.weight"), bytes)?,
             attn_rel_clip: load_opt_vec(
                 dev,
@@ -140,8 +582,8 @@ pub fn load_inkling2_weights(
                 &format!("blk.{l}.attn_rel_clip.weight"),
                 bytes,
             )?,
-            attn_k_conv: load_vec(dev, gguf, &format!("blk.{l}.attn_k_conv.weight"), bytes)?,
-            attn_v_conv: load_vec(dev, gguf, &format!("blk.{l}.attn_v_conv.weight"), bytes)?,
+            attn_k_conv: load_conv_vec(&format!("blk.{l}.attn_k_conv.weight"), bytes)?,
+            attn_v_conv: load_conv_vec(&format!("blk.{l}.attn_v_conv.weight"), bytes)?,
             attn_post_conv: load_vec(dev, gguf, &format!("blk.{l}.attn_post_conv.weight"), bytes)?,
             ffn_post_conv: load_vec(dev, gguf, &format!("blk.{l}.ffn_post_conv.weight"), bytes)?,
             attn_norm: if is_swa {
@@ -185,24 +627,12 @@ pub fn load_inkling2_weights(
                 None
             },
             attn_k_conv_proj: if !is_swa {
-                load_opt_matrix(
-                    dev,
-                    gguf,
-                    &format!("blk.{l}.attn_k_conv_proj.weight"),
-                    opts,
-                    bytes,
-                )?
+                sharded_opt(&format!("blk.{l}.attn_k_conv_proj.weight"), Some(0), bytes)?
             } else {
                 None
             },
             attn_v_conv_proj: if !is_swa {
-                load_opt_matrix(
-                    dev,
-                    gguf,
-                    &format!("blk.{l}.attn_v_conv_proj.weight"),
-                    opts,
-                    bytes,
-                )?
+                sharded_opt(&format!("blk.{l}.attn_v_conv_proj.weight"), Some(0), bytes)?
             } else {
                 None
             },
@@ -214,7 +644,7 @@ pub fn load_inkling2_weights(
             )?,
             ffn_res_query: load_vec(dev, gguf, &format!("blk.{l}.ffn_res_query.weight"), bytes)?,
             ffn_norm: load_vec(dev, gguf, &format!("blk.{l}.ffn_norm.weight"), bytes)?,
-            ffn: load_frontier_ffn_weights(dev, gguf, l, cfg, opts, bytes)?,
+            ffn,
         });
     }
 
@@ -261,6 +691,291 @@ pub fn load_inkling2_weights(
     Ok(Inkling2Weights {
         tok_norm,
         layers,
+        loop_ctrls,
+        output_res_query,
+    })
+}
+
+pub fn load_inkling2_weights_shard(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    cfg: &ModelConfig,
+    dist: Option<&DistContext>,
+    bytes: &mut u64,
+) -> Result<Inkling2Weights> {
+    let ink = &cfg.frontier.inkling2;
+    let is_pp = dist.is_some_and(|d| d.is_pp());
+    let rank = dist.map_or(0, |d| d.rank());
+    let ws = dist.map_or(1, |d| d.world_size());
+    if is_pp
+        && (cfg.arch == ModelArch::Inkling2Loop
+            || (ink.n_passes > 1 && ink.core_end > ink.core_start))
+    {
+        return Err(ModelError::Unsupported(
+            "Pipeline Parallel is not supported for Inkling2Loop recurrent passes; use Tensor Parallel".to_owned(),
+        ));
+    }
+    let layer_range = dist
+        .map(|d| d.layer_range.clone())
+        .unwrap_or(0..cfg.n_layers);
+
+    let tok_norm = if !is_pp || rank == 0 {
+        let tn = load_shard_opt_vec(dev, shard, "token_embd_norm.weight", bytes)?
+            .or(load_shard_opt_vec(dev, shard, "tok_norm.weight", bytes)?);
+        if tn.is_none() {
+            return Err(ModelError::Unsupported(
+                "dubu-shard missing token_embd_norm.weight / tok_norm.weight".to_owned(),
+            ));
+        }
+        tn
+    } else {
+        None
+    };
+    let output_res_query = if !is_pp || rank + 1 == ws {
+        load_shard_opt_vec(dev, shard, "output_res_query.weight", bytes)?
+    } else {
+        None
+    };
+
+    let mut ordered_layers: Vec<(u64, usize, usize)> = layer_range
+        .enumerate()
+        .map(|(slot_idx, l)| {
+            let off = [
+                format!("blk.{l}.ffn_down_exps.weight"),
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                format!("blk.{l}.attn_q.weight"),
+            ]
+            .iter()
+            .map(|k| shard.tensor_start_offset(k))
+            .min()
+            .unwrap_or(u64::MAX);
+            (off, slot_idx, l)
+        })
+        .collect();
+    ordered_layers.sort_unstable_by_key(|&(off, slot_idx, _)| (off, slot_idx));
+
+    let mut slots: Vec<Option<Inkling2LayerWeights>> =
+        (0..ordered_layers.len()).map(|_| None).collect();
+
+    dev.with_persistent_allocations(|| -> Result<()> {
+        for (_, slot_idx, l) in ordered_layers {
+            let is_swa = cfg
+                .frontier
+                .sliding_window_pattern
+                .get(l)
+                .copied()
+                .unwrap_or(false);
+            let wq = load_shard_matrix(dev, shard, &format!("blk.{l}.attn_q.weight"), bytes)?;
+            let wk = load_shard_matrix(dev, shard, &format!("blk.{l}.attn_k.weight"), bytes)?;
+            let wv = load_shard_matrix(dev, shard, &format!("blk.{l}.attn_v.weight"), bytes)?;
+            let wo = load_shard_matrix(dev, shard, &format!("blk.{l}.attn_output.weight"), bytes)?;
+            let wqkv_gate =
+                load_shard_matrix(dev, shard, &format!("blk.{l}.attn_gate.weight"), bytes)?;
+            let attn_q_clip =
+                load_shard_opt_vec(dev, shard, &format!("blk.{l}.attn_q_clip.weight"), bytes)?;
+            let attn_sink_proj =
+                load_shard_matrix(dev, shard, &format!("blk.{l}.attn_sink_proj.weight"), bytes)?;
+            let attn_rel =
+                load_shard_matrix(dev, shard, &format!("blk.{l}.attn_rel.weight"), bytes)?;
+            let attn_rel_bias =
+                load_shard_vec(dev, shard, &format!("blk.{l}.attn_rel_bias.weight"), bytes)?;
+            let attn_rel_clip =
+                load_shard_opt_vec(dev, shard, &format!("blk.{l}.attn_rel_clip.weight"), bytes)?;
+            let attn_k_conv =
+                load_shard_vec(dev, shard, &format!("blk.{l}.attn_k_conv.weight"), bytes)?;
+            let attn_v_conv =
+                load_shard_vec(dev, shard, &format!("blk.{l}.attn_v_conv.weight"), bytes)?;
+            let attn_post_conv =
+                load_shard_vec(dev, shard, &format!("blk.{l}.attn_post_conv.weight"), bytes)?;
+            let ffn_post_conv =
+                load_shard_vec(dev, shard, &format!("blk.{l}.ffn_post_conv.weight"), bytes)?;
+            let attn_norm = if is_swa {
+                Some(load_shard_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_norm.weight"),
+                    bytes,
+                )?)
+            } else {
+                None
+            };
+            let attn_q_inp_norm = if !is_swa {
+                Some(load_shard_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_q_inp_norm.weight"),
+                    bytes,
+                )?)
+            } else {
+                None
+            };
+            let attn_k_inp_norm = if !is_swa {
+                Some(load_shard_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_k_inp_norm.weight"),
+                    bytes,
+                )?)
+            } else {
+                None
+            };
+            let attn_v_inp_norm = if !is_swa {
+                Some(load_shard_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_v_inp_norm.weight"),
+                    bytes,
+                )?)
+            } else {
+                None
+            };
+            let attn_k_conv_proj = if !is_swa {
+                load_shard_opt_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_k_conv_proj.weight"),
+                    bytes,
+                )?
+            } else {
+                None
+            };
+            let attn_v_conv_proj = if !is_swa {
+                load_shard_opt_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.attn_v_conv_proj.weight"),
+                    bytes,
+                )?
+            } else {
+                None
+            };
+            let attn_res_query =
+                load_shard_opt_vec(dev, shard, &format!("blk.{l}.attn_res_query.weight"), bytes)?;
+            let ffn_res_query =
+                load_shard_vec(dev, shard, &format!("blk.{l}.ffn_res_query.weight"), bytes)?;
+            let ffn_norm = load_shard_vec(dev, shard, &format!("blk.{l}.ffn_norm.weight"), bytes)?;
+
+            let router =
+                load_shard_matrix(dev, shard, &format!("blk.{l}.ffn_gate_inp.weight"), bytes)?;
+            let bias = load_shard_opt_vec(dev, shard, &format!("blk.{l}.exp_probs_b.bias"), bytes)?
+                .or(load_shard_opt_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.ffn_exp_probs_b.weight"),
+                    bytes,
+                )?)
+                .or(load_shard_opt_vec(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.ffn_exp_probs_b"),
+                    bytes,
+                )?);
+            let gate =
+                load_shard_packed_moe(dev, shard, &format!("blk.{l}.ffn_gate_exps.weight"), bytes)?;
+            let up =
+                load_shard_packed_moe(dev, shard, &format!("blk.{l}.ffn_up_exps.weight"), bytes)?;
+            let down =
+                load_shard_packed_moe(dev, shard, &format!("blk.{l}.ffn_down_exps.weight"), bytes)?;
+            let d_ff = gate.rows_per_expert();
+
+            for suffix in [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "attn_gate.weight",
+                "attn_gate_exps.weight",
+                "ffn_gate_exps.weight",
+                "ffn_up_exps.weight",
+                "ffn_down_exps.weight",
+            ] {
+                shard.advise_dontneed_tensor(&format!("blk.{l}.{suffix}"));
+            }
+
+            slots[slot_idx] = Some(Inkling2LayerWeights {
+                global_layer_idx: l,
+                is_swa,
+                wq,
+                wk,
+                wv,
+                wo,
+                wqkv_gate,
+                attn_q_clip,
+                attn_sink_proj,
+                attn_rel,
+                attn_rel_bias,
+                attn_rel_clip,
+                attn_k_conv,
+                attn_v_conv,
+                attn_post_conv,
+                ffn_post_conv,
+                attn_norm,
+                attn_q_inp_norm,
+                attn_k_inp_norm,
+                attn_v_inp_norm,
+                attn_k_conv_proj,
+                attn_v_conv_proj,
+                attn_res_query,
+                ffn_res_query,
+                ffn_norm,
+                ffn: Inkling2FfnWeights::PackedMoe {
+                    router,
+                    bias,
+                    gate,
+                    up,
+                    down,
+                    d_ff,
+                },
+            });
+        }
+        Ok(())
+    })?;
+
+    let mut loop_ctrls = Vec::new();
+    if ink.n_passes > 1 && ink.core_end > ink.core_start {
+        let names = ["q", "k", "v", "ffn"];
+        for il in ink.core_start..ink.core_end {
+            let msg_query = load_shard_vec(
+                dev,
+                shard,
+                &format!("blk.{il}.loop_msg_query.weight"),
+                bytes,
+            )?;
+            let mut down = Vec::with_capacity(4);
+            let mut gain = Vec::with_capacity(4);
+            let mut forget = Vec::with_capacity(4);
+            for nm in names {
+                down.push(load_shard_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{il}.loop_{nm}_ctrl_down.weight"),
+                    bytes,
+                )?);
+                gain.push(load_shard_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{il}.loop_{nm}_ctrl_gain.weight"),
+                    bytes,
+                )?);
+                forget.push(load_shard_matrix(
+                    dev,
+                    shard,
+                    &format!("blk.{il}.loop_{nm}_ctrl_forget.weight"),
+                    bytes,
+                )?);
+            }
+            loop_ctrls.push(Inkling2LoopCtrl {
+                msg_query,
+                ctrl_down: down.try_into().ok().unwrap(),
+                ctrl_gain: gain.try_into().ok().unwrap(),
+                ctrl_forget: forget.try_into().ok().unwrap(),
+            });
+        }
+    }
+
+    Ok(Inkling2Weights {
+        tok_norm,
+        layers: slots.into_iter().map(Option::unwrap).collect(),
         loop_ctrls,
         output_res_query,
     })
@@ -351,6 +1066,378 @@ fn gpu_loop_control(
     out
 }
 
+fn gpu_forward_inkling2_packed_moe(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    router: &WeightMatrix,
+    bias: Option<&GpuBuffer>,
+    gate: &PackedMoeProj,
+    up: &PackedMoeProj,
+    down: &PackedMoeProj,
+    d_ff_local: usize,
+    ffn_in: &GpuBuffer,
+    out_buf: &GpuBuffer,
+    batch: usize,
+    scratch: &mut ExecutionScratch,
+) -> Result<()> {
+    let h = cfg.hidden_size;
+    let k = cfg.n_experts_used;
+    let ink = &cfg.frontier.inkling2;
+    let renorm = cfg.frontier.expert_weights_norm && k > 1;
+    let scale = cfg.frontier.expert_weights_scale;
+
+    if batch == 1
+        && cfg.n_experts * h <= 524_288
+        && let WeightMatrix::F32 { buf, .. } = router
+    {
+        moe::moe_router_gemv_topk_sigmoid_bias_b1(
+            dev,
+            buf,
+            ffn_in,
+            bias,
+            &scratch.q4_moe_top_idx,
+            &scratch.q4_moe_top_w,
+            cfg.n_experts,
+            h,
+            k,
+            renorm,
+            scale,
+        );
+    } else {
+        router.linear(
+            dev,
+            ffn_in,
+            &scratch.moe_router_logits,
+            &scratch.partial_scratch,
+            batch,
+        );
+        moe::moe_topk_sigmoid_bias(
+            dev,
+            &scratch.moe_router_logits,
+            bias,
+            &scratch.q4_moe_top_idx,
+            &scratch.q4_moe_top_w,
+            batch,
+            cfg.n_experts,
+            k,
+            renorm,
+            scale,
+        );
+    }
+
+    if let (
+        PackedMoeProj::F32 { buf: g_f32, .. },
+        PackedMoeProj::F32 { buf: u_f32, .. },
+        PackedMoeProj::F32 { buf: d_f32, .. },
+    ) = (gate, up, down)
+    {
+        moe::moe_forward_f32_packed_act(
+            dev,
+            g_f32,
+            u_f32,
+            d_f32,
+            ffn_in,
+            &scratch.q4_moe_top_idx,
+            &scratch.q4_moe_top_w,
+            &scratch.q4_moe_act,
+            None,
+            out_buf,
+            batch,
+            h,
+            d_ff_local,
+            k,
+            ink.situ_beta,
+            ink.situ_linear_beta,
+            2,
+        );
+        return Ok(());
+    }
+
+    let stage1_needs_fwht = matches!(
+        gate,
+        PackedMoeProj::UProg24 { .. }
+            | PackedMoeProj::U3Tmac64 { .. }
+            | PackedMoeProj::U2Tmac { .. }
+    );
+    if stage1_needs_fwht {
+        uma_quant_kernels::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * h);
+    }
+    let down_needs_fwht = matches!(
+        down,
+        PackedMoeProj::UProg24 { .. }
+            | PackedMoeProj::U3Tmac64 { .. }
+            | PackedMoeProj::U2Tmac { .. }
+    );
+    let tiles_opt = Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count));
+
+    match (gate, up) {
+        (
+            PackedMoeProj::UProg24 {
+                plane_hi: g_hi,
+                plane_lo: g_lo,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::UProg24 {
+                plane_hi: u_hi,
+                plane_lo: u_lo,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_uprog24_act(
+                dev,
+                g_hi,
+                g_lo,
+                g_sc,
+                u_hi,
+                u_lo,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                tiles_opt,
+                &scratch.q4_moe_act,
+                if down_needs_fwht {
+                    Some(&scratch.q4_moe_act_rot)
+                } else {
+                    None
+                },
+                batch,
+                h,
+                d_ff_local,
+                k,
+                ink.situ_beta,
+                ink.situ_linear_beta,
+                2,
+                false,
+            );
+        }
+        (
+            PackedMoeProj::U3Tmac64 {
+                bitplanes: g_bp,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U3Tmac64 {
+                bitplanes: u_bp,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_u3_tmac_64_act(
+                dev,
+                g_bp,
+                g_sc,
+                u_bp,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                tiles_opt,
+                &scratch.q4_moe_act,
+                if down_needs_fwht {
+                    Some(&scratch.q4_moe_act_rot)
+                } else {
+                    None
+                },
+                batch,
+                h,
+                d_ff_local,
+                k,
+                ink.situ_beta,
+                ink.situ_linear_beta,
+                2,
+            );
+        }
+        (
+            PackedMoeProj::U2Tmac {
+                bitplanes: g_bp,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U2Tmac {
+                bitplanes: u_bp,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_u2_tmac_act(
+                dev,
+                g_bp,
+                g_sc,
+                u_bp,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                h,
+                d_ff_local,
+                k,
+                ink.situ_beta,
+                ink.situ_linear_beta,
+                2,
+            );
+            if down_needs_fwht {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k * d_ff_local,
+                );
+            }
+        }
+        (
+            PackedMoeProj::Q8_0SoA {
+                qs: g_qs,
+                scales: g_sc,
+                qs_row_stride_u32: g_qrs,
+                scales_per_row_u32: g_spr,
+                ..
+            },
+            PackedMoeProj::Q8_0SoA {
+                qs: u_qs,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_q8_0_soa_f32_situ(
+                dev,
+                g_qs,
+                g_sc,
+                u_qs,
+                u_sc,
+                ffn_in,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                h,
+                d_ff_local,
+                k,
+                *g_qrs,
+                *g_spr,
+                ink.situ_beta,
+                ink.situ_linear_beta,
+            );
+            if down_needs_fwht {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k * d_ff_local,
+                );
+            }
+        }
+        _ => {
+            return Err(ModelError::Unsupported(
+                "unsupported Inkling2 PackedMoeProj gate/up combination".to_owned(),
+            ));
+        }
+    }
+
+    let s2_act = if down_needs_fwht {
+        &scratch.q4_moe_act_rot
+    } else {
+        &scratch.q4_moe_act
+    };
+    match down {
+        PackedMoeProj::UProg24 {
+            plane_hi: d_hi,
+            plane_lo: d_lo,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_uprog24_ex(
+                dev,
+                d_hi,
+                d_lo,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                None,
+                tiles_opt,
+                out_buf,
+                batch,
+                h,
+                d_ff_local,
+                k,
+                false,
+            );
+        }
+        PackedMoeProj::U3Tmac64 {
+            bitplanes: d_bp,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_u3_tmac_64(
+                dev,
+                d_bp,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                out_buf,
+                batch,
+                h,
+                d_ff_local,
+                k,
+            );
+        }
+        PackedMoeProj::U2Tmac {
+            bitplanes: d_bp,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_u2_tmac(
+                dev,
+                d_bp,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                out_buf,
+                batch,
+                h,
+                d_ff_local,
+                k,
+            );
+        }
+        PackedMoeProj::Q8_0SoA {
+            qs: d_qs,
+            scales: d_sc,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+            ..
+        } => {
+            moe::moe_stage2_q8_0_soa_f32(
+                dev,
+                d_qs,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                out_buf,
+                batch,
+                h,
+                d_ff_local,
+                k,
+                *qs_row_stride_u32,
+                *scales_per_row_u32,
+            );
+        }
+        PackedMoeProj::F32 { .. } | PackedMoeProj::GgmlRaw { .. } => {
+            return Err(ModelError::Unsupported(
+                "unsupported Inkling2 PackedMoeProj down format".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gpu_inkling2_visit(
     dev: &UmaDevice,
     cfg: &ModelConfig,
@@ -367,10 +1454,13 @@ fn gpu_inkling2_visit(
     start_pos: usize,
     batch: usize,
     scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
 ) -> Result<GpuBuffer> {
     let h = cfg.hidden_size;
-    let nh = cfg.n_heads;
-    let nkv = cfg.n_kv_heads;
+    let is_tp = dist.is_some_and(|d| d.is_tp());
+    let tp_ws = if is_tp { dist.unwrap().world_size() } else { 1 };
+    let nh = cfg.n_heads / tp_ws;
+    let nkv = cfg.n_kv_heads / tp_ws;
     let hd = cfg.head_dim;
     let eps = cfg.rms_norm_eps;
     let ink = &cfg.frontier.inkling2;
@@ -670,6 +1760,12 @@ fn gpu_inkling2_visit(
         &scratch.partial_scratch,
         batch,
     );
+    if let Some(d) = dist
+        && d.is_tp()
+    {
+        let x_buf = scratch.x.clone();
+        dist_tp_allreduce_gpu_inplace(dev, &*d.comm, &x_buf, scratch, batch * h)?;
+    }
 
     let post_state = seq
         .conv_states
@@ -731,9 +1827,39 @@ fn gpu_inkling2_visit(
     );
     let moe_raw = dev.empty_f32(batch * h);
     let ffn_in = scratch.normed.clone();
-    crate::arch::gpu_forward_ffn(
-        dev, cfg, &layer.ffn, &ffn_in, None, &moe_raw, batch, scratch,
-    )?;
+    match &layer.ffn {
+        Inkling2FfnWeights::Frontier(f) => {
+            crate::arch::gpu_forward_ffn(dev, cfg, f, &ffn_in, None, &moe_raw, batch, scratch)?;
+        }
+        Inkling2FfnWeights::PackedMoe {
+            router,
+            bias,
+            gate,
+            up,
+            down,
+            d_ff,
+        } => {
+            gpu_forward_inkling2_packed_moe(
+                dev,
+                cfg,
+                router,
+                bias.as_ref(),
+                gate,
+                up,
+                down,
+                *d_ff,
+                &ffn_in,
+                &moe_raw,
+                batch,
+                scratch,
+            )?;
+        }
+    }
+    if let Some(d) = dist
+        && d.is_tp()
+    {
+        dist_tp_allreduce_gpu_inplace(dev, &*d.comm, &moe_raw, scratch, batch * h)?;
+    }
 
     let ffn_state = seq
         .conv_states
@@ -772,7 +1898,7 @@ pub fn gpu_forward_inkling2(
     start_pos: usize,
     scratch: &mut ExecutionScratch,
 ) -> Result<Vec<f32>> {
-    gpu_forward_inkling2_into_scratch(
+    gpu_forward_inkling2_into_scratch_dist(
         dev,
         cfg,
         weights,
@@ -784,12 +1910,14 @@ pub fn gpu_forward_inkling2(
         seq,
         start_pos,
         scratch,
+        None,
     )?;
     let out_v = cfg.frontier.inkling2.vocab_unpadded.min(cfg.vocab_size);
     Ok(dev.read_f32(&scratch.logits)?[..out_v].to_vec())
 }
 
-pub(crate) fn gpu_forward_inkling2_into_scratch(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gpu_forward_inkling2_into_scratch_dist(
     dev: &UmaDevice,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
@@ -801,18 +1929,207 @@ pub(crate) fn gpu_forward_inkling2_into_scratch(
     seq: &mut SequenceKv,
     start_pos: usize,
     scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
 ) -> Result<()> {
+    gpu_forward_inkling2_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gpu_forward_inkling2_verify_last_k_into_scratch(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Inkling2Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+) -> Result<()> {
+    gpu_forward_inkling2_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        verify_k,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gpu_forward_inkling2_scoped(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Inkling2Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+) -> Result<()> {
+    gpu_forward_inkling2_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gpu_forward_inkling2_core(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Inkling2Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    mut scoped: Option<&mut ScopedRunControl<'_>>,
+    verify_k: usize,
+) -> Result<()> {
+    if kv.config.dtype == KvDType::Q4H {
+        return Err(ModelError::Unsupported(
+            "KvDType::Q4H is not supported for Inkling2/Inkling2Loop; use Q8_0 or F16 to preserve relative-position and gate accuracy".to_owned(),
+        ));
+    }
+
+    let t_total = Instant::now();
+    let launch_start = dev.launch_count();
     let batch = tokens.len();
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
     let ink = &cfg.frontier.inkling2;
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
-    let tok_buf = dev.create_u32(tokens);
-    let raw_emb = dev.empty_f32(batch * h);
-    token_embd.embed_gather(dev, &tok_buf, &raw_emb, batch);
-    let mut cur = dev.empty_f32(batch * h);
-    norm::rms_norm(dev, &raw_emb, &weights.tok_norm, &cur, batch, h, eps);
+    let is_tp = dist.is_some_and(|d| d.is_tp());
+    let is_pp = dist.is_some_and(|d| d.is_pp());
+    let rank = dist.map_or(0, |d| d.rank());
+    let world_size = dist.map_or(1, |d| d.world_size());
+    let is_loop = ink.n_passes > 1 && ink.core_end > ink.core_start;
+    if is_pp && (is_loop || cfg.arch == ModelArch::Inkling2Loop) {
+        return Err(ModelError::Unsupported(
+            "Pipeline Parallel is not supported for Inkling2Loop recurrent passes; use Tensor Parallel".to_owned(),
+        ));
+    }
+
+    let run_embed = scoped.as_ref().is_none_or(|s| s.opts.run_embed);
+    let run_lm_head = scoped.as_ref().is_none_or(|s| s.opts.run_lm_head);
+    let capture_hidden = scoped.as_ref().is_some_and(|s| s.opts.capture_layer_hidden);
+    let attn_res_block_size = ink.attn_res_block_size.max(1);
+
+    let mut blocks = DepthBank::default();
+    let mut cur = if !run_embed {
+        scratch.residual.clone()
+    } else if is_pp && rank > 0 {
+        let d = dist.unwrap();
+        let start_layer = weights.layers.first().map_or(0, |l| l.global_layer_idx);
+        let expected_blocks = (0..start_layer)
+            .filter(|g| g.is_multiple_of(attn_res_block_size))
+            .count();
+        for b_idx in 0..expected_blocks {
+            let blk_buf = dev.empty_f32(batch * h);
+            dist_pp_recv_residual(
+                dev,
+                &*d.comm,
+                rank - 1,
+                0x494B_0001 + b_idx as u64,
+                &blk_buf,
+                scratch,
+                batch * h,
+            )?;
+            blocks.push(blk_buf);
+        }
+        let cur_buf = dev.empty_f32(batch * h);
+        dist_pp_recv_residual(
+            dev,
+            &*d.comm,
+            rank - 1,
+            0x494B_0001 + expected_blocks as u64,
+            &cur_buf,
+            scratch,
+            batch * h,
+        )?;
+        cur_buf
+    } else {
+        let t_emb = Instant::now();
+        let tok_buf = scratch.upload_tokens_in_place(dev, tokens);
+        let raw_emb = dev.empty_f32(batch * h);
+        if let Some(d) = dist
+            && d.vocab_sharded
+        {
+            token_embd.embed_gather_sharded(
+                dev,
+                &tok_buf,
+                &raw_emb,
+                batch,
+                d.vocab_offset,
+                d.local_vocab,
+            );
+            dist_tp_allreduce_gpu_inplace(dev, &*d.comm, &raw_emb, scratch, batch * h)?;
+        } else {
+            token_embd.embed_gather(dev, &tok_buf, &raw_emb, batch);
+        }
+        let tok_norm = weights.tok_norm.as_ref().ok_or_else(|| {
+            ModelError::Unsupported("missing tok_norm on initial Inkling2 stage".to_owned())
+        })?;
+        let normed = dev.empty_f32(batch * h);
+        norm::rms_norm(dev, &raw_emb, tok_norm, &normed, batch, h, eps);
+        if let Some(sc) = scoped.as_mut() {
+            if sc.opts.sync_profile {
+                let _ = dev.sync();
+                sc.profile.embed_ms = t_emb.elapsed().as_secs_f64() * 1e3;
+            }
+            sc.profile.active_bytes += token_embd.gpu_bytes();
+        }
+        normed
+    };
 
     let tau_host: Vec<f32> = (0..batch)
         .map(|b| {
@@ -822,18 +2139,22 @@ pub(crate) fn gpu_forward_inkling2_into_scratch(
         .collect();
     let tau_gpu = dev.create_f32(&tau_host);
 
-    let mut blocks = DepthBank::default();
-    let is_loop = ink.n_passes > 1 && ink.core_end > ink.core_start;
-    let mut visit = 0usize;
-
     if !is_loop {
-        for (l, layer_w) in weights.layers.iter().enumerate().take(cfg.n_layers) {
+        for layer_w in &weights.layers {
+            let gl = layer_w.global_layer_idx;
+            if let Some(sc) = scoped.as_ref()
+                && !sc.should_run_layer(gl)
+            {
+                continue;
+            }
+            let layer_t0 = Instant::now();
+            let launches_before = dev.launch_count();
             cur = gpu_inkling2_visit(
                 dev,
                 cfg,
                 layer_w,
-                visit,
-                l,
+                gl,
+                gl,
                 cur,
                 &mut blocks,
                 None,
@@ -844,10 +2165,38 @@ pub(crate) fn gpu_forward_inkling2_into_scratch(
                 start_pos,
                 batch,
                 scratch,
+                dist,
             )?;
-            visit += 1;
+            let active_bytes = layer_w.wq.gpu_bytes()
+                + layer_w.wk.gpu_bytes()
+                + layer_w.wv.gpu_bytes()
+                + layer_w.wo.gpu_bytes()
+                + layer_w.wqkv_gate.gpu_bytes()
+                + layer_w.attn_sink_proj.gpu_bytes()
+                + layer_w.attn_rel.gpu_bytes()
+                + layer_w.ffn.gpu_bytes(cfg.n_experts_used);
+            if let Some(sc) = scoped.as_mut() {
+                sc.profile.active_bytes += active_bytes;
+                if sc.opts.sync_profile {
+                    let _ = dev.sync();
+                    sc.profile.layers.push(LayerOpBreakdown {
+                        layer_idx: gl,
+                        layer_kind: "inkling2".to_owned(),
+                        total_ms: layer_t0.elapsed().as_secs_f64() * 1e3,
+                        kernel_launches: dev.launch_count().saturating_sub(launches_before),
+                        active_bytes,
+                        ..LayerOpBreakdown::default()
+                    });
+                }
+                if capture_hidden {
+                    let full = dev.read_f32(&cur)?;
+                    let off = (batch - 1) * h;
+                    sc.layer_hidden.push((gl, full[off..off + h].to_vec()));
+                }
+            }
         }
     } else {
+        let mut visit = 0usize;
         for (l, layer_w) in weights.layers.iter().enumerate().take(ink.core_start) {
             cur = gpu_inkling2_visit(
                 dev,
@@ -865,6 +2214,7 @@ pub(crate) fn gpu_forward_inkling2_into_scratch(
                 start_pos,
                 batch,
                 scratch,
+                dist,
             )?;
             visit += 1;
         }
@@ -908,6 +2258,7 @@ pub(crate) fn gpu_forward_inkling2_into_scratch(
                     start_pos,
                     batch,
                     scratch,
+                    dist,
                 )?;
                 visit += 1;
             }
@@ -935,9 +2286,42 @@ pub(crate) fn gpu_forward_inkling2_into_scratch(
                 start_pos,
                 batch,
                 scratch,
+                dist,
             )?;
             visit += 1;
         }
+    }
+
+    if is_pp && rank + 1 < world_size {
+        let d = dist.unwrap();
+        let n_blocks = blocks.blocks.len();
+        for (b_idx, blk) in blocks.blocks.iter().enumerate() {
+            dist_pp_send_residual(
+                dev,
+                &*d.comm,
+                rank + 1,
+                0x494B_0001 + b_idx as u64,
+                blk,
+                scratch,
+                batch * h,
+            )?;
+        }
+        dist_pp_send_residual(
+            dev,
+            &*d.comm,
+            rank + 1,
+            0x494B_0001 + n_blocks as u64,
+            &cur,
+            scratch,
+            batch * h,
+        )?;
+        seq.seq_len = start_pos + batch;
+        seq.token_history.extend_from_slice(tokens);
+        if let Some(sc) = scoped.as_mut() {
+            sc.profile.total_ms = t_total.elapsed().as_secs_f64() * 1e3;
+            sc.profile.total_kernel_launches = dev.launch_count().saturating_sub(launch_start);
+        }
+        return Ok(());
     }
 
     let final_cur = if let Some(orq) = &weights.output_res_query {
@@ -945,29 +2329,69 @@ pub(crate) fn gpu_forward_inkling2_into_scratch(
     } else {
         cur
     };
-    let last_h = dev.empty_f32(h);
-    copy_slice(dev, &final_cur, &last_h, (batch - 1) * h, 0, h);
-    norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, 1, h, eps);
-    output_head.linear(
-        dev,
-        &scratch.normed,
-        &scratch.logits,
-        &scratch.partial_scratch,
-        1,
-    );
-    let valid = ink.vocab_unpadded.min(cfg.vocab_size);
-    if valid < cfg.vocab_size || cfg.frontier.final_logit_softcap > 0.0 {
-        activation::softcap_masked(
+
+    if run_lm_head {
+        let t_lm = Instant::now();
+        let lm_batch = if verify_k > 0 { verify_k.min(batch) } else { 1 };
+        let last_h = dev.empty_f32(lm_batch * h);
+        copy_slice(
             dev,
-            &scratch.logits,
-            cfg.vocab_size,
-            valid,
-            cfg.frontier.final_logit_softcap,
+            &final_cur,
+            &last_h,
+            (batch - lm_batch) * h,
+            0,
+            lm_batch * h,
         );
+        norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, lm_batch, h, eps);
+        let local_vocab = output_head.rows();
+        let logits_dst = if lm_batch > 1 {
+            scratch.ensure_verify_logits(dev, lm_batch, local_vocab);
+            &scratch.verify_logits
+        } else {
+            &scratch.logits
+        };
+        output_head.linear(
+            dev,
+            &scratch.normed,
+            logits_dst,
+            &scratch.partial_scratch,
+            lm_batch,
+        );
+        let vocab_offset = if is_tp {
+            dist.filter(|d| d.vocab_sharded)
+                .map_or(0, |d| d.vocab_offset)
+        } else {
+            0
+        };
+        let valid_global = ink.vocab_unpadded.min(cfg.vocab_size);
+        let local_valid = valid_global.saturating_sub(vocab_offset).min(local_vocab);
+        if local_valid < local_vocab || cfg.frontier.final_logit_softcap > 0.0 {
+            activation::softcap_masked_batched(
+                dev,
+                logits_dst,
+                lm_batch,
+                local_vocab,
+                local_valid,
+                cfg.frontier.final_logit_softcap,
+            );
+        }
+        if let Some(sc) = scoped.as_mut() {
+            if sc.opts.sync_profile {
+                let _ = dev.sync();
+                sc.profile.lm_head_ms = t_lm.elapsed().as_secs_f64() * 1e3;
+            }
+            sc.profile.active_bytes += output_head.gpu_bytes();
+        }
+    } else {
+        copy_slice(dev, &final_cur, &scratch.residual, 0, 0, batch * h);
     }
 
     seq.seq_len = start_pos + batch;
     seq.token_history.extend_from_slice(tokens);
+    if let Some(sc) = scoped.as_mut() {
+        sc.profile.total_ms = t_total.elapsed().as_secs_f64() * 1e3;
+        sc.profile.total_kernel_launches = dev.launch_count().saturating_sub(launch_start);
+    }
     Ok(())
 }
 
@@ -1376,12 +2800,13 @@ impl CpuInkling2Model {
                 let qh = &q[(t * nh + head) * hd..(t * nh + head + 1) * hd];
                 let rh = &r[(t * nh + head) * ink.n_rel..(t * nh + head + 1) * ink.n_rel];
                 let sb = sinks[t * nh + head];
+                let rel_rows = (layer.attn_rel_bias.len() / ink.n_rel.max(1)).min(ink.rel_extent);
                 let sc: Vec<f32> = (p0..=t)
                     .map(|p| {
                         let kr = &k[(p * nkv + kh) * hd..(p * nkv + kh + 1) * hd];
                         let qk = qh.iter().zip(kr.iter()).map(|(a, c)| a * c).sum::<f32>() * scale;
                         let dist = t - p;
-                        let rb = if dist < ink.rel_extent - 1 {
+                        let rb = if dist < rel_rows {
                             (0..ink.n_rel)
                                 .map(|ri| rh[ri] * layer.attn_rel_bias[dist * ink.n_rel + ri])
                                 .sum()

@@ -20,7 +20,9 @@ cargo test --locked -p dubu-kernels --lib packed_frontier_experts_match_cpu
 cargo test --locked -p dubu-models --lib -- inkling flash_next_grouped qwen4_mixed_moe
 ```
 
-Inkling 2 Mini stores each expert’s Q5_K gate rows followed by its up rows. The packed path selects experts by biased sigmoid score, applies SiTu, and combines Q5_1 or Q8_0 down projections on the device. The final softcap masks the padded vocabulary before sampling.
+Inkling 2 Mini stores each expertâ€™s Q5_K gate rows followed by its up rows. The packed path selects experts by biased sigmoid score, applies SiTu, and combines Q5_1 or Q8_0 down projections on the device. The final softcap masks the padded vocabulary before sampling.
+
+Inkling 2 Small (48 flat layers, 384 routed experts, SiTU) supports TP=2 and PP=2 execution over USB4 RDMA and mixed-precision `.dubu-shard` v2 presets (`inkling2-small-2node-hq`, `inkling2-small-2node-1m`). To preserve relative-position and gate accuracy across SWA and full attention layers, use `Q8_0` or `F16` KV cache (`Q4H` is rejected for `Inkling2`).
 
 Qwen3.8 Flash Next uses the Qwen4 loader. Its routed projections keep IQ3_XXS gate and up blocks and IQ4_NL down blocks in GGML order. Grouped prefill shares decoded weights across up to eight tokens routed to the same expert. Dense IQ projections use the existing F16 upload path. Use [GGUF type conversions](../../crates/dubu-gguf/src/types.rs) for wire codes because internal dtype IDs differ.
 

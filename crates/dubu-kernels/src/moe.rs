@@ -2847,6 +2847,9 @@ fn moe_gate_up_swiglu_f32_kernel(
     d_ff: u32,
     h: u32,
     k_used: u32,
+    p0: f32,
+    p1: f32,
+    #[comptime] act_kind: u32,
 ) {
     let row = CUBE_POS_X as usize;
     let slot = CUBE_POS_Y as usize;
@@ -2871,8 +2874,7 @@ fn moe_gate_up_swiglu_f32_kernel(
     let fg = plane_sum(sg);
     let fu = plane_sum(su);
     if lane == 0usize {
-        let silu_g = fg / (1.0f32 + f32::exp(-fg));
-        act_f32[(t * k_u + slot) * d_ff_u + row] = silu_g * fu;
+        act_f32[(t * k_u + slot) * d_ff_u + row] = moe_act_val(fg, fu, p0, p1, act_kind);
     }
 }
 
@@ -3767,6 +3769,33 @@ pub fn moe_forward_f32_packed(
     d_ff: usize,
     k_used: usize,
 ) {
+    moe_forward_f32_packed_act(
+        dev, gate_w, up_w, down_w, x, top_idx, top_w, act_f32, shared_out, out, batch, h, d_ff,
+        k_used, 0.0f32, 0.0f32, 0u32,
+    );
+}
+
+/// F32 packed MoE forward with selectable Stage-1 activation (`0`=SwiGLU, `1`=SwiGLU-OAI, `2`=SiTU).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_f32_packed_act(
+    dev: &UmaDevice,
+    gate_w: &GpuBuffer,
+    up_w: &GpuBuffer,
+    down_w: &GpuBuffer,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_f32: &GpuBuffer,
+    shared_out: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    p0: f32,
+    p1: f32,
+    act_kind: u32,
+) {
     let pdim = dev.profile.plane_dim;
     unsafe {
         moe_gate_up_swiglu_f32_kernel::launch_unchecked(
@@ -3781,6 +3810,9 @@ pub fn moe_forward_f32_packed(
             d_ff as u32,
             h as u32,
             k_used as u32,
+            p0,
+            p1,
+            act_kind,
         );
     }
     dev.record_launch();
@@ -4360,13 +4392,25 @@ fn swiglu_oai_val(g: f32, u: f32, alpha: f32, limit: f32) -> f32 {
     (uc + 1.0f32) * glu
 }
 
+/// MoE Stage-1 activation helper: `0`=SwiGLU, `1`=SwiGLU-OAI(`alpha`,`limit`), `2`=SiTU(`beta`,`linear_beta`).
+#[cube]
+fn moe_act_val(g: f32, u: f32, p0: f32, p1: f32, #[comptime] act_kind: u32) -> f32 {
+    if act_kind == 0u32 {
+        (g / (1.0f32 + f32::exp(-g))) * u
+    } else if act_kind == 1u32 {
+        swiglu_oai_val(g, u, p0, p1)
+    } else {
+        let sig = 1.0f32 / (1.0f32 + f32::exp(-g));
+        let safe_p0 = f32::max(p0, 1.0e-6f32);
+        let act = select(p0 > 0.0f32, p0 * tanh_safe(g / safe_p0), g) * sig;
+        let lin = select(p1 > 0.0f32, p1 * tanh_safe(u / p1), u);
+        act * lin
+    }
+}
+
 #[cube]
 fn swiglu_act_val(g: f32, u: f32, alpha: f32, limit: f32, #[comptime] use_oai: bool) -> f32 {
-    if use_oai {
-        swiglu_oai_val(g, u, alpha, limit)
-    } else {
-        (g / (1.0f32 + f32::exp(-g))) * u
-    }
+    moe_act_val(g, u, alpha, limit, if use_oai { 1u32 } else { 0u32 })
 }
 
 #[cube]
@@ -4401,7 +4445,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_kernel(
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
-    #[comptime] use_oai: bool,
+    #[comptime] act_kind: u32,
     #[comptime] fuse_fwht: bool,
 ) {
     let n_planes = (CUBE_DIM_X as usize) / (PLANE_DIM as usize);
@@ -4613,22 +4657,22 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_kernel(
         if UNIT_POS_PLANE == 0u32 {
             let f_base = plane_in_cube * 4usize;
             sh_fwht[f_base] = if row0 < dff_u {
-                swiglu_act_val(sg0, su0, alpha, limit, use_oai)
+                moe_act_val(sg0, su0, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 1usize] = if row0 + 1usize < dff_u {
-                swiglu_act_val(sg1, su1, alpha, limit, use_oai)
+                moe_act_val(sg1, su1, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 2usize] = if row0 + 2usize < dff_u {
-                swiglu_act_val(sg2, su2, alpha, limit, use_oai)
+                moe_act_val(sg2, su2, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 3usize] = if row0 + 3usize < dff_u {
-                swiglu_act_val(sg3, su3, alpha, limit, use_oai)
+                moe_act_val(sg3, su3, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
@@ -4644,15 +4688,15 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_kernel(
         }
     } else if UNIT_POS_PLANE == 0u32 && row0 < dff_u {
         let out_base = (t * ku + slot) * dff_u + row0;
-        act_out[out_base] = swiglu_act_val(sg0, su0, alpha, limit, use_oai);
+        act_out[out_base] = moe_act_val(sg0, su0, alpha, limit, act_kind);
         if row0 + 1usize < dff_u {
-            act_out[out_base + 1usize] = swiglu_act_val(sg1, su1, alpha, limit, use_oai);
+            act_out[out_base + 1usize] = moe_act_val(sg1, su1, alpha, limit, act_kind);
         }
         if row0 + 2usize < dff_u {
-            act_out[out_base + 2usize] = swiglu_act_val(sg2, su2, alpha, limit, use_oai);
+            act_out[out_base + 2usize] = moe_act_val(sg2, su2, alpha, limit, act_kind);
         }
         if row0 + 3usize < dff_u {
-            act_out[out_base + 3usize] = swiglu_act_val(sg3, su3, alpha, limit, use_oai);
+            act_out[out_base + 3usize] = moe_act_val(sg3, su3, alpha, limit, act_kind);
         }
     }
 }
@@ -5432,7 +5476,7 @@ fn write_uprog24_swiglu_splitk_elem(
     gv: f32,
     alpha: f32,
     limit: f32,
-    #[comptime] use_oai: bool,
+    #[comptime] act_kind: u32,
 ) {
     let idx = lane + e * 32usize;
     let lm = idx / 16usize;
@@ -5441,7 +5485,7 @@ fn write_uprog24_swiglu_splitk_elem(
         let sl = (tile_meta[tm + 2usize + lm * 2usize] as usize) * ku
             + (tile_meta[tm + 3usize + lm * 2usize] as usize);
         let uv = sh_out[p_lo + idx] + sh_out[p_hi + idx];
-        act_out[sl * dff_u + gr] = swiglu_act_val(gv, uv, alpha, limit, use_oai);
+        act_out[sl * dff_u + gr] = moe_act_val(gv, uv, alpha, limit, act_kind);
     }
 }
 
@@ -5466,7 +5510,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
-    #[comptime] use_oai: bool,
+    #[comptime] act_kind: u32,
     #[comptime] fuse_fwht: bool,
 ) {
     let tile = CUBE_POS_Y as usize;
@@ -5706,61 +5750,61 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
         let mut s6 = 0.0f32;
         let mut s7 = 0.0f32;
         if k_grp == 0usize {
-            s0 = swiglu_act_val(
+            s0 = moe_act_val(
                 g0,
                 sh_out[p_lo + lane] + sh_out[p_hi + lane],
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
-            s1 = swiglu_act_val(
+            s1 = moe_act_val(
                 g1,
                 sh_out[p_lo + lane + 32usize] + sh_out[p_hi + lane + 32usize],
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
-            s2 = swiglu_act_val(
+            s2 = moe_act_val(
                 g2,
                 sh_out[p_lo + lane + 64usize] + sh_out[p_hi + lane + 64usize],
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
-            s3 = swiglu_act_val(
+            s3 = moe_act_val(
                 g3,
                 sh_out[p_lo + lane + 96usize] + sh_out[p_hi + lane + 96usize],
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
-            s4 = swiglu_act_val(
+            s4 = moe_act_val(
                 g4,
                 sh_out[p_lo + lane + 128usize] + sh_out[p_hi + lane + 128usize],
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
-            s5 = swiglu_act_val(
+            s5 = moe_act_val(
                 g5,
                 sh_out[p_lo + lane + 160usize] + sh_out[p_hi + lane + 160usize],
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
-            s6 = swiglu_act_val(
+            s6 = moe_act_val(
                 g6,
                 sh_out[p_lo + lane + 192usize] + sh_out[p_hi + lane + 192usize],
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
-            s7 = swiglu_act_val(
+            s7 = moe_act_val(
                 g7,
                 sh_out[p_lo + lane + 224usize] + sh_out[p_hi + lane + 224usize],
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
         }
         sync_cube();
@@ -5821,7 +5865,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
             g0,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
         write_uprog24_swiglu_splitk_elem(
             tile_meta,
@@ -5839,7 +5883,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
             g1,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
         write_uprog24_swiglu_splitk_elem(
             tile_meta,
@@ -5857,7 +5901,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
             g2,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
         write_uprog24_swiglu_splitk_elem(
             tile_meta,
@@ -5875,7 +5919,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
             g3,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
         write_uprog24_swiglu_splitk_elem(
             tile_meta,
@@ -5893,7 +5937,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
             g4,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
         write_uprog24_swiglu_splitk_elem(
             tile_meta,
@@ -5911,7 +5955,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
             g5,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
         write_uprog24_swiglu_splitk_elem(
             tile_meta,
@@ -5929,7 +5973,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
             g6,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
         write_uprog24_swiglu_splitk_elem(
             tile_meta,
@@ -5947,7 +5991,7 @@ fn moe_gate_up_uprog24_wmma_tile16_k128_w256_kernel(
             g7,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
     }
 }
@@ -6201,6 +6245,7 @@ fn write_swiglu_splitk_elem(
     gv: f32,
     alpha: f32,
     limit: f32,
+    #[comptime] act_kind: u32,
 ) {
     let idx = lane + e * 32usize;
     let lm = idx / 16usize;
@@ -6209,7 +6254,7 @@ fn write_swiglu_splitk_elem(
         let sl = (tile_meta[tm + 2usize + lm * 2usize] as usize) * ku
             + (tile_meta[tm + 3usize + lm * 2usize] as usize);
         let uv = sh_out[p_lo + idx] + sh_out[p_hi + idx];
-        act_out[sl * dff_u + gr] = swiglu_oai_val(gv, uv, alpha, limit);
+        act_out[sl * dff_u + gr] = moe_act_val(gv, uv, alpha, limit, act_kind);
     }
 }
 
@@ -7204,7 +7249,7 @@ fn moe_gate_up_uprog24_sparse_tile16_kernel(
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
-    #[comptime] use_oai: bool,
+    #[comptime] act_kind: u32,
     #[comptime] fuse_fwht: bool,
 ) {
     let tile = CUBE_POS_Y as usize;
@@ -7553,16 +7598,16 @@ fn moe_gate_up_uprog24_sparse_tile16_kernel(
             if lane == 0usize {
                 let p_off = plane_in_cube * 4usize;
                 if row0 < dff_u {
-                    sh_fwht[p_off] = swiglu_act_val(sg00, su00, alpha, limit, use_oai);
+                    sh_fwht[p_off] = moe_act_val(sg00, su00, alpha, limit, act_kind);
                 }
                 if row0 + 1usize < dff_u {
-                    sh_fwht[p_off + 1usize] = swiglu_act_val(sg10, su10, alpha, limit, use_oai);
+                    sh_fwht[p_off + 1usize] = moe_act_val(sg10, su10, alpha, limit, act_kind);
                 }
                 if row0 + 2usize < dff_u {
-                    sh_fwht[p_off + 2usize] = swiglu_act_val(sg20, su20, alpha, limit, use_oai);
+                    sh_fwht[p_off + 2usize] = moe_act_val(sg20, su20, alpha, limit, act_kind);
                 }
                 if row0 + 3usize < dff_u {
-                    sh_fwht[p_off + 3usize] = swiglu_act_val(sg30, su30, alpha, limit, use_oai);
+                    sh_fwht[p_off + 3usize] = moe_act_val(sg30, su30, alpha, limit, act_kind);
                 }
             }
             sync_cube();
@@ -7575,16 +7620,16 @@ fn moe_gate_up_uprog24_sparse_tile16_kernel(
                 if lane == 0usize {
                     let p_off = plane_in_cube * 4usize;
                     if row0 < dff_u {
-                        sh_fwht[p_off] = swiglu_act_val(sg01, su01, alpha, limit, use_oai);
+                        sh_fwht[p_off] = moe_act_val(sg01, su01, alpha, limit, act_kind);
                     }
                     if row0 + 1usize < dff_u {
-                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg11, su11, alpha, limit, use_oai);
+                        sh_fwht[p_off + 1usize] = moe_act_val(sg11, su11, alpha, limit, act_kind);
                     }
                     if row0 + 2usize < dff_u {
-                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg21, su21, alpha, limit, use_oai);
+                        sh_fwht[p_off + 2usize] = moe_act_val(sg21, su21, alpha, limit, act_kind);
                     }
                     if row0 + 3usize < dff_u {
-                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg31, su31, alpha, limit, use_oai);
+                        sh_fwht[p_off + 3usize] = moe_act_val(sg31, su31, alpha, limit, act_kind);
                     }
                 }
                 sync_cube();
@@ -7598,16 +7643,16 @@ fn moe_gate_up_uprog24_sparse_tile16_kernel(
                 if lane == 0usize {
                     let p_off = plane_in_cube * 4usize;
                     if row0 < dff_u {
-                        sh_fwht[p_off] = swiglu_act_val(sg02, su02, alpha, limit, use_oai);
+                        sh_fwht[p_off] = moe_act_val(sg02, su02, alpha, limit, act_kind);
                     }
                     if row0 + 1usize < dff_u {
-                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg12, su12, alpha, limit, use_oai);
+                        sh_fwht[p_off + 1usize] = moe_act_val(sg12, su12, alpha, limit, act_kind);
                     }
                     if row0 + 2usize < dff_u {
-                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg22, su22, alpha, limit, use_oai);
+                        sh_fwht[p_off + 2usize] = moe_act_val(sg22, su22, alpha, limit, act_kind);
                     }
                     if row0 + 3usize < dff_u {
-                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg32, su32, alpha, limit, use_oai);
+                        sh_fwht[p_off + 3usize] = moe_act_val(sg32, su32, alpha, limit, act_kind);
                     }
                 }
                 sync_cube();
@@ -7621,16 +7666,16 @@ fn moe_gate_up_uprog24_sparse_tile16_kernel(
                 if lane == 0usize {
                     let p_off = plane_in_cube * 4usize;
                     if row0 < dff_u {
-                        sh_fwht[p_off] = swiglu_act_val(sg03, su03, alpha, limit, use_oai);
+                        sh_fwht[p_off] = moe_act_val(sg03, su03, alpha, limit, act_kind);
                     }
                     if row0 + 1usize < dff_u {
-                        sh_fwht[p_off + 1usize] = swiglu_act_val(sg13, su13, alpha, limit, use_oai);
+                        sh_fwht[p_off + 1usize] = moe_act_val(sg13, su13, alpha, limit, act_kind);
                     }
                     if row0 + 2usize < dff_u {
-                        sh_fwht[p_off + 2usize] = swiglu_act_val(sg23, su23, alpha, limit, use_oai);
+                        sh_fwht[p_off + 2usize] = moe_act_val(sg23, su23, alpha, limit, act_kind);
                     }
                     if row0 + 3usize < dff_u {
-                        sh_fwht[p_off + 3usize] = swiglu_act_val(sg33, su33, alpha, limit, use_oai);
+                        sh_fwht[p_off + 3usize] = moe_act_val(sg33, su33, alpha, limit, act_kind);
                     }
                 }
                 sync_cube();
@@ -7641,53 +7686,53 @@ fn moe_gate_up_uprog24_sparse_tile16_kernel(
             }
         } else if lane == 0usize && row0 < dff_u {
             let sl0 = (t0 * ku + k0) * dff_u + row0;
-            act_out[sl0] = swiglu_act_val(sg00, su00, alpha, limit, use_oai);
+            act_out[sl0] = moe_act_val(sg00, su00, alpha, limit, act_kind);
             if row0 + 1usize < dff_u {
-                act_out[sl0 + 1usize] = swiglu_act_val(sg10, su10, alpha, limit, use_oai);
+                act_out[sl0 + 1usize] = moe_act_val(sg10, su10, alpha, limit, act_kind);
             }
             if row0 + 2usize < dff_u {
-                act_out[sl0 + 2usize] = swiglu_act_val(sg20, su20, alpha, limit, use_oai);
+                act_out[sl0 + 2usize] = moe_act_val(sg20, su20, alpha, limit, act_kind);
             }
             if row0 + 3usize < dff_u {
-                act_out[sl0 + 3usize] = swiglu_act_val(sg30, su30, alpha, limit, use_oai);
+                act_out[sl0 + 3usize] = moe_act_val(sg30, su30, alpha, limit, act_kind);
             }
             if sub >= 2usize {
                 let sl1 = (t1 * ku + k1) * dff_u + row0;
-                act_out[sl1] = swiglu_act_val(sg01, su01, alpha, limit, use_oai);
+                act_out[sl1] = moe_act_val(sg01, su01, alpha, limit, act_kind);
                 if row0 + 1usize < dff_u {
-                    act_out[sl1 + 1usize] = swiglu_act_val(sg11, su11, alpha, limit, use_oai);
+                    act_out[sl1 + 1usize] = moe_act_val(sg11, su11, alpha, limit, act_kind);
                 }
                 if row0 + 2usize < dff_u {
-                    act_out[sl1 + 2usize] = swiglu_act_val(sg21, su21, alpha, limit, use_oai);
+                    act_out[sl1 + 2usize] = moe_act_val(sg21, su21, alpha, limit, act_kind);
                 }
                 if row0 + 3usize < dff_u {
-                    act_out[sl1 + 3usize] = swiglu_act_val(sg31, su31, alpha, limit, use_oai);
+                    act_out[sl1 + 3usize] = moe_act_val(sg31, su31, alpha, limit, act_kind);
                 }
             }
             if sub >= 3usize {
                 let sl2 = (t2 * ku + k2) * dff_u + row0;
-                act_out[sl2] = swiglu_act_val(sg02, su02, alpha, limit, use_oai);
+                act_out[sl2] = moe_act_val(sg02, su02, alpha, limit, act_kind);
                 if row0 + 1usize < dff_u {
-                    act_out[sl2 + 1usize] = swiglu_act_val(sg12, su12, alpha, limit, use_oai);
+                    act_out[sl2 + 1usize] = moe_act_val(sg12, su12, alpha, limit, act_kind);
                 }
                 if row0 + 2usize < dff_u {
-                    act_out[sl2 + 2usize] = swiglu_act_val(sg22, su22, alpha, limit, use_oai);
+                    act_out[sl2 + 2usize] = moe_act_val(sg22, su22, alpha, limit, act_kind);
                 }
                 if row0 + 3usize < dff_u {
-                    act_out[sl2 + 3usize] = swiglu_act_val(sg32, su32, alpha, limit, use_oai);
+                    act_out[sl2 + 3usize] = moe_act_val(sg32, su32, alpha, limit, act_kind);
                 }
             }
             if sub == 4usize {
                 let sl3 = (t3 * ku + k3) * dff_u + row0;
-                act_out[sl3] = swiglu_act_val(sg03, su03, alpha, limit, use_oai);
+                act_out[sl3] = moe_act_val(sg03, su03, alpha, limit, act_kind);
                 if row0 + 1usize < dff_u {
-                    act_out[sl3 + 1usize] = swiglu_act_val(sg13, su13, alpha, limit, use_oai);
+                    act_out[sl3 + 1usize] = moe_act_val(sg13, su13, alpha, limit, act_kind);
                 }
                 if row0 + 2usize < dff_u {
-                    act_out[sl3 + 2usize] = swiglu_act_val(sg23, su23, alpha, limit, use_oai);
+                    act_out[sl3 + 2usize] = moe_act_val(sg23, su23, alpha, limit, act_kind);
                 }
                 if row0 + 3usize < dff_u {
-                    act_out[sl3 + 3usize] = swiglu_act_val(sg33, su33, alpha, limit, use_oai);
+                    act_out[sl3 + 3usize] = moe_act_val(sg33, su33, alpha, limit, act_kind);
                 }
             }
         }
@@ -8039,6 +8084,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
     alpha: f32,
     limit: f32,
     #[comptime] fuse_fwht: bool,
+    #[comptime] act_kind: u32,
 ) {
     let tile = CUBE_POS_Y as usize;
     if tile >= (tile_count[0] as usize) {
@@ -8306,48 +8352,61 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
         let mut s6 = 0.0f32;
         let mut s7 = 0.0f32;
         if k_grp == 0usize {
-            s0 = swiglu_oai_val(g0, sh_out[p_lo + lane] + sh_out[p_hi + lane], alpha, limit);
-            s1 = swiglu_oai_val(
+            s0 = moe_act_val(
+                g0,
+                sh_out[p_lo + lane] + sh_out[p_hi + lane],
+                alpha,
+                limit,
+                act_kind,
+            );
+            s1 = moe_act_val(
                 g1,
                 sh_out[p_lo + lane + 32usize] + sh_out[p_hi + lane + 32usize],
                 alpha,
                 limit,
+                act_kind,
             );
-            s2 = swiglu_oai_val(
+            s2 = moe_act_val(
                 g2,
                 sh_out[p_lo + lane + 64usize] + sh_out[p_hi + lane + 64usize],
                 alpha,
                 limit,
+                act_kind,
             );
-            s3 = swiglu_oai_val(
+            s3 = moe_act_val(
                 g3,
                 sh_out[p_lo + lane + 96usize] + sh_out[p_hi + lane + 96usize],
                 alpha,
                 limit,
+                act_kind,
             );
-            s4 = swiglu_oai_val(
+            s4 = moe_act_val(
                 g4,
                 sh_out[p_lo + lane + 128usize] + sh_out[p_hi + lane + 128usize],
                 alpha,
                 limit,
+                act_kind,
             );
-            s5 = swiglu_oai_val(
+            s5 = moe_act_val(
                 g5,
                 sh_out[p_lo + lane + 160usize] + sh_out[p_hi + lane + 160usize],
                 alpha,
                 limit,
+                act_kind,
             );
-            s6 = swiglu_oai_val(
+            s6 = moe_act_val(
                 g6,
                 sh_out[p_lo + lane + 192usize] + sh_out[p_hi + lane + 192usize],
                 alpha,
                 limit,
+                act_kind,
             );
-            s7 = swiglu_oai_val(
+            s7 = moe_act_val(
                 g7,
                 sh_out[p_lo + lane + 224usize] + sh_out[p_hi + lane + 224usize],
                 alpha,
                 limit,
+                act_kind,
             );
         }
         sync_cube();
@@ -8408,6 +8467,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
             g0,
             alpha,
             limit,
+            act_kind,
         );
         write_swiglu_splitk_elem(
             tile_meta,
@@ -8425,6 +8485,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
             g1,
             alpha,
             limit,
+            act_kind,
         );
         write_swiglu_splitk_elem(
             tile_meta,
@@ -8442,6 +8503,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
             g2,
             alpha,
             limit,
+            act_kind,
         );
         write_swiglu_splitk_elem(
             tile_meta,
@@ -8459,6 +8521,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
             g3,
             alpha,
             limit,
+            act_kind,
         );
         write_swiglu_splitk_elem(
             tile_meta,
@@ -8476,6 +8539,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
             g4,
             alpha,
             limit,
+            act_kind,
         );
         write_swiglu_splitk_elem(
             tile_meta,
@@ -8493,6 +8557,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
             g5,
             alpha,
             limit,
+            act_kind,
         );
         write_swiglu_splitk_elem(
             tile_meta,
@@ -8510,6 +8575,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
             g6,
             alpha,
             limit,
+            act_kind,
         );
         write_swiglu_splitk_elem(
             tile_meta,
@@ -8527,6 +8593,7 @@ fn moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel(
             g7,
             alpha,
             limit,
+            act_kind,
         );
     }
 }
@@ -9975,6 +10042,7 @@ pub fn moe_forward_u3_tmac_64_zero_drain(
                     alpha,
                     limit,
                     true,
+                    1u32,
                 );
             }
             dev.record_launch();
@@ -10113,6 +10181,7 @@ pub fn moe_forward_u3_tmac_64_zero_drain(
                             alpha,
                             limit,
                             false,
+                            1u32,
                         );
                     }
                     dev.record_launch();
@@ -10279,7 +10348,7 @@ pub fn moe_forward_u3_tmac_64_zero_drain(
             gu_sc_stride as u32,
             alpha,
             limit,
-            true,
+            1u32,
             fuse_fwht,
         );
     }
@@ -10337,6 +10406,50 @@ pub fn moe_stage1_u3_tmac_64_ex(
     limit: f32,
     fuse_fwht: bool,
 ) {
+    moe_stage1_u3_tmac_64_act(
+        dev,
+        gate_bp,
+        gate_sc,
+        up_bp,
+        up_sc,
+        x_rot,
+        top_idx,
+        tile_scratch,
+        act_scratch,
+        if fuse_fwht { Some(act_scratch) } else { None },
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        if use_oai { 1 } else { 0 },
+    );
+}
+
+/// Stage 1 for `U3_TMAC_64` MoE with selectable activation (`0`=SwiGLU, `1`=SwiGLU-OAI, `2`=SiTU).
+/// When `act_rot_scratch` is `Some(rot)`, writes FWHT-32 rotated activations into `rot` (fusing
+/// when supported or applying `fwht_rows_block32` after Stage 1).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_u3_tmac_64_act(
+    dev: &UmaDevice,
+    gate_bp: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_bp: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    act_scratch: &GpuBuffer,
+    act_rot_scratch: Option<&GpuBuffer>,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    p0: f32,
+    p1: f32,
+    act_kind: u32,
+) {
     assert!(
         h.is_multiple_of(64) && d_ff.is_multiple_of(64),
         "moe_stage1_u3_tmac_64 requires h % 64 == 0 and d_ff % 64 == 0"
@@ -10345,6 +10458,7 @@ pub fn moe_stage1_u3_tmac_64_ex(
     let gu_bp_stride = d_ff.div_ceil(4) * 4 * (h / 64) * 6;
     let gu_sc_stride = d_ff.div_ceil(4) * (h / 64);
     let n_slots = batch * k_used;
+    let want_fwht = act_rot_scratch.is_some();
     if batch >= moe_wmma_min_batch()
         && dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
@@ -10352,7 +10466,7 @@ pub fn moe_stage1_u3_tmac_64_ex(
         && h.is_multiple_of(128)
         && d_ff.is_multiple_of(128)
         && x_rot.len.is_multiple_of(4)
-        && use_oai
+        && (act_kind == 1 || act_kind == 2)
     {
         let max_tiles = (n_slots / 16 + 128).min(n_slots).max(1);
         let needed_meta = max_tiles * 34;
@@ -10366,6 +10480,7 @@ pub fn moe_stage1_u3_tmac_64_ex(
                 (&owned_tm, &owned_tc)
             }
         };
+        let dst = act_rot_scratch.unwrap_or(act_scratch);
         unsafe {
             moe_build_tiles16_gpu_kernel::launch_unchecked(
                 &dev.client,
@@ -10388,22 +10503,28 @@ pub fn moe_stage1_u3_tmac_64_ex(
                 x_rot.as_vec4_arg(),
                 tm_buf.as_arg(),
                 tc_buf.as_arg(),
-                act_scratch.as_arg(),
+                dst.as_arg(),
                 d_ff as u32,
                 h as u32,
                 k_used as u32,
                 gu_bp_stride as u32,
                 gu_sc_stride as u32,
-                alpha,
-                limit,
-                fuse_fwht,
+                p0,
+                p1,
+                want_fwht,
+                act_kind,
             );
         }
         dev.record_launch();
         dev.record_launch();
         return;
     }
-    let do_fuse = fuse_fwht && pdim == 32 && d_ff.is_multiple_of(32);
+    let do_fuse = want_fwht && pdim == 32 && d_ff.is_multiple_of(32);
+    let dst = if do_fuse {
+        act_rot_scratch.unwrap()
+    } else {
+        act_scratch
+    };
     let gu_planes = if do_fuse { 8u32 } else { 4u32 };
     let gu_cubes_x = if do_fuse {
         d_ff.div_ceil(32) as u32
@@ -10421,19 +10542,25 @@ pub fn moe_stage1_u3_tmac_64_ex(
             up_sc.as_arg(),
             x_rot.as_arg(),
             top_idx.as_arg(),
-            act_scratch.as_arg(),
+            dst.as_arg(),
             d_ff as u32,
             h as u32,
             k_used as u32,
             gu_bp_stride as u32,
             gu_sc_stride as u32,
-            alpha,
-            limit,
-            use_oai,
+            p0,
+            p1,
+            act_kind,
             do_fuse,
         );
     }
     dev.record_launch();
+    if let Some(rot) = act_rot_scratch
+        && !do_fuse
+        && !std::ptr::eq(act_scratch, rot)
+    {
+        crate::uma_quant_kernels::fwht_rows_block32(dev, act_scratch, rot, batch * k_used * d_ff);
+    }
 }
 
 /// Stage 1 for `U3_TMAC_64` MoE supporting both standard SwiGLU (`use_oai=false`) and SwiGLU-OAI (`use_oai=true`).
@@ -10546,7 +10673,7 @@ fn moe_gate_up_swiglu_uprog24_kernel(
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
-    #[comptime] use_oai: bool,
+    #[comptime] act_kind: u32,
 ) {
     let rq = CUBE_POS_X as usize;
     let slot = CUBE_POS_Y as usize;
@@ -10666,16 +10793,16 @@ fn moe_gate_up_swiglu_uprog24_kernel(
     if UNIT_POS_PLANE == 0u32 {
         let out_base = (t * ku + slot) * dff_u + row0;
         if row0 < dff_u {
-            act_out[out_base] = swiglu_act_val(sg0, su0, alpha, limit, use_oai);
+            act_out[out_base] = moe_act_val(sg0, su0, alpha, limit, act_kind);
         }
         if row0 + 1usize < dff_u {
-            act_out[out_base + 1usize] = swiglu_act_val(sg1, su1, alpha, limit, use_oai);
+            act_out[out_base + 1usize] = moe_act_val(sg1, su1, alpha, limit, act_kind);
         }
         if row0 + 2usize < dff_u {
-            act_out[out_base + 2usize] = swiglu_act_val(sg2, su2, alpha, limit, use_oai);
+            act_out[out_base + 2usize] = moe_act_val(sg2, su2, alpha, limit, act_kind);
         }
         if row0 + 3usize < dff_u {
-            act_out[out_base + 3usize] = swiglu_act_val(sg3, su3, alpha, limit, use_oai);
+            act_out[out_base + 3usize] = moe_act_val(sg3, su3, alpha, limit, act_kind);
         }
     }
 }
@@ -10941,7 +11068,7 @@ fn moe_gate_up_swiglu_uprog24_tiled_vec2_kernel(
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
-    #[comptime] use_oai: bool,
+    #[comptime] act_kind: u32,
 ) {
     let tile = CUBE_POS_Y as usize;
     if tile >= (tile_count[0] as usize) {
@@ -11187,9 +11314,9 @@ fn moe_gate_up_swiglu_uprog24_tiled_vec2_kernel(
         let su1_0 = shuffle_sum_16(u1_0);
         if lane == 0usize {
             let b = (tok0 * ku + sl0) * dff_u + row0;
-            act_out[b] = swiglu_act_val(sg0_0, su0_0, alpha, limit, use_oai);
+            act_out[b] = moe_act_val(sg0_0, su0_0, alpha, limit, act_kind);
             if has_r1 {
-                act_out[b + 1usize] = swiglu_act_val(sg1_0, su1_0, alpha, limit, use_oai);
+                act_out[b + 1usize] = moe_act_val(sg1_0, su1_0, alpha, limit, act_kind);
             }
         }
         if has1 {
@@ -11199,9 +11326,9 @@ fn moe_gate_up_swiglu_uprog24_tiled_vec2_kernel(
             let su1_1 = shuffle_sum_16(u1_1);
             if lane == 0usize {
                 let b = (tok1 * ku + sl1) * dff_u + row0;
-                act_out[b] = swiglu_act_val(sg0_1, su0_1, alpha, limit, use_oai);
+                act_out[b] = moe_act_val(sg0_1, su0_1, alpha, limit, act_kind);
                 if has_r1 {
-                    act_out[b + 1usize] = swiglu_act_val(sg1_1, su1_1, alpha, limit, use_oai);
+                    act_out[b + 1usize] = moe_act_val(sg1_1, su1_1, alpha, limit, act_kind);
                 }
             }
         }
@@ -11212,9 +11339,9 @@ fn moe_gate_up_swiglu_uprog24_tiled_vec2_kernel(
             let su1_2 = shuffle_sum_16(u1_2);
             if lane == 0usize {
                 let b = (tok2 * ku + sl2) * dff_u + row0;
-                act_out[b] = swiglu_act_val(sg0_2, su0_2, alpha, limit, use_oai);
+                act_out[b] = moe_act_val(sg0_2, su0_2, alpha, limit, act_kind);
                 if has_r1 {
-                    act_out[b + 1usize] = swiglu_act_val(sg1_2, su1_2, alpha, limit, use_oai);
+                    act_out[b + 1usize] = moe_act_val(sg1_2, su1_2, alpha, limit, act_kind);
                 }
             }
         }
@@ -11225,9 +11352,9 @@ fn moe_gate_up_swiglu_uprog24_tiled_vec2_kernel(
             let su1_3 = shuffle_sum_16(u1_3);
             if lane == 0usize {
                 let b = (tok3 * ku + sl3) * dff_u + row0;
-                act_out[b] = swiglu_act_val(sg0_3, su0_3, alpha, limit, use_oai);
+                act_out[b] = moe_act_val(sg0_3, su0_3, alpha, limit, act_kind);
                 if has_r1 {
-                    act_out[b + 1usize] = swiglu_act_val(sg1_3, su1_3, alpha, limit, use_oai);
+                    act_out[b + 1usize] = moe_act_val(sg1_3, su1_3, alpha, limit, act_kind);
                 }
             }
         }
@@ -11493,7 +11620,7 @@ fn moe_gate_up_swiglu_uprog24_w16_vec2_kernel(
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
-    #[comptime] use_oai: bool,
+    #[comptime] act_kind: u32,
     #[comptime] draft_hi_only: bool,
     #[comptime] fuse_fwht: bool,
 ) {
@@ -11744,22 +11871,22 @@ fn moe_gate_up_swiglu_uprog24_w16_vec2_kernel(
         if lane == 0usize {
             let f_base = wave * 4usize;
             sh_fwht[f_base] = if row0 < dff_u {
-                swiglu_act_val(sg0, su0, alpha, limit, use_oai)
+                moe_act_val(sg0, su0, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 1usize] = if row0 + 1usize < dff_u {
-                swiglu_act_val(sg1, su1, alpha, limit, use_oai)
+                moe_act_val(sg1, su1, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 2usize] = if row0 + 2usize < dff_u {
-                swiglu_act_val(sg2, su2, alpha, limit, use_oai)
+                moe_act_val(sg2, su2, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 3usize] = if row0 + 3usize < dff_u {
-                swiglu_act_val(sg3, su3, alpha, limit, use_oai)
+                moe_act_val(sg3, su3, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
@@ -11790,15 +11917,15 @@ fn moe_gate_up_swiglu_uprog24_w16_vec2_kernel(
         }
     } else if lane == 0usize && row0 < dff_u {
         let out_base = (t * ku + slot) * dff_u + row0;
-        act_out[out_base] = swiglu_act_val(sg0, su0, alpha, limit, use_oai);
+        act_out[out_base] = moe_act_val(sg0, su0, alpha, limit, act_kind);
         if row0 + 1usize < dff_u {
-            act_out[out_base + 1usize] = swiglu_act_val(sg1, su1, alpha, limit, use_oai);
+            act_out[out_base + 1usize] = moe_act_val(sg1, su1, alpha, limit, act_kind);
         }
         if row0 + 2usize < dff_u {
-            act_out[out_base + 2usize] = swiglu_act_val(sg2, su2, alpha, limit, use_oai);
+            act_out[out_base + 2usize] = moe_act_val(sg2, su2, alpha, limit, act_kind);
         }
         if row0 + 3usize < dff_u {
-            act_out[out_base + 3usize] = swiglu_act_val(sg3, su3, alpha, limit, use_oai);
+            act_out[out_base + 3usize] = moe_act_val(sg3, su3, alpha, limit, act_kind);
         }
     }
 }
@@ -11824,7 +11951,7 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
-    #[comptime] use_oai: bool,
+    #[comptime] act_kind: u32,
     #[comptime] draft_hi_only: bool,
     #[comptime] fuse_fwht: bool,
 ) {
@@ -12005,22 +12132,22 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
         if UNIT_POS_PLANE == 0u32 {
             let f_base = plane_in_cube * 4usize;
             sh_fwht[f_base] = if row0 < dff_u {
-                swiglu_act_val(sg0, su0, alpha, limit, use_oai)
+                moe_act_val(sg0, su0, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 1usize] = if row0 + 1usize < dff_u {
-                swiglu_act_val(sg1, su1, alpha, limit, use_oai)
+                moe_act_val(sg1, su1, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 2usize] = if row0 + 2usize < dff_u {
-                swiglu_act_val(sg2, su2, alpha, limit, use_oai)
+                moe_act_val(sg2, su2, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
             sh_fwht[f_base + 3usize] = if row0 + 3usize < dff_u {
-                swiglu_act_val(sg3, su3, alpha, limit, use_oai)
+                moe_act_val(sg3, su3, alpha, limit, act_kind)
             } else {
                 0.0f32
             };
@@ -12036,15 +12163,15 @@ fn moe_gate_up_swiglu_uprog24_vec4_kernel(
         }
     } else if UNIT_POS_PLANE == 0u32 && row0 < dff_u {
         let out_base = (t * ku + slot) * dff_u + row0;
-        act_out[out_base] = swiglu_act_val(sg0, su0, alpha, limit, use_oai);
+        act_out[out_base] = moe_act_val(sg0, su0, alpha, limit, act_kind);
         if row0 + 1usize < dff_u {
-            act_out[out_base + 1usize] = swiglu_act_val(sg1, su1, alpha, limit, use_oai);
+            act_out[out_base + 1usize] = moe_act_val(sg1, su1, alpha, limit, act_kind);
         }
         if row0 + 2usize < dff_u {
-            act_out[out_base + 2usize] = swiglu_act_val(sg2, su2, alpha, limit, use_oai);
+            act_out[out_base + 2usize] = moe_act_val(sg2, su2, alpha, limit, act_kind);
         }
         if row0 + 3usize < dff_u {
-            act_out[out_base + 3usize] = swiglu_act_val(sg3, su3, alpha, limit, use_oai);
+            act_out[out_base + 3usize] = moe_act_val(sg3, su3, alpha, limit, act_kind);
         }
     }
 }
@@ -13708,11 +13835,139 @@ pub fn moe_stage1_uprog24_ex(
         h,
         d_ff,
         k_used,
-        use_oai,
+        if use_oai { 1 } else { 0 },
         alpha,
         limit,
         draft_hi_only,
         fuse_fwht,
+    );
+}
+
+/// Stage 1 for `U_PROG24` MoE with selectable activation (`0`=SwiGLU, `1`=SwiGLU-OAI, `2`=SiTU),
+/// supporting fused FWHT, draft `plane_hi`-only mode, and GPU tile16 RDNA 3.5 WMMA.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_uprog24_act(
+    dev: &UmaDevice,
+    gate_hi: &GpuBuffer,
+    gate_lo: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_hi: &GpuBuffer,
+    up_lo: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    tile_scratch: Option<(&GpuBuffer, &GpuBuffer)>,
+    act_scratch: &GpuBuffer,
+    act_rot_scratch: Option<&GpuBuffer>,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    p0: f32,
+    p1: f32,
+    act_kind: u32,
+    draft_hi_only: bool,
+) {
+    let want_fwht = act_rot_scratch.is_some();
+    let fused = if let Some(rot) = act_rot_scratch {
+        let can_wmma = !draft_hi_only
+            && batch >= moe_wmma_min_batch()
+            && dev.supports_cmma_f16_f32
+            && dev.profile.plane_dim == 32
+            && batch * k_used <= 6144
+            && h.is_multiple_of(128)
+            && d_ff.is_multiple_of(64)
+            && x_rot.len.is_multiple_of(4);
+        let can_sparse = !draft_hi_only
+            && batch >= 2
+            && batch < moe_wmma_min_batch()
+            && batch * k_used <= 6144
+            && dev.profile.plane_dim == 32
+            && dev.cube_dim_1d(256) >= 32
+            && d_ff.is_multiple_of(32);
+        let can_w16 = !can_sparse
+            && !can_wmma
+            && !(batch >= 8
+                && !dev.supports_cmma_f16_f32
+                && dev.plane_size_min >= 16
+                && batch * k_used <= 6144)
+            && x_rot.len.is_multiple_of(4)
+            && gate_hi.len.is_multiple_of(2)
+            && gate_lo.len.is_multiple_of(2)
+            && up_hi.len.is_multiple_of(2)
+            && up_lo.len.is_multiple_of(2)
+            && !dev.has_fixed_plane_dim(32)
+            && dev.plane_size_min >= 16
+            && dev.profile.plane_dim != 64
+            && d_ff.is_multiple_of(32);
+        let can_vec4 = !can_sparse
+            && !can_wmma
+            && !can_w16
+            && dev.has_fixed_plane_dim(32)
+            && d_ff.is_multiple_of(32)
+            && x_rot.len.is_multiple_of(4)
+            && gate_hi.len.is_multiple_of(2)
+            && gate_lo.len.is_multiple_of(2)
+            && up_hi.len.is_multiple_of(2)
+            && up_lo.len.is_multiple_of(2);
+        let will_fuse = want_fwht && (can_wmma || can_sparse || can_w16 || can_vec4);
+        moe_stage1_uprog24_with_tiles(
+            dev,
+            gate_hi,
+            gate_lo,
+            gate_sc,
+            up_hi,
+            up_lo,
+            up_sc,
+            x_rot,
+            top_idx,
+            tile_scratch,
+            false,
+            if will_fuse { rot } else { act_scratch },
+            batch,
+            h,
+            d_ff,
+            k_used,
+            act_kind,
+            p0,
+            p1,
+            draft_hi_only,
+            will_fuse,
+        );
+        if !will_fuse {
+            crate::uma_quant_kernels::fwht_rows_block32(
+                dev,
+                act_scratch,
+                rot,
+                batch * k_used * d_ff,
+            );
+        }
+        return;
+    } else {
+        false
+    };
+    moe_stage1_uprog24_with_tiles(
+        dev,
+        gate_hi,
+        gate_lo,
+        gate_sc,
+        up_hi,
+        up_lo,
+        up_sc,
+        x_rot,
+        top_idx,
+        tile_scratch,
+        false,
+        act_scratch,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        act_kind,
+        p0,
+        p1,
+        draft_hi_only,
+        fused,
     );
 }
 
@@ -13734,7 +13989,7 @@ fn moe_stage1_uprog24_with_tiles(
     h: usize,
     d_ff: usize,
     k_used: usize,
-    use_oai: bool,
+    act_kind: u32,
     alpha: f32,
     limit: f32,
     draft_hi_only: bool,
@@ -13801,7 +14056,7 @@ fn moe_stage1_uprog24_with_tiles(
                 gu_sc_stride as u32,
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
                 do_fuse,
             );
         }
@@ -13854,7 +14109,7 @@ fn moe_stage1_uprog24_with_tiles(
                 gu_sc_stride as u32,
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
                 fuse_fwht,
             );
         }
@@ -13921,7 +14176,7 @@ fn moe_stage1_uprog24_with_tiles(
                 gu_sc_stride as u32,
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
             );
         }
         dev.record_launch();
@@ -13960,7 +14215,7 @@ fn moe_stage1_uprog24_with_tiles(
                 gu_sc_stride as u32,
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
                 draft_hi_only,
                 fuse_fwht,
             );
@@ -14005,7 +14260,7 @@ fn moe_stage1_uprog24_with_tiles(
                 gu_sc_stride as u32,
                 alpha,
                 limit,
-                use_oai,
+                act_kind,
                 draft_hi_only,
                 do_fuse,
             );
@@ -14034,7 +14289,7 @@ fn moe_stage1_uprog24_with_tiles(
             gu_sc_stride as u32,
             alpha,
             limit,
-            use_oai,
+            act_kind,
         );
     }
     dev.record_launch();
@@ -14949,7 +15204,7 @@ pub fn moe_forward_uprog24_ex(
         h,
         d_ff,
         k_used,
-        use_oai,
+        if use_oai { 1 } else { 0 },
         alpha,
         limit,
         draft_hi_only,
@@ -15244,6 +15499,7 @@ fn moe_gate_up_swiglu_oai_u2_tmac_kernel(
     sc_exp_stride: u32,
     alpha: f32,
     limit: f32,
+    #[comptime] act_kind: u32,
 ) {
     let rq = CUBE_POS_X as usize;
     let slot = CUBE_POS_Y as usize;
@@ -15360,16 +15616,16 @@ fn moe_gate_up_swiglu_oai_u2_tmac_kernel(
     if UNIT_POS_PLANE == 0u32 {
         let out_base = (t * ku + slot) * dff_u + row0;
         if row0 < dff_u {
-            act_out[out_base] = swiglu_act_val(sg0, su0, alpha, limit, true);
+            act_out[out_base] = moe_act_val(sg0, su0, alpha, limit, act_kind);
         }
         if row0 + 1usize < dff_u {
-            act_out[out_base + 1usize] = swiglu_act_val(sg1, su1, alpha, limit, true);
+            act_out[out_base + 1usize] = moe_act_val(sg1, su1, alpha, limit, act_kind);
         }
         if row0 + 2usize < dff_u {
-            act_out[out_base + 2usize] = swiglu_act_val(sg2, su2, alpha, limit, true);
+            act_out[out_base + 2usize] = moe_act_val(sg2, su2, alpha, limit, act_kind);
         }
         if row0 + 3usize < dff_u {
-            act_out[out_base + 3usize] = swiglu_act_val(sg3, su3, alpha, limit, true);
+            act_out[out_base + 3usize] = moe_act_val(sg3, su3, alpha, limit, act_kind);
         }
     }
 }
@@ -15509,33 +15765,28 @@ fn moe_down_weighted_u2_tmac_kernel(
     }
 }
 
-/// Zero-drain GPU MoE forward for `U2_TMAC` 3D packed experts + SwiGLU-OAI.
+/// Stage 1 for `U2_TMAC` 3D packed experts with selectable activation (`0`=SwiGLU, `1`=SwiGLU-OAI, `2`=SiTU).
 #[allow(clippy::too_many_arguments)]
-pub fn moe_forward_u2_tmac(
+pub fn moe_stage1_u2_tmac_act(
     dev: &UmaDevice,
     gate_bp: &GpuBuffer,
     gate_sc: &GpuBuffer,
     up_bp: &GpuBuffer,
     up_sc: &GpuBuffer,
-    down_bp: &GpuBuffer,
-    down_sc: &GpuBuffer,
     x_rot: &GpuBuffer,
     top_idx: &GpuBuffer,
-    top_w: &GpuBuffer,
     act_scratch: &GpuBuffer,
-    act_rot_scratch: &GpuBuffer,
-    shared_out: Option<&GpuBuffer>,
-    out: &GpuBuffer,
     batch: usize,
     h: usize,
     d_ff: usize,
     k_used: usize,
-    alpha: f32,
-    limit: f32,
+    p0: f32,
+    p1: f32,
+    act_kind: u32,
 ) {
     assert!(
         h.is_multiple_of(32) && d_ff.is_multiple_of(32),
-        "moe_forward_u2_tmac requires h % 32 == 0 and d_ff % 32 == 0"
+        "moe_stage1_u2_tmac_act requires h % 32 == 0 and d_ff % 32 == 0"
     );
     let pdim = dev.profile.plane_dim.max(32);
     let gu_bp_stride = d_ff.div_ceil(4) * 4 * (h / 32) * 2;
@@ -15557,19 +15808,35 @@ pub fn moe_forward_u2_tmac(
             k_used as u32,
             gu_bp_stride as u32,
             gu_sc_stride as u32,
-            alpha,
-            limit,
+            p0,
+            p1,
+            act_kind,
         );
     }
     dev.record_launch();
+}
 
-    crate::uma_quant_kernels::fwht_rows_block32(
-        dev,
-        act_scratch,
-        act_rot_scratch,
-        batch * k_used * d_ff,
+/// Stage 2 for `U2_TMAC` 3D packed experts (`down` accumulation from FWHT-rotated `act_rot_scratch`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage2_u2_tmac(
+    dev: &UmaDevice,
+    down_bp: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot_scratch: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) {
+    assert!(
+        h.is_multiple_of(32) && d_ff.is_multiple_of(32),
+        "moe_stage2_u2_tmac requires h % 32 == 0 and d_ff % 32 == 0"
     );
-
+    let pdim = dev.profile.plane_dim.max(32);
     let dn_bp_stride = h.div_ceil(4) * 4 * (d_ff / 32) * 2;
     let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
     let (has_shared, sh_buf) = match shared_out {
@@ -15597,6 +15864,69 @@ pub fn moe_forward_u2_tmac(
         );
     }
     dev.record_launch();
+}
+
+/// Zero-drain GPU MoE forward for `U2_TMAC` 3D packed experts + SwiGLU-OAI.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_u2_tmac(
+    dev: &UmaDevice,
+    gate_bp: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_bp: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_bp: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_scratch: &GpuBuffer,
+    act_rot_scratch: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+) {
+    moe_stage1_u2_tmac_act(
+        dev,
+        gate_bp,
+        gate_sc,
+        up_bp,
+        up_sc,
+        x_rot,
+        top_idx,
+        act_scratch,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        1u32,
+    );
+    crate::uma_quant_kernels::fwht_rows_block32(
+        dev,
+        act_scratch,
+        act_rot_scratch,
+        batch * k_used * d_ff,
+    );
+    moe_stage2_u2_tmac(
+        dev,
+        down_bp,
+        down_sc,
+        act_rot_scratch,
+        top_idx,
+        top_w,
+        shared_out,
+        out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+    );
 }
 
 // ============================================================================
@@ -15665,7 +15995,10 @@ fn moe_stage1_q8_0_soa_f32_kernel(
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
     clamp_limit: f32,
+    beta: f32,
+    linear_beta: f32,
     #[comptime] split_gate_up: bool,
+    #[comptime] act_kind: u32,
 ) {
     let n_planes = (CUBE_DIM_X / PLANE_DIM) as usize;
     let row = (CUBE_POS_X as usize) * n_planes + (PLANE_POS as usize);
@@ -15715,6 +16048,8 @@ fn moe_stage1_q8_0_soa_f32_kernel(
             if split_gate_up {
                 out_act[slot_off] = g_val;
                 out_up[slot_off] = u_val;
+            } else if act_kind == 2u32 {
+                out_act[slot_off] = moe_act_val(g_val, u_val, beta, linear_beta, 2u32);
             } else if clamp_limit > 0.0f32 {
                 let gc = f32::min(g_val, clamp_limit);
                 let uc = f32::clamp(u_val, -clamp_limit, clamp_limit);
@@ -15867,7 +16202,65 @@ pub fn moe_stage1_q8_0_soa_f32_clamped(
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,
             clamp_limit,
+            0.0f32,
+            0.0f32,
             false,
+            0u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Launch portable (`f32` ALU) `Q8_0SoA` MoE Stage 1 with SiTU activation (`beta`, `linear_beta`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_q8_0_soa_f32_situ(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    beta: f32,
+    linear_beta: f32,
+) {
+    assert!(
+        h.is_multiple_of(32) && qs_row_stride_u32.is_multiple_of(4),
+        "moe_stage1_q8_0_soa_f32_situ requires h % 32 == 0 and vec4-aligned qs_row_stride_u32"
+    );
+    let pdim = dev.profile.plane_dim.clamp(16, 64);
+    let cube_dim = 256u32;
+    let n_planes = (cube_dim / pdim) as usize;
+    unsafe {
+        moe_stage1_q8_0_soa_f32_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(n_planes) as u32, k_used as u32, batch as u32),
+            CubeDim::new_1d(cube_dim),
+            gate_qs.as_vec4_arg(),
+            gate_sc.as_arg(),
+            up_qs.as_vec4_arg(),
+            up_sc.as_arg(),
+            x.as_arg(),
+            top_idx.as_arg(),
+            act_out.as_arg(),
+            act_out.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            qs_row_stride_u32 as u32,
+            scales_per_row_u32 as u32,
+            0.0f32,
+            beta,
+            linear_beta,
+            false,
+            2u32,
         );
     }
     dev.record_launch();
@@ -15918,7 +16311,10 @@ pub fn moe_stage1_split_q8_0_soa_f32(
             qs_row_stride_u32 as u32,
             scales_per_row_u32 as u32,
             0.0f32,
+            0.0f32,
+            0.0f32,
             true,
+            0u32,
         );
     }
     dev.record_launch();

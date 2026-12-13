@@ -90,6 +90,15 @@ pub fn classify_tensor_role(
         || name.ends_with("ffn_gate_inp_shexp.weight")
         || name.ends_with("norm.weight")
         || name.ends_with("conv1d.weight")
+        || name.ends_with("_res_query.weight")
+        || name.ends_with(".attn_k_conv.weight")
+        || name.ends_with(".attn_v_conv.weight")
+        || name.ends_with(".attn_post_conv.weight")
+        || name.ends_with(".ffn_post_conv.weight")
+        || name.ends_with(".attn_rel_bias.weight")
+        || name.ends_with(".attn_q_clip.weight")
+        || name.ends_with(".attn_rel_clip.weight")
+        || name.ends_with(".loop_msg_query.weight")
         || name.ends_with(".ssm_a")
         || name.ends_with(".scale")
     {
@@ -113,7 +122,15 @@ pub fn classify_tensor_role(
     {
         return TensorRole::Indexer;
     }
-    if name.contains(".attn_v.") || name.contains(".attn_output.") || name.contains(".attn_k.") {
+    if name.contains(".attn_v.")
+        || name.contains(".attn_output.")
+        || name.contains(".attn_k.")
+        || name.contains(".attn_gate.")
+        || name.contains(".attn_rel.")
+        || name.contains(".attn_sink_proj.")
+        || name.contains(".attn_k_conv_proj.")
+        || name.contains(".attn_v_conv_proj.")
+    {
         return TensorRole::AttnValueOrOutput;
     }
     if name.contains("_shexp.")
@@ -122,8 +139,10 @@ pub fn classify_tensor_role(
     {
         return TensorRole::SharedExpertOrDenseLead;
     }
-    let edge = (n_layers / 8).max(1);
-    let is_edge = layer_idx.is_some_and(|l| l < edge || l >= n_layers.saturating_sub(edge));
+    let edge_head = (n_layers / 8).max(1);
+    let edge_tail = (n_layers / 6).max(1);
+    let is_edge =
+        layer_idx.is_some_and(|l| l < edge_head || l >= n_layers.saturating_sub(edge_tail));
     if (name.contains("ffn_down") || name.contains("ffn_down_exps"))
         && (is_edge || layer_idx.is_some_and(|l| l.is_multiple_of(3)))
     {

@@ -548,8 +548,15 @@ impl TransformerWeights {
 
         let mut total_gpu_bytes = 0u64;
         let (token_embd, output) = dev.with_persistent_allocations(|| -> Result<_> {
-            let token_embd =
-                load_shard_matrix(dev, shard, "token_embd.weight", &mut total_gpu_bytes)?;
+            let token_embd = if shard.has_tensor("token_embd.weight") {
+                load_shard_matrix(dev, shard, "token_embd.weight", &mut total_gpu_bytes)?
+            } else {
+                WeightMatrix::F32 {
+                    buf: dev.zeros_f32(1),
+                    rows: 1,
+                    cols: 1,
+                }
+            };
             let output = if cfg.tie_word_embeddings || !shard.has_tensor("output.weight") {
                 None
             } else {
@@ -587,6 +594,30 @@ impl TransformerWeights {
                 total_gpu_bytes,
                 variant,
                 layer_offset: 0,
+            });
+        }
+
+        if matches!(cfg.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop) {
+            let variant = ModelWeightsVariant::Inkling2(Box::new(
+                crate::arch::inkling2::load_inkling2_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
+            let layer_offset = dist
+                .filter(|d| d.is_pp())
+                .map_or(0, |d| d.layer_range.start);
+            return Ok(Self {
+                token_embd,
+                layers: Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset,
             });
         }
 
@@ -1205,7 +1236,13 @@ impl TransformerWeights {
                 }
             } else if let Some(d) = dist
                 && d.vocab_sharded
-                && matches!(cfg.arch, ModelArch::MiniMaxM3 | ModelArch::Hy4Flash)
+                && matches!(
+                    cfg.arch,
+                    ModelArch::MiniMaxM3
+                        | ModelArch::Hy4Flash
+                        | ModelArch::Inkling2
+                        | ModelArch::Inkling2Loop
+                )
             {
                 let info = gguf.tensor_info("token_embd.weight")?;
                 let (rows, cols) = info.matrix_shape()?;
@@ -1261,8 +1298,13 @@ impl TransformerWeights {
             } else {
                 let out_p = if let Some(d) = dist
                     && d.vocab_sharded
-                    && matches!(cfg.arch, ModelArch::MiniMaxM3 | ModelArch::Hy4Flash)
-                {
+                    && matches!(
+                        cfg.arch,
+                        ModelArch::MiniMaxM3
+                            | ModelArch::Hy4Flash
+                            | ModelArch::Inkling2
+                            | ModelArch::Inkling2Loop
+                    ) {
                     slice_prepared_rows(
                         gguf,
                         "output.weight",
@@ -1320,11 +1362,12 @@ impl TransformerWeights {
                 )?,
             )),
             ModelArch::Inkling2 | ModelArch::Inkling2Loop => ModelWeightsVariant::Inkling2(
-                Box::new(crate::arch::inkling2::load_inkling2_weights(
+                Box::new(crate::arch::inkling2::load_inkling2_weights_dist(
                     dev,
                     gguf,
                     cfg,
                     opts,
+                    dist,
                     &mut total_gpu_bytes,
                 )?),
             ),

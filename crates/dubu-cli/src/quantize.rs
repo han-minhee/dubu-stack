@@ -36,6 +36,8 @@ pub enum QuantRecipe {
     Qwen4FlexFast,
     Qwen4_24Gb,
     Qwen4_32Gb,
+    Inkling2Small2NodeHq,
+    Inkling2Small2Node1m,
     Budget,
 }
 
@@ -58,9 +60,13 @@ impl QuantRecipe {
             "qwen4-flex-fast" | "flex-fast" => Ok(Self::Qwen4FlexFast),
             "qwen4-24gb" => Ok(Self::Qwen4_24Gb),
             "qwen4-32gb" => Ok(Self::Qwen4_32Gb),
+            "inkling2-small-2node-hq" | "inkling2-small-hq" | "inkling2-small-maxqual" => {
+                Ok(Self::Inkling2Small2NodeHq)
+            }
+            "inkling2-small-2node-1m" | "inkling2-small-1m" => Ok(Self::Inkling2Small2Node1m),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected auto, budget, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-flex16, qwen4-flex-fast, qwen4-24gb, qwen4-32gb)"
+                    "unknown recipe '{other}' (expected auto, budget, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-flex16, qwen4-flex-fast, qwen4-24gb, qwen4-32gb, inkling2-small-2node-hq, inkling2-small-2node-1m)"
                 )
             }
         }
@@ -83,6 +89,8 @@ impl QuantRecipe {
             Self::Qwen4FlexFast => "qwen4-flex-fast",
             Self::Qwen4_24Gb => "qwen4-24gb",
             Self::Qwen4_32Gb => "qwen4-32gb",
+            Self::Inkling2Small2NodeHq => "inkling2-small-2node-hq",
+            Self::Inkling2Small2Node1m => "inkling2-small-2node-1m",
             Self::Budget => "budget",
         }
     }
@@ -94,6 +102,15 @@ impl QuantRecipe {
             || name.ends_with("ffn_gate_inp_shexp.weight")
             || name.ends_with("norm.weight")
             || name.ends_with("conv1d.weight")
+            || name.ends_with("_res_query.weight")
+            || name.ends_with(".attn_k_conv.weight")
+            || name.ends_with(".attn_v_conv.weight")
+            || name.ends_with(".attn_post_conv.weight")
+            || name.ends_with(".ffn_post_conv.weight")
+            || name.ends_with(".attn_rel_bias.weight")
+            || name.ends_with(".attn_q_clip.weight")
+            || name.ends_with(".attn_rel_clip.weight")
+            || name.ends_with(".loop_msg_query.weight")
             || name.ends_with(".ssm_a")
             || name.ends_with(".scale")
         {
@@ -139,6 +156,8 @@ impl QuantRecipe {
                 | Self::Qwen4Flex16
                 | Self::Qwen4FlexFast
                 | Self::Qwen4_24Gb
+                | Self::Inkling2Small2NodeHq
+                | Self::Inkling2Small2Node1m
                 | Self::Budget => DType::Q8_0,
                 Self::M31U364 => DType::UQ4_BF,
             };
@@ -160,6 +179,8 @@ impl QuantRecipe {
                 | Self::Qwen4Flex16
                 | Self::Qwen4_24Gb
                 | Self::Qwen4_32Gb
+                | Self::Inkling2Small2NodeHq
+                | Self::Inkling2Small2Node1m
                 | Self::Budget => DType::Q8_0,
             };
         }
@@ -243,6 +264,36 @@ impl QuantRecipe {
                         DType::U_PROG24
                     }
                 }
+                Self::Inkling2Small2NodeHq => {
+                    if name.contains("ffn_down_exps") {
+                        if layer_idx.is_some_and(|l| !(6..40).contains(&l)) {
+                            DType::U_PROG24
+                        } else {
+                            DType::U3_TMAC_64
+                        }
+                    } else if layer_idx
+                        .is_some_and(|l| !(12..36).contains(&l) || matches!(l, 17 | 23 | 29 | 35))
+                    {
+                        DType::U3_TMAC_64
+                    } else {
+                        DType::U2_TMAC
+                    }
+                }
+                Self::Inkling2Small2Node1m => {
+                    if name.contains("ffn_down_exps") {
+                        if layer_idx.is_some_and(|l| !(2..40).contains(&l)) {
+                            DType::U_PROG24
+                        } else {
+                            DType::U3_TMAC_64
+                        }
+                    } else if layer_idx.is_some_and(|l| {
+                        !(2..40).contains(&l) || matches!(l, 5 | 11 | 17 | 23 | 29 | 35)
+                    }) {
+                        DType::U3_TMAC_64
+                    } else {
+                        DType::U2_TMAC
+                    }
+                }
                 Self::Budget => DType::U_PROG24,
             };
         }
@@ -270,9 +321,12 @@ impl QuantRecipe {
                         DType::U_PROG24
                     }
                 }
-                Self::Qwen4Q8 | Self::Qwen4UProg24Hq | Self::Qwen4_24Gb | Self::Qwen4_32Gb => {
-                    DType::Q8_0
-                }
+                Self::Qwen4Q8
+                | Self::Qwen4UProg24Hq
+                | Self::Qwen4_24Gb
+                | Self::Qwen4_32Gb
+                | Self::Inkling2Small2NodeHq
+                | Self::Inkling2Small2Node1m => DType::Q8_0,
                 Self::Qwen4Flex16 => {
                     if name.contains(".attn_v.")
                         || name.contains(".attn_output.")
@@ -597,6 +651,9 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
     let mut indexer_bytes = 0usize;
     let mut norm_router_bytes = h * 4; // output_norm
 
+    let is_inkling = matches!(config.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop);
+    let ink = &config.frontier.inkling2;
+
     for l in 0..config.n_layers {
         let q_dt = recipe.tensor_dtype("blk.0.attn_q.weight", Some(l));
         let k_dt = recipe.tensor_dtype("blk.0.attn_k.weight", Some(l));
@@ -606,7 +663,35 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
         attn_bytes += est_matrix_bytes(q_dim / tp, h, q_dt)
             + est_matrix_bytes(kv_dim / tp, h, k_dt) * 2
             + est_matrix_bytes(h, q_dim / tp, o_dt);
-        norm_router_bytes += h * 4 * 2 + config.head_dim * 4 * 2;
+        if is_inkling {
+            let is_swa = config
+                .frontier
+                .sliding_window_pattern
+                .get(l)
+                .copied()
+                .unwrap_or(false);
+            let k_conv = ink.shortconv_kernel.max(2);
+            let gate_dt = recipe.tensor_dtype("blk.0.attn_gate.weight", Some(l));
+            let rel_dt = recipe.tensor_dtype("blk.0.attn_rel.weight", Some(l));
+            let sink_dt = recipe.tensor_dtype("blk.0.attn_sink_proj.weight", Some(l));
+            attn_bytes += est_matrix_bytes(q_dim / tp, h, gate_dt)
+                + est_matrix_bytes((config.n_heads / tp).max(1) * ink.n_rel, h, rel_dt)
+                + est_matrix_bytes((config.n_heads / tp).max(1), h, sink_dt);
+            if !is_swa {
+                let kc_dt = recipe.tensor_dtype("blk.0.attn_k_conv_proj.weight", Some(l));
+                attn_bytes +=
+                    est_matrix_bytes((config.n_kv_heads / tp).max(1) * k_conv, h, kc_dt) * 2;
+                norm_router_bytes += h * 4 * 3;
+            } else {
+                norm_router_bytes += h * 4;
+            }
+            norm_router_bytes += (kv_dim / tp) * k_conv * 4 * 2
+                + h * k_conv * 4 * 2
+                + ink.rel_extent * ink.n_rel * 4
+                + h * 4 * (if is_swa { 2 } else { 4 });
+        } else {
+            norm_router_bytes += h * 4 * 2 + config.head_dim * 4 * 2;
+        }
         if config.frontier.minimax_m3.msa_indexer_dim > 0 {
             let ik_d = config.frontier.minimax_m3.msa_indexer_dim;
             let ik_h = config.frontier.minimax_m3.msa_indexer_heads;
@@ -623,7 +708,9 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
             dense_bytes += est_matrix_bytes(inter, h, d_dt) * 2 + est_matrix_bytes(h, inter, d_dt);
         } else {
             let sh = config.frontier.shared_intermediate_size / tp;
-            dense_bytes += est_matrix_bytes(sh, h, sh_dt) * 2 + est_matrix_bytes(h, sh, sh_dt);
+            if sh > 0 {
+                dense_bytes += est_matrix_bytes(sh, h, sh_dt) * 2 + est_matrix_bytes(h, sh, sh_dt);
+            }
             let gu_dt = recipe.tensor_dtype("blk.x.ffn_gate_exps.weight", Some(l));
             let dn_dt = recipe.tensor_dtype("blk.x.ffn_down_exps.weight", Some(l));
             let ex_inter = config.expert_intermediate_size / tp;
@@ -642,18 +729,34 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
         + indexer_bytes
         + norm_router_bytes;
     let kv_bytes_for = |n_ctx: usize| -> (usize, usize) {
-        let kv = config.n_layers * n_ctx * (config.n_kv_heads / tp).max(1) * 2 * 68;
-        let ik = if config.frontier.minimax_m3.msa_indexer_dim > 0 {
-            config.n_layers * n_ctx * 68
+        if is_inkling {
+            let local_nkv = (config.n_kv_heads / tp).max(1);
+            let n_swa = config
+                .frontier
+                .sliding_window_pattern
+                .iter()
+                .filter(|&&b| b)
+                .count()
+                .min(config.n_layers);
+            let n_full = config.n_layers.saturating_sub(n_swa);
+            let swa_toks = n_ctx.min(config.frontier.sliding_window.max(1));
+            let kv_tokens = n_swa * swa_toks + n_full * n_ctx;
+            let row_bytes = local_nkv * config.head_dim * 2 * 34 / 32;
+            (kv_tokens * row_bytes, 0)
         } else {
-            0
-        };
-        (kv, ik)
+            let kv = config.n_layers * n_ctx * (config.n_kv_heads / tp).max(1) * 2 * 68;
+            let ik = if config.frontier.minimax_m3.msa_indexer_dim > 0 {
+                config.n_layers * n_ctx * 68
+            } else {
+                0
+            };
+            (kv, ik)
+        }
     };
     let ctx = config.max_context_len;
-    let (kv_q4h_bytes, ik_q4h_bytes) = kv_bytes_for(ctx);
+    let (kv_bytes_ctx, ik_bytes_ctx) = kv_bytes_for(ctx);
     let scratch_rdma_bytes = (1.5 * gib) as usize;
-    let total_node = weights_total + kv_q4h_bytes + ik_q4h_bytes + scratch_rdma_bytes;
+    let total_node = weights_total + kv_bytes_ctx + ik_bytes_ctx + scratch_rdma_bytes;
 
     println!(
         "=== UMA Quantization Analysis (tp={tp}, recipe={}, ctx={ctx}) ===",
@@ -697,13 +800,14 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
         "  weights total / node   : {:.2} GiB",
         weights_total as f64 / gib
     );
+    let kv_label = if is_inkling { "KV_Q8_0" } else { "KV_Q4_H" };
     println!(
-        "  KV_Q4_H @ ctx={ctx:<7}: {:.2} GiB / node",
-        kv_q4h_bytes as f64 / gib
+        "  {kv_label} @ ctx={ctx:<7}: {:.2} GiB / node",
+        kv_bytes_ctx as f64 / gib
     );
     println!(
         "  IK_Q4_H @ ctx={ctx:<7}: {:.2} GiB / node",
-        ik_q4h_bytes as f64 / gib
+        ik_bytes_ctx as f64 / gib
     );
     println!(
         "  scratch + RDMA est     : {:.2} GiB / node",
@@ -845,6 +949,69 @@ pub fn build_model_budget_plan(
                 (q_dim / tp).max(1),
                 1,
             );
+            if matches!(config.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop) {
+                let ink = &config.frontier.inkling2;
+                let k_conv = ink.shortconv_kernel.max(2);
+                let is_swa = config
+                    .frontier
+                    .sliding_window_pattern
+                    .get(l)
+                    .copied()
+                    .unwrap_or(false);
+                push_spec(
+                    format!("blk.{l}.attn_gate.weight"),
+                    (q_dim / tp).max(1),
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_rel.weight"),
+                    ((config.n_heads / tp).max(1) * ink.n_rel).max(1),
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_sink_proj.weight"),
+                    (config.n_heads / tp).max(1),
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_k_conv.weight"),
+                    (kv_dim / tp).max(1),
+                    k_conv,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_v_conv.weight"),
+                    (kv_dim / tp).max(1),
+                    k_conv,
+                    1,
+                );
+                push_spec(format!("blk.{l}.attn_post_conv.weight"), h, k_conv, 1);
+                push_spec(format!("blk.{l}.ffn_post_conv.weight"), h, k_conv, 1);
+                push_spec(
+                    format!("blk.{l}.attn_rel_bias.weight"),
+                    ink.rel_extent.max(1),
+                    ink.n_rel.max(1),
+                    1,
+                );
+                push_spec(format!("blk.{l}.ffn_res_query.weight"), 1, h, 1);
+                if !is_swa {
+                    push_spec(
+                        format!("blk.{l}.attn_k_conv_proj.weight"),
+                        ((config.n_kv_heads / tp).max(1) * k_conv).max(1),
+                        h,
+                        1,
+                    );
+                    push_spec(
+                        format!("blk.{l}.attn_v_conv_proj.weight"),
+                        ((config.n_kv_heads / tp).max(1) * k_conv).max(1),
+                        h,
+                        1,
+                    );
+                }
+            }
             if config.frontier.minimax_m3.msa_indexer_dim > 0 {
                 let ik_d = config.frontier.minimax_m3.msa_indexer_dim;
                 let ik_h = config.frontier.minimax_m3.msa_indexer_heads;
@@ -909,9 +1076,13 @@ pub fn build_model_budget_plan(
     let kv_q8_single = tp_cfg
         .kv_cache_config(&profile, eff_ctx, KvDType::Q8_0)
         .map_or(0, |c| c.total_bytes());
-    let kv_q4h_single = tp_cfg
-        .kv_cache_config(&profile, eff_ctx, KvDType::Q4H)
-        .map_or(kv_q8_single, |c| c.total_bytes());
+    let kv_q4h_single = if matches!(config.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop) {
+        kv_q8_single
+    } else {
+        tp_cfg
+            .kv_cache_config(&profile, eff_ctx, KvDType::Q4H)
+            .map_or(kv_q8_single, |c| c.total_bytes())
+    };
 
     let batch_mult = batch.max(1) as u64;
     let budget_bytes_per_node = (budget_gb.max(0.5) * 1024.0 * 1024.0 * 1024.0) as u64;
@@ -1420,74 +1591,142 @@ fn write_streaming_host_2d(
     rows: usize,
     cols: usize,
     target_dt: DType,
+    shard_axis: Option<u8>,
 ) -> Result<()> {
     let info = gguf.tensor_info(name)?;
     let src_dt = info.ggml_type.to_dtype()?;
     let raw = gguf.tensor_bytes(name)?;
     let src_row_bytes = src_dt.row_bytes(cols)?;
     let eff_dt = safe_2d_dtype(target_dt, rows, cols);
+    let tp = writers.len();
 
     if eff_dt == DType::BF16 && src_dt == DType::BF16 {
-        for w in writers {
-            w.add_tensor(
-                name,
-                DType::BF16,
-                vec![rows, cols],
-                rows,
-                None,
-                &[("data", raw)],
-            )?;
+        if tp > 1 && shard_axis == Some(0) {
+            if !rows.is_multiple_of(tp) {
+                bail!("tensor {name} rows {rows} not divisible by TP={tp}");
+            }
+            let sr = rows / tp;
+            let rb = sr * cols * 2;
+            for (rank, w) in writers.iter_mut().enumerate() {
+                w.add_tensor(
+                    name,
+                    DType::BF16,
+                    vec![sr, cols],
+                    sr,
+                    Some(0),
+                    &[("data", &raw[rank * rb..(rank + 1) * rb])],
+                )?;
+            }
+        } else {
+            for w in writers {
+                w.add_tensor(
+                    name,
+                    DType::BF16,
+                    vec![rows, cols],
+                    rows,
+                    None,
+                    &[("data", raw)],
+                )?;
+            }
         }
         return Ok(());
     }
 
     if eff_dt == DType::Q8_0 {
         let (qs_u32, sc_u32) = dubu_core::repack::q8_0_row_strides(cols, false);
-        let mut all_qs = Vec::<u8>::with_capacity(rows * qs_u32 * 4);
-        let mut all_sc = Vec::<u8>::with_capacity(rows * sc_u32 * 4);
         let chunk_rows = 16384usize;
-        for r0 in (0..rows).step_by(chunk_rows) {
-            let n_r = (rows - r0).min(chunk_rows);
-            let src_chunk = &raw[r0 * src_row_bytes..(r0 + n_r) * src_row_bytes];
-            let rep = if src_dt == DType::Q8_0 {
-                repack_q8_0_multi_bytes(&[(src_chunk, n_r)], cols, false)?
-            } else {
-                let row_chunks: Vec<Vec<u8>> = (0..n_r)
-                    .into_par_iter()
-                    .map(|r| -> Result<Vec<u8>> {
-                        let mut f32_row = vec![0.0f32; cols];
-                        dequantize_row(
-                            src_dt,
-                            &src_chunk[r * src_row_bytes..(r + 1) * src_row_bytes],
-                            &mut f32_row,
-                        )?;
-                        Ok(quantize_q8_0_row(&f32_row)?)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut flat = Vec::with_capacity(row_chunks.iter().map(|v| v.len()).sum());
-                for rc in row_chunks {
-                    flat.extend_from_slice(&rc);
+        if tp > 1 && shard_axis == Some(0) {
+            if !rows.is_multiple_of(tp) {
+                bail!("tensor {name} rows {rows} not divisible by TP={tp}");
+            }
+            let sr = rows / tp;
+            for (rank, w) in writers.iter_mut().enumerate() {
+                let rank_r0 = rank * sr;
+                let mut rank_qs = Vec::<u8>::with_capacity(sr * qs_u32 * 4);
+                let mut rank_sc = Vec::<u8>::with_capacity(sr * sc_u32 * 4);
+                for off in (0..sr).step_by(chunk_rows) {
+                    let n_r = (sr - off).min(chunk_rows);
+                    let g_r0 = rank_r0 + off;
+                    let src_chunk = &raw[g_r0 * src_row_bytes..(g_r0 + n_r) * src_row_bytes];
+                    let rep = if src_dt == DType::Q8_0 {
+                        repack_q8_0_multi_bytes(&[(src_chunk, n_r)], cols, false)?
+                    } else {
+                        let row_chunks: Vec<Vec<u8>> = (0..n_r)
+                            .into_par_iter()
+                            .map(|r| -> Result<Vec<u8>> {
+                                let mut f32_row = vec![0.0f32; cols];
+                                dequantize_row(
+                                    src_dt,
+                                    &src_chunk[r * src_row_bytes..(r + 1) * src_row_bytes],
+                                    &mut f32_row,
+                                )?;
+                                Ok(quantize_q8_0_row(&f32_row)?)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut flat = Vec::with_capacity(row_chunks.iter().map(|v| v.len()).sum());
+                        for rc in row_chunks {
+                            flat.extend_from_slice(&rc);
+                        }
+                        repack_q8_0_multi_bytes(&[(&flat, n_r)], cols, false)?
+                    };
+                    rank_qs.extend_from_slice(bytemuck::cast_slice(&rep.qs));
+                    rank_sc.extend_from_slice(bytemuck::cast_slice(&rep.scales));
                 }
-                repack_q8_0_multi_bytes(&[(&flat, n_r)], cols, false)?
-            };
-            all_qs.extend_from_slice(bytemuck::cast_slice(&rep.qs));
-            all_sc.extend_from_slice(bytemuck::cast_slice(&rep.scales));
-        }
-        for w in writers {
-            w.add_tensor(
-                name,
-                DType::Q8_0,
-                vec![rows, cols],
-                rows,
-                None,
-                &[("qs", &all_qs), ("scales", &all_sc)],
-            )?;
+                w.add_tensor(
+                    name,
+                    DType::Q8_0,
+                    vec![sr, cols],
+                    sr,
+                    Some(0),
+                    &[("qs", &rank_qs), ("scales", &rank_sc)],
+                )?;
+            }
+        } else {
+            let mut all_qs = Vec::<u8>::with_capacity(rows * qs_u32 * 4);
+            let mut all_sc = Vec::<u8>::with_capacity(rows * sc_u32 * 4);
+            for r0 in (0..rows).step_by(chunk_rows) {
+                let n_r = (rows - r0).min(chunk_rows);
+                let src_chunk = &raw[r0 * src_row_bytes..(r0 + n_r) * src_row_bytes];
+                let rep = if src_dt == DType::Q8_0 {
+                    repack_q8_0_multi_bytes(&[(src_chunk, n_r)], cols, false)?
+                } else {
+                    let row_chunks: Vec<Vec<u8>> = (0..n_r)
+                        .into_par_iter()
+                        .map(|r| -> Result<Vec<u8>> {
+                            let mut f32_row = vec![0.0f32; cols];
+                            dequantize_row(
+                                src_dt,
+                                &src_chunk[r * src_row_bytes..(r + 1) * src_row_bytes],
+                                &mut f32_row,
+                            )?;
+                            Ok(quantize_q8_0_row(&f32_row)?)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut flat = Vec::with_capacity(row_chunks.iter().map(|v| v.len()).sum());
+                    for rc in row_chunks {
+                        flat.extend_from_slice(&rc);
+                    }
+                    repack_q8_0_multi_bytes(&[(&flat, n_r)], cols, false)?
+                };
+                all_qs.extend_from_slice(bytemuck::cast_slice(&rep.qs));
+                all_sc.extend_from_slice(bytemuck::cast_slice(&rep.scales));
+            }
+            for w in writers {
+                w.add_tensor(
+                    name,
+                    DType::Q8_0,
+                    vec![rows, cols],
+                    rows,
+                    None,
+                    &[("qs", &all_qs), ("scales", &all_sc)],
+                )?;
+            }
         }
         return Ok(());
     }
 
     let (r, c, mat) = load_gguf_2d_f32(gguf, name)?;
-    write_sharded_2d(writers, name, r, c, &mat, eff_dt, None, None)
+    write_sharded_2d(writers, name, r, c, &mat, eff_dt, shard_axis, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1878,27 +2117,47 @@ fn quantize_gguf_model(
             let dt = info.ggml_type.to_dtype()?;
             let mut vals = vec![0.0f32; n];
             dequantize_row(dt, bytes, &mut vals)?;
-            write_replicated_1d(writers, name, &vals)?;
+            if tp > 1
+                && (name.ends_with(".attn_k_conv.weight") || name.ends_with(".attn_v_conv.weight"))
+            {
+                if !n.is_multiple_of(tp) {
+                    bail!("tensor {name} len {n} not divisible by TP={tp}");
+                }
+                let slice_len = n / tp;
+                for (rank, w) in writers.iter_mut().enumerate() {
+                    let sub = &vals[rank * slice_len..(rank + 1) * slice_len];
+                    let raw_sub = bytemuck::cast_slice(sub);
+                    w.add_tensor(
+                        name,
+                        DType::F32,
+                        vec![slice_len],
+                        slice_len,
+                        Some(0),
+                        &[("data", raw_sub)],
+                    )?;
+                }
+            } else {
+                write_replicated_1d(writers, name, &vals)?;
+            }
             continue;
         }
         if info.dims.len() == 2 {
             let cols = info.dims[0];
             let rows = info.dims[1];
             let target_dt = recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead);
-            if name == "per_layer_token_embd.weight"
-                || name == "per_layer_tok_embd.weight"
-                || rows * cols > 50_000_000
-            {
-                write_streaming_host_2d(writers, gguf, name, rows, cols, target_dt)?;
-                continue;
-            }
-            let (rows, cols, mat) = load_gguf_2d_f32(gguf, name)?;
             let axis = if tp > 1
                 && (name == "token_embd.weight"
                     || name == "output.weight"
                     || name.ends_with(".attn_q.weight")
                     || name.ends_with(".attn_k.weight")
                     || name.ends_with(".attn_v.weight")
+                    || name.ends_with(".attn_gate.weight")
+                    || name.ends_with(".attn_rel.weight")
+                    || name.ends_with(".attn_sink_proj.weight")
+                    || name.ends_with(".attn_k_conv_proj.weight")
+                    || name.ends_with(".attn_v_conv_proj.weight")
+                    || name.ends_with(".attn_k_conv.weight")
+                    || name.ends_with(".attn_v_conv.weight")
                     || name.ends_with(".ffn_gate.weight")
                     || name.ends_with(".ffn_up.weight")
                     || name.ends_with(".ffn_gate_shexp.weight")
@@ -1914,6 +2173,14 @@ fn quantize_gguf_model(
             } else {
                 None
             };
+            if name == "per_layer_token_embd.weight"
+                || name == "per_layer_tok_embd.weight"
+                || rows * cols > 50_000_000
+            {
+                write_streaming_host_2d(writers, gguf, name, rows, cols, target_dt, axis)?;
+                continue;
+            }
+            let (rows, cols, mat) = load_gguf_2d_f32(gguf, name)?;
             write_sharded_2d(writers, name, rows, cols, &mat, target_dt, axis, imatrix)?;
             continue;
         }
@@ -1921,12 +2188,6 @@ fn quantize_gguf_model(
             let cols = info.dims[0];
             let erows = info.dims[1];
             let n_exp = info.dims[2];
-            let axis = if name.contains("ffn_down_exps") {
-                1u8
-            } else {
-                0u8
-            };
-            let target_dt = recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead);
             let src_dt = match info.ggml_type {
                 GgmlType::F32 => DType::F32,
                 GgmlType::F16 => DType::F16,
@@ -1946,13 +2207,154 @@ fn quantize_gguf_model(
                     None
                 }
             };
+            let row_bytes = src_dt.row_bytes(cols)?;
+            let raw = gguf.tensor_bytes(name)?;
+            let exp_bytes = erows * row_bytes;
+
+            if name.contains("ffn_gate_up_exps") {
+                let half_rows = erows / 2;
+                let gate_name = name.replace("ffn_gate_up_exps", "ffn_gate_exps");
+                let up_name = name.replace("ffn_gate_up_exps", "ffn_up_exps");
+                let gate_dt = recipe.tensor_dtype(&gate_name, layer_idx, n_layers, n_dense_lead);
+                let up_dt = recipe.tensor_dtype(&up_name, layer_idx, n_layers, n_dense_lead);
+                println!(
+                    "quantizing & splitting {name} ({n_exp} experts, {erows}x{cols}, has_scale={}) -> gate={gate_dt:?}, up={up_dt:?}...",
+                    exp_scales.is_some()
+                );
+                let _ = std::io::stdout().flush();
+
+                let mut g_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut g_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut g_p2: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut u_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut u_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut u_p2: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut g_names: Vec<&'static str> = Vec::new();
+                let mut u_names: Vec<&'static str> = Vec::new();
+                let (mut g_sr, mut g_pad) = (0usize, 0usize);
+                let (mut u_sr, mut u_pad) = (0usize, 0usize);
+
+                for e in 0..n_exp {
+                    let eraw = &raw[e * exp_bytes..(e + 1) * exp_bytes];
+                    let mut mat = vec![0.0f32; erows * cols];
+                    mat.par_chunks_mut(cols)
+                        .enumerate()
+                        .try_for_each(|(r, dst)| {
+                            dequantize_row(src_dt, &eraw[r * row_bytes..(r + 1) * row_bytes], dst)
+                        })?;
+                    if let Some(sv) = &exp_scales {
+                        let sc = sv[e];
+                        if sc != 1.0 {
+                            mat.par_iter_mut().for_each(|v| *v *= sc);
+                        }
+                    }
+                    let g_slice = &mat[..half_rows * cols];
+                    let u_slice = &mat[half_rows * cols..];
+                    for rank in 0..tp {
+                        let s = half_rows / tp;
+                        let r0 = rank * s;
+                        let imp_g =
+                            imatrix.and_then(|t| t.row_importance(&gate_name, cols, Some(e)));
+                        let imp_u = imatrix.and_then(|t| t.row_importance(&up_name, cols, Some(e)));
+                        let (gp, g_planes) = encode_plane_matrix(
+                            &g_slice[r0 * cols..(r0 + s) * cols],
+                            s,
+                            cols,
+                            gate_dt,
+                            imp_g.as_deref(),
+                        )?;
+                        let (up, u_planes) = encode_plane_matrix(
+                            &u_slice[r0 * cols..(r0 + s) * cols],
+                            s,
+                            cols,
+                            up_dt,
+                            imp_u.as_deref(),
+                        )?;
+                        if rank == 0 && e == 0 {
+                            g_sr = s;
+                            g_pad = gp;
+                            g_names = g_planes.iter().map(|(n, _)| *n).collect();
+                            u_sr = s;
+                            u_pad = up;
+                            u_names = u_planes.iter().map(|(n, _)| *n).collect();
+                        }
+                        if !g_planes.is_empty() {
+                            g_p0[rank].extend_from_slice(&g_planes[0].1);
+                        }
+                        if g_planes.len() > 1 {
+                            g_p1[rank].extend_from_slice(&g_planes[1].1);
+                        }
+                        if g_planes.len() > 2 {
+                            g_p2[rank].extend_from_slice(&g_planes[2].1);
+                        }
+                        if !u_planes.is_empty() {
+                            u_p0[rank].extend_from_slice(&u_planes[0].1);
+                        }
+                        if u_planes.len() > 1 {
+                            u_p1[rank].extend_from_slice(&u_planes[1].1);
+                        }
+                        if u_planes.len() > 2 {
+                            u_p2[rank].extend_from_slice(&u_planes[2].1);
+                        }
+                    }
+                }
+                for rank in 0..tp {
+                    for (tname, tdt, tsr, tpad, names, p0, p1, p2) in [
+                        (
+                            &gate_name,
+                            gate_dt,
+                            g_sr,
+                            g_pad,
+                            &g_names,
+                            &g_p0[rank],
+                            &g_p1[rank],
+                            &g_p2[rank],
+                        ),
+                        (
+                            &up_name,
+                            up_dt,
+                            u_sr,
+                            u_pad,
+                            &u_names,
+                            &u_p0[rank],
+                            &u_p1[rank],
+                            &u_p2[rank],
+                        ),
+                    ] {
+                        let mut refs: Vec<(&str, &[u8])> = Vec::new();
+                        if !names.is_empty() {
+                            refs.push((names[0], p0));
+                        }
+                        if names.len() > 1 {
+                            refs.push((names[1], p1));
+                        }
+                        if names.len() > 2 {
+                            refs.push((names[2], p2));
+                        }
+                        writers[rank].add_tensor(
+                            tname,
+                            tdt,
+                            vec![n_exp, tsr, cols],
+                            tpad,
+                            Some(0),
+                            &refs,
+                        )?;
+                    }
+                }
+                continue;
+            }
+
+            let axis = if name.contains("ffn_down_exps") {
+                1u8
+            } else {
+                0u8
+            };
+            let target_dt = recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead);
             println!(
                 "quantizing {name} ({n_exp} experts, {erows}x{cols}, has_scale={}) -> {target_dt:?}...",
                 exp_scales.is_some()
             );
             let _ = std::io::stdout().flush();
-            let row_bytes = src_dt.row_bytes(cols)?;
-            let raw = gguf.tensor_bytes(name)?;
             let exp_bytes = erows * row_bytes;
             let mut rank_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
             let mut rank_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
@@ -2080,13 +2482,619 @@ mod tests {
         )
         .unwrap();
         assert!(plan.fits);
-        assert_eq!(plan.tensor_dtypes["output.weight"], DType::Q8_0);
+        assert!(
+            matches!(
+                plan.tensor_dtypes["output.weight"],
+                DType::Q8_0 | DType::U_PROG24
+            ),
+            "expected high-precision output.weight in budget plan, got {:?}",
+            plan.tensor_dtypes["output.weight"]
+        );
+        assert_eq!(
+            QuantRecipe::Inkling2Small2NodeHq.tensor_dtype("output.weight", None),
+            DType::Q8_0
+        );
+        assert_eq!(
+            QuantRecipe::Inkling2Small2Node1m.tensor_dtype("output.weight", None),
+            DType::Q8_0
+        );
         let resolved = ResolvedRecipe::Planned {
             plan: Box::new(plan),
         };
         assert_eq!(
             resolved.tensor_dtype("output.weight", None, cfg.n_layers, 0),
             DType::Q8_0
+        );
+    }
+
+    #[test]
+    fn inkling2_small_2node_hq_and_1m_budget_fit_strix_halo() {
+        use dubu_models::config::Inkling2Config;
+
+        let n_layers = 48usize;
+        let sw_pattern: Vec<bool> = (0..n_layers).map(|l| l % 6 != 5).collect();
+        let cfg = ModelConfig {
+            arch: ModelArch::Inkling2,
+            n_layers,
+            hidden_size: 4608,
+            intermediate_size: 2304,
+            expert_intermediate_size: 2304,
+            n_heads: 48,
+            n_kv_heads: 8,
+            head_dim: 128,
+            vocab_size: 201_024,
+            max_context_len: 1_048_576,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            rope_neox: false,
+            tie_word_embeddings: false,
+            has_qkv_bias: false,
+            has_qk_norm: false,
+            n_experts: 384,
+            n_experts_used: 8,
+            frontier: FrontierConfig {
+                rope_dim: 128,
+                final_logit_softcap: 30.0,
+                sliding_window: 1024,
+                sliding_window_pattern: sw_pattern.clone(),
+                shared_intermediate_size: 0,
+                expert_gating_sigmoid: true,
+                expert_weights_scale: 8.0,
+                expert_weights_norm: true,
+                has_shared_expert: false,
+                ffn_activation: dubu_models::FfnActivation::SiTu,
+                inkling2: Inkling2Config {
+                    attn_res_block_size: 6,
+                    n_rel: 16,
+                    rel_extent: 1024,
+                    q_clip: 22.627_417,
+                    k_clip: 22.627_417,
+                    rel_clip: 8.0,
+                    tau_alpha: 0.1,
+                    tau_floor: 8192.0,
+                    shortconv_kernel: 4,
+                    core_start: 0,
+                    core_end: 0,
+                    n_passes: 1,
+                    situ_beta: 4.0,
+                    situ_linear_beta: 25.0,
+                    vocab_unpadded: 200_058,
+                },
+                ..Default::default()
+            },
+        };
+
+        let plan = build_model_budget_plan(
+            &cfg,
+            2,
+            112.0,
+            WorkloadClass::Reasoning,
+            131_072,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(plan.fits, "budget plan should fit on 112 GiB per node");
+        assert!(
+            plan.kv.dtype_name.eq_ignore_ascii_case("q8_0"),
+            "expected Q8_0 KV recommendation, got {}",
+            plan.kv.dtype_name
+        );
+        assert!(
+            matches!(
+                plan.tensor_dtypes["output.weight"],
+                DType::Q8_0 | DType::U_PROG24
+            ),
+            "expected high-precision output.weight in budget plan, got {:?}",
+            plan.tensor_dtypes["output.weight"]
+        );
+        assert_eq!(
+            QuantRecipe::Inkling2Small2NodeHq.tensor_dtype("output.weight", None),
+            DType::Q8_0
+        );
+        assert_eq!(
+            QuantRecipe::Inkling2Small2Node1m.tensor_dtype("output.weight", None),
+            DType::Q8_0
+        );
+        assert_eq!(plan.tensor_dtypes["blk.0.attn_k_conv.weight"], DType::F32);
+        assert_eq!(
+            plan.tensor_dtypes["blk.47.ffn_res_query.weight"],
+            DType::F32
+        );
+
+        let calc_node_gib = |recipe: QuantRecipe, n_ctx: usize| -> (f64, f64) {
+            let tp = 2usize;
+            let h = cfg.hidden_size;
+            let vocab_tp = cfg.vocab_size / tp;
+            let q_dim = cfg.q_dim();
+            let kv_dim = cfg.kv_dim();
+            let ink = &cfg.frontier.inkling2;
+            let k_conv = ink.shortconv_kernel;
+            let ex_inter = cfg.expert_intermediate_size / tp;
+
+            let mut total =
+                est_matrix_bytes(vocab_tp, h, recipe.tensor_dtype("token_embd.weight", None))
+                    + est_matrix_bytes(vocab_tp, h, recipe.tensor_dtype("output.weight", None))
+                    + h * 4;
+            for (l, &is_swa) in sw_pattern.iter().enumerate().take(cfg.n_layers) {
+                total += est_matrix_bytes(
+                    q_dim / tp,
+                    h,
+                    recipe.tensor_dtype("blk.0.attn_q.weight", Some(l)),
+                ) + est_matrix_bytes(
+                    kv_dim / tp,
+                    h,
+                    recipe.tensor_dtype("blk.0.attn_k.weight", Some(l)),
+                ) * 2
+                    + est_matrix_bytes(
+                        h,
+                        q_dim / tp,
+                        recipe.tensor_dtype("blk.0.attn_output.weight", Some(l)),
+                    )
+                    + est_matrix_bytes(
+                        q_dim / tp,
+                        h,
+                        recipe.tensor_dtype("blk.0.attn_gate.weight", Some(l)),
+                    )
+                    + est_matrix_bytes(
+                        (cfg.n_heads / tp) * ink.n_rel,
+                        h,
+                        recipe.tensor_dtype("blk.0.attn_rel.weight", Some(l)),
+                    )
+                    + est_matrix_bytes(
+                        cfg.n_heads / tp,
+                        h,
+                        recipe.tensor_dtype("blk.0.attn_sink_proj.weight", Some(l)),
+                    );
+                if !is_swa {
+                    total += est_matrix_bytes(
+                        (cfg.n_kv_heads / tp) * k_conv,
+                        h,
+                        recipe.tensor_dtype("blk.0.attn_k_conv_proj.weight", Some(l)),
+                    ) * 2;
+                    total += h * 4 * 3;
+                } else {
+                    total += h * 4;
+                }
+                total += (kv_dim / tp) * k_conv * 4 * 2
+                    + h * k_conv * 4 * 2
+                    + ink.rel_extent * ink.n_rel * 4
+                    + h * 4 * (if is_swa { 2 } else { 4 });
+
+                let gu_dt = recipe.tensor_dtype("blk.x.ffn_gate_exps.weight", Some(l));
+                let dn_dt = recipe.tensor_dtype("blk.x.ffn_down_exps.weight", Some(l));
+                total += cfg.n_experts
+                    * (est_matrix_bytes(ex_inter, h, gu_dt) * 2
+                        + est_matrix_bytes(h, ex_inter, dn_dt))
+                    + cfg.n_experts * h * 4
+                    + cfg.n_experts * 4;
+            }
+            let n_swa = sw_pattern.iter().filter(|&&b| b).count();
+            let n_full = cfg.n_layers - n_swa;
+            let kv_tokens = n_swa * n_ctx.min(cfg.frontier.sliding_window) + n_full * n_ctx;
+            let kv_row_bytes = (cfg.n_kv_heads / tp) * cfg.head_dim * 2 * 34 / 32;
+            let kv_bytes = kv_tokens * kv_row_bytes;
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            (total as f64 / gib, (total + kv_bytes) as f64 / gib)
+        };
+
+        let (hq_w, hq_tot) = calc_node_gib(QuantRecipe::Inkling2Small2NodeHq, 131_072);
+        let (c1m_w, c1m_tot) = calc_node_gib(QuantRecipe::Inkling2Small2Node1m, 1_048_576);
+        eprintln!(
+            "Inkling2 Small Strix Halo per-node: HQ(weights={hq_w:.2} GiB, 128k total={hq_tot:.2} GiB) 1M(weights={c1m_w:.2} GiB, 1M total={c1m_tot:.2} GiB)"
+        );
+        assert!(
+            hq_tot < 112.69 - 3.0,
+            "inkling2-small-2node-hq weights={hq_w:.2} total={hq_tot:.2} GiB must leave >3 GiB headroom on 112.69 GiB gpu02"
+        );
+        assert!(
+            c1m_tot < 112.69 - 3.0,
+            "inkling2-small-2node-1m weights={c1m_w:.2} total={c1m_tot:.2} GiB must leave >3 GiB headroom on 112.69 GiB gpu02"
+        );
+    }
+
+    #[test]
+    fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
+        use dubu_dist::{CommBackend, ParallelMode, WireDType, inproc::create_inproc_world};
+        use dubu_gguf::GgufWriter;
+        use dubu_kernels::{BackendPreference, UmaDevice};
+        use dubu_kv::PagedKvCache;
+        use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
+        use std::sync::Arc;
+
+        let h = 64usize;
+        let emb_rows = 64usize;
+        let vocab_unpadded = 50usize;
+        let n_layers = 2usize;
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 32usize;
+        let n_rel = 4usize;
+        let rel_extent = 5usize;
+        let k_conv = 4usize;
+        let n_experts = 4usize;
+        let e_inter = 128usize;
+
+        let mut seed = 0x5A17_9C21u64;
+        fn gen_vec(seed: &mut u64, len: usize, scale: f32) -> Vec<f32> {
+            (0..len)
+                .map(|_| {
+                    *seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let bits = ((*seed >> 40) as f32) / ((1u32 << 24) as f32);
+                    (bits * 2.0 - 1.0) * scale
+                })
+                .collect()
+        }
+        fn gen_norm(seed: &mut u64, len: usize) -> Vec<f32> {
+            gen_vec(seed, len, 0.1)
+                .into_iter()
+                .map(|v| 0.9 + v)
+                .collect()
+        }
+
+        let mut blobs: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let push_vec = |blobs: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: String, v: &[f32]| {
+            blobs.push((name, vec![v.len()], bytemuck::cast_slice(v).to_vec()));
+        };
+        let push_mat = |blobs: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
+                        name: String,
+                        cols: usize,
+                        rows: usize,
+                        v: &[f32]| {
+            blobs.push((name, vec![cols, rows], bytemuck::cast_slice(v).to_vec()));
+        };
+        let push_3d = |blobs: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
+                       name: String,
+                       cols: usize,
+                       rows: usize,
+                       slices: usize,
+                       v: &[f32]| {
+            blobs.push((
+                name,
+                vec![cols, rows, slices],
+                bytemuck::cast_slice(v).to_vec(),
+            ));
+        };
+
+        let s = &mut seed;
+        push_mat(
+            &mut blobs,
+            "token_embd.weight".into(),
+            h,
+            emb_rows,
+            &gen_vec(s, emb_rows * h, 0.2),
+        );
+        push_mat(
+            &mut blobs,
+            "output.weight".into(),
+            h,
+            emb_rows,
+            &gen_vec(s, emb_rows * h, 0.2),
+        );
+        push_vec(&mut blobs, "token_embd_norm.weight".into(), &gen_norm(s, h));
+        push_vec(&mut blobs, "output_norm.weight".into(), &gen_norm(s, h));
+        push_vec(
+            &mut blobs,
+            "output_res_query.weight".into(),
+            &gen_vec(s, h, 0.2),
+        );
+
+        for l in 0..n_layers {
+            let is_swa = l == 0;
+            push_mat(
+                &mut blobs,
+                format!("blk.{l}.attn_q.weight"),
+                h,
+                nh * hd,
+                &gen_vec(s, nh * hd * h, 0.15),
+            );
+            push_mat(
+                &mut blobs,
+                format!("blk.{l}.attn_k.weight"),
+                h,
+                nkv * hd,
+                &gen_vec(s, nkv * hd * h, 0.15),
+            );
+            push_mat(
+                &mut blobs,
+                format!("blk.{l}.attn_v.weight"),
+                h,
+                nkv * hd,
+                &gen_vec(s, nkv * hd * h, 0.15),
+            );
+            push_mat(
+                &mut blobs,
+                format!("blk.{l}.attn_output.weight"),
+                nh * hd,
+                h,
+                &gen_vec(s, h * nh * hd, 0.15),
+            );
+            push_mat(
+                &mut blobs,
+                format!("blk.{l}.attn_gate.weight"),
+                h,
+                nh * hd,
+                &gen_vec(s, nh * hd * h, 0.15),
+            );
+            push_mat(
+                &mut blobs,
+                format!("blk.{l}.attn_sink_proj.weight"),
+                h,
+                nh,
+                &gen_vec(s, nh * h, 0.15),
+            );
+            push_mat(
+                &mut blobs,
+                format!("blk.{l}.attn_rel.weight"),
+                h,
+                nh * n_rel,
+                &gen_vec(s, nh * n_rel * h, 0.15),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.attn_rel_bias.weight"),
+                &gen_vec(s, n_rel * (rel_extent - 1), 0.15),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.attn_k_conv.weight"),
+                &gen_vec(s, k_conv * nkv * hd, 0.15),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.attn_v_conv.weight"),
+                &gen_vec(s, k_conv * nkv * hd, 0.15),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.attn_post_conv.weight"),
+                &gen_vec(s, k_conv * h, 0.15),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.ffn_post_conv.weight"),
+                &gen_vec(s, k_conv * h, 0.15),
+            );
+            if is_swa {
+                push_vec(
+                    &mut blobs,
+                    format!("blk.{l}.attn_norm.weight"),
+                    &gen_norm(s, h),
+                );
+            } else {
+                push_vec(
+                    &mut blobs,
+                    format!("blk.{l}.attn_q_inp_norm.weight"),
+                    &gen_norm(s, h),
+                );
+                push_vec(
+                    &mut blobs,
+                    format!("blk.{l}.attn_k_inp_norm.weight"),
+                    &gen_norm(s, h),
+                );
+                push_vec(
+                    &mut blobs,
+                    format!("blk.{l}.attn_v_inp_norm.weight"),
+                    &gen_norm(s, h),
+                );
+                push_mat(
+                    &mut blobs,
+                    format!("blk.{l}.attn_k_conv_proj.weight"),
+                    h,
+                    nkv * k_conv,
+                    &gen_vec(s, nkv * k_conv * h, 0.15),
+                );
+                push_mat(
+                    &mut blobs,
+                    format!("blk.{l}.attn_v_conv_proj.weight"),
+                    h,
+                    nkv * k_conv,
+                    &gen_vec(s, nkv * k_conv * h, 0.15),
+                );
+                push_vec(
+                    &mut blobs,
+                    format!("blk.{l}.attn_res_query.weight"),
+                    &gen_vec(s, 3 * h, 0.2),
+                );
+            }
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.ffn_res_query.weight"),
+                &gen_vec(s, h, 0.2),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.ffn_norm.weight"),
+                &gen_norm(s, h),
+            );
+            push_mat(
+                &mut blobs,
+                format!("blk.{l}.ffn_gate_inp.weight"),
+                h,
+                n_experts,
+                &gen_vec(s, n_experts * h, 0.15),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.exp_probs_b.bias"),
+                &gen_vec(s, n_experts, 0.05),
+            );
+            push_3d(
+                &mut blobs,
+                format!("blk.{l}.ffn_gate_up_exps.weight"),
+                h,
+                2 * e_inter,
+                n_experts,
+                &gen_vec(s, n_experts * 2 * e_inter * h, 0.15),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.ffn_gate_up_exps.scale"),
+                &[0.9, 1.1, 0.85, 1.15],
+            );
+            push_3d(
+                &mut blobs,
+                format!("blk.{l}.ffn_down_exps.weight"),
+                e_inter,
+                h,
+                n_experts,
+                &gen_vec(s, n_experts * h * e_inter, 0.15),
+            );
+            push_vec(
+                &mut blobs,
+                format!("blk.{l}.ffn_down_exps.scale"),
+                &[1.05, 0.95, 1.1, 0.9],
+            );
+        }
+
+        let mut gw = GgufWriter::new();
+        gw.add_str("general.architecture", "inkling2");
+        gw.add_u32("inkling2.block_count", n_layers as u32);
+        gw.add_u32("inkling2.embedding_length", h as u32);
+        gw.add_u32("inkling2.feed_forward_length", e_inter as u32);
+        gw.add_u32("inkling2.expert_feed_forward_length", e_inter as u32);
+        gw.add_u32("inkling2.expert_count", n_experts as u32);
+        gw.add_u32("inkling2.expert_used_count", 2);
+        gw.add_u32("inkling2.attention.head_count", nh as u32);
+        gw.add_u32("inkling2.attention.head_count_kv", nkv as u32);
+        gw.add_u32("inkling2.attention.key_length", hd as u32);
+        gw.add_f32("inkling2.attention.layer_norm_rms_epsilon", 1e-6);
+        gw.add_bool_array("inkling2.sliding_window_pattern", &[true, false]);
+        gw.add_u32("inkling2.attention.sliding_window", 4);
+        gw.add_u32("inkling2.attention.relative_length", n_rel as u32);
+        gw.add_u32("inkling2.attention.relative_extent", rel_extent as u32);
+        gw.add_u32("inkling2.attn_res.block_size", 2);
+        gw.add_u32("inkling2.shortconv.l_cache", k_conv as u32);
+        gw.add_f32("inkling2.activation.situ_beta", 4.0);
+        gw.add_f32("inkling2.activation.situ_linear_beta", 25.0);
+        gw.add_f32("inkling2.expert_gating_scale", 8.0);
+        gw.add_u32("inkling2.vocab_size", emb_rows as u32);
+        gw.add_u32("inkling2.vocab_size_unpadded", vocab_unpadded as u32);
+        gw.add_f32("inkling2.final_logit_softcapping", 30.0);
+        for (name, dims, data) in &blobs {
+            gw.add_tensor(name, dims.clone(), GgmlType::F32, data);
+        }
+
+        let work_dir =
+            std::env::temp_dir().join(format!("inkling2_quant_e2e_{}", std::process::id()));
+        let gguf_path = work_dir.join("model.gguf");
+        let out_dir = work_dir.join("shards");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        gw.write_to(&gguf_path).unwrap();
+
+        run_quantize(QuantizeArgs {
+            input: gguf_path.clone(),
+            imatrix: None,
+            tp: 2,
+            recipe: "inkling2-small-2node-hq".into(),
+            output_dir: out_dir.clone(),
+            threads: 0,
+            analyze: false,
+            budget_gb: None,
+            workload: "reasoning".into(),
+            ctx: None,
+            batch: 1,
+            d_over_n: None,
+        })
+        .unwrap();
+
+        let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+        let gguf = GgufFile::open(&gguf_path).unwrap();
+        let ref_model =
+            TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
+        let ref_kv_cfg = ref_model
+            .config
+            .kv_cache_config(&dev.profile, 32, KvDType::Q8_0)
+            .unwrap();
+        let mut ref_kv = PagedKvCache::new(&dev, ref_kv_cfg).unwrap();
+        let mut ref_seq = ref_kv.new_sequence(&dev);
+        let mut ref_scr = ExecutionScratch::new(&dev, &ref_model.config, 8);
+        ref_model
+            .forward_logits_gpu(&[1, 3, 2, 4, 5], &mut ref_kv, &mut ref_seq, 0, &mut ref_scr)
+            .unwrap();
+        ref_model
+            .forward_logits_gpu(&[6], &mut ref_kv, &mut ref_seq, 5, &mut ref_scr)
+            .unwrap();
+        let ref_logits = ref_model.read_logits(&ref_scr).unwrap()[..vocab_unpadded].to_vec();
+
+        let r0_path = out_dir.join("rank0.dubu-shard");
+        let r1_path = out_dir.join("rank1.dubu-shard");
+        let comms = create_inproc_world(2, WireDType::F32);
+        let paths = [&r0_path, &r1_path];
+        let results: Vec<(Vec<f32>, u32)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|r| {
+                    let comm: Arc<dyn CommBackend> = comms[r].clone();
+                    let shard_path = paths[r];
+                    let dev_r = dev.clone();
+                    s.spawn(move || {
+                        let sh = dubu_core::DubuShardFile::open(shard_path).unwrap();
+                        let model = TransformerModel::from_uma_shard_dist(
+                            dev_r.clone(),
+                            &sh,
+                            &LoadOptions::default(),
+                            Some((comm, ParallelMode::TensorParallel, None)),
+                        )
+                        .unwrap();
+                        let kv_cfg = model
+                            .config
+                            .kv_cache_config_dist(
+                                &dev_r.profile,
+                                32,
+                                KvDType::Q8_0,
+                                model.dist.as_ref(),
+                            )
+                            .unwrap();
+                        let mut kv = PagedKvCache::new(&dev_r, kv_cfg).unwrap();
+                        let mut seq = kv.new_sequence(&dev_r);
+                        let mut scr = ExecutionScratch::new(&dev_r, &model.config, 8);
+                        model
+                            .forward_logits_gpu(&[1, 3, 2, 4, 5], &mut kv, &mut seq, 0, &mut scr)
+                            .unwrap();
+                        model
+                            .forward_logits_gpu(&[6], &mut kv, &mut seq, 5, &mut scr)
+                            .unwrap();
+                        let logits = model.read_logits(&scr).unwrap()[..vocab_unpadded].to_vec();
+                        let top = model.argmax_next_token(&scr).unwrap();
+                        (logits, top)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+
+        let max_diff = results[0]
+            .0
+            .iter()
+            .zip(results[1].0.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "TP=2 rank0 vs rank1 diff={max_diff}");
+        assert_eq!(results[0].1, results[1].1);
+
+        let dot: f32 = ref_logits
+            .iter()
+            .zip(results[0].0.iter())
+            .map(|(&a, &b)| a * b)
+            .sum();
+        let n1: f32 = ref_logits.iter().map(|&a| a * a).sum::<f32>().sqrt();
+        let n2: f32 = results[0].0.iter().map(|&b| b * b).sum::<f32>().sqrt();
+        let cos = if n1 > 0.0 && n2 > 0.0 {
+            dot / (n1 * n2)
+        } else {
+            1.0
+        };
+        assert!(
+            cos > 0.96,
+            "run_quantize inkling2-small-2node-hq TP=2 vs F32 GGUF cosine {cos} too low"
         );
     }
 }

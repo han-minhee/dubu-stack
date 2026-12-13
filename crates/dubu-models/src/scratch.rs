@@ -211,6 +211,10 @@ impl ExecutionScratch {
             .max(4);
         let q8_blocks = (max_batch * max_batch_proj).div_ceil(32).max(1);
 
+        let is_inkling = matches!(
+            cfg.arch,
+            crate::config::ModelArch::Inkling2 | crate::config::ModelArch::Inkling2Loop
+        );
         let is_qwen4 = cfg.arch == crate::config::ModelArch::Qwen4;
         let hc_lr = f.qwen4.hc_low_rank.max(256);
         let q4_k_used = cfg.n_experts_used.max(1);
@@ -226,16 +230,7 @@ impl ExecutionScratch {
         let q4_max_sel = (f.qwen4.qsa_top_k + q4_qsa_ratio).max(1);
         let q4_ple_v_dim = (f.qwen4.ple_n_heads * cfg.head_dim).max(stream_hidden);
         let routed_len = |n: usize| {
-            if is_qwen4
-                || matches!(
-                    cfg.arch,
-                    crate::config::ModelArch::Inkling2 | crate::config::ModelArch::Inkling2Loop
-                )
-            {
-                n.max(1)
-            } else {
-                1
-            }
+            if is_qwen4 || is_inkling { n.max(1) } else { 1 }
         };
         let q4_len = |n: usize| if is_qwen4 { n.max(1) } else { 1 };
         let q4_ple_len = |n: usize| {
@@ -340,7 +335,7 @@ impl ExecutionScratch {
             )),
             q4_moe_act_sc: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff.div_ceil(32))),
             q4_moe_act: dev.empty_f32(routed_len(max_batch * q4_k_used * q4_d_ff)),
-            q4_moe_act_rot: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff)),
+            q4_moe_act_rot: dev.empty_f32(routed_len(max_batch * q4_k_used * q4_d_ff)),
             q4_moe_expert_offsets: dev.empty_u32(q4_len(q4_n_exp + 1)),
             q4_moe_sorted_tok: dev.empty_u32(q4_len(max_batch * q4_k_used)),
             q4_moe_sorted_w: dev.empty_f32(q4_len(max_batch * q4_k_used)),
@@ -373,7 +368,11 @@ impl ExecutionScratch {
             comm_b1_bf16_tx: dev.empty_u32(cfg.hidden_size.div_ceil(2).max(1)),
             comm_b1_bf16_rx: dev.empty_u32(cfg.hidden_size.div_ceil(2).max(1)),
             comm_b1_f32: dev.empty_f32(cfg.hidden_size.max(1)),
-            mm_normed_fwht: dev.empty_f32(mm_len(max_batch * cfg.hidden_size)),
+            mm_normed_fwht: dev.empty_f32(if is_mm || is_inkling {
+                (max_batch * cfg.hidden_size).max(1)
+            } else {
+                1
+            }),
             mm_q_rot: dev.empty_f32(mm_len(max_batch * max_q_dim)),
             mm_attn_out_rot: dev.empty_f32(mm_len(max_batch * max_q_dim)),
             mm_attn_partial_out: dev.empty_f32(mm_len(
@@ -423,7 +422,11 @@ impl ExecutionScratch {
                 Vec::new()
             },
             mm_moe_slot_out: dev.empty_f32(1),
-            mm_moe_tile_meta: dev.empty_u32(if is_mm || is_qwen4 { 896 * 34 } else { 1 }),
+            mm_moe_tile_meta: dev.empty_u32(if is_mm || is_qwen4 || is_inkling {
+                896 * 34
+            } else {
+                1
+            }),
             mm_moe_tile_count: dev.empty_u32(1),
             mm_comm_host: if is_mm || is_hy4 {
                 Vec::with_capacity(max_batch * cfg.hidden_size)
