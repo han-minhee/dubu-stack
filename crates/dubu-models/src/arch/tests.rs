@@ -5369,6 +5369,7 @@ fn heterogeneous_3node_pp_standard_transformer_matches_single_node() {
             bandwidth_gbs: 800.0,
             compute_tflops: 120.0,
             has_usb4_rdma: false,
+            ..NodeCapability::default()
         },
         NodeCapability {
             node_name: "linux-halo".into(),
@@ -5379,6 +5380,7 @@ fn heterogeneous_3node_pp_standard_transformer_matches_single_node() {
             bandwidth_gbs: 256.0,
             compute_tflops: 59.0,
             has_usb4_rdma: false,
+            ..NodeCapability::default()
         },
         NodeCapability {
             node_name: "win-client".into(),
@@ -5389,6 +5391,7 @@ fn heterogeneous_3node_pp_standard_transformer_matches_single_node() {
             bandwidth_gbs: 228.0,
             compute_tflops: 18.0,
             has_usb4_rdma: false,
+            ..NodeCapability::default()
         },
     ];
 
@@ -5464,5 +5467,177 @@ fn heterogeneous_3node_pp_standard_transformer_matches_single_node() {
             &ref_dec,
             tol,
         );
+    }
+}
+
+#[test]
+fn synthetic_standard_tp2_and_batched_decode_parity() {
+    use dubu_dist::{ParallelMode, WireDType, inproc::create_inproc_world};
+
+    let mut rng = Rng::new(9021);
+    let n_layers = 2usize;
+    let h = 32usize;
+    let inter = 64usize;
+    let n_heads = 4usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 8usize;
+    let vocab = 64usize;
+
+    let mut w = GgufBuilder::new();
+    w.add_str("general.architecture", "qwen3");
+    w.add_u32("qwen3.block_count", n_layers as u32);
+    w.add_u32("qwen3.embedding_length", h as u32);
+    w.add_u32("qwen3.feed_forward_length", inter as u32);
+    w.add_u32("qwen3.attention.head_count", n_heads as u32);
+    w.add_u32("qwen3.attention.head_count_kv", n_kv_heads as u32);
+    w.add_u32("qwen3.attention.key_length", head_dim as u32);
+    w.add_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+    w.add_f32("qwen3.rope.freq_base", 1_000_000.0);
+
+    // Tied embeddings (`output.weight` omitted) exercises vocab_sharded row slicing on tied models.
+    w.add_mat("token_embd.weight", h, vocab, &mut rng, 0.25);
+    w.add_vec("output_norm.weight", &rng.norm_vec(h));
+
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    for l in 0..n_layers {
+        w.add_vec(&format!("blk.{l}.attn_norm.weight"), &rng.norm_vec(h));
+        w.add_mat(&format!("blk.{l}.attn_q.weight"), h, q_dim, &mut rng, 0.2);
+        w.add_mat(&format!("blk.{l}.attn_k.weight"), h, kv_dim, &mut rng, 0.2);
+        w.add_mat(&format!("blk.{l}.attn_v.weight"), h, kv_dim, &mut rng, 0.2);
+        w.add_vec(&format!("blk.{l}.attn_q.bias"), &rng.vec(q_dim, 0.05));
+        w.add_vec(&format!("blk.{l}.attn_k.bias"), &rng.vec(kv_dim, 0.05));
+        w.add_vec(&format!("blk.{l}.attn_v.bias"), &rng.vec(kv_dim, 0.05));
+        w.add_vec(
+            &format!("blk.{l}.attn_q_norm.weight"),
+            &rng.norm_vec(head_dim),
+        );
+        w.add_vec(
+            &format!("blk.{l}.attn_k_norm.weight"),
+            &rng.norm_vec(head_dim),
+        );
+        w.add_mat(
+            &format!("blk.{l}.attn_output.weight"),
+            q_dim,
+            h,
+            &mut rng,
+            0.2,
+        );
+        w.add_vec(&format!("blk.{l}.ffn_norm.weight"), &rng.norm_vec(h));
+        w.add_mat(&format!("blk.{l}.ffn_gate.weight"), h, inter, &mut rng, 0.2);
+        w.add_mat(&format!("blk.{l}.ffn_up.weight"), h, inter, &mut rng, 0.2);
+        w.add_mat(&format!("blk.{l}.ffn_down.weight"), inter, h, &mut rng, 0.2);
+    }
+    let (_tmp, gguf) = w.open("std_tp2_batch");
+    let dev = gpu_device();
+
+    let run_seq_and_batch = |model: &TransformerModel, d: &UmaDevice| {
+        let mut kv = PagedKvCache::new(
+            d,
+            model
+                .config
+                .kv_cache_config_dist(&d.profile, 64, KvDType::F16, model.dist.as_ref())
+                .unwrap(),
+        )
+        .unwrap();
+        let mut scr = ExecutionScratch::new(d, &model.config, 8);
+        let mut seq = kv.new_sequence(d);
+        let prompt = [1u32, 4, 9];
+        kv.ensure_capacity(d, &mut seq, prompt.len() + 8).unwrap();
+        model
+            .forward_logits_gpu(&prompt, &mut kv, &mut seq, 0, &mut scr)
+            .unwrap();
+        let pre_logits = model.read_logits(&scr).unwrap()[..vocab].to_vec();
+        let mut seq_toks = Vec::new();
+        let mut tok = model.argmax_next_token(&scr).unwrap();
+        seq_toks.push(tok);
+        for step in 0..3 {
+            model
+                .forward_logits_gpu(&[tok], &mut kv, &mut seq, prompt.len() + step, &mut scr)
+                .unwrap();
+            tok = model.argmax_next_token(&scr).unwrap();
+            seq_toks.push(tok);
+        }
+        kv.free_sequence(&mut seq);
+
+        // Batched decode parity (B = 4, varying prompt lengths).
+        let batch_prompts: [&[u32]; 4] = [&[1, 2], &[3, 4, 5], &[6, 7, 8, 9], &[10]];
+        let mut b_seqs: Vec<_> = (0..4).map(|_| kv.new_sequence(d)).collect();
+        let mut b_toks = Vec::with_capacity(4);
+        for (i, bp) in batch_prompts.iter().enumerate() {
+            kv.ensure_capacity(d, &mut b_seqs[i], bp.len() + 4).unwrap();
+            model
+                .forward_logits_gpu(bp, &mut kv, &mut b_seqs[i], 0, &mut scr)
+                .unwrap();
+            b_toks.push(model.argmax_next_token(&scr).unwrap());
+        }
+        let mut step1_refs: Vec<&mut _> = b_seqs.iter_mut().collect();
+        let b_step1 = model
+            .forward_decode_batch_gpu(&b_toks, &mut kv, &mut step1_refs, &mut scr)
+            .unwrap();
+        let mut step2_refs: Vec<&mut _> = b_seqs.iter_mut().collect();
+        let b_step2 = model
+            .forward_decode_batch_gpu(&b_step1, &mut kv, &mut step2_refs, &mut scr)
+            .unwrap();
+        for s in &mut b_seqs {
+            kv.free_sequence(s);
+        }
+        (pre_logits, seq_toks, b_toks, b_step1, b_step2)
+    };
+
+    let single = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default())
+        .expect("load single");
+    let (ref_pre, ref_seq_toks, ref_b0, ref_b1, ref_b2) = run_seq_and_batch(&single, &dev);
+
+    for (wire, tol) in [(WireDType::F32, 1e-4f32), (WireDType::Bf16, 1e-1f32)] {
+        let comms = create_inproc_world(2, wire);
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|r| {
+                    let comm: std::sync::Arc<dyn dubu_dist::CommBackend> = comms[r].clone();
+                    let d = dev.clone();
+                    let gf = &gguf;
+                    s.spawn(move || {
+                        let model = TransformerModel::from_gguf_dist(
+                            d.clone(),
+                            gf,
+                            &LoadOptions::default(),
+                            Some((comm, ParallelMode::TensorParallel, None)),
+                        )
+                        .unwrap();
+                        let dist = model.dist.as_ref().expect("dist active");
+                        assert_eq!(dist.mode, ParallelMode::TensorParallel);
+                        assert!(dist.vocab_sharded);
+                        run_seq_and_batch(&model, &d)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for (r, (pre, seq_toks, b0, b1, b2)) in results.iter().enumerate() {
+            assert_logits_close(
+                &format!("standard TP=2 {wire:?} rank={r} prefill"),
+                pre,
+                &ref_pre,
+                tol,
+            );
+            assert_eq!(
+                seq_toks, &ref_seq_toks,
+                "standard TP=2 {wire:?} rank={r} seq decode tokens mismatch"
+            );
+            assert_eq!(
+                b0, &ref_b0,
+                "standard TP=2 {wire:?} rank={r} batch init tokens mismatch"
+            );
+            assert_eq!(
+                b1, &ref_b1,
+                "standard TP=2 {wire:?} rank={r} batch step1 mismatch"
+            );
+            assert_eq!(
+                b2, &ref_b2,
+                "standard TP=2 {wire:?} rank={r} batch step2 mismatch"
+            );
+        }
     }
 }

@@ -13,6 +13,16 @@ pub struct NodeCapability {
     pub bandwidth_gbs: f64,
     pub compute_tflops: f64,
     pub has_usb4_rdma: bool,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub has_usb4_ip: bool,
+    #[serde(default)]
+    pub usb4_link_gbps: f64,
+    #[serde(default)]
+    pub usb4_addrs: Vec<String>,
 }
 
 impl Default for NodeCapability {
@@ -26,6 +36,11 @@ impl Default for NodeCapability {
             bandwidth_gbs: 100.0,
             compute_tflops: 10.0,
             has_usb4_rdma: false,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            has_usb4_ip: false,
+            usb4_link_gbps: 0.0,
+            usb4_addrs: Vec::new(),
         }
     }
 }
@@ -78,10 +93,16 @@ pub struct LayerSplitPlan {
     pub est_cluster_tok_s: f64,
 }
 
-/// Choose between homogeneous `TensorParallel` and heterogeneous `PipelineParallel`
-/// based on discovered node memory, bandwidth, and RDMA homogeneity.
+/// Choose between homogeneous RDMA `TensorParallel` and heterogeneous `PipelineParallel`
+/// based on discovered node memory, realized bandwidth, and interconnect transport.
+///
+/// Kernel-bypass `usb4-rdma` benefits from automatic `TensorParallel`, whereas TCP/IP
+/// `usb4-ip` (`win01 <-> mac01`) incurs GPU readback + TCP RTT across `2 * n_layers`
+/// AllReduces per token, making `PipelineParallel` (and 2-micro-batch overlapped `PP`)
+/// 1.6x-4.0x faster as the `--dist-mode auto` default (`--dist-mode tp` remains available).
 pub fn recommend_parallel_mode(nodes: &[NodeCapability], total_model_bytes: u64) -> ParallelMode {
-    if nodes.len() <= 1 {
+    let ws = nodes.len();
+    if ws <= 1 {
         return ParallelMode::None;
     }
     let min_bw = nodes
@@ -93,13 +114,12 @@ pub fn recommend_parallel_mode(nodes: &[NodeCapability], total_model_bytes: u64)
         .map(|n| n.bandwidth_gbs.max(1.0))
         .fold(0.0f64, f64::max);
     let min_mem = nodes.iter().map(|n| n.allocatable_bytes).min().unwrap_or(0);
-    let max_mem = nodes.iter().map(|n| n.allocatable_bytes).max().unwrap_or(0);
     let bw_ratio = max_bw / min_bw.max(1.0);
-    let mem_ratio = (max_mem as f64) / (min_mem.max(1) as f64);
     let all_rdma = nodes.iter().all(|n| n.has_usb4_rdma);
-    let per_rank_fit = min_mem >= total_model_bytes / (nodes.len() as u64);
+    let per_rank_bytes = total_model_bytes.div_ceil(ws as u64);
+    let per_rank_fit = (min_mem as f64) >= (per_rank_bytes as f64) * 1.15;
 
-    if all_rdma && bw_ratio <= 1.35 && mem_ratio <= 1.35 && per_rank_fit {
+    if all_rdma && ws <= 4 && bw_ratio <= 1.35 && per_rank_fit {
         ParallelMode::TensorParallel
     } else {
         ParallelMode::PipelineParallel

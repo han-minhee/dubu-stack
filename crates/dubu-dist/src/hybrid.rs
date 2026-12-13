@@ -1,4 +1,5 @@
-use crate::tcp::TcpComm;
+use crate::net::{PeerLinkInfo, PeerLinkKind};
+use crate::tcp::{TcpComm, TcpConnectOptions};
 use crate::{CommBackend, CommStats, NodeCapability, Result, WireDType};
 
 #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
@@ -207,12 +208,14 @@ mod rdma_edges {
 }
 
 /// Hybrid transport automatically routing RDMA-capable node pairs over `usb4-rdma`
-/// (on Linux when both peers expose a `usb4-rdma` daemon) and falling back to full-mesh
-/// `TCP_NODELAY` across heterogeneous macOS / Windows / Linux links.
+/// (on Linux when both peers expose a `usb4-rdma` daemon), upgrading cross-OS USB4/Thunderbolt
+/// pairs to multi-stream `usb4-ip`, and falling back to full-mesh `TCP_NODELAY` over LAN.
 pub struct HybridComm {
     tcp: TcpComm,
     #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
     rdma: Option<rdma_edges::RdmaMesh>,
+    peer_links: Vec<PeerLinkInfo>,
+    transport_label: &'static str,
 }
 
 impl HybridComm {
@@ -224,12 +227,33 @@ impl HybridComm {
         wire: WireDType,
         local_cap: Option<NodeCapability>,
     ) -> Result<Self> {
+        Self::connect_with_usb4_addr(
+            rank,
+            world_size,
+            usb4_socket,
+            None,
+            bootstrap_addr,
+            wire,
+            local_cap,
+        )
+    }
+
+    pub fn connect_with_usb4_addr(
+        rank: usize,
+        world_size: usize,
+        usb4_socket: Option<&str>,
+        explicit_usb4_addr: Option<&str>,
+        bootstrap_addr: &str,
+        wire: WireDType,
+        local_cap: Option<NodeCapability>,
+    ) -> Result<Self> {
         #[allow(unused_mut)]
         let mut cap = local_cap.unwrap_or_default();
         #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
         let resolved_sock = usb4_socket
             .map(ToOwned::to_owned)
             .or_else(|| std::env::var("USB4_RDMA_SOCKET").ok())
+            .or_else(|| std::env::var("DUBU_USB4_SOCKET").ok())
             .filter(|p| !p.is_empty() && std::path::Path::new(p).exists());
         #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
         if resolved_sock.is_some() {
@@ -238,8 +262,18 @@ impl HybridComm {
         #[cfg(not(all(target_os = "linux", feature = "usb4-rdma")))]
         let _ = usb4_socket;
 
-        let tcp =
-            TcpComm::connect_with_capability(rank, world_size, bootstrap_addr, wire, Some(cap))?;
+        let tcp = TcpComm::connect_with_options(
+            rank,
+            world_size,
+            bootstrap_addr,
+            wire,
+            Some(cap),
+            TcpConnectOptions {
+                allow_usb4_upgrade: true,
+                require_usb4_ip: false,
+                explicit_usb4_addr: explicit_usb4_addr.map(ToOwned::to_owned),
+            },
+        )?;
 
         #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
         let rdma = if let Some(ref sock) = resolved_sock {
@@ -248,10 +282,37 @@ impl HybridComm {
             None
         };
 
+        #[allow(unused_mut)]
+        let mut peer_links = tcp.peer_links().to_vec();
+        #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
+        if let Some(ref r) = rdma {
+            for link in &mut peer_links {
+                if r.has_edge(link.peer_rank) {
+                    link.kind = PeerLinkKind::Usb4Rdma;
+                    link.stripes = 1;
+                    link.link_speed_gbps = link.link_speed_gbps.max(40.0);
+                }
+            }
+        }
+
+        let has_rdma = peer_links.iter().any(|l| l.kind == PeerLinkKind::Usb4Rdma);
+        let has_usb4_ip = peer_links.iter().any(|l| l.kind == PeerLinkKind::Usb4Ip);
+        let has_tcp = peer_links.iter().any(|l| l.kind == PeerLinkKind::Tcp);
+        let transport_label = match (has_rdma, has_usb4_ip, has_tcp) {
+            (true, false, false) => "usb4-rdma",
+            (true, true, false) => "hybrid-usb4-rdma-ip",
+            (true, _, true) => "hybrid-usb4-tcp",
+            (false, true, false) => "usb4-ip",
+            (false, true, true) => "hybrid-usb4-ip",
+            (false, false, _) => "hybrid-tcp",
+        };
+
         Ok(Self {
             tcp,
             #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
             rdma,
+            peer_links,
+            transport_label,
         })
     }
 
@@ -278,11 +339,7 @@ impl CommBackend for HybridComm {
     }
 
     fn transport_name(&self) -> &'static str {
-        #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
-        if self.rdma.is_some() {
-            return "hybrid-usb4-tcp";
-        }
-        "hybrid-tcp"
+        self.transport_label
     }
 
     fn wire_dtype(&self) -> WireDType {
@@ -291,6 +348,10 @@ impl CommBackend for HybridComm {
 
     fn peer_capabilities(&self) -> &[NodeCapability] {
         self.tcp.peer_capabilities()
+    }
+
+    fn peer_links(&self) -> &[PeerLinkInfo] {
+        &self.peer_links
     }
 
     fn all_reduce_sum_f32(&self, data: &mut [f32]) -> Result<()> {
@@ -318,6 +379,10 @@ impl CommBackend for HybridComm {
         self.tcp.broadcast_bytes(root, buf)
     }
 
+    fn broadcast_cmd_vec(&self, root: usize, data: Vec<u8>) -> Result<Vec<u8>> {
+        self.tcp.broadcast_cmd_vec(root, data)
+    }
+
     fn send_bytes(&self, dst_rank: usize, tag: u64, data: &[u8]) -> Result<()> {
         #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
         if let Some(ref rdma) = self.rdma
@@ -340,6 +405,18 @@ impl CommBackend for HybridComm {
 
     fn barrier(&self) -> Result<()> {
         self.tcp.barrier()
+    }
+
+    fn exchange_peer_bytes(&self, send: &[u8], recv: &mut [u8]) -> Result<()> {
+        self.tcp.exchange_peer_bytes(send, recv)
+    }
+
+    fn exchange_peer_bytes_in_place_recv(
+        &self,
+        send: &[u8],
+        on_recv: &mut dyn FnMut(&[u8]),
+    ) -> Result<()> {
+        self.tcp.exchange_peer_bytes_in_place_recv(send, on_recv)
     }
 
     fn exchange_all_peers_bf16_sum_in_place(

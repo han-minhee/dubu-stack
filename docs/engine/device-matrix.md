@@ -46,10 +46,11 @@ This writes `STREAM` read/copy bandwidth and dispatch knobs to the user hardware
 
 Different OSes, backends, memory capacities, and interconnects (for example, Linux Gorgon/Strix Halo + macOS Apple M5 Ultra + Windows Snapdragon/RTX/Arc) can join the same distributed cluster with zero manual layer math:
 
-- **Automatic Capability Discovery (`NodeCapability`)**: During bootstrap, every rank advertises its detected `allocatable_bytes`, `estimated_bandwidth_gbs`, `estimated_tflops_fp16`, compute backend, and local `usb4-rdma` availability to all peers.
+- **Automatic Capability Discovery (`NodeCapability`)**: During bootstrap, every rank advertises its detected OS/arch, `allocatable_bytes`, `estimated_bandwidth_gbs`, `estimated_tflops_fp16`, compute backend, local `usb4-rdma` availability, and discovered `usb4-ip` (`USB4NET` / `Thunderbolt Bridge` / `thunderbolt-net`) addresses to all peers.
 - **Automatic Mode & Transport Selection (`--dist-mode auto --transport auto`)**:
-  - `ParallelMode::Auto` picks `TensorParallel` when all nodes fit the entire model + KV within every node's memory AND share `has_usb4_rdma` with `<= 1.5x` bandwidth skew; otherwise it selects heterogeneous `PipelineParallel` so fast and slow / high-RAM and low-RAM nodes avoid lockstep stalls.
-  - `TransportKind::Auto` (`HybridComm`) uses direct `usb4-rdma` P2P links wherever a pair shares local `has_usb4_rdma` and TCP P2P / collectives everywhere else (mixed USB4-RDMA + Ethernet/Thunderbolt).
+  - `ParallelMode::Auto` picks `TensorParallel` when all nodes fit the entire model + KV within every node's memory AND share `has_usb4_rdma` with `<= 1.35x` bandwidth and memory skew; otherwise it selects heterogeneous `PipelineParallel` so fast and slow / high-RAM and low-RAM nodes avoid lockstep stalls.
+  - `TransportKind::Auto` (`HybridComm`) uses direct `usb4-rdma` P2P links wherever a pair shares local `has_usb4_rdma`, automatically upgrades cross-OS Windows/macOS/Linux USB4-cable pairs to multi-stream `usb4-ip` (`4` full-duplex TCP stripes by default, bidirectional dial fallback for Windows Public Firewall), and uses LAN TCP everywhere else. Use `--transport usb4` (or `usb4-ip`) to require a direct USB4 link, or `--transport tcp` for a plain TCP control run.
+  - Inspect local USB4/Thunderbolt interfaces anytime with `dubu ops net-check` and measure both collective AllReduce and P2P activation latency/bandwidth with `dubu rdma-bench`.
 - **Weighted Layer Placement (`--layer-split auto --hetero-policy <balanced|memory|bandwidth>`)**:
   - `balanced` (default): balances memory bandwidth (~95%) and log-scaled FP16 compute (~5%) within each node's `allocatable_bytes` budget while pinning `Rank 0` embedding, `Rank N-1` output head, and Gemma 4 `n_kv_shared_layers` donor+shared tails together.
   - `memory`: allocates layers proportional to each node's free allocatable RAM headroom.

@@ -10,10 +10,19 @@ default = []
 usb4-rdma = ["dep:usb4-rdma-core"]
 
 [dependencies]
-half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = "0.6"
 thiserror.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 usb4-rdma-core = { git = "https://github.com/han-minhee/usb4-rdma.git", rev = "1029ef97a1a200fd2287224f37bb48847301ea29", optional = true }

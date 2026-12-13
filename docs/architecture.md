@@ -17,8 +17,10 @@ requests to text or media services.
   `P2_image` > `P3_video`) and sends image, video, TTS, and STT workflows to
   ComfyUI (or delegates speech/transcription to OpenAI-compatible HTTP
   upstreams). It can share the appliance's admission checks or run on its own.
-- **Transport.** `dubu-dist` provides in-process, TCP, and Linux USB4
-  transports. [USB4 setup](usb4.md) covers the separate daemon and rank flow.
+- **Transport.** `dubu-dist` provides in-process, TCP, cross-OS USB4-IP
+  (Windows USB4NET / macOS Thunderbolt Bridge / Linux `thunderbolt-net`), and
+  Linux `usb4-rdma` transports. [USB4 setup](usb4.md) covers both the
+  heterogeneous Windows/macOS USB4-IP flow and the Linux daemon flow.
 - **Tools.** `dubu eval` runs benchmarks. `dubu ops` validates catalogs and
   release inputs. [Benchmark baselines](../benchmarks/README.md) include
   external `llama.cpp` comparisons.

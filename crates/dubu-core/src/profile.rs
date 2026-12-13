@@ -60,6 +60,9 @@ pub struct DeviceProfile {
     pub kv_row_pad_bytes: usize,
     /// Prefer Q8_0 KV cache over F16 by default to double effective decode context bandwidth.
     pub prefer_q8_kv: bool,
+    /// Optional measured STREAM read bandwidth (GB/s) from calibration / autotuning.
+    #[serde(default)]
+    pub measured_stream_read_gbs: Option<f64>,
 }
 
 /// Persisted first-run STREAM & autotuning calibration per `(fingerprint, backend)`.
@@ -210,6 +213,7 @@ impl DeviceProfile {
                 gemv_rows_per_cube: 1,
                 kv_row_pad_bytes: 0,
                 prefer_q8_kv: true,
+                measured_stream_read_gbs: None,
             };
         }
 
@@ -347,6 +351,7 @@ impl DeviceProfile {
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
+            measured_stream_read_gbs: None,
         }
     }
 
@@ -395,6 +400,7 @@ impl DeviceProfile {
                 gemv_rows_per_cube: 4,
                 kv_row_pad_bytes: 128,
                 prefer_q8_kv: true,
+                measured_stream_read_gbs: None,
             };
         }
 
@@ -455,6 +461,7 @@ impl DeviceProfile {
                 gemv_rows_per_cube: 4,
                 kv_row_pad_bytes: 128,
                 prefer_q8_kv: true,
+                measured_stream_read_gbs: None,
             };
         }
 
@@ -492,6 +499,7 @@ impl DeviceProfile {
                 gemv_rows_per_cube: 4,
                 kv_row_pad_bytes: 64,
                 prefer_q8_kv: true,
+                measured_stream_read_gbs: None,
             };
         }
 
@@ -512,6 +520,7 @@ impl DeviceProfile {
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 128,
             prefer_q8_kv: true,
+            measured_stream_read_gbs: None,
         }
     }
 
@@ -593,6 +602,7 @@ impl DeviceProfile {
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 0,
             prefer_q8_kv: true,
+            measured_stream_read_gbs: None,
         }
     }
 
@@ -629,6 +639,7 @@ impl DeviceProfile {
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
+            measured_stream_read_gbs: None,
         }
     }
 
@@ -698,6 +709,7 @@ impl DeviceProfile {
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 128,
             prefer_q8_kv: true,
+            measured_stream_read_gbs: None,
         }
     }
 
@@ -740,6 +752,7 @@ impl DeviceProfile {
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
+            measured_stream_read_gbs: None,
         }
     }
 
@@ -768,6 +781,7 @@ impl DeviceProfile {
             gemv_rows_per_cube: 4,
             kv_row_pad_bytes: 64,
             prefer_q8_kv: true,
+            measured_stream_read_gbs: None,
         }
     }
 
@@ -806,6 +820,7 @@ impl DeviceProfile {
     /// Overlay persisted calibration measurements (`STREAM` BW and tuned dispatch thresholds).
     pub fn apply_calibration(&mut self, cal: &HardwareCalibration) {
         if cal.measured_stream_read_gbs.is_finite() && cal.measured_stream_read_gbs > 1.0 {
+            self.measured_stream_read_gbs = Some(cal.measured_stream_read_gbs);
             self.estimated_bandwidth_gbs = self
                 .estimated_bandwidth_gbs
                 .max(cal.measured_stream_read_gbs);
@@ -823,6 +838,26 @@ impl DeviceProfile {
         if let Some(pad) = cal.kv_row_pad_bytes {
             self.kv_row_pad_bytes = pad;
         }
+    }
+
+    /// Realized single-node memory bandwidth estimate (GB/s) used for heterogeneous cluster
+    /// layer placement and TP vs PP auto-selection. Uses calibrated `STREAM` measurement when
+    /// available, else scales raw peak spec by realistic backend efficiency.
+    pub fn effective_bandwidth_gbs(&self) -> f64 {
+        if let Some(measured) = self.measured_stream_read_gbs
+            && measured.is_finite()
+            && measured > 1.0
+        {
+            return measured;
+        }
+        let factor = if self.family == TargetFamily::QualcommAdreno && !self.supports_f16 {
+            0.52
+        } else if self.family == TargetFamily::AppleSilicon && self.backend_name == "metal-native" {
+            0.84
+        } else {
+            0.80
+        };
+        (self.estimated_bandwidth_gbs * factor).max(1.0)
     }
 
     /// Override `estimated_bandwidth_gbs` using measured/SMBIOS multi-channel topology when available.

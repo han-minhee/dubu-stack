@@ -31,6 +31,8 @@ fn tp_heads_supported(cfg: &ModelConfig, ws: usize) -> bool {
     } else if cfg.arch == crate::config::ModelArch::Gemma4 {
         let g4 = &cfg.frontier.gemma4;
         g4.n_kv_heads_swa.is_multiple_of(ws) && g4.n_kv_heads_global.is_multiple_of(ws)
+    } else if !cfg.arch.is_frontier() {
+        cfg.n_experts == 0 && cfg.intermediate_size.is_multiple_of(ws)
     } else {
         true
     }
@@ -130,9 +132,22 @@ impl DistContext {
                             g4.n_kv_heads_swa, g4.n_kv_heads_global
                         )));
                     }
+                } else if !cfg.arch.is_frontier() {
+                    if cfg.n_experts > 0 {
+                        return Err(ModelError::Unsupported(
+                            "TP for Standard MoE models is not yet supported".to_owned(),
+                        ));
+                    }
+                    if !cfg.intermediate_size.is_multiple_of(ws) {
+                        return Err(ModelError::Unsupported(format!(
+                            "TP={ws} requires intermediate_size ({}) divisible by {ws}",
+                            cfg.intermediate_size
+                        )));
+                    }
                 }
                 let vocab_sharded = (!cfg.tie_word_embeddings
-                    || cfg.arch == crate::config::ModelArch::Gemma4)
+                    || cfg.arch == crate::config::ModelArch::Gemma4
+                    || !cfg.arch.is_frontier())
                     && cfg.vocab_size.is_multiple_of(ws);
                 let local_vocab = if vocab_sharded {
                     cfg.vocab_size / ws

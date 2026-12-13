@@ -17,9 +17,10 @@ mod tests;
 pub use offload_table::{HostEmbeddingTable, RowPrefetchHandle};
 
 use cubecl::prelude::*;
-use dubu_core::{DType, dequantize_row};
+use dubu_core::DType;
+use dubu_dist::{CommBackend, WireDType};
 use dubu_gguf::GgufFile;
-use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling};
+use dubu_kernels::{GpuBuffer, UmaDevice, activation, moe, sampling, uma_quant_kernels};
 use half::{bf16, f16};
 
 use crate::config::{FfnActivation, ModelConfig, ModelError, Result};
@@ -555,6 +556,164 @@ pub fn mean_cols(dev: &UmaDevice, src: &GpuBuffer, dst: &GpuBuffer, batch: usize
         );
     }
     dev.record_launch();
+}
+
+#[inline]
+fn select_bf16_comm_buffers(
+    dev: &UmaDevice,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> (GpuBuffer, GpuBuffer) {
+    if len == scratch.comm_b1_len {
+        (
+            scratch.comm_b1_bf16_tx.clone(),
+            scratch.comm_b1_bf16_rx.clone(),
+        )
+    } else {
+        scratch.ensure_mm_comm_buf(dev, len);
+        (
+            scratch.mm_comm_bf16_tx.clone(),
+            scratch.mm_comm_bf16_rx.clone(),
+        )
+    }
+}
+
+#[inline]
+fn select_f32_comm_buffer(
+    dev: &UmaDevice,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> GpuBuffer {
+    if len == scratch.comm_b1_len {
+        scratch.comm_b1_f32.clone()
+    } else {
+        scratch.ensure_mm_comm_buf(dev, len);
+        scratch.mm_comm_buf.clone()
+    }
+}
+
+/// Pack `buf[..len]` into BF16, exchange across peers, write summed peer BF16 into a GPU buffer,
+/// and return that `GpuBuffer` (`comm_b1_bf16_rx` on `b=1` or `mm_comm_bf16_rx` otherwise).
+pub fn dist_exchange_gpu_bf16_peer(
+    dev: &UmaDevice,
+    comm: &dyn CommBackend,
+    buf: &GpuBuffer,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<Option<GpuBuffer>> {
+    if len == 0
+        || comm.world_size() < 2
+        || !matches!(comm.wire_dtype(), WireDType::Bf16)
+        || !len.is_multiple_of(2)
+    {
+        return Ok(None);
+    }
+    let (tx_buf, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
+    uma_quant_kernels::pack_f32_to_bf16_u32(dev, buf, &tx_buf, len);
+    let n_bytes = len * 2;
+    let tx_bytes = dev.read_bytes(&tx_buf)?;
+    let mut received = false;
+    match comm.exchange_all_peers_bf16_sum_in_place(&tx_bytes[..n_bytes], &mut |rmr| {
+        dev.write_bytes(&rx_buf, rmr);
+        received = true;
+    }) {
+        Ok(()) if received => Ok(Some(rx_buf)),
+        Ok(()) => Ok(None),
+        Err(dubu_dist::DistError::Unsupported(_)) => Ok(None),
+        Err(e) => Err(ModelError::Unsupported(e.to_string())),
+    }
+}
+
+/// Zero-allocation in-place GPU Tensor Parallel AllReduce (`buf += peer_sums`) over `WireDType`.
+/// Uses compact fixed `h`-sized staging buffers on `b=1` decode so prefill does not bloat readbacks.
+pub fn dist_tp_allreduce_gpu_inplace(
+    dev: &UmaDevice,
+    comm: &dyn CommBackend,
+    buf: &GpuBuffer,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<()> {
+    if len == 0 || comm.world_size() < 2 {
+        return Ok(());
+    }
+    if let Some(rx_buf) = dist_exchange_gpu_bf16_peer(dev, comm, buf, scratch, len)? {
+        uma_quant_kernels::add_f32_with_bf16_u32(dev, buf, &rx_buf, buf, len);
+        return Ok(());
+    }
+
+    let f32_buf = select_f32_comm_buffer(dev, scratch, len);
+    copy_slice(dev, buf, &f32_buf, 0, 0, len);
+    let vals = dev.read_f32(&f32_buf)?;
+    scratch.mm_comm_host.clear();
+    scratch.mm_comm_host.extend_from_slice(&vals[..len]);
+    comm.all_reduce_sum_f32(&mut scratch.mm_comm_host)
+        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+    dev.write_bytes(&f32_buf, bytemuck::cast_slice(&scratch.mm_comm_host[..len]));
+    copy_slice(dev, &f32_buf, buf, 0, 0, len);
+    Ok(())
+}
+
+/// Zero-allocation Pipeline Parallel activation send from `residual[..len]` to `dst_rank`.
+pub fn dist_pp_send_residual(
+    dev: &UmaDevice,
+    comm: &dyn CommBackend,
+    dst_rank: usize,
+    tag: u64,
+    residual: &GpuBuffer,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if matches!(comm.wire_dtype(), WireDType::Bf16) && len.is_multiple_of(2) {
+        let (tx_buf, _) = select_bf16_comm_buffers(dev, scratch, len);
+        uma_quant_kernels::pack_f32_to_bf16_u32(dev, residual, &tx_buf, len);
+        let n_bytes = len * 2;
+        let tx_bytes = dev.read_bytes(&tx_buf)?;
+        comm.send_bytes(dst_rank, tag, &tx_bytes[..n_bytes])
+            .map_err(|e| ModelError::Unsupported(e.to_string()))
+    } else {
+        let f32_buf = select_f32_comm_buffer(dev, scratch, len);
+        copy_slice(dev, residual, &f32_buf, 0, 0, len);
+        let vals = dev.read_f32(&f32_buf)?;
+        dubu_dist::send_activations_f32(comm, dst_rank, tag, &vals[..len])
+            .map_err(|e| ModelError::Unsupported(e.to_string()))
+    }
+}
+
+/// Zero-allocation Pipeline Parallel activation receive into `residual[..len]` from `src_rank`.
+pub fn dist_pp_recv_residual(
+    dev: &UmaDevice,
+    comm: &dyn CommBackend,
+    src_rank: usize,
+    tag: u64,
+    residual: &GpuBuffer,
+    scratch: &mut ExecutionScratch,
+    len: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if matches!(comm.wire_dtype(), WireDType::Bf16) && len.is_multiple_of(2) {
+        let (_, rx_buf) = select_bf16_comm_buffers(dev, scratch, len);
+        let n_bytes = len * 2;
+        if scratch.mm_comm_bf16_rx_host.len() < n_bytes {
+            scratch.mm_comm_bf16_rx_host.resize(n_bytes, 0);
+        }
+        comm.recv_bytes(src_rank, tag, &mut scratch.mm_comm_bf16_rx_host[..n_bytes])
+            .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+        dev.write_bytes(&rx_buf, &scratch.mm_comm_bf16_rx_host[..n_bytes]);
+        uma_quant_kernels::unpack_bf16_u32_to_f32(dev, &rx_buf, residual, len);
+        Ok(())
+    } else {
+        let vals = dubu_dist::recv_activations_f32(comm, src_rank, tag, len)
+            .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+        let f32_buf = select_f32_comm_buffer(dev, scratch, len);
+        dev.write_bytes(&f32_buf, bytemuck::cast_slice(&vals[..len]));
+        copy_slice(dev, &f32_buf, residual, 0, 0, len);
+        Ok(())
+    }
 }
 
 // ---------- Weight Loading Helpers (GPU + CPU) ----------
@@ -1413,7 +1572,7 @@ pub fn cpu_dequant_slice(dtype: DType, raw: &[u8], rows: usize, cols: usize) -> 
         other => {
             let rb = other.row_bytes(cols)?;
             for r in 0..rows {
-                dequantize_row(
+                dubu_core::dequantize_row(
                     other,
                     &raw[r * rb..(r + 1) * rb],
                     &mut out[r * cols..(r + 1) * cols],

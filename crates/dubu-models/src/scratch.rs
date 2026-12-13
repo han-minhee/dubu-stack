@@ -98,6 +98,12 @@ pub struct ExecutionScratch {
     // Multi-slot batched decode tables
     pub batch_block_tables: GpuBuffer,
     pub batch_positions: GpuBuffer,
+    pub batch_seq_lens: GpuBuffer,
+    // Compact b=1 decode comm staging (fixed h-sized buffers never inflated by prefill batches)
+    pub comm_b1_len: usize,
+    pub comm_b1_bf16_tx: GpuBuffer,
+    pub comm_b1_bf16_rx: GpuBuffer,
+    pub comm_b1_f32: GpuBuffer,
     // MiniMax M3.1-Flash zero-alloc scratch
     pub mm_normed_fwht: GpuBuffer,
     pub mm_q_rot: GpuBuffer,
@@ -362,6 +368,11 @@ impl ExecutionScratch {
             batch_block_tables: dev
                 .empty_u32(MAX_SPEC_VERIFY_K * cfg.max_context_len.div_ceil(16).max(64)),
             batch_positions: dev.empty_u32(MAX_SPEC_VERIFY_K),
+            batch_seq_lens: dev.empty_u32(MAX_SPEC_VERIFY_K),
+            comm_b1_len: cfg.hidden_size,
+            comm_b1_bf16_tx: dev.empty_u32(cfg.hidden_size.div_ceil(2).max(1)),
+            comm_b1_bf16_rx: dev.empty_u32(cfg.hidden_size.div_ceil(2).max(1)),
+            comm_b1_f32: dev.empty_f32(cfg.hidden_size.max(1)),
             mm_normed_fwht: dev.empty_f32(mm_len(max_batch * cfg.hidden_size)),
             mm_q_rot: dev.empty_f32(mm_len(max_batch * max_q_dim)),
             mm_attn_out_rot: dev.empty_f32(mm_len(max_batch * max_q_dim)),
@@ -591,6 +602,34 @@ impl ExecutionScratch {
         }
     }
 
+    /// Resize batched decode metadata buffers to exact `batch * max_blocks` and `batch` so
+    /// subsequent steps upload in place without allocating new GPU buffers.
+    pub fn upload_batch_decode_tables(
+        &mut self,
+        dev: &UmaDevice,
+        flat_tables: &[u32],
+        positions: &[u32],
+        seq_lens: &[u32],
+    ) {
+        let tbl_len = flat_tables.len().max(1);
+        let b_len = positions.len().max(1);
+        if self.batch_block_tables.len != tbl_len {
+            self.batch_block_tables = dev.create_u32(flat_tables);
+        } else {
+            dev.write_u32(&self.batch_block_tables, flat_tables);
+        }
+        if self.batch_positions.len != b_len {
+            self.batch_positions = dev.create_u32(positions);
+        } else {
+            dev.write_u32(&self.batch_positions, positions);
+        }
+        if self.batch_seq_lens.len != b_len {
+            self.batch_seq_lens = dev.create_u32(seq_lens);
+        } else {
+            dev.write_u32(&self.batch_seq_lens, seq_lens);
+        }
+    }
+
     pub fn ensure_hy4_idx(
         &mut self,
         dev: &UmaDevice,
@@ -705,6 +744,10 @@ impl ExecutionScratch {
             + self.q4_mtp_eh_in.byte_len()
             + self.batch_block_tables.byte_len()
             + self.batch_positions.byte_len()
+            + self.batch_seq_lens.byte_len()
+            + self.comm_b1_bf16_tx.byte_len()
+            + self.comm_b1_bf16_rx.byte_len()
+            + self.comm_b1_f32.byte_len()
             + self.mm_normed_fwht.byte_len()
             + self.mm_q_rot.byte_len()
             + self.mm_attn_out_rot.byte_len()

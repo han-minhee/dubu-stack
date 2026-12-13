@@ -4923,6 +4923,17 @@ fn add_residual_comm_bf16_u32_kernel(
     }
 }
 
+/// Unpack `n_elems / 2` packed BF16 pairs (`u32`) into `dst_f32`.
+#[cube(launch_unchecked)]
+fn unpack_bf16_u32_to_f32_kernel(src_bf16: &[u32], dst_f32: &mut [f32], n_pairs: u32) {
+    let idx = ABSOLUTE_POS_X as usize;
+    if idx < (n_pairs as usize) {
+        let p = src_bf16[idx];
+        dst_f32[idx * 2usize] = unpack_bf16_lo(p);
+        dst_f32[idx * 2usize + 1usize] = unpack_bf16_hi(p);
+    }
+}
+
 pub fn pack_f32_to_bf16_u32(
     dev: &UmaDevice,
     src_f32: &GpuBuffer,
@@ -5005,6 +5016,34 @@ pub fn add_residual_comm_bf16_u32(
             residual.as_arg(),
             local_f32.as_arg(),
             peer_bf16_u32.as_arg(),
+            n_pairs as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn unpack_bf16_u32_to_f32(
+    dev: &UmaDevice,
+    src_bf16_u32: &GpuBuffer,
+    dst_f32: &GpuBuffer,
+    n_elems: usize,
+) {
+    assert!(
+        n_elems.is_multiple_of(2),
+        "unpack_bf16_u32_to_f32 requires even n_elems (got {n_elems})"
+    );
+    let n_pairs = n_elems / 2;
+    if n_pairs == 0 {
+        return;
+    }
+    let wgs = n_pairs.div_ceil(256) as u32;
+    unsafe {
+        unpack_bf16_u32_to_f32_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(wgs, 1, 1),
+            CubeDim::new_1d(256),
+            src_bf16_u32.as_arg(),
+            dst_f32.as_arg(),
             n_pairs as u32,
         );
     }
