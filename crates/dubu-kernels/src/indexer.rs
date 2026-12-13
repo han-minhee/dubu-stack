@@ -1399,6 +1399,117 @@ fn hy4_kpool_finalize_kernel(
     }
 }
 
+#[cube(launch_unchecked)]
+fn hca_add_ape_rows_kernel(
+    gate_logits: &mut [f32],
+    ape: &[f32],
+    pos_start: u32,
+    total_elems: u32,
+    ratio: u32,
+    head_dim: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total_elems as usize) {
+        let hd = head_dim as usize;
+        let t = idx / hd;
+        let d = idx % hd;
+        let pos_in_block = ((pos_start as usize) + t) % (ratio as usize);
+        gate_logits[idx] += ape[pos_in_block * hd + d];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn hca_compress_blocks_elemwise_kernel(
+    raw_vecs: &[f32],
+    gate_logits: &[f32],
+    comp_out: &mut [f32],
+    start_block: u32,
+    n_new_blocks: u32,
+    ratio: u32,
+    head_dim: u32,
+) {
+    let b = CUBE_POS_X as usize;
+    let d = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let r_u = ratio as usize;
+    let hd = head_dim as usize;
+
+    if (b as u32) < n_new_blocks {
+        let blk = (start_block as usize) + b;
+        let row_base = blk * r_u;
+        let mut i = d;
+        while i < hd {
+            let mut mx = f32::new(-1.0e30_f32);
+            for r in 0..r_u {
+                mx = f32::max(mx, gate_logits[(row_base + r) * hd + i]);
+            }
+            let mut w_sum = 0.0f32;
+            let mut acc = 0.0f32;
+            for r in 0..r_u {
+                let w = f32::exp(gate_logits[(row_base + r) * hd + i] - mx);
+                w_sum += w;
+                acc += w * raw_vecs[(row_base + r) * hd + i];
+            }
+            comp_out[blk * hd + i] = select(w_sum > 0.0f32, acc / w_sum, 0.0f32);
+            i += cdim;
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
+fn ernie_dsa_lightning_score_kernel(
+    iq: &[f32],
+    ik: &[f32],
+    head_weights: &[f32],
+    scores_out: &mut [f32],
+    pos_start: u32,
+    n_idx_heads: u32,
+    idx_dim: u32,
+    n_kv: u32,
+    local_window: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let t = CUBE_POS_X as usize;
+    let k_pos = (CUBE_POS_Y * n_planes + PLANE_POS) as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let pdim = PLANE_DIM as usize;
+    let nk = n_kv as usize;
+    let nh = n_idx_heads as usize;
+    let dim = idx_dim as usize;
+    let lw = local_window as usize;
+    let pos_q = (pos_start as usize) + t;
+
+    if k_pos < nk {
+        if k_pos <= pos_q {
+            if lw > 0usize && k_pos + lw > pos_q {
+                if UNIT_POS_PLANE == 0u32 {
+                    scores_out[t * nk + k_pos] = f32::new(1.0e30_f32);
+                }
+            } else {
+                let k_off = k_pos * dim;
+                let mut sum_h = 0.0f32;
+                for h in 0..nh {
+                    let q_off = (t * nh + h) * dim;
+                    let mut local_dot = 0.0f32;
+                    let mut d = lane;
+                    while d < dim {
+                        local_dot += iq[q_off + d] * ik[k_off + d];
+                        d += pdim;
+                    }
+                    let dot = plane_sum(local_dot);
+                    sum_h += head_weights[t * nh + h] * f32::max(dot, 0.0f32);
+                }
+                if UNIT_POS_PLANE == 0u32 {
+                    scores_out[t * nk + k_pos] = sum_h;
+                }
+            }
+        } else if UNIT_POS_PLANE == 0u32 {
+            scores_out[t * nk + k_pos] = f32::new(-1.0e30_f32);
+        }
+    }
+}
+
 /// Fused HY4 pooled indexer finalizer across `n_new_blocks`:
 /// per-channel softmax(ig + ape) weighted sum of iv + RMSNorm + trailing RoPE at `blk * kpool`.
 #[allow(clippy::too_many_arguments)]
@@ -1728,6 +1839,113 @@ pub fn msa_expand_topk_blocks_to_pos(
             msa_block_size as u32,
             k_sel as u32,
             max_sel as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Add periodic intra-block APE (`[ratio, head_dim]`) in-place onto HCA gate logits `[batch, head_dim]`.
+pub fn hca_add_ape_rows(
+    dev: &UmaDevice,
+    gate_logits: &GpuBuffer,
+    ape: &GpuBuffer,
+    pos_start: usize,
+    batch: usize,
+    ratio: usize,
+    head_dim: usize,
+) {
+    let total = batch * head_dim;
+    if total == 0 || ratio == 0 {
+        return;
+    }
+    let cube_dim = 256u32;
+    let cubes = (total as u32).div_ceil(cube_dim);
+    unsafe {
+        hca_add_ape_rows_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            gate_logits.as_arg(),
+            ape.as_arg(),
+            pos_start as u32,
+            total as u32,
+            ratio as u32,
+            head_dim as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Elementwise HCA block compressor: softmax over `ratio` per channel `d`, weighted sum of `raw_vecs`.
+#[allow(clippy::too_many_arguments)]
+pub fn hca_compress_blocks_elemwise(
+    dev: &UmaDevice,
+    raw_vecs: &GpuBuffer,
+    gate_logits: &GpuBuffer,
+    comp_out: &GpuBuffer,
+    start_block: usize,
+    n_new_blocks: usize,
+    ratio: usize,
+    head_dim: usize,
+) {
+    if n_new_blocks == 0 || ratio == 0 || head_dim == 0 {
+        return;
+    }
+    let cube_dim = (head_dim as u32).max(dev.profile.plane_dim).min(256);
+    unsafe {
+        hca_compress_blocks_elemwise_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(n_new_blocks as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            raw_vecs.as_arg(),
+            gate_logits.as_arg(),
+            comp_out.as_arg(),
+            start_block as u32,
+            n_new_blocks as u32,
+            ratio as u32,
+            head_dim as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// ERNIE 5.5 MLA-DSA Lightning Indexer over uncompressed token keys `ik [n_kv, idx_dim]`:
+/// `scores[t, k] = sum_h head_weights[t, h] * max(0, dot(iq[t, h], ik[k]))`,
+/// pinning keys inside `local_window` to `+1e30` and causal future `k > pos_q` to `-1e30`.
+#[allow(clippy::too_many_arguments)]
+pub fn ernie_dsa_lightning_score(
+    dev: &UmaDevice,
+    iq: &GpuBuffer,
+    ik: &GpuBuffer,
+    head_weights: &GpuBuffer,
+    scores_out: &GpuBuffer,
+    batch: usize,
+    pos_start: usize,
+    n_idx_heads: usize,
+    idx_dim: usize,
+    n_kv: usize,
+    local_window: usize,
+) {
+    if batch == 0 || n_kv == 0 {
+        return;
+    }
+    let cube_dim = dev.cube_dim_1d(128);
+    let planes_per_cube = (cube_dim / dev.profile.plane_dim).max(1);
+    let y_cubes = (n_kv as u32).div_ceil(planes_per_cube);
+    unsafe {
+        ernie_dsa_lightning_score_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, y_cubes, 1),
+            CubeDim::new_1d(cube_dim),
+            iq.as_arg(),
+            ik.as_arg(),
+            head_weights.as_arg(),
+            scores_out.as_arg(),
+            pos_start as u32,
+            n_idx_heads as u32,
+            idx_dim as u32,
+            n_kv as u32,
+            local_window as u32,
         );
     }
     dev.record_launch();

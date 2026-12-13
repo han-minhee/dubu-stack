@@ -34,6 +34,7 @@ pub enum ModelArch {
     Inkling2Loop,
     MiniMaxM3,
     Hy4Flash,
+    Ernie55,
 }
 
 impl ModelArch {
@@ -60,6 +61,7 @@ impl ModelArch {
             "inkling2_loop" | "inkling2-loop" => Ok(Self::Inkling2Loop),
             "minimax-m3" | "minimax_m3" | "minimaxm3" => Ok(Self::MiniMaxM3),
             "hy_v4_flash" | "hy-v4-flash" | "hy4_flash" => Ok(Self::Hy4Flash),
+            "ernie5_5" | "ernie55" | "ernie-5.5" | "ernie5_5_moe" => Ok(Self::Ernie55),
             other => Err(ModelError::Unsupported(format!(
                 "architecture {other} is not supported yet"
             ))),
@@ -79,6 +81,7 @@ impl ModelArch {
             Self::Inkling2Loop => "inkling2_loop",
             Self::MiniMaxM3 => "minimax-m3",
             Self::Hy4Flash => "hy_v4_flash",
+            Self::Ernie55 => "ernie5_5",
         }
     }
 
@@ -105,6 +108,7 @@ impl ModelArch {
                 | Self::Inkling2Loop
                 | Self::MiniMaxM3
                 | Self::Hy4Flash
+                | Self::Ernie55
         )
     }
 }
@@ -302,6 +306,70 @@ pub struct Hy4FlashConfig {
     pub engram_token_map: Vec<i32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ernie55Config {
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub mla_qk_head_dim: usize,
+    pub mla_v_head_dim: usize,
+    pub hca_head_dim: usize,
+    pub o_groups: usize,
+    pub o_lora_rank: usize,
+    pub compress_ratios: Vec<usize>,
+    pub compress_rope_theta: f32,
+    pub yarn_factor: f32,
+    pub yarn_orig_ctx: usize,
+    pub yarn_beta_fast: f32,
+    pub yarn_beta_slow: f32,
+    pub hc_mult: usize,
+    pub hc_sinkhorn_iters: usize,
+    pub hc_eps: f32,
+    pub indexer_n_heads: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_top_k: usize,
+    pub indexer_k_norm_eps: f32,
+    pub expert_latent_size: usize,
+    pub n_shared_experts: usize,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    pub multimax: [f32; 8],
+    pub has_mtp: bool,
+}
+
+impl Default for Ernie55Config {
+    fn default() -> Self {
+        Self {
+            q_lora_rank: 1024,
+            kv_lora_rank: 512,
+            mla_qk_head_dim: 256,
+            mla_v_head_dim: 256,
+            hca_head_dim: 512,
+            o_groups: 8,
+            o_lora_rank: 1024,
+            compress_ratios: Vec::new(),
+            compress_rope_theta: 160_000.0,
+            yarn_factor: 1.0,
+            yarn_orig_ctx: 65536,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 20,
+            hc_eps: 1e-6,
+            indexer_n_heads: 64,
+            indexer_head_dim: 128,
+            indexer_top_k: 2048,
+            indexer_k_norm_eps: 1e-6,
+            expert_latent_size: 2048,
+            n_shared_experts: 1,
+            situ_beta: 4.0,
+            situ_linear_beta: 25.0,
+            multimax: [0.0; 8],
+            has_mtp: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct FrontierConfig {
@@ -327,6 +395,7 @@ pub struct FrontierConfig {
     pub inkling2: Inkling2Config,
     pub minimax_m3: MiniMaxM3Config,
     pub hy4: Hy4FlashConfig,
+    pub ernie55: Ernie55Config,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,6 +566,7 @@ impl ModelConfig {
                     | ModelArch::Inkling2
                     | ModelArch::Inkling2Loop
                     | ModelArch::MiniMaxM3
+                    | ModelArch::Ernie55
             ) || meta
                 .get_u32(&format!("{p}.expert_gating_func"))
                 .unwrap_or(0)
@@ -521,7 +591,9 @@ impl ModelConfig {
             ffn_activation: match arch {
                 ModelArch::Gemma4 => FfnActivation::GeGlu,
                 ModelArch::MiniMaxM3 => FfnActivation::SwiGluOai,
-                ModelArch::Inkling2 | ModelArch::Inkling2Loop => FfnActivation::SiTu,
+                ModelArch::Inkling2 | ModelArch::Inkling2Loop | ModelArch::Ernie55 => {
+                    FfnActivation::SiTu
+                }
                 _ => FfnActivation::SwiGlu,
             },
             swiglu_oai_alpha: 1.702,
@@ -1029,6 +1101,112 @@ impl ModelConfig {
                         .unwrap_or_default(),
                 };
             }
+            ModelArch::Ernie55 => {
+                let mut compress_ratios: Vec<usize> = meta
+                    .get_i32_array(&format!("{p}.attention.compress_ratios"))
+                    .map(|v| v.into_iter().map(|x| x.max(0) as usize).collect())
+                    .or_else(|| {
+                        meta.get_u32_array(&format!("{p}.attention.compress_ratios"))
+                            .map(|v| v.into_iter().map(|x| x as usize).collect())
+                    })
+                    .unwrap_or_else(|| vec![128; n_layers]);
+                let raw_has_mtp = compress_ratios.len() > n_layers
+                    || meta
+                        .get_u32(&format!("{p}.nextn_predict_layers"))
+                        .unwrap_or(0)
+                        > 0;
+                compress_ratios.truncate(n_layers);
+                if compress_ratios.len() < n_layers {
+                    compress_ratios.resize(n_layers, 128);
+                }
+                frontier.sliding_window_pattern = compress_ratios.iter().map(|&r| r != 0).collect();
+
+                let hca_head_dim = meta
+                    .get_u32(&format!("{p}.attention.key_length_swa"))
+                    .map(|v| v as usize)
+                    .unwrap_or(head_dim);
+                let rope_scale = meta
+                    .get_f32(&format!("{p}.rope.scaling.factor"))
+                    .unwrap_or(16.0);
+                let orig_ctx = meta
+                    .get_u32(&format!("{p}.rope.scaling.original_context_length"))
+                    .unwrap_or(65536) as usize;
+                let mut multimax = [0.0f32; 8];
+                if let Some(arr) = meta.get_f32_array(&format!("{p}.logit_multimax")) {
+                    for (i, &val) in arr.iter().take(8).enumerate() {
+                        multimax[i] = val;
+                    }
+                }
+                frontier.ernie55 = Ernie55Config {
+                    q_lora_rank: meta
+                        .get_u32(&format!("{p}.attention.q_lora_rank"))
+                        .unwrap_or(1024) as usize,
+                    kv_lora_rank: meta
+                        .get_u32(&format!("{p}.attention.kv_lora_rank"))
+                        .unwrap_or(512) as usize,
+                    mla_qk_head_dim: meta
+                        .get_u32(&format!("{p}.attention.key_length_mla"))
+                        .unwrap_or(256) as usize,
+                    mla_v_head_dim: meta
+                        .get_u32(&format!("{p}.attention.value_length_mla"))
+                        .unwrap_or(256) as usize,
+                    hca_head_dim,
+                    o_groups: meta
+                        .get_u32(&format!("{p}.attention.output_group_count"))
+                        .unwrap_or(8) as usize,
+                    o_lora_rank: meta
+                        .get_u32(&format!("{p}.attention.output_lora_rank"))
+                        .unwrap_or(1024) as usize,
+                    compress_ratios,
+                    compress_rope_theta: meta
+                        .get_f32(&format!("{p}.attention.compress_rope_freq_base"))
+                        .unwrap_or(160_000.0),
+                    yarn_factor: rope_scale,
+                    yarn_orig_ctx: orig_ctx,
+                    yarn_beta_fast: meta
+                        .get_f32(&format!("{p}.rope.scaling.yarn_beta_fast"))
+                        .unwrap_or(32.0),
+                    yarn_beta_slow: meta
+                        .get_f32(&format!("{p}.rope.scaling.yarn_beta_slow"))
+                        .unwrap_or(1.0),
+                    hc_mult: meta
+                        .get_u32(&format!("{p}.hyper_connection.count"))
+                        .unwrap_or(4) as usize,
+                    hc_sinkhorn_iters: meta
+                        .get_u32(&format!("{p}.hyper_connection.sinkhorn_iterations"))
+                        .unwrap_or(20) as usize,
+                    hc_eps: meta
+                        .get_f32(&format!("{p}.hyper_connection.epsilon"))
+                        .unwrap_or(1e-6),
+                    indexer_n_heads: meta
+                        .get_u32(&format!("{p}.attention.indexer.head_count"))
+                        .unwrap_or(64) as usize,
+                    indexer_head_dim: meta
+                        .get_u32(&format!("{p}.attention.indexer.key_length"))
+                        .unwrap_or(128) as usize,
+                    indexer_top_k: meta
+                        .get_u32(&format!("{p}.attention.indexer.top_k"))
+                        .unwrap_or(2048) as usize,
+                    indexer_k_norm_eps: 1e-6,
+                    expert_latent_size: meta
+                        .get_u32(&format!("{p}.expert_latent_length"))
+                        .unwrap_or(2048) as usize,
+                    n_shared_experts: meta
+                        .get_u32(&format!("{p}.expert_shared_count"))
+                        .unwrap_or(1) as usize,
+                    situ_beta: meta
+                        .get_f32(&format!("{p}.activation.situ_beta"))
+                        .unwrap_or(4.0),
+                    situ_linear_beta: meta
+                        .get_f32(&format!("{p}.activation.situ_linear_beta"))
+                        .unwrap_or(25.0),
+                    multimax,
+                    has_mtp: raw_has_mtp
+                        && gguf
+                            .tensors
+                            .contains_key(&format!("blk.{n_layers}.attn_norm.weight")),
+                };
+            }
             _ => {}
         }
 
@@ -1084,9 +1262,11 @@ impl ModelConfig {
             || model_type.to_ascii_lowercase().contains("qwen4");
         let is_inkling2 = arch_name.to_ascii_lowercase().contains("inkling2")
             || model_type.to_ascii_lowercase().contains("inkling2");
+        let is_ernie55 = arch_name.to_ascii_lowercase().contains("ernie5_5")
+            || model_type.to_ascii_lowercase().contains("ernie5_5");
         let is_minimax = arch_name.to_ascii_lowercase().contains("minimaxm3")
             || tc.get("sparse_attention_config").is_some();
-        if !is_minimax && !is_qwen4 && !is_inkling2 {
+        if !is_minimax && !is_qwen4 && !is_inkling2 && !is_ernie55 {
             return Err(ModelError::Unsupported(format!(
                 "HF config.json architecture '{arch_name}' (model_type '{model_type}') is not supported by from_hf_dir"
             )));
@@ -1107,6 +1287,100 @@ impl ModelConfig {
         let b = |key: &str, default: bool| -> bool {
             tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
         };
+
+        if is_ernie55 {
+            let n_layers = u("num_hidden_layers", 43);
+            let hca_head_dim = u("head_dim", 512);
+            let rope_dim = u("hybrid_mla_qk_rope_head_dim", u("qk_rope_head_dim", 64));
+            let kv_lora_rank = u("kv_lora_rank", 512);
+            let mla_qk_nope = u("hybrid_mla_qk_nope_head_dim", u("qk_nope_head_dim", 192));
+            let mla_v = u("hybrid_mla_v_head_dim", u("v_head_dim", 256));
+            let compress_ratios: Vec<usize> = tc
+                .get("compress_ratios")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(n_layers)
+                        .map(|x| x.as_i64().unwrap_or(128).max(0) as usize)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![128; n_layers]);
+            let sw_pattern = compress_ratios.iter().map(|&r| r != 0).collect();
+            let rs = tc.get("rope_scaling");
+            let rs_f = |k: &str, d: f32| -> f32 {
+                rs.and_then(|o| o.get(k))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(d)
+            };
+            let rs_u = |k: &str, d: usize| -> usize {
+                rs.and_then(|o| o.get(k))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(d)
+            };
+            let moe_inter = u("moe_intermediate_size", 2048);
+            let n_shared = u("n_shared_experts", 1);
+            return Ok(Self {
+                arch: ModelArch::Ernie55,
+                n_layers,
+                hidden_size: u("hidden_size", 4096),
+                intermediate_size: u("intermediate_size", 14336),
+                expert_intermediate_size: moe_inter,
+                n_heads: u("num_attention_heads", 64),
+                n_kv_heads: u("num_key_value_heads", 1),
+                head_dim: kv_lora_rank + rope_dim,
+                vocab_size: u("vocab_size", 201216),
+                max_context_len: u("max_position_embeddings", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-6),
+                rope_theta: f("rope_theta", 8_000_000.0),
+                rope_neox: false,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: false,
+                has_qk_norm: false,
+                n_experts: u("n_routed_experts", 512),
+                n_experts_used: u("num_experts_per_tok", 10),
+                frontier: FrontierConfig {
+                    rope_dim,
+                    sliding_window: u("sliding_window", 128),
+                    sliding_window_pattern: sw_pattern,
+                    n_layer_dense_lead: u("first_k_dense_replace", 1),
+                    shared_intermediate_size: moe_inter * n_shared.max(1),
+                    expert_gating_sigmoid: true,
+                    has_shared_expert: n_shared > 0,
+                    ffn_activation: FfnActivation::SiTu,
+                    ernie55: Ernie55Config {
+                        q_lora_rank: u("q_lora_rank", 1024),
+                        kv_lora_rank,
+                        mla_qk_head_dim: mla_qk_nope + rope_dim,
+                        mla_v_head_dim: mla_v,
+                        hca_head_dim,
+                        o_groups: u("o_groups", 8),
+                        o_lora_rank: u("o_lora_rank", 1024),
+                        compress_ratios,
+                        compress_rope_theta: f("compress_rope_theta", 160_000.0),
+                        yarn_factor: rs_f("factor", 16.0),
+                        yarn_orig_ctx: rs_u("original_max_position_embeddings", 65536),
+                        yarn_beta_fast: rs_f("beta_fast", 32.0),
+                        yarn_beta_slow: rs_f("beta_slow", 1.0),
+                        hc_mult: u("hc_mult", 4),
+                        hc_sinkhorn_iters: u("hc_sinkhorn_iters", 20),
+                        hc_eps: f("hc_eps", 1e-6),
+                        indexer_n_heads: u("index_n_heads", 64),
+                        indexer_head_dim: u("index_head_dim", 128),
+                        indexer_top_k: u("index_topk", 2048),
+                        indexer_k_norm_eps: 1e-6,
+                        expert_latent_size: u("moe_latent_size", 2048),
+                        n_shared_experts: n_shared,
+                        situ_beta: 4.0,
+                        situ_linear_beta: 25.0,
+                        multimax: [0.0; 8],
+                        has_mtp: false,
+                    },
+                    ..Default::default()
+                },
+            });
+        }
 
         if is_inkling2 {
             let n_layers = u("num_hidden_layers", 48);
@@ -1587,6 +1861,29 @@ impl ModelConfig {
                     });
                 }
             }
+            ModelArch::Ernie55 => {
+                let e55 = &self.frontier.ernie55;
+                let abs_dim = (e55.kv_lora_rank + self.frontier.rope_dim).max(e55.hca_head_dim);
+                for il in 0..self.n_layers {
+                    let owned_layer = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.layer_range.contains(&il));
+                    let is_hca = e55.compress_ratios.get(il).copied().unwrap_or(128) != 0;
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: 1,
+                        head_dim: abs_dim,
+                        shared_source: None,
+                        kv_tied_k_v: true,
+                        is_recurrent: !owned_layer,
+                        window_size: if is_hca {
+                            self.frontier.sliding_window
+                        } else {
+                            0
+                        },
+                        indexer_k_dim: 0,
+                    });
+                }
+            }
             _ => {
                 for il in 0..self.n_layers {
                     let is_swa = self
@@ -1640,6 +1937,8 @@ impl ModelConfig {
         self.frontier.hy4.indexer_types.truncate(max_layers);
         self.frontier.hy4.engram_layers.retain(|&l| l < max_layers);
         self.frontier.hy4.has_mtp = false;
+        self.frontier.ernie55.compress_ratios.truncate(max_layers);
+        self.frontier.ernie55.has_mtp = false;
         self.frontier.sliding_window_pattern.truncate(max_layers);
         original
     }

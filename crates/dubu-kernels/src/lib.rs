@@ -14685,4 +14685,188 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ernie55_kernels_parity() {
+        let dev = test_device();
+
+        // 1. rms_norm_no_weight_additive_eps: x / (sqrt(mean(x^2)) + eps)
+        let (rows, cols, eps) = (3usize, 128usize, 1e-6f32);
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37 + 11) % 89) as f32 - 44.0) * 0.05)
+            .collect();
+        let gx = dev.create_f32(&x);
+        let gout = dev.empty_f32(rows * cols);
+        norm::rms_norm_no_weight_additive_eps(&dev, &gx, &gout, rows, cols, eps);
+        let got = dev.read_f32(&gout).unwrap();
+        let mut cpu_rms = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let row = &x[r * cols..(r + 1) * cols];
+            let ms: f32 = row.iter().map(|v| v * v).sum::<f32>() / (cols as f32);
+            let denom = ms.sqrt() + eps;
+            for c in 0..cols {
+                cpu_rms[r * cols + c] = row[c] / denom;
+            }
+        }
+        assert!(max_abs_diff(&got, &cpu_rms) < 1e-5);
+
+        // 2. layer_norm (with weight + bias)
+        let ln_w: Vec<f32> = (0..cols).map(|i| 0.8 + (i % 7) as f32 * 0.1).collect();
+        let ln_b: Vec<f32> = (0..cols).map(|i| ((i % 9) as f32 - 4.0) * 0.05).collect();
+        let gw = dev.create_f32(&ln_w);
+        let gb = dev.create_f32(&ln_b);
+        norm::layer_norm(&dev, &gx, &gw, Some(&gb), &gout, rows, cols, eps);
+        let got_ln = dev.read_f32(&gout).unwrap();
+        let mut cpu_ln = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let row = &x[r * cols..(r + 1) * cols];
+            let mean: f32 = row.iter().sum::<f32>() / (cols as f32);
+            let var: f32 = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (cols as f32);
+            let inv_std = 1.0f32 / (var + eps).sqrt();
+            for c in 0..cols {
+                cpu_ln[r * cols + c] = (row[c] - mean) * inv_std * ln_w[c] + ln_b[c];
+            }
+        }
+        assert!(max_abs_diff(&got_ln, &cpu_ln) < 1e-4);
+
+        // 3. logit_multimax_inplace
+        let (mb, mstride, mvalid) = (2usize, 16usize, 13usize);
+        let m_in: Vec<f32> = (0..mb * mstride).map(|i| (i as f32 - 14.0) * 1.3).collect();
+        let ranges = [-5.0f32, 4.0, -10.0, 8.0];
+        let ts = [0.25f32, -0.15, 0.05, -0.02];
+        let gm = dev.create_f32(&m_in);
+        activation::logit_multimax_inplace(&dev, &gm, mb, mstride, mvalid, ranges, ts);
+        let got_mm = dev.read_f32(&gm).unwrap();
+        for b in 0..mb {
+            for c in 0..mstride {
+                let idx = b * mstride + c;
+                if c < mvalid {
+                    let l = m_in[idx];
+                    let exp = l
+                        + ts[0] * (ranges[0] - l).max(0.0)
+                        + ts[1] * (l - ranges[1]).max(0.0)
+                        + ts[2] * (ranges[2] - l).max(0.0).powi(2)
+                        + ts[3] * (l - ranges[3]).max(0.0).powi(2);
+                    assert!((got_mm[idx] - exp).abs() < 1e-4);
+                } else {
+                    assert!(got_mm[idx] <= -1e29);
+                }
+            }
+        }
+
+        // 4. vha_head_mix
+        let (vb, vh_out, vh_in, vhd) = (2usize, 8usize, 8usize, 64usize);
+        let vx: Vec<f32> = (0..vb * vh_in * vhd)
+            .map(|i| (((i * 23 + 5) % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let vm: Vec<f32> = (0..vh_out * vh_in)
+            .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.03)
+            .collect();
+        let gvx = dev.create_f32(&vx);
+        let gvm = dev.create_f32(&vm);
+        let gvo = dev.empty_f32(vb * vh_out * vhd);
+        attention::vha_head_mix(&dev, &gvx, &gvm, &gvo, vb, vh_out, vh_in, vhd);
+        let got_vha = dev.read_f32(&gvo).unwrap();
+        let mut cpu_vha = vec![0.0f32; vb * vh_out * vhd];
+        for b in 0..vb {
+            for h in 0..vh_out {
+                for d in 0..vhd {
+                    let mut acc = 0.0f32;
+                    for g in 0..vh_in {
+                        acc += vm[h * vh_in + g] * vx[(b * vh_in + g) * vhd + d];
+                    }
+                    cpu_vha[(b * vh_out + h) * vhd + d] = acc;
+                }
+            }
+        }
+        assert!(max_abs_diff(&got_vha, &cpu_vha) < 1e-5);
+
+        // 5. hca_add_ape_rows + hca_compress_blocks_elemwise
+        let (ratio, hd, n_blocks, pos_start) = (4usize, 64usize, 2usize, 2usize);
+        let n_tok = n_blocks * ratio;
+        let raw_vecs: Vec<f32> = (0..n_tok * hd)
+            .map(|i| (((i * 29 + 7) % 67) as f32 - 33.0) * 0.03)
+            .collect();
+        let gate_base: Vec<f32> = (0..n_tok * hd)
+            .map(|i| (((i * 13 + 1) % 31) as f32 - 15.0) * 0.08)
+            .collect();
+        let ape: Vec<f32> = (0..ratio * hd)
+            .map(|i| (((i * 11 + 2) % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let g_raw = dev.create_f32(&raw_vecs);
+        let g_gate = dev.create_f32(&gate_base);
+        let g_ape = dev.create_f32(&ape);
+        let g_comp = dev.empty_f32(n_blocks * hd);
+        indexer::hca_add_ape_rows(&dev, &g_gate, &g_ape, pos_start, n_tok, ratio, hd);
+        indexer::hca_compress_blocks_elemwise(
+            &dev, &g_raw, &g_gate, &g_comp, 0, n_blocks, ratio, hd,
+        );
+        let got_comp = dev.read_f32(&g_comp).unwrap();
+        let mut cpu_gate = gate_base.clone();
+        for t in 0..n_tok {
+            let r_off = (pos_start + t) % ratio;
+            for d in 0..hd {
+                cpu_gate[t * hd + d] += ape[r_off * hd + d];
+            }
+        }
+        let mut cpu_comp = vec![0.0f32; n_blocks * hd];
+        for blk in 0..n_blocks {
+            for d in 0..hd {
+                let mut mx = f32::NEG_INFINITY;
+                for r in 0..ratio {
+                    mx = mx.max(cpu_gate[(blk * ratio + r) * hd + d]);
+                }
+                let mut w_sum = 0.0f32;
+                let mut acc = 0.0f32;
+                for r in 0..ratio {
+                    let w = (cpu_gate[(blk * ratio + r) * hd + d] - mx).exp();
+                    w_sum += w;
+                    acc += w * raw_vecs[(blk * ratio + r) * hd + d];
+                }
+                cpu_comp[blk * hd + d] = acc / w_sum;
+            }
+        }
+        assert!(max_abs_diff(&got_comp, &cpu_comp) < 1e-5);
+
+        // 6. ernie_dsa_lightning_score
+        let (db, dpos_start, nh_idx, d_idx, n_kv, lw) =
+            (3usize, 5usize, 4usize, 32usize, 8usize, 2usize);
+        let iq: Vec<f32> = (0..db * nh_idx * d_idx)
+            .map(|i| (((i * 19 + 3) % 43) as f32 - 21.0) * 0.04)
+            .collect();
+        let ik: Vec<f32> = (0..n_kv * d_idx)
+            .map(|i| (((i * 31 + 5) % 47) as f32 - 23.0) * 0.04)
+            .collect();
+        let iw: Vec<f32> = (0..db * nh_idx)
+            .map(|i| ((i % 5) as f32 - 1.0) * 0.25)
+            .collect();
+        let giq = dev.create_f32(&iq);
+        let gik = dev.create_f32(&ik);
+        let giw = dev.create_f32(&iw);
+        let gscores = dev.empty_f32(db * n_kv);
+        indexer::ernie_dsa_lightning_score(
+            &dev, &giq, &gik, &giw, &gscores, db, dpos_start, nh_idx, d_idx, n_kv, lw,
+        );
+        let got_scores = dev.read_f32(&gscores).unwrap();
+        for t in 0..db {
+            let pq = dpos_start + t;
+            for k in 0..n_kv {
+                let s = got_scores[t * n_kv + k];
+                if k > pq {
+                    assert!(s <= -1e29);
+                } else if k + lw > pq {
+                    assert!(s >= 1e29);
+                } else {
+                    let mut exp = 0.0f32;
+                    for h in 0..nh_idx {
+                        let q_sl = &iq[(t * nh_idx + h) * d_idx..(t * nh_idx + h + 1) * d_idx];
+                        let k_sl = &ik[k * d_idx..(k + 1) * d_idx];
+                        let dot: f32 = q_sl.iter().zip(k_sl).map(|(a, b)| a * b).sum();
+                        exp += iw[t * nh_idx + h] * dot.max(0.0);
+                    }
+                    assert!((s - exp).abs() < 1e-4, "t={t} k={k}: got {s} exp {exp}");
+                }
+            }
+        }
+    }
 }

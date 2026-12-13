@@ -38,6 +38,7 @@ pub enum QuantRecipe {
     Qwen4_32Gb,
     Inkling2Small2NodeHq,
     Inkling2Small2Node1m,
+    Ernie55Flash2NodeHq,
     Budget,
 }
 
@@ -64,9 +65,10 @@ impl QuantRecipe {
                 Ok(Self::Inkling2Small2NodeHq)
             }
             "inkling2-small-2node-1m" | "inkling2-small-1m" => Ok(Self::Inkling2Small2Node1m),
+            "ernie55-flash-2node-hq" | "ernie55-hq" => Ok(Self::Ernie55Flash2NodeHq),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected auto, budget, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-flex16, qwen4-flex-fast, qwen4-24gb, qwen4-32gb, inkling2-small-2node-hq, inkling2-small-2node-1m)"
+                    "unknown recipe '{other}' (expected auto, budget, m31-1m-hq, m31-maxqual-256k, m31-maxqual-tight, m31-uprog24-all, m31-maxctx, m31-quality-2node, m31-u3-64, m31-u2, qwen4-q8, qwen4-uprog24-hq, qwen4-uprog24, qwen4-flex16, qwen4-flex-fast, qwen4-24gb, qwen4-32gb, inkling2-small-2node-hq, inkling2-small-2node-1m, ernie55-flash-2node-hq)"
                 )
             }
         }
@@ -91,6 +93,7 @@ impl QuantRecipe {
             Self::Qwen4_32Gb => "qwen4-32gb",
             Self::Inkling2Small2NodeHq => "inkling2-small-2node-hq",
             Self::Inkling2Small2Node1m => "inkling2-small-2node-1m",
+            Self::Ernie55Flash2NodeHq => "ernie55-flash-2node-hq",
             Self::Budget => "budget",
         }
     }
@@ -113,6 +116,12 @@ impl QuantRecipe {
             || name.ends_with(".loop_msg_query.weight")
             || name.ends_with(".ssm_a")
             || name.ends_with(".scale")
+            || name.ends_with(".attn_sinks.weight")
+            || name.ends_with(".attn_vha.weight")
+            || name.ends_with(".attn_compressor_ape.weight")
+            || name.ends_with(".exp_scale.weight")
+            || name.ends_with("_base.weight")
+            || name.ends_with("_scale.weight")
         {
             return DType::F32;
         }
@@ -125,6 +134,11 @@ impl QuantRecipe {
             || name.contains(".attn_indexer_k")
             || name.contains(".index_q_proj")
             || name.contains(".index_k_proj")
+            || name.contains(".indexer.attn_k")
+            || name.contains(".indexer.attn_q_b")
+            || name.contains(".indexer.proj")
+            || name.contains(".attn_compressor_kv")
+            || name.contains(".attn_compressor_gate")
         {
             return match self {
                 Self::M31_1mHq
@@ -136,7 +150,8 @@ impl QuantRecipe {
                 | Self::Qwen4Flex16
                 | Self::Qwen4FlexFast
                 | Self::Qwen4_24Gb
-                | Self::Qwen4_32Gb => DType::Q8_0,
+                | Self::Qwen4_32Gb
+                | Self::Ernie55Flash2NodeHq => DType::Q8_0,
                 _ => DType::BF16,
             };
         }
@@ -158,6 +173,7 @@ impl QuantRecipe {
                 | Self::Qwen4_24Gb
                 | Self::Inkling2Small2NodeHq
                 | Self::Inkling2Small2Node1m
+                | Self::Ernie55Flash2NodeHq
                 | Self::Budget => DType::Q8_0,
                 Self::M31U364 => DType::UQ4_BF,
             };
@@ -181,6 +197,7 @@ impl QuantRecipe {
                 | Self::Qwen4_32Gb
                 | Self::Inkling2Small2NodeHq
                 | Self::Inkling2Small2Node1m
+                | Self::Ernie55Flash2NodeHq
                 | Self::Budget => DType::Q8_0,
             };
         }
@@ -294,6 +311,15 @@ impl QuantRecipe {
                         DType::U2_TMAC
                     }
                 }
+                Self::Ernie55Flash2NodeHq => {
+                    if name.contains("ffn_down_exps")
+                        && layer_idx.is_some_and(|l| !(5..38).contains(&l))
+                    {
+                        DType::Q8_0
+                    } else {
+                        DType::U_PROG24
+                    }
+                }
                 Self::Budget => DType::U_PROG24,
             };
         }
@@ -326,7 +352,8 @@ impl QuantRecipe {
                 | Self::Qwen4_24Gb
                 | Self::Qwen4_32Gb
                 | Self::Inkling2Small2NodeHq
-                | Self::Inkling2Small2Node1m => DType::Q8_0,
+                | Self::Inkling2Small2Node1m
+                | Self::Ernie55Flash2NodeHq => DType::Q8_0,
                 Self::Qwen4Flex16 => {
                     if name.contains(".attn_v.")
                         || name.contains(".attn_output.")
@@ -644,6 +671,130 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
         );
         return;
     }
+    if config.arch == ModelArch::Ernie55 {
+        let e55 = &config.frontier.ernie55;
+        let mut attn_b = 0usize;
+        let mut idx_b = 0usize;
+        let mut dense_sh_b = 0usize;
+        let mut moe_b = 0usize;
+        let mut f32_b = h * 4;
+        let nh_tp = (config.n_heads / tp).max(1);
+        let o_grp_tp = (e55.o_groups / tp).max(1);
+        let hpg = (config.n_heads / e55.o_groups.max(1)).max(1);
+        let rot_dim = config.frontier.rope_dim.max(1);
+        let qk_nope = e55.mla_qk_head_dim.saturating_sub(rot_dim);
+        let hc = e55.hc_mult.max(1);
+        let hc_mix = (2 + hc) * hc;
+        let hc_fn_dt = recipe.tensor_dtype("output_hc_fn.weight", None);
+        attn_b += est_matrix_bytes(hc, hc * h, hc_fn_dt);
+        f32_b += (hc + 1) * 4;
+        for l in 0..config.n_layers {
+            let qa_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_q_a.weight"), Some(l));
+            let qb_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_q_b.weight"), Some(l));
+            let gate_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_gate.weight"), Some(l));
+            let hc_dt = recipe.tensor_dtype(&format!("blk.{l}.hc_attn_fn.weight"), Some(l));
+            attn_b += est_matrix_bytes(hc_mix, hc * h, hc_dt) * 2
+                + est_matrix_bytes(e55.q_lora_rank, h, qa_dt);
+            f32_b +=
+                (h * 2 + e55.q_lora_rank + nh_tp + config.n_heads * nh_tp + (hc_mix + 3) * 2) * 4;
+            let ratio = e55.compress_ratios.get(l).copied().unwrap_or(128);
+            if ratio != 0 {
+                let kv_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_kv.weight"), Some(l));
+                let oa_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_output_a.weight"), Some(l));
+                let ob_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_output_b.weight"), Some(l));
+                let ckv_dt =
+                    recipe.tensor_dtype(&format!("blk.{l}.attn_compressor_kv.weight"), Some(l));
+                let cg_dt =
+                    recipe.tensor_dtype(&format!("blk.{l}.attn_compressor_gate.weight"), Some(l));
+                attn_b += est_matrix_bytes(nh_tp * e55.hca_head_dim, e55.q_lora_rank, qb_dt)
+                    + est_matrix_bytes(o_grp_tp * e55.o_lora_rank, e55.q_lora_rank, gate_dt)
+                    + est_matrix_bytes(e55.hca_head_dim, h, kv_dt)
+                    + o_grp_tp * est_matrix_bytes(e55.o_lora_rank, hpg * e55.hca_head_dim, oa_dt)
+                    + est_matrix_bytes(h, o_grp_tp * e55.o_lora_rank, ob_dt);
+                idx_b += est_matrix_bytes(e55.hca_head_dim, h, ckv_dt)
+                    + est_matrix_bytes(e55.hca_head_dim, h, cg_dt);
+                f32_b += (e55.hca_head_dim * 2 + ratio * e55.hca_head_dim) * 4;
+            } else {
+                let mqa_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_kv_a_mqa.weight"), Some(l));
+                let kb_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_k_b.weight"), Some(l));
+                let vb_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_v_b.weight"), Some(l));
+                let wo_dt = recipe.tensor_dtype(&format!("blk.{l}.attn_output.weight"), Some(l));
+                let ik_dt_e =
+                    recipe.tensor_dtype(&format!("blk.{l}.indexer.attn_k.weight"), Some(l));
+                let iq_dt_e =
+                    recipe.tensor_dtype(&format!("blk.{l}.indexer.attn_q_b.weight"), Some(l));
+                let ip_dt_e = recipe.tensor_dtype(&format!("blk.{l}.indexer.proj.weight"), Some(l));
+                attn_b += est_matrix_bytes(nh_tp * e55.mla_qk_head_dim, e55.q_lora_rank, qb_dt)
+                    + est_matrix_bytes(nh_tp * e55.mla_v_head_dim, e55.q_lora_rank, gate_dt)
+                    + est_matrix_bytes(e55.kv_lora_rank + rot_dim, h, mqa_dt)
+                    + nh_tp * est_matrix_bytes(e55.kv_lora_rank, qk_nope, kb_dt)
+                    + nh_tp * est_matrix_bytes(e55.mla_v_head_dim, e55.kv_lora_rank, vb_dt)
+                    + est_matrix_bytes(h, nh_tp * e55.mla_v_head_dim, wo_dt);
+                idx_b += est_matrix_bytes(e55.indexer_head_dim, h, ik_dt_e)
+                    + est_matrix_bytes(
+                        e55.indexer_n_heads * e55.indexer_head_dim,
+                        e55.q_lora_rank,
+                        iq_dt_e,
+                    )
+                    + est_matrix_bytes(e55.indexer_n_heads, h, ip_dt_e);
+                f32_b += (e55.kv_lora_rank + e55.indexer_head_dim * 2) * 4;
+            }
+            if l < config.frontier.n_layer_dense_lead || config.n_experts == 0 {
+                let inter = (config.intermediate_size / tp).max(1);
+                dense_sh_b +=
+                    est_matrix_bytes(inter, h, dense_dt) * 2 + est_matrix_bytes(h, inter, dense_dt);
+            } else {
+                let r_dt = recipe.tensor_dtype(&format!("blk.{l}.ffn_routed_down.weight"), Some(l));
+                let sh_dt = recipe.tensor_dtype(&format!("blk.{l}.ffn_gate_shexp.weight"), Some(l));
+                let gu_dt = recipe.tensor_dtype(&format!("blk.{l}.ffn_gate_exps.weight"), Some(l));
+                let dn_dt = recipe.tensor_dtype(&format!("blk.{l}.ffn_down_exps.weight"), Some(l));
+                let lat = e55.expert_latent_size.max(1);
+                let sh = config.frontier.shared_intermediate_size;
+                let ex_inter = (config.expert_intermediate_size / tp).max(1);
+                dense_sh_b += est_matrix_bytes(lat, h, r_dt)
+                    + est_matrix_bytes(h, lat, r_dt)
+                    + if sh > 0 {
+                        est_matrix_bytes(sh, h, sh_dt) * 2 + est_matrix_bytes(h, sh, sh_dt)
+                    } else {
+                        0
+                    };
+                moe_b += config.n_experts
+                    * (est_matrix_bytes(ex_inter, lat, gu_dt) * 2
+                        + est_matrix_bytes(lat, ex_inter, dn_dt));
+                f32_b += (2 * config.n_experts * h + config.n_experts * 2 + lat) * 4;
+            }
+        }
+        let weights_total = emb_bytes + out_bytes + attn_b + idx_b + dense_sh_b + moe_b + f32_b;
+        let profile = DeviceProfile::detect("generic", "cpu", 64, 32768, true, true);
+        let ctx = config.max_context_len;
+        let kv_f16 = config
+            .kv_cache_config(&profile, ctx, KvDType::F16)
+            .map_or(0, |c| c.total_bytes() as usize);
+        println!(
+            "=== UMA ERNIE 5.5 Quantization Analysis (tp={tp}, recipe={}, ctx={ctx}) ===",
+            recipe.name()
+        );
+        println!(
+            "  weights total / node   : {:.2} GiB (emb={:.2}, out={:.2}, attn={:.2}, idx/comp={:.2}, dense+sh+lat={:.2}, moe={:.2}, f32={:.2})",
+            weights_total as f64 / gib,
+            emb_bytes as f64 / gib,
+            out_bytes as f64 / gib,
+            attn_b as f64 / gib,
+            idx_b as f64 / gib,
+            dense_sh_b as f64 / gib,
+            moe_b as f64 / gib,
+            f32_b as f64 / gib,
+        );
+        println!(
+            "  KV_F16 @ ctx={ctx:<7}   : {:.2} GiB / node",
+            kv_f16 as f64 / gib
+        );
+        println!(
+            "  TOTAL PER NODE         : {:.2} GiB",
+            (weights_total + kv_f16) as f64 / gib + 1.5
+        );
+        return;
+    }
 
     let mut attn_bytes = 0usize;
     let mut dense_bytes = 0usize;
@@ -936,6 +1087,172 @@ pub fn build_model_budget_plan(
                 push_spec(format!("blk.{l}.ffn_down_shexp.weight"), h, sh, 1);
             }
         }
+    } else if config.arch == ModelArch::Ernie55 {
+        let e55 = &config.frontier.ernie55;
+        let hc = e55.hc_mult.max(1);
+        let hc_mix = (2 + hc) * hc;
+        let rot_dim = config.frontier.rope_dim.max(1);
+        let qk_nope = e55.mla_qk_head_dim.saturating_sub(rot_dim);
+        let nh_tp = (config.n_heads / tp).max(1);
+        let o_grp_tp = (e55.o_groups / tp).max(1);
+        let hpg = (config.n_heads / e55.o_groups.max(1)).max(1);
+        push_spec("output_hc_fn.weight".to_owned(), hc, hc * h, 1);
+        for l in 0..n_layers {
+            push_spec(format!("blk.{l}.attn_norm.weight"), 1, h, 1);
+            push_spec(format!("blk.{l}.ffn_norm.weight"), 1, h, 1);
+            push_spec(format!("blk.{l}.hc_attn_fn.weight"), hc_mix, hc * h, 1);
+            push_spec(format!("blk.{l}.hc_ffn_fn.weight"), hc_mix, hc * h, 1);
+            push_spec(format!("blk.{l}.attn_q_a.weight"), e55.q_lora_rank, h, 1);
+            push_spec(format!("blk.{l}.attn_sinks.weight"), 1, nh_tp, 1);
+            push_spec(
+                format!("blk.{l}.attn_vha.weight"),
+                1,
+                config.n_heads * nh_tp,
+                1,
+            );
+            let ratio = e55.compress_ratios.get(l).copied().unwrap_or(128);
+            if ratio != 0 {
+                push_spec(
+                    format!("blk.{l}.attn_q_b.weight"),
+                    nh_tp * e55.hca_head_dim,
+                    e55.q_lora_rank,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_gate.weight"),
+                    o_grp_tp * e55.o_lora_rank,
+                    e55.q_lora_rank,
+                    1,
+                );
+                push_spec(format!("blk.{l}.attn_kv.weight"), e55.hca_head_dim, h, 1);
+                push_spec(
+                    format!("blk.{l}.attn_output_a.weight"),
+                    e55.o_lora_rank,
+                    hpg * e55.hca_head_dim,
+                    o_grp_tp,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_output_b.weight"),
+                    h,
+                    o_grp_tp * e55.o_lora_rank,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_compressor_kv.weight"),
+                    e55.hca_head_dim,
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_compressor_gate.weight"),
+                    e55.hca_head_dim,
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_compressor_ape.weight"),
+                    1,
+                    ratio * e55.hca_head_dim,
+                    1,
+                );
+            } else {
+                push_spec(
+                    format!("blk.{l}.attn_q_b.weight"),
+                    nh_tp * e55.mla_qk_head_dim,
+                    e55.q_lora_rank,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_gate.weight"),
+                    nh_tp * e55.mla_v_head_dim,
+                    e55.q_lora_rank,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_kv_a_mqa.weight"),
+                    e55.kv_lora_rank + rot_dim,
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_k_b.weight"),
+                    e55.kv_lora_rank,
+                    qk_nope,
+                    nh_tp,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_v_b.weight"),
+                    e55.mla_v_head_dim,
+                    e55.kv_lora_rank,
+                    nh_tp,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_output.weight"),
+                    h,
+                    nh_tp * e55.mla_v_head_dim,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.indexer.attn_k.weight"),
+                    e55.indexer_head_dim,
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.indexer.attn_q_b.weight"),
+                    e55.indexer_n_heads * e55.indexer_head_dim,
+                    e55.q_lora_rank,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.indexer.proj.weight"),
+                    e55.indexer_n_heads,
+                    h,
+                    1,
+                );
+            }
+            if l < n_dense_lead || config.n_experts == 0 {
+                let inter = (config.intermediate_size / tp).max(1);
+                push_spec(format!("blk.{l}.ffn_gate.weight"), inter, h, 1);
+                push_spec(format!("blk.{l}.ffn_up.weight"), inter, h, 1);
+                push_spec(format!("blk.{l}.ffn_down.weight"), h, inter, 1);
+            } else {
+                push_spec(
+                    format!("blk.{l}.ffn_gate_inp.weight"),
+                    2 * config.n_experts,
+                    h,
+                    1,
+                );
+                let lat = e55.expert_latent_size.max(1);
+                push_spec(format!("blk.{l}.ffn_routed_down.weight"), lat, h, 1);
+                push_spec(format!("blk.{l}.ffn_routed_up.weight"), h, lat, 1);
+                let sh = config.frontier.shared_intermediate_size;
+                if sh > 0 {
+                    push_spec(format!("blk.{l}.ffn_gate_shexp.weight"), sh, h, 1);
+                    push_spec(format!("blk.{l}.ffn_up_shexp.weight"), sh, h, 1);
+                    push_spec(format!("blk.{l}.ffn_down_shexp.weight"), h, sh, 1);
+                }
+                let ex_inter = (config.expert_intermediate_size / tp).max(1);
+                push_spec(
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    ex_inter,
+                    lat,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    ex_inter,
+                    lat,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    lat,
+                    ex_inter,
+                    config.n_experts,
+                );
+            }
+        }
     } else {
         for l in 0..n_layers {
             push_spec(format!("blk.{l}.attn_norm.weight"), 1, h, 1);
@@ -1073,10 +1390,31 @@ pub fn build_model_budget_plan(
             (tp_cfg.frontier.gemma4.n_kv_heads_global / tp).max(1);
     }
     let eff_ctx = ctx.max(16);
-    let kv_q8_single = tp_cfg
-        .kv_cache_config(&profile, eff_ctx, KvDType::Q8_0)
-        .map_or(0, |c| c.total_bytes());
-    let kv_q4h_single = if matches!(config.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop) {
+    let kv_q8_single = if config.arch == ModelArch::Ernie55 {
+        let base_kv = tp_cfg
+            .kv_cache_config(&profile, eff_ctx, KvDType::F16)
+            .map_or(0, |c| c.total_bytes());
+        let e55 = &config.frontier.ernie55;
+        let comp_b: u64 = (0..n_layers)
+            .map(|l| {
+                let r = e55.compress_ratios.get(l).copied().unwrap_or(128);
+                if let Some(q) = eff_ctx.checked_div(r) {
+                    (q as u64) * (e55.hca_head_dim as u64) * 4
+                } else {
+                    (eff_ctx as u64) * (e55.indexer_head_dim as u64) * 4
+                }
+            })
+            .sum();
+        base_kv + comp_b
+    } else {
+        tp_cfg
+            .kv_cache_config(&profile, eff_ctx, KvDType::Q8_0)
+            .map_or(0, |c| c.total_bytes())
+    };
+    let kv_q4h_single = if matches!(
+        config.arch,
+        ModelArch::Inkling2 | ModelArch::Inkling2Loop | ModelArch::Ernie55
+    ) {
         kv_q8_single
     } else {
         tp_cfg
@@ -2108,6 +2446,9 @@ fn quantize_gguf_model(
             .strip_prefix("blk.")
             .and_then(|s| s.split('.').next())
             .and_then(|s| s.parse::<usize>().ok());
+        if layer_idx.is_some_and(|l| l >= n_layers) {
+            continue;
+        }
         if info.dims.len() == 1 {
             if name.contains("_exps.scale") {
                 continue;
@@ -2118,7 +2459,9 @@ fn quantize_gguf_model(
             let mut vals = vec![0.0f32; n];
             dequantize_row(dt, bytes, &mut vals)?;
             if tp > 1
-                && (name.ends_with(".attn_k_conv.weight") || name.ends_with(".attn_v_conv.weight"))
+                && (name.ends_with(".attn_k_conv.weight")
+                    || name.ends_with(".attn_v_conv.weight")
+                    || (config.arch == ModelArch::Ernie55 && name.ends_with(".attn_sinks.weight")))
             {
                 if !n.is_multiple_of(tp) {
                     bail!("tensor {name} len {n} not divisible by TP={tp}");
@@ -2144,30 +2487,72 @@ fn quantize_gguf_model(
         if info.dims.len() == 2 {
             let cols = info.dims[0];
             let rows = info.dims[1];
+            if config.arch == ModelArch::Ernie55 && name.ends_with(".attn_vha.weight") {
+                let (vrows, vcols, mat) = load_gguf_2d_f32(gguf, name)?;
+                if !vcols.is_multiple_of(tp) {
+                    bail!("tensor {name} cols {vcols} not divisible by TP={tp}");
+                }
+                let sub_cols = vcols / tp;
+                for (rank, w) in writers.iter_mut().enumerate() {
+                    let sub = slice_cols(&mat, vrows, vcols, rank * sub_cols, sub_cols);
+                    let raw_sub = bytemuck::cast_slice(&sub);
+                    w.add_tensor(
+                        name,
+                        DType::F32,
+                        vec![vrows * sub_cols],
+                        vrows * sub_cols,
+                        if tp > 1 { Some(1) } else { None },
+                        &[("data", raw_sub)],
+                    )?;
+                }
+                continue;
+            }
+            if config.arch == ModelArch::Ernie55 && name.ends_with(".attn_compressor_ape.weight") {
+                let (_r, _c, mat) = load_gguf_2d_f32(gguf, name)?;
+                write_replicated_1d(writers, name, &mat)?;
+                continue;
+            }
             let target_dt = recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead);
-            let axis = if tp > 1
-                && (name == "token_embd.weight"
+            let axis = if tp <= 1 {
+                None
+            } else if config.arch == ModelArch::Ernie55 {
+                if name == "token_embd.weight"
                     || name == "output.weight"
-                    || name.ends_with(".attn_q.weight")
-                    || name.ends_with(".attn_k.weight")
-                    || name.ends_with(".attn_v.weight")
+                    || name.ends_with(".attn_q_b.weight")
                     || name.ends_with(".attn_gate.weight")
-                    || name.ends_with(".attn_rel.weight")
-                    || name.ends_with(".attn_sink_proj.weight")
-                    || name.ends_with(".attn_k_conv_proj.weight")
-                    || name.ends_with(".attn_v_conv_proj.weight")
-                    || name.ends_with(".attn_k_conv.weight")
-                    || name.ends_with(".attn_v_conv.weight")
                     || name.ends_with(".ffn_gate.weight")
                     || name.ends_with(".ffn_up.weight")
-                    || name.ends_with(".ffn_gate_shexp.weight")
-                    || name.ends_with(".ffn_up_shexp.weight"))
+                {
+                    Some(0u8)
+                } else if name.ends_with(".attn_output_b.weight")
+                    || name.ends_with(".attn_output.weight")
+                    || name.ends_with(".ffn_down.weight")
+                {
+                    Some(1u8)
+                } else {
+                    None
+                }
+            } else if name == "token_embd.weight"
+                || name == "output.weight"
+                || name.ends_with(".attn_q.weight")
+                || name.ends_with(".attn_k.weight")
+                || name.ends_with(".attn_v.weight")
+                || name.ends_with(".attn_gate.weight")
+                || name.ends_with(".attn_rel.weight")
+                || name.ends_with(".attn_sink_proj.weight")
+                || name.ends_with(".attn_k_conv_proj.weight")
+                || name.ends_with(".attn_v_conv_proj.weight")
+                || name.ends_with(".attn_k_conv.weight")
+                || name.ends_with(".attn_v_conv.weight")
+                || name.ends_with(".ffn_gate.weight")
+                || name.ends_with(".ffn_up.weight")
+                || name.ends_with(".ffn_gate_shexp.weight")
+                || name.ends_with(".ffn_up_shexp.weight")
             {
                 Some(0u8)
-            } else if tp > 1
-                && (name.ends_with(".attn_output.weight")
-                    || name.ends_with(".ffn_down.weight")
-                    || name.ends_with(".ffn_down_shexp.weight"))
+            } else if name.ends_with(".attn_output.weight")
+                || name.ends_with(".ffn_down.weight")
+                || name.ends_with(".ffn_down_shexp.weight")
             {
                 Some(1u8)
             } else {
@@ -2182,6 +2567,62 @@ fn quantize_gguf_model(
             }
             let (rows, cols, mat) = load_gguf_2d_f32(gguf, name)?;
             write_sharded_2d(writers, name, rows, cols, &mat, target_dt, axis, imatrix)?;
+            continue;
+        }
+        if config.arch == ModelArch::Ernie55
+            && info.dims.len() == 3
+            && (name.ends_with(".attn_output_a.weight")
+                || name.ends_with(".attn_k_b.weight")
+                || name.ends_with(".attn_v_b.weight"))
+        {
+            let cols = info.dims[0];
+            let erows = info.dims[1];
+            let slices = info.dims[2];
+            if !slices.is_multiple_of(tp) {
+                bail!("tensor {name} slices {slices} not divisible by TP={tp}");
+            }
+            let local_slices = slices / tp;
+            let src_dt = match info.ggml_type {
+                GgmlType::F32 => DType::F32,
+                GgmlType::F16 => DType::F16,
+                GgmlType::BF16 => DType::BF16,
+                other => other.to_dtype()?,
+            };
+            let row_bytes = src_dt.row_bytes(cols)?;
+            let raw = gguf.tensor_bytes(name)?;
+            let slice_bytes = erows * row_bytes;
+            let target_dt = safe_2d_dtype(
+                recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead),
+                erows,
+                cols,
+            );
+            let base = name.strip_suffix(".weight").unwrap_or(name);
+            for (rank, w) in writers.iter_mut().enumerate() {
+                for s_local in 0..local_slices {
+                    let s_global = rank * local_slices + s_local;
+                    let sraw = &raw[s_global * slice_bytes..(s_global + 1) * slice_bytes];
+                    let mut mat = vec![0.0f32; erows * cols];
+                    mat.par_chunks_mut(cols)
+                        .enumerate()
+                        .try_for_each(|(r, dst)| {
+                            dequantize_row(src_dt, &sraw[r * row_bytes..(r + 1) * row_bytes], dst)
+                        })?;
+                    let slice_name = format!("{base}.{s_local}.weight");
+                    let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
+                    let (padded, planes) =
+                        encode_plane_matrix(&mat, erows, cols, target_dt, imp.as_deref())?;
+                    let refs: Vec<(&str, &[u8])> =
+                        planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+                    w.add_tensor(
+                        &slice_name,
+                        target_dt,
+                        vec![erows, cols],
+                        padded,
+                        None,
+                        &refs,
+                    )?;
+                }
+            }
             continue;
         }
         if info.dims.len() == 3 && name.ends_with("_exps.weight") {
@@ -3095,6 +3536,635 @@ mod tests {
         assert!(
             cos > 0.96,
             "run_quantize inkling2-small-2node-hq TP=2 vs F32 GGUF cosine {cos} too low"
+        );
+    }
+
+    #[test]
+    fn ernie55_flash_2node_hq_budget_fits_strix_halo() {
+        use dubu_models::config::Ernie55Config;
+
+        assert_eq!(
+            QuantRecipe::parse("ernie55-flash-2node-hq").unwrap(),
+            QuantRecipe::Ernie55Flash2NodeHq
+        );
+        let n_layers = 43usize;
+        let mla_layers = [6usize, 13, 20, 27, 34, 41];
+        let compress_ratios: Vec<usize> = (0..n_layers)
+            .map(|l| if mla_layers.contains(&l) { 0 } else { 128 })
+            .collect();
+        let sw_pattern: Vec<bool> = compress_ratios.iter().map(|&r| r != 0).collect();
+
+        let cfg = ModelConfig {
+            arch: ModelArch::Ernie55,
+            n_layers,
+            hidden_size: 4096,
+            intermediate_size: 12288,
+            expert_intermediate_size: 1792,
+            n_heads: 64,
+            n_kv_heads: 1,
+            head_dim: 192,
+            vocab_size: 256_000,
+            max_context_len: 131_072,
+            rms_norm_eps: 1e-6,
+            rope_theta: 8_000_000.0,
+            rope_neox: false,
+            tie_word_embeddings: false,
+            has_qkv_bias: false,
+            has_qk_norm: false,
+            n_experts: 192,
+            n_experts_used: 8,
+            frontier: FrontierConfig {
+                n_layer_dense_lead: 1,
+                shared_intermediate_size: 1792,
+                sliding_window: 512,
+                sliding_window_pattern: sw_pattern,
+                rope_dim: 64,
+                ernie55: Ernie55Config {
+                    compress_ratios,
+                    hca_head_dim: 512,
+                    ..Ernie55Config::default()
+                },
+                ..FrontierConfig::default()
+            },
+        };
+
+        let hq = QuantRecipe::Ernie55Flash2NodeHq;
+        assert_eq!(
+            hq.tensor_dtype("blk.0.ffn_gate.weight", Some(0)),
+            DType::Q8_0
+        );
+        assert_eq!(
+            hq.tensor_dtype("blk.1.ffn_gate_exps.weight", Some(1)),
+            DType::U_PROG24
+        );
+        assert_eq!(
+            hq.tensor_dtype("blk.1.ffn_down_exps.weight", Some(1)),
+            DType::Q8_0
+        );
+        assert_eq!(
+            hq.tensor_dtype("blk.10.ffn_down_exps.weight", Some(10)),
+            DType::U_PROG24
+        );
+        assert_eq!(
+            hq.tensor_dtype("blk.42.ffn_down_exps.weight", Some(42)),
+            DType::Q8_0
+        );
+        assert_eq!(
+            hq.tensor_dtype("blk.6.indexer.attn_q_b.weight", Some(6)),
+            DType::Q8_0
+        );
+        assert_eq!(
+            hq.tensor_dtype("blk.0.attn_vha.weight", Some(0)),
+            DType::F32
+        );
+
+        let plan = build_model_budget_plan(
+            &cfg,
+            2,
+            112.0,
+            WorkloadClass::Reasoning,
+            131_072,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            plan.fits,
+            "ERNIE 5.5 Flash 280B-A14B TP=2 must fit 2x128GB Halo: {:?}",
+            plan
+        );
+    }
+
+    #[test]
+    fn ernie55_quantize_and_tp2_gpu_parity() {
+        use dubu_dist::inproc::create_inproc_world;
+        use dubu_dist::{CommBackend, ParallelMode, WireDType};
+        use dubu_gguf::GgufWriter;
+        use dubu_kernels::{BackendPreference, UmaDevice};
+        use dubu_kv::PagedKvCache;
+        use dubu_models::{ExecutionScratch, LoadOptions, TransformerModel};
+        use std::sync::Arc;
+
+        let n_layers = 3usize;
+        let h = 64usize;
+        let inter = 64usize;
+        let n_heads = 4usize;
+        let o_groups = 2usize;
+        let o_lora = 32usize;
+        let q_lora = 32usize;
+        let kv_lora = 64usize;
+        let rot_dim = 32usize;
+        let mla_qk_nope = 32usize;
+        let mla_qk_head = mla_qk_nope + rot_dim;
+        let mla_v = 32usize;
+        let hca_hd = 64usize;
+        let ratio = 4usize;
+        let swa = 4usize;
+        let hc = 4usize;
+        let hc_mix_dim = (2 + hc) * hc;
+        let idx_nh = 2usize;
+        let idx_dim = 64usize;
+        let idx_topk = 4usize;
+        let n_exp = 4usize;
+        let k_used = 2usize;
+        let moe_lat = 64usize;
+        let moe_inter = 128usize; // /2 = 64 for U_PROG24 & Q8_0
+        let vocab = 64usize; // /2 = 32 for Q8_0
+
+        let mut s = 91827364u64;
+        let gen_vec = |st: &mut u64, len: usize, scale: f32| -> Vec<f32> {
+            (0..len)
+                .map(|_| {
+                    *st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((*st >> 33) as f32) / ((1u64 << 31) as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+        let gen_norm = |st: &mut u64, len: usize| -> Vec<f32> {
+            gen_vec(st, len, 0.15)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect()
+        };
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        let mut blobs: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
+            (
+                "token_embd.weight".into(),
+                vec![h, vocab],
+                f32_bytes(&gen_vec(&mut s, vocab * h, 0.2)),
+            ),
+            (
+                "output_norm.weight".into(),
+                vec![h],
+                f32_bytes(&gen_norm(&mut s, h)),
+            ),
+            (
+                "output.weight".into(),
+                vec![h, vocab],
+                f32_bytes(&gen_vec(&mut s, vocab * h, 0.2)),
+            ),
+            (
+                "output_hc_fn.weight".into(),
+                vec![hc * h, hc],
+                f32_bytes(&gen_vec(&mut s, hc * hc * h, 0.1)),
+            ),
+            (
+                "output_hc_base.weight".into(),
+                vec![hc],
+                f32_bytes(&gen_vec(&mut s, hc, 0.1)),
+            ),
+            ("output_hc_scale.weight".into(), vec![1], f32_bytes(&[0.2])),
+        ];
+
+        for l in 0..n_layers {
+            let p = format!("blk.{l}");
+            blobs.push((
+                format!("{p}.attn_norm.weight"),
+                vec![h],
+                f32_bytes(&gen_norm(&mut s, h)),
+            ));
+            blobs.push((
+                format!("{p}.ffn_norm.weight"),
+                vec![h],
+                f32_bytes(&gen_norm(&mut s, h)),
+            ));
+            blobs.push((
+                format!("{p}.hc_attn_fn.weight"),
+                vec![hc * h, hc_mix_dim],
+                f32_bytes(&gen_vec(&mut s, hc_mix_dim * hc * h, 0.1)),
+            ));
+            blobs.push((
+                format!("{p}.hc_attn_base.weight"),
+                vec![hc_mix_dim],
+                f32_bytes(&gen_vec(&mut s, hc_mix_dim, 0.1)),
+            ));
+            blobs.push((
+                format!("{p}.hc_attn_scale.weight"),
+                vec![3],
+                f32_bytes(&[0.1, 0.1, 0.1]),
+            ));
+            blobs.push((
+                format!("{p}.hc_ffn_fn.weight"),
+                vec![hc * h, hc_mix_dim],
+                f32_bytes(&gen_vec(&mut s, hc_mix_dim * hc * h, 0.1)),
+            ));
+            blobs.push((
+                format!("{p}.hc_ffn_base.weight"),
+                vec![hc_mix_dim],
+                f32_bytes(&gen_vec(&mut s, hc_mix_dim, 0.1)),
+            ));
+            blobs.push((
+                format!("{p}.hc_ffn_scale.weight"),
+                vec![3],
+                f32_bytes(&[0.1, 0.1, 0.1]),
+            ));
+            blobs.push((
+                format!("{p}.attn_sinks.weight"),
+                vec![n_heads],
+                f32_bytes(&gen_vec(&mut s, n_heads, 0.2)),
+            ));
+            blobs.push((
+                format!("{p}.attn_vha.weight"),
+                vec![n_heads, n_heads],
+                f32_bytes(&gen_vec(&mut s, n_heads * n_heads, 0.15)),
+            ));
+            blobs.push((
+                format!("{p}.attn_q_a.weight"),
+                vec![h, q_lora],
+                f32_bytes(&gen_vec(&mut s, q_lora * h, 0.15)),
+            ));
+            blobs.push((
+                format!("{p}.attn_q_a_norm.weight"),
+                vec![q_lora],
+                f32_bytes(&gen_norm(&mut s, q_lora)),
+            ));
+
+            if l < 2 {
+                blobs.push((
+                    format!("{p}.attn_q_b.weight"),
+                    vec![q_lora, n_heads * hca_hd],
+                    f32_bytes(&gen_vec(&mut s, n_heads * hca_hd * q_lora, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_gate.weight"),
+                    vec![q_lora, o_groups * o_lora],
+                    f32_bytes(&gen_vec(&mut s, o_groups * o_lora * q_lora, 0.15)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_kv.weight"),
+                    vec![h, hca_hd],
+                    f32_bytes(&gen_vec(&mut s, hca_hd * h, 0.15)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_kv_a_norm.weight"),
+                    vec![hca_hd],
+                    f32_bytes(&gen_norm(&mut s, hca_hd)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_output_a.weight"),
+                    vec![(n_heads * hca_hd) / o_groups, o_lora, o_groups],
+                    f32_bytes(&gen_vec(&mut s, n_heads * hca_hd * o_lora, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_output_b.weight"),
+                    vec![o_groups * o_lora, h],
+                    f32_bytes(&gen_vec(&mut s, h * o_groups * o_lora, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_compressor_kv.weight"),
+                    vec![h, hca_hd],
+                    f32_bytes(&gen_vec(&mut s, hca_hd * h, 0.15)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_compressor_gate.weight"),
+                    vec![h, hca_hd],
+                    f32_bytes(&gen_vec(&mut s, hca_hd * h, 0.15)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_compressor_ape.weight"),
+                    vec![hca_hd, ratio],
+                    f32_bytes(&gen_vec(&mut s, ratio * hca_hd, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_compressor_norm.weight"),
+                    vec![hca_hd],
+                    f32_bytes(&gen_norm(&mut s, hca_hd)),
+                ));
+            } else {
+                blobs.push((
+                    format!("{p}.attn_q_b.weight"),
+                    vec![q_lora, n_heads * mla_qk_head],
+                    f32_bytes(&gen_vec(&mut s, n_heads * mla_qk_head * q_lora, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_gate.weight"),
+                    vec![q_lora, n_heads * mla_v],
+                    f32_bytes(&gen_vec(&mut s, n_heads * mla_v * q_lora, 0.15)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_kv_a_mqa.weight"),
+                    vec![h, kv_lora + rot_dim],
+                    f32_bytes(&gen_vec(&mut s, (kv_lora + rot_dim) * h, 0.15)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_kv_a_norm.weight"),
+                    vec![kv_lora],
+                    f32_bytes(&gen_norm(&mut s, kv_lora)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_k_b.weight"),
+                    vec![mla_qk_nope, kv_lora, n_heads],
+                    f32_bytes(&gen_vec(&mut s, n_heads * kv_lora * mla_qk_nope, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_v_b.weight"),
+                    vec![kv_lora, mla_v, n_heads],
+                    f32_bytes(&gen_vec(&mut s, n_heads * mla_v * kv_lora, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.attn_output.weight"),
+                    vec![n_heads * mla_v, h],
+                    f32_bytes(&gen_vec(&mut s, h * n_heads * mla_v, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.indexer.attn_k.weight"),
+                    vec![h, idx_dim],
+                    f32_bytes(&gen_vec(&mut s, idx_dim * h, 0.15)),
+                ));
+                blobs.push((
+                    format!("{p}.indexer.k_norm.weight"),
+                    vec![idx_dim],
+                    f32_bytes(&gen_norm(&mut s, idx_dim)),
+                ));
+                blobs.push((
+                    format!("{p}.indexer.k_norm.bias"),
+                    vec![idx_dim],
+                    f32_bytes(&gen_vec(&mut s, idx_dim, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.indexer.attn_q_b.weight"),
+                    vec![q_lora, idx_nh * idx_dim],
+                    f32_bytes(&gen_vec(&mut s, idx_nh * idx_dim * q_lora, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.indexer.proj.weight"),
+                    vec![h, idx_nh],
+                    f32_bytes(&gen_vec(&mut s, idx_nh * h, 0.2)),
+                ));
+            }
+
+            if l == 0 {
+                blobs.push((
+                    format!("{p}.ffn_gate.weight"),
+                    vec![h, inter],
+                    f32_bytes(&gen_vec(&mut s, inter * h, 0.12)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_up.weight"),
+                    vec![h, inter],
+                    f32_bytes(&gen_vec(&mut s, inter * h, 0.12)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_down.weight"),
+                    vec![inter, h],
+                    f32_bytes(&gen_vec(&mut s, h * inter, 0.12)),
+                ));
+            } else {
+                blobs.push((
+                    format!("{p}.ffn_gate_inp.weight"),
+                    vec![h, 2 * n_exp],
+                    f32_bytes(&gen_vec(&mut s, 2 * n_exp * h, 0.25)),
+                ));
+                blobs.push((
+                    format!("{p}.exp_probs_b.bias"),
+                    vec![n_exp],
+                    f32_bytes(&gen_vec(&mut s, n_exp, 0.05)),
+                ));
+                blobs.push((
+                    format!("{p}.exp_scale.weight"),
+                    vec![n_exp],
+                    f32_bytes(&gen_norm(&mut s, n_exp)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_routed_down.weight"),
+                    vec![h, moe_lat],
+                    f32_bytes(&gen_vec(&mut s, moe_lat * h, 0.12)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_routed_norm.weight"),
+                    vec![moe_lat],
+                    f32_bytes(&gen_norm(&mut s, moe_lat)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_routed_up.weight"),
+                    vec![moe_lat, h],
+                    f32_bytes(&gen_vec(&mut s, h * moe_lat, 0.12)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_gate_exps.weight"),
+                    vec![moe_lat, moe_inter, n_exp],
+                    f32_bytes(&gen_vec(&mut s, n_exp * moe_inter * moe_lat, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_up_exps.weight"),
+                    vec![moe_lat, moe_inter, n_exp],
+                    f32_bytes(&gen_vec(&mut s, n_exp * moe_inter * moe_lat, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_down_exps.weight"),
+                    vec![moe_inter, moe_lat, n_exp],
+                    f32_bytes(&gen_vec(&mut s, n_exp * moe_lat * moe_inter, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_gate_shexp.weight"),
+                    vec![h, moe_inter],
+                    f32_bytes(&gen_vec(&mut s, moe_inter * h, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_up_shexp.weight"),
+                    vec![h, moe_inter],
+                    f32_bytes(&gen_vec(&mut s, moe_inter * h, 0.1)),
+                ));
+                blobs.push((
+                    format!("{p}.ffn_down_shexp.weight"),
+                    vec![moe_inter, h],
+                    f32_bytes(&gen_vec(&mut s, h * moe_inter, 0.1)),
+                ));
+            }
+        }
+
+        let mut gw = GgufWriter::new();
+        gw.add_str("general.architecture", "ernie5_5");
+        gw.add_u32("ernie5_5.block_count", n_layers as u32);
+        gw.add_u32("ernie5_5.embedding_length", h as u32);
+        gw.add_u32("ernie5_5.feed_forward_length", inter as u32);
+        gw.add_u32("ernie5_5.expert_feed_forward_length", moe_inter as u32);
+        gw.add_u32(
+            "ernie5_5.expert_shared_feed_forward_length",
+            moe_inter as u32,
+        );
+        gw.add_u32("ernie5_5.expert_latent_length", moe_lat as u32);
+        gw.add_u32("ernie5_5.expert_shared_count", 1);
+        gw.add_u32("ernie5_5.leading_dense_block_count", 1);
+        gw.add_u32("ernie5_5.attention.head_count", n_heads as u32);
+        gw.add_u32("ernie5_5.attention.head_count_kv", 1);
+        gw.add_u32("ernie5_5.attention.key_length", (kv_lora + rot_dim) as u32);
+        gw.add_u32("ernie5_5.attention.value_length", kv_lora as u32);
+        gw.add_u32("ernie5_5.attention.key_length_swa", hca_hd as u32);
+        gw.add_u32("ernie5_5.attention.key_length_mla", mla_qk_head as u32);
+        gw.add_u32("ernie5_5.attention.value_length_mla", mla_v as u32);
+        gw.add_u32("ernie5_5.attention.q_lora_rank", q_lora as u32);
+        gw.add_u32("ernie5_5.attention.kv_lora_rank", kv_lora as u32);
+        gw.add_u32("ernie5_5.attention.output_group_count", o_groups as u32);
+        gw.add_u32("ernie5_5.attention.output_lora_rank", o_lora as u32);
+        gw.add_u32("ernie5_5.attention.sliding_window", swa as u32);
+        gw.add_i32_array(
+            "ernie5_5.attention.compress_ratios",
+            &[ratio as i32, ratio as i32, 0],
+        );
+        gw.add_f32("ernie5_5.attention.compress_rope_freq_base", 160_000.0);
+        gw.add_u32("ernie5_5.attention.indexer.head_count", idx_nh as u32);
+        gw.add_u32("ernie5_5.attention.indexer.key_length", idx_dim as u32);
+        gw.add_u32("ernie5_5.attention.indexer.top_k", idx_topk as u32);
+        gw.add_u32("ernie5_5.rope.dimension_count", rot_dim as u32);
+        gw.add_f32("ernie5_5.rope.freq_base", 8_000_000.0);
+        gw.add_f32("ernie5_5.rope.scaling.factor", 4.0);
+        gw.add_u32("ernie5_5.rope.scaling.original_context_length", 128);
+        gw.add_u32("ernie5_5.hyper_connection.count", hc as u32);
+        gw.add_u32("ernie5_5.hyper_connection.sinkhorn_iterations", 10);
+        gw.add_f32("ernie5_5.hyper_connection.epsilon", 1e-6);
+        gw.add_f32("ernie5_5.activation.situ_beta", 4.0);
+        gw.add_f32("ernie5_5.activation.situ_linear_beta", 25.0);
+        gw.add_u32("ernie5_5.context_length", 64);
+        gw.add_u32("ernie5_5.vocab_size", vocab as u32);
+        gw.add_u32("ernie5_5.expert_count", n_exp as u32);
+        gw.add_u32("ernie5_5.expert_used_count", k_used as u32);
+        gw.add_f32("ernie5_5.attention.layer_norm_rms_epsilon", 1e-6);
+        gw.add_f32_array(
+            "ernie5_5.logit_multimax",
+            &[-2.0, 2.0, -5.0, 5.0, 0.2, -0.1, 0.05, -0.02],
+        );
+        for (name, dims, data) in &blobs {
+            gw.add_tensor(name, dims.clone(), GgmlType::F32, data);
+        }
+
+        let work_dir =
+            std::env::temp_dir().join(format!("ernie55_quant_e2e_{}", std::process::id()));
+        let gguf_path = work_dir.join("model.gguf");
+        let out_dir = work_dir.join("shards");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        gw.write_to(&gguf_path).unwrap();
+
+        run_quantize(QuantizeArgs {
+            input: gguf_path.clone(),
+            imatrix: None,
+            tp: 2,
+            recipe: "ernie55-flash-2node-hq".into(),
+            output_dir: out_dir.clone(),
+            threads: 0,
+            analyze: false,
+            budget_gb: None,
+            workload: "reasoning".into(),
+            ctx: None,
+            batch: 1,
+            d_over_n: None,
+        })
+        .unwrap();
+
+        let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
+        let gguf = GgufFile::open(&gguf_path).unwrap();
+        let ref_model =
+            TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
+        let ref_kv_cfg = ref_model
+            .config
+            .kv_cache_config(&dev.profile, 32, KvDType::F16)
+            .unwrap();
+        let mut ref_kv = PagedKvCache::new(&dev, ref_kv_cfg).unwrap();
+        let mut ref_seq = ref_kv.new_sequence(&dev);
+        let mut ref_scr = ExecutionScratch::new(&dev, &ref_model.config, 16);
+        ref_model
+            .forward_logits_gpu(
+                &[1, 3, 2, 4, 5, 7, 9, 11],
+                &mut ref_kv,
+                &mut ref_seq,
+                0,
+                &mut ref_scr,
+            )
+            .unwrap();
+        ref_model
+            .forward_logits_gpu(&[6], &mut ref_kv, &mut ref_seq, 8, &mut ref_scr)
+            .unwrap();
+        let ref_logits = ref_model.read_logits(&ref_scr).unwrap()[..vocab].to_vec();
+
+        let r0_path = out_dir.join("rank0.dubu-shard");
+        let r1_path = out_dir.join("rank1.dubu-shard");
+        let comms = create_inproc_world(2, WireDType::F32);
+        let paths = [&r0_path, &r1_path];
+        let results: Vec<(Vec<f32>, u32)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|r| {
+                    let comm: Arc<dyn CommBackend> = comms[r].clone();
+                    let shard_path = paths[r];
+                    let dev_r = dev.clone();
+                    s.spawn(move || {
+                        let sh = dubu_core::DubuShardFile::open(shard_path).unwrap();
+                        let model = TransformerModel::from_uma_shard_dist(
+                            dev_r.clone(),
+                            &sh,
+                            &LoadOptions::default(),
+                            Some((comm, ParallelMode::TensorParallel, None)),
+                        )
+                        .unwrap();
+                        let kv_cfg = model
+                            .config
+                            .kv_cache_config_dist(
+                                &dev_r.profile,
+                                32,
+                                KvDType::F16,
+                                model.dist.as_ref(),
+                            )
+                            .unwrap();
+                        let mut kv = PagedKvCache::new(&dev_r, kv_cfg).unwrap();
+                        let mut seq = kv.new_sequence(&dev_r);
+                        let mut scr = ExecutionScratch::new(&dev_r, &model.config, 16);
+                        model
+                            .forward_logits_gpu(
+                                &[1, 3, 2, 4, 5, 7, 9, 11],
+                                &mut kv,
+                                &mut seq,
+                                0,
+                                &mut scr,
+                            )
+                            .unwrap();
+                        model
+                            .forward_logits_gpu(&[6], &mut kv, &mut seq, 8, &mut scr)
+                            .unwrap();
+                        let logits = model.read_logits(&scr).unwrap()[..vocab].to_vec();
+                        let top = model.argmax_next_token(&scr).unwrap();
+                        (logits, top)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+
+        let max_diff = results[0]
+            .0
+            .iter()
+            .zip(results[1].0.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "ERNIE55 TP=2 rank0 vs rank1 diff={max_diff}"
+        );
+        assert_eq!(results[0].1, results[1].1);
+
+        let dot: f32 = ref_logits
+            .iter()
+            .zip(results[0].0.iter())
+            .map(|(&a, &b)| a * b)
+            .sum();
+        let n1: f32 = ref_logits.iter().map(|&a| a * a).sum::<f32>().sqrt();
+        let n2: f32 = results[0].0.iter().map(|&b| b * b).sum::<f32>().sqrt();
+        let cos = if n1 > 0.0 && n2 > 0.0 {
+            dot / (n1 * n2)
+        } else {
+            1.0
+        };
+        assert!(
+            cos > 0.95,
+            "run_quantize ernie55-flash-2node-hq TP=2 vs F32 GGUF cosine {cos} too low"
         );
     }
 }
