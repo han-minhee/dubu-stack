@@ -105,6 +105,8 @@ impl Tokenizer {
         let bos_token_id = meta.get_u32("tokenizer.ggml.bos_token_id");
         let eos_token_id = meta
             .get_u32("tokenizer.ggml.eos_token_id")
+            .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
+            .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied())
             .or_else(|| token_to_id.get("</s>").copied())
@@ -113,6 +115,8 @@ impl Tokenizer {
             .get_u32("tokenizer.ggml.eot_token_id")
             .or_else(|| token_to_id.get("<turn|>").copied())
             .or_else(|| token_to_id.get("<end_of_turn>").copied())
+            .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
+            .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied());
         let add_bos_token = meta
@@ -333,10 +337,19 @@ impl Tokenizer {
         }
 
         let eos_token_id = eos_token_id
+            .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
+            .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("[e~[").copied())
             .or_else(|| token_to_id.get("</s>").copied())
             .unwrap_or(0);
+        let eot_token_id = eot_token_id
+            .or_else(|| token_to_id.get("<turn|>").copied())
+            .or_else(|| token_to_id.get("<end_of_turn>").copied())
+            .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
+            .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
+            .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<|eot_id|>").copied());
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let scores = vec![0.0; tokens.len()];
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
@@ -530,7 +543,7 @@ impl Tokenizer {
         text_out
     }
 
-    /// Format OpenAI chat messages using MiniMax M3, Gemma 4, Gemma 2/3, Llama-3, or ChatML templates.
+    /// Format OpenAI chat messages using MiniMax M3, Gemma 4, Gemma 2/3, Llama-3, Inkling 2, ERNIE 5.5, or ChatML templates.
     pub fn apply_chat_template(
         &self,
         messages: &[ChatMessage],
@@ -562,6 +575,25 @@ impl Tokenizer {
                     .chat_template
                     .as_deref()
                     .is_some_and(|t| t.contains("start_header_id")));
+        let is_inkling2 = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
+            && !is_llama3
+            && (self.token_to_id.contains_key("<|message_user|>")
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<|message_user|>")));
+        let is_ernie55 = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
+            && !is_llama3
+            && !is_inkling2
+            && (self.token_to_id.contains_key("<|ernie:im_start|>")
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<|ernie:im_start|>")));
 
         let mut out = String::new();
         if is_minimax_m3 {
@@ -633,6 +665,76 @@ impl Tokenizer {
             }
             if add_generation_prompt {
                 out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            }
+        } else if is_inkling2 {
+            let mut effort_emitted = false;
+            for msg in messages {
+                if !effort_emitted && msg.role != "system" {
+                    out.push_str(
+                        "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
+                    );
+                    effort_emitted = true;
+                }
+                let rtok = match msg.role.as_str() {
+                    "user" => "<|message_user|>",
+                    "assistant" | "model" => "<|message_model|>",
+                    "system" => "<|message_system|>",
+                    "tool" => "<|message_tool|>",
+                    _ => "<|message_user|>",
+                };
+                out.push_str(rtok);
+                out.push_str("<|content_text|>");
+                out.push_str(&msg.content);
+                out.push_str("<|end_message|>");
+                if msg.role == "assistant" || msg.role == "model" {
+                    out.push_str("<|content_model_end_sampling|>");
+                }
+            }
+            if !effort_emitted {
+                out.push_str(
+                    "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
+                );
+            }
+            if add_generation_prompt {
+                out.push_str("<|message_model|><|content_text|>");
+            }
+        } else if is_ernie55 {
+            out.push_str("<|ernie:im_start|>system\n");
+            let skip_first_sys = messages.first().is_some_and(|m| m.role == "system");
+            if skip_first_sys {
+                out.push_str("<ernie:system_setting>\n");
+                out.push_str(&messages[0].content);
+                out.push_str("\n</ernie:system_setting>\n");
+            }
+            out.push_str("<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n");
+            let mut first_turn = true;
+            for msg in messages.iter().skip(usize::from(skip_first_sys)) {
+                if !first_turn {
+                    out.push('\n');
+                }
+                first_turn = false;
+                match msg.role.as_str() {
+                    "assistant" => {
+                        out.push_str("<|ernie:im_start|>assistant\n<ernie:think></ernie:think>");
+                        out.push_str(&msg.content);
+                        out.push_str("<|ernie:im_end|>");
+                    }
+                    "tool" => {
+                        out.push_str("<|ernie:im_start|>tool\n<ernie:tool_output>");
+                        out.push_str(&msg.content);
+                        out.push_str("</ernie:tool_output><|ernie:im_end|>");
+                    }
+                    role => {
+                        out.push_str("<|ernie:im_start|>");
+                        out.push_str(role);
+                        out.push('\n');
+                        out.push_str(&msg.content);
+                        out.push_str("<|ernie:im_end|>");
+                    }
+                }
+            }
+            if add_generation_prompt {
+                out.push_str("\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>");
             }
         } else {
             // ChatML (Qwen2 / Qwen2.5 / Qwen3 / Yi / Hermes)
@@ -1081,6 +1183,112 @@ mod tests {
         assert_eq!(
             prompt,
             "<|turn>system\nBe concise.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nBye<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        );
+    }
+
+    #[test]
+    fn inkling2_chat_template_formats_turns_and_sets_eot() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<|message_user|>".into()),
+                GgufValue::String("<|message_model|>".into()),
+                GgufValue::String("<|message_system|>".into()),
+                GgufValue::String("<|content_text|>".into()),
+                GgufValue::String("<|end_message|>".into()),
+                GgufValue::String("<|content_model_end_sampling|>".into()),
+            ]),
+        );
+        let meta = GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        };
+        let tok = Tokenizer::from_gguf(&meta).unwrap();
+        assert_eq!(tok.eos_token_id, 5);
+        assert_eq!(tok.eot_token_id, Some(5));
+        assert!(tok.is_stop_token(5));
+        let prompt = tok.apply_chat_template(
+            &[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "Be brief.".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Hi".into(),
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "Hello!".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Bye".into(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            prompt,
+            "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_text|>Hello!<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Bye<|end_message|><|message_model|><|content_text|>"
+        );
+    }
+
+    #[test]
+    fn ernie55_chat_template_formats_turns_and_sets_eot() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<|ERNIE_MASK|>".into()),
+                GgufValue::String("<|ernie:im_start|>".into()),
+                GgufValue::String("<|ernie:im_end|>".into()),
+                GgufValue::String("hello".into()),
+            ]),
+        );
+        let meta = GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        };
+        let tok = Tokenizer::from_gguf(&meta).unwrap();
+        assert_eq!(tok.eos_token_id, 2);
+        assert_eq!(tok.eot_token_id, Some(2));
+        assert!(tok.is_stop_token(2));
+        let prompt = tok.apply_chat_template(
+            &[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "Be brief.".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Hi".into(),
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "Hello!".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Bye".into(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            prompt,
+            "<|ernie:im_start|>system\n<ernie:system_setting>\nBe brief.\n</ernie:system_setting>\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nHi<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>Hello!<|ernie:im_end|>\n<|ernie:im_start|>user\nBye<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>"
         );
     }
 }
