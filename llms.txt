@@ -3,7 +3,7 @@
 Pure-Rust text inference and media serving on unified-memory hardware.
 
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
-- [Packed experts](docs/engine/architecture.md#packed-experts) covers Inkling 2 Mini, Inkling 2 Small, and Qwen3.8 Flash Next GGUF layouts, distributed sharding, and GPU parity checks.
+- [Packed experts](docs/engine/architecture.md#packed-experts) covers Inkling 2 Mini, Inkling 2 Small, ERNIE 5.5 Flash, and Qwen3.8 Flash Next GGUF layouts, distributed sharding, and GPU parity checks.
 - [Single-host serving](docs/deployment.md) covers the appliance and its model catalog.
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and one authenticated ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.

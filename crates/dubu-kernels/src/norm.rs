@@ -1579,6 +1579,111 @@ pub fn rms_norm_fwht_q8_1(
     }
 }
 
+#[cube(launch_unchecked)]
+fn rms_norm_no_weight_additive_eps_kernel(x: &[f32], out: &mut [f32], cols: u32, eps: f32) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+
+    let mut local_ss = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        let v = x[row_off + c];
+        local_ss += v * v;
+        c += cube_dim;
+    }
+
+    let plane_ss = plane_sum(local_ss);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += shared[p];
+    }
+    let inv_rms = 1.0f32 / (f32::sqrt(total_ss / f32::cast_from(cols)) + eps);
+
+    let mut c2 = tid;
+    while c2 < cols_usize {
+        out[row_off + c2] = x[row_off + c2] * inv_rms;
+        c2 += cube_dim;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn layer_norm_kernel(
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+    cols: u32,
+    eps: f32,
+    #[comptime] has_bias: bool,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+
+    let mut local_sum = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        local_sum += x[row_off + c];
+        c += cube_dim;
+    }
+
+    let plane_s = plane_sum(local_sum);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_s;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut total_sum = 0.0f32;
+    for p in 0..n_planes {
+        total_sum += shared[p];
+    }
+    let mean = total_sum / f32::cast_from(cols);
+
+    let mut local_var = 0.0f32;
+    let mut c2 = tid;
+    while c2 < cols_usize {
+        let d = x[row_off + c2] - mean;
+        local_var += d * d;
+        c2 += cube_dim;
+    }
+
+    let plane_v = plane_sum(local_var);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_v;
+    }
+    sync_cube();
+
+    let mut total_var = 0.0f32;
+    for p in 0..n_planes {
+        total_var += shared[p];
+    }
+    let inv_std = 1.0f32 / f32::sqrt(total_var / f32::cast_from(cols) + eps);
+
+    let mut c3 = tid;
+    while c3 < cols_usize {
+        let mut y = (x[row_off + c3] - mean) * inv_std * weight[c3];
+        if has_bias {
+            y += bias[c3];
+        }
+        out[row_off + c3] = y;
+        c3 += cube_dim;
+    }
+}
+
 /// Weightless per-row RMSNorm (Gemma 4 / Inkling 2 V-norm, mHC flat norm, PLE/Engram norm).
 #[cube(launch_unchecked)]
 fn rms_norm_no_weight_kernel(x: &[f32], out: &mut [f32], cols: u32, eps: f32) {
@@ -2084,6 +2189,63 @@ pub fn gated_rms_norm_sigmoid_q8_1(
             eps,
             write_f32,
             true,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Per-row weightless RMSNorm with additive epsilon:
+/// `out[r, c] = x[r, c] / (sqrt(mean_j(x[r, j]^2)) + eps)` (ERNIE 5.5 mHC pre-projection norm).
+pub fn rms_norm_no_weight_additive_eps(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        rms_norm_no_weight_additive_eps_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            x.as_arg(),
+            out.as_arg(),
+            cols as u32,
+            eps,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Standard LayerNorm over rows `[rows, cols]` with `weight` and optional `bias`.
+#[allow(clippy::too_many_arguments)]
+pub fn layer_norm(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    weight: &GpuBuffer,
+    bias: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    let has_bias = bias.is_some();
+    let bias_buf = bias.unwrap_or(weight);
+    unsafe {
+        layer_norm_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            x.as_arg(),
+            weight.as_arg(),
+            bias_buf.as_arg(),
+            out.as_arg(),
+            cols as u32,
+            eps,
+            has_bias,
         );
     }
     dev.record_launch();

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "model": "ernie-5-5-flash",
+  "baseline": "upstream-or-local",
+  "redistribution": "upstream-or-local",
+  "reference_gib": 151,
+  "split_max_size": "40G",
+  "context": 131072,
+  "slots": 1,
+  "cache": "f16",
+  "reasoning": "on",
+  "dubu_recipes": {
+    "ernie55-flash-2node-hq": {
+      "tp": 2,
+      "kv_dtype": "f16",
+      "context": 131072
+    }
+  }
+}

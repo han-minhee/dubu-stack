@@ -160,6 +160,38 @@ fn scale_inplace_kernel(buf: &mut [f32], total: u32, scale: f32) {
 }
 
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn logit_multimax_kernel(
+    buf: &mut [f32],
+    total: u32,
+    stride: u32,
+    valid: u32,
+    r0: f32,
+    r1: f32,
+    r2: f32,
+    r3: f32,
+    t0: f32,
+    t1: f32,
+    t2: f32,
+    t3: f32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        let col = idx % (stride as usize);
+        if col < (valid as usize) {
+            let l = buf[idx];
+            let b0 = f32::max(0.0f32, r0 - l);
+            let a1 = f32::max(0.0f32, l - r1);
+            let b2 = f32::max(0.0f32, r2 - l);
+            let a3 = f32::max(0.0f32, l - r3);
+            buf[idx] = l + t0 * b0 + t1 * a1 + t2 * b2 * b2 + t3 * a3 * a3;
+        } else {
+            buf[idx] = f32::new(-1.0e30_f32);
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
 fn silu_inplace_kernel(buf: &mut [f32], total: u32) {
     let idx = ABSOLUTE_POS as usize;
     if idx < (total as usize) {
@@ -733,6 +765,46 @@ pub fn silu_inplace(dev: &UmaDevice, buf: &GpuBuffer, total_elems: usize) {
             CubeDim::new_1d(cube_dim),
             buf.as_arg(),
             total_elems as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Apply ERNIE 5.5 MultiMax logit transform in-place across `[batch, stride]`
+/// and mask `col >= valid` padding entries to `-1e30`.
+pub fn logit_multimax_inplace(
+    dev: &UmaDevice,
+    buf: &GpuBuffer,
+    batch: usize,
+    stride: usize,
+    valid: usize,
+    ranges: [f32; 4],
+    ts: [f32; 4],
+) {
+    let total_elems = batch * stride;
+    if total_elems == 0 {
+        return;
+    }
+    assert!(valid <= stride && total_elems <= buf.len);
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        logit_multimax_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            buf.as_arg(),
+            total_elems as u32,
+            stride as u32,
+            valid as u32,
+            ranges[0],
+            ranges[1],
+            ranges[2],
+            ranges[3],
+            ts[0],
+            ts[1],
+            ts[2],
+            ts[3],
         );
     }
     dev.record_launch();

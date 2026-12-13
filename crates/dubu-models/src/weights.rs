@@ -75,6 +75,7 @@ pub enum ModelWeightsVariant {
     Inkling2(Box<crate::arch::inkling2::Inkling2Weights>),
     MiniMaxM3(Box<crate::arch::minimax_m3::MiniMaxM3Weights>),
     Hy4Flash(Box<crate::arch::hy4_flash::Hy4FlashWeights>),
+    Ernie55(Box<crate::arch::ernie55::Ernie55Weights>),
 }
 
 pub struct TransformerWeights {
@@ -600,6 +601,30 @@ impl TransformerWeights {
         if matches!(cfg.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop) {
             let variant = ModelWeightsVariant::Inkling2(Box::new(
                 crate::arch::inkling2::load_inkling2_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
+            let layer_offset = dist
+                .filter(|d| d.is_pp())
+                .map_or(0, |d| d.layer_range.start);
+            return Ok(Self {
+                token_embd,
+                layers: Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset,
+            });
+        }
+
+        if cfg.arch == ModelArch::Ernie55 {
+            let variant = ModelWeightsVariant::Ernie55(Box::new(
+                crate::arch::ernie55::load_ernie55_weights_shard(
                     dev,
                     shard,
                     cfg,
@@ -1242,6 +1267,7 @@ impl TransformerWeights {
                         | ModelArch::Hy4Flash
                         | ModelArch::Inkling2
                         | ModelArch::Inkling2Loop
+                        | ModelArch::Ernie55
                 )
             {
                 let info = gguf.tensor_info("token_embd.weight")?;
@@ -1304,6 +1330,7 @@ impl TransformerWeights {
                             | ModelArch::Hy4Flash
                             | ModelArch::Inkling2
                             | ModelArch::Inkling2Loop
+                            | ModelArch::Ernie55
                     ) {
                     slice_prepared_rows(
                         gguf,
@@ -1389,6 +1416,16 @@ impl TransformerWeights {
                     opts,
                     &mut total_gpu_bytes,
                     dist,
+                )?,
+            )),
+            ModelArch::Ernie55 => ModelWeightsVariant::Ernie55(Box::new(
+                crate::arch::ernie55::load_ernie55_weights_dist(
+                    dev,
+                    gguf,
+                    cfg,
+                    opts,
+                    dist,
+                    &mut total_gpu_bytes,
                 )?,
             )),
             _ => unreachable!(),

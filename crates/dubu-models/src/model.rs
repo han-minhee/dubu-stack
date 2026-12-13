@@ -556,6 +556,24 @@ impl TransformerModel {
                     })
                     .collect()
             }
+            ModelWeightsVariant::Ernie55(w) => w
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let b = l.gpu_bytes(self.config.n_experts_used);
+                    let kind = match &l.attn {
+                        crate::arch::ernie55::Ernie55AttnWeights::Hca { .. } => "ernie55-hca",
+                        crate::arch::ernie55::Ernie55AttnWeights::Mla { .. } => "ernie55-mla-dsa",
+                    };
+                    LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: kind.to_owned(),
+                        weight_bytes: b,
+                        active_decode_bytes: b,
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -635,6 +653,7 @@ impl TransformerModel {
             ModelWeightsVariant::Inkling2(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::MiniMaxM3(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::Hy4Flash(w) => w.gpu_bytes(),
+            ModelWeightsVariant::Ernie55(w) => w.gpu_bytes(self.config.n_experts_used),
         };
         total += self
             .weights
@@ -1112,6 +1131,7 @@ impl TransformerModel {
                     | ModelWeightsVariant::Inkling2(_)
                     | ModelWeightsVariant::MiniMaxM3(_)
                     | ModelWeightsVariant::Hy4Flash(_)
+                    | ModelWeightsVariant::Ernie55(_)
             )
         {
             if let ModelWeightsVariant::Qwen4(w) = &self.weights.variant
@@ -1252,6 +1272,23 @@ impl TransformerModel {
             }
             ModelWeightsVariant::Hy4Flash(w) => {
                 crate::arch::hy4_flash::gpu_forward_hy4_flash_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                )?;
+                return Ok(());
+            }
+            ModelWeightsVariant::Ernie55(w) => {
+                crate::arch::ernie55::gpu_forward_ernie55_into_scratch_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -1612,7 +1649,7 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
-            ModelWeightsVariant::DeepSeekV41(_) => {
+            ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Ernie55(_) => {
                 return Err(crate::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"
                         .into(),
@@ -1726,6 +1763,23 @@ impl TransformerModel {
             }
             ModelWeightsVariant::Inkling2(w) => {
                 crate::arch::inkling2::gpu_forward_inkling2_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    &mut ctrl,
+                )?;
+            }
+            ModelWeightsVariant::Ernie55(w) => {
+                crate::arch::ernie55::gpu_forward_ernie55_scoped(
                     &self.dev,
                     &self.config,
                     w,

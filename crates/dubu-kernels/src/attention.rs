@@ -6368,6 +6368,34 @@ pub fn flash_attention_mla_absorbed(
     dev.record_launch();
 }
 
+#[cube(launch_unchecked)]
+fn vha_head_mix_kernel(
+    x: &[f32],
+    mix_w: &[f32],
+    out: &mut [f32],
+    out_heads: u32,
+    in_heads: u32,
+    head_dim: u32,
+) {
+    let b = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let oh = out_heads as usize;
+    let ih = in_heads as usize;
+    let hd = head_dim as usize;
+
+    let mut d = tid;
+    while d < hd {
+        let mut acc = 0.0f32;
+        for g in 0..ih {
+            acc += mix_w[h * ih + g] * x[(b * ih + g) * hd + d];
+        }
+        out[(b * oh + h) * hd + d] = acc;
+        d += cdim;
+    }
+}
+
 /// Dispatch sparse absorbed-KV FlashMLA over `(selected_pos, selected_counts)`.
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_flash_attention_mla_absorbed(
@@ -6493,6 +6521,39 @@ pub fn sparse_flash_attention_mla_absorbed(
             cfg.scale,
             has_sinks,
             kv_q8,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Mix attention heads along the head axis (`ERNIE 5.5` VHA):
+/// `out[b, h, d] = sum_{g=0..in_heads} mix_w[h, g] * x[b, g, d]`.
+#[allow(clippy::too_many_arguments)]
+pub fn vha_head_mix(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    mix_w: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    out_heads: usize,
+    in_heads: usize,
+    head_dim: usize,
+) {
+    if batch == 0 || out_heads == 0 || in_heads == 0 || head_dim == 0 {
+        return;
+    }
+    let cube_dim = (head_dim as u32).max(dev.profile.plane_dim).min(256);
+    unsafe {
+        vha_head_mix_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, out_heads as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            x.as_arg(),
+            mix_w.as_arg(),
+            out.as_arg(),
+            out_heads as u32,
+            in_heads as u32,
+            head_dim as u32,
         );
     }
     dev.record_launch();

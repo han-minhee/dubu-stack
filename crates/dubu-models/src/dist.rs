@@ -26,6 +26,12 @@ fn tp_heads_supported(cfg: &ModelConfig, ws: usize) -> bool {
         cfg.n_heads.is_multiple_of(ws)
             && hy.head_counts.iter().all(|&nh| nh.is_multiple_of(ws))
             && (!hy.has_mtp || hy.nextn_head_count == 0 || hy.nextn_head_count.is_multiple_of(ws))
+    } else if cfg.arch == crate::config::ModelArch::Ernie55 {
+        let e55 = &cfg.frontier.ernie55;
+        cfg.n_heads.is_multiple_of(ws)
+            && e55.o_groups.is_multiple_of(ws)
+            && (cfg.n_experts == 0 || cfg.expert_intermediate_size.is_multiple_of(ws))
+            && (cfg.frontier.n_layer_dense_lead == 0 || cfg.intermediate_size.is_multiple_of(ws))
     } else if !cfg.n_heads.is_multiple_of(ws) || !cfg.n_kv_heads.is_multiple_of(ws) {
         false
     } else if cfg.arch == crate::config::ModelArch::Gemma4 {
@@ -112,13 +118,29 @@ impl DistContext {
                 if cfg.arch == crate::config::ModelArch::Hy4Flash {
                     let hy = &cfg.frontier.hy4;
                     if !cfg.n_heads.is_multiple_of(ws)
-                        || hy.head_counts.iter().any(|&nh| !nh.is_multiple_of(ws))
+                        || !hy.head_counts.iter().all(|&nh| nh.is_multiple_of(ws))
                         || (hy.has_mtp
                             && hy.nextn_head_count > 0
                             && !hy.nextn_head_count.is_multiple_of(ws))
                     {
                         return Err(ModelError::Unsupported(format!(
                             "TP={ws} Hy4Flash requires all layer head counts divisible by {ws}"
+                        )));
+                    }
+                } else if cfg.arch == crate::config::ModelArch::Ernie55 {
+                    let e55 = &cfg.frontier.ernie55;
+                    if !cfg.n_heads.is_multiple_of(ws)
+                        || !e55.o_groups.is_multiple_of(ws)
+                        || (cfg.n_experts > 0 && !cfg.expert_intermediate_size.is_multiple_of(ws))
+                        || (cfg.frontier.n_layer_dense_lead > 0
+                            && !cfg.intermediate_size.is_multiple_of(ws))
+                    {
+                        return Err(ModelError::Unsupported(format!(
+                            "TP={ws} Ernie55 requires n_heads ({}), o_groups ({}), intermediate ({}), and expert_intermediate ({}) divisible by {ws}",
+                            cfg.n_heads,
+                            e55.o_groups,
+                            cfg.intermediate_size,
+                            cfg.expert_intermediate_size
                         )));
                     }
                 } else if !cfg.n_heads.is_multiple_of(ws) || !cfg.n_kv_heads.is_multiple_of(ws) {

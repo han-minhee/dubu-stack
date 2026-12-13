@@ -177,6 +177,7 @@ impl ExecutionScratch {
             crate::config::ModelArch::Qwen4 => f.qwen4.hc_mult.max(1),
             crate::config::ModelArch::DeepSeekV41 => f.deepseek41.hc_mult.max(1),
             crate::config::ModelArch::Hy4Flash => f.hy4.hc_mult.max(1),
+            crate::config::ModelArch::Ernie55 => f.ernie55.hc_mult.max(1),
             _ => 1,
         };
         let stream_hidden = cfg.hidden_size * hc_mult;
@@ -184,7 +185,9 @@ impl ExecutionScratch {
             .head_dim
             .max(f.gemma4.head_dim_global)
             .max(f.gemma4.head_dim_swa)
-            .max(f.hy4.kv_lora_rank);
+            .max(f.hy4.kv_lora_rank)
+            .max(f.ernie55.hca_head_dim)
+            .max(f.ernie55.kv_lora_rank + f.rope_dim);
         let max_q_dim = (cfg.n_heads * max_head_dim * 2)
             .max(
                 f.qwen4.ssm_k_heads * f.qwen4.ssm_d_k * 2
@@ -192,11 +195,13 @@ impl ExecutionScratch {
             )
             .max(f.deepseek41.q_lora_rank)
             .max(f.deepseek41.o_groups * f.deepseek41.o_group_rank)
+            .max(f.ernie55.o_groups * f.ernie55.o_lora_rank)
             .max(cfg.n_heads * f.hy4.kv_lora_rank.max(max_head_dim))
             .max(cfg.q_dim());
         let max_kv_dim = (cfg.n_kv_heads * max_head_dim)
             .max(f.gemma4.n_kv_heads_global * max_head_dim)
             .max(f.deepseek41.kv_lora_rank + f.deepseek41.csa2_indexer_dim)
+            .max(f.ernie55.kv_lora_rank + f.rope_dim)
             .max(cfg.kv_dim());
         let max_inter = cfg
             .intermediate_size
@@ -215,6 +220,7 @@ impl ExecutionScratch {
             cfg.arch,
             crate::config::ModelArch::Inkling2 | crate::config::ModelArch::Inkling2Loop
         );
+        let is_ernie55 = cfg.arch == crate::config::ModelArch::Ernie55;
         let is_qwen4 = cfg.arch == crate::config::ModelArch::Qwen4;
         let hc_lr = f.qwen4.hc_low_rank.max(256);
         let q4_k_used = cfg.n_experts_used.max(1);
@@ -230,7 +236,11 @@ impl ExecutionScratch {
         let q4_max_sel = (f.qwen4.qsa_top_k + q4_qsa_ratio).max(1);
         let q4_ple_v_dim = (f.qwen4.ple_n_heads * cfg.head_dim).max(stream_hidden);
         let routed_len = |n: usize| {
-            if is_qwen4 || is_inkling { n.max(1) } else { 1 }
+            if is_qwen4 || is_inkling || is_ernie55 {
+                n.max(1)
+            } else {
+                1
+            }
         };
         let q4_len = |n: usize| if is_qwen4 { n.max(1) } else { 1 };
         let q4_ple_len = |n: usize| {
@@ -242,18 +252,33 @@ impl ExecutionScratch {
         };
         let is_mm = cfg.arch == crate::config::ModelArch::MiniMaxM3;
         let is_hy4 = cfg.arch == crate::config::ModelArch::Hy4Flash;
-        let hy4_len = |n: usize| if is_hy4 { n.max(1) } else { 1 };
-        let hy4_idx_h = f.hy4.indexer_heads.max(1);
-        let hy4_idx_d = f.hy4.indexer_dim.max(1);
+        let hy4_len = |n: usize| if is_hy4 || is_ernie55 { n.max(1) } else { 1 };
+        let hy4_idx_h = f.hy4.indexer_heads.max(f.ernie55.indexer_n_heads).max(1);
+        let hy4_idx_d = f.hy4.indexer_dim.max(f.ernie55.indexer_head_dim).max(1);
         let hy4_kpool = f.hy4.indexer_kpool.max(1);
-        let hy4_init_pools = cfg.max_context_len.div_ceil(hy4_kpool).clamp(1, 8192);
-        let hy4_max_sel = (f.hy4.indexer_top_k + hy4_kpool).max(64);
+        let hy4_init_pools = if is_ernie55 {
+            cfg.max_context_len.clamp(1, 8192)
+        } else {
+            cfg.max_context_len.div_ceil(hy4_kpool).clamp(1, 8192)
+        };
+        let hy4_max_sel = f
+            .hy4
+            .indexer_top_k
+            .saturating_add(hy4_kpool)
+            .max(f.ernie55.indexer_top_k + f.sliding_window)
+            .max(64);
         let hy4_lat = f
             .hy4
             .expert_latent_length
+            .max(f.ernie55.expert_latent_size)
             .max(cfg.expert_intermediate_size)
             .max(1);
-        let hy4_nope = f.hy4.key_length_mla.saturating_sub(f.rope_dim).max(1);
+        let hy4_nope = f
+            .hy4
+            .key_length_mla
+            .max(f.ernie55.mla_qk_head_dim)
+            .saturating_sub(f.rope_dim)
+            .max(1);
         let hy4_eng_cols = (f.hy4.engram_ngram_size.saturating_sub(1).max(1)
             * f.hy4.engram_heads_per_ngram.max(1))
         .max(1);
@@ -368,8 +393,8 @@ impl ExecutionScratch {
             comm_b1_bf16_tx: dev.empty_u32(cfg.hidden_size.div_ceil(2).max(1)),
             comm_b1_bf16_rx: dev.empty_u32(cfg.hidden_size.div_ceil(2).max(1)),
             comm_b1_f32: dev.empty_f32(cfg.hidden_size.max(1)),
-            mm_normed_fwht: dev.empty_f32(if is_mm || is_inkling {
-                (max_batch * cfg.hidden_size).max(1)
+            mm_normed_fwht: dev.empty_f32(if is_mm || is_inkling || is_ernie55 {
+                (max_batch * cfg.hidden_size.max(hy4_lat)).max(1)
             } else {
                 1
             }),
@@ -396,39 +421,39 @@ impl ExecutionScratch {
             mm_moe_act_rot: dev.empty_f32(mm_len(max_batch * q4_k_used * q4_d_ff)),
             mm_shared_out: dev.empty_f32(mm_len(max_batch * cfg.hidden_size)),
             mm_dense_act_rot: dev.empty_f32(mm_len(max_batch * max_inter)),
-            mm_comm_buf: dev.empty_f32(if is_hy4 {
+            mm_comm_buf: dev.empty_f32(if is_hy4 || is_ernie55 {
                 max_batch * cfg.hidden_size
             } else {
                 mm_len(cfg.hidden_size)
             }),
-            mm_comm_bf16_tx: dev.empty_u32(if is_hy4 {
+            mm_comm_bf16_tx: dev.empty_u32(if is_hy4 || is_ernie55 {
                 (max_batch * cfg.hidden_size).div_ceil(2)
             } else {
                 mm_len(cfg.hidden_size.div_ceil(2))
             }),
-            mm_comm_bf16_rx: dev.empty_u32(if is_hy4 {
+            mm_comm_bf16_rx: dev.empty_u32(if is_hy4 || is_ernie55 {
                 (max_batch * cfg.hidden_size).div_ceil(2)
             } else {
                 mm_len(cfg.hidden_size.div_ceil(2))
             }),
-            mm_comm_bf16_tx_host: if is_mm || is_hy4 {
+            mm_comm_bf16_tx_host: if is_mm || is_hy4 || is_ernie55 {
                 Vec::with_capacity(max_batch * cfg.hidden_size * 2)
             } else {
                 Vec::new()
             },
-            mm_comm_bf16_rx_host: if is_mm || is_hy4 {
+            mm_comm_bf16_rx_host: if is_mm || is_hy4 || is_ernie55 {
                 Vec::with_capacity(max_batch * cfg.hidden_size * 2)
             } else {
                 Vec::new()
             },
             mm_moe_slot_out: dev.empty_f32(1),
-            mm_moe_tile_meta: dev.empty_u32(if is_mm || is_qwen4 || is_inkling {
+            mm_moe_tile_meta: dev.empty_u32(if is_mm || is_qwen4 || is_inkling || is_ernie55 {
                 896 * 34
             } else {
                 1
             }),
             mm_moe_tile_count: dev.empty_u32(1),
-            mm_comm_host: if is_mm || is_hy4 {
+            mm_comm_host: if is_mm || is_hy4 || is_ernie55 {
                 Vec::with_capacity(max_batch * cfg.hidden_size)
             } else {
                 Vec::new()
@@ -438,12 +463,20 @@ impl ExecutionScratch {
             hy4_hc_post: dev.empty_f32(hy4_len(max_batch * hc_mult)),
             hy4_cur: dev.empty_f32(hy4_len(max_batch * cfg.hidden_size)),
             hy4_block_out: dev.empty_f32(hy4_len(max_batch * cfg.hidden_size)),
-            hy4_q_a: dev.empty_f32(hy4_len(max_batch * f.hy4.q_lora_rank.max(1))),
+            hy4_q_a: dev.empty_f32(hy4_len(
+                max_batch * f.hy4.q_lora_rank.max(f.ernie55.q_lora_rank).max(1),
+            )),
             hy4_q_nope: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * hy4_nope)),
             hy4_q_pe: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * f.rope_dim.max(1))),
             hy4_q_abs: dev.empty_f32(hy4_len(max_batch * cfg.n_heads.max(1) * max_head_dim)),
             hy4_q_gate: dev.empty_f32(hy4_len(
-                max_batch * cfg.n_heads.max(1) * f.hy4.value_length_mla.max(1),
+                max_batch
+                    * cfg
+                        .n_heads
+                        .max(1)
+                        .saturating_mul(f.hy4.value_length_mla.max(f.ernie55.mla_v_head_dim))
+                        .max(f.ernie55.o_groups * f.ernie55.o_lora_rank)
+                        .max(1),
             )),
             hy4_idx_q: dev.empty_f32(hy4_len(max_batch * hy4_idx_h * hy4_idx_d)),
             hy4_idx_w: dev.empty_f32(hy4_len(max_batch * hy4_idx_h)),

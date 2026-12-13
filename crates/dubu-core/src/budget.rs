@@ -101,6 +101,12 @@ pub fn classify_tensor_role(
         || name.ends_with(".loop_msg_query.weight")
         || name.ends_with(".ssm_a")
         || name.ends_with(".scale")
+        || name.ends_with(".attn_sinks.weight")
+        || name.ends_with(".attn_vha.weight")
+        || name.ends_with(".attn_compressor_ape.weight")
+        || name.ends_with(".exp_scale.weight")
+        || name.ends_with("_base.weight")
+        || name.ends_with("_scale.weight")
     {
         return TensorRole::LockedF32;
     }
@@ -119,12 +125,23 @@ pub fn classify_tensor_role(
         || name.contains(".attn_indexer_k")
         || name.contains(".index_q_proj")
         || name.contains(".index_k_proj")
+        || name.contains(".indexer.attn_k")
+        || name.contains(".indexer.attn_q_b")
+        || name.contains(".indexer.proj")
+        || name.contains(".attn_compressor_kv")
+        || name.contains(".attn_compressor_gate")
     {
         return TensorRole::Indexer;
     }
     if name.contains(".attn_v.")
         || name.contains(".attn_output.")
+        || name.contains(".attn_output_a")
+        || name.contains(".attn_output_b")
         || name.contains(".attn_k.")
+        || name.contains(".attn_k_b")
+        || name.contains(".attn_v_b")
+        || name.contains(".attn_kv.")
+        || name.contains(".attn_kv_a_mqa")
         || name.contains(".attn_gate.")
         || name.contains(".attn_rel.")
         || name.contains(".attn_sink_proj.")
@@ -134,6 +151,8 @@ pub fn classify_tensor_role(
         return TensorRole::AttnValueOrOutput;
     }
     if name.contains("_shexp.")
+        || name.contains(".ffn_routed_down.")
+        || name.contains(".ffn_routed_up.")
         || ((name.contains(".ffn_") && !name.contains("_exps."))
             && layer_idx.is_some_and(|l| l < n_layer_dense_lead))
     {
@@ -149,6 +168,8 @@ pub fn classify_tensor_role(
         return TensorRole::SuperWeightDownProj;
     }
     if name.contains(".attn_q.")
+        || name.contains(".attn_q_a.")
+        || name.contains(".attn_q_b.")
         || name.contains(".ssm_")
         || name.contains(".hc_")
         || name.starts_with("output_hc_")
