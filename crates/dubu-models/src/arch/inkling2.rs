@@ -1168,7 +1168,17 @@ fn gpu_forward_inkling2_packed_moe(
             | PackedMoeProj::U3Tmac64 { .. }
             | PackedMoeProj::U2Tmac { .. }
     );
-    let tiles_opt = Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count));
+    if batch >= 2 {
+        scratch.ensure_mm_moe_slot_out(dev, batch * k * h);
+    }
+    let n_slots = batch * k;
+    let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+    let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
+        Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
+    } else {
+        None
+    };
+    let mut stage1_built_tiles = false;
 
     match (gate, up) {
         (
@@ -1247,6 +1257,15 @@ fn gpu_forward_inkling2_packed_moe(
                 ink.situ_linear_beta,
                 2,
             );
+            stage1_built_tiles = tiles_opt.is_some()
+                && moe::moe_wmma_tile16_eligible(
+                    dev,
+                    batch,
+                    h,
+                    d_ff_local,
+                    k,
+                    scratch.mm_normed_fwht.len,
+                );
         }
         (
             PackedMoeProj::U2Tmac {
@@ -1260,7 +1279,7 @@ fn gpu_forward_inkling2_packed_moe(
                 ..
             },
         ) => {
-            moe::moe_stage1_u2_tmac_act(
+            moe::moe_stage1_u2_tmac_act_ex(
                 dev,
                 g_bp,
                 g_sc,
@@ -1268,7 +1287,13 @@ fn gpu_forward_inkling2_packed_moe(
                 u_sc,
                 &scratch.mm_normed_fwht,
                 &scratch.q4_moe_top_idx,
+                tiles_opt,
                 &scratch.q4_moe_act,
+                if down_needs_fwht {
+                    Some(&scratch.q4_moe_act_rot)
+                } else {
+                    None
+                },
                 batch,
                 h,
                 d_ff_local,
@@ -1277,14 +1302,15 @@ fn gpu_forward_inkling2_packed_moe(
                 ink.situ_linear_beta,
                 2,
             );
-            if down_needs_fwht {
-                uma_quant_kernels::fwht_rows_block32(
+            stage1_built_tiles = tiles_opt.is_some()
+                && moe::moe_wmma_tile16_eligible(
                     dev,
-                    &scratch.q4_moe_act,
-                    &scratch.q4_moe_act_rot,
-                    batch * k * d_ff_local,
+                    batch,
+                    h,
+                    d_ff_local,
+                    k,
+                    scratch.mm_normed_fwht.len,
                 );
-            }
         }
         (
             PackedMoeProj::Q8_0SoA {
@@ -1334,6 +1360,11 @@ fn gpu_forward_inkling2_packed_moe(
         }
     }
 
+    let slot_opt = if batch >= 2 {
+        Some(&scratch.mm_moe_slot_out)
+    } else {
+        None
+    };
     let s2_act = if down_needs_fwht {
         &scratch.q4_moe_act_rot
     } else {
@@ -1355,7 +1386,7 @@ fn gpu_forward_inkling2_packed_moe(
                 &scratch.q4_moe_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
-                None,
+                slot_opt,
                 tiles_opt,
                 out_buf,
                 batch,
@@ -1370,7 +1401,7 @@ fn gpu_forward_inkling2_packed_moe(
             scales: d_sc,
             ..
         } => {
-            moe::moe_stage2_u3_tmac_64(
+            moe::moe_stage2_u3_tmac_64_ex(
                 dev,
                 d_bp,
                 d_sc,
@@ -1378,6 +1409,9 @@ fn gpu_forward_inkling2_packed_moe(
                 &scratch.q4_moe_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
+                slot_opt,
+                tiles_opt,
+                stage1_built_tiles,
                 out_buf,
                 batch,
                 h,
@@ -1390,7 +1424,7 @@ fn gpu_forward_inkling2_packed_moe(
             scales: d_sc,
             ..
         } => {
-            moe::moe_stage2_u2_tmac(
+            moe::moe_stage2_u2_tmac_ex(
                 dev,
                 d_bp,
                 d_sc,
@@ -1398,6 +1432,9 @@ fn gpu_forward_inkling2_packed_moe(
                 &scratch.q4_moe_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
+                slot_opt,
+                tiles_opt,
+                stage1_built_tiles,
                 out_buf,
                 batch,
                 h,
