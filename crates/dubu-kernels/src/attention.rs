@@ -5355,6 +5355,7 @@ pub fn relpos_flash_attention(
     kv_q8: bool,
 ) {
     let cube_dim = (head_dim as u32).max(dev.profile.plane_dim).min(256);
+    let rel_bias_rows = (rel_bias.byte_len() / (4 * n_rel.max(1))).min(rel_extent);
     unsafe {
         relpos_flash_attention_kernel::launch_unchecked(
             &dev.client,
@@ -5373,7 +5374,7 @@ pub fn relpos_flash_attention(
             n_kv_heads as u32,
             head_dim as u32,
             n_rel as u32,
-            rel_extent.saturating_sub(1) as u32,
+            rel_bias_rows as u32,
             block_size as u32,
             row_stride_u32 as u32,
             window_size as u32,

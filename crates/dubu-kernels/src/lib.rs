@@ -13069,4 +13069,1108 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn moe_situ_parity_uprog24_u3_u2_q8_mixed() {
+        let dev = test_device();
+        let n_exp = 6usize;
+        let h = 128usize;
+        let d_ff = 128usize;
+        let k_used = 2usize;
+        let beta = 4.0f32;
+        let linear_beta = 25.0f32;
+
+        let mk_w = |rows: usize, cols: usize, seed: usize| -> Vec<f32> {
+            (0..rows * cols)
+                .map(|i| (((i * 19 + seed * 37) % 101) as f32 - 50.0) * 0.015)
+                .collect()
+        };
+        let cpu_situ = |g: f32, u: f32| -> f32 {
+            let sig = 1.0f32 / (1.0f32 + (-g).exp());
+            let act = beta * (g / beta).tanh() * sig;
+            let lin = if linear_beta > 0.0 {
+                linear_beta * (u / linear_beta).tanh()
+            } else {
+                u
+            };
+            act * lin
+        };
+        let dot = |row: &[f32], v: &[f32]| -> f32 {
+            row.iter().zip(v).map(|(&a, &b)| a * b).sum::<f32>()
+        };
+        let cpu_moe = |x: &[f32],
+                       idx: &[u32],
+                       w: &[f32],
+                       gd: &[Vec<f32>],
+                       ud: &[Vec<f32>],
+                       dd: &[Vec<f32>],
+                       batch: usize|
+         -> Vec<f32> {
+            let mut out = vec![0.0f32; batch * h];
+            for t in 0..batch {
+                let xr = &x[t * h..(t + 1) * h];
+                for s in 0..k_used {
+                    let e = idx[t * k_used + s] as usize;
+                    let rw = w[t * k_used + s];
+                    let mut act = vec![0.0f32; d_ff];
+                    for r in 0..d_ff {
+                        let g = dot(&gd[e][r * h..(r + 1) * h], xr);
+                        let u = dot(&ud[e][r * h..(r + 1) * h], xr);
+                        act[r] = cpu_situ(g, u);
+                    }
+                    for r in 0..h {
+                        out[t * h + r] += rw * dot(&dd[e][r * d_ff..(r + 1) * d_ff], &act);
+                    }
+                }
+            }
+            out
+        };
+
+        let mut g_f32 = Vec::new();
+        let mut u_f32 = Vec::new();
+        let mut d_f32 = Vec::new();
+        let mut g_p24_hi = Vec::new();
+        let mut g_p24_lo = Vec::new();
+        let mut g_p24_sc = Vec::new();
+        let mut u_p24_hi = Vec::new();
+        let mut u_p24_lo = Vec::new();
+        let mut u_p24_sc = Vec::new();
+        let mut d_p24_hi = Vec::new();
+        let mut d_p24_lo = Vec::new();
+        let mut d_p24_sc = Vec::new();
+        let mut g_u3_bp = Vec::new();
+        let mut g_u3_sc = Vec::new();
+        let mut u_u3_bp = Vec::new();
+        let mut u_u3_sc = Vec::new();
+        let mut d_u3_bp = Vec::new();
+        let mut d_u3_sc = Vec::new();
+        let mut g_u2_bp = Vec::new();
+        let mut g_u2_sc = Vec::new();
+        let mut u_u2_bp = Vec::new();
+        let mut u_u2_sc = Vec::new();
+        let mut d_u2_bp = Vec::new();
+        let mut d_u2_sc = Vec::new();
+
+        let mut g_p24_deq = Vec::new();
+        let mut u_p24_deq = Vec::new();
+        let mut d_p24_deq = Vec::new();
+        let mut g_u3_deq = Vec::new();
+        let mut u_u3_deq = Vec::new();
+        let mut d_u3_deq = Vec::new();
+        let mut g_u2_deq = Vec::new();
+        let mut u_u2_deq = Vec::new();
+        let mut d_u2_deq = Vec::new();
+        let mut g_q8_raw = Vec::new();
+        let mut u_q8_raw = Vec::new();
+        let mut d_q8_raw = Vec::new();
+        let mut g_q8_deq = Vec::new();
+        let mut u_q8_deq = Vec::new();
+        let mut d_q8_deq = Vec::new();
+
+        for e in 0..n_exp {
+            let wg = mk_w(d_ff, h, 11 + e);
+            let wu = mk_w(d_ff, h, 23 + e);
+            let wd = mk_w(h, d_ff, 37 + e);
+            g_f32.push(wg.clone());
+            u_f32.push(wu.clone());
+            d_f32.push(wd.clone());
+
+            let gp24 = dubu_core::quantize_uprog24(&wg, d_ff, h).unwrap();
+            let up24 = dubu_core::quantize_uprog24(&wu, d_ff, h).unwrap();
+            let dp24 = dubu_core::quantize_uprog24(&wd, h, d_ff).unwrap();
+            g_p24_hi.extend_from_slice(&gp24.plane_hi);
+            g_p24_lo.extend_from_slice(&gp24.plane_lo);
+            g_p24_sc.extend_from_slice(&gp24.scales);
+            u_p24_hi.extend_from_slice(&up24.plane_hi);
+            u_p24_lo.extend_from_slice(&up24.plane_lo);
+            u_p24_sc.extend_from_slice(&up24.scales);
+            d_p24_hi.extend_from_slice(&dp24.plane_hi);
+            d_p24_lo.extend_from_slice(&dp24.plane_lo);
+            d_p24_sc.extend_from_slice(&dp24.scales);
+
+            let mut dg = vec![0.0f32; d_ff * h];
+            let mut du = vec![0.0f32; d_ff * h];
+            let mut dd = vec![0.0f32; h * d_ff];
+            for r in 0..d_ff {
+                dubu_core::dequantize_uprog24_row(&gp24, r, &mut dg[r * h..(r + 1) * h], false)
+                    .unwrap();
+                dubu_core::dequantize_uprog24_row(&up24, r, &mut du[r * h..(r + 1) * h], false)
+                    .unwrap();
+            }
+            for r in 0..h {
+                dubu_core::dequantize_uprog24_row(
+                    &dp24,
+                    r,
+                    &mut dd[r * d_ff..(r + 1) * d_ff],
+                    false,
+                )
+                .unwrap();
+            }
+            g_p24_deq.push(dg);
+            u_p24_deq.push(du);
+            d_p24_deq.push(dd);
+
+            let gu3 = dubu_core::quantize_u3_tmac_64(&wg, d_ff, h).unwrap();
+            let uu3 = dubu_core::quantize_u3_tmac_64(&wu, d_ff, h).unwrap();
+            let du3 = dubu_core::quantize_u3_tmac_64(&wd, h, d_ff).unwrap();
+            g_u3_bp.extend_from_slice(&gu3.bitplanes);
+            g_u3_sc.extend_from_slice(&gu3.scales);
+            u_u3_bp.extend_from_slice(&uu3.bitplanes);
+            u_u3_sc.extend_from_slice(&uu3.scales);
+            d_u3_bp.extend_from_slice(&du3.bitplanes);
+            d_u3_sc.extend_from_slice(&du3.scales);
+
+            let mut dg3 = vec![0.0f32; d_ff * h];
+            let mut du3f = vec![0.0f32; d_ff * h];
+            let mut dd3 = vec![0.0f32; h * d_ff];
+            for r in 0..d_ff {
+                dubu_core::dequantize_u3_tmac_64_row(&gu3, r, &mut dg3[r * h..(r + 1) * h])
+                    .unwrap();
+                dubu_core::dequantize_u3_tmac_64_row(&uu3, r, &mut du3f[r * h..(r + 1) * h])
+                    .unwrap();
+            }
+            for r in 0..h {
+                dubu_core::dequantize_u3_tmac_64_row(&du3, r, &mut dd3[r * d_ff..(r + 1) * d_ff])
+                    .unwrap();
+            }
+            g_u3_deq.push(dg3);
+            u_u3_deq.push(du3f);
+            d_u3_deq.push(dd3);
+
+            let gu2 = dubu_core::quantize_u2_tmac(&wg, d_ff, h).unwrap();
+            let uu2 = dubu_core::quantize_u2_tmac(&wu, d_ff, h).unwrap();
+            let du2 = dubu_core::quantize_u2_tmac(&wd, h, d_ff).unwrap();
+            g_u2_bp.extend_from_slice(&gu2.bitplanes);
+            g_u2_sc.extend_from_slice(&gu2.scales);
+            u_u2_bp.extend_from_slice(&uu2.bitplanes);
+            u_u2_sc.extend_from_slice(&uu2.scales);
+            d_u2_bp.extend_from_slice(&du2.bitplanes);
+            d_u2_sc.extend_from_slice(&du2.scales);
+
+            let mut dg2 = vec![0.0f32; d_ff * h];
+            let mut du2f = vec![0.0f32; d_ff * h];
+            let mut dd2 = vec![0.0f32; h * d_ff];
+            for r in 0..d_ff {
+                dubu_core::dequantize_u2_tmac_row(&gu2, r, &mut dg2[r * h..(r + 1) * h]).unwrap();
+                dubu_core::dequantize_u2_tmac_row(&uu2, r, &mut du2f[r * h..(r + 1) * h]).unwrap();
+            }
+            for r in 0..h {
+                dubu_core::dequantize_u2_tmac_row(&du2, r, &mut dd2[r * d_ff..(r + 1) * d_ff])
+                    .unwrap();
+            }
+            g_u2_deq.push(dg2);
+            u_u2_deq.push(du2f);
+            d_u2_deq.push(dd2);
+
+            let q_rows = |src: &[f32], rows: usize, cols: usize| -> (Vec<u8>, Vec<f32>) {
+                let rb = dubu_core::DType::Q8_0.row_bytes(cols).unwrap();
+                let mut raw = vec![0u8; rows * rb];
+                let mut deq = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    let row = &src[r * cols..(r + 1) * cols];
+                    for (sb, blk) in raw[r * rb..(r + 1) * rb]
+                        .as_chunks_mut::<34>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let sl = &row[sb * 32..(sb + 1) * 32];
+                        let amax = sl.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                        blk[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                        for (j, &v) in sl.iter().enumerate() {
+                            blk[2 + j] = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                        }
+                    }
+                    dubu_core::dequantize_row(
+                        dubu_core::DType::Q8_0,
+                        &raw[r * rb..(r + 1) * rb],
+                        &mut deq[r * cols..(r + 1) * cols],
+                    )
+                    .unwrap();
+                }
+                (raw, deq)
+            };
+            let (gq_r, gq_d) = q_rows(&wg, d_ff, h);
+            let (uq_r, uq_d) = q_rows(&wu, d_ff, h);
+            let (dq_r, dq_d) = q_rows(&wd, h, d_ff);
+            g_q8_raw.extend_from_slice(&gq_r);
+            u_q8_raw.extend_from_slice(&uq_r);
+            d_q8_raw.extend_from_slice(&dq_r);
+            g_q8_deq.push(gq_d);
+            u_q8_deq.push(uq_d);
+            d_q8_deq.push(dq_d);
+        }
+
+        let rep_g = dubu_core::repack_q8_0_multi_into(
+            &[(&g_q8_raw, n_exp * d_ff)],
+            h,
+            false,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let rep_u = dubu_core::repack_q8_0_multi_into(
+            &[(&u_q8_raw, n_exp * d_ff)],
+            h,
+            false,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let rep_d = dubu_core::repack_q8_0_multi_into(
+            &[(&d_q8_raw, n_exp * h)],
+            d_ff,
+            false,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let gg_p24_hi = dev.create_u32(&g_p24_hi);
+        let gg_p24_lo = dev.create_u32(&g_p24_lo);
+        let gg_p24_sc = dev.create_u32(&g_p24_sc);
+        let gu_p24_hi = dev.create_u32(&u_p24_hi);
+        let gu_p24_lo = dev.create_u32(&u_p24_lo);
+        let gu_p24_sc = dev.create_u32(&u_p24_sc);
+        let gd_p24_hi = dev.create_u32(&d_p24_hi);
+        let gd_p24_lo = dev.create_u32(&d_p24_lo);
+        let gd_p24_sc = dev.create_u32(&d_p24_sc);
+
+        let gg_u3_bp = dev.create_u32(&g_u3_bp);
+        let gg_u3_sc = dev.create_u32(&g_u3_sc);
+        let gu_u3_bp = dev.create_u32(&u_u3_bp);
+        let gu_u3_sc = dev.create_u32(&u_u3_sc);
+        let gd_u3_bp = dev.create_u32(&d_u3_bp);
+        let gd_u3_sc = dev.create_u32(&d_u3_sc);
+
+        let gg_u2_bp = dev.create_u32(&g_u2_bp);
+        let gg_u2_sc = dev.create_u32(&g_u2_sc);
+        let gu_u2_bp = dev.create_u32(&u_u2_bp);
+        let gu_u2_sc = dev.create_u32(&u_u2_sc);
+        let gd_u2_bp = dev.create_u32(&d_u2_bp);
+        let gd_u2_sc = dev.create_u32(&d_u2_sc);
+
+        let gg_q8_qs = dev.create_u32_from_vec_u8(rep_g.qs);
+        let gg_q8_sc = dev.create_u32_from_vec_u8(rep_g.scales);
+        let gu_q8_qs = dev.create_u32_from_vec_u8(rep_u.qs);
+        let gu_q8_sc = dev.create_u32_from_vec_u8(rep_u.scales);
+        let gd_q8_qs = dev.create_u32_from_vec_u8(rep_d.qs);
+        let gd_q8_sc = dev.create_u32_from_vec_u8(rep_d.scales);
+
+        let gf32 = dev.create_f32(&g_f32.concat());
+        let uf32 = dev.create_f32(&u_f32.concat());
+        let df32 = dev.create_f32(&d_f32.concat());
+
+        for batch in [2usize, 64usize] {
+            let x: Vec<f32> = (0..batch * h)
+                .map(|i| (((i * 13 + 5) % 61) as f32 - 30.0) * 0.05)
+                .collect();
+            let mut tidx = Vec::with_capacity(batch * k_used);
+            let mut tw = Vec::with_capacity(batch * k_used);
+            for t in 0..batch {
+                tidx.push(((t * 3) % n_exp) as u32);
+                tidx.push(((t * 3 + 2) % n_exp) as u32);
+                tw.push(0.65);
+                tw.push(0.35);
+            }
+            let gx = dev.create_f32(&x);
+            let gx_rot = dev.empty_f32(batch * h);
+            uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+            let gtidx = dev.create_u32(&tidx);
+            let gtw = dev.create_f32(&tw);
+            let gact = dev.empty_f32(batch * k_used * d_ff);
+            let gact_rot = dev.empty_f32(batch * k_used * d_ff);
+            let gout = dev.empty_f32(batch * h);
+
+            // 1) F32 SiTU parity
+            moe::moe_forward_f32_packed_act(
+                &dev,
+                &gf32,
+                &uf32,
+                &df32,
+                &gx,
+                &gtidx,
+                &gtw,
+                &gact,
+                None,
+                &gout,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                beta,
+                linear_beta,
+                2,
+            );
+            let exp_f32 = cpu_moe(&x, &tidx, &tw, &g_f32, &u_f32, &d_f32, batch);
+            let diff_f32 = max_abs_diff(&dev.read_f32(&gout).unwrap(), &exp_f32);
+            assert!(diff_f32 < 1e-3, "f32 SiTU b={batch} diff={diff_f32}");
+
+            // 2) Q8_0SoA SiTU parity
+            moe::moe_stage1_q8_0_soa_f32_situ(
+                &dev,
+                &gg_q8_qs,
+                &gg_q8_sc,
+                &gu_q8_qs,
+                &gu_q8_sc,
+                &gx,
+                &gtidx,
+                &gact,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                rep_g.qs_row_stride_u32,
+                rep_g.scales_per_row_u32,
+                beta,
+                linear_beta,
+            );
+            moe::moe_stage2_q8_0_soa_f32(
+                &dev,
+                &gd_q8_qs,
+                &gd_q8_sc,
+                &gact,
+                &gtidx,
+                &gtw,
+                &gout,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                rep_d.qs_row_stride_u32,
+                rep_d.scales_per_row_u32,
+            );
+            let exp_q8 = cpu_moe(&x, &tidx, &tw, &g_q8_deq, &u_q8_deq, &d_q8_deq, batch);
+            let diff_q8 = max_abs_diff(&dev.read_f32(&gout).unwrap(), &exp_q8);
+            assert!(diff_q8 < 2e-2, "q8_0_soa SiTU b={batch} diff={diff_q8}");
+
+            // 3) U_PROG24 SiTU parity
+            let gslot = dev.empty_f32(batch * k_used * h);
+            moe::moe_stage1_uprog24_act(
+                &dev,
+                &gg_p24_hi,
+                &gg_p24_lo,
+                &gg_p24_sc,
+                &gu_p24_hi,
+                &gu_p24_lo,
+                &gu_p24_sc,
+                &gx_rot,
+                &gtidx,
+                None,
+                &gact,
+                Some(&gact_rot),
+                batch,
+                h,
+                d_ff,
+                k_used,
+                beta,
+                linear_beta,
+                2,
+                false,
+            );
+            moe::moe_stage2_uprog24_ex(
+                &dev,
+                &gd_p24_hi,
+                &gd_p24_lo,
+                &gd_p24_sc,
+                &gact_rot,
+                &gtidx,
+                &gtw,
+                None,
+                Some(&gslot),
+                None,
+                &gout,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                false,
+            );
+            let exp_p24 = cpu_moe(&x, &tidx, &tw, &g_p24_deq, &u_p24_deq, &d_p24_deq, batch);
+            let diff_p24 = max_abs_diff(&dev.read_f32(&gout).unwrap(), &exp_p24);
+            assert!(diff_p24 < 0.08, "u_prog24 SiTU b={batch} diff={diff_p24}");
+
+            // 4) U3_TMAC_64 SiTU parity
+            moe::moe_stage1_u3_tmac_64_act(
+                &dev,
+                &gg_u3_bp,
+                &gg_u3_sc,
+                &gu_u3_bp,
+                &gu_u3_sc,
+                &gx_rot,
+                &gtidx,
+                None,
+                &gact,
+                Some(&gact_rot),
+                batch,
+                h,
+                d_ff,
+                k_used,
+                beta,
+                linear_beta,
+                2,
+            );
+            moe::moe_stage2_u3_tmac_64(
+                &dev, &gd_u3_bp, &gd_u3_sc, &gact_rot, &gtidx, &gtw, None, &gout, batch, h, d_ff,
+                k_used,
+            );
+            let exp_u3 = cpu_moe(&x, &tidx, &tw, &g_u3_deq, &u_u3_deq, &d_u3_deq, batch);
+            let diff_u3 = max_abs_diff(&dev.read_f32(&gout).unwrap(), &exp_u3);
+            assert!(diff_u3 < 0.08, "u3_tmac_64 SiTU b={batch} diff={diff_u3}");
+
+            // 5) U2_TMAC SiTU parity
+            moe::moe_stage1_u2_tmac_act(
+                &dev,
+                &gg_u2_bp,
+                &gg_u2_sc,
+                &gu_u2_bp,
+                &gu_u2_sc,
+                &gx_rot,
+                &gtidx,
+                &gact,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                beta,
+                linear_beta,
+                2,
+            );
+            uma_quant_kernels::fwht_rows_block32(&dev, &gact, &gact_rot, batch * k_used * d_ff);
+            moe::moe_stage2_u2_tmac(
+                &dev, &gd_u2_bp, &gd_u2_sc, &gact_rot, &gtidx, &gtw, None, &gout, batch, h, d_ff,
+                k_used,
+            );
+            let exp_u2 = cpu_moe(&x, &tidx, &tw, &g_u2_deq, &u_u2_deq, &d_u2_deq, batch);
+            let diff_u2 = max_abs_diff(&dev.read_f32(&gout).unwrap(), &exp_u2);
+            assert!(diff_u2 < 0.08, "u2_tmac SiTU b={batch} diff={diff_u2}");
+
+            // 6) Mixed precision: U2_TMAC Stage1 -> U3_TMAC_64 Stage2, and U3_TMAC_64 Stage1 -> U_PROG24 Stage2
+            moe::moe_stage1_u2_tmac_act(
+                &dev,
+                &gg_u2_bp,
+                &gg_u2_sc,
+                &gu_u2_bp,
+                &gu_u2_sc,
+                &gx_rot,
+                &gtidx,
+                &gact,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                beta,
+                linear_beta,
+                2,
+            );
+            uma_quant_kernels::fwht_rows_block32(&dev, &gact, &gact_rot, batch * k_used * d_ff);
+            moe::moe_stage2_u3_tmac_64(
+                &dev, &gd_u3_bp, &gd_u3_sc, &gact_rot, &gtidx, &gtw, None, &gout, batch, h, d_ff,
+                k_used,
+            );
+            let exp_m23 = cpu_moe(&x, &tidx, &tw, &g_u2_deq, &u_u2_deq, &d_u3_deq, batch);
+            let diff_m23 = max_abs_diff(&dev.read_f32(&gout).unwrap(), &exp_m23);
+            assert!(
+                diff_m23 < 0.08,
+                "mixed u2->u3 SiTU b={batch} diff={diff_m23}"
+            );
+
+            moe::moe_stage1_u3_tmac_64_act(
+                &dev,
+                &gg_u3_bp,
+                &gg_u3_sc,
+                &gu_u3_bp,
+                &gu_u3_sc,
+                &gx_rot,
+                &gtidx,
+                None,
+                &gact,
+                Some(&gact_rot),
+                batch,
+                h,
+                d_ff,
+                k_used,
+                beta,
+                linear_beta,
+                2,
+            );
+            moe::moe_stage2_uprog24_ex(
+                &dev,
+                &gd_p24_hi,
+                &gd_p24_lo,
+                &gd_p24_sc,
+                &gact_rot,
+                &gtidx,
+                &gtw,
+                None,
+                Some(&gslot),
+                None,
+                &gout,
+                batch,
+                h,
+                d_ff,
+                k_used,
+                false,
+            );
+            let exp_m3p = cpu_moe(&x, &tidx, &tw, &g_u3_deq, &u_u3_deq, &d_p24_deq, batch);
+            let diff_m3p = max_abs_diff(&dev.read_f32(&gout).unwrap(), &exp_m3p);
+            assert!(
+                diff_m3p < 0.08,
+                "mixed u3->uprog24 SiTU b={batch} diff={diff_m3p}"
+            );
+        }
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_inkling2_small_stages() {
+        let dev = test_device();
+        let h = 4608usize;
+        let d_ff = 1152usize; // TP=2 per-rank expert_intermediate_size (2304 / 2)
+        let k_used = 8usize;
+        let n_exp = 16usize; // active pool representing 8..16 unique active experts per step
+        let beta = 4.0f32;
+        let linear_beta = 25.0f32;
+        let v_padded = 201_024usize;
+        let v_unpadded = 200_058usize;
+        let warmup = 3usize;
+        let iters = 15usize;
+
+        println!(
+            "device={} plane={} profile_bw={:.1} GB/s",
+            dev.fingerprint, dev.profile.plane_dim, dev.profile.estimated_bandwidth_gbs
+        );
+
+        let mut g_f32_flat = Vec::with_capacity(n_exp * d_ff * h);
+        let mut u_f32_flat = Vec::with_capacity(n_exp * d_ff * h);
+        let mut d_f32_flat = Vec::with_capacity(n_exp * h * d_ff);
+
+        let mut g_p24_hi = Vec::new();
+        let mut g_p24_lo = Vec::new();
+        let mut g_p24_sc = Vec::new();
+        let mut u_p24_hi = Vec::new();
+        let mut u_p24_lo = Vec::new();
+        let mut u_p24_sc = Vec::new();
+        let mut d_p24_hi = Vec::new();
+        let mut d_p24_lo = Vec::new();
+        let mut d_p24_sc = Vec::new();
+
+        let mut g_u3_bp = Vec::new();
+        let mut g_u3_sc = Vec::new();
+        let mut u_u3_bp = Vec::new();
+        let mut u_u3_sc = Vec::new();
+        let mut d_u3_bp = Vec::new();
+        let mut d_u3_sc = Vec::new();
+
+        let mut g_u2_bp = Vec::new();
+        let mut g_u2_sc = Vec::new();
+        let mut u_u2_bp = Vec::new();
+        let mut u_u2_sc = Vec::new();
+
+        let rb_h = dubu_core::DType::Q8_0.row_bytes(h).unwrap();
+        let rb_d = dubu_core::DType::Q8_0.row_bytes(d_ff).unwrap();
+        let mut g_q8_raw = Vec::with_capacity(n_exp * d_ff * rb_h);
+        let mut u_q8_raw = Vec::with_capacity(n_exp * d_ff * rb_h);
+        let mut d_q8_raw = Vec::with_capacity(n_exp * h * rb_d);
+
+        let mut seed = 0x494B_3253_0001u64;
+        let next_w = |s: &mut u64| -> f32 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((*s >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * 0.08
+        };
+        let q_rows_into = |src: &[f32], rows: usize, cols: usize, dst: &mut Vec<u8>| {
+            let rb = dubu_core::DType::Q8_0.row_bytes(cols).unwrap();
+            let base = dst.len();
+            dst.resize(base + rows * rb, 0);
+            for r in 0..rows {
+                let row = &src[r * cols..(r + 1) * cols];
+                for (sb, blk) in dst[base + r * rb..base + (r + 1) * rb]
+                    .as_chunks_mut::<34>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let sl = &row[sb * 32..(sb + 1) * 32];
+                    let amax = sl.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                    let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                    blk[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                    for (j, &v) in sl.iter().enumerate() {
+                        blk[2 + j] = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                    }
+                }
+            }
+        };
+
+        for _ in 0..n_exp {
+            let wg: Vec<f32> = (0..d_ff * h).map(|_| next_w(&mut seed)).collect();
+            let wu: Vec<f32> = (0..d_ff * h).map(|_| next_w(&mut seed)).collect();
+            let wd: Vec<f32> = (0..h * d_ff).map(|_| next_w(&mut seed)).collect();
+
+            g_f32_flat.extend_from_slice(&wg);
+            u_f32_flat.extend_from_slice(&wu);
+            d_f32_flat.extend_from_slice(&wd);
+
+            let gp24 = dubu_core::quantize_uprog24(&wg, d_ff, h).unwrap();
+            let up24 = dubu_core::quantize_uprog24(&wu, d_ff, h).unwrap();
+            let dp24 = dubu_core::quantize_uprog24(&wd, h, d_ff).unwrap();
+            g_p24_hi.extend_from_slice(&gp24.plane_hi);
+            g_p24_lo.extend_from_slice(&gp24.plane_lo);
+            g_p24_sc.extend_from_slice(&gp24.scales);
+            u_p24_hi.extend_from_slice(&up24.plane_hi);
+            u_p24_lo.extend_from_slice(&up24.plane_lo);
+            u_p24_sc.extend_from_slice(&up24.scales);
+            d_p24_hi.extend_from_slice(&dp24.plane_hi);
+            d_p24_lo.extend_from_slice(&dp24.plane_lo);
+            d_p24_sc.extend_from_slice(&dp24.scales);
+
+            let gu3 = dubu_core::quantize_u3_tmac_64(&wg, d_ff, h).unwrap();
+            let uu3 = dubu_core::quantize_u3_tmac_64(&wu, d_ff, h).unwrap();
+            let du3 = dubu_core::quantize_u3_tmac_64(&wd, h, d_ff).unwrap();
+            g_u3_bp.extend_from_slice(&gu3.bitplanes);
+            g_u3_sc.extend_from_slice(&gu3.scales);
+            u_u3_bp.extend_from_slice(&uu3.bitplanes);
+            u_u3_sc.extend_from_slice(&uu3.scales);
+            d_u3_bp.extend_from_slice(&du3.bitplanes);
+            d_u3_sc.extend_from_slice(&du3.scales);
+
+            let gu2 = dubu_core::quantize_u2_tmac(&wg, d_ff, h).unwrap();
+            let uu2 = dubu_core::quantize_u2_tmac(&wu, d_ff, h).unwrap();
+            g_u2_bp.extend_from_slice(&gu2.bitplanes);
+            g_u2_sc.extend_from_slice(&gu2.scales);
+            u_u2_bp.extend_from_slice(&uu2.bitplanes);
+            u_u2_sc.extend_from_slice(&uu2.scales);
+
+            q_rows_into(&wg, d_ff, h, &mut g_q8_raw);
+            q_rows_into(&wu, d_ff, h, &mut u_q8_raw);
+            q_rows_into(&wd, h, d_ff, &mut d_q8_raw);
+        }
+
+        // Compute F32 reference outputs before freeing F32 weight buffers.
+        let batches = [1usize, 8usize];
+        let mut inputs = Vec::new();
+        let mut refs = Vec::new();
+        {
+            let gf32 = dev.create_f32(&g_f32_flat);
+            let uf32 = dev.create_f32(&u_f32_flat);
+            let df32 = dev.create_f32(&d_f32_flat);
+            drop(g_f32_flat);
+            drop(u_f32_flat);
+            drop(d_f32_flat);
+
+            for &batch in &batches {
+                let x: Vec<f32> = (0..batch * h).map(|_| next_w(&mut seed) * 4.0).collect();
+                let mut tidx = Vec::with_capacity(batch * k_used);
+                let mut tw = Vec::with_capacity(batch * k_used);
+                for t in 0..batch {
+                    for j in 0..k_used {
+                        tidx.push(((t + j * 2) % n_exp) as u32);
+                        tw.push(0.5 + 0.1 * ((j % 4) as f32));
+                    }
+                }
+                let gx = dev.create_f32(&x);
+                let gtidx = dev.create_u32(&tidx);
+                let gtw = dev.create_f32(&tw);
+                let gact = dev.empty_f32(batch * k_used * d_ff);
+                let gout = dev.empty_f32(batch * h);
+                moe::moe_forward_f32_packed_act(
+                    &dev,
+                    &gf32,
+                    &uf32,
+                    &df32,
+                    &gx,
+                    &gtidx,
+                    &gtw,
+                    &gact,
+                    None,
+                    &gout,
+                    batch,
+                    h,
+                    d_ff,
+                    k_used,
+                    beta,
+                    linear_beta,
+                    2,
+                );
+                dev.sync().unwrap();
+                refs.push(dev.read_f32(&gout).unwrap());
+                inputs.push((x, tidx, tw));
+            }
+        }
+
+        let rep_g =
+            dubu_core::repack_q8_0_multi_bytes(&[(&g_q8_raw, n_exp * d_ff)], h, false).unwrap();
+        let rep_u =
+            dubu_core::repack_q8_0_multi_bytes(&[(&u_q8_raw, n_exp * d_ff)], h, false).unwrap();
+        let rep_d =
+            dubu_core::repack_q8_0_multi_bytes(&[(&d_q8_raw, n_exp * h)], d_ff, false).unwrap();
+        drop(g_q8_raw);
+        drop(u_q8_raw);
+        drop(d_q8_raw);
+
+        let gg_q8_qs = dev.create_u32_from_vec_u8(rep_g.qs);
+        let gg_q8_sc = dev.create_u32_from_vec_u8(rep_g.scales);
+        let gu_q8_qs = dev.create_u32_from_vec_u8(rep_u.qs);
+        let gu_q8_sc = dev.create_u32_from_vec_u8(rep_u.scales);
+        let gd_q8_qs = dev.create_u32_from_vec_u8(rep_d.qs);
+        let gd_q8_sc = dev.create_u32_from_vec_u8(rep_d.scales);
+
+        let gg_p24_hi = dev.create_u32(&g_p24_hi);
+        let gg_p24_lo = dev.create_u32(&g_p24_lo);
+        let gg_p24_sc = dev.create_u32(&g_p24_sc);
+        let gu_p24_hi = dev.create_u32(&u_p24_hi);
+        let gu_p24_lo = dev.create_u32(&u_p24_lo);
+        let gu_p24_sc = dev.create_u32(&u_p24_sc);
+        let gd_p24_hi = dev.create_u32(&d_p24_hi);
+        let gd_p24_lo = dev.create_u32(&d_p24_lo);
+        let gd_p24_sc = dev.create_u32(&d_p24_sc);
+
+        let gg_u3_bp = dev.create_u32(&g_u3_bp);
+        let gg_u3_sc = dev.create_u32(&g_u3_sc);
+        let gu_u3_bp = dev.create_u32(&u_u3_bp);
+        let gu_u3_sc = dev.create_u32(&u_u3_sc);
+        let gd_u3_bp = dev.create_u32(&d_u3_bp);
+        let gd_u3_sc = dev.create_u32(&d_u3_sc);
+
+        let gg_u2_bp = dev.create_u32(&g_u2_bp);
+        let gg_u2_sc = dev.create_u32(&g_u2_sc);
+        let gu_u2_bp = dev.create_u32(&u_u2_bp);
+        let gu_u2_sc = dev.create_u32(&u_u2_sc);
+
+        let metrics = |got: &[f32], exp: &[f32]| -> (f64, f64) {
+            let mut dot = 0.0f64;
+            let mut n1 = 0.0f64;
+            let mut n2 = 0.0f64;
+            let mut se = 0.0f64;
+            for (&a, &b) in got.iter().zip(exp.iter()) {
+                let (a, b) = (a as f64, b as f64);
+                dot += a * b;
+                n1 += a * a;
+                n2 += b * b;
+                let d = a - b;
+                se += d * d;
+            }
+            let cos = dot / (n1.sqrt() * n2.sqrt()).max(1e-12);
+            let rel_rmse = (se / n2.max(1e-12)).sqrt();
+            (cos, rel_rmse)
+        };
+        fn bench_ms(
+            dev: &UmaDevice,
+            warmup: usize,
+            iters: usize,
+            mut f: impl FnMut(),
+        ) -> (f64, f64, f64) {
+            for _ in 0..warmup {
+                f();
+            }
+            dev.sync().unwrap();
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                f();
+                dev.sync().unwrap();
+                samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let p10 = samples[(iters - 1) / 10];
+            let med = samples[iters / 2];
+            let p90 = samples[((iters - 1) * 9) / 10];
+            (med, p10, p90)
+        }
+
+        for (bi, &batch) in batches.iter().enumerate() {
+            let (ref x, ref tidx, ref tw) = inputs[bi];
+            let ref_out = &refs[bi];
+            let unique_exp = tidx
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+
+            let gx = dev.create_f32(x);
+            let gx_rot = dev.empty_f32(batch * h);
+            let gtidx = dev.create_u32(tidx);
+            let gtw = dev.create_f32(tw);
+            let gact = dev.empty_f32(batch * k_used * d_ff);
+            let gact_rot = dev.empty_f32(batch * k_used * d_ff);
+            let gout = dev.empty_f32(batch * h);
+            let gslot = dev.empty_f32(batch * k_used * h);
+
+            let configs = [
+                (
+                    "Q8_0SoA -> Q8_0SoA",
+                    dubu_core::DType::Q8_0,
+                    dubu_core::DType::Q8_0,
+                ),
+                (
+                    "U_PROG24 -> U_PROG24",
+                    dubu_core::DType::U_PROG24,
+                    dubu_core::DType::U_PROG24,
+                ),
+                (
+                    "U3_TMAC_64 -> U_PROG24",
+                    dubu_core::DType::U3_TMAC_64,
+                    dubu_core::DType::U_PROG24,
+                ),
+                (
+                    "U3_TMAC_64 -> U3_TMAC_64",
+                    dubu_core::DType::U3_TMAC_64,
+                    dubu_core::DType::U3_TMAC_64,
+                ),
+                (
+                    "U2_TMAC -> U3_TMAC_64",
+                    dubu_core::DType::U2_TMAC,
+                    dubu_core::DType::U3_TMAC_64,
+                ),
+            ];
+
+            for (label, s1_dt, s2_dt) in configs {
+                let run_one = || match (s1_dt, s2_dt) {
+                    (dubu_core::DType::Q8_0, dubu_core::DType::Q8_0) => {
+                        moe::moe_stage1_q8_0_soa_f32_situ(
+                            &dev,
+                            &gg_q8_qs,
+                            &gg_q8_sc,
+                            &gu_q8_qs,
+                            &gu_q8_sc,
+                            &gx,
+                            &gtidx,
+                            &gact,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            rep_g.qs_row_stride_u32,
+                            rep_g.scales_per_row_u32,
+                            beta,
+                            linear_beta,
+                        );
+                        moe::moe_stage2_q8_0_soa_f32(
+                            &dev,
+                            &gd_q8_qs,
+                            &gd_q8_sc,
+                            &gact,
+                            &gtidx,
+                            &gtw,
+                            &gout,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            rep_d.qs_row_stride_u32,
+                            rep_d.scales_per_row_u32,
+                        );
+                    }
+                    (dubu_core::DType::U_PROG24, dubu_core::DType::U_PROG24) => {
+                        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+                        moe::moe_stage1_uprog24_act(
+                            &dev,
+                            &gg_p24_hi,
+                            &gg_p24_lo,
+                            &gg_p24_sc,
+                            &gu_p24_hi,
+                            &gu_p24_lo,
+                            &gu_p24_sc,
+                            &gx_rot,
+                            &gtidx,
+                            None,
+                            &gact,
+                            Some(&gact_rot),
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            beta,
+                            linear_beta,
+                            2,
+                            false,
+                        );
+                        moe::moe_stage2_uprog24_ex(
+                            &dev,
+                            &gd_p24_hi,
+                            &gd_p24_lo,
+                            &gd_p24_sc,
+                            &gact_rot,
+                            &gtidx,
+                            &gtw,
+                            None,
+                            Some(&gslot),
+                            None,
+                            &gout,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            false,
+                        );
+                    }
+                    (dubu_core::DType::U3_TMAC_64, dubu_core::DType::U_PROG24) => {
+                        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+                        moe::moe_stage1_u3_tmac_64_act(
+                            &dev,
+                            &gg_u3_bp,
+                            &gg_u3_sc,
+                            &gu_u3_bp,
+                            &gu_u3_sc,
+                            &gx_rot,
+                            &gtidx,
+                            None,
+                            &gact,
+                            Some(&gact_rot),
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            beta,
+                            linear_beta,
+                            2,
+                        );
+                        moe::moe_stage2_uprog24_ex(
+                            &dev,
+                            &gd_p24_hi,
+                            &gd_p24_lo,
+                            &gd_p24_sc,
+                            &gact_rot,
+                            &gtidx,
+                            &gtw,
+                            None,
+                            Some(&gslot),
+                            None,
+                            &gout,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            false,
+                        );
+                    }
+                    (dubu_core::DType::U3_TMAC_64, dubu_core::DType::U3_TMAC_64) => {
+                        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+                        moe::moe_stage1_u3_tmac_64_act(
+                            &dev,
+                            &gg_u3_bp,
+                            &gg_u3_sc,
+                            &gu_u3_bp,
+                            &gu_u3_sc,
+                            &gx_rot,
+                            &gtidx,
+                            None,
+                            &gact,
+                            Some(&gact_rot),
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            beta,
+                            linear_beta,
+                            2,
+                        );
+                        moe::moe_stage2_u3_tmac_64(
+                            &dev, &gd_u3_bp, &gd_u3_sc, &gact_rot, &gtidx, &gtw, None, &gout,
+                            batch, h, d_ff, k_used,
+                        );
+                    }
+                    (dubu_core::DType::U2_TMAC, dubu_core::DType::U3_TMAC_64) => {
+                        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+                        moe::moe_stage1_u2_tmac_act(
+                            &dev,
+                            &gg_u2_bp,
+                            &gg_u2_sc,
+                            &gu_u2_bp,
+                            &gu_u2_sc,
+                            &gx_rot,
+                            &gtidx,
+                            &gact,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            beta,
+                            linear_beta,
+                            2,
+                        );
+                        uma_quant_kernels::fwht_rows_block32(
+                            &dev,
+                            &gact,
+                            &gact_rot,
+                            batch * k_used * d_ff,
+                        );
+                        moe::moe_stage2_u3_tmac_64(
+                            &dev, &gd_u3_bp, &gd_u3_sc, &gact_rot, &gtidx, &gtw, None, &gout,
+                            batch, h, d_ff, k_used,
+                        );
+                    }
+                    _ => unreachable!(),
+                };
+
+                let (med_ms, p10_ms, p90_ms) = bench_ms(&dev, warmup, iters, run_one);
+                let got = dev.read_f32(&gout).unwrap();
+                let (cos, rel_rmse) = metrics(&got, ref_out);
+                let active_bytes = unique_exp as u64
+                    * (2 * dubu_core::exact_matrix_bytes(d_ff, h, s1_dt)
+                        + dubu_core::exact_matrix_bytes(h, d_ff, s2_dt));
+                let active_mb = (active_bytes as f64) / 1e6;
+                let eff_gbs = (active_bytes as f64) / (med_ms / 1000.0) / 1e9;
+                println!(
+                    "situ_moe B={batch} {label:<24} | med={med_ms:6.3} ms (p10={p10_ms:6.3} p90={p90_ms:6.3}) | wt={active_mb:6.2} MB ({unique_exp} exp) | eff={eff_gbs:6.2} GB/s | cos={cos:.5} rel_rmse={rel_rmse:.4}"
+                );
+                let min_cos = if s1_dt == dubu_core::DType::U2_TMAC {
+                    0.80
+                } else {
+                    0.90
+                };
+                assert!(
+                    cos > min_cos,
+                    "inkling2 SiTU stage {label} B={batch} cosine {cos} unexpectedly low (min={min_cos})"
+                );
+            }
+
+            // Softcap + unpadded vocab masking benchmark
+            let logits: Vec<f32> = (0..batch * v_padded)
+                .map(|i| (((i * 19 + 3) % 97) as f32 - 48.0) * 0.25)
+                .collect();
+            let glog = dev.create_f32(&logits);
+            let (sc_med, sc_p10, sc_p90) = bench_ms(&dev, warmup, iters, || {
+                activation::softcap_masked_batched(&dev, &glog, batch, v_padded, v_unpadded, 30.0);
+            });
+            println!(
+                "softcap_masked_batched B={batch} [{batch}x{v_padded} valid={v_unpadded}] | med={sc_med:6.3} ms (p10={sc_p10:6.3} p90={sc_p90:6.3})"
+            );
+
+            // Causal ShortConv benchmark (TP=2 local_nkv=4, hd=128, k_conv=4)
+            let local_nkv = 4usize;
+            let hd = 128usize;
+            let k_conv = 4usize;
+            let ch = local_nkv * hd;
+            let gx_sc = dev.empty_f32(batch * ch);
+            let gst = dev.empty_f32((k_conv - 1) * ch);
+            let gsw = dev.empty_f32(ch * k_conv);
+            let gdyn = dev.empty_f32(batch * local_nkv * k_conv);
+            let go_sc = dev.empty_f32(batch * ch);
+            let (cv_med, cv_p10, cv_p90) = bench_ms(&dev, warmup, iters, || {
+                shortconv::causal_shortconv(
+                    &dev,
+                    &gx_sc,
+                    &gst,
+                    &gsw,
+                    Some(&gdyn),
+                    &go_sc,
+                    batch,
+                    local_nkv,
+                    hd,
+                    k_conv,
+                    true,
+                    1.0,
+                );
+            });
+            println!(
+                "causal_shortconv_dyn B={batch} [nkv={local_nkv} hd={hd} k={k_conv}] | med={cv_med:6.3} ms (p10={cv_p10:6.3} p90={cv_p90:6.3})"
+            );
+        }
+    }
 }

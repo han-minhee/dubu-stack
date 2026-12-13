@@ -1109,6 +1109,7 @@ impl TransformerModel {
                 ModelWeightsVariant::Standard
                     | ModelWeightsVariant::Qwen4(_)
                     | ModelWeightsVariant::Gemma4(_)
+                    | ModelWeightsVariant::Inkling2(_)
                     | ModelWeightsVariant::MiniMaxM3(_)
                     | ModelWeightsVariant::Hy4Flash(_)
             )
@@ -1215,7 +1216,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::Inkling2(w) => {
-                crate::arch::inkling2::gpu_forward_inkling2_into_scratch(
+                crate::arch::inkling2::gpu_forward_inkling2_into_scratch_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -1227,6 +1228,7 @@ impl TransformerModel {
                     seq,
                     start_pos,
                     scratch,
+                    self.dist.as_ref(),
                 )?;
                 return Ok(());
             }
@@ -1593,7 +1595,24 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
-            ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Inkling2(_) => {
+            ModelWeightsVariant::Inkling2(w) => {
+                crate::arch::inkling2::gpu_forward_inkling2_verify_last_k_into_scratch(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    verify_k,
+                )?;
+            }
+            ModelWeightsVariant::DeepSeekV41(_) => {
                 return Err(crate::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"
                         .into(),
@@ -1705,7 +1724,24 @@ impl TransformerModel {
                     self.dist.as_ref(),
                 )?;
             }
-            ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Inkling2(_) => {
+            ModelWeightsVariant::Inkling2(w) => {
+                crate::arch::inkling2::gpu_forward_inkling2_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    &mut ctrl,
+                )?;
+            }
+            ModelWeightsVariant::DeepSeekV41(_) => {
                 if opts.layer_indices.is_some()
                     || !opts.run_embed
                     || !opts.run_lm_head
@@ -2427,6 +2463,29 @@ impl TransformerModel {
             }
             ModelWeightsVariant::Hy4Flash(w) => {
                 crate::arch::hy4_flash::gpu_forward_hy4_flash_verify_last_k(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    k,
+                )?;
+                let logits_buf = if k == 1 {
+                    &scratch.logits
+                } else {
+                    &scratch.verify_logits
+                };
+                self.resolve_verify_argmax(logits_buf, k, scratch)
+            }
+            ModelWeightsVariant::Inkling2(w) => {
+                crate::arch::inkling2::gpu_forward_inkling2_verify_last_k_into_scratch(
                     &self.dev,
                     &self.config,
                     w,

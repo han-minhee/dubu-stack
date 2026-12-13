@@ -762,6 +762,11 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
                 geometry.slots,
                 1,
             )?,
+            "inkling2" => geometry.repeated(
+                geometry.sum_layers(geometry.windows(false)?.into_iter().map(Ok))?,
+                geometry.slots,
+                1,
+            )?,
             "inkling2_loop" => geometry.repeated(geometry.inkling()?, geometry.slots, 1)?,
             "hy_v4_flash" => geometry.hy4_flash()?,
             "ernie5_5" => geometry.ernie(ernie_ratios.context("missing ERNIE 5.5 ratios")?)?,
@@ -791,4 +796,39 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
         }
     };
     Ok(u64::try_from(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inkling2_small_kv_bytes_accounts_for_swa_and_full_layers() -> Result<()> {
+        let model: Model = serde_json::from_value(json!({
+            "id": "inkling-2-small",
+            "kind": "generation",
+            "context": 32768,
+            "slots": 1,
+            "cache": "q8_0",
+            "microbatch": 256,
+            "files": []
+        }))?;
+        let sw_pattern: Vec<bool> = (0..48).map(|l| (l % 6) != 5).collect();
+        let mut fields = Fields::new();
+        fields.insert("general.architecture".into(), json!("inkling2"));
+        fields.insert("inkling2.block_count".into(), json!(48));
+        fields.insert("inkling2.context_length".into(), json!(1_048_576));
+        fields.insert("inkling2.attention.head_count_kv".into(), json!(8));
+        fields.insert("inkling2.attention.key_length".into(), json!(128));
+        fields.insert("inkling2.attention.value_length".into(), json!(128));
+        fields.insert("inkling2.attention.sliding_window".into(), json!(1024));
+        fields.insert(
+            "inkling2.attention.sliding_window_pattern".into(),
+            json!(sw_pattern),
+        );
+        let bytes = kv_bytes(&model, &fields)?;
+        // 40 SWA layers * 1280 cells * 2176 B + 8 full layers * 32768 cells * 2176 B
+        assert_eq!(bytes, 681_836_544);
+        Ok(())
+    }
 }

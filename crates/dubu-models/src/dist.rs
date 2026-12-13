@@ -31,6 +31,11 @@ fn tp_heads_supported(cfg: &ModelConfig, ws: usize) -> bool {
     } else if cfg.arch == crate::config::ModelArch::Gemma4 {
         let g4 = &cfg.frontier.gemma4;
         g4.n_kv_heads_swa.is_multiple_of(ws) && g4.n_kv_heads_global.is_multiple_of(ws)
+    } else if matches!(
+        cfg.arch,
+        crate::config::ModelArch::Inkling2 | crate::config::ModelArch::Inkling2Loop
+    ) {
+        cfg.n_experts == 0 || cfg.expert_intermediate_size.is_multiple_of(ws)
     } else if !cfg.arch.is_frontier() {
         cfg.n_experts == 0 && cfg.intermediate_size.is_multiple_of(ws)
     } else {
@@ -144,6 +149,16 @@ impl DistContext {
                             cfg.intermediate_size
                         )));
                     }
+                } else if matches!(
+                    cfg.arch,
+                    crate::config::ModelArch::Inkling2 | crate::config::ModelArch::Inkling2Loop
+                ) && cfg.n_experts > 0
+                    && !cfg.expert_intermediate_size.is_multiple_of(ws)
+                {
+                    return Err(ModelError::Unsupported(format!(
+                        "TP={ws} Inkling2 requires expert_intermediate_size ({}) divisible by {ws}",
+                        cfg.expert_intermediate_size
+                    )));
                 }
                 let vocab_sharded = (!cfg.tie_word_embeddings
                     || cfg.arch == crate::config::ModelArch::Gemma4

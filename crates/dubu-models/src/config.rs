@@ -503,6 +503,7 @@ impl ModelConfig {
                 == 2,
             expert_weights_scale: meta
                 .get_f32(&format!("{p}.expert_weights_scale"))
+                .or_else(|| meta.get_f32(&format!("{p}.expert_gating_scale")))
                 .unwrap_or(1.0),
             expert_weights_norm: meta
                 .get_bool(&format!("{p}.expert_weights_norm"))
@@ -790,14 +791,20 @@ impl ModelConfig {
                 };
             }
             ModelArch::Inkling2 | ModelArch::Inkling2Loop => {
-                let n_rel = gguf
-                    .tensor_info("blk.0.attn_rel.weight")
-                    .ok()
-                    .and_then(|i| i.matrix_shape().ok())
-                    .map(|(r, _)| r / n_heads)
+                let n_rel = meta
+                    .get_u32(&format!("{p}.attention.relative_length"))
+                    .or_else(|| meta.get_u32(&format!("{p}.d_rel")))
+                    .map(|v| v as usize)
+                    .or_else(|| {
+                        gguf.tensor_info("blk.0.attn_rel.weight")
+                            .ok()
+                            .and_then(|i| i.matrix_shape().ok())
+                            .map(|(r, _)| r / n_heads)
+                    })
                     .unwrap_or(4);
                 let rel_extent = meta
                     .get_u32(&format!("{p}.attention.relative_extent"))
+                    .or_else(|| meta.get_u32(&format!("{p}.rel_extent")))
                     .unwrap_or(16) as usize;
                 let loop_start = meta.get_u32(&format!("{p}.loop.start")).unwrap_or(0) as usize;
                 let loop_end = meta.get_u32(&format!("{p}.loop.end")).unwrap_or(0) as usize;
@@ -817,32 +824,42 @@ impl ModelConfig {
                     rel_extent,
                     q_clip: meta
                         .get_f32(&format!("{p}.attention.qk_clip"))
+                        .or_else(|| meta.get_f32(&format!("{p}.qk_clip_threshold")))
                         .unwrap_or(8.0),
                     k_clip: meta
                         .get_f32(&format!("{p}.attention.qk_clip"))
+                        .or_else(|| meta.get_f32(&format!("{p}.qk_clip_threshold")))
                         .unwrap_or(8.0),
                     rel_clip: meta
                         .get_f32(&format!("{p}.attention.relative_clip"))
+                        .or_else(|| meta.get_f32(&format!("{p}.rel_clip_threshold")))
                         .unwrap_or(4.0),
                     tau_alpha: meta
                         .get_f32(&format!("{p}.attention.log_scale_alpha"))
+                        .or_else(|| meta.get_f32(&format!("{p}.log_scaling_alpha")))
                         .unwrap_or(0.1),
                     tau_floor: meta
                         .get_f32(&format!("{p}.attention.log_scale_floor"))
+                        .or_else(|| meta.get_f32(&format!("{p}.log_scaling_n_floor")))
                         .unwrap_or(8.0),
-                    shortconv_kernel: meta.get_u32(&format!("{p}.shortconv.l_cache")).unwrap_or(3)
-                        as usize,
+                    shortconv_kernel: meta
+                        .get_u32(&format!("{p}.shortconv.l_cache"))
+                        .or_else(|| meta.get_u32(&format!("{p}.shortconv_kernel")))
+                        .unwrap_or(3) as usize,
                     core_start: loop_start,
                     core_end: loop_end,
                     n_passes: loop_count.max(1),
                     situ_beta: meta
                         .get_f32(&format!("{p}.activation.situ_beta"))
+                        .or_else(|| meta.get_f32(&format!("{p}.mlp_gate_softcap")))
                         .unwrap_or(2.0),
                     situ_linear_beta: meta
                         .get_f32(&format!("{p}.activation.situ_linear_beta"))
+                        .or_else(|| meta.get_f32(&format!("{p}.mlp_up_softcap")))
                         .unwrap_or(2.0),
                     vocab_unpadded: meta
                         .get_u32(&format!("{p}.vocab_size_unpadded"))
+                        .or_else(|| meta.get_u32(&format!("{p}.unpadded_vocab_size")))
                         .or_else(|| meta.get_u32(&format!("{p}.vocab_size")))
                         .map(|v| v as usize)
                         .unwrap_or(vocab_size),
@@ -1065,9 +1082,11 @@ impl ModelConfig {
             .unwrap_or("");
         let is_qwen4 = arch_name.to_ascii_lowercase().contains("qwen4")
             || model_type.to_ascii_lowercase().contains("qwen4");
+        let is_inkling2 = arch_name.to_ascii_lowercase().contains("inkling2")
+            || model_type.to_ascii_lowercase().contains("inkling2");
         let is_minimax = arch_name.to_ascii_lowercase().contains("minimaxm3")
             || tc.get("sparse_attention_config").is_some();
-        if !is_minimax && !is_qwen4 {
+        if !is_minimax && !is_qwen4 && !is_inkling2 {
             return Err(ModelError::Unsupported(format!(
                 "HF config.json architecture '{arch_name}' (model_type '{model_type}') is not supported by from_hf_dir"
             )));
@@ -1088,6 +1107,94 @@ impl ModelConfig {
         let b = |key: &str, default: bool| -> bool {
             tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
         };
+
+        if is_inkling2 {
+            let n_layers = u("num_hidden_layers", 48);
+            let hd = u("head_dim", 128);
+            let vocab_size = u("vocab_size", 201024);
+            let mut sw_pattern = vec![false; n_layers];
+            if let Some(local_ids) = tc.get("local_layer_ids").and_then(|v| v.as_array()) {
+                for id in local_ids {
+                    if let Some(idx) = id.as_u64().map(|x| x as usize)
+                        && idx < n_layers
+                    {
+                        sw_pattern[idx] = true;
+                    }
+                }
+            }
+            let loop_cfg = tc.get("loop_config");
+            let core_start = loop_cfg
+                .and_then(|o| o.get("core_start"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let core_end = loop_cfg
+                .and_then(|o| o.get("core_end"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let num_passes = loop_cfg
+                .and_then(|o| o.get("num_passes"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as usize;
+            let is_loop = model_type.eq_ignore_ascii_case("inkling2_loop")
+                || arch_name.to_ascii_lowercase().contains("inkling2loop")
+                || (num_passes > 1 && core_end > core_start);
+            let expert_inter = u("intermediate_size", 2304);
+            let n_shared = u("n_shared_experts", 0);
+            return Ok(Self {
+                arch: if is_loop {
+                    ModelArch::Inkling2Loop
+                } else {
+                    ModelArch::Inkling2
+                },
+                n_layers,
+                hidden_size: u("hidden_size", 4608),
+                intermediate_size: expert_inter,
+                expert_intermediate_size: expert_inter,
+                n_heads: u("num_attention_heads", 48),
+                n_kv_heads: u("num_key_value_heads", 8),
+                head_dim: hd,
+                vocab_size,
+                max_context_len: u("model_max_length", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-6),
+                rope_theta: f("rope_theta", 10_000.0),
+                rope_neox: false,
+                tie_word_embeddings: false,
+                has_qkv_bias: false,
+                has_qk_norm: false,
+                n_experts: u("n_routed_experts", 384),
+                n_experts_used: u("num_experts_per_tok", 8),
+                frontier: FrontierConfig {
+                    rope_dim: hd,
+                    final_logit_softcap: f("final_logit_softcapping", 30.0),
+                    sliding_window: u("sliding_window_size", 1024),
+                    sliding_window_pattern: sw_pattern,
+                    shared_intermediate_size: if n_shared > 0 { expert_inter } else { 0 },
+                    expert_gating_sigmoid: true,
+                    expert_weights_scale: f("route_scale", 8.0),
+                    expert_weights_norm: true,
+                    has_shared_expert: n_shared > 0,
+                    ffn_activation: FfnActivation::SiTu,
+                    inkling2: Inkling2Config {
+                        attn_res_block_size: u("n_layers_per_attn_res_block", 6),
+                        n_rel: u("d_rel", 16),
+                        rel_extent: u("rel_extent", 1024),
+                        q_clip: f("qk_l2_clip_threshold", 22.627_417),
+                        k_clip: f("qk_l2_clip_threshold", 22.627_417),
+                        rel_clip: f("rel_l2_clip_threshold", 8.0),
+                        tau_alpha: f("log_scaling_alpha", 0.1),
+                        tau_floor: f("log_scaling_n_floor", 8192.0),
+                        shortconv_kernel: u("sconv_kernel_size", 4),
+                        core_start,
+                        core_end,
+                        n_passes: num_passes.max(1),
+                        situ_beta: f("mlp_gate_softcap", 4.0),
+                        situ_linear_beta: f("mlp_up_softcap", 25.0),
+                        vocab_unpadded: u("unpadded_vocab_size", vocab_size),
+                    },
+                    ..Default::default()
+                },
+            });
+        }
 
         if is_qwen4 {
             let n_layers = u("num_hidden_layers", 40);
@@ -1466,7 +1573,7 @@ impl ModelConfig {
                         .copied()
                         .unwrap_or(false);
                     specs.push(LayerKvSpec {
-                        n_kv_heads: self.n_kv_heads,
+                        n_kv_heads: local_n_kv,
                         head_dim: self.head_dim,
                         shared_source: None,
                         kv_tied_k_v: false,
@@ -1556,7 +1663,11 @@ impl ModelConfig {
             }
             .max(1) as u64;
             let n_exp = self.n_experts as u64;
-            let dense_inter = self.frontier.shared_intermediate_size as u64;
+            let dense_inter = if self.frontier.has_shared_expert {
+                self.frontier.shared_intermediate_size as u64
+            } else {
+                0
+            };
             n_exp.saturating_mul(3 * h * exp_inter) + 3 * h * dense_inter
         } else {
             let inter = self.intermediate_size.max(1) as u64;
@@ -1566,7 +1677,22 @@ impl ModelConfig {
         let kv_per_tok = 2u64
             .saturating_mul(self.n_kv_heads.max(1) as u64)
             .saturating_mul(self.head_dim.max(1) as u64);
-        let kv_bytes_per_layer = kv_per_tok.saturating_mul(kv_context_len as u64);
+        let avg_kv_len = if !self.frontier.sliding_window_pattern.is_empty()
+            && self.frontier.sliding_window > 0
+        {
+            let win = kv_context_len.min(self.frontier.sliding_window) as u64;
+            let n_pat = self.frontier.sliding_window_pattern.len().max(1) as u64;
+            let sum_len: u64 = self
+                .frontier
+                .sliding_window_pattern
+                .iter()
+                .map(|&is_swa| if is_swa { win } else { kv_context_len as u64 })
+                .sum();
+            sum_len.div_ceil(n_pat)
+        } else {
+            kv_context_len as u64
+        };
+        let kv_bytes_per_layer = kv_per_tok.saturating_mul(avg_kv_len);
         let locked_tail_layers = if self.arch == ModelArch::Gemma4 {
             self.frontier.gemma4.n_kv_shared_layers
         } else {
