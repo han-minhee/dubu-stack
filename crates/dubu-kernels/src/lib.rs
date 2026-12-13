@@ -13621,6 +13621,295 @@ mod tests {
                 "mixed u3->uprog24 SiTU b={batch} diff={diff_m3p}"
             );
         }
+
+        // Cover Wave32 WMMA tile16 path (h % 128 == 0, d_ff % 128 == 0, batch >= 8) on SiTU.
+        let wh = 128usize;
+        let wd_ff = 128usize;
+        let wk = 2usize;
+        let wn_exp = 4usize;
+        let wbatch = 8usize;
+        let mut wg_p24_hi = Vec::new();
+        let mut wg_p24_lo = Vec::new();
+        let mut wg_p24_sc = Vec::new();
+        let mut wu_p24_hi = Vec::new();
+        let mut wu_p24_lo = Vec::new();
+        let mut wu_p24_sc = Vec::new();
+        let mut wd_p24_hi = Vec::new();
+        let mut wd_p24_lo = Vec::new();
+        let mut wd_p24_sc = Vec::new();
+        let mut wg_u3_bp = Vec::new();
+        let mut wg_u3_sc = Vec::new();
+        let mut wu_u3_bp = Vec::new();
+        let mut wu_u3_sc = Vec::new();
+        let mut wd_u3_bp = Vec::new();
+        let mut wd_u3_sc = Vec::new();
+        let mut wg_p24_d = Vec::new();
+        let mut wu_p24_d = Vec::new();
+        let mut wd_p24_d = Vec::new();
+        let mut wg_u3_d = Vec::new();
+        let mut wu_u3_d = Vec::new();
+        let mut wd_u3_d = Vec::new();
+
+        for e in 0..wn_exp {
+            let wg: Vec<f32> = (0..wd_ff * wh)
+                .map(|i| (((i * 7 + e * 13) % 43) as f32 - 21.0) * 0.012)
+                .collect();
+            let wu: Vec<f32> = (0..wd_ff * wh)
+                .map(|i| (((i * 11 + e * 5) % 41) as f32 - 20.0) * 0.012)
+                .collect();
+            let wd: Vec<f32> = (0..wh * wd_ff)
+                .map(|i| (((i * 17 + e * 3) % 47) as f32 - 23.0) * 0.012)
+                .collect();
+
+            let gp = dubu_core::quantize_uprog24(&wg, wd_ff, wh).unwrap();
+            let up = dubu_core::quantize_uprog24(&wu, wd_ff, wh).unwrap();
+            let dp = dubu_core::quantize_uprog24(&wd, wh, wd_ff).unwrap();
+            wg_p24_hi.extend_from_slice(&gp.plane_hi);
+            wg_p24_lo.extend_from_slice(&gp.plane_lo);
+            wg_p24_sc.extend_from_slice(&gp.scales);
+            wu_p24_hi.extend_from_slice(&up.plane_hi);
+            wu_p24_lo.extend_from_slice(&up.plane_lo);
+            wu_p24_sc.extend_from_slice(&up.scales);
+            wd_p24_hi.extend_from_slice(&dp.plane_hi);
+            wd_p24_lo.extend_from_slice(&dp.plane_lo);
+            wd_p24_sc.extend_from_slice(&dp.scales);
+            let mut dgp = vec![0.0f32; wd_ff * wh];
+            let mut dup = vec![0.0f32; wd_ff * wh];
+            let mut ddp = vec![0.0f32; wh * wd_ff];
+            for r in 0..wd_ff {
+                dubu_core::dequantize_uprog24_row(&gp, r, &mut dgp[r * wh..(r + 1) * wh], false)
+                    .unwrap();
+                dubu_core::dequantize_uprog24_row(&up, r, &mut dup[r * wh..(r + 1) * wh], false)
+                    .unwrap();
+            }
+            for r in 0..wh {
+                dubu_core::dequantize_uprog24_row(
+                    &dp,
+                    r,
+                    &mut ddp[r * wd_ff..(r + 1) * wd_ff],
+                    false,
+                )
+                .unwrap();
+            }
+            wg_p24_d.push(dgp);
+            wu_p24_d.push(dup);
+            wd_p24_d.push(ddp);
+
+            let gu = dubu_core::quantize_u3_tmac_64(&wg, wd_ff, wh).unwrap();
+            let uu = dubu_core::quantize_u3_tmac_64(&wu, wd_ff, wh).unwrap();
+            let du = dubu_core::quantize_u3_tmac_64(&wd, wh, wd_ff).unwrap();
+            wg_u3_bp.extend_from_slice(&gu.bitplanes);
+            wg_u3_sc.extend_from_slice(&gu.scales);
+            wu_u3_bp.extend_from_slice(&uu.bitplanes);
+            wu_u3_sc.extend_from_slice(&uu.scales);
+            wd_u3_bp.extend_from_slice(&du.bitplanes);
+            wd_u3_sc.extend_from_slice(&du.scales);
+            let mut dgu = vec![0.0f32; wd_ff * wh];
+            let mut duu = vec![0.0f32; wd_ff * wh];
+            let mut ddu = vec![0.0f32; wh * wd_ff];
+            for r in 0..wd_ff {
+                dubu_core::dequantize_u3_tmac_64_row(&gu, r, &mut dgu[r * wh..(r + 1) * wh])
+                    .unwrap();
+                dubu_core::dequantize_u3_tmac_64_row(&uu, r, &mut duu[r * wh..(r + 1) * wh])
+                    .unwrap();
+            }
+            for r in 0..wh {
+                dubu_core::dequantize_u3_tmac_64_row(&du, r, &mut ddu[r * wd_ff..(r + 1) * wd_ff])
+                    .unwrap();
+            }
+            wg_u3_d.push(dgu);
+            wu_u3_d.push(duu);
+            wd_u3_d.push(ddu);
+        }
+
+        let wgg_p_hi = dev.create_u32(&wg_p24_hi);
+        let wgg_p_lo = dev.create_u32(&wg_p24_lo);
+        let wgg_p_sc = dev.create_u32(&wg_p24_sc);
+        let wgu_p_hi = dev.create_u32(&wu_p24_hi);
+        let wgu_p_lo = dev.create_u32(&wu_p24_lo);
+        let wgu_p_sc = dev.create_u32(&wu_p24_sc);
+        let wgd_p_hi = dev.create_u32(&wd_p24_hi);
+        let wgd_p_lo = dev.create_u32(&wd_p24_lo);
+        let wgd_p_sc = dev.create_u32(&wd_p24_sc);
+        let wgg_u3_bp = dev.create_u32(&wg_u3_bp);
+        let wgg_u3_sc = dev.create_u32(&wg_u3_sc);
+        let wgu_u3_bp = dev.create_u32(&wu_u3_bp);
+        let wgu_u3_sc = dev.create_u32(&wu_u3_sc);
+        let wgd_u3_bp = dev.create_u32(&wd_u3_bp);
+        let wgd_u3_sc = dev.create_u32(&wd_u3_sc);
+
+        let wx: Vec<f32> = (0..wbatch * wh)
+            .map(|i| (((i * 19 + 7) % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let mut wtidx = Vec::with_capacity(wbatch * wk);
+        let mut wtw = Vec::with_capacity(wbatch * wk);
+        for t in 0..wbatch {
+            wtidx.push(((t * 3) % wn_exp) as u32);
+            wtidx.push(((t * 3 + 2) % wn_exp) as u32);
+            wtw.push(0.65);
+            wtw.push(0.35);
+        }
+        let wgx = dev.create_f32(&wx);
+        let wgx_rot = dev.empty_f32(wbatch * wh);
+        uma_quant_kernels::fwht_rows_block32(&dev, &wgx, &wgx_rot, wbatch * wh);
+        let wgtidx = dev.create_u32(&wtidx);
+        let wgtw = dev.create_f32(&wtw);
+        let wgact = dev.empty_f32(wbatch * wk * wd_ff);
+        let wgact_rot = dev.empty_f32(wbatch * wk * wd_ff);
+        let wgslot = dev.empty_f32(wbatch * wk * wh);
+        let wgout = dev.empty_f32(wbatch * wh);
+        let wcpu = |g: &[Vec<f32>], u: &[Vec<f32>], d: &[Vec<f32>]| -> Vec<f32> {
+            let mut out = vec![0.0f32; wbatch * wh];
+            for t in 0..wbatch {
+                let xrow = &wx[t * wh..(t + 1) * wh];
+                for slot in 0..wk {
+                    let e = wtidx[t * wk + slot] as usize;
+                    let w = wtw[t * wk + slot];
+                    let mut act_row = vec![0.0f32; wd_ff];
+                    for r in 0..wd_ff {
+                        let gs: f32 = (0..wh).map(|c| g[e][r * wh + c] * xrow[c]).sum();
+                        let us: f32 = (0..wh).map(|c| u[e][r * wh + c] * xrow[c]).sum();
+                        let gcap = beta * (gs / beta).tanh();
+                        let sig = 1.0f32 / (1.0f32 + (-gs).exp());
+                        let ucap = if linear_beta > 0.0 {
+                            linear_beta * (us / linear_beta).tanh()
+                        } else {
+                            us
+                        };
+                        act_row[r] = gcap * sig * ucap;
+                    }
+                    for r in 0..wh {
+                        let ds: f32 = (0..wd_ff).map(|c| d[e][r * wd_ff + c] * act_row[c]).sum();
+                        out[t * wh + r] += w * ds;
+                    }
+                }
+            }
+            out
+        };
+
+        moe::moe_stage1_uprog24_act(
+            &dev,
+            &wgg_p_hi,
+            &wgg_p_lo,
+            &wgg_p_sc,
+            &wgu_p_hi,
+            &wgu_p_lo,
+            &wgu_p_sc,
+            &wgx_rot,
+            &wgtidx,
+            None,
+            &wgact,
+            Some(&wgact_rot),
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+            beta,
+            linear_beta,
+            2,
+            false,
+        );
+        moe::moe_stage2_uprog24_ex(
+            &dev,
+            &wgd_p_hi,
+            &wgd_p_lo,
+            &wgd_p_sc,
+            &wgact_rot,
+            &wgtidx,
+            &wgtw,
+            None,
+            Some(&wgslot),
+            None,
+            &wgout,
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+            false,
+        );
+        let diff_wp = max_abs_diff(
+            &dev.read_f32(&wgout).unwrap(),
+            &wcpu(&wg_p24_d, &wu_p24_d, &wd_p24_d),
+        );
+        assert!(diff_wp < 0.08, "wmma tile16 u_prog24 SiTU diff={diff_wp}");
+
+        moe::moe_stage1_u3_tmac_64_act(
+            &dev,
+            &wgg_u3_bp,
+            &wgg_u3_sc,
+            &wgu_u3_bp,
+            &wgu_u3_sc,
+            &wgx_rot,
+            &wgtidx,
+            None,
+            &wgact,
+            Some(&wgact_rot),
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+            beta,
+            linear_beta,
+            2,
+        );
+        moe::moe_stage2_u3_tmac_64(
+            &dev, &wgd_u3_bp, &wgd_u3_sc, &wgact_rot, &wgtidx, &wgtw, None, &wgout, wbatch, wh,
+            wd_ff, wk,
+        );
+        let diff_wu3 = max_abs_diff(
+            &dev.read_f32(&wgout).unwrap(),
+            &wcpu(&wg_u3_d, &wu_u3_d, &wd_u3_d),
+        );
+        assert!(
+            diff_wu3 < 0.08,
+            "wmma tile16 u3_tmac_64 SiTU diff={diff_wu3}"
+        );
+
+        moe::moe_stage1_u3_tmac_64_act(
+            &dev,
+            &wgg_u3_bp,
+            &wgg_u3_sc,
+            &wgu_u3_bp,
+            &wgu_u3_sc,
+            &wgx_rot,
+            &wgtidx,
+            None,
+            &wgact,
+            Some(&wgact_rot),
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+            beta,
+            linear_beta,
+            2,
+        );
+        moe::moe_stage2_uprog24_ex(
+            &dev,
+            &wgd_p_hi,
+            &wgd_p_lo,
+            &wgd_p_sc,
+            &wgact_rot,
+            &wgtidx,
+            &wgtw,
+            None,
+            Some(&wgslot),
+            None,
+            &wgout,
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+            false,
+        );
+        let diff_wmix = max_abs_diff(
+            &dev.read_f32(&wgout).unwrap(),
+            &wcpu(&wg_u3_d, &wu_u3_d, &wd_p24_d),
+        );
+        assert!(
+            diff_wmix < 0.08,
+            "wmma tile16 u3->uprog24 SiTU diff={diff_wmix}"
+        );
     }
 
     #[ignore]

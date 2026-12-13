@@ -10481,17 +10481,8 @@ pub fn moe_stage1_u3_tmac_64_act(
             }
         };
         let dst = act_rot_scratch.unwrap_or(act_scratch);
+        moe_build_tiles16_gpu(dev, top_idx, tm_buf, tc_buf, n_slots, k_used);
         unsafe {
-            moe_build_tiles16_gpu_kernel::launch_unchecked(
-                &dev.client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(128),
-                top_idx.as_arg(),
-                tm_buf.as_arg(),
-                tc_buf.as_arg(),
-                n_slots as u32,
-                k_used as u32,
-            );
             moe_gate_up_swiglu_oai_u3_tmac_64_wmma_tile16_k128_w256_kernel::launch_unchecked(
                 &dev.client,
                 CubeCount::Static(d_ff.div_ceil(64) as u32, max_tiles as u32, 1),
@@ -10515,7 +10506,6 @@ pub fn moe_stage1_u3_tmac_64_act(
                 act_kind,
             );
         }
-        dev.record_launch();
         dev.record_launch();
         return;
     }
