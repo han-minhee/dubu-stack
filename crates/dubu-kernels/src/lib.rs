@@ -13643,12 +13643,21 @@ mod tests {
         let mut wu_u3_sc = Vec::new();
         let mut wd_u3_bp = Vec::new();
         let mut wd_u3_sc = Vec::new();
+        let mut wg_u2_bp = Vec::new();
+        let mut wg_u2_sc = Vec::new();
+        let mut wu_u2_bp = Vec::new();
+        let mut wu_u2_sc = Vec::new();
+        let mut wd_u2_bp = Vec::new();
+        let mut wd_u2_sc = Vec::new();
         let mut wg_p24_d = Vec::new();
         let mut wu_p24_d = Vec::new();
         let mut wd_p24_d = Vec::new();
         let mut wg_u3_d = Vec::new();
         let mut wu_u3_d = Vec::new();
         let mut wd_u3_d = Vec::new();
+        let mut wg_u2_d = Vec::new();
+        let mut wu_u2_d = Vec::new();
+        let mut wd_u2_d = Vec::new();
 
         for e in 0..wn_exp {
             let wg: Vec<f32> = (0..wd_ff * wh)
@@ -13720,6 +13729,32 @@ mod tests {
             wg_u3_d.push(dgu);
             wu_u3_d.push(duu);
             wd_u3_d.push(ddu);
+
+            let gu2 = dubu_core::quantize_u2_tmac(&wg, wd_ff, wh).unwrap();
+            let uu2 = dubu_core::quantize_u2_tmac(&wu, wd_ff, wh).unwrap();
+            let du2 = dubu_core::quantize_u2_tmac(&wd, wh, wd_ff).unwrap();
+            wg_u2_bp.extend_from_slice(&gu2.bitplanes);
+            wg_u2_sc.extend_from_slice(&gu2.scales);
+            wu_u2_bp.extend_from_slice(&uu2.bitplanes);
+            wu_u2_sc.extend_from_slice(&uu2.scales);
+            wd_u2_bp.extend_from_slice(&du2.bitplanes);
+            wd_u2_sc.extend_from_slice(&du2.scales);
+            let mut dgu2 = vec![0.0f32; wd_ff * wh];
+            let mut duu2 = vec![0.0f32; wd_ff * wh];
+            let mut ddu2 = vec![0.0f32; wh * wd_ff];
+            for r in 0..wd_ff {
+                dubu_core::dequantize_u2_tmac_row(&gu2, r, &mut dgu2[r * wh..(r + 1) * wh])
+                    .unwrap();
+                dubu_core::dequantize_u2_tmac_row(&uu2, r, &mut duu2[r * wh..(r + 1) * wh])
+                    .unwrap();
+            }
+            for r in 0..wh {
+                dubu_core::dequantize_u2_tmac_row(&du2, r, &mut ddu2[r * wd_ff..(r + 1) * wd_ff])
+                    .unwrap();
+            }
+            wg_u2_d.push(dgu2);
+            wu_u2_d.push(duu2);
+            wd_u2_d.push(ddu2);
         }
 
         let wgg_p_hi = dev.create_u32(&wg_p24_hi);
@@ -13737,6 +13772,15 @@ mod tests {
         let wgu_u3_sc = dev.create_u32(&wu_u3_sc);
         let wgd_u3_bp = dev.create_u32(&wd_u3_bp);
         let wgd_u3_sc = dev.create_u32(&wd_u3_sc);
+        let wgg_u2_bp = dev.create_u32(&wg_u2_bp);
+        let wgg_u2_sc = dev.create_u32(&wg_u2_sc);
+        let wgu_u2_bp = dev.create_u32(&wu_u2_bp);
+        let wgu_u2_sc = dev.create_u32(&wu_u2_sc);
+        let wgd_u2_bp = dev.create_u32(&wd_u2_bp);
+        let wgd_u2_sc = dev.create_u32(&wd_u2_sc);
+        let wgtile_meta = dev.empty_u32(896 * 34);
+        let wgtile_cnt = dev.empty_u32(1);
+        let wgtiles = Some((&wgtile_meta, &wgtile_cnt));
 
         let wx: Vec<f32> = (0..wbatch * wh)
             .map(|i| (((i * 19 + 7) % 53) as f32 - 26.0) * 0.04)
@@ -13758,6 +13802,8 @@ mod tests {
         let wgact_rot = dev.empty_f32(wbatch * wk * wd_ff);
         let wgslot = dev.empty_f32(wbatch * wk * wh);
         let wgout = dev.empty_f32(wbatch * wh);
+        let tiles_prebuilt =
+            moe::moe_wmma_tile16_eligible(&dev, wbatch, wh, wd_ff, wk, wgx_rot.len);
         let wcpu = |g: &[Vec<f32>], u: &[Vec<f32>], d: &[Vec<f32>]| -> Vec<f32> {
             let mut out = vec![0.0f32; wbatch * wh];
             for t in 0..wbatch {
@@ -13841,7 +13887,7 @@ mod tests {
             &wgu_u3_sc,
             &wgx_rot,
             &wgtidx,
-            None,
+            wgtiles,
             &wgact,
             Some(&wgact_rot),
             wbatch,
@@ -13852,9 +13898,22 @@ mod tests {
             linear_beta,
             2,
         );
-        moe::moe_stage2_u3_tmac_64(
-            &dev, &wgd_u3_bp, &wgd_u3_sc, &wgact_rot, &wgtidx, &wgtw, None, &wgout, wbatch, wh,
-            wd_ff, wk,
+        moe::moe_stage2_u3_tmac_64_ex(
+            &dev,
+            &wgd_u3_bp,
+            &wgd_u3_sc,
+            &wgact_rot,
+            &wgtidx,
+            &wgtw,
+            None,
+            Some(&wgslot),
+            wgtiles,
+            tiles_prebuilt,
+            &wgout,
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
         );
         let diff_wu3 = max_abs_diff(
             &dev.read_f32(&wgout).unwrap(),
@@ -13864,6 +13923,90 @@ mod tests {
             diff_wu3 < 0.08,
             "wmma tile16 u3_tmac_64 SiTU diff={diff_wu3}"
         );
+
+        moe::moe_stage1_u2_tmac_act_ex(
+            &dev,
+            &wgg_u2_bp,
+            &wgg_u2_sc,
+            &wgu_u2_bp,
+            &wgu_u2_sc,
+            &wgx_rot,
+            &wgtidx,
+            wgtiles,
+            &wgact,
+            Some(&wgact_rot),
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+            beta,
+            linear_beta,
+            2,
+        );
+        moe::moe_stage2_u2_tmac_ex(
+            &dev,
+            &wgd_u2_bp,
+            &wgd_u2_sc,
+            &wgact_rot,
+            &wgtidx,
+            &wgtw,
+            None,
+            Some(&wgslot),
+            wgtiles,
+            tiles_prebuilt,
+            &wgout,
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+        );
+        let diff_wu2 = max_abs_diff(
+            &dev.read_f32(&wgout).unwrap(),
+            &wcpu(&wg_u2_d, &wu_u2_d, &wd_u2_d),
+        );
+        assert!(diff_wu2 < 0.08, "wmma tile16 u2_tmac SiTU diff={diff_wu2}");
+
+        moe::moe_stage1_u2_tmac_act_ex(
+            &dev,
+            &wgg_u2_bp,
+            &wgg_u2_sc,
+            &wgu_u2_bp,
+            &wgu_u2_sc,
+            &wgx_rot,
+            &wgtidx,
+            wgtiles,
+            &wgact,
+            Some(&wgact_rot),
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+            beta,
+            linear_beta,
+            2,
+        );
+        moe::moe_stage2_u3_tmac_64_ex(
+            &dev,
+            &wgd_u3_bp,
+            &wgd_u3_sc,
+            &wgact_rot,
+            &wgtidx,
+            &wgtw,
+            None,
+            Some(&wgslot),
+            wgtiles,
+            tiles_prebuilt,
+            &wgout,
+            wbatch,
+            wh,
+            wd_ff,
+            wk,
+        );
+        let diff_w23 = max_abs_diff(
+            &dev.read_f32(&wgout).unwrap(),
+            &wcpu(&wg_u2_d, &wu_u2_d, &wd_u3_d),
+        );
+        assert!(diff_w23 < 0.08, "wmma tile16 u2->u3 SiTU diff={diff_w23}");
 
         moe::moe_stage1_u3_tmac_64_act(
             &dev,
@@ -13957,6 +14100,8 @@ mod tests {
         let mut g_u2_sc = Vec::new();
         let mut u_u2_bp = Vec::new();
         let mut u_u2_sc = Vec::new();
+        let mut d_u2_bp = Vec::new();
+        let mut d_u2_sc = Vec::new();
 
         let rb_h = dubu_core::DType::Q8_0.row_bytes(h).unwrap();
         let rb_d = dubu_core::DType::Q8_0.row_bytes(d_ff).unwrap();
@@ -14030,10 +14175,13 @@ mod tests {
 
             let gu2 = dubu_core::quantize_u2_tmac(&wg, d_ff, h).unwrap();
             let uu2 = dubu_core::quantize_u2_tmac(&wu, d_ff, h).unwrap();
+            let du2 = dubu_core::quantize_u2_tmac(&wd, h, d_ff).unwrap();
             g_u2_bp.extend_from_slice(&gu2.bitplanes);
             g_u2_sc.extend_from_slice(&gu2.scales);
             u_u2_bp.extend_from_slice(&uu2.bitplanes);
             u_u2_sc.extend_from_slice(&uu2.scales);
+            d_u2_bp.extend_from_slice(&du2.bitplanes);
+            d_u2_sc.extend_from_slice(&du2.scales);
 
             q_rows_into(&wg, d_ff, h, &mut g_q8_raw);
             q_rows_into(&wu, d_ff, h, &mut u_q8_raw);
@@ -14130,6 +14278,8 @@ mod tests {
         let gg_u2_sc = dev.create_u32(&g_u2_sc);
         let gu_u2_bp = dev.create_u32(&u_u2_bp);
         let gu_u2_sc = dev.create_u32(&u_u2_sc);
+        let gd_u2_bp = dev.create_u32(&d_u2_bp);
+        let gd_u2_sc = dev.create_u32(&d_u2_sc);
 
         let metrics = |got: &[f32], exp: &[f32]| -> (f64, f64) {
             let mut dot = 0.0f64;
@@ -14189,6 +14339,13 @@ mod tests {
             let gact_rot = dev.empty_f32(batch * k_used * d_ff);
             let gout = dev.empty_f32(batch * h);
             let gslot = dev.empty_f32(batch * k_used * h);
+            let n_slots = batch * k_used;
+            let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+            let gtile_meta = dev.empty_u32(max_tiles * 34);
+            let gtile_cnt = dev.empty_u32(1);
+            let tile_scratch = Some((&gtile_meta, &gtile_cnt));
+            let stage1_built_tiles =
+                moe::moe_wmma_tile16_eligible(&dev, batch, h, d_ff, k_used, gx_rot.len);
 
             let configs = [
                 (
@@ -14215,6 +14372,11 @@ mod tests {
                     "U2_TMAC -> U3_TMAC_64",
                     dubu_core::DType::U2_TMAC,
                     dubu_core::DType::U3_TMAC_64,
+                ),
+                (
+                    "U2_TMAC -> U2_TMAC",
+                    dubu_core::DType::U2_TMAC,
+                    dubu_core::DType::U2_TMAC,
                 ),
             ];
 
@@ -14267,7 +14429,7 @@ mod tests {
                             &gu_p24_sc,
                             &gx_rot,
                             &gtidx,
-                            None,
+                            tile_scratch,
                             &gact,
                             Some(&gact_rot),
                             batch,
@@ -14289,7 +14451,7 @@ mod tests {
                             &gtw,
                             None,
                             Some(&gslot),
-                            None,
+                            tile_scratch,
                             &gout,
                             batch,
                             h,
@@ -14308,7 +14470,7 @@ mod tests {
                             &gu_u3_sc,
                             &gx_rot,
                             &gtidx,
-                            None,
+                            tile_scratch,
                             &gact,
                             Some(&gact_rot),
                             batch,
@@ -14329,7 +14491,7 @@ mod tests {
                             &gtw,
                             None,
                             Some(&gslot),
-                            None,
+                            tile_scratch,
                             &gout,
                             batch,
                             h,
@@ -14348,7 +14510,7 @@ mod tests {
                             &gu_u3_sc,
                             &gx_rot,
                             &gtidx,
-                            None,
+                            tile_scratch,
                             &gact,
                             Some(&gact_rot),
                             batch,
@@ -14359,14 +14521,27 @@ mod tests {
                             linear_beta,
                             2,
                         );
-                        moe::moe_stage2_u3_tmac_64(
-                            &dev, &gd_u3_bp, &gd_u3_sc, &gact_rot, &gtidx, &gtw, None, &gout,
-                            batch, h, d_ff, k_used,
+                        moe::moe_stage2_u3_tmac_64_ex(
+                            &dev,
+                            &gd_u3_bp,
+                            &gd_u3_sc,
+                            &gact_rot,
+                            &gtidx,
+                            &gtw,
+                            None,
+                            Some(&gslot),
+                            tile_scratch,
+                            stage1_built_tiles,
+                            &gout,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
                         );
                     }
                     (dubu_core::DType::U2_TMAC, dubu_core::DType::U3_TMAC_64) => {
                         uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
-                        moe::moe_stage1_u2_tmac_act(
+                        moe::moe_stage1_u2_tmac_act_ex(
                             &dev,
                             &gg_u2_bp,
                             &gg_u2_sc,
@@ -14374,7 +14549,9 @@ mod tests {
                             &gu_u2_sc,
                             &gx_rot,
                             &gtidx,
+                            tile_scratch,
                             &gact,
+                            Some(&gact_rot),
                             batch,
                             h,
                             d_ff,
@@ -14383,15 +14560,61 @@ mod tests {
                             linear_beta,
                             2,
                         );
-                        uma_quant_kernels::fwht_rows_block32(
+                        moe::moe_stage2_u3_tmac_64_ex(
                             &dev,
-                            &gact,
+                            &gd_u3_bp,
+                            &gd_u3_sc,
                             &gact_rot,
-                            batch * k_used * d_ff,
+                            &gtidx,
+                            &gtw,
+                            None,
+                            Some(&gslot),
+                            tile_scratch,
+                            stage1_built_tiles,
+                            &gout,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
                         );
-                        moe::moe_stage2_u3_tmac_64(
-                            &dev, &gd_u3_bp, &gd_u3_sc, &gact_rot, &gtidx, &gtw, None, &gout,
-                            batch, h, d_ff, k_used,
+                    }
+                    (dubu_core::DType::U2_TMAC, dubu_core::DType::U2_TMAC) => {
+                        uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
+                        moe::moe_stage1_u2_tmac_act_ex(
+                            &dev,
+                            &gg_u2_bp,
+                            &gg_u2_sc,
+                            &gu_u2_bp,
+                            &gu_u2_sc,
+                            &gx_rot,
+                            &gtidx,
+                            tile_scratch,
+                            &gact,
+                            Some(&gact_rot),
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            beta,
+                            linear_beta,
+                            2,
+                        );
+                        moe::moe_stage2_u2_tmac_ex(
+                            &dev,
+                            &gd_u2_bp,
+                            &gd_u2_sc,
+                            &gact_rot,
+                            &gtidx,
+                            &gtw,
+                            None,
+                            Some(&gslot),
+                            tile_scratch,
+                            stage1_built_tiles,
+                            &gout,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
                         );
                     }
                     _ => unreachable!(),
