@@ -1,0 +1,35 @@
+---
+import type { ResolvedDoc } from '../lib/docs';
+import { withBase } from '../lib/paths';
+
+interface Props {
+  sections: Array<{
+    title: string;
+    items: Array<{ doc: ResolvedDoc; label: string; summary: string }>;
+  }>;
+  currentSlug: string;
+}
+
+const { sections, currentSlug } = Astro.props;
+---
+
+<nav aria-label="Documentation sections">
+  {sections.map((section) => (
+    <div class="sidebar-group">
+      <div class="sidebar-heading">{section.title}</div>
+      <ul class="sidebar-list">
+        {section.items.map((item) => {
+          const href = withBase(`/docs/${item.doc.slug}/`);
+          const active = item.doc.slug === currentSlug;
+          return (
+            <li>
+              <a href={href} aria-current={active ? 'page' : undefined}>
+                {item.label}
+              </a>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  ))}
+</nav>

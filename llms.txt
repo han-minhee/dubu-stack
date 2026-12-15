@@ -2,6 +2,7 @@
 
 Pure-Rust text inference and media serving on unified-memory hardware.
 
+- [Easy setup & Hugging Face models](docs/setup.md) covers `dubu init`, `dubu pull`, `dubu up`, bootstrap scripts, and self-hosted Hugging Face model catalogs.
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
 - [Packed experts](docs/engine/architecture.md#packed-experts) covers Inkling 2 Mini, Inkling 2 Small, ERNIE 5.5 Flash, and Qwen3.8 Flash Next GGUF layouts, distributed sharding, and GPU parity checks.
 - [Single-host serving](docs/deployment.md) covers the appliance and its model catalog.

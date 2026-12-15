@@ -1,0 +1,43 @@
+---
+import Starfield from './Starfield.astro';
+import { SITE_META, withBase } from '../lib/paths';
+---
+
+<section id="splash" class="splash-hero">
+  <Starfield />
+  <div class="splash-aurora" aria-hidden="true"></div>
+
+  <div class="container splash-inner">
+    <div class="splash-copy">
+      <div class="splash-eyebrow">
+        <span>Pure Rust</span>
+        <span aria-hidden="true">·</span>
+        <span>Unified Memory AI</span>
+      </div>
+      <h1>
+        <span class="gradient-text">Run frontier AI,</span>
+        <br />
+        on shared memory.
+      </h1>
+      <p class="splash-lead">
+        Dubu (<span lang="ko">두부</span>, tofu) is a Rust inference engine and ComfyUI media server built for computers with unified CPU and GPU RAM.
+      </p>
+      <div class="splash-ctas">
+        <a class="btn btn-splash-primary" href="#setup">Get started</a>
+        <a class="btn btn-splash-secondary" href={withBase('/docs/')}>Read docs</a>
+        <a class="btn btn-splash-secondary" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+
+    <div class="splash-visual">
+      <div class="lunar-halo" aria-hidden="true"></div>
+      <img
+        src={withBase('/dubu-icon.svg')}
+        alt="Dubu tofu cube emblem"
+        width="230"
+        height="230"
+        class="hero-float"
+      />
+    </div>
+  </div>
+</section>

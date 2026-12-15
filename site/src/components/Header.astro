@@ -1,0 +1,134 @@
+---
+import { SITE_META, withBase } from '../lib/paths';
+
+interface Props {
+  currentPath: string;
+  heroOverlay?: boolean;
+}
+
+const { currentPath, heroOverlay = false } = Astro.props;
+const homeHref = withBase('/');
+const docsHref = withBase('/docs/');
+const setupHref = withBase('/docs/setup/');
+const hardwareHref = withBase('/docs/engine/device-matrix/');
+
+const isHome = currentPath === homeHref || currentPath === '/';
+const isSetup = currentPath.startsWith(setupHref);
+const isHardware = currentPath.startsWith(hardwareHref);
+const isDocs = currentPath.startsWith(docsHref) && !isSetup && !isHardware;
+---
+
+<header
+  class:list={['site-header', 'is-wide', heroOverlay && 'site-header--overlay']}
+  data-scrolled={heroOverlay ? 'false' : undefined}
+  id="site-header"
+>
+  <div class="container header-inner">
+    <a class="brand-link" href={homeHref}>
+      <img src={withBase('/dubu-icon.svg')} alt="" width="28" height="28" />
+      <span>{SITE_META.name}</span>
+      <span class="brand-korean" lang="ko">{SITE_META.korean}</span>
+    </a>
+
+    <div class="header-actions">
+      <nav class="site-nav" aria-label="Primary">
+        <button
+          class="menu-button"
+          type="button"
+          popovertarget="site-menu"
+          popovertargetaction="toggle"
+          aria-controls="site-menu"
+        >
+          <span>Menu</span>
+        </button>
+
+        <ul id="site-menu" class="site-menu">
+          <li><a href={isHome ? '#setup' : setupHref} aria-current={isSetup ? 'page' : undefined}>Setup</a></li>
+          <li><a href={isHome ? '#features' : withBase('/docs/architecture/')}>Features</a></li>
+          <li><a href={isHome ? '#compatibility' : hardwareHref} aria-current={isHardware ? 'page' : undefined}>Hardware</a></li>
+          <li><a href={docsHref} aria-current={isDocs ? 'page' : undefined}>Docs</a></li>
+          <li><a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a></li>
+        </ul>
+      </nav>
+
+      <button type="button" class="icon-btn" id="open-search-btn" aria-label="Search documentation">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <span class="search-kbd">Ctrl K</span>
+      </button>
+
+      <button
+        type="button"
+        id="theme-toggle"
+        class="icon-btn"
+        aria-label="Switch to dark theme"
+        data-label-to-dark="Switch to dark theme"
+        data-label-to-light="Switch to light theme"
+      >
+        <span class="theme-icon-light" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </span>
+        <span class="theme-icon-dark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+        </span>
+      </button>
+    </div>
+  </div>
+</header>
+
+<script is:inline>
+  (function () {
+    var header = document.getElementById('site-header');
+    var inner = header ? header.querySelector('.header-inner') : null;
+    var menu = document.getElementById('site-menu');
+    if (!header || !inner || !menu || typeof ResizeObserver === 'undefined') return;
+
+    var lastCollapsedWidth = 0;
+
+    function measure() {
+      var wasOpen = menu.matches(':popover-open');
+      if (wasOpen && typeof menu.hidePopover === 'function') {
+        menu.hidePopover();
+      }
+      header.classList.add('is-wide');
+      menu.removeAttribute('popover');
+
+      var fits = inner.scrollWidth <= inner.clientWidth;
+      if (!fits) {
+        header.classList.remove('is-wide');
+        menu.setAttribute('popover', 'auto');
+        lastCollapsedWidth = header.clientWidth;
+        if (wasOpen && typeof menu.showPopover === 'function') {
+          menu.showPopover();
+        }
+      }
+    }
+
+    var ro = new ResizeObserver(function () {
+      if (header.classList.contains('is-wide') || header.clientWidth > lastCollapsedWidth) {
+        measure();
+      }
+    });
+    ro.observe(header);
+    ro.observe(menu);
+    measure();
+
+    if (header.classList.contains('site-header--overlay')) {
+      var splash = document.getElementById('splash');
+      function syncScrolled() {
+        var threshold = splash ? Math.max(40, splash.offsetHeight - header.offsetHeight - 16) : 40;
+        header.setAttribute('data-scrolled', window.scrollY > threshold ? 'true' : 'false');
+      }
+      syncScrolled();
+      window.addEventListener('scroll', syncScrolled, { passive: true });
+      window.addEventListener('resize', syncScrolled, { passive: true });
+    }
+  })();
+</script>

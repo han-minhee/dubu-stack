@@ -1,0 +1,104 @@
+<div id="starfield" class="starfield" aria-hidden="true">
+  <canvas id="starfield-canvas"></canvas>
+</div>
+
+<script is:inline>
+  (function () {
+    var COUNT = 450;
+    var SPEED = 0.08;
+    var container = document.getElementById('starfield');
+    var canvas = document.getElementById('starfield-canvas');
+    if (!container || !canvas) return;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var rafId = 0;
+
+    function createStar() {
+      return { x: 0, y: 0, z: 0, xPrev: 0, yPrev: 0 };
+    }
+
+    function updateStar(star, w, h, speed) {
+      star.xPrev = star.x;
+      star.yPrev = star.y;
+      star.z += speed * 0.067;
+      star.x += star.x * (speed * 0.0225) * star.z;
+      star.y += star.y * (speed * 0.0225) * star.z;
+      if (star.x > w / 2 || star.x < -w / 2 || star.y > h / 2 || star.y < -h / 2) {
+        star.x = Math.random() * w - w / 2;
+        star.y = Math.random() * h - h / 2;
+        star.xPrev = star.x;
+        star.yPrev = star.y;
+        star.z = 0;
+      }
+    }
+
+    function drawStar(c, star) {
+      c.lineWidth = Math.max(0.8, star.z * 1.15);
+      c.beginPath();
+      c.moveTo(star.x, star.y);
+      c.lineTo(star.xPrev, star.yPrev);
+      c.stroke();
+    }
+
+    var stars = [];
+    for (var i = 0; i < COUNT; i++) {
+      stars.push(createStar());
+    }
+
+    function setup() {
+      if (rafId) cancelAnimationFrame(rafId);
+      var w = container.clientWidth || window.innerWidth;
+      var h = container.clientHeight || window.innerHeight;
+      var dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.max(1, Math.floor(w * dpr));
+      canvas.height = Math.max(1, Math.floor(h * dpr));
+      canvas.style.width = w + 'px';
+      canvas.style.height = h + 'px';
+
+      ctx.setTransform(dpr, 0, 0, dpr, w * 0.5, h * 0.5);
+      ctx.strokeStyle = 'rgba(232, 240, 232, 0.48)';
+      ctx.fillStyle = 'rgba(10, 14, 12, 0.42)';
+
+      for (var i = 0; i < stars.length; i++) {
+        stars[i].x = Math.random() * w - w / 2;
+        stars[i].y = Math.random() * h - h / 2;
+        stars[i].xPrev = stars[i].x;
+        stars[i].yPrev = stars[i].y;
+        stars[i].z = Math.random();
+      }
+
+      if (reducedMotion) {
+        ctx.clearRect(-w / 2, -h / 2, w, h);
+        ctx.fillStyle = 'rgba(232, 240, 232, 0.55)';
+        for (var j = 0; j < stars.length; j++) {
+          var s = stars[j];
+          var r = 0.6 + s.z * 0.9;
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        return;
+      }
+
+      function frame() {
+        ctx.fillStyle = 'rgba(10, 14, 12, 0.45)';
+        ctx.fillRect(-w / 2, -h / 2, w, h);
+        for (var k = 0; k < stars.length; k++) {
+          var st = stars[k];
+          updateStar(st, w, h, SPEED);
+          drawStar(ctx, st);
+        }
+        rafId = requestAnimationFrame(frame);
+      }
+
+      rafId = requestAnimationFrame(frame);
+    }
+
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(setup).observe(container);
+    }
+    setup();
+  })();
+</script>

@@ -1,0 +1,17 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { withBase } from '../lib/paths';
+---
+
+<BaseLayout title="Page Not Found" description="The requested Dubu page could not be found." canonicalPath={withBase('/404.html')}>
+  <div class="container" style="padding-block: 4rem; max-inline-size: 40rem;">
+    <h1>Page not found</h1>
+    <p style="color: var(--color-text-muted); margin-block-end: 1.5rem;">
+      The requested route does not exist on this site. Check the documentation index or return to the homepage.
+    </p>
+    <div class="hero-ctas">
+      <a class="btn btn-primary" href={withBase('/')}>Go home</a>
+      <a class="btn" href={withBase('/docs/')}>Browse docs</a>
+    </div>
+  </div>
+</BaseLayout>

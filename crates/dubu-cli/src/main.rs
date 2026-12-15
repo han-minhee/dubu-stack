@@ -4,6 +4,7 @@ mod media;
 mod ops;
 mod quant_lab;
 mod quantize;
+mod setup_cmd;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -470,6 +471,19 @@ enum Commands {
         #[command(subcommand)]
         action: Box<lora_cmd::LoraAction>,
     },
+    /// Initialize Dubu local config/cache or a Linux appliance workspace
+    #[command(visible_alias = "setup")]
+    Init(setup_cmd::InitArgs),
+    /// Download and verify a GGUF model from Hugging Face or the Dubu catalog
+    Pull(setup_cmd::PullArgs),
+    /// Manage locally downloaded models and inspect catalog entries
+    Models {
+        #[command(subcommand)]
+        action: Option<setup_cmd::ModelsAction>,
+    },
+    /// Start serving a pulled or catalog model on the OpenAI-compatible HTTP API
+    #[command(visible_alias = "start")]
+    Up(setup_cmd::UpArgs),
 }
 
 fn parse_kv_dtype(s: &str) -> Result<KvDType> {
@@ -558,8 +572,22 @@ async fn async_main() -> Result<()> {
         Commands::Lora { action } => {
             return lora_cmd::run_lora_command(*action, &cli.backend);
         }
+        Commands::Init(args) => {
+            return setup_cmd::run_init(args, &cli.backend);
+        }
+        Commands::Pull(args) => {
+            return setup_cmd::run_pull(args);
+        }
+        Commands::Models { action } => {
+            return setup_cmd::run_models(action);
+        }
         _ => {}
     }
+
+    let prepared_up = match &cli.command {
+        Commands::Up(args) => Some(setup_cmd::prepare_up(args)?),
+        _ => None,
+    };
 
     let pref = BackendPreference::parse(&cli.backend)?;
     let dev = UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")?;
@@ -570,7 +598,10 @@ async fn async_main() -> Result<()> {
         | Commands::Eval { .. }
         | Commands::Media { .. }
         | Commands::Ops { .. }
-        | Commands::Lora { .. } => {
+        | Commands::Lora { .. }
+        | Commands::Init(_)
+        | Commands::Pull(_)
+        | Commands::Models { .. } => {
             unreachable!()
         }
         Commands::Info => {
@@ -599,6 +630,7 @@ async fn async_main() -> Result<()> {
             lora,
             npu,
         } => {
+            let model = setup_cmd::resolve_model_input(&model);
             let (mut stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
             ssd.apply_to(&mut stack.ssd)?;
             npu.apply_to(&mut stack.npu)?;
@@ -650,6 +682,7 @@ async fn async_main() -> Result<()> {
             lora,
             npu,
         } => {
+            let model = model.map(|m| setup_cmd::resolve_model_input(&m));
             let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
             ssd.apply_to(&mut stack.ssd)?;
             npu.apply_to(&mut stack.npu)?;
@@ -730,6 +763,7 @@ async fn async_main() -> Result<()> {
                 ..ServerDefaults::default()
             };
             let lora_specs = lora.parse_specs()?;
+            let model = model.map(|m| setup_cmd::resolve_model_input(&m));
             let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
             let dist_cfg = dist.to_config()?;
             ssd.apply_to(&mut stack.ssd)?;
@@ -817,6 +851,7 @@ async fn async_main() -> Result<()> {
                 return dubu_server::serve(Arc::new(state), &format!("{host}:{port}")).await;
             }
             let model = model.context("provide --model or --catalog")?;
+            let model = setup_cmd::resolve_model_input(&model);
             let id = model_id.unwrap_or_else(|| {
                 model
                     .file_stem()
@@ -904,6 +939,77 @@ async fn async_main() -> Result<()> {
             };
             dubu_server::serve(state, &format!("{host}:{port}")).await
         }
+        Commands::Up(args) => {
+            let prepared = prepared_up.context("missing prepared up configuration")?;
+            let (mut stack, npu_probe) = resolve_stack_config(&dev, cli.config.as_deref())?;
+            if let Some(c) = args.ctx {
+                stack.engine.default_context_len = c;
+            }
+            if let Some(b) = args.max_batch {
+                stack.engine.default_max_batch = b;
+            }
+            stack.validate()?;
+            let kv_dt = resolve_kv_dtype(args.kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+            println!("Starting Dubu server:");
+            println!("  Model : {}", prepared.model_id);
+            println!("  File  : {}", prepared.model_path.display());
+            println!("  API   : http://{}:{}/v1", prepared.host, prepared.port);
+            println!(
+                "  Try   : curl http://{}:{}/v1/chat/completions -H \"Content-Type: application/json\" -d '{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello!\"}}]}}'",
+                prepared.host, prepared.port, prepared.model_id
+            );
+            let server_defaults = ServerDefaults::default();
+            let state = if args.lazy {
+                Arc::new(
+                    ServerState::with_config(
+                        dev,
+                        vec![CatalogModel {
+                            role: dubu_server::ModelRole::default(),
+                            id: prepared.model_id,
+                            path: prepared.model_path,
+                            max_context_len: stack.engine.default_context_len,
+                            kv_dtype: kv_dt,
+                            max_batch: Some(stack.engine.default_max_batch),
+                            repack_soa: !args.no_repack,
+                            ssd_offload: stack.ssd.clone(),
+                            npu_offload: stack.npu.clone(),
+                        }],
+                        stack,
+                    )
+                    .with_defaults(server_defaults),
+                )
+            } else {
+                let engine = Engine::load(
+                    dev.clone(),
+                    &prepared.model_path,
+                    EngineConfig {
+                        load_options: LoadOptions {
+                            repack_soa: !args.no_repack,
+                            use_cache: true,
+                            ssd_offload: stack.ssd.clone(),
+                        },
+                        max_context_len: stack.engine.default_context_len,
+                        kv_dtype: kv_dt,
+                        max_batch: stack.engine.default_max_batch,
+                        loras: Vec::new(),
+                        npu_offload: stack.npu.clone(),
+                        reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+                    },
+                )?;
+                Arc::new(
+                    ServerState::with_loaded_engine_config(
+                        dev,
+                        prepared.model_id,
+                        prepared.model_path,
+                        Arc::new(engine),
+                        stack,
+                        npu_probe,
+                    )
+                    .with_defaults(server_defaults),
+                )
+            };
+            dubu_server::serve(state, &format!("{}:{}", prepared.host, prepared.port)).await
+        }
         Commands::Worker {
             model,
             ctx,
@@ -939,8 +1045,10 @@ pub(crate) fn resolve_stack_config(
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
+    let default_cfg = dubu_ops::DubuPaths::resolve().config_path;
     let mut stack = match config_path {
         Some(path) => StackConfig::load_from_file(path)?,
+        None if default_cfg.is_file() => StackConfig::load_from_file(&default_cfg)?,
         None => StackConfig::for_hardware_with_topology(&dev.profile, &npu, &topo, cores),
     };
     stack.apply_env()?;
