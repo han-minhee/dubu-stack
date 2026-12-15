@@ -1,6 +1,6 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
-import Starfield from './Starfield.astro';
+import AmbientBackdrop from './AmbientBackdrop.astro';
 import InstallBar from './InstallBar.astro';
 import StylePreviewBar from './StylePreviewBar.astro';
 import { SITE_META, withBase } from '../lib/paths';
@@ -51,7 +51,7 @@ const columns = [
   bodyClass={`theme-moon moon--${variant}`}
 >
   <div class="moon-stage" data-moon-stage={variant}>
-    <Starfield mode={variant === 'obsidian' ? 'drift' : variant === 'eclipse' ? 'twinkle' : variant === 'jade' ? 'constellation' : variant === 'amber' ? 'motes' : variant} />
+    <AmbientBackdrop variant={variant} />
 
     {variant === 'jade' && <div class="moon-spotlight" aria-hidden="true"></div>}
     {variant === 'eclipse' && <div class="moon-limb" aria-hidden="true"></div>}
@@ -98,8 +98,8 @@ const columns = [
         {variant === 'jade' && <div class="moon-aurora" aria-hidden="true"></div>}
         {variant === 'amber' && (
           <>
-            <div class="moon-orbit moon-orbit--outer" aria-hidden="true"></div>
-            <div class="moon-orbit moon-orbit--inner" aria-hidden="true"></div>
+            <div class="moon-amber-aura" aria-hidden="true"></div>
+            <div class="moon-amber-ring" aria-hidden="true"></div>
           </>
         )}
         {variant === 'daylight' && (

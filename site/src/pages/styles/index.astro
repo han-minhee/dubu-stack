@@ -7,31 +7,31 @@ const variations = [
   {
     id: 'obsidian',
     title: '01 Obsidian',
-    vibe: 'Dark · Soy halo',
+    vibe: 'Dark · Soy mist',
     href: '/styles/moon-landing/',
   },
   {
     id: 'eclipse',
     title: '02 Eclipse',
-    vibe: 'Dark · Eclipse ring',
+    vibe: 'Dark · Indigo bloom',
     href: '/styles/moon-eclipse/',
   },
   {
     id: 'jade',
     title: '03 Jade',
-    vibe: 'Dark · Celadon',
+    vibe: 'Dark · Celadon mist',
     href: '/styles/moon-jade/',
   },
   {
     id: 'amber',
     title: '04 Amber',
-    vibe: 'Dark · Serif dusk',
+    vibe: 'Dark · Dusk glow',
     href: '/styles/moon-amber/',
   },
   {
     id: 'daylight',
     title: '05 Daylight',
-    vibe: 'Light · Morning sky',
+    vibe: 'Light · Morning wash',
     href: '/styles/moon-daylight/',
   },
   {
@@ -45,7 +45,7 @@ const variations = [
 
 <BaseLayout
   title="Moon variations"
-  description="Six Moon landing variations for Dubu across dark, light, and adaptive light/dark themes."
+  description="Six Moon landing variations for Dubu with soft blurred ambient backdrops across dark, light, and adaptive light/dark themes."
   canonicalPath={withBase('/styles/')}
   hideChrome={true}
   bodyClass="theme-gallery"
@@ -70,10 +70,8 @@ const variations = [
           <div class={`gal-thumb gal-thumb--${item.id}`} aria-hidden="true">
             {item.id === 'obsidian' && (
               <div class="t-stage">
-                <span class="t-star" style="inset-block-start: 20%; inset-inline-start: 22%;"></span>
-                <span class="t-star" style="inset-block-start: 26%; inset-inline-end: 20%;"></span>
-                <span class="t-star" style="inset-block-end: 24%; inset-inline-start: 30%;"></span>
-                <div class="t-glow t-glow--soy"></div>
+                <div class="t-blur t-blur--obsidian-a"></div>
+                <div class="t-blur t-blur--obsidian-b"></div>
                 <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
                 <div class="t-bar t-bar--dark"></div>
               </div>
@@ -81,8 +79,8 @@ const variations = [
 
             {item.id === 'eclipse' && (
               <div class="t-stage">
-                <span class="t-star t-star--ice" style="inset-block-start: 18%; inset-inline-start: 28%;"></span>
-                <span class="t-star t-star--ice" style="inset-block-start: 32%; inset-inline-end: 22%;"></span>
+                <div class="t-blur t-blur--eclipse-a"></div>
+                <div class="t-blur t-blur--eclipse-b"></div>
                 <div class="t-corona"></div>
                 <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
                 <div class="t-limb"></div>
@@ -91,15 +89,8 @@ const variations = [
 
             {item.id === 'jade' && (
               <div class="t-stage">
-                <svg class="t-constellation" viewBox="0 0 180 110" fill="none">
-                  <path d="M24 24L68 38L44 78ZM68 38L128 28L152 68" stroke="rgba(126,200,165,0.28)" stroke-width="0.9" />
-                  <circle cx="24" cy="24" r="1.5" fill="rgba(195,232,214,0.7)" />
-                  <circle cx="68" cy="38" r="1.5" fill="rgba(195,232,214,0.7)" />
-                  <circle cx="44" cy="78" r="1.5" fill="rgba(195,232,214,0.7)" />
-                  <circle cx="128" cy="28" r="1.5" fill="rgba(195,232,214,0.7)" />
-                  <circle cx="152" cy="68" r="1.5" fill="rgba(195,232,214,0.7)" />
-                </svg>
-                <div class="t-glow t-glow--jade"></div>
+                <div class="t-blur t-blur--jade-a"></div>
+                <div class="t-blur t-blur--jade-b"></div>
                 <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
                 <div class="t-bar t-bar--jade"></div>
               </div>
@@ -107,8 +98,9 @@ const variations = [
 
             {item.id === 'amber' && (
               <div class="t-stage">
-                <div class="t-orbit t-orbit--outer"></div>
-                <div class="t-orbit t-orbit--inner"></div>
+                <div class="t-blur t-blur--amber-a"></div>
+                <div class="t-blur t-blur--amber-b"></div>
+                <div class="t-ring-soft"></div>
                 <img src={withBase('/dubu-icon.svg')} alt="" width="32" height="32" />
                 <span class="t-amber-serif"><em>Shared memory.</em></span>
               </div>
@@ -116,7 +108,9 @@ const variations = [
 
             {item.id === 'daylight' && (
               <div class="t-stage">
-                <div class="t-day-pearl"></div>
+                <div class="t-blur t-blur--day-a"></div>
+                <div class="t-blur t-blur--day-b"></div>
+                <div class="t-blur t-blur--day-c"></div>
                 <div class="t-etched"></div>
                 <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
                 <div class="t-bar t-bar--light"></div>
@@ -125,8 +119,12 @@ const variations = [
 
             {item.id === 'horizon' && (
               <div class="t-split">
-                <div class="t-split-light"></div>
-                <div class="t-split-dark"></div>
+                <div class="t-split-light">
+                  <div class="t-blur t-blur--hor-light"></div>
+                </div>
+                <div class="t-split-dark">
+                  <div class="t-blur t-blur--hor-dark"></div>
+                </div>
                 <div class="t-split-center">
                   <div class="t-etched t-etched--split"></div>
                   <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
@@ -265,10 +263,10 @@ const variations = [
   }
 
   .gal-thumb--obsidian { background: #07080a; }
-  .gal-thumb--eclipse { background: radial-gradient(circle at 50% 42%, rgba(55, 48, 163, 0.26), #060711 72%); }
-  .gal-thumb--jade { background: radial-gradient(circle at 50% 40%, rgba(126, 200, 165, 0.14), #070d0b 75%); }
-  .gal-thumb--amber { background: radial-gradient(circle at 50% 40%, rgba(232, 168, 86, 0.14), #0c0907 75%); }
-  .gal-thumb--daylight { background: linear-gradient(180deg, #eff2f6 0%, #f7f6f2 75%); }
+  .gal-thumb--eclipse { background: #060711; }
+  .gal-thumb--jade { background: #070d0b; }
+  .gal-thumb--amber { background: #0c0907; }
+  .gal-thumb--daylight { background: #f7f6f2; }
 
   .t-stage {
     block-size: 100%;
@@ -288,40 +286,53 @@ const variations = [
     z-index: 2;
   }
 
-  .t-star {
+  .t-blur {
     position: absolute;
-    inline-size: 2px;
-    block-size: 2px;
     border-radius: 999px;
-    background: rgba(243, 241, 234, 0.68);
+    filter: blur(28px);
+    pointer-events: none;
   }
 
-  .t-star--ice {
-    background: rgba(165, 180, 252, 0.8);
+  .t-blur--obsidian-a {
+    inset-block-start: -10%;
+    inset-inline-start: 15%;
+    inline-size: 9rem;
+    block-size: 9rem;
+    background: rgba(230, 207, 160, 0.28);
   }
 
-  .t-glow {
-    position: absolute;
-    inline-size: 6.5rem;
-    block-size: 6.5rem;
-    border-radius: 999px;
+  .t-blur--obsidian-b {
+    inset-block-end: -15%;
+    inset-inline-end: 12%;
+    inline-size: 8rem;
+    block-size: 7rem;
+    background: rgba(148, 174, 152, 0.16);
   }
 
-  .t-glow--soy {
-    background: radial-gradient(circle, rgba(230, 207, 160, 0.22), transparent 72%);
+  .t-blur--eclipse-a {
+    inset-block-start: -12%;
+    inset-inline-start: 20%;
+    inline-size: 9.5rem;
+    block-size: 9rem;
+    background: rgba(99, 102, 241, 0.34);
   }
 
-  .t-glow--jade {
-    background: radial-gradient(circle, rgba(126, 200, 165, 0.24), transparent 72%);
+  .t-blur--eclipse-b {
+    inset-block-end: -10%;
+    inset-inline-end: 18%;
+    inline-size: 8.5rem;
+    block-size: 7rem;
+    background: rgba(216, 180, 254, 0.18);
   }
 
   .t-corona {
     position: absolute;
-    inline-size: 4.5rem;
-    block-size: 4.5rem;
+    inline-size: 5rem;
+    block-size: 5rem;
     border-radius: 999px;
-    background: conic-gradient(rgba(165, 180, 252, 0.7), rgba(99, 102, 241, 0.15), rgba(242, 244, 255, 0.6), rgba(165, 180, 252, 0.7));
-    filter: blur(6px);
+    background: conic-gradient(rgba(165, 180, 252, 0.55), rgba(99, 102, 241, 0.12), rgba(242, 244, 255, 0.45), rgba(165, 180, 252, 0.55));
+    filter: blur(12px);
+    opacity: 0.72;
   }
 
   .t-limb {
@@ -330,35 +341,51 @@ const variations = [
     inset-block-end: -5.2rem;
     block-size: 6.5rem;
     border-radius: 50%;
-    border-top: 1px solid rgba(165, 180, 252, 0.45);
-    box-shadow: 0 -8px 24px rgba(99, 102, 241, 0.3);
+    border-top: 1px solid rgba(165, 180, 252, 0.22);
+    box-shadow: 0 -10px 28px rgba(99, 102, 241, 0.28);
+    filter: blur(3px);
   }
 
-  .t-constellation {
-    position: absolute;
-    inset: 0;
-    inline-size: 100%;
-    block-size: 100%;
+  .t-blur--jade-a {
+    inset-block-start: -8%;
+    inset-inline-start: 18%;
+    inline-size: 9.5rem;
+    block-size: 9rem;
+    background: rgba(126, 200, 165, 0.28);
   }
 
-  .t-orbit {
+  .t-blur--jade-b {
+    inset-block-end: -12%;
+    inset-inline-end: 14%;
+    inline-size: 8.5rem;
+    block-size: 7.5rem;
+    background: rgba(45, 122, 106, 0.26);
+  }
+
+  .t-blur--amber-a {
+    inset-block-start: -8%;
+    inset-inline-start: 20%;
+    inline-size: 9.5rem;
+    block-size: 9rem;
+    background: rgba(232, 168, 86, 0.3);
+  }
+
+  .t-blur--amber-b {
+    inset-block-end: -12%;
+    inset-inline-end: 14%;
+    inline-size: 8rem;
+    block-size: 7rem;
+    background: rgba(196, 114, 72, 0.22);
+  }
+
+  .t-ring-soft {
     position: absolute;
     inset-block-start: 38%;
     transform: translateY(-50%);
+    inline-size: 4rem;
+    block-size: 4rem;
     border-radius: 999px;
-    border: 1px solid rgba(232, 168, 86, 0.28);
-  }
-
-  .t-orbit--inner {
-    inline-size: 3.8rem;
-    block-size: 3.8rem;
-    border-top-color: rgba(232, 168, 86, 0.72);
-  }
-
-  .t-orbit--outer {
-    inline-size: 5.5rem;
-    block-size: 5.5rem;
-    border-style: dashed;
+    border: 1px solid rgba(232, 168, 86, 0.22);
   }
 
   .t-amber-serif {
@@ -368,14 +395,28 @@ const variations = [
     color: #e8a856;
   }
 
-  .t-day-pearl {
-    position: absolute;
-    inset-block-start: 36%;
-    transform: translateY(-50%);
-    inline-size: 6.5rem;
+  .t-blur--day-a {
+    inset-block-start: -15%;
+    inset-inline-start: 14%;
+    inline-size: 9.5rem;
+    block-size: 9.5rem;
+    background: rgba(235, 204, 146, 0.62);
+  }
+
+  .t-blur--day-b {
+    inset-block-start: 15%;
+    inset-inline-end: 8%;
+    inline-size: 8.5rem;
+    block-size: 8.5rem;
+    background: rgba(176, 204, 242, 0.52);
+  }
+
+  .t-blur--day-c {
+    inset-block-end: -20%;
+    inset-inline-start: 28%;
+    inline-size: 9rem;
     block-size: 6.5rem;
-    border-radius: 999px;
-    background: radial-gradient(circle, rgba(217, 185, 126, 0.42), transparent 72%);
+    background: rgba(242, 214, 198, 0.44);
   }
 
   .t-etched {
@@ -385,12 +426,12 @@ const variations = [
     inline-size: 4.1rem;
     block-size: 4.1rem;
     border-radius: 999px;
-    border: 1px solid rgba(20, 20, 19, 0.14);
+    border: 1px solid rgba(20, 20, 19, 0.12);
   }
 
   .t-etched--split {
     inset-block-start: 50%;
-    border-color: rgba(147, 180, 220, 0.42);
+    border-color: rgba(147, 180, 220, 0.36);
   }
 
   .t-bar {
@@ -422,12 +463,34 @@ const variations = [
     grid-template-columns: 1fr 1fr;
   }
 
+  .t-split-light,
+  .t-split-dark {
+    position: relative;
+    overflow: hidden;
+  }
+
   .t-split-light {
-    background: linear-gradient(180deg, #eaedf2 0%, #f5f6f8 100%);
+    background: #f5f6f8;
   }
 
   .t-split-dark {
-    background: radial-gradient(circle at 20% 50%, rgba(147, 180, 220, 0.2), #090b0f 85%);
+    background: #090b0f;
+  }
+
+  .t-blur--hor-light {
+    inset-block-start: 10%;
+    inset-inline-end: -20%;
+    inline-size: 8rem;
+    block-size: 8rem;
+    background: rgba(164, 194, 232, 0.55);
+  }
+
+  .t-blur--hor-dark {
+    inset-block-start: 10%;
+    inset-inline-start: -20%;
+    inline-size: 8rem;
+    block-size: 8rem;
+    background: rgba(96, 140, 204, 0.34);
   }
 
   .t-split-center {

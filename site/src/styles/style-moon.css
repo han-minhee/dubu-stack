@@ -22,7 +22,7 @@ body.moon--obsidian {
   color-scheme: dark;
 }
 
-/* 02 Eclipse (dark · midnight indigo · rotating corona · limb arc) */
+/* 02 Eclipse (dark · midnight indigo · blurred corona · soft limb glow) */
 body.moon--eclipse {
   color-scheme: dark;
   --moon-bg: #060711;
@@ -30,10 +30,9 @@ body.moon--eclipse {
   --moon-muted: #9ca4c4;
   --moon-accent: #a5b4fc;
   --moon-line: rgba(165, 180, 252, 0.14);
-  --moon-stage-bg: radial-gradient(ellipse 80% 55% at 50% 42%, rgba(55, 48, 163, 0.16), transparent 72%);
 }
 
-/* 03 Jade (dark · deep celadon · constellation · pointer spotlight) */
+/* 03 Jade (dark · deep celadon · blurred aurora · pointer spotlight) */
 body.moon--jade {
   color-scheme: dark;
   --moon-bg: #070d0b;
@@ -41,10 +40,9 @@ body.moon--jade {
   --moon-muted: #87a396;
   --moon-accent: #7ec8a5;
   --moon-line: rgba(126, 200, 165, 0.14);
-  --moon-stage-bg: radial-gradient(circle at 50% 35%, rgba(126, 200, 165, 0.08), transparent 68%);
 }
 
-/* 04 Amber (dark · espresso dusk · orbital rings · serif display) */
+/* 04 Amber (dark · espresso dusk · blurred warm bloom · serif display) */
 body.moon--amber {
   color-scheme: dark;
   --moon-bg: #0c0907;
@@ -53,10 +51,9 @@ body.moon--amber {
   --moon-accent: #e8a856;
   --moon-line: rgba(232, 168, 86, 0.14);
   --moon-display-font: 'Instrument Serif', Georgia, serif;
-  --moon-stage-bg: radial-gradient(circle at 50% 36%, rgba(232, 168, 86, 0.1), transparent 68%);
 }
 
-/* 05 Daylight (light · porcelain morning sky · etched orbit) */
+/* 05 Daylight (light · porcelain morning sky · watercolor blurred clouds) */
 body.moon--daylight {
   color-scheme: light;
   --moon-bg: #f7f6f2;
@@ -64,12 +61,9 @@ body.moon--daylight {
   --moon-muted: #62615b;
   --moon-accent: #2d4a7c;
   --moon-line: rgba(20, 20, 19, 0.1);
-  --moon-stage-bg:
-    radial-gradient(ellipse 70% 55% at 50% 22%, rgba(217, 185, 126, 0.22), transparent 65%),
-    linear-gradient(180deg, #eff2f6 0%, #f7f6f2 68%);
 }
 
-/* 06 Horizon (adaptive light & dark · lunar horizon glow · theme toggle) */
+/* 06 Horizon (adaptive light & dark · soft horizon glow · theme toggle) */
 body.moon--horizon {
   color-scheme: light dark;
   --moon-bg: light-dark(#f5f6f8, #090b0f);
@@ -77,10 +71,6 @@ body.moon--horizon {
   --moon-muted: light-dark(#5c6370, #8f98a6);
   --moon-accent: light-dark(#3d5a80, #93b4dc);
   --moon-line: light-dark(rgba(18, 20, 23, 0.1), rgba(238, 241, 246, 0.12));
-  --moon-stage-bg: light-dark(
-    linear-gradient(180deg, #eaedf2 0%, #f5f6f8 68%),
-    radial-gradient(ellipse 80% 50% at 50% 44%, rgba(61, 90, 128, 0.16), transparent 72%)
-  );
 }
 
 body.moon--horizon:has(> head > meta[name='color-scheme'][content='dark']),
@@ -225,22 +215,22 @@ body.moon--horizon .moon-mark img {
   pointer-events: none;
 }
 
-/* Variant effect: Eclipse rotating corona + horizon limb */
+/* Variant effect: Eclipse soft blurred corona + diffused limb glow */
 .moon-corona {
   position: absolute;
-  inline-size: 10.5rem;
-  block-size: 10.5rem;
+  inline-size: 12.5rem;
+  block-size: 12.5rem;
   border-radius: 999px;
   background: conic-gradient(
     from 0deg,
-    rgba(165, 180, 252, 0.65),
+    rgba(165, 180, 252, 0.52),
+    rgba(99, 102, 241, 0.08),
+    rgba(242, 244, 255, 0.4),
     rgba(99, 102, 241, 0.1),
-    rgba(242, 244, 255, 0.5),
-    rgba(99, 102, 241, 0.12),
-    rgba(165, 180, 252, 0.65)
+    rgba(165, 180, 252, 0.52)
   );
-  filter: blur(10px);
-  opacity: 0.72;
+  filter: blur(22px);
+  opacity: 0.62;
   pointer-events: none;
 }
 
@@ -256,24 +246,26 @@ body.moon--horizon .moon-mark img {
   inset-block-end: -22rem;
   block-size: 26rem;
   border-radius: 50%;
-  border-top: 1px solid rgba(165, 180, 252, 0.35);
-  box-shadow: 0 -24px 80px rgba(99, 102, 241, 0.24);
+  border-top: 1px solid rgba(165, 180, 252, 0.18);
+  box-shadow: 0 -32px 100px rgba(99, 102, 241, 0.24);
+  filter: blur(4px);
   pointer-events: none;
   z-index: 1;
 }
 
-/* Variant effect: Jade aurora + interactive spotlight */
+/* Variant effect: Jade aurora + soft interactive spotlight */
 .moon-aurora {
   position: absolute;
-  inline-size: 14rem;
-  block-size: 14rem;
+  inline-size: 15.5rem;
+  block-size: 15.5rem;
   border-radius: 999px;
   background: radial-gradient(
     circle,
-    rgba(126, 200, 165, 0.2) 0%,
-    rgba(126, 200, 165, 0.05) 46%,
+    rgba(126, 200, 165, 0.22) 0%,
+    rgba(126, 200, 165, 0.06) 48%,
     transparent 74%
   );
+  filter: blur(18px);
   pointer-events: none;
 }
 
@@ -283,54 +275,50 @@ body.moon--horizon .moon-mark img {
   pointer-events: none;
   z-index: 1;
   background: radial-gradient(
-    30rem circle at var(--mx, 50%) var(--my, 38%),
-    rgba(126, 200, 165, 0.11),
+    34rem circle at var(--mx, 50%) var(--my, 38%),
+    rgba(126, 200, 165, 0.13),
     transparent 65%
   );
 }
 
-/* Variant effect: Amber concentric orbital rings */
-.moon-orbit {
-  position: absolute;
-  border-radius: 999px;
-  border: 1px solid rgba(232, 168, 86, 0.22);
-  pointer-events: none;
-}
-
-.moon-orbit--inner {
-  inline-size: 8.5rem;
-  block-size: 8.5rem;
-  border-top-color: rgba(232, 168, 86, 0.65);
-}
-
-.moon-orbit--outer {
-  inline-size: 12.25rem;
-  block-size: 12.25rem;
-  border-style: dashed;
-  border-color: rgba(232, 168, 86, 0.2);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .moon-orbit--inner {
-    animation: moon-spin 28s linear infinite;
-  }
-  .moon-orbit--outer {
-    animation: moon-spin-rev 44s linear infinite;
-  }
-}
-
-/* Variant effect: Daylight sunlit pearl & etched ring */
-.moon-day-wash {
+/* Variant effect: Amber soft feathered glow + hairline ring */
+.moon-amber-aura {
   position: absolute;
   inline-size: 15.5rem;
   block-size: 15.5rem;
   border-radius: 999px;
   background: radial-gradient(
     circle,
-    rgba(217, 185, 126, 0.34) 0%,
-    rgba(45, 74, 124, 0.06) 52%,
+    rgba(232, 168, 86, 0.24) 0%,
+    rgba(196, 114, 72, 0.08) 46%,
+    transparent 72%
+  );
+  filter: blur(20px);
+  pointer-events: none;
+}
+
+.moon-amber-ring {
+  position: absolute;
+  inline-size: 9.25rem;
+  block-size: 9.25rem;
+  border-radius: 999px;
+  border: 1px solid rgba(232, 168, 86, 0.18);
+  pointer-events: none;
+}
+
+/* Variant effect: Daylight sunlit pearl & delicate etched ring */
+.moon-day-wash {
+  position: absolute;
+  inline-size: 17rem;
+  block-size: 17rem;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle,
+    rgba(235, 204, 146, 0.36) 0%,
+    rgba(176, 204, 242, 0.14) 50%,
     transparent 74%
   );
+  filter: blur(22px);
   pointer-events: none;
 }
 
@@ -349,23 +337,25 @@ body.moon--horizon .moon-mark img {
   inset-block-end: -24rem;
   block-size: 26rem;
   border-radius: 50%;
-  border-top: 1px solid rgba(45, 74, 124, 0.14);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0));
+  border-top: 1px solid rgba(45, 74, 124, 0.08);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.78), rgba(255, 255, 255, 0));
+  filter: blur(10px);
   pointer-events: none;
   z-index: 1;
 }
 
-/* Variant effect: Horizon lunar band */
+/* Variant effect: Horizon soft lunar band */
 .moon-horizon-band {
   position: absolute;
   inset-inline: 0;
   inset-block-start: 46%;
-  block-size: 14rem;
+  block-size: 18rem;
   transform: translateY(-50%);
   background: light-dark(
-    radial-gradient(ellipse 65% 55% at 50% 50%, rgba(61, 90, 128, 0.1), transparent 72%),
-    radial-gradient(ellipse 65% 55% at 50% 50%, rgba(147, 180, 220, 0.12), transparent 72%)
+    radial-gradient(ellipse 68% 58% at 50% 50%, rgba(164, 194, 232, 0.24), transparent 72%),
+    radial-gradient(ellipse 68% 58% at 50% 50%, rgba(147, 180, 220, 0.16), transparent 72%)
   );
+  filter: blur(24px);
   pointer-events: none;
   z-index: 1;
 }
@@ -373,12 +363,6 @@ body.moon--horizon .moon-mark img {
 @keyframes moon-spin {
   to {
     transform: rotate(360deg);
-  }
-}
-
-@keyframes moon-spin-rev {
-  to {
-    transform: rotate(-360deg);
   }
 }
 
