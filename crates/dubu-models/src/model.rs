@@ -1218,7 +1218,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::DeepSeekV41(w) => {
-                let logits = crate::arch::deepseek41::gpu_forward_deepseek41(
+                let logits = crate::arch::deepseek41::gpu_forward_deepseek41_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -1230,6 +1230,7 @@ impl TransformerModel {
                     seq,
                     start_pos,
                     scratch,
+                    self.dist.as_ref(),
                 )?;
                 let up = self.dev.create_f32(&logits);
                 crate::arch::copy_slice(&self.dev, &up, &scratch.logits, 0, 0, logits.len());

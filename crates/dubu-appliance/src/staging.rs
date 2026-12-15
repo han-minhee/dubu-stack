@@ -88,15 +88,47 @@ impl Hub<'_> {
         candidate: bool,
         offline: bool,
     ) -> Result<Manifest> {
+        self.manifest_for_profile(nodes, None, path, candidate, offline)
+    }
+
+    pub fn manifest_for_profile(
+        &self,
+        nodes: usize,
+        profile: Option<&str>,
+        path: Option<&Path>,
+        candidate: bool,
+        offline: bool,
+    ) -> Result<Manifest> {
+        let file_name = match profile.filter(|s| !s.is_empty()) {
+            Some(name) => {
+                ensure!(
+                    name.len() <= 80
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        && !name.starts_with('-')
+                        && !name.ends_with('-'),
+                    "invalid profile name `{name}`"
+                );
+                format!("{name}.json")
+            }
+            None => match nodes {
+                1 => "100gb.json".to_owned(),
+                2 => "200gb-2node.json".to_owned(),
+                4 => "400gb-4node.json".to_owned(),
+                _ => format!("{nodes}-node.json"),
+            },
+        };
         let reader: Box<dyn Read> = match path {
-            Some(path) if path.is_dir() => Box::new(
-                File::open(path.join(format!("{nodes}-node.json")))
-                    .with_context(|| format!("open local manifest for {nodes} nodes"))?,
-            ),
+            Some(path) if path.is_dir() => {
+                Box::new(File::open(path.join(&file_name)).with_context(|| {
+                    format!("open local manifest {file_name} for {nodes} nodes")
+                })?)
+            }
             Some(path) => Box::new(File::open(path).context("open local manifest")?),
             None => {
                 ensure!(!offline, "offline mode requires DUBU_MANIFEST_FILE");
-                let response = self.fetch(&format!("configs/{nodes}-node.json"), 0)?;
+                let response = self.fetch(&format!("configs/{file_name}"), 0)?;
                 ensure!(
                     response.status() == StatusCode::OK,
                     "invalid Hub manifest response"
@@ -446,15 +478,17 @@ mod tests {
     #[test]
     fn offline_catalog_selects_the_configured_tier() -> Result<()> {
         let configs = tempfile::tempdir()?;
-        let one = configs.path().join("1-node.json");
-        let two = configs.path().join("2-node.json");
-        fs::write(
-            &one,
-            include_bytes!("../../../catalog/profiles/1-node.json"),
-        )?;
+        let one = configs.path().join("100gb.json");
+        let two = configs.path().join("200gb-2node.json");
+        let twenty = configs.path().join("20gb.json");
+        fs::write(&one, include_bytes!("../../../catalog/profiles/100gb.json"))?;
         fs::write(
             &two,
-            include_bytes!("../../../catalog/profiles/2-node.json"),
+            include_bytes!("../../../catalog/profiles/200gb-2node.json"),
+        )?;
+        fs::write(
+            &twenty,
+            include_bytes!("../../../catalog/profiles/20gb.json"),
         )?;
         let hub = Hub {
             repo: "",
@@ -463,6 +497,12 @@ mod tests {
         };
         assert_eq!(hub.manifest(1, Some(configs.path()), true, true)?.nodes, 1);
         assert_eq!(hub.manifest(2, Some(configs.path()), true, true)?.nodes, 2);
+        assert_eq!(
+            hub.manifest_for_profile(1, Some("20gb"), Some(configs.path()), true, true)?
+                .profile
+                .as_deref(),
+            Some("20gb")
+        );
         assert_eq!(hub.manifest(1, Some(&one), true, true)?.nodes, 1);
         assert!(hub.manifest(2, Some(&one), true, true).is_err());
         assert!(hub.manifest(4, Some(configs.path()), true, true).is_err());

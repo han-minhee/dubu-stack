@@ -5,61 +5,40 @@
   "redistribution": "upstream-or-local",
   "reference_gib": 650,
   "split_max_size": "40G",
-  "context": 32768,
+  "context": 65536,
   "slots": 1,
-  "cache": "q4_0",
+  "cache": "q4_h",
   "reasoning": "off",
   "requires_kv_layout": true,
   "variants": {
-    "2": {
-      "quant": "Q3_K_M",
-      "output_gib": 190,
-      "rules": "minimax-m3-1-flash-q3-k.types",
+    "200gb-2node": {
+      "quant": "UD-Q3_K_XL",
+      "output_gib": 181,
       "native_dry_run": true,
-      "allow_requantize": true,
       "calibration": "pooled"
     },
-    "4": {
-      "quant": "Q3_K_M",
-      "output_gib": 190,
-      "rules": "minimax-m3-1-flash-gfx1151.types",
+    "400gb-4node": {
+      "quant": "UD-Q8_K_XL",
+      "output_gib": 242,
       "native_dry_run": true,
-      "allow_requantize": true,
       "calibration": "pooled"
     }
   },
   "dubu_recipes": {
+    "m31-maxqual": {
+      "tp": 2,
+      "kv_dtype": "q4_h",
+      "context": 65536,
+      "speculative_default": "pld++ + u_prog24_self_draft"
+    },
     "m31-1m-hq": {
       "tp": 2,
       "kv_dtype": "q4_h",
       "context": 1048576,
-      "weights_gib_per_node": 89.2,
+      "weights_gib_per_node": 89.40,
       "kv_ik_gib_per_node_at_max_ctx": 19.99,
-      "speculative_default": "pld++ + u_prog24_self_draft"
-    },
-    "m31-maxqual-256k": {
-      "tp": 2,
-      "kv_dtype": "q4_h",
-      "context": 524288,
-      "weights_gib_per_node": 99.75,
-      "kv_ik_gib_per_node_at_max_ctx": 9.96,
-      "speculative_default": "pld++ + u_prog24_self_draft"
-    },
-    "m31-maxqual-tight": {
-      "tp": 2,
-      "kv_dtype": "q4_h",
-      "context": 262144,
-      "weights_gib_per_node": 104.18,
-      "kv_ik_gib_per_node_at_max_ctx": 4.98,
-      "speculative_default": "pld++ + u_prog24_self_draft"
-    },
-    "m31-uprog24-all": {
-      "tp": 2,
-      "kv_dtype": "q4_h",
-      "context": 131072,
-      "weights_gib_per_node": 107.34,
-      "kv_ik_gib_per_node_at_max_ctx": 2.49,
-      "speculative_default": "pld++ + u_prog24_self_draft"
+      "speculative_default": "pld++ + u_prog24_self_draft",
+      "note": "Verified on gpu01+gpu02 TP2 over USB4-RDMA: 151.6-155.1 tok/s prefill, 11.37 / 10.10 tok/s decode (@512/@2048), PPL 53.84, 84.6% behavioral (22/26), 83.3% RULER (5/6), 0.00% degeneracy."
     }
   }
 }

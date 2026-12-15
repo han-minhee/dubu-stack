@@ -25,6 +25,8 @@ pub enum Kind {
 pub enum Cache {
     F16,
     Q4_0,
+    #[serde(rename = "q4_h")]
+    Q4H,
     Q8_0,
 }
 
@@ -33,6 +35,7 @@ impl Cache {
         match self {
             Self::F16 => "f16",
             Self::Q4_0 => "q4_0",
+            Self::Q4H => "q4_h",
             Self::Q8_0 => "q8_0",
         }
     }
@@ -209,7 +212,9 @@ pub struct Manifest {
     pub schema: u64,
     pub nodes: usize,
     pub status: String,
-    pub reserve_gib: Vec<u64>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    pub limit_gib: Vec<u64>,
     pub default_generation: Option<String>,
     #[serde(default)]
     pub live_generation: Option<String>,
@@ -305,12 +310,21 @@ impl Manifest {
             "unknown manifest schema or tier"
         );
         ensure!(
+            !source
+                .get("profile")
+                .is_some_and(serde_json::Value::is_null),
+            "null profile"
+        );
+        if let Some(profile) = &manifest.profile {
+            ensure!(valid_id(profile), "invalid profile name");
+        }
+        ensure!(
             manifest.status == "qualified" || (allow_candidate && manifest.status == "candidate"),
             "catalog tier is not qualified"
         );
         ensure!(
-            manifest.reserve_gib.len() == nodes && !manifest.reserve_gib.contains(&0),
-            "missing per-node runtime reserves"
+            manifest.limit_gib.len() == nodes && !manifest.limit_gib.contains(&0),
+            "missing per-node LLM memory limits"
         );
         ensure!(
             (1..=32).contains(&manifest.models.len()),
@@ -510,17 +524,18 @@ fn selections(value: &str) -> Result<HashSet<&str>> {
 
 pub fn generation_budget(manifest: &Manifest, nodes: &[u64], measured: &[u64]) -> Result<Vec<u64>> {
     ensure!(
-        nodes.len() == manifest.reserve_gib.len() && measured.len() == manifest.models.len(),
+        nodes.len() == manifest.limit_gib.len() && measured.len() == manifest.models.len(),
         "model or node capacity count mismatch"
     );
     let mut budgets = nodes
         .iter()
-        .zip(&manifest.reserve_gib)
-        .map(|(total, reserve)| {
-            total
-                .checked_sub(*reserve)
-                .filter(|n| *n > 0)
-                .context("runtime reserve exceeds node capacity")
+        .zip(&manifest.limit_gib)
+        .map(|(total, limit)| {
+            ensure!(
+                *total >= *limit,
+                "node capacity ({total} GiB) is below profile LLM memory limit ({limit} GiB)"
+            );
+            Ok(*limit)
         })
         .collect::<Result<Vec<_>>>()?;
     let required = manifest
@@ -581,32 +596,98 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checked_in_tiers_select_gemma_and_default_embedding() -> Result<()> {
-        for (nodes, raw) in [
+    fn checked_in_profiles_validate_and_fit_within_declared_budget() -> Result<()> {
+        for (expected_profile, nodes, raw) in [
             (
+                "20gb",
                 1,
-                include_bytes!("../../../catalog/profiles/1-node.json").as_slice(),
+                include_bytes!("../../../catalog/profiles/20gb.json").as_slice(),
             ),
             (
+                "28gb",
+                1,
+                include_bytes!("../../../catalog/profiles/28gb.json").as_slice(),
+            ),
+            (
+                "42gb",
+                1,
+                include_bytes!("../../../catalog/profiles/42gb.json").as_slice(),
+            ),
+            (
+                "56gb",
+                1,
+                include_bytes!("../../../catalog/profiles/56gb.json").as_slice(),
+            ),
+            (
+                "84gb",
+                1,
+                include_bytes!("../../../catalog/profiles/84gb.json").as_slice(),
+            ),
+            (
+                "100gb",
+                1,
+                include_bytes!("../../../catalog/profiles/100gb.json").as_slice(),
+            ),
+            (
+                "180gb",
+                1,
+                include_bytes!("../../../catalog/profiles/180gb.json").as_slice(),
+            ),
+            (
+                "200gb-2node",
                 2,
-                include_bytes!("../../../catalog/profiles/2-node.json").as_slice(),
+                include_bytes!("../../../catalog/profiles/200gb-2node.json").as_slice(),
             ),
             (
+                "400gb-4node",
                 4,
-                include_bytes!("../../../catalog/profiles/4-node.json").as_slice(),
+                include_bytes!("../../../catalog/profiles/400gb-4node.json").as_slice(),
+            ),
+            (
+                "480gb",
+                1,
+                include_bytes!("../../../catalog/profiles/480gb.json").as_slice(),
             ),
         ] {
             assert!(Manifest::parse(raw, nodes, false).is_err());
-            let mut manifest = Manifest::parse(raw, nodes, true)?;
-            assert_eq!(manifest.select("", "", "")?, "gemma-4-31b");
-            assert_eq!(manifest.models.len(), 2);
-            assert_eq!(manifest.models[1].id, DEFAULT_EMBEDDING);
-            let budgets = generation_budget(
-                &manifest,
-                &vec![110; nodes],
-                &[2_805 * 1024 * 1024, 469_762_048],
-            )?;
-            assert!(budgets[0] < 110);
+            let parsed = Manifest::parse(raw, nodes, true)?;
+            assert_eq!(parsed.profile.as_deref(), Some(expected_profile));
+
+            for model in parsed.models.iter().filter(|m| m.kind == Kind::Generation) {
+                let mut per_model = Manifest::parse(raw, nodes, true)?;
+                per_model.select(&model.id, "", "")?;
+                let kv: Vec<u64> = per_model
+                    .models
+                    .iter()
+                    .map(|m| m.kv_bytes.unwrap_or_default())
+                    .collect();
+                let budgets = generation_budget(&per_model, &parsed.limit_gib, &kv)?;
+                assert!(
+                    budgets[0] < parsed.limit_gib[0],
+                    "{expected_profile}/{} budget did not reserve embeddings headroom under hard roof",
+                    model.id
+                );
+            }
+
+            if let Some(live) = &parsed.live_generation {
+                assert!(
+                    parsed
+                        .models
+                        .iter()
+                        .any(|m| m.kind == Kind::Generation && m.id == *live),
+                    "{expected_profile}: invalid live_generation {live}"
+                );
+            }
+
+            let mut selected = Manifest::parse(raw, nodes, true)?;
+            let default_id = selected.select("", "", "")?;
+            assert_eq!(
+                Some(default_id.as_str()),
+                parsed.default_generation.as_deref(),
+                "{expected_profile}: default generation mismatch"
+            );
+            assert_eq!(selected.models.len(), 2);
+            assert_eq!(selected.models[1].id, DEFAULT_EMBEDDING);
         }
         Ok(())
     }
@@ -614,7 +695,7 @@ mod tests {
     #[test]
     fn selection_explains_a_model_available_on_a_larger_tier() -> Result<()> {
         let mut value: serde_json::Value =
-            serde_json::from_slice(include_bytes!("../../../catalog/profiles/1-node.json"))?;
+            serde_json::from_slice(include_bytes!("../../../catalog/profiles/100gb.json"))?;
         value["minimum_nodes"] = serde_json::json!({"pair-model": 2});
         let mut manifest = Manifest::parse(&serde_json::to_vec(&value)?, 1, true)?;
         let error = manifest.select("pair-model", "", "").unwrap_err();
@@ -625,29 +706,16 @@ mod tests {
     }
 
     #[test]
-    fn checked_in_tiers_declare_valid_live_generation() -> Result<()> {
-        for (nodes, raw) in [
-            (
-                1,
-                include_bytes!("../../../catalog/profiles/1-node.json").as_slice(),
-            ),
-            (
-                2,
-                include_bytes!("../../../catalog/profiles/2-node.json").as_slice(),
-            ),
-            (
-                4,
-                include_bytes!("../../../catalog/profiles/4-node.json").as_slice(),
-            ),
-        ] {
-            let manifest = Manifest::parse(raw, nodes, true)?;
-            assert_eq!(manifest.live_generation.as_deref(), Some("qwen4-35b-a3b"));
-        }
-
+    fn rejects_invalid_live_generation_and_null_profile_metadata() -> Result<()> {
         let mut bad: serde_json::Value =
-            serde_json::from_slice(include_bytes!("../../../catalog/profiles/1-node.json"))?;
+            serde_json::from_slice(include_bytes!("../../../catalog/profiles/100gb.json"))?;
         bad["live_generation"] = serde_json::json!(DEFAULT_EMBEDDING);
         assert!(Manifest::parse(&serde_json::to_vec(&bad)?, 1, true).is_err());
+
+        let mut null_profile: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../catalog/profiles/100gb.json"))?;
+        null_profile["profile"] = serde_json::Value::Null;
+        assert!(Manifest::parse(&serde_json::to_vec(&null_profile)?, 1, true).is_err());
         Ok(())
     }
 }

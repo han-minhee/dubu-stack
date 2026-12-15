@@ -102,6 +102,18 @@ fn fused_swiglu_oai_kernel(
     }
 }
 
+/// Fused SwiGLU clamped (DeepSeek V4.1): `silu(min(gate, limit)) * clamp(up, -limit, limit)`.
+#[cube(launch_unchecked)]
+fn fused_swiglu_clamped_kernel(gate: &[f32], up: &[f32], out: &mut [f32], total: u32, limit: f32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        let g = f32::min(gate[idx], limit);
+        let u = f32::min(f32::max(up[idx], -limit), limit);
+        let sig = 1.0f32 / (1.0f32 + f32::exp(-g));
+        out[idx] = g * sig * u;
+    }
+}
+
 /// Fused SiTU (Inkling 2): `beta * tanh(gate / beta) * sigmoid(gate) * lb_up`.
 #[cube(launch_unchecked)]
 fn fused_situ_kernel(
@@ -437,6 +449,31 @@ pub fn fused_swiglu_oai(
             out.as_arg(),
             total_elems as u32,
             alpha,
+            limit,
+        );
+    }
+    dev.record_launch();
+}
+
+pub fn fused_swiglu_clamped(
+    dev: &UmaDevice,
+    gate: &GpuBuffer,
+    up: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+    limit: f32,
+) {
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        fused_swiglu_clamped_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            gate.as_arg(),
+            up.as_arg(),
+            out.as_arg(),
+            total_elems as u32,
             limit,
         );
     }

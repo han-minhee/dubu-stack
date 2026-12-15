@@ -221,6 +221,7 @@ impl ExecutionScratch {
             crate::config::ModelArch::Inkling2 | crate::config::ModelArch::Inkling2Loop
         );
         let is_ernie55 = cfg.arch == crate::config::ModelArch::Ernie55;
+        let is_dsv41 = cfg.arch == crate::config::ModelArch::DeepSeekV41;
         let is_qwen4 = cfg.arch == crate::config::ModelArch::Qwen4;
         let hc_lr = f.qwen4.hc_low_rank.max(256);
         let q4_k_used = cfg.n_experts_used.max(1);
@@ -236,7 +237,7 @@ impl ExecutionScratch {
         let q4_max_sel = (f.qwen4.qsa_top_k + q4_qsa_ratio).max(1);
         let q4_ple_v_dim = (f.qwen4.ple_n_heads * cfg.head_dim).max(stream_hidden);
         let routed_len = |n: usize| {
-            if is_qwen4 || is_inkling || is_ernie55 {
+            if is_qwen4 || is_inkling || is_ernie55 || is_dsv41 {
                 n.max(1)
             } else {
                 1
@@ -393,7 +394,7 @@ impl ExecutionScratch {
             comm_b1_bf16_tx: dev.empty_u32(cfg.hidden_size.div_ceil(2).max(1)),
             comm_b1_bf16_rx: dev.empty_u32(cfg.hidden_size.div_ceil(2).max(1)),
             comm_b1_f32: dev.empty_f32(cfg.hidden_size.max(1)),
-            mm_normed_fwht: dev.empty_f32(if is_mm || is_inkling || is_ernie55 {
+            mm_normed_fwht: dev.empty_f32(if is_mm || is_inkling || is_ernie55 || is_dsv41 {
                 (max_batch * cfg.hidden_size.max(hy4_lat)).max(1)
             } else {
                 1
@@ -421,39 +422,41 @@ impl ExecutionScratch {
             mm_moe_act_rot: dev.empty_f32(mm_len(max_batch * q4_k_used * q4_d_ff)),
             mm_shared_out: dev.empty_f32(mm_len(max_batch * cfg.hidden_size)),
             mm_dense_act_rot: dev.empty_f32(mm_len(max_batch * max_inter)),
-            mm_comm_buf: dev.empty_f32(if is_hy4 || is_ernie55 {
+            mm_comm_buf: dev.empty_f32(if is_hy4 || is_ernie55 || is_dsv41 {
                 max_batch * cfg.hidden_size
             } else {
                 mm_len(cfg.hidden_size)
             }),
-            mm_comm_bf16_tx: dev.empty_u32(if is_hy4 || is_ernie55 {
+            mm_comm_bf16_tx: dev.empty_u32(if is_hy4 || is_ernie55 || is_dsv41 {
                 (max_batch * cfg.hidden_size).div_ceil(2)
             } else {
                 mm_len(cfg.hidden_size.div_ceil(2))
             }),
-            mm_comm_bf16_rx: dev.empty_u32(if is_hy4 || is_ernie55 {
+            mm_comm_bf16_rx: dev.empty_u32(if is_hy4 || is_ernie55 || is_dsv41 {
                 (max_batch * cfg.hidden_size).div_ceil(2)
             } else {
                 mm_len(cfg.hidden_size.div_ceil(2))
             }),
-            mm_comm_bf16_tx_host: if is_mm || is_hy4 || is_ernie55 {
+            mm_comm_bf16_tx_host: if is_mm || is_hy4 || is_ernie55 || is_dsv41 {
                 Vec::with_capacity(max_batch * cfg.hidden_size * 2)
             } else {
                 Vec::new()
             },
-            mm_comm_bf16_rx_host: if is_mm || is_hy4 || is_ernie55 {
+            mm_comm_bf16_rx_host: if is_mm || is_hy4 || is_ernie55 || is_dsv41 {
                 Vec::with_capacity(max_batch * cfg.hidden_size * 2)
             } else {
                 Vec::new()
             },
             mm_moe_slot_out: dev.empty_f32(1),
-            mm_moe_tile_meta: dev.empty_u32(if is_mm || is_qwen4 || is_inkling || is_ernie55 {
-                896 * 34
-            } else {
-                1
-            }),
+            mm_moe_tile_meta: dev.empty_u32(
+                if is_mm || is_qwen4 || is_inkling || is_ernie55 || is_dsv41 {
+                    896 * 34
+                } else {
+                    1
+                },
+            ),
             mm_moe_tile_count: dev.empty_u32(1),
-            mm_comm_host: if is_mm || is_hy4 || is_ernie55 {
+            mm_comm_host: if is_mm || is_hy4 || is_ernie55 || is_dsv41 {
                 Vec::with_capacity(max_batch * cfg.hidden_size)
             } else {
                 Vec::new()

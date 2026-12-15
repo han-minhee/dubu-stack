@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::dtype::{CoreError, DType, Result};
-use crate::memory::UmaMemoryBudget;
 use crate::repack::q8_0_row_strides;
 
 /// Empirical ~4.2 GiB (8-bit 4B model) threshold from ICLR 2026 memory-constrained scaling laws.
@@ -342,28 +341,45 @@ fn is_dtype_valid_for_shape(dt: DType, rows: usize, cols: usize) -> bool {
 }
 
 fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass) -> Vec<DType> {
-    let raw: &[DType] = match spec.role {
-        TensorRole::LockedF32 => &[DType::F32],
-        TensorRole::LmHead => &[DType::Q8_0, DType::U_PROG24],
-        TensorRole::TokenEmbedding => &[DType::Q8_0, DType::U_PROG24, DType::UQ4_BF],
-        TensorRole::Indexer | TensorRole::AttnValueOrOutput => &[DType::Q8_0, DType::U_PROG24],
-        TensorRole::SharedExpertOrDenseLead => {
-            if workload.is_precision_sensitive() {
-                &[DType::Q8_0, DType::U_PROG24]
-            } else {
+    let is_moe = spec.count > 1 || spec.name.contains("_exps.");
+    let raw: &[DType] = if is_moe {
+        match spec.role {
+            TensorRole::LockedF32 => &[DType::F32],
+            TensorRole::SharedExpertOrDenseLead => {
+                if workload.is_precision_sensitive() {
+                    &[DType::Q8_0, DType::U_PROG24]
+                } else {
+                    &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC_64]
+                }
+            }
+            TensorRole::SuperWeightDownProj
+            | TensorRole::EdgeLayerFfn
+            | TensorRole::BulkFfnOrExpert => &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC_64],
+            _ => &[DType::Q8_0, DType::U_PROG24],
+        }
+    } else {
+        match spec.role {
+            TensorRole::LockedF32 => &[DType::F32],
+            TensorRole::LmHead => &[DType::Q8_0, DType::U_PROG24],
+            TensorRole::TokenEmbedding => &[DType::Q8_0],
+            TensorRole::Indexer | TensorRole::AttnValueOrOutput => &[DType::Q8_0, DType::U_PROG24],
+            TensorRole::SharedExpertOrDenseLead => {
+                if workload.is_precision_sensitive() {
+                    &[DType::Q8_0, DType::U_PROG24]
+                } else {
+                    &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC]
+                }
+            }
+            TensorRole::SuperWeightDownProj | TensorRole::AttnQuery | TensorRole::EdgeLayerFfn => {
                 &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC]
             }
+            TensorRole::BulkFfnOrExpert => &[
+                DType::Q8_0,
+                DType::U_PROG24,
+                DType::U3_TMAC,
+                DType::U3_TMAC_64,
+            ],
         }
-        TensorRole::SuperWeightDownProj | TensorRole::AttnQuery | TensorRole::EdgeLayerFfn => {
-            &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC]
-        }
-        TensorRole::BulkFfnOrExpert => &[
-            DType::Q8_0,
-            DType::U_PROG24,
-            DType::U3_TMAC,
-            DType::U3_TMAC_64,
-            DType::U2_TMAC,
-        ],
     };
 
     let mut out: Vec<DType> = raw
@@ -393,6 +409,31 @@ fn pack_weights_knapsack(
     workload: WorkloadClass,
     weight_budget: u64,
 ) -> PackedWeights {
+    let name_to_idx: HashMap<&str, usize> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.as_str(), i))
+        .collect();
+    // Fused MoE Stage-1 kernels require ffn_gate_exps and ffn_up_exps on the same layer
+    // to share an identical packed DType.
+    let mut moe_sibling: HashMap<usize, usize> = HashMap::new();
+    for (i, s) in specs.iter().enumerate() {
+        if let Some(mate_name) = s
+            .name
+            .strip_suffix("ffn_gate_exps.weight")
+            .map(|p| format!("{p}ffn_up_exps.weight"))
+            .or_else(|| {
+                s.name
+                    .strip_suffix("ffn_up_exps.weight")
+                    .map(|p| format!("{p}ffn_gate_exps.weight"))
+            })
+            && let Some(&sib) = name_to_idx.get(mate_name.as_str())
+            && ladders[i] == ladders[sib]
+        {
+            moe_sibling.insert(i, sib);
+        }
+    }
+
     let mut ladder_pos = vec![0usize; specs.len()];
     let mut current_bytes: Vec<u64> = specs
         .iter()
@@ -436,6 +477,15 @@ fn pack_weights_knapsack(
         let new_b = specs[idx].bytes_for(ladders[idx][ladder_pos[idx]]);
         total_bytes = total_bytes - current_bytes[idx] + new_b;
         current_bytes[idx] = new_b;
+
+        if let Some(&sib) = moe_sibling.get(&idx)
+            && ladder_pos[sib] < ladder_pos[idx]
+        {
+            ladder_pos[sib] = ladder_pos[idx];
+            let new_sib_b = specs[sib].bytes_for(ladders[sib][ladder_pos[sib]]);
+            total_bytes = total_bytes - current_bytes[sib] + new_sib_b;
+            current_bytes[sib] = new_sib_b;
+        }
     }
 
     let dtypes = ladders
@@ -450,15 +500,13 @@ fn pack_weights_knapsack(
     }
 }
 
-/// Solve a joint weight-precision + KV-cache memory plan under a hard per-node RAM/VRAM ceiling.
+/// Solve a joint weight-precision + KV-cache memory plan under a hard per-node LLM memory ceiling.
 pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
 
     let budget_bytes = input.budget_bytes_per_node;
-    let reserve_bytes = input
-        .reserve_bytes_per_node
-        .unwrap_or_else(|| UmaMemoryBudget::for_system_uma(budget_bytes).reserve_bytes);
+    let reserve_bytes = input.reserve_bytes_per_node.unwrap_or(0);
     let usable = budget_bytes.saturating_sub(reserve_bytes);
     let scratch_bytes = input
         .scratch_bytes_per_node
@@ -855,5 +903,123 @@ mod tests {
         assert!(plan.fits);
         assert!(plan.exceeds_fast_interleaved);
         assert!(plan.advisories.iter().any(|a| a.contains("Flex Mode")));
+    }
+
+    #[test]
+    fn hard_roof_budget_does_not_subtract_hidden_reserve() {
+        let specs = synthetic_dense_8b_specs(32, 4096, 14336);
+        let plan = solve_budget_quant_plan(&BudgetPlanInput {
+            budget_bytes_per_node: 14 * GIB,
+            reserve_bytes_per_node: None,
+            scratch_bytes_per_node: Some(GIB),
+            kv_bytes_q8_per_node: 2 * GIB,
+            kv_bytes_q4h_per_node: GIB,
+            workload: WorkloadClass::Reasoning,
+            context_len: 32768,
+            concurrency: 1,
+            overtraining_d_over_n: None,
+            fast_interleaved_bytes: None,
+            tensors: specs,
+        });
+        assert_eq!(plan.reserve_bytes, 0);
+        assert!(plan.fits);
+        assert!(plan.total_bytes <= 14 * GIB);
+    }
+
+    #[test]
+    fn moe_3d_tensors_never_select_2d_only_u3_tmac() {
+        let specs = vec![
+            TensorPlanSpec {
+                name: "token_embd.weight".to_owned(),
+                role: TensorRole::TokenEmbedding,
+                rows: 151_936,
+                cols: 2304,
+                count: 1,
+                sensitivity_boost: 1.0,
+            },
+            TensorPlanSpec {
+                name: "blk.10.ffn_gate_exps.weight".to_owned(),
+                role: TensorRole::BulkFfnOrExpert,
+                rows: 1152,
+                cols: 2304,
+                count: 128,
+                sensitivity_boost: 1.0,
+            },
+            TensorPlanSpec {
+                name: "blk.10.ffn_up_exps.weight".to_owned(),
+                role: TensorRole::BulkFfnOrExpert,
+                rows: 1152,
+                cols: 2304,
+                count: 128,
+                sensitivity_boost: 1.2,
+            },
+            TensorPlanSpec {
+                name: "blk.10.ffn_down_exps.weight".to_owned(),
+                role: TensorRole::EdgeLayerFfn,
+                rows: 2304,
+                cols: 1152,
+                count: 128,
+                sensitivity_boost: 1.0,
+            },
+        ];
+        // Tight budget that forces compression of one member of the gate/up pair first
+        let plan = solve_budget_quant_plan(&BudgetPlanInput {
+            budget_bytes_per_node: 2 * GIB,
+            reserve_bytes_per_node: Some(0),
+            scratch_bytes_per_node: Some(256 * 1024 * 1024),
+            kv_bytes_q8_per_node: 256 * 1024 * 1024,
+            kv_bytes_q4h_per_node: 256 * 1024 * 1024,
+            workload: WorkloadClass::General,
+            context_len: 32768,
+            concurrency: 1,
+            overtraining_d_over_n: None,
+            fast_interleaved_bytes: None,
+            tensors: specs,
+        });
+        assert_eq!(plan.tensor_dtypes["token_embd.weight"], DType::Q8_0);
+        assert_eq!(
+            plan.tensor_dtypes["blk.10.ffn_gate_exps.weight"],
+            plan.tensor_dtypes["blk.10.ffn_up_exps.weight"]
+        );
+        for name in [
+            "blk.10.ffn_gate_exps.weight",
+            "blk.10.ffn_up_exps.weight",
+            "blk.10.ffn_down_exps.weight",
+        ] {
+            assert!(
+                matches!(
+                    plan.tensor_dtypes[name],
+                    DType::Q8_0 | DType::U_PROG24 | DType::U3_TMAC_64
+                ),
+                "3D MoE tensor {name} assigned unsupported dtype: {:?}",
+                plan.tensor_dtypes[name]
+            );
+        }
+    }
+
+    #[test]
+    fn budget_planner_never_assigns_two_bit_u2_tmac() {
+        let specs = synthetic_dense_8b_specs(32, 4096, 14336);
+        let plan = solve_budget_quant_plan(&BudgetPlanInput {
+            budget_bytes_per_node: 2 * GIB,
+            reserve_bytes_per_node: Some(256 * 1024 * 1024),
+            scratch_bytes_per_node: Some(256 * 1024 * 1024),
+            kv_bytes_q8_per_node: 512 * 1024 * 1024,
+            kv_bytes_q4h_per_node: 256 * 1024 * 1024,
+            workload: WorkloadClass::Knowledge,
+            context_len: 8192,
+            concurrency: 1,
+            overtraining_d_over_n: None,
+            fast_interleaved_bytes: None,
+            tensors: specs,
+        });
+        assert!(
+            !plan.fits,
+            "2 GiB must not falsely claim to fit an 8B model"
+        );
+        assert!(
+            plan.tensor_dtypes.values().all(|&dt| dt != DType::U2_TMAC),
+            "budget planner must never fall back to 2-bit U2_TMAC"
+        );
     }
 }

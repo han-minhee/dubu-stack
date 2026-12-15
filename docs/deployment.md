@@ -12,7 +12,7 @@ docker build -t dubu-image-comfy:gfx1151 -f deploy/docker/media-comfy.Dockerfile
 cargo build --locked --release -p dubu-appliance --bin dubu-deploy
 ```
 
-Set `DUBU_IMAGE=dubu:local`. Set `DUBU_SECRETS_DIR` and `HEAD_CACHE_DIR` to absolute host directories. Make them accessible to the container user. Put the API key in `api_key` and the TLS certificate and key in `tls.crt` and `tls.key` in the secrets directory. Bind the API to loopback for the first test.
+Set `DUBU_IMAGE=dubu:local`. Set `DUBU_SECRETS_DIR` and `HEAD_CACHE_DIR` to absolute host directories. Make them accessible to the container user. Put the API key in `api_key` and the TLS certificate and key in `tls.crt` and `tls.key` in the secrets directory. Bind the API to loopback for the first test. Set `DUBU_PROFILE` to one of the hard-roof LLM memory limit profiles in [catalog/profiles](../catalog/profiles) (`20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`) matching the maximum memory the model and KV cache may take up on your system (for example, pick `56gb` on a 64 GB system).
 
 Use the [one-node Qwen smoke catalog](../deploy/examples/qwen3-1-node.json) for a small test. Copy it to the secrets directory as `model.json`, set `DUBU_MANIFEST_FILE=/run/secrets/model.json` and `DUBU_ALLOW_CANDIDATE=1`, and stage the pinned GGUF as a regular file named by its SHA-256 under `HEAD_CACHE_DIR/models`. Set `DUBU_OFFLINE=1` for a fully staged run.
 

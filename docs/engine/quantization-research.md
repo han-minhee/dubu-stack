@@ -200,8 +200,91 @@ Building on 2025–2026 scaling laws and anti-collapse guidelines, `dubu-core`, 
    - **Expanded `4/6` + `FOCUS` Scale Search (`quantize_umx4_h_with_imatrix`) & Imatrix Outlier Ranking (`quantize_uspq3_with_imatrix`):** Searches `{6.0, 5.5, 5.0, 4.5, 4.0, 3.5}` plus ±1 `UE5M3` neighbors for `UMX4_H`, and ranks `U_SPQ3` sparse BF16 rescue slots by `imp[c] * w^2`.
 2. **Budget-Constrained Mixed-Precision Knapsack Planner (`crates/dubu-core/src/budget.rs`):**
    - Run `dubu quantize -i <model> --recipe budget --budget-gb <GB> --workload <reasoning|code|json-tools|general|knowledge> [--ctx <N>] [--batch <B>] [--d-over-n <ratio>] [--analyze]`.
-   - Protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and early/late/periodic-3rd `ffn_down` super-weights while solving marginal distortion per saved byte across `Q8_0 -> U_PROG24 -> U3_TMAC -> U3_TMAC_64 -> U2_TMAC`.
+   - Protects `lm_head`, `token_embd`, indexers, `attn_k/v/o`, shared experts, dense lead layers, and early/late/periodic-3rd `ffn_down` super-weights while solving marginal distortion per saved byte across `Q8_0 -> U_PROG24 -> U3_TMAC -> U3_TMAC_64` (enforcing a 3-bit `U3_TMAC_64` floor with no 2-bit `U2_TMAC` degradation).
    - Co-optimizes `Q8_0` vs `Q4_H` KV cache against the `~4.2 GiB` (`WEIGHT_EVICTION_THRESHOLD_BYTES`) boundary and surfaces workload/overtraining (`D/N > 1000`) advisories.
 3. **Anti-Collapse Evaluation Gates & Memory-Matched Pareto (`crates/dubu-bench/`):**
    - `dubu eval compare --preset prod-4bit` enforces `<= +1.5%` overall PPL, `<= +2.0%` worst single-domain PPL, `KLD P95 <= 0.15`, `KLD P99 <= 0.30`, and `<= 1.0 pp` drops on `json_schema` and `tool_call`, emitting symptom-guided `RemediationAdvice` diagnostics when gates fail.
    - `dubu eval frontier --include-kv` evaluates Pareto optimality against total resident memory (weights + KV cache + scratch).
+
+## Hard-Roof Setup Profiles & Multi-Host Benchmarks (2026-12-14..16)
+
+### Hard-Roof Budget Schema & Runtime Fixes
+
+- **Profile naming (`catalog/profiles/*.json`)**: Replaced machine-specific reserve names with 10 LLM hard-roof memory profiles (`limit_gib` in GiB): `20gb`, `28gb`, `42gb`, `56gb` (merged 64 GB laptop/workstation tier), `84gb`, `100gb`, `180gb`, `200gb-2node` (`[100,100]`), `400gb-4node` (`[100,100,100,100]`), and `480gb`.
+- **Quantization floor & unquantized rule**: No general 2-bit quantizations (`U2_TMAC`, `Q2_K`, `IQ2_*`, `IQ1_*`) and no `IQ3_XXS` in `QuantRecipe::Budget` (`crates/dubu-core/src/budget.rs`), except the dedicated DeepSeek-V4.1-Flash 2-node recipe (`deepseek41-2node-hq`, using `U2_TMAC` gate/up + `U3_TMAC_64` down + `Q8_0` dense/attention/shared/indexer/mHC + SSD-offloaded `F8_E4M3`+`F8_E8M0` Engram in `engram.dubu-shard`). Unquantized (`BF16`) is kept only where both memory and speed remain practical (so impractical dense `Inkling-2-Mini-BF16` at `1.60 tok/s` is excluded in favor of `Q8_0`); `lazy_table` SSD offload (`--ssd-offload ssd`) is enabled without a cap on Engram/PLE tables where decode throughput holds.
+- **Planner & runtime hardening (`crates/dubu-core/src/budget.rs`, `crates/dubu-models/`, `crates/dubu-cli/src/quantize.rs`, `crates/dubu-gguf/src/reader.rs`)**:
+  - `dubu quantize --recipe budget --budget-gb <N>` treats `<N>` directly as the LLM hard roof (no hidden OS reserve subtraction).
+  - MoE 3D expert tensors (`spec.count > 1 || _exps.`) filter out 2D-only `U3_TMAC` (selecting `U3_TMAC_64 | U_PROG24 | Q8_0`), `ffn_gate_exps`/`ffn_up_exps` pairs stay dtype-matched per layer, and `TokenEmbedding` stays locked to `Q8_0`.
+  - Packed `DType::Q5_1` MoE tensors (`Qwen3.8-Flash-Next-UD-Q4_K_XL`) route through parallel `Q8_0_SoA` requantization (`crates/dubu-models/src/arch/mod.rs`), enabling clean `100gb` 1-node (`87.35 GiB`) and `PP2` runs.
+  - Metadata-only GGUF split shard headers (`tensor_count == 0`, e.g., shard 1 of 4/5/7 in Unsloth splits) set `data_offset = c.pos` without corrupting alignment (`crates/dubu-gguf/src/reader.rs`).
+  - Streaming 2D TP quantizer (`write_streaming_host_2d` in `crates/dubu-cli/src/quantize.rs`) slices `BF16` and `Q8_0` column-wise on `shard_axis = Some(1)`, fixing `MiniMax-M3.1-Flash` dense layer `ffn_down.weight` TP2 sharding (`PPL 7.06M -> 53.84`, `84.6%` behavioral).
+
+### Kept Profile Matrix Across the 8 Target Models
+
+| Hard-Roof Profile | Nodes (`limit_gib`) | Kept Generation Models & Primary Quants | Notes |
+| --- | --- | --- | --- |
+| `20gb` | 1 (`[20]`) | `inkling-2-mini` (`UD-Q4_K_M` GGUF lock / `inkling2-mini-20gb` Dubu shard) | `inkling2-mini-20gb` (`14.85 GiB` resident) required for 24 GiB M4 UMA; `gemma-4-31b IQ4_NL` disqualified (`55.38 GiB` F16 bloat on HIP, OOM on M4) and `qwen4-35b-a3b` removed after 24 GiB M4 swap thrashing |
+| `28gb` | 1 (`[28]`) | `gemma-4-31b` (`Q4_K_M`), `inkling-2-mini` (`UD-Q4_K_M` / `inkling2-mini-28gb`), `qwen4-35b-a3b` (`UD-Q4_K_XL` / `qwen4-28gb` + SSD `lazy_table`) | `gemma-4-31b` `Q4_K_M` (`105.1`/`7.78 tok/s`, `90.6%`) beats `Q5_K_M` (`wgpu` hang, 9.4x slower HIP prefill); `inkling2-mini-28gb` (`22.45 GiB`) beats `UD-Q4_K_M` (`25.90 GiB`); `UD-Q4_K_M` `Qwen4` fails (`IQ4_XS` unsupported) |
+| `42gb` | 1 (`[42]`) | `gemma-4-31b` (`Q8_0`), `inkling-2-mini` (`Q8_0`), `qwen4-35b-a3b` (`Q8_0` + SSD `lazy_table`) | `Q8_0` baseline for all three sub-40B models |
+| `56gb` | 1 (`[56]`) | `gemma-4-31b` (`Q8_0`, 64K ctx), `inkling-2-mini` (`Q8_0`, 64K ctx), `qwen4-35b-a3b` (`Q8_0` + SSD `lazy_table`, 64K ctx) | Merged `mac-64gb` + `uma-56gb`; `Inkling-2-Mini-BF16` excluded (`1.60 tok/s`) |
+| `84gb` | 1 (`[84]`) | `gemma-4-31b` (`BF16`), `inkling-2-mini` (`Q8_0`), `qwen4-35b-a3b` (`BF16` + SSD `lazy_table`) | Single-node 96 GB class (`qwen3-8-flash-next` moved to `100gb` after measuring `87.35 GiB` resident GPU weights) |
+| `100gb` | 1 (`[100]`) | Adds `qwen3-8-flash-next` (`UD-Q4_K_XL` + SSD `lazy_table`, `87.35 GiB`), `hy4-flash` (`Q4_K_M_MTP_Q8_0` + SSD Engram) | Single-node 128 GB Strix Halo class |
+| `180gb` | 1 (`[180]`) | Adds `qwen3-8-flash-next` (`Q8_0` + SSD `lazy_table`), `hy4-flash` (`Q8_0` + SSD Engram) | `ernie-5-5-flash` removed (OOM / ROCm page fault `exit 139`, non-target) |
+| `200gb-2node` | 2 (`[100,100]`) | Adds `minimax-m3-1-flash` (`UD-Q3_K_XL` / `m31-1m-hq` TP2), `deepseek-4-1-flash` (`deepseek41-2node-hq` TP2 + `188.83 GiB` SSD Engram), `qwen3-8-flash-next` (`UD-Q4_K_XL` PP2 or `Q8_0`) | Strix Halo TP2/PP2 dual-node over USB4-RDMA |
+| `400gb-4node` | 4 (`[100,100,100,100]`) | Adds `minimax-m3-1-flash` (`UD-Q8_K_XL`), `deepseek-4-1-flash` (`UD-Q8_K_XL`), `qwen3-8-flash-next` (`BF16`), `inkling-2-small` (`Q8_0`) | Strix Halo 4-node cluster |
+| `480gb` | 1 (`[480]`) | `BF16` for sub-180B dense/MoE + `minimax-m3-1-flash` (`UD-Q8_K_XL`), `deepseek-4-1-flash` (`UD-Q8_K_XL`), `inkling-2-small` (`UD-Q8_K_XL`) | Single-node 512 GB class |
+
+### Empirical Cross-Host Benchmarks (2026-12-14: `win01`, `mac01`, `gpu01`, `gpu02`)
+
+Eval settings: `dubu-engine-native` (`wgpu` on Qualcomm Adreno X2-90 `win01`, `metal-native` on 24 GiB Apple M4 `mac01`, `rocm-hip` on AMD Radeon 8060S `gpu01`/`gpu02`), `--ctx 4096 --kv-dtype q8_0 --decode-tokens 32`, `PPL`/`KLD` vs `Q8_0` reference logits on `gpu01`.
+
+#### 1. `Inkling-2-Mini` (`dubu-shard` vs Unsloth GGUF)
+
+| Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | KLD Mean (vs Q8_0) | Behavioral |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `mac01` `UD-Q4_K_M.gguf` | Requests `25.41 GiB` (`24.95 GiB` weights) | - | - | - | - | Rejected by M4 UMA admission (`> 20.40 GiB`) |
+| `mac01` `dubu-20gb` (`.dubu-shard`) | `14718 + 432 + 58 MiB` (`14.85 GiB`, `4.78 bpw`) | `22.8 tok/s` | `7.50 tok/s` | `10.0777` | - | Zero swap on 24 GiB M4 |
+| `win01` `Q8_0.gguf` | `26520 + 576 + 109 MiB` (`26.57 GiB`, `8.61 bpw`) | `43.4 tok/s` | `7.81 tok/s` | `9.3363` | - | Baseline |
+| `win01` `UD-Q4_K_M.gguf` | `25550 + 576 + 109 MiB` (`25.62 GiB`, `8.29 bpw`) | `42.9 tok/s` | `7.94 tok/s` | `9.6580` | - | Larger & slower prefill than `dubu-28gb` |
+| `win01` `dubu-28gb` (`Q8_0+U_PROG24`) | `22984 + 576 + 109 MiB` (`23.11 GiB`, `7.46 bpw`) | `50.4 tok/s` | `7.68 tok/s` | `9.4433` | - | Beats `UD-Q4_K_M` on size, prefill & PPL |
+| `win01` `dubu-20gb` (`.dubu-shard`) | `14718 + 576 + 109 MiB` (`15.04 GiB`, `4.78 bpw`) | `22.8 tok/s` | `7.41 tok/s` | `10.3166` | - | Fits `20gb` hard roof |
+| `gpu01` `Q8_0.gguf` | `26520 + 768 + 1220 MiB` (`27.84 GiB`, `8.61 bpw`) | `44.1 tok/s` | `7.91 tok/s` | `9.6780` | `ref` | `34.4%` (`11/32`, `6.25%` degen) |
+| `gpu01` `UD-Q4_K_M.gguf` | `25550 + 768 + 1220 MiB` (`26.89 GiB`, `8.29 bpw`) | `40.0 tok/s` | `7.88 tok/s` | `9.5423` | `0.020526` | `34.6%` (`9/26`, `0%` degen) |
+| `gpu01` `dubu-28gb` (`Q8_0+U_PROG24`) | `22984 + 768 + 1220 MiB` (`24.39 GiB`, `7.46 bpw`) | `56.7 tok/s` | `8.06 tok/s` | `9.5205` | `0.034157` | `38.5%` (`10/26`, `0%` degen, beats `Q8_0` & `UD-Q4_K_M`) |
+| `gpu01` `dubu-20gb` (`.dubu-shard`) | `14718 + 768 + 1220 MiB` (`16.31 GiB`, `4.78 bpw`) | `110.2 tok/s` | `8.30 tok/s` | `10.5275` | `0.079966` | `34.6%` (`9/26`, 2.75x prefill vs `UD-Q4_K_M`, beats Dec 13 `Q5_K_M` PPL `10.9304`) |
+
+#### 2. `Gemma-4-31B-it` (`Q4_K_M` vs `UD-Q4_K_XL` vs `Q5_K_M` vs `Q8_0`)
+
+| Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | KLD Mean (vs Q8_0) | Behavioral / RULER |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `mac01` `Q4_K_M` | `19.26 GiB` weights | - | - | - | - | Swapped `9.18 GiB` on 24 GiB M4 (stopped; `> 20gb`) |
+| `win01` `Q4_K_M` | `19259 + 2180 + 274 MiB` (`21.20 GiB`, `4.09 bpw`) | `27.6 tok/s` | `5.22 tok/s` | `27.4848` | - | `90.6%` (`29/32`), `RULER 100%` |
+| `win01` `UD-Q4_K_XL` | `19736 + 2180 + 274 MiB` (`21.67 GiB`, `4.19 bpw`) | `10.6 tok/s` | `5.07 tok/s` | `32.3119` | - | 2.6x slower prefill & higher PPL than `Q4_K_M` |
+| `win01` `Q5_K_M` | `22440 MiB` weights | - | - | - | - | Failed (`cubecl_wgpu` device lost even at `--max-batch 128`) |
+| `gpu01` `Q8_0` | `31207 + 2600 + 3181 MiB` (`36.12 GiB`, `6.63 bpw`) | `141.4 tok/s` | `6.13 tok/s` | `24.9340` | `ref` | `90.6%` (`29/32`), `RULER 100%` |
+| `gpu01` `Q5_K_M` | `22440 + 2600 + 3181 MiB` (`27.56 GiB`, `4.77 bpw`) | `11.2 tok/s` | `6.18 tok/s` | `25.3593` | `0.131645` | `88.5%` (`23/26`), `RULER 100%` (slow untiled prefill) |
+| `gpu01` `UD-Q4_K_XL` | `19736 + 2600 + 3181 MiB` (`24.92 GiB`, `4.19 bpw`) | `54.5 tok/s` | `6.86 tok/s` | `27.2838` | `0.241168` | `88.5%` (`23/26`), `RULER 100%` (1.9x slower prefill vs `Q4_K_M`) |
+| `gpu01` `Q4_K_M` | `19259 + 2600 + 3181 MiB` (`24.45 GiB`, `4.09 bpw`) | `105.1 tok/s` | `7.78 tok/s` | `27.5186` | `0.309671` | `90.6%` (`29/32`), `RULER 100%` (recommended `28gb` winner) |
+
+#### 3. `Qwen4-35B-A3B` (`gpu01` + `win01`, SSD Engram vs Resident)
+
+| Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | Behavioral / RULER |
+| --- | --- | ---: | ---: | ---: | --- |
+| `gpu01` `Q8_0` (`--ssd-offload ssd`) | `36484 + 66 + 3163 MiB` (`38.78 GiB`, `9.01 bpw`) | `642.5 tok/s` | `37.62 tok/s` | `4.2833` | `57.7%`, `RULER 100%` |
+| `gpu01` `dubu-28gb` (`--ssd-offload ssd`) | `25895 + 66 + 3163 MiB` (`28.44 GiB`, `6.39 bpw`) | `439.4 tok/s` | `29.55 tok/s` | `4.2491` | `53.8%`, `RULER 100%` (beats `UD-Q4_K_XL` prefill 4.1x & decode +21%) |
+| `gpu01` `UD-Q4_K_XL` (`ssd` vs resident) | `24322 + 66 + 3163 MiB` (`26.90 GiB`, `6.00 bpw`) | `106.9` (`106.8`) | `24.34` (`24.39`) | `4.2189` (`4.2221`) | `50.0%`, `RULER 100%`; zero decode penalty from SSD offload |
+| `win01` `dubu-20gb` (`--ssd-offload ssd`) | `18178 + 55 + 270 MiB` (`18.07 GiB`, `4.49 bpw`) | `115.7 tok/s` | `29.61 tok/s` | `4.1903` | Fast on Adreno WGPU, but swaps/times out on 24 GiB M4 (dropped from `20gb`) |
+
+#### 4. Verified Two-Node GPU Runs (`gpu01` + `gpu02` over USB4-RDMA, 2026-12-15..16)
+
+| Model / Variant / Mode | Memory (Weights / Resident) | Prefill (`@512` / `@2048`) | Decode (`@512` / `@2048`) | PPL | Behavioral / RULER / Degen |
+| --- | --- | ---: | ---: | ---: | --- |
+| `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`PP2`, `--ssd-offload ssd`) | `43.79 + 43.57 GiB` weights (`46.40 GiB` head resident) | `57.7 / 74.1 tok/s` | `1.99 / 10.17 tok/s` | `3.8014` | `19.2%` overall, `33.3%` RULER (`2/6`), `0.00%` degen |
+| `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`1-node` on `gpu02`) | `87.35 GiB` weights (`90.00 GiB` resident; fits `100gb`) | `61.0 / 63.7 tok/s` | `3.64 / 12.15 tok/s` | `3.7929` | `19.2%` overall, `33.3%` RULER (`2/6`), `0.00%` degen |
+| `MiniMax-M3.1-Flash` (`m31-1m-hq` + imatrix, `TP2`, `KV_Q4_H`) | `89.40 GiB` weights/node (`93.83 GiB` resident/node) | `151.6 / 155.1 tok/s` | `11.37 / 10.10 tok/s` | `53.8418` | `84.6%` overall (`22/26`), `83.3%` RULER (`5/6`), `0.00%` degen |
+| `DeepSeek-V4.1-Flash-1214` (`deepseek41-2node-hq`, `TP2` + SSD Engram, `KV_Q8_0`) | `85.83 GiB` weights/node (`89.07 GiB` resident/node) + `188.83 GiB` SSD `engram.dubu-shard` | `123.5 / 57.9 tok/s` | `4.11 / 4.06 tok/s` | `4.5947` | `23.1%` overall (`chat_template` null fallback), `66.7%` RULER (`4/6`), `3.85%` degen |
+
+#### 5. Large-Model Single/Multi-Node Reference (`gpu01` + `gpu02`, Dec 13)
+
+- **`hy4-flash` (`Q4_K_M` TP2 with SSD Engram offload, `gpu01+gpu02`, Dec 13)**: `52.881 GiB`, `11.05 tok/s`, `PPL 14.3374`, `HumanEval+ 90%`.
+- **`ernie-5-5-flash`**: Removed after `MXFP4-BF16` OOMed (`exit 137`) and `ernie55-2node-hq` hit ROCm page fault (`exit 139`).

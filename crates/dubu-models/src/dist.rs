@@ -143,6 +143,17 @@ impl DistContext {
                             cfg.expert_intermediate_size
                         )));
                     }
+                } else if cfg.arch == crate::config::ModelArch::DeepSeekV41 {
+                    let ds = &cfg.frontier.deepseek41;
+                    if !cfg.n_heads.is_multiple_of(ws)
+                        || !ds.o_groups.max(1).is_multiple_of(ws)
+                        || (cfg.n_experts > 0 && !cfg.expert_intermediate_size.is_multiple_of(ws))
+                    {
+                        return Err(ModelError::Unsupported(format!(
+                            "TP={ws} DeepSeekV41 requires n_heads ({}), o_groups ({}), and expert_intermediate ({}) divisible by {ws}",
+                            cfg.n_heads, ds.o_groups, cfg.expert_intermediate_size
+                        )));
+                    }
                 } else if !cfg.n_heads.is_multiple_of(ws) || !cfg.n_kv_heads.is_multiple_of(ws) {
                     return Err(ModelError::Unsupported(format!(
                         "TP={ws} requires n_heads ({}) and n_kv_heads ({}) divisible by {ws}",
@@ -185,6 +196,7 @@ impl DistContext {
                 let vocab_sharded = (!cfg.tie_word_embeddings
                     || cfg.arch == crate::config::ModelArch::Gemma4
                     || !cfg.arch.is_frontier())
+                    && cfg.arch != crate::config::ModelArch::DeepSeekV41
                     && cfg.vocab_size.is_multiple_of(ws);
                 let local_vocab = if vocab_sharded {
                     cfg.vocab_size / ws

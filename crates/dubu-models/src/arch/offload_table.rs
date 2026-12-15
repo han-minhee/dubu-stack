@@ -28,6 +28,12 @@ enum SsdTableFormat {
         qs_row_bytes: usize,
         scales_row_bytes: usize,
     },
+    ShardF8E8M0 {
+        w_offset: u64,
+        s_offset: u64,
+        w_row_bytes: usize,
+        s_row_bytes: usize,
+    },
 }
 
 pub(crate) struct SsdTableInner {
@@ -65,6 +71,14 @@ enum MmapSource {
         cols: usize,
         qs_row_bytes: usize,
         scales_row_bytes: usize,
+    },
+    ShardF8E8M0 {
+        weight: DubuShardPlaneView,
+        scales: DubuShardPlaneView,
+        rows: usize,
+        cols: usize,
+        w_row_bytes: usize,
+        s_row_bytes: usize,
     },
 }
 
@@ -337,6 +351,67 @@ impl HostEmbeddingTable {
                     }));
                 }
 
+                if entry.dtype == DType::F8_E4M3
+                    && entry.planes.iter().any(|p| p.plane_name == "weight")
+                    && entry.planes.iter().any(|p| p.plane_name == "scales")
+                {
+                    let w_region = shard.plane_region(entry, "weight")?;
+                    let s_region = shard.plane_region(entry, "scales")?;
+                    let w_row_bytes = cols;
+                    let s_row_bytes = cols.div_ceil(32);
+                    let table_bytes = w_region.byte_len + s_region.byte_len;
+
+                    if pick_offload(table_bytes) {
+                        let slot_bytes = w_row_bytes + s_row_bytes;
+                        let reader = DirectFileReader::open(&w_region.path, cfg.use_direct_io)
+                            .map_err(|e| {
+                                ModelError::Core(dubu_core::CoreError::CacheError(e.to_string()))
+                            })?;
+                        let cache = RowHotCache::new(cfg.dram_cache_bytes, slot_bytes, rows);
+                        let inner = Arc::new(SsdTableInner {
+                            format: SsdTableFormat::ShardF8E8M0 {
+                                w_offset: w_region.offset,
+                                s_offset: s_region.offset,
+                                w_row_bytes,
+                                s_row_bytes,
+                            },
+                            rows,
+                            cols,
+                            slot_bytes,
+                            table_bytes,
+                            reader: Arc::new(reader),
+                            cache,
+                            io_pool: Arc::new(SsdIoPool::new(cfg.effective_io_threads())),
+                            prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                            counters: Arc::new(SsdOffloadCounters::default()),
+                            coalesce_gap: cfg.coalesce_gap_bytes,
+                            max_coalesced_read: cfg.max_coalesced_read_bytes,
+                        });
+                        return Ok(Some(Self {
+                            backing: HostEmbeddingBacking::Ssd(inner),
+                        }));
+                    }
+
+                    let weight = shard.plane_view(entry, "weight")?;
+                    let scales = shard.plane_view(entry, "scales")?;
+                    weight.advise_random();
+                    scales.advise_random();
+                    return Ok(Some(Self {
+                        backing: HostEmbeddingBacking::Mmap(Arc::new(MmapTableInner {
+                            source: MmapSource::ShardF8E8M0 {
+                                weight,
+                                scales,
+                                rows,
+                                cols,
+                                w_row_bytes,
+                                s_row_bytes,
+                            },
+                            prefetch_pool: Arc::new(SsdIoPool::new(1)),
+                            counters: Arc::new(SsdOffloadCounters::default()),
+                        })),
+                    }));
+                }
+
                 let region = shard.plane_region(entry, "data")?;
                 let row_bytes = entry.dtype.row_bytes(cols)?;
                 let table_bytes = region.byte_len;
@@ -393,7 +468,9 @@ impl HostEmbeddingTable {
         match &self.backing {
             HostEmbeddingBacking::Mmap(m) => match &m.source {
                 MmapSource::Gguf { view, .. } => view.rows,
-                MmapSource::ShardData { rows, .. } | MmapSource::ShardQ8SoA { rows, .. } => *rows,
+                MmapSource::ShardData { rows, .. }
+                | MmapSource::ShardQ8SoA { rows, .. }
+                | MmapSource::ShardF8E8M0 { rows, .. } => *rows,
             },
             HostEmbeddingBacking::Ssd(inner) => inner.rows,
         }
@@ -403,7 +480,9 @@ impl HostEmbeddingTable {
         match &self.backing {
             HostEmbeddingBacking::Mmap(m) => match &m.source {
                 MmapSource::Gguf { view, .. } => view.cols,
-                MmapSource::ShardData { cols, .. } | MmapSource::ShardQ8SoA { cols, .. } => *cols,
+                MmapSource::ShardData { cols, .. }
+                | MmapSource::ShardQ8SoA { cols, .. }
+                | MmapSource::ShardF8E8M0 { cols, .. } => *cols,
             },
             HostEmbeddingBacking::Ssd(inner) => inner.cols,
         }
@@ -417,6 +496,9 @@ impl HostEmbeddingTable {
                 MmapSource::ShardData { view, .. } => view.bytes().len() as u64,
                 MmapSource::ShardQ8SoA { qs, scales, .. } => {
                     (qs.bytes().len() + scales.bytes().len()) as u64
+                }
+                MmapSource::ShardF8E8M0 { weight, scales, .. } => {
+                    (weight.bytes().len() + scales.bytes().len()) as u64
                 }
             },
             HostEmbeddingBacking::Ssd(inner) => inner.table_bytes,
@@ -537,7 +619,26 @@ fn dequant_ssd_slot(format: SsdTableFormat, cols: usize, slot: &[u8]) -> Result<
             let s_row = &slot[qs_row_bytes..];
             Ok(dequant_q8_soa_row(q_row, s_row, cols))
         }
+        SsdTableFormat::ShardF8E8M0 { w_row_bytes, .. } => {
+            let w_row = &slot[..w_row_bytes];
+            let s_row = &slot[w_row_bytes..];
+            Ok(dequant_f8_e8m0_row(w_row, s_row, cols))
+        }
     }
+}
+
+fn dequant_f8_e8m0_row(w_row: &[u8], s_row: &[u8], cols: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(cols);
+    for c in 0..cols {
+        let sb = s_row[c / 32];
+        let scale = if sb == 255 {
+            0.0f32
+        } else {
+            dubu_core::e8m0_to_f32_half(sb) * 2.0
+        };
+        out.push(dubu_core::dequantize_f8_e4m3_byte(w_row[c]) * scale);
+    }
+    out
 }
 
 fn dequant_q8_soa_row(q_row: &[u8], s_row: &[u8], cols: usize) -> Vec<f32> {
@@ -636,6 +737,27 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
                 }
                 v
             }
+            SsdTableFormat::ShardF8E8M0 {
+                w_offset,
+                s_offset,
+                w_row_bytes,
+                s_row_bytes,
+            } => {
+                let mut v = Vec::with_capacity(misses.len() * 2);
+                for (m_idx, &(_, row_idx)) in misses.iter().enumerate() {
+                    v.push((
+                        m_idx * 2,
+                        w_offset + (row_idx as u64) * (w_row_bytes as u64),
+                        w_row_bytes,
+                    ));
+                    v.push((
+                        m_idx * 2 + 1,
+                        s_offset + (row_idx as u64) * (s_row_bytes as u64),
+                        s_row_bytes,
+                    ));
+                }
+                v
+            }
         };
 
         let groups = plan_coalesced_reads(&reqs, inner.coalesce_gap, inner.max_coalesced_read);
@@ -680,15 +802,22 @@ fn lookup_ssd_inner(inner: &SsdTableInner, tokens: &[u32], scale: f32) -> Result
                         let (u_idx, _) = misses[sl.req_idx];
                         raw_buf[u_idx * slot_bytes..(u_idx + 1) * slot_bytes].copy_from_slice(src);
                     }
-                    SsdTableFormat::ShardQ8SoA { qs_row_bytes, .. } => {
+                    SsdTableFormat::ShardQ8SoA {
+                        qs_row_bytes: r0_len,
+                        ..
+                    }
+                    | SsdTableFormat::ShardF8E8M0 {
+                        w_row_bytes: r0_len,
+                        ..
+                    } => {
                         let m_idx = sl.req_idx / 2;
                         let is_scale = (sl.req_idx & 1) == 1;
                         let (u_idx, _) = misses[m_idx];
                         let base = u_idx * slot_bytes;
                         if is_scale {
-                            raw_buf[base + qs_row_bytes..base + slot_bytes].copy_from_slice(src);
+                            raw_buf[base + r0_len..base + slot_bytes].copy_from_slice(src);
                         } else {
-                            raw_buf[base..base + qs_row_bytes].copy_from_slice(src);
+                            raw_buf[base..base + r0_len].copy_from_slice(src);
                         }
                     }
                 }
@@ -763,7 +892,7 @@ fn lookup_mmap_inner(inner: &MmapTableInner, tokens: &[u32], scale: f32) -> Resu
             cols,
             qs_row_bytes,
             scales_row_bytes,
-        } => lookup_mmap_q8_soa(
+        } => lookup_mmap_two_plane(
             qs.bytes(),
             scales.bytes(),
             *rows,
@@ -772,6 +901,25 @@ fn lookup_mmap_inner(inner: &MmapTableInner, tokens: &[u32], scale: f32) -> Resu
             *scales_row_bytes,
             tokens,
             scale,
+            dequant_q8_soa_row,
+        ),
+        MmapSource::ShardF8E8M0 {
+            weight,
+            scales,
+            rows,
+            cols,
+            w_row_bytes,
+            s_row_bytes,
+        } => lookup_mmap_two_plane(
+            weight.bytes(),
+            scales.bytes(),
+            *rows,
+            *cols,
+            *w_row_bytes,
+            *s_row_bytes,
+            tokens,
+            scale,
+            dequant_f8_e8m0_row,
         ),
     }
 }
@@ -809,15 +957,16 @@ fn lookup_mmap_raw(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lookup_mmap_q8_soa(
-    qs_raw: &[u8],
-    sc_raw: &[u8],
+fn lookup_mmap_two_plane<F: Fn(&[u8], &[u8], usize) -> Vec<f32> + Sync>(
+    p0_raw: &[u8],
+    p1_raw: &[u8],
     rows: usize,
     cols: usize,
-    qs_row_bytes: usize,
-    scales_row_bytes: usize,
+    p0_row_bytes: usize,
+    p1_row_bytes: usize,
     tokens: &[u32],
     scale: f32,
+    dequant_row: F,
 ) -> Result<Vec<f32>> {
     let (unique_rows, slot_map) = deduplicate_rows(tokens, rows);
     let unique_f32: Vec<f32> = if unique_rows.len() >= 8 {
@@ -825,18 +974,18 @@ fn lookup_mmap_q8_soa(
             .par_iter()
             .flat_map_iter(|&r| {
                 let ru = r as usize;
-                let q_row = &qs_raw[ru * qs_row_bytes..(ru + 1) * qs_row_bytes];
-                let s_row = &sc_raw[ru * scales_row_bytes..(ru + 1) * scales_row_bytes];
-                dequant_q8_soa_row(q_row, s_row, cols)
+                let r0 = &p0_raw[ru * p0_row_bytes..(ru + 1) * p0_row_bytes];
+                let r1 = &p1_raw[ru * p1_row_bytes..(ru + 1) * p1_row_bytes];
+                dequant_row(r0, r1, cols)
             })
             .collect()
     } else {
         let mut flat = Vec::with_capacity(unique_rows.len() * cols);
         for &r in &unique_rows {
             let ru = r as usize;
-            let q_row = &qs_raw[ru * qs_row_bytes..(ru + 1) * qs_row_bytes];
-            let s_row = &sc_raw[ru * scales_row_bytes..(ru + 1) * scales_row_bytes];
-            flat.extend_from_slice(&dequant_q8_soa_row(q_row, s_row, cols));
+            let r0 = &p0_raw[ru * p0_row_bytes..(ru + 1) * p0_row_bytes];
+            let r1 = &p1_raw[ru * p1_row_bytes..(ru + 1) * p1_row_bytes];
+            flat.extend_from_slice(&dequant_row(r0, r1, cols));
         }
         flat
     };
@@ -1003,6 +1152,84 @@ mod tests {
         );
         let st = ssd_tbl.stats().unwrap();
         assert!(st.ssd_reads > 0);
+
+        drop(mmap_tbl);
+        drop(ssd_tbl);
+        drop(shard);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ssd_offload_shard_f8_e8m0_matches_mmap_and_prefetch() {
+        let rows = 32usize;
+        let cols = 64usize;
+        let mut weights = Vec::with_capacity(rows * cols);
+        let mut scales = Vec::with_capacity(rows * (cols / 32));
+        for r in 0..rows {
+            for c in 0..cols {
+                // Valid E4M3FN byte excluding NaN (0x7f, 0xff)
+                let b = (((r * 13 + c * 7) % 120) + 1) as u8;
+                weights.push(b);
+            }
+            scales.push((125 + (r % 5)) as u8);
+            scales.push((126 + (r % 4)) as u8);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "dubu_engram_f8_e8m0_{}_{:?}.dubu-shard",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut w = DubuShardWriter::create(
+            &path,
+            "deepseek41",
+            0,
+            1,
+            "tp",
+            "deepseek41-2node-hq",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        w.add_tensor(
+            "blk.1.engram_embd.weight",
+            DType::F8_E4M3,
+            vec![rows, cols],
+            rows,
+            None,
+            &[("weight", &weights), ("scales", &scales)],
+        )
+        .unwrap();
+        w.finish().unwrap();
+
+        let shard = DubuShardFile::open(&path).unwrap();
+        let mmap_tbl = HostEmbeddingTable::load_shard_opt_any_with_opts(
+            &shard,
+            &["blk.1.engram_embd.weight"],
+            &SsdOffloadConfig {
+                mode: SsdOffloadMode::HostMmap,
+                ..SsdOffloadConfig::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let ssd_tbl = HostEmbeddingTable::load_shard_opt_any_with_opts(
+            &shard,
+            &["blk.1.engram_embd.weight"],
+            &SsdOffloadConfig {
+                mode: SsdOffloadMode::ForceSsd,
+                dram_cache_bytes: 512,
+                io_threads: 2,
+                ..SsdOffloadConfig::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let tokens = vec![0u32, 7, 15, 7, 31];
+        let expected = mmap_tbl.lookup_rows_scaled(&tokens, 1.5).unwrap();
+        assert_eq!(ssd_tbl.lookup_rows_scaled(&tokens, 1.5).unwrap(), expected);
+        let prefetched = ssd_tbl.prefetch_rows_async(tokens, 1.5).wait().unwrap();
+        assert_eq!(prefetched, expected);
+        assert!(ssd_tbl.stats().unwrap().ssd_reads > 0);
 
         drop(mmap_tbl);
         drop(ssd_tbl);

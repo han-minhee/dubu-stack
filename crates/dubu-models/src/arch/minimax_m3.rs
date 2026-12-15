@@ -371,6 +371,17 @@ pub fn load_minimax_m3_weights_shard(
                 let up = load_shard_matrix(dev, shard, &format!("blk.{l}.ffn_up.weight"), bytes)?;
                 let down =
                     load_shard_matrix(dev, shard, &format!("blk.{l}.ffn_down.weight"), bytes)?;
+                if down.cols() != gate.rows() || up.rows() != gate.rows() {
+                    return Err(ModelError::Unsupported(format!(
+                        "MiniMaxM3 dense layer {l} TP shard shape mismatch: gate={}x{}, up={}x{}, down={}x{}",
+                        gate.rows(),
+                        gate.cols(),
+                        up.rows(),
+                        up.cols(),
+                        down.rows(),
+                        down.cols()
+                    )));
+                }
                 shard.advise_dontneed_tensor(&format!("blk.{l}.ffn_gate.weight"));
                 shard.advise_dontneed_tensor(&format!("blk.{l}.ffn_up.weight"));
                 shard.advise_dontneed_tensor(&format!("blk.{l}.ffn_down.weight"));

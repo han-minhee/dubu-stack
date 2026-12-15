@@ -542,7 +542,11 @@ fn parse_shard(buf: &[u8], shard_idx: usize) -> Result<(GgufMetadata, Vec<GgufTe
         });
     }
 
-    let data_offset = align_up(c.pos, alignment);
+    let data_offset = if tensor_count == 0 {
+        c.pos
+    } else {
+        align_up(c.pos, alignment)
+    };
     if data_offset > buf.len() {
         return Err(GgufError::InvalidFormat(format!(
             "gguf data_offset {data_offset} exceeds file length {}",

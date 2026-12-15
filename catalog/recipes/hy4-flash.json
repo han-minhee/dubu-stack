@@ -6,23 +6,23 @@
   "calibration_reference": "angelslim-q4-k-m",
   "reference_gib": 425,
   "split_max_size": "40G",
+  "lazy_table": true,
   "context": 32768,
   "slots": 1,
   "cache": "q8_0",
   "reasoning": "off",
   "variants": {
-    "1": {
-      "quant": "Q3_K_M",
-      "output_gib": 110,
-      "rules": "hy4-flash-1node.types",
+    "100gb": {
+      "quant": "Q4_K_M_MTP_Q8_0",
+      "output_gib": 95,
       "lazy_table": true,
       "native_dry_run": true,
       "calibration": "pooled"
     },
-    "2": {
-      "quant": "Q4_K_M",
-      "output_gib": 170,
-      "rules": "hy4-flash-2node.types",
+    "180gb": {
+      "quant": "Q8_0",
+      "output_gib": 155,
+      "lazy_table": true,
       "native_dry_run": true,
       "calibration": "pooled"
     }
