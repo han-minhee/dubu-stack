@@ -3,49 +3,31 @@ import BaseLayout from '../../layouts/BaseLayout.astro';
 import StylePreviewBar from '../../components/StylePreviewBar.astro';
 import { SITE_META, withBase } from '../../lib/paths';
 
-const variations = [
+const modes = [
   {
-    id: 'obsidian',
-    title: '01 Obsidian',
-    vibe: 'Dark · Soy mist',
-    href: '/styles/moon-landing/',
+    id: 'light',
+    title: 'Light',
+    vibe: 'Warm porcelain · Morning wash',
+    href: '/styles/daylight-light/',
   },
   {
-    id: 'eclipse',
-    title: '02 Eclipse',
-    vibe: 'Dark · Indigo bloom',
-    href: '/styles/moon-eclipse/',
+    id: 'dark',
+    title: 'Dark',
+    vibe: 'Twilight slate · Soft dusk',
+    href: '/styles/daylight-dark/',
   },
   {
-    id: 'jade',
-    title: '03 Jade',
-    vibe: 'Dark · Celadon mist',
-    href: '/styles/moon-jade/',
-  },
-  {
-    id: 'amber',
-    title: '04 Amber',
-    vibe: 'Dark · Dusk glow',
-    href: '/styles/moon-amber/',
-  },
-  {
-    id: 'daylight',
-    title: '05 Daylight',
-    vibe: 'Light · Morning wash',
+    id: 'auto',
+    title: 'Auto',
+    vibe: 'Light & dark toggle',
     href: '/styles/moon-daylight/',
-  },
-  {
-    id: 'horizon',
-    title: '06 Horizon',
-    vibe: 'Light & dark',
-    href: '/styles/moon-horizon/',
   },
 ] as const;
 ---
 
 <BaseLayout
-  title="Moon variations"
-  description="Six Moon landing variations for Dubu with soft blurred ambient backdrops across dark, light, and adaptive light/dark themes."
+  title="Daylight"
+  description="Compare Daylight Light, Twilight Dark, and Adaptive Auto themes for Dubu."
   canonicalPath={withBase('/styles/')}
   hideChrome={true}
   bodyClass="theme-gallery"
@@ -62,68 +44,43 @@ const variations = [
   </header>
 
   <section class="gal-wrap gal-main">
-    <h1>Moon variations</h1>
+    <h1>Daylight</h1>
 
     <div class="gal-grid">
-      {variations.map((item) => (
+      {modes.map((item) => (
         <a class="gal-card" href={withBase(item.href)}>
           <div class={`gal-thumb gal-thumb--${item.id}`} aria-hidden="true">
-            {item.id === 'obsidian' && (
-              <div class="t-stage">
-                <div class="t-blur t-blur--obsidian-a"></div>
-                <div class="t-blur t-blur--obsidian-b"></div>
-                <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
-                <div class="t-bar t-bar--dark"></div>
-              </div>
-            )}
-
-            {item.id === 'eclipse' && (
-              <div class="t-stage">
-                <div class="t-blur t-blur--eclipse-a"></div>
-                <div class="t-blur t-blur--eclipse-b"></div>
-                <div class="t-corona"></div>
-                <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
-                <div class="t-limb"></div>
-              </div>
-            )}
-
-            {item.id === 'jade' && (
-              <div class="t-stage">
-                <div class="t-blur t-blur--jade-a"></div>
-                <div class="t-blur t-blur--jade-b"></div>
-                <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
-                <div class="t-bar t-bar--jade"></div>
-              </div>
-            )}
-
-            {item.id === 'amber' && (
-              <div class="t-stage">
-                <div class="t-blur t-blur--amber-a"></div>
-                <div class="t-blur t-blur--amber-b"></div>
-                <div class="t-ring-soft"></div>
-                <img src={withBase('/dubu-icon.svg')} alt="" width="32" height="32" />
-                <span class="t-amber-serif"><em>Shared memory.</em></span>
-              </div>
-            )}
-
-            {item.id === 'daylight' && (
-              <div class="t-stage">
-                <div class="t-blur t-blur--day-a"></div>
-                <div class="t-blur t-blur--day-b"></div>
-                <div class="t-blur t-blur--day-c"></div>
-                <div class="t-etched"></div>
+            {item.id === 'light' && (
+              <div class="t-stage t-stage--light">
+                <div class="t-blur t-blur--l-a"></div>
+                <div class="t-blur t-blur--l-b"></div>
+                <div class="t-blur t-blur--l-c"></div>
+                <div class="t-etched t-etched--light"></div>
                 <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
                 <div class="t-bar t-bar--light"></div>
               </div>
             )}
 
-            {item.id === 'horizon' && (
+            {item.id === 'dark' && (
+              <div class="t-stage t-stage--dark">
+                <div class="t-blur t-blur--d-a"></div>
+                <div class="t-blur t-blur--d-b"></div>
+                <div class="t-blur t-blur--d-c"></div>
+                <div class="t-etched t-etched--dark"></div>
+                <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
+                <div class="t-bar t-bar--dark"></div>
+              </div>
+            )}
+
+            {item.id === 'auto' && (
               <div class="t-split">
-                <div class="t-split-light">
-                  <div class="t-blur t-blur--hor-light"></div>
+                <div class="t-split-half t-split-half--light">
+                  <div class="t-blur t-blur--l-a"></div>
+                  <div class="t-blur t-blur--l-b"></div>
                 </div>
-                <div class="t-split-dark">
-                  <div class="t-blur t-blur--hor-dark"></div>
+                <div class="t-split-half t-split-half--dark">
+                  <div class="t-blur t-blur--d-a"></div>
+                  <div class="t-blur t-blur--d-b"></div>
                 </div>
                 <div class="t-split-center">
                   <div class="t-etched t-etched--split"></div>
@@ -148,8 +105,8 @@ const variations = [
 <style>
   :global(body.theme-gallery) {
     color-scheme: light dark;
-    background-color: light-dark(#f5f4f0, #0c0d0e);
-    color: light-dark(#151514, #f0efe9);
+    background-color: light-dark(#f7f6f2, #0e1014);
+    color: light-dark(#141413, #f3f2ed);
     font-family: 'Inter', var(--font-sans);
     padding-block-end: 4.5rem;
   }
@@ -192,7 +149,7 @@ const variations = [
   }
 
   .gal-links a {
-    color: light-dark(#666560, #909296);
+    color: light-dark(#62615b, #9a9da6);
     text-decoration: none;
     font-size: 0.9rem;
     font-weight: 500;
@@ -201,7 +158,7 @@ const variations = [
 
   @media (hover: hover) {
     .gal-links a:hover {
-      color: light-dark(#151514, #f0efe9);
+      color: light-dark(#141413, #f3f2ed);
     }
   }
 
@@ -223,13 +180,7 @@ const variations = [
     gap: 1.25rem;
   }
 
-  @media (min-width: 38rem) {
-    .gal-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  @media (min-width: 58rem) {
+  @media (min-width: 48rem) {
     .gal-grid {
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }
@@ -239,8 +190,8 @@ const variations = [
     display: flex;
     flex-direction: column;
     border-radius: 1rem;
-    border: 1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.1));
-    background: light-dark(#ffffff, #141518);
+    border: 1px solid light-dark(rgba(20, 20, 19, 0.1), rgba(243, 242, 237, 0.12));
+    background: light-dark(#ffffff, #15181e);
     overflow: hidden;
     text-decoration: none;
     color: inherit;
@@ -250,23 +201,17 @@ const variations = [
   @media (hover: hover) {
     .gal-card:hover {
       transform: translateY(-2px);
-      border-color: light-dark(rgba(0, 0, 0, 0.22), rgba(230, 207, 160, 0.42));
-      box-shadow: 0 14px 32px -18px rgba(0, 0, 0, 0.35);
+      border-color: light-dark(#2d4a7c, #9ebae6);
+      box-shadow: 0 14px 32px -18px rgba(0, 0, 0, 0.28);
     }
   }
 
   .gal-thumb {
-    block-size: 11.75rem;
-    border-block-end: 1px solid light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08));
+    block-size: 12.25rem;
+    border-block-end: 1px solid light-dark(rgba(20, 20, 19, 0.08), rgba(243, 242, 237, 0.09));
     position: relative;
     overflow: hidden;
   }
-
-  .gal-thumb--obsidian { background: #07080a; }
-  .gal-thumb--eclipse { background: #060711; }
-  .gal-thumb--jade { background: #070d0b; }
-  .gal-thumb--amber { background: #0c0907; }
-  .gal-thumb--daylight { background: #f7f6f2; }
 
   .t-stage {
     block-size: 100%;
@@ -275,13 +220,20 @@ const variations = [
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 0.8rem;
+    gap: 0.85rem;
     position: relative;
   }
 
+  .t-stage--light {
+    background: linear-gradient(180deg, #eff2f6 0%, #f7f6f2 75%);
+  }
+
+  .t-stage--dark {
+    background: linear-gradient(180deg, #11141a 0%, #0e1014 75%);
+  }
+
   .t-stage img,
-  .t-bar,
-  .t-amber-serif {
+  .t-bar {
     position: relative;
     z-index: 2;
   }
@@ -293,109 +245,8 @@ const variations = [
     pointer-events: none;
   }
 
-  .t-blur--obsidian-a {
-    inset-block-start: -10%;
-    inset-inline-start: 15%;
-    inline-size: 9rem;
-    block-size: 9rem;
-    background: rgba(230, 207, 160, 0.28);
-  }
-
-  .t-blur--obsidian-b {
-    inset-block-end: -15%;
-    inset-inline-end: 12%;
-    inline-size: 8rem;
-    block-size: 7rem;
-    background: rgba(148, 174, 152, 0.16);
-  }
-
-  .t-blur--eclipse-a {
-    inset-block-start: -12%;
-    inset-inline-start: 20%;
-    inline-size: 9.5rem;
-    block-size: 9rem;
-    background: rgba(99, 102, 241, 0.34);
-  }
-
-  .t-blur--eclipse-b {
-    inset-block-end: -10%;
-    inset-inline-end: 18%;
-    inline-size: 8.5rem;
-    block-size: 7rem;
-    background: rgba(216, 180, 254, 0.18);
-  }
-
-  .t-corona {
-    position: absolute;
-    inline-size: 5rem;
-    block-size: 5rem;
-    border-radius: 999px;
-    background: conic-gradient(rgba(165, 180, 252, 0.55), rgba(99, 102, 241, 0.12), rgba(242, 244, 255, 0.45), rgba(165, 180, 252, 0.55));
-    filter: blur(12px);
-    opacity: 0.72;
-  }
-
-  .t-limb {
-    position: absolute;
-    inset-inline: -20%;
-    inset-block-end: -5.2rem;
-    block-size: 6.5rem;
-    border-radius: 50%;
-    border-top: 1px solid rgba(165, 180, 252, 0.22);
-    box-shadow: 0 -10px 28px rgba(99, 102, 241, 0.28);
-    filter: blur(3px);
-  }
-
-  .t-blur--jade-a {
-    inset-block-start: -8%;
-    inset-inline-start: 18%;
-    inline-size: 9.5rem;
-    block-size: 9rem;
-    background: rgba(126, 200, 165, 0.28);
-  }
-
-  .t-blur--jade-b {
-    inset-block-end: -12%;
-    inset-inline-end: 14%;
-    inline-size: 8.5rem;
-    block-size: 7.5rem;
-    background: rgba(45, 122, 106, 0.26);
-  }
-
-  .t-blur--amber-a {
-    inset-block-start: -8%;
-    inset-inline-start: 20%;
-    inline-size: 9.5rem;
-    block-size: 9rem;
-    background: rgba(232, 168, 86, 0.3);
-  }
-
-  .t-blur--amber-b {
-    inset-block-end: -12%;
-    inset-inline-end: 14%;
-    inline-size: 8rem;
-    block-size: 7rem;
-    background: rgba(196, 114, 72, 0.22);
-  }
-
-  .t-ring-soft {
-    position: absolute;
-    inset-block-start: 38%;
-    transform: translateY(-50%);
-    inline-size: 4rem;
-    block-size: 4rem;
-    border-radius: 999px;
-    border: 1px solid rgba(232, 168, 86, 0.22);
-  }
-
-  .t-amber-serif {
-    font-family: 'Instrument Serif', Georgia, serif;
-    font-size: 1.05rem;
-    line-height: 1;
-    color: #e8a856;
-  }
-
-  .t-blur--day-a {
+  /* Light preview orbs */
+  .t-blur--l-a {
     inset-block-start: -15%;
     inset-inline-start: 14%;
     inline-size: 9.5rem;
@@ -403,7 +254,7 @@ const variations = [
     background: rgba(235, 204, 146, 0.62);
   }
 
-  .t-blur--day-b {
+  .t-blur--l-b {
     inset-block-start: 15%;
     inset-inline-end: 8%;
     inline-size: 8.5rem;
@@ -411,12 +262,37 @@ const variations = [
     background: rgba(176, 204, 242, 0.52);
   }
 
-  .t-blur--day-c {
+  .t-blur--l-c {
     inset-block-end: -20%;
     inset-inline-start: 28%;
     inline-size: 9rem;
     block-size: 6.5rem;
     background: rgba(242, 214, 198, 0.44);
+  }
+
+  /* Dark preview orbs */
+  .t-blur--d-a {
+    inset-block-start: -15%;
+    inset-inline-start: 14%;
+    inline-size: 9.5rem;
+    block-size: 9.5rem;
+    background: rgba(230, 198, 138, 0.24);
+  }
+
+  .t-blur--d-b {
+    inset-block-start: 15%;
+    inset-inline-end: 8%;
+    inline-size: 8.5rem;
+    block-size: 8.5rem;
+    background: rgba(122, 162, 224, 0.26);
+  }
+
+  .t-blur--d-c {
+    inset-block-end: -20%;
+    inset-inline-start: 28%;
+    inline-size: 9rem;
+    block-size: 6.5rem;
+    background: rgba(214, 162, 146, 0.16);
   }
 
   .t-etched {
@@ -426,12 +302,20 @@ const variations = [
     inline-size: 4.1rem;
     block-size: 4.1rem;
     border-radius: 999px;
-    border: 1px solid rgba(20, 20, 19, 0.12);
+    border: 1px solid transparent;
+  }
+
+  .t-etched--light {
+    border-color: rgba(20, 20, 19, 0.1);
+  }
+
+  .t-etched--dark {
+    border-color: rgba(243, 242, 237, 0.14);
   }
 
   .t-etched--split {
     inset-block-start: 50%;
-    border-color: rgba(147, 180, 220, 0.36);
+    border-color: rgba(158, 186, 230, 0.35);
   }
 
   .t-bar {
@@ -440,20 +324,15 @@ const variations = [
     border-radius: 0.35rem;
   }
 
-  .t-bar--dark {
-    border: 1px solid rgba(243, 241, 234, 0.18);
-    background: rgba(255, 255, 255, 0.05);
-  }
-
-  .t-bar--jade {
-    border: 1px solid #1e3129;
-    background: #0d1613;
-  }
-
   .t-bar--light {
     background: #ffffff;
     border: 1px solid transparent;
-    box-shadow: 0 0 0 1px oklch(0 0 0 / 0.07), 0 6px 14px -6px oklch(0 0 0 / 0.14);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 6px 14px -6px rgba(0, 0, 0, 0.14);
+  }
+
+  .t-bar--dark {
+    background: rgba(22, 25, 32, 0.85);
+    border: 1px solid rgba(243, 242, 237, 0.14);
   }
 
   .t-split {
@@ -463,34 +342,17 @@ const variations = [
     grid-template-columns: 1fr 1fr;
   }
 
-  .t-split-light,
-  .t-split-dark {
+  .t-split-half {
     position: relative;
     overflow: hidden;
   }
 
-  .t-split-light {
-    background: #f5f6f8;
+  .t-split-half--light {
+    background: linear-gradient(180deg, #eff2f6 0%, #f7f6f2 75%);
   }
 
-  .t-split-dark {
-    background: #090b0f;
-  }
-
-  .t-blur--hor-light {
-    inset-block-start: 10%;
-    inset-inline-end: -20%;
-    inline-size: 8rem;
-    block-size: 8rem;
-    background: rgba(164, 194, 232, 0.55);
-  }
-
-  .t-blur--hor-dark {
-    inset-block-start: 10%;
-    inset-inline-start: -20%;
-    inline-size: 8rem;
-    block-size: 8rem;
-    background: rgba(96, 140, 204, 0.34);
+  .t-split-half--dark {
+    background: linear-gradient(180deg, #11141a 0%, #0e1014 75%);
   }
 
   .t-split-center {
@@ -517,11 +379,10 @@ const variations = [
     font-family: 'Space Grotesk', var(--font-sans);
     font-size: 0.96rem;
     font-weight: 600;
-    font-variant-numeric: tabular-nums;
   }
 
   .gal-meta span {
-    font-size: 0.82rem;
-    color: light-dark(#666560, #909296);
+    font-size: 0.8rem;
+    color: light-dark(#62615b, #9a9da6);
   }
 </style>

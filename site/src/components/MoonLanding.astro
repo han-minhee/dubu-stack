@@ -6,13 +6,13 @@ import StylePreviewBar from './StylePreviewBar.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/style-moon.css';
 
-export type MoonVariant = 'obsidian' | 'eclipse' | 'jade' | 'amber' | 'daylight' | 'horizon';
+export type DaylightAppearance = 'auto' | 'light' | 'dark';
 
 interface Props {
   title: string;
   description: string;
   canonicalPath: string;
-  variant?: MoonVariant;
+  appearance?: DaylightAppearance;
   showStyleBar?: boolean;
 }
 
@@ -20,23 +20,20 @@ const {
   title,
   description,
   canonicalPath,
-  variant = 'obsidian',
+  appearance = 'auto',
   showStyleBar = false,
 } = Astro.props;
 
 const columns = [
   {
-    num: '01',
     title: 'Unified RAM',
     body: 'Weights and paged KV cache stay in one memory budget.',
   },
   {
-    num: '02',
     title: 'Hugging Face',
     body: 'Pull GGUF weights from any repo with SHA-256 verification.',
   },
   {
-    num: '03',
     title: 'USB4 Cluster',
     body: 'Split layers across hosts over usb4-rdma or usb4-ip.',
   },
@@ -48,15 +45,11 @@ const columns = [
   description={description}
   canonicalPath={canonicalPath}
   hideChrome={true}
-  bodyClass={`theme-moon moon--${variant}`}
+  bodyClass={`theme-moon daylight--${appearance}`}
 >
-  <div class="moon-stage" data-moon-stage={variant}>
-    <AmbientBackdrop variant={variant} />
-
-    {variant === 'jade' && <div class="moon-spotlight" aria-hidden="true"></div>}
-    {variant === 'eclipse' && <div class="moon-limb" aria-hidden="true"></div>}
-    {variant === 'daylight' && <div class="moon-day-horizon" aria-hidden="true"></div>}
-    {variant === 'horizon' && <div class="moon-horizon-band" aria-hidden="true"></div>}
+  <div class="moon-stage">
+    <AmbientBackdrop />
+    <div class="moon-day-horizon" aria-hidden="true"></div>
 
     <header class="moon-wrap moon-topbar">
       <a class="moon-brand" href={withBase('/')}>
@@ -66,7 +59,7 @@ const columns = [
       <nav class="moon-links" aria-label="Primary">
         <a href={withBase('/docs/')}>Docs</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
-        {variant === 'horizon' && (
+        {appearance === 'auto' && (
           <button
             type="button"
             id="theme-toggle"
@@ -93,35 +86,16 @@ const columns = [
 
     <section class="moon-wrap moon-hero">
       <div class="moon-mark">
-        {variant === 'obsidian' && <div class="moon-halo" aria-hidden="true"></div>}
-        {variant === 'eclipse' && <div class="moon-corona" aria-hidden="true"></div>}
-        {variant === 'jade' && <div class="moon-aurora" aria-hidden="true"></div>}
-        {variant === 'amber' && (
-          <>
-            <div class="moon-amber-aura" aria-hidden="true"></div>
-            <div class="moon-amber-ring" aria-hidden="true"></div>
-          </>
-        )}
-        {variant === 'daylight' && (
-          <>
-            <div class="moon-day-wash" aria-hidden="true"></div>
-            <div class="moon-etched-ring" aria-hidden="true"></div>
-          </>
-        )}
-        {variant === 'horizon' && <div class="moon-etched-ring" aria-hidden="true"></div>}
-
+        <div class="moon-day-wash" aria-hidden="true"></div>
+        <div class="moon-etched-ring" aria-hidden="true"></div>
         <img src={withBase('/dubu-icon.svg')} alt="Dubu" width="84" height="84" />
       </div>
 
-      {variant === 'amber' ? (
-        <h1>Local AI on <em>shared memory.</em></h1>
-      ) : (
-        <h1>Local AI on shared memory.</h1>
-      )}
+      <h1>Local AI on shared memory.</h1>
       <p class="moon-sub">One Rust binary. Pull from Hugging Face. Serve locally.</p>
 
       <div class="moon-hero-install">
-        <InstallBar variant={variant} />
+        <InstallBar />
       </div>
 
       <a class="moon-doc-link" href={withBase('/docs/')}>Read docs &rarr;</a>
@@ -132,7 +106,6 @@ const columns = [
     <div class="moon-cols">
       {columns.map((col) => (
         <div class="moon-col">
-          {variant === 'jade' && <span class="moon-col-num">{col.num}</span>}
           <h2>{col.title}</h2>
           <p>{col.body}</p>
         </div>
@@ -152,23 +125,5 @@ const columns = [
     </span>
   </footer>
 
-  {variant === 'jade' && (
-    <script is:inline>
-      (function () {
-        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-        if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
-        var stage = document.querySelector('[data-moon-stage="jade"]');
-        if (!stage) return;
-        stage.addEventListener('pointermove', function (e) {
-          var rect = stage.getBoundingClientRect();
-          var x = ((e.clientX - rect.left) / rect.width) * 100;
-          var y = ((e.clientY - rect.top) / rect.height) * 100;
-          stage.style.setProperty('--mx', x.toFixed(1) + '%');
-          stage.style.setProperty('--my', y.toFixed(1) + '%');
-        });
-      })();
-    </script>
-  )}
-
-  {showStyleBar && <StylePreviewBar current={variant} />}
+  {showStyleBar && <StylePreviewBar current={appearance} />}
 </BaseLayout>

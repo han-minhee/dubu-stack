@@ -1,12 +1,4 @@
----
-interface Props {
-  variant: 'obsidian' | 'eclipse' | 'jade' | 'amber' | 'daylight' | 'horizon';
-}
-
-const { variant } = Astro.props;
----
-
-<div class={`ambient-backdrop ambient--${variant}`} aria-hidden="true">
+<div class="ambient-backdrop" aria-hidden="true">
   <div class="ambient-orb ambient-orb--1"></div>
   <div class="ambient-orb ambient-orb--2"></div>
   <div class="ambient-orb ambient-orb--3"></div>
@@ -20,6 +12,10 @@ const { variant } = Astro.props;
     overflow: clip;
     pointer-events: none;
     z-index: 0;
+    --orb-1: light-dark(rgba(235, 204, 146, 0.46), rgba(230, 198, 138, 0.2));
+    --orb-2: light-dark(rgba(176, 204, 242, 0.4), rgba(122, 162, 224, 0.22));
+    --orb-3: light-dark(rgba(242, 214, 198, 0.3), rgba(214, 162, 146, 0.13));
+    --mist-core: light-dark(rgba(255, 255, 255, 0.42), rgba(158, 186, 230, 0.05));
   }
 
   .ambient-orb {
@@ -58,52 +54,9 @@ const { variant } = Astro.props;
     inset: 0;
     background: radial-gradient(
       ellipse 85% 55% at 50% 42%,
-      var(--mist-core, transparent) 0%,
+      var(--mist-core) 0%,
       transparent 74%
     );
-  }
-
-  /* Variant color palettes */
-  .ambient--obsidian {
-    --orb-1: rgba(230, 207, 160, 0.22);
-    --orb-2: rgba(148, 174, 152, 0.12);
-    --orb-3: rgba(186, 146, 98, 0.14);
-    --mist-core: rgba(230, 207, 160, 0.05);
-  }
-
-  .ambient--eclipse {
-    --orb-1: rgba(99, 102, 241, 0.26);
-    --orb-2: rgba(165, 180, 252, 0.2);
-    --orb-3: rgba(216, 180, 254, 0.13);
-    --mist-core: rgba(99, 102, 241, 0.08);
-  }
-
-  .ambient--jade {
-    --orb-1: rgba(126, 200, 165, 0.22);
-    --orb-2: rgba(45, 122, 106, 0.2);
-    --orb-3: rgba(230, 207, 160, 0.09);
-    --mist-core: rgba(126, 200, 165, 0.06);
-  }
-
-  .ambient--amber {
-    --orb-1: rgba(232, 168, 86, 0.24);
-    --orb-2: rgba(196, 114, 72, 0.16);
-    --orb-3: rgba(248, 243, 234, 0.1);
-    --mist-core: rgba(232, 168, 86, 0.06);
-  }
-
-  .ambient--daylight {
-    --orb-1: rgba(235, 204, 146, 0.46);
-    --orb-2: rgba(176, 204, 242, 0.4);
-    --orb-3: rgba(242, 214, 198, 0.3);
-    --mist-core: rgba(255, 255, 255, 0.42);
-  }
-
-  .ambient--horizon {
-    --orb-1: light-dark(rgba(164, 194, 232, 0.4), rgba(96, 140, 204, 0.24));
-    --orb-2: light-dark(rgba(232, 206, 162, 0.34), rgba(186, 210, 240, 0.16));
-    --orb-3: light-dark(rgba(198, 204, 236, 0.3), rgba(230, 207, 160, 0.11));
-    --mist-core: light-dark(rgba(255, 255, 255, 0.35), rgba(147, 180, 220, 0.06));
   }
 
   @media (prefers-reduced-motion: no-preference) {

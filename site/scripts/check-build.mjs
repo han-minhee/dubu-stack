@@ -21,12 +21,9 @@ const requiredFiles = [
   'docs/quickstart/index.html',
   'docs/engine/device-matrix/index.html',
   'styles/index.html',
-  'styles/moon-landing/index.html',
-  'styles/moon-eclipse/index.html',
-  'styles/moon-jade/index.html',
-  'styles/moon-amber/index.html',
   'styles/moon-daylight/index.html',
-  'styles/moon-horizon/index.html',
+  'styles/daylight-light/index.html',
+  'styles/daylight-dark/index.html',
 ];
 
 for (const rel of requiredFiles) {

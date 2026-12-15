@@ -1,10 +1,4 @@
 ---
-interface Props {
-  variant: 'obsidian' | 'eclipse' | 'jade' | 'amber' | 'daylight' | 'horizon';
-}
-
-const { variant } = Astro.props;
-
 const unixCmd =
   'curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh | bash';
 const winCmd =
@@ -14,7 +8,6 @@ const winCmd =
 <div
   class="install-bar"
   data-install-bar
-  data-variant={variant}
   data-custom-copy
   data-cmd-unix={unixCmd}
   data-cmd-windows={winCmd}
@@ -92,89 +85,26 @@ const winCmd =
 
 <style>
   .install-bar {
+    --ib-bg: light-dark(#ffffff, rgba(22, 25, 32, 0.78));
+    --ib-head-bg: light-dark(#faf9f5, rgba(255, 255, 255, 0.03));
+    --ib-head-line: light-dark(rgba(20, 20, 19, 0.07), rgba(243, 242, 237, 0.1));
+    --ib-ink: light-dark(#141413, #f3f2ed);
+    --ib-muted: light-dark(#62615b, #9a9da6);
+    --ib-accent: light-dark(#2d4a7c, #9ebae6);
+    --ib-focus: light-dark(#2d4a7c, #9ebae6);
+
     inline-size: 100%;
     max-inline-size: 42rem;
-    border-radius: 0.75rem;
-    border: 1px solid var(--ib-border, rgba(255, 255, 255, 0.14));
-    background: var(--ib-bg, rgba(255, 255, 255, 0.04));
-    color: var(--ib-ink, #f3f1ea);
-    box-shadow: var(--ib-shadow, none);
+    border-radius: 0.85rem;
+    border: 1px solid transparent;
+    background: var(--ib-bg);
+    color: var(--ib-ink);
+    box-shadow:
+      0 0 0 1px light-dark(rgba(0, 0, 0, 0.07), rgba(243, 242, 237, 0.12)),
+      0 14px 34px -16px light-dark(rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.6));
+    backdrop-filter: blur(14px);
     overflow: hidden;
     text-align: start;
-  }
-
-  .install-bar[data-variant='obsidian'] {
-    --ib-bg: rgba(255, 255, 255, 0.04);
-    --ib-head-bg: rgba(255, 255, 255, 0.02);
-    --ib-border: rgba(243, 241, 234, 0.14);
-    --ib-head-line: rgba(243, 241, 234, 0.12);
-    --ib-ink: #f3f1ea;
-    --ib-muted: #8a8d93;
-    --ib-accent: #e6cfa0;
-    --ib-focus: #e6cfa0;
-    backdrop-filter: blur(12px);
-  }
-
-  .install-bar[data-variant='eclipse'] {
-    --ib-bg: rgba(18, 22, 46, 0.68);
-    --ib-head-bg: rgba(255, 255, 255, 0.03);
-    --ib-border: rgba(165, 180, 252, 0.22);
-    --ib-head-line: rgba(165, 180, 252, 0.14);
-    --ib-ink: #f2f4ff;
-    --ib-muted: #9ca4c4;
-    --ib-accent: #a5b4fc;
-    --ib-focus: #a5b4fc;
-    --ib-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 18px 40px -20px rgba(8, 10, 32, 0.85);
-    backdrop-filter: blur(14px);
-  }
-
-  .install-bar[data-variant='jade'] {
-    --ib-bg: #0d1613;
-    --ib-head-bg: rgba(126, 200, 165, 0.04);
-    --ib-border: #1e3129;
-    --ib-head-line: #1e3129;
-    --ib-ink: #eff4f0;
-    --ib-muted: #7f9a8e;
-    --ib-accent: #7ec8a5;
-    --ib-focus: #7ec8a5;
-  }
-
-  .install-bar[data-variant='amber'] {
-    --ib-bg: #15100c;
-    --ib-head-bg: rgba(232, 168, 86, 0.04);
-    --ib-border: #2e231a;
-    --ib-head-line: #2e231a;
-    --ib-ink: #f8f3ea;
-    --ib-muted: #9e9183;
-    --ib-accent: #e8a856;
-    --ib-focus: #e8a856;
-    border-radius: 0.5rem;
-  }
-
-  .install-bar[data-variant='daylight'] {
-    --ib-bg: #ffffff;
-    --ib-head-bg: #faf9f5;
-    --ib-border: transparent;
-    --ib-head-line: oklch(0 0 0 / 0.07);
-    --ib-ink: #141413;
-    --ib-muted: #62615b;
-    --ib-accent: #2d4a7c;
-    --ib-focus: #2d4a7c;
-    --ib-shadow: 0 0 0 1px oklch(0 0 0 / 0.07), 0 14px 32px -16px oklch(0 0 0 / 0.14);
-    border-radius: 0.85rem;
-  }
-
-  .install-bar[data-variant='horizon'] {
-    --ib-bg: light-dark(#ffffff, rgba(255, 255, 255, 0.045));
-    --ib-head-bg: light-dark(#f8f9fb, rgba(255, 255, 255, 0.025));
-    --ib-border: light-dark(rgba(18, 20, 23, 0.1), rgba(238, 241, 246, 0.14));
-    --ib-head-line: light-dark(rgba(18, 20, 23, 0.08), rgba(238, 241, 246, 0.11));
-    --ib-ink: light-dark(#121417, #eef1f6);
-    --ib-muted: light-dark(#5c6370, #8f98a6);
-    --ib-accent: light-dark(#3d5a80, #93b4dc);
-    --ib-focus: light-dark(#3d5a80, #93b4dc);
-    --ib-shadow: light-dark(0 12px 28px -18px rgba(18, 20, 23, 0.16), none);
-    backdrop-filter: blur(12px);
   }
 
   .install-bar-head {
@@ -184,7 +114,7 @@ const winCmd =
     gap: 0.75rem;
     padding: 0.45rem 0.85rem;
     background: var(--ib-head-bg);
-    border-block-end: 1px solid var(--ib-head-line, var(--ib-border));
+    border-block-end: 1px solid var(--ib-head-line);
   }
 
   .install-os-toggle {
@@ -224,7 +154,7 @@ const winCmd =
   .install-copy-btn {
     font-family: 'JetBrains Mono', var(--font-mono, monospace);
     color: var(--ib-ink);
-    border: 1px solid var(--ib-head-line, var(--ib-border));
+    border: 1px solid var(--ib-head-line);
     padding-inline: 0.6rem;
   }
 

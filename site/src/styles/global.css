@@ -6,19 +6,19 @@
 
 :root {
   color-scheme: light dark;
-  --color-bg: light-dark(#f8f6ef, #0e1210);
-  --color-surface: light-dark(#fffdf8, #161b18);
-  --color-surface-subtle: light-dark(#f0ede2, #1d241f);
-  --color-text: light-dark(#22261b, #eef0e6);
-  --color-text-muted: light-dark(#4e5743, #a8b2a0);
-  --color-accent: light-dark(#304b31, #8cc48e);
-  --color-accent-hover: light-dark(#233824, #a8dab0);
-  --color-accent-ink: light-dark(#ffffff, #0e1710);
-  --color-soy: light-dark(#8b5e21, #e3c083);
-  --color-soy-bg: light-dark(#f6ebd8, #272014);
-  --color-border: light-dark(#d7dbcc, #28312a);
-  --color-border-strong: light-dark(#bcc4ad, #3c483f);
-  --color-code-bg: light-dark(#f2efe4, #141916);
+  --color-bg: light-dark(#f7f6f2, #0e1014);
+  --color-surface: light-dark(#ffffff, #15181e);
+  --color-surface-subtle: light-dark(#efede6, #1c2029);
+  --color-text: light-dark(#141413, #f3f2ed);
+  --color-text-muted: light-dark(#62615b, #9a9da6);
+  --color-accent: light-dark(#2d4a7c, #9ebae6);
+  --color-accent-hover: light-dark(#223960, #b8cef0);
+  --color-accent-ink: light-dark(#ffffff, #0e1014);
+  --color-soy: light-dark(#9a6b32, #e6cfa0);
+  --color-soy-bg: light-dark(#f6ebd8, #241e16);
+  --color-border: light-dark(#e2ded4, #262a34);
+  --color-border-strong: light-dark(#cbc5b8, #373d4a);
+  --color-code-bg: light-dark(#efede6, #13161c);
   --color-backdrop: rgba(8, 12, 10, 0.65);
 
   --radius-sm: 0.4rem;
