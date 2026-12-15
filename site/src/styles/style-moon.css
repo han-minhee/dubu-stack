@@ -1,14 +1,95 @@
+/* ==========================================================================
+   Moon design system + 6 variations:
+   obsidian | eclipse | jade | amber | daylight | horizon
+   ========================================================================== */
+
 body.theme-moon {
-  color-scheme: dark;
   --moon-bg: #07080a;
   --moon-ink: #f3f1ea;
   --moon-muted: #8a8d93;
-  --moon-soy: #e6cfa0;
+  --moon-accent: #e6cfa0;
   --moon-line: rgba(243, 241, 234, 0.1);
+  --moon-stage-bg: transparent;
+  --moon-display-font: 'Space Grotesk', var(--font-sans);
 
-  background-color: var(--moon-bg);
+  background: var(--moon-bg);
   color: var(--moon-ink);
   font-family: 'Inter', var(--font-sans);
+}
+
+/* 01 Obsidian (dark · warm soy halo) */
+body.moon--obsidian {
+  color-scheme: dark;
+}
+
+/* 02 Eclipse (dark · midnight indigo · rotating corona · limb arc) */
+body.moon--eclipse {
+  color-scheme: dark;
+  --moon-bg: #060711;
+  --moon-ink: #f2f4ff;
+  --moon-muted: #9ca4c4;
+  --moon-accent: #a5b4fc;
+  --moon-line: rgba(165, 180, 252, 0.14);
+  --moon-stage-bg: radial-gradient(ellipse 80% 55% at 50% 42%, rgba(55, 48, 163, 0.16), transparent 72%);
+}
+
+/* 03 Jade (dark · deep celadon · constellation · pointer spotlight) */
+body.moon--jade {
+  color-scheme: dark;
+  --moon-bg: #070d0b;
+  --moon-ink: #eff4f0;
+  --moon-muted: #87a396;
+  --moon-accent: #7ec8a5;
+  --moon-line: rgba(126, 200, 165, 0.14);
+  --moon-stage-bg: radial-gradient(circle at 50% 35%, rgba(126, 200, 165, 0.08), transparent 68%);
+}
+
+/* 04 Amber (dark · espresso dusk · orbital rings · serif display) */
+body.moon--amber {
+  color-scheme: dark;
+  --moon-bg: #0c0907;
+  --moon-ink: #f8f3ea;
+  --moon-muted: #a39586;
+  --moon-accent: #e8a856;
+  --moon-line: rgba(232, 168, 86, 0.14);
+  --moon-display-font: 'Instrument Serif', Georgia, serif;
+  --moon-stage-bg: radial-gradient(circle at 50% 36%, rgba(232, 168, 86, 0.1), transparent 68%);
+}
+
+/* 05 Daylight (light · porcelain morning sky · etched orbit) */
+body.moon--daylight {
+  color-scheme: light;
+  --moon-bg: #f7f6f2;
+  --moon-ink: #141413;
+  --moon-muted: #62615b;
+  --moon-accent: #2d4a7c;
+  --moon-line: rgba(20, 20, 19, 0.1);
+  --moon-stage-bg:
+    radial-gradient(ellipse 70% 55% at 50% 22%, rgba(217, 185, 126, 0.22), transparent 65%),
+    linear-gradient(180deg, #eff2f6 0%, #f7f6f2 68%);
+}
+
+/* 06 Horizon (adaptive light & dark · lunar horizon glow · theme toggle) */
+body.moon--horizon {
+  color-scheme: light dark;
+  --moon-bg: light-dark(#f5f6f8, #090b0f);
+  --moon-ink: light-dark(#121417, #eef1f6);
+  --moon-muted: light-dark(#5c6370, #8f98a6);
+  --moon-accent: light-dark(#3d5a80, #93b4dc);
+  --moon-line: light-dark(rgba(18, 20, 23, 0.1), rgba(238, 241, 246, 0.12));
+  --moon-stage-bg: light-dark(
+    linear-gradient(180deg, #eaedf2 0%, #f5f6f8 68%),
+    radial-gradient(ellipse 80% 50% at 50% 44%, rgba(61, 90, 128, 0.16), transparent 72%)
+  );
+}
+
+body.moon--horizon:has(> head > meta[name='color-scheme'][content='dark']),
+:root:has(> head > meta[name='color-scheme'][content='dark']) body.moon--horizon {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name='color-scheme'][content='light']) body.moon--horizon {
+  color-scheme: light;
 }
 
 .moon-wrap {
@@ -20,7 +101,7 @@ body.theme-moon {
 
 .moon-topbar {
   position: relative;
-  z-index: 2;
+  z-index: 3;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -47,7 +128,7 @@ body.theme-moon {
 .moon-links {
   display: flex;
   align-items: center;
-  gap: 1.5rem;
+  gap: 1.35rem;
 }
 
 .moon-links a {
@@ -64,22 +145,45 @@ body.theme-moon {
   }
 }
 
+.moon-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 2.15rem;
+  block-size: 2.15rem;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--moon-line);
+  background: transparent;
+  color: var(--moon-muted);
+  cursor: pointer;
+  transition: color 140ms ease-out, border-color 140ms ease-out;
+}
+
+@media (hover: hover) {
+  .moon-theme-btn:hover {
+    color: var(--moon-ink);
+    border-color: var(--moon-accent);
+  }
+}
+
 .moon-stage {
   position: relative;
   overflow: clip;
+  background: var(--moon-stage-bg);
   border-block-end: 1px solid var(--moon-line);
 }
 
 .moon-hero {
   position: relative;
-  z-index: 1;
+  z-index: 2;
   min-block-size: calc(90svh - 4.5rem);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding-block: clamp(3.5rem, 8vw, 6.5rem) clamp(4rem, 9vw, 7rem);
+  padding-block: clamp(3.5rem, 8vw, 6.25rem) clamp(4rem, 9vw, 6.75rem);
 }
 
 .moon-mark {
@@ -89,23 +193,198 @@ body.theme-moon {
   margin-block-end: 2rem;
 }
 
+.moon-mark img {
+  position: relative;
+  z-index: 2;
+  filter: drop-shadow(0 16px 30px rgba(0, 0, 0, 0.42));
+}
+
+body.moon--daylight .moon-mark img {
+  filter: drop-shadow(0 14px 26px rgba(45, 74, 124, 0.14));
+}
+
+body.moon--horizon .moon-mark img {
+  filter: light-dark(
+    drop-shadow(0 14px 24px rgba(18, 20, 23, 0.14)),
+    drop-shadow(0 18px 34px rgba(0, 0, 0, 0.5))
+  );
+}
+
+/* Variant effect: Obsidian halo */
 .moon-halo {
   position: absolute;
   inline-size: 15rem;
   block-size: 15rem;
   border-radius: 999px;
-  background: radial-gradient(circle, rgba(230, 207, 160, 0.16) 0%, rgba(230, 207, 160, 0.04) 44%, transparent 72%);
+  background: radial-gradient(
+    circle,
+    rgba(230, 207, 160, 0.18) 0%,
+    rgba(230, 207, 160, 0.04) 44%,
+    transparent 72%
+  );
   pointer-events: none;
 }
 
-.moon-mark img {
-  position: relative;
-  z-index: 1;
-  filter: drop-shadow(0 18px 34px rgba(0, 0, 0, 0.55));
+/* Variant effect: Eclipse rotating corona + horizon limb */
+.moon-corona {
+  position: absolute;
+  inline-size: 10.5rem;
+  block-size: 10.5rem;
+  border-radius: 999px;
+  background: conic-gradient(
+    from 0deg,
+    rgba(165, 180, 252, 0.65),
+    rgba(99, 102, 241, 0.1),
+    rgba(242, 244, 255, 0.5),
+    rgba(99, 102, 241, 0.12),
+    rgba(165, 180, 252, 0.65)
+  );
+  filter: blur(10px);
+  opacity: 0.72;
+  pointer-events: none;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .moon-corona {
+    animation: moon-spin 22s linear infinite;
+  }
+}
+
+.moon-limb {
+  position: absolute;
+  inset-inline: -18%;
+  inset-block-end: -22rem;
+  block-size: 26rem;
+  border-radius: 50%;
+  border-top: 1px solid rgba(165, 180, 252, 0.35);
+  box-shadow: 0 -24px 80px rgba(99, 102, 241, 0.24);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* Variant effect: Jade aurora + interactive spotlight */
+.moon-aurora {
+  position: absolute;
+  inline-size: 14rem;
+  block-size: 14rem;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle,
+    rgba(126, 200, 165, 0.2) 0%,
+    rgba(126, 200, 165, 0.05) 46%,
+    transparent 74%
+  );
+  pointer-events: none;
+}
+
+.moon-spotlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  background: radial-gradient(
+    30rem circle at var(--mx, 50%) var(--my, 38%),
+    rgba(126, 200, 165, 0.11),
+    transparent 65%
+  );
+}
+
+/* Variant effect: Amber concentric orbital rings */
+.moon-orbit {
+  position: absolute;
+  border-radius: 999px;
+  border: 1px solid rgba(232, 168, 86, 0.22);
+  pointer-events: none;
+}
+
+.moon-orbit--inner {
+  inline-size: 8.5rem;
+  block-size: 8.5rem;
+  border-top-color: rgba(232, 168, 86, 0.65);
+}
+
+.moon-orbit--outer {
+  inline-size: 12.25rem;
+  block-size: 12.25rem;
+  border-style: dashed;
+  border-color: rgba(232, 168, 86, 0.2);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .moon-orbit--inner {
+    animation: moon-spin 28s linear infinite;
+  }
+  .moon-orbit--outer {
+    animation: moon-spin-rev 44s linear infinite;
+  }
+}
+
+/* Variant effect: Daylight sunlit pearl & etched ring */
+.moon-day-wash {
+  position: absolute;
+  inline-size: 15.5rem;
+  block-size: 15.5rem;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle,
+    rgba(217, 185, 126, 0.34) 0%,
+    rgba(45, 74, 124, 0.06) 52%,
+    transparent 74%
+  );
+  pointer-events: none;
+}
+
+.moon-etched-ring {
+  position: absolute;
+  inline-size: 9.25rem;
+  block-size: 9.25rem;
+  border-radius: 999px;
+  border: 1px solid var(--moon-line);
+  pointer-events: none;
+}
+
+.moon-day-horizon {
+  position: absolute;
+  inset-inline: -16%;
+  inset-block-end: -24rem;
+  block-size: 26rem;
+  border-radius: 50%;
+  border-top: 1px solid rgba(45, 74, 124, 0.14);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0));
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* Variant effect: Horizon lunar band */
+.moon-horizon-band {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: 46%;
+  block-size: 14rem;
+  transform: translateY(-50%);
+  background: light-dark(
+    radial-gradient(ellipse 65% 55% at 50% 50%, rgba(61, 90, 128, 0.1), transparent 72%),
+    radial-gradient(ellipse 65% 55% at 50% 50%, rgba(147, 180, 220, 0.12), transparent 72%)
+  );
+  pointer-events: none;
+  z-index: 1;
+}
+
+@keyframes moon-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes moon-spin-rev {
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+/* Typography & Hero copy */
 .moon-hero h1 {
-  font-family: 'Space Grotesk', var(--font-sans);
+  font-family: var(--moon-display-font);
   font-size: clamp(2.5rem, 6.8vw, 5.25rem);
   font-weight: 700;
   line-height: 1.04;
@@ -114,6 +393,19 @@ body.theme-moon {
   max-inline-size: 14ch;
   margin-block: 0 1.15rem;
   text-wrap: balance;
+}
+
+body.moon--amber .moon-hero h1 {
+  font-weight: 400;
+  font-size: clamp(2.9rem, 7.2vw, 5.75rem);
+  line-height: 0.98;
+  letter-spacing: -0.025em;
+  max-inline-size: 13ch;
+}
+
+body.moon--amber .moon-hero h1 em {
+  font-style: italic;
+  color: var(--moon-accent);
 }
 
 .moon-sub {
@@ -132,7 +424,7 @@ body.theme-moon {
 }
 
 .moon-doc-link {
-  color: var(--moon-soy);
+  color: var(--moon-accent);
   text-decoration: none;
   font-size: 0.92rem;
   font-weight: 500;
@@ -146,6 +438,7 @@ body.theme-moon {
   }
 }
 
+/* 3-column architectural strip */
 .moon-specs {
   padding-block: clamp(3.5rem, 7vw, 5.5rem);
   border-block-end: 1px solid var(--moon-line);
@@ -161,6 +454,16 @@ body.theme-moon {
   .moon-cols {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+}
+
+.moon-col-num {
+  display: block;
+  margin-block-end: 0.5rem;
+  font-family: 'JetBrains Mono', var(--font-mono);
+  font-size: 0.74rem;
+  letter-spacing: 0.08em;
+  color: var(--moon-accent);
+  font-variant-numeric: tabular-nums;
 }
 
 .moon-col h2 {
@@ -219,5 +522,5 @@ body.theme-moon {
 
 body.theme-moon a:focus-visible,
 body.theme-moon button:focus-visible {
-  outline-color: var(--moon-soy);
+  outline-color: var(--moon-accent);
 }

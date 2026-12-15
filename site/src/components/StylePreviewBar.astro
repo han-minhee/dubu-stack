@@ -2,17 +2,19 @@
 import { withBase } from '../lib/paths';
 
 interface Props {
-  current: 'gallery' | 'moon-landing' | 'editorial-tofu' | 'terminal-blueprint' | 'bento-silicon';
+  current: 'gallery' | 'obsidian' | 'eclipse' | 'jade' | 'amber' | 'daylight' | 'horizon';
 }
 
 const { current } = Astro.props;
 
 const items = [
-  { id: 'gallery', label: 'All', title: 'All styles', href: withBase('/styles/') },
-  { id: 'moon-landing', label: '1', title: '1 · Moon', href: withBase('/styles/moon-landing/') },
-  { id: 'editorial-tofu', label: '2', title: '2 · Tofu', href: withBase('/styles/editorial-tofu/') },
-  { id: 'terminal-blueprint', label: '3', title: '3 · Mono', href: withBase('/styles/terminal-blueprint/') },
-  { id: 'bento-silicon', label: '4', title: '4 · Ceramic', href: withBase('/styles/bento-silicon/') },
+  { id: 'gallery', label: 'All', title: 'All Moon styles', href: withBase('/styles/') },
+  { id: 'obsidian', label: '1', title: '1 · Obsidian', href: withBase('/styles/moon-landing/') },
+  { id: 'eclipse', label: '2', title: '2 · Eclipse', href: withBase('/styles/moon-eclipse/') },
+  { id: 'jade', label: '3', title: '3 · Jade', href: withBase('/styles/moon-jade/') },
+  { id: 'amber', label: '4', title: '4 · Amber', href: withBase('/styles/moon-amber/') },
+  { id: 'daylight', label: '5', title: '5 · Daylight (Light)', href: withBase('/styles/moon-daylight/') },
+  { id: 'horizon', label: '6', title: '6 · Horizon (Light / Dark)', href: withBase('/styles/moon-horizon/') },
 ] as const;
 ---
 
@@ -52,9 +54,9 @@ const items = [
     justify-content: center;
     min-inline-size: 1.85rem;
     min-block-size: 1.85rem;
-    padding-inline: 0.52rem;
+    padding-inline: 0.5rem;
     border-radius: 999px;
-    color: rgba(243, 241, 234, 0.74);
+    color: rgba(243, 241, 234, 0.76);
     text-decoration: none;
     font-family: 'Inter', var(--font-sans, sans-serif);
     font-size: 0.76rem;
@@ -66,7 +68,7 @@ const items = [
 
   @media (hover: hover) {
     .style-pill a:hover {
-      background: rgba(255, 255, 255, 0.1);
+      background: rgba(255, 255, 255, 0.12);
       color: #f3f1ea;
     }
   }

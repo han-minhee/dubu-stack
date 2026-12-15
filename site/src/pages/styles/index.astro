@@ -3,37 +3,49 @@ import BaseLayout from '../../layouts/BaseLayout.astro';
 import StylePreviewBar from '../../components/StylePreviewBar.astro';
 import { SITE_META, withBase } from '../../lib/paths';
 
-const styles = [
+const variations = [
   {
-    id: 'moon',
-    title: '01 Moon',
-    vibe: 'Night sky, soy halo',
+    id: 'obsidian',
+    title: '01 Obsidian',
+    vibe: 'Dark · Soy halo',
     href: '/styles/moon-landing/',
   },
   {
-    id: 'tofu',
-    title: '02 Tofu',
-    vibe: 'Warm paper, serif',
-    href: '/styles/editorial-tofu/',
+    id: 'eclipse',
+    title: '02 Eclipse',
+    vibe: 'Dark · Eclipse ring',
+    href: '/styles/moon-eclipse/',
   },
   {
-    id: 'mono',
-    title: '03 Mono',
-    vibe: 'Graphite, pure spec',
-    href: '/styles/terminal-blueprint/',
+    id: 'jade',
+    title: '03 Jade',
+    vibe: 'Dark · Celadon',
+    href: '/styles/moon-jade/',
   },
   {
-    id: 'ceramic',
-    title: '04 Ceramic',
-    vibe: 'Alabaster, soft shadow',
-    href: '/styles/bento-silicon/',
+    id: 'amber',
+    title: '04 Amber',
+    vibe: 'Dark · Serif dusk',
+    href: '/styles/moon-amber/',
+  },
+  {
+    id: 'daylight',
+    title: '05 Daylight',
+    vibe: 'Light · Morning sky',
+    href: '/styles/moon-daylight/',
+  },
+  {
+    id: 'horizon',
+    title: '06 Horizon',
+    vibe: 'Light & dark',
+    href: '/styles/moon-horizon/',
   },
 ] as const;
 ---
 
 <BaseLayout
-  title="Choose a style"
-  description="Four minimal landing styles for Dubu: Moon, Tofu, Mono, and Ceramic."
+  title="Moon variations"
+  description="Six Moon landing variations for Dubu across dark, light, and adaptive light/dark themes."
   canonicalPath={withBase('/styles/')}
   hideChrome={true}
   bodyClass="theme-gallery"
@@ -50,54 +62,75 @@ const styles = [
   </header>
 
   <section class="gal-wrap gal-main">
-    <h1>Choose a style</h1>
+    <h1>Moon variations</h1>
 
     <div class="gal-grid">
-      {styles.map((item) => (
+      {variations.map((item) => (
         <a class="gal-card" href={withBase(item.href)}>
           <div class={`gal-thumb gal-thumb--${item.id}`} aria-hidden="true">
-            {item.id === 'moon' && (
-              <div class="m-moon">
-                <span class="m-star" style="inset-block-start: 18%; inset-inline-start: 22%;"></span>
-                <span class="m-star" style="inset-block-start: 28%; inset-inline-end: 20%;"></span>
-                <span class="m-star" style="inset-block-end: 24%; inset-inline-start: 30%;"></span>
-                <div class="m-moon-glow"></div>
+            {item.id === 'obsidian' && (
+              <div class="t-stage">
+                <span class="t-star" style="inset-block-start: 20%; inset-inline-start: 22%;"></span>
+                <span class="t-star" style="inset-block-start: 26%; inset-inline-end: 20%;"></span>
+                <span class="t-star" style="inset-block-end: 24%; inset-inline-start: 30%;"></span>
+                <div class="t-glow t-glow--soy"></div>
                 <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
-                <div class="m-moon-bar"></div>
+                <div class="t-bar t-bar--dark"></div>
               </div>
             )}
 
-            {item.id === 'tofu' && (
-              <div class="m-tofu">
-                <div class="m-tofu-left">
-                  <span class="m-tofu-serif">Served locally.</span>
-                  <span class="m-tofu-rule"></span>
-                </div>
-                <div class="m-tofu-mat">
+            {item.id === 'eclipse' && (
+              <div class="t-stage">
+                <span class="t-star t-star--ice" style="inset-block-start: 18%; inset-inline-start: 28%;"></span>
+                <span class="t-star t-star--ice" style="inset-block-start: 32%; inset-inline-end: 22%;"></span>
+                <div class="t-corona"></div>
+                <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
+                <div class="t-limb"></div>
+              </div>
+            )}
+
+            {item.id === 'jade' && (
+              <div class="t-stage">
+                <svg class="t-constellation" viewBox="0 0 180 110" fill="none">
+                  <path d="M24 24L68 38L44 78ZM68 38L128 28L152 68" stroke="rgba(126,200,165,0.28)" stroke-width="0.9" />
+                  <circle cx="24" cy="24" r="1.5" fill="rgba(195,232,214,0.7)" />
+                  <circle cx="68" cy="38" r="1.5" fill="rgba(195,232,214,0.7)" />
+                  <circle cx="44" cy="78" r="1.5" fill="rgba(195,232,214,0.7)" />
+                  <circle cx="128" cy="28" r="1.5" fill="rgba(195,232,214,0.7)" />
+                  <circle cx="152" cy="68" r="1.5" fill="rgba(195,232,214,0.7)" />
+                </svg>
+                <div class="t-glow t-glow--jade"></div>
+                <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
+                <div class="t-bar t-bar--jade"></div>
+              </div>
+            )}
+
+            {item.id === 'amber' && (
+              <div class="t-stage">
+                <div class="t-orbit t-orbit--outer"></div>
+                <div class="t-orbit t-orbit--inner"></div>
+                <img src={withBase('/dubu-icon.svg')} alt="" width="32" height="32" />
+                <span class="t-amber-serif"><em>Shared memory.</em></span>
+              </div>
+            )}
+
+            {item.id === 'daylight' && (
+              <div class="t-stage">
+                <div class="t-day-pearl"></div>
+                <div class="t-etched"></div>
+                <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
+                <div class="t-bar t-bar--light"></div>
+              </div>
+            )}
+
+            {item.id === 'horizon' && (
+              <div class="t-split">
+                <div class="t-split-light"></div>
+                <div class="t-split-dark"></div>
+                <div class="t-split-center">
+                  <div class="t-etched t-etched--split"></div>
                   <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
                 </div>
-              </div>
-            )}
-
-            {item.id === 'mono' && (
-              <div class="m-mono">
-                <div class="m-mono-lines">
-                  <span>$ dubu pull qwen3-0.6b</span>
-                  <span>$ dubu up</span>
-                </div>
-                <div class="m-mono-strip">
-                  <span>RUST</span>
-                  <span>GGUF</span>
-                  <span>USB4</span>
-                </div>
-              </div>
-            )}
-
-            {item.id === 'ceramic' && (
-              <div class="m-cer">
-                <div class="m-cer-tile wide"></div>
-                <div class="m-cer-tile"></div>
-                <div class="m-cer-tile"></div>
               </div>
             )}
           </div>
@@ -125,7 +158,7 @@ const styles = [
 
   .gal-wrap {
     inline-size: 100%;
-    max-inline-size: 62rem;
+    max-inline-size: 66rem;
     margin-inline: auto;
     padding-inline: clamp(20px, 5vw, 3rem);
   }
@@ -192,9 +225,15 @@ const styles = [
     gap: 1.25rem;
   }
 
-  @media (min-width: 44rem) {
+  @media (min-width: 38rem) {
     .gal-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (min-width: 58rem) {
+    .gal-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
     }
   }
 
@@ -213,164 +252,194 @@ const styles = [
   @media (hover: hover) {
     .gal-card:hover {
       transform: translateY(-2px);
-      border-color: light-dark(rgba(0, 0, 0, 0.22), rgba(230, 207, 160, 0.4));
+      border-color: light-dark(rgba(0, 0, 0, 0.22), rgba(230, 207, 160, 0.42));
       box-shadow: 0 14px 32px -18px rgba(0, 0, 0, 0.35);
     }
   }
 
   .gal-thumb {
-    block-size: 13rem;
-    padding: 1.35rem;
+    block-size: 11.75rem;
     border-block-end: 1px solid light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08));
     position: relative;
     overflow: hidden;
   }
 
-  /* 01 Moon thumb */
-  .gal-thumb--moon {
-    background: #07080a;
-    color: #f3f1ea;
-  }
+  .gal-thumb--obsidian { background: #07080a; }
+  .gal-thumb--eclipse { background: radial-gradient(circle at 50% 42%, rgba(55, 48, 163, 0.26), #060711 72%); }
+  .gal-thumb--jade { background: radial-gradient(circle at 50% 40%, rgba(126, 200, 165, 0.14), #070d0b 75%); }
+  .gal-thumb--amber { background: radial-gradient(circle at 50% 40%, rgba(232, 168, 86, 0.14), #0c0907 75%); }
+  .gal-thumb--daylight { background: linear-gradient(180deg, #eff2f6 0%, #f7f6f2 75%); }
 
-  .m-moon {
+  .t-stage {
     block-size: 100%;
+    padding: 1rem;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 0.9rem;
+    gap: 0.8rem;
     position: relative;
   }
 
-  .m-star {
+  .t-stage img,
+  .t-bar,
+  .t-amber-serif {
+    position: relative;
+    z-index: 2;
+  }
+
+  .t-star {
     position: absolute;
     inline-size: 2px;
     block-size: 2px;
     border-radius: 999px;
-    background: rgba(243, 241, 234, 0.65);
+    background: rgba(243, 241, 234, 0.68);
   }
 
-  .m-moon-glow {
+  .t-star--ice {
+    background: rgba(165, 180, 252, 0.8);
+  }
+
+  .t-glow {
     position: absolute;
-    inline-size: 7rem;
-    block-size: 7rem;
+    inline-size: 6.5rem;
+    block-size: 6.5rem;
     border-radius: 999px;
-    background: radial-gradient(circle, rgba(230, 207, 160, 0.18), transparent 72%);
   }
 
-  .m-moon img {
-    position: relative;
-    z-index: 1;
+  .t-glow--soy {
+    background: radial-gradient(circle, rgba(230, 207, 160, 0.22), transparent 72%);
   }
 
-  .m-moon-bar {
-    position: relative;
-    z-index: 1;
-    inline-size: 9.5rem;
-    block-size: 1.35rem;
-    border-radius: 0.4rem;
-    border: 1px solid rgba(243, 241, 234, 0.16);
+  .t-glow--jade {
+    background: radial-gradient(circle, rgba(126, 200, 165, 0.24), transparent 72%);
+  }
+
+  .t-corona {
+    position: absolute;
+    inline-size: 4.5rem;
+    block-size: 4.5rem;
+    border-radius: 999px;
+    background: conic-gradient(rgba(165, 180, 252, 0.7), rgba(99, 102, 241, 0.15), rgba(242, 244, 255, 0.6), rgba(165, 180, 252, 0.7));
+    filter: blur(6px);
+  }
+
+  .t-limb {
+    position: absolute;
+    inset-inline: -20%;
+    inset-block-end: -5.2rem;
+    block-size: 6.5rem;
+    border-radius: 50%;
+    border-top: 1px solid rgba(165, 180, 252, 0.45);
+    box-shadow: 0 -8px 24px rgba(99, 102, 241, 0.3);
+  }
+
+  .t-constellation {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+  }
+
+  .t-orbit {
+    position: absolute;
+    inset-block-start: 38%;
+    transform: translateY(-50%);
+    border-radius: 999px;
+    border: 1px solid rgba(232, 168, 86, 0.28);
+  }
+
+  .t-orbit--inner {
+    inline-size: 3.8rem;
+    block-size: 3.8rem;
+    border-top-color: rgba(232, 168, 86, 0.72);
+  }
+
+  .t-orbit--outer {
+    inline-size: 5.5rem;
+    block-size: 5.5rem;
+    border-style: dashed;
+  }
+
+  .t-amber-serif {
+    font-family: 'Instrument Serif', Georgia, serif;
+    font-size: 1.05rem;
+    line-height: 1;
+    color: #e8a856;
+  }
+
+  .t-day-pearl {
+    position: absolute;
+    inset-block-start: 36%;
+    transform: translateY(-50%);
+    inline-size: 6.5rem;
+    block-size: 6.5rem;
+    border-radius: 999px;
+    background: radial-gradient(circle, rgba(217, 185, 126, 0.42), transparent 72%);
+  }
+
+  .t-etched {
+    position: absolute;
+    inset-block-start: 40%;
+    transform: translateY(-50%);
+    inline-size: 4.1rem;
+    block-size: 4.1rem;
+    border-radius: 999px;
+    border: 1px solid rgba(20, 20, 19, 0.14);
+  }
+
+  .t-etched--split {
+    inset-block-start: 50%;
+    border-color: rgba(147, 180, 220, 0.42);
+  }
+
+  .t-bar {
+    inline-size: 8.5rem;
+    block-size: 1.15rem;
+    border-radius: 0.35rem;
+  }
+
+  .t-bar--dark {
+    border: 1px solid rgba(243, 241, 234, 0.18);
     background: rgba(255, 255, 255, 0.05);
   }
 
-  /* 02 Tofu thumb */
-  .gal-thumb--tofu {
-    background: #f7f4ec;
-    color: #171614;
+  .t-bar--jade {
+    border: 1px solid #1e3129;
+    background: #0d1613;
   }
 
-  .m-tofu {
+  .t-bar--light {
+    background: #ffffff;
+    border: 1px solid transparent;
+    box-shadow: 0 0 0 1px oklch(0 0 0 / 0.07), 0 6px 14px -6px oklch(0 0 0 / 0.14);
+  }
+
+  .t-split {
+    position: relative;
     block-size: 100%;
     display: grid;
-    grid-template-columns: 1.25fr 0.75fr;
-    gap: 1rem;
-    align-items: center;
+    grid-template-columns: 1fr 1fr;
   }
 
-  .m-tofu-left {
-    display: grid;
-    gap: 0.7rem;
+  .t-split-light {
+    background: linear-gradient(180deg, #eaedf2 0%, #f5f6f8 100%);
   }
 
-  .m-tofu-serif {
-    font-family: 'Instrument Serif', Georgia, serif;
-    font-size: 1.65rem;
-    line-height: 1;
-    color: #171614;
+  .t-split-dark {
+    background: radial-gradient(circle at 20% 50%, rgba(147, 180, 220, 0.2), #090b0f 85%);
   }
 
-  .m-tofu-rule {
-    inline-size: 5rem;
-    block-size: 1px;
-    background: #9a6b32;
-  }
-
-  .m-tofu-mat {
-    block-size: 6.75rem;
+  .t-split-center {
+    position: absolute;
+    inset: 0;
     display: grid;
     place-items: center;
-    background: #fbf9f3;
-    border: 1px solid #e0d9c9;
   }
 
-  /* 03 Mono thumb */
-  .gal-thumb--mono {
-    background: #0b0b0b;
-    color: #f0f0f0;
-  }
-
-  .m-mono {
-    block-size: 100%;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    padding: 0.9rem 1rem;
-    border-radius: 0.4rem;
-    border: 1px solid #242424;
-    background: #131313;
-    font-family: 'JetBrains Mono', var(--font-mono);
-    font-size: 0.75rem;
-  }
-
-  .m-mono-lines {
-    display: grid;
-    gap: 0.35rem;
-    color: #f0f0f0;
-  }
-
-  .m-mono-strip {
-    display: flex;
-    gap: 1.25rem;
-    padding-block-start: 0.65rem;
-    border-block-start: 1px solid #242424;
-    font-size: 0.68rem;
-    color: #e5a93c;
-    letter-spacing: 0.06em;
-  }
-
-  /* 04 Ceramic thumb */
-  .gal-thumb--ceramic {
-    background: #f4f4f1;
-  }
-
-  .m-cer {
-    block-size: 100%;
-    display: grid;
-    grid-template-columns: 1.4fr 1fr 1fr;
-    gap: 0.65rem;
-    align-items: center;
-  }
-
-  .m-cer-tile {
-    block-size: 6.25rem;
-    border-radius: 0.85rem;
-    border: 1px solid transparent;
-    background: #ffffff;
-    box-shadow: 0 0 0 1px oklch(0 0 0 / 0.06), 0 10px 24px -14px oklch(0 0 0 / 0.14);
-  }
-
-  .m-cer-tile.wide {
-    block-size: 7.5rem;
+  .t-split-center img {
+    position: relative;
+    z-index: 2;
   }
 
   .gal-meta {
@@ -378,18 +447,18 @@ const styles = [
     align-items: baseline;
     justify-content: space-between;
     gap: 0.75rem;
-    padding: 1rem 1.25rem;
+    padding: 0.95rem 1.15rem;
   }
 
   .gal-meta strong {
     font-family: 'Space Grotesk', var(--font-sans);
-    font-size: 1rem;
+    font-size: 0.96rem;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
 
   .gal-meta span {
-    font-size: 0.86rem;
+    font-size: 0.82rem;
     color: light-dark(#666560, #909296);
   }
 </style>

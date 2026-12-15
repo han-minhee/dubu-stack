@@ -1,25 +1,18 @@
 ---
 interface Props {
-  variant: 'moon' | 'tofu' | 'mono' | 'ceramic';
-  multiLine?: boolean;
+  variant: 'obsidian' | 'eclipse' | 'jade' | 'amber' | 'daylight' | 'horizon';
 }
 
-const { variant, multiLine = false } = Astro.props;
+const { variant } = Astro.props;
 
-const unixSingle =
+const unixCmd =
   'curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh | bash';
-const winSingle =
+const winCmd =
   'irm https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.ps1 | iex';
-
-const unixMulti = [unixSingle, 'dubu pull qwen3-0.6b', 'dubu up'].join('\n');
-const winMulti = [winSingle, 'dubu pull qwen3-0.6b', 'dubu up'].join('\n');
-
-const unixCmd = multiLine ? unixMulti : unixSingle;
-const winCmd = multiLine ? winMulti : winSingle;
 ---
 
 <div
-  class:list={['install-bar', multiLine && 'install-bar--multi']}
+  class="install-bar"
   data-install-bar
   data-variant={variant}
   data-custom-copy
@@ -43,14 +36,10 @@ const winCmd = multiLine ? winMulti : winSingle;
   </div>
 
   <div class="install-code-row">
-    {multiLine ? (
-      <pre class="install-pre" data-no-auto-copy><code data-install-code>{unixCmd}</code></pre>
-    ) : (
-      <div class="install-single-line">
-        <span class="install-prompt" aria-hidden="true">$</span>
-        <code class="install-code" data-install-code>{unixCmd}</code>
-      </div>
-    )}
+    <div class="install-single-line">
+      <span class="install-prompt" aria-hidden="true">$</span>
+      <code class="install-code" data-install-code>{unixCmd}</code>
+    </div>
   </div>
 </div>
 
@@ -114,10 +103,11 @@ const winCmd = multiLine ? winMulti : winSingle;
     text-align: start;
   }
 
-  .install-bar[data-variant='moon'] {
+  .install-bar[data-variant='obsidian'] {
     --ib-bg: rgba(255, 255, 255, 0.04);
     --ib-head-bg: rgba(255, 255, 255, 0.02);
     --ib-border: rgba(243, 241, 234, 0.14);
+    --ib-head-line: rgba(243, 241, 234, 0.12);
     --ib-ink: #f3f1ea;
     --ib-muted: #8a8d93;
     --ib-accent: #e6cfa0;
@@ -125,39 +115,66 @@ const winCmd = multiLine ? winMulti : winSingle;
     backdrop-filter: blur(12px);
   }
 
-  .install-bar[data-variant='tofu'] {
-    --ib-bg: #fbf9f3;
-    --ib-head-bg: #f4f0e4;
-    --ib-border: #dfd8c7;
-    --ib-ink: #171614;
-    --ib-muted: #686358;
-    --ib-accent: #9a6b32;
-    --ib-focus: #9a6b32;
-    border-radius: 0.35rem;
+  .install-bar[data-variant='eclipse'] {
+    --ib-bg: rgba(18, 22, 46, 0.68);
+    --ib-head-bg: rgba(255, 255, 255, 0.03);
+    --ib-border: rgba(165, 180, 252, 0.22);
+    --ib-head-line: rgba(165, 180, 252, 0.14);
+    --ib-ink: #f2f4ff;
+    --ib-muted: #9ca4c4;
+    --ib-accent: #a5b4fc;
+    --ib-focus: #a5b4fc;
+    --ib-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 18px 40px -20px rgba(8, 10, 32, 0.85);
+    backdrop-filter: blur(14px);
   }
 
-  .install-bar[data-variant='mono'] {
-    --ib-bg: #131313;
-    --ib-head-bg: #181818;
-    --ib-border: #262626;
-    --ib-ink: #f0f0f0;
-    --ib-muted: #828282;
-    --ib-accent: #e5a93c;
-    --ib-focus: #e5a93c;
-    max-inline-size: 100%;
+  .install-bar[data-variant='jade'] {
+    --ib-bg: #0d1613;
+    --ib-head-bg: rgba(126, 200, 165, 0.04);
+    --ib-border: #1e3129;
+    --ib-head-line: #1e3129;
+    --ib-ink: #eff4f0;
+    --ib-muted: #7f9a8e;
+    --ib-accent: #7ec8a5;
+    --ib-focus: #7ec8a5;
+  }
+
+  .install-bar[data-variant='amber'] {
+    --ib-bg: #15100c;
+    --ib-head-bg: rgba(232, 168, 86, 0.04);
+    --ib-border: #2e231a;
+    --ib-head-line: #2e231a;
+    --ib-ink: #f8f3ea;
+    --ib-muted: #9e9183;
+    --ib-accent: #e8a856;
+    --ib-focus: #e8a856;
     border-radius: 0.5rem;
   }
 
-  .install-bar[data-variant='ceramic'] {
+  .install-bar[data-variant='daylight'] {
     --ib-bg: #ffffff;
-    --ib-head-bg: #fafaf7;
+    --ib-head-bg: #faf9f5;
     --ib-border: transparent;
-    --ib-ink: #121211;
-    --ib-muted: #666660;
-    --ib-accent: #161614;
-    --ib-focus: #161614;
-    --ib-shadow: 0 0 0 1px oklch(0 0 0 / 0.07), 0 12px 30px -16px oklch(0 0 0 / 0.14);
-    border-radius: 0.9rem;
+    --ib-head-line: oklch(0 0 0 / 0.07);
+    --ib-ink: #141413;
+    --ib-muted: #62615b;
+    --ib-accent: #2d4a7c;
+    --ib-focus: #2d4a7c;
+    --ib-shadow: 0 0 0 1px oklch(0 0 0 / 0.07), 0 14px 32px -16px oklch(0 0 0 / 0.14);
+    border-radius: 0.85rem;
+  }
+
+  .install-bar[data-variant='horizon'] {
+    --ib-bg: light-dark(#ffffff, rgba(255, 255, 255, 0.045));
+    --ib-head-bg: light-dark(#f8f9fb, rgba(255, 255, 255, 0.025));
+    --ib-border: light-dark(rgba(18, 20, 23, 0.1), rgba(238, 241, 246, 0.14));
+    --ib-head-line: light-dark(rgba(18, 20, 23, 0.08), rgba(238, 241, 246, 0.11));
+    --ib-ink: light-dark(#121417, #eef1f6);
+    --ib-muted: light-dark(#5c6370, #8f98a6);
+    --ib-accent: light-dark(#3d5a80, #93b4dc);
+    --ib-focus: light-dark(#3d5a80, #93b4dc);
+    --ib-shadow: light-dark(0 12px 28px -18px rgba(18, 20, 23, 0.16), none);
+    backdrop-filter: blur(12px);
   }
 
   .install-bar-head {
@@ -167,11 +184,7 @@ const winCmd = multiLine ? winMulti : winSingle;
     gap: 0.75rem;
     padding: 0.45rem 0.85rem;
     background: var(--ib-head-bg);
-    border-block-end: 1px solid var(--ib-border, rgba(128, 128, 128, 0.16));
-  }
-
-  .install-bar[data-variant='ceramic'] .install-bar-head {
-    border-block-end-color: oklch(0 0 0 / 0.07);
+    border-block-end: 1px solid var(--ib-head-line, var(--ib-border));
   }
 
   .install-os-toggle {
@@ -209,14 +222,10 @@ const winCmd = multiLine ? winMulti : winSingle;
   }
 
   .install-copy-btn {
-    font-family: var(--font-mono, monospace);
+    font-family: 'JetBrains Mono', var(--font-mono, monospace);
     color: var(--ib-ink);
-    border: 1px solid var(--ib-border, rgba(128, 128, 128, 0.22));
+    border: 1px solid var(--ib-head-line, var(--ib-border));
     padding-inline: 0.6rem;
-  }
-
-  .install-bar[data-variant='ceramic'] .install-copy-btn {
-    border-color: oklch(0 0 0 / 0.12);
   }
 
   @media (hover: hover) {
@@ -246,7 +255,7 @@ const winCmd = multiLine ? winMulti : winSingle;
 
   .install-prompt {
     flex-shrink: 0;
-    font-family: var(--font-mono, monospace);
+    font-family: 'JetBrains Mono', var(--font-mono, monospace);
     font-size: 0.85rem;
     color: var(--ib-accent);
     user-select: none;
@@ -266,29 +275,5 @@ const winCmd = multiLine ? winMulti : winSingle;
     font-size: 0.84rem;
     line-height: 1.5;
     color: var(--ib-ink);
-  }
-
-  .install-pre {
-    margin: 0;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    overflow-x: auto;
-    scrollbar-width: none;
-    font-family: 'JetBrains Mono', var(--font-mono, monospace);
-    font-size: 0.85rem;
-    line-height: 1.7;
-    color: var(--ib-ink);
-  }
-
-  .install-pre code {
-    display: block;
-    min-inline-size: 0;
-    white-space: pre;
-    background: transparent;
-    border: 0;
-    padding: 0;
-    color: inherit;
-    font: inherit;
   }
 </style>

@@ -22,9 +22,11 @@ const requiredFiles = [
   'docs/engine/device-matrix/index.html',
   'styles/index.html',
   'styles/moon-landing/index.html',
-  'styles/editorial-tofu/index.html',
-  'styles/terminal-blueprint/index.html',
-  'styles/bento-silicon/index.html',
+  'styles/moon-eclipse/index.html',
+  'styles/moon-jade/index.html',
+  'styles/moon-amber/index.html',
+  'styles/moon-daylight/index.html',
+  'styles/moon-horizon/index.html',
 ];
 
 for (const rel of requiredFiles) {

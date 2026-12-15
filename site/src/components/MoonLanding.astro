@@ -6,14 +6,41 @@ import StylePreviewBar from './StylePreviewBar.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/style-moon.css';
 
+export type MoonVariant = 'obsidian' | 'eclipse' | 'jade' | 'amber' | 'daylight' | 'horizon';
+
 interface Props {
   title: string;
   description: string;
   canonicalPath: string;
+  variant?: MoonVariant;
   showStyleBar?: boolean;
 }
 
-const { title, description, canonicalPath, showStyleBar = false } = Astro.props;
+const {
+  title,
+  description,
+  canonicalPath,
+  variant = 'obsidian',
+  showStyleBar = false,
+} = Astro.props;
+
+const columns = [
+  {
+    num: '01',
+    title: 'Unified RAM',
+    body: 'Weights and paged KV cache stay in one memory budget.',
+  },
+  {
+    num: '02',
+    title: 'Hugging Face',
+    body: 'Pull GGUF weights from any repo with SHA-256 verification.',
+  },
+  {
+    num: '03',
+    title: 'USB4 Cluster',
+    body: 'Split layers across hosts over usb4-rdma or usb4-ip.',
+  },
+];
 ---
 
 <BaseLayout
@@ -21,10 +48,15 @@ const { title, description, canonicalPath, showStyleBar = false } = Astro.props;
   description={description}
   canonicalPath={canonicalPath}
   hideChrome={true}
-  bodyClass="theme-moon"
+  bodyClass={`theme-moon moon--${variant}`}
 >
-  <div class="moon-stage">
-    <Starfield />
+  <div class="moon-stage" data-moon-stage={variant}>
+    <Starfield mode={variant === 'obsidian' ? 'drift' : variant === 'eclipse' ? 'twinkle' : variant === 'jade' ? 'constellation' : variant === 'amber' ? 'motes' : variant} />
+
+    {variant === 'jade' && <div class="moon-spotlight" aria-hidden="true"></div>}
+    {variant === 'eclipse' && <div class="moon-limb" aria-hidden="true"></div>}
+    {variant === 'daylight' && <div class="moon-day-horizon" aria-hidden="true"></div>}
+    {variant === 'horizon' && <div class="moon-horizon-band" aria-hidden="true"></div>}
 
     <header class="moon-wrap moon-topbar">
       <a class="moon-brand" href={withBase('/')}>
@@ -34,20 +66,62 @@ const { title, description, canonicalPath, showStyleBar = false } = Astro.props;
       <nav class="moon-links" aria-label="Primary">
         <a href={withBase('/docs/')}>Docs</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+        {variant === 'horizon' && (
+          <button
+            type="button"
+            id="theme-toggle"
+            class="moon-theme-btn"
+            aria-label="Switch to dark theme"
+            data-label-to-dark="Switch to dark theme"
+            data-label-to-light="Switch to light theme"
+          >
+            <span class="theme-icon-light" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            </span>
+            <span class="theme-icon-dark" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+            </span>
+          </button>
+        )}
       </nav>
     </header>
 
     <section class="moon-wrap moon-hero">
       <div class="moon-mark">
-        <div class="moon-halo" aria-hidden="true"></div>
+        {variant === 'obsidian' && <div class="moon-halo" aria-hidden="true"></div>}
+        {variant === 'eclipse' && <div class="moon-corona" aria-hidden="true"></div>}
+        {variant === 'jade' && <div class="moon-aurora" aria-hidden="true"></div>}
+        {variant === 'amber' && (
+          <>
+            <div class="moon-orbit moon-orbit--outer" aria-hidden="true"></div>
+            <div class="moon-orbit moon-orbit--inner" aria-hidden="true"></div>
+          </>
+        )}
+        {variant === 'daylight' && (
+          <>
+            <div class="moon-day-wash" aria-hidden="true"></div>
+            <div class="moon-etched-ring" aria-hidden="true"></div>
+          </>
+        )}
+        {variant === 'horizon' && <div class="moon-etched-ring" aria-hidden="true"></div>}
+
         <img src={withBase('/dubu-icon.svg')} alt="Dubu" width="84" height="84" />
       </div>
 
-      <h1>Local AI on shared memory.</h1>
+      {variant === 'amber' ? (
+        <h1>Local AI on <em>shared memory.</em></h1>
+      ) : (
+        <h1>Local AI on shared memory.</h1>
+      )}
       <p class="moon-sub">One Rust binary. Pull from Hugging Face. Serve locally.</p>
 
       <div class="moon-hero-install">
-        <InstallBar variant="moon" />
+        <InstallBar variant={variant} />
       </div>
 
       <a class="moon-doc-link" href={withBase('/docs/')}>Read docs &rarr;</a>
@@ -56,18 +130,13 @@ const { title, description, canonicalPath, showStyleBar = false } = Astro.props;
 
   <section class="moon-wrap moon-specs" aria-label="Architecture">
     <div class="moon-cols">
-      <div class="moon-col">
-        <h2>Unified RAM</h2>
-        <p>Weights and paged KV cache stay in one memory budget.</p>
-      </div>
-      <div class="moon-col">
-        <h2>Hugging Face</h2>
-        <p>Pull GGUF weights from any repo with SHA-256 verification.</p>
-      </div>
-      <div class="moon-col">
-        <h2>USB4 Cluster</h2>
-        <p>Split layers across hosts over usb4-rdma or usb4-ip.</p>
-      </div>
+      {columns.map((col) => (
+        <div class="moon-col">
+          {variant === 'jade' && <span class="moon-col-num">{col.num}</span>}
+          <h2>{col.title}</h2>
+          <p>{col.body}</p>
+        </div>
+      ))}
     </div>
 
     <p class="moon-footnote">
@@ -83,5 +152,23 @@ const { title, description, canonicalPath, showStyleBar = false } = Astro.props;
     </span>
   </footer>
 
-  {showStyleBar && <StylePreviewBar current="moon-landing" />}
+  {variant === 'jade' && (
+    <script is:inline>
+      (function () {
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+        var stage = document.querySelector('[data-moon-stage="jade"]');
+        if (!stage) return;
+        stage.addEventListener('pointermove', function (e) {
+          var rect = stage.getBoundingClientRect();
+          var x = ((e.clientX - rect.left) / rect.width) * 100;
+          var y = ((e.clientY - rect.top) / rect.height) * 100;
+          stage.style.setProperty('--mx', x.toFixed(1) + '%');
+          stage.style.setProperty('--my', y.toFixed(1) + '%');
+        });
+      })();
+    </script>
+  )}
+
+  {showStyleBar && <StylePreviewBar current={variant} />}
 </BaseLayout>
