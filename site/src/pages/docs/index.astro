@@ -10,14 +10,14 @@ const { sections } = resolveAllDocs(entries);
 
 <BaseLayout
   title="Documentation"
-  description="Guides for installing Dubu, pulling Hugging Face models, configuring UMA hardware, deploying appliances, and connecting USB4 clusters."
+  description="Guides for Dubu setup, hardware tuning, USB4 links, Linux appliances, and media serving."
   canonicalPath={withBase('/docs/')}
 >
   <div class="container" style="padding-block: 2.5rem 4rem;">
     <div class="section-header">
       <h1>Documentation</h1>
       <p>
-        Everything in the <code>docs/</code> tree rendered directly from the repository: setup, engine internals, hardware tuning, appliance deployment, and media pipelines.
+        Guides for setup, hardware tuning, USB4 links, appliance deployment, and media.
       </p>
     </div>
 
@@ -26,11 +26,10 @@ const { sections } = resolveAllDocs(entries);
         <h2 style="margin-block-end: 0.9rem;">{section.title}</h2>
         <div class="card-grid">
           {section.items.map((item) => (
-            <article class="card">
+            <a class="showcase-card" href={withBase(`/docs/${item.doc.slug}/`)}>
               <h3>{item.label}</h3>
               <p>{item.summary}</p>
-              <a class="card-link" href={withBase(`/docs/${item.doc.slug}/`)}>Read guide &rarr;</a>
-            </article>
+            </a>
           ))}
         </div>
       </section>

@@ -1,6 +1,14 @@
 <div id="starfield" class="starfield" aria-hidden="true">
   <canvas id="starfield-canvas"></canvas>
 </div>
+<button
+  type="button"
+  id="starfield-toggle"
+  class="starfield-toggle"
+  aria-pressed="false"
+>
+  Pause stars
+</button>
 
 <script is:inline>
   (function () {
@@ -8,11 +16,13 @@
     var SPEED = 0.08;
     var container = document.getElementById('starfield');
     var canvas = document.getElementById('starfield-canvas');
+    var toggleBtn = document.getElementById('starfield-toggle');
     if (!container || !canvas) return;
     var ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var paused = reducedMotion;
     var rafId = 0;
 
     function createStar() {
@@ -47,8 +57,23 @@
       stars.push(createStar());
     }
 
+    function renderStatic(w, h) {
+      ctx.clearRect(-w / 2, -h / 2, w, h);
+      ctx.fillStyle = 'rgba(232, 240, 232, 0.55)';
+      for (var j = 0; j < stars.length; j++) {
+        var s = stars[j];
+        var r = 0.6 + s.z * 0.9;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
     function setup() {
-      if (rafId) cancelAnimationFrame(rafId);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       var w = container.clientWidth || window.innerWidth;
       var h = container.clientHeight || window.innerHeight;
       var dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -69,20 +94,13 @@
         stars[i].z = Math.random();
       }
 
-      if (reducedMotion) {
-        ctx.clearRect(-w / 2, -h / 2, w, h);
-        ctx.fillStyle = 'rgba(232, 240, 232, 0.55)';
-        for (var j = 0; j < stars.length; j++) {
-          var s = stars[j];
-          var r = 0.6 + s.z * 0.9;
-          ctx.beginPath();
-          ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
-          ctx.fill();
-        }
+      if (paused) {
+        renderStatic(w, h);
         return;
       }
 
       function frame() {
+        if (paused) return;
         ctx.fillStyle = 'rgba(10, 14, 12, 0.45)';
         ctx.fillRect(-w / 2, -h / 2, w, h);
         for (var k = 0; k < stars.length; k++) {
@@ -94,6 +112,19 @@
       }
 
       rafId = requestAnimationFrame(frame);
+    }
+
+    if (toggleBtn) {
+      if (reducedMotion) {
+        toggleBtn.hidden = true;
+      } else {
+        toggleBtn.addEventListener('click', function () {
+          paused = !paused;
+          toggleBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+          toggleBtn.textContent = paused ? 'Play stars' : 'Pause stars';
+          setup();
+        });
+      }
     }
 
     if (typeof ResizeObserver !== 'undefined') {

@@ -72,9 +72,11 @@ body.theme-editorial {
   align-items: center;
 }
 
-.ed-nav a:hover {
-  color: var(--ed-forest);
-  text-decoration: underline;
+@media (hover: hover) {
+  .ed-nav a:hover {
+    color: var(--ed-forest);
+    text-decoration: underline;
+  }
 }
 
 .ed-hero {
@@ -152,9 +154,11 @@ body.theme-editorial {
   border: 1px solid var(--ed-rule);
 }
 
-.ed-btn-secondary:hover {
-  border-color: var(--ed-forest);
-  color: var(--ed-forest);
+@media (hover: hover) {
+  .ed-btn-secondary:hover {
+    border-color: var(--ed-forest);
+    color: var(--ed-forest);
+  }
 }
 
 .ed-spec-card {
@@ -177,6 +181,7 @@ body.theme-editorial {
   display: grid;
   gap: 0.75rem;
   margin: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .ed-spec-row {
@@ -298,9 +303,11 @@ body.theme-editorial {
   text-decoration: none;
 }
 
-.ed-reading-list a:hover strong {
-  color: var(--ed-forest);
-  text-decoration: underline;
+@media (hover: hover) {
+  .ed-reading-list a:hover strong {
+    color: var(--ed-forest);
+    text-decoration: underline;
+  }
 }
 
 .ed-reading-list strong {

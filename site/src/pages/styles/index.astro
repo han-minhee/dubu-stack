@@ -7,8 +7,9 @@ const stylesList = [
   {
     id: 'moon-landing',
     name: '1. Moon Landing',
-    vibe: 'Cosmic Starfield · Bold Gradients · Centered Rhythm',
-    summary: 'Full-viewport animated starfield hero with floating Dubu emblem, transparent-to-solid scroll header, 3x2 feature grid, and silicon panels.',
+    vibe: 'Dark starfield · Centered sections · 3x2 grid',
+    summary: 'Animated starfield hero, scroll-reactive header, feature grid, and hardware panels.',
+    buttonLabel: 'Preview Moon Landing',
     href: '/styles/moon-landing/',
     swatches: ['#0a0e0c', '#9ed9a2', '#f8f6ef', '#ebd09d'],
     previewClass: 'thumb-moon',
@@ -16,8 +17,9 @@ const stylesList = [
   {
     id: 'editorial-tofu',
     name: '2. Editorial Tofu',
-    vibe: 'Warm Rice Paper · Serif & Sans · Swiss Hairlines',
-    summary: 'Daylight-first atelier monograph on warm paper with serif display headings, numbered 01–04 margin specs, and calm specification ledgers.',
+    vibe: 'Warm paper · Serif headings · Hairline rules',
+    summary: 'Daylight rice-paper layout with numbered margins and specification ledgers.',
+    buttonLabel: 'Preview Editorial Tofu',
     href: '/styles/editorial-tofu/',
     swatches: ['#f7f3e9', '#1c2017', '#2d4a30', '#9b5d22'],
     previewClass: 'thumb-editorial',
@@ -25,8 +27,9 @@ const stylesList = [
   {
     id: 'terminal-blueprint',
     name: '3. Terminal Blueprint',
-    vibe: 'Graphite Grid · Monospace CLI · Budget Telemetry',
-    summary: 'Engineering console aesthetic on dark CAD blueprint gridlines featuring a live CLI session window, UMA memory bar, and dense crate modules.',
+    vibe: 'Blueprint grid · CLI session · RAM bar',
+    summary: 'Dark console layout with terminal output, UMA memory bar, and crate cards.',
+    buttonLabel: 'Preview Terminal Blueprint',
     href: '/styles/terminal-blueprint/',
     swatches: ['#0a0c0e', '#101418', '#34d399', '#f59e0b'],
     previewClass: 'thumb-terminal',
@@ -34,8 +37,9 @@ const stylesList = [
   {
     id: 'bento-silicon',
     name: '4. Bento Silicon',
-    vibe: 'Frosted Surfaces · Asymmetric Grid · Metric Tiles',
-    summary: 'Clean Apple-Silicon-inspired rounded Bento cards showcasing UMA bandwidth, 6.7 µs USB4 node diagram, Hugging Face hub, and API pills.',
+    vibe: 'Rounded cards · Asymmetric grid · Metric tiles',
+    summary: 'Adaptive Bento grid with bandwidth metrics, USB4 diagram, and API route chips.',
+    buttonLabel: 'Preview Bento Silicon',
     href: '/styles/bento-silicon/',
     swatches: ['#f2f4ef', '#ffffff', '#2b4c32', '#8f5f1e'],
     previewClass: 'thumb-bento',
@@ -44,17 +48,17 @@ const stylesList = [
 ---
 
 <BaseLayout
-  title="Choose a Site Style"
-  description="Preview four distinct landing page styles for Dubu before choosing one for the main homepage."
+  title="Pick a landing page style"
+  description="Preview four Dubu landing page styles before selecting one for the homepage."
   canonicalPath={withBase('/styles/')}
   bodyClass="preview-padded"
 >
   <div class="container gallery-wrap">
     <header class="gallery-head">
-      <span class="showcase-tag">4 Design Concepts</span>
-      <h1>Choose a landing page style</h1>
+      <span class="showcase-tag">Style previews</span>
+      <h1>Pick a landing page style</h1>
       <p>
-        Every preview uses the exact same Dubu docs, setup commands, and search index. Open each full-page preview below (or switch using the bar at the bottom) and let me know which one you want on the homepage.
+        Four layouts using the same Dubu docs and setup commands. Open any preview to compare.
       </p>
     </header>
 
@@ -125,7 +129,7 @@ const stylesList = [
             <p class="gallery-vibe">{item.vibe}</p>
             <p class="gallery-summary">{item.summary}</p>
             <a class="btn btn-primary" href={withBase(item.href)} style="align-self: flex-start; margin-block-start: auto;">
-              Open full preview &rarr;
+              {item.buttonLabel}
             </a>
           </div>
         </article>

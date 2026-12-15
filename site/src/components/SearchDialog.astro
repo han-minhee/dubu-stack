@@ -14,7 +14,7 @@ const searchIndexUrl = withBase('/search-index.json');
       id="search-input"
       class="search-input"
       type="search"
-      placeholder="Search Dubu docs (setup, usb4, huggingface, npu)..."
+      placeholder="setup, usb4, huggingface"
       aria-label="Search documentation"
       autocomplete="off"
     />
@@ -63,7 +63,7 @@ const searchIndexUrl = withBase('/search-index.json');
         var empty = document.createElement('li');
         empty.style.padding = '0.9rem 0.75rem';
         empty.style.color = 'var(--color-text-muted)';
-        empty.textContent = 'No matching docs found.';
+        empty.textContent = q ? 'No docs match "' + q + '".' : 'No docs found.';
         resultsEl.appendChild(empty);
         return;
       }

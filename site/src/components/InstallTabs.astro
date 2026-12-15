@@ -39,7 +39,7 @@ dubu-deploy compose --env-file ./dubu-appliance/.env --root deploy/compose --pro
       aria-selected="false"
       tabindex="-1"
     >
-      Linux Appliance
+      Linux appliance
     </button>
   </div>
 
@@ -48,7 +48,7 @@ dubu-deploy compose --env-file ./dubu-appliance/.env --root deploy/compose --pro
       <div class="code-wrap" data-copy-block>
         <pre><code>{unixInstall}</code></pre>
       </div>
-      <p>Builds with Metal (Apple Silicon), HIP (ROCm), or WGPU, writes hardware-tuned defaults, and pulls verified <code>qwen3-0.6b</code>.</p>
+      <p>Builds for Metal, HIP, or WGPU and pulls <code>qwen3-0.6b</code>.</p>
     </div>
   </div>
 
@@ -57,7 +57,7 @@ dubu-deploy compose --env-file ./dubu-appliance/.env --root deploy/compose --pro
       <div class="code-wrap" data-copy-block>
         <pre><code>{winInstall}</code></pre>
       </div>
-      <p>Supports Snapdragon X/X2, AMD, Intel Arc, and NVIDIA adapters on Windows PowerShell via WGPU/Vulkan/DX12.</p>
+      <p>Builds for WGPU on Windows x64 and Arm64.</p>
     </div>
   </div>
 
@@ -66,7 +66,7 @@ dubu-deploy compose --env-file ./dubu-appliance/.env --root deploy/compose --pro
       <div class="code-wrap" data-copy-block>
         <pre><code>{dockerInstall}</code></pre>
       </div>
-      <p>Generates <code>secrets/api_key</code>, <code>model.json</code>, TLS config, and <code>.env</code> wired to <code>han-minhee/dubu-catalog</code>.</p>
+      <p>Creates <code>secrets</code>, <code>model.json</code>, and <code>.env</code> for Docker Compose.</p>
     </div>
   </div>
 </div>

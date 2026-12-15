@@ -85,8 +85,10 @@ body.theme-terminal {
   padding: 0.35rem 0.4rem;
 }
 
-.tm-nav a:hover {
-  color: var(--tm-green);
+@media (hover: hover) {
+  .tm-nav a:hover {
+    color: var(--tm-green);
+  }
 }
 
 .tm-hero {
@@ -174,9 +176,11 @@ body.theme-terminal {
   color: #06140e;
 }
 
-.tm-btn-primary:hover {
-  background: #6ee7b7;
-  color: #06140e;
+@media (hover: hover) {
+  .tm-btn-primary:hover {
+    background: #6ee7b7;
+    color: #06140e;
+  }
 }
 
 .tm-console {
@@ -227,6 +231,7 @@ body.theme-terminal {
   border: 1px solid var(--tm-border);
   border-radius: 4px;
   background: var(--tm-panel);
+  font-variant-numeric: tabular-nums;
 }
 
 .tm-budget-head {

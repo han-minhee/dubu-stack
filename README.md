@@ -10,19 +10,19 @@ Dubu budgets model weights and the KV cache against available RAM. It can repack
 
 ## Get started
 
-Install Rust with `rustup` and run the bootstrap script, or build directly from a checkout. See [the setup guide](docs/setup.md) and [the quickstart](docs/quickstart.md) for Hugging Face pulls, appliance scaffolding, and platform backends.
+Install Rust with `rustup` and run the bootstrap script, or build from the checkout. See [setup](docs/setup.md) and [quickstart](docs/quickstart.md) for Hugging Face pulls, appliance scaffolding, and GPU backends.
 
 ```sh
-# One-line setup (Linux / macOS)
+# Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh | bash
 
-# Or from a checkout
+# Or build from a checkout
 cargo build --locked --release -p dubu-cli
 ./target/release/dubu init --pull
 ./target/release/dubu up
 ```
 
-Or run a pinned local file directly with `dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 8`.
+To run a local GGUF file directly: `dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 8`.
 
 ## Targets
 

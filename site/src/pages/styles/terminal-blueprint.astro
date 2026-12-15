@@ -6,18 +6,18 @@ import { SITE_META, withBase } from '../../lib/paths';
 import '../../styles/style-terminal.css';
 
 const crates = [
-  { crate: 'dubu-kernels', title: 'UMA Compute Shaders', desc: 'CubeCL Wave32/64 WMMA, CMMA, and SoA repacked quant kernels for HIP, Metal, WGPU, and CUDA.' },
-  { crate: 'dubu-kv', title: 'Paged KV + SSD Spill', desc: 'F16, Q8_0, and Q4H paged KV cache with bounded DRAM/SSD spill for 1M-token contexts.' },
-  { crate: 'dubu-dist', title: 'USB4-RDMA & USB4-IP', desc: 'Heterogeneous TP/PP execution across 2–8 nodes with automatic transport selection.' },
-  { crate: 'dubu-npu', title: 'On-Die NPU Offload', desc: 'Speculative drafting and compute-bound prefill offload across Hexagon, XDNA, Intel NPU, and ANE.' },
-  { crate: 'dubu-ops', title: 'Hub Pull & Setup', desc: 'Resumable Hugging Face GGUF downloads, SHA-256 verification, and appliance scaffolding.' },
-  { crate: 'dubu-media', title: 'ComfyUI & Audio', desc: 'Prioritized P1_audio > P2_image > P3_video scheduler behind OpenAI-compatible endpoints.' },
+  { crate: 'dubu-kernels', title: 'GPU shaders', desc: 'CubeCL WMMA, CMMA, and SoA quant kernels for HIP, Metal, WGPU, and CUDA.' },
+  { crate: 'dubu-kv', title: 'Paged KV and SSD spill', desc: 'F16, Q8_0, and Q4H paged KV cache with bounded SSD spill.' },
+  { crate: 'dubu-dist', title: 'USB4 transports', desc: 'Multi-node TP/PP over usb4-rdma, usb4-ip, and TCP.' },
+  { crate: 'dubu-npu', title: 'NPU offload', desc: 'Drafting and prefill offload on Hexagon, XDNA, Intel NPU, and ANE.' },
+  { crate: 'dubu-ops', title: 'Setup and Hub pull', desc: 'Hugging Face GGUF downloads, SHA-256 checks, and appliance init.' },
+  { crate: 'dubu-media', title: 'ComfyUI and audio', desc: 'Prioritized image, video, TTS, and STT queue over HTTP.' },
 ];
 ---
 
 <BaseLayout
-  title="Terminal Blueprint Style"
-  description="Style preview 3: High-density dark engineering console with blueprint gridlines, live CLI output, and UMA memory budget telemetry."
+  title="Terminal Blueprint style"
+  description="Style preview 3: Dark engineering console with blueprint grid, CLI output, and UMA budget bar."
   canonicalPath={withBase('/styles/terminal-blueprint/')}
   hideChrome={true}
   bodyClass="theme-terminal"
@@ -30,11 +30,11 @@ const crates = [
       </a>
 
       <nav class="tm-nav" aria-label="Blueprint navigation">
-        <a href="#setup">[01_SETUP]</a>
-        <a href="#subsystems">[02_CRATES]</a>
-        <a href="#matrix">[03_MATRIX]</a>
-        <a href={withBase('/docs/')}>[DOCS]</a>
-        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">[GITHUB]</a>
+        <a href="#setup">[01_setup]</a>
+        <a href="#subsystems">[02_crates]</a>
+        <a href="#matrix">[03_hardware]</a>
+        <a href={withBase('/docs/')}>[docs]</a>
+        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">[github]</a>
         <button type="button" class="icon-btn" id="open-search-btn" aria-label="Search documentation">
           <span>Ctrl+K</span>
         </button>
@@ -45,32 +45,32 @@ const crates = [
   <section class="tm-hero">
     <div class="tm-wrap tm-hero-grid">
       <div>
-        <span class="tm-tag">[PURE_RUST // UMA_INFERENCE]</span>
-        <h1>Zero-copy local AI on unified memory.</h1>
+        <span class="tm-tag">[rust // shared-memory]</span>
+        <h1>Local inference on shared memory.</h1>
         <p class="tm-hero-desc">
-          Dubu (<span lang="ko">두부</span>) compiles one Rust workspace into a CLI, an OpenAI-compatible HTTP server, a ComfyUI gateway, and a hardened Linux appliance.
+          Dubu (<span lang="ko">두부</span>) compiles one Rust binary for GGUF inference, Hugging Face downloads, OpenAI HTTP endpoints, and ComfyUI jobs.
         </p>
         <ul class="tm-bullets">
-          <li>Default catalog: <code>{SITE_META.hfCatalogRepo}</code> + direct <code>owner/repo</code> GGUF pulls</li>
-          <li>Backends: ROCm HIP, Metal Native, WGPU, Vulkan, DX12, CUDA</li>
-          <li>Multi-host: Linux <code>usb4-rdma</code> (6.7 µs) &amp; cross-OS <code>usb4-ip</code></li>
+          <li>Catalog: <code>{SITE_META.hfCatalogRepo}</code> or any <code>owner/repo</code></li>
+          <li>Backends: HIP, Metal Native, WGPU, Vulkan, DX12, CUDA</li>
+          <li>Cluster: <code>usb4-rdma</code> (6.7 µs) and <code>usb4-ip</code></li>
         </ul>
         <div class="tm-cta-row">
           <a class="tm-btn tm-btn-primary" href="#setup">$ dubu init --pull</a>
-          <a class="tm-btn" href={withBase('/docs/setup/')}>Read setup docs</a>
+          <a class="tm-btn" href={withBase('/docs/setup/')}>Setup docs</a>
         </div>
       </div>
 
       <div>
         <div class="tm-console" aria-label="Example Dubu CLI output">
           <div class="tm-console-bar">
-            <span>session · dubu-cli</span>
-            <span>locked · sha256</span>
+            <span>dubu-cli</span>
+            <span>sha256 verified</span>
           </div>
           <pre class="tm-console-pre"><code><span class="tm-prompt">$</span> dubu init --pull
-<span class="tm-dim">  Hardware    : Strix Halo / M-Series / Adreno X2 (UMA)</span>
+<span class="tm-dim">  Hardware    : Strix Halo / Apple Silicon / Adreno X2</span>
 <span class="tm-dim">  HF Catalog  : han-minhee/dubu-catalog@main</span>
-<span class="tm-ok">  Verified    : qwen3-0.6b (610 MiB, sha256 OK)</span>
+<span class="tm-ok">  Pulled      : qwen3-0.6b (610 MiB, sha256 OK)</span>
 
 <span class="tm-prompt">$</span> dubu up
 <span class="tm-dim">  API         : http://127.0.0.1:8080/v1</span>
@@ -79,8 +79,8 @@ const crates = [
 
         <div class="tm-budget-card">
           <div class="tm-budget-head">
-            <span>UMA_BUDGET_ALLOCATOR (128 GiB host)</span>
-            <span>0_OOM_GUARD</span>
+            <span>UMA_BUDGET (128 GiB host)</span>
+            <span>NO_OOM</span>
           </div>
           <div class="tm-budget-bar" role="img" aria-label="Memory allocation: 64% model weights, 22% paged KV cache, 14% OS reserve">
             <span class="tm-seg-weights"></span>
@@ -88,9 +88,9 @@ const crates = [
             <span class="tm-seg-os"></span>
           </div>
           <div class="tm-budget-legend">
-            <span>■ 64% Repacked Weights</span>
-            <span>■ 22% Paged KV Cache</span>
-            <span>■ 14% OS &amp; Display Reserve</span>
+            <span>■ 64% Weights</span>
+            <span>■ 22% KV cache</span>
+            <span>■ 14% OS reserve</span>
           </div>
         </div>
       </div>
@@ -99,16 +99,16 @@ const crates = [
 
   <section id="setup" class="tm-section">
     <div class="tm-wrap">
-      <div class="tm-sec-label">[01 // QUICK_START &amp; HUGGING_FACE]</div>
-      <h2>Install, pull from Hugging Face, and serve</h2>
+      <div class="tm-sec-label">[01 // setup]</div>
+      <h2>Install, pull, and serve</h2>
       <InstallTabs />
     </div>
   </section>
 
   <section id="subsystems" class="tm-section">
     <div class="tm-wrap">
-      <div class="tm-sec-label">[02 // WORKSPACE_CRATES]</div>
-      <h2>Pure-Rust subsystems</h2>
+      <div class="tm-sec-label">[02 // crates]</div>
+      <h2>Workspace crates</h2>
       <div class="tm-mod-grid">
         {crates.map((c) => (
           <article class="tm-mod-card">
@@ -123,16 +123,16 @@ const crates = [
 
   <section id="matrix" class="tm-section" style="border-block-end: 0;">
     <div class="tm-wrap">
-      <div class="tm-sec-label">[03 // SILICON_MATRIX]</div>
-      <h2>Target hardware &amp; interconnects</h2>
-      <div tabindex="0" role="region" aria-label="Silicon hardware matrix" class="table-wrapper">
+      <div class="tm-sec-label">[03 // hardware]</div>
+      <h2>Target hardware</h2>
+      <div tabindex="0" role="region" aria-label="Target hardware matrix" class="table-wrapper">
         <table>
           <thead>
             <tr>
               <th>Target</th>
               <th>Backends</th>
-              <th>MMA / Dispatch</th>
-              <th>NPU / Cluster</th>
+              <th>Kernels</th>
+              <th>NPU and cluster</th>
             </tr>
           </thead>
           <tbody>
@@ -149,7 +149,7 @@ const crates = [
               <td>ANE · Thunderbolt Bridge</td>
             </tr>
             <tr>
-              <th>Snapdragon X / X2</th>
+              <th>Snapdragon X and X2</th>
               <td><code>wgpu</code>, <code>dx12</code></td>
               <td>Wave64 Row-Quad Q4_K</td>
               <td>Hexagon HTP · USB4NET</td>
@@ -164,14 +164,14 @@ const crates = [
         </table>
       </div>
       <p>
-        <a class="tm-btn" href={withBase('/docs/engine/device-matrix/')}>Open full device matrix docs &rarr;</a>
+        <a class="tm-btn" href={withBase('/docs/engine/device-matrix/')}>Open device matrix</a>
       </p>
     </div>
   </section>
 
   <footer class="tm-footer">
     <div class="tm-wrap" style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem;">
-      <span>STATUS: READY · MIT OR Apache-2.0</span>
+      <span>MIT OR Apache-2.0</span>
       <span><a href={withBase('/docs/')}>/docs/</a> · <a href={withBase('/docs/setup/')}>/docs/setup/</a></span>
     </div>
   </footer>

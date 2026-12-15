@@ -71,8 +71,10 @@ body.theme-bento {
   font-weight: 600;
 }
 
-.bn-nav a:hover {
-  color: var(--bn-accent);
+@media (hover: hover) {
+  .bn-nav a:hover {
+    color: var(--bn-accent);
+  }
 }
 
 .bn-hero {
@@ -189,6 +191,7 @@ body.theme-bento {
   letter-spacing: -0.03em;
   color: var(--bn-accent);
   line-height: 1.1;
+  font-variant-numeric: tabular-nums;
 }
 
 .bn-spotlight {
@@ -253,7 +256,9 @@ body.theme-bento {
   font-size: 0.9rem;
 }
 
-.bn-doc-pill:hover {
-  border-color: var(--bn-accent);
-  color: var(--bn-accent);
+@media (hover: hover) {
+  .bn-doc-pill:hover {
+    border-color: var(--bn-accent);
+    color: var(--bn-accent);
+  }
 }
