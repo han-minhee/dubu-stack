@@ -20,6 +20,11 @@ const requiredFiles = [
   'docs/setup/index.html',
   'docs/quickstart/index.html',
   'docs/engine/device-matrix/index.html',
+  'styles/index.html',
+  'styles/moon-landing/index.html',
+  'styles/editorial-tofu/index.html',
+  'styles/terminal-blueprint/index.html',
+  'styles/bento-silicon/index.html',
 ];
 
 for (const rel of requiredFiles) {

@@ -1,0 +1,253 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import InstallTabs from '../../components/InstallTabs.astro';
+import StylePreviewBar from '../../components/StylePreviewBar.astro';
+import { SITE_META, withBase } from '../../lib/paths';
+import '../../styles/style-editorial.css';
+
+const invariants = [
+  {
+    title: 'Zero-Copy UMA Layout',
+    body: 'Q4_K, Q8_0, and packed MoE weights are repacked into contiguous streams so CPU and GPU draw from one memory pool without duplicate staging.',
+  },
+  {
+    title: 'Explicit RAM & Thermal Guardrails',
+    body: 'Paged KV allocations and OS headroom are budgeted upfront. Thermal junction throttling and admission gates prevent silent out-of-memory kills.',
+  },
+  {
+    title: 'Direct Hugging Face Resolution',
+    body: 'Pull pinned weights from han-minhee/dubu-catalog or any public/private owner/repo with HTTP Range resume and strict SHA-256 verification.',
+  },
+  {
+    title: 'Multi-Host USB4 Activation Links',
+    body: 'Split large models across Linux, macOS, and Windows machines over USB4-RDMA (6.7 µs half-RTT) or multi-stream USB4-IP.',
+  },
+];
+
+const readingList = [
+  { title: 'Easy Setup & Hugging Face', meta: 'dubu init · dubu pull · dubu up', href: '/docs/setup/' },
+  { title: 'Hardware & Cluster Matrix', meta: 'AMD Halo · Apple Silicon · Snapdragon X · NVIDIA', href: '/docs/engine/device-matrix/' },
+  { title: 'Multi-Host USB4 Transport', meta: 'usb4-rdma & cross-OS usb4-ip', href: '/docs/usb4/' },
+  { title: 'Linux Docker Appliance', meta: 'Pingap TLS · ComfyUI · Thermal admission', href: '/docs/deployment/' },
+  { title: '4-Tier Benchmark Pipeline', meta: 'Goodput · KLD fidelity · RULER · Pareto', href: '/docs/engine/benchmark-pipeline/' },
+];
+---
+
+<BaseLayout
+  title="Editorial Tofu Style"
+  description="Style preview 2: Warm rice-paper Swiss editorial typography with serif headlines, hairline rules, and calm specification ledgers."
+  canonicalPath={withBase('/styles/editorial-tofu/')}
+  hideChrome={true}
+  bodyClass="theme-editorial"
+>
+  <header class="ed-masthead">
+    <div class="ed-container ed-masthead-inner">
+      <a class="ed-brand" href={withBase('/styles/editorial-tofu/')}>
+        <span>Dubu</span>
+        <span lang="ko">두부</span>
+      </a>
+
+      <nav class="ed-nav" aria-label="Editorial navigation">
+        <a href="#setup">01 Setup</a>
+        <a href="#invariants">02 Design</a>
+        <a href="#silicon">03 Silicon</a>
+        <a href={withBase('/docs/')}>Docs</a>
+        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button type="button" class="icon-btn" id="open-search-btn" aria-label="Search documentation">
+          <span>Search</span>
+        </button>
+        <button
+          type="button"
+          id="theme-toggle"
+          class="icon-btn"
+          aria-label="Switch theme"
+          data-label-to-dark="Switch to dark theme"
+          data-label-to-light="Switch to light theme"
+        >
+          <span class="theme-icon-light" aria-hidden="true">Dark</span>
+          <span class="theme-icon-dark" aria-hidden="true">Light</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <section class="ed-hero">
+    <div class="ed-container ed-hero-grid">
+      <div>
+        <p class="ed-kicker">Pure-Rust UMA AI Stack · Monograph</p>
+        <h1>Unified-memory AI, crafted in pure Rust.</h1>
+        <p class="ed-hero-lede">
+          Dubu (<span lang="ko">두부</span>, tofu) runs GGUF and sharded weights directly against shared system memory—pairing a native text engine, OpenAI-compatible HTTP serving, and ComfyUI media jobs.
+        </p>
+        <div class="ed-actions">
+          <a class="ed-btn-primary" href="#setup">Start setting up</a>
+          <a class="ed-btn-secondary" href={withBase('/docs/')}>Read full documentation</a>
+        </div>
+      </div>
+
+      <aside class="ed-spec-card" aria-label="Release summary">
+        <div class="ed-spec-head">
+          <div>
+            <div class="ed-num">EDITION / WORKSPACE</div>
+            <strong>han-minhee/dubu-stack</strong>
+          </div>
+          <img src={withBase('/dubu-icon.svg')} alt="" width="56" height="56" />
+        </div>
+        <dl class="ed-spec-list">
+          <div class="ed-spec-row">
+            <dt>Default Hub Catalog</dt>
+            <dd><code>{SITE_META.hfCatalogRepo}</code></dd>
+          </div>
+          <div class="ed-spec-row">
+            <dt>Verified Starter</dt>
+            <dd><code>qwen3-0.6b</code> (0.6 GiB)</dd>
+          </div>
+          <div class="ed-spec-row">
+            <dt>Compute Backends</dt>
+            <dd>HIP · Metal · WGPU · CUDA</dd>
+          </div>
+          <div class="ed-spec-row">
+            <dt>Interconnect</dt>
+            <dd><code>usb4-rdma</code> / <code>usb4-ip</code></dd>
+          </div>
+          <div class="ed-spec-row">
+            <dt>API Surface</dt>
+            <dd>OpenAI + Realtime + ComfyUI</dd>
+          </div>
+        </dl>
+      </aside>
+    </div>
+  </section>
+
+  <section id="setup" class="ed-section">
+    <div class="ed-container ed-section-grid">
+      <div class="ed-margin-meta">
+        <span class="ed-num">01 / SETUP</span>
+        <h2>Start in three commands</h2>
+        <p>Probe hardware defaults, download verified weights from Hugging Face, and serve over loopback.</p>
+      </div>
+
+      <div>
+        <InstallTabs />
+        <div class="ed-ledger">
+          <div class="ed-ledger-item">
+            <h3><code>dubu init --pull</code></h3>
+            <p>Detects GPU, NPU, and UMA RAM, writes <code>config.json</code>, and verifies the starter GGUF.</p>
+          </div>
+          <div class="ed-ledger-item">
+            <h3><code>dubu pull &lt;model&gt;</code></h3>
+            <p>Fetches aliases from <code>han-minhee/dubu-catalog</code> or any direct <code>owner/repo</code> on Hugging Face.</p>
+          </div>
+          <div class="ed-ledger-item">
+            <h3><code>dubu up</code></h3>
+            <p>Launches <code>/v1/chat/completions</code>, <code>/v1/responses</code>, and <code>/v1/realtime</code>.</p>
+          </div>
+          <div class="ed-ledger-item">
+            <h3><code>dubu init --mode appliance</code></h3>
+            <p>Scaffolds <code>secrets/api_key</code>, <code>model.json</code>, TLS config, and Docker Compose <code>.env</code>.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="invariants" class="ed-section">
+    <div class="ed-container ed-section-grid">
+      <div class="ed-margin-meta">
+        <span class="ed-num">02 / INVARIANTS</span>
+        <h2>Built around shared memory</h2>
+        <p>Every subsystem avoids redundant copies and accounts for memory before admitting work.</p>
+      </div>
+
+      <div class="ed-ledger" style="margin-block-start: 0;">
+        {invariants.map((item) => (
+          <div class="ed-ledger-item">
+            <h3>{item.title}</h3>
+            <p>{item.body}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  </section>
+
+  <section id="silicon" class="ed-section">
+    <div class="ed-container ed-section-grid">
+      <div class="ed-margin-meta">
+        <span class="ed-num">03 / SILICON</span>
+        <h2>Hardware matrix</h2>
+        <p>Automatic kernel dispatch and context sizing across workstations and heterogeneous clusters.</p>
+      </div>
+
+      <div>
+        <div tabindex="0" role="region" aria-label="Silicon hardware ledger" class="table-wrapper" style="margin-block-start: 0;">
+          <table>
+            <thead>
+              <tr>
+                <th>Hardware</th>
+                <th>OS</th>
+                <th>Backends</th>
+                <th>NPU / Cluster Link</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th>AMD Strix &amp; Gorgon Halo</th>
+                <td>Linux / Windows</td>
+                <td><code>hip</code>, <code>wgpu</code></td>
+                <td>AMD XDNA 2 · <code>usb4-rdma</code></td>
+              </tr>
+              <tr>
+                <th>Apple Silicon M1–M5 Ultra</th>
+                <td>macOS</td>
+                <td><code>metal-native</code>, <code>metal</code></td>
+                <td>Apple Neural Engine · Thunderbolt Bridge</td>
+              </tr>
+              <tr>
+                <th>Snapdragon X / X2</th>
+                <td>Windows Arm64</td>
+                <td><code>wgpu</code>, <code>dx12</code></td>
+                <td>Hexagon HTP · USB4NET</td>
+              </tr>
+              <tr>
+                <th>Intel Core Ultra &amp; NVIDIA</th>
+                <td>Linux / Windows</td>
+                <td><code>vulkan</code>, <code>cuda</code>, <code>dx12</code></td>
+                <td>Intel NPU · GB10 / RTX</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="ed-section" style="border-block-end: 0;">
+    <div class="ed-container ed-section-grid">
+      <div class="ed-margin-meta">
+        <span class="ed-num">04 / INDEX</span>
+        <h2>Documentation</h2>
+        <p>Every guide in <code>docs/</code> is built into this site.</p>
+      </div>
+
+      <ul class="ed-reading-list">
+        {readingList.map((entry) => (
+          <li>
+            <a href={withBase(entry.href)}>
+              <strong>{entry.title}</strong>
+              <span>{entry.meta} &rarr;</span>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  </section>
+
+  <footer class="ed-footer">
+    <div class="ed-container ed-footer-inner">
+      <span>Dubu (<span lang="ko">두부</span>) · MIT OR Apache-2.0</span>
+      <span><a href={withBase('/docs/')}>Browse all docs</a> · <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a></span>
+    </div>
+  </footer>
+
+  <StylePreviewBar current="editorial-tofu" />
+</BaseLayout>

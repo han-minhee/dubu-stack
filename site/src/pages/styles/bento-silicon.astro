@@ -1,0 +1,138 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import InstallTabs from '../../components/InstallTabs.astro';
+import StylePreviewBar from '../../components/StylePreviewBar.astro';
+import { SITE_META, withBase } from '../../lib/paths';
+import '../../styles/style-bento.css';
+---
+
+<BaseLayout
+  title="Bento Silicon Style"
+  description="Style preview 4: Clean Apple-Silicon-inspired asymmetric Bento Grid highlighting UMA bandwidth, USB4 RDMA, Hugging Face pulls, and endpoints."
+  canonicalPath={withBase('/styles/bento-silicon/')}
+  hideChrome={true}
+  bodyClass="theme-bento"
+>
+  <div class="bn-wrap bn-header-wrap">
+    <header class="bn-pill-header">
+      <a class="bn-brand" href={withBase('/styles/bento-silicon/')}>
+        <img src={withBase('/dubu-icon.svg')} alt="" width="26" height="26" />
+        <span>Dubu</span>
+      </a>
+      <nav class="bn-nav" aria-label="Bento navigation">
+        <a href="#bento-setup">Setup</a>
+        <a href="#bento-grid">Architecture</a>
+        <a href={withBase('/docs/')}>Docs</a>
+        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button type="button" class="icon-btn" id="open-search-btn" aria-label="Search documentation">
+          <span>Search</span>
+        </button>
+        <button
+          type="button"
+          id="theme-toggle"
+          class="icon-btn"
+          aria-label="Switch theme"
+          data-label-to-dark="Switch to dark theme"
+          data-label-to-light="Switch to light theme"
+        >
+          <span class="theme-icon-light" aria-hidden="true">Dark</span>
+          <span class="theme-icon-dark" aria-hidden="true">Light</span>
+        </button>
+      </nav>
+    </header>
+  </div>
+
+  <section class="bn-hero bn-wrap">
+    <span class="bn-badge">Pure Rust · Shared Memory AI</span>
+    <h1>One Rust stack for every unified-memory machine.</h1>
+    <p>
+      Dubu (<span lang="ko">두부</span>, tofu) runs local GGUF inference, Hugging Face model pulls, and ComfyUI media jobs against one shared memory budget.
+    </p>
+    <div class="bn-hero-ctas">
+      <a class="bn-btn-pill primary" href="#bento-setup">Get started</a>
+      <a class="bn-btn-pill" href={withBase('/docs/')}>Browse docs</a>
+    </div>
+  </section>
+
+  <section id="bento-grid" class="bn-wrap bn-grid">
+    <div id="bento-setup" class="bn-tile bn-span-7">
+      <span class="bn-eyebrow">Quickstart · 3 Commands</span>
+      <h2>Install, pull, and serve locally</h2>
+      <InstallTabs />
+    </div>
+
+    <div class="bn-tile bn-span-5" style="justify-content: space-between;">
+      <div class="bn-spotlight">
+        <div>
+          <span class="bn-eyebrow">Unified Memory Bandwidth</span>
+          <div class="bn-metric">256–1200 GB/s</div>
+        </div>
+        <img src={withBase('/dubu-icon.svg')} alt="" width="76" height="76" />
+      </div>
+      <p>
+        SoA weight repacking and paged KV caches keep model weights resident in fast unified LPDDR5x/HBM without PCIe copy overhead.
+      </p>
+      <a href={withBase('/docs/engine/architecture/')}>How UMA repacking works &rarr;</a>
+    </div>
+
+    <div class="bn-tile bn-span-4">
+      <span class="bn-eyebrow">Multi-Host Clusters</span>
+      <h3>USB4-RDMA &amp; USB4-IP</h3>
+      <div class="bn-node-diagram" aria-label="Rank 0 connected to Rank 1 at 6.7 microseconds over USB4">
+        <span class="bn-node-box">Rank 0</span>
+        <span>&harr; 6.7 µs &harr;</span>
+        <span class="bn-node-box">Rank 1</span>
+      </div>
+      <p>Split layers or tensor-shard across Linux, macOS, and Windows nodes with automatic transport upgrade.</p>
+      <a href={withBase('/docs/usb4/')}>Multi-host USB4 &rarr;</a>
+    </div>
+
+    <div class="bn-tile bn-span-4">
+      <span class="bn-eyebrow">Hugging Face Hub</span>
+      <h3><code>{SITE_META.hfCatalogRepo}</code></h3>
+      <p>
+        Pull verified starter models with <code>dubu pull qwen3-0.6b</code> or any public/private <code>owner/repo</code> with HTTP resume and SHA-256 checks.
+      </p>
+      <a href={withBase('/docs/setup/')}>Model hosting guide &rarr;</a>
+    </div>
+
+    <div class="bn-tile bn-span-4">
+      <span class="bn-eyebrow">Silicon Coverage</span>
+      <h3>4 UMA &amp; GPU Families</h3>
+      <div class="bn-chips">
+        <span class="bn-chip">AMD Strix / Gorgon Halo</span>
+        <span class="bn-chip">Apple Silicon M1–M5</span>
+        <span class="bn-chip">Snapdragon X / X2</span>
+        <span class="bn-chip">Intel Arc &amp; NVIDIA</span>
+      </div>
+      <a href={withBase('/docs/engine/device-matrix/')}>Hardware matrix &rarr;</a>
+    </div>
+
+    <div class="bn-tile bn-span-6">
+      <span class="bn-eyebrow">Serving Surface</span>
+      <h3>OpenAI API + ComfyUI Media</h3>
+      <div class="bn-chips">
+        <span class="bn-chip"><code>/v1/chat/completions</code></span>
+        <span class="bn-chip"><code>/v1/responses</code></span>
+        <span class="bn-chip"><code>/v1/realtime</code></span>
+        <span class="bn-chip"><code>/v1/embeddings</code></span>
+        <span class="bn-chip"><code>/v1/images</code></span>
+        <span class="bn-chip"><code>/v1/videos</code></span>
+      </div>
+      <p>Prioritizes interactive audio ahead of stills and video while guarding thermal and memory limits.</p>
+    </div>
+
+    <div class="bn-tile bn-span-6">
+      <span class="bn-eyebrow">Documentation</span>
+      <h3>Jump straight to a guide</h3>
+      <div class="bn-doc-pills">
+        <a class="bn-doc-pill" href={withBase('/docs/setup/')}><span>Easy Setup</span><span>&rarr;</span></a>
+        <a class="bn-doc-pill" href={withBase('/docs/deployment/')}><span>Linux Appliance</span><span>&rarr;</span></a>
+        <a class="bn-doc-pill" href={withBase('/docs/engine/npu/')}><span>NPU Offload</span><span>&rarr;</span></a>
+        <a class="bn-doc-pill" href={withBase('/docs/engine/benchmark-pipeline/')}><span>Benchmarks</span><span>&rarr;</span></a>
+      </div>
+    </div>
+  </section>
+
+  <StylePreviewBar current="bento-silicon" />
+</BaseLayout>

@@ -1,0 +1,316 @@
+body.theme-terminal {
+  color-scheme: dark;
+  --tm-bg: #0a0c0e;
+  --tm-grid: rgba(52, 211, 153, 0.055);
+  --tm-panel: #101418;
+  --tm-panel-alt: #151b21;
+  --tm-ink: #e7edf2;
+  --tm-muted: #8b98a5;
+  --tm-green: #34d399;
+  --tm-green-dim: rgba(52, 211, 153, 0.14);
+  --tm-amber: #f59e0b;
+  --tm-blue: #60a5fa;
+  --tm-border: #232c35;
+
+  background-color: var(--tm-bg);
+  background-image:
+    linear-gradient(to right, var(--tm-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--tm-grid) 1px, transparent 1px);
+  background-size: 32px 32px;
+  color: var(--tm-ink);
+  padding-block-end: 5rem;
+
+  /* Override shared component tokens inside Terminal Blueprint */
+  --color-bg: #0a0c0e;
+  --color-surface: #101418;
+  --color-surface-subtle: #151b21;
+  --color-text: #e7edf2;
+  --color-text-muted: #8b98a5;
+  --color-accent: #34d399;
+  --color-accent-hover: #6ee7b7;
+  --color-accent-ink: #06140e;
+  --color-border: #232c35;
+  --color-border-strong: #32404e;
+  --color-code-bg: #0c1014;
+}
+
+.tm-wrap {
+  inline-size: 100%;
+  max-inline-size: 76rem;
+  margin-inline: auto;
+  padding-inline: clamp(16px, 4vw, 2.5rem);
+}
+
+.tm-topbar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 40;
+  border-block-end: 1px solid var(--tm-border);
+  background: rgba(10, 12, 14, 0.92);
+  backdrop-filter: blur(8px);
+}
+
+.tm-topbar-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-block-size: 3.75rem;
+}
+
+.tm-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-family: var(--font-mono);
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--tm-green);
+  text-decoration: none;
+}
+
+.tm-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.9rem;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+}
+
+.tm-nav a {
+  color: var(--tm-muted);
+  text-decoration: none;
+  padding: 0.35rem 0.4rem;
+}
+
+.tm-nav a:hover {
+  color: var(--tm-green);
+}
+
+.tm-hero {
+  padding-block: clamp(2.5rem, 6vw, 4.75rem) clamp(2rem, 5vw, 3.5rem);
+  border-block-end: 1px solid var(--tm-border);
+}
+
+.tm-hero-grid {
+  display: grid;
+  gap: 2rem;
+  align-items: start;
+}
+
+@media (min-width: 60rem) {
+  .tm-hero-grid {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  }
+}
+
+.tm-tag {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--tm-amber);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.08);
+  padding: 0.2rem 0.6rem;
+  border-radius: 3px;
+  margin-block-end: 1rem;
+}
+
+.tm-hero h1 {
+  font-size: clamp(2.15rem, 5vw, 3.75rem);
+  font-weight: 800;
+  line-height: 1.08;
+  margin-block-end: 1rem;
+}
+
+.tm-hero-desc {
+  color: var(--tm-muted);
+  font-size: 1.06rem;
+  max-inline-size: 48ch;
+  margin-block-end: 1.25rem;
+}
+
+.tm-bullets {
+  list-style: none;
+  margin: 0 0 1.65rem;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
+}
+
+.tm-bullets li::before {
+  content: "> ";
+  color: var(--tm-green);
+}
+
+.tm-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+}
+
+.tm-btn {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2.65rem;
+  padding: 0.55rem 1.15rem;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 0.88rem;
+  font-weight: 700;
+  text-decoration: none;
+  border: 1px solid var(--tm-border);
+  color: var(--tm-ink);
+  background: var(--tm-panel);
+}
+
+.tm-btn-primary {
+  background: var(--tm-green);
+  border-color: var(--tm-green);
+  color: #06140e;
+}
+
+.tm-btn-primary:hover {
+  background: #6ee7b7;
+  color: #06140e;
+}
+
+.tm-console {
+  border: 1px solid var(--tm-border);
+  border-radius: 4px;
+  background: var(--tm-panel);
+  overflow: hidden;
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.45);
+}
+
+.tm-console-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.55rem 0.9rem;
+  background: var(--tm-panel-alt);
+  border-block-end: 1px solid var(--tm-border);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--tm-muted);
+}
+
+.tm-console-pre {
+  margin: 0;
+  padding: 1rem 1.1rem;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.6;
+  overflow-x: auto;
+  color: #d7e2ea;
+}
+
+.tm-prompt {
+  color: var(--tm-green);
+}
+
+.tm-dim {
+  color: var(--tm-muted);
+}
+
+.tm-ok {
+  color: var(--tm-amber);
+}
+
+.tm-budget-card {
+  margin-block-start: 1rem;
+  padding: 0.95rem 1.1rem;
+  border: 1px solid var(--tm-border);
+  border-radius: 4px;
+  background: var(--tm-panel);
+}
+
+.tm-budget-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--tm-muted);
+  margin-block-end: 0.55rem;
+}
+
+.tm-budget-bar {
+  display: flex;
+  block-size: 0.75rem;
+  border-radius: 2px;
+  overflow: hidden;
+  background: #1b222a;
+}
+
+.tm-seg-weights { inline-size: 64%; background: var(--tm-green); }
+.tm-seg-kv { inline-size: 22%; background: var(--tm-blue); }
+.tm-seg-os { inline-size: 14%; background: var(--tm-amber); }
+
+.tm-budget-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 1.1rem;
+  margin-block-start: 0.6rem;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--tm-muted);
+}
+
+.tm-section {
+  padding-block: clamp(2.25rem, 5vw, 3.75rem);
+  border-block-end: 1px solid var(--tm-border);
+}
+
+.tm-sec-label {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--tm-green);
+  margin-block-end: 0.35rem;
+}
+
+.tm-section h2 {
+  font-size: clamp(1.45rem, 3vw, 2.05rem);
+  margin-block-end: 1.25rem;
+}
+
+.tm-mod-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 0.85rem;
+}
+
+.tm-mod-card {
+  padding: 1.1rem;
+  border: 1px solid var(--tm-border);
+  border-radius: 4px;
+  background: var(--tm-panel);
+}
+
+.tm-mod-card code {
+  color: var(--tm-green);
+  background: var(--tm-green-dim);
+  border-color: rgba(52, 211, 153, 0.3);
+}
+
+.tm-mod-card h3 {
+  font-size: 1rem;
+  margin-block: 0.55rem 0.35rem;
+}
+
+.tm-mod-card p {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--tm-muted);
+}
+
+.tm-footer {
+  padding-block: 1.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--tm-muted);
+}

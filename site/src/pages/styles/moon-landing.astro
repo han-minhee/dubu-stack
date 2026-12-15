@@ -1,0 +1,219 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import SplashHero from '../../components/SplashHero.astro';
+import ContentSection from '../../components/ContentSection.astro';
+import InstallTabs from '../../components/InstallTabs.astro';
+import StylePreviewBar from '../../components/StylePreviewBar.astro';
+import { SITE_META, withBase } from '../../lib/paths';
+
+const features = [
+  {
+    title: 'Native UMA Kernels',
+    body: 'CubeCL shaders repack Q4_K, Q8_0, and packed MoE experts for contiguous GPU reads across HIP, Metal, WGPU, Vulkan, and CUDA.',
+    icon: 'M12 2L2 7l10 5 10-5-10-5zm0 9l2.5-1.25L12 8.5l-2.5 1.25L12 11zm0 2.5l-10-5V17l10 5 10-5v-8.5l-10 5z',
+  },
+  {
+    title: 'Memory & Thermal Budgets',
+    body: 'Tracks model weights, paged KV cache, and OS reserves against shared RAM with thermal and admission guards built into the appliance.',
+    icon: 'M12 2a7 7 0 0 0-7 7c0 2.38 1.19 4.47 3 5.74V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.26c1.81-1.27 3-3.36 3-5.74a7 7 0 0 0-7-7zm2 17h-4v2h4v-2z',
+  },
+  {
+    title: 'Hugging Face Native',
+    body: 'Pull direct owner/repo GGUF models with resume and SHA-256 checks today, or resolve aliases from han-minhee/dubu-catalog.',
+    icon: 'M12 16l-5-5h3V4h4v7h3l-5 5zm-7 4h14v-2H5v2z',
+  },
+  {
+    title: 'Multi-Host USB4 Clusters',
+    body: 'Split large models across Linux, macOS, and Windows nodes with automatic usb4-rdma, multi-stream usb4-ip, or LAN TCP transports.',
+    icon: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z',
+  },
+  {
+    title: 'On-Die NPU Offload',
+    body: 'Pair integrated GPUs with Hexagon HTP, AMD XDNA, Intel NPU, or Apple Neural Engine for speculative drafting and prefill offload.',
+    icon: 'M9 2v2H7v2H5v2H3v2h2v2H3v2h2v2h2v2h2v2h2v-2h2v2h2v-2h2v-2h2v-2h2v-2h-2v-2h2V8h-2V6h-2V4h-2V2h-2v2h-2V2H9zm0 6h6v8H9V8z',
+  },
+  {
+    title: 'OpenAI API & ComfyUI Media',
+    body: 'Serves /v1/chat/completions, /v1/responses, /v1/embeddings, and /v1/realtime alongside prioritized ComfyUI image, video, TTS, and STT.',
+    icon: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm2 3v8h12V8H6zm2 2h3v4H8v-4zm5 0h3v2h-3v-2z',
+  },
+];
+
+const hardwareBackends = [
+  { name: 'AMD Strix / Gorgon Halo', detail: 'ROCm HIP · WGPU' },
+  { name: 'Apple Silicon M1–M5 Ultra', detail: 'Metal Native · ANE' },
+  { name: 'Snapdragon X / X2', detail: 'WGPU · DX12 · Hexagon' },
+  { name: 'Intel Core Ultra & Arc', detail: 'Vulkan · DX12 · NPU' },
+  { name: 'NVIDIA GB10 & RTX', detail: 'CUDA · WGPU' },
+  { name: 'CPU Fallback', detail: 'x86_64 · aarch64' },
+];
+
+const modelFormats = [
+  { name: 'GGUF & .dubu-shard v2', detail: 'Zero-copy SoA repack' },
+  { name: 'Qwen4 & Qwen3.8', detail: '1M ctx · MoE · Live' },
+  { name: 'Gemma 4', detail: '31B & E4B-it' },
+  { name: 'Inkling 2', detail: 'Mini & Small TP/PP' },
+  { name: 'ERNIE 5.5 Flash', detail: 'HCA & MLA-DSA' },
+  { name: 'ComfyUI Media', detail: 'Image · Video · TTS/STT' },
+];
+
+const showcaseGuides = [
+  {
+    title: 'Easy Setup & Hugging Face',
+    tag: 'Quickstart',
+    desc: 'One-line bootstrap scripts, dubu init, dubu pull, dubu up, and hosting your own Hugging Face catalog.',
+    href: '/docs/setup/',
+  },
+  {
+    title: 'Hardware & Cluster Matrix',
+    tag: 'Silicon',
+    desc: 'Per-device kernel tuning, memory budgets, first-run calibration, and heterogeneous 2–8 node scheduling.',
+    href: '/docs/engine/device-matrix/',
+  },
+  {
+    title: 'Multi-Host USB4',
+    tag: 'Transport',
+    desc: 'Connect Windows, macOS, and Linux machines over USB4 cables with usb4-ip or Linux usb4-rdma.',
+    href: '/docs/usb4/',
+  },
+  {
+    title: 'Linux Appliance',
+    tag: 'Production',
+    desc: 'Hardened Docker Compose deployment with Pingap TLS termination, thermal guards, and model staging.',
+    href: '/docs/deployment/',
+  },
+  {
+    title: 'Inference on Shared Memory',
+    tag: 'Engine',
+    desc: 'How Dubu packs weights, bounds KV cache allocations, and runs packed MoE parity checks.',
+    href: '/docs/engine/architecture/',
+  },
+  {
+    title: '4-Tier Benchmark Pipeline',
+    tag: 'Evaluation',
+    desc: 'Measure TTFT/TPOT goodput, KLD quantization drift, RULER long-context retrieval, and Pareto gates.',
+    href: '/docs/engine/benchmark-pipeline/',
+  },
+];
+---
+
+<BaseLayout
+  title="Moon Landing Style"
+  description="Style preview 1: Cosmic starfield hero with floating Dubu emblem, 3x2 feature grid, and compatibility panels."
+  canonicalPath={withBase('/styles/moon-landing/')}
+  heroOverlay={true}
+  bodyClass="preview-padded"
+>
+  <SplashHero />
+
+  <ContentSection id="setup" title="Start in three commands" eyebrow="Quickstart">
+    <Fragment slot="lead">
+      Initialize hardware-tuned defaults with <strong>dubu init</strong>, download verified weights with <strong>dubu pull</strong>, and launch your local OpenAI-compatible API with <strong>dubu up</strong>.
+    </Fragment>
+
+    <div class="setup-split">
+      <div>
+        <InstallTabs />
+      </div>
+
+      <div class="steps-stack">
+        <div class="step-row">
+          <span class="step-num">1</span>
+          <div>
+            <h3>Detect &amp; configure</h3>
+            <p><code>dubu init --pull</code> writes hardware-tuned <code>config.json</code> and pulls the verified 0.6B starter model.</p>
+          </div>
+        </div>
+        <div class="step-row">
+          <span class="step-num">2</span>
+          <div>
+            <h3>Pull from Hugging Face</h3>
+            <p>Run <code>dubu pull owner/repo</code> with resume &amp; SHA-256 verification, or resolve aliases from <code>{SITE_META.hfCatalogRepo}</code>.</p>
+          </div>
+        </div>
+        <div class="step-row">
+          <span class="step-num">3</span>
+          <div>
+            <h3>Serve OpenAI APIs</h3>
+            <p><code>dubu up</code> starts <code>/v1/chat/completions</code>, <code>/v1/responses</code>, and <code>/v1/realtime</code> on loopback.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </ContentSection>
+
+  <ContentSection id="features" title="Built for unified memory" eyebrow="Architecture">
+    <Fragment slot="lead">
+      Every layer is pure Rust—from GGUF weight repacking and CubeCL GPU kernels to <strong>thermal admission</strong> and <strong>USB4 collectives</strong>.
+    </Fragment>
+
+    <ul class="feature-grid">
+      {features.map((feat) => (
+        <li class="feature-tile">
+          <div class="feature-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+              <path d={feat.icon} />
+            </svg>
+          </div>
+          <h3>{feat.title}</h3>
+          <p>{feat.body}</p>
+        </li>
+      ))}
+    </ul>
+  </ContentSection>
+
+  <ContentSection id="compatibility" title="Runs on your silicon" eyebrow="Compatibility">
+    <Fragment slot="lead">
+      Target <strong>AMD Halo</strong>, <strong>Apple Silicon</strong>, <strong>Snapdragon X</strong>, <strong>Intel Core Ultra</strong>, and <strong>NVIDIA</strong>—individually or linked in a mixed-OS cluster.
+    </Fragment>
+
+    <div class="compat-panels">
+      <div class="compat-panel">
+        <p class="compat-panel-title">Hardware &amp; Compute Backends</p>
+        <ul class="compat-grid">
+          {hardwareBackends.map((item) => (
+            <li class="compat-tile">
+              <strong>{item.name}</strong>
+              <span>{item.detail}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <div class="compat-panel">
+        <p class="compat-panel-title">Models, Formats &amp; Modalities</p>
+        <ul class="compat-grid">
+          {modelFormats.map((item) => (
+            <li class="compat-tile">
+              <strong>{item.name}</strong>
+              <span>{item.detail}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+
+    <div class="section-cta">
+      <a class="btn btn-primary" href={withBase('/docs/engine/device-matrix/')}>View full hardware matrix</a>
+    </div>
+  </ContentSection>
+
+  <ContentSection id="showcase" title="Explore the documentation" eyebrow="Guides">
+    <Fragment slot="lead">
+      Read the repository’s live technical docs—covering <strong>setup</strong>, <strong>quantization recipes</strong>, <strong>USB4 clustering</strong>, and <strong>ComfyUI serving</strong>.
+    </Fragment>
+
+    <div class="showcase-grid">
+      {showcaseGuides.map((guide) => (
+        <a class="showcase-card" href={withBase(guide.href)}>
+          <span class="showcase-tag">{guide.tag}</span>
+          <h3>{guide.title}</h3>
+          <p>{guide.desc}</p>
+          <span class="showcase-more">Read guide &rarr;</span>
+        </a>
+      ))}
+    </div>
+  </ContentSection>
+
+  <StylePreviewBar current="moon-landing" />
+</BaseLayout>

@@ -1,0 +1,401 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import StylePreviewBar from '../../components/StylePreviewBar.astro';
+import { withBase } from '../../lib/paths';
+
+const stylesList = [
+  {
+    id: 'moon-landing',
+    name: '1. Moon Landing',
+    vibe: 'Cosmic Starfield · Bold Gradients · Centered Rhythm',
+    summary: 'Full-viewport animated starfield hero with floating Dubu emblem, transparent-to-solid scroll header, 3x2 feature grid, and silicon panels.',
+    href: '/styles/moon-landing/',
+    swatches: ['#0a0e0c', '#9ed9a2', '#f8f6ef', '#ebd09d'],
+    previewClass: 'thumb-moon',
+  },
+  {
+    id: 'editorial-tofu',
+    name: '2. Editorial Tofu',
+    vibe: 'Warm Rice Paper · Serif & Sans · Swiss Hairlines',
+    summary: 'Daylight-first atelier monograph on warm paper with serif display headings, numbered 01–04 margin specs, and calm specification ledgers.',
+    href: '/styles/editorial-tofu/',
+    swatches: ['#f7f3e9', '#1c2017', '#2d4a30', '#9b5d22'],
+    previewClass: 'thumb-editorial',
+  },
+  {
+    id: 'terminal-blueprint',
+    name: '3. Terminal Blueprint',
+    vibe: 'Graphite Grid · Monospace CLI · Budget Telemetry',
+    summary: 'Engineering console aesthetic on dark CAD blueprint gridlines featuring a live CLI session window, UMA memory bar, and dense crate modules.',
+    href: '/styles/terminal-blueprint/',
+    swatches: ['#0a0c0e', '#101418', '#34d399', '#f59e0b'],
+    previewClass: 'thumb-terminal',
+  },
+  {
+    id: 'bento-silicon',
+    name: '4. Bento Silicon',
+    vibe: 'Frosted Surfaces · Asymmetric Grid · Metric Tiles',
+    summary: 'Clean Apple-Silicon-inspired rounded Bento cards showcasing UMA bandwidth, 6.7 µs USB4 node diagram, Hugging Face hub, and API pills.',
+    href: '/styles/bento-silicon/',
+    swatches: ['#f2f4ef', '#ffffff', '#2b4c32', '#8f5f1e'],
+    previewClass: 'thumb-bento',
+  },
+];
+---
+
+<BaseLayout
+  title="Choose a Site Style"
+  description="Preview four distinct landing page styles for Dubu before choosing one for the main homepage."
+  canonicalPath={withBase('/styles/')}
+  bodyClass="preview-padded"
+>
+  <div class="container gallery-wrap">
+    <header class="gallery-head">
+      <span class="showcase-tag">4 Design Concepts</span>
+      <h1>Choose a landing page style</h1>
+      <p>
+        Every preview uses the exact same Dubu docs, setup commands, and search index. Open each full-page preview below (or switch using the bar at the bottom) and let me know which one you want on the homepage.
+      </p>
+    </header>
+
+    <div class="gallery-grid">
+      {stylesList.map((item) => (
+        <article class="gallery-card">
+          <a class={`gallery-thumb ${item.previewClass}`} href={withBase(item.href)} aria-label={`Preview ${item.name}`}>
+            {item.id === 'moon-landing' && (
+              <div class="mini-moon">
+                <span class="mini-dot-star" style="top: 18%; left: 18%;"></span>
+                <span class="mini-dot-star" style="top: 28%; left: 72%;"></span>
+                <span class="mini-dot-star" style="top: 68%; left: 34%;"></span>
+                <div class="mini-moon-copy">
+                  <span class="mini-pill"></span>
+                  <span class="mini-h1"></span>
+                  <span class="mini-p"></span>
+                </div>
+                <img src={withBase('/dubu-icon.svg')} alt="" width="44" height="44" />
+              </div>
+            )}
+            {item.id === 'editorial-tofu' && (
+              <div class="mini-ed">
+                <div class="mini-ed-top"><span>DUBU</span><span>01 · 02 · 03</span></div>
+                <div class="mini-ed-cols">
+                  <div>
+                    <div class="mini-ed-serif">Unified AI</div>
+                    <div class="mini-ed-line"></div>
+                    <div class="mini-ed-line short"></div>
+                  </div>
+                  <div class="mini-ed-box"></div>
+                </div>
+              </div>
+            )}
+            {item.id === 'terminal-blueprint' && (
+              <div class="mini-tm">
+                <div class="mini-tm-bar">$ dubu init --pull</div>
+                <div class="mini-tm-body">
+                  <span>&gt; hf: han-minhee/dubu-catalog</span>
+                  <span>&gt; sha256: verified OK</span>
+                </div>
+                <div class="mini-tm-meter">
+                  <span style="width: 64%; background: #34d399;"></span>
+                  <span style="width: 22%; background: #60a5fa;"></span>
+                  <span style="width: 14%; background: #f59e0b;"></span>
+                </div>
+              </div>
+            )}
+            {item.id === 'bento-silicon' && (
+              <div class="mini-bn">
+                <div class="mini-bn-cell wide"></div>
+                <div class="mini-bn-cell accent"></div>
+                <div class="mini-bn-cell"></div>
+                <div class="mini-bn-cell"></div>
+                <div class="mini-bn-cell"></div>
+              </div>
+            )}
+          </a>
+
+          <div class="gallery-body">
+            <div class="gallery-meta-row">
+              <h2>{item.name}</h2>
+              <div class="swatch-row" aria-label="Color palette">
+                {item.swatches.map((hex) => (
+                  <span class="swatch-dot" style={`background:${hex};`} title={hex}></span>
+                ))}
+              </div>
+            </div>
+            <p class="gallery-vibe">{item.vibe}</p>
+            <p class="gallery-summary">{item.summary}</p>
+            <a class="btn btn-primary" href={withBase(item.href)} style="align-self: flex-start; margin-block-start: auto;">
+              Open full preview &rarr;
+            </a>
+          </div>
+        </article>
+      ))}
+    </div>
+  </div>
+
+  <StylePreviewBar current="gallery" />
+</BaseLayout>
+
+<style>
+  :global(body.preview-padded) {
+    padding-block-end: 5rem;
+  }
+
+  .gallery-wrap {
+    padding-block: 2.5rem 3.5rem;
+  }
+
+  .gallery-head {
+    max-inline-size: 46rem;
+    margin-block-end: 2rem;
+    display: grid;
+    gap: 0.65rem;
+  }
+
+  .gallery-head h1 {
+    font-size: clamp(2rem, 4.5vw, 3rem);
+    margin: 0;
+  }
+
+  .gallery-head p {
+    margin: 0;
+    color: var(--color-text-muted);
+  }
+
+  .gallery-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
+    gap: 1.35rem;
+  }
+
+  .gallery-card {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--color-border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--color-surface);
+    overflow: hidden;
+  }
+
+  .gallery-thumb {
+    display: block;
+    block-size: 11.5rem;
+    padding: 1rem;
+    text-decoration: none;
+    border-block-end: 1px solid var(--color-border);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .thumb-moon {
+    background: radial-gradient(circle at 75% 40%, #193022 0%, #0a0e0c 72%);
+    color: #f8f6ef;
+  }
+
+  .mini-moon {
+    block-size: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    position: relative;
+  }
+
+  .mini-dot-star {
+    position: absolute;
+    inline-size: 3px;
+    block-size: 3px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.7);
+  }
+
+  .mini-moon-copy {
+    display: grid;
+    gap: 0.45rem;
+    flex: 1;
+  }
+
+  .mini-pill {
+    inline-size: 4.5rem;
+    block-size: 0.5rem;
+    border-radius: 999px;
+    background: rgba(158, 217, 162, 0.45);
+  }
+
+  .mini-h1 {
+    inline-size: 82%;
+    block-size: 1.15rem;
+    border-radius: 0.25rem;
+    background: linear-gradient(90deg, #9ed9a2, #f8f6ef, #ebd09d);
+  }
+
+  .mini-p {
+    inline-size: 65%;
+    block-size: 0.55rem;
+    border-radius: 0.25rem;
+    background: rgba(255, 255, 255, 0.28);
+  }
+
+  .thumb-editorial {
+    background: #f7f3e9;
+    color: #1c2017;
+  }
+
+  .mini-ed {
+    block-size: 100%;
+    display: grid;
+    grid-template-rows: auto 1fr;
+    gap: 0.75rem;
+  }
+
+  .mini-ed-top {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.72rem;
+    font-weight: 700;
+    border-block-end: 1px solid #d8d2c1;
+    padding-block-end: 0.35rem;
+  }
+
+  .mini-ed-cols {
+    display: grid;
+    grid-template-columns: 1.2fr 0.8fr;
+    gap: 0.75rem;
+    align-items: center;
+  }
+
+  .mini-ed-serif {
+    font-family: Georgia, serif;
+    font-size: 1.35rem;
+    font-weight: 700;
+    margin-block-end: 0.45rem;
+  }
+
+  .mini-ed-line {
+    block-size: 0.4rem;
+    background: #d8d2c1;
+    margin-block-end: 0.3rem;
+  }
+
+  .mini-ed-line.short {
+    inline-size: 65%;
+  }
+
+  .mini-ed-box {
+    block-size: 4.75rem;
+    border: 1px solid #2d4a30;
+    background: #fcfaf3;
+  }
+
+  .thumb-terminal {
+    background-color: #0a0c0e;
+    background-image:
+      linear-gradient(to right, rgba(52, 211, 153, 0.08) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(52, 211, 153, 0.08) 1px, transparent 1px);
+    background-size: 18px 18px;
+    color: #e7edf2;
+  }
+
+  .mini-tm {
+    block-size: 100%;
+    border: 1px solid #232c35;
+    border-radius: 4px;
+    background: #101418;
+    padding: 0.65rem 0.75rem;
+    display: grid;
+    gap: 0.45rem;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+  }
+
+  .mini-tm-bar {
+    color: #34d399;
+    font-weight: 700;
+  }
+
+  .mini-tm-body {
+    display: grid;
+    gap: 0.2rem;
+    color: #8b98a5;
+  }
+
+  .mini-tm-meter {
+    display: flex;
+    block-size: 0.55rem;
+    border-radius: 2px;
+    overflow: hidden;
+    align-self: end;
+  }
+
+  .thumb-bento {
+    background: #e9ede6;
+  }
+
+  .mini-bn {
+    block-size: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: 1fr 1fr;
+    gap: 0.45rem;
+  }
+
+  .mini-bn-cell {
+    border-radius: 0.6rem;
+    background: #ffffff;
+    border: 1px solid rgba(21, 25, 20, 0.1);
+  }
+
+  .mini-bn-cell.wide {
+    grid-column: span 2;
+  }
+
+  .mini-bn-cell.accent {
+    background: #2b4c32;
+  }
+
+  .gallery-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding: 1.25rem;
+    flex: 1;
+  }
+
+  .gallery-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .gallery-body h2 {
+    margin: 0;
+    font-size: 1.2rem;
+  }
+
+  .swatch-row {
+    display: inline-flex;
+    gap: 0.3rem;
+  }
+
+  .swatch-dot {
+    inline-size: 0.85rem;
+    block-size: 0.85rem;
+    border-radius: 999px;
+    border: 1px solid var(--color-border-strong);
+  }
+
+  .gallery-vibe {
+    margin: 0;
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--color-accent);
+  }
+
+  .gallery-summary {
+    margin: 0 0 0.5rem;
+    font-size: 0.92rem;
+    color: var(--color-text-muted);
+  }
+</style>

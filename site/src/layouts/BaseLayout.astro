@@ -10,9 +10,18 @@ interface Props {
   description: string;
   canonicalPath?: string;
   heroOverlay?: boolean;
+  hideChrome?: boolean;
+  bodyClass?: string;
 }
 
-const { title, description, canonicalPath, heroOverlay = false } = Astro.props;
+const {
+  title,
+  description,
+  canonicalPath,
+  heroOverlay = false,
+  hideChrome = false,
+  bodyClass,
+} = Astro.props;
 const fullTitle = title === SITE_META.name ? `${SITE_META.name} — Pure-Rust UMA AI Inference` : `${title} · ${SITE_META.name}`;
 const siteOrigin = Astro.site?.toString() ?? 'https://han-minhee.github.io';
 const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).toString();
@@ -42,16 +51,16 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonicalUrl} />
   </head>
-  <body>
+  <body class={bodyClass}>
     <a href="#main-content" class="skip-link visually-hidden">Skip to content</a>
 
-    <Header currentPath={Astro.url.pathname} heroOverlay={heroOverlay} />
+    {!hideChrome && <Header currentPath={Astro.url.pathname} heroOverlay={heroOverlay} />}
 
     <main id="main-content" tabindex="-1">
       <slot />
     </main>
 
-    <Footer />
+    {!hideChrome && <Footer />}
     <SearchDialog />
 
     <span id="copy-announcer" class="visually-hidden" aria-live="polite"></span>
