@@ -1,11 +1,11 @@
 # Dubu
 
-Pure-Rust text inference and media serving on unified-memory hardware.
+Rust inference and media serving on shared memory.
 
-- [Easy setup & Hugging Face models](docs/setup.md) covers `dubu init`, `dubu pull`, `dubu up`, bootstrap scripts, and self-hosted Hugging Face model catalogs.
+- [Setup & Hugging Face](docs/setup.md) covers `dubu init`, `dubu pull`, `dubu up`, install scripts, and Hugging Face model catalogs.
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
 - [Packed experts](docs/engine/architecture.md#packed-experts) covers Inkling 2 Mini, Inkling 2 Small, ERNIE 5.5 Flash, and Qwen3.8 Flash Next GGUF layouts, distributed sharding, and GPU parity checks.
-- [Single-host serving](docs/deployment.md) covers the appliance and its model catalog.
+- [Single-host serving](docs/deployment.md) covers the Linux appliance and its model catalog.
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and one authenticated ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.
-- [Hardware & heterogeneous cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous multi-node clustering.
+- [Hardware & cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, RAM limits, and multi-node clusters.

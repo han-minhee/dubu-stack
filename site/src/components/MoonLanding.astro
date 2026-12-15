@@ -26,16 +26,16 @@ const {
 
 const columns = [
   {
-    title: 'Unified RAM',
-    body: 'Weights and paged KV cache stay in one memory budget.',
+    title: 'Shared RAM',
+    body: 'Weights and KV cache share system memory without copies.',
   },
   {
     title: 'Hugging Face',
-    body: 'Pull GGUF weights from any repo with SHA-256 verification.',
+    body: 'Pull GGUF files from any repo and verify SHA-256.',
   },
   {
-    title: 'USB4 Cluster',
-    body: 'Split layers across hosts over usb4-rdma or usb4-ip.',
+    title: 'USB4 link',
+    body: 'Split a model across two machines over USB4.',
   },
 ];
 ---
@@ -90,13 +90,13 @@ const columns = [
       </div>
 
       <h1>Local AI on shared memory.</h1>
-      <p class="moon-sub">One Rust binary. Pull from Hugging Face. Serve locally.</p>
+      <p class="moon-sub">Rust inference for GGUF models on unified memory.</p>
 
       <div class="moon-hero-install">
         <InstallBar />
       </div>
 
-      <a class="moon-doc-link" href={withBase('/docs/')}>Read docs &rarr;</a>
+      <a class="moon-doc-link" href={withBase('/docs/')}>Read the docs &rarr;</a>
     </section>
   </div>
 
@@ -111,7 +111,7 @@ const columns = [
     </div>
 
     <p class="moon-footnote">
-      AMD Halo &middot; Apple Silicon &middot; Snapdragon X &middot; NVIDIA &middot; OpenAI API &middot; ComfyUI
+      AMD Halo &middot; Apple Silicon &middot; Snapdragon X &middot; NVIDIA
     </p>
   </section>
 

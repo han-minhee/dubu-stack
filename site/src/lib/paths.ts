@@ -1,7 +1,7 @@
 export const SITE_META = {
   name: 'Dubu',
   korean: '두부',
-  tagline: 'Pure-Rust inference and media serving on unified memory.',
+  tagline: 'Run AI models on shared memory.',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
   hfCatalogRepo: 'han-minhee/dubu-catalog',
   hfCatalogUrl: 'https://huggingface.co/han-minhee/dubu-catalog',

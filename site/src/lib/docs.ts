@@ -54,8 +54,8 @@ export function extractDescription(body: string): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/[`*_]/g, '')
     .trim();
-  if (!plain) return 'Dubu technical documentation.';
-  return plain.length > 170 ? `${plain.slice(0, 167)}...` : plain;
+  if (!plain) return 'Dubu docs.';
+  return plain.length > 170 ? `${plain.slice(0, 167)}…` : plain;
 }
 
 export function stripLeadingH1(body: string): string {
@@ -135,7 +135,7 @@ export function resolveAllDocs(entries: DocEntry[]): {
     .sort((a, b) => a.slug.localeCompare(b.slug));
   if (extras.length > 0) {
     sections.push({
-      title: 'Additional Docs',
+      title: 'More docs',
       items: extras.map((doc) => ({
         doc,
         label: doc.title,

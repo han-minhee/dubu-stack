@@ -63,7 +63,7 @@ const searchIndexUrl = withBase('/search-index.json');
         var empty = document.createElement('li');
         empty.style.padding = '0.9rem 0.75rem';
         empty.style.color = 'var(--color-text-muted)';
-        empty.textContent = q ? 'No docs match "' + q + '".' : 'No docs found.';
+        empty.textContent = q ? 'No matches for \u201c' + q + '\u201d. Try another term.' : 'No docs found.';
         resultsEl.appendChild(empty);
         return;
       }
