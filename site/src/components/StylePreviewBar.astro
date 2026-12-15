@@ -2,20 +2,23 @@
 import { withBase } from '../lib/paths';
 
 interface Props {
-  current: 'gallery' | 'auto' | 'light' | 'dark';
+  current: 'gallery' | 'porcelain' | 'celadon' | 'apricot' | 'iris' | 'glacier' | 'blossom';
 }
 
 const { current } = Astro.props;
 
 const items = [
-  { id: 'gallery', label: 'Compare', title: 'Compare Light & Dark', href: withBase('/styles/') },
-  { id: 'auto', label: 'Auto', title: 'Auto (Light / Dark)', href: withBase('/styles/moon-daylight/') },
-  { id: 'light', label: 'Light', title: 'Daylight Light', href: withBase('/styles/daylight-light/') },
-  { id: 'dark', label: 'Dark', title: 'Daylight Dark', href: withBase('/styles/daylight-dark/') },
+  { id: 'gallery', label: 'All', title: 'All color tints', href: withBase('/styles/') },
+  { id: 'porcelain', label: '1', title: '1 · Porcelain', href: withBase('/styles/moon-daylight/') },
+  { id: 'celadon', label: '2', title: '2 · Celadon', href: withBase('/styles/tint-celadon/') },
+  { id: 'apricot', label: '3', title: '3 · Apricot', href: withBase('/styles/tint-apricot/') },
+  { id: 'iris', label: '4', title: '4 · Iris', href: withBase('/styles/tint-iris/') },
+  { id: 'glacier', label: '5', title: '5 · Glacier', href: withBase('/styles/tint-glacier/') },
+  { id: 'blossom', label: '6', title: '6 · Blossom', href: withBase('/styles/tint-blossom/') },
 ] as const;
 ---
 
-<nav class="style-pill" aria-label="Appearance switcher">
+<nav class="style-pill" aria-label="Color tint switcher">
   {items.map((item) => (
     <a
       href={item.href}
@@ -49,14 +52,16 @@ const items = [
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    min-inline-size: 1.85rem;
     min-block-size: 1.85rem;
-    padding-inline: 0.62rem;
+    padding-inline: 0.5rem;
     border-radius: 999px;
     color: rgba(243, 242, 237, 0.78);
     text-decoration: none;
     font-family: 'Inter', var(--font-sans, sans-serif);
     font-size: 0.76rem;
     font-weight: 500;
+    font-variant-numeric: tabular-nums;
     line-height: 1;
     transition: background-color 140ms ease-out, color 140ms ease-out;
   }

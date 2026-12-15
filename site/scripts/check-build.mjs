@@ -22,8 +22,11 @@ const requiredFiles = [
   'docs/engine/device-matrix/index.html',
   'styles/index.html',
   'styles/moon-daylight/index.html',
-  'styles/daylight-light/index.html',
-  'styles/daylight-dark/index.html',
+  'styles/tint-celadon/index.html',
+  'styles/tint-apricot/index.html',
+  'styles/tint-iris/index.html',
+  'styles/tint-glacier/index.html',
+  'styles/tint-blossom/index.html',
 ];
 
 for (const rel of requiredFiles) {

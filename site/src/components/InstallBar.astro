@@ -85,20 +85,19 @@ const winCmd =
 
 <style>
   .install-bar {
-    --ib-bg: light-dark(#ffffff, rgba(22, 25, 32, 0.78));
-    --ib-head-bg: light-dark(#faf9f5, rgba(255, 255, 255, 0.03));
-    --ib-head-line: light-dark(rgba(20, 20, 19, 0.07), rgba(243, 242, 237, 0.1));
-    --ib-ink: light-dark(#141413, #f3f2ed);
-    --ib-muted: light-dark(#62615b, #9a9da6);
-    --ib-accent: light-dark(#2d4a7c, #9ebae6);
-    --ib-focus: light-dark(#2d4a7c, #9ebae6);
+    --bar-bg: var(--ib-bg, light-dark(#ffffff, rgba(22, 25, 32, 0.78)));
+    --bar-head-bg: var(--ib-head-bg, light-dark(rgba(0, 0, 0, 0.02), rgba(255, 255, 255, 0.03)));
+    --bar-line: var(--ib-head-line, var(--moon-line, light-dark(rgba(20, 20, 19, 0.08), rgba(243, 242, 237, 0.11))));
+    --bar-ink: var(--moon-ink, light-dark(#141413, #f3f2ed));
+    --bar-muted: var(--moon-muted, light-dark(#62615b, #9a9da6));
+    --bar-accent: var(--moon-accent, light-dark(#2d4a7c, #9ebae6));
 
     inline-size: 100%;
     max-inline-size: 42rem;
     border-radius: 0.85rem;
     border: 1px solid transparent;
-    background: var(--ib-bg);
-    color: var(--ib-ink);
+    background: var(--bar-bg);
+    color: var(--bar-ink);
     box-shadow:
       0 0 0 1px light-dark(rgba(0, 0, 0, 0.07), rgba(243, 242, 237, 0.12)),
       0 14px 34px -16px light-dark(rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.6));
@@ -113,8 +112,8 @@ const winCmd =
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.45rem 0.85rem;
-    background: var(--ib-head-bg);
-    border-block-end: 1px solid var(--ib-head-line);
+    background: var(--bar-head-bg);
+    border-block-end: 1px solid var(--bar-line);
   }
 
   .install-os-toggle {
@@ -125,7 +124,7 @@ const winCmd =
 
   .install-os-sep {
     font-size: 0.75rem;
-    color: var(--ib-muted);
+    color: var(--bar-muted);
     opacity: 0.6;
   }
 
@@ -134,7 +133,7 @@ const winCmd =
     appearance: none;
     border: 0;
     background: transparent;
-    color: var(--ib-muted);
+    color: var(--bar-muted);
     font-family: var(--font-sans, system-ui, sans-serif);
     font-size: 0.78rem;
     font-weight: 500;
@@ -147,27 +146,27 @@ const winCmd =
   }
 
   .install-os-btn[aria-pressed='true'] {
-    color: var(--ib-ink);
+    color: var(--bar-ink);
     font-weight: 600;
   }
 
   .install-copy-btn {
     font-family: 'JetBrains Mono', var(--font-mono, monospace);
-    color: var(--ib-ink);
-    border: 1px solid var(--ib-head-line);
+    color: var(--bar-ink);
+    border: 1px solid var(--bar-line);
     padding-inline: 0.6rem;
   }
 
   @media (hover: hover) {
     .install-os-btn:hover,
     .install-copy-btn:hover {
-      color: var(--ib-accent);
+      color: var(--bar-accent);
     }
   }
 
   .install-os-btn:focus-visible,
   .install-copy-btn:focus-visible {
-    outline: 2px solid var(--ib-focus);
+    outline: 2px solid var(--bar-accent);
     outline-offset: 2px;
   }
 
@@ -187,7 +186,7 @@ const winCmd =
     flex-shrink: 0;
     font-family: 'JetBrains Mono', var(--font-mono, monospace);
     font-size: 0.85rem;
-    color: var(--ib-accent);
+    color: var(--bar-accent);
     user-select: none;
   }
 
@@ -204,6 +203,6 @@ const winCmd =
     font-family: 'JetBrains Mono', var(--font-mono, monospace);
     font-size: 0.84rem;
     line-height: 1.5;
-    color: var(--ib-ink);
+    color: var(--bar-ink);
   }
 </style>

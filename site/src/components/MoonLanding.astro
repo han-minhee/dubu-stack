@@ -6,13 +6,13 @@ import StylePreviewBar from './StylePreviewBar.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/style-moon.css';
 
-export type DaylightAppearance = 'auto' | 'light' | 'dark';
+export type DaylightTint = 'porcelain' | 'celadon' | 'apricot' | 'iris' | 'glacier' | 'blossom';
 
 interface Props {
   title: string;
   description: string;
   canonicalPath: string;
-  appearance?: DaylightAppearance;
+  tint?: DaylightTint;
   showStyleBar?: boolean;
 }
 
@@ -20,7 +20,7 @@ const {
   title,
   description,
   canonicalPath,
-  appearance = 'auto',
+  tint = 'porcelain',
   showStyleBar = false,
 } = Astro.props;
 
@@ -45,7 +45,7 @@ const columns = [
   description={description}
   canonicalPath={canonicalPath}
   hideChrome={true}
-  bodyClass={`theme-moon daylight--${appearance}`}
+  bodyClass={`theme-moon tint--${tint}`}
 >
   <div class="moon-stage">
     <AmbientBackdrop />
@@ -59,28 +59,26 @@ const columns = [
       <nav class="moon-links" aria-label="Primary">
         <a href={withBase('/docs/')}>Docs</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
-        {appearance === 'auto' && (
-          <button
-            type="button"
-            id="theme-toggle"
-            class="moon-theme-btn"
-            aria-label="Switch to dark theme"
-            data-label-to-dark="Switch to dark theme"
-            data-label-to-light="Switch to light theme"
-          >
-            <span class="theme-icon-light" aria-hidden="true">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-              </svg>
-            </span>
-            <span class="theme-icon-dark" aria-hidden="true">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <circle cx="12" cy="12" r="4" />
-                <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-              </svg>
-            </span>
-          </button>
-        )}
+        <button
+          type="button"
+          id="theme-toggle"
+          class="moon-theme-btn"
+          aria-label="Switch to dark theme"
+          data-label-to-dark="Switch to dark theme"
+          data-label-to-light="Switch to light theme"
+        >
+          <span class="theme-icon-light" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </span>
+          <span class="theme-icon-dark" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+          </span>
+        </button>
       </nav>
     </header>
 
@@ -125,5 +123,5 @@ const columns = [
     </span>
   </footer>
 
-  {showStyleBar && <StylePreviewBar current={appearance} />}
+  {showStyleBar && <StylePreviewBar current={tint} />}
 </BaseLayout>

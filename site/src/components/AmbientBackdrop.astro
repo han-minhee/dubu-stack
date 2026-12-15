@@ -12,10 +12,6 @@
     overflow: clip;
     pointer-events: none;
     z-index: 0;
-    --orb-1: light-dark(rgba(235, 204, 146, 0.46), rgba(230, 198, 138, 0.2));
-    --orb-2: light-dark(rgba(176, 204, 242, 0.4), rgba(122, 162, 224, 0.22));
-    --orb-3: light-dark(rgba(242, 214, 198, 0.3), rgba(214, 162, 146, 0.13));
-    --mist-core: light-dark(rgba(255, 255, 255, 0.42), rgba(158, 186, 230, 0.05));
   }
 
   .ambient-orb {
@@ -30,7 +26,11 @@
     inset-inline-start: 16%;
     inline-size: clamp(24rem, 48vw, 44rem);
     block-size: clamp(24rem, 48vw, 44rem);
-    background: radial-gradient(circle, var(--orb-1) 0%, transparent 70%);
+    background: radial-gradient(
+      circle,
+      var(--orb-1, light-dark(rgba(235, 204, 146, 0.46), rgba(230, 198, 138, 0.2))) 0%,
+      transparent 70%
+    );
   }
 
   .ambient-orb--2 {
@@ -38,7 +38,11 @@
     inset-inline-end: 6%;
     inline-size: clamp(22rem, 42vw, 38rem);
     block-size: clamp(22rem, 42vw, 38rem);
-    background: radial-gradient(circle, var(--orb-2) 0%, transparent 72%);
+    background: radial-gradient(
+      circle,
+      var(--orb-2, light-dark(rgba(176, 204, 242, 0.4), rgba(122, 162, 224, 0.22))) 0%,
+      transparent 72%
+    );
   }
 
   .ambient-orb--3 {
@@ -46,7 +50,11 @@
     inset-inline-start: 28%;
     inline-size: clamp(26rem, 52vw, 46rem);
     block-size: clamp(20rem, 36vw, 34rem);
-    background: radial-gradient(circle, var(--orb-3) 0%, transparent 72%);
+    background: radial-gradient(
+      circle,
+      var(--orb-3, light-dark(rgba(242, 214, 198, 0.3), rgba(214, 162, 146, 0.13))) 0%,
+      transparent 72%
+    );
   }
 
   .ambient-mist {
@@ -54,7 +62,7 @@
     inset: 0;
     background: radial-gradient(
       ellipse 85% 55% at 50% 42%,
-      var(--mist-core) 0%,
+      var(--mist-core, light-dark(rgba(255, 255, 255, 0.42), rgba(158, 186, 230, 0.05))) 0%,
       transparent 74%
     );
   }

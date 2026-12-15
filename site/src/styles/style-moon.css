@@ -1,26 +1,101 @@
 /* ==========================================================================
-   Daylight Light & Twilight Dark unified Moon design system
-   appearances: auto (inherits :root color-scheme) | light | dark
+   Daylight Light & Dark adaptive system with 6 color tints:
+   porcelain | celadon | apricot | iris | glacier | blossom
+   (Never set color-scheme on body so :root + #theme-toggle switch live)
    ========================================================================== */
 
 body.theme-moon {
+  /* 01 Porcelain (default) */
   --moon-bg: light-dark(#f7f6f2, #0e1014);
+  --moon-stage-top: light-dark(#eff2f6, #11141a);
   --moon-ink: light-dark(#141413, #f3f2ed);
   --moon-muted: light-dark(#62615b, #9a9da6);
   --moon-accent: light-dark(#2d4a7c, #9ebae6);
   --moon-line: light-dark(rgba(20, 20, 19, 0.1), rgba(243, 242, 237, 0.11));
+  --orb-1: light-dark(rgba(235, 204, 146, 0.46), rgba(230, 198, 138, 0.2));
+  --orb-2: light-dark(rgba(176, 204, 242, 0.4), rgba(122, 162, 224, 0.22));
+  --orb-3: light-dark(rgba(242, 214, 198, 0.3), rgba(214, 162, 146, 0.13));
+  --mist-core: light-dark(rgba(255, 255, 255, 0.42), rgba(158, 186, 230, 0.05));
+  --ib-bg: light-dark(#ffffff, rgba(22, 25, 32, 0.78));
 
   background-color: var(--moon-bg);
   color: var(--moon-ink);
   font-family: 'Inter', var(--font-sans);
 }
 
-body.theme-moon.daylight--light {
-  color-scheme: light;
+/* 02 Celadon (matcha green · warm soy) */
+body.theme-moon.tint--celadon {
+  --moon-bg: light-dark(#f4f7f3, #0c110f);
+  --moon-stage-top: light-dark(#ebf2ed, #101714);
+  --moon-ink: light-dark(#131815, #f0f4f1);
+  --moon-muted: light-dark(#56635b, #90a399);
+  --moon-accent: light-dark(#275743, #88cfa9);
+  --moon-line: light-dark(rgba(19, 24, 21, 0.1), rgba(240, 244, 241, 0.11));
+  --orb-1: light-dark(rgba(154, 212, 182, 0.46), rgba(116, 196, 158, 0.22));
+  --orb-2: light-dark(rgba(232, 212, 162, 0.4), rgba(226, 198, 138, 0.16));
+  --orb-3: light-dark(rgba(182, 218, 212, 0.34), rgba(74, 154, 138, 0.18));
+  --mist-core: light-dark(rgba(255, 255, 255, 0.42), rgba(136, 207, 169, 0.05));
+  --ib-bg: light-dark(#ffffff, rgba(18, 26, 22, 0.78));
 }
 
-body.theme-moon.daylight--dark {
-  color-scheme: dark;
+/* 03 Apricot (warm persimmon · gold) */
+body.theme-moon.tint--apricot {
+  --moon-bg: light-dark(#faf5ef, #130f0d);
+  --moon-stage-top: light-dark(#f6ede3, #191310);
+  --moon-ink: light-dark(#191512, #f5f1ec);
+  --moon-muted: light-dark(#665c55, #a69a92);
+  --moon-accent: light-dark(#9a4b2c, #ebb082);
+  --moon-line: light-dark(rgba(25, 21, 18, 0.1), rgba(245, 241, 236, 0.11));
+  --orb-1: light-dark(rgba(245, 186, 140, 0.46), rgba(232, 154, 96, 0.23));
+  --orb-2: light-dark(rgba(244, 212, 148, 0.42), rgba(234, 194, 122, 0.17));
+  --orb-3: light-dark(rgba(236, 174, 166, 0.32), rgba(206, 122, 108, 0.15));
+  --mist-core: light-dark(rgba(255, 255, 255, 0.42), rgba(235, 176, 130, 0.05));
+  --ib-bg: light-dark(#ffffff, rgba(28, 22, 19, 0.8));
+}
+
+/* 04 Iris (lavender · sky ice) */
+body.theme-moon.tint--iris {
+  --moon-bg: light-dark(#f6f5fa, #0e0d15);
+  --moon-stage-top: light-dark(#eeedf7, #13111d);
+  --moon-ink: light-dark(#15141c, #f2f1f8);
+  --moon-muted: light-dark(#5e5c6b, #9c99ad);
+  --moon-accent: light-dark(#46408c, #b6adf8);
+  --moon-line: light-dark(rgba(21, 20, 28, 0.1), rgba(242, 241, 248, 0.11));
+  --orb-1: light-dark(rgba(196, 182, 246, 0.48), rgba(148, 132, 238, 0.24));
+  --orb-2: light-dark(rgba(174, 206, 248, 0.4), rgba(116, 162, 236, 0.2));
+  --orb-3: light-dark(rgba(232, 194, 236, 0.32), rgba(198, 136, 214, 0.15));
+  --mist-core: light-dark(rgba(255, 255, 255, 0.42), rgba(182, 173, 248, 0.05));
+  --ib-bg: light-dark(#ffffff, rgba(22, 20, 32, 0.8));
+}
+
+/* 05 Glacier (cool cyan · coastal slate) */
+body.theme-moon.tint--glacier {
+  --moon-bg: light-dark(#f3f6f9, #0a0f14);
+  --moon-stage-top: light-dark(#e9f0f6, #0e151c);
+  --moon-ink: light-dark(#12171c, #eef3f7);
+  --moon-muted: light-dark(#56616b, #92a1ae);
+  --moon-accent: light-dark(#1e4d6b, #8bc4e0);
+  --moon-line: light-dark(rgba(18, 23, 28, 0.1), rgba(238, 243, 247, 0.11));
+  --orb-1: light-dark(rgba(162, 214, 236, 0.48), rgba(98, 174, 212, 0.23));
+  --orb-2: light-dark(rgba(186, 204, 230, 0.42), rgba(128, 162, 206, 0.19));
+  --orb-3: light-dark(rgba(186, 230, 224, 0.34), rgba(96, 192, 184, 0.15));
+  --mist-core: light-dark(rgba(255, 255, 255, 0.42), rgba(139, 196, 224, 0.05));
+  --ib-bg: light-dark(#ffffff, rgba(16, 24, 32, 0.8));
+}
+
+/* 06 Blossom (soft rose · mauve dusk) */
+body.theme-moon.tint--blossom {
+  --moon-bg: light-dark(#faf5f6, #130e11);
+  --moon-stage-top: light-dark(#f5ecf0, #191216);
+  --moon-ink: light-dark(#1a1417, #f6f0f2);
+  --moon-muted: light-dark(#695c61, #a899a0);
+  --moon-accent: light-dark(#7d3852, #e5a4bc);
+  --moon-line: light-dark(rgba(26, 20, 23, 0.1), rgba(246, 240, 242, 0.11));
+  --orb-1: light-dark(rgba(244, 188, 204, 0.46), rgba(222, 136, 168, 0.22));
+  --orb-2: light-dark(rgba(242, 214, 174, 0.38), rgba(228, 188, 136, 0.16));
+  --orb-3: light-dark(rgba(210, 194, 232, 0.34), rgba(168, 134, 204, 0.16));
+  --mist-core: light-dark(rgba(255, 255, 255, 0.42), rgba(229, 164, 188, 0.05));
+  --ib-bg: light-dark(#ffffff, rgba(28, 20, 25, 0.8));
 }
 
 .moon-wrap {
@@ -101,11 +176,7 @@ body.theme-moon.daylight--dark {
 .moon-stage {
   position: relative;
   overflow: clip;
-  background: linear-gradient(
-    180deg,
-    light-dark(#eff2f6, #11141a) 0%,
-    light-dark(#f7f6f2, #0e1014) 72%
-  );
+  background: linear-gradient(180deg, var(--moon-stage-top) 0%, var(--moon-bg) 72%);
   border-block-end: 1px solid var(--moon-line);
 }
 
@@ -131,7 +202,7 @@ body.theme-moon.daylight--dark {
 .moon-mark img {
   position: relative;
   z-index: 2;
-  filter: drop-shadow(0 14px 26px light-dark(rgba(45, 74, 124, 0.14), rgba(0, 0, 0, 0.55)));
+  filter: drop-shadow(0 14px 26px light-dark(rgba(20, 20, 19, 0.13), rgba(0, 0, 0, 0.55)));
 }
 
 .moon-day-wash {
@@ -139,12 +210,7 @@ body.theme-moon.daylight--dark {
   inline-size: 17rem;
   block-size: 17rem;
   border-radius: 999px;
-  background: radial-gradient(
-    circle,
-    light-dark(rgba(235, 204, 146, 0.36), rgba(230, 198, 138, 0.22)) 0%,
-    light-dark(rgba(176, 204, 242, 0.14), rgba(122, 162, 224, 0.14)) 50%,
-    transparent 74%
-  );
+  background: radial-gradient(circle, var(--orb-1) 0%, var(--orb-2) 48%, transparent 74%);
   filter: blur(22px);
   pointer-events: none;
 }
@@ -154,7 +220,7 @@ body.theme-moon.daylight--dark {
   inline-size: 9.25rem;
   block-size: 9.25rem;
   border-radius: 999px;
-  border: 1px solid light-dark(rgba(20, 20, 19, 0.1), rgba(243, 242, 237, 0.14));
+  border: 1px solid var(--moon-line);
   pointer-events: none;
 }
 
@@ -164,11 +230,11 @@ body.theme-moon.daylight--dark {
   inset-block-end: -24rem;
   block-size: 26rem;
   border-radius: 50%;
-  border-top: 1px solid light-dark(rgba(45, 74, 124, 0.08), rgba(158, 186, 230, 0.16));
+  border-top: 1px solid var(--moon-line);
   background: linear-gradient(
     180deg,
-    light-dark(rgba(255, 255, 255, 0.78), rgba(158, 186, 230, 0.12)),
-    light-dark(rgba(255, 255, 255, 0), rgba(14, 16, 20, 0))
+    light-dark(rgba(255, 255, 255, 0.72), var(--mist-core)),
+    transparent
   );
   filter: blur(10px);
   pointer-events: none;
