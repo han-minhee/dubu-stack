@@ -3,7 +3,7 @@
   "model": "inkling-2-small",
   "baseline": "upstream-or-local",
   "redistribution": "upstream-or-local",
-  "reference_gib": 310,
+  "reference_gib": 451,
   "split_max_size": "40G",
   "context": 131072,
   "slots": 1,
@@ -11,37 +11,24 @@
   "reasoning": "on",
   "requires_kv_layout": true,
   "variants": {
-    "2": {
-      "quant": "UD-IQ3_XXS",
-      "output_gib": 236,
-      "rules": "inkling-2-small-hq.types",
+    "400gb-4node": {
+      "quant": "Q8_0",
+      "output_gib": 360,
       "native_dry_run": true,
-      "allow_requantize": true,
       "calibration": "pooled"
     },
-    "4": {
-      "quant": "UD-Q2_K_XL",
-      "output_gib": 203,
-      "rules": "inkling-2-small-gfx1151.types",
+    "480gb": {
+      "quant": "UD-Q8_K_XL",
+      "output_gib": 452,
       "native_dry_run": true,
-      "allow_requantize": true,
       "calibration": "pooled"
     }
   },
   "dubu_recipes": {
-    "inkling2-small-2node-hq": {
-      "tp": 2,
+    "inkling2-small-4node-hq": {
+      "tp": 4,
       "kv_dtype": "q8_0",
-      "context": 131072,
-      "weights_gib_per_node": 105.84,
-      "kv_gib_per_node_at_max_ctx": 1.12
-    },
-    "inkling2-small-2node-1m": {
-      "tp": 2,
-      "kv_dtype": "q8_0",
-      "context": 1048576,
-      "weights_gib_per_node": 99.79,
-      "kv_gib_per_node_at_max_ctx": 8.55
+      "context": 131072
     }
   }
 }

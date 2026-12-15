@@ -688,6 +688,27 @@ impl Geometry<'_> {
         main.checked_add(self.repeated(index, dense.len() as u128, 1)?)
             .context("KV size overflow")
     }
+
+    fn deepseek41(&self) -> Result<u128> {
+        let draft = self.as_usize("nextn_predict_layers", 0)?;
+        ensure!(
+            draft < self.layers,
+            "invalid DeepSeek 4.1 draft layer count"
+        );
+        let trunk = self.layers - draft;
+        let kv_rank = self.number("attention.kv_lora_rank", 0)?;
+        let base_width = if kv_rank > 0 {
+            kv_rank
+        } else {
+            self.pos("attention.key_length")?
+        };
+        let kv_width = u128::from(base_width) + u128::from(self.pos("rope.dimension_count")?);
+        let index_width = u128::from(self.pos("attention.indexer.key_length")?);
+        let per_layer = row(kv_width, self.kind)?
+            .checked_add(row(index_width, self.kind)?)
+            .context("KV row overflow")?;
+        self.repeated(per_layer, self.context, self.slots * trunk as u128)
+    }
 }
 
 fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
@@ -727,6 +748,7 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
         kind: match model.cache {
             Cache::F16 => 1,
             Cache::Q4_0 => 2,
+            Cache::Q4H => 39,
             Cache::Q8_0 => 8,
         },
     };
@@ -778,6 +800,7 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
                 geometry.context,
                 geometry.slots,
             )?,
+            "deepseek41" => geometry.deepseek41()?,
             "llama" | "qwen2" | "qwen3" | "qwen3moe" => {
                 geometry.standard_cache()?;
                 let heads = geometry.pos("attention.head_count")?;
@@ -829,6 +852,30 @@ mod tests {
         let bytes = kv_bytes(&model, &fields)?;
         // 40 SWA layers * 1280 cells * 2176 B + 8 full layers * 32768 cells * 2176 B
         assert_eq!(bytes, 681_836_544);
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek41_kv_bytes_accounts_for_mla_and_indexer() -> Result<()> {
+        let model: Model = serde_json::from_value(json!({
+            "id": "deepseek-4-1-flash",
+            "kind": "generation",
+            "context": 32768,
+            "slots": 1,
+            "cache": "q8_0",
+            "microbatch": 256,
+            "files": []
+        }))?;
+        let mut fields = Fields::new();
+        fields.insert("general.architecture".into(), json!("deepseek41"));
+        fields.insert("deepseek41.block_count".into(), json!(40));
+        fields.insert("deepseek41.context_length".into(), json!(131_072));
+        fields.insert("deepseek41.attention.key_length".into(), json!(512));
+        fields.insert("deepseek41.rope.dimension_count".into(), json!(64));
+        fields.insert("deepseek41.attention.indexer.key_length".into(), json!(128));
+        let bytes = kv_bytes(&model, &fields)?;
+        // 40 layers * 32768 cells * ((576/32 * 34) + (128/32 * 34)) = 980,418,560 B
+        assert_eq!(bytes, 980_418_560);
         Ok(())
     }
 }

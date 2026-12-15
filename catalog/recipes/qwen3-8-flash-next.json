@@ -5,42 +5,34 @@
   "redistribution": "upstream-or-local",
   "reference_gib": 760,
   "split_max_size": "40G",
-  "context": 4096,
-  "slots": 4,
+  "lazy_table": true,
+  "context": 32768,
+  "slots": 1,
   "cache": "q8_0",
   "reasoning": "off",
   "requires_kv_layout": true,
   "variants": {
-    "1": {
-      "quant": "IQ4_NL",
-      "output_gib": 105,
-      "rules": "qwen3-8-flash-next-1node.types",
+    "100gb": {
+      "quant": "UD-Q4_K_XL",
+      "output_gib": 88,
       "lazy_table": true,
-      "native_dry_run": true,
-      "calibration": "pooled",
-      "context": 32768,
-      "slots": 1,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "note": "Empirically uses 87.35 GiB resident weights on 1 node (12.15 tok/s decode, PPL 3.79) and 43.79 + 43.57 GiB under PP2 (10.17 tok/s, PPL 3.80)."
+    },
+    "180gb": {
+      "quant": "Q8_0",
+      "output_gib": 125,
+      "lazy_table": true,
       "placement": "head",
       "request_timeout_seconds": 900
     },
-    "2": {
-      "quant": "IQ4_NL",
-      "output_gib": 105,
-      "rules": "qwen3-8-flash-next-1node.types",
+    "400gb-4node": {
+      "quant": "BF16",
+      "output_gib": 235,
       "lazy_table": true,
-      "native_dry_run": true,
-      "calibration": "pooled",
-      "context": 32768,
-      "slots": 1,
       "placement": "head",
       "request_timeout_seconds": 900
-    },
-    "4": {
-      "quant": "IQ4_NL",
-      "output_gib": 150,
-      "rules": "qwen3-8-flash-next.types",
-      "lazy_table": true,
-      "calibration": "pooled"
     }
   }
 }

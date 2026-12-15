@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -57,6 +57,15 @@ pub struct DubuShardHeader {
 
 fn cache_err(e: impl std::fmt::Display) -> CoreError {
     CoreError::CacheError(e.to_string())
+}
+
+/// Streaming file-backed byte source for a single plane in [`DubuShardWriter::add_tensor_streaming`].
+#[derive(Debug, Clone, Copy)]
+pub struct DubuShardStreamingPlane<'a> {
+    pub plane_name: &'a str,
+    pub path: &'a Path,
+    pub offset: u64,
+    pub byte_len: u64,
 }
 
 /// Streaming `.dubu-shard` v2 writer (64B-aligned payloads starting at offset 64, header appended at EOF).
@@ -147,6 +156,62 @@ impl DubuShardWriter {
         Ok(())
     }
 
+    /// Append one tensor by streaming each plane directly from an existing file range using an 8 MiB buffer.
+    pub fn add_tensor_streaming(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Vec<usize>,
+        padded_rows: usize,
+        shard_axis: Option<u8>,
+        planes: &[DubuShardStreamingPlane<'_>],
+    ) -> Result<()> {
+        let mut recorded_planes = Vec::with_capacity(planes.len());
+        let mut buf = vec![0u8; 8 << 20];
+        for p in planes {
+            let aligned = align_up(self.cursor as usize, SHARD_ALIGN) as u64;
+            if aligned > self.cursor {
+                let pad = (aligned - self.cursor) as usize;
+                let zeros = [0u8; SHARD_ALIGN];
+                self.writer.write_all(&zeros[..pad]).map_err(cache_err)?;
+                self.cursor = aligned;
+            }
+            let offset = self.cursor;
+            let mut src = File::open(p.path).map_err(cache_err)?;
+            src.seek(SeekFrom::Start(p.offset)).map_err(cache_err)?;
+            let mut remaining = p.byte_len;
+            while remaining > 0 {
+                let want = (remaining.min(buf.len() as u64)) as usize;
+                let n = src.read(&mut buf[..want]).map_err(cache_err)?;
+                if n == 0 {
+                    return Err(CoreError::CacheError(format!(
+                        "unexpected EOF streaming plane '{}' from {} ({} bytes left)",
+                        p.plane_name,
+                        p.path.display(),
+                        remaining
+                    )));
+                }
+                self.writer.write_all(&buf[..n]).map_err(cache_err)?;
+                self.cursor += n as u64;
+                remaining -= n as u64;
+            }
+            recorded_planes.push(DubuShardPlane {
+                plane_name: p.plane_name.to_owned(),
+                offset,
+                byte_len: p.byte_len,
+            });
+        }
+        self.header.tensors.push(DubuShardTensorEntry {
+            name: name.into(),
+            dtype,
+            shape,
+            padded_rows,
+            shard_axis,
+            planes: recorded_planes,
+        });
+        Ok(())
+    }
+
     /// Flush payloads, append JSON header, and patch preamble pointers at bytes `8..24`.
     pub fn finish(mut self) -> Result<DubuShardHeader> {
         let aligned = align_up(self.cursor as usize, SHARD_ALIGN) as u64;
@@ -223,6 +288,10 @@ pub struct DubuShardFile {
 }
 
 impl DubuShardFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn is_dubu_shard<P: AsRef<Path>>(path: P) -> bool {
         let Ok(mut f) = File::open(path) else {
             return false;
@@ -432,5 +501,73 @@ impl DubuShardFile {
             .tensors
             .iter()
             .fold(0u64, |acc, t| acc.saturating_add(t.total_bytes()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_tensor_streaming_matches_in_memory_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "dubu_shard_stream_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.bin");
+        let w_bytes: Vec<u8> = (0u8..=255).cycle().take(19 * 1024 + 17).collect();
+        let s_bytes: Vec<u8> = (37u8..=211).cycle().take(4099).collect();
+        let mut blob = vec![0xAAu8; 123];
+        let w_off = blob.len() as u64;
+        blob.extend_from_slice(&w_bytes);
+        blob.extend_from_slice(&[0x55u8; 7]);
+        let s_off = blob.len() as u64;
+        blob.extend_from_slice(&s_bytes);
+        std::fs::write(&src_path, &blob).unwrap();
+
+        let stream_path = dir.join("stream.dubu-shard");
+        let mut sw = DubuShardWriter::create(
+            &stream_path,
+            "deepseek41",
+            0,
+            1,
+            "tp",
+            "deepseek41-2node-hq",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        sw.add_tensor_streaming(
+            "blk.1.engram_embd.weight",
+            DType::F8_E4M3,
+            vec![16, 128],
+            16,
+            None,
+            &[
+                DubuShardStreamingPlane {
+                    plane_name: "weight",
+                    path: &src_path,
+                    offset: w_off,
+                    byte_len: w_bytes.len() as u64,
+                },
+                DubuShardStreamingPlane {
+                    plane_name: "scales",
+                    path: &src_path,
+                    offset: s_off,
+                    byte_len: s_bytes.len() as u64,
+                },
+            ],
+        )
+        .unwrap();
+        sw.finish().unwrap();
+
+        let sf = DubuShardFile::open(&stream_path).unwrap();
+        let entry = sf.tensor("blk.1.engram_embd.weight").unwrap();
+        assert_eq!(entry.dtype, DType::F8_E4M3);
+        assert_eq!(sf.plane_bytes(entry, "weight").unwrap(), w_bytes.as_slice());
+        assert_eq!(sf.plane_bytes(entry, "scales").unwrap(), s_bytes.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,33 +3,57 @@
   "model": "inkling-2-mini",
   "baseline": "locked-control",
   "redistribution": "review-required",
-  "reference_gib": 64,
-  "context": 4096,
-  "slots": 4,
+  "reference_gib": 49,
+  "context": 32768,
+  "slots": 1,
   "cache": "q8_0",
   "reasoning": "on",
   "requires_kv_layout": true,
   "variants": {
-    "1": {
-      "quant": "Q5_K_M",
-      "output_gib": 22,
-      "context": 32768,
-      "slots": 1,
+    "20gb": {
+      "quant": "UD-Q4_K_M",
+      "output_gib": 16,
       "placement": "head",
-      "request_timeout_seconds": 900
+      "request_timeout_seconds": 900,
+      "note": "dubu_recipes.inkling2-mini-20gb (.dubu-shard, 14.37 GiB) is required on dubu-engine-native and 24 GiB M4 UMA."
     },
-    "2": {
-      "quant": "Q5_K_M",
-      "output_gib": 22,
-      "context": 32768,
-      "slots": 1,
+    "28gb": {
+      "quant": "UD-Q4_K_M",
+      "output_gib": 25,
       "placement": "head",
-      "request_timeout_seconds": 900
+      "request_timeout_seconds": 900,
+      "note": "dubu_recipes.inkling2-mini-28gb (22.45 GiB, Q8_0=74.1% + U_PROG24=25.9%) beats UD-Q4_K_M in size, prefill speed, and accuracy."
     },
-    "4": {
-      "quant": "Q4_K_M",
-      "output_gib": 24,
-      "rules": "inkling-2-mini-gfx1151.types"
+    "42gb": {
+      "quant": "Q8_0",
+      "output_gib": 26,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "note": "Used for 42gb through 480gb; Inkling-2-Mini-BF16 (1.60 tok/s) is excluded as impractical."
+    }
+  },
+  "dubu_recipes": {
+    "inkling2-mini-20gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 20,
+      "kv_dtype": "q8_0",
+      "context": 32768,
+      "workload": "general",
+      "weights_gib": 14.37,
+      "bpw": 4.78,
+      "note": "Empirically required for 20gb hard roof on dubu-engine-native (14.85 GiB resident on M4 with zero swap; Unsloth UD-Q4_K_M expands to 24.95 GiB weights and fails 24 GiB M4 UMA admission)."
+    },
+    "inkling2-mini-28gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 28,
+      "kv_dtype": "q8_0",
+      "context": 32768,
+      "workload": "general",
+      "weights_gib": 22.45,
+      "bpw": 7.46,
+      "note": "Q8_0=74.1% + U_PROG24=25.9% outperforms Unsloth UD-Q4_K_M and Q8_0 on gpu01 (PPL 9.5205, 56.7 tok/s prefill, 38.5% behavioral) and win01 (PPL 9.4433, 50.4 tok/s prefill) while fitting 28gb hard roof."
     }
   }
 }

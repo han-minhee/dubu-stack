@@ -434,7 +434,7 @@ enum Commands {
         threads: usize,
         #[arg(long, default_value_t = false)]
         analyze: bool,
-        /// Per-node memory budget in GiB for `--recipe budget` (defaults to host RAM if omitted)
+        /// Hard LLM memory roof per node in GiB (weights + KV + scratch) for --recipe budget (defaults to detected allocatable RAM)
         #[arg(long)]
         budget_gb: Option<f64>,
         /// Target workload for `--recipe budget`: reasoning, code, json-tools, general, knowledge
@@ -521,13 +521,7 @@ async fn async_main() -> Result<()> {
             batch,
             d_over_n,
         } => {
-            let eff_recipe = recipe.unwrap_or_else(|| {
-                if budget_gb.is_some() {
-                    "budget".to_owned()
-                } else {
-                    "m31-maxctx".to_owned()
-                }
-            });
+            let eff_recipe = recipe.unwrap_or_else(|| "budget".to_owned());
             return quantize::run_quantize(quantize::QuantizeArgs {
                 input,
                 imatrix,

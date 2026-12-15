@@ -1,0 +1,580 @@
+{
+  "schema": 1,
+  "profile": "480gb",
+  "nodes": 1,
+  "status": "candidate",
+  "default_generation": "gemma-4-31b",
+  "live_generation": "qwen4-35b-a3b",
+  "limit_gib": [
+    480
+  ],
+  "models": [
+    {
+      "id": "gemma-4-31b",
+      "kind": "generation",
+      "placement": "head",
+      "context": 65536,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 3409182720,
+      "files": [
+        {
+          "repo": "unsloth/gemma-4-31B-it-GGUF",
+          "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+          "path": "gemma-4-31B-it-BF16-00001-of-00002.gguf",
+          "bytes": 49950156960,
+          "sha256": "9aa27a4f71ce16ed6edda262b517e34d4301fd6506be773c0004eb2e021d4e14",
+          "source_path": "BF16/gemma-4-31B-it-BF16-00001-of-00002.gguf"
+        },
+        {
+          "repo": "unsloth/gemma-4-31B-it-GGUF",
+          "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+          "path": "gemma-4-31B-it-BF16-00002-of-00002.gguf",
+          "bytes": 11463033568,
+          "sha256": "eca9083855ec546e8cbad372e4348e7f9a118a4925fb108052621252dcb43504",
+          "source_path": "BF16/gemma-4-31B-it-BF16-00002-of-00002.gguf"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "inkling-2-mini",
+      "kind": "generation",
+      "placement": "head",
+      "context": 65536,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 1252261888,
+      "files": [
+        {
+          "repo": "ggml-org/Inkling-2-Mini-GGUF",
+          "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+          "path": "Inkling-2-Mini-Q8_0.gguf",
+          "bytes": 27820099264,
+          "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"
+        }
+      ],
+      "reasoning": "on",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "kind": "generation",
+      "placement": "head",
+      "context": 65536,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "lazy_table": true,
+      "lazy_table_bytes": 40960917504,
+      "kv_bytes": 891289600,
+      "files": [
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00001-of-00003.gguf",
+          "bytes": 36113704416,
+          "sha256": "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00002-of-00003.gguf",
+          "bytes": 35736365888,
+          "sha256": "abb6e4ca93dbed61788cddb2d27e2c9d1f8b75997a86637c54a234b05d79bbb4",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00003-of-00003.gguf",
+          "bytes": 40960917696,
+          "sha256": "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "hy4-flash",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "lazy_table": true,
+      "lazy_table_bytes": 67320654432,
+      "kv_bytes": 381287424,
+      "files": [
+        {
+          "repo": "bartowski/Hy4-flash-GGUF",
+          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
+          "path": "Hy4-flash-Q8_0-00001-of-00007.gguf",
+          "bytes": 400007968,
+          "sha256": "f5f236ea977d5f4307a101879cfc41d27b8d8b78a3570e559555461258c1b7c4",
+          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00001-of-00007.gguf"
+        },
+        {
+          "repo": "bartowski/Hy4-flash-GGUF",
+          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
+          "path": "Hy4-flash-Q8_0-00002-of-00007.gguf",
+          "bytes": 67320654624,
+          "sha256": "4055b0e47f604e11babdcadb19739acbb456f62e97e2023c5fd522f3190ba22b",
+          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00002-of-00007.gguf"
+        },
+        {
+          "repo": "bartowski/Hy4-flash-GGUF",
+          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
+          "path": "Hy4-flash-Q8_0-00003-of-00007.gguf",
+          "bytes": 39418348896,
+          "sha256": "9a71a83d395843664879fe60b3bf3ed5f3d17b4e7d7ef0d3de3d8414e141c0ce",
+          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00003-of-00007.gguf"
+        },
+        {
+          "repo": "bartowski/Hy4-flash-GGUF",
+          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
+          "path": "Hy4-flash-Q8_0-00004-of-00007.gguf",
+          "bytes": 38861530464,
+          "sha256": "093c41f814dd4b796014444c50b79588f35a4042337cce1f9224205e6e27f430",
+          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00004-of-00007.gguf"
+        },
+        {
+          "repo": "bartowski/Hy4-flash-GGUF",
+          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
+          "path": "Hy4-flash-Q8_0-00005-of-00007.gguf",
+          "bytes": 38810408992,
+          "sha256": "20fbe81494390e144abdd9c888d1f374dd805e002eede6989bf0f846748d6f3b",
+          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00005-of-00007.gguf"
+        },
+        {
+          "repo": "bartowski/Hy4-flash-GGUF",
+          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
+          "path": "Hy4-flash-Q8_0-00006-of-00007.gguf",
+          "bytes": 38732005408,
+          "sha256": "c5b89ac7985ebbd24c0ca46e508c5587c906a52f00ab05ee7c15bb084b92bcd4",
+          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00006-of-00007.gguf"
+        },
+        {
+          "repo": "bartowski/Hy4-flash-GGUF",
+          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
+          "path": "Hy4-flash-Q8_0-00007-of-00007.gguf",
+          "bytes": 9276450560,
+          "sha256": "a26425ff2fdf9efec92d999fd6b479995d062dd2afed8dc23c811e18a6a8f6c7",
+          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00007-of-00007.gguf"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 1200
+    },
+    {
+      "id": "qwen3-8-flash-next",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "lazy_table": true,
+      "lazy_table_bytes": 102400491520,
+      "kv_bytes": 534773760,
+      "files": [
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-BF16-00001-of-00008.gguf",
+          "bytes": 10946368,
+          "sha256": "348986b2568af284eb16a0be0ccd17aa4cf0bc823de4a1c9da8e5a24365e3fd9",
+          "source_path": "BF16/Qwen3.8-Flash-Next-BF16-00001-of-00008.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-BF16-00002-of-00008.gguf",
+          "bytes": 10447201664,
+          "sha256": "905f21f256847501da84872c526791539a660328b85b701049d859a1c3dfa1cd",
+          "source_path": "BF16/Qwen3.8-Flash-Next-BF16-00002-of-00008.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-BF16-00003-of-00008.gguf",
+          "bytes": 102400491712,
+          "sha256": "fd6926a9142df95273cb92623b151f09d260f85b7c02e9469a1b610b552c6d0e",
+          "source_path": "BF16/Qwen3.8-Flash-Next-BF16-00003-of-00008.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-BF16-00004-of-00008.gguf",
+          "bytes": 48394236672,
+          "sha256": "e4ca944e85c400a5fecb6fd7b0ae0358b67e9bb39ded38a9a8596f8850e7e6dc",
+          "source_path": "BF16/Qwen3.8-Flash-Next-BF16-00004-of-00008.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-BF16-00005-of-00008.gguf",
+          "bytes": 48367899040,
+          "sha256": "c110361d1bbe8064e15c58c456cc35f0fe3d1b1329869e51b067909f83b95e6e",
+          "source_path": "BF16/Qwen3.8-Flash-Next-BF16-00005-of-00008.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-BF16-00006-of-00008.gguf",
+          "bytes": 48615233984,
+          "sha256": "cbce912e81f2d983e0a302ceb48554a45ecade9b083f4827d53fc8191af3aeb6",
+          "source_path": "BF16/Qwen3.8-Flash-Next-BF16-00006-of-00008.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-BF16-00007-of-00008.gguf",
+          "bytes": 48367899040,
+          "sha256": "23fbbbef0920c451c2fa4d9cf96d3dd167ed38c1cead608457464812d8930bc8",
+          "source_path": "BF16/Qwen3.8-Flash-Next-BF16-00007-of-00008.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-BF16-00008-of-00008.gguf",
+          "bytes": 47426022016,
+          "sha256": "b6e4e5c646f8f708bd471e922004aa752acbcdac1d3abb27c9d42037630916f7",
+          "source_path": "BF16/Qwen3.8-Flash-Next-BF16-00008-of-00008.gguf"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "minimax-m3-1-flash",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q4_h",
+      "microbatch": 256,
+      "kv_bytes": 1323565056,
+      "files": [
+        {
+          "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+          "path": "MiniMax-M3.1-Flash-UD-Q8_K_XL-00001-of-00007.gguf",
+          "bytes": 8243070,
+          "sha256": "e7efbe4b3120d28ebc31d41411b52626d55f4d50bb8343a24746a012d99e5866",
+          "source_path": "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00001-of-00007.gguf"
+        },
+        {
+          "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+          "path": "MiniMax-M3.1-Flash-UD-Q8_K_XL-00002-of-00007.gguf",
+          "bytes": 48922385120,
+          "sha256": "bbd9f034daeeb857c2435da1153c6f3b9e11e28e0325a3048c428f26f53d0c00",
+          "source_path": "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00002-of-00007.gguf"
+        },
+        {
+          "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+          "path": "MiniMax-M3.1-Flash-UD-Q8_K_XL-00003-of-00007.gguf",
+          "bytes": 48922385152,
+          "sha256": "18cfd1957e6593af07e0c8045d1e37825bb6c1413ff50d99aea5a060ace537f4",
+          "source_path": "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00003-of-00007.gguf"
+        },
+        {
+          "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+          "path": "MiniMax-M3.1-Flash-UD-Q8_K_XL-00004-of-00007.gguf",
+          "bytes": 48922385152,
+          "sha256": "520e886b521cb0f77cfdcdc88e8934be0cd55de01209cad92667bf85cfdf595e",
+          "source_path": "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00004-of-00007.gguf"
+        },
+        {
+          "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+          "path": "MiniMax-M3.1-Flash-UD-Q8_K_XL-00005-of-00007.gguf",
+          "bytes": 48922385152,
+          "sha256": "c761ad19c980a67946a963faebd0175d5751cd64ccdec1bb6274810d3156013f",
+          "source_path": "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00005-of-00007.gguf"
+        },
+        {
+          "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+          "path": "MiniMax-M3.1-Flash-UD-Q8_K_XL-00006-of-00007.gguf",
+          "bytes": 49964746656,
+          "sha256": "19775bedc495781705f493bfe02eb5c093cdf3f328de0e59402022f713a1f498",
+          "source_path": "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00006-of-00007.gguf"
+        },
+        {
+          "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+          "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+          "path": "MiniMax-M3.1-Flash-UD-Q8_K_XL-00007-of-00007.gguf",
+          "bytes": 13418586880,
+          "sha256": "d59cb5f1c3153302dead4b64c459a344890e3b94fd28380e4bc159d4a6c67150",
+          "source_path": "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00007-of-00007.gguf"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 1800
+    },
+    {
+      "id": "deepseek-4-1-flash",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "lazy_table": true,
+      "lazy_table_bytes": 196613849600,
+      "kv_bytes": 980418560,
+      "files": [
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf",
+          "bytes": 5780589,
+          "sha256": "cc15d470afcb030558bbc4d8e2ccd840182e2e95de1a95198138efe63a5fd99f",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf"
+        },
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00002-of-00009.gguf",
+          "bytes": 50536121984,
+          "sha256": "9cb2047676bd20e448be2377b480080c97fb38fae117f4846e07de2c65bb8522",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00002-of-00009.gguf"
+        },
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00003-of-00009.gguf",
+          "bytes": 50536121984,
+          "sha256": "17d398dd327e7ff1991b382677814db75d970b074661757564b6f2ac3d0c8d95",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00003-of-00009.gguf"
+        },
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00004-of-00009.gguf",
+          "bytes": 50536122016,
+          "sha256": "7ea8da1143b9a6bf1424a361eb1b0d6f66c7ce79eac9711162f212cc4f39c319",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00004-of-00009.gguf"
+        },
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00005-of-00009.gguf",
+          "bytes": 50536122016,
+          "sha256": "1952da19a841176b46f9681c99ea57c674f8a8861e16d76fb35cec4befe039b2",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00005-of-00009.gguf"
+        },
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00006-of-00009.gguf",
+          "bytes": 50536122016,
+          "sha256": "d6711781d8effab79b410af9c40920bffcc0c28976e509bc1227ff0c6669c33a",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00006-of-00009.gguf"
+        },
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00007-of-00009.gguf",
+          "bytes": 36097230048,
+          "sha256": "2ebc8d198d03a14865e8a85df637285ceb5dd79b1ffc78424bd3c3e06df57823",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00007-of-00009.gguf"
+        },
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00008-of-00009.gguf",
+          "bytes": 202758032592,
+          "sha256": "12df293355efbd104b088a77e13ee22410fb1ec3f7ab3863947f09896e64bec7",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00008-of-00009.gguf"
+        },
+        {
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00009-of-00009.gguf",
+          "bytes": 16835109952,
+          "sha256": "df33722d1dcf5ffe0347ed8406f7acb3b18061f4ded2c13c2b0a184b8d41c9ea",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00009-of-00009.gguf"
+        }
+      ],
+      "reasoning": "on",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 1800
+    },
+    {
+      "id": "inkling-2-small",
+      "kind": "generation",
+      "placement": "head",
+      "context": 131072,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 2393112576,
+      "files": [
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00001-of-00011.gguf",
+          "bytes": 11952928,
+          "sha256": "dc72adf9cbe32667a4a1e4450554411c52c840b68c07fcc4f5ca0acc018fd94d",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00001-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00002-of-00011.gguf",
+          "bytes": 49139090272,
+          "sha256": "d43937c1822e49ee699a7c34082b0588d2b92cf8d5ae625042fc90fe3d11b5fa",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00002-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00003-of-00011.gguf",
+          "bytes": 49584773632,
+          "sha256": "8b84b8409173443fb8dc2114b02b585906ff076de828e2a3fc23f9c563142590",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00003-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00004-of-00011.gguf",
+          "bytes": 49584773664,
+          "sha256": "aa3e75fb9fe48b0cbfd30a69bf56691ad66724f370b1f1068b91042a8c736e8a",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00004-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00005-of-00011.gguf",
+          "bytes": 49584773632,
+          "sha256": "48381af77e5e390fb140684b8c2e4920956f7e357fcb21abfb1433f65d850ddb",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00005-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00006-of-00011.gguf",
+          "bytes": 49584773632,
+          "sha256": "6a20d07e56712622b98ce0259b7ba65e39e7ea4c3a47d726d0526df815db61d1",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00006-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00007-of-00011.gguf",
+          "bytes": 43470361984,
+          "sha256": "8f7f4ea8d3d6871027b8e1b7379988e400fa9a97778706be04f6a46369f39072",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00007-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00008-of-00011.gguf",
+          "bytes": 49329708832,
+          "sha256": "caf5a1236c8a4f871273a2c8bec72293a3b0dc82a90b5af04b87054284ba34f0",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00008-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00009-of-00011.gguf",
+          "bytes": 49329671872,
+          "sha256": "9b0e839d597e2a418ffdfd7b18635f9761328fbc4cbdd78ce824d1c255c22d75",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00009-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00010-of-00011.gguf",
+          "bytes": 49330851648,
+          "sha256": "75e16eb22897e9f9d410a755ee4b94aa93b9a06a6ff59a8347352b58d6f7d173",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00010-of-00011.gguf"
+        },
+        {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "revision": "42593c63926d23380ea03d643ab2cde742427608",
+          "path": "Inkling-2-Small-UD-Q8_K_XL-00011-of-00011.gguf",
+          "bytes": 45431634624,
+          "sha256": "fa0621398c8970f8132c97e901e95edf6872b73c19d4eb1339e9bf9d384d3cf9",
+          "source_path": "UD-Q8_K_XL/Inkling-2-Small-UD-Q8_K_XL-00011-of-00011.gguf"
+        }
+      ],
+      "reasoning": "on",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 1800
+    },
+    {
+      "id": "qwen3-embedding-0.6b",
+      "kind": "embedding",
+      "dimensions": 1024,
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kv_bytes": 469762048,
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+          "revision": "370f27d7550e0def9b39c1f16d3fbaa13aa67728",
+          "path": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "bytes": 639150592,
+          "sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-embedding-4b",
+      "kind": "embedding",
+      "optional": true,
+      "dimensions": 2560,
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kv_bytes": 603979776,
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-4B-GGUF",
+          "revision": "f4602530db1d980e16da9d7d3a70294cf5c190be",
+          "path": "Qwen3-Embedding-4B-Q8_0.gguf",
+          "bytes": 4279660224,
+          "sha256": "b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-embedding-8b",
+      "kind": "embedding",
+      "optional": true,
+      "dimensions": 4096,
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kv_bytes": 603979776,
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-8B-GGUF",
+          "revision": "69d0e58a13e463cd99a9b83e3f5fee7c10265fab",
+          "path": "Qwen3-Embedding-8B-Q8_0.gguf",
+          "bytes": 8047105824,
+          "sha256": "d20ddc71e8a5c4344f2343481e242233a997dc5eaff442427a945836c97b4deb"
+        }
+      ]
+    }
+  ]
+}

@@ -120,6 +120,7 @@ pub enum FfnActivation {
     GeGlu,
     SwiGluOai,
     SiTu,
+    SwiGluClamped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -196,6 +197,7 @@ pub struct Gemma4Config {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DeepSeekV41Config {
     pub hc_mult: usize,
     pub hc_eps: f32,
@@ -205,6 +207,8 @@ pub struct DeepSeekV41Config {
     pub o_groups: usize,
     pub o_group_rank: usize,
     pub n_nope: usize,
+    pub scoring_func: String,
+    pub compress_rope_theta: f32,
     pub csa2_compress_ratios: Vec<usize>,
     pub csa2_indexer_heads: usize,
     pub csa2_indexer_dim: usize,
@@ -212,6 +216,7 @@ pub struct DeepSeekV41Config {
     pub csa2_cand_block_size: usize,
     pub csa2_cand_topk_blocks: usize,
     pub csa2_kv_src: Vec<i32>,
+    pub csa2_comp_src: Vec<i32>,
     pub csa2_topk_src: Vec<i32>,
     pub csa2_cand_src: Vec<i32>,
     pub engram_layers: Vec<usize>,
@@ -221,6 +226,10 @@ pub struct DeepSeekV41Config {
     pub engram_multipliers: Vec<u64>,
     pub engram_vocab_sizes: Vec<u64>,
     pub engram_offsets: Vec<u64>,
+    pub engram_num_embeddings: Vec<usize>,
+    pub engram_layer_multipliers: Vec<Vec<u64>>,
+    pub engram_layer_vocab_sizes: Vec<Vec<u64>>,
+    pub engram_layer_offsets: Vec<Vec<u64>>,
     pub engram_eos_token: u32,
     pub engram_conv_kernel: usize,
     pub engram_token_map: Vec<i32>,
@@ -389,6 +398,7 @@ pub struct FrontierConfig {
     pub ffn_activation: FfnActivation,
     pub swiglu_oai_alpha: f32,
     pub swiglu_oai_limit: f32,
+    pub swiglu_clamp_limit: f32,
     pub qwen4: Qwen4Config,
     pub gemma4: Gemma4Config,
     pub deepseek41: DeepSeekV41Config,
@@ -834,6 +844,7 @@ impl ModelConfig {
                     csa2_kv_src: meta
                         .get_i32_array(&format!("{p}.attention.kv_source_layers"))
                         .unwrap_or_else(|| vec![-1; n_layers]),
+                    csa2_comp_src: Vec::new(),
                     csa2_topk_src: meta
                         .get_i32_array(&format!("{p}.attention.indexer.source_layers"))
                         .unwrap_or_else(|| vec![-1; n_layers]),
@@ -860,6 +871,9 @@ impl ModelConfig {
                     engram_conv_kernel: meta.get_u32(&format!("{p}.ple.conv_kernel")).unwrap_or(2)
                         as usize,
                     engram_token_map: token_map,
+                    scoring_func: "sigmoid".to_owned(),
+                    compress_rope_theta: rope_theta,
+                    ..Default::default()
                 };
             }
             ModelArch::Inkling2 | ModelArch::Inkling2Loop => {
@@ -1264,9 +1278,11 @@ impl ModelConfig {
             || model_type.to_ascii_lowercase().contains("inkling2");
         let is_ernie55 = arch_name.to_ascii_lowercase().contains("ernie5_5")
             || model_type.to_ascii_lowercase().contains("ernie5_5");
+        let is_deepseek41 = arch_name.to_ascii_lowercase().contains("deepseekv41")
+            || model_type.to_ascii_lowercase().contains("deepseek_v41");
         let is_minimax = arch_name.to_ascii_lowercase().contains("minimaxm3")
             || tc.get("sparse_attention_config").is_some();
-        if !is_minimax && !is_qwen4 && !is_inkling2 && !is_ernie55 {
+        if !is_minimax && !is_qwen4 && !is_inkling2 && !is_ernie55 && !is_deepseek41 {
             return Err(ModelError::Unsupported(format!(
                 "HF config.json architecture '{arch_name}' (model_type '{model_type}') is not supported by from_hf_dir"
             )));
@@ -1287,6 +1303,252 @@ impl ModelConfig {
         let b = |key: &str, default: bool| -> bool {
             tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
         };
+
+        if is_deepseek41 {
+            let n_layers = u("num_hidden_layers", 40);
+            let hd = u("head_dim", 512);
+            let rope_dim = u("qk_rope_head_dim", 64);
+            let kv_lora_rank = u("kv_lora_rank", hd);
+            let q_lora_rank = u("q_lora_rank", 1280);
+            let o_groups = u("o_groups", 8);
+            let o_group_rank = u("o_lora_rank", 1024);
+            let compress_ratios: Vec<usize> = tc
+                .get("compress_ratios")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(n_layers)
+                        .map(|x| x.as_u64().unwrap_or(0) as usize)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![0; n_layers]);
+            let kv_src_ids: Vec<usize> = tc
+                .get("kv_source_layer_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|v| v as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let idx_src_ids: Vec<usize> = tc
+                .get("index_source_layer_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|v| v as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut csa2_comp_src = vec![-1i32; n_layers];
+            let mut cur_kv_src = -1i32;
+            for (l, slot) in csa2_comp_src.iter_mut().enumerate() {
+                if compress_ratios.get(l).copied().unwrap_or(0) > 0 {
+                    if kv_src_ids.contains(&l) {
+                        cur_kv_src = l as i32;
+                    }
+                    *slot = cur_kv_src;
+                }
+            }
+            let mut csa2_topk_src = vec![-1i32; n_layers];
+            let mut cur_idx_src = -1i32;
+            for (l, slot) in csa2_topk_src.iter_mut().enumerate() {
+                if compress_ratios.get(l).copied().unwrap_or(0) > 0 {
+                    if idx_src_ids.contains(&l) {
+                        cur_idx_src = l as i32;
+                    }
+                    *slot = cur_idx_src;
+                }
+            }
+            let cand_src_id = tc
+                .get("candidate_source_layer_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1) as i32;
+            let mut csa2_cand_src = vec![-1i32; n_layers];
+            if cand_src_id >= 0 {
+                for (l, slot) in csa2_cand_src
+                    .iter_mut()
+                    .enumerate()
+                    .skip((cand_src_id as usize) + 1)
+                {
+                    if compress_ratios.get(l).copied().unwrap_or(0) > 0 {
+                        *slot = cand_src_id;
+                    }
+                }
+            }
+            let engram_layers: Vec<usize> = tc
+                .get("engram_layer_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|v| v as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let engram_num_embeddings: Vec<usize> = tc
+                .get("engram_num_embeddings")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|v| v as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let engram_ngram_size = u("engram_max_ngram_size", 4);
+            let engram_heads_per_ngram = u("engram_n_heads", 8);
+            let engram_n_heads =
+                engram_ngram_size.saturating_sub(1).max(1) * engram_heads_per_ngram;
+            let engram_vocab_base = u("engram_vocab_size", 0) as u64;
+            let engram_pad = u("engram_pad_token_id", 2) as u32;
+            let mut engram_token_map = Vec::new();
+            let mut engram_layer_multipliers = Vec::new();
+            let mut engram_layer_vocab_sizes = Vec::new();
+            let mut engram_layer_offsets = Vec::new();
+            let meta_path = dir.join("engram_meta.json");
+            if meta_path.is_file()
+                && let Ok(meta_raw) = std::fs::read(&meta_path)
+                && let Ok(meta_val) = serde_json::from_slice::<serde_json::Value>(&meta_raw)
+            {
+                if let Some(arr) = meta_val.get("token_map").and_then(|v| v.as_array()) {
+                    engram_token_map = arr
+                        .iter()
+                        .filter_map(|x| x.as_i64().map(|n| n as i32))
+                        .collect();
+                }
+                let parse_u64_2d = |key: &str| -> Vec<Vec<u64>> {
+                    meta_val
+                        .get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|r| {
+                                    r.as_array()
+                                        .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+                                        .unwrap_or_default()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                engram_layer_multipliers = parse_u64_2d("multipliers");
+                engram_layer_vocab_sizes = parse_u64_2d("vocab_sizes");
+                engram_layer_offsets = parse_u64_2d("offsets");
+            }
+            if !engram_layers.is_empty() && engram_layer_vocab_sizes.is_empty() {
+                let n_ng = engram_ngram_size.saturating_sub(1).max(1);
+                for (li, _) in engram_layers.iter().enumerate() {
+                    let row_cap =
+                        engram_num_embeddings.get(li).copied().unwrap_or(16).max(1) as u64;
+                    let mults: Vec<u64> = (0..engram_ngram_size)
+                        .map(|k| (((li + 1) * 10007 + k * 97 + 13) as u64) | 1)
+                        .collect();
+                    let per_v = (engram_vocab_base.max(1))
+                        .min(row_cap / (n_ng * engram_heads_per_ngram).max(1) as u64)
+                        .max(1);
+                    let vsizes = vec![per_v; n_ng * engram_heads_per_ngram];
+                    let mut offs = Vec::with_capacity(vsizes.len());
+                    let mut acc = 0u64;
+                    for &v in &vsizes {
+                        offs.push(acc);
+                        acc += v;
+                    }
+                    engram_layer_multipliers.push(mults);
+                    engram_layer_vocab_sizes.push(vsizes);
+                    engram_layer_offsets.push(offs);
+                }
+            }
+            let swiglu_limit = f("swiglu_limit", 10.0);
+            let scoring_func = tc
+                .get("scoring_func")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sqrtsoftplus")
+                .to_owned();
+            let moe_inter = u("moe_intermediate_size", 2304);
+            let n_shared = u("n_shared_experts", 1);
+            let rope_theta = f("rope_theta", 10_000.0);
+            return Ok(Self {
+                arch: ModelArch::DeepSeekV41,
+                n_layers,
+                hidden_size: u("hidden_size", 5120),
+                intermediate_size: moe_inter,
+                expert_intermediate_size: moe_inter,
+                n_heads: u("num_attention_heads", 64),
+                n_kv_heads: u("num_key_value_heads", 1),
+                head_dim: hd,
+                vocab_size: u("vocab_size", 129280),
+                max_context_len: u("max_position_embeddings", 1_048_576),
+                rms_norm_eps: f("rms_norm_eps", 1e-20),
+                rope_theta,
+                rope_neox: false,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: false,
+                has_qk_norm: false,
+                n_experts: u("n_routed_experts", 384),
+                n_experts_used: u("num_experts_per_tok", 6),
+                frontier: FrontierConfig {
+                    rope_dim,
+                    rope_offset: hd.saturating_sub(rope_dim),
+                    sliding_window: u("sliding_window", 128),
+                    sliding_window_pattern: vec![true; n_layers],
+                    n_layer_dense_lead: 0,
+                    shared_intermediate_size: moe_inter * n_shared.max(1),
+                    expert_gating_sigmoid: scoring_func == "sigmoid",
+                    expert_weights_scale: f("routed_scaling_factor", 1.5),
+                    expert_weights_norm: b("norm_topk_prob", true),
+                    has_shared_expert: n_shared > 0,
+                    shared_expert_gated: false,
+                    ffn_activation: if swiglu_limit > 0.0 {
+                        FfnActivation::SwiGluClamped
+                    } else {
+                        FfnActivation::SwiGlu
+                    },
+                    swiglu_clamp_limit: swiglu_limit,
+                    deepseek41: DeepSeekV41Config {
+                        hc_mult: u("hc_mult", 4),
+                        hc_eps: f("hc_eps", 1e-6),
+                        hc_sinkhorn_iters: u("hc_sinkhorn_iters", 20),
+                        q_lora_rank,
+                        kv_lora_rank,
+                        o_groups,
+                        o_group_rank,
+                        n_nope: hd.saturating_sub(rope_dim),
+                        scoring_func,
+                        compress_rope_theta: f("compress_rope_theta", 160_000.0),
+                        csa2_compress_ratios: compress_ratios,
+                        csa2_indexer_heads: u("index_n_heads", 32),
+                        csa2_indexer_dim: u("index_head_dim", 128),
+                        csa2_top_k: u("index_topk", 512),
+                        csa2_cand_block_size: u("candidate_block_size", 8),
+                        csa2_cand_topk_blocks: u("candidate_topk_blocks", 2048),
+                        csa2_kv_src: vec![-1; n_layers],
+                        csa2_comp_src,
+                        csa2_topk_src,
+                        csa2_cand_src,
+                        engram_multipliers: engram_layer_multipliers
+                            .first()
+                            .cloned()
+                            .unwrap_or_default(),
+                        engram_vocab_sizes: engram_layer_vocab_sizes
+                            .first()
+                            .cloned()
+                            .unwrap_or_default(),
+                        engram_offsets: engram_layer_offsets.first().cloned().unwrap_or_default(),
+                        engram_layers,
+                        engram_ngram_size,
+                        engram_n_heads,
+                        engram_heads_per_ngram,
+                        engram_num_embeddings,
+                        engram_layer_multipliers,
+                        engram_layer_vocab_sizes,
+                        engram_layer_offsets,
+                        engram_eos_token: engram_pad,
+                        engram_conv_kernel: 0,
+                        engram_token_map,
+                    },
+                    ..Default::default()
+                },
+            });
+        }
 
         if is_ernie55 {
             let n_layers = u("num_hidden_layers", 43);

@@ -85,8 +85,9 @@ mod appliance {
             ensure!(context >= 64, "cluster context must be at least 64 tokens");
             let kv = match setting("DUBU_CLUSTER_KV", "").as_str() {
                 "f16" => KvDType::F16,
+                "q4_h" => KvDType::Q4H,
                 "q8_0" => KvDType::Q8_0,
-                _ => bail!("DUBU_CLUSTER_KV must be f16 or q8_0"),
+                _ => bail!("DUBU_CLUSTER_KV must be f16, q4_h, or q8_0"),
             };
             let sha256 = setting("DUBU_CLUSTER_SHA256", "");
             ensure!(
@@ -105,8 +106,8 @@ mod appliance {
         fn kv_name(&self) -> &'static str {
             match self.kv {
                 KvDType::F16 => "f16",
+                KvDType::Q4H => "q4_h",
                 KvDType::Q8_0 => "q8_0",
-                KvDType::Q4H => unreachable!("invalid appliance cluster cache format"),
             }
         }
 
@@ -197,8 +198,10 @@ mod appliance {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
         let offline = env_flag("DUBU_OFFLINE", "0")?;
-        let mut manifest = hub.manifest(
+        let profile = setting("DUBU_PROFILE", "");
+        let mut manifest = hub.manifest_for_profile(
             nodes.len(),
+            (!profile.is_empty()).then_some(profile.as_str()),
             local.as_deref(),
             env_flag("DUBU_ALLOW_CANDIDATE", "0")?,
             offline,

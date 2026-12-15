@@ -7,6 +7,7 @@
   "reference_gib": 112,
   "split_max_size": "40G",
   "omit_mtp": true,
+  "lazy_table": true,
   "context": 32768,
   "slots": 1,
   "cache": "q8_0",
@@ -19,12 +20,42 @@
     "target_ttft_ms": 120
   },
   "variants": {
-    "1": {
-      "quant": "UD-Q4_K_M",
-      "output_gib": 34,
-      "rules": "qwen4-35b-a3b.types",
-      "native_dry_run": true,
+    "28gb": {
+      "quant": "UD-Q4_K_XL",
+      "output_gib": 24,
+      "lazy_table": true,
+      "placement": "head",
+      "note": "dubu_recipes.qwen4-28gb (25.29 GiB, 29.55 tok/s, PPL 4.25, 53.8% behavioral) beats UD-Q4_K_XL on gpu01."
+    },
+    "42gb": {
+      "quant": "Q8_0",
+      "output_gib": 36,
+      "lazy_table": true,
       "placement": "head"
+    },
+    "84gb": {
+      "quant": "BF16",
+      "output_gib": 67,
+      "lazy_table": true,
+      "placement": "head"
+    }
+  },
+  "dubu_recipes": {
+    "qwen4-28gb": {
+      "tp": 1,
+      "recipe": "budget",
+      "budget_gb": 28,
+      "kv_dtype": "q8_0",
+      "context": 32768,
+      "lazy_table": true,
+      "weights_gib": 25.29,
+      "note": "Beats UD-Q4_K_XL on gpu01; 20gb dropped due to M4 24 GiB swap thrashing."
+    },
+    "qwen4-uprog24": {
+      "tp": 1,
+      "kv_dtype": "q8_0",
+      "context": 32768,
+      "lazy_table": true
     }
   }
 }

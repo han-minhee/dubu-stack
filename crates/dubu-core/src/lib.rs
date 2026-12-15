@@ -44,7 +44,8 @@ pub use repack::{
 };
 pub use shard::{
     DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneRegion, DubuShardPlaneView,
-    DubuShardTensorEntry, DubuShardWriter, SHARD_FORMAT_VERSION, SHARD_MAGIC,
+    DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter, SHARD_FORMAT_VERSION,
+    SHARD_MAGIC,
 };
 pub use ssd::{
     BlockIoEngine, BlockReadBatch, BlockReadOp, CoalescedGroup, CoalescedSlice, DirectBlockFile,

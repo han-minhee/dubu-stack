@@ -1,77 +1,97 @@
 {
   "schema": 1,
-  "nodes": 4,
+  "profile": "56gb",
+  "nodes": 1,
   "status": "candidate",
   "default_generation": "gemma-4-31b",
   "live_generation": "qwen4-35b-a3b",
-  "reserve_gib": [
-    12,
-    8,
-    8,
-    8
+  "minimum_nodes": {
+    "qwen3-8-flash-next": 2,
+    "hy4-flash": 2,
+    "minimax-m3-1-flash": 2,
+    "deepseek-4-1-flash": 4,
+    "inkling-2-small": 4
+  },
+  "limit_gib": [
+    56
   ],
   "models": [
     {
       "id": "gemma-4-31b",
       "kind": "generation",
-      "context": 4096,
-      "slots": 4,
+      "placement": "head",
+      "context": 65536,
+      "slots": 1,
       "cache": "q8_0",
-      "kv_bytes": 2941255680,
+      "microbatch": 256,
+      "kv_bytes": 3409182720,
       "files": [
         {
           "repo": "unsloth/gemma-4-31B-it-GGUF",
           "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
-          "path": "gemma-4-31B-it-Q4_K_M.gguf",
-          "bytes": 18323733440,
-          "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"
+          "path": "gemma-4-31B-it-Q8_0.gguf",
+          "bytes": 32635677632,
+          "sha256": "d5808e5874e660a85ab45b2da00c9e3b4a003621249a333772232d1a703e4d67"
         }
-      ]
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "inkling-2-mini",
+      "kind": "generation",
+      "placement": "head",
+      "context": 65536,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 1252261888,
+      "files": [
+        {
+          "repo": "ggml-org/Inkling-2-Mini-GGUF",
+          "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+          "path": "Inkling-2-Mini-Q8_0.gguf",
+          "bytes": 27820099264,
+          "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"
+        }
+      ],
+      "reasoning": "on",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
     },
     {
       "id": "qwen4-35b-a3b",
       "kind": "generation",
       "placement": "head",
-      "context": 32768,
+      "context": 65536,
       "slots": 1,
       "cache": "q8_0",
       "microbatch": 256,
-      "kv_bytes": 534773760,
+      "lazy_table": true,
+      "lazy_table_bytes": 21760487424,
+      "kv_bytes": 891289600,
       "files": [
         {
           "repo": "unsloth/Qwen4-35B-A3B-GGUF",
           "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
-          "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
-          "bytes": 23664328800,
-          "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+          "path": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+          "bytes": 38232743776,
+          "sha256": "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04",
+          "source_path": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
         },
         {
           "repo": "unsloth/Qwen4-35B-A3B-GGUF",
           "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
-          "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
-          "bytes": 11520258240,
-          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+          "path": "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+          "bytes": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+          "source_path": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
         }
-      ]
-    },
-    {
-      "id": "gemma-4-e4b-it",
-      "kind": "generation",
-      "placement": "head",
-      "context": 32768,
-      "slots": 1,
-      "cache": "q8_0",
-      "microbatch": 256,
-      "kv_bytes": 402653184,
-      "files": [
-        {
-          "repo": "unsloth/gemma-4-E4B-it-GGUF",
-          "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
-          "path": "gemma-4-E4B-it-IQ4_NL.gguf",
-          "bytes": 4835839104,
-          "sha256": "fe389d0020e4ba26a502b73970fe00f6a8bd6012cec6987d36ff4ffd0b301750"
-        }
-      ]
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
     },
     {
       "id": "qwen3-embedding-0.6b",

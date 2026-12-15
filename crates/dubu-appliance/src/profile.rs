@@ -17,6 +17,7 @@ pub fn native_model_with_role(
 ) -> Result<CatalogModel> {
     let kv_dtype = match model.cache {
         Cache::F16 => KvDType::F16,
+        Cache::Q4H => KvDType::Q4H,
         Cache::Q8_0 => KvDType::Q8_0,
         Cache::Q4_0 => bail!(
             "{} uses q4_0, which the native engine does not support",
@@ -53,7 +54,7 @@ mod tests {
     #[test]
     fn native_catalog_preserves_model_identity_and_context() -> Result<()> {
         let manifest = Manifest::parse(
-            include_bytes!("../../../catalog/profiles/2-node.json"),
+            include_bytes!("../../../catalog/profiles/200gb-2node.json"),
             2,
             true,
         )?;
@@ -66,6 +67,10 @@ mod tests {
         assert_eq!(entry.max_context_len as u64, model.context);
         assert_eq!(entry.kv_dtype, KvDType::Q8_0);
 
+        model.cache = Cache::Q4H;
+        let q4h_entry = native_model(&model, path.clone())?;
+        assert_eq!(q4h_entry.kv_dtype, KvDType::Q4H);
+
         model.cache = Cache::Q4_0;
         assert!(native_model(&model, path).is_err());
         Ok(())
@@ -74,7 +79,7 @@ mod tests {
     #[test]
     fn native_catalog_enables_force_ssd_when_lazy_table_is_set() -> Result<()> {
         let mut manifest = Manifest::parse(
-            include_bytes!("../../../catalog/profiles/2-node.json"),
+            include_bytes!("../../../catalog/profiles/200gb-2node.json"),
             2,
             true,
         )?;

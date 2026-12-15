@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "profile": "20gb",
+  "nodes": 1,
+  "status": "candidate",
+  "default_generation": "inkling-2-mini",
+  "minimum_nodes": {
+    "qwen4-35b-a3b": 2,
+    "qwen3-8-flash-next": 2,
+    "hy4-flash": 2,
+    "minimax-m3-1-flash": 2,
+    "deepseek-4-1-flash": 4,
+    "inkling-2-small": 4
+  },
+  "limit_gib": [
+    20
+  ],
+  "models": [
+    {
+      "id": "inkling-2-mini",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 681836544,
+      "files": [
+        {
+          "repo": "unsloth/Inkling-2-Mini-GGUF",
+          "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+          "path": "Inkling-2-Mini-UD-Q4_K_M.gguf",
+          "bytes": 16610544608,
+          "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+        }
+      ],
+      "reasoning": "on",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "qwen3-embedding-0.6b",
+      "kind": "embedding",
+      "dimensions": 1024,
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kv_bytes": 469762048,
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+          "revision": "370f27d7550e0def9b39c1f16d3fbaa13aa67728",
+          "path": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "bytes": 639150592,
+          "sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
+        }
+      ]
+    }
+  ]
+}

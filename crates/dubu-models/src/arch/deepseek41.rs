@@ -1,4 +1,6 @@
-use dubu_core::{SsdOffloadMode, SsdOffloadStats};
+use std::collections::HashMap;
+
+use dubu_core::{DubuShardFile, SsdOffloadMode, SsdOffloadStats};
 use dubu_gguf::GgufFile;
 use dubu_kernels::{GpuBuffer, UmaDevice, activation, attention, hyperconn, indexer, norm, rope};
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -12,12 +14,18 @@ use crate::arch::{
     scatter_strided_cols, signed_sqrt_dot_gate,
 };
 use crate::config::{ModelConfig, Result};
+use crate::dist::DistContext;
 use crate::scratch::{ExecutionScratch, WeightMatrix};
-use crate::weights::{LoadOptions, read_f32_vector};
+use crate::weights::{
+    LoadOptions, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
+    load_shard_packed_moe, load_shard_vec, read_f32_vector,
+};
 
 pub struct DeepSeekEngramWeights {
     pub engram_kv: WeightMatrix, // [(hc + 1)*n_embd, ple_n_heads * ple_head_dim]
     pub engram_gate: GpuBuffer,  // [hc, n_embd]
+    pub table: Option<EngramTable>,
+    pub layer_hash_idx: usize,
 }
 
 pub struct DeepSeekMhcWeights {
@@ -118,9 +126,72 @@ impl DeepSeekV41Weights {
             }
             if let Some(eg) = &l.engram {
                 total += eg.engram_kv.gpu_bytes();
+                if let Some(EngramTable::Gpu(m)) = &eg.table {
+                    total += m.gpu_bytes();
+                }
             }
         }
         total
+    }
+
+    pub fn resident_ram_bytes(&self) -> u64 {
+        let mut total = self
+            .per_layer_tok_embd
+            .as_ref()
+            .map_or(0, EngramTable::resident_ram_bytes);
+        for l in &self.layers {
+            if let Some(eg) = &l.engram
+                && let Some(t) = &eg.table
+            {
+                total += t.resident_ram_bytes();
+            }
+        }
+        total
+    }
+
+    pub fn ssd_offload_bytes(&self) -> u64 {
+        let mut total = self
+            .per_layer_tok_embd
+            .as_ref()
+            .map_or(0, EngramTable::ssd_offload_bytes);
+        for l in &self.layers {
+            if let Some(eg) = &l.engram
+                && let Some(t) = &eg.table
+            {
+                total += t.ssd_offload_bytes();
+            }
+        }
+        total
+    }
+
+    pub fn ssd_offload_stats(&self) -> Option<SsdOffloadStats> {
+        let mut acc = self
+            .per_layer_tok_embd
+            .as_ref()
+            .and_then(EngramTable::stats);
+        for l in &self.layers {
+            if let Some(eg) = &l.engram
+                && let Some(t) = &eg.table
+                && let Some(s) = t.stats()
+            {
+                if let Some(a) = &mut acc {
+                    a.cache_hits += s.cache_hits;
+                    a.cache_misses += s.cache_misses;
+                    a.batch_dedup_hits += s.batch_dedup_hits;
+                    a.ssd_reads += s.ssd_reads;
+                    a.ssd_coalesced_reads += s.ssd_coalesced_reads;
+                    a.ssd_bytes_read += s.ssd_bytes_read;
+                    a.prefetch_calls += s.prefetch_calls;
+                    a.prefetch_wait_us += s.prefetch_wait_us;
+                    a.direct_io_active |= s.direct_io_active;
+                    a.dram_cache_bytes += s.dram_cache_bytes;
+                    a.ssd_table_bytes += s.ssd_table_bytes;
+                } else {
+                    acc = Some(s);
+                }
+            }
+        }
+        acc
     }
 }
 
@@ -177,6 +248,7 @@ pub fn load_deepseek41_weights(
 
     for l in 0..cfg.n_layers {
         let engram = if ds.engram_layers.contains(&l) {
+            let layer_hash_idx = ds.engram_layers.iter().position(|&el| el == l).unwrap_or(0);
             Some(DeepSeekEngramWeights {
                 engram_kv: load_matrix(
                     dev,
@@ -186,6 +258,8 @@ pub fn load_deepseek41_weights(
                     bytes,
                 )?,
                 engram_gate: load_vec(dev, gguf, &format!("blk.{l}.engram_gate.weight"), bytes)?,
+                table: None,
+                layer_hash_idx,
             })
         } else {
             None
@@ -274,6 +348,233 @@ pub fn load_deepseek41_weights(
     })
 }
 
+fn load_mhc_shard(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    prefix: &str,
+    bytes: &mut u64,
+) -> Result<DeepSeekMhcWeights> {
+    Ok(DeepSeekMhcWeights {
+        fn_w: load_shard_matrix(dev, shard, &format!("{prefix}_fn.weight"), bytes)?,
+        base: load_shard_vec(dev, shard, &format!("{prefix}_base.weight"), bytes)?,
+        scale: load_shard_vec(dev, shard, &format!("{prefix}_scale.weight"), bytes)?,
+    })
+}
+
+fn read_shard_opt_f32_scalar(shard: &DubuShardFile, name: &str) -> Result<Option<f32>> {
+    if !shard.has_tensor(name) {
+        return Ok(None);
+    }
+    let entry = shard.tensor(name)?;
+    let raw = shard.plane_bytes(entry, "data")?;
+    if raw.len() >= 4 {
+        Ok(Some(f32::from_le_bytes(raw[..4].try_into().unwrap())))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn load_deepseek41_weights_shard(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    cfg: &ModelConfig,
+    opts: &LoadOptions,
+    dist: Option<&DistContext>,
+    bytes: &mut u64,
+) -> Result<DeepSeekV41Weights> {
+    let ds = &cfg.frontier.deepseek41;
+    let is_tp = dist.is_some_and(DistContext::is_tp);
+    let ws = if is_tp {
+        dist.map_or(1, DistContext::world_size)
+    } else {
+        1
+    };
+    let local_o_groups = ds.o_groups.max(1) / ws.max(1);
+    let d_ff_local = cfg.expert_intermediate_size / ws.max(1);
+
+    let engram_shard = shard
+        .path()
+        .parent()
+        .map(|p| p.join("engram.dubu-shard"))
+        .filter(|p| p.exists())
+        .map(DubuShardFile::open)
+        .transpose()?;
+    let eg_src = engram_shard.as_ref().unwrap_or(shard);
+
+    let engram_names = ["per_layer_token_embd.weight", "per_layer_tok_embd.weight"];
+    let per_layer_tok_embd = if opts.ssd_offload.mode == SsdOffloadMode::Resident {
+        let mut found = None;
+        for name in engram_names {
+            if let Some(m) = load_shard_opt_matrix(dev, eg_src, name, bytes)? {
+                found = Some(EngramTable::Gpu(Box::new(m)));
+                break;
+            }
+        }
+        found
+    } else {
+        HostEmbeddingTable::load_shard_opt_any_with_opts(eg_src, &engram_names, &opts.ssd_offload)?
+            .map(EngramTable::Offloaded)
+    };
+    let per_layer_tok_embd_scale =
+        if let Some(v) = read_shard_opt_f32_scalar(shard, "per_layer_token_embd.scale")? {
+            v
+        } else {
+            read_shard_opt_f32_scalar(shard, "per_layer_tok_embd.scale")?.unwrap_or(1.0)
+        };
+
+    let mut layers = Vec::with_capacity(cfg.n_layers);
+    for l in 0..cfg.n_layers {
+        let pfx = format!("blk.{l}");
+        let engram = if ds.engram_layers.contains(&l)
+            || shard.has_tensor(&format!("{pfx}.engram_kv.weight"))
+        {
+            let layer_hash_idx = ds.engram_layers.iter().position(|&el| el == l).unwrap_or(0);
+            let tbl_name = format!("{pfx}.engram_embd.weight");
+            let table = if eg_src.has_tensor(&tbl_name) {
+                if opts.ssd_offload.mode == SsdOffloadMode::Resident {
+                    load_shard_opt_matrix(dev, eg_src, &tbl_name, bytes)?
+                        .map(|m| EngramTable::Gpu(Box::new(m)))
+                } else {
+                    HostEmbeddingTable::load_shard_opt_any_with_opts(
+                        eg_src,
+                        &[tbl_name.as_str()],
+                        &opts.ssd_offload,
+                    )?
+                    .map(EngramTable::Offloaded)
+                }
+            } else {
+                None
+            };
+            Some(DeepSeekEngramWeights {
+                engram_kv: load_shard_matrix(
+                    dev,
+                    shard,
+                    &format!("{pfx}.engram_kv.weight"),
+                    bytes,
+                )?,
+                engram_gate: load_shard_vec(
+                    dev,
+                    shard,
+                    &format!("{pfx}.engram_gate.weight"),
+                    bytes,
+                )?,
+                table,
+                layer_hash_idx,
+            })
+        } else {
+            None
+        };
+
+        let mut wo_a = Vec::with_capacity(local_o_groups);
+        for g in 0..local_o_groups {
+            wo_a.push(load_shard_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.attn_out_a.{g}.weight"),
+                bytes,
+            )?);
+        }
+
+        let ffn = FrontierFfnWeights::PackedMoe {
+            router: load_shard_matrix(dev, shard, &format!("{pfx}.ffn_gate_inp.weight"), bytes)?,
+            exp_probs_b: load_shard_opt_vec(dev, shard, &format!("{pfx}.exp_probs_b.bias"), bytes)?,
+            gate: load_shard_packed_moe(dev, shard, &format!("{pfx}.ffn_gate_exps.weight"), bytes)?,
+            up: load_shard_packed_moe(dev, shard, &format!("{pfx}.ffn_up_exps.weight"), bytes)?,
+            down: load_shard_packed_moe(dev, shard, &format!("{pfx}.ffn_down_exps.weight"), bytes)?,
+            shared_gate: load_shard_opt_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.ffn_gate_shexp.weight"),
+                bytes,
+            )?,
+            shared_up: load_shard_opt_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.ffn_up_shexp.weight"),
+                bytes,
+            )?,
+            shared_down: load_shard_opt_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.ffn_down_shexp.weight"),
+                bytes,
+            )?,
+            shared_gate_inp: None,
+            d_ff_local,
+        };
+
+        layers.push(DeepSeekLayerWeights {
+            attn_norm: load_shard_vec(dev, shard, &format!("{pfx}.attn_norm.weight"), bytes)?,
+            attn_sinks: load_shard_opt_vec(dev, shard, &format!("{pfx}.attn_sinks.weight"), bytes)?,
+            wq_a: load_shard_matrix(dev, shard, &format!("{pfx}.attn_q_a.weight"), bytes)?,
+            attn_q_a_norm: load_shard_vec(
+                dev,
+                shard,
+                &format!("{pfx}.attn_q_a_norm.weight"),
+                bytes,
+            )?,
+            wq_b: load_shard_matrix(dev, shard, &format!("{pfx}.attn_q_b.weight"), bytes)?,
+            wkv: load_shard_matrix(dev, shard, &format!("{pfx}.attn_kv.weight"), bytes)?,
+            attn_kv_norm: load_shard_vec(dev, shard, &format!("{pfx}.attn_kv_norm.weight"), bytes)?,
+            wo_a,
+            wo_b: load_shard_matrix(dev, shard, &format!("{pfx}.attn_out_b.weight"), bytes)?,
+            attn_comp_wkv: load_shard_opt_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.attn_comp_wkv.weight"),
+                bytes,
+            )?,
+            attn_comp_norm: load_shard_opt_vec(
+                dev,
+                shard,
+                &format!("{pfx}.attn_comp_norm.weight"),
+                bytes,
+            )?,
+            attn_comp_wgate: load_shard_opt_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.attn_comp_wgate.weight"),
+                bytes,
+            )?,
+            indexer_attn_k: load_shard_opt_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.indexer_attn_k.weight"),
+                bytes,
+            )?,
+            indexer_k_norm: load_shard_opt_vec(
+                dev,
+                shard,
+                &format!("{pfx}.indexer_k_norm.weight"),
+                bytes,
+            )?,
+            indexer_attn_q_b: load_shard_opt_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.indexer_attn_q_b.weight"),
+                bytes,
+            )?,
+            indexer_proj: load_shard_opt_matrix(
+                dev,
+                shard,
+                &format!("{pfx}.indexer_proj.weight"),
+                bytes,
+            )?,
+            attn_mhc: load_mhc_shard(dev, shard, &format!("{pfx}.hc_attn"), bytes)?,
+            ffn_mhc: load_mhc_shard(dev, shard, &format!("{pfx}.hc_ffn"), bytes)?,
+            engram,
+            ffn_norm: load_shard_vec(dev, shard, &format!("{pfx}.ffn_norm.weight"), bytes)?,
+            ffn,
+        });
+    }
+
+    Ok(DeepSeekV41Weights {
+        per_layer_tok_embd,
+        per_layer_tok_embd_scale,
+        layers,
+    })
+}
+
 fn gpu_mhc_mixes(
     dev: &UmaDevice,
     streams: &GpuBuffer,
@@ -323,9 +624,43 @@ pub fn gpu_forward_deepseek41(
     start_pos: usize,
     scratch: &mut ExecutionScratch,
 ) -> Result<Vec<f32>> {
+    gpu_forward_deepseek41_dist(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_deepseek41_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &DeepSeekV41Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+) -> Result<Vec<f32>> {
+    let tp_dist = dist.filter(|d| d.is_tp());
+    let tp_ws = tp_dist.map_or(1, DistContext::world_size);
     let batch = tokens.len();
     let h = cfg.hidden_size;
     let nh = cfg.n_heads;
+    let local_nh = nh / tp_ws.max(1);
     let hd = cfg.head_dim;
     let eps = cfg.rms_norm_eps;
     let ds = &cfg.frontier.deepseek41;
@@ -338,20 +673,75 @@ pub fn gpu_forward_deepseek41(
 
     let prev_hist = seq.token_history.clone();
 
+    if tp_ws > 1 {
+        scratch.ensure_mm_comm_buf(dev, batch * h);
+    }
+
     // Start async SSD lookahead prefetch for Engram rows BEFORE token_embd GPU work so I/O overlaps!
     let mut engram_prefetch: Option<RowPrefetchHandle> = None;
     let mut engram_emb_gpu: Option<GpuBuffer> = None;
+    let mut layer_engram_prefetches: HashMap<usize, RowPrefetchHandle> = HashMap::new();
+    let mut layer_engram_indices: HashMap<usize, Vec<u32>> = HashMap::new();
+    let layer_hash_params = |layer_hash_idx: usize| {
+        let mults = ds
+            .engram_layer_multipliers
+            .get(layer_hash_idx)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&ds.engram_multipliers);
+        let vsizes = ds
+            .engram_layer_vocab_sizes
+            .get(layer_hash_idx)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&ds.engram_vocab_sizes);
+        let offs = ds
+            .engram_layer_offsets
+            .get(layer_hash_idx)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&ds.engram_offsets);
+        (mults, vsizes, offs)
+    };
+    let tok_map_opt = if ds.engram_token_map.is_empty() {
+        None
+    } else {
+        Some(ds.engram_token_map.as_slice())
+    };
+    for (l_idx, layer) in weights.layers.iter().enumerate() {
+        if let Some(eg_w) = &layer.engram
+            && let Some(tbl) = &eg_w.table
+        {
+            let (mults, vsizes, offs) = layer_hash_params(eg_w.layer_hash_idx);
+            let idx = compute_ngram_hash_indices(
+                &prev_hist,
+                tokens,
+                tok_map_opt,
+                ds.engram_ngram_size,
+                ds.engram_n_heads,
+                ds.engram_heads_per_ngram,
+                mults,
+                vsizes,
+                offs,
+                ds.engram_eos_token,
+            );
+            match tbl {
+                EngramTable::Offloaded(htbl) => {
+                    layer_engram_prefetches.insert(
+                        l_idx,
+                        htbl.prefetch_rows_async(idx, weights.per_layer_tok_embd_scale),
+                    );
+                }
+                EngramTable::Gpu(_) => {
+                    layer_engram_indices.insert(l_idx, idx);
+                }
+            }
+        }
+    }
     if !ds.engram_layers.is_empty()
         && let Some(eg_table) = &weights.per_layer_tok_embd
     {
         let idx = compute_ngram_hash_indices(
             &prev_hist,
             tokens,
-            if ds.engram_token_map.is_empty() {
-                None
-            } else {
-                Some(&ds.engram_token_map)
-            },
+            tok_map_opt,
             ds.engram_ngram_size,
             ds.engram_n_heads,
             ds.engram_heads_per_ngram,
@@ -396,17 +786,41 @@ pub fn gpu_forward_deepseek41(
     let local_win = cfg.frontier.sliding_window;
 
     for (l_idx, layer) in weights.layers.iter().enumerate() {
-        // Materialize prefetched Engram rows lazily at the first Engram layer.
-        if layer.engram.is_some()
-            && engram_emb_gpu.is_none()
-            && let Some(pf) = engram_prefetch.take()
-        {
-            let gathered = pf.wait()?;
-            engram_emb_gpu = Some(dev.create_f32(&gathered));
+        // Resolve per-layer or shared Engram rows lazily at the Engram layer.
+        let mut layer_eg_rows: Option<GpuBuffer> = None;
+        if let Some(eg_w) = &layer.engram {
+            if let Some(pf) = layer_engram_prefetches.remove(&l_idx) {
+                let gathered = pf.wait()?;
+                layer_eg_rows = Some(dev.create_f32(&gathered));
+            } else if let Some(EngramTable::Gpu(mat)) = &eg_w.table
+                && let Some(idx) = layer_engram_indices.get(&l_idx)
+            {
+                let row_dim = mat.cols();
+                let g_idx = dev.create_u32(idx);
+                let gathered = dev.empty_f32(batch * ds.engram_n_heads * row_dim);
+                mat.embed_gather(dev, &g_idx, &gathered, batch * ds.engram_n_heads);
+                if (weights.per_layer_tok_embd_scale - 1.0).abs() > 1e-7 {
+                    activation::scale_inplace(
+                        dev,
+                        &gathered,
+                        batch * ds.engram_n_heads * row_dim,
+                        weights.per_layer_tok_embd_scale,
+                    );
+                }
+                layer_eg_rows = Some(gathered);
+            } else {
+                if engram_emb_gpu.is_none()
+                    && let Some(pf) = engram_prefetch.take()
+                {
+                    let gathered = pf.wait()?;
+                    engram_emb_gpu = Some(dev.create_f32(&gathered));
+                }
+                layer_eg_rows = engram_emb_gpu.clone();
+            }
         }
 
         // Optional Engram conditional memory
-        if let (Some(eg_w), Some(eg_rows)) = (&layer.engram, &engram_emb_gpu) {
+        if let (Some(eg_w), Some(eg_rows)) = (&layer.engram, &layer_eg_rows) {
             let eg_kv = dev.empty_f32(batch * (hc + 1) * h);
             eg_w.engram_kv
                 .linear(dev, eg_rows, &eg_kv, &scratch.partial_scratch, batch);
@@ -468,10 +882,16 @@ pub fn gpu_forward_deepseek41(
         layer
             .wq_b
             .linear(dev, &qr_norm, &scratch.q, &scratch.partial_scratch, batch);
+        let ratio = ds.csa2_compress_ratios.get(l_idx).copied().unwrap_or(0);
+        let layer_rope_theta = if ratio > 0 && ds.compress_rope_theta > 0.0 {
+            ds.compress_rope_theta
+        } else {
+            cfg.rope_theta
+        };
         let mla_rcfg = rope::RopeConfig {
             rot_dim,
             rope_offset: n_nope,
-            theta: cfg.rope_theta,
+            theta: layer_rope_theta,
             neox: cfg.rope_neox,
             inverse: false,
             custom_freqs: None,
@@ -479,7 +899,7 @@ pub fn gpu_forward_deepseek41(
             tie_k_v: true,
             write_kv: true,
         };
-        rope::rope_apply_inplace(dev, &scratch.q, start_pos, batch, nh, hd, mla_rcfg);
+        rope::rope_apply_inplace(dev, &scratch.q, start_pos, batch, local_nh, hd, mla_rcfg);
 
         // Shared raw KV latent (`K == V` tied in paged KV cache)
         let kv_src = ds.csa2_kv_src.get(l_idx).copied().unwrap_or(-1);
@@ -514,11 +934,22 @@ pub fn gpu_forward_deepseek41(
         }
 
         // CSA2 Compression + Lightning Indexer
-        let ratio = ds.csa2_compress_ratios.get(l_idx).copied().unwrap_or(0);
         let total_tokens = start_pos + batch;
-        let comp_slot = if kv_src >= 0 { kv_src as usize } else { l_idx };
+        let comp_src = ds.csa2_comp_src.get(l_idx).copied().unwrap_or(-1);
+        let comp_slot = if comp_src >= 0 {
+            comp_src as usize
+        } else if kv_src >= 0 {
+            kv_src as usize
+        } else {
+            l_idx
+        };
+        let writes_comp_kv = if !ds.csa2_comp_src.is_empty() {
+            comp_src < 0 || comp_src as usize == l_idx
+        } else {
+            writes_raw_kv
+        };
         if ratio > 0
-            && writes_raw_kv
+            && writes_comp_kv
             && let (Some(comp_wkv), Some(comp_norm), Some(idx_k), Some(idx_kn)) = (
                 &layer.attn_comp_wkv,
                 &layer.attn_comp_norm,
@@ -526,6 +957,10 @@ pub fn gpu_forward_deepseek41(
                 &layer.indexer_k_norm,
             )
         {
+            let per_dim_gate = layer
+                .attn_comp_wgate
+                .as_ref()
+                .is_some_and(|w| w.rows() == hd);
             let st_kv = seq
                 .comp_staging_kv
                 .entry(comp_slot)
@@ -534,7 +969,7 @@ pub fn gpu_forward_deepseek41(
             let st_g = seq
                 .comp_staging_gates
                 .entry(comp_slot)
-                .or_insert_with(|| dev.zeros_f32(max_len))
+                .or_insert_with(|| dev.zeros_f32(if per_dim_gate { max_len * hd } else { max_len }))
                 .clone();
             let batch_ckv = dev.empty_f32(batch * hd);
             comp_wkv.linear(
@@ -549,9 +984,13 @@ pub fn gpu_forward_deepseek41(
             if let Some(wgate) = &layer.attn_comp_wgate {
                 let gw = dev.empty_f32(batch * wgate.rows());
                 wgate.linear(dev, &scratch.normed, &gw, &scratch.partial_scratch, batch);
-                let g1 = dev.empty_f32(batch);
-                mean_cols(dev, &gw, &g1, batch, wgate.rows());
-                copy_slice(dev, &g1, &st_g, 0, start_pos, batch);
+                if per_dim_gate {
+                    copy_slice(dev, &gw, &st_g, 0, start_pos * hd, batch * hd);
+                } else {
+                    let g1 = dev.empty_f32(batch);
+                    mean_cols(dev, &gw, &g1, batch, wgate.rows());
+                    copy_slice(dev, &g1, &st_g, 0, start_pos, batch);
+                }
             }
 
             let done = *seq.comp_blocks_done.get(&comp_slot).unwrap_or(&0);
@@ -569,16 +1008,29 @@ pub fn gpu_forward_deepseek41(
                     .or_insert_with(|| dev.zeros_f32(max_comp * ds.csa2_indexer_dim))
                     .clone();
                 let raw_comp = dev.empty_f32(max_comp * hd);
-                indexer::csa2_compress_block(
-                    dev,
-                    &st_kv,
-                    &st_g,
-                    &raw_comp,
-                    done,
-                    n_comp - done,
-                    ratio,
-                    hd,
-                );
+                if per_dim_gate {
+                    indexer::csa2_compress_block_perdim(
+                        dev,
+                        &st_kv,
+                        &st_g,
+                        &raw_comp,
+                        done,
+                        n_comp - done,
+                        ratio,
+                        hd,
+                    );
+                } else {
+                    indexer::csa2_compress_block(
+                        dev,
+                        &st_kv,
+                        &st_g,
+                        &raw_comp,
+                        done,
+                        n_comp - done,
+                        ratio,
+                        hd,
+                    );
+                }
                 let new_cnt = n_comp - done;
                 let new_slice = dev.empty_f32(new_cnt * hd);
                 copy_slice(dev, &raw_comp, &new_slice, done * hd, 0, new_cnt * hd);
@@ -604,7 +1056,7 @@ pub fn gpu_forward_deepseek41(
                 let ik_rcfg = rope::RopeConfig {
                     rot_dim: rot_dim.min(idim),
                     rope_offset: idim.saturating_sub(rot_dim),
-                    theta: cfg.rope_theta,
+                    theta: layer_rope_theta,
                     neox: cfg.rope_neox,
                     inverse: false,
                     custom_freqs: None,
@@ -652,78 +1104,103 @@ pub fn gpu_forward_deepseek41(
         };
 
         if ratio > 0 && n_comp_avail > 0 && seq.comp_kv_cache.contains_key(&comp_slot) {
-            let (sel_comp_buf, sel_cnt_buf, max_sel_comp) =
-                if let Some(cached) = seq.shared_sparse_sel.get(&topk_key) {
-                    cached.clone()
-                } else {
-                    let iq_b = layer.indexer_attn_q_b.as_ref().unwrap();
-                    let i_proj = layer.indexer_proj.as_ref().unwrap();
-                    let n_ih = ds.csa2_indexer_heads;
-                    let idim = ds.csa2_indexer_dim;
-                    let iq_buf = dev.empty_f32(batch * n_ih * idim);
-                    iq_b.linear(dev, &qr_norm, &iq_buf, &scratch.partial_scratch, batch);
-                    let iq_rcfg = rope::RopeConfig {
-                        rot_dim: rot_dim.min(idim),
-                        rope_offset: idim.saturating_sub(rot_dim),
-                        theta: cfg.rope_theta,
-                        neox: cfg.rope_neox,
-                        inverse: false,
-                        custom_freqs: None,
-                        v_rms_norm: false,
-                        tie_k_v: true,
-                        write_kv: false,
-                    };
-                    rope::rope_apply_inplace(dev, &iq_buf, start_pos, batch, n_ih, idim, iq_rcfg);
-
-                    let iw_buf = dev.empty_f32(batch * n_ih);
-                    i_proj.linear(
-                        dev,
-                        &scratch.normed,
-                        &iw_buf,
-                        &scratch.partial_scratch,
-                        batch,
-                    );
-                    activation::scale_inplace(
-                        dev,
-                        &iw_buf,
-                        batch * n_ih,
-                        1.0 / ((idim * n_ih) as f32).sqrt(),
-                    );
-
-                    let sbuf = dev.empty_f32(batch * n_comp_avail);
-                    let ik_comp = seq.comp_ik_cache.get(&comp_slot).unwrap();
-                    indexer::csa2_lightning_score(
-                        dev,
-                        &iq_buf,
-                        ik_comp,
-                        &iw_buf,
-                        &sbuf,
-                        batch,
-                        start_pos,
-                        n_ih,
-                        idim,
-                        n_comp_avail,
-                        ratio,
-                        local_win,
-                    );
-                    let scores = dev.read_f32(&sbuf)?;
-                    let k_sel = ds.csa2_top_k.min(n_comp_avail).max(1);
-                    let mut sel_ids = vec![0u32; batch * k_sel];
-                    let mut sel_cnts = vec![0u32; batch];
-                    for t in 0..batch {
-                        let picked = indexer::select_top_k_indices(
-                            &scores[t * n_comp_avail..(t + 1) * n_comp_avail],
-                            k_sel,
-                        );
-                        sel_cnts[t] = picked.len() as u32;
-                        for (j, c) in picked.into_iter().enumerate() {
-                            sel_ids[t * k_sel + j] = c as u32;
-                        }
-                    }
-                    let entry = (dev.create_u32(&sel_ids), dev.create_u32(&sel_cnts), k_sel);
-                    seq.shared_sparse_sel.insert(topk_key, entry.clone());
-                    entry
+            let (sel_comp_buf, sel_cnt_buf, max_sel_comp) = if let Some(cached) =
+                seq.shared_sparse_sel.get(&topk_key)
+            {
+                cached.clone()
+            } else {
+                let iq_b = layer.indexer_attn_q_b.as_ref().unwrap();
+                let i_proj = layer.indexer_proj.as_ref().unwrap();
+                let n_ih = ds.csa2_indexer_heads;
+                let idim = ds.csa2_indexer_dim;
+                let iq_buf = dev.empty_f32(batch * n_ih * idim);
+                iq_b.linear(dev, &qr_norm, &iq_buf, &scratch.partial_scratch, batch);
+                let iq_rcfg = rope::RopeConfig {
+                    rot_dim: rot_dim.min(idim),
+                    rope_offset: idim.saturating_sub(rot_dim),
+                    theta: layer_rope_theta,
+                    neox: cfg.rope_neox,
+                    inverse: false,
+                    custom_freqs: None,
+                    v_rms_norm: false,
+                    tie_k_v: true,
+                    write_kv: false,
                 };
+                rope::rope_apply_inplace(dev, &iq_buf, start_pos, batch, n_ih, idim, iq_rcfg);
+
+                let iw_buf = dev.empty_f32(batch * n_ih);
+                i_proj.linear(
+                    dev,
+                    &scratch.normed,
+                    &iw_buf,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                activation::scale_inplace(
+                    dev,
+                    &iw_buf,
+                    batch * n_ih,
+                    1.0 / ((idim * n_ih) as f32).sqrt(),
+                );
+
+                let sbuf = dev.empty_f32(batch * n_comp_avail);
+                let ik_comp = seq.comp_ik_cache.get(&comp_slot).unwrap();
+                indexer::csa2_lightning_score(
+                    dev,
+                    &iq_buf,
+                    ik_comp,
+                    &iw_buf,
+                    &sbuf,
+                    batch,
+                    start_pos,
+                    n_ih,
+                    idim,
+                    n_comp_avail,
+                    ratio,
+                    local_win,
+                );
+                let scores = dev.read_f32(&sbuf)?;
+                let k_sel = ds.csa2_top_k.min(n_comp_avail).max(1);
+                let mut sel_ids = vec![0u32; batch * k_sel];
+                let mut sel_cnts = vec![0u32; batch];
+                let cand_bs = ds.csa2_cand_block_size;
+                let cand_topk = ds.csa2_cand_topk_blocks;
+                let use_cand = cand_bs > 0 && cand_topk > 0 && n_comp_avail > cand_bs * cand_topk;
+                for t in 0..batch {
+                    let row = &scores[t * n_comp_avail..(t + 1) * n_comp_avail];
+                    let picked = if use_cand {
+                        let n_macro = n_comp_avail.div_ceil(cand_bs);
+                        let mut macro_scores = Vec::with_capacity(n_macro);
+                        for b in 0..n_macro {
+                            let lo = b * cand_bs;
+                            let hi = ((b + 1) * cand_bs).min(n_comp_avail);
+                            let mx = row[lo..hi]
+                                .iter()
+                                .copied()
+                                .fold(f32::NEG_INFINITY, f32::max);
+                            macro_scores.push(mx);
+                        }
+                        let top_macro =
+                            indexer::select_top_k_indices(&macro_scores, cand_topk.min(n_macro));
+                        let mut filtered = vec![f32::NEG_INFINITY; n_comp_avail];
+                        for b in top_macro {
+                            let lo = b * cand_bs;
+                            let hi = ((b + 1) * cand_bs).min(n_comp_avail);
+                            filtered[lo..hi].copy_from_slice(&row[lo..hi]);
+                        }
+                        indexer::select_top_k_indices(&filtered, k_sel)
+                    } else {
+                        indexer::select_top_k_indices(row, k_sel)
+                    };
+                    sel_cnts[t] = picked.len() as u32;
+                    for (j, c) in picked.into_iter().enumerate() {
+                        sel_ids[t * k_sel + j] = c as u32;
+                    }
+                }
+                let entry = (dev.create_u32(&sel_ids), dev.create_u32(&sel_cnts), k_sel);
+                seq.shared_sparse_sel.insert(topk_key, entry.clone());
+                entry
+            };
 
             let comp_kv = seq.comp_kv_cache.get(&comp_slot).unwrap();
             attention::csa2_flash_attention(
@@ -737,7 +1214,7 @@ pub fn gpu_forward_deepseek41(
                 &scratch.attn_out,
                 start_pos,
                 batch,
-                nh,
+                local_nh,
                 hd,
                 kv.config.block_size,
                 kv.layer_row_strides[l_idx],
@@ -759,7 +1236,7 @@ pub fn gpu_forward_deepseek41(
                 &scratch.attn_out,
                 start_pos,
                 batch,
-                nh,
+                local_nh,
                 1,
                 hd,
                 kv.config.block_size,
@@ -776,21 +1253,29 @@ pub fn gpu_forward_deepseek41(
         // Inverse RoPE (derope) + grouped low-rank output projection (wo_a -> wo_b)
         let mut derope_cfg = mla_rcfg;
         derope_cfg.inverse = true;
-        rope::rope_apply_inplace(dev, &scratch.attn_out, start_pos, batch, nh, hd, derope_cfg);
+        rope::rope_apply_inplace(
+            dev,
+            &scratch.attn_out,
+            start_pos,
+            batch,
+            local_nh,
+            hd,
+            derope_cfg,
+        );
 
-        let ng = ds.o_groups.max(1);
+        let local_ng = ds.o_groups.max(1) / tp_ws.max(1);
         let g_rank = ds.o_group_rank;
-        let g_in = (nh / ng) * hd;
-        let oa_all = dev.empty_f32(batch * ng * g_rank);
+        let g_in = (local_nh / local_ng.max(1)) * hd;
+        let oa_all = dev.empty_f32(batch * local_ng * g_rank);
         let g_in_buf = dev.empty_f32(batch * g_in);
         let g_out_buf = dev.empty_f32(batch * g_rank);
-        for (g, wo_g) in layer.wo_a.iter().enumerate().take(ng) {
+        for (g, wo_g) in layer.wo_a.iter().enumerate().take(local_ng) {
             extract_strided_cols(
                 dev,
                 &scratch.attn_out,
                 &g_in_buf,
                 batch,
-                nh * hd,
+                local_nh * hd,
                 g * g_in,
                 g_in,
             );
@@ -800,7 +1285,7 @@ pub fn gpu_forward_deepseek41(
                 &g_out_buf,
                 &oa_all,
                 batch,
-                ng * g_rank,
+                local_ng * g_rank,
                 g * g_rank,
                 g_rank,
             );
@@ -808,6 +1293,15 @@ pub fn gpu_forward_deepseek41(
         layer
             .wo_b
             .linear(dev, &oa_all, &block_out, &scratch.partial_scratch, batch);
+        crate::arch::tp_allreduce_f32_inplace(
+            dev,
+            tp_dist,
+            &block_out,
+            &mut scratch.mm_comm_bf16_tx,
+            &mut scratch.mm_comm_bf16_rx,
+            &mut scratch.mm_comm_bf16_tx_host,
+            batch * h,
+        )?;
 
         hyperconn::dsv41_mhc_post(
             dev,
@@ -840,6 +1334,15 @@ pub fn gpu_forward_deepseek41(
         let ffn_in = scratch.normed.clone();
         crate::arch::gpu_forward_ffn(
             dev, cfg, &layer.ffn, &ffn_in, None, &block_out, batch, scratch,
+        )?;
+        crate::arch::tp_allreduce_f32_inplace(
+            dev,
+            tp_dist,
+            &block_out,
+            &mut scratch.mm_comm_bf16_tx,
+            &mut scratch.mm_comm_bf16_rx,
+            &mut scratch.mm_comm_bf16_tx_host,
+            batch * h,
         )?;
         hyperconn::dsv41_mhc_post(
             dev,

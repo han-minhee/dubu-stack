@@ -70,13 +70,45 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
                         {
                             errors.push(format!("{}: unsupported schema {schema}", path.display()));
                         }
-                        if obj.contains_key("models")
-                            && !obj["models"].as_array().is_some_and(|a| !a.is_empty())
-                        {
-                            errors.push(format!(
-                                "{}: models must be a non-empty array",
-                                path.display()
-                            ));
+                        if let Some(models) = obj.get("models") {
+                            if let Some(arr) = models.as_array().filter(|a| !a.is_empty()) {
+                                for model in arr {
+                                    let model_id = model
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("<unknown>");
+                                    if let Some(files) =
+                                        model.get("files").and_then(Value::as_array)
+                                    {
+                                        for file in files {
+                                            let sha = file
+                                                .get("sha256")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            let bytes = file
+                                                .get("bytes")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(0);
+                                            if !is_hex64(sha) || bytes == 0 {
+                                                errors.push(format!(
+                                                    "{}: invalid file digest or size for {model_id}",
+                                                    path.display()
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        errors.push(format!(
+                                            "{}: {model_id} missing files array",
+                                            path.display()
+                                        ));
+                                    }
+                                }
+                            } else {
+                                errors.push(format!(
+                                    "{}: models must be a non-empty array",
+                                    path.display()
+                                ));
+                            }
                         }
                         profiles_checked += 1;
                     } else {

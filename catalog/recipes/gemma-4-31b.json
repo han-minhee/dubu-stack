@@ -3,31 +3,30 @@
   "model": "gemma-4-31b",
   "baseline": "locked-control",
   "redistribution": "review-required",
-  "reference_gib": 64,
-  "context": 4096,
-  "slots": 4,
+  "reference_gib": 58,
+  "context": 32768,
+  "slots": 1,
   "cache": "q8_0",
   "reasoning": "off",
   "variants": {
-    "1": {
+    "28gb": {
       "quant": "Q4_K_M",
-      "output_gib": 22,
-      "context": 32768,
-      "slots": 1,
+      "output_gib": 19,
+      "placement": "head",
+      "request_timeout_seconds": 900,
+      "note": "Preferred over Q5_K_M and UD-Q4_K_XL for 28gb: passes wgpu (win01) and rocm-hip (gpu01) with 90.6% behavioral accuracy, 100% RULER, and 9.4x faster prefill than Q5_K_M (105.1 vs 11.2 tok/s on gpu01); Q5_K_M poisons Adreno wgpu WDDM."
+    },
+    "42gb": {
+      "quant": "Q8_0",
+      "output_gib": 31,
       "placement": "head",
       "request_timeout_seconds": 900
     },
-    "2": {
-      "quant": "Q4_K_M",
-      "output_gib": 22,
-      "context": 32768,
-      "slots": 1,
+    "84gb": {
+      "quant": "BF16",
+      "output_gib": 58,
       "placement": "head",
       "request_timeout_seconds": 900
-    },
-    "4": {
-      "quant": "Q4_K_S",
-      "output_gib": 22
     }
   }
 }

@@ -201,6 +201,7 @@ fn csa2_compress_block_kernel(
     n_new_blocks: u32,
     ratio: u32,
     vec_dim: u32,
+    #[comptime] per_dim_gate: bool,
 ) {
     let b = CUBE_POS_X as usize;
     let d = UNIT_POS_X as usize;
@@ -210,24 +211,45 @@ fn csa2_compress_block_kernel(
     if (b as u32) < n_new_blocks {
         let blk = (start_block as usize) + b;
         let g_base = blk * r_u;
-        let mut mx = f32::new(-1.0e30_f32);
-        for r in 0..r_u {
-            mx = f32::max(mx, gate_logits[g_base + r]);
-        }
-        let mut w_sum = 0.0f32;
-        for r in 0..r_u {
-            w_sum += f32::exp(gate_logits[g_base + r] - mx);
-        }
-
-        let mut i = d;
-        while i < vdim {
-            let mut acc = 0.0f32;
-            for r in 0..r_u {
-                let w = f32::exp(gate_logits[g_base + r] - mx) / w_sum;
-                acc += w * raw_vecs[(g_base + r) * vdim + i];
+        if per_dim_gate {
+            let mut i = d;
+            while i < vdim {
+                let mut mx = f32::new(-1.0e30_f32);
+                for r in 0..r_u {
+                    mx = f32::max(mx, gate_logits[(g_base + r) * vdim + i]);
+                }
+                let mut w_sum = 0.0f32;
+                for r in 0..r_u {
+                    w_sum += f32::exp(gate_logits[(g_base + r) * vdim + i] - mx);
+                }
+                let mut acc = 0.0f32;
+                for r in 0..r_u {
+                    let w = f32::exp(gate_logits[(g_base + r) * vdim + i] - mx) / w_sum;
+                    acc += w * raw_vecs[(g_base + r) * vdim + i];
+                }
+                comp_out[blk * vdim + i] = acc;
+                i += cdim;
             }
-            comp_out[blk * vdim + i] = acc;
-            i += cdim;
+        } else {
+            let mut mx = f32::new(-1.0e30_f32);
+            for r in 0..r_u {
+                mx = f32::max(mx, gate_logits[g_base + r]);
+            }
+            let mut w_sum = 0.0f32;
+            for r in 0..r_u {
+                w_sum += f32::exp(gate_logits[g_base + r] - mx);
+            }
+
+            let mut i = d;
+            while i < vdim {
+                let mut acc = 0.0f32;
+                for r in 0..r_u {
+                    let w = f32::exp(gate_logits[g_base + r] - mx) / w_sum;
+                    acc += w * raw_vecs[(g_base + r) * vdim + i];
+                }
+                comp_out[blk * vdim + i] = acc;
+                i += cdim;
+            }
         }
     }
 }
@@ -495,6 +517,55 @@ pub fn csa2_compress_block(
     ratio: usize,
     vec_dim: usize,
 ) {
+    csa2_compress_block_ex(
+        dev,
+        raw_vecs,
+        gate_logits,
+        comp_out,
+        start_block,
+        n_new_blocks,
+        ratio,
+        vec_dim,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn csa2_compress_block_perdim(
+    dev: &UmaDevice,
+    raw_vecs: &GpuBuffer,
+    gate_logits: &GpuBuffer,
+    comp_out: &GpuBuffer,
+    start_block: usize,
+    n_new_blocks: usize,
+    ratio: usize,
+    vec_dim: usize,
+) {
+    csa2_compress_block_ex(
+        dev,
+        raw_vecs,
+        gate_logits,
+        comp_out,
+        start_block,
+        n_new_blocks,
+        ratio,
+        vec_dim,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn csa2_compress_block_ex(
+    dev: &UmaDevice,
+    raw_vecs: &GpuBuffer,
+    gate_logits: &GpuBuffer,
+    comp_out: &GpuBuffer,
+    start_block: usize,
+    n_new_blocks: usize,
+    ratio: usize,
+    vec_dim: usize,
+    per_dim_gate: bool,
+) {
     if n_new_blocks == 0 {
         return;
     }
@@ -511,6 +582,7 @@ pub fn csa2_compress_block(
             n_new_blocks as u32,
             ratio as u32,
             vec_dim as u32,
+            per_dim_gate,
         );
     }
     dev.record_launch();

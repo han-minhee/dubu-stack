@@ -3,9 +3,9 @@
   "nodes": 2,
   "status": "candidate",
   "default_generation": "qwen3-600m",
-  "reserve_gib": [
-    12,
-    12
+  "limit_gib": [
+    4,
+    4
   ],
   "models": [
     {

@@ -101,10 +101,7 @@ impl TransformerWeights {
                 .per_layer_tok_embd
                 .as_ref()
                 .map_or(0, |t| t.resident_ram_bytes()),
-            ModelWeightsVariant::DeepSeekV41(d) => d
-                .per_layer_tok_embd
-                .as_ref()
-                .map_or(0, |t| t.resident_ram_bytes()),
+            ModelWeightsVariant::DeepSeekV41(d) => d.resident_ram_bytes(),
             ModelWeightsVariant::Hy4Flash(h) => h.host_resident_bytes(),
             _ => 0,
         }
@@ -121,10 +118,7 @@ impl TransformerWeights {
                 .per_layer_tok_embd
                 .as_ref()
                 .map_or(0, |t| t.ssd_offload_bytes()),
-            ModelWeightsVariant::DeepSeekV41(d) => d
-                .per_layer_tok_embd
-                .as_ref()
-                .map_or(0, |t| t.ssd_offload_bytes()),
+            ModelWeightsVariant::DeepSeekV41(d) => d.ssd_offload_bytes(),
             ModelWeightsVariant::Hy4Flash(h) => h.ssd_offload_bytes(),
             _ => 0,
         }
@@ -134,9 +128,7 @@ impl TransformerWeights {
         match &self.variant {
             ModelWeightsVariant::Gemma4(g) => g.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
             ModelWeightsVariant::Qwen4(q) => q.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
-            ModelWeightsVariant::DeepSeekV41(d) => {
-                d.per_layer_tok_embd.as_ref().and_then(|t| t.stats())
-            }
+            ModelWeightsVariant::DeepSeekV41(d) => d.ssd_offload_stats(),
             ModelWeightsVariant::Hy4Flash(h) => {
                 h.per_layer_tok_embd.as_ref().and_then(|t| t.stats())
             }
@@ -655,6 +647,28 @@ impl TransformerWeights {
                     opts,
                     &mut total_gpu_bytes,
                 )?));
+            return Ok(Self {
+                token_embd,
+                layers: Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset: 0,
+            });
+        }
+
+        if cfg.arch == ModelArch::DeepSeekV41 {
+            let variant = ModelWeightsVariant::DeepSeekV41(Box::new(
+                crate::arch::deepseek41::load_deepseek41_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    opts,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
             return Ok(Self {
                 token_embd,
                 layers: Vec::new(),

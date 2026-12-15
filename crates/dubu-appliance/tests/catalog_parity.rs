@@ -156,7 +156,7 @@ fn offline_staging_resumes_and_reuses_sha_keyed_blobs() -> Result<()> {
     fixture.model["kv_bytes"] = json!(fixture.bytes);
     let manifest = Manifest::parse(
         &serde_json::to_vec(&json!({
-            "schema":1,"nodes":1,"status":"qualified","reserve_gib":[12],"models":[fixture.model]
+            "schema":1,"nodes":1,"status":"qualified","limit_gib":[12],"models":[fixture.model]
         }))?,
         1,
         false,

@@ -1,0 +1,248 @@
+{
+  "schema": 1,
+  "profile": "100gb",
+  "nodes": 1,
+  "status": "candidate",
+  "default_generation": "gemma-4-31b",
+  "live_generation": "qwen4-35b-a3b",
+  "minimum_nodes": {
+    "minimax-m3-1-flash": 2,
+    "deepseek-4-1-flash": 4,
+    "inkling-2-small": 4
+  },
+  "limit_gib": [
+    100
+  ],
+  "models": [
+    {
+      "id": "gemma-4-31b",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 1983119360,
+      "files": [
+        {
+          "repo": "unsloth/gemma-4-31B-it-GGUF",
+          "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+          "path": "gemma-4-31B-it-BF16-00001-of-00002.gguf",
+          "bytes": 49950156960,
+          "sha256": "9aa27a4f71ce16ed6edda262b517e34d4301fd6506be773c0004eb2e021d4e14",
+          "source_path": "BF16/gemma-4-31B-it-BF16-00001-of-00002.gguf"
+        },
+        {
+          "repo": "unsloth/gemma-4-31B-it-GGUF",
+          "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+          "path": "gemma-4-31B-it-BF16-00002-of-00002.gguf",
+          "bytes": 11463033568,
+          "sha256": "eca9083855ec546e8cbad372e4348e7f9a118a4925fb108052621252dcb43504",
+          "source_path": "BF16/gemma-4-31B-it-BF16-00002-of-00002.gguf"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "inkling-2-mini",
+      "kind": "generation",
+      "placement": "head",
+      "context": 65536,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 1252261888,
+      "files": [
+        {
+          "repo": "ggml-org/Inkling-2-Mini-GGUF",
+          "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+          "path": "Inkling-2-Mini-Q8_0.gguf",
+          "bytes": 27820099264,
+          "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"
+        }
+      ],
+      "reasoning": "on",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "lazy_table": true,
+      "lazy_table_bytes": 40960917504,
+      "kv_bytes": 445644800,
+      "files": [
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00001-of-00003.gguf",
+          "bytes": 36113704416,
+          "sha256": "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00002-of-00003.gguf",
+          "bytes": 35736365888,
+          "sha256": "abb6e4ca93dbed61788cddb2d27e2c9d1f8b75997a86637c54a234b05d79bbb4",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "path": "Qwen4-35B-A3B-BF16-00003-of-00003.gguf",
+          "bytes": 40960917696,
+          "sha256": "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9",
+          "source_path": "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "qwen3-8-flash-next",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "lazy_table": true,
+      "lazy_table_bytes": 28800138240,
+      "kv_bytes": 534773760,
+      "files": [
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+          "bytes": 10946618,
+          "sha256": "acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858",
+          "source_path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
+          "bytes": 49720539552,
+          "sha256": "45792ae869072d8229384c51c7c73dd959e191505252b41dd71852d9746f5ce4",
+          "source_path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf",
+          "bytes": 32803030176,
+          "sha256": "8c76e79d444b16a663d9c8db54e585ed3b1da13eebd2619c37b0c355da803c82",
+          "source_path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf"
+        },
+        {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+          "path": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf",
+          "bytes": 28800138432,
+          "sha256": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36",
+          "source_path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
+      "id": "hy4-flash",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "lazy_table": true,
+      "lazy_table_bytes": 63360615936,
+      "kv_bytes": 381287424,
+      "files": [
+        {
+          "repo": "AngelSlim/Hy4-flash-GGUF",
+          "revision": "c50d4dd30be42f2b91138e5731de0e2f32ad56b2",
+          "path": "Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf",
+          "bytes": 101480367104,
+          "sha256": "7885e381b4b226e2bd7e709e3fd49685d24202f0836df83f5d0c43fd879cf4b0"
+        },
+        {
+          "repo": "AngelSlim/Hy4-flash-GGUF",
+          "revision": "c50d4dd30be42f2b91138e5731de0e2f32ad56b2",
+          "path": "Hy4-flash-Q4_K_M_MTP_Q8_0-00002-of-00002.gguf",
+          "bytes": 63360616128,
+          "sha256": "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839"
+        }
+      ],
+      "reasoning": "off",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 1200
+    },
+    {
+      "id": "qwen3-embedding-0.6b",
+      "kind": "embedding",
+      "dimensions": 1024,
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kv_bytes": 469762048,
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+          "revision": "370f27d7550e0def9b39c1f16d3fbaa13aa67728",
+          "path": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "bytes": 639150592,
+          "sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-embedding-4b",
+      "kind": "embedding",
+      "optional": true,
+      "dimensions": 2560,
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kv_bytes": 603979776,
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-4B-GGUF",
+          "revision": "f4602530db1d980e16da9d7d3a70294cf5c190be",
+          "path": "Qwen3-Embedding-4B-Q8_0.gguf",
+          "bytes": 4279660224,
+          "sha256": "b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-embedding-8b",
+      "kind": "embedding",
+      "optional": true,
+      "dimensions": 4096,
+      "context": 4096,
+      "slots": 1,
+      "cache": "f16",
+      "kv_bytes": 603979776,
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-8B-GGUF",
+          "revision": "69d0e58a13e463cd99a9b83e3f5fee7c10265fab",
+          "path": "Qwen3-Embedding-8B-Q8_0.gguf",
+          "bytes": 8047105824,
+          "sha256": "d20ddc71e8a5c4344f2343481e242233a997dc5eaff442427a945836c97b4deb"
+        }
+      ]
+    }
+  ]
+}

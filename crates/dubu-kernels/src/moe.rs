@@ -3846,7 +3846,19 @@ pub fn moe_forward_f32_packed_act(
 // Step 4 MoE Kernels: GPU Sigmoid+Bias Top-K & Zero-Drain U3_TMAC_64 / U2_TMAC
 // ============================================================================
 
+#[cube]
+#[inline]
+fn moe_router_score(logit: f32, #[comptime] score_mode: u32) -> f32 {
+    if score_mode == 0u32 {
+        1.0f32 / (1.0f32 + f32::exp(-logit))
+    } else {
+        let sp = f32::max(logit, 0.0f32) + f32::ln(1.0f32 + f32::exp(-f32::abs(logit)));
+        f32::sqrt(f32::max(sp, 0.0f32))
+    }
+}
+
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn moe_topk_sigmoid_bias_kernel(
     logits: &[f32],
     bias: &[f32],
@@ -3857,6 +3869,7 @@ fn moe_topk_sigmoid_bias_kernel(
     weight_scale: f32,
     #[comptime] has_bias: bool,
     #[comptime] renorm: bool,
+    #[comptime] score_mode: u32,
 ) {
     let t = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -3870,7 +3883,7 @@ fn moe_topk_sigmoid_bias_kernel(
 
     let mut e = tid;
     while e < n_exp {
-        let p = 1.0f32 / (1.0f32 + f32::exp(-logits[row_off + e]));
+        let p = moe_router_score(logits[row_off + e], score_mode);
         sh_probs[e] = p;
         sh_scores[e] = if has_bias { p + bias[e] } else { p };
         e += cdim;
@@ -3956,6 +3969,7 @@ fn moe_topk_sigmoid_bias_w32_kernel(
     weight_scale: f32,
     #[comptime] has_bias: bool,
     #[comptime] renorm: bool,
+    #[comptime] score_mode: u32,
 ) {
     let t = CUBE_POS_X as usize;
     let tid = UNIT_POS_PLANE as usize;
@@ -3971,7 +3985,7 @@ fn moe_topk_sigmoid_bias_w32_kernel(
     for j in 0..8usize {
         let ei = j * 32usize + tid;
         if ei < n_exp {
-            let p = 1.0f32 / (1.0f32 + f32::exp(-logits[row_off + ei]));
+            let p = moe_router_score(logits[row_off + ei], score_mode);
             local_p[j] = p;
             local_s[j] = if has_bias { p + bias[ei] } else { p };
         } else {
@@ -4037,6 +4051,7 @@ fn moe_router_gemv_topk_sigmoid_bias_b1_kernel(
     weight_scale: f32,
     #[comptime] has_bias: bool,
     #[comptime] renorm: bool,
+    #[comptime] score_mode: u32,
 ) {
     let tid = UNIT_POS_X as usize;
     let cdim = CUBE_DIM_X as usize;
@@ -4066,7 +4081,7 @@ fn moe_router_gemv_topk_sigmoid_bias_b1_kernel(
         }
         let logit = plane_sum(acc);
         if lane == 0usize {
-            let pr = 1.0f32 / (1.0f32 + f32::exp(-logit));
+            let pr = moe_router_score(logit, score_mode);
             sh_probs[e] = pr;
             sh_scores[e] = if has_bias { pr + bias[e] } else { pr };
         }
@@ -4265,6 +4280,67 @@ pub fn moe_router_gemv_topk_sigmoid_bias_b1(
     renorm: bool,
     weight_scale: f32,
 ) {
+    moe_router_gemv_topk_biased_b1_mode(
+        dev,
+        router_w_f32,
+        x,
+        bias,
+        top_idx,
+        top_w,
+        n_experts,
+        h,
+        k_used,
+        renorm,
+        weight_scale,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_gemv_topk_sqrtsoftplus_bias_b1(
+    dev: &UmaDevice,
+    router_w_f32: &GpuBuffer,
+    x: &GpuBuffer,
+    bias: Option<&GpuBuffer>,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    n_experts: usize,
+    h: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+) {
+    moe_router_gemv_topk_biased_b1_mode(
+        dev,
+        router_w_f32,
+        x,
+        bias,
+        top_idx,
+        top_w,
+        n_experts,
+        h,
+        k_used,
+        renorm,
+        weight_scale,
+        1,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_router_gemv_topk_biased_b1_mode(
+    dev: &UmaDevice,
+    router_w_f32: &GpuBuffer,
+    x: &GpuBuffer,
+    bias: Option<&GpuBuffer>,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    n_experts: usize,
+    h: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+    score_mode: u32,
+) {
     assert!(n_experts <= MAX_EXPERTS_GPU && k_used <= MAX_TOPK_GPU && k_used <= n_experts);
     let has_bias = bias.is_some();
     let bias_arg = bias.unwrap_or(x);
@@ -4285,6 +4361,7 @@ pub fn moe_router_gemv_topk_sigmoid_bias_b1(
             weight_scale,
             has_bias,
             renorm,
+            score_mode,
         );
     }
     dev.record_launch();
@@ -4339,9 +4416,66 @@ pub fn moe_topk_sigmoid_bias(
     renorm: bool,
     weight_scale: f32,
 ) {
+    moe_topk_biased_mode(
+        dev,
+        router_logits,
+        bias,
+        top_idx,
+        top_w,
+        batch,
+        n_experts,
+        k_used,
+        renorm,
+        weight_scale,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_topk_sqrtsoftplus_bias(
+    dev: &UmaDevice,
+    router_logits: &GpuBuffer,
+    bias: Option<&GpuBuffer>,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+) {
+    moe_topk_biased_mode(
+        dev,
+        router_logits,
+        bias,
+        top_idx,
+        top_w,
+        batch,
+        n_experts,
+        k_used,
+        renorm,
+        weight_scale,
+        1,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_topk_biased_mode(
+    dev: &UmaDevice,
+    router_logits: &GpuBuffer,
+    bias: Option<&GpuBuffer>,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    k_used: usize,
+    renorm: bool,
+    weight_scale: f32,
+    score_mode: u32,
+) {
     assert!(
         n_experts <= MAX_EXPERTS_GPU && k_used <= MAX_TOPK_GPU && k_used <= n_experts,
-        "moe_topk_sigmoid_bias unsupported shape: n_experts={n_experts}, k_used={k_used}"
+        "moe_topk_biased_mode unsupported shape: n_experts={n_experts}, k_used={k_used}"
     );
     let has_bias = bias.is_some();
     let bias_buf = bias.unwrap_or(router_logits);
@@ -4360,6 +4494,7 @@ pub fn moe_topk_sigmoid_bias(
                 weight_scale,
                 has_bias,
                 renorm,
+                score_mode,
             );
         }
         dev.record_launch();
@@ -4379,6 +4514,7 @@ pub fn moe_topk_sigmoid_bias(
             weight_scale,
             has_bias,
             renorm,
+            score_mode,
         );
     }
     dev.record_launch();
@@ -4392,19 +4528,23 @@ fn swiglu_oai_val(g: f32, u: f32, alpha: f32, limit: f32) -> f32 {
     (uc + 1.0f32) * glu
 }
 
-/// MoE Stage-1 activation helper: `0`=SwiGLU, `1`=SwiGLU-OAI(`alpha`,`limit`), `2`=SiTU(`beta`,`linear_beta`).
+/// MoE Stage-1 activation helper: `0`=SwiGLU, `1`=SwiGLU-OAI(`alpha`,`limit`), `2`=SiTU(`beta`,`linear_beta`), `3`=SwiGLU-Clamped(`limit`).
 #[cube]
 fn moe_act_val(g: f32, u: f32, p0: f32, p1: f32, #[comptime] act_kind: u32) -> f32 {
     if act_kind == 0u32 {
         (g / (1.0f32 + f32::exp(-g))) * u
     } else if act_kind == 1u32 {
         swiglu_oai_val(g, u, p0, p1)
-    } else {
+    } else if act_kind == 2u32 {
         let sig = 1.0f32 / (1.0f32 + f32::exp(-g));
         let safe_p0 = f32::max(p0, 1.0e-6f32);
         let act = select(p0 > 0.0f32, p0 * tanh_safe(g / safe_p0), g) * sig;
         let lin = select(p1 > 0.0f32, p1 * tanh_safe(u / p1), u);
         act * lin
+    } else {
+        let gc = f32::min(g, p1);
+        let uc = f32::max(f32::min(u, p1), -p1);
+        (gc / (1.0f32 + f32::exp(-gc))) * uc
     }
 }
 
@@ -10609,7 +10749,7 @@ pub fn moe_stage1_u3_tmac_64_act(
     let n_slots = batch * k_used;
     let want_fwht = act_rot_scratch.is_some();
     if moe_wmma_tile16_eligible(dev, batch, h, d_ff, k_used, x_rot.len)
-        && (act_kind == 1 || act_kind == 2)
+        && (1..=3).contains(&act_kind)
     {
         let mut owned_tm = None;
         let mut owned_tc = None;
@@ -16511,7 +16651,7 @@ fn moe_down_u2_tmac_wmma_tile16_k128_w256_kernel(
 }
 
 /// Stage 1 for `U2_TMAC` 3D packed experts with optional tile scratch, fused FWHT-32, and
-/// selectable activation (`0`=SwiGLU, `1`=SwiGLU-OAI, `2`=SiTU).
+/// selectable activation (`0`=SwiGLU, `1`=SwiGLU-OAI, `2`=SiTU, `3`=SwiGLU-Clamped).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_stage1_u2_tmac_act_ex(
     dev: &UmaDevice,
@@ -16542,7 +16682,7 @@ pub fn moe_stage1_u2_tmac_act_ex(
     let n_slots = batch * k_used;
     let want_fwht = act_rot_scratch.is_some();
     if moe_wmma_tile16_eligible(dev, batch, h, d_ff, k_used, x_rot.len)
-        && (act_kind == 1 || act_kind == 2)
+        && (1..=3).contains(&act_kind)
     {
         let mut owned_tm = None;
         let mut owned_tc = None;
