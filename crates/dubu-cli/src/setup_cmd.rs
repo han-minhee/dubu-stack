@@ -155,7 +155,7 @@ pub struct UpArgs {
     /// Disable weight SoA repacking on load
     #[arg(long, default_value_t = false)]
     pub no_repack: bool,
-    /// Start with model unloaded until /models/load is called
+    /// Lazy-load model on first request instead of at startup
     #[arg(long, default_value_t = false)]
     pub lazy: bool,
     /// Hugging Face catalog repository override when --pull is used
@@ -164,6 +164,13 @@ pub struct UpArgs {
     /// Hugging Face revision override when --pull is used
     #[arg(long)]
     pub hf_revision: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DoctorArgs {
+    /// Emit machine-readable JSON
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 pub fn resolve_model_input(input: &Path) -> PathBuf {
@@ -246,6 +253,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
             let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
             let (adapter_name, backend_name, stack) = probe_stack_best_effort(backend_arg, &topo);
+            let npu_deps = dubu_npu::check_npu_dependencies();
             let stack_json = serde_json::to_value(&stack)?;
             let catalog = load_catalog_entries(None);
             let rec = recommend_model(alloc_gib, &catalog);
@@ -284,6 +292,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                         "total_ram_gib": total_gib,
                         "allocatable_gib": alloc_gib,
                     },
+                    "npu_deps": npu_deps,
                     "recommendation": rec,
                     "pulled": pulled,
                 });
@@ -311,6 +320,27 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                 report.hf_repo, report.hf_revision
             );
             println!("  Recommended   : {} ({})", rec.recommended, rec.reason);
+            println!(
+                "  NPU deps      : {}",
+                if npu_deps.ready {
+                    format!("{} ready", npu_deps.detected_npus)
+                } else {
+                    "none active (GPU fallback)".to_owned()
+                }
+            );
+            for check in &npu_deps.checks {
+                if !matches!(check.status, dubu_npu::NpuDepStatus::Ok) {
+                    println!(
+                        "                  [{}] {}: {}",
+                        check.status.as_str(),
+                        check.name,
+                        check.detail
+                    );
+                    if let Some(ref hint) = check.hint {
+                        println!("                  fix: {hint}");
+                    }
+                }
+            }
             if let Some(p) = pulled {
                 println!(
                     "  Pulled model  : {} ({}, {})",
@@ -353,6 +383,128 @@ fn probe_stack_best_effort(
         "cpu".to_owned(),
         StackConfig::default(),
     )
+}
+
+pub fn run_doctor(args: DoctorArgs, backend_arg: &str) -> Result<()> {
+    let paths = DubuPaths::resolve();
+    let topo = MemoryTopology::detect();
+    let budget = UmaMemoryBudget::for_topology(&topo);
+    let alloc_gib = budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+
+    let (adapter_name, backend_name, _) = probe_stack_best_effort(backend_arg, &topo);
+    let npu = dubu_npu::probe_npu();
+    let npu_deps = dubu_npu::check_npu_dependencies();
+    let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces();
+    let installed_models = ModelRegistry::load(&paths.registry_path)
+        .map(|r| r.models.len())
+        .unwrap_or(0);
+
+    if args.json {
+        let out = serde_json::json!({
+            "host": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "total_ram_gib": total_gib,
+                "allocatable_gib": alloc_gib,
+            },
+            "gpu": {
+                "adapter": adapter_name,
+                "backend": backend_name,
+            },
+            "npu": npu,
+            "npu_deps": npu_deps,
+            "usb4_links": usb4_ifaces.iter().map(|i| serde_json::json!({
+                "name": i.name,
+                "description": i.description,
+                "ipv4": i.ipv4.to_string(),
+                "mtu": i.mtu,
+                "speed_gbps": i.link_speed_gbps,
+                "kind": i.kind.as_str(),
+                "advisory": i.advisory,
+            })).collect::<Vec<_>>(),
+            "workspace": {
+                "home_dir": paths.home_dir,
+                "config_exists": paths.config_path.is_file(),
+                "state_exists": paths.state_path.is_file(),
+                "registry_exists": paths.registry_path.is_file(),
+                "installed_models": installed_models,
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!(
+        "Dubu dependency check ({} / {})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("\nCompute & RAM:");
+    println!(
+        "  [ok]   GPU backend: {} ({}) | {:.1} GiB RAM ({:.1} GiB allocatable)",
+        adapter_name, backend_name, total_gib, alloc_gib
+    );
+
+    println!(
+        "\ndubu-npu runtime (ready={}):",
+        if npu_deps.ready { "yes" } else { "no" }
+    );
+    for check in &npu_deps.checks {
+        println!(
+            "  [{:<7}] {}: {}",
+            check.status.as_str(),
+            check.name,
+            check.detail
+        );
+        if let Some(ref hint) = check.hint {
+            println!("            fix: {hint}");
+        }
+    }
+
+    println!("\nUSB4 / Cluster links:");
+    if usb4_ifaces.is_empty() {
+        println!("  [warn   ] No USB4-IP links detected (optional for single-host use)");
+    } else {
+        for iface in &usb4_ifaces {
+            println!(
+                "  [ok     ] {} ({}) ip={} mtu={} speed={:.1} Gbps [{}]",
+                iface.name,
+                iface.description,
+                iface.ipv4,
+                iface.mtu,
+                iface.link_speed_gbps,
+                iface.kind.as_str()
+            );
+            if let Some(ref adv) = iface.advisory {
+                println!("            note: {adv}");
+            }
+        }
+    }
+
+    println!("\nWorkspace:");
+    println!(
+        "  [{}] config : {}",
+        if paths.config_path.is_file() {
+            "ok     "
+        } else {
+            "missing"
+        },
+        paths.config_path.display()
+    );
+    println!(
+        "  [{}] models : {} ({installed_models} installed)",
+        if installed_models > 0 {
+            "ok     "
+        } else {
+            "warn   "
+        },
+        paths.model_dir.display()
+    );
+    if !paths.config_path.is_file() || installed_models == 0 {
+        println!("\nRun `dubu init --pull` to write config.json and download qwen3-0.6b.");
+    }
+    Ok(())
 }
 
 pub fn run_pull(args: PullArgs) -> Result<()> {
@@ -435,10 +587,7 @@ pub fn run_models(action: Option<ModelsAction>) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
                 return Ok(());
             }
-            println!(
-                "{:<22} {:<12} {:<10} SOURCE",
-                "ID", "KIND", "EST. SIZE"
-            );
+            println!("{:<22} {:<12} {:<10} SOURCE", "ID", "KIND", "EST. SIZE");
             for e in &entries {
                 let size = e
                     .approx_gib
@@ -589,6 +738,8 @@ mod tests {
         },
         #[command(visible_alias = "start")]
         Up(UpArgs),
+        #[command(visible_alias = "check-deps")]
+        Doctor(DoctorArgs),
     }
 
     #[test]
@@ -624,6 +775,8 @@ mod tests {
                 ..
             })
         ));
+        let e = TestCli::try_parse_from(["dubu", "check-deps", "--json"])?;
+        assert!(matches!(e.cmd, TestCmd::Doctor(DoctorArgs { json: true })));
         Ok(())
     }
 }

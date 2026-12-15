@@ -3,6 +3,7 @@
 - `dubu init` (alias `dubu setup`) detects GPU, NPU, and RAM defaults, writes `config.json` and `dubu.json`, and pulls `qwen3-0.6b` unless `--no-pull` is passed. Add `--mode appliance` for Docker Compose.
 - `dubu pull` downloads GGUF files from `han-minhee/dubu-catalog` or any Hugging Face `owner/repo` and verifies SHA-256 checksums.
 - `dubu models` lists installed models, catalog aliases, and file paths, or deletes cached weights.
+- `dubu doctor` (alias `dubu check-deps`) checks GPU, `dubu-npu` drivers and runtimes, USB4 interfaces, and workspace config files.
 - `dubu up` (alias `dubu start`) starts the OpenAI-compatible HTTP server at `http://127.0.0.1:8080/v1`.
 
 ## Install
@@ -21,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/
 irm https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.ps1 | iex
 ```
 
-The installer builds `dubu` with `--locked --release` (`metal-native` on Apple Silicon, `hip` on Linux ROCm/KFD, `wgpu` elsewhere) and runs `dubu init --pull`. Pass `--from-source .` (`-FromSource .` on Windows) to build from a local checkout.
+The installer checks build tools (`cargo`, `git`, C linker), GPU drivers, and `dubu-npu` runtimes up front (pass `--check-deps` on Unix or `-CheckDeps` on Windows to inspect without installing). It then builds `dubu` with `--locked --release` (`metal-native` on Apple Silicon, `hip` on Linux ROCm/KFD, `wgpu` elsewhere) and runs `dubu init --pull`. Pass `--from-source .` (`-FromSource .` on Windows) to build from a local checkout.
 
 ## Local commands
 

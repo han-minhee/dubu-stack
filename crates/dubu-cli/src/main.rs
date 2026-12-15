@@ -471,6 +471,9 @@ enum Commands {
         #[command(subcommand)]
         action: Box<lora_cmd::LoraAction>,
     },
+    /// Print backend, NPU runtime, USB4, and workspace dependency checks
+    #[command(visible_alias = "check-deps")]
+    Doctor(setup_cmd::DoctorArgs),
     /// Initialize Dubu local config/cache or a Linux appliance workspace
     #[command(visible_alias = "setup")]
     Init(setup_cmd::InitArgs),
@@ -575,6 +578,9 @@ async fn async_main() -> Result<()> {
         Commands::Init(args) => {
             return setup_cmd::run_init(args, &cli.backend);
         }
+        Commands::Doctor(args) => {
+            return setup_cmd::run_doctor(args, &cli.backend);
+        }
         Commands::Pull(args) => {
             return setup_cmd::run_pull(args);
         }
@@ -599,6 +605,7 @@ async fn async_main() -> Result<()> {
         | Commands::Media { .. }
         | Commands::Ops { .. }
         | Commands::Lora { .. }
+        | Commands::Doctor(_)
         | Commands::Init(_)
         | Commands::Pull(_)
         | Commands::Models { .. } => {
@@ -1271,6 +1278,22 @@ fn cmd_info(
     }
     if let Some(ref reason) = npu.unavailable_reason {
         println!("  Note             : {reason}");
+    }
+    let npu_deps = dubu_npu::check_npu_dependencies();
+    println!(
+        "dubu-npu dependencies (ready={})",
+        if npu_deps.ready { "yes" } else { "no" }
+    );
+    for check in &npu_deps.checks {
+        println!(
+            "  [{}] {}: {}",
+            check.status.as_str(),
+            check.name,
+            check.detail
+        );
+        if let Some(ref hint) = check.hint {
+            println!("         fix: {hint}");
+        }
     }
     let usb4_ifaces = dubu_dist::net::discover_usb4_interfaces();
     println!("dubu-dist usb4 / network");
