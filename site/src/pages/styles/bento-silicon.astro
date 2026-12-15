@@ -1,138 +1,76 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
-import InstallTabs from '../../components/InstallTabs.astro';
+import InstallBar from '../../components/InstallBar.astro';
 import StylePreviewBar from '../../components/StylePreviewBar.astro';
 import { SITE_META, withBase } from '../../lib/paths';
 import '../../styles/style-bento.css';
 ---
 
 <BaseLayout
-  title="Bento Silicon style"
-  description="Style preview 4: Bento grid showing install tabs, memory bandwidth, USB4 latency, and endpoints."
+  title="Ceramic · Style 4"
+  description="Dubu landing style 4: light alabaster surface with three clean hardware tiles."
   canonicalPath={withBase('/styles/bento-silicon/')}
   hideChrome={true}
-  bodyClass="theme-bento"
+  bodyClass="theme-ceramic"
 >
-  <div class="bn-wrap bn-header-wrap">
-    <header class="bn-pill-header">
-      <a class="bn-brand" href={withBase('/styles/bento-silicon/')}>
-        <img src={withBase('/dubu-icon.svg')} alt="" width="26" height="26" />
-        <span>Dubu</span>
-      </a>
-      <nav class="bn-nav" aria-label="Bento navigation">
-        <a href="#bento-setup">Setup</a>
-        <a href="#bento-grid">Overview</a>
-        <a href={withBase('/docs/')}>Docs</a>
-        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
-        <button type="button" class="icon-btn" id="open-search-btn" aria-label="Search documentation">
-          <span>Search</span>
-        </button>
-        <button
-          type="button"
-          id="theme-toggle"
-          class="icon-btn"
-          aria-label="Switch theme"
-          data-label-to-dark="Switch to dark theme"
-          data-label-to-light="Switch to light theme"
-        >
-          <span class="theme-icon-light" aria-hidden="true">Dark</span>
-          <span class="theme-icon-dark" aria-hidden="true">Light</span>
-        </button>
-      </nav>
-    </header>
-  </div>
+  <header class="cer-wrap cer-topbar">
+    <a class="cer-brand" href={withBase('/styles/bento-silicon/')}>
+      <img src={withBase('/dubu-icon.svg')} alt="" width="22" height="22" />
+      <span>Dubu</span>
+    </a>
+    <nav class="cer-links" aria-label="Primary">
+      <a href={withBase('/docs/')}>Docs</a>
+      <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+    </nav>
+  </header>
 
-  <section class="bn-hero bn-wrap">
-    <span class="bn-badge">Rust · Shared memory</span>
-    <h1>AI inference for shared memory.</h1>
-    <p>
-      Dubu (<span lang="ko">두부</span>) runs GGUF models locally, pulls weights from Hugging Face, and serves text or ComfyUI media.
-    </p>
-    <div class="bn-hero-ctas">
-      <a class="bn-btn-pill primary" href="#bento-setup">Get started</a>
-      <a class="bn-btn-pill" href={withBase('/docs/')}>Read docs</a>
+  <section class="cer-wrap cer-hero">
+    <h1>Fast local AI, zero copies.</h1>
+    <p class="cer-lead">Built in Rust for shared-memory laptops and desktops.</p>
+
+    <div class="cer-install-wrap">
+      <InstallBar variant="ceramic" />
     </div>
+
+    <a class="cer-doc-link" href={withBase('/docs/')}>Read docs &rarr;</a>
   </section>
 
-  <section id="bento-grid" class="bn-wrap bn-grid">
-    <div id="bento-setup" class="bn-tile bn-span-7">
-      <span class="bn-eyebrow">Setup</span>
-      <h2>Install, pull, and serve</h2>
-      <InstallTabs />
-    </div>
-
-    <div class="bn-tile bn-span-5" style="justify-content: space-between;">
-      <div class="bn-spotlight">
+  <section class="cer-wrap cer-bento" aria-label="Capabilities">
+    <article class="cer-tile">
+      <div class="cer-tile-top">
         <div>
-          <span class="bn-eyebrow">Memory bandwidth</span>
-          <div class="bn-metric">256–1200 GB/s</div>
+          <span class="cer-tile-kicker">Memory bandwidth</span>
+          <div class="cer-tile-metric">256&ndash;1200 GB/s</div>
         </div>
-        <img src={withBase('/dubu-icon.svg')} alt="" width="72" height="72" />
+        <img src={withBase('/dubu-icon.svg')} alt="" width="52" height="52" style="flex-shrink: 0;" />
       </div>
-      <p>
-        Repacked weights and paged KV caches stay inside unified RAM without PCIe copies.
-      </p>
-      <a href={withBase('/docs/engine/architecture/')}>Read shared-memory engine</a>
-    </div>
+      <p class="cer-tile-body">Shared RAM weights and paged KV.</p>
+    </article>
 
-    <div class="bn-tile bn-span-4">
-      <span class="bn-eyebrow">Multi-host</span>
-      <h3>USB4-RDMA and USB4-IP</h3>
-      <div class="bn-node-diagram" aria-label="Rank 0 connected to Rank 1 at 6.7 microseconds over USB4">
-        <span class="bn-node-box">Rank 0</span>
-        <span>&harr; 6.7 µs &harr;</span>
-        <span class="bn-node-box">Rank 1</span>
+    <article class="cer-tile">
+      <div>
+        <span class="cer-tile-kicker">Hugging Face</span>
+        <div class="cer-tile-metric cer-tile-metric--repo">{SITE_META.hfCatalogRepo}</div>
       </div>
-      <p>Split model layers across Linux, macOS, and Windows hosts.</p>
-      <a href={withBase('/docs/usb4/')}>Read USB4 guide</a>
-    </div>
+      <p class="cer-tile-body">Resume and SHA-256 built in.</p>
+    </article>
 
-    <div class="bn-tile bn-span-4">
-      <span class="bn-eyebrow">Hugging Face</span>
-      <h3><code>{SITE_META.hfCatalogRepo}</code></h3>
-      <p>
-        Pull <code>qwen3-0.6b</code> or any <code>owner/repo</code> GGUF with HTTP resume and SHA-256 verification.
-      </p>
-      <a href={withBase('/docs/setup/')}>Read setup guide</a>
-    </div>
-
-    <div class="bn-tile bn-span-4">
-      <span class="bn-eyebrow">Hardware</span>
-      <h3>Supported silicon</h3>
-      <div class="bn-chips">
-        <span class="bn-chip">AMD Strix / Gorgon Halo</span>
-        <span class="bn-chip">Apple Silicon M1–M5</span>
-        <span class="bn-chip">Snapdragon X / X2</span>
-        <span class="bn-chip">Intel Arc and NVIDIA</span>
+    <article class="cer-tile">
+      <div>
+        <span class="cer-tile-kicker">Two hosts</span>
+        <div class="cer-tile-metric">6.7 &micro;s</div>
       </div>
-      <a href={withBase('/docs/engine/device-matrix/')}>Open hardware matrix</a>
-    </div>
-
-    <div class="bn-tile bn-span-6">
-      <span class="bn-eyebrow">Endpoints</span>
-      <h3>OpenAI API and ComfyUI</h3>
-      <div class="bn-chips">
-        <span class="bn-chip"><code>/v1/chat/completions</code></span>
-        <span class="bn-chip"><code>/v1/responses</code></span>
-        <span class="bn-chip"><code>/v1/realtime</code></span>
-        <span class="bn-chip"><code>/v1/embeddings</code></span>
-        <span class="bn-chip"><code>/v1/images</code></span>
-        <span class="bn-chip"><code>/v1/videos</code></span>
-      </div>
-      <p>Prioritizes interactive audio ahead of stills and video.</p>
-    </div>
-
-    <div class="bn-tile bn-span-6">
-      <span class="bn-eyebrow">Docs</span>
-      <h3>Common guides</h3>
-      <div class="bn-doc-pills">
-        <a class="bn-doc-pill" href={withBase('/docs/setup/')}><span>Easy setup</span><span>&rarr;</span></a>
-        <a class="bn-doc-pill" href={withBase('/docs/deployment/')}><span>Linux appliance</span><span>&rarr;</span></a>
-        <a class="bn-doc-pill" href={withBase('/docs/engine/npu/')}><span>NPU offload</span><span>&rarr;</span></a>
-        <a class="bn-doc-pill" href={withBase('/docs/engine/benchmark-pipeline/')}><span>Benchmarks</span><span>&rarr;</span></a>
-      </div>
-    </div>
+      <p class="cer-tile-body">USB4-RDMA and USB4-IP.</p>
+    </article>
   </section>
+
+  <footer class="cer-wrap cer-footer">
+    <span>Dubu (<span lang="ko">두부</span>) &middot; MIT / Apache-2.0</span>
+    <span class="cer-footer-links">
+      <a href={withBase('/docs/')}>Docs</a>
+      <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+    </span>
+  </footer>
 
   <StylePreviewBar current="bento-silicon" />
 </BaseLayout>

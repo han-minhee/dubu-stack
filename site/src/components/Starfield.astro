@@ -1,55 +1,41 @@
 <div id="starfield" class="starfield" aria-hidden="true">
   <canvas id="starfield-canvas"></canvas>
 </div>
-<button
-  type="button"
-  id="starfield-toggle"
-  class="starfield-toggle"
-  aria-pressed="false"
->
-  Pause stars
-</button>
 
 <script is:inline>
   (function () {
-    var COUNT = 450;
-    var SPEED = 0.08;
+    var COUNT = 150;
+    var SPEED = 0.022;
     var container = document.getElementById('starfield');
     var canvas = document.getElementById('starfield-canvas');
-    var toggleBtn = document.getElementById('starfield-toggle');
     if (!container || !canvas) return;
     var ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    var paused = reducedMotion;
     var rafId = 0;
 
     function createStar() {
-      return { x: 0, y: 0, z: 0, xPrev: 0, yPrev: 0 };
+      return { x: 0, y: 0, z: 0, alpha: 0.4 };
     }
 
-    function updateStar(star, w, h, speed) {
-      star.xPrev = star.x;
-      star.yPrev = star.y;
-      star.z += speed * 0.067;
-      star.x += star.x * (speed * 0.0225) * star.z;
-      star.y += star.y * (speed * 0.0225) * star.z;
+    function resetStar(star, w, h) {
+      star.x = Math.random() * w - w / 2;
+      star.y = Math.random() * h - h / 2;
+      star.z = 0.08 + Math.random() * 0.92;
+      star.alpha = 0.22 + Math.random() * 0.45;
+    }
+
+    function updateStar(star, w, h) {
+      star.z += SPEED * 0.035;
+      star.x += star.x * (SPEED * 0.015) * star.z;
+      star.y += star.y * (SPEED * 0.015) * star.z;
       if (star.x > w / 2 || star.x < -w / 2 || star.y > h / 2 || star.y < -h / 2) {
-        star.x = Math.random() * w - w / 2;
-        star.y = Math.random() * h - h / 2;
-        star.xPrev = star.x;
-        star.yPrev = star.y;
-        star.z = 0;
+        star.x = (Math.random() - 0.5) * w * 0.72;
+        star.y = (Math.random() - 0.5) * h * 0.72;
+        star.z = 0.05;
+        star.alpha = 0.22 + Math.random() * 0.45;
       }
-    }
-
-    function drawStar(c, star) {
-      c.lineWidth = Math.max(0.8, star.z * 1.15);
-      c.beginPath();
-      c.moveTo(star.x, star.y);
-      c.lineTo(star.xPrev, star.yPrev);
-      c.stroke();
     }
 
     var stars = [];
@@ -57,14 +43,14 @@
       stars.push(createStar());
     }
 
-    function renderStatic(w, h) {
+    function drawDots(w, h) {
       ctx.clearRect(-w / 2, -h / 2, w, h);
-      ctx.fillStyle = 'rgba(232, 240, 232, 0.55)';
       for (var j = 0; j < stars.length; j++) {
         var s = stars[j];
-        var r = 0.6 + s.z * 0.9;
+        var radius = 0.45 + s.z * 0.85;
+        ctx.fillStyle = 'rgba(243, 241, 234, ' + (s.alpha * (0.45 + s.z * 0.55)).toFixed(3) + ')';
         ctx.beginPath();
-        ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+        ctx.arc(s.x, s.y, radius, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -83,48 +69,25 @@
       canvas.style.height = h + 'px';
 
       ctx.setTransform(dpr, 0, 0, dpr, w * 0.5, h * 0.5);
-      ctx.strokeStyle = 'rgba(232, 240, 232, 0.48)';
-      ctx.fillStyle = 'rgba(10, 14, 12, 0.42)';
 
       for (var i = 0; i < stars.length; i++) {
-        stars[i].x = Math.random() * w - w / 2;
-        stars[i].y = Math.random() * h - h / 2;
-        stars[i].xPrev = stars[i].x;
-        stars[i].yPrev = stars[i].y;
-        stars[i].z = Math.random();
+        resetStar(stars[i], w, h);
       }
 
-      if (paused) {
-        renderStatic(w, h);
+      if (reducedMotion) {
+        drawDots(w, h);
         return;
       }
 
       function frame() {
-        if (paused) return;
-        ctx.fillStyle = 'rgba(10, 14, 12, 0.45)';
-        ctx.fillRect(-w / 2, -h / 2, w, h);
         for (var k = 0; k < stars.length; k++) {
-          var st = stars[k];
-          updateStar(st, w, h, SPEED);
-          drawStar(ctx, st);
+          updateStar(stars[k], w, h);
         }
+        drawDots(w, h);
         rafId = requestAnimationFrame(frame);
       }
 
       rafId = requestAnimationFrame(frame);
-    }
-
-    if (toggleBtn) {
-      if (reducedMotion) {
-        toggleBtn.hidden = true;
-      } else {
-        toggleBtn.addEventListener('click', function () {
-          paused = !paused;
-          toggleBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
-          toggleBtn.textContent = paused ? 'Play stars' : 'Pause stars';
-          setup();
-        });
-      }
     }
 
     if (typeof ResizeObserver !== 'undefined') {

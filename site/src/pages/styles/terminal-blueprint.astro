@@ -1,179 +1,67 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
-import InstallTabs from '../../components/InstallTabs.astro';
+import InstallBar from '../../components/InstallBar.astro';
 import StylePreviewBar from '../../components/StylePreviewBar.astro';
 import { SITE_META, withBase } from '../../lib/paths';
 import '../../styles/style-terminal.css';
-
-const crates = [
-  { crate: 'dubu-kernels', title: 'GPU shaders', desc: 'CubeCL WMMA, CMMA, and SoA quant kernels for HIP, Metal, WGPU, and CUDA.' },
-  { crate: 'dubu-kv', title: 'Paged KV and SSD spill', desc: 'F16, Q8_0, and Q4H paged KV cache with bounded SSD spill.' },
-  { crate: 'dubu-dist', title: 'USB4 transports', desc: 'Multi-node TP/PP over usb4-rdma, usb4-ip, and TCP.' },
-  { crate: 'dubu-npu', title: 'NPU offload', desc: 'Drafting and prefill offload on Hexagon, XDNA, Intel NPU, and ANE.' },
-  { crate: 'dubu-ops', title: 'Setup and Hub pull', desc: 'Hugging Face GGUF downloads, SHA-256 checks, and appliance init.' },
-  { crate: 'dubu-media', title: 'ComfyUI and audio', desc: 'Prioritized image, video, TTS, and STT queue over HTTP.' },
-];
 ---
 
 <BaseLayout
-  title="Terminal Blueprint style"
-  description="Style preview 3: Dark engineering console with blueprint grid, CLI output, and UMA budget bar."
+  title="Mono · Style 3"
+  description="Dubu landing style 3: matte graphite monospace console and compact spec strip."
   canonicalPath={withBase('/styles/terminal-blueprint/')}
   hideChrome={true}
-  bodyClass="theme-terminal"
+  bodyClass="theme-mono"
 >
-  <header class="tm-topbar">
-    <div class="tm-wrap tm-topbar-inner">
-      <a class="tm-brand" href={withBase('/styles/terminal-blueprint/')}>
-        <img src={withBase('/dubu-icon.svg')} alt="" width="24" height="24" />
-        <span>dubu://stack</span>
-      </a>
-
-      <nav class="tm-nav" aria-label="Blueprint navigation">
-        <a href="#setup">[01_setup]</a>
-        <a href="#subsystems">[02_crates]</a>
-        <a href="#matrix">[03_hardware]</a>
-        <a href={withBase('/docs/')}>[docs]</a>
-        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">[github]</a>
-        <button type="button" class="icon-btn" id="open-search-btn" aria-label="Search documentation">
-          <span>Ctrl+K</span>
-        </button>
+  <header class="mono-topbar">
+    <div class="mono-wrap mono-topbar-inner">
+      <a class="mono-brand" href={withBase('/styles/terminal-blueprint/')}>dubu</a>
+      <nav class="mono-links" aria-label="Primary">
+        <a href={withBase('/docs/')}>docs</a>
+        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">github</a>
       </nav>
     </div>
   </header>
 
-  <section class="tm-hero">
-    <div class="tm-wrap tm-hero-grid">
-      <div>
-        <span class="tm-tag">[rust // shared-memory]</span>
-        <h1>Local inference on shared memory.</h1>
-        <p class="tm-hero-desc">
-          Dubu (<span lang="ko">두부</span>) compiles one Rust binary for GGUF inference, Hugging Face downloads, OpenAI HTTP endpoints, and ComfyUI jobs.
-        </p>
-        <ul class="tm-bullets">
-          <li>Catalog: <code>{SITE_META.hfCatalogRepo}</code> or any <code>owner/repo</code></li>
-          <li>Backends: HIP, Metal Native, WGPU, Vulkan, DX12, CUDA</li>
-          <li>Cluster: <code>usb4-rdma</code> (6.7 µs) and <code>usb4-ip</code></li>
-        </ul>
-        <div class="tm-cta-row">
-          <a class="tm-btn tm-btn-primary" href="#setup">$ dubu init --pull</a>
-          <a class="tm-btn" href={withBase('/docs/setup/')}>Setup docs</a>
-        </div>
+  <section class="mono-wrap mono-main">
+    <img class="mono-mark" src={withBase('/dubu-icon.svg')} alt="Dubu" width="28" height="28" />
+    <h1>Unified-memory AI engine.</h1>
+    <p class="mono-sub">Rust inference for GGUF models, OpenAI APIs, and USB4 clusters.</p>
+
+    <InstallBar variant="mono" multiLine={true} />
+
+    <div class="mono-spec-strip" aria-label="Technical specifications">
+      <div class="mono-spec-item">
+        <span class="mono-spec-label">ENGINE</span>
+        <span class="mono-spec-value">Rust + CubeCL</span>
       </div>
-
-      <div>
-        <div class="tm-console" aria-label="Example Dubu CLI output">
-          <div class="tm-console-bar">
-            <span>dubu-cli</span>
-            <span>sha256 verified</span>
-          </div>
-          <pre class="tm-console-pre"><code><span class="tm-prompt">$</span> dubu init --pull
-<span class="tm-dim">  Hardware    : Strix Halo / Apple Silicon / Adreno X2</span>
-<span class="tm-dim">  HF Catalog  : han-minhee/dubu-catalog@main</span>
-<span class="tm-ok">  Pulled      : qwen3-0.6b (610 MiB, sha256 OK)</span>
-
-<span class="tm-prompt">$</span> dubu up
-<span class="tm-dim">  API         : http://127.0.0.1:8080/v1</span>
-<span class="tm-ok">  Routes      : /chat/completions /responses /realtime</span></code></pre>
-        </div>
-
-        <div class="tm-budget-card">
-          <div class="tm-budget-head">
-            <span>UMA_BUDGET (128 GiB host)</span>
-            <span>NO_OOM</span>
-          </div>
-          <div class="tm-budget-bar" role="img" aria-label="Memory allocation: 64% model weights, 22% paged KV cache, 14% OS reserve">
-            <span class="tm-seg-weights"></span>
-            <span class="tm-seg-kv"></span>
-            <span class="tm-seg-os"></span>
-          </div>
-          <div class="tm-budget-legend">
-            <span>■ 64% Weights</span>
-            <span>■ 22% KV cache</span>
-            <span>■ 14% OS reserve</span>
-          </div>
-        </div>
+      <div class="mono-spec-item">
+        <span class="mono-spec-label">MODELS</span>
+        <span class="mono-spec-value">Hugging Face GGUF</span>
+      </div>
+      <div class="mono-spec-item">
+        <span class="mono-spec-label">SERVING</span>
+        <span class="mono-spec-value">OpenAI + ComfyUI</span>
+      </div>
+      <div class="mono-spec-item">
+        <span class="mono-spec-label">CLUSTER</span>
+        <span class="mono-spec-value">USB4 &middot; 6.7 &micro;s</span>
       </div>
     </div>
+
+    <nav class="mono-nav-strip" aria-label="Quick links">
+      <a href={withBase('/docs/setup/')}>Setup &rarr;</a>
+      <a href={withBase('/docs/engine/device-matrix/')}>Hardware &rarr;</a>
+      <a href={withBase('/docs/usb4/')}>USB4 &rarr;</a>
+    </nav>
   </section>
 
-  <section id="setup" class="tm-section">
-    <div class="tm-wrap">
-      <div class="tm-sec-label">[01 // setup]</div>
-      <h2>Install, pull, and serve</h2>
-      <InstallTabs />
-    </div>
-  </section>
-
-  <section id="subsystems" class="tm-section">
-    <div class="tm-wrap">
-      <div class="tm-sec-label">[02 // crates]</div>
-      <h2>Workspace crates</h2>
-      <div class="tm-mod-grid">
-        {crates.map((c) => (
-          <article class="tm-mod-card">
-            <code>{c.crate}</code>
-            <h3>{c.title}</h3>
-            <p>{c.desc}</p>
-          </article>
-        ))}
-      </div>
-    </div>
-  </section>
-
-  <section id="matrix" class="tm-section" style="border-block-end: 0;">
-    <div class="tm-wrap">
-      <div class="tm-sec-label">[03 // hardware]</div>
-      <h2>Target hardware</h2>
-      <div tabindex="0" role="region" aria-label="Target hardware matrix" class="table-wrapper">
-        <table>
-          <thead>
-            <tr>
-              <th>Target</th>
-              <th>Backends</th>
-              <th>Kernels</th>
-              <th>NPU and cluster</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <th>AMD Strix / Gorgon Halo</th>
-              <td><code>hip</code>, <code>wgpu</code></td>
-              <td>Wave32 16×16×16 WMMA</td>
-              <td>XDNA 2 · <code>usb4-rdma</code></td>
-            </tr>
-            <tr>
-              <th>Apple Silicon M1–M5 Ultra</th>
-              <td><code>metal-native</code>, <code>metal</code></td>
-              <td>Wave32 8×8×8 CMMA</td>
-              <td>ANE · Thunderbolt Bridge</td>
-            </tr>
-            <tr>
-              <th>Snapdragon X and X2</th>
-              <td><code>wgpu</code>, <code>dx12</code></td>
-              <td>Wave64 Row-Quad Q4_K</td>
-              <td>Hexagon HTP · USB4NET</td>
-            </tr>
-            <tr>
-              <th>Intel Core Ultra / NVIDIA</th>
-              <td><code>vulkan</code>, <code>cuda</code>, <code>dx12</code></td>
-              <td>Xe16 DP4A / Warp32 WMMA</td>
-              <td>Intel NPU · GB10 / RTX</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p>
-        <a class="tm-btn" href={withBase('/docs/engine/device-matrix/')}>Open device matrix</a>
-      </p>
-    </div>
-  </section>
-
-  <footer class="tm-footer">
-    <div class="tm-wrap" style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem;">
-      <span>MIT OR Apache-2.0</span>
-      <span><a href={withBase('/docs/')}>/docs/</a> · <a href={withBase('/docs/setup/')}>/docs/setup/</a></span>
-    </div>
+  <footer class="mono-wrap mono-footer">
+    <span>dubu &middot; MIT / Apache-2.0</span>
+    <span class="mono-footer-links">
+      <a href={withBase('/docs/')}>docs</a>
+      <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">github</a>
+    </span>
   </footer>
 
   <StylePreviewBar current="terminal-blueprint" />

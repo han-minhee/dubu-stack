@@ -1,405 +1,395 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import StylePreviewBar from '../../components/StylePreviewBar.astro';
-import { withBase } from '../../lib/paths';
+import { SITE_META, withBase } from '../../lib/paths';
 
-const stylesList = [
+const styles = [
   {
-    id: 'moon-landing',
-    name: '1. Moon Landing',
-    vibe: 'Dark starfield · Centered sections · 3x2 grid',
-    summary: 'Animated starfield hero, scroll-reactive header, feature grid, and hardware panels.',
-    buttonLabel: 'Preview Moon Landing',
+    id: 'moon',
+    title: '01 Moon',
+    vibe: 'Night sky, soy halo',
     href: '/styles/moon-landing/',
-    swatches: ['#0a0e0c', '#9ed9a2', '#f8f6ef', '#ebd09d'],
-    previewClass: 'thumb-moon',
   },
   {
-    id: 'editorial-tofu',
-    name: '2. Editorial Tofu',
-    vibe: 'Warm paper · Serif headings · Hairline rules',
-    summary: 'Daylight rice-paper layout with numbered margins and specification ledgers.',
-    buttonLabel: 'Preview Editorial Tofu',
+    id: 'tofu',
+    title: '02 Tofu',
+    vibe: 'Warm paper, serif',
     href: '/styles/editorial-tofu/',
-    swatches: ['#f7f3e9', '#1c2017', '#2d4a30', '#9b5d22'],
-    previewClass: 'thumb-editorial',
   },
   {
-    id: 'terminal-blueprint',
-    name: '3. Terminal Blueprint',
-    vibe: 'Blueprint grid · CLI session · RAM bar',
-    summary: 'Dark console layout with terminal output, UMA memory bar, and crate cards.',
-    buttonLabel: 'Preview Terminal Blueprint',
+    id: 'mono',
+    title: '03 Mono',
+    vibe: 'Graphite, pure spec',
     href: '/styles/terminal-blueprint/',
-    swatches: ['#0a0c0e', '#101418', '#34d399', '#f59e0b'],
-    previewClass: 'thumb-terminal',
   },
   {
-    id: 'bento-silicon',
-    name: '4. Bento Silicon',
-    vibe: 'Rounded cards · Asymmetric grid · Metric tiles',
-    summary: 'Adaptive Bento grid with bandwidth metrics, USB4 diagram, and API route chips.',
-    buttonLabel: 'Preview Bento Silicon',
+    id: 'ceramic',
+    title: '04 Ceramic',
+    vibe: 'Alabaster, soft shadow',
     href: '/styles/bento-silicon/',
-    swatches: ['#f2f4ef', '#ffffff', '#2b4c32', '#8f5f1e'],
-    previewClass: 'thumb-bento',
   },
-];
+] as const;
 ---
 
 <BaseLayout
-  title="Pick a landing page style"
-  description="Preview four Dubu landing page styles before selecting one for the homepage."
+  title="Choose a style"
+  description="Four minimal landing styles for Dubu: Moon, Tofu, Mono, and Ceramic."
   canonicalPath={withBase('/styles/')}
-  bodyClass="preview-padded"
+  hideChrome={true}
+  bodyClass="theme-gallery"
 >
-  <div class="container gallery-wrap">
-    <header class="gallery-head">
-      <span class="showcase-tag">Style previews</span>
-      <h1>Pick a landing page style</h1>
-      <p>
-        Four layouts using the same Dubu docs and setup commands. Open any preview to compare.
-      </p>
-    </header>
+  <header class="gal-wrap gal-topbar">
+    <a class="gal-brand" href={withBase('/')}>
+      <img src={withBase('/dubu-icon.svg')} alt="" width="22" height="22" />
+      <span>Dubu</span>
+    </a>
+    <nav class="gal-links" aria-label="Primary">
+      <a href={withBase('/docs/')}>Docs</a>
+      <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+    </nav>
+  </header>
 
-    <div class="gallery-grid">
-      {stylesList.map((item) => (
-        <article class="gallery-card">
-          <a class={`gallery-thumb ${item.previewClass}`} href={withBase(item.href)} aria-label={`Preview ${item.name}`}>
-            {item.id === 'moon-landing' && (
-              <div class="mini-moon">
-                <span class="mini-dot-star" style="top: 18%; left: 18%;"></span>
-                <span class="mini-dot-star" style="top: 28%; left: 72%;"></span>
-                <span class="mini-dot-star" style="top: 68%; left: 34%;"></span>
-                <div class="mini-moon-copy">
-                  <span class="mini-pill"></span>
-                  <span class="mini-h1"></span>
-                  <span class="mini-p"></span>
-                </div>
-                <img src={withBase('/dubu-icon.svg')} alt="" width="44" height="44" />
-              </div>
-            )}
-            {item.id === 'editorial-tofu' && (
-              <div class="mini-ed">
-                <div class="mini-ed-top"><span>DUBU</span><span>01 · 02 · 03</span></div>
-                <div class="mini-ed-cols">
-                  <div>
-                    <div class="mini-ed-serif">Unified AI</div>
-                    <div class="mini-ed-line"></div>
-                    <div class="mini-ed-line short"></div>
-                  </div>
-                  <div class="mini-ed-box"></div>
-                </div>
-              </div>
-            )}
-            {item.id === 'terminal-blueprint' && (
-              <div class="mini-tm">
-                <div class="mini-tm-bar">$ dubu init --pull</div>
-                <div class="mini-tm-body">
-                  <span>&gt; hf: han-minhee/dubu-catalog</span>
-                  <span>&gt; sha256: verified OK</span>
-                </div>
-                <div class="mini-tm-meter">
-                  <span style="width: 64%; background: #34d399;"></span>
-                  <span style="width: 22%; background: #60a5fa;"></span>
-                  <span style="width: 14%; background: #f59e0b;"></span>
-                </div>
-              </div>
-            )}
-            {item.id === 'bento-silicon' && (
-              <div class="mini-bn">
-                <div class="mini-bn-cell wide"></div>
-                <div class="mini-bn-cell accent"></div>
-                <div class="mini-bn-cell"></div>
-                <div class="mini-bn-cell"></div>
-                <div class="mini-bn-cell"></div>
-              </div>
-            )}
-          </a>
+  <section class="gal-wrap gal-main">
+    <h1>Choose a style</h1>
 
-          <div class="gallery-body">
-            <div class="gallery-meta-row">
-              <h2>{item.name}</h2>
-              <div class="swatch-row" aria-label="Color palette">
-                {item.swatches.map((hex) => (
-                  <span class="swatch-dot" style={`background:${hex};`} title={hex}></span>
-                ))}
+    <div class="gal-grid">
+      {styles.map((item) => (
+        <a class="gal-card" href={withBase(item.href)}>
+          <div class={`gal-thumb gal-thumb--${item.id}`} aria-hidden="true">
+            {item.id === 'moon' && (
+              <div class="m-moon">
+                <span class="m-star" style="inset-block-start: 18%; inset-inline-start: 22%;"></span>
+                <span class="m-star" style="inset-block-start: 28%; inset-inline-end: 20%;"></span>
+                <span class="m-star" style="inset-block-end: 24%; inset-inline-start: 30%;"></span>
+                <div class="m-moon-glow"></div>
+                <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
+                <div class="m-moon-bar"></div>
               </div>
-            </div>
-            <p class="gallery-vibe">{item.vibe}</p>
-            <p class="gallery-summary">{item.summary}</p>
-            <a class="btn btn-primary" href={withBase(item.href)} style="align-self: flex-start; margin-block-start: auto;">
-              {item.buttonLabel}
-            </a>
+            )}
+
+            {item.id === 'tofu' && (
+              <div class="m-tofu">
+                <div class="m-tofu-left">
+                  <span class="m-tofu-serif">Served locally.</span>
+                  <span class="m-tofu-rule"></span>
+                </div>
+                <div class="m-tofu-mat">
+                  <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
+                </div>
+              </div>
+            )}
+
+            {item.id === 'mono' && (
+              <div class="m-mono">
+                <div class="m-mono-lines">
+                  <span>$ dubu pull qwen3-0.6b</span>
+                  <span>$ dubu up</span>
+                </div>
+                <div class="m-mono-strip">
+                  <span>RUST</span>
+                  <span>GGUF</span>
+                  <span>USB4</span>
+                </div>
+              </div>
+            )}
+
+            {item.id === 'ceramic' && (
+              <div class="m-cer">
+                <div class="m-cer-tile wide"></div>
+                <div class="m-cer-tile"></div>
+                <div class="m-cer-tile"></div>
+              </div>
+            )}
           </div>
-        </article>
+
+          <div class="gal-meta">
+            <strong>{item.title}</strong>
+            <span>{item.vibe}</span>
+          </div>
+        </a>
       ))}
     </div>
-  </div>
+  </section>
 
   <StylePreviewBar current="gallery" />
 </BaseLayout>
 
 <style>
-  :global(body.preview-padded) {
-    padding-block-end: 5rem;
+  :global(body.theme-gallery) {
+    color-scheme: light dark;
+    background-color: light-dark(#f5f4f0, #0c0d0e);
+    color: light-dark(#151514, #f0efe9);
+    font-family: 'Inter', var(--font-sans);
+    padding-block-end: 4.5rem;
   }
 
-  .gallery-wrap {
-    padding-block: 2.5rem 3.5rem;
+  .gal-wrap {
+    inline-size: 100%;
+    max-inline-size: 62rem;
+    margin-inline: auto;
+    padding-inline: clamp(20px, 5vw, 3rem);
   }
 
-  .gallery-head {
-    max-inline-size: 46rem;
-    margin-block-end: 2rem;
-    display: grid;
-    gap: 0.65rem;
-  }
-
-  .gallery-head h1 {
-    font-size: clamp(2rem, 4.5vw, 3rem);
-    margin: 0;
-  }
-
-  .gallery-head p {
-    margin: 0;
-    color: var(--color-text-muted);
-  }
-
-  .gallery-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
-    gap: 1.35rem;
-  }
-
-  .gallery-card {
-    display: flex;
-    flex-direction: column;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-lg);
-    background: var(--color-surface);
-    overflow: hidden;
-  }
-
-  .gallery-thumb {
-    display: block;
-    block-size: 11.5rem;
-    padding: 1rem;
-    text-decoration: none;
-    border-block-end: 1px solid var(--color-border);
-    position: relative;
-    overflow: hidden;
-  }
-
-  .thumb-moon {
-    background: radial-gradient(circle at 75% 40%, #193022 0%, #0a0e0c 72%);
-    color: #f8f6ef;
-  }
-
-  .mini-moon {
-    block-size: 100%;
+  .gal-topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 1rem;
+    min-block-size: 4.5rem;
+  }
+
+  .gal-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    color: inherit;
+    text-decoration: none;
+    font-family: 'Space Grotesk', var(--font-sans);
+    font-size: 1rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+
+  .gal-brand img {
+    flex-shrink: 0;
+  }
+
+  .gal-links {
+    display: flex;
+    align-items: center;
+    gap: 1.5rem;
+  }
+
+  .gal-links a {
+    color: light-dark(#666560, #909296);
+    text-decoration: none;
+    font-size: 0.9rem;
+    font-weight: 500;
+    transition: color 140ms ease-out;
+  }
+
+  @media (hover: hover) {
+    .gal-links a:hover {
+      color: light-dark(#151514, #f0efe9);
+    }
+  }
+
+  .gal-main {
+    padding-block: clamp(2rem, 5vw, 3.75rem);
+  }
+
+  .gal-main h1 {
+    font-family: 'Space Grotesk', var(--font-sans);
+    font-size: clamp(2rem, 4.5vw, 3rem);
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.08;
+    margin-block: 0 2rem;
+  }
+
+  .gal-grid {
+    display: grid;
+    gap: 1.25rem;
+  }
+
+  @media (min-width: 44rem) {
+    .gal-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .gal-card {
+    display: flex;
+    flex-direction: column;
+    border-radius: 1rem;
+    border: 1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.1));
+    background: light-dark(#ffffff, #141518);
+    overflow: hidden;
+    text-decoration: none;
+    color: inherit;
+    transition: transform 160ms ease-out, border-color 160ms ease-out, box-shadow 160ms ease-out;
+  }
+
+  @media (hover: hover) {
+    .gal-card:hover {
+      transform: translateY(-2px);
+      border-color: light-dark(rgba(0, 0, 0, 0.22), rgba(230, 207, 160, 0.4));
+      box-shadow: 0 14px 32px -18px rgba(0, 0, 0, 0.35);
+    }
+  }
+
+  .gal-thumb {
+    block-size: 13rem;
+    padding: 1.35rem;
+    border-block-end: 1px solid light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08));
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* 01 Moon thumb */
+  .gal-thumb--moon {
+    background: #07080a;
+    color: #f3f1ea;
+  }
+
+  .m-moon {
+    block-size: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.9rem;
     position: relative;
   }
 
-  .mini-dot-star {
+  .m-star {
     position: absolute;
-    inline-size: 3px;
-    block-size: 3px;
+    inline-size: 2px;
+    block-size: 2px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.7);
+    background: rgba(243, 241, 234, 0.65);
   }
 
-  .mini-moon-copy {
-    display: grid;
-    gap: 0.45rem;
-    flex: 1;
-  }
-
-  .mini-pill {
-    inline-size: 4.5rem;
-    block-size: 0.5rem;
+  .m-moon-glow {
+    position: absolute;
+    inline-size: 7rem;
+    block-size: 7rem;
     border-radius: 999px;
-    background: rgba(158, 217, 162, 0.45);
+    background: radial-gradient(circle, rgba(230, 207, 160, 0.18), transparent 72%);
   }
 
-  .mini-h1 {
-    inline-size: 82%;
-    block-size: 1.15rem;
-    border-radius: 0.25rem;
-    background: linear-gradient(90deg, #9ed9a2, #f8f6ef, #ebd09d);
+  .m-moon img {
+    position: relative;
+    z-index: 1;
   }
 
-  .mini-p {
-    inline-size: 65%;
-    block-size: 0.55rem;
-    border-radius: 0.25rem;
-    background: rgba(255, 255, 255, 0.28);
+  .m-moon-bar {
+    position: relative;
+    z-index: 1;
+    inline-size: 9.5rem;
+    block-size: 1.35rem;
+    border-radius: 0.4rem;
+    border: 1px solid rgba(243, 241, 234, 0.16);
+    background: rgba(255, 255, 255, 0.05);
   }
 
-  .thumb-editorial {
-    background: #f7f3e9;
-    color: #1c2017;
+  /* 02 Tofu thumb */
+  .gal-thumb--tofu {
+    background: #f7f4ec;
+    color: #171614;
   }
 
-  .mini-ed {
+  .m-tofu {
     block-size: 100%;
     display: grid;
-    grid-template-rows: auto 1fr;
-    gap: 0.75rem;
-  }
-
-  .mini-ed-top {
-    display: flex;
-    justify-content: space-between;
-    font-size: 0.72rem;
-    font-weight: 700;
-    border-block-end: 1px solid #d8d2c1;
-    padding-block-end: 0.35rem;
-  }
-
-  .mini-ed-cols {
-    display: grid;
-    grid-template-columns: 1.2fr 0.8fr;
-    gap: 0.75rem;
+    grid-template-columns: 1.25fr 0.75fr;
+    gap: 1rem;
     align-items: center;
   }
 
-  .mini-ed-serif {
-    font-family: Georgia, serif;
-    font-size: 1.35rem;
-    font-weight: 700;
-    margin-block-end: 0.45rem;
+  .m-tofu-left {
+    display: grid;
+    gap: 0.7rem;
   }
 
-  .mini-ed-line {
-    block-size: 0.4rem;
-    background: #d8d2c1;
-    margin-block-end: 0.3rem;
+  .m-tofu-serif {
+    font-family: 'Instrument Serif', Georgia, serif;
+    font-size: 1.65rem;
+    line-height: 1;
+    color: #171614;
   }
 
-  .mini-ed-line.short {
-    inline-size: 65%;
+  .m-tofu-rule {
+    inline-size: 5rem;
+    block-size: 1px;
+    background: #9a6b32;
   }
 
-  .mini-ed-box {
-    block-size: 4.75rem;
-    border: 1px solid #2d4a30;
-    background: #fcfaf3;
+  .m-tofu-mat {
+    block-size: 6.75rem;
+    display: grid;
+    place-items: center;
+    background: #fbf9f3;
+    border: 1px solid #e0d9c9;
   }
 
-  .thumb-terminal {
-    background-color: #0a0c0e;
-    background-image:
-      linear-gradient(to right, rgba(52, 211, 153, 0.08) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(52, 211, 153, 0.08) 1px, transparent 1px);
-    background-size: 18px 18px;
-    color: #e7edf2;
+  /* 03 Mono thumb */
+  .gal-thumb--mono {
+    background: #0b0b0b;
+    color: #f0f0f0;
   }
 
-  .mini-tm {
+  .m-mono {
     block-size: 100%;
-    border: 1px solid #232c35;
-    border-radius: 4px;
-    background: #101418;
-    padding: 0.65rem 0.75rem;
-    display: grid;
-    gap: 0.45rem;
-    font-family: var(--font-mono);
-    font-size: 0.72rem;
-  }
-
-  .mini-tm-bar {
-    color: #34d399;
-    font-weight: 700;
-  }
-
-  .mini-tm-body {
-    display: grid;
-    gap: 0.2rem;
-    color: #8b98a5;
-  }
-
-  .mini-tm-meter {
-    display: flex;
-    block-size: 0.55rem;
-    border-radius: 2px;
-    overflow: hidden;
-    align-self: end;
-  }
-
-  .thumb-bento {
-    background: #e9ede6;
-  }
-
-  .mini-bn {
-    block-size: 100%;
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    grid-template-rows: 1fr 1fr;
-    gap: 0.45rem;
-  }
-
-  .mini-bn-cell {
-    border-radius: 0.6rem;
-    background: #ffffff;
-    border: 1px solid rgba(21, 25, 20, 0.1);
-  }
-
-  .mini-bn-cell.wide {
-    grid-column: span 2;
-  }
-
-  .mini-bn-cell.accent {
-    background: #2b4c32;
-  }
-
-  .gallery-body {
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
-    padding: 1.25rem;
-    flex: 1;
-  }
-
-  .gallery-meta-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
+    padding: 0.9rem 1rem;
+    border-radius: 0.4rem;
+    border: 1px solid #242424;
+    background: #131313;
+    font-family: 'JetBrains Mono', var(--font-mono);
+    font-size: 0.75rem;
   }
 
-  .gallery-body h2 {
-    margin: 0;
-    font-size: 1.2rem;
+  .m-mono-lines {
+    display: grid;
+    gap: 0.35rem;
+    color: #f0f0f0;
   }
 
-  .swatch-row {
-    display: inline-flex;
-    gap: 0.3rem;
+  .m-mono-strip {
+    display: flex;
+    gap: 1.25rem;
+    padding-block-start: 0.65rem;
+    border-block-start: 1px solid #242424;
+    font-size: 0.68rem;
+    color: #e5a93c;
+    letter-spacing: 0.06em;
   }
 
-  .swatch-dot {
-    inline-size: 0.85rem;
-    block-size: 0.85rem;
-    border-radius: 999px;
-    border: 1px solid var(--color-border-strong);
+  /* 04 Ceramic thumb */
+  .gal-thumb--ceramic {
+    background: #f4f4f1;
   }
 
-  .gallery-vibe {
-    margin: 0;
-    font-size: 0.82rem;
-    font-weight: 700;
-    color: var(--color-accent);
+  .m-cer {
+    block-size: 100%;
+    display: grid;
+    grid-template-columns: 1.4fr 1fr 1fr;
+    gap: 0.65rem;
+    align-items: center;
   }
 
-  .gallery-summary {
-    margin: 0 0 0.5rem;
-    font-size: 0.92rem;
-    color: var(--color-text-muted);
+  .m-cer-tile {
+    block-size: 6.25rem;
+    border-radius: 0.85rem;
+    border: 1px solid transparent;
+    background: #ffffff;
+    box-shadow: 0 0 0 1px oklch(0 0 0 / 0.06), 0 10px 24px -14px oklch(0 0 0 / 0.14);
+  }
+
+  .m-cer-tile.wide {
+    block-size: 7.5rem;
+  }
+
+  .gal-meta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 1rem 1.25rem;
+  }
+
+  .gal-meta strong {
+    font-family: 'Space Grotesk', var(--font-sans);
+    font-size: 1rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .gal-meta span {
+    font-size: 0.86rem;
+    color: light-dark(#666560, #909296);
   }
 </style>

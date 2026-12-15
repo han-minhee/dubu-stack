@@ -1,252 +1,72 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
-import InstallTabs from '../../components/InstallTabs.astro';
+import InstallBar from '../../components/InstallBar.astro';
 import StylePreviewBar from '../../components/StylePreviewBar.astro';
 import { SITE_META, withBase } from '../../lib/paths';
 import '../../styles/style-editorial.css';
-
-const invariants = [
-  {
-    title: 'Shared RAM layout',
-    body: 'Repacks Q4_K, Q8_0, and MoE weights into contiguous GPU-readable streams in unified memory.',
-  },
-  {
-    title: 'Memory and thermal limits',
-    body: 'Budgets model weights, KV cache, and OS reserves before starting inference or media jobs.',
-  },
-  {
-    title: 'Hugging Face pulls',
-    body: 'Downloads from han-minhee/dubu-catalog or any owner/repo with HTTP resume and SHA-256 verification.',
-  },
-  {
-    title: 'Two-host USB4 links',
-    body: 'Splits models across machines over Linux usb4-rdma or cross-OS usb4-ip.',
-  },
-];
-
-const readingList = [
-  { title: 'Easy setup and Hugging Face', meta: 'dubu init · dubu pull · dubu up', href: '/docs/setup/' },
-  { title: 'Hardware and cluster matrix', meta: 'AMD Halo · Apple Silicon · Snapdragon X · NVIDIA', href: '/docs/engine/device-matrix/' },
-  { title: 'Two hosts over USB4', meta: 'usb4-rdma and usb4-ip', href: '/docs/usb4/' },
-  { title: 'Linux appliance', meta: 'Pingap TLS · ComfyUI · Thermal guards', href: '/docs/deployment/' },
-  { title: 'Benchmark pipeline', meta: 'Goodput · KLD · RULER · Pareto', href: '/docs/engine/benchmark-pipeline/' },
-];
 ---
 
 <BaseLayout
-  title="Editorial Tofu style"
-  description="Style preview 2: Warm paper layout with serif headings, hairline rules, and specification tables."
+  title="Tofu · Style 2"
+  description="Dubu landing style 2: warm rice paper, serif display typography, and hairline index."
   canonicalPath={withBase('/styles/editorial-tofu/')}
   hideChrome={true}
-  bodyClass="theme-editorial"
+  bodyClass="theme-tofu"
 >
-  <header class="ed-masthead">
-    <div class="ed-container ed-masthead-inner">
-      <a class="ed-brand" href={withBase('/styles/editorial-tofu/')}>
+  <header class="tofu-topbar">
+    <div class="tofu-wrap tofu-topbar-inner">
+      <a class="tofu-brand" href={withBase('/styles/editorial-tofu/')}>
         <span>Dubu</span>
         <span lang="ko">두부</span>
       </a>
-
-      <nav class="ed-nav" aria-label="Editorial navigation">
-        <a href="#setup">01 Setup</a>
-        <a href="#invariants">02 Design</a>
-        <a href="#silicon">03 Hardware</a>
+      <nav class="tofu-links" aria-label="Primary">
         <a href={withBase('/docs/')}>Docs</a>
         <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
-        <button type="button" class="icon-btn" id="open-search-btn" aria-label="Search documentation">
-          <span>Search</span>
-        </button>
-        <button
-          type="button"
-          id="theme-toggle"
-          class="icon-btn"
-          aria-label="Switch theme"
-          data-label-to-dark="Switch to dark theme"
-          data-label-to-light="Switch to light theme"
-        >
-          <span class="theme-icon-light" aria-hidden="true">Dark</span>
-          <span class="theme-icon-dark" aria-hidden="true">Light</span>
-        </button>
       </nav>
     </div>
   </header>
 
-  <section class="ed-hero">
-    <div class="ed-container ed-hero-grid">
+  <section class="tofu-hero">
+    <div class="tofu-wrap tofu-hero-grid">
       <div>
-        <p class="ed-kicker">Dubu · Rust inference engine</p>
-        <h1>Run models on shared memory.</h1>
-        <p class="ed-hero-lede">
-          Dubu (<span lang="ko">두부</span>) means tofu in Korean. Run GGUF models from the terminal, serve an OpenAI-compatible API, or send image and video jobs to ComfyUI.
-        </p>
-        <div class="ed-actions">
-          <a class="ed-btn-primary" href="#setup">Get started</a>
-          <a class="ed-btn-secondary" href={withBase('/docs/')}>Read docs</a>
+        <h1>Shared-memory AI,<br /><em>served locally.</em></h1>
+        <p class="tofu-lead">Pure Rust. Hugging Face GGUF. OpenAI and ComfyUI.</p>
+        <div class="tofu-install-wrap">
+          <InstallBar variant="tofu" />
         </div>
+        <a class="tofu-doc-link" href={withBase('/docs/')}>Read documentation &#8599;</a>
       </div>
 
-      <aside class="ed-spec-card" aria-label="Workspace summary">
-        <div class="ed-spec-head">
-          <div>
-            <div class="ed-num">WORKSPACE</div>
-            <strong>han-minhee/dubu-stack</strong>
-          </div>
-          <img src={withBase('/dubu-icon.svg')} alt="" width="56" height="56" />
-        </div>
-        <dl class="ed-spec-list">
-          <div class="ed-spec-row">
-            <dt>Model catalog</dt>
-            <dd><code>{SITE_META.hfCatalogRepo}</code></dd>
-          </div>
-          <div class="ed-spec-row">
-            <dt>Starter model</dt>
-            <dd><code>qwen3-0.6b</code> (0.6 GiB)</dd>
-          </div>
-          <div class="ed-spec-row">
-            <dt>Backends</dt>
-            <dd>HIP · Metal · WGPU · CUDA</dd>
-          </div>
-          <div class="ed-spec-row">
-            <dt>Multi-host</dt>
-            <dd><code>usb4-rdma</code> / <code>usb4-ip</code></dd>
-          </div>
-          <div class="ed-spec-row">
-            <dt>Endpoints</dt>
-            <dd>OpenAI · Realtime · ComfyUI</dd>
-          </div>
-        </dl>
-      </aside>
+      <figure class="tofu-plate">
+        <img src={withBase('/dubu-icon.svg')} alt="Dubu emblem" width="136" height="136" />
+        <figcaption class="tofu-plate-caption">
+          <span lang="ko">두부</span> &middot; Unified Memory
+        </figcaption>
+      </figure>
     </div>
   </section>
 
-  <section id="setup" class="ed-section">
-    <div class="ed-container ed-section-grid">
-      <div class="ed-margin-meta">
-        <span class="ed-num">01 / SETUP</span>
-        <h2>Get started</h2>
-        <p>Write hardware defaults, download verified weights, and start serving.</p>
-      </div>
-
-      <div>
-        <InstallTabs />
-        <div class="ed-ledger">
-          <div class="ed-ledger-item">
-            <h3><code>dubu init --pull</code></h3>
-            <p>Writes <code>config.json</code> for your GPU and RAM and pulls <code>qwen3-0.6b</code>.</p>
-          </div>
-          <div class="ed-ledger-item">
-            <h3><code>dubu pull &lt;model&gt;</code></h3>
-            <p>Downloads from <code>han-minhee/dubu-catalog</code> or any Hugging Face <code>owner/repo</code>.</p>
-          </div>
-          <div class="ed-ledger-item">
-            <h3><code>dubu up</code></h3>
-            <p>Starts the local OpenAI-compatible HTTP server on port 8080.</p>
-          </div>
-          <div class="ed-ledger-item">
-            <h3><code>dubu init --mode appliance</code></h3>
-            <p>Creates <code>secrets/api_key</code>, <code>model.json</code>, and Docker Compose <code>.env</code>.</p>
-          </div>
-        </div>
-      </div>
+  <section class="tofu-wrap tofu-index" aria-label="Specifications">
+    <div class="tofu-index-row">
+      <span class="tofu-index-key">01 Setup</span>
+      <p class="tofu-index-val"><code>dubu init --pull</code>, then <code>dubu up</code></p>
+    </div>
+    <div class="tofu-index-row">
+      <span class="tofu-index-key">02 Hardware</span>
+      <p class="tofu-index-val">AMD Halo, Apple Silicon, Snapdragon X, Intel, NVIDIA</p>
+    </div>
+    <div class="tofu-index-row">
+      <span class="tofu-index-key">03 Cluster</span>
+      <p class="tofu-index-val">Two hosts over <code>usb4-rdma</code> or <code>usb4-ip</code></p>
     </div>
   </section>
 
-  <section id="invariants" class="ed-section">
-    <div class="ed-container ed-section-grid">
-      <div class="ed-margin-meta">
-        <span class="ed-num">02 / DESIGN</span>
-        <h2>Shared memory first</h2>
-        <p>No duplicate CPU/GPU weight copies and explicit RAM budgets.</p>
-      </div>
-
-      <div class="ed-ledger" style="margin-block-start: 0;">
-        {invariants.map((item) => (
-          <div class="ed-ledger-item">
-            <h3>{item.title}</h3>
-            <p>{item.body}</p>
-          </div>
-        ))}
-      </div>
-    </div>
-  </section>
-
-  <section id="silicon" class="ed-section">
-    <div class="ed-container ed-section-grid">
-      <div class="ed-margin-meta">
-        <span class="ed-num">03 / HARDWARE</span>
-        <h2>Supported targets</h2>
-        <p>Backends and NPU offload paths by platform.</p>
-      </div>
-
-      <div>
-        <div tabindex="0" role="region" aria-label="Supported hardware targets" class="table-wrapper" style="margin-block-start: 0;">
-          <table>
-            <thead>
-              <tr>
-                <th>Hardware</th>
-                <th>OS</th>
-                <th>Backends</th>
-                <th>NPU and cluster</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th>AMD Strix and Gorgon Halo</th>
-                <td>Linux / Windows</td>
-                <td><code>hip</code>, <code>wgpu</code></td>
-                <td>AMD XDNA 2 · <code>usb4-rdma</code></td>
-              </tr>
-              <tr>
-                <th>Apple Silicon M1–M5 Ultra</th>
-                <td>macOS</td>
-                <td><code>metal-native</code>, <code>metal</code></td>
-                <td>Apple Neural Engine · Thunderbolt Bridge</td>
-              </tr>
-              <tr>
-                <th>Snapdragon X and X2</th>
-                <td>Windows Arm64</td>
-                <td><code>wgpu</code>, <code>dx12</code></td>
-                <td>Hexagon HTP · USB4NET</td>
-              </tr>
-              <tr>
-                <th>Intel Core Ultra and NVIDIA</th>
-                <td>Linux / Windows</td>
-                <td><code>vulkan</code>, <code>cuda</code>, <code>dx12</code></td>
-                <td>Intel NPU · GB10 / RTX</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="ed-section" style="border-block-end: 0;">
-    <div class="ed-container ed-section-grid">
-      <div class="ed-margin-meta">
-        <span class="ed-num">04 / DOCS</span>
-        <h2>Guides</h2>
-        <p>Technical documentation from the repository.</p>
-      </div>
-
-      <ul class="ed-reading-list">
-        {readingList.map((entry) => (
-          <li>
-            <a href={withBase(entry.href)}>
-              <strong>{entry.title}</strong>
-              <span>{entry.meta}</span>
-            </a>
-          </li>
-        ))}
-      </ul>
-    </div>
-  </section>
-
-  <footer class="ed-footer">
-    <div class="ed-container ed-footer-inner">
-      <span>Dubu (<span lang="ko">두부</span>) · MIT OR Apache-2.0</span>
-      <span><a href={withBase('/docs/')}>All docs</a> · <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a></span>
-    </div>
+  <footer class="tofu-wrap tofu-footer">
+    <span>Dubu (<span lang="ko">두부</span>) &middot; MIT / Apache-2.0</span>
+    <span class="tofu-footer-links">
+      <a href={withBase('/docs/')}>Docs</a>
+      <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+    </span>
   </footer>
 
   <StylePreviewBar current="editorial-tofu" />

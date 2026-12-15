@@ -9,13 +9,8 @@ interface Props {
 const { currentPath, heroOverlay = false } = Astro.props;
 const homeHref = withBase('/');
 const docsHref = withBase('/docs/');
-const setupHref = withBase('/docs/setup/');
-const hardwareHref = withBase('/docs/engine/device-matrix/');
 
-const isHome = currentPath === homeHref || currentPath === '/';
-const isSetup = currentPath.startsWith(setupHref);
-const isHardware = currentPath.startsWith(hardwareHref);
-const isDocs = currentPath.startsWith(docsHref) && !isSetup && !isHardware;
+const isDocs = currentPath.startsWith(docsHref);
 ---
 
 <header
@@ -43,9 +38,6 @@ const isDocs = currentPath.startsWith(docsHref) && !isSetup && !isHardware;
         </button>
 
         <ul id="site-menu" class="site-menu">
-          <li><a href={isHome ? '#setup' : setupHref} aria-current={isSetup ? 'page' : undefined}>Setup</a></li>
-          <li><a href={isHome ? '#features' : withBase('/docs/architecture/')}>Features</a></li>
-          <li><a href={isHome ? '#compatibility' : hardwareHref} aria-current={isHardware ? 'page' : undefined}>Hardware</a></li>
           <li><a href={docsHref} aria-current={isDocs ? 'page' : undefined}>Docs</a></li>
           <li><a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a></li>
         </ul>

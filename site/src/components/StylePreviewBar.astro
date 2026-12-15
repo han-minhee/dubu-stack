@@ -8,95 +8,77 @@ interface Props {
 const { current } = Astro.props;
 
 const items = [
-  { id: 'gallery', label: 'Compare all', href: withBase('/styles/') },
-  { id: 'moon-landing', label: '1. Moon Landing', href: withBase('/styles/moon-landing/') },
-  { id: 'editorial-tofu', label: '2. Editorial Tofu', href: withBase('/styles/editorial-tofu/') },
-  { id: 'terminal-blueprint', label: '3. Terminal Blueprint', href: withBase('/styles/terminal-blueprint/') },
-  { id: 'bento-silicon', label: '4. Bento Silicon', href: withBase('/styles/bento-silicon/') },
+  { id: 'gallery', label: 'All', title: 'All styles', href: withBase('/styles/') },
+  { id: 'moon-landing', label: '1', title: '1 · Moon', href: withBase('/styles/moon-landing/') },
+  { id: 'editorial-tofu', label: '2', title: '2 · Tofu', href: withBase('/styles/editorial-tofu/') },
+  { id: 'terminal-blueprint', label: '3', title: '3 · Mono', href: withBase('/styles/terminal-blueprint/') },
+  { id: 'bento-silicon', label: '4', title: '4 · Ceramic', href: withBase('/styles/bento-silicon/') },
 ] as const;
 ---
 
-<nav class="style-switcher-bar" aria-label="Landing page style switcher">
-  <span class="style-switcher-label">Styles</span>
-  <div class="style-switcher-links">
-    {items.map((item) => (
-      <a
-        href={item.href}
-        aria-current={current === item.id ? 'page' : undefined}
-      >
-        {item.label}
-      </a>
-    ))}
-  </div>
+<nav class="style-pill" aria-label="Style switcher">
+  {items.map((item) => (
+    <a
+      href={item.href}
+      aria-label={item.title}
+      title={item.title}
+      aria-current={current === item.id ? 'page' : undefined}
+    >
+      {item.label}
+    </a>
+  ))}
 </nav>
 
 <style>
-  .style-switcher-bar {
+  .style-pill {
     position: fixed;
-    inset-block-end: 0.9rem;
-    inset-inline: 0;
-    margin-inline: auto;
-    inline-size: fit-content;
-    max-inline-size: calc(100dvw - 1.5rem);
+    inset-block-end: 1rem;
+    inset-inline-end: 1rem;
     z-index: 60;
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.45rem 0.65rem;
-    border-radius: 999px;
-    border: 1px solid rgba(182, 227, 185, 0.35);
-    background: rgba(14, 18, 16, 0.9);
-    color: #eef0e6;
-    backdrop-filter: blur(12px);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  .style-switcher-label {
-    font-size: 0.72rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: #b4c2b2;
-    padding-inline: 0.45rem 0.25rem;
-    white-space: nowrap;
-  }
-
-  .style-switcher-links {
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-  }
-
-  .style-switcher-links a {
     display: inline-flex;
     align-items: center;
-    min-block-size: 2rem;
-    padding: 0.25rem 0.72rem;
+    gap: 0.2rem;
+    padding: 0.28rem;
     border-radius: 999px;
-    border: 1px solid transparent;
-    color: #e2e8df;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(14, 15, 18, 0.82);
+    backdrop-filter: blur(12px);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.24);
+  }
+
+  .style-pill a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 1.85rem;
+    min-block-size: 1.85rem;
+    padding-inline: 0.52rem;
+    border-radius: 999px;
+    color: rgba(243, 241, 234, 0.74);
     text-decoration: none;
-    font-size: 0.82rem;
+    font-family: 'Inter', var(--font-sans, sans-serif);
+    font-size: 0.76rem;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    transition: background-color 140ms ease-out, color 140ms ease-out;
+  }
+
+  @media (hover: hover) {
+    .style-pill a:hover {
+      background: rgba(255, 255, 255, 0.1);
+      color: #f3f1ea;
+    }
+  }
+
+  .style-pill a[aria-current='page'] {
+    background: #f3f1ea;
+    color: #0b0b0c;
     font-weight: 600;
-    white-space: nowrap;
-    transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out;
   }
 
-  .style-switcher-links a:hover {
-    background: rgba(255, 255, 255, 0.12);
-    color: #ffffff;
-  }
-
-  .style-switcher-links a[aria-current="page"] {
-    background: #9ed9a2;
-    border-color: #9ed9a2;
-    color: #0b140d;
-  }
-
-  .style-switcher-links a:focus-visible {
-    outline: 2px solid #9ed9a2;
+  .style-pill a:focus-visible {
+    outline: 2px solid #e6cfa0;
     outline-offset: 2px;
   }
 </style>

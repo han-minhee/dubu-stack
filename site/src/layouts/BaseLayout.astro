@@ -45,6 +45,12 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalUrl} />
     <link rel="icon" type="image/svg+xml" href={withBase('/dubu-icon.svg')} />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
+    />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content={SITE_META.name} />
     <meta property="og:title" content={fullTitle} />
@@ -108,6 +114,7 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
 
         var announcer = document.getElementById('copy-announcer');
         document.querySelectorAll('pre').forEach(function (pre) {
+          if (pre.hasAttribute('data-no-auto-copy') || pre.closest('[data-custom-copy]')) return;
           if (!pre.parentElement || !pre.parentElement.classList.contains('code-wrap')) {
             var wrap = document.createElement('div');
             wrap.className = 'code-wrap';

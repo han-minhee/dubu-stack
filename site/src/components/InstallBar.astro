@@ -1,0 +1,294 @@
+---
+interface Props {
+  variant: 'moon' | 'tofu' | 'mono' | 'ceramic';
+  multiLine?: boolean;
+}
+
+const { variant, multiLine = false } = Astro.props;
+
+const unixSingle =
+  'curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh | bash';
+const winSingle =
+  'irm https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.ps1 | iex';
+
+const unixMulti = [unixSingle, 'dubu pull qwen3-0.6b', 'dubu up'].join('\n');
+const winMulti = [winSingle, 'dubu pull qwen3-0.6b', 'dubu up'].join('\n');
+
+const unixCmd = multiLine ? unixMulti : unixSingle;
+const winCmd = multiLine ? winMulti : winSingle;
+---
+
+<div
+  class:list={['install-bar', multiLine && 'install-bar--multi']}
+  data-install-bar
+  data-variant={variant}
+  data-custom-copy
+  data-cmd-unix={unixCmd}
+  data-cmd-windows={winCmd}
+>
+  <div class="install-bar-head">
+    <div class="install-os-toggle" role="group" aria-label="Operating system">
+      <button type="button" class="install-os-btn" data-os="unix" aria-pressed="true">
+        Unix
+      </button>
+      <span class="install-os-sep" aria-hidden="true">/</span>
+      <button type="button" class="install-os-btn" data-os="windows" aria-pressed="false">
+        Windows
+      </button>
+    </div>
+
+    <button type="button" class="install-copy-btn" aria-label="Copy install command">
+      Copy
+    </button>
+  </div>
+
+  <div class="install-code-row">
+    {multiLine ? (
+      <pre class="install-pre" data-no-auto-copy><code data-install-code>{unixCmd}</code></pre>
+    ) : (
+      <div class="install-single-line">
+        <span class="install-prompt" aria-hidden="true">$</span>
+        <code class="install-code" data-install-code>{unixCmd}</code>
+      </div>
+    )}
+  </div>
+</div>
+
+<script is:inline>
+  (function () {
+    document.querySelectorAll('[data-install-bar]').forEach(function (bar) {
+      if (bar.dataset.bound === 'true') return;
+      bar.dataset.bound = 'true';
+
+      var codeEl = bar.querySelector('[data-install-code]');
+      var osBtns = bar.querySelectorAll('[data-os]');
+      var copyBtn = bar.querySelector('.install-copy-btn');
+      var announcer = document.getElementById('copy-announcer');
+      var activeOs = 'unix';
+
+      function getCmd(os) {
+        return os === 'windows' ? bar.dataset.cmdWindows || '' : bar.dataset.cmdUnix || '';
+      }
+
+      function setOs(os) {
+        activeOs = os === 'windows' ? 'windows' : 'unix';
+        if (codeEl) codeEl.textContent = getCmd(activeOs);
+        osBtns.forEach(function (btn) {
+          btn.setAttribute('aria-pressed', btn.dataset.os === activeOs ? 'true' : 'false');
+        });
+      }
+
+      osBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setOs(btn.dataset.os || 'unix');
+        });
+      });
+
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          var text = getCmd(activeOs);
+          if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+          navigator.clipboard.writeText(text).then(function () {
+            copyBtn.textContent = 'Copied';
+            if (announcer) announcer.textContent = 'Install command copied to clipboard.';
+            setTimeout(function () {
+              copyBtn.textContent = 'Copy';
+            }, 1500);
+          });
+        });
+      }
+    });
+  })();
+</script>
+
+<style>
+  .install-bar {
+    inline-size: 100%;
+    max-inline-size: 42rem;
+    border-radius: 0.75rem;
+    border: 1px solid var(--ib-border, rgba(255, 255, 255, 0.14));
+    background: var(--ib-bg, rgba(255, 255, 255, 0.04));
+    color: var(--ib-ink, #f3f1ea);
+    box-shadow: var(--ib-shadow, none);
+    overflow: hidden;
+    text-align: start;
+  }
+
+  .install-bar[data-variant='moon'] {
+    --ib-bg: rgba(255, 255, 255, 0.04);
+    --ib-head-bg: rgba(255, 255, 255, 0.02);
+    --ib-border: rgba(243, 241, 234, 0.14);
+    --ib-ink: #f3f1ea;
+    --ib-muted: #8a8d93;
+    --ib-accent: #e6cfa0;
+    --ib-focus: #e6cfa0;
+    backdrop-filter: blur(12px);
+  }
+
+  .install-bar[data-variant='tofu'] {
+    --ib-bg: #fbf9f3;
+    --ib-head-bg: #f4f0e4;
+    --ib-border: #dfd8c7;
+    --ib-ink: #171614;
+    --ib-muted: #686358;
+    --ib-accent: #9a6b32;
+    --ib-focus: #9a6b32;
+    border-radius: 0.35rem;
+  }
+
+  .install-bar[data-variant='mono'] {
+    --ib-bg: #131313;
+    --ib-head-bg: #181818;
+    --ib-border: #262626;
+    --ib-ink: #f0f0f0;
+    --ib-muted: #828282;
+    --ib-accent: #e5a93c;
+    --ib-focus: #e5a93c;
+    max-inline-size: 100%;
+    border-radius: 0.5rem;
+  }
+
+  .install-bar[data-variant='ceramic'] {
+    --ib-bg: #ffffff;
+    --ib-head-bg: #fafaf7;
+    --ib-border: transparent;
+    --ib-ink: #121211;
+    --ib-muted: #666660;
+    --ib-accent: #161614;
+    --ib-focus: #161614;
+    --ib-shadow: 0 0 0 1px oklch(0 0 0 / 0.07), 0 12px 30px -16px oklch(0 0 0 / 0.14);
+    border-radius: 0.9rem;
+  }
+
+  .install-bar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.45rem 0.85rem;
+    background: var(--ib-head-bg);
+    border-block-end: 1px solid var(--ib-border, rgba(128, 128, 128, 0.16));
+  }
+
+  .install-bar[data-variant='ceramic'] .install-bar-head {
+    border-block-end-color: oklch(0 0 0 / 0.07);
+  }
+
+  .install-os-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .install-os-sep {
+    font-size: 0.75rem;
+    color: var(--ib-muted);
+    opacity: 0.6;
+  }
+
+  .install-os-btn,
+  .install-copy-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--ib-muted);
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-size: 0.78rem;
+    font-weight: 500;
+    line-height: 1;
+    min-block-size: 1.85rem;
+    padding: 0.25rem 0.45rem;
+    border-radius: 0.3rem;
+    cursor: pointer;
+    transition: color 140ms ease-out, background-color 140ms ease-out;
+  }
+
+  .install-os-btn[aria-pressed='true'] {
+    color: var(--ib-ink);
+    font-weight: 600;
+  }
+
+  .install-copy-btn {
+    font-family: var(--font-mono, monospace);
+    color: var(--ib-ink);
+    border: 1px solid var(--ib-border, rgba(128, 128, 128, 0.22));
+    padding-inline: 0.6rem;
+  }
+
+  .install-bar[data-variant='ceramic'] .install-copy-btn {
+    border-color: oklch(0 0 0 / 0.12);
+  }
+
+  @media (hover: hover) {
+    .install-os-btn:hover,
+    .install-copy-btn:hover {
+      color: var(--ib-accent);
+    }
+  }
+
+  .install-os-btn:focus-visible,
+  .install-copy-btn:focus-visible {
+    outline: 2px solid var(--ib-focus);
+    outline-offset: 2px;
+  }
+
+  .install-code-row {
+    padding: 0.78rem 0.95rem;
+    min-inline-size: 0;
+  }
+
+  .install-single-line {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-inline-size: 0;
+  }
+
+  .install-prompt {
+    flex-shrink: 0;
+    font-family: var(--font-mono, monospace);
+    font-size: 0.85rem;
+    color: var(--ib-accent);
+    user-select: none;
+  }
+
+  .install-code {
+    display: block;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-family: 'JetBrains Mono', var(--font-mono, monospace);
+    font-size: 0.84rem;
+    line-height: 1.5;
+    color: var(--ib-ink);
+  }
+
+  .install-pre {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    overflow-x: auto;
+    scrollbar-width: none;
+    font-family: 'JetBrains Mono', var(--font-mono, monospace);
+    font-size: 0.85rem;
+    line-height: 1.7;
+    color: var(--ib-ink);
+  }
+
+  .install-pre code {
+    display: block;
+    min-inline-size: 0;
+    white-space: pre;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+  }
+</style>
