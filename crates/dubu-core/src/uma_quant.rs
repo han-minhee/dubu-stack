@@ -121,7 +121,7 @@ pub fn fwht_blocks32(data: &mut [f32]) -> Result<()> {
 }
 
 /// Pack 4 rows' UE5M3 scales per block into `[row_quad][blk]` `u32` words.
-fn pack_rowquad_ue5m3_scales(
+pub(crate) fn pack_rowquad_ue5m3_scales(
     scales_row_major: &[u8],
     rows: usize,
     blocks_per_row: usize,
@@ -146,7 +146,12 @@ fn pack_rowquad_ue5m3_scales(
 
 /// Unpack one row's UE5M3 scale for block `b` from Row-Quad packed `scales`.
 #[inline]
-fn unpack_rowquad_ue5m3(scales: &[u32], blocks_per_row: usize, row: usize, b: usize) -> f32 {
+pub(crate) fn unpack_rowquad_ue5m3(
+    scales: &[u32],
+    blocks_per_row: usize,
+    row: usize,
+    b: usize,
+) -> f32 {
     let rq = row / 4;
     let r = row % 4;
     let word = scales[rq * blocks_per_row + b];
@@ -183,7 +188,7 @@ impl RepackedUQ4Bf {
     }
 }
 
-fn validate_quant_shape(
+pub(crate) fn validate_quant_shape(
     name: &str,
     weights: &[f32],
     rows: usize,
@@ -211,7 +216,7 @@ fn validate_quant_shape(
     Ok(())
 }
 
-fn validate_imatrix(name: &str, cols: usize, imp: Option<&[f32]>) -> Result<()> {
+pub(crate) fn validate_imatrix(name: &str, cols: usize, imp: Option<&[f32]>) -> Result<()> {
     if let Some(im) = imp
         && im.len() != cols
     {
@@ -917,7 +922,7 @@ fn init_u3_tmac_indices(buf: &[f32; 32], scale: f32) -> [u8; 32] {
 /// Since normalized `H_32` has `H_{jk} = ±1/sqrt(32)` and `H_{jk}^2 = 1/32` identically,
 /// shifting rotated coordinate `k` by `delta` changes `sum_j d_j (r_j - w_j)^2` by
 /// `2 * delta * (H_32 * (d ⊙ e))[k] + delta^2 * mean(d)`.
-fn refine_fwht_block32_with_imatrix(
+pub(crate) fn refine_fwht_block32_with_imatrix(
     orig: &[f32],
     imp32: &[f32],
     scale: f32,
@@ -1009,7 +1014,7 @@ fn refine_fwht_block32_with_imatrix(
 }
 
 #[inline]
-fn block32_symmetric_q_err(
+pub(crate) fn block32_symmetric_q_err(
     orig: &[f32],
     fwht_buf: &[f32; 32],
     scale: f32,
@@ -1051,7 +1056,11 @@ fn block32_u3_tmac_err(orig: &[f32], fwht_buf: &[f32; 32], scale: f32, imp: Opti
 }
 
 #[inline]
-fn search_best_ue5m3_byte<F: Fn(f32) -> f32>(rms_scale: f32, amax_scale: f32, eval_err: F) -> u8 {
+pub(crate) fn search_best_ue5m3_byte<F: Fn(f32) -> f32>(
+    rms_scale: f32,
+    amax_scale: f32,
+    eval_err: F,
+) -> u8 {
     let center = f32_to_ue5m3(rms_scale);
     let max_b = f32_to_ue5m3(amax_scale);
     if center == 0 && max_b == 0 {

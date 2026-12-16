@@ -418,23 +418,26 @@ enum Commands {
         #[command(flatten)]
         dist: DistArgs,
     },
-    /// Quantize and shard a GGUF or HF safetensors model into .dubu-shard v2 files
+    /// Quantize and shard a GGUF or HF safetensors model into .dubu-shard v3 files
     Quantize {
         #[arg(short = 'i', long)]
         input: PathBuf,
         #[arg(long)]
         imatrix: Option<PathBuf>,
-        #[arg(long, default_value_t = 2)]
-        tp: usize,
+        #[arg(long)]
+        tp: Option<usize>,
         #[arg(long)]
         recipe: Option<String>,
+        /// Target size-only ceiling (e.g. 20gb, 28gb, 42gb, 56gb, 84gb, 100gb, 180gb, 200gb-2node, 400gb-4node, 480gb)
+        #[arg(long)]
+        size: Option<String>,
         #[arg(short = 'o', long, default_value = ".")]
         output_dir: PathBuf,
         #[arg(long, default_value_t = 0)]
         threads: usize,
         #[arg(long, default_value_t = false)]
         analyze: bool,
-        /// Hard LLM memory roof per node in GiB (weights + KV + scratch) for --recipe budget (defaults to detected allocatable RAM)
+        /// Hard LLM memory roof per node in GiB (weights + KV + scratch) for --recipe budget/v3-ladder (defaults to detected allocatable RAM)
         #[arg(long)]
         budget_gb: Option<f64>,
         /// Target workload for `--recipe budget`: reasoning, code, json-tools, general, knowledge
@@ -449,6 +452,9 @@ enum Commands {
         /// Optional pretraining token-to-parameter ratio (D/N) for overtraining fragility warnings
         #[arg(long)]
         d_over_n: Option<f64>,
+        /// Enable second-order BlockLDLQ error-feedback solver with E2E-QP scale polish
+        #[arg(long, default_value_t = false)]
+        block_ldlq: bool,
     },
     /// 4-tier performance, quantization fidelity, behavioral & Pareto benchmark pipeline
     Eval {
@@ -477,7 +483,11 @@ fn parse_kv_dtype(s: &str) -> Result<KvDType> {
         "f16" | "fp16" => Ok(KvDType::F16),
         "q8" | "q8_0" => Ok(KvDType::Q8_0),
         "q4h" | "q4_h" => Ok(KvDType::Q4H),
-        other => anyhow::bail!("unsupported kv-dtype '{other}' (expected f16, q8_0, or q4_h)"),
+        "k4v3h" | "k4_v3_h" => Ok(KvDType::K4V3H),
+        "k4v2h" | "k4_v2_h" => Ok(KvDType::K4V2H),
+        other => anyhow::bail!(
+            "unsupported kv-dtype '{other}' (expected f16, q8_0, q4_h, k4_v3_h, or k4_v2_h)"
+        ),
     }
 }
 
@@ -512,6 +522,7 @@ async fn async_main() -> Result<()> {
             imatrix,
             tp,
             recipe,
+            size,
             output_dir,
             threads,
             analyze,
@@ -520,21 +531,37 @@ async fn async_main() -> Result<()> {
             ctx,
             batch,
             d_over_n,
+            block_ldlq,
         } => {
-            let eff_recipe = recipe.unwrap_or_else(|| "budget".to_owned());
+            let parsed_size = size
+                .as_deref()
+                .map(dubu_core::parse_size_spec_gib)
+                .transpose()?;
+            let eff_tp = tp
+                .or_else(|| parsed_size.and_then(|(_, nodes)| nodes))
+                .unwrap_or(2);
+            let eff_budget_gb = budget_gb.or_else(|| parsed_size.map(|(gib, _)| gib));
+            let eff_recipe = recipe.unwrap_or_else(|| {
+                if size.is_some() {
+                    "v3-ladder".to_owned()
+                } else {
+                    "budget".to_owned()
+                }
+            });
             return quantize::run_quantize(quantize::QuantizeArgs {
                 input,
                 imatrix,
-                tp,
+                tp: eff_tp,
                 recipe: eff_recipe,
                 output_dir,
                 threads,
                 analyze,
-                budget_gb,
+                budget_gb: eff_budget_gb,
                 workload,
                 ctx,
                 batch,
                 d_over_n,
+                block_ldlq,
             });
         }
         Commands::RdmaBench { iters, dist } => {
@@ -573,7 +600,7 @@ async fn async_main() -> Result<()> {
         }
         Commands::Config { json } => {
             let (stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
-            cmd_config(&stack, json)
+            cmd_config(&dev, &stack, json)
         }
         Commands::Run {
             model,
@@ -796,6 +823,7 @@ async fn async_main() -> Result<()> {
                             loras: lora_specs.clone(),
                             npu_offload: spec.npu_offload.clone(),
                             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+                            ..EngineConfig::default()
                         },
                         &dist_cfg,
                     )?;
@@ -862,6 +890,7 @@ async fn async_main() -> Result<()> {
                         loras: lora_specs,
                         npu_offload: stack.npu.clone(),
                         reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+                        ..EngineConfig::default()
                     },
                     &dist_cfg,
                 )?;
@@ -953,12 +982,25 @@ fn resolve_kv_dtype(explicit: Option<&str>, prefer_q8_kv: bool) -> Result<KvDTyp
     }
 }
 
-fn cmd_config(stack: &StackConfig, json: bool) -> Result<()> {
+fn cmd_config(dev: &UmaDevice, stack: &StackConfig, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(stack)?);
         return Ok(());
     }
+    let ram = MemoryTopology::detect().total_reported_bytes;
+    let plan = dev.compute_plan(ram);
     println!("dubu stack config (resolved)");
+    println!("  [platform]");
+    println!("    auto_size_tier       : {}", plan.size_profile);
+    println!("    decode_kernel        : {:?}", plan.decode_kernel_path);
+    println!("    prefill_graph        : {:?}", plan.prefill_graph_path);
+    println!("    sync_graph           : {:?}", plan.sync_graph_policy);
+    println!("    max_safe_prefill     : {}", plan.max_safe_prefill_batch);
+    println!("    auto_kv_fallback     : {}", plan.auto_kv_fallback);
+    println!(
+        "    prefer_ssd_tables    : {}",
+        plan.prefer_ssd_offload_tables
+    );
     println!("  [engine]");
     println!(
         "    default_max_batch    : {}",
@@ -1050,12 +1092,33 @@ fn cmd_info(
     let topo = MemoryTopology::detect();
     let ram = topo.total_reported_bytes;
     let budget = UmaMemoryBudget::for_topology(&topo);
+    let plan = dev.compute_plan(ram);
     println!("dubu-engine device info");
     println!("  Adapter          : {}", p.name);
     println!("  Fingerprint      : {}", dev.fingerprint);
     println!("  Backend          : {}", p.backend_name);
     println!("  Target family    : {:?}", p.family);
     println!("  Unified memory   : {}", p.unified_memory);
+    println!("  Auto size tier   : {}", plan.size_profile);
+    println!("  Decode kernel    : {:?}", plan.decode_kernel_path);
+    println!("  Prefill graph    : {:?}", plan.prefill_graph_path);
+    println!("  Sync graph       : {:?}", plan.sync_graph_policy);
+    println!("  Safe max batch   : {}", plan.max_safe_prefill_batch);
+    println!(
+        "  Tensor chunk cap : {:.2} GiB",
+        plan.chunk_tensors_above_bytes as f64 / GIB_F
+    );
+    println!(
+        "  Device heap cap  : {}",
+        plan.device_local_heap_cap_bytes.map_or_else(
+            || "none (full UMA)".to_owned(),
+            |b| format!("{:.2} GiB", b as f64 / GIB_F)
+        )
+    );
+    println!(
+        "  Auto KV fallback : {} (prefer_ssd_tables={})",
+        plan.auto_kv_fallback, plan.prefer_ssd_offload_tables
+    );
     println!(
         "  Plane / subgroup : {}..{}",
         dev.plane_size_min, p.plane_dim
@@ -1257,6 +1320,7 @@ fn cmd_run(
             loras,
             npu_offload: stack.npu.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            ..EngineConfig::default()
         },
         &dist_cfg,
     )?;
@@ -1617,6 +1681,7 @@ fn cmd_bench(
                 loras,
                 npu_offload: stack.npu.clone(),
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+                ..EngineConfig::default()
             },
             &dist_cfg,
         )?;

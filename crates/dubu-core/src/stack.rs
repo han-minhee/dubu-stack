@@ -82,10 +82,11 @@ impl StackConfig {
     ) -> Self {
         let cores = cpu_cores.max(2);
         let high_tp = gpu.is_high_throughput_gpu() && gpu.supports_cmma;
+        let safe_max_batch = gpu.safe_max_prefill_batch(system_ram_bytes, high_tp);
 
         let (
             default_context_len,
-            default_max_batch,
+            tier_max_batch,
             max_concurrent_requests,
             max_loaded_models,
             ssd_dram_mb,
@@ -132,6 +133,7 @@ impl StackConfig {
                 (cores / 2).clamp(4, 12),
             )
         };
+        let default_max_batch = tier_max_batch.min(safe_max_batch).max(1);
 
         let engine = EngineStackConfig {
             default_context_len,
@@ -372,7 +374,7 @@ mod tests {
         let m4 = DeviceProfile::for_apple_silicon("Apple M4", "metal-native", 32, 32768, true);
         let ane = mock_npu(NpuVendor::AppleAne, 38.0, false);
         let compact = StackConfig::for_hardware(&m4, &ane, 24 * GIB, 10);
-        assert_eq!(compact.engine.default_max_batch, 64);
+        assert_eq!(compact.engine.default_max_batch, 32);
         assert_eq!(compact.engine.default_context_len, 4096);
         assert_eq!(compact.server.max_concurrent_requests, 2);
         assert_eq!(compact.server.max_loaded_models, 1);
@@ -382,7 +384,7 @@ mod tests {
         let x2e = DeviceProfile::for_adreno("Qualcomm Adreno X2-90", "wgpu", 64, 32768, true);
         let hex = mock_npu(NpuVendor::QualcommHexagon, 80.0, false);
         let mid = StackConfig::for_hardware(&x2e, &hex, 48 * GIB, 18);
-        assert_eq!(mid.engine.default_max_batch, 128);
+        assert_eq!(mid.engine.default_max_batch, 64);
         assert_eq!(mid.engine.default_context_len, 8192);
         assert_eq!(mid.server.max_concurrent_requests, 4);
         assert_eq!(mid.server.max_loaded_models, 2);

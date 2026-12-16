@@ -14242,12 +14242,26 @@ pub fn moe_stage1_uprog24_act(
             && dev.profile.plane_dim == 32
             && dev.cube_dim_1d(256) >= 32
             && d_ff.is_multiple_of(32);
+        let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+        let n_experts = gate_sc.len / gu_sc_stride.max(1);
+        let can_tiled_vec2 = !draft_hi_only
+            && !can_sparse
+            && !can_wmma
+            && !dev.supports_cmma_f16_f32
+            && dev.plane_size_min >= 16
+            && batch >= 8
+            && batch * k_used <= 6144
+            && (1..=MAX_EXPERTS_GPU).contains(&n_experts)
+            && h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32)
+            && x_rot.len.is_multiple_of(4)
+            && gate_hi.len.is_multiple_of(2)
+            && gate_lo.len.is_multiple_of(2)
+            && up_hi.len.is_multiple_of(2)
+            && up_lo.len.is_multiple_of(2);
         let can_w16 = !can_sparse
             && !can_wmma
-            && !(batch >= 8
-                && !dev.supports_cmma_f16_f32
-                && dev.plane_size_min >= 16
-                && batch * k_used <= 6144)
+            && !can_tiled_vec2
             && x_rot.len.is_multiple_of(4)
             && gate_hi.len.is_multiple_of(2)
             && gate_lo.len.is_multiple_of(2)
@@ -14259,6 +14273,7 @@ pub fn moe_stage1_uprog24_act(
             && d_ff.is_multiple_of(32);
         let can_vec4 = !can_sparse
             && !can_wmma
+            && !can_tiled_vec2
             && !can_w16
             && dev.has_fixed_plane_dim(32)
             && d_ff.is_multiple_of(32)
@@ -14475,6 +14490,7 @@ fn moe_stage1_uprog24_with_tiles(
     }
     let n_experts = gate_sc.len / gu_sc_stride.max(1);
     if !draft_hi_only
+        && !fuse_fwht
         && !dev.supports_cmma_f16_f32
         && dev.plane_size_min >= 16
         && batch >= 8
@@ -19041,6 +19057,879 @@ pub fn moe_forward_ggml_raw_grouped_clamped(
         d_ff,
         k_used,
         clamp_limit,
+    );
+}
+
+// ============================================================================
+// MoE-Spec Expert Budget Pruning & Canonical `.dubu-shard` v3 MoE Kernels
+// ============================================================================
+
+/// Configuration for MoE-Spec expert-budgeted speculative verification (arXiv:2602.16052).
+///
+/// Caps the unique union of routed experts activated across a verification batch (`B = 3..4`)
+/// so NVMe/DRAM expert bandwidth stays bounded by `expert_budget` rather than exploding ~3x-4x.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoESpecBudgetConfig {
+    /// Maximum unique experts kept across the entire batch per layer (e.g. `4` for K=2, `12..=16` for K=8).
+    pub expert_budget: usize,
+    /// When `true`, scale surviving weights per token so token router mass stays balanced.
+    pub renormalize_weights: bool,
+}
+
+impl Default for MoESpecBudgetConfig {
+    fn default() -> Self {
+        Self {
+            expert_budget: 4,
+            renormalize_weights: true,
+        }
+    }
+}
+
+/// Rank unique experts across `[batch, k_used]` by cumulative router probability mass,
+/// keep the top `cfg.expert_budget.max(1)` unique experts, zero out and remap pruned slots
+/// to a surviving expert index so no kernel loads an evicted expert, and optionally
+/// renormalize surviving weights per token.
+///
+/// Returns `(pruned_top_idx, pruned_top_w, unique_kept_experts)`.
+pub fn prune_moe_batch_to_expert_budget(
+    top_idx: &[u32],
+    top_w: &[f32],
+    batch: usize,
+    k_used: usize,
+    cfg: MoESpecBudgetConfig,
+) -> (Vec<u32>, Vec<f32>, usize) {
+    let total_slots = batch.saturating_mul(k_used);
+    assert!(
+        top_idx.len() >= total_slots && top_w.len() >= total_slots,
+        "prune_moe_batch_to_expert_budget inputs smaller than batch * k_used"
+    );
+    if total_slots == 0 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+
+    let budget = cfg.expert_budget.max(1);
+    let mut mass_by_exp: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
+    for i in 0..total_slots {
+        let e = top_idx[i];
+        let w = top_w[i].max(0.0);
+        *mass_by_exp.entry(e).or_insert(0.0) += w;
+    }
+
+    let mut ranked: Vec<(u32, f32)> = mass_by_exp.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let kept_slice = &ranked[..ranked.len().min(budget)];
+    let kept_set: std::collections::HashSet<u32> = kept_slice.iter().map(|&(e, _)| e).collect();
+    let best_global_exp = kept_slice[0].0;
+
+    let mut out_idx = Vec::with_capacity(total_slots);
+    let mut out_w = Vec::with_capacity(total_slots);
+    let mut active_unique: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+    for t in 0..batch {
+        let base = t * k_used;
+        let orig_sum: f32 = (0..k_used).map(|s| top_w[base + s].max(0.0)).sum();
+        let mut best_local: Option<(u32, f32)> = None;
+        let mut surv_sum = 0.0f32;
+        for s in 0..k_used {
+            let e = top_idx[base + s];
+            let w = top_w[base + s].max(0.0);
+            if kept_set.contains(&e) {
+                surv_sum += w;
+                if best_local.is_none_or(|(_, bw)| w > bw) {
+                    best_local = Some((e, w));
+                }
+            }
+        }
+        let fallback_exp = best_local.map(|(e, _)| e).unwrap_or(best_global_exp);
+        let renorm_scale = if cfg.renormalize_weights && surv_sum > 0.0 && orig_sum > 0.0 {
+            orig_sum / surv_sum
+        } else {
+            1.0
+        };
+        for s in 0..k_used {
+            let e = top_idx[base + s];
+            let w = top_w[base + s].max(0.0);
+            if kept_set.contains(&e) {
+                out_idx.push(e);
+                out_w.push(w * renorm_scale);
+                active_unique.insert(e);
+            } else {
+                out_idx.push(fallback_exp);
+                out_w.push(0.0);
+                active_unique.insert(fallback_exp);
+            }
+        }
+    }
+
+    (out_idx, out_w, active_unique.len())
+}
+
+#[cube]
+fn v3_moe_vec4_lane(v: Vector<u32, Const<4>>, lane: usize) -> u32 {
+    if lane == 0usize {
+        v.extract(0usize)
+    } else if lane == 1usize {
+        v.extract(1usize)
+    } else if lane == 2usize {
+        v.extract(2usize)
+    } else {
+        v.extract(3usize)
+    }
+}
+
+/// Stage-1 Row-Quad `vec4<u32>` MoE kernel for `U2_I8` (`is_u3 = false`) and `U3_SLICED` (`is_u3 = true`).
+/// Wave32/Wave64 portable with zero SMEM LUTs and zero `v_mul_lo_u32`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage1_v3_rowquad_kernel(
+    gate_b2: &[Vector<u32, Const<4>>],
+    gate_b1: &[Vector<u32, Const<4>>],
+    gate_sc: &[u32],
+    up_b2: &[Vector<u32, Const<4>>],
+    up_b1: &[Vector<u32, Const<4>>],
+    up_sc: &[u32],
+    x_rot: &[Vector<f32, Const<4>>],
+    top_idx: &[u32],
+    act_out: &mut [f32],
+    d_ff: u32,
+    h: u32,
+    k_used: u32,
+    gu_b2_stride: u32,
+    gu_b1_stride: u32,
+    gu_sc_stride: u32,
+    alpha: f32,
+    limit: f32,
+    #[comptime] act_kind: u32,
+    #[comptime] is_u3: bool,
+) {
+    let rq = CUBE_POS_X as usize;
+    let slot = CUBE_POS_Y as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let d_ff_u = d_ff as usize;
+    let h_u = h as usize;
+    let bpr = h_u / 32usize;
+    let row0 = rq * 4usize;
+
+    let exp = top_idx[slot] as usize;
+    let tok = slot / (k_used as usize);
+    let gb2_off = exp * (gu_b2_stride as usize);
+    let gb1_off = exp * (gu_b1_stride as usize);
+    let gsc_off = exp * (gu_sc_stride as usize);
+    let x_vec4_base = tok * (h_u / 4usize);
+
+    let mut g0 = 0.0f32;
+    let mut g1 = 0.0f32;
+    let mut g2 = 0.0f32;
+    let mut g3 = 0.0f32;
+    let mut u0 = 0.0f32;
+    let mut u1 = 0.0f32;
+    let mut u2 = 0.0f32;
+    let mut u3 = 0.0f32;
+
+    let mut b_idx = lane;
+    while b_idx < bpr {
+        let gsp = gate_sc[gsc_off + rq * bpr + b_idx];
+        let usp = up_sc[gsc_off + rq * bpr + b_idx];
+        let gs0 = unpack_ue5m3(gsp);
+        let gs1 = unpack_ue5m3(gsp >> 8u32);
+        let gs2 = unpack_ue5m3(gsp >> 16u32);
+        let gs3 = unpack_ue5m3(gsp >> 24u32);
+        let us0 = unpack_ue5m3(usp);
+        let us1 = unpack_ue5m3(usp >> 8u32);
+        let us2 = unpack_ue5m3(usp >> 16u32);
+        let us3 = unpack_ue5m3(usp >> 24u32);
+
+        let mut gd0 = 0.0f32;
+        let mut gd1 = 0.0f32;
+        let mut gd2 = 0.0f32;
+        let mut gd3 = 0.0f32;
+        let mut ud0 = 0.0f32;
+        let mut ud1 = 0.0f32;
+        let mut ud2 = 0.0f32;
+        let mut ud3 = 0.0f32;
+        let mut sum_x = 0.0f32;
+
+        let mut g_b1_v = Vector::new(0u32);
+        let mut u_b1_v = Vector::new(0u32);
+        if comptime!(is_u3) {
+            g_b1_v = gate_b1[gb1_off + rq * bpr + b_idx];
+            u_b1_v = up_b1[gb1_off + rq * bpr + b_idx];
+        }
+
+        #[unroll]
+        for half in 0..2usize {
+            let gb2_v = gate_b2[gb2_off + (rq * bpr + b_idx) * 2usize + half];
+            let ub2_v = up_b2[gb2_off + (rq * bpr + b_idx) * 2usize + half];
+            #[unroll]
+            for q in 0..4usize {
+                let xv = x_rot[x_vec4_base + b_idx * 8usize + half * 4usize + q];
+                let xf0 = xv.extract(0usize);
+                let xf1 = xv.extract(1usize);
+                let xf2 = xv.extract(2usize);
+                let xf3 = xv.extract(3usize);
+                sum_x += xf0 + xf1 + xf2 + xf3;
+                let sh2 = (q * 8usize) as u32;
+                let sh1 = (half * 16usize + q * 4usize) as u32;
+
+                #[unroll]
+                for r in 0..4usize {
+                    let g2w = v3_moe_vec4_lane(gb2_v, r) >> sh2;
+                    let u2w = v3_moe_vec4_lane(ub2_v, r) >> sh2;
+                    let mut gq0 = g2w & 3u32;
+                    let mut gq1 = (g2w >> 2u32) & 3u32;
+                    let mut gq2 = (g2w >> 4u32) & 3u32;
+                    let mut gq3 = (g2w >> 6u32) & 3u32;
+                    let mut uq0 = u2w & 3u32;
+                    let mut uq1 = (u2w >> 2u32) & 3u32;
+                    let mut uq2 = (u2w >> 4u32) & 3u32;
+                    let mut uq3 = (u2w >> 6u32) & 3u32;
+                    if comptime!(is_u3) {
+                        let g1w = v3_moe_vec4_lane(g_b1_v, r) >> sh1;
+                        let u1w = v3_moe_vec4_lane(u_b1_v, r) >> sh1;
+                        gq0 = (gq0 << 1u32) | (g1w & 1u32);
+                        gq1 = (gq1 << 1u32) | ((g1w >> 1u32) & 1u32);
+                        gq2 = (gq2 << 1u32) | ((g1w >> 2u32) & 1u32);
+                        gq3 = (gq3 << 1u32) | ((g1w >> 3u32) & 1u32);
+                        uq0 = (uq0 << 1u32) | (u1w & 1u32);
+                        uq1 = (uq1 << 1u32) | ((u1w >> 1u32) & 1u32);
+                        uq2 = (uq2 << 1u32) | ((u1w >> 2u32) & 1u32);
+                        uq3 = (uq3 << 1u32) | ((u1w >> 3u32) & 1u32);
+                    }
+                    let gdot = fma(
+                        f32::cast_from(gq3),
+                        xf3,
+                        fma(
+                            f32::cast_from(gq2),
+                            xf2,
+                            fma(f32::cast_from(gq1), xf1, f32::cast_from(gq0) * xf0),
+                        ),
+                    );
+                    let udot = fma(
+                        f32::cast_from(uq3),
+                        xf3,
+                        fma(
+                            f32::cast_from(uq2),
+                            xf2,
+                            fma(f32::cast_from(uq1), xf1, f32::cast_from(uq0) * xf0),
+                        ),
+                    );
+                    if r == 0usize {
+                        gd0 += gdot;
+                        ud0 += udot;
+                    } else if r == 1usize {
+                        gd1 += gdot;
+                        ud1 += udot;
+                    } else if r == 2usize {
+                        gd2 += gdot;
+                        ud2 += udot;
+                    } else {
+                        gd3 += gdot;
+                        ud3 += udot;
+                    }
+                }
+            }
+        }
+        let mut bias = 1.5f32 * sum_x;
+        if comptime!(is_u3) {
+            bias = 3.5f32 * sum_x;
+        }
+        g0 = fma(gs0, gd0 - bias, g0);
+        g1 = fma(gs1, gd1 - bias, g1);
+        g2 = fma(gs2, gd2 - bias, g2);
+        g3 = fma(gs3, gd3 - bias, g3);
+        u0 = fma(us0, ud0 - bias, u0);
+        u1 = fma(us1, ud1 - bias, u1);
+        u2 = fma(us2, ud2 - bias, u2);
+        u3 = fma(us3, ud3 - bias, u3);
+        b_idx += stride;
+    }
+
+    let rg0 = plane_sum(g0);
+    let rg1 = plane_sum(g1);
+    let rg2 = plane_sum(g2);
+    let rg3 = plane_sum(g3);
+    let ru0 = plane_sum(u0);
+    let ru1 = plane_sum(u1);
+    let ru2 = plane_sum(u2);
+    let ru3 = plane_sum(u3);
+    if UNIT_POS_PLANE == 0u32 && row0 < d_ff_u {
+        act_out[slot * d_ff_u + row0] = moe_act_val(rg0, ru0, alpha, limit, act_kind);
+        if row0 + 1usize < d_ff_u {
+            act_out[slot * d_ff_u + row0 + 1usize] = moe_act_val(rg1, ru1, alpha, limit, act_kind);
+        }
+        if row0 + 2usize < d_ff_u {
+            act_out[slot * d_ff_u + row0 + 2usize] = moe_act_val(rg2, ru2, alpha, limit, act_kind);
+        }
+        if row0 + 3usize < d_ff_u {
+            act_out[slot * d_ff_u + row0 + 3usize] = moe_act_val(rg3, ru3, alpha, limit, act_kind);
+        }
+    }
+}
+
+/// Stage-2 weighted MoE down-projection for `U2_I8` (`is_u3 = false`) and `U3_SLICED` (`is_u3 = true`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_stage2_v3_rowquad_kernel(
+    down_b2: &[Vector<u32, Const<4>>],
+    down_b1: &[Vector<u32, Const<4>>],
+    down_sc: &[u32],
+    act_rot: &[Vector<f32, Const<4>>],
+    top_idx: &[u32],
+    top_w: &[f32],
+    shared_out: &[f32],
+    out: &mut [f32],
+    h: u32,
+    d_ff: u32,
+    k_used: u32,
+    dn_b2_stride: u32,
+    dn_b1_stride: u32,
+    dn_sc_stride: u32,
+    #[comptime] has_shared: bool,
+    #[comptime] is_u3: bool,
+) {
+    let rq = CUBE_POS_X as usize;
+    let tok = CUBE_POS_Y as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let h_u = h as usize;
+    let d_ff_u = d_ff as usize;
+    let k_u = k_used as usize;
+    let bpr = d_ff_u / 32usize;
+    let row0 = rq * 4usize;
+
+    let mut total0 = 0.0f32;
+    let mut total1 = 0.0f32;
+    let mut total2 = 0.0f32;
+    let mut total3 = 0.0f32;
+
+    for s_idx in 0..k_u {
+        let slot = tok * k_u + s_idx;
+        let w_tok = top_w[slot];
+        if w_tok != 0.0f32 {
+            let exp = top_idx[slot] as usize;
+            let db2_off = exp * (dn_b2_stride as usize);
+            let db1_off = exp * (dn_b1_stride as usize);
+            let dsc_off = exp * (dn_sc_stride as usize);
+            let a_vec4_base = slot * (d_ff_u / 4usize);
+
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            let mut acc2 = 0.0f32;
+            let mut acc3 = 0.0f32;
+
+            let mut b_idx = lane;
+            while b_idx < bpr {
+                let sp = down_sc[dsc_off + rq * bpr + b_idx];
+                let s0 = unpack_ue5m3(sp);
+                let s1 = unpack_ue5m3(sp >> 8u32);
+                let s2 = unpack_ue5m3(sp >> 16u32);
+                let s3 = unpack_ue5m3(sp >> 24u32);
+
+                let mut b1_v = Vector::new(0u32);
+                if comptime!(is_u3) {
+                    b1_v = down_b1[db1_off + rq * bpr + b_idx];
+                }
+
+                let mut d0 = 0.0f32;
+                let mut d1 = 0.0f32;
+                let mut d2 = 0.0f32;
+                let mut d3 = 0.0f32;
+                let mut sum_a = 0.0f32;
+
+                #[unroll]
+                for half in 0..2usize {
+                    let b2_v = down_b2[db2_off + (rq * bpr + b_idx) * 2usize + half];
+                    #[unroll]
+                    for q in 0..4usize {
+                        let av = act_rot[a_vec4_base + b_idx * 8usize + half * 4usize + q];
+                        let af0 = av.extract(0usize);
+                        let af1 = av.extract(1usize);
+                        let af2 = av.extract(2usize);
+                        let af3 = av.extract(3usize);
+                        sum_a += af0 + af1 + af2 + af3;
+                        let sh2 = (q * 8usize) as u32;
+                        let sh1 = (half * 16usize + q * 4usize) as u32;
+
+                        #[unroll]
+                        for r in 0..4usize {
+                            let w2 = v3_moe_vec4_lane(b2_v, r) >> sh2;
+                            let mut q0 = w2 & 3u32;
+                            let mut q1 = (w2 >> 2u32) & 3u32;
+                            let mut q2 = (w2 >> 4u32) & 3u32;
+                            let mut q3 = (w2 >> 6u32) & 3u32;
+                            if comptime!(is_u3) {
+                                let w1 = v3_moe_vec4_lane(b1_v, r) >> sh1;
+                                q0 = (q0 << 1u32) | (w1 & 1u32);
+                                q1 = (q1 << 1u32) | ((w1 >> 1u32) & 1u32);
+                                q2 = (q2 << 1u32) | ((w1 >> 2u32) & 1u32);
+                                q3 = (q3 << 1u32) | ((w1 >> 3u32) & 1u32);
+                            }
+                            let dot = fma(
+                                f32::cast_from(q3),
+                                af3,
+                                fma(
+                                    f32::cast_from(q2),
+                                    af2,
+                                    fma(f32::cast_from(q1), af1, f32::cast_from(q0) * af0),
+                                ),
+                            );
+                            if r == 0usize {
+                                d0 += dot;
+                            } else if r == 1usize {
+                                d1 += dot;
+                            } else if r == 2usize {
+                                d2 += dot;
+                            } else {
+                                d3 += dot;
+                            }
+                        }
+                    }
+                }
+                let mut bias = 1.5f32 * sum_a;
+                if comptime!(is_u3) {
+                    bias = 3.5f32 * sum_a;
+                }
+                acc0 = fma(s0, d0 - bias, acc0);
+                acc1 = fma(s1, d1 - bias, acc1);
+                acc2 = fma(s2, d2 - bias, acc2);
+                acc3 = fma(s3, d3 - bias, acc3);
+                b_idx += stride;
+            }
+
+            total0 = fma(w_tok, acc0, total0);
+            total1 = fma(w_tok, acc1, total1);
+            total2 = fma(w_tok, acc2, total2);
+            total3 = fma(w_tok, acc3, total3);
+        }
+    }
+
+    let r0 = plane_sum(total0);
+    let r1 = plane_sum(total1);
+    let r2 = plane_sum(total2);
+    let r3 = plane_sum(total3);
+    if UNIT_POS_PLANE == 0u32 && row0 < h_u {
+        let base = tok * h_u + row0;
+        let mut v0 = r0;
+        if comptime!(has_shared) {
+            v0 += shared_out[base];
+        }
+        out[base] = v0;
+        if row0 + 1usize < h_u {
+            let mut v1 = r1;
+            if comptime!(has_shared) {
+                v1 += shared_out[base + 1usize];
+            }
+            out[base + 1usize] = v1;
+        }
+        if row0 + 2usize < h_u {
+            let mut v2 = r2;
+            if comptime!(has_shared) {
+                v2 += shared_out[base + 2usize];
+            }
+            out[base + 2usize] = v2;
+        }
+        if row0 + 3usize < h_u {
+            let mut v3 = r3;
+            if comptime!(has_shared) {
+                v3 += shared_out[base + 3usize];
+            }
+            out[base + 3usize] = v3;
+        }
+    }
+}
+
+/// Stage-1 Row-Quad `U3_SLICED` (`3.25 bpw`) GPU MoE gate+up+activation kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_u3_sliced(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_b1: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_scratch: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_kind: u32,
+) {
+    if batch == 0 || k_used == 0 {
+        return;
+    }
+    assert!(
+        h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32)
+            && x_rot.len.is_multiple_of(4)
+            && gate_b2.len.is_multiple_of(4)
+            && gate_b1.len.is_multiple_of(4)
+            && up_b2.len.is_multiple_of(4)
+            && up_b1.len.is_multiple_of(4),
+        "moe_stage1_u3_sliced requires h%32==0, d_ff%32==0, and vec4 alignment"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+    let gu_b1_stride = gu_sc_stride;
+    let gu_b2_stride = gu_sc_stride * 2;
+    unsafe {
+        moe_stage1_v3_rowquad_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(4) as u32, (batch * k_used) as u32, 1),
+            CubeDim::new_1d(pdim),
+            gate_b2.as_vec4_arg(),
+            gate_b1.as_vec4_arg(),
+            gate_sc.as_arg(),
+            up_b2.as_vec4_arg(),
+            up_b1.as_vec4_arg(),
+            up_sc.as_arg(),
+            x_rot.as_vec4_arg(),
+            top_idx.as_arg(),
+            act_scratch.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            gu_b2_stride as u32,
+            gu_b1_stride as u32,
+            gu_sc_stride as u32,
+            alpha,
+            limit,
+            act_kind,
+            true,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Stage-2 Row-Quad `U3_SLICED` (`3.25 bpw`) GPU MoE weighted down-projection.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage2_u3_sliced(
+    dev: &UmaDevice,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot_scratch: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) {
+    if batch == 0 || k_used == 0 {
+        return;
+    }
+    assert!(
+        h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32)
+            && act_rot_scratch.len.is_multiple_of(4)
+            && down_b2.len.is_multiple_of(4)
+            && down_b1.len.is_multiple_of(4),
+        "moe_stage2_u3_sliced requires h%32==0, d_ff%32==0, and vec4 alignment"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
+    let dn_b1_stride = dn_sc_stride;
+    let dn_b2_stride = dn_sc_stride * 2;
+    let (has_shared, sh_buf) = match shared_out {
+        Some(s) => (true, s),
+        None => (false, out),
+    };
+    unsafe {
+        moe_stage2_v3_rowquad_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(4) as u32, batch as u32, 1),
+            CubeDim::new_1d(pdim),
+            down_b2.as_vec4_arg(),
+            down_b1.as_vec4_arg(),
+            down_sc.as_arg(),
+            act_rot_scratch.as_vec4_arg(),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            sh_buf.as_arg(),
+            out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k_used as u32,
+            dn_b2_stride as u32,
+            dn_b1_stride as u32,
+            dn_sc_stride as u32,
+            has_shared,
+            true,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Stage-1 Row-Quad `U2_I8` (`2.25 bpw`) GPU MoE gate+up+activation kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage1_u2_i8(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    act_scratch: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_kind: u32,
+) {
+    if batch == 0 || k_used == 0 {
+        return;
+    }
+    assert!(
+        h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32)
+            && x_rot.len.is_multiple_of(4)
+            && gate_b2.len.is_multiple_of(4)
+            && up_b2.len.is_multiple_of(4),
+        "moe_stage1_u2_i8 requires h%32==0, d_ff%32==0, and vec4 alignment"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let gu_sc_stride = d_ff.div_ceil(4) * (h / 32);
+    let gu_b2_stride = gu_sc_stride * 2;
+    unsafe {
+        moe_stage1_v3_rowquad_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(d_ff.div_ceil(4) as u32, (batch * k_used) as u32, 1),
+            CubeDim::new_1d(pdim),
+            gate_b2.as_vec4_arg(),
+            gate_b2.as_vec4_arg(),
+            gate_sc.as_arg(),
+            up_b2.as_vec4_arg(),
+            up_b2.as_vec4_arg(),
+            up_sc.as_arg(),
+            x_rot.as_vec4_arg(),
+            top_idx.as_arg(),
+            act_scratch.as_arg(),
+            d_ff as u32,
+            h as u32,
+            k_used as u32,
+            gu_b2_stride as u32,
+            0u32,
+            gu_sc_stride as u32,
+            alpha,
+            limit,
+            act_kind,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Stage-2 Row-Quad `U2_I8` (`2.25 bpw`) GPU MoE weighted down-projection.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_stage2_u2_i8(
+    dev: &UmaDevice,
+    down_b2: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    act_rot_scratch: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+) {
+    if batch == 0 || k_used == 0 {
+        return;
+    }
+    assert!(
+        h.is_multiple_of(32)
+            && d_ff.is_multiple_of(32)
+            && act_rot_scratch.len.is_multiple_of(4)
+            && down_b2.len.is_multiple_of(4),
+        "moe_stage2_u2_i8 requires h%32==0, d_ff%32==0, and vec4 alignment"
+    );
+    let pdim = dev.profile.plane_dim.clamp(32, 64);
+    let dn_sc_stride = h.div_ceil(4) * (d_ff / 32);
+    let dn_b2_stride = dn_sc_stride * 2;
+    let (has_shared, sh_buf) = match shared_out {
+        Some(s) => (true, s),
+        None => (false, out),
+    };
+    unsafe {
+        moe_stage2_v3_rowquad_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(h.div_ceil(4) as u32, batch as u32, 1),
+            CubeDim::new_1d(pdim),
+            down_b2.as_vec4_arg(),
+            down_b2.as_vec4_arg(),
+            down_sc.as_arg(),
+            act_rot_scratch.as_vec4_arg(),
+            top_idx.as_arg(),
+            top_w.as_arg(),
+            sh_buf.as_arg(),
+            out.as_arg(),
+            h as u32,
+            d_ff as u32,
+            k_used as u32,
+            dn_b2_stride as u32,
+            0u32,
+            dn_sc_stride as u32,
+            has_shared,
+            false,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Zero-drain GPU MoE forward for `U3_SLICED` (`3.25 bpw`) 3D Row-Quad packed experts.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_u3_sliced(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_b1: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_b1: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_b2: &GpuBuffer,
+    down_b1: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_scratch: &GpuBuffer,
+    act_rot_scratch: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    use_oai: bool,
+    alpha: f32,
+    limit: f32,
+) {
+    if batch == 0 || k_used == 0 {
+        return;
+    }
+    moe_stage1_u3_sliced(
+        dev,
+        gate_b2,
+        gate_b1,
+        gate_sc,
+        up_b2,
+        up_b1,
+        up_sc,
+        x_rot,
+        top_idx,
+        act_scratch,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        if use_oai { 1 } else { 0 },
+    );
+    crate::uma_quant_kernels::fwht_rows_block32(
+        dev,
+        act_scratch,
+        act_rot_scratch,
+        batch * k_used * d_ff,
+    );
+    moe_stage2_u3_sliced(
+        dev,
+        down_b2,
+        down_b1,
+        down_sc,
+        act_rot_scratch,
+        top_idx,
+        top_w,
+        shared_out,
+        out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+    );
+}
+
+/// Zero-drain GPU MoE forward for `U2_I8` (`2.25 bpw`) 3D Row-Quad packed experts.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_u2_i8(
+    dev: &UmaDevice,
+    gate_b2: &GpuBuffer,
+    gate_sc: &GpuBuffer,
+    up_b2: &GpuBuffer,
+    up_sc: &GpuBuffer,
+    down_b2: &GpuBuffer,
+    down_sc: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_scratch: &GpuBuffer,
+    act_rot_scratch: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    use_oai: bool,
+    alpha: f32,
+    limit: f32,
+) {
+    if batch == 0 || k_used == 0 {
+        return;
+    }
+    moe_stage1_u2_i8(
+        dev,
+        gate_b2,
+        gate_sc,
+        up_b2,
+        up_sc,
+        x_rot,
+        top_idx,
+        act_scratch,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        alpha,
+        limit,
+        if use_oai { 1 } else { 0 },
+    );
+    crate::uma_quant_kernels::fwht_rows_block32(
+        dev,
+        act_scratch,
+        act_rot_scratch,
+        batch * k_used * d_ff,
+    );
+    moe_stage2_u2_i8(
+        dev,
+        down_b2,
+        down_sc,
+        act_rot_scratch,
+        top_idx,
+        top_w,
+        shared_out,
+        out,
+        batch,
+        h,
+        d_ff,
+        k_used,
     );
 }
 

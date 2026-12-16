@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use dubu_core::DubuShardFile;
 use dubu_dist::CommBackend;
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
@@ -21,7 +22,8 @@ use crate::dist::DistContext;
 use crate::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::scratch::{ExecutionScratch, WeightMatrix};
 use crate::weights::{
-    LoadOptions, PreparedTensor, matrix_q8_0_repack_byte_sizes_tp, prepare_matrix_tp_into,
+    LoadOptions, PreparedTensor, load_shard_matrix, load_shard_opt_matrix, load_shard_opt_vec,
+    load_shard_vec, matrix_q8_0_repack_byte_sizes_tp, prepare_matrix_tp_into,
     prepare_qkv_or_merge_tp_into, qkv_q8_0_repack_byte_sizes_tp, read_f32_vector, upload_matrix,
 };
 
@@ -598,6 +600,358 @@ pub fn load_gemma4_weights_dist(
             }
             Ok(())
         })
+    })?;
+
+    Ok(Gemma4Weights {
+        layers,
+        layer_offset: layer_range.start,
+        rope_freqs,
+        per_layer_tok_embd,
+        per_layer_model_proj,
+        per_layer_proj_norm,
+    })
+}
+
+fn read_shard_opt_vec_any(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<Option<GpuBuffer>> {
+    for &n in names {
+        if shard.has_tensor(n) {
+            return Ok(Some(load_shard_vec(dev, shard, n, bytes)?));
+        }
+    }
+    Ok(None)
+}
+
+fn read_shard_vec_any(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<GpuBuffer> {
+    if let Some(v) = read_shard_opt_vec_any(dev, shard, names, bytes)? {
+        Ok(v)
+    } else {
+        Err(ModelError::Unsupported(format!(
+            "missing vector tensor in .dubu-shard (tried: {})",
+            names.join(", ")
+        )))
+    }
+}
+
+fn read_shard_opt_matrix_any(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    names: &[&str],
+    bytes: &mut u64,
+) -> Result<Option<WeightMatrix>> {
+    for &n in names {
+        if shard.has_tensor(n) {
+            return Ok(Some(load_shard_matrix(dev, shard, n, bytes)?));
+        }
+    }
+    Ok(None)
+}
+
+fn read_shard_f32_scalar(shard: &DubuShardFile, name: &str) -> Result<f32> {
+    let entry = shard.tensor(name)?;
+    let raw = shard.plane_bytes(entry, "data")?;
+    match entry.dtype {
+        dubu_core::DType::F32 if raw.len() >= 4 => {
+            Ok(f32::from_le_bytes(raw[..4].try_into().unwrap()))
+        }
+        dubu_core::DType::BF16 if raw.len() >= 2 => {
+            Ok(half::bf16::from_le_bytes(raw[..2].try_into().unwrap()).to_f32())
+        }
+        dubu_core::DType::F16 if raw.len() >= 2 => {
+            Ok(half::f16::from_le_bytes(raw[..2].try_into().unwrap()).to_f32())
+        }
+        other => Err(ModelError::Unsupported(format!(
+            "unsupported scalar dtype {other:?} for {name}"
+        ))),
+    }
+}
+
+pub fn load_gemma4_weights_shard(
+    dev: &UmaDevice,
+    shard: &DubuShardFile,
+    cfg: &ModelConfig,
+    opts: &LoadOptions,
+    dist: Option<&DistContext>,
+    bytes: &mut u64,
+) -> Result<Gemma4Weights> {
+    let g4 = &cfg.frontier.gemma4;
+    let is_pp = dist.is_some_and(|d| d.is_pp());
+    let layer_range = dist
+        .filter(|d| d.is_pp())
+        .map_or(0..cfg.n_layers, |d| d.layer_range.clone());
+    let tp_ws = dist.filter(|d| d.is_tp()).map_or(1, |d| d.world_size());
+    if tp_ws > 1 && g4.ple_dim > 0 {
+        return Err(ModelError::Unsupported(
+            "TP Gemma4 .dubu-shard does not yet support PLE layers".into(),
+        ));
+    }
+    if is_pp && g4.n_kv_shared_layers > 0 {
+        let swa_start_shared = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
+        let mut last_swa_donor = None;
+        let mut last_global_donor = None;
+        for il in 0..cfg.n_layers {
+            let is_swa = cfg
+                .frontier
+                .sliding_window_pattern
+                .get(il)
+                .copied()
+                .unwrap_or(false);
+            if il < swa_start_shared {
+                if is_swa {
+                    last_swa_donor = Some(il);
+                } else {
+                    last_global_donor = Some(il);
+                }
+            } else if layer_range.contains(&il) {
+                let donor = if is_swa {
+                    last_swa_donor
+                } else {
+                    last_global_donor
+                };
+                if let Some(d_layer) = donor
+                    && !layer_range.contains(&d_layer)
+                {
+                    return Err(ModelError::Unsupported(format!(
+                        "PP Gemma4 layer {il} shares KV cache with layer {d_layer}, which must reside on the same pipeline stage ({:?})",
+                        layer_range
+                    )));
+                }
+            }
+        }
+    }
+
+    let rope_freqs = load_shard_opt_vec(dev, shard, "rope_freqs.weight", bytes)?;
+    let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_opts(
+        shard,
+        &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
+        &opts.ssd_offload,
+    )?;
+    let per_layer_model_proj =
+        load_shard_opt_matrix(dev, shard, "per_layer_model_proj.weight", bytes)?;
+    let per_layer_proj_norm = load_shard_opt_vec(dev, shard, "per_layer_proj_norm.weight", bytes)?;
+
+    let swa_start_shared = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
+    let mut layers = Vec::with_capacity(layer_range.len());
+    dev.with_persistent_allocations(|| -> Result<()> {
+        for l in layer_range.clone() {
+            let is_swa = cfg
+                .frontier
+                .sliding_window_pattern
+                .get(l)
+                .copied()
+                .unwrap_or(false);
+            let has_kv_write = l < swa_start_shared;
+            let n_kv_heads = if is_swa {
+                g4.n_kv_heads_swa
+            } else {
+                g4.n_kv_heads_global
+            } / tp_ws;
+            let head_dim = if is_swa {
+                g4.head_dim_swa
+            } else {
+                g4.head_dim_global
+            };
+
+            let attn_norm =
+                load_shard_vec(dev, shard, &format!("blk.{l}.attn_norm.weight"), bytes)?;
+            let wq = Some(load_shard_matrix(
+                dev,
+                shard,
+                &format!("blk.{l}.attn_q.weight"),
+                bytes,
+            )?);
+            let (wk, wv, tie_k_v) = if has_kv_write {
+                let k_mat =
+                    load_shard_opt_matrix(dev, shard, &format!("blk.{l}.attn_k.weight"), bytes)?;
+                let v_mat =
+                    load_shard_opt_matrix(dev, shard, &format!("blk.{l}.attn_v.weight"), bytes)?;
+                let tied = v_mat.is_none();
+                (k_mat, v_mat, tied)
+            } else {
+                (None, None, false)
+            };
+            let wo = load_shard_matrix(dev, shard, &format!("blk.{l}.attn_output.weight"), bytes)?;
+            shard.advise_dontneed_tensor(&format!("blk.{l}.attn_q.weight"));
+            shard.advise_dontneed_tensor(&format!("blk.{l}.attn_output.weight"));
+            let attn_q_norm =
+                load_shard_vec(dev, shard, &format!("blk.{l}.attn_q_norm.weight"), bytes)?;
+            let attn_k_norm = if has_kv_write {
+                load_shard_opt_vec(dev, shard, &format!("blk.{l}.attn_k_norm.weight"), bytes)?
+            } else {
+                None
+            };
+            let attn_post_norm = read_shard_vec_any(
+                dev,
+                shard,
+                &[
+                    &format!("blk.{l}.post_attention_norm.weight"),
+                    &format!("blk.{l}.attn_post_norm.weight"),
+                ],
+                bytes,
+            )?;
+
+            let ffn_norm = load_shard_vec(dev, shard, &format!("blk.{l}.ffn_norm.weight"), bytes)?;
+            let ffn_post_norm = read_shard_vec_any(
+                dev,
+                shard,
+                &[
+                    &format!("blk.{l}.post_ffw_norm.weight"),
+                    &format!("blk.{l}.ffn_post_norm.weight"),
+                ],
+                bytes,
+            )?;
+
+            let ffn_dense_mlp = if shard.has_tensor(&format!("blk.{l}.ffn_gate.weight")) {
+                let g = load_shard_matrix(dev, shard, &format!("blk.{l}.ffn_gate.weight"), bytes)?;
+                let u = load_shard_matrix(dev, shard, &format!("blk.{l}.ffn_up.weight"), bytes)?;
+                let d = load_shard_matrix(dev, shard, &format!("blk.{l}.ffn_down.weight"), bytes)?;
+                shard.advise_dontneed_tensor(&format!("blk.{l}.ffn_gate.weight"));
+                shard.advise_dontneed_tensor(&format!("blk.{l}.ffn_up.weight"));
+                shard.advise_dontneed_tensor(&format!("blk.{l}.ffn_down.weight"));
+                Some((g, u, d))
+            } else {
+                None
+            };
+            let ffn_moe = if cfg.n_experts > 0
+                && shard.has_tensor(&format!("blk.{l}.ffn_gate_inp.weight"))
+            {
+                if tp_ws > 1 {
+                    return Err(ModelError::Unsupported(
+                        "TP Gemma4 MoE .dubu-shard is not supported yet".into(),
+                    ));
+                }
+                let router =
+                    load_shard_matrix(dev, shard, &format!("blk.{l}.ffn_gate_inp.weight"), bytes)?;
+                let exp_probs_b =
+                    load_shard_opt_vec(dev, shard, &format!("blk.{l}.exp_probs_b.bias"), bytes)?;
+                let gate = crate::weights::load_shard_packed_moe(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.ffn_gate_exps.weight"),
+                    bytes,
+                )?;
+                let up = crate::weights::load_shard_packed_moe(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.ffn_up_exps.weight"),
+                    bytes,
+                )?;
+                let down = crate::weights::load_shard_packed_moe(
+                    dev,
+                    shard,
+                    &format!("blk.{l}.ffn_down_exps.weight"),
+                    bytes,
+                )?;
+                let d_ff_local = gate.rows_per_expert();
+                Some(FrontierFfnWeights::PackedMoe {
+                    router,
+                    exp_probs_b,
+                    gate,
+                    up,
+                    down,
+                    shared_gate: None,
+                    shared_up: None,
+                    shared_down: None,
+                    shared_gate_inp: None,
+                    d_ff_local,
+                })
+            } else {
+                None
+            };
+
+            let ffn_pre_norm_2 =
+                load_shard_opt_vec(dev, shard, &format!("blk.{l}.ffn_pre_norm_2.weight"), bytes)?;
+            let ffn_post_norm_1 = load_shard_opt_vec(
+                dev,
+                shard,
+                &format!("blk.{l}.ffn_post_norm_1.weight"),
+                bytes,
+            )?;
+            let ffn_post_norm_2 = load_shard_opt_vec(
+                dev,
+                shard,
+                &format!("blk.{l}.ffn_post_norm_2.weight"),
+                bytes,
+            )?;
+            let ffn_gate_inp_s =
+                load_shard_opt_vec(dev, shard, &format!("blk.{l}.ffn_gate_inp_s.weight"), bytes)?;
+
+            let ple_inp_gate = read_shard_opt_matrix_any(
+                dev,
+                shard,
+                &[
+                    &format!("blk.{l}.inp_gate.weight"),
+                    &format!("blk.{l}.per_layer_inp_gate.weight"),
+                ],
+                bytes,
+            )?;
+            let ple_proj = read_shard_opt_matrix_any(
+                dev,
+                shard,
+                &[
+                    &format!("blk.{l}.proj.weight"),
+                    &format!("blk.{l}.per_layer_proj.weight"),
+                ],
+                bytes,
+            )?;
+            let ple_post_norm = read_shard_opt_vec_any(
+                dev,
+                shard,
+                &[
+                    &format!("blk.{l}.post_norm.weight"),
+                    &format!("blk.{l}.per_layer_post_norm.weight"),
+                ],
+                bytes,
+            )?;
+            let out_scale = [
+                format!("blk.{l}.layer_output_scale.weight"),
+                format!("blk.{l}.layer_scalar.weight"),
+                format!("blk.{l}.out_scale.weight"),
+            ]
+            .iter()
+            .find(|n| shard.has_tensor(n))
+            .map(|n| read_shard_f32_scalar(shard, n))
+            .transpose()?;
+
+            layers.push(Gemma4LayerWeights {
+                is_swa,
+                has_kv_write,
+                tie_k_v,
+                n_kv_heads,
+                head_dim,
+                attn_norm,
+                wqkv: None,
+                wq,
+                wk,
+                wv,
+                wo,
+                attn_q_norm,
+                attn_k_norm,
+                attn_post_norm,
+                ffn_norm,
+                ffn_dense_mlp,
+                ffn_moe,
+                ffn_pre_norm_2,
+                ffn_post_norm_1,
+                ffn_post_norm_2,
+                ffn_gate_inp_s,
+                ffn_post_norm,
+                ple_inp_gate,
+                ple_proj,
+                ple_post_norm,
+                out_scale,
+            });
+        }
+        Ok(())
     })?;
 
     Ok(Gemma4Weights {
@@ -2464,7 +2818,7 @@ fn gpu_forward_gemma4_core(
         if batch > 1
             && !sync_prof
             && dev.profile.needs_periodic_batch_sync()
-            && (l_idx + 1).is_multiple_of(12)
+            && (l_idx + 1).is_multiple_of(4)
         {
             let _ = dev.sync();
         }

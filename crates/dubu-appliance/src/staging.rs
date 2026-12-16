@@ -99,6 +99,18 @@ impl Hub<'_> {
         candidate: bool,
         offline: bool,
     ) -> Result<Manifest> {
+        self.manifest_for_size_budget(nodes, 100, profile, path, candidate, offline)
+    }
+
+    pub fn manifest_for_size_budget(
+        &self,
+        nodes: usize,
+        per_node_limit_gib: u64,
+        profile: Option<&str>,
+        path: Option<&Path>,
+        candidate: bool,
+        offline: bool,
+    ) -> Result<Manifest> {
         let file_name = match profile.filter(|s| !s.is_empty()) {
             Some(name) => {
                 ensure!(
@@ -112,12 +124,10 @@ impl Hub<'_> {
                 );
                 format!("{name}.json")
             }
-            None => match nodes {
-                1 => "100gb.json".to_owned(),
-                2 => "200gb-2node.json".to_owned(),
-                4 => "400gb-4node.json".to_owned(),
-                _ => format!("{nodes}-node.json"),
-            },
+            None => format!(
+                "{}.json",
+                dubu_core::select_size_profile_name(nodes, per_node_limit_gib)
+            ),
         };
         let reader: Box<dyn Read> = match path {
             Some(path) if path.is_dir() => {
@@ -499,6 +509,12 @@ mod tests {
         assert_eq!(hub.manifest(2, Some(configs.path()), true, true)?.nodes, 2);
         assert_eq!(
             hub.manifest_for_profile(1, Some("20gb"), Some(configs.path()), true, true)?
+                .profile
+                .as_deref(),
+            Some("20gb")
+        );
+        assert_eq!(
+            hub.manifest_for_size_budget(1, 22, None, Some(configs.path()), true, true)?
                 .profile
                 .as_deref(),
             Some("20gb")

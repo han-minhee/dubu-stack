@@ -181,6 +181,18 @@ fn contains_apple_chip_token(lower: &str) -> bool {
 }
 
 impl DeviceProfile {
+    /// True on Apple M5/M6+ silicon exposing GPU Neural Accelerators (Metal 4 cooperative tensors).
+    #[inline]
+    pub fn is_apple_m5_plus(&self) -> bool {
+        if self.family != TargetFamily::AppleSilicon {
+            return false;
+        }
+        let lower = self.name.to_ascii_lowercase();
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| matches!(tok, "m5" | "m6"))
+    }
+
     /// Detect the best device profile from runtime adapter properties without false-positive
     /// vendor collisions across discrete, UMA, and mobile GPUs.
     pub fn detect(
@@ -812,9 +824,12 @@ impl DeviceProfile {
         }
     }
 
-    /// Whether batched prefill should periodically sync to avoid mobile/Windows TDR timeouts.
+    /// Whether batched prefill should periodically sync to avoid mobile/Windows/Metal watchdog timeouts.
     pub fn needs_periodic_batch_sync(&self) -> bool {
-        self.family == TargetFamily::QualcommAdreno
+        matches!(
+            self.family,
+            TargetFamily::QualcommAdreno | TargetFamily::AppleSilicon
+        )
     }
 
     /// Overlay persisted calibration measurements (`STREAM` BW and tuned dispatch thresholds).
@@ -860,6 +875,157 @@ impl DeviceProfile {
         (self.estimated_bandwidth_gbs * factor).max(1.0)
     }
 
+    /// Hardware-agnostic compute/graph/residency plan automatically derived for the running platform.
+    /// Keeps `.dubu-shard` artifacts purely size-based (`20gb`, `28gb`, ...) while letting each
+    /// runtime host pick optimal kernels, batch caps, sync cadences, and heap-safe KV fallbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_plan(
+        &self,
+        system_ram_bytes: u64,
+        supports_native_dp4a: bool,
+        supports_cmma_f16: bool,
+        supports_cmma8_f16: bool,
+        supports_cmma_xmx: bool,
+        supports_metal4_tensor_ops: bool,
+        max_alloc_bytes: u64,
+    ) -> PlatformComputePlan {
+        let heap_override = std::env::var("DUBU_GPU_HEAP_CAP_GB")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|gb| (gb * (1024.0 * 1024.0 * 1024.0)) as u64);
+        self.compute_plan_for_os(
+            std::env::consts::OS,
+            system_ram_bytes,
+            supports_native_dp4a,
+            supports_cmma_f16,
+            supports_cmma8_f16,
+            supports_cmma_xmx,
+            supports_metal4_tensor_ops,
+            max_alloc_bytes,
+            heap_override,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_plan_for_os(
+        &self,
+        os: &str,
+        system_ram_bytes: u64,
+        supports_native_dp4a: bool,
+        supports_cmma_f16: bool,
+        supports_cmma8_f16: bool,
+        supports_cmma_xmx: bool,
+        supports_metal4_tensor_ops: bool,
+        max_alloc_bytes: u64,
+        heap_cap_override_bytes: Option<u64>,
+    ) -> PlatformComputePlan {
+        let allocatable =
+            crate::memory::UmaMemoryBudget::for_system_uma(system_ram_bytes).allocatable_bytes();
+        let allocatable_gib = allocatable / (1024 * 1024 * 1024);
+        let size_profile = select_size_profile_name(1, allocatable_gib);
+
+        let decode_kernel_path = if supports_native_dp4a {
+            DecodeKernelPath::Dp4aRowQuad
+        } else {
+            DecodeKernelPath::BitwiseRowQuad
+        };
+        let prefill_graph_path = if supports_cmma_f16 {
+            PrefillGraphPath::Wmma16x16
+        } else if supports_metal4_tensor_ops {
+            PrefillGraphPath::Metal4CooperativeTensor
+        } else if supports_cmma8_f16 {
+            PrefillGraphPath::AppleCmma8x8
+        } else if supports_cmma_xmx {
+            PrefillGraphPath::IntelXmx8x16
+        } else {
+            PrefillGraphPath::TiledF32
+        };
+        let sync_graph_policy = if self.needs_periodic_batch_sync() {
+            SyncGraphPolicy::PeriodicLayerSync { every_n_layers: 4 }
+        } else {
+            SyncGraphPolicy::EndOfForwardOnly
+        };
+        let max_safe_prefill_batch =
+            self.safe_max_prefill_batch(system_ram_bytes, supports_cmma_f16);
+        let backend_lower = self.backend_name.to_ascii_lowercase();
+        let device_local_heap_cap_bytes = heap_cap_override_bytes.or_else(|| {
+            if os.eq_ignore_ascii_case("windows")
+                && backend_lower.starts_with("wgpu")
+                && self.unified_memory
+                && self.family != TargetFamily::Cpu
+            {
+                Some(((system_ram_bytes as f64) * 0.53) as u64)
+            } else {
+                None
+            }
+        });
+        let chunk_tensors_above_bytes = if max_alloc_bytes > 0 {
+            max_alloc_bytes
+        } else {
+            4 * 1024 * 1024 * 1024
+        };
+        PlatformComputePlan {
+            size_profile,
+            decode_kernel_path,
+            prefill_graph_path,
+            sync_graph_policy,
+            max_safe_prefill_batch,
+            chunk_tensors_above_bytes,
+            device_local_heap_cap_bytes,
+            auto_kv_fallback: self.unified_memory && self.family != TargetFamily::Cpu,
+            prefer_ssd_offload_tables: system_ram_bytes <= 64 * 1024 * 1024 * 1024
+                || device_local_heap_cap_bytes.is_some(),
+        }
+    }
+
+    /// Safe upper prefill microbatch bound preventing WDDM TDR and Metal command-buffer timeouts
+    /// while saturating WMMA/tensor cores on workstation GPUs.
+    pub fn safe_max_prefill_batch(&self, system_ram_bytes: u64, supports_cmma_f16: bool) -> usize {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        match self.family {
+            TargetFamily::AppleSilicon => {
+                if system_ram_bytes <= 32 * GIB {
+                    32
+                } else if system_ram_bytes < 96 * GIB {
+                    if self.is_apple_m5_plus() { 128 } else { 64 }
+                } else if system_ram_bytes < 160 * GIB {
+                    if self.is_apple_m5_plus() { 512 } else { 128 }
+                } else if self.is_apple_m5_plus() {
+                    2048
+                } else {
+                    512
+                }
+            }
+            TargetFamily::QualcommAdreno => 64,
+            TargetFamily::AmdRdnaUma | TargetFamily::AmdDiscrete | TargetFamily::NvidiaGpu => {
+                let tier = if system_ram_bytes < 64 * GIB {
+                    512
+                } else if system_ram_bytes < 96 * GIB {
+                    1024
+                } else if system_ram_bytes < 160 * GIB {
+                    1536
+                } else {
+                    2048
+                };
+                if supports_cmma_f16 || self.supports_cmma {
+                    tier
+                } else {
+                    tier.min(512)
+                }
+            }
+            TargetFamily::IntelGpu => {
+                if system_ram_bytes < 64 * GIB {
+                    128
+                } else {
+                    256
+                }
+            }
+            TargetFamily::ArmMali | TargetFamily::GenericGpu => 64,
+            TargetFamily::Cpu => 32,
+        }
+    }
+
     /// Override `estimated_bandwidth_gbs` using measured/SMBIOS multi-channel topology when available.
     pub fn calibrate_bandwidth_from_topology(&mut self, topo: &crate::memory::MemoryTopology) {
         if !self.unified_memory || topo.peak_interleaved_bandwidth_gbs <= 0.0 {
@@ -877,10 +1043,132 @@ impl DeviceProfile {
     }
 }
 
+/// Canonical single-node model size ceilings (in GiB) shared identically across all platforms.
+pub const CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB: &[u64] = &[20, 28, 42, 56, 84, 100, 180, 480];
+
+/// Resolve the largest canonical size-only catalog profile (`20gb`, `28gb`, ..., `200gb-2node`, `400gb-4node`)
+/// that fits within `per_node_limit_gib` for a given `nodes` count, without platform prefixes.
+pub fn select_size_profile_name(nodes: usize, per_node_limit_gib: u64) -> String {
+    match nodes {
+        1 => {
+            let tier = CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB
+                .iter()
+                .copied()
+                .filter(|&t| t <= per_node_limit_gib)
+                .max()
+                .unwrap_or(CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB[0]);
+            format!("{tier}gb")
+        }
+        2 => "200gb-2node".to_owned(),
+        4 => "400gb-4node".to_owned(),
+        other => format!("{other}-node"),
+    }
+}
+
+/// Parse a size-based budget or profile name (`20gb`, `28gb`, `100gb`, `200gb-2node`, `400gb-4node`, `480gb`)
+/// into `(per_node_gib, optional_node_count)`. Hardware-prefixed names such as `mac-20gb` are rejected.
+pub fn parse_size_spec_gib(spec: &str) -> Result<(f64, Option<usize>)> {
+    let trimmed = spec.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err(CoreError::CacheError(
+            "empty --size spec (expected e.g. 20gb, 28gb, 42gb, 56gb, 84gb, 100gb, 180gb, 200gb-2node, 400gb-4node, 480gb)".into(),
+        ));
+    }
+    for prefix in [
+        "mac", "apple", "m4", "m5", "win", "adreno", "strix", "gorgon", "halo", "linux", "nvidia",
+    ] {
+        if lower.starts_with(&format!("{prefix}-")) || lower.starts_with(&format!("{prefix}_")) {
+            return Err(CoreError::CacheError(format!(
+                "size spec '{spec}' must be strictly size-based without platform prefix (e.g. 20gb, 28gb, 100gb, 200gb-2node)"
+            )));
+        }
+    }
+    if lower == "200gb-2node" {
+        return Ok((100.0, Some(2)));
+    }
+    if lower == "400gb-4node" {
+        return Ok((100.0, Some(4)));
+    }
+    if let Some((size_part, node_part)) = lower.split_once('-') {
+        if let Some(n_str) = node_part.strip_suffix("node")
+            && let Ok(nodes) = n_str.parse::<usize>()
+            && (1..=16).contains(&nodes)
+            && let Some(gb_str) = size_part
+                .strip_suffix("gb")
+                .or_else(|| size_part.strip_suffix('g'))
+            && let Ok(total_gb) = gb_str.parse::<f64>()
+            && total_gb.is_finite()
+            && total_gb > 0.0
+        {
+            return Ok((total_gb / (nodes as f64), Some(nodes)));
+        }
+        return Err(CoreError::CacheError(format!(
+            "invalid size spec '{spec}' (expected <N>gb or <TOTAL>gb-<K>node, e.g. 20gb, 100gb, 200gb-2node)"
+        )));
+    }
+    let num_str = lower
+        .strip_suffix("gb")
+        .or_else(|| lower.strip_suffix("gib"))
+        .or_else(|| lower.strip_suffix('g'))
+        .unwrap_or(&lower);
+    let gib = num_str.parse::<f64>().map_err(|_| {
+        CoreError::CacheError(format!(
+            "invalid size spec '{spec}' (expected e.g. 20gb, 28gb, 42gb, 56gb, 84gb, 100gb, 180gb, 200gb-2node, 400gb-4node, 480gb)"
+        ))
+    })?;
+    if !gib.is_finite() || gib <= 0.0 {
+        return Err(CoreError::CacheError(format!(
+            "size spec '{spec}' must be positive"
+        )));
+    }
+    Ok((gib, None))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecodeKernelPath {
+    Dp4aRowQuad,
+    BitwiseRowQuad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrefillGraphPath {
+    Wmma16x16,
+    Metal4CooperativeTensor,
+    AppleCmma8x8,
+    IntelXmx8x16,
+    TiledF32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum SyncGraphPolicy {
+    EndOfForwardOnly,
+    PeriodicLayerSync { every_n_layers: usize },
+}
+
+/// Runtime-derived platform execution plan automatically selected for the running host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformComputePlan {
+    pub size_profile: String,
+    pub decode_kernel_path: DecodeKernelPath,
+    pub prefill_graph_path: PrefillGraphPath,
+    pub sync_graph_policy: SyncGraphPolicy,
+    pub max_safe_prefill_batch: usize,
+    pub chunk_tensors_above_bytes: u64,
+    pub device_local_heap_cap_bytes: Option<u64>,
+    pub auto_kv_fallback: bool,
+    pub prefer_ssd_offload_tables: bool,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DeviceProfile;
+    use super::*;
     use crate::memory::MemoryTopology;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
 
     #[test]
     fn smbios_single_bank_underreport_preserves_builtin_uma_bandwidth() {
@@ -909,5 +1197,132 @@ mod tests {
         );
         prof.calibrate_bandwidth_from_topology(&explicit);
         assert_ne!(prof.estimated_bandwidth_gbs, built_in);
+    }
+
+    #[test]
+    fn size_profile_selection_and_parsing_stay_platform_agnostic() {
+        assert_eq!(select_size_profile_name(1, 18), "20gb");
+        assert_eq!(select_size_profile_name(1, 20), "20gb");
+        assert_eq!(select_size_profile_name(1, 28), "28gb");
+        assert_eq!(select_size_profile_name(1, 39), "28gb");
+        assert_eq!(select_size_profile_name(1, 42), "42gb");
+        assert_eq!(select_size_profile_name(1, 56), "56gb");
+        assert_eq!(select_size_profile_name(1, 90), "84gb");
+        assert_eq!(select_size_profile_name(1, 118), "100gb");
+        assert_eq!(select_size_profile_name(1, 184), "180gb");
+        assert_eq!(select_size_profile_name(1, 500), "480gb");
+        assert_eq!(select_size_profile_name(2, 118), "200gb-2node");
+        assert_eq!(select_size_profile_name(4, 118), "400gb-4node");
+
+        assert_eq!(parse_size_spec_gib("20gb").unwrap(), (20.0, None));
+        assert_eq!(parse_size_spec_gib("100GB").unwrap(), (100.0, None));
+        assert_eq!(
+            parse_size_spec_gib("200gb-2node").unwrap(),
+            (100.0, Some(2))
+        );
+        assert_eq!(
+            parse_size_spec_gib("400gb-4node").unwrap(),
+            (100.0, Some(4))
+        );
+        assert!(parse_size_spec_gib("mac-20gb").is_err());
+        assert!(parse_size_spec_gib("win-28gb").is_err());
+        assert!(parse_size_spec_gib("strix-100gb").is_err());
+    }
+
+    #[test]
+    fn compute_plan_adapts_kernels_graphs_and_limits_per_platform() {
+        let halo = DeviceProfile::for_strix_halo(
+            "AMD Radeon 8060S (gfx1151)",
+            "rocm-hip",
+            64,
+            65536,
+            true,
+        );
+        let halo_plan = halo.compute_plan_for_os(
+            "linux",
+            128 * GIB,
+            true,
+            true,
+            false,
+            false,
+            false,
+            100 * GIB,
+            None,
+        );
+        assert_eq!(halo_plan.size_profile, "100gb");
+        assert_eq!(halo_plan.decode_kernel_path, DecodeKernelPath::Dp4aRowQuad);
+        assert_eq!(halo_plan.prefill_graph_path, PrefillGraphPath::Wmma16x16);
+        assert_eq!(
+            halo_plan.sync_graph_policy,
+            SyncGraphPolicy::EndOfForwardOnly
+        );
+        assert_eq!(halo_plan.max_safe_prefill_batch, 1536);
+        assert_eq!(halo_plan.device_local_heap_cap_bytes, None);
+
+        let m4 = DeviceProfile::for_apple_silicon("Apple M4", "metal-native", 32, 32768, true);
+        let m4_plan = m4.compute_plan_for_os(
+            "macos",
+            24 * GIB,
+            false,
+            false,
+            true,
+            false,
+            false,
+            16 * GIB,
+            None,
+        );
+        assert_eq!(m4_plan.size_profile, "20gb");
+        assert_eq!(m4_plan.decode_kernel_path, DecodeKernelPath::BitwiseRowQuad);
+        assert_eq!(m4_plan.prefill_graph_path, PrefillGraphPath::AppleCmma8x8);
+        assert_eq!(
+            m4_plan.sync_graph_policy,
+            SyncGraphPolicy::PeriodicLayerSync { every_n_layers: 4 }
+        );
+        assert_eq!(m4_plan.max_safe_prefill_batch, 32);
+
+        let m5 = DeviceProfile::for_apple_silicon("Apple M5 Pro", "metal-native", 32, 32768, true);
+        let m5_plan = m5.compute_plan_for_os(
+            "macos",
+            48 * GIB,
+            false,
+            false,
+            true,
+            false,
+            true,
+            32 * GIB,
+            None,
+        );
+        assert_eq!(
+            m5_plan.prefill_graph_path,
+            PrefillGraphPath::Metal4CooperativeTensor
+        );
+        assert_eq!(m5_plan.max_safe_prefill_batch, 128);
+
+        let adreno = DeviceProfile::for_adreno("Qualcomm Adreno X2-90", "wgpu", 64, 32768, false);
+        let adreno_plan = adreno.compute_plan_for_os(
+            "windows",
+            48 * GIB,
+            false,
+            false,
+            false,
+            false,
+            false,
+            GIB,
+            None,
+        );
+        assert_eq!(adreno_plan.size_profile, "42gb");
+        assert_eq!(
+            adreno_plan.decode_kernel_path,
+            DecodeKernelPath::BitwiseRowQuad
+        );
+        assert_eq!(adreno_plan.prefill_graph_path, PrefillGraphPath::TiledF32);
+        assert_eq!(
+            adreno_plan.sync_graph_policy,
+            SyncGraphPolicy::PeriodicLayerSync { every_n_layers: 4 }
+        );
+        assert_eq!(adreno_plan.max_safe_prefill_batch, 64);
+        assert_eq!(adreno_plan.chunk_tensors_above_bytes, GIB);
+        assert!(adreno_plan.device_local_heap_cap_bytes.is_some());
+        assert!(adreno_plan.prefer_ssd_offload_tables);
     }
 }

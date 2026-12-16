@@ -583,6 +583,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
                 npu_offload: stack.npu,
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                 loras: Vec::new(),
+                ..EngineConfig::default()
             },
             &dist_cfg,
             load_layers,
@@ -674,6 +675,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
             npu_offload: stack.npu,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             loras: Vec::new(),
+            ..EngineConfig::default()
         },
         &dist_cfg,
         args.load_layers,
@@ -780,6 +782,7 @@ fn cmd_snapshot_acts(
             npu_offload: stack.npu,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             loras: Vec::new(),
+            ..EngineConfig::default()
         },
         &dist_cfg,
         args.load_layers,
@@ -864,6 +867,7 @@ fn cmd_snapshot_logits(
             npu_offload: stack.npu,
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             loras: Vec::new(),
+            ..EngineConfig::default()
         },
         &dist_cfg,
     )?);

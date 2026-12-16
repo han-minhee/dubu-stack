@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+dubu-core.workspace = true
 dubu-media.workspace = true
 dubu-kv.workspace = true
 dubu-server.workspace = true

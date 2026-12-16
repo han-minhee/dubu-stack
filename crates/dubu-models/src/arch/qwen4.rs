@@ -1720,12 +1720,19 @@ pub fn load_qwen4_weights_shard(
     shard: &DubuShardFile,
     cfg: &ModelConfig,
     opts: &LoadOptions,
+    dist: Option<&DistContext>,
     bytes: &mut u64,
 ) -> Result<Qwen4Weights> {
     dev.with_persistent_allocations(|| -> Result<Qwen4Weights> {
         let q4 = &cfg.frontier.qwen4;
         let hc = q4.hc_mult.max(1);
         let h = cfg.hidden_size;
+        let is_pp = dist.is_some_and(DistContext::is_pp);
+        let pp_rank = dist.map_or(0, DistContext::rank);
+        let pp_ws = dist.map_or(1, DistContext::world_size);
+        let layer_range = dist
+            .filter(|d| d.is_pp())
+            .map_or(0..cfg.n_layers, |d| d.layer_range.clone());
 
         struct HotShardLayer {
             attn_hc: Qwen4HcMixWeights,
@@ -1739,8 +1746,8 @@ pub fn load_qwen4_weights_shard(
 
         // Phase 1 (Hot-First): allocate dense attention, DeltaNet, QSA, HC, PLE projections,
         // routers, and shared experts before bulk MoE experts.
-        let mut hot_layers = Vec::with_capacity(cfg.n_layers);
-        for l in 0..cfg.n_layers {
+        let mut hot_layers = Vec::with_capacity(layer_range.len());
+        for l in layer_range.clone() {
             let attn_hc =
                 load_shard_hc_mix(dev, shard, &format!("blk.{l}.hc_attn"), None, cfg, bytes)?;
             let attn = if q4.is_recurrent_layer(l) {
@@ -1901,30 +1908,50 @@ pub fn load_qwen4_weights_shard(
             });
         }
 
-        let hc_head_norm = load_shard_hc_norm_any(
-            dev,
-            shard,
-            &["output_hc_norm.weight", "hc_head_norm.weight"],
-            h,
-            hc,
-            bytes,
-        )?;
-        let hc_head_down = load_shard_matrix_any(
-            dev,
-            shard,
-            &["output_hc_down.weight", "hc_head_down.weight"],
-            bytes,
-        )?;
-        let hc_head_up = load_shard_matrix_any(
-            dev,
-            shard,
-            &["output_hc_up.weight", "hc_head_up.weight"],
-            bytes,
-        )?;
+        let need_head = !is_pp || pp_rank + 1 == pp_ws;
+        let (hc_head_norm, hc_head_down, hc_head_up) = if need_head {
+            (
+                load_shard_hc_norm_any(
+                    dev,
+                    shard,
+                    &["output_hc_norm.weight", "hc_head_norm.weight"],
+                    h,
+                    hc,
+                    bytes,
+                )?,
+                load_shard_matrix_any(
+                    dev,
+                    shard,
+                    &["output_hc_down.weight", "hc_head_down.weight"],
+                    bytes,
+                )?,
+                load_shard_matrix_any(
+                    dev,
+                    shard,
+                    &["output_hc_up.weight", "hc_head_up.weight"],
+                    bytes,
+                )?,
+            )
+        } else {
+            (
+                dev.zeros_f32(1),
+                WeightMatrix::F32 {
+                    buf: dev.zeros_f32(1),
+                    rows: 1,
+                    cols: 1,
+                },
+                WeightMatrix::F32 {
+                    buf: dev.zeros_f32(1),
+                    rows: 1,
+                    cols: 1,
+                },
+            )
+        };
 
         // Phase 2: Bulk routed MoE experts.
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        for (l, hot) in hot_layers.into_iter().enumerate() {
+        let mut layers = Vec::with_capacity(hot_layers.len());
+        for (local_idx, hot) in hot_layers.into_iter().enumerate() {
+            let l = layer_range.start + local_idx;
             let (gate_exps, up_exps, down_exps) =
                 load_shard_qwen4_ffn_experts(dev, shard, l, bytes)?;
             layers.push(Qwen4LayerWeights {
@@ -1946,24 +1973,30 @@ pub fn load_qwen4_weights_shard(
         // Phase 3: Host/SSD PLE table (topology-aware offload on asymmetrical RAM).
         let topo = dubu_core::MemoryTopology::detect();
         let uma_budget = dubu_core::UmaMemoryBudget::for_topology(&topo);
-        let per_layer_tok_embd = HostEmbeddingTable::load_shard_opt_any_with_topology(
-            shard,
-            &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
-            &opts.ssd_offload,
-            *bytes,
-            uma_budget.allocatable_bytes(),
-            Some(&topo),
-        )?;
-        let per_layer_tok_embd_scale = if shard.has_tensor("per_layer_token_embd.scale") {
-            read_shard_f32_vec(shard, "per_layer_token_embd.scale")?
-                .into_iter()
-                .next()
-                .unwrap_or(1.0)
+        let has_local_ple = layer_range.clone().any(|l| q4.ple_layers.contains(&l));
+        let per_layer_tok_embd = if has_local_ple {
+            HostEmbeddingTable::load_shard_opt_any_with_topology(
+                shard,
+                &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
+                &opts.ssd_offload,
+                *bytes,
+                uma_budget.allocatable_bytes(),
+                Some(&topo),
+            )?
         } else {
-            1.0
+            None
         };
+        let per_layer_tok_embd_scale =
+            if has_local_ple && shard.has_tensor("per_layer_token_embd.scale") {
+                read_shard_f32_vec(shard, "per_layer_token_embd.scale")?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(1.0)
+            } else {
+                1.0
+            };
 
-        let mtp = if q4.has_mtp {
+        let mtp = if need_head && q4.has_mtp {
             let ml = cfg.n_layers;
             let eh_proj_name = format!("blk.{ml}.nextn.eh_proj.weight");
             if shard.has_tensor(&eh_proj_name) {
@@ -2042,7 +2075,7 @@ pub fn load_qwen4_weights_shard(
 
         Ok(Qwen4Weights {
             layers,
-            layer_offset: 0,
+            layer_offset: layer_range.start,
             per_layer_tok_embd,
             per_layer_tok_embd_scale,
             hc_head_norm,
@@ -4368,13 +4401,8 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                 }
                 fused_shared_add = true;
             } else {
-                let needs_x_rot = matches!(
-                    &ffn.gate_exps,
-                    PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. }
-                ) || matches!(
-                    &ffn.up_exps,
-                    PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. }
-                );
+                let needs_x_rot =
+                    ffn.gate_exps.expects_fwht_input() || ffn.up_exps.expects_fwht_input();
                 let x_rot_tmp;
                 let x_rot = if needs_x_rot {
                     let buf = if scratch.partial_scratch.len >= batch * h {
@@ -4560,6 +4588,70 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                             );
                         }
                         (
+                            PackedMoeProj::U3Sliced {
+                                plane_b2: g_b2,
+                                plane_b1: g_b1,
+                                scales: g_sc,
+                                ..
+                            },
+                            PackedMoeProj::U3Sliced {
+                                plane_b2: u_b2,
+                                plane_b1: u_b1,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) => {
+                            moe::moe_stage1_u3_sliced(
+                                dev,
+                                g_b2,
+                                g_b1,
+                                g_sc,
+                                u_b2,
+                                u_b1,
+                                u_sc,
+                                x_rot.expect("u3_sliced requires FWHT input"),
+                                &scratch.q4_moe_top_idx,
+                                &scratch.q4_moe_act,
+                                batch,
+                                h,
+                                d_ff,
+                                k_used,
+                                1.0,
+                                0.0,
+                                0,
+                            );
+                        }
+                        (
+                            PackedMoeProj::U2I8 {
+                                plane_b2: g_b2,
+                                scales: g_sc,
+                                ..
+                            },
+                            PackedMoeProj::U2I8 {
+                                plane_b2: u_b2,
+                                scales: u_sc,
+                                ..
+                            },
+                        ) => {
+                            moe::moe_stage1_u2_i8(
+                                dev,
+                                g_b2,
+                                g_sc,
+                                u_b2,
+                                u_sc,
+                                x_rot.expect("u2_i8 requires FWHT input"),
+                                &scratch.q4_moe_top_idx,
+                                &scratch.q4_moe_act,
+                                batch,
+                                h,
+                                d_ff,
+                                k_used,
+                                1.0,
+                                0.0,
+                                0,
+                            );
+                        }
+                        (
                             PackedMoeProj::Q8_0SoA {
                                 qs: g_qs,
                                 scales: g_sc,
@@ -4620,10 +4712,8 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         _ => panic!("mismatched or unsupported gate/up PackedMoeProj in Qwen4"),
                     }
 
-                    if matches!(
-                        &ffn.down_exps,
-                        PackedMoeProj::UProg24 { .. } | PackedMoeProj::U3Tmac64 { .. }
-                    ) {
+                    let down_needs_fwht = ffn.down_exps.expects_fwht_input();
+                    if down_needs_fwht {
                         uma_quant_kernels::fwht_rows_block32(
                             dev,
                             &scratch.q4_moe_act,
@@ -4631,6 +4721,11 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                             batch * k_used * d_ff,
                         );
                     }
+                    let s2_act = if down_needs_fwht {
+                        &scratch.q4_moe_act_rot
+                    } else {
+                        &scratch.q4_moe_act
+                    };
                     match &ffn.down_exps {
                         PackedMoeProj::UProg24 {
                             plane_hi: d_hi,
@@ -4643,7 +4738,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 d_hi,
                                 d_lo,
                                 d_sc,
-                                &scratch.q4_moe_act_rot,
+                                s2_act,
                                 &scratch.q4_moe_top_idx,
                                 &scratch.q4_moe_top_w,
                                 None,
@@ -4663,7 +4758,49 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 dev,
                                 d_bp,
                                 d_sc,
-                                &scratch.q4_moe_act_rot,
+                                s2_act,
+                                &scratch.q4_moe_top_idx,
+                                &scratch.q4_moe_top_w,
+                                None,
+                                &scratch.q4_block_out,
+                                batch,
+                                h,
+                                d_ff,
+                                k_used,
+                            );
+                        }
+                        PackedMoeProj::U3Sliced {
+                            plane_b2: d_b2,
+                            plane_b1: d_b1,
+                            scales: d_sc,
+                            ..
+                        } => {
+                            moe::moe_stage2_u3_sliced(
+                                dev,
+                                d_b2,
+                                d_b1,
+                                d_sc,
+                                s2_act,
+                                &scratch.q4_moe_top_idx,
+                                &scratch.q4_moe_top_w,
+                                None,
+                                &scratch.q4_block_out,
+                                batch,
+                                h,
+                                d_ff,
+                                k_used,
+                            );
+                        }
+                        PackedMoeProj::U2I8 {
+                            plane_b2: d_b2,
+                            scales: d_sc,
+                            ..
+                        } => {
+                            moe::moe_stage2_u2_i8(
+                                dev,
+                                d_b2,
+                                d_sc,
+                                s2_act,
                                 &scratch.q4_moe_top_idx,
                                 &scratch.q4_moe_top_w,
                                 None,
@@ -6844,6 +6981,13 @@ fn gpu_forward_qwen4_core(
                 let start = (batch - 1) * hc_dim;
                 sc.layer_hidden.push((il, full[start..start + h].to_vec()));
             }
+        }
+        if batch > 1
+            && profile.is_none()
+            && dev.profile.needs_periodic_batch_sync()
+            && (local_il + 1).is_multiple_of(4)
+        {
+            let _ = dev.sync();
         }
     }
 

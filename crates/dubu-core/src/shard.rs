@@ -10,9 +10,30 @@ use serde::{Deserialize, Serialize};
 use crate::dtype::{CoreError, DType, Result, align_up};
 
 pub const SHARD_MAGIC: &[u8; 4] = b"DBUS";
-pub const SHARD_FORMAT_VERSION: u32 = 2;
+pub const SHARD_FORMAT_VERSION: u32 = 3;
 pub const SHARD_ALIGN: usize = 64;
+pub const SHARD_SSD_ALIGN: usize = 4096;
+pub const SHARD_SSD_EXTENT_ALIGN: usize = 16384;
 const PREAMBLE_BYTES: usize = 64;
+
+/// Storage tier assignment for `.dubu-shard` v3 tensors and progressive planes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageTier {
+    /// Pinned permanently in GPU-accessible UMA memory (64-byte alignment).
+    #[default]
+    UmaPinned,
+    /// Dynamic Clock-LFU UMA cache pool.
+    UmaCache,
+    /// Cold tail MoE expert cluster on NVMe SSD (4 KiB-aligned coalesced blocks).
+    SsdColdTail,
+    /// Progressive refinement plane streamed from NVMe SSD when `B >= B*`.
+    SsdRefinement,
+}
+
+fn default_plane_align() -> usize {
+    SHARD_ALIGN
+}
 
 /// A named sub-buffer (plane) within a quantized or dense tensor stored in a `.dubu-shard` file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,9 +41,11 @@ pub struct DubuShardPlane {
     pub plane_name: String,
     pub offset: u64,
     pub byte_len: u64,
+    #[serde(default = "default_plane_align")]
+    pub align_bytes: usize,
 }
 
-/// Metadata descriptor for one tensor inside a `.dubu-shard` v2 file.
+/// Metadata descriptor for one tensor inside a `.dubu-shard` v2/v3 file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DubuShardTensorEntry {
     pub name: String,
@@ -31,6 +54,12 @@ pub struct DubuShardTensorEntry {
     pub padded_rows: usize,
     /// `None` = replicated on all ranks, `Some(0)` = sharded on rows/dim 0, `Some(1)` = sharded on cols/dim 1.
     pub shard_axis: Option<u8>,
+    #[serde(default)]
+    pub storage_tier: StorageTier,
+    #[serde(default)]
+    pub ssd_tierable: bool,
+    #[serde(default)]
+    pub expert_cluster_bytes: u64,
     pub planes: Vec<DubuShardPlane>,
 }
 
@@ -117,6 +146,22 @@ impl DubuShardWriter {
         &mut self.header
     }
 
+    fn pad_to_align(&mut self, align: usize) -> Result<()> {
+        let eff_align = align.max(SHARD_ALIGN);
+        let aligned = align_up(self.cursor as usize, eff_align) as u64;
+        if aligned > self.cursor {
+            let mut remaining = (aligned - self.cursor) as usize;
+            let zeros = [0u8; 4096];
+            while remaining > 0 {
+                let n = remaining.min(zeros.len());
+                self.writer.write_all(&zeros[..n]).map_err(cache_err)?;
+                remaining -= n;
+            }
+            self.cursor = aligned;
+        }
+        Ok(())
+    }
+
     /// Append one tensor with 64-byte aligned plane buffers directly to disk.
     pub fn add_tensor(
         &mut self,
@@ -127,15 +172,36 @@ impl DubuShardWriter {
         shard_axis: Option<u8>,
         planes: &[(&str, &[u8])],
     ) -> Result<()> {
+        self.add_tensor_aligned(
+            name,
+            dtype,
+            shape,
+            padded_rows,
+            shard_axis,
+            SHARD_ALIGN,
+            StorageTier::UmaPinned,
+            planes,
+        )
+    }
+
+    /// Append one tensor with explicit plane alignment (e.g. `4096` bytes for SSD-tierable chunks)
+    /// and `.dubu-shard` v3 `StorageTier` metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tensor_aligned(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Vec<usize>,
+        padded_rows: usize,
+        shard_axis: Option<u8>,
+        plane_align: usize,
+        storage_tier: StorageTier,
+        planes: &[(&str, &[u8])],
+    ) -> Result<()> {
+        let eff_align = plane_align.max(SHARD_ALIGN);
         let mut recorded_planes = Vec::with_capacity(planes.len());
         for &(plane_name, bytes) in planes {
-            let aligned = align_up(self.cursor as usize, SHARD_ALIGN) as u64;
-            if aligned > self.cursor {
-                let pad = (aligned - self.cursor) as usize;
-                let zeros = [0u8; SHARD_ALIGN];
-                self.writer.write_all(&zeros[..pad]).map_err(cache_err)?;
-                self.cursor = aligned;
-            }
+            self.pad_to_align(eff_align)?;
             let offset = self.cursor;
             self.writer.write_all(bytes).map_err(cache_err)?;
             self.cursor += bytes.len() as u64;
@@ -143,17 +209,54 @@ impl DubuShardWriter {
                 plane_name: plane_name.to_owned(),
                 offset,
                 byte_len: bytes.len() as u64,
+                align_bytes: eff_align,
             });
         }
+        let ssd_tierable = eff_align >= SHARD_SSD_ALIGN
+            || matches!(
+                storage_tier,
+                StorageTier::SsdColdTail | StorageTier::SsdRefinement
+            );
+        let expert_cluster_bytes = recorded_planes
+            .iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.byte_len));
         self.header.tensors.push(DubuShardTensorEntry {
             name: name.into(),
             dtype,
             shape,
             padded_rows,
             shard_axis,
+            storage_tier,
+            ssd_tierable,
+            expert_cluster_bytes,
             planes: recorded_planes,
         });
         Ok(())
+    }
+
+    /// Append a coalesced `(gate + up + down)` MoE expert cluster aligned to `4096` bytes (`SHARD_SSD_ALIGN`)
+    /// so `O_DIRECT` / `io_uring` fetches an entire cold expert with zero read amplification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_coalesced_expert_cluster(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Vec<usize>,
+        padded_rows: usize,
+        shard_axis: Option<u8>,
+        storage_tier: StorageTier,
+        coalesced_payload: &[u8],
+    ) -> Result<()> {
+        self.add_tensor_aligned(
+            name,
+            dtype,
+            shape,
+            padded_rows,
+            shard_axis,
+            SHARD_SSD_ALIGN,
+            storage_tier,
+            &[("expert_cluster", coalesced_payload)],
+        )
     }
 
     /// Append one tensor by streaming each plane directly from an existing file range using an 8 MiB buffer.
@@ -169,13 +272,7 @@ impl DubuShardWriter {
         let mut recorded_planes = Vec::with_capacity(planes.len());
         let mut buf = vec![0u8; 8 << 20];
         for p in planes {
-            let aligned = align_up(self.cursor as usize, SHARD_ALIGN) as u64;
-            if aligned > self.cursor {
-                let pad = (aligned - self.cursor) as usize;
-                let zeros = [0u8; SHARD_ALIGN];
-                self.writer.write_all(&zeros[..pad]).map_err(cache_err)?;
-                self.cursor = aligned;
-            }
+            self.pad_to_align(SHARD_ALIGN)?;
             let offset = self.cursor;
             let mut src = File::open(p.path).map_err(cache_err)?;
             src.seek(SeekFrom::Start(p.offset)).map_err(cache_err)?;
@@ -199,6 +296,7 @@ impl DubuShardWriter {
                 plane_name: p.plane_name.to_owned(),
                 offset,
                 byte_len: p.byte_len,
+                align_bytes: SHARD_ALIGN,
             });
         }
         self.header.tensors.push(DubuShardTensorEntry {
@@ -207,6 +305,9 @@ impl DubuShardWriter {
             shape,
             padded_rows,
             shard_axis,
+            storage_tier: StorageTier::UmaPinned,
+            ssd_tierable: false,
+            expert_cluster_bytes: 0,
             planes: recorded_planes,
         });
         Ok(())
@@ -314,7 +415,7 @@ impl DubuShardFile {
             return Err(CoreError::CacheError("invalid dubu-shard magic".into()));
         }
         let version = u32::from_le_bytes(mmap[4..8].try_into().unwrap());
-        if version != SHARD_FORMAT_VERSION {
+        if version != 2 && version != SHARD_FORMAT_VERSION {
             return Err(CoreError::CacheError(format!(
                 "unsupported dubu-shard version {version}"
             )));
@@ -563,10 +664,117 @@ mod tests {
         sw.finish().unwrap();
 
         let sf = DubuShardFile::open(&stream_path).unwrap();
+        assert_eq!(sf.header.format_version, SHARD_FORMAT_VERSION);
         let entry = sf.tensor("blk.1.engram_embd.weight").unwrap();
         assert_eq!(entry.dtype, DType::F8_E4M3);
         assert_eq!(sf.plane_bytes(entry, "weight").unwrap(), w_bytes.as_slice());
         assert_eq!(sf.plane_bytes(entry, "scales").unwrap(), s_bytes.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_ssd_4kib_alignment_and_v2_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "dubu_shard_v3_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Write v3 with 64B UMA tensor + 4096B SSD-tierable cold expert cluster
+        let v3_path = dir.join("v3.dubu-shard");
+        let uma_data = vec![0x11u8; 128];
+        let cold_cluster = vec![0x22u8; 5120];
+        let mut sw = DubuShardWriter::create(
+            &v3_path,
+            "qwen4",
+            0,
+            1,
+            "tp",
+            "v3-budget",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        sw.add_tensor(
+            "blk.0.attn_q.weight",
+            DType::U_PROG24,
+            vec![32, 32],
+            32,
+            None,
+            &[("plane_hi", &uma_data)],
+        )
+        .unwrap();
+        sw.add_coalesced_expert_cluster(
+            "blk.5.ffn_exps.42",
+            DType::U2_I8,
+            vec![32, 32],
+            32,
+            None,
+            StorageTier::SsdColdTail,
+            &cold_cluster,
+        )
+        .unwrap();
+        sw.finish().unwrap();
+
+        let sf3 = DubuShardFile::open(&v3_path).unwrap();
+        assert_eq!(sf3.header.format_version, 3);
+        let t_uma = sf3.tensor("blk.0.attn_q.weight").unwrap();
+        assert_eq!(t_uma.storage_tier, StorageTier::UmaPinned);
+        assert!(!t_uma.ssd_tierable);
+        assert_eq!(t_uma.planes[0].offset % 64, 0);
+
+        let t_cold = sf3.tensor("blk.5.ffn_exps.42").unwrap();
+        assert_eq!(t_cold.storage_tier, StorageTier::SsdColdTail);
+        assert!(t_cold.ssd_tierable);
+        assert_eq!(t_cold.planes[0].offset % 4096, 0);
+        assert_eq!(
+            sf3.plane_bytes(t_cold, "expert_cluster").unwrap(),
+            cold_cluster.as_slice()
+        );
+
+        // 2. Construct a synthetic v2 shard (without v3 fields in JSON) and confirm open() reads it
+        let v2_path = dir.join("v2.dubu-shard");
+        let v2_json = serde_json::json!({
+            "format_version": 2,
+            "arch": "gemma4",
+            "rank": 0,
+            "world_size": 1,
+            "parallel_mode": "tp",
+            "recipe": "budget",
+            "metadata_json": {},
+            "tensors": [{
+                "name": "blk.0.attn_q.weight",
+                "dtype": "U_PROG24",
+                "shape": [32, 32],
+                "padded_rows": 32,
+                "shard_axis": null,
+                "planes": [{
+                    "plane_name": "plane_hi",
+                    "offset": 64,
+                    "byte_len": 128
+                }]
+            }]
+        });
+        let json_bytes = serde_json::to_vec(&v2_json).unwrap();
+        let mut raw = vec![0u8; 64 + 128];
+        raw[0..4].copy_from_slice(SHARD_MAGIC);
+        raw[4..8].copy_from_slice(&2u32.to_le_bytes());
+        raw[8..16].copy_from_slice(&(192u64).to_le_bytes());
+        raw[16..24].copy_from_slice(&(json_bytes.len() as u64).to_le_bytes());
+        raw[64..192].copy_from_slice(&uma_data);
+        raw.extend_from_slice(&json_bytes);
+        std::fs::write(&v2_path, &raw).unwrap();
+
+        let sf2 = DubuShardFile::open(&v2_path).unwrap();
+        assert_eq!(sf2.header.format_version, 2);
+        let t2 = sf2.tensor("blk.0.attn_q.weight").unwrap();
+        assert_eq!(t2.storage_tier, StorageTier::UmaPinned);
+        assert_eq!(t2.planes[0].align_bytes, 64);
+        assert_eq!(
+            sf2.plane_bytes(t2, "plane_hi").unwrap(),
+            uma_data.as_slice()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

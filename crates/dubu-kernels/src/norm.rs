@@ -1186,6 +1186,179 @@ fn fused_add_comm_bf16_rms_norm_fwht_shuffle_kernel(
     }
 }
 
+/// Single-launch AllReduce(optional BF16 peer) + Residual Add + RMSNorm + FWHT_32 + Q8_1_BlockSum.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum_kernel(
+    residual: &mut [f32],
+    delta_local: &[f32],
+    peer_bf16: &[u32],
+    weight: &[f32],
+    normed: &mut [f32],
+    q8_qs: &mut [u32],
+    q8_scales: &mut [f32],
+    q8_sums: &mut [i32],
+    cols: u32,
+    eps: f32,
+    #[comptime] do_add: bool,
+    #[comptime] has_comm: bool,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let row_off = row * cols_usize;
+    let bpr = cols_usize / 32usize;
+
+    let mut local_ss = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        let elem_idx = row_off + c;
+        let base_v = residual[elem_idx];
+        let updated = if comptime!(do_add) {
+            let d = delta_local[elem_idx];
+            let mut pv = 0.0f32;
+            if comptime!(has_comm) {
+                let p_word = peer_bf16[elem_idx / 2usize];
+                if (c & 1usize) == 0usize {
+                    pv = f32::reinterpret((p_word & 0xFFFFu32) << 16u32);
+                } else {
+                    pv = f32::reinterpret(p_word & 0xFFFF_0000u32);
+                }
+            }
+            let u = base_v + d + pv;
+            residual[elem_idx] = u;
+            u
+        } else {
+            base_v
+        };
+        local_ss += updated * updated;
+        c += cube_dim;
+    }
+
+    let plane_ss = plane_sum(local_ss);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += shared[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(cols) + eps);
+    let lane32 = (tid % 32usize) as u32;
+
+    let mut c2 = tid;
+    while c2 < cols_usize {
+        let nv = residual[row_off + c2] * inv_rms * weight[c2];
+        normed[row_off + c2] = nv;
+        let v_rot = shuffle_fwht32_lane(nv, lane32);
+
+        let mut amax = f32::abs(v_rot);
+        amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+        amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+
+        let d = amax / 127.0f32;
+        let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+        let q = i32::cast_from(f32::clamp(f32::round(v_rot * inv_d), -127.0f32, 127.0f32));
+
+        let mut q_sum = q;
+        q_sum += plane_shuffle_xor(q_sum, 1u32);
+        q_sum += plane_shuffle_xor(q_sum, 2u32);
+        q_sum += plane_shuffle_xor(q_sum, 4u32);
+        q_sum += plane_shuffle_xor(q_sum, 8u32);
+        q_sum += plane_shuffle_xor(q_sum, 16u32);
+
+        let b0 = u32::reinterpret(q) & 0xFFu32;
+        let b1 = plane_shuffle_xor(b0, 1u32);
+        let pair = b0 | (b1 << 8u32);
+        let pair_hi = plane_shuffle_xor(pair, 2u32);
+
+        let blk = row * bpr + (c2 / 32usize);
+        if lane32 == 0u32 {
+            q8_scales[blk] = d;
+            q8_sums[blk] = q_sum;
+        }
+        if (lane32 % 4u32) == 0u32 {
+            q8_qs[blk * 8usize + (lane32 as usize) / 4usize] = pair | (pair_hi << 16u32);
+        }
+        c2 += cube_dim;
+    }
+}
+
+/// Fused optional AllReduce(`peer_bf16`) + Residual Add(`delta_local`) + RMSNorm + FWHT_32 + `Q8_1_BlockSum`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
+    dev: &UmaDevice,
+    residual: &GpuBuffer,
+    delta_local: Option<&GpuBuffer>,
+    peer_bf16_u32: Option<&GpuBuffer>,
+    weight: &GpuBuffer,
+    normed: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    q8_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    let do_add = delta_local.is_some();
+    let has_comm = do_add && peer_bf16_u32.is_some();
+    if dev.plane_size_min >= 32 && cols.is_multiple_of(32) {
+        let cube_dim = dev.cube_dim_1d(256).max(32);
+        let dl = delta_local.unwrap_or(residual);
+        let pb = peer_bf16_u32.unwrap_or(residual);
+        unsafe {
+            fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_1d(cube_dim),
+                residual.as_arg(),
+                dl.as_arg(),
+                pb.as_arg(),
+                weight.as_arg(),
+                normed.as_arg(),
+                q8_qs.as_arg(),
+                q8_scales.as_arg(),
+                q8_sums.as_arg(),
+                cols as u32,
+                eps,
+                do_add,
+                has_comm,
+            );
+        }
+        dev.record_launch();
+    } else {
+        match (delta_local, peer_bf16_u32) {
+            (Some(dl), Some(pb)) => {
+                fused_add_comm_bf16_rms_norm(
+                    dev, residual, dl, pb, weight, normed, rows, cols, eps,
+                );
+            }
+            (Some(dl), None) => {
+                fused_add_rms_norm(dev, residual, dl, weight, normed, rows, cols, eps);
+            }
+            _ => {
+                rms_norm(dev, residual, weight, normed, rows, cols, eps);
+            }
+        }
+        crate::uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dev,
+            normed,
+            q8_qs,
+            q8_scales,
+            q8_sums,
+            rows * cols,
+        );
+    }
+}
+
 /// Fused `residual += delta_local + peer_bf16` + RMSNorm + block-32 FWHT (`normed` & `normed_fwht`).
 #[allow(clippy::too_many_arguments)]
 pub fn fused_add_comm_bf16_rms_norm_fwht(

@@ -1735,21 +1735,11 @@ pub(crate) fn gpu_forward_packed_moe_exec(
         return Ok(());
     }
 
-    let stage1_needs_fwht = matches!(
-        gate,
-        PackedMoeProj::UProg24 { .. }
-            | PackedMoeProj::U3Tmac64 { .. }
-            | PackedMoeProj::U2Tmac { .. }
-    );
+    let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
     if stage1_needs_fwht {
         uma_quant_kernels::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * in_dim);
     }
-    let down_needs_fwht = matches!(
-        down,
-        PackedMoeProj::UProg24 { .. }
-            | PackedMoeProj::U3Tmac64 { .. }
-            | PackedMoeProj::U2Tmac { .. }
-    );
+    let down_needs_fwht = down.expects_fwht_input();
     let n_slots = batch * k;
     let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
     let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
@@ -1960,6 +1950,86 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 );
             }
         }
+        (
+            PackedMoeProj::U3Sliced {
+                plane_b2: g_b2,
+                plane_b1: g_b1,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U3Sliced {
+                plane_b2: u_b2,
+                plane_b1: u_b1,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_u3_sliced(
+                dev,
+                g_b2,
+                g_b1,
+                g_sc,
+                u_b2,
+                u_b1,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
+                p0,
+                p1,
+                act_kind,
+            );
+            if down_needs_fwht {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k * d_ff_local,
+                );
+            }
+        }
+        (
+            PackedMoeProj::U2I8 {
+                plane_b2: g_b2,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U2I8 {
+                plane_b2: u_b2,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_u2_i8(
+                dev,
+                g_b2,
+                g_sc,
+                u_b2,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
+                p0,
+                p1,
+                act_kind,
+            );
+            if down_needs_fwht {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k * d_ff_local,
+                );
+            }
+        }
         _ => {
             return Err(ModelError::Unsupported(
                 "unsupported PackedMoeProj gate/up combination".to_owned(),
@@ -2070,6 +2140,48 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 k,
                 *d_qrs,
                 *d_spr,
+            );
+        }
+        PackedMoeProj::U3Sliced {
+            plane_b2: d_b2,
+            plane_b1: d_b1,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_u3_sliced(
+                dev,
+                d_b2,
+                d_b1,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                out_buf,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
+            );
+        }
+        PackedMoeProj::U2I8 {
+            plane_b2: d_b2,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_u2_i8(
+                dev,
+                d_b2,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                out_buf,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
             );
         }
         _ => {
@@ -2644,6 +2756,23 @@ pub enum PackedMoeProj {
         cols: usize,
         padded_rows: usize,
     },
+    U3Sliced {
+        plane_b2: GpuBuffer,
+        plane_b1: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
+    U2I8 {
+        plane_b2: GpuBuffer,
+        scales: GpuBuffer,
+        n_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        padded_rows: usize,
+    },
     GgmlRaw {
         raw_u32: GpuBuffer,
         dtype: DType,
@@ -2654,6 +2783,17 @@ pub enum PackedMoeProj {
 }
 
 impl PackedMoeProj {
+    pub fn expects_fwht_input(&self) -> bool {
+        matches!(
+            self,
+            Self::UProg24 { .. }
+                | Self::U3Tmac64 { .. }
+                | Self::U2Tmac { .. }
+                | Self::U3Sliced { .. }
+                | Self::U2I8 { .. }
+        )
+    }
+
     pub fn n_experts(&self) -> usize {
         match self {
             Self::Q8_0SoA { n_experts, .. }
@@ -2661,6 +2801,8 @@ impl PackedMoeProj {
             | Self::UProg24 { n_experts, .. }
             | Self::U3Tmac64 { n_experts, .. }
             | Self::U2Tmac { n_experts, .. }
+            | Self::U3Sliced { n_experts, .. }
+            | Self::U2I8 { n_experts, .. }
             | Self::GgmlRaw { n_experts, .. } => *n_experts,
         }
     }
@@ -2682,6 +2824,12 @@ impl PackedMoeProj {
             | Self::U2Tmac {
                 rows_per_expert, ..
             }
+            | Self::U3Sliced {
+                rows_per_expert, ..
+            }
+            | Self::U2I8 {
+                rows_per_expert, ..
+            }
             | Self::GgmlRaw {
                 rows_per_expert, ..
             } => *rows_per_expert,
@@ -2695,6 +2843,8 @@ impl PackedMoeProj {
             | Self::UProg24 { cols, .. }
             | Self::U3Tmac64 { cols, .. }
             | Self::U2Tmac { cols, .. }
+            | Self::U3Sliced { cols, .. }
+            | Self::U2I8 { cols, .. }
             | Self::GgmlRaw { cols, .. } => *cols,
         }
     }
@@ -2711,6 +2861,11 @@ impl PackedMoeProj {
                 bitplanes: qs,
                 scales,
                 ..
+            }
+            | Self::U2I8 {
+                plane_b2: qs,
+                scales,
+                ..
             } => (qs.byte_len() + scales.byte_len()) as u64,
             Self::UProg24 {
                 plane_hi,
@@ -2718,6 +2873,12 @@ impl PackedMoeProj {
                 scales,
                 ..
             } => (plane_hi.byte_len() + plane_lo.byte_len() + scales.byte_len()) as u64,
+            Self::U3Sliced {
+                plane_b2,
+                plane_b1,
+                scales,
+                ..
+            } => (plane_b2.byte_len() + plane_b1.byte_len() + scales.byte_len()) as u64,
             Self::F32 { buf, .. } | Self::GgmlRaw { raw_u32: buf, .. } => buf.byte_len() as u64,
         }
     }

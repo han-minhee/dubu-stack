@@ -189,6 +189,9 @@ impl PagedKvCache {
             let stride = self.layer_row_strides[l_idx];
             let token_words = spec.n_kv_heads * stride;
             let block_words = bs * token_words;
+            let v_stride = self.config.layer_v_row_stride_u32(l_idx);
+            let v_token_words = spec.n_kv_heads * v_stride;
+            let v_block_words = bs * v_token_words;
 
             let raw_k =
                 read_seq_blocks_u32(dev, &self.k_layers[l_idx], &seq.block_table, block_words)?;
@@ -199,7 +202,7 @@ impl PagedKvCache {
                     dev,
                     &self.v_layers[l_idx],
                     &seq.block_table,
-                    block_words,
+                    v_block_words,
                 )?)
             };
 
@@ -294,7 +297,7 @@ impl PagedKvCache {
                     });
                     (k_tail, v_tail)
                 }
-                KvDType::Q4H => {
+                KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H => {
                     let k_tail = copy_tail_raw_u32(
                         &raw_k,
                         &keep_indices[start_compact_tok..],
@@ -308,7 +311,7 @@ impl PagedKvCache {
                             &keep_indices[start_compact_tok..],
                             tail_blocks_needed,
                             bs,
-                            token_words,
+                            v_token_words,
                         )
                     });
                     (k_tail, v_tail)
@@ -388,12 +391,13 @@ impl PagedKvCache {
                 block_words,
             );
             if let Some(ref v_data) = layer.v_blocks {
+                let v_block_words = self.config.layer_v_block_words(l);
                 upload_blocks_u32(
                     dev,
                     v_data,
                     &self.v_layers[l],
                     &new_tail_blocks,
-                    block_words,
+                    v_block_words,
                 );
             }
             if let Some(ref ik_data) = layer.ik_blocks {
@@ -884,7 +888,7 @@ fn decode_seq_kv_f32(
                         }
                     }
                 }
-                KvDType::Q4H => {}
+                KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H => {}
             }
         }
     }
@@ -945,7 +949,7 @@ fn encode_tail_kv_u32(
                         }
                     }
                 }
-                KvDType::Q4H => {}
+                KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H => {}
             }
         }
     }
