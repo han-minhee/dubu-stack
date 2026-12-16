@@ -22,7 +22,7 @@
     }
   },
   "dubu_recipes": {
-    "deepseek41-2node-hq": {
+    "200gb-2node": {
       "tp": 2,
       "kv_dtype": "q8_0",
       "context": 32768,

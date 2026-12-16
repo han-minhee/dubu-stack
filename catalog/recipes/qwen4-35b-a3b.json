@@ -25,7 +25,7 @@
       "output_gib": 24,
       "lazy_table": true,
       "placement": "head",
-      "note": "dubu_recipes.qwen4-28gb (25.29 GiB, 29.55 tok/s, PPL 4.25, 53.8% behavioral) beats UD-Q4_K_XL on gpu01."
+      "note": "dubu_recipes.28gb (.dubu-shard v3, 25.70 GiB resident + SSD PLE, 6.50 bpw) beats UD-Q4_K_XL on prefill (4.1x) and behavioral score on gpu01."
     },
     "42gb": {
       "quant": "Q8_0",
@@ -41,21 +41,29 @@
     }
   },
   "dubu_recipes": {
-    "qwen4-28gb": {
+    "20gb": {
       "tp": 1,
-      "recipe": "budget",
-      "budget_gb": 28,
+      "recipe": "v3-ladder",
+      "budget_gb": 20,
+      "block_ldlq": true,
       "kv_dtype": "q8_0",
       "context": 32768,
       "lazy_table": true,
-      "weights_gib": 25.29,
-      "note": "Beats UD-Q4_K_XL on gpu01; 20gb dropped due to M4 24 GiB swap thrashing."
+      "weights_gib": 18.03,
+      "bpw": 4.56,
+      "note": "Verified with --ssd-offload ssd on gpu01 (562.1/25.59 tok/s @512, PPL 4.2228, KLD 0.1067, 68.8% beh, 12/12 RULER, 0% degen) and win01 (99.4/28.22 tok/s @512, PPL 4.2023, KLD 0.0951, 61.5% beh, 6/6 RULER, 0% degen)."
     },
-    "qwen4-uprog24": {
+    "28gb": {
       "tp": 1,
+      "recipe": "v3-ladder",
+      "budget_gb": 28,
+      "block_ldlq": true,
       "kv_dtype": "q8_0",
       "context": 32768,
-      "lazy_table": true
+      "lazy_table": true,
+      "weights_gib": 25.70,
+      "bpw": 6.50,
+      "note": "Verified with --ssd-offload ssd on gpu01 (441.1/27.94 tok/s @512, 324.8/17.41 tok/s @2048, PPL 4.2437, KLD 0.0947, 59.4% beh, 12/12 RULER, 0% degen)."
     }
   }
 }

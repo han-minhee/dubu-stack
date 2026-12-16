@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "model": "ernie-5-5-flash",
+  "baseline": "publisher-reference",
+  "redistribution": "upstream-or-local",
+  "lazy_table": true,
+  "context": 32768,
+  "slots": 1,
+  "cache": "f16",
+  "reasoning": "off",
+  "variants": {
+    "200gb-2node": {
+      "quant": "v3-ladder",
+      "output_gib": 160,
+      "lazy_table": true,
+      "placement": "tp2",
+      "request_timeout_seconds": 900,
+      "note": "Verified as dubu_recipes.84gb-2node (79.99 GiB/node, 80.00 GiB on disk per rank) across gpu01+gpu02 USB4-RDMA TP2."
+    }
+  },
+  "dubu_recipes": {
+    "84gb-2node": {
+      "tp": 2,
+      "recipe": "v3-ladder",
+      "budget_gb": 84,
+      "block_ldlq": true,
+      "kv_dtype": "f16",
+      "context": 32768,
+      "lazy_table": true,
+      "weights_gib_per_node": 79.99,
+      "note": "Verified on gpu01+gpu02 TP2 over USB4-RDMA with --ssd-offload ssd: 79.99 GiB/node weights, 75.0/3.52 tok/s (@512), 52.4/1.72 tok/s (@2048), PPL 13.7606, 92.3% behavioral (24/26, 100% ifeval/json_schema/tool_call/ruler), 0.00% degeneracy."
+    }
+  }
+}
