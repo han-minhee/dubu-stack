@@ -25,13 +25,7 @@
     }
   },
   "dubu_recipes": {
-    "m31-maxqual": {
-      "tp": 2,
-      "kv_dtype": "q4_h",
-      "context": 65536,
-      "speculative_default": "pld++ + u_prog24_self_draft"
-    },
-    "m31-1m-hq": {
+    "200gb-2node": {
       "tp": 2,
       "kv_dtype": "q4_h",
       "context": 1048576,

@@ -15,14 +15,14 @@
       "output_gib": 16,
       "placement": "head",
       "request_timeout_seconds": 900,
-      "note": "dubu_recipes.inkling2-mini-20gb (.dubu-shard, 14.37 GiB) is required on dubu-engine-native and 24 GiB M4 UMA."
+      "note": "dubu_recipes.20gb (.dubu-shard, 17.19 GiB) runs natively on 20gb UMA including 24 GiB M4."
     },
     "28gb": {
       "quant": "UD-Q4_K_M",
       "output_gib": 25,
       "placement": "head",
       "request_timeout_seconds": 900,
-      "note": "dubu_recipes.inkling2-mini-28gb (22.45 GiB, Q8_0=74.1% + U_PROG24=25.9%) beats UD-Q4_K_M in size, prefill speed, and accuracy."
+      "note": "dubu_recipes.28gb (25.13 GiB v3, 8.36 bpw) outperforms UD-Q4_K_M on PPL, KLD, prefill, and behavioral parity."
     },
     "42gb": {
       "quant": "Q8_0",
@@ -33,27 +33,29 @@
     }
   },
   "dubu_recipes": {
-    "inkling2-mini-20gb": {
+    "20gb": {
       "tp": 1,
-      "recipe": "budget",
+      "recipe": "v3-ladder",
       "budget_gb": 20,
+      "block_ldlq": true,
       "kv_dtype": "q8_0",
       "context": 32768,
       "workload": "general",
-      "weights_gib": 14.37,
-      "bpw": 4.78,
-      "note": "Empirically required for 20gb hard roof on dubu-engine-native (14.85 GiB resident on M4 with zero swap; Unsloth UD-Q4_K_M expands to 24.95 GiB weights and fails 24 GiB M4 UMA admission)."
+      "weights_gib": 17.19,
+      "bpw": 5.71,
+      "note": "v3-ladder + BlockLDLQ verified across gpu01 (PPL 9.7639, KLD 0.0506, 100.1/8.27 tok/s), win01 (PPL 9.7319, KLD 0.0498, 54.9/9.08 tok/s, 34.6% beh), and mac01 (PPL 9.7075, KLD 0.0506, 25.8/4.49 tok/s, 3.85% degen) with PlatformComputePlan auto-tuning."
     },
-    "inkling2-mini-28gb": {
+    "28gb": {
       "tp": 1,
-      "recipe": "budget",
+      "recipe": "v3-ladder",
       "budget_gb": 28,
+      "block_ldlq": true,
       "kv_dtype": "q8_0",
       "context": 32768,
       "workload": "general",
-      "weights_gib": 22.45,
-      "bpw": 7.46,
-      "note": "Q8_0=74.1% + U_PROG24=25.9% outperforms Unsloth UD-Q4_K_M and Q8_0 on gpu01 (PPL 9.5205, 56.7 tok/s prefill, 38.5% behavioral) and win01 (PPL 9.4433, 50.4 tok/s prefill) while fitting 28gb hard roof."
+      "weights_gib": 25.13,
+      "bpw": 8.36,
+      "note": "v3-ladder + BlockLDLQ verified on gpu01 (PPL 9.5345, KLD 0.0347, 43.6/8.01 tok/s, 31.2% beh) and win01 (PPL 9.5841, KLD 0.0321, 49.3/8.09 tok/s, 38.5% beh, 0% degen)."
     }
   }
 }

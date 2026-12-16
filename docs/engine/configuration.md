@@ -41,6 +41,19 @@ NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacit
 - `DUBU_DEFAULT_CTX` -> `engine.default_context_len` (`>= 64`)
 - `DUBU_MAX_BATCH` -> `engine.default_max_batch` (`>= 1`)
 - `DUBU_RESERVE_RAM_FRACTION` -> `engine.reserve_ram_fraction` (`0.05..=0.50`)
+- `DUBU_GPU_HEAP_CAP_GB` -> optional override (in GiB) for the WDDM / Vulkan `DEVICE_LOCAL` heap cap used by `PlatformComputePlan` (`device_local_heap_cap_bytes`)
+- `DUBU_UNSAFE_MAX_BATCH=1` -> bypass automatic `PlatformComputePlan` clamping of `max_batch` to `max_safe_prefill_batch`
+
+## Pure Size-Based Models & Automatic `PlatformComputePlan`
+
+Model presets, `.dubu-shard` artifacts, and catalog profiles use **strictly size-only names** (`20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`). `parse_size_spec_gib` (`dubu quantize --size <SIZE>`, defaulting `--recipe v3-ladder`) rejects platform-prefixed names such as `mac-20gb` or `win-28gb` (`select_size_profile_name` picks the fitting canonical size tier automatically).
+
+At load/runtime, `DeviceProfile::compute_plan` (and `UmaDevice::compute_plan`) automatically adapts compute graphs, synchronization, chunking, and KV allocation for the running hardware without changing the model artifact:
+
+- **`DecodeKernelPath`:** `Dp4aRowQuad` when native `dp4a` (`v_dot4_i32_iu8` on RDNA 3.5) is present; `BitwiseRowQuad` otherwise (Metal, Wave64 Adreno `wgpu`).
+- **`PrefillGraphPath`:** selects `Wmma16x16` (`rocm-hip` GFX11), `Metal4CooperativeTensor` (Apple M5+ Neural Accelerators), `AppleCmma8x8` (Apple M4 / Metal `cmma8` on v3 Row-Quad GEMM), `IntelXmx8x16`, or `TiledF32` fallback (`wgpu`).
+- **`SyncGraphPolicy`:** `EndOfForwardOnly` on Linux/ROCm vs `PeriodicLayerSync { every_n_layers: 4 }` on `AppleSilicon` and `QualcommAdreno` to prevent `kIOGPU` / WDDM TDR timeouts.
+- **Safe Microbatch & Heap Controls:** clamps `max_batch` to `max_safe_prefill_batch` (e.g., `32` on 24 GiB M4, `64` on Adreno X2-90, `1536` on 128 GiB Strix Halo, `2048` on M5+ 512 GiB), chunks tensors above `max_alloc_bytes` (`RowChunked` on `1.00 GiB` Adreno `wgpu`), caps Windows `wgpu` resident GPU memory at `~0.53 × RAM` (or `DUBU_GPU_HEAP_CAP_GB`), sets `ForceSsd` for PLE/Engram tables on constrained hosts (`prefer_ssd_offload_tables`), and steps KV dtype down automatically (`F16 -> Q8_0 -> Q4H -> K4V3H -> K4V2H`; `F16 -> Q8_0` for `Ernie55`) when needed to fit without OOM.
 
 ### `[ssd]`
 - `DUBU_SSD_MODE` -> `ssd.mode` (`auto`, `ssd`, `mmap`, `resident`)
