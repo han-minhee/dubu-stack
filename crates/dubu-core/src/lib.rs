@@ -1,3 +1,4 @@
+pub mod block_ldlq;
 pub mod budget;
 pub mod dtype;
 pub mod imatrix;
@@ -10,11 +11,23 @@ pub mod shard;
 pub mod ssd;
 pub mod stack;
 pub mod uma_quant;
+pub mod uma_quant_v3;
 
+pub use block_ldlq::{
+    HessianMatrix, UpperLdlFactor, block_ldlq_quantize_fwht_codes,
+    block32_diag_ldlq_quantize_fwht_codes, quantize_u2_i8_block_ldlq,
+    quantize_u2_i8_block32_diag_ldlq, quantize_u3_sliced_block_ldlq,
+    quantize_u3_sliced_block32_diag_ldlq, quantize_uprog24_block_ldlq,
+    quantize_uprog24_block32_diag_ldlq, quantize_uprog45_block_ldlq,
+    quantize_uprog45_block32_diag_ldlq, quantize_uprog46_block_ldlq,
+    quantize_uprog46_block32_diag_ldlq, quantize_uspq3_ldlq_block_ldlq,
+    quantize_uspq3_ldlq_block32_diag_ldlq, refine_row_ue5m3_scales_e2e_qp,
+};
 pub use budget::{
-    BudgetPlanInput, BudgetQuantPlan, KvRecommendation, TensorPlanSpec, TensorRole,
-    WEIGHT_EVICTION_THRESHOLD_BYTES, WorkloadClass, classify_tensor_role, exact_matrix_bytes,
-    solve_budget_quant_plan,
+    BudgetPlanInput, BudgetQuantPlan, ExpertMixedPrecisionEntry, ExpertMixedPrecisionPlan,
+    KvRecommendation, TensorPlanSpec, TensorRole, WEIGHT_EVICTION_THRESHOLD_BYTES, WorkloadClass,
+    classify_tensor_role, estimate_ptq_degradation, exact_matrix_bytes, solve_budget_quant_plan,
+    solve_expert_mixed_precision_plan,
 };
 pub use dtype::{CoreError, DType, Result, align_up};
 pub use imatrix::{ImatrixEntry, ImatrixTable};
@@ -26,7 +39,11 @@ pub use npu::{
     NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig, NpuRuntimeStats,
     NpuVendor, NpuZeroCopyKind,
 };
-pub use profile::{DeviceProfile, HardwareCalibration, TargetFamily};
+pub use profile::{
+    CANONICAL_SINGLE_NODE_SIZE_TIERS_GIB, DecodeKernelPath, DeviceProfile, HardwareCalibration,
+    PlatformComputePlan, PrefillGraphPath, SyncGraphPolicy, TargetFamily, parse_size_spec_gib,
+    select_size_profile_name,
+};
 pub use quant::{
     BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, KVALUES_FP4,
     dequantize_f8_e4m3_byte, dequantize_f8_e4m3_row, dequantize_q4_0_row, dequantize_q4_k_row,
@@ -44,17 +61,20 @@ pub use repack::{
 };
 pub use shard::{
     DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneRegion, DubuShardPlaneView,
-    DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter, SHARD_FORMAT_VERSION,
-    SHARD_MAGIC,
+    DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter, SHARD_ALIGN,
+    SHARD_FORMAT_VERSION, SHARD_MAGIC, SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN, StorageTier,
 };
 pub use ssd::{
-    BlockIoEngine, BlockReadBatch, BlockReadOp, CoalescedGroup, CoalescedSlice, DirectBlockFile,
-    DirectFileReader, KV_BLOCK_ALIGN_BYTES, PrefetchHandle, RowHotCache, SsdIoPool,
-    SsdOffloadConfig, SsdOffloadCounters, SsdOffloadMode, SsdOffloadStats, plan_coalesced_reads,
-    pread_exact, pwrite_all,
+    AsyncBlockStore, AsyncBlockStoreBackend, BlockIoEngine, BlockReadBatch, BlockReadOp,
+    BufferLease, CoalescedGroup, CoalescedSlice, ColdExpertSsdTier, CrossLayerRouterPredictor,
+    DirectBlockFile, DirectFileReader, FixedBufferPool, KV_BLOCK_ALIGN_BYTES, PrefetchHandle,
+    RowHotCache, SsdIoPool, SsdOffloadConfig, SsdOffloadCounters, SsdOffloadMode, SsdOffloadStats,
+    TierStats, compute_ssd_refinement_crossover_batch, plan_coalesced_reads, pread_exact,
+    pwrite_all, should_stream_ssd_refinement,
 };
 pub use stack::{EngineStackConfig, ServerStackConfig, StackConfig};
 pub use uma_quant::*;
+pub use uma_quant_v3::*;
 
 #[cfg(test)]
 mod tests {

@@ -15,6 +15,26 @@ pub fn native_model_with_role(
     path: PathBuf,
     role: ModelRole,
 ) -> Result<CatalogModel> {
+    native_model_with_options(model, path, role, None)
+}
+
+/// Adapt a size-based catalog [`Model`] to the active host's [`dubu_core::PlatformComputePlan`],
+/// clamping `max_batch` to platform-safe watchdog bounds and selecting SSD table residency policy.
+pub fn native_model_for_platform(
+    model: &Model,
+    path: PathBuf,
+    role: ModelRole,
+    plan: &dubu_core::PlatformComputePlan,
+) -> Result<CatalogModel> {
+    native_model_with_options(model, path, role, Some(plan))
+}
+
+fn native_model_with_options(
+    model: &Model,
+    path: PathBuf,
+    role: ModelRole,
+    plan: Option<&dubu_core::PlatformComputePlan>,
+) -> Result<CatalogModel> {
     let kv_dtype = match model.cache {
         Cache::F16 => KvDType::F16,
         Cache::Q4H => KvDType::Q4H,
@@ -30,15 +50,21 @@ pub fn native_model_with_role(
         model.id
     );
     let mut ssd_offload = SsdOffloadConfig::default();
-    if model.lazy_table {
+    if model.lazy_table || plan.is_some_and(|p| p.prefer_ssd_offload_tables) {
         ssd_offload.mode = SsdOffloadMode::ForceSsd;
     }
+    let raw_batch = model.microbatch.and_then(|m| usize::try_from(m).ok());
+    let max_batch = match (raw_batch, plan) {
+        (Some(m), Some(p)) => Some(m.min(p.max_safe_prefill_batch).max(1)),
+        (None, Some(p)) => Some(p.max_safe_prefill_batch.max(1)),
+        (other, None) => other,
+    };
     Ok(CatalogModel {
         id: model.id.clone(),
         path,
         max_context_len: usize::try_from(model.context)?,
         kv_dtype,
-        max_batch: model.microbatch.and_then(|m| usize::try_from(m).ok()),
+        max_batch,
         repack_soa: true,
         ssd_offload,
         role,
@@ -113,6 +139,69 @@ mod tests {
         assert_eq!(local.context, cluster.context);
         assert_eq!(local.cache, cluster.cache);
         assert_eq!(cluster.placement, crate::catalog::Placement::Pooled);
+        Ok(())
+    }
+
+    #[test]
+    fn native_model_for_platform_clamps_microbatch_to_running_host() -> Result<()> {
+        let manifest = Manifest::parse(
+            include_bytes!("../../../catalog/profiles/20gb.json"),
+            1,
+            true,
+        )?;
+        let model = &manifest.models[0];
+        let m4 = dubu_core::DeviceProfile::for_apple_silicon(
+            "Apple M4",
+            "metal-native",
+            32,
+            32768,
+            true,
+        );
+        let m4_plan = m4.compute_plan_for_os(
+            "macos",
+            24 * (1u64 << 30),
+            false,
+            false,
+            true,
+            false,
+            false,
+            16 * (1u64 << 30),
+            None,
+        );
+        let m4_entry = native_model_for_platform(
+            model,
+            PathBuf::from("/weights/model-20gb.dubu-shard"),
+            ModelRole::default(),
+            &m4_plan,
+        )?;
+        assert_eq!(m4_entry.max_batch, Some(32));
+        assert_eq!(m4_entry.ssd_offload.mode, SsdOffloadMode::ForceSsd);
+
+        let halo = dubu_core::DeviceProfile::for_strix_halo(
+            "AMD Radeon 8060S (gfx1151)",
+            "rocm-hip",
+            64,
+            65536,
+            true,
+        );
+        let halo_plan = halo.compute_plan_for_os(
+            "linux",
+            128 * (1u64 << 30),
+            true,
+            true,
+            false,
+            false,
+            false,
+            100 * (1u64 << 30),
+            None,
+        );
+        let halo_entry = native_model_for_platform(
+            model,
+            PathBuf::from("/weights/model-20gb.dubu-shard"),
+            ModelRole::default(),
+            &halo_plan,
+        )?;
+        assert_eq!(halo_entry.max_batch, Some(256));
         Ok(())
     }
 }

@@ -64,6 +64,7 @@ pub struct UmaDevice {
     pub supports_cmma_bf16_f32: bool,
     pub supports_cmma_i8_i32: bool,
     pub supports_cmma_xmx_f16_f32: bool,
+    pub supports_metal4_tensor_ops: bool,
     pub supports_native_dp4a: bool,
     pub fingerprint: String,
     pub launch_count: Arc<std::sync::atomic::AtomicU64>,
@@ -188,6 +189,8 @@ impl UmaDevice {
             profile.apply_calibration(&cal);
         }
 
+        let supports_metal4_tensor_ops =
+            profile.is_apple_m5_plus() && backend_label == "metal-native";
         let max_alloc_bytes = props.memory.max_page_size;
         let max_units_per_cube = props.hardware.max_units_per_cube.max(256);
 
@@ -204,6 +207,7 @@ impl UmaDevice {
             supports_cmma_bf16_f32,
             supports_cmma_i8_i32,
             supports_cmma_xmx_f16_f32,
+            supports_metal4_tensor_ops,
             supports_native_dp4a,
             fingerprint: props.identity.fingerprint,
             launch_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -248,6 +252,20 @@ impl UmaDevice {
             return Ok((d, "cpu"));
         }
         Ok((cubecl::Device::default(), "default"))
+    }
+
+    /// Automatically derive compute/graph/residency policies for the active CubeCL hardware
+    /// and system UMA capacity from hardware-agnostic size-based artifacts.
+    pub fn compute_plan(&self, system_ram_bytes: u64) -> dubu_core::PlatformComputePlan {
+        self.profile.compute_plan(
+            system_ram_bytes,
+            self.supports_native_dp4a,
+            self.supports_cmma_f16_f32,
+            self.supports_cmma8_f16_f32,
+            self.supports_cmma_xmx_f16_f32,
+            self.supports_metal4_tensor_ops,
+            self.max_alloc_bytes,
+        )
     }
 
     /// True only when hardware guarantees a fixed subgroup/wavefront width equal to `dim`

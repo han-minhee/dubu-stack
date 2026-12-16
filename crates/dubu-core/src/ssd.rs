@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1236,5 +1236,666 @@ mod tests {
         drop(engine);
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ssd_refinement_crossover_matches_analytical_bounds() {
+        // Strix Halo (~35 TF eff): Gen4 7 GB/s -> B*(+2b)=625, Gen5 14 GB/s -> 312.5, RAID0 26 GB/s -> ~168.3
+        let b_gen5_2 = compute_ssd_refinement_crossover_batch(2.0, 35.0, 14.0);
+        assert!((b_gen5_2 - 312.5).abs() < 1e-6);
+        assert!(!should_stream_ssd_refinement(1, 2.0, 35.0, 14.0));
+        assert!(!should_stream_ssd_refinement(8, 2.0, 35.0, 14.0));
+        assert!(should_stream_ssd_refinement(320, 2.0, 35.0, 14.0));
+
+        // Apple M4 (~3.6 TF FP16) on Gen5 NVMe (14 GB/s): B*(+1b) = 16.07
+        let b_m4_1 = compute_ssd_refinement_crossover_batch(1.0, 3.6, 14.0);
+        assert!((b_m4_1 - (3.6 * 1000.0 / (16.0 * 14.0))).abs() < 1e-6);
+        assert!(should_stream_ssd_refinement(32, 1.0, 3.6, 14.0));
+        assert!(!should_stream_ssd_refinement(0, 1.0, 3.6, 14.0));
+    }
+
+    #[test]
+    fn fixed_buffer_pool_enforces_4k_alignment_and_leak_safety() {
+        let pool = FixedBufferPool::new(2, 5000);
+        assert_eq!(pool.capacity(), 2);
+        assert_eq!(pool.slot_alignment(), KV_BLOCK_ALIGN_BYTES);
+        assert_eq!(pool.slot_bytes(), 8192);
+        assert!(pool.slot_ptr_is_4k_aligned(0));
+        assert!(pool.slot_ptr_is_4k_aligned(1));
+
+        let lease0 = pool.acquire(4096).unwrap();
+        let leaked_copy = BufferLease {
+            slot: lease0.slot,
+            generation: lease0.generation,
+            len: lease0.len,
+        };
+        let payload = vec![0x5Au8; 4096];
+        pool.write_lease(&lease0, &payload).unwrap();
+        let mut back = vec![0u8; 4096];
+        pool.read_lease(&lease0, &mut back).unwrap();
+        assert_eq!(back, payload);
+        pool.release(lease0).unwrap();
+
+        // Forgotten/stale lease generation is rejected cleanly without UB.
+        assert!(pool.read_lease(&leaked_copy, &mut back).is_err());
+
+        // Simulate async cancellation / std::mem::forget of lease1, then explicit reclaim.
+        let lease1 = pool.acquire(4096).unwrap();
+        let forgotten_slot = lease1.slot;
+        let stale_handle = BufferLease {
+            slot: lease1.slot,
+            generation: lease1.generation,
+            len: lease1.len,
+        };
+        let _ = lease1;
+        assert_eq!(pool.active_leases(), 1);
+        pool.force_reclaim_slot(forgotten_slot).unwrap();
+        assert_eq!(pool.active_leases(), 0);
+        assert!(pool.read_lease(&stale_handle, &mut back).is_err());
+    }
+
+    #[test]
+    fn async_block_store_predictor_and_cold_expert_ssd_tier_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "dubu_core_cold_tier_test_{}.bin",
+            std::process::id()
+        ));
+        let file = Arc::new(DirectBlockFile::create_new(&path, true).unwrap());
+        let store = Arc::new(AsyncBlockStore::new(file.clone(), 8, 8192, 2));
+
+        let exp0_bytes = vec![0x11u8; 4096];
+        let exp2_bytes = vec![0x22u8; 4096];
+        let exp3_bytes = vec![0x33u8; 4096];
+        store.write_aligned(0, &exp0_bytes).unwrap();
+        store.write_aligned(4096, &exp2_bytes).unwrap();
+        store.write_aligned(8192, &exp3_bytes).unwrap();
+
+        // Linear router predictor (d_model=4, n_experts=4): picks experts [2, 3, 0] for hidden=[0, 0, 1, 0.5].
+        let weights = vec![
+            0.2, 0.1, 0.3, 0.1, // exp 0
+            -1.0, 0.0, -0.5, 0.0, // exp 1
+            0.0, 0.0, 2.0, 1.0, // exp 2
+            0.0, 0.0, 1.0, 0.8, // exp 3
+        ];
+        let pred = CrossLayerRouterPredictor::new(4, 4, weights).unwrap();
+        let top = pred.predict_top_k(&[0.0, 0.0, 1.0, 0.5], 3);
+        assert_eq!(top, vec![2, 3, 0]);
+
+        let mut tier = ColdExpertSsdTier::new(store.clone(), 2);
+        tier.seed_tier0_expert(0, exp0_bytes.clone());
+        tier.register_cold_expert(2, 4096, 4096);
+        tier.register_cold_expert(3, 8192, 4096);
+
+        let got0 = tier.fetch_expert(0).unwrap();
+        assert_eq!(&*got0, &exp0_bytes);
+        let pref = tier.prefetch_experts(&top[..2]);
+        assert!(pref >= 1);
+        let got2 = tier.fetch_expert(2).unwrap();
+        assert_eq!(&*got2, &exp2_bytes);
+        let got2_again = tier.fetch_expert(2).unwrap();
+        assert_eq!(&*got2_again, &exp2_bytes);
+        let st = tier.stats();
+        assert_eq!(st.tier0_hits, 1);
+        assert!(st.tier1_hits >= 1);
+        assert!(st.hit_rate() > 0.5);
+
+        drop(tier);
+        drop(store);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+// ============================================================================
+// Next-Gen `.dubu-shard` v3 SSD-Offload Co-Design Primitives
+// ============================================================================
+
+/// Compute the batch-size crossover `B*(Δbpw)` where NVMe progressive bit-plane read time
+/// equals effective GPU compute time:
+/// `B*(Δbpw) = (Δbpw / 16) * (EffectiveTFLOPS * 1000 / BW_ssd_GBs)`.
+#[inline]
+pub fn compute_ssd_refinement_crossover_batch(
+    delta_bpw: f64,
+    effective_tflops: f64,
+    ssd_bw_gbs: f64,
+) -> f64 {
+    if delta_bpw <= 0.0 || effective_tflops <= 0.0 || ssd_bw_gbs <= 0.0 {
+        return f64::INFINITY;
+    }
+    (delta_bpw / 16.0) * (effective_tflops * 1000.0 / ssd_bw_gbs)
+}
+
+/// Return `true` only when `batch >= ceil(B*(Δbpw))` so streaming progressive SSD refinement
+/// slices hides NVMe latency behind matrix compute without stalling decode.
+#[inline]
+pub fn should_stream_ssd_refinement(
+    batch: usize,
+    delta_bpw: f64,
+    effective_tflops: f64,
+    ssd_bw_gbs: f64,
+) -> bool {
+    if batch == 0 {
+        return false;
+    }
+    let threshold = compute_ssd_refinement_crossover_batch(delta_bpw, effective_tflops, ssd_bw_gbs);
+    threshold.is_finite() && (batch as f64) >= threshold
+}
+
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Page4K([u8; 4096]);
+
+struct FixedPoolSlot {
+    pages: Vec<Page4K>,
+    generation: u64,
+    in_use: bool,
+}
+
+/// Generation-tagged lease token returned by [`FixedBufferPool`].
+/// Because storage ownership stays solely inside the pool, even `std::mem::forget(lease)` or
+/// dropped async futures cannot cause use-after-free or DMA corruption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferLease {
+    pub slot: usize,
+    pub generation: u64,
+    pub len: usize,
+}
+
+/// Pre-allocated pool of 4 KiB-aligned buffers owned exclusively by the storage subsystem.
+pub struct FixedBufferPool {
+    slot_bytes: usize,
+    slots: Mutex<Vec<FixedPoolSlot>>,
+}
+
+impl FixedBufferPool {
+    pub fn new(num_slots: usize, slot_bytes: usize) -> Self {
+        let aligned_bytes = crate::dtype::align_up(slot_bytes.max(1), KV_BLOCK_ALIGN_BYTES);
+        let n_pages = aligned_bytes / KV_BLOCK_ALIGN_BYTES;
+        let n_slots = num_slots.max(1);
+        let slots = (0..n_slots)
+            .map(|_| FixedPoolSlot {
+                pages: vec![Page4K([0u8; 4096]); n_pages],
+                generation: 1,
+                in_use: false,
+            })
+            .collect();
+        Self {
+            slot_bytes: aligned_bytes,
+            slots: Mutex::new(slots),
+        }
+    }
+
+    pub fn slot_alignment(&self) -> usize {
+        KV_BLOCK_ALIGN_BYTES
+    }
+
+    pub fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn active_leases(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|s| s.in_use)
+            .count()
+    }
+
+    pub fn slot_ptr_is_4k_aligned(&self, slot: usize) -> bool {
+        let guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(slot)
+            .is_some_and(|s| (s.pages.as_ptr() as usize).is_multiple_of(KV_BLOCK_ALIGN_BYTES))
+    }
+
+    pub fn acquire(&self, requested_len: usize) -> Result<BufferLease> {
+        if requested_len > self.slot_bytes {
+            return Err(CoreError::ShapeMismatch(format!(
+                "requested lease len {requested_len} exceeds FixedBufferPool slot_bytes {}",
+                self.slot_bytes
+            )));
+        }
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (idx, s) in guard.iter_mut().enumerate() {
+            if !s.in_use {
+                s.in_use = true;
+                return Ok(BufferLease {
+                    slot: idx,
+                    generation: s.generation,
+                    len: requested_len,
+                });
+            }
+        }
+        Err(CoreError::CacheError(
+            "FixedBufferPool exhausted all pre-registered slots".into(),
+        ))
+    }
+
+    pub fn write_lease(&self, lease: &BufferLease, src: &[u8]) -> Result<()> {
+        if src.len() > lease.len || lease.len > self.slot_bytes {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease write size out of bounds".into(),
+            ));
+        }
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard
+            .get_mut(lease.slot)
+            .ok_or_else(|| CoreError::ShapeMismatch("BufferLease invalid slot".into()))?;
+        if !slot.in_use || slot.generation != lease.generation {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease stale generation or released slot".into(),
+            ));
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                slot.pages.as_mut_ptr() as *mut u8,
+                slot.pages.len() * KV_BLOCK_ALIGN_BYTES,
+            )
+        };
+        bytes[..src.len()].copy_from_slice(src);
+        Ok(())
+    }
+
+    pub fn read_lease(&self, lease: &BufferLease, dst: &mut [u8]) -> Result<()> {
+        if dst.len() > lease.len || lease.len > self.slot_bytes {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease read size out of bounds".into(),
+            ));
+        }
+        let guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard
+            .get(lease.slot)
+            .ok_or_else(|| CoreError::ShapeMismatch("BufferLease invalid slot".into()))?;
+        if !slot.in_use || slot.generation != lease.generation {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease stale generation or released slot".into(),
+            ));
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                slot.pages.as_ptr() as *const u8,
+                slot.pages.len() * KV_BLOCK_ALIGN_BYTES,
+            )
+        };
+        dst.copy_from_slice(&bytes[..dst.len()]);
+        Ok(())
+    }
+
+    pub fn release(&self, lease: BufferLease) -> Result<()> {
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard
+            .get_mut(lease.slot)
+            .ok_or_else(|| CoreError::ShapeMismatch("BufferLease invalid slot".into()))?;
+        if !slot.in_use || slot.generation != lease.generation {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease double release or stale generation".into(),
+            ));
+        }
+        slot.in_use = false;
+        slot.generation = slot.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Reclaim a leaked/cancelled slot safely by incrementing its generation so any
+    /// outstanding forgotten `BufferLease` for that slot is permanently invalidated.
+    pub fn force_reclaim_slot(&self, slot_idx: usize) -> Result<()> {
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard
+            .get_mut(slot_idx)
+            .ok_or_else(|| CoreError::ShapeMismatch("BufferLease invalid slot".into()))?;
+        slot.in_use = false;
+        slot.generation = slot.generation.wrapping_add(1);
+        Ok(())
+    }
+}
+
+/// Platform storage backend classification for UMA zero-copy SSD streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AsyncBlockStoreBackend {
+    LinuxIoUringSqpoll,
+    MacOsMtlIo,
+    WindowsDirectStorage,
+    DirectBlockPool,
+}
+
+impl AsyncBlockStoreBackend {
+    pub fn detect_for_host() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::LinuxIoUringSqpoll
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOsMtlIo
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::WindowsDirectStorage
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Self::DirectBlockPool
+        }
+    }
+}
+
+/// Cross-platform 4 KiB-aligned asynchronous SSD block store backed by [`FixedBufferPool`] and
+/// [`DirectBlockFile`] / [`SsdIoPool`].
+pub struct AsyncBlockStore {
+    file: Arc<DirectBlockFile>,
+    pool: Arc<FixedBufferPool>,
+    io: Arc<SsdIoPool>,
+    backend: AsyncBlockStoreBackend,
+}
+
+impl AsyncBlockStore {
+    pub fn new(
+        file: Arc<DirectBlockFile>,
+        num_slots: usize,
+        slot_bytes: usize,
+        io_threads: usize,
+    ) -> Self {
+        Self {
+            file,
+            pool: Arc::new(FixedBufferPool::new(num_slots, slot_bytes)),
+            io: Arc::new(SsdIoPool::new(io_threads.max(1))),
+            backend: AsyncBlockStoreBackend::detect_for_host(),
+        }
+    }
+
+    pub fn backend(&self) -> AsyncBlockStoreBackend {
+        self.backend
+    }
+
+    pub fn pool(&self) -> &Arc<FixedBufferPool> {
+        &self.pool
+    }
+
+    pub fn write_aligned(&self, offset: u64, src: &[u8]) -> io::Result<()> {
+        self.file.write_block_at(offset, src)
+    }
+
+    pub fn read_into_lease(&self, offset: u64, byte_len: usize) -> Result<BufferLease> {
+        let lease = self.pool.acquire(byte_len)?;
+        let mut scratch = vec![0u8; byte_len];
+        if let Err(err) = self.file.read_block_at(offset, &mut scratch) {
+            let _ = self.pool.release(lease);
+            return Err(CoreError::CacheError(err.to_string()));
+        }
+        self.pool.write_lease(&lease, &scratch)?;
+        Ok(lease)
+    }
+
+    pub fn submit_reads_into_leases(
+        &self,
+        ops: &[BlockReadOp],
+    ) -> PrefetchHandle<Vec<Result<BufferLease>>> {
+        let file = Arc::clone(&self.file);
+        let pool = Arc::clone(&self.pool);
+        let owned_ops = ops.to_vec();
+        self.io.spawn_job(move || {
+            owned_ops
+                .into_iter()
+                .map(|op| {
+                    let lease = pool.acquire(op.byte_len)?;
+                    let mut scratch = vec![0u8; op.byte_len];
+                    if let Err(err) = file.read_block_at(op.offset, &mut scratch) {
+                        let _ = pool.release(lease);
+                        return Err(CoreError::CacheError(err.to_string()));
+                    }
+                    pool.write_lease(&lease, &scratch)?;
+                    Ok(lease)
+                })
+                .collect()
+        })
+    }
+}
+
+/// Compact linear router predictor (`d_model x n_experts`) evaluated on layer `l-1` hidden states
+/// to predict layer `l` top-`(K+1)` cold experts early for cross-layer SSD prefetching.
+#[derive(Debug, Clone)]
+pub struct CrossLayerRouterPredictor {
+    pub d_model: usize,
+    pub n_experts: usize,
+    pub weights: Vec<f32>,
+}
+
+impl CrossLayerRouterPredictor {
+    pub fn new(d_model: usize, n_experts: usize, weights: Vec<f32>) -> Result<Self> {
+        let expected = d_model.saturating_mul(n_experts);
+        if d_model == 0 || n_experts == 0 || weights.len() != expected {
+            return Err(CoreError::ShapeMismatch(format!(
+                "CrossLayerRouterPredictor expected {expected} weights ({n_experts}x{d_model}), got {}",
+                weights.len()
+            )));
+        }
+        Ok(Self {
+            d_model,
+            n_experts,
+            weights,
+        })
+    }
+
+    /// Predict the top `k_plus_one` expert IDs ranked by descending predicted router logit.
+    pub fn predict_top_k(&self, hidden: &[f32], k_plus_one: usize) -> Vec<usize> {
+        let len = hidden.len().min(self.d_model);
+        let mut scores: Vec<(usize, f32)> = (0..self.n_experts)
+            .map(|e| {
+                let row = &self.weights[e * self.d_model..e * self.d_model + len];
+                let dot: f32 = row
+                    .iter()
+                    .zip(hidden[..len].iter())
+                    .map(|(a, b)| a * b)
+                    .sum();
+                (e, dot)
+            })
+            .collect();
+        scores.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scores
+            .into_iter()
+            .take(k_plus_one.min(self.n_experts))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+}
+
+/// Residency and cache-hit telemetry for the 3-tier MoE UMA+SSD storage hierarchy.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TierStats {
+    pub tier0_hits: u64,
+    pub tier1_hits: u64,
+    pub tier2_misses: u64,
+    pub prefetch_hits: u64,
+}
+
+impl TierStats {
+    pub fn hit_rate(&self) -> f64 {
+        let hits = self.tier0_hits + self.tier1_hits;
+        let total = hits + self.tier2_misses;
+        if total == 0 {
+            0.0
+        } else {
+            hits as f64 / total as f64
+        }
+    }
+}
+
+struct ClockLfuEntry {
+    exp_id: usize,
+    freq: u8,
+    data: Arc<Vec<u8>>,
+}
+
+/// Three-tier MoE residency controller:
+/// - **Tier 0**: permanently pinned hot experts in UMA RAM.
+/// - **Tier 1**: fixed-capacity Clock-LFU UMA cache for medium-frequency session experts.
+/// - **Tier 2**: 4 KiB-aligned coalesced `(gate+up+down)` expert blocks streamed asynchronously
+///   from NVMe SSD via [`AsyncBlockStore`].
+pub struct ColdExpertSsdTier {
+    store: Arc<AsyncBlockStore>,
+    tier0: HashMap<usize, Arc<Vec<u8>>>,
+    tier1_cap: usize,
+    tier1_slots: Vec<ClockLfuEntry>,
+    tier1_index: HashMap<usize, usize>,
+    clock_hand: usize,
+    tier2_spans: HashMap<usize, (u64, usize)>,
+    inflight_prefetch: HashMap<usize, PrefetchHandle<Vec<Result<BufferLease>>>>,
+    stats: TierStats,
+}
+
+impl ColdExpertSsdTier {
+    pub fn new(store: Arc<AsyncBlockStore>, tier1_capacity_experts: usize) -> Self {
+        Self {
+            store,
+            tier0: HashMap::new(),
+            tier1_cap: tier1_capacity_experts,
+            tier1_slots: Vec::with_capacity(tier1_capacity_experts),
+            tier1_index: HashMap::new(),
+            clock_hand: 0,
+            tier2_spans: HashMap::new(),
+            inflight_prefetch: HashMap::new(),
+            stats: TierStats::default(),
+        }
+    }
+
+    pub fn seed_tier0_expert(&mut self, exp_id: usize, payload: Vec<u8>) {
+        self.tier0.insert(exp_id, Arc::new(payload));
+    }
+
+    pub fn register_cold_expert(&mut self, exp_id: usize, file_offset: u64, byte_len: usize) {
+        self.tier2_spans.insert(exp_id, (file_offset, byte_len));
+    }
+
+    pub fn prefetch_experts(&mut self, exp_ids: &[usize]) -> usize {
+        let mut issued = 0usize;
+        for &exp_id in exp_ids {
+            if self.tier0.contains_key(&exp_id)
+                || self.tier1_index.contains_key(&exp_id)
+                || self.inflight_prefetch.contains_key(&exp_id)
+            {
+                continue;
+            }
+            if let Some(&(offset, byte_len)) = self.tier2_spans.get(&exp_id) {
+                let handle = self
+                    .store
+                    .submit_reads_into_leases(&[BlockReadOp { offset, byte_len }]);
+                self.inflight_prefetch.insert(exp_id, handle);
+                issued += 1;
+            }
+        }
+        issued
+    }
+
+    fn insert_tier1(&mut self, exp_id: usize, data: Arc<Vec<u8>>) {
+        if self.tier1_cap == 0 {
+            return;
+        }
+        if let Some(&slot) = self.tier1_index.get(&exp_id) {
+            self.tier1_slots[slot].data = data;
+            self.tier1_slots[slot].freq = self.tier1_slots[slot].freq.saturating_add(1).min(3);
+            return;
+        }
+        if self.tier1_slots.len() < self.tier1_cap {
+            let slot = self.tier1_slots.len();
+            self.tier1_slots.push(ClockLfuEntry {
+                exp_id,
+                freq: 1,
+                data,
+            });
+            self.tier1_index.insert(exp_id, slot);
+            return;
+        }
+        loop {
+            let idx = self.clock_hand % self.tier1_slots.len();
+            self.clock_hand = (idx + 1) % self.tier1_slots.len();
+            if self.tier1_slots[idx].freq == 0 {
+                let evicted = self.tier1_slots[idx].exp_id;
+                self.tier1_index.remove(&evicted);
+                self.tier1_slots[idx] = ClockLfuEntry {
+                    exp_id,
+                    freq: 1,
+                    data,
+                };
+                self.tier1_index.insert(exp_id, idx);
+                return;
+            }
+            self.tier1_slots[idx].freq -= 1;
+        }
+    }
+
+    pub fn fetch_expert(&mut self, exp_id: usize) -> Result<Arc<Vec<u8>>> {
+        if let Some(p) = self.tier0.get(&exp_id) {
+            self.stats.tier0_hits += 1;
+            return Ok(Arc::clone(p));
+        }
+        if let Some(&slot) = self.tier1_index.get(&exp_id) {
+            self.tier1_slots[slot].freq = self.tier1_slots[slot].freq.saturating_add(1).min(3);
+            self.stats.tier1_hits += 1;
+            return Ok(Arc::clone(&self.tier1_slots[slot].data));
+        }
+        if let Some(handle) = self.inflight_prefetch.remove(&exp_id) {
+            let mut leases = handle.wait();
+            if let Some(res) = leases.pop() {
+                let lease = res?;
+                let mut buf = vec![0u8; lease.len];
+                self.store.pool().read_lease(&lease, &mut buf)?;
+                self.store.pool().release(lease)?;
+                let arc = Arc::new(buf);
+                self.insert_tier1(exp_id, Arc::clone(&arc));
+                self.stats.prefetch_hits += 1;
+                self.stats.tier2_misses += 1;
+                return Ok(arc);
+            }
+        }
+        let &(offset, byte_len) = self.tier2_spans.get(&exp_id).ok_or_else(|| {
+            CoreError::ShapeMismatch(format!("ColdExpertSsdTier missing expert {exp_id}"))
+        })?;
+        let lease = self.store.read_into_lease(offset, byte_len)?;
+        let mut buf = vec![0u8; lease.len];
+        let read_res = self.store.pool().read_lease(&lease, &mut buf);
+        let _ = self.store.pool().release(lease);
+        read_res?;
+        let arc = Arc::new(buf);
+        self.insert_tier1(exp_id, Arc::clone(&arc));
+        self.stats.tier2_misses += 1;
+        Ok(arc)
+    }
+
+    pub fn stats(&self) -> TierStats {
+        self.stats
+    }
+
+    pub fn tier0_ids(&self) -> HashSet<usize> {
+        self.tier0.keys().copied().collect()
     }
 }

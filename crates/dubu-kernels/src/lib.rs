@@ -22,6 +22,7 @@ pub mod rope;
 pub mod sampling;
 pub mod shortconv;
 pub mod uma_quant_kernels;
+pub mod uma_quant_v3_kernels;
 
 pub use backend::{BackendPreference, GpuBuffer, KernelError, Result, UmaDevice};
 
@@ -3308,6 +3309,8 @@ mod tests {
                 let mut deq_u = vec![0.0f32; k_cols];
                 let mut cpu_act = vec![0.0f32; batch * m_rows];
                 let mut act_err = 0.0f32;
+                let mut rel_q_err = 0.0f32;
+                let mut max_q8_step = 0.0f32;
                 for t in 0..batch {
                     let x_tok = &x_in[t * k_cols..(t + 1) * k_cols];
                     for r in 0..m_rows {
@@ -3322,10 +3325,28 @@ mod tests {
                         cpu_act[t * m_rows + r] = cpu_val;
                         act_err = act_err.max((deq_act[t * m_rows + r] - cpu_val).abs());
                     }
+                    for blk in 0..blks_per_tok {
+                        let base = t * m_rows + blk * 32;
+                        let amax = cpu_act[base..base + 32]
+                            .iter()
+                            .fold(0.0f32, |m, &v| m.max(v.abs()));
+                        let d = amax / 127.0;
+                        max_q8_step = max_q8_step.max(d);
+                        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                        for j in 0..32 {
+                            let cpu_q = (cpu_act[base + j] * inv).round().clamp(-127.0, 127.0) * d;
+                            rel_q_err =
+                                rel_q_err.max((deq_act[base + j] - cpu_q).abs() / amax.max(1.0));
+                        }
+                    }
                 }
                 assert!(
-                    act_err < 2.5e-1,
-                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch b={batch} act_err={act_err}"
+                    act_err < max_q8_step * 0.75 + 0.25,
+                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch b={batch} act_err={act_err} max_q8_step={max_q8_step}"
+                );
+                assert!(
+                    rel_q_err < 1.5e-2,
+                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch b={batch} rel_q_err={rel_q_err}"
                 );
 
                 let gout_down = dev.empty_f32(batch * d_rows);
@@ -3345,20 +3366,31 @@ mod tests {
                 let gpu_down = dev.read_f32(&gout_down).unwrap();
                 let d_bpr = (m_rows / 32) * 34;
                 let mut deq_d = vec![0.0f32; m_rows];
-                let mut down_err = 0.0f32;
+                let mut down_err_vs_deq = 0.0f32;
+                let mut down_err_vs_cpu = 0.0f32;
                 for t in 0..batch {
-                    let act_tok = &cpu_act[t * m_rows..(t + 1) * m_rows];
+                    let act_deq = &deq_act[t * m_rows..(t + 1) * m_rows];
+                    let act_cpu = &cpu_act[t * m_rows..(t + 1) * m_rows];
                     for r in 0..d_rows {
                         dequantize_row(DType::Q8_0, &raw_d[r * d_bpr..(r + 1) * d_bpr], &mut deq_d)
                             .unwrap();
+                        let deq_val: f32 =
+                            deq_d.iter().zip(act_deq.iter()).map(|(a, b)| a * b).sum();
                         let cpu_val: f32 =
-                            deq_d.iter().zip(act_tok.iter()).map(|(a, b)| a * b).sum();
-                        down_err = down_err.max((gpu_down[t * d_rows + r] - cpu_val).abs());
+                            deq_d.iter().zip(act_cpu.iter()).map(|(a, b)| a * b).sum();
+                        down_err_vs_deq =
+                            down_err_vs_deq.max((gpu_down[t * d_rows + r] - deq_val).abs());
+                        down_err_vs_cpu =
+                            down_err_vs_cpu.max((gpu_down[t * d_rows + r] - cpu_val).abs());
                     }
                 }
                 assert!(
-                    down_err < 5e-1,
-                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch->down b={batch} err={down_err}"
+                    down_err_vs_deq < 1e-2,
+                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch->down b={batch} err_vs_deq={down_err_vs_deq}"
+                );
+                assert!(
+                    down_err_vs_cpu < 3.5,
+                    "gemv_q8_0_q8_1_gate_up_geglu_q8_1_small_batch->down b={batch} err_vs_cpu={down_err_vs_cpu}"
                 );
             }
 
@@ -15002,6 +15034,987 @@ mod tests {
                     assert!((s - exp).abs() < 1e-4, "t={t} k={k}: got {s} exp {exp}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn v3_swar_uprog24_and_fwht_blocksum_fused_norm_parity() {
+        let dev = test_device();
+        let (rows, cols) = (16usize, 128usize);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.021)
+            .collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| (((i * 29 + 5) % 61) as f32 - 30.0) * 0.03)
+            .collect();
+        let mut x_rot = x.clone();
+        dubu_core::fwht_blocks32(&mut x_rot).unwrap();
+
+        // 1. SWAR zero-mul U_PROG24 GEMV & dp4a parity
+        let q = dubu_core::quantize_uprog24(&w, rows, cols).unwrap();
+        let g_hi = dev.create_u32(&q.plane_hi);
+        let g_lo = dev.create_u32(&q.plane_lo);
+        let g_sc = dev.create_u32(&q.scales);
+        let g_xr = dev.create_f32(&x_rot);
+        let g_out_d = dev.empty_f32(rows);
+        let g_out_f = dev.empty_f32(rows);
+        uma_quant_kernels::gemv_uprog24_draft(&dev, &g_hi, &g_sc, &g_xr, &g_out_d, rows, cols);
+        uma_quant_kernels::gemv_uprog24_full(
+            &dev, &g_hi, &g_lo, &g_sc, &g_xr, &g_out_f, rows, cols,
+        );
+        let gpu_d = dev.read_f32(&g_out_d).unwrap();
+        let gpu_f = dev.read_f32(&g_out_f).unwrap();
+
+        let mut cpu_d = vec![0.0f32; rows];
+        let mut cpu_f = vec![0.0f32; rows];
+        let mut row_buf = vec![0.0f32; cols];
+        for r in 0..rows {
+            dubu_core::dequantize_uprog24_row(&q, r, &mut row_buf, true).unwrap();
+            cpu_d[r] = row_buf.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            dubu_core::dequantize_uprog24_row(&q, r, &mut row_buf, false).unwrap();
+            cpu_f[r] = row_buf.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        }
+        assert!(
+            max_abs_diff(&gpu_d, &cpu_d) < 2e-2,
+            "uprog24 draft diff={}",
+            max_abs_diff(&gpu_d, &cpu_d)
+        );
+        assert!(
+            max_abs_diff(&gpu_f, &cpu_f) < 2e-2,
+            "uprog24 full diff={}",
+            max_abs_diff(&gpu_f, &cpu_f)
+        );
+
+        let g_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
+        let g_xsc = dev.empty_f32(cols / 32);
+        let g_xsm = dev.empty_u32(cols / 32);
+        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            &dev,
+            &dev.create_f32(&x),
+            &g_qs,
+            &g_xsc,
+            &g_xsm,
+            cols,
+        );
+        let gpu_qs = dev.read_u32(&g_qs).unwrap();
+        let gpu_xsc = dev.read_f32(&g_xsc).unwrap();
+        let gpu_xsm = dev.read_u32(&g_xsm).unwrap();
+
+        // Check block_sum invariant directly against unpacked q8 words.
+        for blk in 0..(cols / 32) {
+            let mut sum = 0i32;
+            for w_idx in 0..8 {
+                let word = gpu_qs[blk * 8 + w_idx];
+                for b in 0..4 {
+                    sum += ((word >> (b * 8)) & 0xFF) as u8 as i8 as i32;
+                }
+            }
+            assert_eq!(gpu_xsm[blk] as i32, sum, "block_sum mismatch blk={blk}");
+            assert!(gpu_xsc[blk] >= 0.0);
+        }
+
+        let g_out_q8 = dev.empty_f32(rows);
+        uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
+            &dev, &g_hi, &g_lo, &g_sc, &g_qs, &g_xsc, &g_out_q8, rows, cols,
+        );
+        let gpu_q8 = dev.read_f32(&g_out_q8).unwrap();
+        assert!(
+            max_abs_diff(&gpu_q8, &cpu_f) < 0.08,
+            "uprog24 dp4a diff={}",
+            max_abs_diff(&gpu_q8, &cpu_f)
+        );
+
+        // 2. fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum
+        let n_rows = 2usize;
+        let res_in: Vec<f32> = (0..n_rows * cols)
+            .map(|i| (((i * 19 + 3) % 41) as f32 - 20.0) * 0.04)
+            .collect();
+        let delta: Vec<f32> = (0..n_rows * cols)
+            .map(|i| (((i * 11 + 7) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+        let peer_f32: Vec<f32> = (0..n_rows * cols)
+            .map(|i| half::bf16::from_f32((((i * 7 + 1) % 23) as f32 - 11.0) * 0.02).to_f32())
+            .collect();
+        let peer_u32: Vec<u32> = (0..(n_rows * cols) / 2)
+            .map(|i| {
+                let b0 = half::bf16::from_f32(peer_f32[i * 2]).to_bits() as u32;
+                let b1 = half::bf16::from_f32(peer_f32[i * 2 + 1]).to_bits() as u32;
+                b0 | (b1 << 16)
+            })
+            .collect();
+        let nw: Vec<f32> = (0..cols).map(|i| 0.75 + (i % 5) as f32 * 0.1).collect();
+        let eps = 1e-6f32;
+        let g_res = dev.create_f32(&res_in);
+        let g_del = dev.create_f32(&delta);
+        let g_peer = dev.create_u32(&peer_u32);
+        let g_nw = dev.create_f32(&nw);
+        let g_normed = dev.empty_f32(n_rows * cols);
+        let g_nqs = dev.empty_u32((n_rows * cols / 4).next_multiple_of(4));
+        let g_nsc = dev.empty_f32(n_rows * cols / 32);
+        let g_nsm = dev.empty_u32(n_rows * cols / 32);
+        norm::fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
+            &dev,
+            &g_res,
+            Some(&g_del),
+            Some(&g_peer),
+            &g_nw,
+            &g_normed,
+            &g_nqs,
+            &g_nsc,
+            &g_nsm,
+            n_rows,
+            cols,
+            eps,
+        );
+        let got_normed = dev.read_f32(&g_normed).unwrap();
+        let got_nqs = dev.read_u32(&g_nqs).unwrap();
+        let got_nsc = dev.read_f32(&g_nsc).unwrap();
+        let got_nsm = dev.read_u32(&g_nsm).unwrap();
+
+        let mut cpu_normed = vec![0.0f32; n_rows * cols];
+        for r in 0..n_rows {
+            let mut updated = vec![0.0f32; cols];
+            for c in 0..cols {
+                updated[c] = res_in[r * cols + c] + delta[r * cols + c] + peer_f32[r * cols + c];
+            }
+            let ms: f32 = updated.iter().map(|v| v * v).sum::<f32>() / (cols as f32);
+            let inv = 1.0f32 / (ms + eps).sqrt();
+            for c in 0..cols {
+                cpu_normed[r * cols + c] = updated[c] * inv * nw[c];
+            }
+        }
+        assert!(max_abs_diff(&got_normed, &cpu_normed) < 1e-4);
+        let mut cpu_rot = cpu_normed.clone();
+        dubu_core::fwht_blocks32(&mut cpu_rot).unwrap();
+        for blk in 0..(n_rows * cols / 32) {
+            let mut sum = 0i32;
+            let mut deq = [0.0f32; 32];
+            for w_idx in 0..8 {
+                let word = got_nqs[blk * 8 + w_idx];
+                for b in 0..4 {
+                    let qv = ((word >> (b * 8)) & 0xFF) as u8 as i8;
+                    sum += qv as i32;
+                    deq[w_idx * 4 + b] = (qv as f32) * got_nsc[blk];
+                }
+            }
+            assert_eq!(got_nsm[blk] as i32, sum);
+            assert!(max_abs_diff(&deq, &cpu_rot[blk * 32..(blk + 1) * 32]) < 0.03);
+        }
+    }
+
+    #[test]
+    fn v3_gemv_and_dp4a_all_formats_parity() {
+        let dev = test_device();
+        let (rows, cols) = (16usize, 128usize);
+        let mut w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 43 + 7) % 101) as f32 - 50.0) * 0.018)
+            .collect();
+        // Inject an outlier per row to exercise U_SPQ3_LDLQ sparse BF16 rescue.
+        for r in 0..rows {
+            w[r * cols + (r * 7) % cols] = if r % 2 == 0 { 2.75 } else { -2.75 };
+        }
+        let x: Vec<f32> = (0..cols)
+            .map(|i| (((i * 17 + 3) % 47) as f32 - 23.0) * 0.025)
+            .collect();
+        let mut x_rot = x.clone();
+        dubu_core::fwht_blocks32(&mut x_rot).unwrap();
+        let g_xr = dev.create_f32(&x_rot);
+        let g_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
+        let g_xsc = dev.empty_f32(cols / 32);
+        let g_xsm = dev.empty_u32(cols / 32);
+        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            &dev,
+            &dev.create_f32(&x),
+            &g_qs,
+            &g_xsc,
+            &g_xsm,
+            cols,
+        );
+
+        let matvec_cpu = |deq_row: &mut dyn FnMut(usize, &mut [f32])| -> Vec<f32> {
+            let mut out = vec![0.0f32; rows];
+            let mut buf = vec![0.0f32; cols];
+            for (r, out_slot) in out.iter_mut().enumerate().take(rows) {
+                deq_row(r, &mut buf);
+                *out_slot = buf.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            }
+            out
+        };
+
+        // U2_I8
+        let u2 = dubu_core::quantize_u2_i8(&w, rows, cols).unwrap();
+        let g_u2_b2 = dev.create_u32(&u2.plane_b2);
+        let g_u2_sc = dev.create_u32(&u2.scales);
+        let g_out = dev.empty_f32(rows);
+        uma_quant_v3_kernels::gemv_u2_i8(&dev, &g_u2_b2, &g_u2_sc, &g_xr, &g_out, rows, cols);
+        let cpu_u2 =
+            matvec_cpu(&mut |r, dst| dubu_core::dequantize_u2_i8_row(&u2, r, dst).unwrap());
+        let gpu_u2 = dev.read_f32(&g_out).unwrap();
+        assert!(max_abs_diff(&gpu_u2, &cpu_u2) < 2e-2);
+        uma_quant_v3_kernels::gemv_u2_i8_q8_1_dp4a(
+            &dev, &g_u2_b2, &g_u2_sc, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols, false,
+        );
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u2) < 0.12);
+
+        // U2_I8_64
+        let u2_64 = dubu_core::quantize_u2_i8_64(&w, rows, cols).unwrap();
+        let g_u2_64_b2 = dev.create_u32(&u2_64.plane_b2);
+        let g_u2_64_sc = dev.create_u32(&u2_64.scales);
+        uma_quant_v3_kernels::gemv_u2_i8_64(
+            &dev,
+            &g_u2_64_b2,
+            &g_u2_64_sc,
+            &g_xr,
+            &g_out,
+            rows,
+            cols,
+        );
+        let cpu_u2_64 =
+            matvec_cpu(&mut |r, dst| dubu_core::dequantize_u2_i8_64_row(&u2_64, r, dst).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u2_64) < 2e-2);
+        uma_quant_v3_kernels::gemv_u2_i8_q8_1_dp4a(
+            &dev,
+            &g_u2_64_b2,
+            &g_u2_64_sc,
+            &g_qs,
+            &g_xsc,
+            &g_xsm,
+            &g_out,
+            rows,
+            cols,
+            true,
+        );
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u2_64) < 0.12);
+
+        // U3_SLICED (2b prefix + 3b full)
+        let u3 = dubu_core::quantize_u3_sliced(&w, rows, cols).unwrap();
+        let g_u3_b2 = dev.create_u32(&u3.plane_b2);
+        let g_u3_b1 = dev.create_u32(&u3.plane_b1);
+        let g_u3_sc = dev.create_u32(&u3.scales);
+        for prefix_2b in [true, false] {
+            uma_quant_v3_kernels::gemv_u3_sliced(
+                &dev, &g_u3_b2, &g_u3_b1, &g_u3_sc, &g_xr, &g_out, rows, cols, prefix_2b,
+            );
+            let cpu_u3 = matvec_cpu(&mut |r, dst| {
+                dubu_core::dequantize_u3_sliced_row(&u3, r, dst, prefix_2b).unwrap()
+            });
+            assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u3) < 2e-2);
+            uma_quant_v3_kernels::gemv_u3_sliced_q8_1_dp4a(
+                &dev, &g_u3_b2, &g_u3_b1, &g_u3_sc, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols,
+                prefix_2b,
+            );
+            assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u3) < 0.15);
+        }
+
+        // U_SPQ3_LDLQ
+        let spq = dubu_core::quantize_uspq3_ldlq(&w, rows, cols).unwrap();
+        let g_spq_b2 = dev.create_u32(&spq.dense.plane_b2);
+        let g_spq_b1 = dev.create_u32(&spq.dense.plane_b1);
+        let g_spq_sc = dev.create_u32(&spq.dense.scales);
+        let g_spq_out = dev.create_u32(&spq.outliers);
+        uma_quant_v3_kernels::gemv_uspq3_ldlq(
+            &dev, &g_spq_b2, &g_spq_b1, &g_spq_sc, &g_spq_out, &g_xr, &g_out, rows, cols,
+        );
+        let cpu_spq =
+            matvec_cpu(&mut |r, dst| dubu_core::dequantize_uspq3_ldlq_row(&spq, r, dst).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_spq) < 2e-2);
+        uma_quant_v3_kernels::gemv_uspq3_ldlq_q8_1_dp4a(
+            &dev, &g_spq_b2, &g_spq_b1, &g_spq_sc, &g_spq_out, &g_qs, &g_xsc, &g_xsm, &g_out, rows,
+            cols,
+        );
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_spq) < 0.18);
+
+        // U_RES24 (draft + full)
+        let r24 = dubu_core::quantize_ures24(&w, rows, cols).unwrap();
+        let g_r24_pb = dev.create_u32(&r24.plane_base);
+        let g_r24_sb = dev.create_u32(&r24.scales_base);
+        let g_r24_pr = dev.create_u32(&r24.plane_res);
+        let g_r24_sr = dev.create_u32(&r24.scales_res);
+        uma_quant_v3_kernels::gemv_ures24_draft(
+            &dev, &g_r24_pb, &g_r24_sb, &g_xr, &g_out, rows, cols,
+        );
+        let cpu_r24_d =
+            matvec_cpu(&mut |r, dst| dubu_core::dequantize_ures24_row(&r24, r, dst, true).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_r24_d) < 2e-2);
+        uma_quant_v3_kernels::gemv_ures24(
+            &dev, &g_r24_pb, &g_r24_sb, &g_r24_pr, &g_r24_sr, &g_xr, &g_out, rows, cols,
+        );
+        let cpu_r24_f = matvec_cpu(&mut |r, dst| {
+            dubu_core::dequantize_ures24_row(&r24, r, dst, false).unwrap()
+        });
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_r24_f) < 2e-2);
+
+        // U_PROG45 (4b + 5b)
+        let p45 = dubu_core::quantize_uprog45(&w, rows, cols).unwrap();
+        let g_45_b4 = dev.create_u32(&p45.plane_b4);
+        let g_45_b1 = dev.create_u32(&p45.plane_b1);
+        let g_45_sc = dev.create_u32(&p45.scales);
+        for p4 in [true, false] {
+            uma_quant_v3_kernels::gemv_uprog45(
+                &dev, &g_45_b4, &g_45_b1, &g_45_sc, &g_xr, &g_out, rows, cols, p4,
+            );
+            let cpu_45 = matvec_cpu(&mut |r, dst| {
+                dubu_core::dequantize_uprog45_row(&p45, r, dst, p4).unwrap()
+            });
+            assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_45) < 2e-2);
+            uma_quant_v3_kernels::gemv_uprog45_q8_1_dp4a(
+                &dev, &g_45_b4, &g_45_b1, &g_45_sc, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols, p4,
+            );
+            assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_45) < 0.25);
+        }
+
+        // U_PROG46 (4b / 5b / 6b)
+        let p46 = dubu_core::quantize_uprog46(&w, rows, cols).unwrap();
+        let g_46_b4 = dev.create_u32(&p46.plane_b4);
+        let g_46_b2 = dev.create_u32(&p46.plane_b2);
+        let g_46_sc = dev.create_u32(&p46.scales);
+        for pb in [4u8, 5, 6] {
+            uma_quant_v3_kernels::gemv_uprog46(
+                &dev, &g_46_b4, &g_46_b2, &g_46_sc, &g_xr, &g_out, rows, cols, pb,
+            );
+            let cpu_46 = matvec_cpu(&mut |r, dst| {
+                dubu_core::dequantize_uprog46_row(&p46, r, dst, pb).unwrap()
+            });
+            assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_46) < 2e-2);
+            uma_quant_v3_kernels::gemv_uprog46_q8_1_dp4a(
+                &dev, &g_46_b4, &g_46_b2, &g_46_sc, &g_qs, &g_xsc, &g_xsm, &g_out, rows, cols, pb,
+            );
+            assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_46) < 0.25);
+        }
+
+        // U8_H
+        let u8h = dubu_core::quantize_u8_h(&w, rows, cols).unwrap();
+        let g_u8_qs = dev.create_u32(&u8h.qs);
+        let g_u8_sc = dev.create_u32(&u8h.scales);
+        uma_quant_v3_kernels::gemv_u8_h(&dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, rows, cols);
+        let cpu_u8 =
+            matvec_cpu(&mut |r, dst| dubu_core::dequantize_u8_h_row(&u8h, r, dst).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u8) < 2e-2);
+        uma_quant_v3_kernels::gemv_u8_h_q8_1_dp4a(
+            &dev, &g_u8_qs, &g_u8_sc, &g_qs, &g_xsc, &g_out, rows, cols,
+        );
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u8) < 0.25);
+
+        // U_XSH_TCQ
+        let xsh = dubu_core::quantize_uxsh_tcq(&w, rows, cols).unwrap();
+        let g_xsh_tw = dev.create_u32(&xsh.trellis_words);
+        let g_xsh_sc = dev.create_u32(&xsh.scales);
+        uma_quant_v3_kernels::gemv_uxsh_tcq(&dev, &g_xsh_tw, &g_xsh_sc, &g_xr, &g_out, rows, cols);
+        let cpu_xsh =
+            matvec_cpu(&mut |r, dst| dubu_core::dequantize_uxsh_tcq_row(&xsh, r, dst).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_xsh) < 2e-2);
+    }
+
+    #[test]
+    fn v3_prefill_gemm_all_formats_parity() {
+        let dev = test_device();
+        let (batch, rows, cols) = (32usize, 32usize, 128usize);
+        let mut w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 31 + 11) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        for r in 0..rows {
+            w[r * cols + (r * 3) % cols] = if r % 2 == 0 { 2.5 } else { -2.5 };
+        }
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 23 + 9) % 59) as f32 - 29.0) * 0.022)
+            .collect();
+        let mut x_rot = x.clone();
+        dubu_core::fwht_blocks32(&mut x_rot).unwrap();
+        let g_xr = dev.create_f32(&x_rot);
+        let g_out = dev.empty_f32(batch * rows);
+
+        let matmul_cpu = |deq_row: &mut dyn FnMut(usize, &mut [f32])| -> Vec<f32> {
+            let mut w_full = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                deq_row(r, &mut w_full[r * cols..(r + 1) * cols]);
+            }
+            let mut out = vec![0.0f32; batch * rows];
+            for b in 0..batch {
+                for r in 0..rows {
+                    out[b * rows + r] = w_full[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x[b * cols..(b + 1) * cols].iter())
+                        .map(|(a, c)| a * c)
+                        .sum();
+                }
+            }
+            out
+        };
+
+        let u2 = dubu_core::quantize_u2_i8(&w, rows, cols).unwrap();
+        uma_quant_v3_kernels::gemm_u2_i8(
+            &dev,
+            &dev.create_u32(&u2.plane_b2),
+            &dev.create_u32(&u2.scales),
+            &g_xr,
+            &g_out,
+            batch,
+            rows,
+            cols,
+        );
+        let c_u2 = matmul_cpu(&mut |r, d| dubu_core::dequantize_u2_i8_row(&u2, r, d).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_u2) < 5e-2);
+
+        let u3 = dubu_core::quantize_u3_sliced(&w, rows, cols).unwrap();
+        uma_quant_v3_kernels::gemm_u3_sliced(
+            &dev,
+            &dev.create_u32(&u3.plane_b2),
+            &dev.create_u32(&u3.plane_b1),
+            &dev.create_u32(&u3.scales),
+            &g_xr,
+            &g_out,
+            batch,
+            rows,
+            cols,
+        );
+        let c_u3 =
+            matmul_cpu(&mut |r, d| dubu_core::dequantize_u3_sliced_row(&u3, r, d, false).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_u3) < 5e-2);
+
+        let spq = dubu_core::quantize_uspq3_ldlq(&w, rows, cols).unwrap();
+        uma_quant_v3_kernels::gemm_uspq3_ldlq(
+            &dev,
+            &dev.create_u32(&spq.dense.plane_b2),
+            &dev.create_u32(&spq.dense.plane_b1),
+            &dev.create_u32(&spq.dense.scales),
+            &dev.create_u32(&spq.outliers),
+            &g_xr,
+            &g_out,
+            batch,
+            rows,
+            cols,
+        );
+        let c_spq =
+            matmul_cpu(&mut |r, d| dubu_core::dequantize_uspq3_ldlq_row(&spq, r, d).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_spq) < 5e-2);
+
+        let r24 = dubu_core::quantize_ures24(&w, rows, cols).unwrap();
+        uma_quant_v3_kernels::gemm_ures24(
+            &dev,
+            &dev.create_u32(&r24.plane_base),
+            &dev.create_u32(&r24.scales_base),
+            &dev.create_u32(&r24.plane_res),
+            &dev.create_u32(&r24.scales_res),
+            &g_xr,
+            &g_out,
+            batch,
+            rows,
+            cols,
+        );
+        let c_r24 =
+            matmul_cpu(&mut |r, d| dubu_core::dequantize_ures24_row(&r24, r, d, false).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_r24) < 5e-2);
+
+        let p45 = dubu_core::quantize_uprog45(&w, rows, cols).unwrap();
+        uma_quant_v3_kernels::gemm_uprog45(
+            &dev,
+            &dev.create_u32(&p45.plane_b4),
+            &dev.create_u32(&p45.plane_b1),
+            &dev.create_u32(&p45.scales),
+            &g_xr,
+            &g_out,
+            batch,
+            rows,
+            cols,
+        );
+        let c_p45 =
+            matmul_cpu(&mut |r, d| dubu_core::dequantize_uprog45_row(&p45, r, d, false).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_p45) < 5e-2);
+
+        let p46 = dubu_core::quantize_uprog46(&w, rows, cols).unwrap();
+        uma_quant_v3_kernels::gemm_uprog46(
+            &dev,
+            &dev.create_u32(&p46.plane_b4),
+            &dev.create_u32(&p46.plane_b2),
+            &dev.create_u32(&p46.scales),
+            &g_xr,
+            &g_out,
+            batch,
+            rows,
+            cols,
+        );
+        let c_p46 =
+            matmul_cpu(&mut |r, d| dubu_core::dequantize_uprog46_row(&p46, r, d, 6).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_p46) < 5e-2);
+
+        let u8h = dubu_core::quantize_u8_h(&w, rows, cols).unwrap();
+        uma_quant_v3_kernels::gemm_u8_h(
+            &dev,
+            &dev.create_u32(&u8h.qs),
+            &dev.create_u32(&u8h.scales),
+            &g_xr,
+            &g_out,
+            batch,
+            rows,
+            cols,
+        );
+        let c_u8h = matmul_cpu(&mut |r, d| dubu_core::dequantize_u8_h_row(&u8h, r, d).unwrap());
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &c_u8h) < 5e-2);
+    }
+
+    #[test]
+    fn v3_and_uprog24_batch_sweep_parity() {
+        let dev = test_device();
+        let (rows, cols) = (64usize, 128usize);
+        let mut w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37 + 13) % 89) as f32 - 44.0) * 0.018)
+            .collect();
+        for r in 0..rows {
+            w[r * cols + (r * 5) % cols] = if r % 2 == 0 { 1.8 } else { -1.8 };
+        }
+        let u24 = dubu_core::quantize_uprog24(&w, rows, cols).unwrap();
+        let p46 = dubu_core::quantize_uprog46(&w, rows, cols).unwrap();
+        let u3 = dubu_core::quantize_u3_sliced(&w, rows, cols).unwrap();
+        let u8h = dubu_core::quantize_u8_h(&w, rows, cols).unwrap();
+
+        let g_24_hi = dev.create_u32(&u24.plane_hi);
+        let g_24_lo = dev.create_u32(&u24.plane_lo);
+        let g_24_sc = dev.create_u32(&u24.scales);
+        let g_46_b4 = dev.create_u32(&p46.plane_b4);
+        let g_46_b2 = dev.create_u32(&p46.plane_b2);
+        let g_46_sc = dev.create_u32(&p46.scales);
+        let g_u3_b2 = dev.create_u32(&u3.plane_b2);
+        let g_u3_b1 = dev.create_u32(&u3.plane_b1);
+        let g_u3_sc = dev.create_u32(&u3.scales);
+        let g_u8_qs = dev.create_u32(&u8h.qs);
+        let g_u8_sc = dev.create_u32(&u8h.scales);
+
+        let deq = |f: &mut dyn FnMut(usize, &mut [f32])| -> Vec<f32> {
+            let mut full = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                f(r, &mut full[r * cols..(r + 1) * cols]);
+            }
+            full
+        };
+        let w24 = deq(&mut |r, d| dubu_core::dequantize_uprog24_row(&u24, r, d, false).unwrap());
+        let w46 = deq(&mut |r, d| dubu_core::dequantize_uprog46_row(&p46, r, d, 6).unwrap());
+        let wu3 = deq(&mut |r, d| dubu_core::dequantize_u3_sliced_row(&u3, r, d, false).unwrap());
+        let wu8 = deq(&mut |r, d| dubu_core::dequantize_u8_h_row(&u8h, r, d).unwrap());
+
+        for batch in [1usize, 16, 32, 64] {
+            let x: Vec<f32> = (0..batch * cols)
+                .map(|i| (((i * 19 + 7) % 61) as f32 - 30.0) * 0.021)
+                .collect();
+            let mut x_rot = x.clone();
+            dubu_core::fwht_blocks32(&mut x_rot).unwrap();
+            let g_xr = dev.create_f32(&x_rot);
+            let g_out = dev.empty_f32(batch * rows);
+            let ref_mm = |wf: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; batch * rows];
+                for b in 0..batch {
+                    for r in 0..rows {
+                        out[b * rows + r] = wf[r * cols..(r + 1) * cols]
+                            .iter()
+                            .zip(x[b * cols..(b + 1) * cols].iter())
+                            .map(|(a, c)| a * c)
+                            .sum();
+                    }
+                }
+                out
+            };
+
+            uma_quant_kernels::gemm_uprog24_full(
+                &dev, &g_24_hi, &g_24_lo, &g_24_sc, &g_xr, &g_out, batch, rows, cols,
+            );
+            let d24 = max_abs_diff(&dev.read_f32(&g_out).unwrap(), &ref_mm(&w24));
+            assert!(d24 < 6e-2, "uprog24 batch={batch} diff={d24}");
+
+            if batch == 1 {
+                uma_quant_v3_kernels::gemv_uprog46(
+                    &dev, &g_46_b4, &g_46_b2, &g_46_sc, &g_xr, &g_out, rows, cols, 6,
+                );
+            } else {
+                uma_quant_v3_kernels::gemm_uprog46(
+                    &dev, &g_46_b4, &g_46_b2, &g_46_sc, &g_xr, &g_out, batch, rows, cols,
+                );
+            }
+            let d46 = max_abs_diff(&dev.read_f32(&g_out).unwrap(), &ref_mm(&w46));
+            assert!(d46 < 6e-2, "uprog46 batch={batch} diff={d46}");
+
+            if batch == 1 {
+                uma_quant_v3_kernels::gemv_u3_sliced(
+                    &dev, &g_u3_b2, &g_u3_b1, &g_u3_sc, &g_xr, &g_out, rows, cols, false,
+                );
+            } else {
+                uma_quant_v3_kernels::gemm_u3_sliced(
+                    &dev, &g_u3_b2, &g_u3_b1, &g_u3_sc, &g_xr, &g_out, batch, rows, cols,
+                );
+            }
+            let du3 = max_abs_diff(&dev.read_f32(&g_out).unwrap(), &ref_mm(&wu3));
+            assert!(du3 < 6e-2, "u3_sliced batch={batch} diff={du3}");
+
+            if batch == 1 {
+                uma_quant_v3_kernels::gemv_u8_h(
+                    &dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, rows, cols,
+                );
+            } else {
+                uma_quant_v3_kernels::gemm_u8_h(
+                    &dev, &g_u8_qs, &g_u8_sc, &g_xr, &g_out, batch, rows, cols,
+                );
+            }
+            let du8 = max_abs_diff(&dev.read_f32(&g_out).unwrap(), &ref_mm(&wu8));
+            assert!(du8 < 6e-2, "u8_h batch={batch} diff={du8}");
+        }
+    }
+
+    #[test]
+    fn moe_v3_u3_sliced_u2_i8_and_spec_budget_parity() {
+        // 1. MoE-Spec expert budget pruning verification.
+        let top_idx = [0u32, 1, 2, 3, 4, 5, 0, 6]; // 4 tokens x K=2 = 7 unique experts
+        let top_w = [0.7f32, 0.3, 0.6, 0.4, 0.8, 0.2, 0.9, 0.1];
+        let (p_idx, p_w, unique_cnt) = moe::prune_moe_batch_to_expert_budget(
+            &top_idx,
+            &top_w,
+            4,
+            2,
+            moe::MoESpecBudgetConfig {
+                expert_budget: 4,
+                renormalize_weights: true,
+            },
+        );
+        assert!(unique_cnt <= 4);
+        assert_eq!(p_idx.len(), 8);
+        assert_eq!(p_w.len(), 8);
+
+        // 2. GPU parity for moe_forward_u3_sliced and moe_forward_u2_i8.
+        let dev = test_device();
+        let (batch, n_exp, h, d_ff, k_used) = (2usize, 3usize, 64usize, 64usize, 2usize);
+        let x: Vec<f32> = (0..batch * h)
+            .map(|i| (((i * 29 + 5) % 41) as f32 - 20.0) * 0.03)
+            .collect();
+        let mut x_rot = x.clone();
+        dubu_core::fwht_blocks32(&mut x_rot).unwrap();
+        let e_idx = [0u32, 2, 1, 0];
+        let e_w = [0.65f32, 0.35, 0.55, 0.45];
+
+        let mut g_u3_b2 = Vec::new();
+        let mut g_u3_b1 = Vec::new();
+        let mut g_u3_sc = Vec::new();
+        let mut u_u3_b2 = Vec::new();
+        let mut u_u3_b1 = Vec::new();
+        let mut u_u3_sc = Vec::new();
+        let mut d_u3_b2 = Vec::new();
+        let mut d_u3_b1 = Vec::new();
+        let mut d_u3_sc = Vec::new();
+
+        let mut g_u2_b2 = Vec::new();
+        let mut g_u2_sc = Vec::new();
+        let mut u_u2_b2 = Vec::new();
+        let mut u_u2_sc = Vec::new();
+        let mut d_u2_b2 = Vec::new();
+        let mut d_u2_sc = Vec::new();
+
+        let mut gw_deq_u3 = vec![vec![0.0f32; d_ff * h]; n_exp];
+        let mut uw_deq_u3 = vec![vec![0.0f32; d_ff * h]; n_exp];
+        let mut dw_deq_u3 = vec![vec![0.0f32; h * d_ff]; n_exp];
+        let mut gw_deq_u2 = vec![vec![0.0f32; d_ff * h]; n_exp];
+        let mut uw_deq_u2 = vec![vec![0.0f32; d_ff * h]; n_exp];
+        let mut dw_deq_u2 = vec![vec![0.0f32; h * d_ff]; n_exp];
+
+        for e in 0..n_exp {
+            let gw: Vec<f32> = (0..d_ff * h)
+                .map(|i| (((i + e * 13) * 19 % 61) as f32 - 30.0) * 0.02)
+                .collect();
+            let uw: Vec<f32> = (0..d_ff * h)
+                .map(|i| (((i + e * 7) * 23 % 53) as f32 - 26.0) * 0.02)
+                .collect();
+            let dw: Vec<f32> = (0..h * d_ff)
+                .map(|i| (((i + e * 11) * 17 % 47) as f32 - 23.0) * 0.02)
+                .collect();
+
+            let qg3 = dubu_core::quantize_u3_sliced(&gw, d_ff, h).unwrap();
+            let qu3 = dubu_core::quantize_u3_sliced(&uw, d_ff, h).unwrap();
+            let qd3 = dubu_core::quantize_u3_sliced(&dw, h, d_ff).unwrap();
+            g_u3_b2.extend_from_slice(&qg3.plane_b2);
+            g_u3_b1.extend_from_slice(&qg3.plane_b1);
+            g_u3_sc.extend_from_slice(&qg3.scales);
+            u_u3_b2.extend_from_slice(&qu3.plane_b2);
+            u_u3_b1.extend_from_slice(&qu3.plane_b1);
+            u_u3_sc.extend_from_slice(&qu3.scales);
+            d_u3_b2.extend_from_slice(&qd3.plane_b2);
+            d_u3_b1.extend_from_slice(&qd3.plane_b1);
+            d_u3_sc.extend_from_slice(&qd3.scales);
+
+            let qg2 = dubu_core::quantize_u2_i8(&gw, d_ff, h).unwrap();
+            let qu2 = dubu_core::quantize_u2_i8(&uw, d_ff, h).unwrap();
+            let qd2 = dubu_core::quantize_u2_i8(&dw, h, d_ff).unwrap();
+            g_u2_b2.extend_from_slice(&qg2.plane_b2);
+            g_u2_sc.extend_from_slice(&qg2.scales);
+            u_u2_b2.extend_from_slice(&qu2.plane_b2);
+            u_u2_sc.extend_from_slice(&qu2.scales);
+            d_u2_b2.extend_from_slice(&qd2.plane_b2);
+            d_u2_sc.extend_from_slice(&qd2.scales);
+
+            for r in 0..d_ff {
+                dubu_core::dequantize_u3_sliced_row(
+                    &qg3,
+                    r,
+                    &mut gw_deq_u3[e][r * h..(r + 1) * h],
+                    false,
+                )
+                .unwrap();
+                dubu_core::dequantize_u3_sliced_row(
+                    &qu3,
+                    r,
+                    &mut uw_deq_u3[e][r * h..(r + 1) * h],
+                    false,
+                )
+                .unwrap();
+                dubu_core::dequantize_u2_i8_row(&qg2, r, &mut gw_deq_u2[e][r * h..(r + 1) * h])
+                    .unwrap();
+                dubu_core::dequantize_u2_i8_row(&qu2, r, &mut uw_deq_u2[e][r * h..(r + 1) * h])
+                    .unwrap();
+            }
+            for r in 0..h {
+                dubu_core::dequantize_u3_sliced_row(
+                    &qd3,
+                    r,
+                    &mut dw_deq_u3[e][r * d_ff..(r + 1) * d_ff],
+                    false,
+                )
+                .unwrap();
+                dubu_core::dequantize_u2_i8_row(
+                    &qd2,
+                    r,
+                    &mut dw_deq_u2[e][r * d_ff..(r + 1) * d_ff],
+                )
+                .unwrap();
+            }
+        }
+
+        let cpu_moe = |gw: &[Vec<f32>], uw: &[Vec<f32>], dw: &[Vec<f32>]| -> Vec<f32> {
+            let mut out = vec![0.0f32; batch * h];
+            for t in 0..batch {
+                for s in 0..k_used {
+                    let e = e_idx[t * k_used + s] as usize;
+                    let wt = e_w[t * k_used + s];
+                    let mut act = vec![0.0f32; d_ff];
+                    for r in 0..d_ff {
+                        let gv: f32 = gw[e][r * h..(r + 1) * h]
+                            .iter()
+                            .zip(&x[t * h..(t + 1) * h])
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        let uv: f32 = uw[e][r * h..(r + 1) * h]
+                            .iter()
+                            .zip(&x[t * h..(t + 1) * h])
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        act[r] = (gv / (1.0 + (-gv).exp())) * uv;
+                    }
+                    for r in 0..h {
+                        let dv: f32 = dw[e][r * d_ff..(r + 1) * d_ff]
+                            .iter()
+                            .zip(&act)
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        out[t * h + r] += wt * dv;
+                    }
+                }
+            }
+            out
+        };
+
+        let g_xr = dev.create_f32(&x_rot);
+        let g_idx = dev.create_u32(&e_idx);
+        let g_w = dev.create_f32(&e_w);
+        let g_act = dev.empty_f32(batch * k_used * d_ff);
+        let g_act_r = dev.empty_f32(batch * k_used * d_ff);
+        let g_out = dev.empty_f32(batch * h);
+
+        moe::moe_forward_u3_sliced(
+            &dev,
+            &dev.create_u32(&g_u3_b2),
+            &dev.create_u32(&g_u3_b1),
+            &dev.create_u32(&g_u3_sc),
+            &dev.create_u32(&u_u3_b2),
+            &dev.create_u32(&u_u3_b1),
+            &dev.create_u32(&u_u3_sc),
+            &dev.create_u32(&d_u3_b2),
+            &dev.create_u32(&d_u3_b1),
+            &dev.create_u32(&d_u3_sc),
+            &g_xr,
+            &g_idx,
+            &g_w,
+            &g_act,
+            &g_act_r,
+            None,
+            &g_out,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            false,
+            1.702,
+            7.0,
+        );
+        let cpu_u3 = cpu_moe(&gw_deq_u3, &uw_deq_u3, &dw_deq_u3);
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u3) < 2e-2);
+
+        moe::moe_forward_u2_i8(
+            &dev,
+            &dev.create_u32(&g_u2_b2),
+            &dev.create_u32(&g_u2_sc),
+            &dev.create_u32(&u_u2_b2),
+            &dev.create_u32(&u_u2_sc),
+            &dev.create_u32(&d_u2_b2),
+            &dev.create_u32(&d_u2_sc),
+            &g_xr,
+            &g_idx,
+            &g_w,
+            &g_act,
+            &g_act_r,
+            None,
+            &g_out,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            false,
+            1.702,
+            7.0,
+        );
+        let cpu_u2 = cpu_moe(&gw_deq_u2, &uw_deq_u2, &dw_deq_u2);
+        assert!(max_abs_diff(&dev.read_f32(&g_out).unwrap(), &cpu_u2) < 2e-2);
+    }
+
+    #[test]
+    fn asymmetric_k4v3h_and_k4v2h_split_flash_attention_parity() {
+        let dev = test_device();
+        let (n_heads, n_kv_heads, hd) = (4usize, 2usize, 128usize);
+        let block_size = 16usize;
+        let kv_len = 40usize;
+        let n_blocks = kv_len.div_ceil(block_size);
+        let k_stride_u32 = 17usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let q_vec: Vec<f32> = (0..n_heads * hd)
+            .map(|i| ((i as f32) * 0.09).sin() * 0.5)
+            .collect();
+        let mut q_rot = q_vec.clone();
+        dubu_core::fwht_blocks32(&mut q_rot).unwrap();
+        let bt: Vec<u32> = (0..n_blocks as u32).collect();
+        let g_qr = dev.create_f32(&q_rot);
+        let g_bt = dev.create_u32(&bt);
+
+        for is_v2 in [false, true] {
+            let v_stride_u32 = if is_v2 { 9usize } else { 13usize };
+            let mut k_raw = Vec::with_capacity(n_blocks * block_size * n_kv_heads * k_stride_u32);
+            let mut v_raw = Vec::with_capacity(n_blocks * block_size * n_kv_heads * v_stride_u32);
+            let mut k_rec = vec![0.0f32; kv_len * n_kv_heads * hd];
+            let mut v_rec = vec![0.0f32; kv_len * n_kv_heads * hd];
+
+            for pos in 0..(n_blocks * block_size) {
+                for kh in 0..n_kv_heads {
+                    let kf: Vec<f32> = (0..hd)
+                        .map(|d| (((pos * 13 + kh * 7 + d) as f32) * 0.05).sin() * 0.7)
+                        .collect();
+                    let vf: Vec<f32> = (0..hd)
+                        .map(|d| (((pos * 17 + kh * 11 + d) as f32) * 0.04).cos() * 0.6)
+                        .collect();
+                    let kq = dubu_core::quantize_kv_q4_h_row(&kf).unwrap();
+                    let vq = if is_v2 {
+                        dubu_core::quantize_kv_q2_h_row(&vf).unwrap()
+                    } else {
+                        dubu_core::quantize_kv_q3_h_row(&vf).unwrap()
+                    };
+                    k_raw.extend_from_slice(&kq);
+                    v_raw.extend_from_slice(&vq);
+                    if pos < kv_len {
+                        let base = (pos * n_kv_heads + kh) * hd;
+                        dubu_core::dequantize_kv_q4_h_row(&kq, &mut k_rec[base..base + hd])
+                            .unwrap();
+                        if is_v2 {
+                            dubu_core::dequantize_kv_q2_h_row(&vq, &mut v_rec[base..base + hd])
+                                .unwrap();
+                        } else {
+                            dubu_core::dequantize_kv_q3_h_row(&vq, &mut v_rec[base..base + hd])
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+
+            let g_kc = dev.create_u32(&k_raw);
+            let g_vc = dev.create_u32(&v_raw);
+            let n_splits = 4usize;
+            let g_pout = dev.empty_f32(n_heads * n_splits * hd);
+            let g_pml = dev.empty_f32(n_heads * n_splits * 2);
+            let g_or = dev.empty_f32(n_heads * hd);
+            let g_o = dev.empty_f32(n_heads * hd);
+            if is_v2 {
+                uma_quant_v3_kernels::flash_attention_kv_k4v2h_split(
+                    &dev,
+                    &g_qr,
+                    &g_bt,
+                    &g_kc,
+                    &g_vc,
+                    &g_pout,
+                    &g_pml,
+                    &g_or,
+                    1,
+                    kv_len - 1,
+                    n_heads,
+                    n_kv_heads,
+                    hd,
+                    block_size,
+                    k_stride_u32,
+                    v_stride_u32,
+                    scale,
+                    n_splits,
+                );
+            } else {
+                uma_quant_v3_kernels::flash_attention_kv_k4v3h_split(
+                    &dev,
+                    &g_qr,
+                    &g_bt,
+                    &g_kc,
+                    &g_vc,
+                    &g_pout,
+                    &g_pml,
+                    &g_or,
+                    1,
+                    kv_len - 1,
+                    n_heads,
+                    n_kv_heads,
+                    hd,
+                    block_size,
+                    k_stride_u32,
+                    v_stride_u32,
+                    scale,
+                    n_splits,
+                );
+            }
+            uma_quant_kernels::fwht_block32_shared(&dev, &g_or, &g_o, n_heads * hd);
+            let gpu_fa = dev.read_f32(&g_o).unwrap();
+
+            let mut cpu_fa = vec![0.0f32; n_heads * hd];
+            for h in 0..n_heads {
+                let kh = h / (n_heads / n_kv_heads);
+                let mut scores = vec![0.0f32; kv_len];
+                let mut mx = f32::NEG_INFINITY;
+                for (pos, sc_slot) in scores.iter_mut().enumerate().take(kv_len) {
+                    let kb = (pos * n_kv_heads + kh) * hd;
+                    let dot: f32 = (0..hd).map(|d| q_vec[h * hd + d] * k_rec[kb + d]).sum();
+                    *sc_slot = dot * scale;
+                    mx = mx.max(*sc_slot);
+                }
+                let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for (pos, &ev) in exps.iter().enumerate().take(kv_len) {
+                    let p = ev / sum;
+                    let vb = (pos * n_kv_heads + kh) * hd;
+                    for d in 0..hd {
+                        cpu_fa[h * hd + d] += p * v_rec[vb + d];
+                    }
+                }
+            }
+            assert!(
+                max_abs_diff(&gpu_fa, &cpu_fa) < 1e-3,
+                "k4v{}h split fa diff={}",
+                if is_v2 { 2 } else { 3 },
+                max_abs_diff(&gpu_fa, &cpu_fa)
+            );
         }
     }
 }

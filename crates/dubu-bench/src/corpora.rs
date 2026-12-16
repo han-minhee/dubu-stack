@@ -252,3 +252,102 @@ const BUILTIN_MULTILINGUAL: &str = "\
 통합 메모리 아키텍처(UMA)에서 추론 성능을 극대화하려면 대역폭 효율성과 출력 품질을 동시에 검증해야 합니다. 단순히 짧은 영어 문장의 퍼플렉서티(Perplexity)만 측정하면 한국어 토크나이저 분절이나 장문 문맥 검색에서 발생하는 양자화 손실을 놓치기 쉽습니다.\n\n\
 したがって、多言語コーパス、構造化JSON出力、および長文コンテキストの検索精度を同一のプロトコルで継続的に測定することが不可欠です。基準モデルと量子化モデルの確率分布をKLダイバージェンスで比較し、Top-1トークンの反転率を追跡することで、モデルの劣化を早期に検出できます。\n\n\
 Cross-lingual evaluation verifies that sub-byte quantization recipes preserve rare non-ASCII subword probabilities alongside English code and reasoning tokens. When multi-byte UTF-8 sequences experience higher bit-packing error, Korean and Japanese particles frequently suffer disproportionate probability mass drift.\n";
+
+/// One slice of the stratified calibration corpus for second-order BlockLDLQ / E2E-QP.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StratifiedCorpusSlice {
+    pub bucket: String,
+    pub target_fraction: f64,
+    pub corpus: EvalCorpus,
+}
+
+/// Build the production 5-bucket stratified calibration corpus mix:
+/// - 25% executable code & JSON schemas (`code_json`)
+/// - 25% instruction-following & multi-turn tool calls (`tools_ifeval`)
+/// - 25% step-by-step math/coding reasoning (`reasoning`)
+/// - 15% general multilingual prose (`multilingual_prose`)
+/// - 10% long-context needle retrieval (`long_needle`)
+pub fn stratified_calibration_corpus() -> Vec<StratifiedCorpusSlice> {
+    let defs: &[(&str, f64, &str, &str, bool)] = &[
+        ("code_json", 0.25, "code", BUILTIN_CODE_JSON_CALIB, false),
+        (
+            "tools_ifeval",
+            0.25,
+            "chat",
+            BUILTIN_TOOLS_IFEVAL_CALIB,
+            true,
+        ),
+        ("reasoning", 0.25, "reasoning", BUILTIN_REASONING, false),
+        (
+            "multilingual_prose",
+            0.15,
+            "multilingual",
+            BUILTIN_MULTILINGUAL,
+            false,
+        ),
+        (
+            "long_needle",
+            0.10,
+            "long_context",
+            BUILTIN_LONG_NEEDLE_CALIB,
+            false,
+        ),
+    ];
+    defs.iter()
+        .map(
+            |&(bucket, target_fraction, domain, text, chat_templated)| StratifiedCorpusSlice {
+                bucket: bucket.to_owned(),
+                target_fraction,
+                corpus: EvalCorpus {
+                    domain: domain.to_owned(),
+                    source: format!("builtin:calib-{bucket}-v1"),
+                    sha256: sha256_bytes(text.as_bytes()),
+                    text: text.to_owned(),
+                    chat_templated,
+                },
+            },
+        )
+        .collect()
+}
+
+const BUILTIN_CODE_JSON_CALIB: &str = "\
+```json
+{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"model\",\"dtype\",\"budget_gib\"],\"properties\":{\"model\":{\"type\":\"string\"},\"dtype\":{\"enum\":[\"u_prog24\",\"u3_sliced\",\"u_prog45\",\"u8_h\"]},\"budget_gib\":{\"type\":\"number\",\"minimum\":16}}}
+```\n\n\
+```rust
+pub fn dot_offset_binary(u: &[u8], qx: &[i8], half_offset: f32, sum_qx: i32) -> f32 {
+    let acc: i32 = u.iter().zip(qx).map(|(&a, &b)| (a as i32) * (b as i32)).sum();
+    (acc as f32) - half_offset * (sum_qx as f32)
+}
+```\n";
+
+const BUILTIN_TOOLS_IFEVAL_CALIB: &str = "\
+USER: Call `deploy_shard` with host `gpu01`, profile `100gb`, and return strict JSON only.\n\
+ASSISTANT: {\"tool_call\":{\"name\":\"deploy_shard\",\"arguments\":{\"host\":\"gpu01\",\"profile\":\"100gb\"}}}\n\
+---\n\
+USER: List exactly three bullet points explaining why 4 KiB alignment matters for NVMe O_DIRECT. Do not include an intro.\n\
+ASSISTANT: - Matches physical NVMe logical block boundaries to prevent read-modify-write amplification.\n- Satisfies Linux STATX_DIOALIGN offset and length requirements for zero-copy io_uring DMA.\n- Keeps cold MoE expert clusters self-contained within a single coalesced I/O request.\n";
+
+const BUILTIN_LONG_NEEDLE_CALIB: &str = "\
+System telemetry log segment 001: baseline UMA STREAM Read bandwidth measured at 238.1 GB/s on Strix Halo.\n\
+System telemetry log segment 002: KV_Q4_H 16-split Flash-Decoding achieved 1.648 ms at ctx=8192.\n\
+System telemetry log segment 003: NEEDLE-KEY-7429 = \"use BlockLDLQ with token-damped MoE Hessians and UE5M3 per-32\".\n\
+System telemetry log segment 004: MoE-Spec caps unique active experts per layer at B_exp=4 for K=2 routing.\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stratified_calibration_corpus_mix_sums_to_one() {
+        let slices = stratified_calibration_corpus();
+        assert_eq!(slices.len(), 5);
+        let sum: f64 = slices.iter().map(|s| s.target_fraction).sum();
+        assert!((sum - 1.0).abs() < 1e-9, "mix sum={sum}");
+        assert!(slices.iter().all(|s| !s.corpus.text.is_empty()));
+        assert_eq!(slices[0].bucket, "code_json");
+        assert!((slices[0].target_fraction - 0.25).abs() < 1e-9);
+        assert_eq!(slices[4].bucket, "long_needle");
+        assert!((slices[4].target_fraction - 0.10).abs() < 1e-9);
+    }
+}

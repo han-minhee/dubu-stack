@@ -176,7 +176,12 @@ impl Model {
         for item in &self.files {
             validate_artifact(item).with_context(|| format!("{}: invalid file lock", self.id))?;
         }
-        if self.files.len() > 1 || SHARD.is_match(self.files[0].name()) {
+        let all_dubu_shards = !self.files.is_empty()
+            && self
+                .files
+                .iter()
+                .all(|item| item.name().ends_with(".dubu-shard"));
+        if !all_dubu_shards && (self.files.len() > 1 || SHARD.is_match(self.files[0].name())) {
             let parts = SHARD
                 .captures(self.files[0].name())
                 .context("missing first GGUF shard")?;
@@ -251,7 +256,9 @@ fn valid_path(value: &str, source: bool) -> bool {
         && value
             .split('/')
             .all(|part| !matches!(part, "" | "." | ".."))
-        && (value.ends_with(".gguf") || (source && value.ends_with(".gguf_file")))
+        && (value.ends_with(".gguf")
+            || value.ends_with(".dubu-shard")
+            || (source && value.ends_with(".gguf_file")))
 }
 
 fn validate_artifact(item: &Artifact) -> Result<()> {
@@ -588,6 +595,20 @@ pub fn generation_budget(manifest: &Manifest, nodes: &[u64], measured: &[u64]) -
 }
 
 pub fn inspect_model(model: &Model, directory: &Path) -> Result<u64> {
+    if !model.files.is_empty()
+        && model
+            .files
+            .iter()
+            .all(|f| f.name().ends_with(".dubu-shard"))
+    {
+        for artifact in &model.files {
+            let path = directory.join(artifact.name());
+            dubu_core::DubuShardFile::open(&path).with_context(|| {
+                format!("{}: invalid .dubu-shard ({})", model.id, path.display())
+            })?;
+        }
+        return Ok(model.kv_bytes.unwrap_or_default());
+    }
     crate::gguf::inspect(model, directory).with_context(|| format!("{}: invalid GGUF", model.id))
 }
 
@@ -716,6 +737,23 @@ mod tests {
             serde_json::from_slice(include_bytes!("../../../catalog/profiles/100gb.json"))?;
         null_profile["profile"] = serde_json::Value::Null;
         assert!(Manifest::parse(&serde_json::to_vec(&null_profile)?, 1, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_dubu_shard_artifacts_in_size_profiles() -> Result<()> {
+        let mut val: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../catalog/profiles/28gb.json"))?;
+        val["models"][0]["files"] = serde_json::json!([
+            {
+                "path": "weights/model-28gb-v3.dubu-shard",
+                "bytes": 24000000000u64,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+        ]);
+        let parsed = Manifest::parse(&serde_json::to_vec(&val)?, 1, true)?;
+        assert_eq!(parsed.profile.as_deref(), Some("28gb"));
+        assert_eq!(parsed.models[0].files[0].name(), "model-28gb-v3.dubu-shard");
         Ok(())
     }
 }

@@ -1175,21 +1175,11 @@ fn gpu_forward_inkling2_packed_moe(
         return Ok(());
     }
 
-    let stage1_needs_fwht = matches!(
-        gate,
-        PackedMoeProj::UProg24 { .. }
-            | PackedMoeProj::U3Tmac64 { .. }
-            | PackedMoeProj::U2Tmac { .. }
-    );
+    let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
     if stage1_needs_fwht {
         uma_quant_kernels::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * h);
     }
-    let down_needs_fwht = matches!(
-        down,
-        PackedMoeProj::UProg24 { .. }
-            | PackedMoeProj::U3Tmac64 { .. }
-            | PackedMoeProj::U2Tmac { .. }
-    );
+    let down_needs_fwht = down.expects_fwht_input();
     if batch >= 2 {
         scratch.ensure_mm_moe_slot_out(dev, batch * k * h);
     }
@@ -1375,6 +1365,86 @@ fn gpu_forward_inkling2_packed_moe(
                 );
             }
         }
+        (
+            PackedMoeProj::U3Sliced {
+                plane_b2: g_b2,
+                plane_b1: g_b1,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U3Sliced {
+                plane_b2: u_b2,
+                plane_b1: u_b1,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_u3_sliced(
+                dev,
+                g_b2,
+                g_b1,
+                g_sc,
+                u_b2,
+                u_b1,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                h,
+                d_ff_local,
+                k,
+                ink.situ_beta,
+                ink.situ_linear_beta,
+                2,
+            );
+            if down_needs_fwht {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k * d_ff_local,
+                );
+            }
+        }
+        (
+            PackedMoeProj::U2I8 {
+                plane_b2: g_b2,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U2I8 {
+                plane_b2: u_b2,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_u2_i8(
+                dev,
+                g_b2,
+                g_sc,
+                u_b2,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                h,
+                d_ff_local,
+                k,
+                ink.situ_beta,
+                ink.situ_linear_beta,
+                2,
+            );
+            if down_needs_fwht {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k * d_ff_local,
+                );
+            }
+        }
         _ => {
             return Err(ModelError::Unsupported(
                 "unsupported Inkling2 PackedMoeProj gate/up combination".to_owned(),
@@ -1485,6 +1555,48 @@ fn gpu_forward_inkling2_packed_moe(
                 k,
                 *qs_row_stride_u32,
                 *scales_per_row_u32,
+            );
+        }
+        PackedMoeProj::U3Sliced {
+            plane_b2: d_b2,
+            plane_b1: d_b1,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_u3_sliced(
+                dev,
+                d_b2,
+                d_b1,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                out_buf,
+                batch,
+                h,
+                d_ff_local,
+                k,
+            );
+        }
+        PackedMoeProj::U2I8 {
+            plane_b2: d_b2,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_u2_i8(
+                dev,
+                d_b2,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                out_buf,
+                batch,
+                h,
+                d_ff_local,
+                k,
             );
         }
         PackedMoeProj::F32 { .. } | PackedMoeProj::GgmlRaw { .. } => {
@@ -2199,7 +2311,7 @@ fn gpu_forward_inkling2_core(
     let tau_gpu = dev.create_f32(&tau_host);
 
     if !is_loop {
-        for layer_w in &weights.layers {
+        for (local_l, layer_w) in weights.layers.iter().enumerate() {
             let gl = layer_w.global_layer_idx;
             if let Some(sc) = scoped.as_ref()
                 && !sc.should_run_layer(gl)
@@ -2253,6 +2365,13 @@ fn gpu_forward_inkling2_core(
                     sc.layer_hidden.push((gl, full[off..off + h].to_vec()));
                 }
             }
+            if batch > 1
+                && !scoped.as_ref().is_some_and(|s| s.opts.sync_profile)
+                && dev.profile.needs_periodic_batch_sync()
+                && (local_l + 1).is_multiple_of(4)
+            {
+                let _ = dev.sync();
+            }
         }
     } else {
         let mut visit = 0usize;
@@ -2276,6 +2395,9 @@ fn gpu_forward_inkling2_core(
                 dist,
             )?;
             visit += 1;
+            if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {
+                let _ = dev.sync();
+            }
         }
         let prelude_cur = cur.clone();
         let prelude_len = blocks.blocks.len();
@@ -2320,6 +2442,9 @@ fn gpu_forward_inkling2_core(
                     dist,
                 )?;
                 visit += 1;
+                if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {
+                    let _ = dev.sync();
+                }
             }
         }
         for (l, layer_w) in weights
@@ -2348,6 +2473,9 @@ fn gpu_forward_inkling2_core(
                 dist,
             )?;
             visit += 1;
+            if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {
+                let _ = dev.sync();
+            }
         }
     }
 

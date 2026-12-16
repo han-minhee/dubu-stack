@@ -44,6 +44,15 @@ pub enum DType {
     F8_E4M3 = 19,
     IQ3_XXS = 20,
     IQ4_NL = 21,
+    U2_I8 = 22,
+    U3_SLICED = 23,
+    U_SPQ3_LDLQ = 24,
+    U_RES24 = 25,
+    U_PROG45 = 26,
+    U_PROG46 = 27,
+    U8_H = 28,
+    U2_I8_64 = 29,
+    U_XSH_TCQ = 30,
 }
 
 impl DType {
@@ -60,8 +69,16 @@ impl DType {
             | Self::U_PROG24
             | Self::U_SPQ3
             | Self::U3_TMAC
-            | Self::U2_TMAC => 32,
-            Self::NVFP4 | Self::UQ4_BF | Self::U3_TMAC_64 => 64,
+            | Self::U2_TMAC
+            | Self::U2_I8
+            | Self::U3_SLICED
+            | Self::U_SPQ3_LDLQ
+            | Self::U_RES24
+            | Self::U_PROG45
+            | Self::U_PROG46
+            | Self::U8_H
+            | Self::U_XSH_TCQ => 32,
+            Self::NVFP4 | Self::UQ4_BF | Self::U3_TMAC_64 | Self::U2_I8_64 => 64,
             Self::Q3_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::IQ3_XXS => 256,
         }
     }
@@ -89,6 +106,15 @@ impl DType {
             Self::U3_TMAC => 13,             // 12B bitplanes + 1B Row-Quad UE5M3 scale
             Self::U3_TMAC_64 => 25,          // 24B bitplanes + 1B Row-Quad UE5M3 scale
             Self::U2_TMAC => 9,              // 8B bitplanes + 1B Row-Quad UE5M3 scale
+            Self::U2_I8 => 9,                // 8B plane_b2 + 1B Row-Quad UE5M3 scale
+            Self::U3_SLICED => 13,           // 8B plane_b2 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
+            Self::U_SPQ3_LDLQ => 13,         // 12B U3_SLICED + 1B UE5M3 (+ 16/row rotated outliers)
+            Self::U_RES24 => 18,             // 8B base + 1B s_base + 8B res + 1B s_res
+            Self::U_PROG45 => 21,            // 16B plane_b4 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
+            Self::U_PROG46 => 25,            // 16B plane_b4 + 8B plane_b2 + 1B Row-Quad UE5M3 scale
+            Self::U8_H => 33,                // 32B i8 + 1B Row-Quad UE5M3 scale
+            Self::U2_I8_64 => 17,            // 16B plane_b2 + 1B Row-Quad UE5M3 scale (G=64)
+            Self::U_XSH_TCQ => 13,           // 12B trellis bit-window + 1B Row-Quad UE5M3 scale
         }
     }
 
@@ -146,6 +172,17 @@ impl DType {
             Self::U3_TMAC => n_blocks * 13,
             Self::U3_TMAC_64 => n_blocks * 25,
             Self::U2_TMAC => n_blocks * 9,
+            Self::U2_I8 => n_blocks * 9,
+            Self::U3_SLICED => n_blocks * 13,
+            Self::U_SPQ3_LDLQ => {
+                n_blocks * 13 + crate::uma_quant_v3::SPQ3_LDLQ_OUTLIERS_PER_ROW * 4
+            }
+            Self::U_RES24 => n_blocks * 18,
+            Self::U_PROG45 => n_blocks * 21,
+            Self::U_PROG46 => n_blocks * 25,
+            Self::U8_H => n_blocks * 33,
+            Self::U2_I8_64 => n_blocks * 17,
+            Self::U_XSH_TCQ => n_blocks * 13,
         })
     }
 
@@ -177,6 +214,15 @@ impl DType {
             Self::U3_TMAC => "u3_tmac",
             Self::U3_TMAC_64 => "u3_tmac_64",
             Self::U2_TMAC => "u2_tmac",
+            Self::U2_I8 => "u2_i8",
+            Self::U3_SLICED => "u3_sliced",
+            Self::U_SPQ3_LDLQ => "u_spq3_ldlq",
+            Self::U_RES24 => "u_res24",
+            Self::U_PROG45 => "u_prog45",
+            Self::U_PROG46 => "u_prog46",
+            Self::U8_H => "u8_h",
+            Self::U2_I8_64 => "u2_i8_64",
+            Self::U_XSH_TCQ => "u_xsh_tcq",
         }
     }
 
@@ -204,6 +250,15 @@ impl DType {
             19 => Ok(Self::F8_E4M3),
             20 => Ok(Self::IQ3_XXS),
             21 => Ok(Self::IQ4_NL),
+            22 => Ok(Self::U2_I8),
+            23 => Ok(Self::U3_SLICED),
+            24 => Ok(Self::U_SPQ3_LDLQ),
+            25 => Ok(Self::U_RES24),
+            26 => Ok(Self::U_PROG45),
+            27 => Ok(Self::U_PROG46),
+            28 => Ok(Self::U8_H),
+            29 => Ok(Self::U2_I8_64),
+            30 => Ok(Self::U_XSH_TCQ),
             other => Err(CoreError::UnsupportedDType(format!("dtype id {other}"))),
         }
     }

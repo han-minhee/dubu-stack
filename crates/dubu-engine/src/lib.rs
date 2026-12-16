@@ -102,6 +102,9 @@ pub struct GenerateParams {
     pub lora_adapter: Option<String>,
     #[serde(default)]
     pub kv_compaction: KvCompactionParams,
+    /// Optional MoE-Spec active-expert union cap per layer during speculative verification.
+    #[serde(default)]
+    pub moe_spec_expert_budget: Option<usize>,
 }
 
 impl Default for GenerateParams {
@@ -119,6 +122,7 @@ impl Default for GenerateParams {
             speculative_draft_k: 0,
             lora_adapter: None,
             kv_compaction: KvCompactionParams::default(),
+            moe_spec_expert_budget: None,
         }
     }
 }
@@ -200,6 +204,7 @@ pub struct EngineConfig {
     pub loras: Vec<LoraLoadSpec>,
     pub npu_offload: NpuOffloadConfig,
     pub reserve_ram_fraction: Option<f64>,
+    pub moe_spec_expert_budget: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -212,6 +217,7 @@ impl Default for EngineConfig {
             loras: Vec::new(),
             npu_offload: NpuOffloadConfig::default(),
             reserve_ram_fraction: None,
+            moe_spec_expert_budget: None,
         }
     }
 }
@@ -367,6 +373,7 @@ pub struct Engine {
     scratch: Mutex<ExecutionScratch>,
     qwen4_prefix_cache: Mutex<VecDeque<Qwen4PrefixSnapshot>>,
     dynamic_lora: RwLock<LoraRegistry>,
+    moe_spec_expert_budget: Option<usize>,
 }
 
 impl Engine {
@@ -551,40 +558,118 @@ impl Engine {
         let ssd_offload = model.weights.ssd_offload_bytes();
         let gpu_weights = model.weights.total_gpu_bytes;
 
-        let is_compact_uma = budget.total_system_bytes <= 24 * (1u64 << 30);
-        let mut eff_batch = if is_compact_uma {
-            cfg.max_batch.clamp(1, 64)
-        } else {
+        let plan = dev.compute_plan(sys_ram);
+        let allow_unsafe_batch = std::env::var_os("DUBU_UNSAFE_MAX_BATCH").is_some();
+        let mut eff_batch = if allow_unsafe_batch {
             cfg.max_batch.max(1)
+        } else {
+            let clamped = cfg.max_batch.clamp(1, plan.max_safe_prefill_batch);
+            if clamped < cfg.max_batch {
+                tracing::info!(
+                    requested_max_batch = cfg.max_batch,
+                    platform_safe_max_batch = clamped,
+                    family = ?dev.profile.family,
+                    backend = %dev.profile.backend_name,
+                    "automatically capping max_batch to platform-safe prefill bound"
+                );
+            }
+            clamped
         };
         let mut ctx_len = cfg
             .max_context_len
             .min(model.config.max_context_len)
             .max(64);
+        let mut active_kv_dtype = cfg.kv_dtype;
         let mut kv_cfg = model.config.kv_cache_config_dist(
             &dev.profile,
             ctx_len,
-            cfg.kv_dtype,
+            active_kv_dtype,
             model.dist.as_ref(),
         )?;
         let mut scratch = ExecutionScratch::new(&dev, &model.config, eff_batch);
+        let allocatable_cap = budget.allocatable_bytes();
+        let effective_gpu_cap = plan
+            .device_local_heap_cap_bytes
+            .map_or(allocatable_cap, |cap| allocatable_cap.min(cap));
 
-        if budget
-            .admit_with_offload(
-                gpu_weights,
-                host_weights,
-                ssd_offload,
-                kv_cfg.total_bytes(),
-                scratch.byte_len(),
-            )
-            .is_err()
+        let fits_caps = |kv_bytes: u64, scratch_bytes: u64| {
+            gpu_weights + host_weights + kv_bytes + scratch_bytes <= effective_gpu_cap
+                && gpu_weights + host_weights + kv_bytes + scratch_bytes <= allocatable_cap
+        };
+
+        if (!fits_caps(kv_cfg.total_bytes(), scratch.byte_len())
+            || budget
+                .admit_with_offload(
+                    gpu_weights,
+                    host_weights,
+                    ssd_offload,
+                    kv_cfg.total_bytes(),
+                    scratch.byte_len(),
+                )
+                .is_err())
+            && plan.auto_kv_fallback
         {
-            if is_compact_uma && eff_batch > 32 {
-                eff_batch = 32;
+            let kv_ladder: &[KvDType] = if model.config.arch == ModelArch::Ernie55 {
+                &[KvDType::F16, KvDType::Q8_0]
+            } else {
+                &[
+                    KvDType::F16,
+                    KvDType::Q8_0,
+                    KvDType::Q4H,
+                    KvDType::K4V3H,
+                    KvDType::K4V2H,
+                ]
+            };
+            let kv_rank = |dt: KvDType| match dt {
+                KvDType::F16 => 0u8,
+                KvDType::Q8_0 => 1,
+                KvDType::Q4H => 2,
+                KvDType::K4V3H => 3,
+                KvDType::K4V2H => 4,
+            };
+            let cur_rank = kv_rank(active_kv_dtype);
+            for &cand_dt in kv_ladder {
+                if kv_rank(cand_dt) <= cur_rank {
+                    continue;
+                }
+                if let Ok(cand_kv) = model.config.kv_cache_config_dist(
+                    &dev.profile,
+                    ctx_len,
+                    cand_dt,
+                    model.dist.as_ref(),
+                ) && fits_caps(cand_kv.total_bytes(), scratch.byte_len())
+                {
+                    tracing::warn!(
+                        requested_kv = ?active_kv_dtype,
+                        selected_kv = ?cand_dt,
+                        ctx = ctx_len,
+                        effective_gpu_cap_gib = effective_gpu_cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                        "automatically stepping KV dtype down to fit platform GPU/UMA heap limit"
+                    );
+                    active_kv_dtype = cand_dt;
+                    kv_cfg = cand_kv;
+                    break;
+                }
+            }
+        }
+
+        if !fits_caps(kv_cfg.total_bytes(), scratch.byte_len())
+            || budget
+                .admit_with_offload(
+                    gpu_weights,
+                    host_weights,
+                    ssd_offload,
+                    kv_cfg.total_bytes(),
+                    scratch.byte_len(),
+                )
+                .is_err()
+        {
+            if eff_batch > 32 {
+                eff_batch = (eff_batch / 2).max(32);
                 scratch = ExecutionScratch::new(&dev, &model.config, eff_batch);
             }
             let fixed = gpu_weights + host_weights + scratch.byte_len();
-            if fixed < budget.allocatable_bytes() && ctx_len > 256 {
+            if fixed < effective_gpu_cap && ctx_len > 256 {
                 let mut lo = 64usize;
                 let mut hi = ctx_len;
                 let mut best = None;
@@ -593,10 +678,10 @@ impl Engine {
                     let cand = model.config.kv_cache_config_dist(
                         &dev.profile,
                         mid,
-                        cfg.kv_dtype,
+                        active_kv_dtype,
                         model.dist.as_ref(),
                     )?;
-                    if fixed + cand.total_bytes() <= budget.allocatable_bytes() {
+                    if fixed + cand.total_bytes() <= effective_gpu_cap {
                         best = Some((mid, cand));
                         lo = mid + 1;
                     } else {
@@ -610,9 +695,10 @@ impl Engine {
                     tracing::warn!(
                         requested_ctx = ctx_len,
                         fitted_ctx,
+                        kv_dtype = ?active_kv_dtype,
                         allocatable_gib =
-                            budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-                        "clamping context length to fit single-device UMA memory budget"
+                            effective_gpu_cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                        "clamping context length to fit single-device UMA/heap memory budget"
                     );
                     ctx_len = fitted_ctx;
                     kv_cfg = fitted_kv;
@@ -722,6 +808,7 @@ impl Engine {
                 },
                 reserve_ram_fraction: cfg.reserve_ram_fraction,
                 loras: Vec::new(),
+                moe_spec_expert_budget: cfg.moe_spec_expert_budget,
             };
             match Engine::load(dev.clone(), draft_path, draft_cfg) {
                 Ok(draft) => {
@@ -761,6 +848,7 @@ impl Engine {
             scratch: Mutex::new(scratch),
             qwen4_prefix_cache: Mutex::new(VecDeque::new()),
             dynamic_lora: RwLock::new(LoraRegistry::new()),
+            moe_spec_expert_budget: cfg.moe_spec_expert_budget,
         })
     }
 
@@ -1461,7 +1549,8 @@ impl Engine {
         self.ensure_coordinator_rank()?;
         let resolved_lora = self.resolve_lora(params.lora_adapter.as_deref())?;
         let lora_ctx = resolved_lora.context();
-        let use_prefix_cache = use_prefix_cache && lora_ctx.is_none();
+        let use_prefix_cache =
+            use_prefix_cache && lora_ctx.is_none() && self.model.config.arch != ModelArch::Ernie55;
 
         let vocab_size = self.model.config.vocab_size;
         if vocab_size > 0
@@ -1712,6 +1801,15 @@ impl Engine {
                 && params.speculative_self_draft
                 && !use_mtp
                 && self.model.supports_self_draft();
+            let eff_moe_spec_budget = params
+                .moe_spec_expert_budget
+                .or(self.moe_spec_expert_budget);
+            if use_self_draft && self.model.config.n_experts > 1 && eff_moe_spec_budget.is_none() {
+                tracing::warn!(
+                    n_experts = self.model.config.n_experts,
+                    "speculative_self_draft enabled on sparse MoE without moe_spec_expert_budget or speculative_mtp; expert activation inflation can regress decode throughput"
+                );
+            }
             let mut spec_snap = RecurrentStateSnapshot::default();
             let mut verify_ckpts: Vec<RecurrentStateSnapshot> = Vec::new();
             let mut mtp_pos = 0usize;

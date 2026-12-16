@@ -195,24 +195,7 @@ impl Ernie55Weights {
 
 fn packed_moe_active_bytes(p: &PackedMoeProj, n_experts_used: usize) -> u64 {
     let n_exp = p.n_experts().max(1);
-    let total = match p {
-        PackedMoeProj::Q8_0SoA { qs, scales, .. } => (qs.byte_len() + scales.byte_len()) as u64,
-        PackedMoeProj::F32 { buf, .. } => buf.byte_len() as u64,
-        PackedMoeProj::UProg24 {
-            plane_hi,
-            plane_lo,
-            scales,
-            ..
-        } => (plane_hi.byte_len() + plane_lo.byte_len() + scales.byte_len()) as u64,
-        PackedMoeProj::U3Tmac64 {
-            bitplanes, scales, ..
-        }
-        | PackedMoeProj::U2Tmac {
-            bitplanes, scales, ..
-        } => (bitplanes.byte_len() + scales.byte_len()) as u64,
-        PackedMoeProj::GgmlRaw { raw_u32, .. } => raw_u32.byte_len() as u64,
-    };
-    (total / n_exp as u64) * n_experts_used.min(n_exp) as u64
+    (p.byte_size() / n_exp as u64) * n_experts_used.min(n_exp) as u64
 }
 
 /// Build YaRN `custom_freqs` matching `ggml_rope_ext` with `dsv4_rope_attn_factor` (`mscale == 1.0`).
@@ -1307,12 +1290,19 @@ fn ernie55_apply_vha_dist(
 ) -> Result<()> {
     let nh = cfg.n_heads;
     if let Some(d) = tp_dist {
-        let full_buf = dev.empty_f32(batch * nh * head_dim);
+        let full_needed = batch * nh * head_dim;
+        let full_fallback;
+        let full_buf = if scratch.q.len >= full_needed {
+            &scratch.q
+        } else {
+            full_fallback = dev.empty_f32(full_needed);
+            &full_fallback
+        };
         attention::vha_head_mix(
             dev,
             x_local,
             attn_vha_col_slice,
-            &full_buf,
+            full_buf,
             batch,
             nh,
             local_heads,
@@ -1321,16 +1311,16 @@ fn ernie55_apply_vha_dist(
         ernie55_allreduce_f32_inplace(
             dev,
             Some(d),
-            &full_buf,
+            full_buf,
             &mut scratch.mm_comm_bf16_tx,
             &mut scratch.mm_comm_bf16_rx,
             &mut scratch.mm_comm_bf16_tx_host,
-            batch * nh * head_dim,
+            full_needed,
         )?;
         let h_off = d.rank() * local_heads;
         extract_strided_cols(
             dev,
-            &full_buf,
+            full_buf,
             out_local,
             batch,
             nh * head_dim,
@@ -1401,21 +1391,11 @@ fn ernie55_packed_moe_situ(
         return Ok(());
     }
 
-    let stage1_needs_fwht = matches!(
-        gate,
-        PackedMoeProj::UProg24 { .. }
-            | PackedMoeProj::U3Tmac64 { .. }
-            | PackedMoeProj::U2Tmac { .. }
-    );
+    let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
     if stage1_needs_fwht {
         uma_quant_kernels::fwht_rows_block32(dev, ffn_in, &scratch.mm_normed_fwht, batch * in_dim);
     }
-    let down_needs_fwht = matches!(
-        down,
-        PackedMoeProj::UProg24 { .. }
-            | PackedMoeProj::U3Tmac64 { .. }
-            | PackedMoeProj::U2Tmac { .. }
-    );
+    let down_needs_fwht = down.expects_fwht_input();
     let n_slots = batch * k;
     let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
     let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
@@ -1591,6 +1571,86 @@ fn ernie55_packed_moe_situ(
                 );
             }
         }
+        (
+            PackedMoeProj::U3Sliced {
+                plane_b2: g_b2,
+                plane_b1: g_b1,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U3Sliced {
+                plane_b2: u_b2,
+                plane_b1: u_b1,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_u3_sliced(
+                dev,
+                g_b2,
+                g_b1,
+                g_sc,
+                u_b2,
+                u_b1,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
+                e55.situ_beta,
+                e55.situ_linear_beta,
+                2,
+            );
+            if down_needs_fwht {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k * d_ff_local,
+                );
+            }
+        }
+        (
+            PackedMoeProj::U2I8 {
+                plane_b2: g_b2,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U2I8 {
+                plane_b2: u_b2,
+                scales: u_sc,
+                ..
+            },
+        ) => {
+            moe::moe_stage1_u2_i8(
+                dev,
+                g_b2,
+                g_sc,
+                u_b2,
+                u_sc,
+                &scratch.mm_normed_fwht,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_act,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
+                e55.situ_beta,
+                e55.situ_linear_beta,
+                2,
+            );
+            if down_needs_fwht {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_moe_act,
+                    &scratch.q4_moe_act_rot,
+                    batch * k * d_ff_local,
+                );
+            }
+        }
         _ => {
             return Err(ModelError::Unsupported(
                 "unsupported Ernie55 PackedMoeProj gate/up combination".to_owned(),
@@ -1701,6 +1761,48 @@ fn ernie55_packed_moe_situ(
                 k,
                 *d_qrs,
                 *d_spr,
+            );
+        }
+        PackedMoeProj::U3Sliced {
+            plane_b2: d_b2,
+            plane_b1: d_b1,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_u3_sliced(
+                dev,
+                d_b2,
+                d_b1,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                out_buf,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
+            );
+        }
+        PackedMoeProj::U2I8 {
+            plane_b2: d_b2,
+            scales: d_sc,
+            ..
+        } => {
+            moe::moe_stage2_u2_i8(
+                dev,
+                d_b2,
+                d_sc,
+                s2_act,
+                &scratch.q4_moe_top_idx,
+                &scratch.q4_moe_top_w,
+                None,
+                out_buf,
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
             );
         }
         _ => {
@@ -1838,7 +1940,7 @@ fn gpu_forward_ernie55_core(
     let local_heads = cfg.n_heads / ws;
     let local_o_groups = e55.o_groups / ws;
     let block_size = kv.config.block_size;
-    let kv_q8 = false;
+    let kv_q8 = kv.config.effective_layer_kv_dtype(0) == dubu_kv::KvDType::Q8_0;
     let row_stride_u32 = kv.config.row_stride_u32();
     let max_len = (kv.config.block_size * kv.config.max_blocks).max(start_pos + batch + 1);
     let launches_start = dev.launch_count();
@@ -1879,6 +1981,18 @@ fn gpu_forward_ernie55_core(
         }
     }
 
+    let hc_comb_attn = dev.empty_f32(batch * hc * hc);
+    let hc_comb_ffn = dev.empty_f32(batch * hc * hc);
+    let qr_norm = dev.empty_f32(batch * e55.q_lora_rank);
+    let mla_kv_c_raw = dev.empty_f32(batch * e55.kv_lora_rank.max(1));
+    let mla_kv_c_norm = dev.empty_f32(batch * e55.kv_lora_rank.max(1));
+    let mla_k_pe = dev.empty_f32(batch * rot_dim.max(1));
+    let h_nope_in = dev.empty_f32(batch * e55.mla_qk_head_dim.saturating_sub(rot_dim).max(1));
+    let h_abs_out = dev.empty_f32(batch * e55.kv_lora_rank.max(1));
+    let q_pe_single = dev.empty_f32(batch * rot_dim.max(1));
+    let h_lat_in = dev.empty_f32(batch * e55.kv_lora_rank.max(1));
+    let h_v_out = dev.empty_f32(batch * e55.mla_v_head_dim.max(1));
+
     for layer in &weights.layers {
         let l = layer.global_layer_idx;
         if let Some(sc) = scoped.as_ref()
@@ -1890,7 +2004,6 @@ fn gpu_forward_ernie55_core(
         let l0 = dev.launch_count();
 
         // 1. Attention mHC Pre (additive-eps weightless RMSNorm!)
-        let hc_comb_attn = dev.empty_f32(batch * hc * hc);
         norm::rms_norm_no_weight_additive_eps(
             dev,
             &scratch.residual,
@@ -1946,7 +2059,6 @@ fn gpu_forward_ernie55_core(
             &scratch.partial_scratch,
             batch,
         );
-        let qr_norm = dev.empty_f32(batch * e55.q_lora_rank);
         norm::rms_norm(
             dev,
             &scratch.hy4_q_a,
@@ -1983,11 +2095,21 @@ fn gpu_forward_ernie55_core(
                     write_kv: true,
                 };
                 // Q: wq_b @ qr -> per-head weightless RMSNorm -> offset YaRN RoPE
-                let q_raw = dev.empty_f32(batch * local_heads * hd);
-                layer
-                    .wq_b
-                    .linear(dev, &qr_norm, &q_raw, &scratch.partial_scratch, batch);
-                norm::rms_norm_no_weight(dev, &q_raw, &scratch.q, batch * local_heads, hd, eps);
+                layer.wq_b.linear(
+                    dev,
+                    &qr_norm,
+                    &scratch.attn_out,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                norm::rms_norm_no_weight(
+                    dev,
+                    &scratch.attn_out,
+                    &scratch.q,
+                    batch * local_heads,
+                    hd,
+                    eps,
+                );
                 rope::rope_apply_inplace(
                     dev,
                     &scratch.q,
@@ -1999,15 +2121,14 @@ fn gpu_forward_ernie55_core(
                 );
 
                 // K/V tied: rms_norm(wkv @ normed, attn_kv_norm) -> offset YaRN RoPE -> paged K cache
-                let kv_raw = dev.empty_f32(batch * hd);
                 wkv.linear(
                     dev,
                     &scratch.normed,
-                    &kv_raw,
+                    &scratch.v,
                     &scratch.partial_scratch,
                     batch,
                 );
-                norm::rms_norm(dev, &kv_raw, attn_kv_norm, &scratch.k, batch, hd, eps);
+                norm::rms_norm(dev, &scratch.v, attn_kv_norm, &scratch.k, batch, hd, eps);
                 rope::rope_apply_inplace(dev, &scratch.k, start_pos, batch, 1, hd, hca_rcfg);
                 rope::kv_write_tied_only(
                     dev,
@@ -2039,25 +2160,23 @@ fn gpu_forward_ernie55_core(
                     .entry(l)
                     .or_insert_with(|| dev.zeros_f32(max_len.div_ceil(*ratio).max(1) * hd))
                     .clone();
-                let new_c_kv = dev.empty_f32(batch * hd);
-                let new_c_gate = dev.empty_f32(batch * hd);
                 comp_wkv.linear(
                     dev,
                     &scratch.normed,
-                    &new_c_kv,
+                    &scratch.v,
                     &scratch.partial_scratch,
                     batch,
                 );
                 comp_wgate.linear(
                     dev,
                     &scratch.normed,
-                    &new_c_gate,
+                    &scratch.k,
                     &scratch.partial_scratch,
                     batch,
                 );
-                indexer::hca_add_ape_rows(dev, &new_c_gate, comp_ape, start_pos, batch, *ratio, hd);
-                copy_slice(dev, &new_c_kv, &st_kv, 0, start_pos * hd, batch * hd);
-                copy_slice(dev, &new_c_gate, &st_gates, 0, start_pos * hd, batch * hd);
+                indexer::hca_add_ape_rows(dev, &scratch.k, comp_ape, start_pos, batch, *ratio, hd);
+                copy_slice(dev, &scratch.v, &st_kv, 0, start_pos * hd, batch * hd);
+                copy_slice(dev, &scratch.k, &st_gates, 0, start_pos * hd, batch * hd);
 
                 let total_len = start_pos + batch;
                 let n_comp = total_len / *ratio;
@@ -2109,7 +2228,6 @@ fn gpu_forward_ernie55_core(
                 let g_sel_cnts = dev.create_u32(&sel_cnts);
 
                 // HCA attention (raw SWA window + visible compressed KV)
-                let attn_raw = dev.empty_f32(batch * local_heads * hd);
                 attention::csa2_flash_attention(
                     dev,
                     &scratch.q,
@@ -2118,7 +2236,7 @@ fn gpu_forward_ernie55_core(
                     &comp_kv_cache,
                     &g_sel_ids,
                     &g_sel_cnts,
-                    &attn_raw,
+                    &scratch.attn_out,
                     start_pos,
                     batch,
                     local_heads,
@@ -2141,7 +2259,7 @@ fn gpu_forward_ernie55_core(
                 };
                 rope::rope_apply_inplace(
                     dev,
-                    &attn_raw,
+                    &scratch.attn_out,
                     start_pos,
                     batch,
                     local_heads,
@@ -2149,15 +2267,16 @@ fn gpu_forward_ernie55_core(
                     derope_cfg,
                 );
 
-                // VHA head mix across all heads
-                let attn_vha_out = dev.empty_f32(batch * local_heads * hd);
+                // VHA head mix across all heads (scratch.q is free after flash_attention)
+                let vha_in = scratch.attn_out.clone();
+                let vha_out = scratch.hy4_q_abs.clone();
                 ernie55_apply_vha_dist(
                     dev,
                     cfg,
-                    &attn_raw,
+                    &vha_in,
                     &layer.attn_vha,
                     scratch,
-                    &attn_vha_out,
+                    &vha_out,
                     batch,
                     local_heads,
                     hd,
@@ -2169,13 +2288,12 @@ fn gpu_forward_ernie55_core(
                 let group_in = heads_per_group * hd;
                 let group_out = e55.o_lora_rank;
                 let total_oa = local_o_groups * group_out;
-                let oa_buf = dev.empty_f32(batch * total_oa);
                 let g_in_buf = dev.empty_f32(batch * group_in);
                 let g_out_buf = dev.empty_f32(batch * group_out);
                 for (g, wo_a_g) in wo_a.iter().enumerate().take(local_o_groups) {
                     extract_strided_cols(
                         dev,
-                        &attn_vha_out,
+                        &scratch.hy4_q_abs,
                         &g_in_buf,
                         batch,
                         local_heads * hd,
@@ -2186,7 +2304,7 @@ fn gpu_forward_ernie55_core(
                     scatter_strided_cols(
                         dev,
                         &g_out_buf,
-                        &oa_buf,
+                        &scratch.gate,
                         batch,
                         total_oa,
                         g * group_out,
@@ -2195,15 +2313,23 @@ fn gpu_forward_ernie55_core(
                 }
 
                 // Output gate + wo_b + AllReduce
-                let gate_buf = dev.empty_f32(batch * total_oa);
-                layer
-                    .wqkv_gate
-                    .linear(dev, &qr_norm, &gate_buf, &scratch.partial_scratch, batch);
-                let gated_oa = dev.empty_f32(batch * total_oa);
-                activation::sigmoid_mul(dev, &oa_buf, &gate_buf, &gated_oa, batch * total_oa);
+                layer.wqkv_gate.linear(
+                    dev,
+                    &qr_norm,
+                    &scratch.hy4_q_gate,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                activation::sigmoid_mul(
+                    dev,
+                    &scratch.gate,
+                    &scratch.hy4_q_gate,
+                    &scratch.up,
+                    batch * total_oa,
+                );
                 wo_b.linear(
                     dev,
-                    &gated_oa,
+                    &scratch.up,
                     &scratch.hy4_block_out,
                     &scratch.partial_scratch,
                     batch,
@@ -2260,19 +2386,13 @@ fn gpu_forward_ernie55_core(
                 };
 
                 // Q: split [qk_nope | q_pe]
-                let q_raw = dev.empty_f32(batch * local_heads * qk_head);
                 layer
                     .wq_b
-                    .linear(dev, &qr_norm, &q_raw, &scratch.partial_scratch, batch);
-                let q_nope_buf = dev.empty_f32(batch * local_heads * qk_nope);
-                let q_pe_buf = dev.empty_f32(batch * local_heads * rot_dim);
-                let q_abs_buf = dev.empty_f32(batch * local_heads * abs_dim);
-                let h_nope_in = dev.empty_f32(batch * qk_nope);
-                let h_abs_out = dev.empty_f32(batch * kv_lora);
+                    .linear(dev, &qr_norm, &scratch.q, &scratch.partial_scratch, batch);
                 for (h_i, wk_b_h) in wk_b.iter().enumerate().take(local_heads) {
                     extract_strided_cols(
                         dev,
-                        &q_raw,
+                        &scratch.q,
                         &h_nope_in,
                         batch,
                         local_heads * qk_head,
@@ -2283,16 +2403,15 @@ fn gpu_forward_ernie55_core(
                     scatter_strided_cols(
                         dev,
                         &h_abs_out,
-                        &q_abs_buf,
+                        &scratch.hy4_q_abs,
                         batch,
                         local_heads * abs_dim,
                         h_i * abs_dim,
                         kv_lora,
                     );
-                    let q_pe_single = dev.empty_f32(batch * rot_dim);
                     extract_strided_cols(
                         dev,
-                        &q_raw,
+                        &scratch.q,
                         &q_pe_single,
                         batch,
                         local_heads * qk_head,
@@ -2302,7 +2421,7 @@ fn gpu_forward_ernie55_core(
                     scatter_strided_cols(
                         dev,
                         &q_pe_single,
-                        &q_pe_buf,
+                        &scratch.hy4_q_pe,
                         batch,
                         local_heads * rot_dim,
                         h_i * rot_dim,
@@ -2311,18 +2430,17 @@ fn gpu_forward_ernie55_core(
                 }
                 rope::rope_apply_inplace(
                     dev,
-                    &q_pe_buf,
+                    &scratch.hy4_q_pe,
                     start_pos,
                     batch,
                     local_heads,
                     rot_dim,
                     mla_rcfg,
                 );
-                let q_pe_single = dev.empty_f32(batch * rot_dim);
                 for h_i in 0..local_heads {
                     extract_strided_cols(
                         dev,
-                        &q_pe_buf,
+                        &scratch.hy4_q_pe,
                         &q_pe_single,
                         batch,
                         local_heads * rot_dim,
@@ -2332,41 +2450,36 @@ fn gpu_forward_ernie55_core(
                     scatter_strided_cols(
                         dev,
                         &q_pe_single,
-                        &q_abs_buf,
+                        &scratch.hy4_q_abs,
                         batch,
                         local_heads * abs_dim,
                         h_i * abs_dim + kv_lora,
                         rot_dim,
                     );
                 }
-                let _ = q_nope_buf;
 
                 // KV: [kv_lora | k_pe]
-                let kv_pe = dev.empty_f32(batch * abs_dim);
                 wkv_a_mqa.linear(
                     dev,
                     &scratch.normed,
-                    &kv_pe,
+                    &scratch.v,
                     &scratch.partial_scratch,
                     batch,
                 );
-                let kv_c_raw = dev.empty_f32(batch * kv_lora);
-                let kv_c_norm = dev.empty_f32(batch * kv_lora);
-                let k_pe = dev.empty_f32(batch * rot_dim);
-                extract_strided_cols(dev, &kv_pe, &kv_c_raw, batch, abs_dim, 0, kv_lora);
+                extract_strided_cols(dev, &scratch.v, &mla_kv_c_raw, batch, abs_dim, 0, kv_lora);
                 norm::rms_norm(
                     dev,
-                    &kv_c_raw,
+                    &mla_kv_c_raw,
                     attn_kv_a_norm,
-                    &kv_c_norm,
+                    &mla_kv_c_norm,
                     batch,
                     kv_lora,
                     eps,
                 );
-                extract_strided_cols(dev, &kv_pe, &k_pe, batch, abs_dim, kv_lora, rot_dim);
-                rope::rope_apply_inplace(dev, &k_pe, start_pos, batch, 1, rot_dim, mla_rcfg);
-                scatter_strided_cols(dev, &kv_c_norm, &scratch.k, batch, abs_dim, 0, kv_lora);
-                scatter_strided_cols(dev, &k_pe, &scratch.k, batch, abs_dim, kv_lora, rot_dim);
+                extract_strided_cols(dev, &scratch.v, &mla_k_pe, batch, abs_dim, kv_lora, rot_dim);
+                rope::rope_apply_inplace(dev, &mla_k_pe, start_pos, batch, 1, rot_dim, mla_rcfg);
+                scatter_strided_cols(dev, &mla_kv_c_norm, &scratch.k, batch, abs_dim, 0, kv_lora);
+                scatter_strided_cols(dev, &mla_k_pe, &scratch.k, batch, abs_dim, kv_lora, rot_dim);
                 rope::kv_write_tied_only(
                     dev,
                     &scratch.k,
@@ -2384,26 +2497,32 @@ fn gpu_forward_ernie55_core(
                 // Indexer K: LayerNorm(weight, bias) + NEOX RoPE, append into seq.indexer_k_raw[l]
                 let idx_dim = e55.indexer_head_dim;
                 let idx_nh = e55.indexer_n_heads;
-                let ik_raw = dev.empty_f32(batch * idx_dim);
-                let ik_ln = dev.empty_f32(batch * idx_dim);
                 indexer_attn_k.linear(
                     dev,
                     &scratch.normed,
-                    &ik_raw,
+                    &scratch.hy4_idx_iv,
                     &scratch.partial_scratch,
                     batch,
                 );
                 norm::layer_norm(
                     dev,
-                    &ik_raw,
+                    &scratch.hy4_idx_iv,
                     indexer_k_norm,
                     Some(indexer_k_norm_b),
-                    &ik_ln,
+                    &scratch.hy4_idx_k,
                     batch,
                     idx_dim,
                     e55.indexer_k_norm_eps,
                 );
-                rope::rope_apply_inplace(dev, &ik_ln, start_pos, batch, 1, idx_dim, idx_rcfg);
+                rope::rope_apply_inplace(
+                    dev,
+                    &scratch.hy4_idx_k,
+                    start_pos,
+                    batch,
+                    1,
+                    idx_dim,
+                    idx_rcfg,
+                );
                 let ik_cache = seq
                     .indexer_k_raw
                     .entry(l)
@@ -2411,7 +2530,7 @@ fn gpu_forward_ernie55_core(
                     .clone();
                 copy_slice(
                     dev,
-                    &ik_ln,
+                    &scratch.hy4_idx_k,
                     &ik_cache,
                     0,
                     start_pos * idx_dim,
@@ -2421,15 +2540,14 @@ fn gpu_forward_ernie55_core(
                 // Dense FlashMLA up to topk + swa; sparse DSA top-k beyond
                 let total_kv = start_pos + batch;
                 let kq_scale = 1.0 / (qk_head as f32).sqrt();
-                let mla_lat = dev.empty_f32(batch * local_heads * kv_lora);
                 let topk_thresh = e55.indexer_top_k + cfg.frontier.sliding_window;
                 if total_kv <= topk_thresh {
                     attention::flash_attention_mla_absorbed(
                         dev,
-                        &q_abs_buf,
+                        &scratch.hy4_q_abs,
                         &seq.gpu_table,
                         &kv.k_layers[l],
-                        &mla_lat,
+                        &scratch.attn_out,
                         Some(&scratch.attn_split_out),
                         start_pos,
                         batch,
@@ -2446,40 +2564,47 @@ fn gpu_forward_ernie55_core(
                         },
                     );
                 } else {
-                    let iq_buf = dev.empty_f32(batch * idx_nh * idx_dim);
                     indexer_attn_q_b.linear(
                         dev,
                         &qr_norm,
-                        &iq_buf,
+                        &scratch.hy4_idx_q,
                         &scratch.partial_scratch,
                         batch,
                     );
                     rope::rope_apply_inplace(
-                        dev, &iq_buf, start_pos, batch, idx_nh, idx_dim, idx_rcfg,
+                        dev,
+                        &scratch.hy4_idx_q,
+                        start_pos,
+                        batch,
+                        idx_nh,
+                        idx_dim,
+                        idx_rcfg,
                     );
 
-                    let iw_buf = dev.empty_f32(batch * idx_nh);
                     indexer_proj.linear(
                         dev,
                         &scratch.normed,
-                        &iw_buf,
+                        &scratch.hy4_idx_w,
                         &scratch.partial_scratch,
                         batch,
                     );
                     activation::scale_inplace(
                         dev,
-                        &iw_buf,
+                        &scratch.hy4_idx_w,
                         batch * idx_nh,
                         1.0 / ((idx_nh * idx_dim) as f32).sqrt(),
                     );
 
-                    let scores_buf = dev.empty_f32(batch * total_kv);
+                    if scratch.hy4_idx_scores.len < batch * total_kv {
+                        scratch.hy4_idx_scores =
+                            dev.empty_f32((batch * total_kv).next_power_of_two());
+                    }
                     indexer::ernie_dsa_lightning_score(
                         dev,
-                        &iq_buf,
+                        &scratch.hy4_idx_q,
                         &ik_cache,
-                        &iw_buf,
-                        &scores_buf,
+                        &scratch.hy4_idx_w,
+                        &scratch.hy4_idx_scores,
                         batch,
                         start_pos,
                         idx_nh,
@@ -2488,12 +2613,17 @@ fn gpu_forward_ernie55_core(
                         cfg.frontier.sliding_window,
                     );
                     let k_sel = topk_thresh.min(total_kv);
-                    let sel_pos = dev.empty_u32(batch * k_sel);
-                    let sel_cnt = dev.empty_u32(batch);
+                    if scratch.hy4_idx_sel_pos.len < batch * k_sel {
+                        scratch.hy4_idx_sel_pos =
+                            dev.empty_u32((batch * k_sel).next_power_of_two());
+                    }
+                    if scratch.hy4_idx_sel_cnt.len < batch {
+                        scratch.hy4_idx_sel_cnt = dev.empty_u32(batch.next_power_of_two());
+                    }
                     indexer::msa_topk_blocks_gpu_ex(
                         dev,
-                        &scores_buf,
-                        &sel_pos,
+                        &scratch.hy4_idx_scores,
+                        &scratch.hy4_idx_sel_pos,
                         None,
                         batch,
                         1,
@@ -2503,15 +2633,15 @@ fn gpu_forward_ernie55_core(
                     let cnts: Vec<u32> = (0..batch)
                         .map(|t| ((start_pos + t + 1).min(k_sel)) as u32)
                         .collect();
-                    dev.write_u32(&sel_cnt, &cnts);
+                    dev.write_u32(&scratch.hy4_idx_sel_cnt, &cnts);
                     attention::sparse_flash_attention_mla_absorbed(
                         dev,
-                        &q_abs_buf,
+                        &scratch.hy4_q_abs,
                         &seq.gpu_table,
                         &kv.k_layers[l],
-                        &sel_pos,
-                        &sel_cnt,
-                        &mla_lat,
+                        &scratch.hy4_idx_sel_pos,
+                        &scratch.hy4_idx_sel_cnt,
+                        &scratch.attn_out,
                         Some(&scratch.attn_split_out),
                         batch,
                         local_heads,
@@ -2530,13 +2660,10 @@ fn gpu_forward_ernie55_core(
                 }
 
                 // Expand wv_b: [batch, local_heads, kv_lora] -> [batch, local_heads, v_mla]
-                let attn_v_out = dev.empty_f32(batch * local_heads * v_mla);
-                let h_lat_in = dev.empty_f32(batch * kv_lora);
-                let h_v_out = dev.empty_f32(batch * v_mla);
                 for (h_i, wv_b_h) in wv_b.iter().enumerate().take(local_heads) {
                     extract_strided_cols(
                         dev,
-                        &mla_lat,
+                        &scratch.attn_out,
                         &h_lat_in,
                         batch,
                         local_heads * kv_lora,
@@ -2547,7 +2674,7 @@ fn gpu_forward_ernie55_core(
                     scatter_strided_cols(
                         dev,
                         &h_v_out,
-                        &attn_v_out,
+                        &scratch.hy4_q_abs,
                         batch,
                         local_heads * v_mla,
                         h_i * v_mla,
@@ -2555,15 +2682,16 @@ fn gpu_forward_ernie55_core(
                     );
                 }
 
-                // VHA head mix
-                let attn_vha_out = dev.empty_f32(batch * local_heads * v_mla);
+                // VHA head mix (scratch.q is free now; reuse scratch.attn_out for output)
+                let vha_in = scratch.hy4_q_abs.clone();
+                let vha_out = scratch.attn_out.clone();
                 ernie55_apply_vha_dist(
                     dev,
                     cfg,
-                    &attn_v_out,
+                    &vha_in,
                     &layer.attn_vha,
                     scratch,
-                    &attn_vha_out,
+                    &vha_out,
                     batch,
                     local_heads,
                     v_mla,
@@ -2572,15 +2700,23 @@ fn gpu_forward_ernie55_core(
 
                 // Sigmoid gate + wo + AllReduce
                 let gate_rows = local_heads * v_mla;
-                let gate_buf = dev.empty_f32(batch * gate_rows);
-                layer
-                    .wqkv_gate
-                    .linear(dev, &qr_norm, &gate_buf, &scratch.partial_scratch, batch);
-                let gated = dev.empty_f32(batch * gate_rows);
-                activation::sigmoid_mul(dev, &attn_vha_out, &gate_buf, &gated, batch * gate_rows);
+                layer.wqkv_gate.linear(
+                    dev,
+                    &qr_norm,
+                    &scratch.hy4_q_gate,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                activation::sigmoid_mul(
+                    dev,
+                    &scratch.attn_out,
+                    &scratch.hy4_q_gate,
+                    &scratch.gate,
+                    batch * gate_rows,
+                );
                 wo.linear(
                     dev,
-                    &gated,
+                    &scratch.gate,
                     &scratch.hy4_block_out,
                     &scratch.partial_scratch,
                     batch,
@@ -2612,7 +2748,6 @@ fn gpu_forward_ernie55_core(
         copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, batch * hc_dim);
 
         // 4. FFN mHC Pre (additive-eps weightless RMSNorm)
-        let hc_comb_ffn = dev.empty_f32(batch * hc * hc);
         norm::rms_norm_no_weight_additive_eps(
             dev,
             &scratch.residual,
@@ -2718,17 +2853,20 @@ fn gpu_forward_ernie55_core(
                 shexp_up,
                 shexp_down,
             } => {
-                let raw_router = dev.empty_f32(batch * 2 * cfg.n_experts);
+                let router_needed = batch * 2 * cfg.n_experts;
+                if scratch.moe_router_logits.len < router_needed {
+                    scratch.moe_router_logits = dev.empty_f32(router_needed.next_power_of_two());
+                }
                 gate_inp.linear(
                     dev,
                     &scratch.normed,
-                    &raw_router,
+                    &scratch.moe_router_logits,
                     &scratch.partial_scratch,
                     batch,
                 );
                 ernie55_dual_router_topk(
                     dev,
-                    &raw_router,
+                    &scratch.moe_router_logits,
                     exp_probs_b,
                     exp_scale,
                     &scratch.q4_moe_top_idx,
@@ -2764,19 +2902,18 @@ fn gpu_forward_ernie55_core(
                     &mut scratch.mm_comm_bf16_tx_host,
                     batch * lat_dim,
                 )?;
-                let lat_normed = dev.empty_f32(batch * lat_dim);
                 norm::rms_norm(
                     dev,
                     &scratch.hy4_latent_out,
                     routed_norm,
-                    &lat_normed,
+                    &scratch.hy4_latent_in,
                     batch,
                     lat_dim,
                     eps,
                 );
                 routed_up.linear(
                     dev,
-                    &lat_normed,
+                    &scratch.hy4_latent_in,
                     &scratch.hy4_block_out,
                     &scratch.partial_scratch,
                     batch,
@@ -2837,6 +2974,10 @@ fn gpu_forward_ernie55_core(
         );
         copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, batch * hc_dim);
 
+        if batch > 1 && l % 4 == 3 {
+            let _ = dev.sync();
+        }
+
         if let Some(sc) = scoped.as_mut() {
             let ab = layer.gpu_bytes(cfg.n_experts_used);
             sc.profile.active_bytes += ab;
@@ -2856,6 +2997,8 @@ fn gpu_forward_ernie55_core(
             }
         }
     }
+
+    seq.seq_len = start_pos + batch;
 
     // 7. Final mHC Head + Output Norm + LM Head + MultiMax
     let run_head = scoped.as_ref().is_none_or(|s| s.opts.run_lm_head);

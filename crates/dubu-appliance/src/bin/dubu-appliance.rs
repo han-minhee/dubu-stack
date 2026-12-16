@@ -87,7 +87,9 @@ mod appliance {
                 "f16" => KvDType::F16,
                 "q4_h" => KvDType::Q4H,
                 "q8_0" => KvDType::Q8_0,
-                _ => bail!("DUBU_CLUSTER_KV must be f16, q4_h, or q8_0"),
+                "k4v3h" | "k4_v3_h" => KvDType::K4V3H,
+                "k4v2h" | "k4_v2_h" => KvDType::K4V2H,
+                _ => bail!("DUBU_CLUSTER_KV must be f16, q4_h, q8_0, k4_v3_h, or k4_v2_h"),
             };
             let sha256 = setting("DUBU_CLUSTER_SHA256", "");
             ensure!(
@@ -108,6 +110,8 @@ mod appliance {
                 KvDType::F16 => "f16",
                 KvDType::Q4H => "q4_h",
                 KvDType::Q8_0 => "q8_0",
+                KvDType::K4V3H => "k4_v3_h",
+                KvDType::K4V2H => "k4_v2_h",
             }
         }
 
@@ -199,8 +203,9 @@ mod appliance {
             .map(PathBuf::from);
         let offline = env_flag("DUBU_OFFLINE", "0")?;
         let profile = setting("DUBU_PROFILE", "");
-        let mut manifest = hub.manifest_for_profile(
+        let mut manifest = hub.manifest_for_size_budget(
             nodes.len(),
+            nodes[0],
             (!profile.is_empty()).then_some(profile.as_str()),
             local.as_deref(),
             env_flag("DUBU_ALLOW_CANDIDATE", "0")?,

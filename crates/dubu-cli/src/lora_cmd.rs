@@ -116,6 +116,8 @@ fn parse_kv_dtype_str(s: &str) -> Result<KvDType> {
         "f16" | "fp16" => Ok(KvDType::F16),
         "q8" | "q8_0" => Ok(KvDType::Q8_0),
         "q4h" | "q4_h" => Ok(KvDType::Q4H),
+        "k4v3h" | "k4_v3_h" => Ok(KvDType::K4V3H),
+        "k4v2h" | "k4_v2_h" => Ok(KvDType::K4V2H),
         other => anyhow::bail!("unsupported kv-dtype '{other}'"),
     }
 }

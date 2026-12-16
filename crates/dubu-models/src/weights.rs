@@ -330,17 +330,65 @@ pub(crate) fn load_shard_matrix(
             WeightMatrix::Bf16Packed { buf, rows, cols }
         }
         DType::Q8_0 => {
-            let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            let qs_bytes = shard.plane_bytes(entry, "qs")?;
+            let scales_bytes = shard.plane_bytes(entry, "scales")?;
             let (qs_row_stride_u32, scales_per_row_u32) =
                 dubu_core::repack::q8_0_row_strides(cols, false);
-            WeightMatrix::Q8_0SoA {
-                qs,
-                scales,
-                rows,
-                cols,
-                qs_row_stride_u32,
-                scales_per_row_u32,
+            let row_qs_bytes = qs_row_stride_u32 * 4;
+            let row_sc_bytes = scales_per_row_u32 * 4;
+            let limit = dev.max_alloc_bytes;
+            if limit > 0
+                && (qs_bytes.len() as u64 > limit || scales_bytes.len() as u64 > limit)
+                && rows > 1
+                && row_qs_bytes > 0
+                && row_sc_bytes > 0
+                && qs_bytes.len() == rows * row_qs_bytes
+                && scales_bytes.len() == rows * row_sc_bytes
+            {
+                let safe_bytes = (limit as usize * 3 / 4).max(row_qs_bytes.max(row_sc_bytes));
+                let max_by_qs = (safe_bytes / row_qs_bytes).max(1);
+                let max_by_sc = (safe_bytes / row_sc_bytes).max(1);
+                let raw_chunk = max_by_qs.min(max_by_sc).min(rows);
+                let chunk_rows = if raw_chunk >= 64 {
+                    (raw_chunk & !63).max(64)
+                } else {
+                    raw_chunk
+                };
+                let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let r1 = (r0 + chunk_rows).min(rows);
+                    let qs =
+                        dev.create_u32_from_bytes(&qs_bytes[r0 * row_qs_bytes..r1 * row_qs_bytes]);
+                    let scales = dev
+                        .create_u32_from_bytes(&scales_bytes[r0 * row_sc_bytes..r1 * row_sc_bytes]);
+                    chunks.push(WeightMatrix::Q8_0SoA {
+                        qs,
+                        scales,
+                        rows: r1 - r0,
+                        cols,
+                        qs_row_stride_u32,
+                        scales_per_row_u32,
+                    });
+                    r0 = r1;
+                }
+                WeightMatrix::RowChunked {
+                    chunks,
+                    rows,
+                    cols,
+                    dtype: DType::Q8_0,
+                }
+            } else {
+                let qs = dev.create_u32_from_bytes(qs_bytes);
+                let scales = dev.create_u32_from_bytes(scales_bytes);
+                WeightMatrix::Q8_0SoA {
+                    qs,
+                    scales,
+                    rows,
+                    cols,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                }
             }
         }
         DType::UQ4_BF => {
@@ -394,6 +442,120 @@ pub(crate) fn load_shard_matrix(
             let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
             WeightMatrix::U2Tmac {
                 bitplanes,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U2_I8 => {
+            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::U2I8 {
+                plane_b2,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U2_I8_64 => {
+            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::U2I8_64 {
+                plane_b2,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U3_SLICED => {
+            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
+            let plane_b1 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b1")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::U3Sliced {
+                plane_b2,
+                plane_b1,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U_SPQ3_LDLQ => {
+            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
+            let plane_b1 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b1")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            let outliers = dev.create_u32_from_bytes(shard.plane_bytes(entry, "outliers")?);
+            WeightMatrix::USpq3Ldlq {
+                plane_b2,
+                plane_b1,
+                scales,
+                outliers,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U_RES24 => {
+            let plane_base = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_base")?);
+            let scales_base = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales_base")?);
+            let plane_res = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_res")?);
+            let scales_res = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales_res")?);
+            WeightMatrix::URes24 {
+                plane_base,
+                scales_base,
+                plane_res,
+                scales_res,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U_PROG45 => {
+            let plane_b4 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b4")?);
+            let plane_b1 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b1")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::UProg45 {
+                plane_b4,
+                plane_b1,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U_PROG46 => {
+            let plane_b4 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b4")?);
+            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::UProg46 {
+                plane_b4,
+                plane_b2,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U8_H => {
+            let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::U8H {
+                qs,
+                scales,
+                rows,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U_XSH_TCQ => {
+            let trellis_words =
+                dev.create_u32_from_bytes(shard.plane_bytes(entry, "trellis_words")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            WeightMatrix::UXshTcq {
+                trellis_words,
                 scales,
                 rows,
                 cols,
@@ -487,6 +649,32 @@ pub(crate) fn load_shard_packed_moe(
             let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
             crate::arch::PackedMoeProj::U2Tmac {
                 bitplanes,
+                scales,
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U3_SLICED => {
+            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
+            let plane_b1 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b1")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            crate::arch::PackedMoeProj::U3Sliced {
+                plane_b2,
+                plane_b1,
+                scales,
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            }
+        }
+        DType::U2_I8 => {
+            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
+            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
+            crate::arch::PackedMoeProj::U2I8 {
+                plane_b2,
                 scales,
                 n_experts,
                 rows_per_expert,
@@ -645,8 +833,34 @@ impl TransformerWeights {
                     shard,
                     cfg,
                     opts,
+                    dist,
                     &mut total_gpu_bytes,
                 )?));
+            let layer_offset = dist
+                .filter(|d| d.is_pp())
+                .map_or(0, |d| d.layer_range.start);
+            return Ok(Self {
+                token_embd,
+                layers: Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset,
+            });
+        }
+
+        if cfg.arch == ModelArch::DeepSeekV41 {
+            let variant = ModelWeightsVariant::DeepSeekV41(Box::new(
+                crate::arch::deepseek41::load_deepseek41_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    opts,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
             return Ok(Self {
                 token_embd,
                 layers: Vec::new(),
@@ -658,9 +872,34 @@ impl TransformerWeights {
             });
         }
 
-        if cfg.arch == ModelArch::DeepSeekV41 {
-            let variant = ModelWeightsVariant::DeepSeekV41(Box::new(
-                crate::arch::deepseek41::load_deepseek41_weights_shard(
+        if cfg.arch == ModelArch::Gemma4 {
+            let variant = ModelWeightsVariant::Gemma4(Box::new(
+                crate::arch::gemma4::load_gemma4_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    opts,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
+            let layer_offset = dist
+                .filter(|d| d.is_pp())
+                .map_or(0, |d| d.layer_range.start);
+            return Ok(Self {
+                token_embd,
+                layers: Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset,
+            });
+        }
+
+        if cfg.arch == ModelArch::Hy4Flash {
+            let variant = ModelWeightsVariant::Hy4Flash(Box::new(
+                crate::arch::hy4_flash::load_hy4_flash_weights_shard(
                     dev,
                     shard,
                     cfg,
@@ -1939,7 +2178,16 @@ fn prepare_raw_slice_into(
         | DType::U_SPQ3
         | DType::U3_TMAC
         | DType::U3_TMAC_64
-        | DType::U2_TMAC) => Err(ModelError::Unsupported(format!(
+        | DType::U2_TMAC
+        | DType::U2_I8
+        | DType::U2_I8_64
+        | DType::U3_SLICED
+        | DType::U_SPQ3_LDLQ
+        | DType::U_RES24
+        | DType::U_PROG45
+        | DType::U_PROG46
+        | DType::U8_H
+        | DType::U_XSH_TCQ) => Err(ModelError::Unsupported(format!(
             "packed UMA dtype {other:?} in {name} must be loaded via .dubu-shard"
         ))),
     }
@@ -2032,7 +2280,16 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
         | DType::U_SPQ3
         | DType::U3_TMAC
         | DType::U3_TMAC_64
-        | DType::U2_TMAC) => unreachable!("packed UMA dtype {other:?} handled by shard loader"),
+        | DType::U2_TMAC
+        | DType::U2_I8
+        | DType::U2_I8_64
+        | DType::U3_SLICED
+        | DType::U_SPQ3_LDLQ
+        | DType::U_RES24
+        | DType::U_PROG45
+        | DType::U_PROG46
+        | DType::U8_H
+        | DType::U_XSH_TCQ) => unreachable!("packed UMA dtype {other:?} handled by shard loader"),
     }
 }
 

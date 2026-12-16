@@ -101,17 +101,9 @@ impl MiniMaxM3FfnWeights {
                 shared_up,
                 ..
             } => {
-                matches!(
-                    gate_exps,
-                    PackedMoeProj::U3Tmac64 { .. }
-                        | PackedMoeProj::U2Tmac { .. }
-                        | PackedMoeProj::UProg24 { .. }
-                ) || matches!(
-                    up_exps,
-                    PackedMoeProj::U3Tmac64 { .. }
-                        | PackedMoeProj::U2Tmac { .. }
-                        | PackedMoeProj::UProg24 { .. }
-                ) || shared_gate.as_ref().is_some_and(|m| m.expects_fwht_input())
+                gate_exps.expects_fwht_input()
+                    || up_exps.expects_fwht_input()
+                    || shared_gate.as_ref().is_some_and(|m| m.expects_fwht_input())
                     || shared_up.as_ref().is_some_and(|m| m.expects_fwht_input())
             }
             Self::Legacy(_) => false,
@@ -2326,9 +2318,106 @@ fn gpu_forward_minimax_m3_core(
                         );
                     }
                     (
-                        PackedMoeProj::U3Tmac64 { .. } | PackedMoeProj::UProg24 { .. },
-                        PackedMoeProj::U3Tmac64 { .. } | PackedMoeProj::UProg24 { .. },
-                        PackedMoeProj::U3Tmac64 { .. } | PackedMoeProj::UProg24 { .. },
+                        PackedMoeProj::U3Sliced {
+                            plane_b2: g_b2,
+                            plane_b1: g_b1,
+                            scales: g_sc,
+                            ..
+                        },
+                        PackedMoeProj::U3Sliced {
+                            plane_b2: u_b2,
+                            plane_b1: u_b1,
+                            scales: u_sc,
+                            ..
+                        },
+                        PackedMoeProj::U3Sliced {
+                            plane_b2: d_b2,
+                            plane_b1: d_b1,
+                            scales: d_sc,
+                            ..
+                        },
+                    ) => {
+                        moe::moe_forward_u3_sliced(
+                            dev,
+                            g_b2,
+                            g_b1,
+                            g_sc,
+                            u_b2,
+                            u_b1,
+                            u_sc,
+                            d_b2,
+                            d_b1,
+                            d_sc,
+                            &scratch.mm_normed_fwht,
+                            &scratch.mm_moe_top_idx,
+                            &scratch.mm_moe_top_w,
+                            &scratch.mm_moe_act,
+                            &scratch.mm_moe_act_rot,
+                            shared_opt,
+                            ffn_dst,
+                            batch,
+                            h,
+                            d_ff_local,
+                            active_k,
+                            true,
+                            alpha,
+                            limit,
+                        );
+                    }
+                    (
+                        PackedMoeProj::U2I8 {
+                            plane_b2: g_b2,
+                            scales: g_sc,
+                            ..
+                        },
+                        PackedMoeProj::U2I8 {
+                            plane_b2: u_b2,
+                            scales: u_sc,
+                            ..
+                        },
+                        PackedMoeProj::U2I8 {
+                            plane_b2: d_b2,
+                            scales: d_sc,
+                            ..
+                        },
+                    ) => {
+                        moe::moe_forward_u2_i8(
+                            dev,
+                            g_b2,
+                            g_sc,
+                            u_b2,
+                            u_sc,
+                            d_b2,
+                            d_sc,
+                            &scratch.mm_normed_fwht,
+                            &scratch.mm_moe_top_idx,
+                            &scratch.mm_moe_top_w,
+                            &scratch.mm_moe_act,
+                            &scratch.mm_moe_act_rot,
+                            shared_opt,
+                            ffn_dst,
+                            batch,
+                            h,
+                            d_ff_local,
+                            active_k,
+                            true,
+                            alpha,
+                            limit,
+                        );
+                    }
+                    (
+                        PackedMoeProj::U3Tmac64 { .. }
+                        | PackedMoeProj::UProg24 { .. }
+                        | PackedMoeProj::U3Sliced { .. }
+                        | PackedMoeProj::U2I8 { .. },
+                        PackedMoeProj::U3Tmac64 { .. }
+                        | PackedMoeProj::UProg24 { .. }
+                        | PackedMoeProj::U3Sliced { .. }
+                        | PackedMoeProj::U2I8 { .. },
+                        PackedMoeProj::U3Tmac64 { .. }
+                        | PackedMoeProj::UProg24 { .. }
+                        | PackedMoeProj::U3Sliced { .. }
+                        | PackedMoeProj::U2I8 { .. },
                     ) => {
                         match (gate_exps, up_exps) {
                             (
@@ -2395,6 +2484,70 @@ fn gpu_forward_minimax_m3_core(
                                     limit,
                                 );
                             }
+                            (
+                                PackedMoeProj::U3Sliced {
+                                    plane_b2: g_b2,
+                                    plane_b1: g_b1,
+                                    scales: g_sc,
+                                    ..
+                                },
+                                PackedMoeProj::U3Sliced {
+                                    plane_b2: u_b2,
+                                    plane_b1: u_b1,
+                                    scales: u_sc,
+                                    ..
+                                },
+                            ) => {
+                                moe::moe_stage1_u3_sliced(
+                                    dev,
+                                    g_b2,
+                                    g_b1,
+                                    g_sc,
+                                    u_b2,
+                                    u_b1,
+                                    u_sc,
+                                    &scratch.mm_normed_fwht,
+                                    &scratch.mm_moe_top_idx,
+                                    &scratch.mm_moe_act,
+                                    batch,
+                                    h,
+                                    d_ff_local,
+                                    active_k,
+                                    alpha,
+                                    limit,
+                                    1,
+                                );
+                            }
+                            (
+                                PackedMoeProj::U2I8 {
+                                    plane_b2: g_b2,
+                                    scales: g_sc,
+                                    ..
+                                },
+                                PackedMoeProj::U2I8 {
+                                    plane_b2: u_b2,
+                                    scales: u_sc,
+                                    ..
+                                },
+                            ) => {
+                                moe::moe_stage1_u2_i8(
+                                    dev,
+                                    g_b2,
+                                    g_sc,
+                                    u_b2,
+                                    u_sc,
+                                    &scratch.mm_normed_fwht,
+                                    &scratch.mm_moe_top_idx,
+                                    &scratch.mm_moe_act,
+                                    batch,
+                                    h,
+                                    d_ff_local,
+                                    active_k,
+                                    alpha,
+                                    limit,
+                                    1,
+                                );
+                            }
                             _ => {
                                 return Err(ModelError::Unsupported(
                                     "mismatched gate/up PackedMoeProj in MiniMaxM3".into(),
@@ -2441,6 +2594,48 @@ fn gpu_forward_minimax_m3_core(
                                 moe::moe_stage2_u3_tmac_64(
                                     dev,
                                     d_bp,
+                                    d_sc,
+                                    &scratch.mm_moe_act_rot,
+                                    &scratch.mm_moe_top_idx,
+                                    &scratch.mm_moe_top_w,
+                                    shared_opt,
+                                    ffn_dst,
+                                    batch,
+                                    h,
+                                    d_ff_local,
+                                    active_k,
+                                );
+                            }
+                            PackedMoeProj::U3Sliced {
+                                plane_b2: d_b2,
+                                plane_b1: d_b1,
+                                scales: d_sc,
+                                ..
+                            } => {
+                                moe::moe_stage2_u3_sliced(
+                                    dev,
+                                    d_b2,
+                                    d_b1,
+                                    d_sc,
+                                    &scratch.mm_moe_act_rot,
+                                    &scratch.mm_moe_top_idx,
+                                    &scratch.mm_moe_top_w,
+                                    shared_opt,
+                                    ffn_dst,
+                                    batch,
+                                    h,
+                                    d_ff_local,
+                                    active_k,
+                                );
+                            }
+                            PackedMoeProj::U2I8 {
+                                plane_b2: d_b2,
+                                scales: d_sc,
+                                ..
+                            } => {
+                                moe::moe_stage2_u2_i8(
+                                    dev,
+                                    d_b2,
                                     d_sc,
                                     &scratch.mm_moe_act_rot,
                                     &scratch.mm_moe_top_idx,

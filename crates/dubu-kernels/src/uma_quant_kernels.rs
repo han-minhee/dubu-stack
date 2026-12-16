@@ -92,24 +92,40 @@ pub(crate) fn uprog24_dot4(
     fma(q3, xf3, fma(q2, xf2, fma(q1, xf1, fma(q0, xf0, acc))))
 }
 
+/// Zero-multiply SWAR helper: spread 4 × 1-bit flags in `v[3:0]` into 4 bytes `[b0, b1, b2, b3]`.
+#[cube]
+pub(crate) fn spread_1bit_x4(v: u32) -> u32 {
+    (v & 0x01u32) | ((v & 0x02u32) << 7u32) | ((v & 0x04u32) << 14u32) | ((v & 0x08u32) << 21u32)
+}
+
+/// Zero-multiply SWAR helper: spread 4 × 2-bit codes in `v[7:0]` into 4 bytes `[b0, b1, b2, b3]`.
+#[cube]
+pub(crate) fn spread_2bit_x4(v: u32) -> u32 {
+    let a = (v & 0x03u32) | ((v & 0x0Cu32) << 6u32);
+    let b = ((v & 0x30u32) << 12u32) | ((v & 0xC0u32) << 18u32);
+    a | b
+}
+
+/// Zero-multiply SWAR helper: spread 4 × 4-bit nibbles in `v[15:0]` into 4 bytes `[b0, b1, b2, b3]`.
+#[cube]
+pub(crate) fn spread_4bit_x4(v: u32) -> u32 {
+    let a = (v & 0x000Fu32) | ((v & 0x00F0u32) << 4u32);
+    let b = ((v & 0x0F00u32) << 8u32) | ((v & 0xF000u32) << 12u32);
+    a | b
+}
+
 /// Unpack 4 packed 4-bit `U_PROG24` weights (`hh`/`ll` low bytes) into 4 positive signed `i8`
-/// lanes `[0..=15]` in one `i32` word for native `dp4a`.
+/// lanes `[0..=15]` in one `i32` word for native `dp4a` with zero `v_mul_lo_u32`.
 #[cube]
 pub(crate) fn uprog24_u8x4(hh: u32, ll: u32) -> i32 {
-    let lp = (((ll & 0x33u32) * 0x0000_1001u32) & 0x0003_0003u32)
-        | (((ll & 0xCCu32) * 0x0004_0040u32) & 0x0300_0300u32);
-    let hp = (((hh & 0x33u32) * 0x0000_4004u32) & 0x000C_000Cu32)
-        | (((hh & 0xCCu32) * 0x0010_0100u32) & 0x0C00_0C00u32);
-    i32::reinterpret(hp | lp)
+    i32::reinterpret((spread_2bit_x4(hh) << 2u32) | spread_2bit_x4(ll))
 }
 
 /// Unpack 4 packed 2-bit `U_PROG24` hi-plane weights (`hh` low byte) into 4 positive signed `i8`
-/// lanes `{0, 4, 8, 12}` in one `i32` word for native `dp4a` (`(4*h - 6) * x = w*x - 6*sum_x`).
+/// lanes `{0, 4, 8, 12}` in one `i32` word for native `dp4a` with zero `v_mul_lo_u32`.
 #[cube]
 pub(crate) fn uprog24_draft_u8x4(hh: u32) -> i32 {
-    let hp = (((hh & 0x33u32) * 0x0000_4004u32) & 0x000C_000Cu32)
-        | (((hh & 0xCCu32) * 0x0010_0100u32) & 0x0C00_0C00u32);
-    i32::reinterpret(hp)
+    i32::reinterpret(spread_2bit_x4(hh) << 2u32)
 }
 
 /// Branchless IEEE-754 bitwise E2M1 FP4 decode (zero SMEM, zero nested selects).
@@ -123,7 +139,7 @@ pub fn decode_e2m1_arith(nib: u32) -> f32 {
     select(m == 0u32, 0.0f32, f32::reinterpret(bits))
 }
 
-fn rq_grid(dev: &UmaDevice, row_quads: usize) -> (u32, u32, u32) {
+pub(crate) fn rq_grid(dev: &UmaDevice, row_quads: usize) -> (u32, u32, u32) {
     let cube_dim = dev.cube_dim_1d(256);
     let plane_dim = dev.profile.plane_dim.max(1);
     let planes_per_cube = (cube_dim / plane_dim).max(1);
@@ -372,6 +388,189 @@ fn fwht_block32_hybrid16_q8_1_kernel(
         if (lane32 % 4u32) == 0u32 {
             q8_qs[blk * 8usize + (lane32 as usize) / 4usize] = pair | (pair_hi << 16u32);
         }
+    }
+}
+
+/// Zero-barrier register-only block-32 FWHT + `Q8_1_BlockSum` quantization (`plane_size_min >= 32`).
+/// Emits `q8_qs`, `q8_scales`, and `q8_sums` (exact `sum(q_x)` per 32-elem block) in one pass.
+#[cube(launch_unchecked)]
+fn fwht_block32_shuffle_q8_1_blocksum_kernel(
+    x: &[f32],
+    q8_qs: &mut [u32],
+    q8_scales: &mut [f32],
+    q8_sums: &mut [i32],
+    total_blocks: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let blk_in_cube = tid / 32usize;
+    let lane32 = (tid % 32usize) as u32;
+    let blk = (CUBE_POS_X as usize) * (CUBE_DIM_X as usize / 32usize) + blk_in_cube;
+
+    let mut v = if blk < (total_blocks as usize) {
+        x[blk * 32usize + (lane32 as usize)]
+    } else {
+        0.0f32
+    };
+    let p1 = plane_shuffle_xor(v, 1u32);
+    v = select((lane32 & 1u32) != 0u32, p1 - v, v + p1);
+    let p2 = plane_shuffle_xor(v, 2u32);
+    v = select((lane32 & 2u32) != 0u32, p2 - v, v + p2);
+    let p4 = plane_shuffle_xor(v, 4u32);
+    v = select((lane32 & 4u32) != 0u32, p4 - v, v + p4);
+    let p8 = plane_shuffle_xor(v, 8u32);
+    v = select((lane32 & 8u32) != 0u32, p8 - v, v + p8);
+    let p16 = plane_shuffle_xor(v, 16u32);
+    let v_rot = select((lane32 & 16u32) != 0u32, p16 - v, v + p16) * 0.176_776_7_f32;
+
+    let mut amax = f32::abs(v_rot);
+    amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 16u32));
+
+    let d = amax / 127.0f32;
+    let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+    let q = i32::cast_from(f32::clamp(f32::round(v_rot * inv_d), -127.0f32, 127.0f32));
+
+    let mut q_sum = q;
+    q_sum += plane_shuffle_xor(q_sum, 1u32);
+    q_sum += plane_shuffle_xor(q_sum, 2u32);
+    q_sum += plane_shuffle_xor(q_sum, 4u32);
+    q_sum += plane_shuffle_xor(q_sum, 8u32);
+    q_sum += plane_shuffle_xor(q_sum, 16u32);
+
+    let b0 = u32::reinterpret(q) & 0xFFu32;
+    let b1 = plane_shuffle_xor(b0, 1u32);
+    let pair = b0 | (b1 << 8u32);
+    let pair_hi = plane_shuffle_xor(pair, 2u32);
+    if blk < (total_blocks as usize) {
+        if lane32 == 0u32 {
+            q8_scales[blk] = d;
+            q8_sums[blk] = q_sum;
+        }
+        if (lane32 % 4u32) == 0u32 {
+            q8_qs[blk * 8usize + (lane32 as usize) / 4usize] = pair | (pair_hi << 16u32);
+        }
+    }
+}
+
+/// Hybrid 2-barrier block-32 FWHT + `Q8_1_BlockSum` quantization (`plane_size_min >= 16`).
+#[cube(launch_unchecked)]
+fn fwht_block32_hybrid16_q8_1_blocksum_kernel(
+    x: &[f32],
+    q8_qs: &mut [u32],
+    q8_scales: &mut [f32],
+    q8_sums: &mut [i32],
+    total_blocks: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let blk_in_cube = tid / 32usize;
+    let lane32 = (tid % 32usize) as u32;
+    let blk = (CUBE_POS_X as usize) * 8usize + blk_in_cube;
+
+    let mut sh = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_amax = Shared::<[f32]>::new_slice(16usize);
+    let mut sh_sum = Shared::<[i32]>::new_slice(16usize);
+    let mut v = if blk < (total_blocks as usize) {
+        x[blk * 32usize + (lane32 as usize)]
+    } else {
+        0.0f32
+    };
+
+    let p1 = plane_shuffle_xor(v, 1u32);
+    v = select((lane32 & 1u32) != 0u32, p1 - v, v + p1);
+    let p2 = plane_shuffle_xor(v, 2u32);
+    v = select((lane32 & 2u32) != 0u32, p2 - v, v + p2);
+    let p4 = plane_shuffle_xor(v, 4u32);
+    v = select((lane32 & 4u32) != 0u32, p4 - v, v + p4);
+    let p8 = plane_shuffle_xor(v, 8u32);
+    v = select((lane32 & 8u32) != 0u32, p8 - v, v + p8);
+
+    sh[tid] = v;
+    sync_cube();
+
+    let partner = blk_in_cube * 32usize + ((lane32 as usize) ^ 16usize);
+    let p16 = sh[partner];
+    let v_rot = select((lane32 & 16u32) != 0u32, p16 - v, v + p16) * 0.176_776_7_f32;
+
+    let mut amax = f32::abs(v_rot);
+    amax = f32::max(amax, plane_shuffle_xor(amax, 1u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 2u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 4u32));
+    amax = f32::max(amax, plane_shuffle_xor(amax, 8u32));
+    if (tid % 16usize) == 0usize {
+        sh_amax[tid / 16usize] = amax;
+    }
+    sync_cube();
+    amax = f32::max(
+        sh_amax[blk_in_cube * 2usize],
+        sh_amax[blk_in_cube * 2usize + 1usize],
+    );
+
+    let d = amax / 127.0f32;
+    let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+    let q = i32::cast_from(f32::clamp(f32::round(v_rot * inv_d), -127.0f32, 127.0f32));
+
+    let mut q_sum16 = q;
+    q_sum16 += plane_shuffle_xor(q_sum16, 1u32);
+    q_sum16 += plane_shuffle_xor(q_sum16, 2u32);
+    q_sum16 += plane_shuffle_xor(q_sum16, 4u32);
+    q_sum16 += plane_shuffle_xor(q_sum16, 8u32);
+    if (tid % 16usize) == 0usize {
+        sh_sum[tid / 16usize] = q_sum16;
+    }
+    sync_cube();
+
+    let b0 = u32::reinterpret(q) & 0xFFu32;
+    let b1 = plane_shuffle_xor(b0, 1u32);
+    let pair = b0 | (b1 << 8u32);
+    let pair_hi = plane_shuffle_xor(pair, 2u32);
+    if blk < (total_blocks as usize) {
+        if lane32 == 0u32 {
+            q8_scales[blk] = d;
+            q8_sums[blk] = sh_sum[blk_in_cube * 2usize] + sh_sum[blk_in_cube * 2usize + 1usize];
+        }
+        if (lane32 % 4u32) == 0u32 {
+            q8_qs[blk * 8usize + (lane32 as usize) / 4usize] = pair | (pair_hi << 16u32);
+        }
+    }
+}
+
+/// CPU-portable `Q8_1_BlockSum` quantizer from already-rotated `x_rot` (fallback for `plane_size_min < 16`).
+#[cube(launch_unchecked)]
+fn q8_1_blocksum_fallback_kernel(
+    x_rot: &[f32],
+    q8_qs: &mut [u32],
+    q8_scales: &mut [f32],
+    q8_sums: &mut [i32],
+    total_blocks: u32,
+) {
+    let blk = ABSOLUTE_POS as usize;
+    if blk < (total_blocks as usize) {
+        let base = blk * 32usize;
+        let mut amax = 0.0f32;
+        for i in 0..32usize {
+            amax = f32::max(amax, f32::abs(x_rot[base + i]));
+        }
+        let d = amax / 127.0f32;
+        let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+        let mut q_sum = 0i32;
+        for w in 0..8usize {
+            let mut packed = 0u32;
+            for j in 0..4usize {
+                let q = i32::cast_from(f32::clamp(
+                    f32::round(x_rot[base + w * 4usize + j] * inv_d),
+                    -127.0f32,
+                    127.0f32,
+                ));
+                q_sum += q;
+                packed |= (u32::reinterpret(q) & 0xFFu32) << ((j * 8usize) as u32);
+            }
+            q8_qs[blk * 8usize + w] = packed;
+        }
+        q8_scales[blk] = d;
+        q8_sums[blk] = q_sum;
     }
 }
 
@@ -3966,6 +4165,69 @@ pub fn fwht_rows_block32_q8_1(
         let tmp = dev.empty_f32(n_elems);
         fwht_block32_shared(dev, x, &tmp, n_elems);
         crate::gemv::quantize_f32_to_q8_1(dev, &tmp, q8_qs, q8_scales, 1, n_elems);
+    }
+}
+
+/// Fused block-32 FWHT + `Q8_1_BlockSum` quantization (`x -> q8_qs, q8_scales, q8_sums`).
+pub fn fwht_rows_block32_q8_1_blocksum(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    q8_sums: &GpuBuffer,
+    n_elems: usize,
+) {
+    if n_elems == 0 {
+        return;
+    }
+    let total_blocks = (n_elems / 32) as u32;
+    if dev.plane_size_min >= 32 {
+        let cubes_x = total_blocks.div_ceil(8).max(1);
+        unsafe {
+            fwht_block32_shuffle_q8_1_blocksum_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, 1, 1),
+                CubeDim::new_1d(256),
+                x.as_arg(),
+                q8_qs.as_arg(),
+                q8_scales.as_arg(),
+                q8_sums.as_arg(),
+                total_blocks,
+            );
+        }
+        dev.record_launch();
+    } else if dev.plane_size_min >= 16 {
+        let cubes_x = total_blocks.div_ceil(8).max(1);
+        unsafe {
+            fwht_block32_hybrid16_q8_1_blocksum_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, 1, 1),
+                CubeDim::new_1d(256),
+                x.as_arg(),
+                q8_qs.as_arg(),
+                q8_scales.as_arg(),
+                q8_sums.as_arg(),
+                total_blocks,
+            );
+        }
+        dev.record_launch();
+    } else {
+        let tmp = dev.empty_f32(n_elems);
+        fwht_block32_shared(dev, x, &tmp, n_elems);
+        let cubes_x = total_blocks.div_ceil(256).max(1);
+        unsafe {
+            q8_1_blocksum_fallback_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, 1, 1),
+                CubeDim::new_1d(256),
+                tmp.as_arg(),
+                q8_qs.as_arg(),
+                q8_scales.as_arg(),
+                q8_sums.as_arg(),
+                total_blocks,
+            );
+        }
+        dev.record_launch();
     }
 }
 
