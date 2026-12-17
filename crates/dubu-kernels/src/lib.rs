@@ -24,7 +24,9 @@ pub mod shortconv;
 pub mod uma_quant_kernels;
 pub mod uma_quant_v3_kernels;
 
-pub use backend::{BackendPreference, GpuBuffer, KernelError, Result, UmaDevice};
+pub use backend::{
+    BackendPreference, GpuBuffer, GpuWeightBudgetGuard, KernelError, Result, UmaDevice,
+};
 
 use cubecl::prelude::*;
 

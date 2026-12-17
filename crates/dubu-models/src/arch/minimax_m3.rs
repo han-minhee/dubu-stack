@@ -2138,6 +2138,20 @@ fn gpu_forward_minimax_m3_core(
                 let d_ff_local = gate_exps.rows_per_expert();
                 let shared_opt = has_shared.then_some(&scratch.mm_shared_out);
                 let slot_opt = (batch >= 2).then_some(&scratch.mm_moe_slot_out);
+                let (gate_staged, up_staged, down_staged, s1_top_idx, s2_top_idx, same_idx) =
+                    crate::arch::materialize_active_moe_trio(
+                        dev,
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                        &scratch.mm_moe_top_idx,
+                        batch * active_k,
+                    )?;
+                let gate_exps = &*gate_staged;
+                let up_exps = &*up_staged;
+                let down_exps = &*down_staged;
+                let s1_top_idx = &*s1_top_idx;
+                let s2_top_idx = &*s2_top_idx;
                 match (gate_exps, up_exps, down_exps) {
                     (
                         PackedMoeProj::U3Tmac64 {
@@ -2155,7 +2169,7 @@ fn gpu_forward_minimax_m3_core(
                             scales: d_sc,
                             ..
                         },
-                    ) => {
+                    ) if same_idx => {
                         moe::moe_forward_u3_tmac_64_zero_drain(
                             dev,
                             g_bp,
@@ -2165,7 +2179,7 @@ fn gpu_forward_minimax_m3_core(
                             d_bp,
                             d_sc,
                             &scratch.mm_normed_fwht,
-                            &scratch.mm_moe_top_idx,
+                            s1_top_idx,
                             &scratch.mm_moe_top_w,
                             &scratch.mm_moe_act,
                             &scratch.mm_moe_act_rot,
@@ -2207,7 +2221,7 @@ fn gpu_forward_minimax_m3_core(
                             d_bp,
                             d_sc,
                             &scratch.mm_normed_fwht,
-                            &scratch.mm_moe_top_idx,
+                            s1_top_idx,
                             &scratch.mm_moe_top_w,
                             &scratch.mm_moe_act,
                             &scratch.mm_moe_act_rot,
@@ -2240,7 +2254,7 @@ fn gpu_forward_minimax_m3_core(
                             scales: d_sc,
                             ..
                         },
-                    ) => {
+                    ) if same_idx => {
                         moe::moe_forward_uprog24_ex(
                             dev,
                             g_hi,
@@ -2253,7 +2267,7 @@ fn gpu_forward_minimax_m3_core(
                             d_lo,
                             d_sc,
                             &scratch.mm_normed_fwht,
-                            &scratch.mm_moe_top_idx,
+                            s1_top_idx,
                             &scratch.mm_moe_top_w,
                             &scratch.mm_moe_act,
                             &scratch.mm_moe_act_rot,
@@ -2288,7 +2302,7 @@ fn gpu_forward_minimax_m3_core(
                             scales: d_sc,
                             ..
                         },
-                    ) => {
+                    ) if same_idx => {
                         moe::moe_forward_u3_tmac_64_uprog24_down(
                             dev,
                             g_bp,
@@ -2299,7 +2313,7 @@ fn gpu_forward_minimax_m3_core(
                             d_lo,
                             d_sc,
                             &scratch.mm_normed_fwht,
-                            &scratch.mm_moe_top_idx,
+                            s1_top_idx,
                             &scratch.mm_moe_top_w,
                             &scratch.mm_moe_act,
                             &scratch.mm_moe_act_rot,
@@ -2336,7 +2350,7 @@ fn gpu_forward_minimax_m3_core(
                             scales: d_sc,
                             ..
                         },
-                    ) => {
+                    ) if same_idx => {
                         moe::moe_forward_u3_sliced(
                             dev,
                             g_b2,
@@ -2349,7 +2363,7 @@ fn gpu_forward_minimax_m3_core(
                             d_b1,
                             d_sc,
                             &scratch.mm_normed_fwht,
-                            &scratch.mm_moe_top_idx,
+                            s1_top_idx,
                             &scratch.mm_moe_top_w,
                             &scratch.mm_moe_act,
                             &scratch.mm_moe_act_rot,
@@ -2380,7 +2394,7 @@ fn gpu_forward_minimax_m3_core(
                             scales: d_sc,
                             ..
                         },
-                    ) => {
+                    ) if same_idx => {
                         moe::moe_forward_u2_i8(
                             dev,
                             g_b2,
@@ -2390,7 +2404,7 @@ fn gpu_forward_minimax_m3_core(
                             d_b2,
                             d_sc,
                             &scratch.mm_normed_fwht,
-                            &scratch.mm_moe_top_idx,
+                            s1_top_idx,
                             &scratch.mm_moe_top_w,
                             &scratch.mm_moe_act,
                             &scratch.mm_moe_act_rot,
@@ -2443,7 +2457,7 @@ fn gpu_forward_minimax_m3_core(
                                     u_lo,
                                     u_sc,
                                     &scratch.mm_normed_fwht,
-                                    &scratch.mm_moe_top_idx,
+                                    s1_top_idx,
                                     &scratch.mm_moe_act,
                                     batch,
                                     h,
@@ -2473,7 +2487,7 @@ fn gpu_forward_minimax_m3_core(
                                     u_bp,
                                     u_sc,
                                     &scratch.mm_normed_fwht,
-                                    &scratch.mm_moe_top_idx,
+                                    s1_top_idx,
                                     &scratch.mm_moe_act,
                                     batch,
                                     h,
@@ -2507,7 +2521,7 @@ fn gpu_forward_minimax_m3_core(
                                     u_b1,
                                     u_sc,
                                     &scratch.mm_normed_fwht,
-                                    &scratch.mm_moe_top_idx,
+                                    s1_top_idx,
                                     &scratch.mm_moe_act,
                                     batch,
                                     h,
@@ -2537,7 +2551,7 @@ fn gpu_forward_minimax_m3_core(
                                     u_b2,
                                     u_sc,
                                     &scratch.mm_normed_fwht,
-                                    &scratch.mm_moe_top_idx,
+                                    s1_top_idx,
                                     &scratch.mm_moe_act,
                                     batch,
                                     h,
@@ -2573,7 +2587,7 @@ fn gpu_forward_minimax_m3_core(
                                     d_lo,
                                     d_sc,
                                     &scratch.mm_moe_act_rot,
-                                    &scratch.mm_moe_top_idx,
+                                    s2_top_idx,
                                     &scratch.mm_moe_top_w,
                                     shared_opt,
                                     slot_opt,
@@ -2596,7 +2610,7 @@ fn gpu_forward_minimax_m3_core(
                                     d_bp,
                                     d_sc,
                                     &scratch.mm_moe_act_rot,
-                                    &scratch.mm_moe_top_idx,
+                                    s2_top_idx,
                                     &scratch.mm_moe_top_w,
                                     shared_opt,
                                     ffn_dst,
@@ -2618,7 +2632,7 @@ fn gpu_forward_minimax_m3_core(
                                     d_b1,
                                     d_sc,
                                     &scratch.mm_moe_act_rot,
-                                    &scratch.mm_moe_top_idx,
+                                    s2_top_idx,
                                     &scratch.mm_moe_top_w,
                                     shared_opt,
                                     ffn_dst,
@@ -2638,7 +2652,7 @@ fn gpu_forward_minimax_m3_core(
                                     d_b2,
                                     d_sc,
                                     &scratch.mm_moe_act_rot,
-                                    &scratch.mm_moe_top_idx,
+                                    s2_top_idx,
                                     &scratch.mm_moe_top_w,
                                     shared_opt,
                                     ffn_dst,

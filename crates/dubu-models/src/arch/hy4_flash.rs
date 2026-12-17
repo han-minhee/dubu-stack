@@ -427,15 +427,16 @@ fn load_hy4_3d_moe_exps(
     };
 
     if matches!(dt, DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0) {
-        let gpu = dev.create_u32_from_bytes(&sharded);
-        *bytes += gpu.byte_len() as u64;
-        return Ok(PackedMoeProj::GgmlRaw {
-            raw_u32: gpu,
-            dtype: dt,
+        return Ok(super::make_moe_proj_budgeted(
+            dev,
+            super::HostMoeLayout::GgmlRaw { dtype: dt },
             n_experts,
-            rows_per_expert: local_rows,
-            cols: local_cols,
-        });
+            local_rows,
+            local_cols,
+            local_rows,
+            vec![std::borrow::Cow::Owned(sharded)],
+            bytes,
+        ));
     }
 
     if dt == DType::Q8_0 {
@@ -468,6 +469,31 @@ fn load_hy4_3d_moe_exps(
                     scales_per_row_u32,
                 });
             }
+            WeightMatrix::HostSpilled(h) => {
+                return Ok(PackedMoeProj::HostSpilled(Box::new(
+                    super::HostSpilledMoeProj {
+                        layout: match h.layout {
+                            crate::scratch::HostMatrixLayout::Q8_0SoA {
+                                qs_row_stride_u32,
+                                scales_per_row_u32,
+                            } => super::HostMoeLayout::Q8_0SoA {
+                                qs_row_stride_u32,
+                                scales_per_row_u32,
+                            },
+                            other => {
+                                return Err(ModelError::Unsupported(format!(
+                                    "unexpected spilled layout for Q8_0 MoE exps {name}: {other:?}"
+                                )));
+                            }
+                        },
+                        n_experts,
+                        rows_per_expert: local_rows,
+                        cols: local_cols,
+                        padded_rows: local_rows,
+                        planes: h.planes,
+                    },
+                )));
+            }
             other => {
                 return Err(ModelError::Unsupported(format!(
                     "unexpected upload variant for Q8_0 MoE exps {name}: {}",
@@ -488,14 +514,18 @@ fn load_hy4_3d_moe_exps(
         )?;
         f32_all.extend_from_slice(&dec);
     }
-    let gpu = dev.create_f32(&f32_all);
-    *bytes += gpu.byte_len() as u64;
-    Ok(PackedMoeProj::F32 {
-        buf: gpu,
+    Ok(super::make_moe_proj_budgeted(
+        dev,
+        super::HostMoeLayout::F32,
         n_experts,
-        rows_per_expert: local_rows,
-        cols: local_cols,
-    })
+        local_rows,
+        local_cols,
+        local_rows,
+        vec![std::borrow::Cow::Owned(
+            bytemuck::cast_slice(&f32_all).to_vec(),
+        )],
+        bytes,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2367,15 +2397,24 @@ fn gpu_forward_hy4_ffn(
             if down_needs_fwht && scratch.q4_moe_act_rot.len < act_len {
                 scratch.q4_moe_act_rot = dev.empty_f32(act_len.next_power_of_two().max(act_len));
             }
-            if matches!(gate_exps, PackedMoeProj::GgmlRaw { .. }) && batch >= 8 {
-                scratch.ensure_hy4_moe_grouped(
+            let top_idx_gpu = scratch.hy4_moe_top_idx.clone();
+            let (gate_staged, up_staged, down_staged, s1_top_idx, s2_top_idx, same_idx) =
+                crate::arch::materialize_active_moe_trio(
                     dev,
-                    batch,
-                    cfg.n_experts,
-                    k_used,
-                    d_ff_local,
-                    d_rows,
-                );
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                    &top_idx_gpu,
+                    batch * k_used,
+                )?;
+            let gate_exps = &*gate_staged;
+            let up_exps = &*up_staged;
+            let down_exps = &*down_staged;
+            let s1_top_idx = &*s1_top_idx;
+            let s2_top_idx = &*s2_top_idx;
+            let eff_n_exp = gate_exps.n_experts();
+            if same_idx && matches!(gate_exps, PackedMoeProj::GgmlRaw { .. }) && batch >= 8 {
+                scratch.ensure_hy4_moe_grouped(dev, batch, eff_n_exp, k_used, d_ff_local, d_rows);
             } else if batch >= 2 {
                 scratch.ensure_mm_moe_slot_out(dev, batch * k_used * d_rows);
             }
@@ -2442,7 +2481,7 @@ fn gpu_forward_hy4_ffn(
                         ..
                     } = down_exps
                     {
-                        if batch >= 8 {
+                        if same_idx && batch >= 8 {
                             moe::moe_forward_ggml_raw_grouped_clamped(
                                 dev,
                                 g_raw,
@@ -2452,7 +2491,7 @@ fn gpu_forward_hy4_ffn(
                                 d_raw,
                                 *d_dt,
                                 expert_inp,
-                                &scratch.hy4_moe_top_idx,
+                                s1_top_idx,
                                 &scratch.hy4_moe_top_w,
                                 &scratch.q4_moe_expert_offsets,
                                 &scratch.q4_moe_sorted_tok,
@@ -2462,7 +2501,7 @@ fn gpu_forward_hy4_ffn(
                                 &scratch.q4_moe_grouped_out,
                                 expert_out,
                                 batch,
-                                cfg.n_experts,
+                                eff_n_exp,
                                 *g_cols,
                                 d_ff_local,
                                 k_used,
@@ -2492,7 +2531,7 @@ fn gpu_forward_hy4_ffn(
                                 u_raw,
                                 *u_dt,
                                 expert_inp,
-                                &scratch.hy4_moe_top_idx,
+                                s1_top_idx,
                                 &scratch.hy4_moe_act,
                                 batch,
                                 *g_cols,
@@ -2505,7 +2544,7 @@ fn gpu_forward_hy4_ffn(
                                 d_raw,
                                 *d_dt,
                                 &scratch.hy4_moe_act,
-                                &scratch.hy4_moe_top_idx,
+                                s2_top_idx,
                                 &scratch.hy4_moe_top_w,
                                 expert_out,
                                 Some(&scratch.mm_moe_slot_out),
@@ -2523,7 +2562,7 @@ fn gpu_forward_hy4_ffn(
                             u_raw,
                             *u_dt,
                             expert_inp,
-                            &scratch.hy4_moe_top_idx,
+                            s1_top_idx,
                             &scratch.hy4_moe_act,
                             batch,
                             *g_cols,
@@ -2563,7 +2602,7 @@ fn gpu_forward_hy4_ffn(
                         u_qs,
                         u_sc,
                         expert_inp,
-                        &scratch.hy4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.hy4_moe_act,
                         batch,
                         *g_cols,
@@ -2606,7 +2645,7 @@ fn gpu_forward_hy4_ffn(
                         u_lo,
                         u_sc,
                         &scratch.mm_normed_fwht,
-                        &scratch.hy4_moe_top_idx,
+                        s1_top_idx,
                         tiles_opt,
                         &scratch.hy4_moe_act,
                         if down_needs_fwht {
@@ -2649,7 +2688,7 @@ fn gpu_forward_hy4_ffn(
                         u_b1,
                         u_sc,
                         &scratch.mm_normed_fwht,
-                        &scratch.hy4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.hy4_moe_act,
                         batch,
                         *g_cols,
@@ -2688,7 +2727,7 @@ fn gpu_forward_hy4_ffn(
                         u_b2,
                         u_sc,
                         &scratch.mm_normed_fwht,
-                        &scratch.hy4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.hy4_moe_act,
                         batch,
                         *g_cols,
@@ -2727,7 +2766,7 @@ fn gpu_forward_hy4_ffn(
                         u_bp,
                         u_sc,
                         &scratch.mm_normed_fwht,
-                        &scratch.hy4_moe_top_idx,
+                        s1_top_idx,
                         tiles_opt,
                         &scratch.hy4_moe_act,
                         if down_needs_fwht {
@@ -2782,7 +2821,7 @@ fn gpu_forward_hy4_ffn(
                             d_lo,
                             d_sc,
                             s2_act,
-                            &scratch.hy4_moe_top_idx,
+                            s2_top_idx,
                             &scratch.hy4_moe_top_w,
                             None,
                             slot_opt,
@@ -2809,7 +2848,7 @@ fn gpu_forward_hy4_ffn(
                             d_b1,
                             d_sc,
                             s2_act,
-                            &scratch.hy4_moe_top_idx,
+                            s2_top_idx,
                             &scratch.hy4_moe_top_w,
                             None,
                             expert_out,
@@ -2831,7 +2870,7 @@ fn gpu_forward_hy4_ffn(
                             d_b2,
                             d_sc,
                             s2_act,
-                            &scratch.hy4_moe_top_idx,
+                            s2_top_idx,
                             &scratch.hy4_moe_top_w,
                             None,
                             expert_out,
@@ -2853,7 +2892,7 @@ fn gpu_forward_hy4_ffn(
                             d_bp,
                             d_sc,
                             s2_act,
-                            &scratch.hy4_moe_top_idx,
+                            s2_top_idx,
                             &scratch.hy4_moe_top_w,
                             None,
                             slot_opt,
@@ -2880,7 +2919,7 @@ fn gpu_forward_hy4_ffn(
                             d_qs,
                             d_sc,
                             s2_act,
-                            &scratch.hy4_moe_top_idx,
+                            s2_top_idx,
                             &scratch.hy4_moe_top_w,
                             expert_out,
                             batch,
@@ -2903,7 +2942,7 @@ fn gpu_forward_hy4_ffn(
                             d_raw,
                             *d_dt,
                             s2_act,
-                            &scratch.hy4_moe_top_idx,
+                            s2_top_idx,
                             &scratch.hy4_moe_top_w,
                             expert_out,
                             slot_opt,

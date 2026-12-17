@@ -889,12 +889,30 @@ impl DeviceProfile {
         supports_metal4_tensor_ops: bool,
         max_alloc_bytes: u64,
     ) -> PlatformComputePlan {
-        let heap_override = std::env::var("DUBU_GPU_HEAP_CAP_GB")
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|gb| (gb * (1024.0 * 1024.0 * 1024.0)) as u64);
-        self.compute_plan_for_os(
+        let mut disable_heap_cap = false;
+        let mut heap_override = None;
+        if let Ok(raw) = std::env::var("DUBU_GPU_HEAP_CAP_GB") {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "0" | "off" | "none" | "unlimited") {
+                disable_heap_cap = true;
+            } else if let Ok(gb) = trimmed.parse::<f64>()
+                && gb.is_finite()
+                && gb > 0.0
+            {
+                heap_override = Some((gb * (1024.0 * 1024.0 * 1024.0)) as u64);
+            }
+        }
+        if !disable_heap_cap
+            && heap_override.is_none()
+            && cfg!(target_os = "windows")
+            && self.backend_name.to_ascii_lowercase().starts_with("wgpu")
+            && self.unified_memory
+            && self.family != TargetFamily::Cpu
+            && let Some(wddm) = crate::memory::WindowsWddmMemoryInfo::detect()
+        {
+            heap_override = Some(wddm.effective_gpu_heap_cap_bytes(&self.backend_name));
+        }
+        let mut plan = self.compute_plan_for_os(
             std::env::consts::OS,
             system_ram_bytes,
             supports_native_dp4a,
@@ -904,7 +922,12 @@ impl DeviceProfile {
             supports_metal4_tensor_ops,
             max_alloc_bytes,
             heap_override,
-        )
+        );
+        if disable_heap_cap {
+            plan.device_local_heap_cap_bytes = None;
+            plan.prefer_ssd_offload_tables = system_ram_bytes <= 64 * 1024 * 1024 * 1024;
+        }
+        plan
     }
 
     #[allow(clippy::too_many_arguments)]

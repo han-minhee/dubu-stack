@@ -338,22 +338,31 @@ fn load_inkling2_sharded_moe(
     }
 
     let (gate, up) = if use_f32_pack {
-        let g = dev.create_f32(&gate_f32);
-        let u = dev.create_f32(&up_f32);
-        *bytes += (g.byte_len() + u.byte_len()) as u64;
         (
-            PackedMoeProj::F32 {
-                buf: g,
-                n_experts: n_exp,
-                rows_per_expert: local_d_ff,
-                cols: h,
-            },
-            PackedMoeProj::F32 {
-                buf: u,
-                n_experts: n_exp,
-                rows_per_expert: local_d_ff,
-                cols: h,
-            },
+            super::make_moe_proj_budgeted(
+                dev,
+                super::HostMoeLayout::F32,
+                n_exp,
+                local_d_ff,
+                h,
+                local_d_ff,
+                vec![std::borrow::Cow::Owned(
+                    bytemuck::cast_slice(&gate_f32).to_vec(),
+                )],
+                bytes,
+            ),
+            super::make_moe_proj_budgeted(
+                dev,
+                super::HostMoeLayout::F32,
+                n_exp,
+                local_d_ff,
+                h,
+                local_d_ff,
+                vec![std::borrow::Cow::Owned(
+                    bytemuck::cast_slice(&up_f32).to_vec(),
+                )],
+                bytes,
+            ),
         )
     } else {
         (
@@ -424,14 +433,18 @@ fn load_inkling2_sharded_moe(
         }
     }
     let down = if use_f32_pack {
-        let d = dev.create_f32(&down_f32);
-        *bytes += d.byte_len() as u64;
-        PackedMoeProj::F32 {
-            buf: d,
-            n_experts: n_exp,
-            rows_per_expert: h,
-            cols: local_d_ff,
-        }
+        super::make_moe_proj_budgeted(
+            dev,
+            super::HostMoeLayout::F32,
+            n_exp,
+            h,
+            local_d_ff,
+            h,
+            vec![std::borrow::Cow::Owned(
+                bytemuck::cast_slice(&down_f32).to_vec(),
+            )],
+            bytes,
+        )
     } else {
         upload_q8_0_soa_moe(dev, &[(&down_q8, n_exp * h)], n_exp, h, local_d_ff, bytes)?
     };
@@ -1147,11 +1160,20 @@ fn gpu_forward_inkling2_packed_moe(
         );
     }
 
-    if let (
-        PackedMoeProj::F32 { buf: g_f32, .. },
-        PackedMoeProj::F32 { buf: u_f32, .. },
-        PackedMoeProj::F32 { buf: d_f32, .. },
-    ) = (gate, up, down)
+    let top_idx_gpu = scratch.q4_moe_top_idx.clone();
+    let (gate_staged, up_staged, down_staged, s1_top_idx, s2_top_idx, same_idx) =
+        crate::arch::materialize_active_moe_trio(dev, gate, up, down, &top_idx_gpu, batch * k)?;
+    let gate = &*gate_staged;
+    let up = &*up_staged;
+    let down = &*down_staged;
+    let s1_top_idx = &*s1_top_idx;
+    let s2_top_idx = &*s2_top_idx;
+    if same_idx
+        && let (
+            PackedMoeProj::F32 { buf: g_f32, .. },
+            PackedMoeProj::F32 { buf: u_f32, .. },
+            PackedMoeProj::F32 { buf: d_f32, .. },
+        ) = (gate, up, down)
     {
         moe::moe_forward_f32_packed_act(
             dev,
@@ -1159,7 +1181,7 @@ fn gpu_forward_inkling2_packed_moe(
             u_f32,
             d_f32,
             ffn_in,
-            &scratch.q4_moe_top_idx,
+            s1_top_idx,
             &scratch.q4_moe_top_w,
             &scratch.q4_moe_act,
             None,
@@ -1216,7 +1238,7 @@ fn gpu_forward_inkling2_packed_moe(
                 u_lo,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1253,7 +1275,7 @@ fn gpu_forward_inkling2_packed_moe(
                 u_bp,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1298,7 +1320,7 @@ fn gpu_forward_inkling2_packed_moe(
                 u_bp,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1345,7 +1367,7 @@ fn gpu_forward_inkling2_packed_moe(
                 u_qs,
                 u_sc,
                 ffn_in,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_act,
                 batch,
                 h,
@@ -1388,7 +1410,7 @@ fn gpu_forward_inkling2_packed_moe(
                 u_b1,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_act,
                 batch,
                 h,
@@ -1426,7 +1448,7 @@ fn gpu_forward_inkling2_packed_moe(
                 u_b2,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_act,
                 batch,
                 h,
@@ -1475,7 +1497,7 @@ fn gpu_forward_inkling2_packed_moe(
                 d_lo,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -1498,7 +1520,7 @@ fn gpu_forward_inkling2_packed_moe(
                 d_bp,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -1521,7 +1543,7 @@ fn gpu_forward_inkling2_packed_moe(
                 d_bp,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -1546,7 +1568,7 @@ fn gpu_forward_inkling2_packed_moe(
                 d_qs,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 out_buf,
                 batch,
@@ -1569,7 +1591,7 @@ fn gpu_forward_inkling2_packed_moe(
                 d_b1,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 out_buf,
@@ -1589,7 +1611,7 @@ fn gpu_forward_inkling2_packed_moe(
                 d_b2,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 out_buf,
@@ -1599,7 +1621,9 @@ fn gpu_forward_inkling2_packed_moe(
                 k,
             );
         }
-        PackedMoeProj::F32 { .. } | PackedMoeProj::GgmlRaw { .. } => {
+        PackedMoeProj::F32 { .. }
+        | PackedMoeProj::GgmlRaw { .. }
+        | PackedMoeProj::HostSpilled(_) => {
             return Err(ModelError::Unsupported(
                 "unsupported Inkling2 PackedMoeProj down format".to_owned(),
             ));

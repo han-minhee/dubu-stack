@@ -1707,11 +1707,19 @@ pub(crate) fn gpu_forward_packed_moe_exec(
     if scratch.mm_normed_fwht.len < batch * in_dim {
         scratch.mm_normed_fwht = dev.empty_f32((batch * in_dim).next_power_of_two());
     }
-    if let (
-        PackedMoeProj::F32 { buf: g_f32, .. },
-        PackedMoeProj::F32 { buf: u_f32, .. },
-        PackedMoeProj::F32 { buf: d_f32, .. },
-    ) = (gate, up, down)
+    let (gate_staged, up_staged, down_staged, s1_top_idx, s2_top_idx, same_idx) =
+        materialize_active_moe_trio(dev, gate, up, down, &scratch.q4_moe_top_idx, batch * k)?;
+    let gate = &*gate_staged;
+    let up = &*up_staged;
+    let down = &*down_staged;
+    let s1_top_idx = &*s1_top_idx;
+    let s2_top_idx = &*s2_top_idx;
+    if same_idx
+        && let (
+            PackedMoeProj::F32 { buf: g_f32, .. },
+            PackedMoeProj::F32 { buf: u_f32, .. },
+            PackedMoeProj::F32 { buf: d_f32, .. },
+        ) = (gate, up, down)
     {
         moe::moe_forward_f32_packed_act(
             dev,
@@ -1719,7 +1727,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
             u_f32,
             d_f32,
             ffn_in,
-            &scratch.q4_moe_top_idx,
+            s1_top_idx,
             &scratch.q4_moe_top_w,
             &scratch.q4_moe_act,
             None,
@@ -1773,7 +1781,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 u_lo,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1811,7 +1819,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 u_bp,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1848,7 +1856,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 u_bp,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1896,7 +1904,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                     u_qs,
                     u_sc,
                     ffn_in,
-                    &scratch.q4_moe_top_idx,
+                    s1_top_idx,
                     &scratch.q4_moe_act,
                     batch,
                     in_dim,
@@ -1914,7 +1922,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                     u_qs,
                     u_sc,
                     ffn_in,
-                    &scratch.q4_moe_top_idx,
+                    s1_top_idx,
                     &scratch.q4_moe_act,
                     batch,
                     in_dim,
@@ -1931,7 +1939,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                     u_qs,
                     u_sc,
                     ffn_in,
-                    &scratch.q4_moe_top_idx,
+                    s1_top_idx,
                     &scratch.q4_moe_act,
                     batch,
                     in_dim,
@@ -1973,7 +1981,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 u_b1,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_act,
                 batch,
                 in_dim,
@@ -2011,7 +2019,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 u_b2,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_act,
                 batch,
                 in_dim,
@@ -2060,7 +2068,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 d_lo,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -2083,7 +2091,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 d_bp,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -2106,7 +2114,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 d_bp,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -2131,7 +2139,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 d_qs,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 out_buf,
                 batch,
@@ -2154,7 +2162,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 d_b1,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 out_buf,
@@ -2174,7 +2182,7 @@ pub(crate) fn gpu_forward_packed_moe_exec(
                 d_b2,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 out_buf,
@@ -2780,18 +2788,354 @@ pub enum PackedMoeProj {
         rows_per_expert: usize,
         cols: usize,
     },
+    /// 3D MoE projection spilled to Host RAM outside WDDM's GPU heap cap.
+    /// Only the active experts routed in the current batch are gathered and staged per layer.
+    HostSpilled(Box<HostSpilledMoeProj>),
+}
+
+/// Layout tag describing plane buffers in [`HostSpilledMoeProj`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMoeLayout {
+    Q8_0SoA {
+        qs_row_stride_u32: usize,
+        scales_per_row_u32: usize,
+    },
+    F32,
+    UProg24,
+    U3Tmac64,
+    U2Tmac,
+    U3Sliced,
+    U2I8,
+    GgmlRaw {
+        dtype: DType,
+    },
+}
+
+impl HostMoeLayout {
+    pub fn expects_fwht_input(self) -> bool {
+        matches!(
+            self,
+            Self::UProg24 | Self::U3Tmac64 | Self::U2Tmac | Self::U3Sliced | Self::U2I8
+        )
+    }
+}
+
+/// Host-RAM-backed 3D MoE projection planes (`[n_experts, rows_per_expert, cols]`).
+#[derive(Debug, Clone)]
+pub struct HostSpilledMoeProj {
+    pub layout: HostMoeLayout,
+    pub n_experts: usize,
+    pub rows_per_expert: usize,
+    pub cols: usize,
+    pub padded_rows: usize,
+    pub planes: Vec<Vec<u8>>,
+}
+
+impl HostSpilledMoeProj {
+    pub fn host_bytes(&self) -> u64 {
+        self.planes.iter().map(|p| p.len() as u64).sum()
+    }
+
+    fn build_gpu_proj(
+        &self,
+        dev: &UmaDevice,
+        base_slot: usize,
+        plane_slices: &[&[u8]],
+        eff_n_experts: usize,
+    ) -> PackedMoeProj {
+        let mut bufs: Vec<GpuBuffer> = plane_slices
+            .iter()
+            .enumerate()
+            .map(|(i, p)| dev.stage_u32_bytes(base_slot + i, p))
+            .collect();
+        let mut next = || bufs.remove(0);
+        let n_experts = eff_n_experts;
+        let rows_per_expert = self.rows_per_expert;
+        let cols = self.cols;
+        let padded_rows = self.padded_rows;
+        match self.layout {
+            HostMoeLayout::Q8_0SoA {
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            } => PackedMoeProj::Q8_0SoA {
+                qs: next(),
+                scales: next(),
+                n_experts,
+                rows_per_expert,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            },
+            HostMoeLayout::F32 => PackedMoeProj::F32 {
+                buf: next(),
+                n_experts,
+                rows_per_expert,
+                cols,
+            },
+            HostMoeLayout::UProg24 => PackedMoeProj::UProg24 {
+                plane_hi: next(),
+                plane_lo: next(),
+                scales: next(),
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            },
+            HostMoeLayout::U3Tmac64 => PackedMoeProj::U3Tmac64 {
+                bitplanes: next(),
+                scales: next(),
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            },
+            HostMoeLayout::U2Tmac => PackedMoeProj::U2Tmac {
+                bitplanes: next(),
+                scales: next(),
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            },
+            HostMoeLayout::U3Sliced => PackedMoeProj::U3Sliced {
+                plane_b2: next(),
+                plane_b1: next(),
+                scales: next(),
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            },
+            HostMoeLayout::U2I8 => PackedMoeProj::U2I8 {
+                plane_b2: next(),
+                scales: next(),
+                n_experts,
+                rows_per_expert,
+                cols,
+                padded_rows,
+            },
+            HostMoeLayout::GgmlRaw { dtype } => PackedMoeProj::GgmlRaw {
+                raw_u32: next(),
+                dtype,
+                n_experts,
+                rows_per_expert,
+                cols,
+            },
+        }
+    }
+
+    pub fn materialize_full(&self, dev: &UmaDevice, base_slot: usize) -> PackedMoeProj {
+        let slices: Vec<&[u8]> = self.planes.iter().map(Vec::as_slice).collect();
+        self.build_gpu_proj(dev, base_slot, &slices, self.n_experts)
+    }
+
+    pub fn materialize_experts(
+        &self,
+        dev: &UmaDevice,
+        base_slot: usize,
+        unique_experts: &[u32],
+    ) -> PackedMoeProj {
+        let ne = self.n_experts.max(1);
+        let eff_experts = if unique_experts.is_empty() {
+            &[0u32][..]
+        } else {
+            unique_experts
+        };
+        let gathered: Vec<Vec<u8>> = self
+            .planes
+            .iter()
+            .map(|p| {
+                let exp_stride = p.len() / ne;
+                let mut out = Vec::with_capacity(eff_experts.len() * exp_stride);
+                for &e in eff_experts {
+                    let idx = (e as usize).min(ne - 1);
+                    out.extend_from_slice(&p[idx * exp_stride..(idx + 1) * exp_stride]);
+                }
+                out
+            })
+            .collect();
+        let slices: Vec<&[u8]> = gathered.iter().map(Vec::as_slice).collect();
+        self.build_gpu_proj(dev, base_slot, &slices, eff_experts.len())
+    }
+}
+
+pub enum StagedMoeProj<'a> {
+    Borrowed(&'a PackedMoeProj),
+    Owned(Box<PackedMoeProj>),
+}
+
+impl core::ops::Deref for StagedMoeProj<'_> {
+    type Target = PackedMoeProj;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(p) => p,
+            Self::Owned(p) => p,
+        }
+    }
+}
+
+pub enum StagedGpuBuf<'a> {
+    Borrowed(&'a GpuBuffer),
+    Owned(GpuBuffer),
+}
+
+impl core::ops::Deref for StagedGpuBuf<'_> {
+    type Target = GpuBuffer;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
+/// Materialize any `HostSpilled` MoE projections for a layer by gathering ONLY the active experts
+/// referenced in `top_idx_gpu[..n_slots]` into reusable GPU staging slots (`4..15`).
+///
+/// Returns `(gate, up, down, stage1_top_idx, stage2_top_idx, s1_s2_same_idx)`.
+/// Fast path when no projection is spilled: zero GPU readbacks and zero staging writes.
+pub(crate) fn materialize_active_moe_trio<'a>(
+    dev: &UmaDevice,
+    gate: &'a PackedMoeProj,
+    up: &'a PackedMoeProj,
+    down: &'a PackedMoeProj,
+    top_idx_gpu: &'a GpuBuffer,
+    n_slots: usize,
+) -> Result<(
+    StagedMoeProj<'a>,
+    StagedMoeProj<'a>,
+    StagedMoeProj<'a>,
+    StagedGpuBuf<'a>,
+    StagedGpuBuf<'a>,
+    bool,
+)> {
+    let g_sp = gate.is_host_spilled();
+    let u_sp = up.is_host_spilled();
+    let d_sp = down.is_host_spilled();
+    if !g_sp && !u_sp && !d_sp {
+        return Ok((
+            StagedMoeProj::Borrowed(gate),
+            StagedMoeProj::Borrowed(up),
+            StagedMoeProj::Borrowed(down),
+            StagedGpuBuf::Borrowed(top_idx_gpu),
+            StagedGpuBuf::Borrowed(top_idx_gpu),
+            true,
+        ));
+    }
+
+    let raw_idx = dev
+        .read_u32(top_idx_gpu)
+        .map_err(|e| ModelError::Unsupported(format!("read MoE top_idx for staging: {e}")))?;
+    let active_slots = n_slots.min(raw_idx.len());
+    let ne = gate
+        .n_experts()
+        .max(up.n_experts())
+        .max(down.n_experts())
+        .max(1);
+    let mut unique: Vec<u32> = raw_idx[..active_slots]
+        .iter()
+        .map(|&e| e.min((ne - 1) as u32))
+        .collect();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        unique.push(0);
+    }
+
+    let mut remapped = vec![0u32; raw_idx.len()];
+    for (slot, &orig) in raw_idx[..active_slots].iter().enumerate() {
+        let clamped = orig.min((ne - 1) as u32);
+        let compact = unique
+            .binary_search(&clamped)
+            .expect("clamped expert present in unique list") as u32;
+        remapped[slot] = compact;
+    }
+
+    let (gate_out, up_out, s1_idx, s1_remapped_buf) = match (gate, up) {
+        (PackedMoeProj::HostSpilled(gh), PackedMoeProj::HostSpilled(uh)) => {
+            let g_gpu = gh.materialize_experts(dev, 4, &unique);
+            let u_gpu = uh.materialize_experts(dev, 7, &unique);
+            let idx_buf = dev.stage_u32_bytes(13, bytemuck::cast_slice(&remapped));
+            (
+                StagedMoeProj::Owned(Box::new(g_gpu)),
+                StagedMoeProj::Owned(Box::new(u_gpu)),
+                StagedGpuBuf::Owned(idx_buf.clone()),
+                Some(idx_buf),
+            )
+        }
+        (PackedMoeProj::HostSpilled(gh), _) => (
+            StagedMoeProj::Owned(Box::new(gh.materialize_full(dev, 4))),
+            StagedMoeProj::Borrowed(up),
+            StagedGpuBuf::Borrowed(top_idx_gpu),
+            None,
+        ),
+        (_, PackedMoeProj::HostSpilled(uh)) => (
+            StagedMoeProj::Borrowed(gate),
+            StagedMoeProj::Owned(Box::new(uh.materialize_full(dev, 7))),
+            StagedGpuBuf::Borrowed(top_idx_gpu),
+            None,
+        ),
+        _ => (
+            StagedMoeProj::Borrowed(gate),
+            StagedMoeProj::Borrowed(up),
+            StagedGpuBuf::Borrowed(top_idx_gpu),
+            None,
+        ),
+    };
+
+    let (down_out, s2_idx, same_idx) = match down {
+        PackedMoeProj::HostSpilled(dh) => {
+            if s1_remapped_buf.is_none()
+                && matches!(dh.layout, HostMoeLayout::F32 | HostMoeLayout::U2Tmac)
+            {
+                (
+                    StagedMoeProj::Owned(Box::new(dh.materialize_full(dev, 10))),
+                    StagedGpuBuf::Borrowed(top_idx_gpu),
+                    true,
+                )
+            } else {
+                let d_gpu = dh.materialize_experts(dev, 10, &unique);
+                let (idx_buf, same) = match s1_remapped_buf {
+                    Some(buf) => (buf, true),
+                    None => (
+                        dev.stage_u32_bytes(14, bytemuck::cast_slice(&remapped)),
+                        false,
+                    ),
+                };
+                (
+                    StagedMoeProj::Owned(Box::new(d_gpu)),
+                    StagedGpuBuf::Owned(idx_buf),
+                    same,
+                )
+            }
+        }
+        _ => (
+            StagedMoeProj::Borrowed(down),
+            StagedGpuBuf::Borrowed(top_idx_gpu),
+            s1_remapped_buf.is_none(),
+        ),
+    };
+
+    Ok((gate_out, up_out, down_out, s1_idx, s2_idx, same_idx))
 }
 
 impl PackedMoeProj {
+    pub fn is_host_spilled(&self) -> bool {
+        matches!(self, Self::HostSpilled(_))
+    }
+
     pub fn expects_fwht_input(&self) -> bool {
-        matches!(
-            self,
-            Self::UProg24 { .. }
-                | Self::U3Tmac64 { .. }
-                | Self::U2Tmac { .. }
-                | Self::U3Sliced { .. }
-                | Self::U2I8 { .. }
-        )
+        match self {
+            Self::HostSpilled(h) => h.layout.expects_fwht_input(),
+            _ => matches!(
+                self,
+                Self::UProg24 { .. }
+                    | Self::U3Tmac64 { .. }
+                    | Self::U2Tmac { .. }
+                    | Self::U3Sliced { .. }
+                    | Self::U2I8 { .. }
+            ),
+        }
     }
 
     pub fn n_experts(&self) -> usize {
@@ -2804,6 +3148,7 @@ impl PackedMoeProj {
             | Self::U3Sliced { n_experts, .. }
             | Self::U2I8 { n_experts, .. }
             | Self::GgmlRaw { n_experts, .. } => *n_experts,
+            Self::HostSpilled(h) => h.n_experts,
         }
     }
 
@@ -2833,6 +3178,7 @@ impl PackedMoeProj {
             | Self::GgmlRaw {
                 rows_per_expert, ..
             } => *rows_per_expert,
+            Self::HostSpilled(h) => h.rows_per_expert,
         }
     }
 
@@ -2846,9 +3192,11 @@ impl PackedMoeProj {
             | Self::U3Sliced { cols, .. }
             | Self::U2I8 { cols, .. }
             | Self::GgmlRaw { cols, .. } => *cols,
+            Self::HostSpilled(h) => h.cols,
         }
     }
 
+    /// Bytes resident on GPU (0 for [`Self::HostSpilled`]).
     pub fn byte_size(&self) -> u64 {
         match self {
             Self::Q8_0SoA { qs, scales, .. }
@@ -2880,13 +3228,136 @@ impl PackedMoeProj {
                 ..
             } => (plane_b2.byte_len() + plane_b1.byte_len() + scales.byte_len()) as u64,
             Self::F32 { buf, .. } | Self::GgmlRaw { raw_u32: buf, .. } => buf.byte_len() as u64,
+            Self::HostSpilled(_) => 0,
+        }
+    }
+
+    /// Bytes held in Host RAM outside WDDM's GPU memory heap.
+    pub fn host_bytes(&self) -> u64 {
+        match self {
+            Self::HostSpilled(h) => h.host_bytes(),
+            _ => 0,
+        }
+    }
+
+    /// Total logical tensor bytes (GPU or Host RAM).
+    pub fn logical_bytes(&self) -> u64 {
+        match self {
+            Self::HostSpilled(h) => h.host_bytes(),
+            _ => self.byte_size(),
         }
     }
 
     pub fn active_gpu_bytes(&self, k_used: usize) -> u64 {
         let ne = self.n_experts().max(1) as u64;
-        (self.byte_size() / ne) * (k_used as u64)
+        (self.logical_bytes() / ne) * (k_used as u64)
     }
+}
+
+pub(crate) fn make_moe_proj_budgeted<'a>(
+    dev: &UmaDevice,
+    layout: HostMoeLayout,
+    n_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    padded_rows: usize,
+    planes: Vec<std::borrow::Cow<'a, [u8]>>,
+    bytes_out: &mut u64,
+) -> PackedMoeProj {
+    let est_bytes: u64 = planes.iter().map(|p| p.len() as u64).sum();
+    if !dev.try_reserve_gpu_weight_bytes(est_bytes) {
+        dev.record_host_spilled_bytes(est_bytes);
+        return PackedMoeProj::HostSpilled(Box::new(HostSpilledMoeProj {
+            layout,
+            n_experts,
+            rows_per_expert,
+            cols,
+            padded_rows,
+            planes: planes
+                .into_iter()
+                .map(std::borrow::Cow::into_owned)
+                .collect(),
+        }));
+    }
+    let mut bufs: Vec<GpuBuffer> = planes
+        .into_iter()
+        .map(|p| match p {
+            std::borrow::Cow::Owned(v) => dev.create_u32_from_vec_u8(v),
+            std::borrow::Cow::Borrowed(s) => dev.create_u32_from_bytes(s),
+        })
+        .collect();
+    let mut next = || bufs.remove(0);
+    let proj = match layout {
+        HostMoeLayout::Q8_0SoA {
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        } => PackedMoeProj::Q8_0SoA {
+            qs: next(),
+            scales: next(),
+            n_experts,
+            rows_per_expert,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        },
+        HostMoeLayout::F32 => PackedMoeProj::F32 {
+            buf: next(),
+            n_experts,
+            rows_per_expert,
+            cols,
+        },
+        HostMoeLayout::UProg24 => PackedMoeProj::UProg24 {
+            plane_hi: next(),
+            plane_lo: next(),
+            scales: next(),
+            n_experts,
+            rows_per_expert,
+            cols,
+            padded_rows,
+        },
+        HostMoeLayout::U3Tmac64 => PackedMoeProj::U3Tmac64 {
+            bitplanes: next(),
+            scales: next(),
+            n_experts,
+            rows_per_expert,
+            cols,
+            padded_rows,
+        },
+        HostMoeLayout::U2Tmac => PackedMoeProj::U2Tmac {
+            bitplanes: next(),
+            scales: next(),
+            n_experts,
+            rows_per_expert,
+            cols,
+            padded_rows,
+        },
+        HostMoeLayout::U3Sliced => PackedMoeProj::U3Sliced {
+            plane_b2: next(),
+            plane_b1: next(),
+            scales: next(),
+            n_experts,
+            rows_per_expert,
+            cols,
+            padded_rows,
+        },
+        HostMoeLayout::U2I8 => PackedMoeProj::U2I8 {
+            plane_b2: next(),
+            scales: next(),
+            n_experts,
+            rows_per_expert,
+            cols,
+            padded_rows,
+        },
+        HostMoeLayout::GgmlRaw { dtype } => PackedMoeProj::GgmlRaw {
+            raw_u32: next(),
+            dtype,
+            n_experts,
+            rows_per_expert,
+            cols,
+        },
+    };
+    *bytes_out += proj.byte_size();
+    proj
 }
 
 pub(super) fn upload_q8_0_soa_moe(
@@ -2899,17 +3370,22 @@ pub(super) fn upload_q8_0_soa_moe(
 ) -> Result<PackedMoeProj> {
     let rep =
         dubu_core::repack::repack_q8_0_multi_into(parts, cols, false, Vec::new(), Vec::new())?;
-    let b = (rep.qs.len() + rep.scales.len()) as u64;
-    *bytes_out += b;
-    Ok(PackedMoeProj::Q8_0SoA {
-        qs: dev.create_u32_from_vec_u8(rep.qs),
-        scales: dev.create_u32_from_vec_u8(rep.scales),
+    Ok(make_moe_proj_budgeted(
+        dev,
+        HostMoeLayout::Q8_0SoA {
+            qs_row_stride_u32: rep.qs_row_stride_u32,
+            scales_per_row_u32: rep.scales_per_row_u32,
+        },
         n_experts,
         rows_per_expert,
         cols,
-        qs_row_stride_u32: rep.qs_row_stride_u32,
-        scales_per_row_u32: rep.scales_per_row_u32,
-    })
+        rows_per_expert,
+        vec![
+            std::borrow::Cow::Owned(rep.qs),
+            std::borrow::Cow::Owned(rep.scales),
+        ],
+        bytes_out,
+    ))
 }
 
 fn requant_views_to_q8_0_soa_moe(
@@ -3003,14 +3479,16 @@ pub fn load_packed_moe_proj(
             DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0 | DType::IQ3_XXS | DType::IQ4_NL
         ) && cols.is_multiple_of(dtype.block_size())
         {
-            *bytes_out += raw.len() as u64;
-            return Ok(PackedMoeProj::GgmlRaw {
-                raw_u32: dev.create_u32_from_bytes(raw),
-                dtype,
-                n_experts: actual_exp,
+            return Ok(make_moe_proj_budgeted(
+                dev,
+                HostMoeLayout::GgmlRaw { dtype },
+                actual_exp,
                 rows_per_expert,
                 cols,
-            });
+                rows_per_expert,
+                vec![std::borrow::Cow::Borrowed(raw)],
+                bytes_out,
+            ));
         }
         if matches!(dtype, DType::Q4_0 | DType::Q5_1 | DType::Q3_K) && cols.is_multiple_of(32) {
             return requant_views_to_q8_0_soa_moe(
@@ -3037,17 +3515,28 @@ pub fn load_packed_moe_proj(
                     qs_row_stride_u32,
                     scales_per_row_u32,
                 },
+                PackedMoeProj::HostSpilled(mut h) => {
+                    h.n_experts = actual_exp;
+                    h.rows_per_expert = rows_per_expert;
+                    h.padded_rows = rows_per_expert;
+                    PackedMoeProj::HostSpilled(h)
+                }
                 other => other,
             });
         }
         let data = cpu_dequant_slice(dtype, raw, actual_exp * rows_per_expert, cols)?;
-        *bytes_out += (data.len() * 4) as u64;
-        return Ok(PackedMoeProj::F32 {
-            buf: dev.create_f32(&data),
-            n_experts: actual_exp,
+        return Ok(make_moe_proj_budgeted(
+            dev,
+            HostMoeLayout::F32,
+            actual_exp,
             rows_per_expert,
             cols,
-        });
+            rows_per_expert,
+            vec![std::borrow::Cow::Owned(
+                bytemuck::cast_slice(&data).to_vec(),
+            )],
+            bytes_out,
+        ));
     }
 
     // Per-expert fallback (`blk.{l}.ffn_{gate,up,down}.{e}.weight`).
@@ -3091,14 +3580,16 @@ pub fn load_packed_moe_proj(
         for &(raw, _) in &views {
             cat.extend_from_slice(raw);
         }
-        *bytes_out += cat.len() as u64;
-        return Ok(PackedMoeProj::GgmlRaw {
-            raw_u32: dev.create_u32_from_vec_u8(cat),
-            dtype: dt,
+        return Ok(make_moe_proj_budgeted(
+            dev,
+            HostMoeLayout::GgmlRaw { dtype: dt },
             n_experts,
             rows_per_expert,
             cols,
-        });
+            rows_per_expert,
+            vec![std::borrow::Cow::Owned(cat)],
+            bytes_out,
+        ));
     }
     if let Some(dt) = first_dtype
         && matches!(dt, DType::Q4_0 | DType::Q5_1 | DType::Q3_K)
@@ -3119,11 +3610,16 @@ pub fn load_packed_moe_proj(
     for &(raw, dt) in &views {
         f32_all.extend_from_slice(&cpu_dequant_slice(dt, raw, rows_per_expert, cols)?);
     }
-    *bytes_out += (f32_all.len() * 4) as u64;
-    Ok(PackedMoeProj::F32 {
-        buf: dev.create_f32(&f32_all),
+    Ok(make_moe_proj_budgeted(
+        dev,
+        HostMoeLayout::F32,
         n_experts,
         rows_per_expert,
         cols,
-    })
+        rows_per_expert,
+        vec![std::borrow::Cow::Owned(
+            bytemuck::cast_slice(&f32_all).to_vec(),
+        )],
+        bytes_out,
+    ))
 }

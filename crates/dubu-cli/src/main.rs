@@ -816,6 +816,7 @@ async fn async_main() -> Result<()> {
                                 repack_soa: spec.repack_soa,
                                 use_cache: true,
                                 ssd_offload: spec.ssd_offload.clone(),
+                                ..LoadOptions::default()
                             },
                             max_context_len: spec.max_context_len,
                             kv_dtype: spec.kv_dtype,
@@ -883,6 +884,7 @@ async fn async_main() -> Result<()> {
                             repack_soa: !no_repack,
                             use_cache: true,
                             ssd_offload: stack.ssd.clone(),
+                            ..LoadOptions::default()
                         },
                         max_context_len: stack.engine.default_context_len,
                         kv_dtype: kv_dt,
@@ -1149,6 +1151,36 @@ fn cmd_info(
         "  Tuning knobs     : dense_gemv_max_batch={}, q4k_ksplit={}, kv_row_pad={}B, prefer_q8_kv={}",
         p.dense_gemv_max_batch, p.q4k_ksplit, p.kv_row_pad_bytes, p.prefer_q8_kv
     );
+    if let Some(wddm) = dubu_core::WindowsWddmMemoryInfo::detect() {
+        let vk_cap = wddm.effective_gpu_heap_cap_bytes(&p.backend_name);
+        let overflow = wddm.overflow_host_ram_budget_bytes(&p.backend_name);
+        println!("dubu-core Windows WDDM memory");
+        println!(
+            "  Physical RAM     : {:.2} GiB total, {:.2} GiB free",
+            wddm.total_phys_bytes as f64 / GIB_F,
+            wddm.avail_phys_bytes as f64 / GIB_F,
+        );
+        println!(
+            "  DXGI Shared/Budg : {:.2} GiB shared, {:.2} GiB local budget",
+            wddm.dxgi_shared_system_bytes as f64 / GIB_F,
+            wddm.dxgi_local_budget_bytes as f64 / GIB_F,
+        );
+        println!(
+            "  Vulkan heap cap  : {} (effective {:.2} GiB, +{:.2} GiB Host-RAM overflow)",
+            wddm.vulkan_device_local_heap_bytes.map_or_else(
+                || "none".to_owned(),
+                |b| format!("{:.2} GiB", b as f64 / GIB_F)
+            ),
+            vk_cap as f64 / GIB_F,
+            overflow as f64 / GIB_F,
+        );
+        println!(
+            "  dxgmms2 override : LimitPct={}, recommended {}% (dubu ops wddm-memory)",
+            wddm.registry_commit_limit_pct
+                .map_or_else(|| "<unset>".to_owned(), |v| format!("{v}%")),
+            wddm.recommended_commit_limit_pct(),
+        );
+    }
     println!("dubu-core memory topology ({})", topo.source);
     if topo.channels.is_empty() {
         println!("  Channels         : unknown (symmetric UMA fallback)");
@@ -1313,6 +1345,7 @@ fn cmd_run(
                 repack_soa,
                 use_cache: true,
                 ssd_offload: stack.ssd.clone(),
+                ..LoadOptions::default()
             },
             max_context_len: stack.engine.default_context_len,
             kv_dtype,
@@ -1452,6 +1485,7 @@ fn cmd_worker(
                 repack_soa,
                 use_cache: true,
                 ssd_offload: stack.ssd.clone(),
+                ..LoadOptions::default()
             },
             max_context_len: stack.engine.default_context_len,
             kv_dtype,
@@ -1674,6 +1708,7 @@ fn cmd_bench(
                     repack_soa,
                     use_cache: true,
                     ssd_offload: stack.ssd.clone(),
+                    ..LoadOptions::default()
                 },
                 max_context_len: stack.engine.default_context_len,
                 kv_dtype,
