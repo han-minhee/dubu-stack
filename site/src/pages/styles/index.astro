@@ -1,0 +1,394 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import StylePreviewBar from '../../components/StylePreviewBar.astro';
+import { SITE_META, withBase } from '../../lib/paths';
+
+const tints = [
+  {
+    id: 'porcelain',
+    title: '01 Porcelain',
+    vibe: 'Warm gray, blue',
+    href: '/styles/moon-daylight/',
+  },
+  {
+    id: 'celadon',
+    title: '02 Celadon',
+    vibe: 'Green, warm cream',
+    href: '/styles/tint-celadon/',
+  },
+  {
+    id: 'apricot',
+    title: '03 Apricot',
+    vibe: 'Sand, rust',
+    href: '/styles/tint-apricot/',
+  },
+  {
+    id: 'iris',
+    title: '04 Iris',
+    vibe: 'Violet, cool gray',
+    href: '/styles/tint-iris/',
+  },
+  {
+    id: 'glacier',
+    title: '05 Glacier',
+    vibe: 'Ice blue, slate',
+    href: '/styles/tint-glacier/',
+  },
+  {
+    id: 'blossom',
+    title: '06 Blossom',
+    vibe: 'Rose, warm gray',
+    href: '/styles/tint-blossom/',
+  },
+] as const;
+---
+
+<BaseLayout
+  title="Color tints"
+  description="Six light and dark color palettes for Dubu."
+  canonicalPath={withBase('/styles/')}
+  hideChrome={true}
+  bodyClass="theme-gallery"
+>
+  <header class="gal-wrap gal-topbar">
+    <a class="gal-brand" href={withBase('/')}>
+      <img src={withBase('/dubu-icon.svg')} alt="" width="22" height="22" />
+      <span>Dubu</span>
+    </a>
+    <nav class="gal-links" aria-label="Primary">
+      <a href={withBase('/docs/')}>Docs</a>
+      <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+      <button
+        type="button"
+        id="theme-toggle"
+        class="gal-theme-btn"
+        aria-label="Switch to dark theme"
+        data-label-to-dark="Switch to dark theme"
+        data-label-to-light="Switch to light theme"
+      >
+        <span class="theme-icon-light" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </span>
+        <span class="theme-icon-dark" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+        </span>
+      </button>
+    </nav>
+  </header>
+
+  <section class="gal-wrap gal-main">
+    <h1>Color tints</h1>
+
+    <div class="gal-grid">
+      {tints.map((item) => (
+        <a class="gal-card" href={withBase(item.href)}>
+          <div class={`gal-thumb gal-thumb--${item.id}`} aria-hidden="true">
+            <div class="t-blur t-blur--a"></div>
+            <div class="t-blur t-blur--b"></div>
+            <div class="t-blur t-blur--c"></div>
+            <div class="t-ring"></div>
+            <img src={withBase('/dubu-icon.svg')} alt="" width="34" height="34" />
+            <div class="t-bar"></div>
+          </div>
+
+          <div class="gal-meta">
+            <strong>{item.title}</strong>
+            <span>{item.vibe}</span>
+          </div>
+        </a>
+      ))}
+    </div>
+  </section>
+
+  <StylePreviewBar current="gallery" />
+</BaseLayout>
+
+<style>
+  :global(body.theme-gallery) {
+    background-color: light-dark(#f7f6f2, #0e1014);
+    color: light-dark(#141413, #f3f2ed);
+    font-family: 'Inter', var(--font-sans);
+    padding-block-end: 4.5rem;
+  }
+
+  .gal-wrap {
+    inline-size: 100%;
+    max-inline-size: 66rem;
+    margin-inline: auto;
+    padding-inline: clamp(20px, 5vw, 3rem);
+  }
+
+  .gal-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    min-block-size: 4.5rem;
+  }
+
+  .gal-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    color: inherit;
+    text-decoration: none;
+    font-family: 'Space Grotesk', var(--font-sans);
+    font-size: 1rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+
+  .gal-brand img {
+    flex-shrink: 0;
+  }
+
+  .gal-links {
+    display: flex;
+    align-items: center;
+    gap: 1.35rem;
+  }
+
+  .gal-links a {
+    color: light-dark(#62615b, #9a9da6);
+    text-decoration: none;
+    font-size: 0.9rem;
+    font-weight: 500;
+    transition: color 140ms ease-out;
+  }
+
+  @media (hover: hover) {
+    .gal-links a:hover {
+      color: light-dark(#141413, #f3f2ed);
+    }
+  }
+
+  .gal-theme-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 2.15rem;
+    block-size: 2.15rem;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid light-dark(rgba(20, 20, 19, 0.12), rgba(243, 242, 237, 0.14));
+    background: transparent;
+    color: light-dark(#62615b, #9a9da6);
+    cursor: pointer;
+    transition: color 140ms ease-out, border-color 140ms ease-out;
+  }
+
+  @media (hover: hover) {
+    .gal-theme-btn:hover {
+      color: light-dark(#141413, #f3f2ed);
+      border-color: light-dark(#2d4a7c, #9ebae6);
+    }
+  }
+
+  .gal-main {
+    padding-block: clamp(2rem, 5vw, 3.75rem);
+  }
+
+  .gal-main h1 {
+    font-family: 'Space Grotesk', var(--font-sans);
+    font-size: clamp(2rem, 4.5vw, 3rem);
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.08;
+    margin-block: 0 2rem;
+  }
+
+  .gal-grid {
+    display: grid;
+    gap: 1.25rem;
+  }
+
+  @media (min-width: 38rem) {
+    .gal-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (min-width: 58rem) {
+    .gal-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  .gal-card {
+    display: flex;
+    flex-direction: column;
+    border-radius: 1rem;
+    border: 1px solid light-dark(rgba(20, 20, 19, 0.1), rgba(243, 242, 237, 0.12));
+    background: light-dark(#ffffff, #15181e);
+    overflow: hidden;
+    text-decoration: none;
+    color: inherit;
+    transition: transform 160ms ease-out, border-color 160ms ease-out, box-shadow 160ms ease-out;
+  }
+
+  @media (hover: hover) {
+    .gal-card:hover {
+      transform: translateY(-2px);
+      border-color: light-dark(#2d4a7c, #9ebae6);
+      box-shadow: 0 14px 32px -18px rgba(0, 0, 0, 0.28);
+    }
+  }
+
+  .gal-thumb {
+    block-size: 11.75rem;
+    padding: 1rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.85rem;
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(180deg, var(--th-top) 0%, var(--th-bg) 78%);
+    border-block-end: 1px solid var(--th-line);
+  }
+
+  .gal-thumb img,
+  .t-bar {
+    position: relative;
+    z-index: 2;
+  }
+
+  .t-blur {
+    position: absolute;
+    border-radius: 999px;
+    filter: blur(28px);
+    pointer-events: none;
+  }
+
+  .t-blur--a {
+    inset-block-start: -14%;
+    inset-inline-start: 14%;
+    inline-size: 9.5rem;
+    block-size: 9.5rem;
+    background: var(--th-a);
+  }
+
+  .t-blur--b {
+    inset-block-start: 16%;
+    inset-inline-end: 8%;
+    inline-size: 8.5rem;
+    block-size: 8.5rem;
+    background: var(--th-b);
+  }
+
+  .t-blur--c {
+    inset-block-end: -20%;
+    inset-inline-start: 28%;
+    inline-size: 9rem;
+    block-size: 6.5rem;
+    background: var(--th-c);
+  }
+
+  .t-ring {
+    position: absolute;
+    inset-block-start: 40%;
+    transform: translateY(-50%);
+    inline-size: 4.1rem;
+    block-size: 4.1rem;
+    border-radius: 999px;
+    border: 1px solid var(--th-line);
+  }
+
+  .t-bar {
+    inline-size: 8.5rem;
+    block-size: 1.15rem;
+    border-radius: 0.35rem;
+    background: var(--th-bar);
+    border: 1px solid transparent;
+    box-shadow:
+      0 0 0 1px light-dark(rgba(0, 0, 0, 0.07), rgba(243, 242, 237, 0.14)),
+      0 6px 14px -6px light-dark(rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.5));
+  }
+
+  /* 6 adaptive tint palettes matching style-moon.css */
+  .gal-thumb--porcelain {
+    --th-bg: light-dark(#f7f6f2, #0e1014);
+    --th-top: light-dark(#eff2f6, #11141a);
+    --th-line: light-dark(rgba(20, 20, 19, 0.1), rgba(243, 242, 237, 0.12));
+    --th-a: light-dark(rgba(235, 204, 146, 0.62), rgba(230, 198, 138, 0.28));
+    --th-b: light-dark(rgba(176, 204, 242, 0.52), rgba(122, 162, 224, 0.3));
+    --th-c: light-dark(rgba(242, 214, 198, 0.44), rgba(214, 162, 146, 0.18));
+    --th-bar: light-dark(#ffffff, rgba(22, 25, 32, 0.85));
+  }
+
+  .gal-thumb--celadon {
+    --th-bg: light-dark(#f4f7f3, #0c110f);
+    --th-top: light-dark(#ebf2ed, #101714);
+    --th-line: light-dark(rgba(19, 24, 21, 0.1), rgba(240, 244, 241, 0.12));
+    --th-a: light-dark(rgba(154, 212, 182, 0.62), rgba(116, 196, 158, 0.3));
+    --th-b: light-dark(rgba(232, 212, 162, 0.52), rgba(226, 198, 138, 0.22));
+    --th-c: light-dark(rgba(182, 218, 212, 0.46), rgba(74, 154, 138, 0.24));
+    --th-bar: light-dark(#ffffff, rgba(18, 26, 22, 0.85));
+  }
+
+  .gal-thumb--apricot {
+    --th-bg: light-dark(#faf5ef, #130f0d);
+    --th-top: light-dark(#f6ede3, #191310);
+    --th-line: light-dark(rgba(25, 21, 18, 0.1), rgba(245, 241, 236, 0.12));
+    --th-a: light-dark(rgba(245, 186, 140, 0.62), rgba(232, 154, 96, 0.32));
+    --th-b: light-dark(rgba(244, 212, 148, 0.54), rgba(234, 194, 122, 0.24));
+    --th-c: light-dark(rgba(236, 174, 166, 0.44), rgba(206, 122, 108, 0.22));
+    --th-bar: light-dark(#ffffff, rgba(28, 22, 19, 0.85));
+  }
+
+  .gal-thumb--iris {
+    --th-bg: light-dark(#f6f5fa, #0e0d15);
+    --th-top: light-dark(#eeedf7, #13111d);
+    --th-line: light-dark(rgba(21, 20, 28, 0.1), rgba(242, 241, 248, 0.12));
+    --th-a: light-dark(rgba(196, 182, 246, 0.64), rgba(148, 132, 238, 0.32));
+    --th-b: light-dark(rgba(174, 206, 248, 0.54), rgba(116, 162, 236, 0.28));
+    --th-c: light-dark(rgba(232, 194, 236, 0.44), rgba(198, 136, 214, 0.22));
+    --th-bar: light-dark(#ffffff, rgba(22, 20, 32, 0.85));
+  }
+
+  .gal-thumb--glacier {
+    --th-bg: light-dark(#f3f6f9, #0a0f14);
+    --th-top: light-dark(#e9f0f6, #0e151c);
+    --th-line: light-dark(rgba(18, 23, 28, 0.1), rgba(238, 243, 247, 0.12));
+    --th-a: light-dark(rgba(162, 214, 236, 0.64), rgba(98, 174, 212, 0.32));
+    --th-b: light-dark(rgba(186, 204, 230, 0.54), rgba(128, 162, 206, 0.26));
+    --th-c: light-dark(rgba(186, 230, 224, 0.44), rgba(96, 192, 184, 0.22));
+    --th-bar: light-dark(#ffffff, rgba(16, 24, 32, 0.85));
+  }
+
+  .gal-thumb--blossom {
+    --th-bg: light-dark(#faf5f6, #130e11);
+    --th-top: light-dark(#f5ecf0, #191216);
+    --th-line: light-dark(rgba(26, 20, 23, 0.1), rgba(246, 240, 242, 0.12));
+    --th-a: light-dark(rgba(244, 188, 204, 0.62), rgba(222, 136, 168, 0.3));
+    --th-b: light-dark(rgba(242, 214, 174, 0.52), rgba(228, 188, 136, 0.22));
+    --th-c: light-dark(rgba(210, 194, 232, 0.44), rgba(168, 134, 204, 0.22));
+    --th-bar: light-dark(#ffffff, rgba(28, 20, 25, 0.85));
+  }
+
+  .gal-meta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.95rem 1.15rem;
+  }
+
+  .gal-meta strong {
+    font-family: 'Space Grotesk', var(--font-sans);
+    font-size: 0.96rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .gal-meta span {
+    font-size: 0.8rem;
+    color: light-dark(#62615b, #9a9da6);
+  }
+</style>

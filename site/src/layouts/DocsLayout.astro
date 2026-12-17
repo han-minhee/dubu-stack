@@ -1,0 +1,174 @@
+---
+import BaseLayout from './BaseLayout.astro';
+import DocsSidebar from '../components/DocsSidebar.astro';
+import type { ResolvedDoc } from '../lib/docs';
+import { SITE_META, withBase } from '../lib/paths';
+
+interface Heading {
+  depth: number;
+  slug: string;
+  text: string;
+}
+
+interface Props {
+  doc: ResolvedDoc;
+  sections: Array<{
+    title: string;
+    items: Array<{ doc: ResolvedDoc; label: string; summary: string }>;
+  }>;
+  headings: Heading[];
+  prevDoc?: { slug: string; label: string } | null;
+  nextDoc?: { slug: string; label: string } | null;
+}
+
+const { doc, sections, headings, prevDoc, nextDoc } = Astro.props;
+const tocHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
+const editUrl = `${SITE_META.repoUrl}/blob/main/${doc.sourceRelPath}`;
+---
+
+<BaseLayout title={doc.title} description={doc.description} canonicalPath={withBase(`/docs/${doc.slug}/`)}>
+  <div class="container docs-shell">
+    <aside class="docs-sidebar-desktop" aria-label="Documentation navigation">
+      <DocsSidebar sections={sections} currentSlug={doc.slug} />
+    </aside>
+
+    <article class="docs-article">
+      <div class="docs-mobile-bar">
+        <button
+          type="button"
+          id="docs-drawer-open"
+          class="icon-btn"
+          aria-controls="docs-drawer"
+          aria-expanded="false"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M4 6h16M4 12h16M4 18h16" />
+          </svg>
+          <span>Docs menu</span>
+        </button>
+        <a href={editUrl} target="_blank" rel="noopener noreferrer">Edit on GitHub</a>
+      </div>
+
+      <nav class="docs-breadcrumbs" aria-label="Breadcrumb">
+        <a href={withBase('/docs/')}>Docs</a>
+        <span aria-hidden="true">/</span>
+        <span>{doc.section}</span>
+      </nav>
+
+      <h1>{doc.title}</h1>
+
+      <div class="docs-prose">
+        <slot />
+      </div>
+
+      <nav class="docs-pager" aria-label="Previous and next documentation pages">
+        {prevDoc ? (
+          <a class="pager-link" href={withBase(`/docs/${prevDoc.slug}/`)}>
+            <span class="pager-dir">Previous</span>
+            <strong>{prevDoc.label}</strong>
+          </a>
+        ) : (
+          <div></div>
+        )}
+        {nextDoc ? (
+          <a class="pager-link" href={withBase(`/docs/${nextDoc.slug}/`)} style="text-align: end;">
+            <span class="pager-dir">Next</span>
+            <strong>{nextDoc.label}</strong>
+          </a>
+        ) : (
+          <div></div>
+        )}
+      </nav>
+    </article>
+
+    <aside class="docs-toc" aria-label="On this page">
+      {tocHeadings.length > 0 && (
+        <>
+          <div class="sidebar-heading">On this page</div>
+          <ul>
+            {tocHeadings.map((h) => (
+              <li>
+                <a href={`#${h.slug}`} data-depth={h.depth}>
+                  {h.text}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <p style="margin-block-start: 1.25rem;">
+        <a href={editUrl} target="_blank" rel="noopener noreferrer">Edit on GitHub</a>
+      </p>
+    </aside>
+  </div>
+
+  <dialog class="Drawer" id="docs-drawer" aria-label="Documentation navigation">
+    <div class="Drawer-scroller">
+      <div class="Drawer-sheet">
+        <div class="Drawer-header">
+          <strong>Documentation</strong>
+          <button type="button" id="docs-drawer-close" class="icon-btn" aria-label="Close docs menu" autofocus>
+            Close
+          </button>
+        </div>
+        <DocsSidebar sections={sections} currentSlug={doc.slug} />
+      </div>
+    </div>
+  </dialog>
+
+  <script is:inline>
+    (function () {
+      var drawer = document.getElementById('docs-drawer');
+      var openBtn = document.getElementById('docs-drawer-open');
+      var closeBtn = document.getElementById('docs-drawer-close');
+      if (!drawer || !openBtn || !closeBtn) return;
+
+      var scroller = drawer.querySelector('.Drawer-scroller');
+      var sheet = drawer.querySelector('.Drawer-sheet');
+      if (!scroller || !sheet) return;
+
+      async function openDrawer() {
+        drawer.showModal();
+        if (!CSS.supports('scroll-initial-target', 'nearest')) {
+          scroller.scrollTo({ left: scroller.offsetWidth, behavior: 'instant' });
+          await new Promise(function (r) {
+            requestAnimationFrame(function () { requestAnimationFrame(r); });
+          });
+        }
+        scroller.scrollTo({ left: 0, behavior: 'auto' });
+      }
+
+      function closeDrawer() {
+        scroller.scrollTo({ left: scroller.offsetWidth, behavior: 'auto' });
+      }
+
+      var threshold = 1 / Math.max(window.innerWidth, 320);
+      var observer = new IntersectionObserver(
+        function (entries) {
+          var entry = entries[entries.length - 1];
+          if (!entry) return;
+          if (entry.intersectionRatio < threshold && drawer.open) {
+            drawer.close();
+            openBtn.setAttribute('aria-expanded', 'false');
+          } else if (entry.intersectionRatio >= 0.99) {
+            openBtn.setAttribute('aria-expanded', 'true');
+          }
+        },
+        { root: drawer, threshold: [threshold, 1] }
+      );
+      observer.observe(sheet);
+
+      openBtn.addEventListener('click', openDrawer);
+      closeBtn.addEventListener('click', closeDrawer);
+      drawer.addEventListener('click', function (e) {
+        if (!sheet.contains(e.target)) closeDrawer();
+      });
+      drawer.addEventListener('cancel', function (e) {
+        if (e.cancelable) {
+          e.preventDefault();
+          closeDrawer();
+        }
+      });
+    })();
+  </script>
+</BaseLayout>

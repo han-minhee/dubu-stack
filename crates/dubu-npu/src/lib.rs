@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod cache;
+pub mod deps;
 pub mod error;
 pub mod probe;
 pub mod registry;
@@ -8,6 +9,7 @@ mod win_dll;
 
 pub use backend::{DraftTokenSource, NpuGemmExecutor, NpuSession};
 pub use cache::{BackgroundCompiler, CompiledArtifact, NpuArtifactCache, NpuArtifactKey};
+pub use deps::{NpuDepCheck, NpuDepStatus, NpuDependencyReport, check_npu_dependencies};
 pub use error::{NpuError, Result};
 pub use probe::{
     classify_amd_xdna_hint, classify_amd_xdna_pci_id, classify_intel_npu_hint,

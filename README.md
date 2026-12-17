@@ -6,17 +6,23 @@ Dubu (두부) means tofu in Korean.
 
 Dubu is a Rust inference engine for computers with shared CPU and GPU memory. Run a GGUF model locally, serve text through an OpenAI-compatible API, or send image and video jobs to ComfyUI.
 
-Dubu budgets model weights and the KV cache against available RAM. It can repack supported quantized weights for GPU reads. On two Linux hosts, the native engine can split a model by layer and send activations over USB4. [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
+Dubu budgets model weights and the KV cache against available RAM and repacks supported quantized weights for GPU reads. On two Linux hosts, the native engine splits a model by layer over USB4. [Docs](https://han-minhee.github.io/dubu-stack/) · [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
 
 ## Get started
 
-Use the locked Rust toolchain and a supported GPU backend. Download the [pinned Qwen3-0.6B Q8_0 GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf), then run these commands from the checkout. See [the quickstart](docs/quickstart.md) for the checksum and platform commands.
+Install Rust with `rustup` and run the install script, or build from source. See [setup](docs/setup.md) and [quickstart](docs/quickstart.md) for Hugging Face pulls, Linux appliance setup, and GPU backends.
 
 ```sh
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/han-minhee/dubu-stack/main/scripts/install.sh | bash
+
+# Or build from a checkout
 cargo build --locked --release -p dubu-cli
-./target/release/dubu info
-./target/release/dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 8
+./target/release/dubu init --pull
+./target/release/dubu up
 ```
+
+To run a local GGUF file directly: `dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 8`.
 
 ## Targets
 
@@ -27,7 +33,7 @@ cargo build --locked --release -p dubu-cli
 | Apple Silicon | macOS | Metal engine |
 | Snapdragon X / X2 | Windows Arm64 | WGPU engine |
 
-[Hardware details](docs/engine/targets.md) · [Deployment](docs/deployment.md) · [Two hosts over USB4](docs/usb4.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](#license) · [Trademarks](TRADEMARKS.md)
+[Hardware details](docs/engine/device-matrix.md) · [Setup](docs/setup.md) · [Deployment](docs/deployment.md) · [Two hosts over USB4](docs/usb4.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](#license) · [Trademarks](TRADEMARKS.md)
 
 ## License
 
