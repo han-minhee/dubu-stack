@@ -1,0 +1,118 @@
+---
+import { withBase } from '../lib/paths';
+
+const searchIndexUrl = withBase('/search-index.json');
+---
+
+<dialog id="search-dialog" class="search-dialog" aria-label="Search documentation">
+  <div class="search-dialog-head">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </svg>
+    <input
+      id="search-input"
+      class="search-input"
+      type="search"
+      placeholder="setup, usb4, huggingface"
+      aria-label="Search documentation"
+      autocomplete="off"
+    />
+    <button type="button" id="search-close-btn" class="icon-btn" aria-label="Close search">
+      Esc
+    </button>
+  </div>
+  <ul id="search-results" class="search-results" aria-live="polite"></ul>
+</dialog>
+
+<script is:inline define:vars={{ searchIndexUrl }}>
+  (function () {
+    var dialog = document.getElementById('search-dialog');
+    var openBtn = document.getElementById('open-search-btn');
+    var closeBtn = document.getElementById('search-close-btn');
+    var input = document.getElementById('search-input');
+    var resultsEl = document.getElementById('search-results');
+    if (!dialog || !openBtn || !closeBtn || !input || !resultsEl) return;
+
+    var indexPromise = null;
+
+    function loadIndex() {
+      if (!indexPromise) {
+        indexPromise = fetch(searchIndexUrl)
+          .then(function (r) { return r.json(); })
+          .catch(function () { return []; });
+      }
+      return indexPromise;
+    }
+
+    function renderResults(items, query) {
+      resultsEl.innerHTML = '';
+      var q = (query || '').trim().toLowerCase();
+      var matches = q
+        ? items.filter(function (item) {
+            return (
+              item.title.toLowerCase().indexOf(q) !== -1 ||
+              item.section.toLowerCase().indexOf(q) !== -1 ||
+              item.description.toLowerCase().indexOf(q) !== -1 ||
+              item.headings.toLowerCase().indexOf(q) !== -1
+            );
+          })
+        : items.slice(0, 8);
+
+      if (matches.length === 0) {
+        var empty = document.createElement('li');
+        empty.style.padding = '0.9rem 0.75rem';
+        empty.style.color = 'var(--color-text-muted)';
+        empty.textContent = q ? 'No matches for \u201c' + q + '\u201d. Try another term.' : 'No docs found.';
+        resultsEl.appendChild(empty);
+        return;
+      }
+
+      matches.slice(0, 12).forEach(function (item) {
+        var li = document.createElement('li');
+        var a = document.createElement('a');
+        a.href = item.url;
+        var title = document.createElement('strong');
+        title.textContent = item.title;
+        var meta = document.createElement('span');
+        meta.className = 'search-result-meta';
+        meta.textContent = item.section + ' · ' + item.description;
+        a.appendChild(title);
+        a.appendChild(meta);
+        a.addEventListener('click', function () {
+          dialog.close();
+        });
+        li.appendChild(a);
+        resultsEl.appendChild(li);
+      });
+    }
+
+    function openSearch() {
+      if (!dialog.open) dialog.showModal();
+      input.focus();
+      loadIndex().then(function (items) {
+        renderResults(items, input.value);
+      });
+    }
+
+    openBtn.addEventListener('click', openSearch);
+    closeBtn.addEventListener('click', function () {
+      dialog.close();
+    });
+    dialog.addEventListener('click', function (e) {
+      if (e.target === dialog) dialog.close();
+    });
+    input.addEventListener('input', function () {
+      loadIndex().then(function (items) {
+        renderResults(items, input.value);
+      });
+    });
+    document.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (dialog.open) dialog.close();
+        else openSearch();
+      }
+    });
+  })();
+</script>

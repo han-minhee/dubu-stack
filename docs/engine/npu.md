@@ -21,7 +21,8 @@ Because the CPU, GPU, and NPU share one physical memory bus, single-token decode
 ## CLI Usage
 
 ```sh
-# Inspect detected GPU, NPU capabilities, and resolved hardware defaults
+# Inspect detected GPU, NPU runtime dependencies, and hardware defaults
+dubu doctor
 dubu info
 dubu config --json
 

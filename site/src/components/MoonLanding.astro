@@ -1,0 +1,127 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import AmbientBackdrop from './AmbientBackdrop.astro';
+import InstallBar from './InstallBar.astro';
+import StylePreviewBar from './StylePreviewBar.astro';
+import { SITE_META, withBase } from '../lib/paths';
+import '../styles/style-moon.css';
+
+export type DaylightTint = 'porcelain' | 'celadon' | 'apricot' | 'iris' | 'glacier' | 'blossom';
+
+interface Props {
+  title: string;
+  description: string;
+  canonicalPath: string;
+  tint?: DaylightTint;
+  showStyleBar?: boolean;
+}
+
+const {
+  title,
+  description,
+  canonicalPath,
+  tint = 'porcelain',
+  showStyleBar = false,
+} = Astro.props;
+
+const columns = [
+  {
+    title: 'Shared RAM',
+    body: 'Weights and KV cache share system memory without copies.',
+  },
+  {
+    title: 'Hugging Face',
+    body: 'Pull GGUF files from any repo and verify SHA-256.',
+  },
+  {
+    title: 'USB4 link',
+    body: 'Split a model across two machines over USB4.',
+  },
+];
+---
+
+<BaseLayout
+  title={title}
+  description={description}
+  canonicalPath={canonicalPath}
+  hideChrome={true}
+  bodyClass={`theme-moon tint--${tint}`}
+>
+  <div class="moon-stage">
+    <AmbientBackdrop />
+    <div class="moon-day-horizon" aria-hidden="true"></div>
+
+    <header class="moon-wrap moon-topbar">
+      <a class="moon-brand" href={withBase('/')}>
+        <img src={withBase('/dubu-icon.svg')} alt="" width="22" height="22" />
+        <span>Dubu</span>
+      </a>
+      <nav class="moon-links" aria-label="Primary">
+        <a href={withBase('/docs/')}>Docs</a>
+        <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button
+          type="button"
+          id="theme-toggle"
+          class="moon-theme-btn"
+          aria-label="Switch to dark theme"
+          data-label-to-dark="Switch to dark theme"
+          data-label-to-light="Switch to light theme"
+        >
+          <span class="theme-icon-light" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </span>
+          <span class="theme-icon-dark" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+          </span>
+        </button>
+      </nav>
+    </header>
+
+    <section class="moon-wrap moon-hero">
+      <div class="moon-mark">
+        <div class="moon-day-wash" aria-hidden="true"></div>
+        <div class="moon-etched-ring" aria-hidden="true"></div>
+        <img src={withBase('/dubu-icon.svg')} alt="Dubu" width="84" height="84" />
+      </div>
+
+      <h1>Local AI on shared memory.</h1>
+      <p class="moon-sub">Rust inference for GGUF models on unified memory.</p>
+
+      <div class="moon-hero-install">
+        <InstallBar />
+      </div>
+
+      <a class="moon-doc-link" href={withBase('/docs/')}>Read the docs &rarr;</a>
+    </section>
+  </div>
+
+  <section class="moon-wrap moon-specs" aria-label="Architecture">
+    <div class="moon-cols">
+      {columns.map((col) => (
+        <div class="moon-col">
+          <h2>{col.title}</h2>
+          <p>{col.body}</p>
+        </div>
+      ))}
+    </div>
+
+    <p class="moon-footnote">
+      AMD Halo &middot; Apple Silicon &middot; Snapdragon X &middot; NVIDIA
+    </p>
+  </section>
+
+  <footer class="moon-wrap moon-footer">
+    <span>Dubu (<span lang="ko">두부</span>) &middot; MIT / Apache-2.0</span>
+    <span class="moon-footer-links">
+      <a href={withBase('/docs/')}>Docs</a>
+      <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+    </span>
+  </footer>
+
+  {showStyleBar && <StylePreviewBar current={tint} />}
+</BaseLayout>

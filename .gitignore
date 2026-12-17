@@ -7,3 +7,6 @@ target/
 *.safetensors
 .DS_Store
 Thumbs.db
+site/node_modules/
+site/dist/
+site/.astro/

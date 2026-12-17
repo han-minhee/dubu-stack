@@ -1,0 +1,43 @@
+---
+import Starfield from './Starfield.astro';
+import { SITE_META, withBase } from '../lib/paths';
+---
+
+<section id="splash" class="splash-hero">
+  <Starfield />
+  <div class="splash-aurora" aria-hidden="true"></div>
+
+  <div class="container splash-inner">
+    <div class="splash-copy">
+      <div class="splash-eyebrow">
+        <span>Rust</span>
+        <span aria-hidden="true">·</span>
+        <span>Shared memory</span>
+      </div>
+      <h1>
+        <span class="gradient-text">Run AI models</span>
+        <br />
+        on shared memory.
+      </h1>
+      <p class="splash-lead">
+        Dubu (<span lang="ko">두부</span>) means tofu in Korean. Run GGUF models locally, serve an OpenAI-compatible API, or send media jobs to ComfyUI.
+      </p>
+      <div class="splash-ctas">
+        <a class="btn btn-splash-primary" href="#setup">Get started</a>
+        <a class="btn btn-splash-secondary" href={withBase('/docs/')}>Read docs</a>
+        <a class="btn btn-splash-secondary" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+
+    <div class="splash-visual">
+      <div class="lunar-halo" aria-hidden="true"></div>
+      <img
+        src={withBase('/dubu-icon.svg')}
+        alt=""
+        width="220"
+        height="220"
+        class="hero-float"
+      />
+    </div>
+  </div>
+</section>

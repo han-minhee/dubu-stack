@@ -1,0 +1,262 @@
+---
+interface Props {
+  mode?: 'drift' | 'twinkle' | 'constellation' | 'motes' | 'daylight' | 'horizon';
+}
+
+const { mode = 'drift' } = Astro.props;
+---
+
+<div id="starfield" class="starfield" data-mode={mode} aria-hidden="true">
+  <canvas id="starfield-canvas"></canvas>
+</div>
+
+<script is:inline>
+  (function () {
+    var container = document.getElementById('starfield');
+    var canvas = document.getElementById('starfield-canvas');
+    if (!container || !canvas) return;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    var mode = container.getAttribute('data-mode') || 'drift';
+    var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var darkMql = window.matchMedia('(prefers-color-scheme: dark)');
+    var colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+    var rafId = 0;
+
+    function isDarkScheme() {
+      var val = colorSchemeMeta ? colorSchemeMeta.getAttribute('content') : 'light dark';
+      if (val === 'dark') return true;
+      if (val === 'light') return false;
+      return darkMql.matches;
+    }
+
+    var particles = [];
+    var count = 150;
+    if (mode === 'twinkle') count = 140;
+    else if (mode === 'constellation') count = 44;
+    else if (mode === 'motes') count = 75;
+    else if (mode === 'daylight') count = 70;
+    else if (mode === 'horizon') count = 88;
+
+    function initParticles(w, h) {
+      particles = [];
+      for (var i = 0; i < count; i++) {
+        var angle = Math.random() * Math.PI * 2;
+        var speed = 0.08 + Math.random() * 0.18;
+        particles.push({
+          x: (Math.random() - 0.5) * w,
+          y: (Math.random() - 0.5) * h,
+          z: 0.08 + Math.random() * 0.92,
+          vx: Math.cos(angle) * speed,
+          vy: mode === 'motes' || mode === 'daylight' ? -(0.08 + Math.random() * 0.2) : Math.sin(angle) * speed,
+          r: mode === 'motes' || mode === 'daylight' ? 0.7 + Math.random() * 1.4 : 0.45 + Math.random() * 1.0,
+          phase: Math.random() * Math.PI * 2,
+          freq: 0.0008 + Math.random() * 0.0016,
+          alpha: 0.22 + Math.random() * 0.5,
+          warm: Math.random() < 0.35,
+        });
+      }
+    }
+
+    function stepAndDraw(w, h, now, animate) {
+      ctx.clearRect(-w / 2, -h / 2, w, h);
+
+      if (mode === 'drift') {
+        var driftSpeed = 0.022;
+        for (var i = 0; i < particles.length; i++) {
+          var s = particles[i];
+          if (animate) {
+            s.z += driftSpeed * 0.035;
+            s.x += s.x * (driftSpeed * 0.015) * s.z;
+            s.y += s.y * (driftSpeed * 0.015) * s.z;
+            if (s.x > w / 2 || s.x < -w / 2 || s.y > h / 2 || s.y < -h / 2) {
+              s.x = (Math.random() - 0.5) * w * 0.72;
+              s.y = (Math.random() - 0.5) * h * 0.72;
+              s.z = 0.05;
+            }
+          }
+          var radius = 0.45 + s.z * 0.85;
+          var a = s.alpha * (0.45 + s.z * 0.55);
+          ctx.fillStyle = 'rgba(243, 241, 234, ' + a.toFixed(3) + ')';
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, radius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        return;
+      }
+
+      if (mode === 'twinkle') {
+        for (var j = 0; j < particles.length; j++) {
+          var t = particles[j];
+          var wave = animate ? 0.55 + 0.45 * Math.sin(now * t.freq + t.phase) : 0.75;
+          var ta = t.alpha * wave;
+          ctx.fillStyle = t.warm
+            ? 'rgba(165, 180, 252, ' + ta.toFixed(3) + ')'
+            : 'rgba(242, 244, 255, ' + ta.toFixed(3) + ')';
+          ctx.beginPath();
+          ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        return;
+      }
+
+      if (mode === 'constellation') {
+        var maxDist = 110;
+        var maxDistSq = maxDist * maxDist;
+        for (var c = 0; c < particles.length; c++) {
+          var p = particles[c];
+          if (animate) {
+            p.x += p.vx;
+            p.y += p.vy;
+            if (p.x > w / 2 + 20) p.x = -w / 2 - 20;
+            if (p.x < -w / 2 - 20) p.x = w / 2 + 20;
+            if (p.y > h / 2 + 20) p.y = -h / 2 - 20;
+            if (p.y < -h / 2 - 20) p.y = h / 2 + 20;
+          }
+        }
+        ctx.lineWidth = 0.75;
+        for (var aIdx = 0; aIdx < particles.length; aIdx++) {
+          var pa = particles[aIdx];
+          for (var bIdx = aIdx + 1; bIdx < particles.length; bIdx++) {
+            var pb = particles[bIdx];
+            var dx = pa.x - pb.x;
+            var dy = pa.y - pb.y;
+            var dSq = dx * dx + dy * dy;
+            if (dSq < maxDistSq) {
+              var lineAlpha = (1 - Math.sqrt(dSq) / maxDist) * 0.11;
+              ctx.strokeStyle = 'rgba(126, 200, 165, ' + lineAlpha.toFixed(3) + ')';
+              ctx.beginPath();
+              ctx.moveTo(pa.x, pa.y);
+              ctx.lineTo(pb.x, pb.y);
+              ctx.stroke();
+            }
+          }
+        }
+        for (var dIdx = 0; dIdx < particles.length; dIdx++) {
+          var pd = particles[dIdx];
+          ctx.fillStyle = 'rgba(195, 232, 214, ' + (pd.alpha * 0.65).toFixed(3) + ')';
+          ctx.beginPath();
+          ctx.arc(pd.x, pd.y, pd.r * 0.95, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        return;
+      }
+
+      if (mode === 'motes') {
+        for (var m = 0; m < particles.length; m++) {
+          var pm = particles[m];
+          if (animate) {
+            pm.y += pm.vy;
+            pm.x += Math.sin(now * 0.0005 + pm.phase) * 0.08;
+            if (pm.y < -h / 2 - 12) {
+              pm.y = h / 2 + 12;
+              pm.x = (Math.random() - 0.5) * w;
+            }
+          }
+          var ma = pm.alpha * (0.5 + 0.4 * Math.sin(now * pm.freq + pm.phase));
+          ctx.fillStyle = pm.warm
+            ? 'rgba(232, 168, 86, ' + ma.toFixed(3) + ')'
+            : 'rgba(248, 243, 234, ' + (ma * 0.72).toFixed(3) + ')';
+          ctx.beginPath();
+          ctx.arc(pm.x, pm.y, pm.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        return;
+      }
+
+      if (mode === 'daylight') {
+        for (var l = 0; l < particles.length; l++) {
+          var pl = particles[l];
+          if (animate) {
+            pl.y += pl.vy * 0.65;
+            pl.x += Math.cos(now * 0.0004 + pl.phase) * 0.07;
+            if (pl.y < -h / 2 - 12) {
+              pl.y = h / 2 + 12;
+              pl.x = (Math.random() - 0.5) * w;
+            }
+          }
+          var la = (0.14 + pl.alpha * 0.22) * (0.6 + 0.4 * Math.sin(now * pl.freq + pl.phase));
+          ctx.fillStyle = pl.warm
+            ? 'rgba(176, 134, 62, ' + la.toFixed(3) + ')'
+            : 'rgba(75, 92, 122, ' + la.toFixed(3) + ')';
+          ctx.beginPath();
+          ctx.arc(pl.x, pl.y, pl.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        return;
+      }
+
+      /* horizon mode: adapts cleanly between light slate motes and dark silver stars */
+      var darkNow = isDarkScheme();
+      for (var k = 0; k < particles.length; k++) {
+        var ph = particles[k];
+        if (animate) {
+          ph.x += ph.vx * 0.45;
+          ph.y += ph.vy * 0.45;
+          if (ph.x > w / 2 + 10) ph.x = -w / 2 - 10;
+          if (ph.x < -w / 2 - 10) ph.x = w / 2 + 10;
+          if (ph.y > h / 2 + 10) ph.y = -h / 2 - 10;
+          if (ph.y < -h / 2 - 10) ph.y = h / 2 + 10;
+        }
+        var ha = darkNow
+          ? ph.alpha * (0.55 + 0.35 * Math.sin(now * ph.freq + ph.phase))
+          : (0.12 + ph.alpha * 0.2) * (0.6 + 0.4 * Math.sin(now * ph.freq + ph.phase));
+        ctx.fillStyle = darkNow
+          ? (ph.warm ? 'rgba(147, 180, 220, ' + ha.toFixed(3) + ')' : 'rgba(238, 241, 246, ' + ha.toFixed(3) + ')')
+          : (ph.warm ? 'rgba(61, 90, 128, ' + ha.toFixed(3) + ')' : 'rgba(40, 48, 60, ' + (ha * 0.85).toFixed(3) + ')');
+        ctx.beginPath();
+        ctx.arc(ph.x, ph.y, ph.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    var currentW = 0;
+    var currentH = 0;
+
+    function setup() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      currentW = container.clientWidth || window.innerWidth;
+      currentH = container.clientHeight || window.innerHeight;
+      var dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.max(1, Math.floor(currentW * dpr));
+      canvas.height = Math.max(1, Math.floor(currentH * dpr));
+      canvas.style.width = currentW + 'px';
+      canvas.style.height = currentH + 'px';
+
+      ctx.setTransform(dpr, 0, 0, dpr, currentW * 0.5, currentH * 0.5);
+      initParticles(currentW, currentH);
+
+      if (reducedMotion) {
+        stepAndDraw(currentW, currentH, 0, false);
+        return;
+      }
+
+      function frame(now) {
+        stepAndDraw(currentW, currentH, now, true);
+        rafId = requestAnimationFrame(frame);
+      }
+
+      rafId = requestAnimationFrame(frame);
+    }
+
+    if (mode === 'horizon') {
+      if (colorSchemeMeta && typeof MutationObserver !== 'undefined') {
+        new MutationObserver(function () {
+          if (reducedMotion) stepAndDraw(currentW, currentH, 0, false);
+        }).observe(colorSchemeMeta, { attributes: true, attributeFilter: ['content'] });
+      }
+      darkMql.addEventListener('change', function () {
+        if (reducedMotion) stepAndDraw(currentW, currentH, 0, false);
+      });
+    }
+
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(setup).observe(container);
+    }
+    setup();
+  })();
+</script>

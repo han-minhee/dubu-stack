@@ -1,0 +1,108 @@
+<div class="ambient-backdrop" aria-hidden="true">
+  <div class="ambient-orb ambient-orb--1"></div>
+  <div class="ambient-orb ambient-orb--2"></div>
+  <div class="ambient-orb ambient-orb--3"></div>
+  <div class="ambient-mist"></div>
+</div>
+
+<style>
+  .ambient-backdrop {
+    position: absolute;
+    inset: 0;
+    overflow: clip;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .ambient-orb {
+    position: absolute;
+    border-radius: 999px;
+    filter: blur(clamp(64px, 8vw, 110px));
+    will-change: transform;
+  }
+
+  .ambient-orb--1 {
+    inset-block-start: -14%;
+    inset-inline-start: 16%;
+    inline-size: clamp(24rem, 48vw, 44rem);
+    block-size: clamp(24rem, 48vw, 44rem);
+    background: radial-gradient(
+      circle,
+      var(--orb-1, light-dark(rgba(235, 204, 146, 0.46), rgba(230, 198, 138, 0.2))) 0%,
+      transparent 70%
+    );
+  }
+
+  .ambient-orb--2 {
+    inset-block-start: 24%;
+    inset-inline-end: 6%;
+    inline-size: clamp(22rem, 42vw, 38rem);
+    block-size: clamp(22rem, 42vw, 38rem);
+    background: radial-gradient(
+      circle,
+      var(--orb-2, light-dark(rgba(176, 204, 242, 0.4), rgba(122, 162, 224, 0.22))) 0%,
+      transparent 72%
+    );
+  }
+
+  .ambient-orb--3 {
+    inset-block-end: -20%;
+    inset-inline-start: 28%;
+    inline-size: clamp(26rem, 52vw, 46rem);
+    block-size: clamp(20rem, 36vw, 34rem);
+    background: radial-gradient(
+      circle,
+      var(--orb-3, light-dark(rgba(242, 214, 198, 0.3), rgba(214, 162, 146, 0.13))) 0%,
+      transparent 72%
+    );
+  }
+
+  .ambient-mist {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(
+      ellipse 85% 55% at 50% 42%,
+      var(--mist-core, light-dark(rgba(255, 255, 255, 0.42), rgba(158, 186, 230, 0.05))) 0%,
+      transparent 74%
+    );
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ambient-orb--1 {
+      animation: ambient-float-a 20s ease-in-out infinite alternate;
+    }
+    .ambient-orb--2 {
+      animation: ambient-float-b 24s ease-in-out infinite alternate;
+    }
+    .ambient-orb--3 {
+      animation: ambient-float-c 26s ease-in-out infinite alternate;
+    }
+  }
+
+  @keyframes ambient-float-a {
+    0% {
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    100% {
+      transform: translate3d(3%, 5%, 0) scale(1.06);
+    }
+  }
+
+  @keyframes ambient-float-b {
+    0% {
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    100% {
+      transform: translate3d(-4%, -4%, 0) scale(1.05);
+    }
+  }
+
+  @keyframes ambient-float-c {
+    0% {
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    100% {
+      transform: translate3d(2%, -3%, 0) scale(1.04);
+    }
+  }
+</style>

@@ -1,0 +1,33 @@
+---
+import { getCollection } from 'astro:content';
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import { resolveAllDocs } from '../../lib/docs';
+import { renderDocMarkdown } from '../../lib/render-doc';
+
+export async function getStaticPaths() {
+  const entries = await getCollection('docs');
+  const { sections, docs } = resolveAllDocs(entries);
+
+  const ordered = sections.flatMap((s) =>
+    s.items.map((i) => ({ slug: i.doc.slug, label: i.label }))
+  );
+
+  return docs.map((doc) => {
+    const idx = ordered.findIndex((o) => o.slug === doc.slug);
+    const prevDoc = idx > 0 ? ordered[idx - 1] : null;
+    const nextDoc = idx >= 0 && idx + 1 < ordered.length ? ordered[idx + 1] : null;
+    return {
+      params: { slug: doc.slug },
+      props: { doc, sections, prevDoc, nextDoc },
+    };
+  });
+}
+
+const { doc, sections, prevDoc, nextDoc } = Astro.props;
+const rendered = await renderDocMarkdown(doc.bodyWithoutH1, doc.relInDocs);
+const headings = rendered.headings.filter((h) => h.depth >= 2);
+---
+
+<DocsLayout doc={doc} sections={sections} headings={headings} prevDoc={prevDoc} nextDoc={nextDoc}>
+  <Fragment set:html={rendered.html} />
+</DocsLayout>
