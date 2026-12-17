@@ -26,7 +26,8 @@ pub use scope::{
 };
 pub use scratch::{ExecutionScratch, MAX_SPEC_VERIFY_K, WeightMatrix};
 pub use weights::{
-    ExpertWeights, FfnWeights, LayerWeights, LoadOptions, ModelWeightsVariant, TransformerWeights,
+    ColdExpertSsdRuntime, ExpertWeights, FfnWeights, LayerWeights, LoadOptions,
+    ModelWeightsVariant, TransformerWeights,
 };
 
 #[cfg(test)]

@@ -618,17 +618,18 @@ impl Engine {
                 .is_err())
             && plan.auto_kv_fallback
         {
-            let kv_ladder: &[KvDType] = if model.config.arch == ModelArch::Ernie55 {
-                &[KvDType::F16, KvDType::Q8_0]
-            } else {
-                &[
-                    KvDType::F16,
-                    KvDType::Q8_0,
-                    KvDType::Q4H,
-                    KvDType::K4V3H,
-                    KvDType::K4V2H,
-                ]
-            };
+            let kv_ladder: &[KvDType] =
+                if !matches!(model.config.arch, ModelArch::Gemma4 | ModelArch::MiniMaxM3) {
+                    &[KvDType::F16, KvDType::Q8_0]
+                } else {
+                    &[
+                        KvDType::F16,
+                        KvDType::Q8_0,
+                        KvDType::Q4H,
+                        KvDType::K4V3H,
+                        KvDType::K4V2H,
+                    ]
+                };
             let kv_rank = |dt: KvDType| match dt {
                 KvDType::F16 => 0u8,
                 KvDType::Q8_0 => 1,
@@ -660,6 +661,17 @@ impl Engine {
                     break;
                 }
             }
+        }
+
+        if active_kv_dtype.uses_fwht()
+            && !matches!(model.config.arch, ModelArch::Gemma4 | ModelArch::MiniMaxM3)
+        {
+            return Err(EngineError::Model(dubu_models::ModelError::Unsupported(
+                format!(
+                    "KvDType::{:?} is not implemented for {:?}; use --kv-dtype q8_0 or f16",
+                    active_kv_dtype, model.config.arch
+                ),
+            )));
         }
 
         if !fits_caps(kv_cfg.total_bytes(), scratch.byte_len())
@@ -1688,7 +1700,7 @@ impl Engine {
             let has_recurrent = kv.config.layer_specs.iter().any(|s| s.is_recurrent);
             let supports_dist_prefix_cache = !has_recurrent
                 && !(self.model.config.arch == ModelArch::MiniMaxM3
-                    && kv.config.dtype != KvDType::Q4H);
+                    && !kv.config.dtype.uses_fwht());
             let reused = if !use_prefix_cache
                 || prompt_ids.is_empty()
                 || (compact_enabled && prompt_len > max_len)
@@ -2110,6 +2122,7 @@ impl Engine {
                                         k_return: verify_seq.len(),
                                         need_logits: false,
                                     })?;
+                                    scratch.moe_spec_expert_budget = eff_moe_spec_budget;
                                     let verify_res = if use_qwen4_verify_ckpts {
                                         self.model.forward_verify_last_k_with_ckpts(
                                             &verify_seq,
@@ -2128,6 +2141,7 @@ impl Engine {
                                             &mut scratch,
                                         )
                                     };
+                                    scratch.moe_spec_expert_budget = None;
                                     match verify_res {
                                         Ok(target_toks) => {
                                             let mut accepted = 0usize;

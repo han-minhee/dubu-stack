@@ -4,7 +4,7 @@ use dubu_kernels::{
     GpuBuffer, UmaDevice, activation, attention, hyperconn, moe, norm, rope, shortconv,
     uma_quant_kernels,
 };
-use dubu_kv::{KvDType, PagedKvCache, SequenceKv};
+use dubu_kv::{PagedKvCache, SequenceKv};
 use std::time::Instant;
 
 use crate::arch::{
@@ -1094,8 +1094,24 @@ fn gpu_loop_control(
     ctrl_down.linear(dev, &gcat, &gate, partial, batch);
     let gain = dev.empty_f32(batch * h);
     let forget = dev.empty_f32(batch * h);
-    ctrl_gain.linear(dev, &gate, &gain, partial, batch);
-    ctrl_forget.linear(dev, &gate, &forget, partial, batch);
+    if ctrl_gain.expects_fwht_input() && ctrl_forget.expects_fwht_input() {
+        let g_rows = ctrl_down.rows();
+        let needed = batch * g_rows;
+        let rot = if partial.len >= needed {
+            uma_quant_kernels::fwht_rows_block32(dev, &gate, partial, needed);
+            None
+        } else {
+            let b = dev.empty_f32(needed);
+            uma_quant_kernels::fwht_rows_block32(dev, &gate, &b, needed);
+            Some(b)
+        };
+        let rot_ref = rot.as_ref().unwrap_or(partial);
+        ctrl_gain.linear_pre_fwht(dev, rot_ref, &gain, partial, batch);
+        ctrl_forget.linear_pre_fwht(dev, rot_ref, &forget, partial, batch);
+    } else {
+        ctrl_gain.linear(dev, &gate, &gain, partial, batch);
+        ctrl_forget.linear(dev, &gate, &forget, partial, batch);
+    }
     let out = dev.empty_f32(batch * h);
     hyperconn::loop_gate_blend(dev, cur, msg, &forget, &gain, &out, batch * h);
     out
@@ -1195,6 +1211,47 @@ fn gpu_forward_inkling2_packed_moe(
             2,
         );
         return Ok(());
+    }
+    if batch == 1
+        && super::packed_moe_supports_b1_blocksum(dev, gate, up, down)
+        && h.is_multiple_of(32)
+        && d_ff_local.is_multiple_of(32)
+        && ffn_in.len.is_multiple_of(4)
+        && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
+        && scratch.x_q8_scales.len >= h / 32
+        && scratch.x_q8_sums.len >= h / 32
+    {
+        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dev,
+            ffn_in,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            h,
+        );
+        if super::try_moe_forward_v3_b1_blocksum(
+            dev,
+            gate,
+            up,
+            down,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &scratch.q4_moe_top_idx,
+            &scratch.q4_moe_top_w,
+            None,
+            None,
+            out_buf,
+            scratch,
+            h,
+            d_ff_local,
+            k,
+            ink.situ_beta,
+            ink.situ_linear_beta,
+            2,
+        ) {
+            return Ok(());
+        }
     }
 
     let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
@@ -1401,7 +1458,7 @@ fn gpu_forward_inkling2_packed_moe(
                 ..
             },
         ) => {
-            moe::moe_stage1_u3_sliced(
+            moe::moe_stage1_u3_sliced_act(
                 dev,
                 g_b2,
                 g_b1,
@@ -1412,6 +1469,11 @@ fn gpu_forward_inkling2_packed_moe(
                 &scratch.mm_normed_fwht,
                 s1_top_idx,
                 &scratch.q4_moe_act,
+                if down_needs_fwht {
+                    Some(&scratch.q4_moe_act_rot)
+                } else {
+                    None
+                },
                 batch,
                 h,
                 d_ff_local,
@@ -1420,14 +1482,6 @@ fn gpu_forward_inkling2_packed_moe(
                 ink.situ_linear_beta,
                 2,
             );
-            if down_needs_fwht {
-                uma_quant_kernels::fwht_rows_block32(
-                    dev,
-                    &scratch.q4_moe_act,
-                    &scratch.q4_moe_act_rot,
-                    batch * k * d_ff_local,
-                );
-            }
         }
         (
             PackedMoeProj::U2I8 {
@@ -1441,7 +1495,7 @@ fn gpu_forward_inkling2_packed_moe(
                 ..
             },
         ) => {
-            moe::moe_stage1_u2_i8(
+            moe::moe_stage1_u2_i8_act(
                 dev,
                 g_b2,
                 g_sc,
@@ -1450,6 +1504,11 @@ fn gpu_forward_inkling2_packed_moe(
                 &scratch.mm_normed_fwht,
                 s1_top_idx,
                 &scratch.q4_moe_act,
+                if down_needs_fwht {
+                    Some(&scratch.q4_moe_act_rot)
+                } else {
+                    None
+                },
                 batch,
                 h,
                 d_ff_local,
@@ -1458,14 +1517,6 @@ fn gpu_forward_inkling2_packed_moe(
                 ink.situ_linear_beta,
                 2,
             );
-            if down_needs_fwht {
-                uma_quant_kernels::fwht_rows_block32(
-                    dev,
-                    &scratch.q4_moe_act,
-                    &scratch.q4_moe_act_rot,
-                    batch * k * d_ff_local,
-                );
-            }
         }
         _ => {
             return Err(ModelError::Unsupported(
@@ -1700,7 +1751,8 @@ fn gpu_inkling2_visit(
         }
     }
 
-    let normed_inputs = if layer.is_swa && messages_opt.is_none() {
+    let shared_swa_norm = layer.is_swa && messages_opt.is_none();
+    let normed_inputs = if shared_swa_norm {
         let shared = dev.empty_f32(batch * h);
         [shared.clone(), shared.clone(), shared]
     } else {
@@ -1745,46 +1797,272 @@ fn gpu_inkling2_visit(
         );
     }
 
-    // Q, K+ShortConv, V+ShortConv, Rel, Sinks
-    layer.wq.linear_maybe_npu(
-        dev,
-        npu_prefill,
-        &normed_inputs[0],
-        &scratch.q,
-        &scratch.partial_scratch,
-        batch,
-    );
-    let k_raw = dev.empty_f32(batch * kv_dim);
-    let v_raw = dev.empty_f32(batch * kv_dim);
-    layer.wk.linear_maybe_npu(
-        dev,
-        npu_prefill,
-        &normed_inputs[1],
-        &k_raw,
-        &scratch.partial_scratch,
-        batch,
-    );
-    layer.wv.linear_maybe_npu(
-        dev,
-        npu_prefill,
-        &normed_inputs[2],
-        &v_raw,
-        &scratch.partial_scratch,
-        batch,
-    );
-
-    let k_dyn = if let Some(kp) = &layer.attn_k_conv_proj {
-        let b = dev.empty_f32(batch * nkv * k_conv);
-        kp.linear(dev, &normed_inputs[1], &b, &scratch.partial_scratch, batch);
+    let n0_fwht_q8_ready = if batch == 1
+        && h.is_multiple_of(32)
+        && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
+        && scratch.x_q8_scales.len >= h / 32
+        && scratch.x_q8_sums.len >= h / 32
+        && (layer.wq.supports_fwht_q8_1_dp4a(dev)
+            || layer.attn_rel.supports_fwht_q8_1_dp4a(dev)
+            || layer.attn_sink_proj.supports_fwht_q8_1_dp4a(dev)
+            || layer.wqkv_gate.supports_fwht_q8_1_dp4a(dev)
+            || (shared_swa_norm
+                && (layer.wk.supports_fwht_q8_1_dp4a(dev)
+                    || layer.wv.supports_fwht_q8_1_dp4a(dev))))
+    {
+        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dev,
+            &normed_inputs[0],
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            h,
+        );
+        true
+    } else {
+        false
+    };
+    let share_n0_fwht = [
+        &layer.wq,
+        &layer.attn_rel,
+        &layer.attn_sink_proj,
+        &layer.wqkv_gate,
+    ]
+    .into_iter()
+    .any(|m| m.expects_fwht_input() && !(n0_fwht_q8_ready && m.supports_fwht_q8_1_dp4a(dev)))
+        || (shared_swa_norm
+            && [&layer.wk, &layer.wv].into_iter().any(|m| {
+                m.expects_fwht_input() && !(n0_fwht_q8_ready && m.supports_fwht_q8_1_dp4a(dev))
+            }));
+    let n0_rot_buf = if share_n0_fwht {
+        let needed = batch * h;
+        let b = dev.empty_f32(needed);
+        uma_quant_kernels::fwht_rows_block32(dev, &normed_inputs[0], &b, needed);
         Some(b)
     } else {
         None
     };
+
+    // Q, K+ShortConv, V+ShortConv, Rel, Sinks
+    if n0_fwht_q8_ready
+        && layer.wq.linear_prequantized_fwht_q8_1_blocksum(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &scratch.q,
+        )
+    {
+    } else if let Some(n0) = &n0_rot_buf
+        && layer.wq.expects_fwht_input()
+    {
+        layer
+            .wq
+            .linear_pre_fwht(dev, n0, &scratch.q, &scratch.partial_scratch, batch);
+    } else {
+        layer.wq.linear_maybe_npu(
+            dev,
+            npu_prefill,
+            &normed_inputs[0],
+            &scratch.q,
+            &scratch.partial_scratch,
+            batch,
+        );
+    }
+    let k_raw = dev.empty_f32(batch * kv_dim);
+    let v_raw = dev.empty_f32(batch * kv_dim);
+    let k_dyn = if let Some(kp) = &layer.attn_k_conv_proj {
+        let b = dev.empty_f32(batch * nkv * k_conv);
+        if batch == 1 && layer.wk.supports_fwht_q8_1_dp4a(dev) && kp.supports_fwht_q8_1_dp4a(dev) {
+            layer.wk.linear_with_q8_1_blocksum(
+                dev,
+                &normed_inputs[1],
+                &k_raw,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                1,
+            );
+            kp.linear_with_q8_1_reuse_x_blocksum(
+                dev,
+                &normed_inputs[1],
+                &b,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                1,
+            );
+        } else if layer.wk.expects_fwht_input() && kp.expects_fwht_input() {
+            let needed = batch * h;
+            let n1 = if scratch.partial_scratch.len >= needed {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &normed_inputs[1],
+                    &scratch.partial_scratch,
+                    needed,
+                );
+                None
+            } else {
+                let b1 = dev.empty_f32(needed);
+                uma_quant_kernels::fwht_rows_block32(dev, &normed_inputs[1], &b1, needed);
+                Some(b1)
+            };
+            let n1_ref = n1.as_ref().unwrap_or(&scratch.partial_scratch);
+            layer
+                .wk
+                .linear_pre_fwht(dev, n1_ref, &k_raw, &scratch.partial_scratch, batch);
+            kp.linear_pre_fwht(dev, n1_ref, &b, &scratch.partial_scratch, batch);
+        } else {
+            layer.wk.linear_maybe_npu(
+                dev,
+                npu_prefill,
+                &normed_inputs[1],
+                &k_raw,
+                &scratch.partial_scratch,
+                batch,
+            );
+            kp.linear(dev, &normed_inputs[1], &b, &scratch.partial_scratch, batch);
+        }
+        Some(b)
+    } else if shared_swa_norm
+        && n0_fwht_q8_ready
+        && layer.wk.linear_prequantized_fwht_q8_1_blocksum(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &k_raw,
+        )
+    {
+        None
+    } else if shared_swa_norm
+        && let Some(n0) = &n0_rot_buf
+        && layer.wk.expects_fwht_input()
+    {
+        layer
+            .wk
+            .linear_pre_fwht(dev, n0, &k_raw, &scratch.partial_scratch, batch);
+        None
+    } else if batch == 1 && layer.wk.supports_fwht_q8_1_dp4a(dev) {
+        layer.wk.linear_with_q8_1_blocksum(
+            dev,
+            &normed_inputs[1],
+            &k_raw,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs_alt,
+            &scratch.x_q8_scales_alt,
+            &scratch.x_q8_sums_alt,
+            1,
+        );
+        None
+    } else {
+        layer.wk.linear_maybe_npu(
+            dev,
+            npu_prefill,
+            &normed_inputs[1],
+            &k_raw,
+            &scratch.partial_scratch,
+            batch,
+        );
+        None
+    };
     let v_dyn = if let Some(vp) = &layer.attn_v_conv_proj {
         let b = dev.empty_f32(batch * nkv * k_conv);
-        vp.linear(dev, &normed_inputs[2], &b, &scratch.partial_scratch, batch);
+        if batch == 1 && layer.wv.supports_fwht_q8_1_dp4a(dev) && vp.supports_fwht_q8_1_dp4a(dev) {
+            layer.wv.linear_with_q8_1_blocksum(
+                dev,
+                &normed_inputs[2],
+                &v_raw,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                1,
+            );
+            vp.linear_with_q8_1_reuse_x_blocksum(
+                dev,
+                &normed_inputs[2],
+                &b,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                1,
+            );
+        } else if layer.wv.expects_fwht_input() && vp.expects_fwht_input() {
+            let needed = batch * h;
+            let n2 = if scratch.partial_scratch.len >= needed {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &normed_inputs[2],
+                    &scratch.partial_scratch,
+                    needed,
+                );
+                None
+            } else {
+                let b2 = dev.empty_f32(needed);
+                uma_quant_kernels::fwht_rows_block32(dev, &normed_inputs[2], &b2, needed);
+                Some(b2)
+            };
+            let n2_ref = n2.as_ref().unwrap_or(&scratch.partial_scratch);
+            layer
+                .wv
+                .linear_pre_fwht(dev, n2_ref, &v_raw, &scratch.partial_scratch, batch);
+            vp.linear_pre_fwht(dev, n2_ref, &b, &scratch.partial_scratch, batch);
+        } else {
+            layer.wv.linear_maybe_npu(
+                dev,
+                npu_prefill,
+                &normed_inputs[2],
+                &v_raw,
+                &scratch.partial_scratch,
+                batch,
+            );
+            vp.linear(dev, &normed_inputs[2], &b, &scratch.partial_scratch, batch);
+        }
         Some(b)
+    } else if shared_swa_norm
+        && n0_fwht_q8_ready
+        && layer.wv.linear_prequantized_fwht_q8_1_blocksum(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &v_raw,
+        )
+    {
+        None
+    } else if shared_swa_norm
+        && let Some(n0) = &n0_rot_buf
+        && layer.wv.expects_fwht_input()
+    {
+        layer
+            .wv
+            .linear_pre_fwht(dev, n0, &v_raw, &scratch.partial_scratch, batch);
+        None
+    } else if batch == 1 && layer.wv.supports_fwht_q8_1_dp4a(dev) {
+        layer.wv.linear_with_q8_1_blocksum(
+            dev,
+            &normed_inputs[2],
+            &v_raw,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs_alt,
+            &scratch.x_q8_scales_alt,
+            &scratch.x_q8_sums_alt,
+            1,
+        );
+        None
     } else {
+        layer.wv.linear_maybe_npu(
+            dev,
+            npu_prefill,
+            &normed_inputs[2],
+            &v_raw,
+            &scratch.partial_scratch,
+            batch,
+        );
         None
     };
 
@@ -1858,13 +2136,30 @@ fn gpu_inkling2_visit(
     norm::rms_norm_no_weight(dev, &v_conv_out, &v_normed, batch * nkv, hd, eps);
 
     let r_raw = dev.empty_f32(batch * nh * ink.n_rel);
-    layer.attn_rel.linear(
-        dev,
-        &normed_inputs[0],
-        &r_raw,
-        &scratch.partial_scratch,
-        batch,
-    );
+    if n0_fwht_q8_ready
+        && layer.attn_rel.linear_prequantized_fwht_q8_1_blocksum(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &r_raw,
+        )
+    {
+    } else if let Some(n0) = &n0_rot_buf
+        && layer.attn_rel.expects_fwht_input()
+    {
+        layer
+            .attn_rel
+            .linear_pre_fwht(dev, n0, &r_raw, &scratch.partial_scratch, batch);
+    } else {
+        layer.attn_rel.linear(
+            dev,
+            &normed_inputs[0],
+            &r_raw,
+            &scratch.partial_scratch,
+            batch,
+        );
+    }
     let r_clipped = dev.empty_f32(batch * nh * ink.n_rel);
     norm::l2_clip_rows(
         dev,
@@ -1900,13 +2195,34 @@ fn gpu_inkling2_visit(
     );
 
     let sink_logits = dev.empty_f32(batch * nh);
-    layer.attn_sink_proj.linear(
-        dev,
-        &normed_inputs[0],
-        &sink_logits,
-        &scratch.partial_scratch,
-        batch,
-    );
+    if n0_fwht_q8_ready
+        && layer.attn_sink_proj.linear_prequantized_fwht_q8_1_blocksum(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &sink_logits,
+        )
+    {
+    } else if let Some(n0) = &n0_rot_buf
+        && layer.attn_sink_proj.expects_fwht_input()
+    {
+        layer.attn_sink_proj.linear_pre_fwht(
+            dev,
+            n0,
+            &sink_logits,
+            &scratch.partial_scratch,
+            batch,
+        );
+    } else {
+        layer.attn_sink_proj.linear(
+            dev,
+            &normed_inputs[0],
+            &sink_logits,
+            &scratch.partial_scratch,
+            batch,
+        );
+    }
 
     let win = if layer.is_swa {
         cfg.frontier.sliding_window
@@ -1939,14 +2255,31 @@ fn gpu_inkling2_visit(
     );
 
     let attn_gate = dev.empty_f32(batch * nh * hd);
-    layer.wqkv_gate.linear_maybe_npu(
-        dev,
-        npu_prefill,
-        &normed_inputs[0],
-        &attn_gate,
-        &scratch.partial_scratch,
-        batch,
-    );
+    if n0_fwht_q8_ready
+        && layer.wqkv_gate.linear_prequantized_fwht_q8_1_blocksum(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &attn_gate,
+        )
+    {
+    } else if let Some(n0) = &n0_rot_buf
+        && layer.wqkv_gate.expects_fwht_input()
+    {
+        layer
+            .wqkv_gate
+            .linear_pre_fwht(dev, n0, &attn_gate, &scratch.partial_scratch, batch);
+    } else {
+        layer.wqkv_gate.linear_maybe_npu(
+            dev,
+            npu_prefill,
+            &normed_inputs[0],
+            &attn_gate,
+            &scratch.partial_scratch,
+            batch,
+        );
+    }
     activation::sigmoid_mul(
         dev,
         &scratch.attn_out,
@@ -1954,14 +2287,27 @@ fn gpu_inkling2_visit(
         &scratch.attn_out,
         batch * nh * hd,
     );
-    layer.wo.linear_maybe_npu(
-        dev,
-        npu_prefill,
-        &scratch.attn_out,
-        &scratch.x,
-        &scratch.partial_scratch,
-        batch,
-    );
+    if batch == 1 && layer.wo.supports_fwht_q8_1_dp4a(dev) {
+        layer.wo.linear_with_q8_1_blocksum(
+            dev,
+            &scratch.attn_out,
+            &scratch.x,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs_alt,
+            &scratch.x_q8_scales_alt,
+            &scratch.x_q8_sums_alt,
+            1,
+        );
+    } else {
+        layer.wo.linear_maybe_npu(
+            dev,
+            npu_prefill,
+            &scratch.attn_out,
+            &scratch.x,
+            &scratch.partial_scratch,
+            batch,
+        );
+    }
     if let Some(d) = dist
         && d.is_tp()
     {
@@ -2309,10 +2655,11 @@ fn gpu_forward_inkling2_core(
     verify_k: usize,
     npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
-    if kv.config.dtype == KvDType::Q4H {
-        return Err(ModelError::Unsupported(
-            "KvDType::Q4H is not supported for Inkling2/Inkling2Loop; use Q8_0 or F16 to preserve relative-position and gate accuracy".to_owned(),
-        ));
+    if kv.config.dtype.uses_fwht() {
+        return Err(ModelError::Unsupported(format!(
+            "KvDType::{:?} is not supported for Inkling2/Inkling2Loop; use Q8_0 or F16 to preserve relative-position and gate accuracy",
+            kv.config.dtype
+        )));
     }
 
     let t_total = Instant::now();
@@ -2637,7 +2984,6 @@ fn gpu_forward_inkling2_core(
             0,
             lm_batch * h,
         );
-        norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, lm_batch, h, eps);
         let local_vocab = output_head.rows();
         let logits_dst = if lm_batch > 1 {
             scratch.ensure_verify_logits(dev, lm_batch, local_vocab);
@@ -2645,13 +2991,45 @@ fn gpu_forward_inkling2_core(
         } else {
             &scratch.logits
         };
-        output_head.linear(
-            dev,
-            &scratch.normed,
-            logits_dst,
-            &scratch.partial_scratch,
-            lm_batch,
-        );
+        if lm_batch == 1
+            && output_head.supports_fwht_q8_1_dp4a(dev)
+            && h.is_multiple_of(32)
+            && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
+            && scratch.x_q8_scales.len >= h / 32
+            && scratch.x_q8_sums.len >= h / 32
+        {
+            norm::rms_norm_fwht_q8_1_blocksum(
+                dev,
+                &last_h,
+                output_norm,
+                &scratch.normed,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                1,
+                h,
+                eps,
+            );
+            output_head.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                logits_dst,
+            );
+        } else {
+            norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, lm_batch, h, eps);
+            output_head.linear_with_q8_1_blocksum(
+                dev,
+                &scratch.normed,
+                logits_dst,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                lm_batch,
+            );
+        }
         let vocab_offset = if is_tp {
             dist.filter(|d| d.vocab_sharded)
                 .map_or(0, |d| d.vocab_offset)

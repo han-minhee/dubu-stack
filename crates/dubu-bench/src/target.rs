@@ -108,6 +108,11 @@ pub struct NativeEngineTarget {
     pub dist_mode: String,
     pub world_size: usize,
     pub transport: Option<String>,
+    pub speculative_ngram: bool,
+    pub speculative_mtp: bool,
+    pub speculative_self_draft: bool,
+    pub speculative_draft_k: usize,
+    pub moe_spec_expert_budget: Option<usize>,
 }
 
 impl NativeEngineTarget {
@@ -147,7 +152,28 @@ impl NativeEngineTarget {
             dist_mode: dist_mode.into(),
             world_size,
             transport,
+            speculative_ngram: false,
+            speculative_mtp: false,
+            speculative_self_draft: false,
+            speculative_draft_k: 0,
+            moe_spec_expert_budget: None,
         })
+    }
+
+    pub fn with_speculative(
+        mut self,
+        ngram: bool,
+        mtp: bool,
+        self_draft: bool,
+        draft_k: usize,
+        moe_spec_expert_budget: Option<usize>,
+    ) -> Self {
+        self.speculative_ngram = ngram;
+        self.speculative_mtp = mtp;
+        self.speculative_self_draft = self_draft;
+        self.speculative_draft_k = draft_k;
+        self.moe_spec_expert_budget = moe_spec_expert_budget;
+        self
     }
 
     pub fn tokenizer_sha256(&self) -> String {
@@ -248,6 +274,11 @@ impl NativeEngineTarget {
             top_p: req.top_p,
             seed: req.seed,
             stop_tokens: req.stop_tokens.clone(),
+            speculative_ngram: self.speculative_ngram,
+            speculative_mtp: self.speculative_mtp,
+            speculative_self_draft: self.speculative_self_draft,
+            speculative_draft_k: self.speculative_draft_k,
+            moe_spec_expert_budget: self.moe_spec_expert_budget,
             ..GenerateParams::default()
         };
         let t0 = Instant::now();
@@ -820,6 +851,11 @@ impl<'a> BenchTarget<'a> {
                 let dist_mode = t.dist_mode.clone();
                 let world_size = t.world_size;
                 let transport = t.transport.clone();
+                let speculative_ngram = t.speculative_ngram;
+                let speculative_mtp = t.speculative_mtp;
+                let speculative_self_draft = t.speculative_self_draft;
+                let speculative_draft_k = t.speculative_draft_k;
+                let moe_spec_expert_budget = t.moe_spec_expert_budget;
                 let req_owned = req.clone();
                 let slo_owned = slo.clone();
                 tokio::task::spawn_blocking(move || {
@@ -834,6 +870,11 @@ impl<'a> BenchTarget<'a> {
                         dist_mode,
                         world_size,
                         transport,
+                        speculative_ngram,
+                        speculative_mtp,
+                        speculative_self_draft,
+                        speculative_draft_k,
+                        moe_spec_expert_budget,
                     };
                     wrapper.generate(&req_owned, &slo_owned)
                 })

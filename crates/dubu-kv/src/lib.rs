@@ -114,6 +114,18 @@ impl KvDType {
         matches!(self, Self::K4V3H | Self::K4V2H)
     }
 
+    pub const fn uses_fwht(self) -> bool {
+        matches!(self, Self::Q4H | Self::K4V3H | Self::K4V2H)
+    }
+
+    pub const fn v_q_bits(self) -> u32 {
+        match self {
+            Self::K4V3H => 3,
+            Self::K4V2H => 2,
+            _ => 4,
+        }
+    }
+
     pub const fn min_words_per_head(self, head_dim: usize) -> usize {
         match self {
             Self::F16 => head_dim / 2,

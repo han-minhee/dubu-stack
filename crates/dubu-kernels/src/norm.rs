@@ -1015,7 +1015,7 @@ pub fn fused_add_rms_norm(
 }
 
 #[cube]
-fn shuffle_fwht32_lane(mut v: f32, lane32: u32) -> f32 {
+pub(crate) fn shuffle_fwht32_lane(mut v: f32, lane32: u32) -> f32 {
     let p1 = plane_shuffle_xor(v, 1u32);
     v = select((lane32 & 1u32) != 0u32, p1 - v, v + p1);
     let p2 = plane_shuffle_xor(v, 2u32);
@@ -1357,6 +1357,56 @@ pub fn fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
             rows * cols,
         );
     }
+}
+
+/// Single-node fused RMSNorm + block-32 FWHT + `Q8_1_BlockSum` (`q8_qs`, `q8_scales`, `q8_sums`).
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_fwht_q8_1_blocksum(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    weight: &GpuBuffer,
+    normed: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    q8_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
+        dev, x, None, None, weight, normed, q8_qs, q8_scales, q8_sums, rows, cols, eps,
+    );
+}
+
+/// Single-node fused Residual Add (`residual += delta`) + RMSNorm + block-32 FWHT + `Q8_1_BlockSum`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_add_rms_norm_fwht_q8_1_blocksum(
+    dev: &UmaDevice,
+    residual: &GpuBuffer,
+    delta: &GpuBuffer,
+    weight: &GpuBuffer,
+    normed: &GpuBuffer,
+    q8_qs: &GpuBuffer,
+    q8_scales: &GpuBuffer,
+    q8_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    fused_add_comm_bf16_rms_norm_fwht_q8_1_blocksum(
+        dev,
+        residual,
+        Some(delta),
+        None,
+        weight,
+        normed,
+        q8_qs,
+        q8_scales,
+        q8_sums,
+        rows,
+        cols,
+        eps,
+    );
 }
 
 /// Fused `residual += delta_local + peer_bf16` + RMSNorm + block-32 FWHT (`normed` & `normed_fwht`).
