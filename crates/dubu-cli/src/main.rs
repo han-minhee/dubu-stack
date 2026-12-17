@@ -1,6 +1,7 @@
 mod eval;
 mod lora_cmd;
 mod media;
+mod npu_bench;
 mod ops;
 mod quant_lab;
 mod quantize;
@@ -169,6 +170,21 @@ struct NpuOffloadArgs {
     /// Optional small GGUF / shard draft model for heterogeneous speculative decoding
     #[arg(long)]
     npu_draft_model: Option<PathBuf>,
+    /// Optional external NPU draft server URL (e.g. http://127.0.0.1:52625)
+    #[arg(long)]
+    npu_draft_url: Option<String>,
+    /// Enable/disable asynchronous background lookahead for external NPU drafting
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    npu_async_draft: Option<bool>,
+    /// Enable/disable concurrent GPU||NPU split execution on parallel branches / shared experts
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    npu_parallel_split: Option<bool>,
+    /// Maximum host RAM (MiB) reserved for cached NPU FP16 prefill weights
+    #[arg(long)]
+    npu_max_ram_mb: Option<u64>,
+    /// Number of tail WDDM-overflow layers allowed on NPU
+    #[arg(long)]
+    npu_overflow_layers: Option<usize>,
     /// Number of speculative draft tokens proposed per step (1..=16)
     #[arg(long)]
     npu_draft_tokens: Option<usize>,
@@ -205,6 +221,21 @@ impl NpuOffloadArgs {
         }
         if let Some(ref path) = self.npu_draft_model {
             dst.draft_model = Some(path.clone());
+        }
+        if let Some(ref url) = self.npu_draft_url {
+            dst.draft_url = Some(url.clone());
+        }
+        if let Some(v) = self.npu_async_draft {
+            dst.async_draft = v;
+        }
+        if let Some(v) = self.npu_parallel_split {
+            dst.parallel_split = v;
+        }
+        if let Some(mb) = self.npu_max_ram_mb {
+            dst.max_npu_ram_bytes = Some(mb.saturating_mul(1024 * 1024));
+        }
+        if let Some(n) = self.npu_overflow_layers {
+            dst.wddm_overflow_layers = Some(n);
         }
         if let Some(tokens) = self.npu_draft_tokens {
             dst.draft_tokens = tokens.clamp(1, 16);
@@ -285,6 +316,8 @@ enum Commands {
         model: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         synthetic: bool,
+        #[arg(long = "npu", default_value_t = false)]
+        npu_bench: bool,
         #[arg(long, default_value_t = false)]
         save_calibration: bool,
         #[arg(long, default_value_t = false)]
@@ -690,6 +723,7 @@ async fn async_main() -> Result<()> {
         Commands::Bench {
             model,
             synthetic,
+            npu_bench: run_npu,
             save_calibration,
             quant_lab,
             profile,
@@ -726,6 +760,7 @@ async fn async_main() -> Result<()> {
                 dev,
                 model,
                 synthetic,
+                run_npu,
                 save_calibration,
                 quant_lab,
                 profile,
@@ -1164,6 +1199,18 @@ fn cmd_config(dev: &UmaDevice, stack: &StackConfig, json: bool) -> Result<()> {
         stack.npu.effective_ngram_n()
     );
     println!("    prefill_min_batch    : {}", stack.npu.prefill_min_batch);
+    println!("    parallel_split       : {}", stack.npu.parallel_split);
+    println!("    async_draft          : {}", stack.npu.async_draft);
+    println!(
+        "    max_npu_ram_mib      : {}",
+        stack.npu.max_npu_ram_bytes.map_or_else(
+            || "auto".to_owned(),
+            |b| format!("{:.1}", b as f64 / (1024.0 * 1024.0))
+        )
+    );
+    if let Some(ref url) = stack.npu.draft_url {
+        println!("    draft_url            : {url}");
+    }
     println!(
         "    min_speedup_ratio    : {:.2}",
         stack.npu.effective_min_speedup_ratio()
@@ -1429,10 +1476,11 @@ fn cmd_info(
                 .map_or_else(|| "auto".to_owned(), |f| format!("{:.0}%", f * 100.0))
         );
         println!(
-            "  NPU              : mode={}, draft_tokens={}, prefill_min_batch={}, max_cache={:.0} MiB",
+            "  NPU              : mode={}, draft_tokens={}, prefill_min_batch={}, parallel_split={}, max_cache={:.0} MiB",
             cfg.npu.mode.as_str(),
             cfg.npu.draft_tokens,
             cfg.npu.prefill_min_batch,
+            cfg.npu.parallel_split,
             cfg.npu.max_cache_bytes as f64 / (1024.0 * 1024.0)
         );
         println!(
@@ -1572,10 +1620,12 @@ fn cmd_run(
             || npu.fallback_count > 0)
     {
         eprintln!(
-            "npu offload: backend={} mode={} gemm_ops={} prefill_chunks={} ({:.2} ms) draft={}/{} ({:.2} ms) fallbacks={}",
+            "npu offload: backend={} mode={} gemm_ops={} concurrent={} shared_exp={} prefill_chunks={} ({:.2} ms) draft={}/{} ({:.2} ms) fallbacks={}",
             npu.backend,
             npu.mode.as_str(),
             npu.gemm_ops_offloaded,
+            npu.concurrent_branch_ops,
+            npu.shared_expert_ops,
             npu.prefill_chunks_offloaded,
             npu.prefill_ms,
             npu.draft_tokens_accepted,
@@ -1783,6 +1833,7 @@ fn cmd_bench(
     dev: UmaDevice,
     model: Option<PathBuf>,
     synthetic: bool,
+    run_npu: bool,
     save_calibration: bool,
     quant_lab: bool,
     profile: bool,
@@ -1803,13 +1854,20 @@ fn cmd_bench(
 ) -> Result<()> {
     cmd_info(&dev, Some(stack), Some(npu_probe))?;
     println!();
+    if run_npu {
+        npu_bench::run_npu_bench(&dev, stack, npu_probe, save_calibration, iters)?;
+        if !synthetic && !quant_lab && model.is_none() {
+            return Ok(());
+        }
+        println!();
+    }
     if quant_lab {
         quant_lab::run_quant_lab(&dev, iters)?;
         if !synthetic && model.is_none() {
             return Ok(());
         }
     }
-    if synthetic || (model.is_none() && !quant_lab) {
+    if synthetic || (model.is_none() && !quant_lab && !run_npu) {
         let (read_gbs, copy_gbs) = run_synthetic_bench(&dev, iters)?;
         if save_calibration {
             let cal = HardwareCalibration {
@@ -1932,6 +1990,22 @@ fn cmd_bench(
                 stats.comm_ms,
                 stats.allreduce_calls,
             );
+            if let Some(ref npu_st) = stats.npu
+                && (npu_st.gemm_ops_offloaded > 0
+                    || npu_st.draft_steps > 0
+                    || npu_st.fallback_count > 0)
+            {
+                println!(
+                    "  npu: backend={} mode={} gemm_ops={} concurrent={} shared_exp={} npu_prefill={:.1} ms fallbacks={}",
+                    npu_st.backend,
+                    npu_st.mode.as_str(),
+                    npu_st.gemm_ops_offloaded,
+                    npu_st.concurrent_branch_ops,
+                    npu_st.shared_expert_ops,
+                    npu_st.prefill_ms,
+                    npu_st.fallback_count,
+                );
+            }
             if stats.draft_proposed_tokens > 0 {
                 println!(
                     "  speculative: accepted {}/{} draft tokens ({:.1}% accept)",

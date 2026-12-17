@@ -37,6 +37,25 @@ impl NpuProvider for BuiltinVendorProvider {
             .into_iter()
             .find(|c| c.available && c.vendor == self.vendor)
     }
+
+    fn create_gemm_executor(&self, cap: &NpuCapability) -> Option<Arc<dyn NpuGemmExecutor>> {
+        #[cfg(target_os = "windows")]
+        if self.vendor == NpuVendor::QualcommHexagon
+            && cap.supports_raw_gemm
+            && let Some(qnn_path) = cap.runtime_path.as_deref()
+        {
+            match crate::backend::qnn_htp::windows_ort_qnn::OrtQnnHtpExecutor::try_new(
+                qnn_path, None,
+            ) {
+                Ok(exec) => return Some(Arc::new(exec)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to initialize ORT QNN HTP executor");
+                }
+            }
+        }
+        let _ = cap;
+        None
+    }
 }
 
 /// Registry of NPU providers supporting vendor filtering, TOPS-ranked auto selection,

@@ -129,6 +129,10 @@ pub enum NpuZeroCopyKind {
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Configuration for automatic NPU offloading, speculative drafting, and background compilation caching.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,14 +142,24 @@ pub struct NpuOffloadConfig {
     pub preferred_vendor: Option<NpuVendor>,
     /// Optional small GGUF / shard draft model path for heterogeneous speculative decoding.
     pub draft_model: Option<PathBuf>,
+    /// Optional HTTP OpenAI-compatible external NPU drafter endpoint (e.g. FastFlowLM on XDNA 2).
+    pub draft_url: Option<String>,
     /// Number of speculative tokens proposed per step (clamped to `1..=16`).
     pub draft_tokens: usize,
     /// Maximum batch size used by an attached draft engine (`1..=64`).
     pub draft_max_batch: usize,
+    /// Pipeline NPU speculative draft lookahead concurrently with GPU verification / RDMA bubbles.
+    #[serde(default = "default_true")]
+    pub async_draft: bool,
     /// N-gram window length for fallback prompt-lookup drafting (`1..=8`).
     pub ngram_n: usize,
     /// Minimum batch size (`M`) before prefill matmul offload is considered (`>= 16`).
     pub prefill_min_batch: usize,
+    /// Allow concurrent GPU||NPU branch splitting during prefill (`Gate`||`Up`, `Routed MoE`||`Shared Expert`).
+    #[serde(default = "default_true")]
+    pub parallel_split: bool,
+    /// Optional explicit count of layers kept in non-WDDM host RAM for NPU/hybrid overflow execution.
+    pub wddm_overflow_layers: Option<usize>,
     /// Minimum predicted `t_gpu / t_npu` speedup ratio required in `Auto`/`Hybrid` mode (`1.0..=5.0`).
     pub min_speedup_ratio: f64,
     /// Trip NPU circuit breaker after this many consecutive runtime fallbacks (`0` = disabled).
@@ -168,10 +182,14 @@ impl Default for NpuOffloadConfig {
             mode: NpuMode::Auto,
             preferred_vendor: None,
             draft_model: None,
+            draft_url: None,
             draft_tokens: 4,
             draft_max_batch: 16,
+            async_draft: true,
             ngram_n: 3,
             prefill_min_batch: 64,
+            parallel_split: true,
+            wddm_overflow_layers: None,
             min_speedup_ratio: 1.10,
             max_consecutive_fallbacks: 3,
             max_concurrent_jobs: 1,
@@ -192,6 +210,13 @@ impl NpuOffloadConfig {
             4 * GIB
         } else {
             2 * GIB
+        };
+        let default_npu_ram = if system_ram_bytes >= 64 * GIB {
+            Some(4 * GIB)
+        } else if system_ram_bytes >= 32 * GIB {
+            Some(2 * GIB)
+        } else {
+            Some(GIB)
         };
 
         let (prefill_min_batch, draft_tokens, max_concurrent_jobs) = if !npu.available {
@@ -236,17 +261,21 @@ impl NpuOffloadConfig {
             mode: NpuMode::Auto,
             preferred_vendor: None,
             draft_model: None,
+            draft_url: None,
             draft_tokens,
             draft_max_batch: 16,
+            async_draft: true,
             ngram_n: 3,
             prefill_min_batch,
+            parallel_split: true,
+            wddm_overflow_layers: None,
             min_speedup_ratio: 1.10,
             max_consecutive_fallbacks: 3,
             max_concurrent_jobs,
             cache_dir: None,
             max_cache_bytes,
             wait_compile: false,
-            max_npu_ram_bytes: None,
+            max_npu_ram_bytes: default_npu_ram,
         }
     }
 
@@ -382,7 +411,10 @@ impl NpuCalibration {
                 }
             }
             TargetFamily::QualcommAdreno => {
-                if gpu.estimated_bandwidth_gbs >= 200.0 {
+                if !gpu.supports_cmma {
+                    // Measured Adreno X2-90 wgpu tiled FP32 prefill (~135-450 GFLOP/s without CMMA).
+                    450.0
+                } else if gpu.estimated_bandwidth_gbs >= 200.0 {
                     3_500.0
                 } else {
                     2_000.0
@@ -393,7 +425,11 @@ impl NpuCalibration {
             TargetFamily::Cpu => 250.0,
         };
         let npu_prefill_gflops = if npu.available && npu.supports_raw_gemm {
-            (npu.estimated_tops * 200.0).max(500.0)
+            match npu.vendor {
+                NpuVendor::QualcommHexagon if npu.estimated_tops >= 70.0 => 2_200.0,
+                NpuVendor::QualcommHexagon => 1_200.0,
+                _ => (npu.estimated_tops * 200.0).max(500.0),
+            }
         } else {
             0.0
         };
@@ -493,6 +529,14 @@ pub struct NpuRuntimeStats {
     pub circuit_open: bool,
     #[serde(default)]
     pub active_jobs: usize,
+    #[serde(default)]
+    pub concurrent_branch_ops: u64,
+    #[serde(default)]
+    pub shared_expert_ops: u64,
+    #[serde(default)]
+    pub overflow_layer_ops: u64,
+    #[serde(default)]
+    pub npu_measured_gflops: f64,
 }
 
 #[cfg(test)]
@@ -545,12 +589,54 @@ mod tests {
         let cfg = NpuOffloadConfig {
             draft_tokens: 99,
             prefill_min_batch: 4,
+            draft_url: Some("http://127.0.0.1:52625".into()),
+            wddm_overflow_layers: Some(6),
             ..NpuOffloadConfig::default()
         };
         assert_eq!(cfg.effective_draft_tokens(), 16);
         assert_eq!(cfg.effective_prefill_min_batch(), 16);
+        assert!(cfg.parallel_split);
+        assert!(cfg.async_draft);
         let json = serde_json::to_string(&cfg).unwrap();
         let round: NpuOffloadConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(round, cfg);
+
+        // Legacy minimal JSON still deserializes with safe defaults.
+        let legacy: NpuOffloadConfig = serde_json::from_str(r#"{"mode":"auto"}"#).unwrap();
+        assert!(legacy.parallel_split);
+        assert!(legacy.async_draft);
+        assert_eq!(legacy.draft_url, None);
+    }
+
+    #[test]
+    fn win01_hexagon_v81_calibration_offloads_prefill() {
+        let gpu = DeviceProfile::detect(
+            "Qualcomm(R) Adreno(TM) X2-90 GPU",
+            "wgpu",
+            64,
+            32768,
+            false,
+            true,
+        );
+        let npu = NpuCapability {
+            available: true,
+            vendor: NpuVendor::QualcommHexagon,
+            backend: NpuBackendKind::QualcommQnnHtp,
+            device_name: "Qualcomm Hexagon NPU (V81)".into(),
+            arch_id: "hexagon-v81".into(),
+            estimated_tops: 80.0,
+            supported_dtypes: vec![DType::F16, DType::Q8_0, DType::Q4_0],
+            supports_raw_gemm: true,
+            supports_stateful_kv: true,
+            zero_copy: NpuZeroCopyKind::FastRpcSharedMem,
+            runtime_path: None,
+            unavailable_reason: None,
+            fingerprint: "v81".into(),
+        };
+        let cal = NpuCalibration::default_for_hardware(&gpu, &npu, 32);
+        assert_eq!(cal.gpu_prefill_gflops, 450.0);
+        assert_eq!(cal.npu_prefill_gflops, 2_200.0);
+        assert!(cal.should_offload_prefill(64, 4096, 4096));
+        assert!(!cal.should_offload_prefill(16, 4096, 4096));
     }
 }

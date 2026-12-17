@@ -1,4 +1,4 @@
-use dubu_core::{DType, f16_bits_to_f32};
+use dubu_core::{DType, f16_bits_to_f32, f32_to_f16_bits};
 use rayon::prelude::*;
 
 use crate::backend::{DraftTokenSource, NpuGemmExecutor};
@@ -14,7 +14,53 @@ impl NpuGemmExecutor for ReferenceNpuGemm {
     }
 
     fn supports_dtype(&self, dtype: DType) -> bool {
-        matches!(dtype, DType::Q8_0 | DType::Q4_0)
+        matches!(dtype, DType::F16 | DType::Q8_0 | DType::Q4_0)
+    }
+
+    fn supports_f16_gemm(&self) -> bool {
+        true
+    }
+
+    fn gemm_f16(
+        &self,
+        x_f16: &[u16],
+        w_kn_f16: &[u16],
+        batch: usize,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Vec<u16>> {
+        let x_f32: Vec<f32> = x_f16.par_iter().map(|&b| f16_bits_to_f32(b)).collect();
+        let y_f32 = self.gemm_f32_with_f16_weights(&x_f32, w_kn_f16, batch, cols, rows)?;
+        Ok(y_f32.par_iter().map(|&v| f32_to_f16_bits(v)).collect())
+    }
+
+    fn gemm_f32_with_f16_weights(
+        &self,
+        x_f32: &[f32],
+        w_kn_f16: &[u16],
+        batch: usize,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Vec<f32>> {
+        if x_f32.len() < batch * cols || w_kn_f16.len() < cols * rows {
+            return Err(NpuError::ShapeMismatch(format!(
+                "reference f16 GEMM buffer mismatch for [{batch}x{cols}x{rows}]"
+            )));
+        }
+        let mut out = vec![0.0f32; batch * rows];
+        out.par_chunks_mut(rows)
+            .enumerate()
+            .for_each(|(b_idx, out_row)| {
+                let x_row = &x_f32[b_idx * cols..(b_idx + 1) * cols];
+                out_row.fill(0.0);
+                for (k_idx, &xv) in x_row.iter().enumerate() {
+                    let w_row = &w_kn_f16[k_idx * rows..(k_idx + 1) * rows];
+                    for (dst, &wb) in out_row.iter_mut().zip(w_row.iter()) {
+                        *dst += xv * f16_bits_to_f32(wb);
+                    }
+                }
+            });
+        Ok(out)
     }
 
     fn gemm_q8_0_soa(
@@ -326,5 +372,84 @@ mod tests {
         s2.reset_circuit();
         assert!(!s2.is_circuit_open());
         assert!(s2.should_offload_prefill_gemm(DType::Q8_0, 16, 64, 64));
+    }
+
+    #[test]
+    fn host_fp16_cache_pins_without_thrashing_when_full() {
+        let cfg = NpuOffloadConfig {
+            mode: NpuMode::Hybrid,
+            max_npu_ram_bytes: Some(16), // Fits 8 u16 values total
+            ..NpuOffloadConfig::default()
+        };
+        let session = crate::NpuSession::with_reference_executor(cfg);
+        let mut builds = 0usize;
+
+        let w1 = session
+            .get_or_pin_f16_weights(1, 8, || {
+                builds += 1;
+                Ok(vec![1u16; 4])
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(w1.len(), 4);
+        assert_eq!(builds, 1);
+
+        let w2 = session
+            .get_or_pin_f16_weights(2, 8, || {
+                builds += 1;
+                Ok(vec![2u16; 4])
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(w2.len(), 4);
+        assert_eq!(builds, 2);
+
+        // Cache is now full (16/16 bytes); key 3 must return Ok(None) WITHOUT calling build
+        // or evicting keys 1 and 2.
+        let w3 = session
+            .get_or_pin_f16_weights(3, 8, || {
+                builds += 1;
+                Ok(vec![3u16; 4])
+            })
+            .unwrap();
+        assert!(w3.is_none());
+        assert_eq!(builds, 2);
+
+        // Key 1 remains pinned.
+        let w1_hit = session
+            .get_or_pin_f16_weights(1, 8, || {
+                builds += 1;
+                Ok(vec![9u16; 4])
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(*w1_hit, vec![1u16; 4]);
+        assert_eq!(builds, 2);
+    }
+
+    #[test]
+    fn hybrid_parallel_split_respects_calibration_min_batch_and_mac_floor() {
+        let cfg = NpuOffloadConfig {
+            mode: NpuMode::Hybrid,
+            prefill_min_batch: 32,
+            parallel_split: true,
+            ..NpuOffloadConfig::default()
+        };
+        let mut session = crate::NpuSession::with_reference_executor(cfg);
+        session.calibration = dubu_core::NpuCalibration {
+            hardware_fingerprint: "test".into(),
+            gpu_prefill_gflops: 1200.0,
+            npu_prefill_gflops: 1100.0,
+            handoff_overhead_us: 180.0,
+            recommended_prefill_min_batch: 128,
+        };
+
+        // Below calibrated min_batch (64 < 128) -> skipped in Hybrid even for large matrices.
+        assert!(!session.should_parallel_split_gemm(DType::Q8_0, 64, 4096, 4096));
+        // At calibrated min_batch (128) but tiny shared-expert matrix (128*512*2048 < 128*2048*2048) -> skipped.
+        assert!(!session.should_parallel_split_gemm(DType::Q8_0, 128, 512, 2048));
+        // At calibrated min_batch (128) and meeting the MAC floor (>= 128*2048*2048) -> enabled.
+        assert!(session.should_parallel_split_gemm(DType::Q8_0, 128, 2048, 2048));
+        assert!(session.should_parallel_split_gemm(DType::Q8_0, 128, 4096, 4096));
     }
 }

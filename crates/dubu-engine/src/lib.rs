@@ -366,6 +366,7 @@ pub struct Engine {
     pub budget: UmaMemoryBudget,
     pub npu: Arc<NpuSession>,
     draft_engine: Option<Arc<Engine>>,
+    npu_draft_source: Option<Mutex<Box<dyn dubu_npu::DraftTokenSource>>>,
     kv: Mutex<PagedKvCache>,
     context_len: usize,
     kv_block_size: usize,
@@ -795,12 +796,66 @@ impl Engine {
             }
         }
 
+        let mut npu_draft_source: Option<Mutex<Box<dyn dubu_npu::DraftTokenSource>>> = None;
+        if (!is_dist_run || rank == 0)
+            && cfg.npu_offload.mode != NpuMode::Off
+            && cfg.npu_offload.mode.allows_draft()
+            && let Some(draft_url) = &cfg.npu_offload.draft_url
+        {
+            let draft_model_name = cfg
+                .npu_offload
+                .draft_model
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("default");
+            let enc_tok = tokenizer.clone();
+            let dec_tok = tokenizer.clone();
+            let codec: dubu_npu::TokenCodec = (
+                Box::new(move |ids: &[u32]| Ok(enc_tok.decode(ids, false))),
+                Box::new(move |text: &str| Ok(dec_tok.encode(text, false))),
+            );
+            match dubu_npu::HttpNpuDraftSource::new(
+                draft_url,
+                draft_model_name,
+                std::time::Duration::from_millis(500),
+                codec,
+            ) {
+                Ok(http_src) => {
+                    let src: Box<dyn dubu_npu::DraftTokenSource> = if cfg.npu_offload.async_draft {
+                        Box::new(dubu_npu::AsyncSpeculativeDrafter::spawn(Box::new(http_src)))
+                    } else {
+                        Box::new(http_src)
+                    };
+                    npu_draft_source = Some(Mutex::new(src));
+                }
+                Err(e) => {
+                    npu.record_fallback(format!("NPU HTTP draft source init failed: {e}"));
+                }
+            }
+        }
+
         let mut draft_engine = None;
         if !is_dist_run
             && cfg.npu_offload.mode != NpuMode::Off
             && cfg.npu_offload.mode.allows_draft()
             && let Some(draft_path) = &cfg.npu_offload.draft_model
         {
+            let draft_npu_cfg = if npu.has_gemm_executor() {
+                NpuOffloadConfig {
+                    mode: NpuMode::Eco,
+                    preferred_vendor: cfg.npu_offload.preferred_vendor,
+                    cache_dir: cfg.npu_offload.cache_dir.clone(),
+                    max_cache_bytes: cfg.npu_offload.max_cache_bytes,
+                    max_npu_ram_bytes: cfg.npu_offload.max_npu_ram_bytes,
+                    ..NpuOffloadConfig::default()
+                }
+            } else {
+                NpuOffloadConfig {
+                    mode: NpuMode::Off,
+                    ..NpuOffloadConfig::default()
+                }
+            };
             let draft_cfg = EngineConfig {
                 load_options: LoadOptions {
                     repack_soa: cfg.load_options.repack_soa,
@@ -811,10 +866,7 @@ impl Engine {
                 max_context_len: ctx_len,
                 kv_dtype: cfg.kv_dtype,
                 max_batch: cfg.npu_offload.effective_draft_max_batch(),
-                npu_offload: NpuOffloadConfig {
-                    mode: NpuMode::Off,
-                    ..NpuOffloadConfig::default()
-                },
+                npu_offload: draft_npu_cfg,
                 reserve_ram_fraction: cfg.reserve_ram_fraction,
                 loras: Vec::new(),
                 moe_spec_expert_budget: cfg.moe_spec_expert_budget,
@@ -850,6 +902,7 @@ impl Engine {
             budget,
             npu,
             draft_engine,
+            npu_draft_source,
             context_len: ctx_len,
             kv_block_size: kv.config.block_size,
             chat_blocks: Arc::new(tokio::sync::Semaphore::new(kv.config.max_blocks)),
@@ -1797,6 +1850,23 @@ impl Engine {
                 && params.speculative_mtp
                 && self.model.has_mtp();
             let allow_dist_spec = !is_dist || !has_recurrent;
+            let use_npu_draft_source = self
+                .model
+                .dist
+                .as_ref()
+                .is_none_or(|d| d.is_tp() && d.rank() == 0)
+                && greedy
+                && !use_mtp
+                && self.npu_draft_source.is_some()
+                && self.npu.config.mode.allows_draft()
+                && !has_recurrent
+                && self.model.supports_batch_verify();
+            if use_npu_draft_source
+                && let Some(src_mtx) = &self.npu_draft_source
+                && let Ok(mut src) = src_mtx.lock()
+            {
+                src.reset();
+            }
             let use_draft_engine = !is_dist
                 && greedy
                 && !use_mtp
@@ -1899,14 +1969,18 @@ impl Engine {
                             let remaining = (params.max_tokens - generated.len()).min(avail_kv);
                             if !just_compacted
                                 && (!compact_enabled || seq.seq_len + 2 < trigger_tokens)
-                                && (use_mtp || use_draft_engine || use_ngram || use_self_draft)
+                                && (use_mtp
+                                    || use_npu_draft_source
+                                    || use_draft_engine
+                                    || use_ngram
+                                    || use_self_draft)
                                 && remaining >= 2
                             {
                                 let want_k = if params.speculative_draft_k > 0 {
                                     params.speculative_draft_k
                                 } else if use_mtp {
                                     1
-                                } else if use_draft_engine {
+                                } else if use_npu_draft_source || use_draft_engine {
                                     self.npu.config.effective_draft_tokens()
                                 } else if use_ngram && !use_self_draft {
                                     5
@@ -1939,6 +2013,14 @@ impl Engine {
                                         prev_tok = dt;
                                     }
                                     d
+                                } else if use_npu_draft_source
+                                    && let Some(src_mtx) = &self.npu_draft_source
+                                {
+                                    record_npu_draft = true;
+                                    let mut src = src_mtx
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    src.propose(&all_tokens, max_draft).unwrap_or_default()
                                 } else if let Some(draft_eng) =
                                     self.draft_engine.as_ref().filter(|_| use_draft_engine)
                                 {
@@ -2155,6 +2237,12 @@ impl Engine {
                                             }
                                             if hit_stop || generated.len() >= params.max_tokens {
                                                 break;
+                                            }
+                                            if use_npu_draft_source
+                                                && let Some(src_mtx) = &self.npu_draft_source
+                                                && let Ok(mut src) = src_mtx.try_lock()
+                                            {
+                                                src.prefetch(&all_tokens, want_k);
                                             }
                                             continue;
                                         }

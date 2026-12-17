@@ -725,6 +725,41 @@ pub fn gpu_forward_minimax_m3_into_scratch(
     dist: Option<&DistContext>,
     profile: Option<&mut MiniMaxM3DecodeProfile>,
 ) -> Result<()> {
+    gpu_forward_minimax_m3_into_scratch_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        profile,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_minimax_m3_into_scratch_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &MiniMaxM3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    profile: Option<&mut MiniMaxM3DecodeProfile>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_minimax_m3_core(
         dev,
         cfg,
@@ -742,6 +777,7 @@ pub fn gpu_forward_minimax_m3_into_scratch(
         None,
         0,
         false,
+        npu,
     )
 }
 
@@ -761,6 +797,41 @@ pub fn gpu_forward_minimax_m3_verify_last_k_into_scratch(
     dist: Option<&DistContext>,
     verify_k: usize,
 ) -> Result<()> {
+    gpu_forward_minimax_m3_verify_last_k_into_scratch_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        verify_k,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_minimax_m3_verify_last_k_into_scratch_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &MiniMaxM3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_minimax_m3_core(
         dev,
         cfg,
@@ -778,6 +849,7 @@ pub fn gpu_forward_minimax_m3_verify_last_k_into_scratch(
         None,
         verify_k,
         false,
+        npu,
     )
 }
 
@@ -813,6 +885,7 @@ pub fn gpu_forward_minimax_m3_draft_into_scratch(
         None,
         0,
         true,
+        None,
     )
 }
 
@@ -832,6 +905,41 @@ pub fn gpu_forward_minimax_m3_scoped(
     dist: Option<&DistContext>,
     scoped: &mut ScopedRunControl<'_>,
 ) -> Result<()> {
+    gpu_forward_minimax_m3_scoped_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        scoped,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_minimax_m3_scoped_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &MiniMaxM3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_minimax_m3_core(
         dev,
         cfg,
@@ -849,6 +957,7 @@ pub fn gpu_forward_minimax_m3_scoped(
         Some(scoped),
         0,
         false,
+        npu,
     )
 }
 
@@ -930,6 +1039,7 @@ fn gpu_forward_minimax_m3_core(
     mut scoped: Option<&mut ScopedRunControl<'_>>,
     verify_k: usize,
     draft_only: bool,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
     let t_total = Instant::now();
     let launch_start = dev.launch_count();
@@ -953,6 +1063,8 @@ fn gpu_forward_minimax_m3_core(
 
     let batch = tokens.len();
     let h = cfg.hidden_size;
+    let npu_prefill =
+        npu.filter(|n| batch > 1 && batch >= n.config.effective_prefill_min_batch() && !draft_only);
     let hd = cfg.head_dim;
     let eps = cfg.rms_norm_eps;
     let mm = &cfg.frontier.minimax_m3;
@@ -1099,83 +1211,128 @@ fn gpu_forward_minimax_m3_core(
                 eps,
             );
         }
-        if layer.wq.expects_fwht_input() {
-            if draft_only {
-                layer.wq.linear_draft_pre_fwht(
-                    dev,
-                    &scratch.mm_normed_fwht,
-                    &scratch.q,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-            } else {
-                layer.wq.linear_pre_fwht(
-                    dev,
-                    &scratch.mm_normed_fwht,
-                    &scratch.q,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-            }
-        } else {
-            layer.wq.linear(
+        let mut normed_q8_ready = false;
+        if npu_prefill.is_some_and(|n| {
+            n.should_parallel_split_gemm(
+                dubu_core::DType::F16,
+                batch,
+                layer.wk.rows(),
+                layer.wk.cols(),
+            ) || n.should_offload_prefill_gemm(
+                dubu_core::DType::F16,
+                batch,
+                layer.wq.rows(),
+                layer.wq.cols(),
+            ) || n.should_offload_prefill_gemm(
+                dubu_core::DType::F16,
+                batch,
+                layer.wk.rows(),
+                layer.wk.cols(),
+            ) || n.should_offload_prefill_gemm(
+                dubu_core::DType::F16,
+                batch,
+                layer.wv.rows(),
+                layer.wv.cols(),
+            )
+        }) {
+            layer.wq.linear_maybe_npu(
                 dev,
+                npu_prefill,
                 &scratch.normed,
                 &scratch.q,
                 &scratch.partial_scratch,
                 batch,
             );
-        }
-        let mut normed_q8_ready = false;
-        if layer.wk.expects_fwht_input() {
-            layer.wk.linear_pre_fwht(
+            crate::npu_bridge::linear_pair_gpu_npu(
                 dev,
-                &scratch.mm_normed_fwht,
-                &scratch.k,
-                &scratch.partial_scratch,
-                batch,
-            );
-        } else {
-            layer.wk.linear_with_q8_1(
-                dev,
+                npu_prefill,
+                &layer.wk,
+                &layer.wv,
                 &scratch.normed,
                 &scratch.k,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                batch,
-            );
-            normed_q8_ready = true;
-        }
-        if layer.wv.expects_fwht_input() {
-            layer.wv.linear_pre_fwht(
-                dev,
-                &scratch.mm_normed_fwht,
                 &scratch.v,
                 &scratch.partial_scratch,
                 batch,
-            );
-        } else if normed_q8_ready {
-            layer.wv.linear_with_q8_1_reuse_x(
-                dev,
-                &scratch.normed,
-                &scratch.v,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                batch,
+                false,
             );
         } else {
-            layer.wv.linear_with_q8_1(
-                dev,
-                &scratch.normed,
-                &scratch.v,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                batch,
-            );
-            normed_q8_ready = true;
+            if layer.wq.expects_fwht_input() {
+                if draft_only {
+                    layer.wq.linear_draft_pre_fwht(
+                        dev,
+                        &scratch.mm_normed_fwht,
+                        &scratch.q,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                } else {
+                    layer.wq.linear_pre_fwht(
+                        dev,
+                        &scratch.mm_normed_fwht,
+                        &scratch.q,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
+            } else {
+                layer.wq.linear(
+                    dev,
+                    &scratch.normed,
+                    &scratch.q,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
+            if layer.wk.expects_fwht_input() {
+                layer.wk.linear_pre_fwht(
+                    dev,
+                    &scratch.mm_normed_fwht,
+                    &scratch.k,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            } else {
+                layer.wk.linear_with_q8_1(
+                    dev,
+                    &scratch.normed,
+                    &scratch.k,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    batch,
+                );
+                normed_q8_ready = true;
+            }
+            if layer.wv.expects_fwht_input() {
+                layer.wv.linear_pre_fwht(
+                    dev,
+                    &scratch.mm_normed_fwht,
+                    &scratch.v,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            } else if normed_q8_ready {
+                layer.wv.linear_with_q8_1_reuse_x(
+                    dev,
+                    &scratch.normed,
+                    &scratch.v,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    batch,
+                );
+            } else {
+                layer.wv.linear_with_q8_1(
+                    dev,
+                    &scratch.normed,
+                    &scratch.v,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    batch,
+                );
+                normed_q8_ready = true;
+            }
         }
         if profile.is_some() {
             let _ = dev.sync();
@@ -1750,8 +1907,9 @@ fn gpu_forward_minimax_m3_core(
             } else {
                 &scratch.x
             };
-            layer.wo.linear(
+            layer.wo.linear_maybe_npu(
                 dev,
+                npu_prefill,
                 &scratch.attn_out,
                 o_dst,
                 &scratch.partial_scratch,
@@ -1863,7 +2021,41 @@ fn gpu_forward_minimax_m3_core(
         match &layer.ffn {
             MiniMaxM3FfnWeights::Dense { gate, up, down } => {
                 let t_sh = Instant::now();
-                if !try_fused_q8_0_gate_up_swiglu_oai_b1(
+                if npu_prefill.is_some_and(|n| {
+                    n.should_parallel_split_gemm(
+                        dubu_core::DType::F16,
+                        batch,
+                        gate.rows(),
+                        gate.cols(),
+                    ) || n.should_offload_prefill_gemm(
+                        dubu_core::DType::F16,
+                        batch,
+                        gate.rows(),
+                        gate.cols(),
+                    )
+                }) {
+                    crate::npu_bridge::linear_pair_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        gate,
+                        up,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    );
+                    activation::fused_swiglu_oai(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        batch * gate.rows(),
+                        alpha,
+                        limit,
+                    );
+                } else if !try_fused_q8_0_gate_up_swiglu_oai_b1(
                     dev,
                     gate,
                     up,
@@ -1933,22 +2125,34 @@ fn gpu_forward_minimax_m3_core(
                         limit,
                     );
                 }
-                if down.expects_fwht_input() {
-                    uma_quant_kernels::fwht_rows_block32(
+                if !npu_prefill.is_some_and(|n| {
+                    crate::npu_bridge::try_linear_npu(
                         dev,
+                        n,
+                        down,
                         &scratch.gate,
-                        &scratch.mm_dense_act_rot,
-                        batch * down.cols(),
-                    );
-                    down.linear_pre_fwht(
-                        dev,
-                        &scratch.mm_dense_act_rot,
                         ffn_dst,
-                        &scratch.partial_scratch,
                         batch,
-                    );
-                } else {
-                    down.linear(dev, &scratch.gate, ffn_dst, &scratch.partial_scratch, batch);
+                        false,
+                    )
+                }) {
+                    if down.expects_fwht_input() {
+                        uma_quant_kernels::fwht_rows_block32(
+                            dev,
+                            &scratch.gate,
+                            &scratch.mm_dense_act_rot,
+                            batch * down.cols(),
+                        );
+                        down.linear_pre_fwht(
+                            dev,
+                            &scratch.mm_dense_act_rot,
+                            ffn_dst,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    } else {
+                        down.linear(dev, &scratch.gate, ffn_dst, &scratch.partial_scratch, batch);
+                    }
                 }
                 if profile.is_some() {
                     let _ = dev.sync();
@@ -1972,7 +2176,42 @@ fn gpu_forward_minimax_m3_core(
                 let mut ffn_q8_ready = false;
                 let has_shared =
                     if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
-                        if !try_fused_q8_0_gate_up_swiglu_oai_b1(
+                        if let Some(n) = npu_prefill
+                            && (n.should_parallel_split_gemm(
+                                dubu_core::DType::F16,
+                                batch,
+                                sg.rows(),
+                                sg.cols(),
+                            ) || n.should_offload_prefill_gemm(
+                                dubu_core::DType::F16,
+                                batch,
+                                sg.rows(),
+                                sg.cols(),
+                            ))
+                        {
+                            n.record_shared_expert_op();
+                            crate::npu_bridge::linear_pair_gpu_npu(
+                                dev,
+                                Some(n),
+                                sg,
+                                su,
+                                &scratch.normed,
+                                &scratch.gate,
+                                &scratch.up,
+                                &scratch.partial_scratch,
+                                batch,
+                                false,
+                            );
+                            activation::fused_swiglu_oai(
+                                dev,
+                                &scratch.gate,
+                                &scratch.up,
+                                &scratch.gate,
+                                batch * sg.rows(),
+                                alpha,
+                                limit,
+                            );
+                        } else if !try_fused_q8_0_gate_up_swiglu_oai_b1(
                             dev,
                             sg,
                             su,
@@ -2042,28 +2281,40 @@ fn gpu_forward_minimax_m3_core(
                                 limit,
                             );
                         }
-                        if sd.expects_fwht_input() {
-                            uma_quant_kernels::fwht_rows_block32(
+                        if !npu_prefill.is_some_and(|n| {
+                            crate::npu_bridge::try_linear_npu(
                                 dev,
-                                &scratch.gate,
-                                &scratch.mm_dense_act_rot,
-                                batch * sd.cols(),
-                            );
-                            sd.linear_pre_fwht(
-                                dev,
-                                &scratch.mm_dense_act_rot,
-                                &scratch.mm_shared_out,
-                                &scratch.partial_scratch,
-                                batch,
-                            );
-                        } else {
-                            sd.linear(
-                                dev,
+                                n,
+                                sd,
                                 &scratch.gate,
                                 &scratch.mm_shared_out,
-                                &scratch.partial_scratch,
                                 batch,
-                            );
+                                false,
+                            )
+                        }) {
+                            if sd.expects_fwht_input() {
+                                uma_quant_kernels::fwht_rows_block32(
+                                    dev,
+                                    &scratch.gate,
+                                    &scratch.mm_dense_act_rot,
+                                    batch * sd.cols(),
+                                );
+                                sd.linear_pre_fwht(
+                                    dev,
+                                    &scratch.mm_dense_act_rot,
+                                    &scratch.mm_shared_out,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                );
+                            } else {
+                                sd.linear(
+                                    dev,
+                                    &scratch.gate,
+                                    &scratch.mm_shared_out,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                );
+                            }
                         }
                         true
                     } else {
