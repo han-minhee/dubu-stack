@@ -50,7 +50,8 @@ pub use quant::{
     dequantize_f8_e4m3_byte, dequantize_f8_e4m3_row, dequantize_q4_0_row, dequantize_q4_k_row,
     dequantize_q5_0_row, dequantize_q5_1_row, dequantize_q5_k_row, dequantize_q6_k_row,
     dequantize_q8_0_row, dequantize_row, e8m0_to_f32_half, f16_bits_to_f32, f32_to_f16_bits,
-    get_scale_min_k4, quantize_q4_0_row, quantize_q4_k_row, quantize_q8_0_row, ue4m3_to_f32,
+    get_scale_min_k4, quantize_q4_0_row, quantize_q4_k_row, quantize_q5_0_row, quantize_q6_k_row,
+    quantize_q8_0_row, ue4m3_to_f32,
 };
 pub use repack::{
     DubuCacheFile, DubuCacheHeader, DubuCacheStreamWriter, DubuCacheTensorData,
@@ -223,6 +224,21 @@ mod tests {
         let rep4 = repack_q4_0(&q4, 1, 128).unwrap();
         assert_eq!(rep4.qs.len(), 16);
         assert_eq!(rep4.scales.len(), 2);
+
+        let data256: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.051).sin() * 1.4).collect();
+        let q5 = quantize_q5_0_row(&data256).unwrap();
+        let mut out5 = vec![0.0f32; 256];
+        dequantize_q5_0_row(&q5, &mut out5).unwrap();
+        for (a, b) in data256.iter().zip(out5.iter()) {
+            assert!((a - b).abs() < 0.12, "q5_0 mismatch {a} vs {b}");
+        }
+
+        let q6 = quantize_q6_k_row(&data256).unwrap();
+        let mut out6 = vec![0.0f32; 256];
+        dequantize_q6_k_row(&q6, &mut out6).unwrap();
+        for (a, b) in data256.iter().zip(out6.iter()) {
+            assert!((a - b).abs() < 0.05, "q6_k mismatch {a} vs {b}");
+        }
     }
 
     #[test]

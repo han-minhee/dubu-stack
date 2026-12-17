@@ -866,3 +866,140 @@ pub fn quantize_q4_k_row(src: &[f32]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+/// Quantize `f32` row into GGML `Q5_0` blocks (32 weights -> 22 bytes, 5.50 bpw).
+pub fn quantize_q5_0_row(src: &[f32]) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(32) {
+        return Err(CoreError::ShapeMismatch(format!(
+            "q5_0 quantize length {} not divisible by 32",
+            src.len()
+        )));
+    }
+    let blocks = src.len() / 32;
+    let mut out = Vec::with_capacity(blocks * 22);
+    for b in 0..blocks {
+        let slice = &src[b * 32..(b + 1) * 32];
+        let mut amax = 0.0f32;
+        let mut max_signed = 0.0f32;
+        for &v in slice {
+            let finite = if v.is_finite() { v } else { 0.0 };
+            if finite.abs() > amax {
+                amax = finite.abs();
+                max_signed = finite;
+            }
+        }
+        let d_raw = max_signed / -16.0;
+        let d_bits = f32_to_f16_bits(d_raw);
+        let d = f16_bits_to_f32(d_bits);
+        let id = if d != 0.0 && d.is_finite() {
+            1.0 / d
+        } else {
+            0.0
+        };
+        let mut qh = 0u32;
+        let mut qs = [0u8; 16];
+        for j in 0..16 {
+            let v0 = if slice[j].is_finite() { slice[j] } else { 0.0 };
+            let v1 = if slice[j + 16].is_finite() {
+                slice[j + 16]
+            } else {
+                0.0
+            };
+            let q0 = (v0 * id + 16.0).round().clamp(0.0, 31.0) as u32;
+            let q1 = (v1 * id + 16.0).round().clamp(0.0, 31.0) as u32;
+            qh |= ((q0 >> 4) & 1) << j;
+            qh |= ((q1 >> 4) & 1) << (j + 16);
+            qs[j] = ((q0 & 0x0F) as u8) | (((q1 & 0x0F) as u8) << 4);
+        }
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        out.extend_from_slice(&qh.to_le_bytes());
+        out.extend_from_slice(&qs);
+    }
+    Ok(out)
+}
+
+/// Quantize `f32` row into GGML `Q6_K` super-blocks (256 weights -> 210 bytes, 6.56 bpw).
+pub fn quantize_q6_k_row(src: &[f32]) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(256) {
+        return Err(CoreError::ShapeMismatch(format!(
+            "q6_k quantize length {} not divisible by 256",
+            src.len()
+        )));
+    }
+    let blocks = src.len() / 256;
+    let mut out = Vec::with_capacity(blocks * 210);
+    for b in 0..blocks {
+        let sb = &src[b * 256..(b + 1) * 256];
+        let mut sub_scales = [0.0f32; 16];
+        let mut max_abs_scale = 0.0f32;
+        for (s, sc_out) in sub_scales.iter_mut().enumerate() {
+            let sub = &sb[s * 16..(s + 1) * 16];
+            let mut amax = 0.0f32;
+            let mut max_signed = 0.0f32;
+            for &v in sub {
+                let finite = if v.is_finite() { v } else { 0.0 };
+                if finite.abs() > amax {
+                    amax = finite.abs();
+                    max_signed = finite;
+                }
+            }
+            let sc = max_signed / -32.0;
+            *sc_out = sc;
+            max_abs_scale = max_abs_scale.max(sc.abs());
+        }
+        let d_raw = if max_abs_scale > 0.0 {
+            (max_abs_scale / 127.0).min(65504.0)
+        } else {
+            0.0
+        };
+        let d_bits = f32_to_f16_bits(d_raw);
+        let d_eff = f16_bits_to_f32(d_bits);
+
+        let mut sc_i8 = [0i8; 16];
+        let mut q_vals = [0u8; 256];
+        for s in 0..16 {
+            let sq = if d_eff > 0.0 {
+                (sub_scales[s] / d_eff).round().clamp(-127.0, 127.0) as i8
+            } else {
+                0
+            };
+            sc_i8[s] = sq;
+            let eff_s = d_eff * (sq as f32);
+            let inv_s = if eff_s != 0.0 { 1.0 / eff_s } else { 0.0 };
+            for i in 0..16 {
+                let v = sb[s * 16 + i];
+                let finite = if v.is_finite() { v } else { 0.0 };
+                let q = ((finite * inv_s).round().clamp(-32.0, 31.0) as i32 + 32) as u8;
+                q_vals[s * 16 + i] = q;
+            }
+        }
+
+        let mut ql = [0u8; 128];
+        let mut qh = [0u8; 64];
+        for n_half in 0..2 {
+            let y_base = n_half * 128;
+            let ql_base = n_half * 64;
+            let qh_base = n_half * 32;
+            for l in 0..32 {
+                let q1 = q_vals[y_base + l];
+                let q2 = q_vals[y_base + l + 32];
+                let q3 = q_vals[y_base + l + 64];
+                let q4 = q_vals[y_base + l + 96];
+                ql[ql_base + l] = (q1 & 0x0F) | ((q3 & 0x0F) << 4);
+                ql[ql_base + l + 32] = (q2 & 0x0F) | ((q4 & 0x0F) << 4);
+                qh[qh_base + l] = ((q1 >> 4) & 3)
+                    | (((q2 >> 4) & 3) << 2)
+                    | (((q3 >> 4) & 3) << 4)
+                    | (((q4 >> 4) & 3) << 6);
+            }
+        }
+
+        out.extend_from_slice(&ql);
+        out.extend_from_slice(&qh);
+        for &s in &sc_i8 {
+            out.push(s as u8);
+        }
+        out.extend_from_slice(&d_bits.to_le_bytes());
+    }
+    Ok(out)
+}
