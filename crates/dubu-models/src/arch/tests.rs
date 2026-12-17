@@ -2319,9 +2319,7 @@ fn synthetic_minimax_m3_q4h_indexer_dense_and_sparse_parity() {
 
 #[test]
 fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
-    use dubu_core::{
-        DType, DubuShardWriter, quantize_u3_tmac_64_with_imatrix, quantize_uprog24, quantize_uq4_bf,
-    };
+    use dubu_core::{DType, DubuShardWriter, quantize_u3_sliced_with_imatrix, quantize_uprog24};
     use dubu_dist::inproc::create_inproc_world;
     use dubu_dist::{CommBackend, ParallelMode, WireDType};
     use half::bf16;
@@ -2403,22 +2401,6 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                             ("plane_hi", bytemuck::cast_slice(&rep.plane_hi)),
                             ("plane_lo", bytemuck::cast_slice(&rep.plane_lo)),
                             ("scales", bytemuck::cast_slice(&rep.scales)),
-                        ],
-                    )
-                    .unwrap();
-            }
-            DType::UQ4_BF => {
-                let rep = quantize_uq4_bf(w, rows, cols).unwrap();
-                writer
-                    .add_tensor(
-                        name,
-                        dt,
-                        vec![rows, cols],
-                        rep.padded_rows,
-                        axis,
-                        &[
-                            ("qs", bytemuck::cast_slice(&rep.qs)),
-                            ("scales_mins", bytemuck::cast_slice(&rep.scales_mins)),
                         ],
                     )
                     .unwrap();
@@ -2556,7 +2538,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
             vocab,
             h,
             &output_w,
-            DType::UQ4_BF,
+            DType::U_PROG24,
             Some(0),
         );
         write_1d(writers, "output_norm.weight", &output_norm);
@@ -2729,7 +2711,8 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                     ("blk.1.ffn_down_exps.weight", h, e_inter, &de, 1u8),
                 ] {
                     for (rank, wr) in writers.iter_mut().enumerate() {
-                        let mut all_bp = Vec::new();
+                        let mut all_b2 = Vec::new();
+                        let mut all_b1 = Vec::new();
                         let mut all_sc = Vec::new();
                         let (sr, sc) = if axis == 0 {
                             (erows / tp, ecols)
@@ -2746,19 +2729,21 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                                 let c0 = rank * sc;
                                 slice_cols(eslice, sr, ecols, c0, sc)
                             };
-                            let rep = quantize_u3_tmac_64_with_imatrix(&sub, sr, sc, None).unwrap();
+                            let rep = quantize_u3_sliced_with_imatrix(&sub, sr, sc, None).unwrap();
                             padded = rep.padded_rows;
-                            all_bp.extend_from_slice(&rep.bitplanes);
+                            all_b2.extend_from_slice(&rep.plane_b2);
+                            all_b1.extend_from_slice(&rep.plane_b1);
                             all_sc.extend_from_slice(&rep.scales);
                         }
                         wr.add_tensor(
                             tname,
-                            DType::U3_TMAC_64,
+                            DType::U3_SLICED,
                             vec![n_experts, sr, sc],
                             padded,
                             Some(axis),
                             &[
-                                ("bitplanes", bytemuck::cast_slice(&all_bp)),
+                                ("plane_b2", bytemuck::cast_slice(&all_b2)),
+                                ("plane_b1", bytemuck::cast_slice(&all_b1)),
                                 ("scales", bytemuck::cast_slice(&all_sc)),
                             ],
                         )
@@ -2867,9 +2852,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
 
 #[test]
 fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
-    use dubu_core::{
-        DType, DubuShardWriter, quantize_u3_tmac_64_with_imatrix, quantize_uprog24, quantize_uq4_bf,
-    };
+    use dubu_core::{DType, DubuShardWriter, quantize_u3_sliced_with_imatrix, quantize_uprog24};
     use dubu_dist::inproc::create_inproc_world;
     use dubu_dist::{CommBackend, ParallelMode, WireDType};
     use half::bf16;
@@ -2949,22 +2932,6 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                         ("plane_hi", bytemuck::cast_slice(&rep.plane_hi)),
                         ("plane_lo", bytemuck::cast_slice(&rep.plane_lo)),
                         ("scales", bytemuck::cast_slice(&rep.scales)),
-                    ],
-                )
-                .unwrap();
-        }
-        DType::UQ4_BF => {
-            let rep = quantize_uq4_bf(w, rows, cols).unwrap();
-            writer
-                .add_tensor(
-                    name,
-                    dt,
-                    vec![rows, cols],
-                    rep.padded_rows,
-                    axis,
-                    &[
-                        ("qs", bytemuck::cast_slice(&rep.qs)),
-                        ("scales_mins", bytemuck::cast_slice(&rep.scales_mins)),
                     ],
                 )
                 .unwrap();
@@ -3105,7 +3072,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
             vocab,
             h,
             &output_w,
-            DType::UQ4_BF,
+            DType::U_PROG24,
             Some(0),
         );
         write_1d(writers, "output_norm.weight", &output_norm);
@@ -3270,7 +3237,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                     Some(1),
                 );
 
-                // Heterogeneous MoE: U3_TMAC_64 for gate_exps + up_exps, U_PROG24 for down_exps
+                // Heterogeneous MoE: U3_SLICED for gate_exps + up_exps, U_PROG24 for down_exps
                 let tp = writers.len();
                 for (tname, erows, ecols, data, axis, is_down) in [
                     ("blk.1.ffn_gate_exps.weight", e_inter, h, &ge, 0u8, false),
@@ -3304,10 +3271,11 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                                 p2.extend_from_slice(bytemuck::cast_slice(&rep.scales));
                             } else {
                                 let rep =
-                                    quantize_u3_tmac_64_with_imatrix(&sub, sr, sc, None).unwrap();
+                                    quantize_u3_sliced_with_imatrix(&sub, sr, sc, None).unwrap();
                                 padded = rep.padded_rows;
-                                p0.extend_from_slice(bytemuck::cast_slice(&rep.bitplanes));
-                                p1.extend_from_slice(bytemuck::cast_slice(&rep.scales));
+                                p0.extend_from_slice(bytemuck::cast_slice(&rep.plane_b2));
+                                p1.extend_from_slice(bytemuck::cast_slice(&rep.plane_b1));
+                                p2.extend_from_slice(bytemuck::cast_slice(&rep.scales));
                             }
                         }
                         if is_down {
@@ -3323,11 +3291,11 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                         } else {
                             wr.add_tensor(
                                 tname,
-                                DType::U3_TMAC_64,
+                                DType::U3_SLICED,
                                 vec![n_experts, sr, sc],
                                 padded,
                                 Some(axis),
-                                &[("bitplanes", &p0), ("scales", &p1)],
+                                &[("plane_b2", &p0), ("plane_b1", &p1), ("scales", &p2)],
                             )
                             .unwrap();
                         }
@@ -6557,8 +6525,8 @@ fn synthetic_inkling2_flat_tp2_pp2_and_verify_last_k_parity() {
 #[test]
 fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
     use dubu_core::{
-        DType, DubuShardWriter, quantize_q8_0_row, quantize_u2_tmac_with_imatrix,
-        quantize_u3_tmac_64_with_imatrix, quantize_uprog24, repack_q8_0_multi_bytes,
+        DType, DubuShardWriter, quantize_q8_0_row, quantize_u2_i8_with_imatrix,
+        quantize_u3_sliced_with_imatrix, quantize_uprog24, repack_q8_0_multi_bytes,
     };
     use dubu_dist::{CommBackend, ParallelMode, WireDType, inproc::create_inproc_world};
     use std::sync::Arc;
@@ -6831,9 +6799,9 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
         let de = rng.vec(n_experts * h * e_inter, 0.15);
 
         let (gu_dt, dn_dt) = if l == 0 {
-            (DType::U3_TMAC_64, DType::U_PROG24)
+            (DType::U3_SLICED, DType::U_PROG24)
         } else {
-            (DType::U2_TMAC, DType::U3_TMAC_64)
+            (DType::U2_I8, DType::U3_SLICED)
         };
 
         for writers in [&mut tp1_w[..], &mut tp2_w[..]] {
@@ -7011,18 +6979,18 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                                 p1.extend_from_slice(bytemuck::cast_slice(&rep.plane_lo));
                                 p2.extend_from_slice(bytemuck::cast_slice(&rep.scales));
                             }
-                            DType::U3_TMAC_64 => {
+                            DType::U3_SLICED => {
                                 let rep =
-                                    quantize_u3_tmac_64_with_imatrix(&sub, sr, sc, None).unwrap();
+                                    quantize_u3_sliced_with_imatrix(&sub, sr, sc, None).unwrap();
                                 padded = rep.padded_rows;
-                                p0.extend_from_slice(bytemuck::cast_slice(&rep.bitplanes));
-                                p1.extend_from_slice(bytemuck::cast_slice(&rep.scales));
+                                p0.extend_from_slice(bytemuck::cast_slice(&rep.plane_b2));
+                                p1.extend_from_slice(bytemuck::cast_slice(&rep.plane_b1));
+                                p2.extend_from_slice(bytemuck::cast_slice(&rep.scales));
                             }
-                            DType::U2_TMAC => {
-                                let rep =
-                                    quantize_u2_tmac_with_imatrix(&sub, sr, sc, None).unwrap();
+                            DType::U2_I8 => {
+                                let rep = quantize_u2_i8_with_imatrix(&sub, sr, sc, None).unwrap();
                                 padded = rep.padded_rows;
-                                p0.extend_from_slice(bytemuck::cast_slice(&rep.bitplanes));
+                                p0.extend_from_slice(bytemuck::cast_slice(&rep.plane_b2));
                                 p1.extend_from_slice(bytemuck::cast_slice(&rep.scales));
                             }
                             other => panic!("unexpected expert test dtype {other:?}"),
@@ -7041,14 +7009,25 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                             )
                             .unwrap();
                         }
-                        DType::U3_TMAC_64 | DType::U2_TMAC => {
+                        DType::U3_SLICED => {
                             wr.add_tensor(
                                 &tname,
                                 dt,
                                 vec![n_experts, sr, sc],
                                 padded,
                                 ax,
-                                &[("bitplanes", &p0), ("scales", &p1)],
+                                &[("plane_b2", &p0), ("plane_b1", &p1), ("scales", &p2)],
+                            )
+                            .unwrap();
+                        }
+                        DType::U2_I8 => {
+                            wr.add_tensor(
+                                &tname,
+                                dt,
+                                vec![n_experts, sr, sc],
+                                padded,
+                                ax,
+                                &[("plane_b2", &p0), ("scales", &p1)],
                             )
                             .unwrap();
                         }

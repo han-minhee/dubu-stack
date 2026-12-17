@@ -5166,36 +5166,6 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 );
                             }
                             (
-                                PackedMoeProj::U3Tmac64 {
-                                    bitplanes: g_bp,
-                                    scales: g_sc,
-                                    ..
-                                },
-                                PackedMoeProj::U3Tmac64 {
-                                    bitplanes: u_bp,
-                                    scales: u_sc,
-                                    ..
-                                },
-                            ) => {
-                                moe::moe_stage1_u3_tmac_64(
-                                    dev,
-                                    g_bp,
-                                    g_sc,
-                                    u_bp,
-                                    u_sc,
-                                    x_rot.expect("u3_tmac_64 requires FWHT input"),
-                                    s1_top_idx,
-                                    &scratch.q4_moe_act,
-                                    batch,
-                                    h,
-                                    d_ff,
-                                    k_used,
-                                    false,
-                                    1.0,
-                                    0.0,
-                                );
-                            }
-                            (
                                 PackedMoeProj::U3Sliced {
                                     plane_b2: g_b2,
                                     plane_b1: g_b1,
@@ -5345,26 +5315,6 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                     dev,
                                     d_hi,
                                     d_lo,
-                                    d_sc,
-                                    s2_act,
-                                    s2_top_idx,
-                                    &scratch.q4_moe_top_w,
-                                    None,
-                                    &scratch.q4_block_out,
-                                    batch,
-                                    h,
-                                    d_ff,
-                                    k_used,
-                                );
-                            }
-                            PackedMoeProj::U3Tmac64 {
-                                bitplanes: d_bp,
-                                scales: d_sc,
-                                ..
-                            } => {
-                                moe::moe_stage2_u3_tmac_64(
-                                    dev,
-                                    d_bp,
                                     d_sc,
                                     s2_act,
                                     s2_top_idx,

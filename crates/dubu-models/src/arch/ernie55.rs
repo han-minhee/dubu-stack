@@ -1427,7 +1427,7 @@ fn ernie55_packed_moe_situ(
             &scratch.x_q8_sums,
             in_dim,
         );
-        if super::try_moe_forward_v3_b1_blocksum(
+        if super::try_moe_forward_uma_b1_blocksum(
             dev,
             gate,
             up,
@@ -1464,7 +1464,7 @@ fn ernie55_packed_moe_situ(
     } else {
         None
     };
-    let mut stage1_built_tiles = false;
+    let _ = &scratch.mm_moe_tile_meta;
 
     match (gate, up) {
         (
@@ -1507,89 +1507,6 @@ fn ernie55_packed_moe_situ(
                 2,
                 false,
             );
-            stage1_built_tiles = tiles_opt.is_some();
-        }
-        (
-            PackedMoeProj::U3Tmac64 {
-                bitplanes: g_bp,
-                scales: g_sc,
-                ..
-            },
-            PackedMoeProj::U3Tmac64 {
-                bitplanes: u_bp,
-                scales: u_sc,
-                ..
-            },
-        ) => {
-            moe::moe_stage1_u3_tmac_64_act(
-                dev,
-                g_bp,
-                g_sc,
-                u_bp,
-                u_sc,
-                &scratch.mm_normed_fwht,
-                s1_top_idx,
-                tiles_opt,
-                &scratch.q4_moe_act,
-                if down_needs_fwht {
-                    Some(&scratch.q4_moe_act_rot)
-                } else {
-                    None
-                },
-                batch,
-                in_dim,
-                d_ff_local,
-                k,
-                e55.situ_beta,
-                e55.situ_linear_beta,
-                2,
-            );
-            stage1_built_tiles = tiles_opt.is_some();
-        }
-        (
-            PackedMoeProj::U2Tmac {
-                bitplanes: g_bp,
-                scales: g_sc,
-                ..
-            },
-            PackedMoeProj::U2Tmac {
-                bitplanes: u_bp,
-                scales: u_sc,
-                ..
-            },
-        ) => {
-            moe::moe_stage1_u2_tmac_act_ex(
-                dev,
-                g_bp,
-                g_sc,
-                u_bp,
-                u_sc,
-                &scratch.mm_normed_fwht,
-                s1_top_idx,
-                tiles_opt,
-                &scratch.q4_moe_act,
-                if down_needs_fwht {
-                    Some(&scratch.q4_moe_act_rot)
-                } else {
-                    None
-                },
-                batch,
-                in_dim,
-                d_ff_local,
-                k,
-                e55.situ_beta,
-                e55.situ_linear_beta,
-                2,
-            );
-            stage1_built_tiles = tiles_opt.is_some()
-                && moe::moe_wmma_tile16_eligible(
-                    dev,
-                    batch,
-                    in_dim,
-                    d_ff_local,
-                    k,
-                    scratch.mm_normed_fwht.len,
-                );
         }
         (
             PackedMoeProj::Q8_0SoA {
@@ -1753,52 +1670,6 @@ fn ernie55_packed_moe_situ(
                 d_ff_local,
                 k,
                 false,
-            );
-        }
-        PackedMoeProj::U3Tmac64 {
-            bitplanes: d_bp,
-            scales: d_sc,
-            ..
-        } => {
-            moe::moe_stage2_u3_tmac_64_ex(
-                dev,
-                d_bp,
-                d_sc,
-                s2_act,
-                s2_top_idx,
-                &scratch.q4_moe_top_w,
-                None,
-                slot_opt,
-                tiles_opt,
-                stage1_built_tiles,
-                out_buf,
-                batch,
-                in_dim,
-                d_ff_local,
-                k,
-            );
-        }
-        PackedMoeProj::U2Tmac {
-            bitplanes: d_bp,
-            scales: d_sc,
-            ..
-        } => {
-            moe::moe_stage2_u2_tmac_ex(
-                dev,
-                d_bp,
-                d_sc,
-                s2_act,
-                s2_top_idx,
-                &scratch.q4_moe_top_w,
-                None,
-                slot_opt,
-                tiles_opt,
-                stage1_built_tiles,
-                out_buf,
-                batch,
-                in_dim,
-                d_ff_local,
-                k,
             );
         }
         PackedMoeProj::Q8_0SoA {

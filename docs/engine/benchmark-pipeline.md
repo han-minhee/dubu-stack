@@ -17,7 +17,7 @@
 
 ## Standard Workflows
 
-### 1. Quantization Recipe Evaluation (`F16/BF16` Baseline vs `U_PROG24` / `U_SPQ3` / `Q4_K`)
+### 1. Quantization Recipe Evaluation (`F16/BF16` Baseline vs `U_PROG24` / `U_SPQ3_LDLQ` / `Q4_K`)
 
 Step 1 — Capture a portable `.dubu-logits` v1 (`DUBULGT1`) reference snapshot from the baseline model:
 
@@ -63,7 +63,7 @@ Step 4 — Rank multiple candidates on the 3-objective Pareto frontier:
 
 ```sh
 cargo run --release -p dubu-cli -- eval frontier \
-  runs/bf16.json runs/q4k.json runs/uprog24.json runs/uspq3.json \
+  runs/bf16.json runs/q4k.json runs/uprog24.json runs/uspq3-ldlq.json \
   -o runs/frontier.json --markdown runs/frontier.md
 ```
 

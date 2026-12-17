@@ -22,7 +22,7 @@
       "output_gib": 25,
       "placement": "head",
       "request_timeout_seconds": 900,
-      "note": "dubu_recipes.28gb (25.13 GiB v3, 8.36 bpw) outperforms UD-Q4_K_M on PPL, KLD, prefill, and behavioral parity."
+      "note": "dubu_recipes.28gb (25.13 GiB, 8.36 bpw) outperforms UD-Q4_K_M on PPL, KLD, prefill, and behavioral parity."
     },
     "42gb": {
       "quant": "Q8_0",
@@ -35,7 +35,7 @@
   "dubu_recipes": {
     "20gb": {
       "tp": 1,
-      "recipe": "v3-ladder",
+      "recipe": "budget",
       "budget_gb": 20,
       "block_ldlq": true,
       "kv_dtype": "q8_0",
@@ -43,11 +43,11 @@
       "workload": "general",
       "weights_gib": 17.19,
       "bpw": 5.71,
-      "note": "v3-ladder + BlockLDLQ verified across gpu01 (PPL 9.7639, KLD 0.0506, 100.1/8.27 tok/s), win01 (PPL 9.7319, KLD 0.0498, 54.9/9.08 tok/s, 34.6% beh), and mac01 (PPL 9.7075, KLD 0.0506, 25.8/4.49 tok/s, 3.85% degen) with PlatformComputePlan auto-tuning."
+      "note": "budget + BlockLDLQ verified across gpu01 (PPL 9.7639, KLD 0.0506, 100.1/8.27 tok/s), win01 (PPL 9.7319, KLD 0.0498, 54.9/9.08 tok/s, 34.6% beh), and mac01 (PPL 9.7075, KLD 0.0506, 25.8/4.49 tok/s, 3.85% degen) with PlatformComputePlan auto-tuning."
     },
     "28gb": {
       "tp": 1,
-      "recipe": "v3-ladder",
+      "recipe": "budget",
       "budget_gb": 28,
       "block_ldlq": true,
       "kv_dtype": "q8_0",
@@ -55,7 +55,7 @@
       "workload": "general",
       "weights_gib": 25.13,
       "bpw": 8.36,
-      "note": "v3-ladder + BlockLDLQ verified on gpu01 (PPL 9.5345, KLD 0.0347, 43.6/8.01 tok/s, 31.2% beh) and win01 (PPL 9.5841, KLD 0.0321, 49.3/8.09 tok/s, 38.5% beh, 0% degen)."
+      "note": "budget + BlockLDLQ verified on gpu01 (PPL 9.5345, KLD 0.0347, 43.6/8.01 tok/s, 31.2% beh) and win01 (PPL 9.5841, KLD 0.0321, 49.3/8.09 tok/s, 38.5% beh, 0% degen)."
     }
   }
 }

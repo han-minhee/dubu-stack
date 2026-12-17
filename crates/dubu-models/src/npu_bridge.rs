@@ -1,22 +1,19 @@
 //! Zero-readback bounded-RAM bridge between `dubu-models` [`WeightMatrix`] formats and `dubu-npu`.
 //!
-//! Converts any quantized or packed `WeightMatrix` (including v3 Row-Quad Hadamard formats) into
+//! Converts any quantized or packed `WeightMatrix` (including Row-Quad Hadamard formats) into
 //! transposed `[K, N]` FP16 weights cached inside `NpuSession`'s bounded `HostFp16WeightCache`,
 //! and provides [`linear_pair_gpu_npu`] for concurrent GPU||NPU branch execution.
 
 use std::sync::Arc;
 
 use dubu_core::{
-    DType, RepackedQ4K, RepackedQ5K, RepackedQ6K, RepackedU2I8, RepackedU2I8_64, RepackedU2Tmac,
-    RepackedU3Bp, RepackedU3Sliced, RepackedU3Tmac64, RepackedU8H, RepackedUProg24,
-    RepackedUProg45, RepackedUProg46, RepackedUQ4Bf, RepackedURes24, RepackedUSpq3Ldlq,
-    RepackedUXshTcq, dequantize_q4_0_row, dequantize_q4_k_row, dequantize_q8_0_row,
+    DType, RepackedQ4K, RepackedQ5K, RepackedQ6K, RepackedU2I8, RepackedU2I8_64, RepackedU3Sliced,
+    RepackedU8H, RepackedUProg24, RepackedUProg45, RepackedUProg46, RepackedURes24,
+    RepackedUSpq3Ldlq, dequantize_q4_0_row, dequantize_q4_k_row, dequantize_q8_0_row,
     dequantize_repacked_q4_k_row, dequantize_repacked_q5_k_row, dequantize_repacked_q6_k_row,
-    dequantize_u2_i8_64_row, dequantize_u2_i8_row, dequantize_u2_tmac_row,
-    dequantize_u3_sliced_row, dequantize_u3_tmac_64_row, dequantize_u3_tmac_row,
-    dequantize_u8_h_row, dequantize_uprog24_row, dequantize_uprog45_row, dequantize_uprog46_row,
-    dequantize_uq4_bf_row, dequantize_ures24_row, dequantize_uspq3_ldlq_row,
-    dequantize_uxsh_tcq_row, f16_bits_to_f32, f32_to_f16_bits, fwht_blocks32,
+    dequantize_u2_i8_64_row, dequantize_u2_i8_row, dequantize_u3_sliced_row, dequantize_u8_h_row,
+    dequantize_uprog24_row, dequantize_uprog45_row, dequantize_uprog46_row, dequantize_ures24_row,
+    dequantize_uspq3_ldlq_row, f16_bits_to_f32, f32_to_f16_bits, fwht_blocks32,
 };
 use dubu_kernels::{GpuBuffer, UmaDevice};
 use dubu_npu::NpuSession;
@@ -278,22 +275,6 @@ pub fn dequantize_weight_to_kn_f16(
                 dequantize_q4_k_row(&raw_bytes[r * row_bytes..(r + 1) * row_bytes], dst)
             })
         }
-        WeightMatrix::Uq4Bf {
-            qs,
-            scales_mins,
-            rows,
-            cols,
-            padded_rows,
-        } => {
-            let rep = RepackedUQ4Bf {
-                rows: *rows,
-                cols: *cols,
-                padded_rows: *padded_rows,
-                qs: dev.read_u32(qs).map_err(|e| e.to_string())?,
-                scales_mins: dev.read_u32(scales_mins).map_err(|e| e.to_string())?,
-            };
-            dequant_rows_via_fn(*rows, *cols, |r, dst| dequantize_uq4_bf_row(&rep, r, dst))
-        }
         WeightMatrix::UProg24 {
             plane_hi,
             plane_lo,
@@ -313,56 +294,6 @@ pub fn dequantize_weight_to_kn_f16(
             dequant_rows_via_fn(*rows, *cols, |r, dst| {
                 dequantize_uprog24_row(&rep, r, dst, false)
             })
-        }
-        WeightMatrix::U3Tmac {
-            bitplanes,
-            scales,
-            rows,
-            cols,
-            padded_rows,
-        } => {
-            let rep = RepackedU3Bp {
-                rows: *rows,
-                cols: *cols,
-                padded_rows: *padded_rows,
-                bitplanes: dev.read_u32(bitplanes).map_err(|e| e.to_string())?,
-                scales: dev.read_u32(scales).map_err(|e| e.to_string())?,
-            };
-            dequant_rows_via_fn(*rows, *cols, |r, dst| dequantize_u3_tmac_row(&rep, r, dst))
-        }
-        WeightMatrix::U3Tmac64 {
-            bitplanes,
-            scales,
-            rows,
-            cols,
-            padded_rows,
-        } => {
-            let rep = RepackedU3Tmac64 {
-                rows: *rows,
-                cols: *cols,
-                padded_rows: *padded_rows,
-                bitplanes: dev.read_u32(bitplanes).map_err(|e| e.to_string())?,
-                scales: dev.read_u32(scales).map_err(|e| e.to_string())?,
-            };
-            dequant_rows_via_fn(*rows, *cols, |r, dst| {
-                dequantize_u3_tmac_64_row(&rep, r, dst)
-            })
-        }
-        WeightMatrix::U2Tmac {
-            bitplanes,
-            scales,
-            rows,
-            cols,
-            padded_rows,
-        } => {
-            let rep = RepackedU2Tmac {
-                rows: *rows,
-                cols: *cols,
-                padded_rows: *padded_rows,
-                bitplanes: dev.read_u32(bitplanes).map_err(|e| e.to_string())?,
-                scales: dev.read_u32(scales).map_err(|e| e.to_string())?,
-            };
-            dequant_rows_via_fn(*rows, *cols, |r, dst| dequantize_u2_tmac_row(&rep, r, dst))
         }
         WeightMatrix::U2I8 {
             plane_b2,
@@ -517,22 +448,6 @@ pub fn dequantize_weight_to_kn_f16(
                 scales: dev.read_u32(scales).map_err(|e| e.to_string())?,
             };
             dequant_rows_via_fn(*rows, *cols, |r, dst| dequantize_u8_h_row(&rep, r, dst))
-        }
-        WeightMatrix::UXshTcq {
-            trellis_words,
-            scales,
-            rows,
-            cols,
-            padded_rows,
-        } => {
-            let rep = RepackedUXshTcq {
-                rows: *rows,
-                cols: *cols,
-                padded_rows: *padded_rows,
-                trellis_words: dev.read_u32(trellis_words).map_err(|e| e.to_string())?,
-                scales: dev.read_u32(scales).map_err(|e| e.to_string())?,
-            };
-            dequant_rows_via_fn(*rows, *cols, |r, dst| dequantize_uxsh_tcq_row(&rep, r, dst))
         }
         WeightMatrix::RowChunked {
             chunks, rows, cols, ..

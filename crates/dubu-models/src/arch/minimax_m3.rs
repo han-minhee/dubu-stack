@@ -5,7 +5,6 @@ use dubu_dist::CommBackend;
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
     GpuBuffer, UmaDevice, activation, attention, indexer, moe, norm, rope, uma_quant_kernels,
-    uma_quant_v3_kernels,
 };
 use dubu_kv::{PagedKvCache, SequenceKv};
 use half::bf16;
@@ -1690,7 +1689,7 @@ fn gpu_forward_minimax_m3_core(
                 };
                 let v_row_stride_u32 = kv.config.layer_v_row_stride_u32(gl);
                 if v_q_bits == 3 {
-                    uma_quant_v3_kernels::flash_attention_kv_k4v3h_ex(
+                    uma_quant_kernels::flash_attention_kv_k4v3h_ex(
                         dev,
                         &scratch.mm_q_rot,
                         &seq.gpu_table,
@@ -1711,7 +1710,7 @@ fn gpu_forward_minimax_m3_core(
                         0,
                     );
                 } else {
-                    uma_quant_v3_kernels::flash_attention_kv_k4v2h_ex(
+                    uma_quant_kernels::flash_attention_kv_k4v2h_ex(
                         dev,
                         &scratch.mm_q_rot,
                         &seq.gpu_table,
@@ -2712,7 +2711,7 @@ fn gpu_forward_minimax_m3_core(
                     && same_idx
                     && !draft_only
                     && ffn_fwht_q8_alt_ready
-                    && super::try_moe_forward_v3_b1_blocksum(
+                    && super::try_moe_forward_uma_b1_blocksum(
                         dev,
                         gate_exps,
                         up_exps,
@@ -2735,88 +2734,6 @@ fn gpu_forward_minimax_m3_core(
                     ))
                 {
                     match (gate_exps, up_exps, down_exps) {
-                        (
-                            PackedMoeProj::U3Tmac64 {
-                                bitplanes: g_bp,
-                                scales: g_sc,
-                                ..
-                            },
-                            PackedMoeProj::U3Tmac64 {
-                                bitplanes: u_bp,
-                                scales: u_sc,
-                                ..
-                            },
-                            PackedMoeProj::U3Tmac64 {
-                                bitplanes: d_bp,
-                                scales: d_sc,
-                                ..
-                            },
-                        ) if same_idx => {
-                            moe::moe_forward_u3_tmac_64_zero_drain(
-                                dev,
-                                g_bp,
-                                g_sc,
-                                u_bp,
-                                u_sc,
-                                d_bp,
-                                d_sc,
-                                &scratch.mm_normed_fwht,
-                                s1_top_idx,
-                                &scratch.mm_moe_top_w,
-                                &scratch.mm_moe_act,
-                                &scratch.mm_moe_act_rot,
-                                shared_opt,
-                                slot_opt,
-                                Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
-                                ffn_dst,
-                                batch,
-                                h,
-                                d_ff_local,
-                                active_k,
-                                alpha,
-                                limit,
-                            );
-                        }
-                        (
-                            PackedMoeProj::U2Tmac {
-                                bitplanes: g_bp,
-                                scales: g_sc,
-                                ..
-                            },
-                            PackedMoeProj::U2Tmac {
-                                bitplanes: u_bp,
-                                scales: u_sc,
-                                ..
-                            },
-                            PackedMoeProj::U2Tmac {
-                                bitplanes: d_bp,
-                                scales: d_sc,
-                                ..
-                            },
-                        ) if same_idx => {
-                            moe::moe_forward_u2_tmac(
-                                dev,
-                                g_bp,
-                                g_sc,
-                                u_bp,
-                                u_sc,
-                                d_bp,
-                                d_sc,
-                                &scratch.mm_normed_fwht,
-                                s1_top_idx,
-                                &scratch.mm_moe_top_w,
-                                &scratch.mm_moe_act,
-                                &scratch.mm_moe_act_rot,
-                                shared_opt,
-                                ffn_dst,
-                                batch,
-                                h,
-                                d_ff_local,
-                                active_k,
-                                alpha,
-                                limit,
-                            );
-                        }
                         (
                             PackedMoeProj::UProg24 {
                                 plane_hi: g_hi,
@@ -2844,52 +2761,6 @@ fn gpu_forward_minimax_m3_core(
                                 g_sc,
                                 u_hi,
                                 u_lo,
-                                u_sc,
-                                d_hi,
-                                d_lo,
-                                d_sc,
-                                &scratch.mm_normed_fwht,
-                                s1_top_idx,
-                                &scratch.mm_moe_top_w,
-                                &scratch.mm_moe_act,
-                                &scratch.mm_moe_act_rot,
-                                shared_opt,
-                                slot_opt,
-                                Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count)),
-                                ffn_dst,
-                                batch,
-                                h,
-                                d_ff_local,
-                                active_k,
-                                true,
-                                alpha,
-                                limit,
-                                draft_only,
-                            );
-                        }
-                        (
-                            PackedMoeProj::U3Tmac64 {
-                                bitplanes: g_bp,
-                                scales: g_sc,
-                                ..
-                            },
-                            PackedMoeProj::U3Tmac64 {
-                                bitplanes: u_bp,
-                                scales: u_sc,
-                                ..
-                            },
-                            PackedMoeProj::UProg24 {
-                                plane_hi: d_hi,
-                                plane_lo: d_lo,
-                                scales: d_sc,
-                                ..
-                            },
-                        ) if same_idx => {
-                            moe::moe_forward_u3_tmac_64_uprog24_down(
-                                dev,
-                                g_bp,
-                                g_sc,
-                                u_bp,
                                 u_sc,
                                 d_hi,
                                 d_lo,
@@ -3002,16 +2873,13 @@ fn gpu_forward_minimax_m3_core(
                             );
                         }
                         (
-                            PackedMoeProj::U3Tmac64 { .. }
-                            | PackedMoeProj::UProg24 { .. }
+                            PackedMoeProj::UProg24 { .. }
                             | PackedMoeProj::U3Sliced { .. }
                             | PackedMoeProj::U2I8 { .. },
-                            PackedMoeProj::U3Tmac64 { .. }
-                            | PackedMoeProj::UProg24 { .. }
+                            PackedMoeProj::UProg24 { .. }
                             | PackedMoeProj::U3Sliced { .. }
                             | PackedMoeProj::U2I8 { .. },
-                            PackedMoeProj::U3Tmac64 { .. }
-                            | PackedMoeProj::UProg24 { .. }
+                            PackedMoeProj::UProg24 { .. }
                             | PackedMoeProj::U3Sliced { .. }
                             | PackedMoeProj::U2I8 { .. },
                         ) => {
@@ -3037,36 +2905,6 @@ fn gpu_forward_minimax_m3_core(
                                         g_sc,
                                         u_hi,
                                         u_lo,
-                                        u_sc,
-                                        &scratch.mm_normed_fwht,
-                                        s1_top_idx,
-                                        &scratch.mm_moe_act,
-                                        batch,
-                                        h,
-                                        d_ff_local,
-                                        active_k,
-                                        true,
-                                        alpha,
-                                        limit,
-                                    );
-                                }
-                                (
-                                    PackedMoeProj::U3Tmac64 {
-                                        bitplanes: g_bp,
-                                        scales: g_sc,
-                                        ..
-                                    },
-                                    PackedMoeProj::U3Tmac64 {
-                                        bitplanes: u_bp,
-                                        scales: u_sc,
-                                        ..
-                                    },
-                                ) => {
-                                    moe::moe_stage1_u3_tmac_64(
-                                        dev,
-                                        g_bp,
-                                        g_sc,
-                                        u_bp,
                                         u_sc,
                                         &scratch.mm_normed_fwht,
                                         s1_top_idx,
@@ -3183,26 +3021,6 @@ fn gpu_forward_minimax_m3_core(
                                         d_ff_local,
                                         active_k,
                                         draft_only,
-                                    );
-                                }
-                                PackedMoeProj::U3Tmac64 {
-                                    bitplanes: d_bp,
-                                    scales: d_sc,
-                                    ..
-                                } => {
-                                    moe::moe_stage2_u3_tmac_64(
-                                        dev,
-                                        d_bp,
-                                        d_sc,
-                                        &scratch.mm_moe_act_rot,
-                                        s2_top_idx,
-                                        &scratch.mm_moe_top_w,
-                                        shared_opt,
-                                        ffn_dst,
-                                        batch,
-                                        h,
-                                        d_ff_local,
-                                        active_k,
                                     );
                                 }
                                 PackedMoeProj::U3Sliced {

@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use dubu_core::{
     RowHotCache, SsdIoPool, UmaMemoryBudget, align_up, dequantize_q4_k_row, dequantize_q8_0_row,
-    dequantize_uspq3_row, plan_coalesced_reads, quantize_q4_k_row, quantize_q8_0_row,
-    quantize_u2_tmac_with_imatrix, quantize_u3_tmac_64_with_imatrix, quantize_u3_tmac_with_imatrix,
-    quantize_uprog24_with_imatrix, quantize_uspq3,
+    dequantize_uspq3_ldlq_row, plan_coalesced_reads, quantize_q4_k_row, quantize_q8_0_row,
+    quantize_u2_i8_with_imatrix, quantize_u3_sliced_with_imatrix, quantize_uprog24_with_imatrix,
+    quantize_uspq3_ldlq,
 };
 
 #[test]
@@ -87,18 +87,17 @@ fn row_hot_cache_u32_max_no_false_hit_and_concurrent_stress() {
 }
 
 #[test]
-fn uma_quant_rejects_zero_dims_and_uspq3_cols32_accurate() {
-    assert!(quantize_uspq3(&[], 1, 0).is_err());
-    assert!(quantize_uspq3(&[], 0, 32).is_err());
-    assert!(quantize_u3_tmac_with_imatrix(&[], 4, 0, None).is_err());
-    assert!(quantize_u3_tmac_64_with_imatrix(&[], 4, 0, None).is_err());
-    assert!(quantize_u2_tmac_with_imatrix(&[], 4, 0, None).is_err());
+fn uma_quant_rejects_zero_dims_and_uspq3_ldlq_cols32_accurate() {
+    assert!(quantize_uspq3_ldlq(&[], 1, 0).is_err());
+    assert!(quantize_uspq3_ldlq(&[], 0, 32).is_err());
+    assert!(quantize_u3_sliced_with_imatrix(&[], 4, 0, None).is_err());
+    assert!(quantize_u2_i8_with_imatrix(&[], 4, 0, None).is_err());
     assert!(quantize_uprog24_with_imatrix(&[], 4, 0, None).is_err());
 
     let src = vec![1.0f32; 32];
-    let q = quantize_uspq3(&src, 1, 32).unwrap();
+    let q = quantize_uspq3_ldlq(&src, 1, 32).unwrap();
     let mut dst = vec![0.0f32; 32];
-    dequantize_uspq3_row(&q, 0, &mut dst).unwrap();
+    dequantize_uspq3_ldlq_row(&q, 0, &mut dst).unwrap();
     for (i, &v) in dst.iter().enumerate() {
         assert!(
             (v - 1.0).abs() < 0.05,

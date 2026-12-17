@@ -25,7 +25,7 @@
       "output_gib": 24,
       "lazy_table": true,
       "placement": "head",
-      "note": "dubu_recipes.28gb (.dubu-shard v3, 25.70 GiB resident + SSD PLE, 6.50 bpw) beats UD-Q4_K_XL on prefill (4.1x) and behavioral score on gpu01."
+      "note": "dubu_recipes.28gb (.dubu-shard, 25.70 GiB resident + SSD PLE, 6.50 bpw) beats UD-Q4_K_XL on prefill (4.1x) and behavioral score on gpu01."
     },
     "42gb": {
       "quant": "Q8_0",
@@ -43,7 +43,7 @@
   "dubu_recipes": {
     "20gb": {
       "tp": 1,
-      "recipe": "v3-ladder",
+      "recipe": "budget",
       "budget_gb": 20,
       "block_ldlq": true,
       "kv_dtype": "q8_0",
@@ -55,7 +55,7 @@
     },
     "28gb": {
       "tp": 1,
-      "recipe": "v3-ladder",
+      "recipe": "budget",
       "budget_gb": 28,
       "block_ldlq": true,
       "kv_dtype": "q8_0",

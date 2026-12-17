@@ -8,6 +8,6 @@ Rust inference and media serving on shared memory.
 - [Single-host serving](docs/deployment.md) covers the appliance and its size-only model catalog (`20gb`..`480gb`), plus automatic per-host `PlatformComputePlan` kernel/graph/KV adaptation ([configuration](docs/engine/configuration.md)).
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and one authenticated ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.
-- [Quantization research & .dubu-shard v3](docs/engine/quantization-research.md) covers the Row-Quad offset-binary ladder (`--recipe v3-ladder`, `--block-ldlq`, `--e2e-qp`), `K4V3H`/`K4V2H` KV dtypes, `--moe-spec-expert-budget`, and `io_uring` cold-expert SSD tiering.
+- [Quantization research & .dubu-shard](docs/engine/quantization-research.md) covers the Row-Quad offset-binary ladder (`--recipe budget`, `--block-ldlq`, `--e2e-qp`), `K4V3H`/`K4V2H` KV dtypes, `--moe-spec-expert-budget`, and `io_uring` cold-expert SSD tiering.
 - [Peak roofline targets](docs/engine/peak-targets.md) defines theoretical reachable tok/s ceilings and bottleneck optimizations across all 8 kept models.
 - [Hardware & heterogeneous cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous multi-node clustering.

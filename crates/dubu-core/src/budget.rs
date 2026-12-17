@@ -203,29 +203,10 @@ pub fn exact_matrix_bytes(rows: usize, cols: usize, dt: DType) -> u64 {
             let (qs_u32, sc_u32) = q8_0_row_strides(cols, false);
             rows * (qs_u32 + sc_u32) * 4
         }
-        DType::UQ4_BF => {
-            let pr = rows.div_ceil(4) * 4;
-            (pr * (cols / 64) * 9) * 4
-        }
         DType::U_PROG24 => {
             let pr = rows.div_ceil(4) * 4;
             let bpr = cols / 32;
             (pr * bpr * 4 + rows.div_ceil(4) * bpr) * 4
-        }
-        DType::U3_TMAC => {
-            let pr = rows.div_ceil(4) * 4;
-            let bpr = cols / 32;
-            (pr * bpr * 3 + rows.div_ceil(4) * bpr) * 4
-        }
-        DType::U3_TMAC_64 => {
-            let pr = rows.div_ceil(4) * 4;
-            let bpr = cols / 64;
-            (pr * bpr * 6 + rows.div_ceil(4) * bpr) * 4
-        }
-        DType::U2_TMAC => {
-            let pr = rows.div_ceil(4) * 4;
-            let bpr = cols / 32;
-            (pr * bpr * 2 + rows.div_ceil(4) * bpr) * 4
         }
         DType::U2_I8 => {
             let rq = rows.div_ceil(4);
@@ -246,7 +227,7 @@ pub fn exact_matrix_bytes(rows: usize, cols: usize, dt: DType) -> u64 {
         DType::U_SPQ3_LDLQ => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
-            (rq * bpr * 13 + rq * 4 * crate::uma_quant_v3::SPQ3_LDLQ_OUTLIERS_PER_ROW) * 4
+            (rq * bpr * 13 + rq * 4 * crate::uma_quant::SPQ3_LDLQ_OUTLIERS_PER_ROW) * 4
         }
         DType::U_RES24 => {
             let rq = rows.div_ceil(4);
@@ -267,11 +248,6 @@ pub fn exact_matrix_bytes(rows: usize, cols: usize, dt: DType) -> u64 {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
             (rq * bpr * 32 + rq * bpr) * 4
-        }
-        DType::U_XSH_TCQ => {
-            let rq = rows.div_ceil(4);
-            let bpr = cols / 32;
-            (rq * bpr * 12 + rq * bpr) * 4
         }
         _ => dt.matrix_bytes(rows, cols).unwrap_or(rows * cols),
     };
@@ -357,9 +333,6 @@ pub struct BudgetPlanInput {
     /// Optional fast interleaved memory ceiling (e.g. Intel Flex Mode dual-channel capacity).
     #[serde(default)]
     pub fast_interleaved_bytes: Option<u64>,
-    /// Use the `.dubu-shard` v3 canonical offset-binary Row-Quad ladder instead of legacy v2 TMAC.
-    #[serde(default)]
-    pub use_v3_ladder: bool,
     pub tensors: Vec<TensorPlanSpec>,
 }
 
@@ -403,14 +376,10 @@ fn dtype_distortion(dt: DType) -> f64 {
         DType::U_PROG46 => 0.010,
         DType::U_PROG45 => 0.022,
         DType::U_PROG24 | DType::U_RES24 => 0.055,
-        DType::UQ4_BF => 0.080,
         DType::U_SPQ3_LDLQ => 0.160,
-        DType::U3_SLICED | DType::U_XSH_TCQ => 0.240,
-        DType::U3_TMAC => 0.270,
-        DType::U3_TMAC_64 => 0.300,
+        DType::U3_SLICED => 0.240,
         DType::U2_I8 => 1.200,
         DType::U2_I8_64 => 1.350,
-        DType::U2_TMAC => 1.500,
         _ => 0.500,
     }
 }
@@ -582,127 +551,84 @@ fn is_dtype_valid_for_shape(dt: DType, rows: usize, cols: usize) -> bool {
         DType::F32 | DType::BF16 | DType::F16 => true,
         DType::Q8_0 => cols.is_multiple_of(32),
         DType::U_PROG24
-        | DType::U3_TMAC
-        | DType::U2_TMAC
         | DType::U2_I8
         | DType::U3_SLICED
         | DType::U_SPQ3_LDLQ
         | DType::U_RES24
         | DType::U_PROG45
         | DType::U_PROG46
-        | DType::U8_H
-        | DType::U_XSH_TCQ => rows >= 4 && cols.is_multiple_of(32),
-        DType::UQ4_BF | DType::U3_TMAC_64 | DType::U2_I8_64 => rows >= 4 && cols.is_multiple_of(64),
+        | DType::U8_H => rows >= 4 && cols.is_multiple_of(32),
+        DType::U2_I8_64 => rows >= 4 && cols.is_multiple_of(64),
         _ => false,
     }
 }
 
-fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass, use_v3: bool) -> Vec<DType> {
+fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass) -> Vec<DType> {
     let is_moe = spec.count > 1 || spec.name.contains("_exps.");
-    let raw: &[DType] = if use_v3 {
-        if is_moe {
-            match spec.role {
-                TensorRole::LockedF32 => &[DType::F32],
-                TensorRole::SharedExpertOrDenseLead
-                | TensorRole::SuperWeightDownProj
-                | TensorRole::EdgeLayerFfn => &[DType::Q8_0, DType::U_PROG24, DType::U3_SLICED],
-                TensorRole::BulkFfnOrExpert => {
-                    &[DType::Q8_0, DType::U_PROG24, DType::U3_SLICED, DType::U2_I8]
-                }
-                _ => &[DType::Q8_0, DType::U_PROG24],
-            }
-        } else {
-            match spec.role {
-                TensorRole::LockedF32 => &[DType::F32],
-                TensorRole::LmHead => &[
-                    DType::Q8_0,
-                    DType::U_PROG46,
-                    DType::U_PROG45,
-                    DType::U_PROG24,
-                ],
-                TensorRole::TokenEmbedding => &[DType::Q8_0],
-                TensorRole::Indexer | TensorRole::AttnValueOrOutput => &[
-                    DType::Q8_0,
-                    DType::U8_H,
-                    DType::U_PROG46,
-                    DType::U_PROG45,
-                    DType::U_PROG24,
-                ],
-                TensorRole::SharedExpertOrDenseLead => {
-                    if workload.is_precision_sensitive() {
-                        &[
-                            DType::Q8_0,
-                            DType::U_PROG46,
-                            DType::U_PROG45,
-                            DType::U_PROG24,
-                        ]
-                    } else {
-                        &[
-                            DType::Q8_0,
-                            DType::U_PROG46,
-                            DType::U_PROG45,
-                            DType::U_PROG24,
-                            DType::U_SPQ3_LDLQ,
-                            DType::U3_SLICED,
-                        ]
-                    }
-                }
-                TensorRole::SuperWeightDownProj
-                | TensorRole::AttnQuery
-                | TensorRole::EdgeLayerFfn => &[
-                    DType::Q8_0,
-                    DType::U_PROG46,
-                    DType::U_PROG45,
-                    DType::U_PROG24,
-                    DType::U_SPQ3_LDLQ,
-                    DType::U3_SLICED,
-                ],
-                TensorRole::BulkFfnOrExpert => &[
-                    DType::Q8_0,
-                    DType::U_PROG46,
-                    DType::U_PROG45,
-                    DType::U_PROG24,
-                    DType::U_SPQ3_LDLQ,
-                    DType::U3_SLICED,
-                ],
-            }
-        }
-    } else if is_moe {
+    let raw: &[DType] = if is_moe {
         match spec.role {
             TensorRole::LockedF32 => &[DType::F32],
-            TensorRole::SharedExpertOrDenseLead => {
-                if workload.is_precision_sensitive() {
-                    &[DType::Q8_0, DType::U_PROG24]
-                } else {
-                    &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC_64]
-                }
+            TensorRole::SharedExpertOrDenseLead
+            | TensorRole::SuperWeightDownProj
+            | TensorRole::EdgeLayerFfn => &[DType::Q8_0, DType::U_PROG24, DType::U3_SLICED],
+            TensorRole::BulkFfnOrExpert => {
+                &[DType::Q8_0, DType::U_PROG24, DType::U3_SLICED, DType::U2_I8]
             }
-            TensorRole::SuperWeightDownProj
-            | TensorRole::EdgeLayerFfn
-            | TensorRole::BulkFfnOrExpert => &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC_64],
             _ => &[DType::Q8_0, DType::U_PROG24],
         }
     } else {
         match spec.role {
             TensorRole::LockedF32 => &[DType::F32],
-            TensorRole::LmHead => &[DType::Q8_0, DType::U_PROG24],
+            TensorRole::LmHead => &[
+                DType::Q8_0,
+                DType::U_PROG46,
+                DType::U_PROG45,
+                DType::U_PROG24,
+            ],
             TensorRole::TokenEmbedding => &[DType::Q8_0],
-            TensorRole::Indexer | TensorRole::AttnValueOrOutput => &[DType::Q8_0, DType::U_PROG24],
+            TensorRole::Indexer | TensorRole::AttnValueOrOutput => &[
+                DType::Q8_0,
+                DType::U8_H,
+                DType::U_PROG46,
+                DType::U_PROG45,
+                DType::U_PROG24,
+            ],
             TensorRole::SharedExpertOrDenseLead => {
                 if workload.is_precision_sensitive() {
-                    &[DType::Q8_0, DType::U_PROG24]
+                    &[
+                        DType::Q8_0,
+                        DType::U_PROG46,
+                        DType::U_PROG45,
+                        DType::U_PROG24,
+                    ]
                 } else {
-                    &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC]
+                    &[
+                        DType::Q8_0,
+                        DType::U_PROG46,
+                        DType::U_PROG45,
+                        DType::U_PROG24,
+                        DType::U_SPQ3_LDLQ,
+                        DType::U3_SLICED,
+                    ]
                 }
             }
             TensorRole::SuperWeightDownProj | TensorRole::AttnQuery | TensorRole::EdgeLayerFfn => {
-                &[DType::Q8_0, DType::U_PROG24, DType::U3_TMAC]
+                &[
+                    DType::Q8_0,
+                    DType::U_PROG46,
+                    DType::U_PROG45,
+                    DType::U_PROG24,
+                    DType::U_SPQ3_LDLQ,
+                    DType::U3_SLICED,
+                ]
             }
             TensorRole::BulkFfnOrExpert => &[
                 DType::Q8_0,
+                DType::U_PROG46,
+                DType::U_PROG45,
                 DType::U_PROG24,
-                DType::U3_TMAC,
-                DType::U3_TMAC_64,
+                DType::U_SPQ3_LDLQ,
+                DType::U3_SLICED,
             ],
         }
     };
@@ -845,7 +771,7 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
     let ladders: Vec<Vec<DType>> = input
         .tensors
         .iter()
-        .map(|s| allowed_ladder(s, input.workload, input.use_v3_ladder))
+        .map(|s| allowed_ladder(s, input.workload))
         .collect();
 
     let available_after_scratch = usable.saturating_sub(scratch_bytes);
@@ -969,7 +895,6 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
                 | DType::U_PROG45
                 | DType::U_RES24
                 | DType::U_PROG24
-                | DType::UQ4_BF
         );
         if is_protected_role && is_high_prec {
             protected_params += p;
@@ -1164,7 +1089,6 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: Some(1800.0),
             fast_interleaved_bytes: None,
-            use_v3_ladder: false,
             tensors: specs.clone(),
         });
         assert!(plan_16.fits, "16 GiB plan should fit 8B model");
@@ -1184,7 +1108,6 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: Some(1800.0),
             fast_interleaved_bytes: None,
-            use_v3_ladder: false,
             tensors: specs.clone(),
         });
         assert!(plan_8.fits, "8 GiB plan should fit 8B model with Q4_H KV");
@@ -1192,11 +1115,11 @@ mod tests {
         assert!(plan_8.effective_bpw < 5.0);
         assert!(matches!(
             plan_8.tensor_dtypes["output.weight"],
-            DType::Q8_0 | DType::U_PROG24
+            DType::Q8_0 | DType::U_PROG46 | DType::U_PROG45 | DType::U_PROG24
         ));
         assert!(matches!(
             plan_8.tensor_dtypes["blk.5.attn_v.weight"],
-            DType::Q8_0 | DType::U_PROG24
+            DType::Q8_0 | DType::U8_H | DType::U_PROG46 | DType::U_PROG45 | DType::U_PROG24
         ));
     }
 
@@ -1214,7 +1137,6 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: None,
             fast_interleaved_bytes: None,
-            use_v3_ladder: false,
             tensors: specs,
         });
         assert!(plan.fits);
@@ -1237,7 +1159,6 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: None,
             fast_interleaved_bytes: Some(16 * GIB),
-            use_v3_ladder: false,
             tensors: specs,
         });
         assert!(plan.fits);
@@ -1259,7 +1180,6 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: None,
             fast_interleaved_bytes: None,
-            use_v3_ladder: false,
             tensors: specs,
         });
         assert_eq!(plan.reserve_bytes, 0);
@@ -1268,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn moe_3d_tensors_never_select_2d_only_u3_tmac() {
+    fn moe_3d_tensors_use_canonical_rowquad_formats() {
         let specs = vec![
             TensorPlanSpec::new(
                 "token_embd.weight",
@@ -1315,7 +1235,6 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: None,
             fast_interleaved_bytes: None,
-            use_v3_ladder: false,
             tensors: specs,
         });
         assert_eq!(plan.tensor_dtypes["token_embd.weight"], DType::Q8_0);
@@ -1331,7 +1250,7 @@ mod tests {
             assert!(
                 matches!(
                     plan.tensor_dtypes[name],
-                    DType::Q8_0 | DType::U_PROG24 | DType::U3_TMAC_64
+                    DType::Q8_0 | DType::U_PROG24 | DType::U3_SLICED | DType::U2_I8
                 ),
                 "3D MoE tensor {name} assigned unsupported dtype: {:?}",
                 plan.tensor_dtypes[name]
@@ -1340,7 +1259,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_planner_never_assigns_two_bit_u2_tmac() {
+    fn budget_planner_never_assigns_two_bit_dense() {
         let specs = synthetic_dense_8b_specs(32, 4096, 14336);
         let plan = solve_budget_quant_plan(&BudgetPlanInput {
             budget_bytes_per_node: 2 * GIB,
@@ -1353,7 +1272,6 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: None,
             fast_interleaved_bytes: None,
-            use_v3_ladder: false,
             tensors: specs,
         });
         assert!(
@@ -1361,8 +1279,10 @@ mod tests {
             "2 GiB must not falsely claim to fit an 8B model"
         );
         assert!(
-            plan.tensor_dtypes.values().all(|&dt| dt != DType::U2_TMAC),
-            "budget planner must never fall back to 2-bit U2_TMAC"
+            plan.tensor_dtypes
+                .values()
+                .all(|&dt| !matches!(dt, DType::U2_I8 | DType::U2_I8_64)),
+            "budget planner must never assign 2-bit U2_I8* to dense tensors"
         );
     }
 
@@ -1415,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_ladder_budget_planner_uses_rowquad_formats() {
+    fn budget_planner_uses_rowquad_formats() {
         let dense_specs = synthetic_dense_8b_specs(32, 4096, 14336);
         let plan_dense = solve_budget_quant_plan(&BudgetPlanInput {
             budget_bytes_per_node: 7 * GIB,
@@ -1428,16 +1348,9 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: None,
             fast_interleaved_bytes: None,
-            use_v3_ladder: true,
             tensors: dense_specs,
         });
         assert!(plan_dense.fits);
-        assert!(
-            plan_dense
-                .tensor_dtypes
-                .values()
-                .all(|&dt| !matches!(dt, DType::U3_TMAC | DType::U3_TMAC_64 | DType::U2_TMAC))
-        );
         assert_eq!(plan_dense.tensor_dtypes["token_embd.weight"], DType::Q8_0);
 
         let moe_specs = vec![
@@ -1485,7 +1398,6 @@ mod tests {
             concurrency: 1,
             overtraining_d_over_n: None,
             fast_interleaved_bytes: None,
-            use_v3_ladder: true,
             tensors: moe_specs,
         });
         assert_eq!(

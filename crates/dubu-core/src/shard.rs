@@ -10,13 +10,12 @@ use serde::{Deserialize, Serialize};
 use crate::dtype::{CoreError, DType, Result, align_up};
 
 pub const SHARD_MAGIC: &[u8; 4] = b"DBUS";
-pub const SHARD_FORMAT_VERSION: u32 = 3;
 pub const SHARD_ALIGN: usize = 64;
 pub const SHARD_SSD_ALIGN: usize = 4096;
 pub const SHARD_SSD_EXTENT_ALIGN: usize = 16384;
 const PREAMBLE_BYTES: usize = 64;
 
-/// Storage tier assignment for `.dubu-shard` v3 tensors and progressive planes.
+/// Storage tier assignment for `.dubu-shard` tensors and progressive planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageTier {
@@ -45,7 +44,7 @@ pub struct DubuShardPlane {
     pub align_bytes: usize,
 }
 
-/// Metadata descriptor for one tensor inside a `.dubu-shard` v2/v3 file.
+/// Metadata descriptor for one tensor inside a `.dubu-shard` file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DubuShardTensorEntry {
     pub name: String,
@@ -71,10 +70,9 @@ impl DubuShardTensorEntry {
     }
 }
 
-/// Self-contained JSON header embedded at `header_offset` in `.dubu-shard` v2 files.
+/// Self-contained JSON header embedded at `header_offset` in `.dubu-shard` files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DubuShardHeader {
-    pub format_version: u32,
     pub arch: String,
     pub rank: usize,
     pub world_size: usize,
@@ -97,7 +95,7 @@ pub struct DubuShardStreamingPlane<'a> {
     pub byte_len: u64,
 }
 
-/// Streaming `.dubu-shard` v2 writer (64B-aligned payloads starting at offset 64, header appended at EOF).
+/// Streaming `.dubu-shard` writer (64B-aligned payloads starting at offset 64, header appended at EOF).
 pub struct DubuShardWriter {
     writer: BufWriter<File>,
     cursor: u64,
@@ -122,15 +120,19 @@ impl DubuShardWriter {
             .open(path)
             .map_err(cache_err)?;
         let mut writer = BufWriter::with_capacity(4 << 20, file);
-        let mut preamble = [0u8; PREAMBLE_BYTES];
-        preamble[0..4].copy_from_slice(SHARD_MAGIC);
-        preamble[4..8].copy_from_slice(&SHARD_FORMAT_VERSION.to_le_bytes());
-        writer.write_all(&preamble).map_err(cache_err)?;
+        let preamble = [
+            SHARD_MAGIC[0],
+            SHARD_MAGIC[1],
+            SHARD_MAGIC[2],
+            SHARD_MAGIC[3],
+        ];
+        let mut hdr_preamble = [0u8; PREAMBLE_BYTES];
+        hdr_preamble[0..4].copy_from_slice(&preamble);
+        writer.write_all(&hdr_preamble).map_err(cache_err)?;
         Ok(Self {
             writer,
             cursor: PREAMBLE_BYTES as u64,
             header: DubuShardHeader {
-                format_version: SHARD_FORMAT_VERSION,
                 arch: arch.into(),
                 rank,
                 world_size,
@@ -185,7 +187,7 @@ impl DubuShardWriter {
     }
 
     /// Append one tensor with explicit plane alignment (e.g. `4096` bytes for SSD-tierable chunks)
-    /// and `.dubu-shard` v3 `StorageTier` metadata.
+    /// and `.dubu-shard` `StorageTier` metadata.
     #[allow(clippy::too_many_arguments)]
     pub fn add_tensor_aligned(
         &mut self,
@@ -342,7 +344,7 @@ impl DubuShardWriter {
     }
 }
 
-/// File-backed byte region for one plane of a `.dubu-shard` v2 tensor.
+/// File-backed byte region for one plane of a `.dubu-shard` tensor.
 #[derive(Debug, Clone)]
 pub struct DubuShardPlaneRegion {
     pub path: PathBuf,
@@ -351,7 +353,7 @@ pub struct DubuShardPlaneRegion {
     pub file_len: u64,
 }
 
-/// Zero-copy mmap slice view into one plane of a `.dubu-shard` v2 tensor.
+/// Zero-copy mmap slice view into one plane of a `.dubu-shard` tensor.
 pub struct DubuShardPlaneView {
     mmap: Arc<Mmap>,
     start: usize,
@@ -379,7 +381,7 @@ impl DubuShardPlaneView {
     }
 }
 
-/// Zero-copy memory-mapped `.dubu-shard` v2 reader.
+/// Zero-copy memory-mapped `.dubu-shard` reader.
 pub struct DubuShardFile {
     path: PathBuf,
     file_len: u64,
@@ -414,12 +416,6 @@ impl DubuShardFile {
         if &mmap[0..4] != SHARD_MAGIC {
             return Err(CoreError::CacheError("invalid dubu-shard magic".into()));
         }
-        let version = u32::from_le_bytes(mmap[4..8].try_into().unwrap());
-        if version != 2 && version != SHARD_FORMAT_VERSION {
-            return Err(CoreError::CacheError(format!(
-                "unsupported dubu-shard version {version}"
-            )));
-        }
         let header_offset_u64 = u64::from_le_bytes(mmap[8..16].try_into().unwrap());
         let header_len_u64 = u64::from_le_bytes(mmap[16..24].try_into().unwrap());
         const MAX_SHARD_HEADER_BYTES: u64 = 64 * 1024 * 1024;
@@ -441,12 +437,6 @@ impl DubuShardFile {
         }
         let header: DubuShardHeader = serde_json::from_slice(&mmap[header_offset..header_end])
             .map_err(|e| CoreError::CacheError(format!("invalid dubu-shard header json: {e}")))?;
-        if header.format_version != version {
-            return Err(CoreError::CacheError(format!(
-                "dubu-shard header version {} mismatches preamble version {version}",
-                header.format_version
-            )));
-        }
         let mut index = HashMap::with_capacity(header.tensors.len());
         for (i, t) in header.tensors.iter().enumerate() {
             index.insert(t.name.clone(), i);
@@ -664,7 +654,6 @@ mod tests {
         sw.finish().unwrap();
 
         let sf = DubuShardFile::open(&stream_path).unwrap();
-        assert_eq!(sf.header.format_version, SHARD_FORMAT_VERSION);
         let entry = sf.tensor("blk.1.engram_embd.weight").unwrap();
         assert_eq!(entry.dtype, DType::F8_E4M3);
         assert_eq!(sf.plane_bytes(entry, "weight").unwrap(), w_bytes.as_slice());
@@ -674,25 +663,24 @@ mod tests {
     }
 
     #[test]
-    fn v3_ssd_4kib_alignment_and_v2_compat() {
+    fn ssd_4kib_alignment_roundtrip() {
         let dir = std::env::temp_dir().join(format!(
-            "dubu_shard_v3_test_{}_{:?}",
+            "dubu_shard_ssd_test_{}_{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 1. Write v3 with 64B UMA tensor + 4096B SSD-tierable cold expert cluster
-        let v3_path = dir.join("v3.dubu-shard");
+        let shard_path = dir.join("model.dubu-shard");
         let uma_data = vec![0x11u8; 128];
         let cold_cluster = vec![0x22u8; 5120];
         let mut sw = DubuShardWriter::create(
-            &v3_path,
+            &shard_path,
             "qwen4",
             0,
             1,
             "tp",
-            "v3-budget",
+            "budget",
             serde_json::json!({}),
         )
         .unwrap();
@@ -717,63 +705,19 @@ mod tests {
         .unwrap();
         sw.finish().unwrap();
 
-        let sf3 = DubuShardFile::open(&v3_path).unwrap();
-        assert_eq!(sf3.header.format_version, 3);
-        let t_uma = sf3.tensor("blk.0.attn_q.weight").unwrap();
+        let sf = DubuShardFile::open(&shard_path).unwrap();
+        let t_uma = sf.tensor("blk.0.attn_q.weight").unwrap();
         assert_eq!(t_uma.storage_tier, StorageTier::UmaPinned);
         assert!(!t_uma.ssd_tierable);
         assert_eq!(t_uma.planes[0].offset % 64, 0);
 
-        let t_cold = sf3.tensor("blk.5.ffn_exps.42").unwrap();
+        let t_cold = sf.tensor("blk.5.ffn_exps.42").unwrap();
         assert_eq!(t_cold.storage_tier, StorageTier::SsdColdTail);
         assert!(t_cold.ssd_tierable);
         assert_eq!(t_cold.planes[0].offset % 4096, 0);
         assert_eq!(
-            sf3.plane_bytes(t_cold, "expert_cluster").unwrap(),
+            sf.plane_bytes(t_cold, "expert_cluster").unwrap(),
             cold_cluster.as_slice()
-        );
-
-        // 2. Construct a synthetic v2 shard (without v3 fields in JSON) and confirm open() reads it
-        let v2_path = dir.join("v2.dubu-shard");
-        let v2_json = serde_json::json!({
-            "format_version": 2,
-            "arch": "gemma4",
-            "rank": 0,
-            "world_size": 1,
-            "parallel_mode": "tp",
-            "recipe": "budget",
-            "metadata_json": {},
-            "tensors": [{
-                "name": "blk.0.attn_q.weight",
-                "dtype": "U_PROG24",
-                "shape": [32, 32],
-                "padded_rows": 32,
-                "shard_axis": null,
-                "planes": [{
-                    "plane_name": "plane_hi",
-                    "offset": 64,
-                    "byte_len": 128
-                }]
-            }]
-        });
-        let json_bytes = serde_json::to_vec(&v2_json).unwrap();
-        let mut raw = vec![0u8; 64 + 128];
-        raw[0..4].copy_from_slice(SHARD_MAGIC);
-        raw[4..8].copy_from_slice(&2u32.to_le_bytes());
-        raw[8..16].copy_from_slice(&(192u64).to_le_bytes());
-        raw[16..24].copy_from_slice(&(json_bytes.len() as u64).to_le_bytes());
-        raw[64..192].copy_from_slice(&uma_data);
-        raw.extend_from_slice(&json_bytes);
-        std::fs::write(&v2_path, &raw).unwrap();
-
-        let sf2 = DubuShardFile::open(&v2_path).unwrap();
-        assert_eq!(sf2.header.format_version, 2);
-        let t2 = sf2.tensor("blk.0.attn_q.weight").unwrap();
-        assert_eq!(t2.storage_tier, StorageTier::UmaPinned);
-        assert_eq!(t2.planes[0].align_bytes, 64);
-        assert_eq!(
-            sf2.plane_bytes(t2, "plane_hi").unwrap(),
-            uma_data.as_slice()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -5,7 +5,6 @@ use dubu_dist::CommBackend;
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
     GpuBuffer, UmaDevice, activation, attention, gemv, norm, rope, uma_quant_kernels,
-    uma_quant_v3_kernels,
 };
 use dubu_kv::{PagedKvCache, SequenceKv};
 
@@ -2628,7 +2627,7 @@ fn gpu_forward_gemma4_core(
             false
         } else if is_q4h {
             match v_q_bits {
-                3 => uma_quant_v3_kernels::flash_attention_kv_k4v3h_ex(
+                3 => uma_quant_kernels::flash_attention_kv_k4v3h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -2648,7 +2647,7 @@ fn gpu_forward_gemma4_core(
                     attn_scale,
                     window_size,
                 ),
-                2 => uma_quant_v3_kernels::flash_attention_kv_k4v2h_ex(
+                2 => uma_quant_kernels::flash_attention_kv_k4v2h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -4169,7 +4168,7 @@ pub fn gpu_profile_gemma4_batch_dist(
         };
         let wo_prequantized = if is_q4h {
             match v_q_bits {
-                3 => uma_quant_v3_kernels::flash_attention_kv_k4v3h_ex(
+                3 => uma_quant_kernels::flash_attention_kv_k4v3h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,
@@ -4189,7 +4188,7 @@ pub fn gpu_profile_gemma4_batch_dist(
                     attn_scale,
                     window_size,
                 ),
-                2 => uma_quant_v3_kernels::flash_attention_kv_k4v2h_ex(
+                2 => uma_quant_kernels::flash_attention_kv_k4v2h_ex(
                     dev,
                     &scratch.q,
                     &seq.gpu_table,

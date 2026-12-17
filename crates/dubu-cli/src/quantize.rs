@@ -10,15 +10,14 @@ use dubu_core::{
     DubuShardWriter, ImatrixTable, KVALUES_FP4, SHARD_SSD_ALIGN, StorageTier, TensorPlanSpec,
     UmaMemoryBudget, WorkloadClass, classify_tensor_role, dequantize_row, exact_matrix_bytes,
     f32_to_f16_bits, quantize_q8_0_row, quantize_u2_i8_64_with_imatrix,
-    quantize_u2_i8_block32_diag_ldlq, quantize_u2_i8_with_imatrix, quantize_u2_tmac_with_imatrix,
+    quantize_u2_i8_block32_diag_ldlq, quantize_u2_i8_with_imatrix,
     quantize_u3_sliced_block32_diag_ldlq, quantize_u3_sliced_with_imatrix,
-    quantize_u3_tmac_64_with_imatrix, quantize_u3_tmac_with_imatrix, quantize_u8_h_with_imatrix,
-    quantize_uprog24_block32_diag_ldlq, quantize_uprog24_with_imatrix,
+    quantize_u8_h_with_imatrix, quantize_uprog24_block32_diag_ldlq, quantize_uprog24_with_imatrix,
     quantize_uprog45_block32_diag_ldlq, quantize_uprog45_with_imatrix,
     quantize_uprog46_block32_diag_ldlq, quantize_uprog46_with_imatrix,
-    quantize_uq4_bf_with_imatrix, quantize_ures24_with_imatrix,
-    quantize_uspq3_ldlq_block32_diag_ldlq, quantize_uspq3_ldlq_with_imatrix, quantize_uxsh_tcq,
-    repack_q8_0_multi_bytes, solve_budget_quant_plan, ue4m3_to_f32,
+    quantize_ures24_with_imatrix, quantize_uspq3_ldlq_block32_diag_ldlq,
+    quantize_uspq3_ldlq_with_imatrix, repack_q8_0_multi_bytes, solve_budget_quant_plan,
+    ue4m3_to_f32,
 };
 use dubu_gguf::{GgmlType, GgufFile, ImatrixFile};
 use dubu_kv::KvDType;
@@ -38,7 +37,6 @@ pub enum QuantRecipe {
     Ernie55Flash2NodeHq,
     DeepSeek41_2NodeHq,
     Budget,
-    V3Ladder,
 }
 
 static BLOCK_LDLQ_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -88,11 +86,10 @@ impl QuantRecipe {
             "deepseek41-2node-hq" | "deepseek-v4.1-2node-hq" | "dsv41-2node-hq" => {
                 Ok(Self::DeepSeek41_2NodeHq)
             }
-            "budget" | "auto-budget" => Ok(Self::Budget),
-            "v3-ladder" | "v3-budget" | "v3" => Ok(Self::V3Ladder),
+            "budget" | "auto-budget" | "ladder" => Ok(Self::Budget),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected budget, v3-ladder, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-uprog24, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
+                    "unknown recipe '{other}' (expected budget, ladder, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-uprog24, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
                 )
             }
         }
@@ -108,7 +105,6 @@ impl QuantRecipe {
             Self::Ernie55Flash2NodeHq => "ernie55-flash-2node-hq",
             Self::DeepSeek41_2NodeHq => "deepseek41-2node-hq",
             Self::Budget => "budget",
-            Self::V3Ladder => "v3-ladder",
         }
     }
 
@@ -172,7 +168,7 @@ impl QuantRecipe {
                     if name.contains("ffn_down_exps") {
                         DType::U_PROG24
                     } else {
-                        DType::U3_TMAC_64
+                        DType::U3_SLICED
                     }
                 }
                 Self::M31MaxQual => {
@@ -181,7 +177,7 @@ impl QuantRecipe {
                     {
                         DType::U_PROG24
                     } else {
-                        DType::U3_TMAC_64
+                        DType::U3_SLICED
                     }
                 }
                 Self::Qwen4_24Gb => {
@@ -190,10 +186,10 @@ impl QuantRecipe {
                     {
                         DType::U_PROG24
                     } else {
-                        DType::U3_TMAC_64
+                        DType::U3_SLICED
                     }
                 }
-                Self::Qwen4UProg24 | Self::Inkling2Small4NodeHq | Self::Budget => DType::U_PROG24,
+                Self::Qwen4UProg24 | Self::Inkling2Small4NodeHq => DType::U_PROG24,
                 Self::Ernie55Flash2NodeHq => {
                     if name.contains("ffn_down_exps")
                         && layer_idx.is_some_and(|l| !(5..38).contains(&l))
@@ -205,12 +201,12 @@ impl QuantRecipe {
                 }
                 Self::DeepSeek41_2NodeHq => {
                     if name.contains("ffn_down_exps") {
-                        DType::U3_TMAC_64
+                        DType::U3_SLICED
                     } else {
-                        DType::U2_TMAC
+                        DType::U2_I8
                     }
                 }
-                Self::V3Ladder => {
+                Self::Budget => {
                     if name.contains("ffn_down_exps") {
                         DType::U_PROG24
                     } else {
@@ -257,9 +253,8 @@ impl QuantRecipe {
                 Self::Qwen4UProg24
                 | Self::Inkling2Small4NodeHq
                 | Self::Ernie55Flash2NodeHq
-                | Self::DeepSeek41_2NodeHq
-                | Self::Budget => DType::Q8_0,
-                Self::V3Ladder => {
+                | Self::DeepSeek41_2NodeHq => DType::Q8_0,
+                Self::Budget => {
                     if name.contains(".attn_v.")
                         || name.contains(".attn_output.")
                         || name.contains(".ssm_out.")
@@ -406,9 +401,9 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
         None
     };
 
-    let resolved = if recipe == QuantRecipe::Budget
-        || (recipe == QuantRecipe::V3Ladder && args.budget_gb.is_some())
-    {
+    let use_budget_planner = recipe == QuantRecipe::Budget
+        && !(args.recipe.eq_ignore_ascii_case("ladder") && args.budget_gb.is_none());
+    let resolved = if use_budget_planner {
         let workload = WorkloadClass::parse(&args.workload)?;
         let budget_gb = args.budget_gb.unwrap_or_else(|| {
             UmaMemoryBudget::for_system_uma(UmaMemoryBudget::detect_system_ram())
@@ -418,7 +413,7 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
         let ctx = args
             .ctx
             .unwrap_or_else(|| config.max_context_len.clamp(4096, 32_768));
-        let plan = build_model_budget_plan_ex(
+        let plan = build_model_budget_plan(
             &config,
             args.tp,
             budget_gb,
@@ -427,7 +422,6 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
             args.batch.max(1),
             args.d_over_n,
             imatrix.as_ref(),
-            recipe == QuantRecipe::V3Ladder,
         )?;
         print_budget_analysis(&plan, args.tp);
         ResolvedRecipe::Planned {
@@ -514,29 +508,10 @@ fn est_matrix_bytes(rows: usize, cols: usize, dt: DType) -> usize {
             let (qs_u32, sc_u32) = dubu_core::repack::q8_0_row_strides(cols, false);
             rows * (qs_u32 + sc_u32) * 4
         }
-        DType::UQ4_BF => {
-            let pr = rows.div_ceil(4) * 4;
-            (pr * (cols / 64) * 9) * 4
-        }
         DType::U_PROG24 => {
             let pr = rows.div_ceil(4) * 4;
             let bpr = cols / 32;
             (pr * bpr * 4 + rows.div_ceil(4) * bpr) * 4
-        }
-        DType::U3_TMAC => {
-            let pr = rows.div_ceil(4) * 4;
-            let bpr = cols / 32;
-            (pr * bpr * 3 + rows.div_ceil(4) * bpr) * 4
-        }
-        DType::U3_TMAC_64 => {
-            let pr = rows.div_ceil(4) * 4;
-            let bpr = cols / 64;
-            (pr * bpr * 6 + rows.div_ceil(4) * bpr) * 4
-        }
-        DType::U2_TMAC => {
-            let pr = rows.div_ceil(4) * 4;
-            let bpr = cols / 32;
-            (pr * bpr * 2 + rows.div_ceil(4) * bpr) * 4
         }
         DType::U2_I8
         | DType::U2_I8_64
@@ -545,8 +520,7 @@ fn est_matrix_bytes(rows: usize, cols: usize, dt: DType) -> usize {
         | DType::U_RES24
         | DType::U_PROG45
         | DType::U_PROG46
-        | DType::U8_H
-        | DType::U_XSH_TCQ => exact_matrix_bytes(rows, cols, dt) as usize,
+        | DType::U8_H => exact_matrix_bytes(rows, cols, dt) as usize,
         _ => dt.matrix_bytes(rows, cols).unwrap_or(rows * cols),
     }
 }
@@ -1057,8 +1031,8 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
     }
 }
 
-/// Build a budget-constrained mixed-precision weight & KV cache plan for `config`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Build a budget-constrained mixed-precision weight & KV cache plan for `config`
+/// targeting the canonical `.dubu-shard` offset-binary Row-Quad ladder.
 #[allow(clippy::too_many_arguments)]
 pub fn build_model_budget_plan(
     config: &ModelConfig,
@@ -1069,25 +1043,6 @@ pub fn build_model_budget_plan(
     batch: usize,
     d_over_n: Option<f64>,
     imatrix: Option<&ImatrixTable>,
-) -> Result<BudgetQuantPlan> {
-    build_model_budget_plan_ex(
-        config, tp, budget_gb, workload, ctx, batch, d_over_n, imatrix, false,
-    )
-}
-
-/// Build a budget-constrained mixed-precision weight & KV cache plan for `config`, optionally
-/// targeting the `.dubu-shard` v3 canonical offset-binary Row-Quad ladder.
-#[allow(clippy::too_many_arguments)]
-pub fn build_model_budget_plan_ex(
-    config: &ModelConfig,
-    tp: usize,
-    budget_gb: f64,
-    workload: WorkloadClass,
-    ctx: usize,
-    batch: usize,
-    d_over_n: Option<f64>,
-    imatrix: Option<&ImatrixTable>,
-    use_v3_ladder: bool,
 ) -> Result<BudgetQuantPlan> {
     let tp = tp.max(1);
     let h = config.hidden_size;
@@ -1796,10 +1751,9 @@ pub fn build_model_budget_plan_ex(
         concurrency: batch.max(1),
         overtraining_d_over_n: d_over_n,
         fast_interleaved_bytes,
-        use_v3_ladder,
         tensors,
     });
-    if use_v3_ladder && config.n_experts > 0 && n_layers > n_dense_lead {
+    if config.n_experts > 0 && n_layers > n_dense_lead {
         let ex_inter = (config.expert_intermediate_size / tp).max(1);
         let n_exp = config.n_experts;
         let router_probs: Vec<f64> = (0..n_exp)
@@ -2402,36 +2356,6 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U3_TMAC_64 => {
-            let rep = quantize_u3_tmac_64_with_imatrix(weights, rows, cols, imp)?;
-            (
-                rep.padded_rows,
-                vec![
-                    ("bitplanes", bytemuck::cast_slice(&rep.bitplanes).to_vec()),
-                    ("scales", bytemuck::cast_slice(&rep.scales).to_vec()),
-                ],
-            )
-        }
-        DType::U3_TMAC => {
-            let rep = quantize_u3_tmac_with_imatrix(weights, rows, cols, imp)?;
-            (
-                rep.padded_rows,
-                vec![
-                    ("bitplanes", bytemuck::cast_slice(&rep.bitplanes).to_vec()),
-                    ("scales", bytemuck::cast_slice(&rep.scales).to_vec()),
-                ],
-            )
-        }
-        DType::U2_TMAC => {
-            let rep = quantize_u2_tmac_with_imatrix(weights, rows, cols, imp)?;
-            (
-                rep.padded_rows,
-                vec![
-                    ("bitplanes", bytemuck::cast_slice(&rep.bitplanes).to_vec()),
-                    ("scales", bytemuck::cast_slice(&rep.scales).to_vec()),
-                ],
-            )
-        }
         DType::U_PROG24 => {
             let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uprog24_block32_diag_ldlq(weights, rows, cols, imp, true)?
@@ -2563,32 +2487,6 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U_XSH_TCQ => {
-            let rep = quantize_uxsh_tcq(weights, rows, cols)?;
-            (
-                rep.padded_rows,
-                vec![
-                    (
-                        "trellis_words",
-                        bytemuck::cast_slice(&rep.trellis_words).to_vec(),
-                    ),
-                    ("scales", bytemuck::cast_slice(&rep.scales).to_vec()),
-                ],
-            )
-        }
-        DType::UQ4_BF => {
-            let rep = quantize_uq4_bf_with_imatrix(weights, rows, cols, imp)?;
-            (
-                rep.padded_rows,
-                vec![
-                    ("qs", bytemuck::cast_slice(&rep.qs).to_vec()),
-                    (
-                        "scales_mins",
-                        bytemuck::cast_slice(&rep.scales_mins).to_vec(),
-                    ),
-                ],
-            )
-        }
         DType::BF16 => {
             let mut bytes = Vec::with_capacity(weights.len() * 2);
             for &v in weights {
@@ -2625,26 +2523,14 @@ fn slice_cols(
 
 fn safe_2d_dtype(dt: DType, rows: usize, cols: usize) -> DType {
     match dt {
-        DType::U3_TMAC_64 | DType::UQ4_BF => {
-            if rows >= 4 && cols.is_multiple_of(64) {
-                dt
-            } else if rows >= 4 && cols.is_multiple_of(32) {
-                DType::U_PROG24
-            } else {
-                DType::BF16
-            }
-        }
         DType::U_PROG24
-        | DType::U3_TMAC
-        | DType::U2_TMAC
         | DType::U2_I8
         | DType::U3_SLICED
         | DType::U_SPQ3_LDLQ
         | DType::U_RES24
         | DType::U_PROG45
         | DType::U_PROG46
-        | DType::U8_H
-        | DType::U_XSH_TCQ => {
+        | DType::U8_H => {
             if rows >= 4 && cols.is_multiple_of(32) {
                 dt
             } else {
@@ -4457,8 +4343,8 @@ mod tests {
             plan.tensor_dtypes["output.weight"]
         );
         assert!(
-            plan.tensor_dtypes.values().all(|&dt| dt != DType::U2_TMAC),
-            "budget plan must not use 2-bit U2_TMAC"
+            plan.tensor_dtypes.values().all(|&dt| dt != DType::U2_I8),
+            "dense budget plan must not use 2-bit U2_I8"
         );
         assert_eq!(
             QuantRecipe::Inkling2Small4NodeHq.tensor_dtype("output.weight", None),
@@ -5719,7 +5605,7 @@ mod tests {
         let idx_dim = 64usize;
         let n_exp = 4usize;
         let k_used = 2usize;
-        let moe_inter = 128usize; // / 2 = 64 -> multiple of 64 for U3_TMAC_64
+        let moe_inter = 128usize; // / 2 = 64 -> multiple of 64 for Row-Quad kernels
         let hc = 2usize;
         let eg_rows = 16usize;
         let eg_n_heads = 2usize;
@@ -6424,7 +6310,7 @@ mod tests {
     }
 
     #[test]
-    fn gemma4_v3_ladder_block_ldlq_shard_parity() {
+    fn gemma4_budget_block_ldlq_shard_parity() {
         use dubu_core::DubuShardFile;
         use dubu_gguf::{GgmlType, GgufWriter};
         use dubu_kernels::{BackendPreference, UmaDevice};
@@ -6577,7 +6463,7 @@ mod tests {
         }
 
         let work_dir =
-            std::env::temp_dir().join(format!("gemma4_v3_parity_{}", std::process::id()));
+            std::env::temp_dir().join(format!("gemma4_uma_parity_{}", std::process::id()));
         let gguf_path = work_dir.join("gemma4.gguf");
         let out_dir = work_dir.join("shards");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -6587,7 +6473,7 @@ mod tests {
             input: gguf_path.clone(),
             imatrix: None,
             tp: 1,
-            recipe: "v3-ladder".into(),
+            recipe: "budget".into(),
             output_dir: out_dir.clone(),
             threads: 0,
             analyze: false,
@@ -6645,13 +6531,13 @@ mod tests {
         let cos = dot / (nr.sqrt() * ns.sqrt()).max(1e-12);
         assert!(
             cos > 0.99,
-            "Gemma4 v3-ladder shard cosine {cos:.5} too low vs F32 GGUF"
+            "Gemma4 budget shard cosine {cos:.5} too low vs F32 GGUF"
         );
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[test]
-    fn moe_v3_u3_sliced_shard_forward_parity() {
+    fn moe_u3_sliced_shard_forward_parity() {
         use dubu_core::DubuShardFile;
         use dubu_gguf::{GgmlType, GgufWriter};
         use dubu_kernels::{BackendPreference, UmaDevice};
@@ -6785,18 +6671,18 @@ mod tests {
             );
         }
 
-        let work_dir = std::env::temp_dir().join(format!("moe_v3_parity_{}", std::process::id()));
+        let work_dir = std::env::temp_dir().join(format!("moe_uma_parity_{}", std::process::id()));
         let gguf_path = work_dir.join("moe.gguf");
         let out_dir = work_dir.join("shards");
         std::fs::create_dir_all(&work_dir).unwrap();
         gw.write_to(&gguf_path).unwrap();
 
-        // Static v3-ladder quantizes ffn_gate_exps/ffn_up_exps -> U3_SLICED and ffn_down_exps -> U_PROG24.
+        // Static ladder quantizes ffn_gate_exps/ffn_up_exps -> U3_SLICED and ffn_down_exps -> U_PROG24.
         run_quantize(QuantizeArgs {
             input: gguf_path.clone(),
             imatrix: None,
             tp: 1,
-            recipe: "v3-ladder".into(),
+            recipe: "ladder".into(),
             output_dir: out_dir.clone(),
             threads: 0,
             analyze: false,
@@ -6869,7 +6755,7 @@ mod tests {
     }
 
     #[test]
-    fn hy4_flash_quantize_v3_and_tp2_gpu_parity() {
+    fn hy4_flash_quantize_and_tp2_gpu_parity() {
         use dubu_core::DubuShardFile;
         use dubu_dist::inproc::create_inproc_world;
         use dubu_dist::{CommBackend, ParallelMode, WireDType};
@@ -7266,7 +7152,7 @@ mod tests {
         }
 
         let work_dir =
-            std::env::temp_dir().join(format!("hy4_flash_v3_tp2_e2e_{}", std::process::id()));
+            std::env::temp_dir().join(format!("hy4_flash_uma_tp2_e2e_{}", std::process::id()));
         let gguf_path = work_dir.join("hy4.gguf");
         let out_dir = work_dir.join("shards");
         std::fs::create_dir_all(&work_dir).unwrap();
@@ -7291,7 +7177,7 @@ mod tests {
             input: gguf_path.clone(),
             imatrix: None,
             tp: 2,
-            recipe: "v3-ladder".into(),
+            recipe: "budget".into(),
             output_dir: out_dir.clone(),
             threads: 0,
             analyze: false,
@@ -7389,7 +7275,7 @@ mod tests {
         let cos = dot / (nr.sqrt() * ns.sqrt()).max(1e-12);
         assert!(
             cos > 0.90,
-            "HY4Flash v3-ladder TP=2 vs F32 GGUF cosine {cos:.5} too low"
+            "HY4Flash budget TP=2 vs F32 GGUF cosine {cos:.5} too low"
         );
         let _ = std::fs::remove_dir_all(&work_dir);
     }
@@ -7446,7 +7332,7 @@ mod tests {
             0,
             1,
             "tp",
-            "v3-ladder",
+            "budget",
             serde_json::json!({}),
         )
         .unwrap();
