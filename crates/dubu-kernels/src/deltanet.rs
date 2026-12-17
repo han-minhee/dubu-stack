@@ -701,6 +701,7 @@ fn gated_delta_rule_step_128_w16_vec4_norm_q8_1_b1_kernel(
     z: &[f32],
     x_q8_qs: &mut [u32],
     x_q8_scales: &mut [f32],
+    x_q8_sums: &mut [u32],
     n_k_heads: u32,
     n_v_heads: u32,
     d_v: u32,
@@ -709,6 +710,7 @@ fn gated_delta_rule_step_128_w16_vec4_norm_q8_1_b1_kernel(
     z_offset: u32,
     eps: f32,
     #[comptime] apply_fwht: bool,
+    #[comptime] write_sums: bool,
 ) {
     let vh = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -860,6 +862,17 @@ fn gated_delta_rule_step_128_w16_vec4_norm_q8_1_b1_kernel(
     let pair_hi_hi = plane_shuffle_xor(pair_hi, 2u32);
     let word_hi = pair_hi | (pair_hi_hi << 16u32);
 
+    if comptime!(write_sums) {
+        let mut q_sum = select(active, q0 + q1, 0i32);
+        q_sum += plane_shuffle_xor(q_sum, 8u32);
+        q_sum += plane_shuffle_xor(q_sum, 4u32);
+        q_sum += plane_shuffle_xor(q_sum, 2u32);
+        q_sum += plane_shuffle_xor(q_sum, 1u32);
+        if active && lane == 0usize {
+            x_q8_sums[vh * blocks_per_head + grp] = u32::reinterpret(q_sum);
+        }
+    }
+
     if active && (lane % 4usize) == 0usize {
         let blk_idx = vh * blocks_per_head + grp;
         if lane == 0usize {
@@ -886,6 +899,7 @@ fn gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel(
     z: &[f32],
     x_q8_qs: &mut [u32],
     x_q8_scales: &mut [f32],
+    x_q8_sums: &mut [u32],
     n_k_heads: u32,
     n_v_heads: u32,
     d_v: u32,
@@ -894,6 +908,7 @@ fn gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel(
     z_offset: u32,
     eps: f32,
     #[comptime] apply_fwht: bool,
+    #[comptime] write_sums: bool,
 ) {
     let vh = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -986,7 +1001,7 @@ fn gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel(
         val = select((lane & 16usize) != 0usize, p16 - val, val + p16);
         val *= 0.176_776_7_f32;
     }
-    crate::hyperconn::quantize_subblock32_q8_1(
+    crate::hyperconn::quantize_subblock32_q8_1_inner(
         val,
         active,
         lane,
@@ -995,6 +1010,8 @@ fn gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel(
         nvh * blocks_per_head,
         x_q8_qs,
         x_q8_scales,
+        x_q8_sums,
+        write_sums,
     );
 }
 
@@ -2153,6 +2170,7 @@ pub fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1(
         z_offset,
         eps,
         false,
+        None,
     );
 }
 
@@ -2203,6 +2221,59 @@ pub fn gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_strided_b1(
         z_offset,
         eps,
         true,
+        None,
+    );
+}
+
+/// Fused `B=1` Gated DeltaNet step + per-head RMSNorm * sigmoid(z) + block-32 FWHT + `Q8_1_BlockSum`
+/// (`d_k == 128`, `d_v % 32 == 0`, `d_v <= 256`) for all v3 `dp4a` `ssm_out` projections.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_rule_step_fused_gates_gated_rms_fwht_q8_1_blocksum_strided_b1(
+    dev: &UmaDevice,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
+    beta_alpha: &GpuBuffer,
+    dt_bias: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    ssm_state: &GpuBuffer,
+    norm_w: &GpuBuffer,
+    z: &GpuBuffer,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    d_k: usize,
+    d_v: usize,
+    q_scale: f32,
+    ba_offset: usize,
+    z_offset: usize,
+    eps: f32,
+) {
+    gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
+        dev,
+        q,
+        k,
+        v,
+        beta_alpha,
+        dt_bias,
+        ssm_a,
+        ssm_state,
+        norm_w,
+        z,
+        x_q8_qs,
+        x_q8_scales,
+        n_k_heads,
+        n_v_heads,
+        d_k,
+        d_v,
+        q_scale,
+        ba_offset,
+        z_offset,
+        eps,
+        true,
+        Some(x_q8_sums),
     );
 }
 
@@ -2229,6 +2300,7 @@ fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
     z_offset: usize,
     eps: f32,
     apply_fwht: bool,
+    x_q8_sums: Option<&GpuBuffer>,
 ) {
     assert!(
         d_k == 128
@@ -2240,6 +2312,8 @@ fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
             && ssm_state.len.is_multiple_of(4),
         "gated_delta_rule_step_fused_gates_gated_rms_q8_1_strided_b1 requires dk=128, dv%32==0, dv<=256, plane_size_min>=16, vec4 alignment"
     );
+    let write_sums = x_q8_sums.is_some();
+    let sums_buf = x_q8_sums.unwrap_or(x_q8_qs);
     if dev.has_fixed_plane_dim(32) {
         unsafe {
             gated_delta_rule_step_128_w32_vec4_norm_q8_1_b1_kernel::launch_unchecked(
@@ -2257,6 +2331,7 @@ fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
                 z.as_arg(),
                 x_q8_qs.as_arg(),
                 x_q8_scales.as_arg(),
+                sums_buf.as_arg(),
                 n_k_heads as u32,
                 n_v_heads as u32,
                 d_v as u32,
@@ -2265,6 +2340,7 @@ fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
                 z_offset as u32,
                 eps,
                 apply_fwht,
+                write_sums,
             );
         }
     } else {
@@ -2284,6 +2360,7 @@ fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
                 z.as_arg(),
                 x_q8_qs.as_arg(),
                 x_q8_scales.as_arg(),
+                sums_buf.as_arg(),
                 n_k_heads as u32,
                 n_v_heads as u32,
                 d_v as u32,
@@ -2292,6 +2369,7 @@ fn gated_delta_rule_step_fused_gates_gated_rms_q8_1_inner(
                 z_offset as u32,
                 eps,
                 apply_fwht,
+                write_sums,
             );
         }
     }

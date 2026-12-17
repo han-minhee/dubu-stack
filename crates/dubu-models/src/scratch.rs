@@ -76,6 +76,7 @@ pub struct ExecutionScratch {
     pub q4_moe_top_w: GpuBuffer,
     pub q4_moe_act_qs: GpuBuffer,
     pub q4_moe_act_sc: GpuBuffer,
+    pub moe_act_q8_sums: GpuBuffer,
     pub q4_moe_act: GpuBuffer,
     pub q4_moe_act_rot: GpuBuffer,
     pub q4_moe_expert_offsets: GpuBuffer,
@@ -168,6 +169,7 @@ pub struct ExecutionScratch {
     pub hy4_engram_bias: GpuBuffer,
     pub hy4_engram_gate: GpuBuffer,
     pub hy4_mtp_h: GpuBuffer,
+    pub moe_spec_expert_budget: Option<usize>,
 }
 
 impl ExecutionScratch {
@@ -358,12 +360,23 @@ impl ExecutionScratch {
             q4_qsa_sel_cnt: dev.empty_u32(q4_len(max_batch)),
             q4_moe_top_idx: dev.empty_u32(routed_len(max_batch * q4_k_used)),
             q4_moe_top_w: dev.empty_f32(routed_len(max_batch * q4_k_used)),
-            q4_moe_act_qs: dev.empty_u32(q4_len(
+            q4_moe_act_qs: dev.empty_u32(if cfg.n_experts > 0 {
                 (max_batch * q4_k_used * q4_d_ff.div_ceil(32) * 8)
                     .next_multiple_of(4)
-                    .max(4),
-            )),
-            q4_moe_act_sc: dev.empty_f32(q4_len(max_batch * q4_k_used * q4_d_ff.div_ceil(32))),
+                    .max(4)
+            } else {
+                1
+            }),
+            q4_moe_act_sc: dev.empty_f32(if cfg.n_experts > 0 {
+                (max_batch * q4_k_used * q4_d_ff.div_ceil(32)).max(1)
+            } else {
+                1
+            }),
+            moe_act_q8_sums: dev.empty_u32(if cfg.n_experts > 0 {
+                (max_batch * q4_k_used * q4_d_ff.div_ceil(32)).max(1)
+            } else {
+                1
+            }),
             q4_moe_act: dev.empty_f32(routed_len(max_batch * q4_k_used * q4_d_ff)),
             q4_moe_act_rot: dev.empty_f32(routed_len(max_batch * q4_k_used * q4_d_ff)),
             q4_moe_expert_offsets: dev.empty_u32(q4_len(q4_n_exp + 1)),
@@ -508,6 +521,7 @@ impl ExecutionScratch {
             hy4_engram_bias: dev.empty_f32(hy4_len(max_batch * 5)),
             hy4_engram_gate: dev.empty_f32(hy4_len(max_batch * hc_mult)),
             hy4_mtp_h: dev.empty_f32(hy4_len(max_batch * cfg.hidden_size)),
+            moe_spec_expert_budget: None,
         }
     }
 
@@ -780,6 +794,7 @@ impl ExecutionScratch {
             + self.q4_moe_top_w.byte_len()
             + self.q4_moe_act_qs.byte_len()
             + self.q4_moe_act_sc.byte_len()
+            + self.moe_act_q8_sums.byte_len()
             + self.q4_moe_act.byte_len()
             + self.q4_moe_act_rot.byte_len()
             + self.q4_moe_expert_offsets.byte_len()
@@ -1303,16 +1318,9 @@ impl WeightMatrix {
         if batch == 1 {
             crate::arch::copy_slice(dev, tmp, out, 0, row_off, c_rows);
         } else {
-            for b in 0..batch {
-                crate::arch::copy_slice(
-                    dev,
-                    tmp,
-                    out,
-                    b * c_rows,
-                    b * total_rows + row_off,
-                    c_rows,
-                );
-            }
+            dubu_kernels::sampling::copy_rows_strided_2d(
+                dev, tmp, out, batch, c_rows, total_rows, row_off,
+            );
         }
     }
 
@@ -1373,10 +1381,11 @@ impl WeightMatrix {
         if let Self::RowChunked { chunks, rows, .. } = self
             && !chunks.is_empty()
         {
+            let max_c_rows = chunks.iter().map(Self::rows).max().unwrap_or(0);
+            let tmp = dev.empty_f32(max_c_rows);
             let mut row_off = 0usize;
             for chunk in chunks {
                 let c_rows = chunk.rows();
-                let tmp = dev.empty_f32(c_rows);
                 if !chunk.linear_prequantized_q8_1(dev, x_q8_qs, x_q8_scales, &tmp) {
                     return false;
                 }
@@ -1402,10 +1411,11 @@ impl WeightMatrix {
             && let Self::RowChunked { chunks, rows, .. } = self
             && !chunks.is_empty()
         {
+            let max_c_rows = chunks.iter().map(Self::rows).max().unwrap_or(0);
+            let tmp = dev.empty_f32(batch * max_c_rows);
             let mut row_off = 0usize;
             for chunk in chunks {
                 let c_rows = chunk.rows();
-                let tmp = dev.empty_f32(batch * c_rows);
                 if !chunk.linear_prequantized_q8_1_batch(dev, x_q8_qs, x_q8_scales, &tmp, batch) {
                     return false;
                 }
@@ -1501,6 +1511,272 @@ impl WeightMatrix {
             return true;
         }
         false
+    }
+
+    /// Return whether `batch == 1` native `dp4a + Q8_1_BlockSum` v3 GEMV is supported on `dev`.
+    pub fn supports_fwht_q8_1_dp4a(&self, dev: &UmaDevice) -> bool {
+        if !dev.supports_native_dp4a
+            || !dev.supports_f16
+            || dev.plane_size_min < 16
+            || !self.cols().is_multiple_of(32)
+        {
+            return false;
+        }
+        match self {
+            Self::RowChunked { chunks, .. } => {
+                !chunks.is_empty() && chunks.iter().all(|c| c.supports_fwht_q8_1_dp4a(dev))
+            }
+            Self::UProg24 {
+                plane_hi, plane_lo, ..
+            } => plane_hi.len.is_multiple_of(2) && plane_lo.len.is_multiple_of(2),
+            Self::U2I8 { .. }
+            | Self::U2I8_64 { .. }
+            | Self::U3Sliced { .. }
+            | Self::USpq3Ldlq { .. }
+            | Self::URes24 { .. }
+            | Self::UProg45 { .. }
+            | Self::UProg46 { .. }
+            | Self::U8H { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Execute `batch == 1` `dp4a + Q8_1_BlockSum` GEMV consuming pre-FWHT-quantized
+    /// `(x_q8_qs, x_q8_scales, x_q8_sums)` across all v3 formats (and `RowChunked`).
+    pub fn linear_prequantized_fwht_q8_1_blocksum(
+        &self,
+        dev: &UmaDevice,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        out: &GpuBuffer,
+    ) -> bool {
+        if !dev.supports_native_dp4a
+            || !dev.supports_f16
+            || dev.plane_size_min < 16
+            || !self.cols().is_multiple_of(32)
+            || !x_q8_qs.len.is_multiple_of(4)
+        {
+            return false;
+        }
+        if let Self::RowChunked { chunks, rows, .. } = self {
+            if !self.supports_fwht_q8_1_dp4a(dev) {
+                return false;
+            }
+            let max_c_rows = chunks.iter().map(Self::rows).max().unwrap_or(0);
+            if max_c_rows == 0 {
+                return false;
+            }
+            let tmp = dev.empty_f32(max_c_rows);
+            let mut row_off = 0usize;
+            for chunk in chunks {
+                let c_rows = chunk.rows();
+                if !chunk.linear_prequantized_fwht_q8_1_blocksum(
+                    dev,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    &tmp,
+                ) {
+                    return false;
+                }
+                Self::copy_chunk_rows_out(dev, &tmp, out, 1, c_rows, *rows, row_off);
+                row_off += c_rows;
+            }
+            return true;
+        }
+        let cols = self.cols();
+        match self {
+            Self::U2I8 {
+                plane_b2,
+                scales,
+                rows,
+                ..
+            } => {
+                dubu_kernels::uma_quant_v3_kernels::gemv_u2_i8_q8_1_dp4a(
+                    dev,
+                    plane_b2,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                    false,
+                );
+                true
+            }
+            Self::U2I8_64 {
+                plane_b2,
+                scales,
+                rows,
+                ..
+            } => {
+                dubu_kernels::uma_quant_v3_kernels::gemv_u2_i8_q8_1_dp4a(
+                    dev,
+                    plane_b2,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                    true,
+                );
+                true
+            }
+            Self::U3Sliced {
+                plane_b2,
+                plane_b1,
+                scales,
+                rows,
+                ..
+            } => {
+                dubu_kernels::uma_quant_v3_kernels::gemv_u3_sliced_q8_1_dp4a(
+                    dev,
+                    plane_b2,
+                    plane_b1,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                    false,
+                );
+                true
+            }
+            Self::USpq3Ldlq {
+                plane_b2,
+                plane_b1,
+                scales,
+                outliers,
+                rows,
+                ..
+            } => {
+                dubu_kernels::uma_quant_v3_kernels::gemv_uspq3_ldlq_q8_1_dp4a(
+                    dev,
+                    plane_b2,
+                    plane_b1,
+                    scales,
+                    outliers,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                );
+                true
+            }
+            Self::UProg24 {
+                plane_hi,
+                plane_lo,
+                scales,
+                rows,
+                ..
+            } if plane_hi.len.is_multiple_of(2) && plane_lo.len.is_multiple_of(2) => {
+                uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a(
+                    dev,
+                    plane_hi,
+                    plane_lo,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                );
+                true
+            }
+            Self::URes24 {
+                plane_base,
+                scales_base,
+                plane_res,
+                scales_res,
+                rows,
+                ..
+            } => {
+                dubu_kernels::uma_quant_v3_kernels::gemv_ures24_q8_1_dp4a(
+                    dev,
+                    plane_base,
+                    scales_base,
+                    plane_res,
+                    scales_res,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                );
+                true
+            }
+            Self::UProg45 {
+                plane_b4,
+                plane_b1,
+                scales,
+                rows,
+                ..
+            } => {
+                dubu_kernels::uma_quant_v3_kernels::gemv_uprog45_q8_1_dp4a(
+                    dev,
+                    plane_b4,
+                    plane_b1,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                    false,
+                );
+                true
+            }
+            Self::UProg46 {
+                plane_b4,
+                plane_b2,
+                scales,
+                rows,
+                ..
+            } => {
+                dubu_kernels::uma_quant_v3_kernels::gemv_uprog46_q8_1_dp4a(
+                    dev,
+                    plane_b4,
+                    plane_b2,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    x_q8_sums,
+                    out,
+                    *rows,
+                    cols,
+                    6,
+                );
+                true
+            }
+            Self::U8H {
+                qs, scales, rows, ..
+            } => {
+                dubu_kernels::uma_quant_v3_kernels::gemv_u8_h_q8_1_dp4a(
+                    dev,
+                    qs,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    *rows,
+                    cols,
+                );
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Dispatch pre-FWHT `Q8_1` linear projection for `UProg24` across `batch == 1` (GEMV),
@@ -1632,12 +1908,19 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         batch: usize,
     ) {
+        if self.expects_fwht_input()
+            && (batch > 1 || !dev.supports_native_dp4a || !dev.supports_f16)
+        {
+            self.linear(dev, x, out, partial_scratch, batch);
+            return;
+        }
         let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
         if let Self::RowChunked { chunks, rows, .. } = self {
+            let max_c_rows = chunks.iter().map(Self::rows).max().unwrap_or(0);
+            let tmp = dev.empty_f32(batch * max_c_rows);
             let mut row_off = 0usize;
             for chunk in chunks {
                 let c_rows = chunk.rows();
-                let tmp = dev.empty_f32(batch * c_rows);
                 chunk.linear_with_q8_1(dev, x, &tmp, partial_scratch, x_q8_qs, x_q8_scales, batch);
                 Self::copy_chunk_rows_out(dev, &tmp, out, batch, c_rows, *rows, row_off);
                 row_off += c_rows;
@@ -1762,6 +2045,82 @@ impl WeightMatrix {
         self.linear(dev, x, out, partial_scratch, batch);
     }
 
+    /// Dispatch linear projection using online FWHT + `Q8_1_BlockSum` for all v3 formats when
+    /// `batch == 1` on `dp4a` targets, falling back cleanly to [`Self::linear_with_q8_1`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_with_q8_1_blocksum(
+        &self,
+        dev: &UmaDevice,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        batch: usize,
+    ) {
+        let cols = self.cols();
+        if batch == 1
+            && self.supports_fwht_q8_1_dp4a(dev)
+            && x.len.is_multiple_of(4)
+            && x_q8_qs.len >= (cols / 4).next_multiple_of(4)
+            && x_q8_scales.len >= cols / 32
+            && x_q8_sums.len >= cols / 32
+        {
+            uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+                dev,
+                x,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                cols,
+            );
+            if self.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+            ) {
+                return;
+            }
+        }
+        self.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
+    }
+
+    /// Reuse precomputed `(x_q8_qs, x_q8_scales, x_q8_sums)` for paired v3 projections at `batch == 1`,
+    /// falling back to [`Self::linear_with_q8_1_reuse_x`] otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_with_q8_1_reuse_x_blocksum(
+        &self,
+        dev: &UmaDevice,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        x_q8_qs: &GpuBuffer,
+        x_q8_scales: &GpuBuffer,
+        x_q8_sums: &GpuBuffer,
+        batch: usize,
+    ) {
+        let cols = self.cols();
+        if batch == 1
+            && self.supports_fwht_q8_1_dp4a(dev)
+            && x_q8_qs.len >= (cols / 4).next_multiple_of(4)
+            && x_q8_scales.len >= cols / 32
+            && x_q8_sums.len >= cols / 32
+            && self.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                out,
+            )
+        {
+            return;
+        }
+        self.linear_with_q8_1_reuse_x(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
+    }
+
     /// Dispatch linear projection like [`Self::linear_with_q8_1`], reusing pre-quantized `(x_q8_qs, x_q8_scales)`
     /// for `batch > dense_gemv_max_batch` (avoiding duplicate `Q8_1` quantization across paired projections).
     #[allow(clippy::too_many_arguments)]
@@ -1775,12 +2134,19 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         batch: usize,
     ) {
+        if self.expects_fwht_input()
+            && (batch > 1 || !dev.supports_native_dp4a || !dev.supports_f16)
+        {
+            self.linear(dev, x, out, partial_scratch, batch);
+            return;
+        }
         let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
         if let Self::RowChunked { chunks, rows, .. } = self {
+            let max_c_rows = chunks.iter().map(Self::rows).max().unwrap_or(0);
+            let tmp = dev.empty_f32(batch * max_c_rows);
             let mut row_off = 0usize;
             for chunk in chunks {
                 let c_rows = chunk.rows();
-                let tmp = dev.empty_f32(batch * c_rows);
                 chunk.linear_with_q8_1_reuse_x(
                     dev,
                     x,
@@ -1980,15 +2346,9 @@ impl WeightMatrix {
                         dev, plane_b2, scales, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    let row_in = dev.empty_f32(*cols);
-                    let row_out = dev.empty_f32(*rows);
-                    for t in 0..batch {
-                        crate::arch::copy_slice(dev, x_rot, &row_in, t * *cols, 0, *cols);
-                        dubu_kernels::uma_quant_v3_kernels::gemv_u2_i8_64(
-                            dev, plane_b2, scales, &row_in, &row_out, *rows, *cols,
-                        );
-                        crate::arch::copy_slice(dev, &row_out, out, 0, t * *rows, *rows);
-                    }
+                    dubu_kernels::uma_quant_v3_kernels::gemm_u2_i8_64(
+                        dev, plane_b2, scales, x_rot, out, batch, *rows, *cols,
+                    );
                 }
             }
             Self::U3Sliced {
@@ -2150,6 +2510,17 @@ impl WeightMatrix {
                         );
                         crate::arch::copy_slice(dev, &row_out, out, 0, t * *rows, *rows);
                     }
+                }
+            }
+            Self::RowChunked { chunks, rows, .. } => {
+                let max_c_rows = chunks.iter().map(Self::rows).max().unwrap_or(0);
+                let tmp = dev.empty_f32(batch * max_c_rows);
+                let mut row_off = 0usize;
+                for chunk in chunks {
+                    let c_rows = chunk.rows();
+                    chunk.linear_pre_fwht(dev, x_rot, &tmp, partial_scratch, batch);
+                    Self::copy_chunk_rows_out(dev, &tmp, out, batch, c_rows, *rows, row_off);
+                    row_off += c_rows;
                 }
             }
             _ => self.linear(dev, x_rot, out, partial_scratch, batch),
@@ -2336,10 +2707,11 @@ impl WeightMatrix {
         }
         let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
         if let Self::RowChunked { chunks, rows, .. } = self {
+            let max_c_rows = chunks.iter().map(Self::rows).max().unwrap_or(0);
+            let tmp = dev.empty_f32(batch * max_c_rows);
             let mut row_off = 0usize;
             for chunk in chunks {
                 let c_rows = chunk.rows();
-                let tmp = dev.empty_f32(batch * c_rows);
                 chunk.linear(dev, x, &tmp, partial_scratch, batch);
                 Self::copy_chunk_rows_out(dev, &tmp, out, batch, c_rows, *rows, row_off);
                 row_off += c_rows;

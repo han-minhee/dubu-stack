@@ -1925,6 +1925,7 @@ fn write_q4h_from_shmem(
 ) {
     let n_sub = dim / 32usize;
     let scale_words = n_sub.div_ceil(4usize);
+    let mut sh_scales = Shared::<[u32]>::new_slice(8usize);
     let mut sw = tid;
     while sw < scale_words {
         let mut word = 0u32;
@@ -1940,6 +1941,7 @@ fn write_q4h_from_shmem(
                 word |= (code & 0xFFu32) << ((b * 8usize) as u32);
             }
         }
+        sh_scales[sw] = word;
         dst[dst_base + sw] = word;
         sw += cdim;
     }
@@ -1951,7 +1953,7 @@ fn write_q4h_from_shmem(
         let sub_i = w_idx / 4usize;
         let in_w = w_idx % 4usize;
         let sb = sub_i * 32usize;
-        let sw_val = dst[dst_base + sub_i / 4usize];
+        let sw_val = sh_scales[sub_i / 4usize];
         let s_byte = (sw_val >> (((sub_i % 4usize) * 8usize) as u32)) & 0xFFu32;
         let sc = crate::uma_quant_kernels::unpack_ue5m3(s_byte);
         let inv_s = select(sc > 0.0f32, 1.0f32 / sc, 0.0f32);
@@ -1979,6 +1981,167 @@ fn write_q4h_from_shmem(
     }
 }
 
+#[cube]
+fn write_kv_q3h_from_shmem(
+    sh: &Shared<[f32]>,
+    dst: &mut [u32],
+    dst_base: usize,
+    dim: usize,
+    tid: usize,
+    cdim: usize,
+) {
+    let n_sub = dim / 32usize;
+    let n_grp = dim.div_ceil(128usize);
+    let scale_words = n_grp.div_ceil(4usize);
+    let mut sh_scales = Shared::<[u32]>::new_slice(8usize);
+    let mut sw = tid;
+    while sw < scale_words {
+        let mut word = 0u32;
+        for b in 0..4usize {
+            let grp = sw * 4usize + b;
+            if grp < n_grp {
+                let start = grp * 128usize;
+                let end = usize::min(start + 128usize, dim);
+                let mut ss = 0.0f32;
+                let mut amax = 0.0f32;
+                for i in start..end {
+                    let v = sh[i];
+                    ss += v * v;
+                    amax = f32::max(amax, f32::abs(v));
+                }
+                let rms = f32::sqrt(ss / f32::cast_from(end - start));
+                let s = f32::max(rms, amax / 2.65f32);
+                let code = pack_ue5m3(s);
+                word |= (code & 0xFFu32) << ((b * 8usize) as u32);
+            }
+        }
+        sh_scales[sw] = word;
+        dst[dst_base + sw] = word;
+        sw += cdim;
+    }
+    sync_cube();
+
+    let mut b_idx = tid;
+    while b_idx < n_sub {
+        let grp = b_idx / 4usize;
+        let sw_val = sh_scales[grp / 4usize];
+        let s_byte = (sw_val >> (((grp % 4usize) * 8usize) as u32)) & 0xFFu32;
+        let sc = crate::uma_quant_kernels::unpack_ue5m3(s_byte);
+        let inv_s = select(sc > 0.0f32, 1.0f32 / sc, 0.0f32);
+        let sb = b_idx * 32usize;
+        let mut bp2 = 0u32;
+        let mut bp1 = 0u32;
+        let mut bp0 = 0u32;
+        for i in 0..32usize {
+            let v = sh[sb + i] * inv_s;
+            let av = f32::abs(v);
+            let mag = select(
+                av < 0.50055f32,
+                0u32,
+                select(av < 1.0500f32, 1u32, select(av < 1.74795f32, 2u32, 3u32)),
+            );
+            let code = select(v >= 0.0f32, 4u32 + mag, 3u32 - mag);
+            let sh_i = i as u32;
+            bp2 |= ((code >> 2u32) & 1u32) << sh_i;
+            bp1 |= ((code >> 1u32) & 1u32) << sh_i;
+            bp0 |= (code & 1u32) << sh_i;
+        }
+        let p_base = dst_base + scale_words + b_idx * 3usize;
+        dst[p_base] = bp2;
+        dst[p_base + 1usize] = bp1;
+        dst[p_base + 2usize] = bp0;
+        b_idx += cdim;
+    }
+}
+
+#[cube]
+fn write_kv_q2h_from_shmem(
+    sh: &Shared<[f32]>,
+    dst: &mut [u32],
+    dst_base: usize,
+    dim: usize,
+    tid: usize,
+    cdim: usize,
+) {
+    let n_sub = dim / 32usize;
+    let n_grp = dim.div_ceil(128usize);
+    let scale_words = n_grp.div_ceil(4usize);
+    let mut sh_scales = Shared::<[u32]>::new_slice(8usize);
+    let mut sw = tid;
+    while sw < scale_words {
+        let mut word = 0u32;
+        for b in 0..4usize {
+            let grp = sw * 4usize + b;
+            if grp < n_grp {
+                let start = grp * 128usize;
+                let end = usize::min(start + 128usize, dim);
+                let mut ss = 0.0f32;
+                let mut amax = 0.0f32;
+                for i in start..end {
+                    let v = sh[i];
+                    ss += v * v;
+                    amax = f32::max(amax, f32::abs(v));
+                }
+                let rms = f32::sqrt(ss / f32::cast_from(end - start));
+                let s = f32::max(rms, amax / 2.65f32);
+                let code = pack_ue5m3(s);
+                word |= (code & 0xFFu32) << ((b * 8usize) as u32);
+            }
+        }
+        sh_scales[sw] = word;
+        dst[dst_base + sw] = word;
+        sw += cdim;
+    }
+    sync_cube();
+
+    let mut b_idx = tid;
+    while b_idx < n_sub {
+        let grp = b_idx / 4usize;
+        let sw_val = sh_scales[grp / 4usize];
+        let s_byte = (sw_val >> (((grp % 4usize) * 8usize) as u32)) & 0xFFu32;
+        let sc = crate::uma_quant_kernels::unpack_ue5m3(s_byte);
+        let inv_s = select(sc > 0.0f32, 1.0f32 / sc, 0.0f32);
+        let sb = b_idx * 32usize;
+        let mut bp1 = 0u32;
+        let mut bp0 = 0u32;
+        for i in 0..32usize {
+            let v = sh[sb + i] * inv_s;
+            let hi = select(f32::abs(v) >= 0.9816f32, 1u32, 0u32);
+            let code = select(
+                v >= 0.0f32,
+                select(hi != 0u32, 3u32, 2u32),
+                select(hi != 0u32, 0u32, 1u32),
+            );
+            let sh_i = i as u32;
+            bp1 |= ((code >> 1u32) & 1u32) << sh_i;
+            bp0 |= (code & 1u32) << sh_i;
+        }
+        let p_base = dst_base + scale_words + b_idx * 2usize;
+        dst[p_base] = bp1;
+        dst[p_base + 1usize] = bp0;
+        b_idx += cdim;
+    }
+}
+
+#[cube]
+fn write_kv_v_from_shmem(
+    sh: &Shared<[f32]>,
+    dst: &mut [u32],
+    dst_base: usize,
+    dim: usize,
+    tid: usize,
+    cdim: usize,
+    #[comptime] v_bits: u32,
+) {
+    if comptime!(v_bits == 3u32) {
+        write_kv_q3h_from_shmem(sh, dst, dst_base, dim, tid, cdim);
+    } else if comptime!(v_bits == 2u32) {
+        write_kv_q2h_from_shmem(sh, dst, dst_base, dim, tid, cdim);
+    } else {
+        write_q4h_from_shmem(sh, dst, dst_base, dim, tid, cdim);
+    }
+}
+
 /// Fused Q/K RMSNorm + partial NeoX RoPE + block-32 FWHT + `KV_Q4_H` paged cache write.
 /// Outputs Hadamard-rotated `Q_rot` directly for `flash_attention_kv_q4h_split` / `sparse_flash_attention_kv_q4h_split`.
 #[allow(clippy::too_many_arguments)]
@@ -1999,12 +2162,14 @@ fn fused_rope_fwht_kv_q4h_write_kernel(
     head_dim: u32,
     rot_dim: u32,
     block_size: u32,
-    row_stride_u32: u32,
+    k_row_stride_u32: u32,
+    v_row_stride_u32: u32,
     rope_theta: f32,
     rms_eps: f32,
     #[comptime] use_qk_norm: bool,
     #[comptime] neox: bool,
     #[comptime] write_v: bool,
+    #[comptime] v_bits: u32,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -2129,18 +2294,19 @@ fn fused_rope_fwht_kv_q4h_write_kernel(
         let blk_idx = (pos / block_size) as usize;
         let slot = (pos % block_size) as usize;
         let phys_blk = block_table[blk_idx] as usize;
-        let cache_base =
-            ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
-        write_q4h_from_shmem(&sh_k, k_cache, cache_base, hd, tid, cdim);
+        let slot_head = (phys_blk * (block_size as usize) + slot) * nkv + h;
+        let k_base = slot_head * (k_row_stride_u32 as usize);
+        write_q4h_from_shmem(&sh_k, k_cache, k_base, hd, tid, cdim);
         if write_v {
             shmem_fwht_block32(&mut sh_v, hd, tid, cdim);
-            write_q4h_from_shmem(&sh_v, v_cache, cache_base, hd, tid, cdim);
+            let v_base = slot_head * (v_row_stride_u32 as usize);
+            write_kv_v_from_shmem(&sh_v, v_cache, v_base, hd, tid, cdim, v_bits);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn fused_rope_fwht_kv_q4h_write(
+pub fn fused_rope_fwht_kv_asym_write(
     dev: &UmaDevice,
     q_in: &GpuBuffer,
     k_in: &GpuBuffer,
@@ -2158,10 +2324,12 @@ pub fn fused_rope_fwht_kv_q4h_write(
     head_dim: usize,
     rot_dim: usize,
     block_size: usize,
-    row_stride_u32: usize,
+    k_row_stride_u32: usize,
+    v_row_stride_u32: usize,
     rope_theta: f32,
     rms_eps: f32,
     neox: bool,
+    v_bits: u32,
 ) {
     let cube_dim = aligned_rope_cube_dim(dev, head_dim);
     let max_h = n_heads.max(n_kv_heads);
@@ -2188,15 +2356,68 @@ pub fn fused_rope_fwht_kv_q4h_write(
             head_dim as u32,
             rot_dim as u32,
             block_size as u32,
-            row_stride_u32 as u32,
+            k_row_stride_u32 as u32,
+            v_row_stride_u32 as u32,
             rope_theta,
             rms_eps,
             use_qk_norm,
             neox,
             true,
+            v_bits,
         );
     }
     dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rope_fwht_kv_q4h_write(
+    dev: &UmaDevice,
+    q_in: &GpuBuffer,
+    k_in: &GpuBuffer,
+    v_in: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    q_out_rot: &GpuBuffer,
+    block_table: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    pos_start: usize,
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    rot_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    rope_theta: f32,
+    rms_eps: f32,
+    neox: bool,
+) {
+    fused_rope_fwht_kv_asym_write(
+        dev,
+        q_in,
+        k_in,
+        v_in,
+        q_norm_w,
+        k_norm_w,
+        q_out_rot,
+        block_table,
+        k_cache,
+        v_cache,
+        pos_start,
+        batch,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rot_dim,
+        block_size,
+        row_stride_u32,
+        row_stride_u32,
+        rope_theta,
+        rms_eps,
+        neox,
+        4,
+    );
 }
 
 /// Fused MiniMax MSA Indexer Q/K norm + partial RoPE + block-32 FWHT + `IK_Q4_H` paged write.
@@ -2243,11 +2464,13 @@ pub fn fused_msa_ik_norm_rope_q4h_write(
             rot_dim as u32,
             block_size as u32,
             ik_row_stride_u32 as u32,
+            ik_row_stride_u32 as u32,
             rope_theta,
             rms_eps,
             true,
             neox,
             false,
+            4u32,
         );
     }
     dev.record_launch();
@@ -2295,11 +2518,13 @@ pub fn fused_msa_ik_rope_q4h_write(
             rot_dim as u32,
             block_size as u32,
             ik_row_stride_u32 as u32,
+            ik_row_stride_u32 as u32,
             rope_theta,
             rms_eps,
             false,
             neox,
             false,
+            4u32,
         );
     }
     dev.record_launch();
@@ -2326,7 +2551,8 @@ fn fused_rope_fwht_kv_q4h_write_ex_kernel(
     rot_dim: u32,
     rope_offset: u32,
     block_size: u32,
-    row_stride_u32: u32,
+    k_row_stride_u32: u32,
+    v_row_stride_u32: u32,
     rope_theta: f32,
     rms_eps: f32,
     #[comptime] neox: bool,
@@ -2337,6 +2563,7 @@ fn fused_rope_fwht_kv_q4h_write_ex_kernel(
     #[comptime] v_rms_norm: bool,
     #[comptime] tie_k_v: bool,
     #[comptime] write_kv: bool,
+    #[comptime] v_bits: u32,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -2547,10 +2774,11 @@ fn fused_rope_fwht_kv_q4h_write_ex_kernel(
         let blk_idx = (pos / block_size) as usize;
         let slot = (pos % block_size) as usize;
         let phys_blk = block_table[blk_idx] as usize;
-        let cache_base =
-            ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
-        write_q4h_from_shmem(&sh_k, k_cache, cache_base, hd, tid, cdim);
-        write_q4h_from_shmem(&sh_v, v_cache, cache_base, hd, tid, cdim);
+        let slot_head = (phys_blk * (block_size as usize) + slot) * nkv + h;
+        let k_base = slot_head * (k_row_stride_u32 as usize);
+        let v_base = slot_head * (v_row_stride_u32 as usize);
+        write_q4h_from_shmem(&sh_k, k_cache, k_base, hd, tid, cdim);
+        write_kv_v_from_shmem(&sh_v, v_cache, v_base, hd, tid, cdim, v_bits);
     }
 }
 
@@ -2573,7 +2801,8 @@ fn fused_rope_fwht_kv_q4h_write_packed_qkv_kernel(
     rot_dim: u32,
     rope_offset: u32,
     block_size: u32,
-    row_stride_u32: u32,
+    k_row_stride_u32: u32,
+    v_row_stride_u32: u32,
     qkv_stride: u32,
     rope_theta: f32,
     rms_eps: f32,
@@ -2585,6 +2814,7 @@ fn fused_rope_fwht_kv_q4h_write_packed_qkv_kernel(
     #[comptime] v_rms_norm: bool,
     #[comptime] tie_k_v: bool,
     #[comptime] write_kv: bool,
+    #[comptime] v_bits: u32,
 ) {
     let b = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
@@ -2796,15 +3026,16 @@ fn fused_rope_fwht_kv_q4h_write_packed_qkv_kernel(
         let blk_idx = (pos / block_size) as usize;
         let slot = (pos % block_size) as usize;
         let phys_blk = block_table[blk_idx] as usize;
-        let cache_base =
-            ((phys_blk * (block_size as usize) + slot) * nkv + h) * (row_stride_u32 as usize);
-        write_q4h_from_shmem(&sh_k, k_cache, cache_base, hd, tid, cdim);
-        write_q4h_from_shmem(&sh_v, v_cache, cache_base, hd, tid, cdim);
+        let slot_head = (phys_blk * (block_size as usize) + slot) * nkv + h;
+        let k_base = slot_head * (k_row_stride_u32 as usize);
+        let v_base = slot_head * (v_row_stride_u32 as usize);
+        write_q4h_from_shmem(&sh_k, k_cache, k_base, hd, tid, cdim);
+        write_kv_v_from_shmem(&sh_v, v_cache, v_base, hd, tid, cdim, v_bits);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn fused_rope_fwht_kv_q4h_write_ex(
+pub fn fused_rope_fwht_kv_asym_write_ex(
     dev: &UmaDevice,
     q: &GpuBuffer,
     k: &GpuBuffer,
@@ -2820,9 +3051,11 @@ pub fn fused_rope_fwht_kv_q4h_write_ex(
     n_kv_heads: usize,
     head_dim: usize,
     block_size: usize,
-    row_stride_u32: usize,
+    k_row_stride_u32: usize,
+    v_row_stride_u32: usize,
     rms_eps: f32,
     cfg: RopeConfig<'_>,
+    v_bits: u32,
 ) {
     let has_q_norm = q_norm_w.is_some();
     let has_k_norm = k_norm_w.is_some();
@@ -2853,7 +3086,8 @@ pub fn fused_rope_fwht_kv_q4h_write_ex(
             cfg.rot_dim as u32,
             cfg.rope_offset as u32,
             block_size as u32,
-            row_stride_u32 as u32,
+            k_row_stride_u32 as u32,
+            v_row_stride_u32 as u32,
             cfg.theta,
             rms_eps,
             cfg.neox,
@@ -2864,16 +3098,18 @@ pub fn fused_rope_fwht_kv_q4h_write_ex(
             cfg.v_rms_norm,
             cfg.tie_k_v,
             cfg.write_kv,
+            v_bits,
         );
     }
     dev.record_launch();
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn fused_rope_fwht_kv_q4h_write_packed_qkv(
+pub fn fused_rope_fwht_kv_q4h_write_ex(
     dev: &UmaDevice,
-    qkv: &GpuBuffer,
-    q_out_rot: &GpuBuffer,
+    q: &GpuBuffer,
+    k: &GpuBuffer,
+    v: &GpuBuffer,
     q_norm_w: Option<&GpuBuffer>,
     k_norm_w: Option<&GpuBuffer>,
     block_table: &GpuBuffer,
@@ -2888,6 +3124,52 @@ pub fn fused_rope_fwht_kv_q4h_write_packed_qkv(
     row_stride_u32: usize,
     rms_eps: f32,
     cfg: RopeConfig<'_>,
+) {
+    fused_rope_fwht_kv_asym_write_ex(
+        dev,
+        q,
+        k,
+        v,
+        q_norm_w,
+        k_norm_w,
+        block_table,
+        k_cache,
+        v_cache,
+        pos_start,
+        batch,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        row_stride_u32,
+        rms_eps,
+        cfg,
+        4,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rope_fwht_kv_asym_write_packed_qkv(
+    dev: &UmaDevice,
+    qkv: &GpuBuffer,
+    q_out_rot: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    block_table: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    pos_start: usize,
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    k_row_stride_u32: usize,
+    v_row_stride_u32: usize,
+    rms_eps: f32,
+    cfg: RopeConfig<'_>,
+    v_bits: u32,
 ) {
     let has_q_norm = q_norm_w.is_some();
     let has_k_norm = k_norm_w.is_some();
@@ -2922,7 +3204,8 @@ pub fn fused_rope_fwht_kv_q4h_write_packed_qkv(
             cfg.rot_dim as u32,
             cfg.rope_offset as u32,
             block_size as u32,
-            row_stride_u32 as u32,
+            k_row_stride_u32 as u32,
+            v_row_stride_u32 as u32,
             qkv_stride as u32,
             cfg.theta,
             rms_eps,
@@ -2934,7 +3217,51 @@ pub fn fused_rope_fwht_kv_q4h_write_packed_qkv(
             cfg.v_rms_norm,
             cfg.tie_k_v,
             cfg.write_kv,
+            v_bits,
         );
     }
     dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rope_fwht_kv_q4h_write_packed_qkv(
+    dev: &UmaDevice,
+    qkv: &GpuBuffer,
+    q_out_rot: &GpuBuffer,
+    q_norm_w: Option<&GpuBuffer>,
+    k_norm_w: Option<&GpuBuffer>,
+    block_table: &GpuBuffer,
+    k_cache: &GpuBuffer,
+    v_cache: &GpuBuffer,
+    pos_start: usize,
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    row_stride_u32: usize,
+    rms_eps: f32,
+    cfg: RopeConfig<'_>,
+) {
+    fused_rope_fwht_kv_asym_write_packed_qkv(
+        dev,
+        qkv,
+        q_out_rot,
+        q_norm_w,
+        k_norm_w,
+        block_table,
+        k_cache,
+        v_cache,
+        pos_start,
+        batch,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        row_stride_u32,
+        row_stride_u32,
+        rms_eps,
+        cfg,
+        4,
+    );
 }

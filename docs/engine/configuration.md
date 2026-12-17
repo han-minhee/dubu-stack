@@ -37,12 +37,14 @@ NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacit
 
 ## Sections & Environment Variables
 
-### `[engine]`
+### `[engine]` & CLI Inference/Quantization Flags
 - `DUBU_DEFAULT_CTX` -> `engine.default_context_len` (`>= 64`)
 - `DUBU_MAX_BATCH` -> `engine.default_max_batch` (`>= 1`)
 - `DUBU_RESERVE_RAM_FRACTION` -> `engine.reserve_ram_fraction` (`0.05..=0.50`)
 - `DUBU_GPU_HEAP_CAP_GB` -> optional override (in GiB) for the WDDM / Vulkan `DEVICE_LOCAL` heap cap used by `PlatformComputePlan` (`device_local_heap_cap_bytes`)
 - `DUBU_UNSAFE_MAX_BATCH=1` -> bypass automatic `PlatformComputePlan` clamping of `max_batch` to `max_safe_prefill_batch`
+- `dubu quantize --size <SIZE> --recipe v3-ladder [--block-ldlq] [--e2e-qp]` -> enables correlated-Hessian `BlockLDLQ` error feedback, E2E-QP scale recovery, and MoE mass-sorted mixed-precision packing (`U_PROG24`/`U3_SLICED`/`U2_I8`).
+- `dubu {run,bench,serve,eval run} --moe-spec-expert-budget <B_EXP>` -> caps the active experts verified per token (`1..=n_experts_used`) during speculative verification (`--speculative-self-draft`, `--speculative-mtp`, `--speculative-ngram`, `--speculative-k <K>`).
 
 ## Pure Size-Based Models & Automatic `PlatformComputePlan`
 
@@ -59,6 +61,7 @@ At load/runtime, `DeviceProfile::compute_plan` (and `UmaDevice::compute_plan`) a
 - `DUBU_SSD_MODE` -> `ssd.mode` (`auto`, `ssd`, `mmap`, `resident`)
 - `DUBU_SSD_CACHE_MB` -> `ssd.dram_cache_bytes` (MiB)
 - `DUBU_SSD_IO_THREADS` -> `ssd.io_threads`
+- **Cold-Expert SSD Tiering (`ColdExpertSsdRuntime` & Linux `io_uring`):** `.dubu-shard` v3 tensors tagged `StorageTier::SsdColdTail` / `StorageTier::SsdRefinement` auto-initialize `ColdExpertSsdRuntime` with `CrossLayerRouterPredictor` prefetching, `B >= B*` prefill refinement gating, and Linux `io_uring` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` -> `SQPOLL` -> plain `io_uring` -> `DirectBlockFile` automatic downgrade with `IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED`). `dubu run` / `dubu bench` report `stall` (ms) and active `backend` telemetry.
 
 ### `[npu]`
 - `DUBU_NPU_MODE` -> `npu.mode` (`auto`, `off`, `draft`, `prefill`, `hybrid`, `eco`)

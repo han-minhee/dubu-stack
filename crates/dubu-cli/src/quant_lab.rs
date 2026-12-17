@@ -33,6 +33,12 @@ fn gen_normal_vec(len: usize, seed: u64, std_dev: f32) -> Vec<f32> {
 }
 
 fn bench_gpu_ms(dev: &UmaDevice, iters: usize, mut f: impl FnMut()) -> Result<f64> {
+    // Untimed warmup passes trigger CubeCL JIT compilation and bring GPU clocks up
+    // so cold P-states or JIT latency do not bias `warm_ms` into clamping `chunk = 1`.
+    for _ in 0..4 {
+        f();
+    }
+    dev.sync()?;
     let warm_t = Instant::now();
     f();
     dev.sync()?;
@@ -442,14 +448,18 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
             if dev.supports_native_dp4a && dev.supports_f16 && dev.plane_size_min >= 16 {
                 let g_xq8_qs = dev.empty_u32((cols / 4).next_multiple_of(4));
                 let g_xq8_sc = dev.empty_f32(cols / 32);
-                gemv::quantize_f32_to_q8_1(dev, &gout_rot, &g_xq8_qs, &g_xq8_sc, 1, cols);
+                let g_xq8_sm = dev.empty_u32(cols / 32);
+                uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+                    dev, &gx, &g_xq8_qs, &g_xq8_sc, &g_xq8_sm, cols,
+                );
                 time_kernel(
                     "U_PROG24 Full DP4A B=1",
                     q.full_byte_len(),
                     q.full_bits_per_weight(),
                     &mut || {
-                        uma_quant_kernels::gemv_uprog24_full_q8_1_dp4a(
-                            dev, &g_hi, &g_lo, &g_sc, &g_xq8_qs, &g_xq8_sc, &gout, rows, cols,
+                        uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a(
+                            dev, &g_hi, &g_lo, &g_sc, &g_xq8_qs, &g_xq8_sc, &g_xq8_sm, &gout, rows,
+                            cols,
                         );
                     },
                 )?;
@@ -954,105 +964,414 @@ fn run_v3_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resul
         );
     }
 
-    // Part G2: Live GPU B=1 GEMV Bandwidth ([4096 x 4096]) & B=64 Prefill GEMM ([1024 x 1024])
+    // Part G2: Live GPU B=1 GEMV Bandwidth ([4096 x 4096] & [14336 x 6144]) & B=64 Prefill GEMM ([1024 x 1024])
     println!(
-        "\n--- Part G2: Live GPU Decode GEMV ([4096 x 4096] B=1) & Prefill GEMM ([1024 x 1024] B=64) ---"
+        "\n--- Part G2: Live GPU Decode GEMV ([4096 x 4096] & [14336 x 6144] B=1) & Prefill GEMM ([1024 x 1024] B=64) ---"
     );
     {
-        let (rows, cols) = (4096usize, 4096usize);
-        let rq = rows / 4;
-        let bpr = cols / 32;
-        let g_b4 = dev.empty_u32(rq * bpr * 4 * 4);
-        let g_b2 = dev.empty_u32(rq * bpr * 2 * 4);
-        let g_b1 = dev.empty_u32(rq * bpr * 4);
-        let g_qs8 = dev.empty_u32(rq * bpr * 8 * 4);
-        let g_sc32 = dev.empty_u32(rq * bpr);
-        let g_sc64 = dev.empty_u32(rq * (bpr / 2));
-        let g_outl = dev.empty_u32(rows * 16);
-        let g_x = dev.empty_f32(cols);
-        let g_y = dev.empty_f32(rows);
-        let x_in_bytes = (cols * 4) as f64;
-        let print_v3_gemv = |label: &str, ms: f64, w_bytes: usize| {
-            let gbs = ((w_bytes as f64 + x_in_bytes) / (ms / 1000.0)) / 1e9;
-            println!(
-                "  GEMV B=1  {:<18} | {ms:6.3} ms | {gbs:6.1} GB/s ({:5.1}% est peak)",
-                label,
-                (gbs / peak_bw) * 100.0
-            );
+        let (max_rows, max_cols) = (14336usize, 6144usize);
+        let max_rq = max_rows / 4;
+        let max_bpr = max_cols / 32;
+        let fill_u32 = |n: usize, seed: u32| -> Vec<u32> {
+            (0..n)
+                .map(|i| {
+                    seed.wrapping_add((i as u32).wrapping_mul(0x9E37_79B9)) ^ ((i as u32) << 13)
+                })
+                .collect()
         };
+        let mut sc_pattern = vec![0x3C3C_3C3Cu32; max_rq * max_bpr];
+        for (i, s) in sc_pattern.iter_mut().enumerate() {
+            let b = ((i * 7 + 0x48) & 0x3F) | 0x40;
+            *s = (b as u32) * 0x0101_0101u32;
+        }
+        let g_b4 = dev.create_u32(&fill_u32(max_rq * max_bpr * 4 * 4, 0x1122_3344));
+        let g_b2 = dev.create_u32(&fill_u32(max_rq * max_bpr * 2 * 4, 0x2233_4455));
+        let g_b2_lo = dev.create_u32(&fill_u32(max_rq * max_bpr * 2 * 4, 0x3344_5566));
+        let g_b1 = dev.create_u32(&fill_u32(max_rq * max_bpr * 4, 0x4455_6677));
+        let g_qs8 = dev.create_u32(&fill_u32(max_rq * max_bpr * 8 * 4, 0x5566_7788));
+        let g_sc32 = dev.create_u32(&sc_pattern);
+        let g_sc64 = dev.create_u32(&sc_pattern[..max_rq * (max_bpr / 2)]);
+        let g_sc32_res = dev.create_u32(&sc_pattern);
+        let g_outl = dev.create_u32(&vec![0x3C00_0001u32; max_rows * 16]);
+        let g_q8_qs = dev.create_u32(&fill_u32(max_rows * max_bpr * 8, 0x6677_8899));
+        let g_q8_sc = dev.create_u32(&vec![0x3C00_3C00u32; max_rows * (max_bpr / 2)]);
+        let g_tcq_w = dev.create_u32(&fill_u32(max_rq * (max_cols / 4) * 4, 0x7788_99AA));
 
-        let ms_u2_64 = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_u2_i8_64(dev, &g_b2, &g_sc64, &g_x, &g_y, rows, cols);
-        })?;
-        print_v3_gemv("U2_I8_64", ms_u2_64, (g_b2.len + g_sc64.len) * 4);
-
-        let ms_u2 = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_u2_i8(dev, &g_b2, &g_sc32, &g_x, &g_y, rows, cols);
-        })?;
-        print_v3_gemv("U2_I8", ms_u2, (g_b2.len + g_sc32.len) * 4);
-
-        let ms_u3 = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_u3_sliced(
-                dev, &g_b2, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false,
-            );
-        })?;
-        print_v3_gemv("U3_SLICED", ms_u3, (g_b2.len + g_b1.len + g_sc32.len) * 4);
-
-        let ms_spq = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_uspq3_ldlq(
-                dev, &g_b2, &g_b1, &g_sc32, &g_outl, &g_x, &g_y, rows, cols,
-            );
-        })?;
-        print_v3_gemv(
-            "U_SPQ3_LDLQ",
-            ms_spq,
-            (g_b2.len + g_b1.len + g_sc32.len + g_outl.len) * 4,
+        let x_vec = gen_normal_vec(max_cols, 0xBEEF_1234, 0.5);
+        let g_x = dev.create_f32(&x_vec);
+        let g_y = dev.empty_f32(max_rows);
+        let g_xq8_qs = dev.empty_u32((max_cols / 4).next_multiple_of(4));
+        let g_xq8_sc = dev.empty_f32(max_bpr);
+        let g_xq8_sums = dev.empty_u32(max_bpr);
+        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dev,
+            &g_x,
+            &g_xq8_qs,
+            &g_xq8_sc,
+            &g_xq8_sums,
+            max_cols,
         );
+        dev.sync()?;
 
-        let ms_p24 = bench_gpu_ms(dev, iters, || {
-            uma_quant_kernels::gemv_uprog24_full(
-                dev, &g_b2, &g_b2, &g_sc32, &g_x, &g_y, rows, cols,
+        let has_dp4a = dev.supports_native_dp4a && dev.supports_f16 && dev.plane_size_min >= 16;
+
+        for (rows, cols, shape_tag) in [
+            (4096usize, 4096usize, "4096x4096"),
+            (14336usize, 6144usize, "14336x6144 >LLC"),
+        ] {
+            println!("  [{shape_tag}]");
+            let rq = rows / 4;
+            let bpr = cols / 32;
+            let x_in_bytes = (cols * 4) as f64;
+            let x_q8_bytes = (cols + bpr * 8) as f64;
+
+            let q8_ref_bytes = rows * bpr * 34;
+            let ms_q8_ref = if has_dp4a {
+                bench_gpu_ms(dev, iters, || {
+                    gemv::gemv_q8_0_q8_1_b1(
+                        dev,
+                        &g_q8_qs,
+                        &g_q8_sc,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_y,
+                        rows,
+                        cols,
+                        bpr * 8,
+                        bpr / 2,
+                    );
+                })?
+            } else {
+                bench_gpu_ms(dev, iters, || {
+                    gemv::gemv_q8_0_soa_strided(
+                        dev,
+                        &g_q8_qs,
+                        &g_q8_sc,
+                        &g_x,
+                        &g_y,
+                        rows,
+                        cols,
+                        bpr * 8,
+                        bpr / 2,
+                        1,
+                    );
+                })?
+            };
+            let q8_stream_gbs = ((q8_ref_bytes as f64
+                + if has_dp4a { x_q8_bytes } else { x_in_bytes })
+                / (ms_q8_ref / 1000.0))
+                / 1e9;
+            println!(
+                "  GEMV B=1  {:<22} | {ms_q8_ref:6.3} ms | {q8_stream_gbs:6.1} GB/s ({:5.1}% est peak, 100.0% Q8_0 STREAM)",
+                "Q8_0 STREAM Ref",
+                (q8_stream_gbs / peak_bw) * 100.0
             );
-        })?;
-        print_v3_gemv("U_PROG24 (0-mul)", ms_p24, (g_b2.len * 2 + g_sc32.len) * 4);
 
-        let ms_r24 = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_ures24(
-                dev, &g_b2, &g_sc32, &g_b2, &g_sc32, &g_x, &g_y, rows, cols,
+            let print_v3_gemv = |label: &str, ms: f64, w_bytes: usize, x_bytes: f64| {
+                let gbs = ((w_bytes as f64 + x_bytes) / (ms / 1000.0)) / 1e9;
+                println!(
+                    "  GEMV B=1  {:<22} | {ms:6.3} ms | {gbs:6.1} GB/s ({:5.1}% peak, {:5.1}% Q8_0 STREAM)",
+                    label,
+                    (gbs / peak_bw) * 100.0,
+                    (gbs / q8_stream_gbs.max(1e-9)) * 100.0
+                );
+            };
+
+            let b_b2 = rq * bpr * 2 * 4;
+            let b_b4 = rq * bpr * 4 * 4;
+            let b_b1 = rq * bpr * 4;
+            let b_qs8 = rq * bpr * 8 * 4;
+            let b_sc32 = rq * bpr;
+            let b_sc64 = rq * (bpr / 2);
+            let b_outl = rows * 16;
+
+            let ms_u2_64 = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_u2_i8_64(dev, &g_b2, &g_sc64, &g_x, &g_y, rows, cols);
+            })?;
+            print_v3_gemv("U2_I8_64", ms_u2_64, (b_b2 + b_sc64) * 4, x_in_bytes);
+
+            let ms_u2 = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_u2_i8(dev, &g_b2, &g_sc32, &g_x, &g_y, rows, cols);
+            })?;
+            print_v3_gemv("U2_I8", ms_u2, (b_b2 + b_sc32) * 4, x_in_bytes);
+
+            let ms_u3 = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_u3_sliced(
+                    dev, &g_b2, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false,
+                );
+            })?;
+            print_v3_gemv("U3_SLICED", ms_u3, (b_b2 + b_b1 + b_sc32) * 4, x_in_bytes);
+
+            let ms_spq = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_uspq3_ldlq(
+                    dev, &g_b2, &g_b1, &g_sc32, &g_outl, &g_x, &g_y, rows, cols,
+                );
+            })?;
+            print_v3_gemv(
+                "U_SPQ3_LDLQ",
+                ms_spq,
+                (b_b2 + b_b1 + b_sc32 + b_outl) * 4,
+                x_in_bytes,
             );
-        })?;
-        print_v3_gemv("U_RES24", ms_r24, (g_b2.len * 2 + g_sc32.len * 2) * 4);
 
-        let ms_p45 = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_uprog45(
-                dev, &g_b4, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false,
+            let ms_p24 = bench_gpu_ms(dev, iters, || {
+                uma_quant_kernels::gemv_uprog24_full(
+                    dev, &g_b2, &g_b2_lo, &g_sc32, &g_x, &g_y, rows, cols,
+                );
+            })?;
+            print_v3_gemv(
+                "U_PROG24 (0-mul)",
+                ms_p24,
+                (b_b2 * 2 + b_sc32) * 4,
+                x_in_bytes,
             );
-        })?;
-        print_v3_gemv("U_PROG45", ms_p45, (g_b4.len + g_b1.len + g_sc32.len) * 4);
 
-        let ms_p46 = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_uprog46(
-                dev, &g_b4, &g_b2, &g_sc32, &g_x, &g_y, rows, cols, 6,
+            let ms_r24 = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_ures24(
+                    dev,
+                    &g_b2,
+                    &g_sc32,
+                    &g_b2_lo,
+                    &g_sc32_res,
+                    &g_x,
+                    &g_y,
+                    rows,
+                    cols,
+                );
+            })?;
+            print_v3_gemv("U_RES24", ms_r24, (b_b2 * 2 + b_sc32 * 2) * 4, x_in_bytes);
+
+            let ms_p45 = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_uprog45(
+                    dev, &g_b4, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false,
+                );
+            })?;
+            print_v3_gemv("U_PROG45", ms_p45, (b_b4 + b_b1 + b_sc32) * 4, x_in_bytes);
+
+            let ms_p46 = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_uprog46(
+                    dev, &g_b4, &g_b2, &g_sc32, &g_x, &g_y, rows, cols, 6,
+                );
+            })?;
+            print_v3_gemv("U_PROG46", ms_p46, (b_b4 + b_b2 + b_sc32) * 4, x_in_bytes);
+
+            let ms_u8 = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_u8_h(dev, &g_qs8, &g_sc32, &g_x, &g_y, rows, cols);
+            })?;
+            print_v3_gemv("U8_H", ms_u8, (b_qs8 + b_sc32) * 4, x_in_bytes);
+
+            let ms_tcq = bench_gpu_ms(dev, iters, || {
+                uma_quant_v3_kernels::gemv_uxsh_tcq(dev, &g_tcq_w, &g_sc32, &g_x, &g_y, rows, cols);
+            })?;
+            print_v3_gemv(
+                "U_XSH_TCQ (Hyp)",
+                ms_tcq,
+                (rq * (cols / 4) * 4 + b_sc32) * 4,
+                x_in_bytes,
             );
-        })?;
-        print_v3_gemv("U_PROG46", ms_p46, (g_b4.len + g_b2.len + g_sc32.len) * 4);
 
-        let ms_u8 = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_u8_h(dev, &g_qs8, &g_sc32, &g_x, &g_y, rows, cols);
-        })?;
-        print_v3_gemv("U8_H", ms_u8, (g_qs8.len + g_sc32.len) * 4);
+            if has_dp4a {
+                let ms_u2_64_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_v3_kernels::gemv_u2_i8_q8_1_dp4a(
+                        dev,
+                        &g_b2,
+                        &g_sc64,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_xq8_sums,
+                        &g_y,
+                        rows,
+                        cols,
+                        true,
+                    );
+                })?;
+                print_v3_gemv(
+                    "U2_I8_64 (DP4A)",
+                    ms_u2_64_d,
+                    (b_b2 + b_sc64) * 4,
+                    x_q8_bytes,
+                );
 
-        let g_tcq_w = dev.empty_u32(rq * (cols / 4) * 4);
-        let ms_tcq = bench_gpu_ms(dev, iters, || {
-            uma_quant_v3_kernels::gemv_uxsh_tcq(dev, &g_tcq_w, &g_sc32, &g_x, &g_y, rows, cols);
-        })?;
-        print_v3_gemv("U_XSH_TCQ (Hyp)", ms_tcq, (g_tcq_w.len + g_sc32.len) * 4);
+                let ms_u2_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_v3_kernels::gemv_u2_i8_q8_1_dp4a(
+                        dev,
+                        &g_b2,
+                        &g_sc32,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_xq8_sums,
+                        &g_y,
+                        rows,
+                        cols,
+                        false,
+                    );
+                })?;
+                print_v3_gemv("U2_I8 (DP4A)", ms_u2_d, (b_b2 + b_sc32) * 4, x_q8_bytes);
+
+                let ms_u3_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_v3_kernels::gemv_u3_sliced_q8_1_dp4a(
+                        dev,
+                        &g_b2,
+                        &g_b1,
+                        &g_sc32,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_xq8_sums,
+                        &g_y,
+                        rows,
+                        cols,
+                        false,
+                    );
+                })?;
+                print_v3_gemv(
+                    "U3_SLICED (DP4A)",
+                    ms_u3_d,
+                    (b_b2 + b_b1 + b_sc32) * 4,
+                    x_q8_bytes,
+                );
+
+                let ms_spq_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_v3_kernels::gemv_uspq3_ldlq_q8_1_dp4a(
+                        dev,
+                        &g_b2,
+                        &g_b1,
+                        &g_sc32,
+                        &g_outl,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_xq8_sums,
+                        &g_y,
+                        rows,
+                        cols,
+                    );
+                })?;
+                print_v3_gemv(
+                    "U_SPQ3_LDLQ (DP4A)",
+                    ms_spq_d,
+                    (b_b2 + b_b1 + b_sc32 + b_outl) * 4,
+                    x_q8_bytes,
+                );
+
+                let ms_p24_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_kernels::gemv_uprog24_full_q8_1_blocksum_dp4a(
+                        dev,
+                        &g_b2,
+                        &g_b2_lo,
+                        &g_sc32,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_xq8_sums,
+                        &g_y,
+                        rows,
+                        cols,
+                    );
+                })?;
+                print_v3_gemv(
+                    "U_PROG24 (DP4A)",
+                    ms_p24_d,
+                    (b_b2 * 2 + b_sc32) * 4,
+                    x_q8_bytes,
+                );
+
+                let ms_r24_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_v3_kernels::gemv_ures24_q8_1_dp4a(
+                        dev,
+                        &g_b2,
+                        &g_sc32,
+                        &g_b2_lo,
+                        &g_sc32_res,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_xq8_sums,
+                        &g_y,
+                        rows,
+                        cols,
+                    );
+                })?;
+                print_v3_gemv(
+                    "U_RES24 (DP4A)",
+                    ms_r24_d,
+                    (b_b2 * 2 + b_sc32 * 2) * 4,
+                    x_q8_bytes,
+                );
+
+                let ms_p45_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_v3_kernels::gemv_uprog45_q8_1_dp4a(
+                        dev,
+                        &g_b4,
+                        &g_b1,
+                        &g_sc32,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_xq8_sums,
+                        &g_y,
+                        rows,
+                        cols,
+                        false,
+                    );
+                })?;
+                print_v3_gemv(
+                    "U_PROG45 (DP4A)",
+                    ms_p45_d,
+                    (b_b4 + b_b1 + b_sc32) * 4,
+                    x_q8_bytes,
+                );
+
+                let ms_p46_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_v3_kernels::gemv_uprog46_q8_1_dp4a(
+                        dev,
+                        &g_b4,
+                        &g_b2,
+                        &g_sc32,
+                        &g_xq8_qs,
+                        &g_xq8_sc,
+                        &g_xq8_sums,
+                        &g_y,
+                        rows,
+                        cols,
+                        6,
+                    );
+                })?;
+                print_v3_gemv(
+                    "U_PROG46 (DP4A)",
+                    ms_p46_d,
+                    (b_b4 + b_b2 + b_sc32) * 4,
+                    x_q8_bytes,
+                );
+
+                let ms_u8_d = bench_gpu_ms(dev, iters, || {
+                    uma_quant_v3_kernels::gemv_u8_h_q8_1_dp4a(
+                        dev, &g_qs8, &g_sc32, &g_xq8_qs, &g_xq8_sc, &g_y, rows, cols,
+                    );
+                })?;
+                print_v3_gemv("U8_H (DP4A)", ms_u8_d, (b_qs8 + b_sc32) * 4, x_q8_bytes);
+            }
+        }
 
         // Prefill GEMM [1024 x 1024] B=64
         let (pr, pc, pb) = (1024usize, 1024usize, 64usize);
-        let p_gx = dev.empty_f32(pb * pc);
+        let p_gx = dev.create_f32(&gen_normal_vec(pb * pc, 0xCAFE_5566, 0.5));
         let p_gy = dev.empty_f32(pb * pr);
         let flops = 2.0 * (pb as f64) * (pr as f64) * (pc as f64);
+        let ms_q8_gemm = bench_gpu_ms(dev, iters, || {
+            dubu_kernels::gemm::gemm_q8_0_soa_strided(
+                dev,
+                &g_q8_qs,
+                &g_q8_sc,
+                &p_gx,
+                &p_gy,
+                pb,
+                pr,
+                pc,
+                (pc / 32) * 8,
+                (pc / 32) / 2,
+            );
+        })?;
+        let q8_gemm_gflops = (flops / (ms_q8_gemm / 1000.0)) / 1e9;
+        println!(
+            "  GEMM B=64 {:<22} | {ms_q8_gemm:6.3} ms | {q8_gemm_gflops:6.1} GFLOP/s (100.0% Q8_0)",
+            "Q8_0 (Ref)"
+        );
         for (label, dispatch) in [
             ("U2_I8", 0u8),
             ("U3_SLICED", 1u8),
@@ -1069,7 +1388,16 @@ fn run_v3_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resul
                     dev, &g_b2, &g_b1, &g_sc32, &p_gx, &p_gy, pb, pr, pc,
                 ),
                 2 => uma_quant_v3_kernels::gemm_ures24(
-                    dev, &g_b2, &g_sc32, &g_b2, &g_sc32, &p_gx, &p_gy, pb, pr, pc,
+                    dev,
+                    &g_b2,
+                    &g_sc32,
+                    &g_b2_lo,
+                    &g_sc32_res,
+                    &p_gx,
+                    &p_gy,
+                    pb,
+                    pr,
+                    pc,
                 ),
                 3 => uma_quant_v3_kernels::gemm_uprog45(
                     dev, &g_b4, &g_b1, &g_sc32, &p_gx, &p_gy, pb, pr, pc,
@@ -1082,7 +1410,10 @@ fn run_v3_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resul
                 }
             })?;
             let gflops = (flops / (ms / 1000.0)) / 1e9;
-            println!("  GEMM B=64 {label:<18} | {ms:6.3} ms | {gflops:6.1} GFLOP/s");
+            println!(
+                "  GEMM B=64 {label:<22} | {ms:6.3} ms | {gflops:6.1} GFLOP/s ({:5.1}% Q8_0)",
+                (gflops / q8_gemm_gflops.max(1e-9)) * 100.0
+            );
         }
     }
 
@@ -1132,6 +1463,16 @@ fn run_v3_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resul
         println!(
             "  U3_SLICED corr-H MSE: diag_imatrix={err_diag:.6} vs BlockLDLQ+E2E_QP={err_ldlq:.6} (delta={:+.1}%)",
             ((err_ldlq - err_diag) / err_diag.max(1e-12)) * 100.0
+        );
+
+        let u_tcq = dubu_core::quantize_uxsh_tcq(&w, rows, cols)?;
+        for r in 0..rows {
+            dubu_core::dequantize_uxsh_tcq_row(&u_tcq, r, &mut w_diag[r * cols..(r + 1) * cols])?;
+        }
+        let err_tcq = h.normalized_trace_distortion(&w, &w_diag, rows);
+        println!(
+            "  U_XSH_TCQ corr-H MSE: viterbi_beam32={err_tcq:.6} (vs U3_SLICED BlockLDLQ+E2E_QP delta={:+.1}%)",
+            ((err_tcq - err_ldlq) / err_ldlq.max(1e-12)) * 100.0
         );
 
         let u2_diag = dubu_core::quantize_u2_i8_with_imatrix(&w, rows, cols, Some(&diag))?;

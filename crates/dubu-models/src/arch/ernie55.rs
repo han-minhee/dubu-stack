@@ -1390,6 +1390,47 @@ fn ernie55_packed_moe_situ(
         );
         return Ok(());
     }
+    if batch == 1
+        && super::packed_moe_supports_b1_blocksum(dev, gate, up, down)
+        && in_dim.is_multiple_of(32)
+        && d_ff_local.is_multiple_of(32)
+        && ffn_in.len.is_multiple_of(4)
+        && scratch.x_q8_qs.len >= (in_dim / 4).next_multiple_of(4)
+        && scratch.x_q8_scales.len >= in_dim / 32
+        && scratch.x_q8_sums.len >= in_dim / 32
+    {
+        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dev,
+            ffn_in,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            in_dim,
+        );
+        if super::try_moe_forward_v3_b1_blocksum(
+            dev,
+            gate,
+            up,
+            down,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &scratch.q4_moe_top_idx,
+            &scratch.q4_moe_top_w,
+            None,
+            None,
+            out_buf,
+            scratch,
+            in_dim,
+            d_ff_local,
+            k,
+            e55.situ_beta,
+            e55.situ_linear_beta,
+            2,
+        ) {
+            return Ok(());
+        }
+    }
 
     let stage1_needs_fwht = gate.expects_fwht_input() || up.expects_fwht_input();
     if stage1_needs_fwht {

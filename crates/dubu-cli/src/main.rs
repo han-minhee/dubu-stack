@@ -269,6 +269,9 @@ enum Commands {
         speculative_self_draft: bool,
         #[arg(long, default_value_t = 0)]
         speculative_k: usize,
+        /// Override active experts-per-token verification budget during speculative MoE drafting
+        #[arg(long)]
+        moe_spec_expert_budget: Option<usize>,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -314,6 +317,9 @@ enum Commands {
         speculative_self_draft: bool,
         #[arg(long, default_value_t = 0)]
         speculative_k: usize,
+        /// Override active experts-per-token verification budget during speculative MoE drafting
+        #[arg(long)]
+        moe_spec_expert_budget: Option<usize>,
         #[command(flatten)]
         dist: DistArgs,
         #[command(flatten)]
@@ -365,6 +371,9 @@ enum Commands {
         speculative_self_draft: bool,
         #[arg(long, default_value_t = 0)]
         speculative_k: usize,
+        /// Override active experts-per-token verification budget during speculative MoE drafting
+        #[arg(long)]
+        moe_spec_expert_budget: Option<usize>,
         /// Preferred live-role generation model ID for /v1/responses and /v1/realtime
         #[arg(long)]
         live_model: Option<String>,
@@ -455,6 +464,9 @@ enum Commands {
         /// Enable second-order BlockLDLQ error-feedback solver with E2E-QP scale polish
         #[arg(long, default_value_t = false)]
         block_ldlq: bool,
+        /// Enable standalone E2E-QP end-to-end scale refinement pass
+        #[arg(long, default_value_t = false)]
+        e2e_qp: bool,
     },
     /// 4-tier performance, quantization fidelity, behavioral & Pareto benchmark pipeline
     Eval {
@@ -532,6 +544,7 @@ async fn async_main() -> Result<()> {
             batch,
             d_over_n,
             block_ldlq,
+            e2e_qp,
         } => {
             let parsed_size = size
                 .as_deref()
@@ -562,6 +575,7 @@ async fn async_main() -> Result<()> {
                 batch,
                 d_over_n,
                 block_ldlq,
+                e2e_qp,
             });
         }
         Commands::RdmaBench { iters, dist } => {
@@ -615,6 +629,7 @@ async fn async_main() -> Result<()> {
             speculative_mtp,
             speculative_self_draft,
             speculative_k,
+            moe_spec_expert_budget,
             dist,
             ssd,
             lora,
@@ -644,6 +659,7 @@ async fn async_main() -> Result<()> {
                 speculative_mtp,
                 speculative_self_draft,
                 speculative_k,
+                moe_spec_expert_budget,
                 dist.to_config()?,
                 lora.parse_specs()?,
             )
@@ -666,6 +682,7 @@ async fn async_main() -> Result<()> {
             speculative_mtp,
             speculative_self_draft,
             speculative_k,
+            moe_spec_expert_budget,
             dist,
             ssd,
             lora,
@@ -701,6 +718,7 @@ async fn async_main() -> Result<()> {
                 speculative_mtp,
                 speculative_self_draft,
                 speculative_k,
+                moe_spec_expert_budget,
                 dist.to_config()?,
                 lora.parse_specs()?,
             )
@@ -721,6 +739,7 @@ async fn async_main() -> Result<()> {
             speculative_mtp,
             speculative_self_draft,
             speculative_k,
+            moe_spec_expert_budget,
             live_model,
             tts_url,
             stt_url,
@@ -823,7 +842,7 @@ async fn async_main() -> Result<()> {
                             loras: lora_specs.clone(),
                             npu_offload: spec.npu_offload.clone(),
                             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-                            ..EngineConfig::default()
+                            moe_spec_expert_budget,
                         },
                         &dist_cfg,
                     )?;
@@ -890,7 +909,7 @@ async fn async_main() -> Result<()> {
                         loras: lora_specs,
                         npu_offload: stack.npu.clone(),
                         reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-                        ..EngineConfig::default()
+                        moe_spec_expert_budget,
                     },
                     &dist_cfg,
                 )?;
@@ -1301,6 +1320,7 @@ fn cmd_run(
     speculative_mtp: bool,
     speculative_self_draft: bool,
     speculative_k: usize,
+    moe_spec_expert_budget: Option<usize>,
     dist_cfg: DistConfig,
     loras: Vec<dubu_engine::LoraLoadSpec>,
 ) -> Result<()> {
@@ -1320,7 +1340,7 @@ fn cmd_run(
             loras,
             npu_offload: stack.npu.clone(),
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-            ..EngineConfig::default()
+            moe_spec_expert_budget,
         },
         &dist_cfg,
     )?;
@@ -1336,6 +1356,7 @@ fn cmd_run(
         speculative_mtp,
         speculative_self_draft,
         speculative_draft_k: speculative_k,
+        moe_spec_expert_budget,
         ..GenerateParams::default()
     };
     let (text, _ids, stats) = engine.generate_text(prompt, &params)?;
@@ -1364,7 +1385,7 @@ fn cmd_run(
     }
     if let Some(st) = engine.ssd_offload_stats() {
         eprintln!(
-            "ssd offload: table {:.2} GiB, dram cache {:.1} MiB, hit {:.1}% (hits={}, misses={}, dedup={}), reads={} ({:.2} MiB), direct_io={}",
+            "ssd offload: table {:.2} GiB, dram cache {:.1} MiB, hit {:.1}% (hits={}, misses={}, dedup={}), reads={} ({:.2} MiB), direct_io={}, stall={:.2}ms, backend={:?}",
             st.ssd_table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             st.dram_cache_bytes as f64 / (1024.0 * 1024.0),
             st.hit_rate() * 100.0,
@@ -1374,6 +1395,8 @@ fn cmd_run(
             st.ssd_reads,
             st.ssd_bytes_read as f64 / (1024.0 * 1024.0),
             st.direct_io_active,
+            st.ssd_stall_us as f64 / 1000.0,
+            st.ssd_backend,
         );
     }
     let kv_st = engine.kv_offload_stats();
@@ -1631,6 +1654,7 @@ fn cmd_bench(
     speculative_mtp: bool,
     speculative_self_draft: bool,
     speculative_k: usize,
+    moe_spec_expert_budget: Option<usize>,
     dist_cfg: DistConfig,
     loras: Vec<dubu_engine::LoraLoadSpec>,
 ) -> Result<()> {
@@ -1681,7 +1705,7 @@ fn cmd_bench(
                 loras,
                 npu_offload: stack.npu.clone(),
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-                ..EngineConfig::default()
+                moe_spec_expert_budget,
             },
             &dist_cfg,
         )?;
@@ -1723,6 +1747,7 @@ fn cmd_bench(
                 speculative_mtp,
                 speculative_self_draft,
                 speculative_draft_k: speculative_k,
+                moe_spec_expert_budget,
                 ..GenerateParams::default()
             },
             None,
@@ -1750,6 +1775,7 @@ fn cmd_bench(
                 speculative_mtp,
                 speculative_self_draft,
                 speculative_draft_k: speculative_k,
+                moe_spec_expert_budget,
                 ..GenerateParams::default()
             };
             let (_out, stats) = engine.generate_tokens_isolated(&prompt_ids, &params, None)?;
@@ -2097,7 +2123,7 @@ fn cmd_bench(
         }
         if let Some(st) = engine.ssd_offload_stats() {
             println!(
-                "ssd offload: table {:.2} GiB | dram cache {:.1} MiB | hit {:.1}% (hits={}, misses={}, dedup={}) | reads={} ({:.2} MiB) | direct_io={}",
+                "ssd offload: table {:.2} GiB | dram cache {:.1} MiB | hit {:.1}% (hits={}, misses={}, dedup={}) | reads={} ({:.2} MiB) | direct_io={} | stall={:.2}ms | backend={:?}",
                 st.ssd_table_bytes as f64 / gib,
                 st.dram_cache_bytes as f64 / (1024.0 * 1024.0),
                 st.hit_rate() * 100.0,
@@ -2107,6 +2133,8 @@ fn cmd_bench(
                 st.ssd_reads,
                 st.ssd_bytes_read as f64 / (1024.0 * 1024.0),
                 st.direct_io_active,
+                st.ssd_stall_us as f64 / 1000.0,
+                st.ssd_backend,
             );
         }
         let kv_st = engine.kv_offload_stats();

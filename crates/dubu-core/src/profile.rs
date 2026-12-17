@@ -824,12 +824,18 @@ impl DeviceProfile {
         }
     }
 
+    /// Periodic layer sync interval for batched prefill (`None` when single end-of-forward sync suffices).
+    pub fn periodic_batch_sync_stride(&self) -> Option<usize> {
+        match self.family {
+            TargetFamily::QualcommAdreno => Some(4),
+            TargetFamily::AppleSilicon => Some(4),
+            _ => None,
+        }
+    }
+
     /// Whether batched prefill should periodically sync to avoid mobile/Windows/Metal watchdog timeouts.
     pub fn needs_periodic_batch_sync(&self) -> bool {
-        matches!(
-            self.family,
-            TargetFamily::QualcommAdreno | TargetFamily::AppleSilicon
-        )
+        self.periodic_batch_sync_stride().is_some()
     }
 
     /// Overlay persisted calibration measurements (`STREAM` BW and tuned dispatch thresholds).
@@ -941,8 +947,8 @@ impl DeviceProfile {
         } else {
             PrefillGraphPath::TiledF32
         };
-        let sync_graph_policy = if self.needs_periodic_batch_sync() {
-            SyncGraphPolicy::PeriodicLayerSync { every_n_layers: 4 }
+        let sync_graph_policy = if let Some(every_n_layers) = self.periodic_batch_sync_stride() {
+            SyncGraphPolicy::PeriodicLayerSync { every_n_layers }
         } else {
             SyncGraphPolicy::EndOfForwardOnly
         };

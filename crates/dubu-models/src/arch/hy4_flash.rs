@@ -1715,14 +1715,15 @@ fn gpu_forward_hy4_mla(
     let t0 = Instant::now();
     // Quantize normalized input once and reuse across wq_a, wkv_a_mqa, wqkv_gate (and idx_k).
     let mla_q8_ready = linear_can_q8_1(&mla.wq_a);
-    if mla_q8_ready {
-        mla.wq_a.linear_with_q8_1(
+    if mla_q8_ready || (batch == 1 && mla.wq_a.supports_fwht_q8_1_dp4a(dev)) {
+        mla.wq_a.linear_with_q8_1_blocksum(
             dev,
             &scratch.normed,
             &scratch.hy4_q_a,
             &scratch.partial_scratch,
             &scratch.x_q8_qs_alt,
             &scratch.x_q8_scales_alt,
+            &scratch.x_q8_sums_alt,
             batch,
         );
     } else {
@@ -2212,23 +2213,29 @@ fn gpu_forward_hy4_ffn(
         Hy4FlashFfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
             let dense_q8_ready = linear_can_q8_1(gate);
-            if dense_q8_ready {
-                gate.linear_with_q8_1(
+            if dense_q8_ready
+                || (batch == 1
+                    && gate.supports_fwht_q8_1_dp4a(dev)
+                    && up.supports_fwht_q8_1_dp4a(dev))
+            {
+                gate.linear_with_q8_1_blocksum(
                     dev,
                     &scratch.normed,
                     &scratch.gate,
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs_alt,
                     &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
                     batch,
                 );
-                up.linear_with_q8_1_reuse_x(
+                up.linear_with_q8_1_reuse_x_blocksum(
                     dev,
                     &scratch.normed,
                     &scratch.up,
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs_alt,
                     &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
                     batch,
                 );
             } else {
@@ -2384,7 +2391,52 @@ fn gpu_forward_hy4_ffn(
             } else {
                 &scratch.normed
             };
-            if gate_needs_fwht {
+            let expert_out = if routed_up.is_some() {
+                &scratch.hy4_latent_out
+            } else {
+                &scratch.hy4_block_out
+            };
+            let mut handled_v3_b1 = false;
+            if batch == 1
+                && super::packed_moe_supports_b1_blocksum(dev, gate_exps, up_exps, down_exps)
+                && lat_dim.is_multiple_of(32)
+                && d_ff_local.is_multiple_of(32)
+                && expert_inp.len.is_multiple_of(4)
+                && scratch.x_q8_qs.len >= (lat_dim / 4).next_multiple_of(4)
+                && scratch.x_q8_scales.len >= lat_dim / 32
+                && scratch.x_q8_sums.len >= lat_dim / 32
+            {
+                uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+                    dev,
+                    expert_inp,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    lat_dim,
+                );
+                handled_v3_b1 = super::try_moe_forward_v3_b1_blocksum(
+                    dev,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    &scratch.hy4_moe_top_idx,
+                    &scratch.hy4_moe_top_w,
+                    None,
+                    None,
+                    expert_out,
+                    scratch,
+                    lat_dim,
+                    d_ff_local,
+                    k_used,
+                    0.0,
+                    clamp_limit,
+                    3,
+                );
+            }
+            if !handled_v3_b1 && gate_needs_fwht {
                 if scratch.mm_normed_fwht.len < batch * lat_dim {
                     scratch.mm_normed_fwht = dev.empty_f32((batch * lat_dim).next_power_of_two());
                 }
@@ -2401,89 +2453,138 @@ fn gpu_forward_hy4_ffn(
             }
 
             let t_e = Instant::now();
-            let expert_out = if routed_up.is_some() {
-                &scratch.hy4_latent_out
+            if handled_v3_b1 {
+                if let Some(p) = prof.as_deref_mut() {
+                    let _ = dev.sync();
+                    p.moe_experts_ms += t_e.elapsed().as_secs_f64() * 1e3;
+                }
+                let t_lu = Instant::now();
+                if let Some(ru) = routed_up {
+                    ru.linear_with_q8_1_blocksum(
+                        dev,
+                        &scratch.hy4_latent_out,
+                        &scratch.hy4_block_out,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        &scratch.x_q8_sums_alt,
+                        batch,
+                    );
+                }
+                if let Some(p) = prof.as_deref_mut() {
+                    let _ = dev.sync();
+                    p.moe_latent_ms += t_lu.elapsed().as_secs_f64() * 1e3;
+                }
             } else {
-                &scratch.hy4_block_out
-            };
-            let n_slots = batch * k_used;
-            let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
-            let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
-                Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
-            } else {
-                None
-            };
-            let mut stage1_built_tiles = false;
-            let slot_opt = if batch >= 2 {
-                Some(&scratch.mm_moe_slot_out)
-            } else {
-                None
-            };
+                let n_slots = batch * k_used;
+                let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
+                let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
+                    Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
+                } else {
+                    None
+                };
+                let mut stage1_built_tiles = false;
+                let slot_opt = if batch >= 2 {
+                    Some(&scratch.mm_moe_slot_out)
+                } else {
+                    None
+                };
 
-            match (gate_exps, up_exps) {
-                (
-                    PackedMoeProj::GgmlRaw {
-                        raw_u32: g_raw,
-                        dtype: g_dt,
-                        cols: g_cols,
-                        ..
-                    },
-                    PackedMoeProj::GgmlRaw {
-                        raw_u32: u_raw,
-                        dtype: u_dt,
-                        ..
-                    },
-                ) => {
-                    if let PackedMoeProj::GgmlRaw {
-                        raw_u32: d_raw,
-                        dtype: d_dt,
-                        rows_per_expert: d_rows_raw,
-                        cols: d_cols_raw,
-                        ..
-                    } = down_exps
-                    {
-                        if batch >= 8 {
-                            moe::moe_forward_ggml_raw_grouped_clamped(
-                                dev,
-                                g_raw,
-                                *g_dt,
-                                u_raw,
-                                *u_dt,
-                                d_raw,
-                                *d_dt,
-                                expert_inp,
-                                &scratch.hy4_moe_top_idx,
-                                &scratch.hy4_moe_top_w,
-                                &scratch.q4_moe_expert_offsets,
-                                &scratch.q4_moe_sorted_tok,
-                                &scratch.q4_moe_sorted_w,
-                                &scratch.q4_moe_slot_to_sorted,
-                                &scratch.hy4_moe_act,
-                                &scratch.q4_moe_grouped_out,
-                                expert_out,
-                                batch,
-                                cfg.n_experts,
-                                *g_cols,
-                                d_ff_local,
-                                k_used,
-                                clamp_limit,
-                            );
-                            if let Some(p) = prof.as_deref_mut() {
-                                let _ = dev.sync();
-                                p.moe_experts_ms += t_e.elapsed().as_secs_f64() * 1e3;
-                            }
-                            if let Some(ru) = routed_up {
-                                ru.linear(
+                match (gate_exps, up_exps) {
+                    (
+                        PackedMoeProj::GgmlRaw {
+                            raw_u32: g_raw,
+                            dtype: g_dt,
+                            cols: g_cols,
+                            ..
+                        },
+                        PackedMoeProj::GgmlRaw {
+                            raw_u32: u_raw,
+                            dtype: u_dt,
+                            ..
+                        },
+                    ) => {
+                        if let PackedMoeProj::GgmlRaw {
+                            raw_u32: d_raw,
+                            dtype: d_dt,
+                            rows_per_expert: d_rows_raw,
+                            cols: d_cols_raw,
+                            ..
+                        } = down_exps
+                        {
+                            if batch >= 8 {
+                                moe::moe_forward_ggml_raw_grouped_clamped(
                                     dev,
-                                    &scratch.hy4_latent_out,
-                                    &scratch.hy4_block_out,
-                                    &scratch.partial_scratch,
+                                    g_raw,
+                                    *g_dt,
+                                    u_raw,
+                                    *u_dt,
+                                    d_raw,
+                                    *d_dt,
+                                    expert_inp,
+                                    &scratch.hy4_moe_top_idx,
+                                    &scratch.hy4_moe_top_w,
+                                    &scratch.q4_moe_expert_offsets,
+                                    &scratch.q4_moe_sorted_tok,
+                                    &scratch.q4_moe_sorted_w,
+                                    &scratch.q4_moe_slot_to_sorted,
+                                    &scratch.hy4_moe_act,
+                                    &scratch.q4_moe_grouped_out,
+                                    expert_out,
                                     batch,
+                                    cfg.n_experts,
+                                    *g_cols,
+                                    d_ff_local,
+                                    k_used,
+                                    clamp_limit,
+                                );
+                                if let Some(p) = prof.as_deref_mut() {
+                                    let _ = dev.sync();
+                                    p.moe_experts_ms += t_e.elapsed().as_secs_f64() * 1e3;
+                                }
+                                if let Some(ru) = routed_up {
+                                    ru.linear(
+                                        dev,
+                                        &scratch.hy4_latent_out,
+                                        &scratch.hy4_block_out,
+                                        &scratch.partial_scratch,
+                                        batch,
+                                    );
+                                }
+                                let _ = d_rows_raw;
+                                let _ = d_cols_raw;
+                                // Continue to shared expert below
+                            } else {
+                                moe::moe_stage1_ggml_raw_clamped(
+                                    dev,
+                                    g_raw,
+                                    *g_dt,
+                                    u_raw,
+                                    *u_dt,
+                                    expert_inp,
+                                    &scratch.hy4_moe_top_idx,
+                                    &scratch.hy4_moe_act,
+                                    batch,
+                                    *g_cols,
+                                    d_ff_local,
+                                    k_used,
+                                    clamp_limit,
+                                );
+                                moe::moe_stage2_ggml_raw_with_scratch(
+                                    dev,
+                                    d_raw,
+                                    *d_dt,
+                                    &scratch.hy4_moe_act,
+                                    &scratch.hy4_moe_top_idx,
+                                    &scratch.hy4_moe_top_w,
+                                    expert_out,
+                                    Some(&scratch.mm_moe_slot_out),
+                                    batch,
+                                    *d_rows_raw,
+                                    *d_cols_raw,
+                                    k_used,
                                 );
                             }
-                            let _ = d_rows_raw;
-                            let _ = d_cols_raw;
-                            // Continue to shared expert below
                         } else {
                             moe::moe_stage1_ggml_raw_clamped(
                                 dev,
@@ -2500,28 +2601,37 @@ fn gpu_forward_hy4_ffn(
                                 k_used,
                                 clamp_limit,
                             );
-                            moe::moe_stage2_ggml_raw_with_scratch(
-                                dev,
-                                d_raw,
-                                *d_dt,
-                                &scratch.hy4_moe_act,
-                                &scratch.hy4_moe_top_idx,
-                                &scratch.hy4_moe_top_w,
-                                expert_out,
-                                Some(&scratch.mm_moe_slot_out),
-                                batch,
-                                *d_rows_raw,
-                                *d_cols_raw,
-                                k_used,
-                            );
+                            if down_needs_fwht {
+                                uma_quant_kernels::fwht_rows_block32(
+                                    dev,
+                                    &scratch.hy4_moe_act,
+                                    &scratch.q4_moe_act_rot,
+                                    act_len,
+                                );
+                            }
                         }
-                    } else {
-                        moe::moe_stage1_ggml_raw_clamped(
+                    }
+                    (
+                        PackedMoeProj::Q8_0SoA {
+                            qs: g_qs,
+                            scales: g_sc,
+                            cols: g_cols,
+                            qs_row_stride_u32: g_qs_stride,
+                            scales_per_row_u32: g_sc_stride,
+                            ..
+                        },
+                        PackedMoeProj::Q8_0SoA {
+                            qs: u_qs,
+                            scales: u_sc,
+                            ..
+                        },
+                    ) => {
+                        moe::moe_stage1_q8_0_soa_f32_clamped(
                             dev,
-                            g_raw,
-                            *g_dt,
-                            u_raw,
-                            *u_dt,
+                            g_qs,
+                            g_sc,
+                            u_qs,
+                            u_sc,
                             expert_inp,
                             &scratch.hy4_moe_top_idx,
                             &scratch.hy4_moe_act,
@@ -2529,6 +2639,8 @@ fn gpu_forward_hy4_ffn(
                             *g_cols,
                             d_ff_local,
                             k_used,
+                            *g_qs_stride,
+                            *g_sc_stride,
                             clamp_limit,
                         );
                         if down_needs_fwht {
@@ -2540,412 +2652,371 @@ fn gpu_forward_hy4_ffn(
                             );
                         }
                     }
-                }
-                (
-                    PackedMoeProj::Q8_0SoA {
-                        qs: g_qs,
-                        scales: g_sc,
-                        cols: g_cols,
-                        qs_row_stride_u32: g_qs_stride,
-                        scales_per_row_u32: g_sc_stride,
-                        ..
-                    },
-                    PackedMoeProj::Q8_0SoA {
-                        qs: u_qs,
-                        scales: u_sc,
-                        ..
-                    },
-                ) => {
-                    moe::moe_stage1_q8_0_soa_f32_clamped(
-                        dev,
-                        g_qs,
-                        g_sc,
-                        u_qs,
-                        u_sc,
-                        expert_inp,
-                        &scratch.hy4_moe_top_idx,
-                        &scratch.hy4_moe_act,
-                        batch,
-                        *g_cols,
-                        d_ff_local,
-                        k_used,
-                        *g_qs_stride,
-                        *g_sc_stride,
-                        clamp_limit,
-                    );
-                    if down_needs_fwht {
-                        uma_quant_kernels::fwht_rows_block32(
-                            dev,
-                            &scratch.hy4_moe_act,
-                            &scratch.q4_moe_act_rot,
-                            act_len,
-                        );
-                    }
-                }
-                (
-                    PackedMoeProj::UProg24 {
-                        plane_hi: g_hi,
-                        plane_lo: g_lo,
-                        scales: g_sc,
-                        cols: g_cols,
-                        ..
-                    },
-                    PackedMoeProj::UProg24 {
-                        plane_hi: u_hi,
-                        plane_lo: u_lo,
-                        scales: u_sc,
-                        ..
-                    },
-                ) => {
-                    moe::moe_stage1_uprog24_act(
-                        dev,
-                        g_hi,
-                        g_lo,
-                        g_sc,
-                        u_hi,
-                        u_lo,
-                        u_sc,
-                        &scratch.mm_normed_fwht,
-                        &scratch.hy4_moe_top_idx,
-                        tiles_opt,
-                        &scratch.hy4_moe_act,
-                        if down_needs_fwht {
-                            Some(&scratch.q4_moe_act_rot)
-                        } else {
-                            None
+                    (
+                        PackedMoeProj::UProg24 {
+                            plane_hi: g_hi,
+                            plane_lo: g_lo,
+                            scales: g_sc,
+                            cols: g_cols,
+                            ..
                         },
-                        batch,
-                        *g_cols,
-                        d_ff_local,
-                        k_used,
-                        0.0,
-                        clamp_limit,
-                        3,
-                        false,
-                    );
-                    stage1_built_tiles = tiles_opt.is_some();
-                }
-                (
-                    PackedMoeProj::U3Sliced {
-                        plane_b2: g_b2,
-                        plane_b1: g_b1,
-                        scales: g_sc,
-                        cols: g_cols,
-                        ..
-                    },
-                    PackedMoeProj::U3Sliced {
-                        plane_b2: u_b2,
-                        plane_b1: u_b1,
-                        scales: u_sc,
-                        ..
-                    },
-                ) => {
-                    moe::moe_stage1_u3_sliced(
-                        dev,
-                        g_b2,
-                        g_b1,
-                        g_sc,
-                        u_b2,
-                        u_b1,
-                        u_sc,
-                        &scratch.mm_normed_fwht,
-                        &scratch.hy4_moe_top_idx,
-                        &scratch.hy4_moe_act,
-                        batch,
-                        *g_cols,
-                        d_ff_local,
-                        k_used,
-                        0.0,
-                        clamp_limit,
-                        3,
-                    );
-                    if down_needs_fwht {
-                        uma_quant_kernels::fwht_rows_block32(
-                            dev,
-                            &scratch.hy4_moe_act,
-                            &scratch.q4_moe_act_rot,
-                            act_len,
-                        );
-                    }
-                }
-                (
-                    PackedMoeProj::U2I8 {
-                        plane_b2: g_b2,
-                        scales: g_sc,
-                        cols: g_cols,
-                        ..
-                    },
-                    PackedMoeProj::U2I8 {
-                        plane_b2: u_b2,
-                        scales: u_sc,
-                        ..
-                    },
-                ) => {
-                    moe::moe_stage1_u2_i8(
-                        dev,
-                        g_b2,
-                        g_sc,
-                        u_b2,
-                        u_sc,
-                        &scratch.mm_normed_fwht,
-                        &scratch.hy4_moe_top_idx,
-                        &scratch.hy4_moe_act,
-                        batch,
-                        *g_cols,
-                        d_ff_local,
-                        k_used,
-                        0.0,
-                        clamp_limit,
-                        3,
-                    );
-                    if down_needs_fwht {
-                        uma_quant_kernels::fwht_rows_block32(
-                            dev,
-                            &scratch.hy4_moe_act,
-                            &scratch.q4_moe_act_rot,
-                            act_len,
-                        );
-                    }
-                }
-                (
-                    PackedMoeProj::U3Tmac64 {
-                        bitplanes: g_bp,
-                        scales: g_sc,
-                        cols: g_cols,
-                        ..
-                    },
-                    PackedMoeProj::U3Tmac64 {
-                        bitplanes: u_bp,
-                        scales: u_sc,
-                        ..
-                    },
-                ) => {
-                    moe::moe_stage1_u3_tmac_64_act(
-                        dev,
-                        g_bp,
-                        g_sc,
-                        u_bp,
-                        u_sc,
-                        &scratch.mm_normed_fwht,
-                        &scratch.hy4_moe_top_idx,
-                        tiles_opt,
-                        &scratch.hy4_moe_act,
-                        if down_needs_fwht {
-                            Some(&scratch.q4_moe_act_rot)
-                        } else {
-                            None
+                        PackedMoeProj::UProg24 {
+                            plane_hi: u_hi,
+                            plane_lo: u_lo,
+                            scales: u_sc,
+                            ..
                         },
-                        batch,
-                        *g_cols,
-                        d_ff_local,
-                        k_used,
-                        0.0,
-                        clamp_limit,
-                        3,
-                    );
-                    stage1_built_tiles = tiles_opt.is_some();
-                }
-                _ => {
-                    return Err(ModelError::Unsupported(
-                        "HY4-Flash requires matching gate/up MoE weights (GgmlRaw, Q8_0SoA, UProg24, U3Sliced, U2I8, or U3Tmac64)".into(),
-                    ));
-                }
-            }
-
-            // Stage-2 for all cases not already fused in GgmlRaw Stage-1+2 above.
-            let handled_grouped_ggml = matches!(
-                (gate_exps, up_exps, down_exps),
-                (
-                    PackedMoeProj::GgmlRaw { .. },
-                    PackedMoeProj::GgmlRaw { .. },
-                    PackedMoeProj::GgmlRaw { .. },
-                )
-            );
-            if !handled_grouped_ggml {
-                let s2_act = if down_needs_fwht {
-                    &scratch.q4_moe_act_rot
-                } else {
-                    &scratch.hy4_moe_act
-                };
-                match down_exps {
-                    PackedMoeProj::UProg24 {
-                        plane_hi: d_hi,
-                        plane_lo: d_lo,
-                        scales: d_sc,
-                        rows_per_expert: d_rows,
-                        cols: d_cols,
-                        ..
-                    } => {
-                        moe::moe_stage2_uprog24_ex(
+                    ) => {
+                        moe::moe_stage1_uprog24_act(
                             dev,
-                            d_hi,
-                            d_lo,
-                            d_sc,
-                            s2_act,
+                            g_hi,
+                            g_lo,
+                            g_sc,
+                            u_hi,
+                            u_lo,
+                            u_sc,
+                            &scratch.mm_normed_fwht,
                             &scratch.hy4_moe_top_idx,
-                            &scratch.hy4_moe_top_w,
-                            None,
-                            slot_opt,
                             tiles_opt,
-                            expert_out,
+                            &scratch.hy4_moe_act,
+                            if down_needs_fwht {
+                                Some(&scratch.q4_moe_act_rot)
+                            } else {
+                                None
+                            },
                             batch,
-                            *d_rows,
-                            *d_cols,
+                            *g_cols,
+                            d_ff_local,
                             k_used,
+                            0.0,
+                            clamp_limit,
+                            3,
                             false,
                         );
+                        stage1_built_tiles = tiles_opt.is_some();
                     }
-                    PackedMoeProj::U3Sliced {
-                        plane_b2: d_b2,
-                        plane_b1: d_b1,
-                        scales: d_sc,
-                        rows_per_expert: d_rows,
-                        cols: d_cols,
-                        ..
-                    } => {
-                        moe::moe_stage2_u3_sliced(
+                    (
+                        PackedMoeProj::U3Sliced {
+                            plane_b2: g_b2,
+                            plane_b1: g_b1,
+                            scales: g_sc,
+                            cols: g_cols,
+                            ..
+                        },
+                        PackedMoeProj::U3Sliced {
+                            plane_b2: u_b2,
+                            plane_b1: u_b1,
+                            scales: u_sc,
+                            ..
+                        },
+                    ) => {
+                        moe::moe_stage1_u3_sliced(
                             dev,
-                            d_b2,
-                            d_b1,
-                            d_sc,
-                            s2_act,
+                            g_b2,
+                            g_b1,
+                            g_sc,
+                            u_b2,
+                            u_b1,
+                            u_sc,
+                            &scratch.mm_normed_fwht,
                             &scratch.hy4_moe_top_idx,
-                            &scratch.hy4_moe_top_w,
-                            None,
-                            expert_out,
+                            &scratch.hy4_moe_act,
                             batch,
-                            *d_rows,
-                            *d_cols,
+                            *g_cols,
+                            d_ff_local,
                             k_used,
+                            0.0,
+                            clamp_limit,
+                            3,
                         );
+                        if down_needs_fwht {
+                            uma_quant_kernels::fwht_rows_block32(
+                                dev,
+                                &scratch.hy4_moe_act,
+                                &scratch.q4_moe_act_rot,
+                                act_len,
+                            );
+                        }
                     }
-                    PackedMoeProj::U2I8 {
-                        plane_b2: d_b2,
-                        scales: d_sc,
-                        rows_per_expert: d_rows,
-                        cols: d_cols,
-                        ..
-                    } => {
-                        moe::moe_stage2_u2_i8(
+                    (
+                        PackedMoeProj::U2I8 {
+                            plane_b2: g_b2,
+                            scales: g_sc,
+                            cols: g_cols,
+                            ..
+                        },
+                        PackedMoeProj::U2I8 {
+                            plane_b2: u_b2,
+                            scales: u_sc,
+                            ..
+                        },
+                    ) => {
+                        moe::moe_stage1_u2_i8(
                             dev,
-                            d_b2,
-                            d_sc,
-                            s2_act,
+                            g_b2,
+                            g_sc,
+                            u_b2,
+                            u_sc,
+                            &scratch.mm_normed_fwht,
                             &scratch.hy4_moe_top_idx,
-                            &scratch.hy4_moe_top_w,
-                            None,
-                            expert_out,
+                            &scratch.hy4_moe_act,
                             batch,
-                            *d_rows,
-                            *d_cols,
+                            *g_cols,
+                            d_ff_local,
                             k_used,
+                            0.0,
+                            clamp_limit,
+                            3,
                         );
+                        if down_needs_fwht {
+                            uma_quant_kernels::fwht_rows_block32(
+                                dev,
+                                &scratch.hy4_moe_act,
+                                &scratch.q4_moe_act_rot,
+                                act_len,
+                            );
+                        }
                     }
-                    PackedMoeProj::U3Tmac64 {
-                        bitplanes: d_bp,
-                        scales: d_sc,
-                        rows_per_expert: d_rows,
-                        cols: d_cols,
-                        ..
-                    } => {
-                        moe::moe_stage2_u3_tmac_64_ex(
+                    (
+                        PackedMoeProj::U3Tmac64 {
+                            bitplanes: g_bp,
+                            scales: g_sc,
+                            cols: g_cols,
+                            ..
+                        },
+                        PackedMoeProj::U3Tmac64 {
+                            bitplanes: u_bp,
+                            scales: u_sc,
+                            ..
+                        },
+                    ) => {
+                        moe::moe_stage1_u3_tmac_64_act(
                             dev,
-                            d_bp,
-                            d_sc,
-                            s2_act,
+                            g_bp,
+                            g_sc,
+                            u_bp,
+                            u_sc,
+                            &scratch.mm_normed_fwht,
                             &scratch.hy4_moe_top_idx,
-                            &scratch.hy4_moe_top_w,
-                            None,
-                            slot_opt,
                             tiles_opt,
-                            stage1_built_tiles,
-                            expert_out,
+                            &scratch.hy4_moe_act,
+                            if down_needs_fwht {
+                                Some(&scratch.q4_moe_act_rot)
+                            } else {
+                                None
+                            },
                             batch,
-                            *d_rows,
-                            *d_cols,
+                            *g_cols,
+                            d_ff_local,
                             k_used,
+                            0.0,
+                            clamp_limit,
+                            3,
                         );
-                    }
-                    PackedMoeProj::Q8_0SoA {
-                        qs: d_qs,
-                        scales: d_sc,
-                        rows_per_expert: d_rows,
-                        cols: d_cols,
-                        qs_row_stride_u32: d_qs_stride,
-                        scales_per_row_u32: d_sc_stride,
-                        ..
-                    } => {
-                        moe::moe_stage2_q8_0_soa_f32(
-                            dev,
-                            d_qs,
-                            d_sc,
-                            s2_act,
-                            &scratch.hy4_moe_top_idx,
-                            &scratch.hy4_moe_top_w,
-                            expert_out,
-                            batch,
-                            *d_rows,
-                            *d_cols,
-                            k_used,
-                            *d_qs_stride,
-                            *d_sc_stride,
-                        );
-                    }
-                    PackedMoeProj::GgmlRaw {
-                        raw_u32: d_raw,
-                        dtype: d_dt,
-                        rows_per_expert: d_rows,
-                        cols: d_cols,
-                        ..
-                    } => {
-                        moe::moe_stage2_ggml_raw_with_scratch(
-                            dev,
-                            d_raw,
-                            *d_dt,
-                            s2_act,
-                            &scratch.hy4_moe_top_idx,
-                            &scratch.hy4_moe_top_w,
-                            expert_out,
-                            slot_opt,
-                            batch,
-                            *d_rows,
-                            *d_cols,
-                            k_used,
-                        );
+                        stage1_built_tiles = tiles_opt.is_some();
                     }
                     _ => {
                         return Err(ModelError::Unsupported(
-                            "unsupported HY4-Flash MoE down projection dtype".into(),
-                        ));
+                        "HY4-Flash requires matching gate/up MoE weights (GgmlRaw, Q8_0SoA, UProg24, U3Sliced, U2I8, or U3Tmac64)".into(),
+                    ));
                     }
                 }
-            }
-            if !handled_grouped_ggml || batch < 8 {
-                if let Some(p) = prof.as_deref_mut() {
-                    let _ = dev.sync();
-                    p.moe_experts_ms += t_e.elapsed().as_secs_f64() * 1e3;
-                }
 
-                let t_lu = Instant::now();
-                if let Some(ru) = routed_up {
-                    // Linear routed_up maps partial [batch, lat_dim] -> partial [batch, h] BEFORE single AllReduce.
-                    ru.linear(
-                        dev,
-                        &scratch.hy4_latent_out,
-                        &scratch.hy4_block_out,
-                        &scratch.partial_scratch,
-                        batch,
-                    );
-                } else {
-                    let _ = lat_dim;
+                // Stage-2 for all cases not already fused in GgmlRaw Stage-1+2 above.
+                let handled_grouped_ggml = matches!(
+                    (gate_exps, up_exps, down_exps),
+                    (
+                        PackedMoeProj::GgmlRaw { .. },
+                        PackedMoeProj::GgmlRaw { .. },
+                        PackedMoeProj::GgmlRaw { .. },
+                    )
+                );
+                if !handled_grouped_ggml {
+                    let s2_act = if down_needs_fwht {
+                        &scratch.q4_moe_act_rot
+                    } else {
+                        &scratch.hy4_moe_act
+                    };
+                    match down_exps {
+                        PackedMoeProj::UProg24 {
+                            plane_hi: d_hi,
+                            plane_lo: d_lo,
+                            scales: d_sc,
+                            rows_per_expert: d_rows,
+                            cols: d_cols,
+                            ..
+                        } => {
+                            moe::moe_stage2_uprog24_ex(
+                                dev,
+                                d_hi,
+                                d_lo,
+                                d_sc,
+                                s2_act,
+                                &scratch.hy4_moe_top_idx,
+                                &scratch.hy4_moe_top_w,
+                                None,
+                                slot_opt,
+                                tiles_opt,
+                                expert_out,
+                                batch,
+                                *d_rows,
+                                *d_cols,
+                                k_used,
+                                false,
+                            );
+                        }
+                        PackedMoeProj::U3Sliced {
+                            plane_b2: d_b2,
+                            plane_b1: d_b1,
+                            scales: d_sc,
+                            rows_per_expert: d_rows,
+                            cols: d_cols,
+                            ..
+                        } => {
+                            moe::moe_stage2_u3_sliced(
+                                dev,
+                                d_b2,
+                                d_b1,
+                                d_sc,
+                                s2_act,
+                                &scratch.hy4_moe_top_idx,
+                                &scratch.hy4_moe_top_w,
+                                None,
+                                expert_out,
+                                batch,
+                                *d_rows,
+                                *d_cols,
+                                k_used,
+                            );
+                        }
+                        PackedMoeProj::U2I8 {
+                            plane_b2: d_b2,
+                            scales: d_sc,
+                            rows_per_expert: d_rows,
+                            cols: d_cols,
+                            ..
+                        } => {
+                            moe::moe_stage2_u2_i8(
+                                dev,
+                                d_b2,
+                                d_sc,
+                                s2_act,
+                                &scratch.hy4_moe_top_idx,
+                                &scratch.hy4_moe_top_w,
+                                None,
+                                expert_out,
+                                batch,
+                                *d_rows,
+                                *d_cols,
+                                k_used,
+                            );
+                        }
+                        PackedMoeProj::U3Tmac64 {
+                            bitplanes: d_bp,
+                            scales: d_sc,
+                            rows_per_expert: d_rows,
+                            cols: d_cols,
+                            ..
+                        } => {
+                            moe::moe_stage2_u3_tmac_64_ex(
+                                dev,
+                                d_bp,
+                                d_sc,
+                                s2_act,
+                                &scratch.hy4_moe_top_idx,
+                                &scratch.hy4_moe_top_w,
+                                None,
+                                slot_opt,
+                                tiles_opt,
+                                stage1_built_tiles,
+                                expert_out,
+                                batch,
+                                *d_rows,
+                                *d_cols,
+                                k_used,
+                            );
+                        }
+                        PackedMoeProj::Q8_0SoA {
+                            qs: d_qs,
+                            scales: d_sc,
+                            rows_per_expert: d_rows,
+                            cols: d_cols,
+                            qs_row_stride_u32: d_qs_stride,
+                            scales_per_row_u32: d_sc_stride,
+                            ..
+                        } => {
+                            moe::moe_stage2_q8_0_soa_f32(
+                                dev,
+                                d_qs,
+                                d_sc,
+                                s2_act,
+                                &scratch.hy4_moe_top_idx,
+                                &scratch.hy4_moe_top_w,
+                                expert_out,
+                                batch,
+                                *d_rows,
+                                *d_cols,
+                                k_used,
+                                *d_qs_stride,
+                                *d_sc_stride,
+                            );
+                        }
+                        PackedMoeProj::GgmlRaw {
+                            raw_u32: d_raw,
+                            dtype: d_dt,
+                            rows_per_expert: d_rows,
+                            cols: d_cols,
+                            ..
+                        } => {
+                            moe::moe_stage2_ggml_raw_with_scratch(
+                                dev,
+                                d_raw,
+                                *d_dt,
+                                s2_act,
+                                &scratch.hy4_moe_top_idx,
+                                &scratch.hy4_moe_top_w,
+                                expert_out,
+                                slot_opt,
+                                batch,
+                                *d_rows,
+                                *d_cols,
+                                k_used,
+                            );
+                        }
+                        _ => {
+                            return Err(ModelError::Unsupported(
+                                "unsupported HY4-Flash MoE down projection dtype".into(),
+                            ));
+                        }
+                    }
                 }
-                if let Some(p) = prof.as_deref_mut() {
+                if !handled_grouped_ggml || batch < 8 {
+                    if let Some(p) = prof.as_deref_mut() {
+                        let _ = dev.sync();
+                        p.moe_experts_ms += t_e.elapsed().as_secs_f64() * 1e3;
+                    }
+
+                    let t_lu = Instant::now();
+                    if let Some(ru) = routed_up {
+                        // Linear routed_up maps partial [batch, lat_dim] -> partial [batch, h] BEFORE single AllReduce.
+                        ru.linear(
+                            dev,
+                            &scratch.hy4_latent_out,
+                            &scratch.hy4_block_out,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    } else {
+                        let _ = lat_dim;
+                    }
+                    if let Some(p) = prof.as_deref_mut() {
+                        let _ = dev.sync();
+                        p.moe_latent_ms += t_lu.elapsed().as_secs_f64() * 1e3;
+                    }
+                } else if let Some(p) = prof.as_deref_mut() {
                     let _ = dev.sync();
-                    p.moe_latent_ms += t_lu.elapsed().as_secs_f64() * 1e3;
+                    p.moe_latent_ms += Instant::now().elapsed().as_secs_f64() * 1e3;
                 }
-            } else if let Some(p) = prof.as_deref_mut() {
-                let _ = dev.sync();
-                p.moe_latent_ms += Instant::now().elapsed().as_secs_f64() * 1e3;
             }
 
             let t_sh = Instant::now();

@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 
 use dubu_core::{
-    DType, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
-    SsdOffloadConfig, SsdOffloadStats, f32_to_f16_bits, q8_0_repack_byte_sizes, repack_q4_0,
-    repack_q4_k, repack_q5_k, repack_q6_k, repack_q8_0_multi_into,
+    AsyncBlockStore, AsyncBlockStoreBackend, ColdExpertSsdTier, CrossLayerRouterPredictor, DType,
+    DirectBlockFile, DubuCacheFile, DubuCacheStreamWriter, DubuCacheTensorSpec, DubuShardFile,
+    SsdOffloadConfig, SsdOffloadStats, StorageTier, TierStats, f32_to_f16_bits,
+    q8_0_repack_byte_sizes, repack_q4_0, repack_q4_k, repack_q5_k, repack_q6_k,
+    repack_q8_0_multi_into, should_stream_ssd_refinement,
 };
 use dubu_gguf::{GgmlType, GgufFile};
 use dubu_kernels::{GpuBuffer, UmaDevice};
@@ -87,9 +89,166 @@ pub struct TransformerWeights {
     pub variant: ModelWeightsVariant,
     /// Global layer index offset (`> 0` for non-first Pipeline Parallel stages).
     pub layer_offset: usize,
+    /// Runtime `.dubu-shard` v3 cold-expert & prefill-refinement SSD controller (active only when
+    /// the shard carries `SsdColdTail` / `SsdRefinement` spans).
+    pub cold_expert_ssd: Option<std::sync::Mutex<ColdExpertSsdRuntime>>,
+}
+
+/// Runtime SSD tier controller combining [`AsyncBlockStore`], [`ColdExpertSsdTier`], optional
+/// [`CrossLayerRouterPredictor`], and the `B >= B*` progressive refinement gate.
+pub struct ColdExpertSsdRuntime {
+    pub tier: ColdExpertSsdTier,
+    pub predictors: std::collections::HashMap<usize, CrossLayerRouterPredictor>,
+    pub has_refinement_planes: bool,
+    pub refinement_delta_bpw: f64,
+    pub cold_bytes_total: u64,
+    pub dram_cache_bytes: u64,
+    pub direct_io_active: bool,
+    pub registered_clusters: usize,
+}
+
+impl ColdExpertSsdRuntime {
+    pub fn open_from_shard(shard: &DubuShardFile, cfg: &SsdOffloadConfig) -> Option<Self> {
+        let ssd_entries: Vec<&dubu_core::DubuShardTensorEntry> = shard
+            .header
+            .tensors
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.storage_tier,
+                    StorageTier::SsdColdTail | StorageTier::SsdRefinement
+                ) && !t.planes.is_empty()
+            })
+            .collect();
+        if ssd_entries.is_empty() {
+            return None;
+        }
+        let file = DirectBlockFile::open_read_only(shard.path(), cfg.use_direct_io).ok()?;
+        let direct_io_active = file.is_direct_io();
+        let file = std::sync::Arc::new(file);
+        let mut max_span = 4096usize;
+        let mut cold_bytes_total = 0u64;
+        let mut has_refinement_planes = false;
+        for entry in &ssd_entries {
+            if entry.storage_tier == StorageTier::SsdRefinement {
+                has_refinement_planes = true;
+            }
+            let span = entry
+                .expert_cluster_bytes
+                .max(entry.total_bytes())
+                .min(64 * 1024 * 1024) as usize;
+            max_span = max_span.max(span);
+            cold_bytes_total = cold_bytes_total.saturating_add(entry.total_bytes());
+        }
+        let slot_bytes = dubu_core::align_up(max_span, dubu_core::KV_BLOCK_ALIGN_BYTES);
+        let store = std::sync::Arc::new(AsyncBlockStore::new(
+            file,
+            8,
+            slot_bytes,
+            cfg.effective_io_threads(),
+        ));
+        let tier1_cap = ((cfg.dram_cache_bytes as usize) / slot_bytes.max(1)).clamp(4, 64);
+        let mut tier = ColdExpertSsdTier::new(store, tier1_cap);
+        for (idx, entry) in ssd_entries.iter().enumerate() {
+            let p0 = &entry.planes[0];
+            let span_end = entry
+                .planes
+                .iter()
+                .map(|p| p.offset.saturating_add(p.byte_len))
+                .max()
+                .unwrap_or(p0.offset + p0.byte_len);
+            let byte_len = span_end.saturating_sub(p0.offset) as usize;
+            if byte_len > 0 && byte_len <= slot_bytes {
+                tier.register_cold_expert(idx, p0.offset, byte_len);
+            }
+        }
+        Some(Self {
+            tier,
+            predictors: std::collections::HashMap::new(),
+            has_refinement_planes,
+            refinement_delta_bpw: if has_refinement_planes { 1.0 } else { 0.0 },
+            cold_bytes_total,
+            dram_cache_bytes: (tier1_cap * slot_bytes) as u64,
+            direct_io_active,
+            registered_clusters: ssd_entries.len(),
+        })
+    }
+
+    pub fn install_predictor(&mut self, layer_idx: usize, predictor: CrossLayerRouterPredictor) {
+        self.predictors.insert(layer_idx, predictor);
+    }
+
+    pub fn prefetch_next_layer_experts(
+        &mut self,
+        layer_idx: usize,
+        hidden: &[f32],
+        k_plus_one: usize,
+    ) -> usize {
+        let Some(pred) = self.predictors.get(&layer_idx) else {
+            return 0;
+        };
+        let top = pred.predict_top_k(hidden, k_plus_one);
+        self.tier.prefetch_experts(&top)
+    }
+
+    pub fn fetch_cluster(&mut self, cluster_idx: usize) -> Result<std::sync::Arc<Vec<u8>>> {
+        self.tier
+            .fetch_expert(cluster_idx)
+            .map_err(ModelError::Core)
+    }
+
+    pub fn should_stream_refinement(
+        &self,
+        batch: usize,
+        effective_tflops: f64,
+        ssd_bw_gbs: f64,
+    ) -> bool {
+        self.has_refinement_planes
+            && should_stream_ssd_refinement(
+                batch,
+                self.refinement_delta_bpw.max(1.0),
+                effective_tflops,
+                ssd_bw_gbs,
+            )
+    }
+
+    pub fn backend(&self) -> AsyncBlockStoreBackend {
+        self.tier.backend()
+    }
+
+    pub fn stats_snapshot(&self) -> SsdOffloadStats {
+        let st: TierStats = self.tier.stats();
+        SsdOffloadStats {
+            cache_hits: st.tier0_hits + st.tier1_hits,
+            cache_misses: st.tier2_misses,
+            batch_dedup_hits: st.prefetch_hits,
+            ssd_reads: st.ssd_reads,
+            ssd_coalesced_reads: st.ssd_reads,
+            ssd_bytes_read: st.ssd_bytes_read,
+            prefetch_calls: st.prefetch_hits,
+            prefetch_wait_us: st.ssd_stall_ns / 1000,
+            direct_io_active: self.direct_io_active,
+            dram_cache_bytes: self.dram_cache_bytes,
+            ssd_table_bytes: self.cold_bytes_total,
+            ssd_stall_us: st.ssd_stall_ns / 1000,
+            ssd_backend: Some(self.tier.backend()),
+        }
+    }
 }
 
 impl TransformerWeights {
+    /// Check the `B >= B*` analytical SSD progressive refinement gate on the active device.
+    pub fn should_stream_ssd_refinement(&self, dev: &UmaDevice, batch: usize) -> bool {
+        let Some(rt) = &self.cold_expert_ssd else {
+            return false;
+        };
+        let eff_tflops = (dev.profile.estimated_bandwidth_gbs * 0.14).clamp(1.0, 60.0);
+        let ssd_bw_gbs = 7.0;
+        rt.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_stream_refinement(batch, eff_tflops, ssd_bw_gbs)
+    }
+
     /// Bytes held in host-resident mmap/RAM tables (or bounded DRAM hot cache when SSD-offloaded).
     pub fn host_resident_bytes(&self) -> u64 {
         match &self.variant {
@@ -109,7 +268,7 @@ impl TransformerWeights {
 
     /// Bytes kept offloaded on SSD (excluded from physical RAM admission).
     pub fn ssd_offload_bytes(&self) -> u64 {
-        match &self.variant {
+        let table_bytes = match &self.variant {
             ModelWeightsVariant::Gemma4(g) => g
                 .per_layer_tok_embd
                 .as_ref()
@@ -121,11 +280,17 @@ impl TransformerWeights {
             ModelWeightsVariant::DeepSeekV41(d) => d.ssd_offload_bytes(),
             ModelWeightsVariant::Hy4Flash(h) => h.ssd_offload_bytes(),
             _ => 0,
-        }
+        };
+        let cold_bytes = self.cold_expert_ssd.as_ref().map_or(0, |rt| {
+            rt.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cold_bytes_total
+        });
+        table_bytes.saturating_add(cold_bytes)
     }
 
     pub fn ssd_offload_stats(&self) -> Option<SsdOffloadStats> {
-        match &self.variant {
+        let mut base = match &self.variant {
             ModelWeightsVariant::Gemma4(g) => g.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
             ModelWeightsVariant::Qwen4(q) => q.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
             ModelWeightsVariant::DeepSeekV41(d) => d.ssd_offload_stats(),
@@ -133,6 +298,37 @@ impl TransformerWeights {
                 h.per_layer_tok_embd.as_ref().and_then(|t| t.stats())
             }
             _ => None,
+        };
+        let cold = self.cold_expert_ssd.as_ref().map(|rt| {
+            rt.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stats_snapshot()
+        });
+        match (base.as_mut(), cold) {
+            (Some(b), Some(c)) => {
+                b.cache_hits += c.cache_hits;
+                b.cache_misses += c.cache_misses;
+                b.batch_dedup_hits += c.batch_dedup_hits;
+                b.ssd_reads += c.ssd_reads;
+                b.ssd_coalesced_reads += c.ssd_coalesced_reads;
+                b.ssd_bytes_read += c.ssd_bytes_read;
+                b.prefetch_calls += c.prefetch_calls;
+                b.prefetch_wait_us += c.prefetch_wait_us;
+                b.dram_cache_bytes += c.dram_cache_bytes;
+                b.ssd_table_bytes += c.ssd_table_bytes;
+                b.ssd_stall_us += c.ssd_stall_us;
+                b.ssd_backend = b.ssd_backend.or(c.ssd_backend);
+                b.direct_io_active |= c.direct_io_active;
+                base
+            }
+            (None, Some(c)) => Some(c),
+            (Some(_), None) => base.map(|mut b| {
+                if b.ssd_backend.is_none() {
+                    b.ssd_backend = Some(AsyncBlockStoreBackend::detect_for_host());
+                }
+                b
+            }),
+            (None, None) => None,
         }
     }
 }
@@ -727,6 +923,8 @@ impl TransformerWeights {
             )));
         }
 
+        let cold_expert_ssd = ColdExpertSsdRuntime::open_from_shard(shard, &opts.ssd_offload)
+            .map(std::sync::Mutex::new);
         let mut total_gpu_bytes = 0u64;
         let (token_embd, output) = dev.with_persistent_allocations(|| -> Result<_> {
             let token_embd = if shard.has_tensor("token_embd.weight") {
@@ -775,6 +973,7 @@ impl TransformerWeights {
                 total_gpu_bytes,
                 variant,
                 layer_offset: 0,
+                cold_expert_ssd,
             });
         }
 
@@ -799,6 +998,7 @@ impl TransformerWeights {
                 total_gpu_bytes,
                 variant,
                 layer_offset,
+                cold_expert_ssd,
             });
         }
 
@@ -823,6 +1023,7 @@ impl TransformerWeights {
                 total_gpu_bytes,
                 variant,
                 layer_offset,
+                cold_expert_ssd,
             });
         }
 
@@ -847,6 +1048,7 @@ impl TransformerWeights {
                 total_gpu_bytes,
                 variant,
                 layer_offset,
+                cold_expert_ssd,
             });
         }
 
@@ -869,6 +1071,7 @@ impl TransformerWeights {
                 total_gpu_bytes,
                 variant,
                 layer_offset: 0,
+                cold_expert_ssd,
             });
         }
 
@@ -894,6 +1097,7 @@ impl TransformerWeights {
                 total_gpu_bytes,
                 variant,
                 layer_offset,
+                cold_expert_ssd,
             });
         }
 
@@ -916,6 +1120,7 @@ impl TransformerWeights {
                 total_gpu_bytes,
                 variant,
                 layer_offset: 0,
+                cold_expert_ssd,
             });
         }
 
@@ -1074,6 +1279,7 @@ impl TransformerWeights {
             total_gpu_bytes,
             variant: ModelWeightsVariant::Standard,
             layer_offset: 0,
+            cold_expert_ssd,
         })
     }
 
@@ -1483,6 +1689,7 @@ impl TransformerWeights {
             total_gpu_bytes,
             variant: ModelWeightsVariant::Standard,
             layer_offset: layer_range.start,
+            cold_expert_ssd: None,
         })
     }
 
@@ -1692,6 +1899,7 @@ impl TransformerWeights {
             total_gpu_bytes,
             variant,
             layer_offset,
+            cold_expert_ssd: None,
         })
     }
 }
@@ -2459,5 +2667,92 @@ pub(crate) fn prepare_qkv_or_merge_tp_into(
         Ok((Some(merged), None, None, None, tie_k_v))
     } else {
         Ok((None, Some(q_prep), Some(k_prep), v_prep, tie_k_v))
+    }
+}
+
+#[cfg(test)]
+mod ssd_tier_tests {
+    use super::*;
+
+    #[test]
+    fn cold_expert_ssd_runtime_discovery_prefetch_and_b_star_gate() {
+        let dir =
+            std::env::temp_dir().join(format!("dubu_models_ssd_tier_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let shard_path = dir.join("rank0.dubu-shard");
+
+        let mut sw = dubu_core::DubuShardWriter::create(
+            &shard_path,
+            "minimax-m3",
+            0,
+            1,
+            "tp",
+            "v3-ladder",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let c0 = vec![0x1Cu8; 4096];
+        let c1 = vec![0x2Du8; 4096];
+        let ref_slice = vec![0x3Eu8; 4096];
+        sw.add_coalesced_expert_cluster(
+            "blk.0.ffn_exps.2",
+            DType::U2_I8,
+            vec![1, 64, 64],
+            64,
+            Some(0),
+            StorageTier::SsdColdTail,
+            &c0,
+        )
+        .unwrap();
+        sw.add_coalesced_expert_cluster(
+            "blk.0.ffn_exps.3",
+            DType::U2_I8,
+            vec![1, 64, 64],
+            64,
+            Some(0),
+            StorageTier::SsdColdTail,
+            &c1,
+        )
+        .unwrap();
+        sw.add_coalesced_expert_cluster(
+            "blk.0.ffn_exps.0.refine",
+            DType::U_PROG45,
+            vec![1, 64, 64],
+            64,
+            Some(0),
+            StorageTier::SsdRefinement,
+            &ref_slice,
+        )
+        .unwrap();
+        sw.finish().unwrap();
+
+        let sf = DubuShardFile::open(&shard_path).unwrap();
+        let mut rt = ColdExpertSsdRuntime::open_from_shard(&sf, &SsdOffloadConfig::default())
+            .expect("shard with SsdColdTail/SsdRefinement should activate ColdExpertSsdRuntime");
+        assert_eq!(rt.registered_clusters, 3);
+        assert!(rt.has_refinement_planes);
+        assert_eq!(rt.cold_bytes_total, 3 * 4096);
+        // Gate B >= B*: decode B=1 must not stream SSD refinement, while B=512 > B* must.
+        assert!(!rt.should_stream_refinement(1, 35.0, 14.0));
+        assert!(rt.should_stream_refinement(512, 35.0, 14.0));
+
+        // CrossLayerRouterPredictor prefetches cluster 0 for hidden=[0, 1]
+        let pred =
+            CrossLayerRouterPredictor::new(2, 3, vec![3.0, 1.0, -1.0, 0.0, 0.5, 0.2]).unwrap();
+        rt.install_predictor(0, pred);
+        let issued = rt.prefetch_next_layer_experts(0, &[1.0, 0.0], 1);
+        assert_eq!(issued, 1);
+        let got0 = rt.fetch_cluster(0).unwrap();
+        assert_eq!(&*got0, &c0);
+        let got1 = rt.fetch_cluster(1).unwrap();
+        assert_eq!(&*got1, &c1);
+        let st = rt.stats_snapshot();
+        assert!(st.ssd_reads >= 2);
+        assert!(st.ssd_bytes_read >= 8192);
+        assert!(st.ssd_backend.is_some());
+
+        drop(rt);
+        drop(sf);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
