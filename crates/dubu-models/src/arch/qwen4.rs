@@ -2618,6 +2618,7 @@ fn gpu_run_qsa_layer_into_scratch(
     scratch: &mut ExecutionScratch,
     lora: Option<LoraRuntimeContext<'_>>,
     draft_mode: bool,
+    npu: Option<&dubu_npu::NpuSession>,
 ) {
     let Qwen4AttnWeights::Qsa {
         wq,
@@ -2647,6 +2648,8 @@ fn gpu_run_qsa_layer_into_scratch(
     let kv_q8 = kv.config.dtype.is_q8();
 
     let h = cfg.hidden_size;
+    let npu_prefill = npu
+        .filter(|n| batch > 1 && batch >= n.config.effective_prefill_min_batch() && lora.is_none());
     let reuse_q8 =
         cur_already_q8_1 || ((1..=4).contains(&batch) && dev.supports_f16 && wq.can_gemv_q8_0_b1());
     if batch == 1
@@ -2708,6 +2711,33 @@ fn gpu_run_qsa_layer_into_scratch(
                 &scratch.v,
             );
         }
+    } else if let Some(n) = npu_prefill
+        && !cur_fwht_q8_1_ready
+        && (n.should_parallel_split_gemm(dubu_core::DType::F16, batch, wv.rows(), wv.cols())
+            || n.should_offload_prefill_gemm(dubu_core::DType::F16, batch, wq.rows(), wq.cols())
+            || n.should_offload_prefill_gemm(dubu_core::DType::F16, batch, wk.rows(), wk.cols())
+            || n.should_offload_prefill_gemm(dubu_core::DType::F16, batch, wv.rows(), wv.cols()))
+    {
+        wq.linear_maybe_npu(
+            dev,
+            Some(n),
+            &scratch.q4_cur,
+            &scratch.gate,
+            &scratch.partial_scratch,
+            batch,
+        );
+        crate::npu_bridge::linear_pair_gpu_npu(
+            dev,
+            Some(n),
+            wk,
+            wv,
+            &scratch.q4_cur,
+            &scratch.k,
+            &scratch.v,
+            &scratch.partial_scratch,
+            batch,
+            false,
+        );
     } else if batch >= 2
         && matches!(wq, WeightMatrix::UProg24 { .. })
         && matches!(wk, WeightMatrix::UProg24 { .. })
@@ -3474,15 +3504,29 @@ fn gpu_run_qsa_layer_into_scratch(
             &scratch.q,
             batch * qdim,
         );
-        wo.linear_with_q8_1(
-            dev,
-            &scratch.q,
-            &scratch.q4_block_out,
-            &scratch.partial_scratch,
-            &scratch.x_q8_qs_alt,
-            &scratch.x_q8_scales_alt,
-            batch,
-        );
+        if !(!has_wo_lora
+            && npu_prefill.is_some_and(|n| {
+                crate::npu_bridge::try_linear_npu(
+                    dev,
+                    n,
+                    wo,
+                    &scratch.q,
+                    &scratch.q4_block_out,
+                    batch,
+                    false,
+                )
+            }))
+        {
+            wo.linear_with_q8_1(
+                dev,
+                &scratch.q,
+                &scratch.q4_block_out,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                batch,
+            );
+        }
     }
     if has_wo_lora {
         apply_lora_2d(
@@ -3548,6 +3592,7 @@ pub(crate) fn gpu_run_qwen4_ffn_into_scratch(
         layer_idx,
         lora,
         false,
+        None,
     );
 }
 
@@ -3564,6 +3609,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
     layer_idx: usize,
     lora: Option<LoraRuntimeContext<'_>>,
     draft_mode: bool,
+    npu: Option<&dubu_npu::NpuSession>,
 ) {
     let h = cfg.hidden_size;
     let n_exp = ffn.gate_exps.n_experts();
@@ -3659,247 +3705,183 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
     let sh_has_lora = has_lora_target(lora, &sh_g_name)
         || has_lora_target(lora, &sh_u_name)
         || has_lora_target(lora, &sh_d_name);
-    let shared_opt = if let Some(sh) = &ffn.shared {
-        let use_fused_b1 = batch == 1
+    let npu_sh = npu.filter(|n| {
+        batch > 1
+            && batch >= n.config.effective_prefill_min_batch()
             && !sh_has_lora
-            && dev.supports_f16
-            && sh.down.can_gemv_q8_0_b1()
-            && sh.down.cols().is_multiple_of(32)
-            && matches!(
-                (&sh.gate, &sh.up),
-                (
-                    WeightMatrix::Q8_0SoA {
-                        rows: gr,
-                        cols: gc,
-                        qs_row_stride_u32: gqs,
-                        scales_per_row_u32: gss,
-                        ..
-                    },
-                    WeightMatrix::Q8_0SoA {
-                        rows: ur,
-                        cols: uc,
-                        qs_row_stride_u32: uqs,
-                        scales_per_row_u32: uss,
-                        ..
-                    }
-                ) if gr == ur
-                    && gc == uc
-                    && gqs == uqs
-                    && gss == uss
-                    && gr.is_multiple_of(32)
-                    && gc.is_multiple_of(32)
-                    && cur_already_q8_1
-            );
-        if use_fused_b1 {
-            if let (
-                WeightMatrix::Q8_0SoA {
-                    qs: g_qs,
-                    scales: g_sc,
-                    rows: s_rows,
-                    cols: s_cols,
-                    qs_row_stride_u32: qstride,
-                    scales_per_row_u32: sstride,
-                },
-                WeightMatrix::Q8_0SoA {
-                    qs: u_qs,
-                    scales: u_sc,
-                    ..
-                },
-            ) = (&sh.gate, &sh.up)
-            {
-                gemv::gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1(
-                    dev,
-                    g_qs,
-                    g_sc,
-                    u_qs,
-                    u_sc,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    *s_rows,
-                    *s_cols,
-                    *qstride,
-                    *sstride,
-                );
-                sh.down.linear_prequantized_q8_1(
-                    dev,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    &scratch.q4_moe_sh_out,
-                );
-            }
-        } else if sh.gate.expects_fwht_input()
-            && sh.up.expects_fwht_input()
-            && h.is_multiple_of(32)
-            && scratch.partial_scratch.len >= batch * h
+            && !cur_fwht_q8_1_ready
+    });
+    let concurrent_sh = ffn.shared.as_ref().and_then(|sh| {
+        let n = npu_sh?;
+        if !n.config.parallel_split
+            || !(n.should_parallel_split_gemm(
+                dubu_core::DType::F16,
+                batch,
+                sh.gate.rows(),
+                sh.gate.cols(),
+            ) || n.should_offload_prefill_gemm(
+                dubu_core::DType::F16,
+                batch,
+                sh.gate.rows(),
+                sh.gate.cols(),
+            ))
         {
-            uma_quant_kernels::fwht_rows_block32(
+            return None;
+        }
+        if !ffn.router_has_shared_gate
+            && let Some(gi) = &sh.gate_inp
+        {
+            gi.linear(
                 dev,
                 &scratch.q4_cur,
-                &scratch.partial_scratch,
-                batch * h,
-            );
-            sh.gate.linear_pre_fwht(
-                dev,
-                &scratch.partial_scratch,
-                &scratch.gate,
+                &scratch.q4_moe_sh_gate,
                 &scratch.partial_scratch,
                 batch,
             );
-            sh.up.linear_pre_fwht(
-                dev,
-                &scratch.partial_scratch,
-                &scratch.up,
-                &scratch.partial_scratch,
-                batch,
-            );
-            if let Some(LoraRuntimeContext::Single(adapter)) = lora
-                && !adapter.exec_mode.is_merged()
-                && matches!(
-                    adapter.exec_mode,
-                    LoraExecMode::PackedMultiTarget | LoraExecMode::Auto
-                )
-                && (adapter.exec_mode == LoraExecMode::PackedMultiTarget || batch > 4)
-                && let Some(grp) = adapter.packed_sh_gu.get(&layer_idx)
-            {
-                grp.apply_2(
-                    dev,
-                    &scratch.q4_cur,
-                    &scratch.lora_h,
-                    &scratch.gate,
-                    &scratch.up,
-                    batch,
-                    adapter.user_scale,
-                );
-            } else if sh_has_lora {
-                let sh_dim = sh.gate.rows();
-                apply_lora_2d(
-                    dev,
-                    lora,
-                    &sh_g_name,
-                    &scratch.q4_cur,
-                    &scratch.gate,
-                    &scratch.lora_h,
-                    batch,
-                    sh_dim,
-                );
-                apply_lora_2d(
-                    dev,
-                    lora,
-                    &sh_u_name,
-                    &scratch.q4_cur,
-                    &scratch.up,
-                    &scratch.lora_h,
-                    batch,
-                    sh_dim,
-                );
-            }
-            activation::fused_swiglu(
-                dev,
-                &scratch.gate,
-                &scratch.up,
-                &scratch.gate,
-                batch * sh.gate.rows(),
-            );
-            sh.down.linear_with_q8_1(
-                dev,
-                &scratch.gate,
-                &scratch.q4_moe_sh_out,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                batch,
-            );
-            if sh_has_lora {
-                apply_lora_2d(
-                    dev,
-                    lora,
-                    &sh_d_name,
-                    &scratch.gate,
-                    &scratch.q4_moe_sh_out,
-                    &scratch.lora_h,
-                    batch,
-                    h,
-                );
-            }
-        } else {
-            if batch == 1
+        }
+        let sh_w =
+            crate::npu_bridge::prepare_shared_expert_weights(dev, n, &sh.gate, &sh.up, &sh.down)?;
+        let x_host = dev.read_f32(&scratch.q4_cur).ok()?;
+        Some((n, sh, sh_w, x_host))
+    });
+
+    let run_sync_shared_expert = |shared_npu: Option<&dubu_npu::NpuSession>| {
+        if let Some(sh) = &ffn.shared {
+            let use_fused_b1 = batch == 1
                 && !sh_has_lora
-                && let (
-                    WeightMatrix::Q4KSoA {
+                && dev.supports_f16
+                && sh.down.can_gemv_q8_0_b1()
+                && sh.down.cols().is_multiple_of(32)
+                && matches!(
+                    (&sh.gate, &sh.up),
+                    (
+                        WeightMatrix::Q8_0SoA {
+                            rows: gr,
+                            cols: gc,
+                            qs_row_stride_u32: gqs,
+                            scales_per_row_u32: gss,
+                            ..
+                        },
+                        WeightMatrix::Q8_0SoA {
+                            rows: ur,
+                            cols: uc,
+                            qs_row_stride_u32: uqs,
+                            scales_per_row_u32: uss,
+                            ..
+                        }
+                    ) if gr == ur
+                        && gc == uc
+                        && gqs == uqs
+                        && gss == uss
+                        && gr.is_multiple_of(32)
+                        && gc.is_multiple_of(32)
+                        && cur_already_q8_1
+                );
+            if use_fused_b1 {
+                if let (
+                    WeightMatrix::Q8_0SoA {
                         qs: g_qs,
-                        scales_mins: g_sm,
-                        rows: g_rows,
-                        cols: g_cols,
+                        scales: g_sc,
+                        rows: s_rows,
+                        cols: s_cols,
+                        qs_row_stride_u32: qstride,
+                        scales_per_row_u32: sstride,
                     },
-                    WeightMatrix::Q4KSoA {
+                    WeightMatrix::Q8_0SoA {
                         qs: u_qs,
-                        scales_mins: u_sm,
-                        rows: u_rows,
-                        cols: u_cols,
+                        scales: u_sc,
+                        ..
                     },
                 ) = (&sh.gate, &sh.up)
-                && *g_rows == *u_rows
-                && *g_cols == h
-                && *u_cols == h
-                && h >= 256
-                && h.is_multiple_of(256)
-                && g_qs.len.is_multiple_of(4)
-                && u_qs.len.is_multiple_of(4)
-                && scratch.q4_cur.len.is_multiple_of(4)
-            {
-                gemv::gemv_q4k_soa_gate_up_swiglu_b1(
-                    dev,
-                    g_qs,
-                    g_sm,
-                    u_qs,
-                    u_sm,
-                    &scratch.q4_cur,
-                    &scratch.gate,
-                    *g_rows,
-                    h,
-                );
-            } else {
-                if cur_already_q8_1 {
-                    sh.gate.linear_with_q8_1_reuse_x(
+                {
+                    gemv::gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1(
                         dev,
-                        &scratch.q4_cur,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
+                        g_qs,
+                        g_sc,
+                        u_qs,
+                        u_sc,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
-                        batch,
-                    );
-                    sh.up.linear_with_q8_1_reuse_x(
-                        dev,
-                        &scratch.q4_cur,
-                        &scratch.up,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        batch,
-                    );
-                } else {
-                    sh.gate.linear_with_q8_1(
-                        dev,
-                        &scratch.q4_cur,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
-                        batch,
+                        *s_rows,
+                        *s_cols,
+                        *qstride,
+                        *sstride,
                     );
-                    sh.up.linear_with_q8_1(
+                    sh.down.linear_prequantized_q8_1(
                         dev,
-                        &scratch.q4_cur,
-                        &scratch.up,
-                        &scratch.partial_scratch,
                         &scratch.x_q8_qs_alt,
                         &scratch.x_q8_scales_alt,
-                        batch,
+                        &scratch.q4_moe_sh_out,
                     );
                 }
+            } else if let Some(n) = shared_npu
+                && (n.should_parallel_split_gemm(
+                    dubu_core::DType::F16,
+                    batch,
+                    sh.gate.rows(),
+                    sh.gate.cols(),
+                ) || n.should_offload_prefill_gemm(
+                    dubu_core::DType::F16,
+                    batch,
+                    sh.gate.rows(),
+                    sh.gate.cols(),
+                ))
+            {
+                n.record_shared_expert_op();
+                crate::npu_bridge::linear_pair_gpu_npu(
+                    dev,
+                    Some(n),
+                    &sh.gate,
+                    &sh.up,
+                    &scratch.q4_cur,
+                    &scratch.gate,
+                    &scratch.up,
+                    &scratch.partial_scratch,
+                    batch,
+                    false,
+                );
+                activation::fused_swiglu(
+                    dev,
+                    &scratch.gate,
+                    &scratch.up,
+                    &scratch.gate,
+                    batch * sh.gate.rows(),
+                );
+                sh.down.linear_maybe_npu(
+                    dev,
+                    Some(n),
+                    &scratch.gate,
+                    &scratch.q4_moe_sh_out,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            } else if sh.gate.expects_fwht_input()
+                && sh.up.expects_fwht_input()
+                && h.is_multiple_of(32)
+                && scratch.partial_scratch.len >= batch * h
+            {
+                uma_quant_kernels::fwht_rows_block32(
+                    dev,
+                    &scratch.q4_cur,
+                    &scratch.partial_scratch,
+                    batch * h,
+                );
+                sh.gate.linear_pre_fwht(
+                    dev,
+                    &scratch.partial_scratch,
+                    &scratch.gate,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                sh.up.linear_pre_fwht(
+                    dev,
+                    &scratch.partial_scratch,
+                    &scratch.up,
+                    &scratch.partial_scratch,
+                    batch,
+                );
                 if let Some(LoraRuntimeContext::Single(adapter)) = lora
                     && !adapter.exec_mode.is_merged()
                     && matches!(
@@ -3948,56 +3930,213 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                     &scratch.gate,
                     batch * sh.gate.rows(),
                 );
-            }
-            sh.down.linear_with_q8_1(
-                dev,
-                &scratch.gate,
-                &scratch.q4_moe_sh_out,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                batch,
-            );
-            if sh_has_lora {
-                apply_lora_2d(
+                sh.down.linear_with_q8_1(
                     dev,
-                    lora,
-                    &sh_d_name,
                     &scratch.gate,
                     &scratch.q4_moe_sh_out,
-                    &scratch.lora_h,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
                     batch,
-                    h,
                 );
+                if sh_has_lora {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &sh_d_name,
+                        &scratch.gate,
+                        &scratch.q4_moe_sh_out,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+            } else {
+                if batch == 1
+                    && !sh_has_lora
+                    && let (
+                        WeightMatrix::Q4KSoA {
+                            qs: g_qs,
+                            scales_mins: g_sm,
+                            rows: g_rows,
+                            cols: g_cols,
+                        },
+                        WeightMatrix::Q4KSoA {
+                            qs: u_qs,
+                            scales_mins: u_sm,
+                            rows: u_rows,
+                            cols: u_cols,
+                        },
+                    ) = (&sh.gate, &sh.up)
+                    && *g_rows == *u_rows
+                    && *g_cols == h
+                    && *u_cols == h
+                    && h >= 256
+                    && h.is_multiple_of(256)
+                    && g_qs.len.is_multiple_of(4)
+                    && u_qs.len.is_multiple_of(4)
+                    && scratch.q4_cur.len.is_multiple_of(4)
+                {
+                    gemv::gemv_q4k_soa_gate_up_swiglu_b1(
+                        dev,
+                        g_qs,
+                        g_sm,
+                        u_qs,
+                        u_sm,
+                        &scratch.q4_cur,
+                        &scratch.gate,
+                        *g_rows,
+                        h,
+                    );
+                } else {
+                    if cur_already_q8_1 {
+                        sh.gate.linear_with_q8_1_reuse_x(
+                            dev,
+                            &scratch.q4_cur,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                        );
+                        sh.up.linear_with_q8_1_reuse_x(
+                            dev,
+                            &scratch.q4_cur,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                        );
+                    } else {
+                        sh.gate.linear_with_q8_1(
+                            dev,
+                            &scratch.q4_cur,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            batch,
+                        );
+                        sh.up.linear_with_q8_1(
+                            dev,
+                            &scratch.q4_cur,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            batch,
+                        );
+                    }
+                    if let Some(LoraRuntimeContext::Single(adapter)) = lora
+                        && !adapter.exec_mode.is_merged()
+                        && matches!(
+                            adapter.exec_mode,
+                            LoraExecMode::PackedMultiTarget | LoraExecMode::Auto
+                        )
+                        && (adapter.exec_mode == LoraExecMode::PackedMultiTarget || batch > 4)
+                        && let Some(grp) = adapter.packed_sh_gu.get(&layer_idx)
+                    {
+                        grp.apply_2(
+                            dev,
+                            &scratch.q4_cur,
+                            &scratch.lora_h,
+                            &scratch.gate,
+                            &scratch.up,
+                            batch,
+                            adapter.user_scale,
+                        );
+                    } else if sh_has_lora {
+                        let sh_dim = sh.gate.rows();
+                        apply_lora_2d(
+                            dev,
+                            lora,
+                            &sh_g_name,
+                            &scratch.q4_cur,
+                            &scratch.gate,
+                            &scratch.lora_h,
+                            batch,
+                            sh_dim,
+                        );
+                        apply_lora_2d(
+                            dev,
+                            lora,
+                            &sh_u_name,
+                            &scratch.q4_cur,
+                            &scratch.up,
+                            &scratch.lora_h,
+                            batch,
+                            sh_dim,
+                        );
+                    }
+                    activation::fused_swiglu(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        batch * sh.gate.rows(),
+                    );
+                }
+                sh.down.linear_with_q8_1(
+                    dev,
+                    &scratch.gate,
+                    &scratch.q4_moe_sh_out,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    batch,
+                );
+                if sh_has_lora {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &sh_d_name,
+                        &scratch.gate,
+                        &scratch.q4_moe_sh_out,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
             }
-        }
 
-        if ffn.router_has_shared_gate {
-            Some((&scratch.q4_moe_sh_out, &scratch.q4_moe_sh_gate))
-        } else if let Some(gi) = &sh.gate_inp {
-            gi.linear(
-                dev,
-                &scratch.q4_cur,
-                &scratch.q4_moe_sh_gate,
-                &scratch.partial_scratch,
-                batch,
-            );
-            Some((&scratch.q4_moe_sh_out, &scratch.q4_moe_sh_gate))
+            if ffn.router_has_shared_gate {
+                Some((&scratch.q4_moe_sh_out, &scratch.q4_moe_sh_gate))
+            } else if let Some(gi) = &sh.gate_inp {
+                gi.linear(
+                    dev,
+                    &scratch.q4_cur,
+                    &scratch.q4_moe_sh_gate,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                Some((&scratch.q4_moe_sh_out, &scratch.q4_moe_sh_gate))
+            } else {
+                None
+            }
         } else {
             None
         }
+    };
+
+    let shared_opt = if concurrent_sh.is_none() {
+        let out = run_sync_shared_expert(npu_sh);
+        if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_sh) {
+            let _ = dev.sync();
+            prof.moe_shared_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        out
     } else {
         None
     };
 
-    if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_sh) {
-        let _ = dev.sync();
-        prof.moe_shared_ms += t0.elapsed().as_secs_f64() * 1000.0;
-    }
-
     // 3. Routed MoE experts (100% GPU: Q8_0xQ8_1 direct for batch<=16, bucket-sorted grouped for batch>16)
     let t_ex = profile.as_ref().map(|_| Instant::now());
-    match (&ffn.gate_exps, &ffn.up_exps, &ffn.down_exps) {
+    let run_routed_moe = |shared_opt: Option<(&GpuBuffer, &GpuBuffer)>| match (
+        &ffn.gate_exps,
+        &ffn.up_exps,
+        &ffn.down_exps,
+    ) {
         (
             PackedMoeProj::Q8_0SoA {
                 qs: g_qs,
@@ -4868,19 +5007,72 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                 );
             }
         }
-    }
+    };
 
-    // If shared expert had no gate_inp (rare legacy test), add un-gated shared_out.
-    if let Some(sh) = &ffn.shared
-        && !ffn.router_has_shared_gate
-        && sh.gate_inp.is_none()
-    {
-        add_inplace(
-            dev,
-            &scratch.q4_block_out,
-            &scratch.q4_moe_sh_out,
-            batch * h,
-        );
+    if let Some((n, sh, sh_w, x_host)) = concurrent_sh {
+        let sh_res = std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                crate::npu_bridge::run_shared_expert_host(
+                    n, &x_host, &sh.gate, &sh.up, &sh.down, &sh_w, batch, false,
+                )
+            });
+            run_routed_moe(None);
+            let _ = dev.sync();
+            handle.join().ok().flatten()
+        });
+        if let Some(sh_host) = sh_res {
+            let tmp_sh = dev.create_f32(&sh_host);
+            copy_slice(dev, &tmp_sh, &scratch.q4_moe_sh_out, 0, 0, sh_host.len());
+            if ffn.router_has_shared_gate || sh.gate_inp.is_some() {
+                moe::add_sigmoid_gated_inplace(
+                    dev,
+                    &scratch.q4_block_out,
+                    &scratch.q4_moe_sh_out,
+                    &scratch.q4_moe_sh_gate,
+                    batch,
+                    h,
+                );
+            } else {
+                add_inplace(
+                    dev,
+                    &scratch.q4_block_out,
+                    &scratch.q4_moe_sh_out,
+                    batch * h,
+                );
+            }
+        } else {
+            if let Some((sh_out, sh_gate)) = run_sync_shared_expert(None) {
+                moe::add_sigmoid_gated_inplace(
+                    dev,
+                    &scratch.q4_block_out,
+                    sh_out,
+                    sh_gate,
+                    batch,
+                    h,
+                );
+            } else {
+                add_inplace(
+                    dev,
+                    &scratch.q4_block_out,
+                    &scratch.q4_moe_sh_out,
+                    batch * h,
+                );
+            }
+        }
+    } else {
+        run_routed_moe(shared_opt);
+        // If shared expert had no gate_inp (rare legacy test), add un-gated shared_out.
+        if let Some(sh) = &ffn.shared
+            && !ffn.router_has_shared_gate
+            && sh.gate_inp.is_none()
+        {
+            add_inplace(
+                dev,
+                &scratch.q4_block_out,
+                &scratch.q4_moe_sh_out,
+                batch * h,
+            );
+        }
     }
 
     if let (Some(prof), Some(t0)) = (profile, t_ex) {
@@ -4943,6 +5135,7 @@ pub fn gpu_forward_qwen4_into_scratch_dist(
         None,
         false,
         dist,
+        None,
     )
 }
 
@@ -4978,6 +5171,7 @@ pub fn gpu_forward_qwen4_draft_into_scratch(
         None,
         None,
         true,
+        None,
         None,
     )
 }
@@ -5020,6 +5214,29 @@ pub fn gpu_forward_qwen4_into_scratch_with_lora_dist(
     lora: Option<LoraRuntimeContext<'_>>,
     dist: Option<&DistContext>,
 ) -> Result<()> {
+    gpu_forward_qwen4_into_scratch_with_lora_dist_npu(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, profile, lora,
+        dist, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_into_scratch_with_lora_dist_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    profile: Option<&mut Qwen4DecodeProfile>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_qwen4_core(
         dev,
         cfg,
@@ -5039,6 +5256,7 @@ pub fn gpu_forward_qwen4_into_scratch_with_lora_dist(
         None,
         false,
         dist,
+        npu,
     )
 }
 
@@ -5127,6 +5345,7 @@ pub fn gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
         None,
         false,
         dist,
+        None,
     )
 }
 
@@ -5201,6 +5420,28 @@ pub fn gpu_forward_qwen4_verify_last_k_into_scratch_dist(
     verify_k: usize,
     dist: Option<&DistContext>,
 ) -> Result<()> {
+    gpu_forward_qwen4_verify_last_k_into_scratch_dist_npu(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, verify_k,
+        dist, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_verify_last_k_into_scratch_dist_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    verify_k: usize,
+    dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_qwen4_core(
         dev,
         cfg,
@@ -5220,6 +5461,7 @@ pub fn gpu_forward_qwen4_verify_last_k_into_scratch_dist(
         None,
         false,
         dist,
+        npu,
     )
 }
 
@@ -5314,6 +5556,7 @@ pub fn gpu_forward_qwen4_verify_last_k_with_ckpts_dist(
         verify_ckpts,
         false,
         dist,
+        None,
     )?;
     if let Some(d) = dist
         && d.is_pp()
@@ -5414,6 +5657,28 @@ pub fn gpu_forward_qwen4_scoped_dist(
     scoped: &mut ScopedRunControl<'_>,
     dist: Option<&DistContext>,
 ) -> Result<()> {
+    gpu_forward_qwen4_scoped_dist_npu(
+        dev, cfg, weights, token_embd, lm_head, tokens, kv, seq, start_pos, scratch, scoped, dist,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_qwen4_scoped_dist_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Qwen4Weights,
+    token_embd: &WeightMatrix,
+    lm_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    scoped: &mut ScopedRunControl<'_>,
+    dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_qwen4_core(
         dev,
         cfg,
@@ -5433,6 +5698,7 @@ pub fn gpu_forward_qwen4_scoped_dist(
         None,
         false,
         dist,
+        npu,
     )
 }
 
@@ -5456,6 +5722,7 @@ fn gpu_forward_qwen4_core(
     mut verify_ckpts: Option<&mut [dubu_kv::RecurrentStateSnapshot]>,
     draft_mode: bool,
     dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
     let pp_dist = dist.filter(|d| d.is_pp());
     let pp_rank = pp_dist.map_or(0, DistContext::rank);
@@ -5852,26 +6119,42 @@ fn gpu_forward_qwen4_core(
                             )
                         }
                     {
-                    } else if reuse_cur_q8 {
-                        m.linear_with_q8_1_reuse_x(
-                            dev,
-                            &scratch.q4_cur,
-                            &scratch.q,
-                            &scratch.partial_scratch,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            batch,
-                        );
-                    } else {
-                        m.linear_with_q8_1(
-                            dev,
-                            &scratch.q4_cur,
-                            &scratch.q,
-                            &scratch.partial_scratch,
-                            &scratch.x_q8_qs_alt,
-                            &scratch.x_q8_scales_alt,
-                            batch,
-                        );
+                    } else if !(batch > 1
+                        && npu.is_some_and(|n| {
+                            batch >= n.config.effective_prefill_min_batch()
+                                && lora.is_none()
+                                && crate::npu_bridge::try_linear_npu(
+                                    dev,
+                                    n,
+                                    m,
+                                    &scratch.q4_cur,
+                                    &scratch.q,
+                                    batch,
+                                    false,
+                                )
+                        }))
+                    {
+                        if reuse_cur_q8 {
+                            m.linear_with_q8_1_reuse_x(
+                                dev,
+                                &scratch.q4_cur,
+                                &scratch.q,
+                                &scratch.partial_scratch,
+                                &scratch.x_q8_qs,
+                                &scratch.x_q8_scales,
+                                batch,
+                            );
+                        } else {
+                            m.linear_with_q8_1(
+                                dev,
+                                &scratch.q4_cur,
+                                &scratch.q,
+                                &scratch.partial_scratch,
+                                &scratch.x_q8_qs_alt,
+                                &scratch.x_q8_scales_alt,
+                                batch,
+                            );
+                        }
                     }
                     if *qkv_gate_ba_fused {
                         conv_ch + v_dim + 2 * nvh
@@ -5913,26 +6196,42 @@ fn gpu_forward_qwen4_core(
                                 )
                             }
                         {
-                        } else if reuse_cur_q8 {
-                            mat.linear_with_q8_1_reuse_x(
-                                dev,
-                                &scratch.q4_cur,
-                                dst,
-                                &scratch.partial_scratch,
-                                &scratch.x_q8_qs,
-                                &scratch.x_q8_scales,
-                                batch,
-                            );
-                        } else {
-                            mat.linear_with_q8_1(
-                                dev,
-                                &scratch.q4_cur,
-                                dst,
-                                &scratch.partial_scratch,
-                                &scratch.x_q8_qs_alt,
-                                &scratch.x_q8_scales_alt,
-                                batch,
-                            );
+                        } else if !(batch > 1
+                            && npu.is_some_and(|n| {
+                                batch >= n.config.effective_prefill_min_batch()
+                                    && lora.is_none()
+                                    && crate::npu_bridge::try_linear_npu(
+                                        dev,
+                                        n,
+                                        mat,
+                                        &scratch.q4_cur,
+                                        dst,
+                                        batch,
+                                        false,
+                                    )
+                            }))
+                        {
+                            if reuse_cur_q8 {
+                                mat.linear_with_q8_1_reuse_x(
+                                    dev,
+                                    &scratch.q4_cur,
+                                    dst,
+                                    &scratch.partial_scratch,
+                                    &scratch.x_q8_qs,
+                                    &scratch.x_q8_scales,
+                                    batch,
+                                );
+                            } else {
+                                mat.linear_with_q8_1(
+                                    dev,
+                                    &scratch.q4_cur,
+                                    dst,
+                                    &scratch.partial_scratch,
+                                    &scratch.x_q8_qs_alt,
+                                    &scratch.x_q8_scales_alt,
+                                    batch,
+                                );
+                            }
                         }
                     }
                     conv_ch
@@ -6738,15 +7037,31 @@ fn gpu_forward_qwen4_core(
                         z_str,
                         eps,
                     );
-                    ssm_out.linear_with_q8_1(
-                        dev,
-                        &scratch.attn_out,
-                        &scratch.q4_block_out,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs_alt,
-                        &scratch.x_q8_scales_alt,
-                        batch,
-                    );
+                    if !(!has_ssm_out_lora
+                        && npu.is_some_and(|n| {
+                            batch > 1
+                                && batch >= n.config.effective_prefill_min_batch()
+                                && crate::npu_bridge::try_linear_npu(
+                                    dev,
+                                    n,
+                                    ssm_out,
+                                    &scratch.attn_out,
+                                    &scratch.q4_block_out,
+                                    batch,
+                                    false,
+                                )
+                        }))
+                    {
+                        ssm_out.linear_with_q8_1(
+                            dev,
+                            &scratch.attn_out,
+                            &scratch.q4_block_out,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            batch,
+                        );
+                    }
                 }
                 if has_ssm_out_lora {
                     apply_lora_2d(
@@ -6782,6 +7097,7 @@ fn gpu_forward_qwen4_core(
                     scratch,
                     lora,
                     draft_mode,
+                    npu,
                 );
                 if let (Some(prof), Some(t0)) = (profile.as_deref_mut(), t_qsa) {
                     let _ = dev.sync();
@@ -6854,6 +7170,7 @@ fn gpu_forward_qwen4_core(
             il,
             lora,
             draft_mode,
+            npu,
         );
 
         // Fuse FFN HC inject + next HC norm (or head HC norm after final trunk layer) unless next layer has PLE
@@ -7412,6 +7729,7 @@ pub fn gpu_forward_qwen4_mtp(
         scratch,
         None,
         false,
+        None,
     );
     hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
         dev,
@@ -7627,6 +7945,7 @@ pub fn gpu_forward_qwen4_mtp_token_gpu(
         scratch,
         None,
         false,
+        None,
     );
     hyperconn::qwen4_hc_inject_and_grouped_rms_norm_q8_1(
         dev,

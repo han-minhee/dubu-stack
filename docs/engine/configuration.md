@@ -30,7 +30,8 @@ Settings are layered deterministically from lowest to highest priority, then val
 NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacity:
 
 - `max_cache_bytes`: `2 GiB` (`< 32 GiB`), `4 GiB` (`32..64 GiB`), or `8 GiB` (`>= 64 GiB`).
-- **Qualcomm Hexagon** (`>= 70 TOPS`, e.g. V81): `prefill_min_batch = 32`, `draft_tokens = 5`, `max_concurrent_jobs = 1`.
+- `max_npu_ram_bytes`: `1 GiB` (`< 32 GiB`), `2 GiB` (`32..64 GiB`), or `4 GiB` (`>= 64 GiB`) for non-thrashing pinned `[K, N]` FP16 host weights (`HostFp16WeightCache`).
+- **Qualcomm Hexagon** (`>= 70 TOPS`, e.g. V81): `prefill_min_batch = 32`, `draft_tokens = 5`, `max_concurrent_jobs = 1` (guarded by `npu-calibration.json` `recommended_prefill_min_batch` and a `batch < 128` VTCM spill check above `4096 * 4096` under `Auto`/`Hybrid`).
 - **AMD XDNA / XDNA 2** (`>= 40 TOPS`): `prefill_min_batch = 128`, `draft_tokens = 4`, `max_concurrent_jobs = 2`.
 - **Intel NPU** (`>= 40 TOPS` NPU 4000/5000 vs. `< 40 TOPS` NPU 3720): `prefill_min_batch = 64` / `128`, `draft_tokens = 4` / `3`.
 - **Apple ANE** / other: `prefill_min_batch = 64`, `draft_tokens = 4`, `max_concurrent_jobs = 1`.
@@ -69,6 +70,7 @@ At load/runtime, `DeviceProfile::compute_plan` (and `UmaDevice::compute_plan`) a
 - `DUBU_NPU_MAX_FALLBACKS` -> `npu.max_consecutive_fallbacks` (`0` = disable circuit breaker)
 - `DUBU_NPU_MAX_CACHE_MB` -> `npu.max_cache_bytes` (MiB; evicts oldest `.dubu-npu` entries first)
 - `DUBU_NPU_MAX_JOBS` -> `npu.max_concurrent_jobs` (`1..=8`)
+- CLI controls for NPU execution (`dubu run` / `dubu bench` / `dubu serve`): `--npu-draft-url`, `--npu-async-draft`, `--npu-parallel-split`, `--npu-max-ram-mb`, `--npu-overflow-layers`, plus `dubu bench --npu [--save-calibration]`.
 
 ### `[server]`
 - `DUBU_MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; exceeding requests immediately receive HTTP `503` with `Retry-After: 1`)

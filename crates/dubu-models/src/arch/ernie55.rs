@@ -1859,7 +1859,7 @@ pub(crate) fn gpu_forward_ernie55_into_scratch_dist(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
 ) -> Result<()> {
-    gpu_forward_ernie55_core(
+    gpu_forward_ernie55_into_scratch_dist_npu(
         dev,
         cfg,
         weights,
@@ -1877,7 +1877,41 @@ pub(crate) fn gpu_forward_ernie55_into_scratch_dist(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gpu_forward_ernie55_scoped(
+pub(crate) fn gpu_forward_ernie55_into_scratch_dist_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Ernie55Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_ernie55_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        npu,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gpu_forward_ernie55_scoped_npu(
     dev: &UmaDevice,
     cfg: &ModelConfig,
     weights: &Ernie55Weights,
@@ -1891,6 +1925,7 @@ pub(crate) fn gpu_forward_ernie55_scoped(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
     ctrl: &mut ScopedRunControl,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
     gpu_forward_ernie55_core(
         dev,
@@ -1906,6 +1941,7 @@ pub(crate) fn gpu_forward_ernie55_scoped(
         scratch,
         dist,
         Some(ctrl),
+        npu,
     )
 }
 
@@ -1924,9 +1960,11 @@ fn gpu_forward_ernie55_core(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
     mut scoped: Option<&mut ScopedRunControl>,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
     let batch = tokens.len();
     assert!(batch > 0 && batch <= scratch.max_batch);
+    let npu_prefill = npu.filter(|n| batch > 1 && batch >= n.config.effective_prefill_min_batch());
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
     let e55 = &cfg.frontier.ernie55;
@@ -2714,8 +2752,9 @@ fn gpu_forward_ernie55_core(
                     &scratch.gate,
                     batch * gate_rows,
                 );
-                wo.linear(
+                wo.linear_maybe_npu(
                     dev,
+                    npu_prefill,
                     &scratch.gate,
                     &scratch.hy4_block_out,
                     &scratch.partial_scratch,
@@ -2799,19 +2838,17 @@ fn gpu_forward_ernie55_core(
         match &layer.ffn {
             Ernie55FfnWeights::Dense { gate, up, down } => {
                 let local_inter = gate.rows();
-                gate.linear(
+                crate::npu_bridge::linear_pair_gpu_npu(
                     dev,
+                    npu_prefill,
+                    gate,
+                    up,
                     &scratch.normed,
                     &scratch.gate,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-                up.linear(
-                    dev,
-                    &scratch.normed,
                     &scratch.up,
                     &scratch.partial_scratch,
                     batch,
+                    false,
                 );
                 activation::fused_situ(
                     dev,
@@ -2822,8 +2859,9 @@ fn gpu_forward_ernie55_core(
                     e55.situ_beta,
                     e55.situ_linear_beta,
                 );
-                down.linear(
+                down.linear_maybe_npu(
                     dev,
+                    npu_prefill,
                     &scratch.gate,
                     &scratch.hy4_block_out,
                     &scratch.partial_scratch,
@@ -2911,8 +2949,9 @@ fn gpu_forward_ernie55_core(
                     lat_dim,
                     eps,
                 );
-                routed_up.linear(
+                routed_up.linear_maybe_npu(
                     dev,
+                    npu_prefill,
                     &scratch.hy4_latent_in,
                     &scratch.hy4_block_out,
                     &scratch.partial_scratch,
@@ -2921,19 +2960,20 @@ fn gpu_forward_ernie55_core(
 
                 // Replicated shared expert SiTU
                 let sh_inter = shexp_gate.rows();
-                shexp_gate.linear(
+                if let Some(n) = npu_prefill {
+                    n.record_shared_expert_op();
+                }
+                crate::npu_bridge::linear_pair_gpu_npu(
                     dev,
+                    npu_prefill,
+                    shexp_gate,
+                    shexp_up,
                     &scratch.normed,
                     &scratch.gate,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-                shexp_up.linear(
-                    dev,
-                    &scratch.normed,
                     &scratch.up,
                     &scratch.partial_scratch,
                     batch,
+                    false,
                 );
                 activation::fused_situ(
                     dev,
@@ -2944,8 +2984,9 @@ fn gpu_forward_ernie55_core(
                     e55.situ_beta,
                     e55.situ_linear_beta,
                 );
-                shexp_down.linear(
+                shexp_down.linear_maybe_npu(
                     dev,
+                    npu_prefill,
                     &scratch.gate,
                     &scratch.hy4_shexp_out,
                     &scratch.partial_scratch,

@@ -4,6 +4,7 @@ pub mod intel_npu;
 pub mod qnn_htp;
 pub mod reference;
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,54 @@ pub trait NpuGemmExecutor: Send + Sync {
     fn name(&self) -> &'static str;
 
     fn supports_dtype(&self, dtype: DType) -> bool;
+
+    fn supports_f16_gemm(&self) -> bool {
+        false
+    }
+
+    /// Execute `Y[batch, rows] = X[batch, cols] * W[cols, rows]` in IEEE-754 `f16` bits (`u16`).
+    fn gemm_f16(
+        &self,
+        _x_f16: &[u16],
+        _w_kn_f16: &[u16],
+        _batch: usize,
+        _cols: usize,
+        _rows: usize,
+    ) -> Result<Vec<u16>> {
+        Err(crate::error::NpuError::UnsupportedDType(
+            "f16 GEMM not supported by this NPU executor".into(),
+        ))
+    }
+
+    /// Execute `Y[batch, rows] = X[batch, cols] * W[cols, rows]` taking `f32` activations and
+    /// `[cols, rows]` `f16` weights.
+    fn gemm_f32_with_f16_weights(
+        &self,
+        _x_f32: &[f32],
+        _w_kn_f16: &[u16],
+        _batch: usize,
+        _cols: usize,
+        _rows: usize,
+    ) -> Result<Vec<f32>> {
+        Err(crate::error::NpuError::UnsupportedDType(
+            "f32x f16 GEMM not supported by this NPU executor".into(),
+        ))
+    }
+
+    /// Execute two projections sharing input `X[batch, cols]`: `W0[cols, rows]` and `W1[cols, rows]`.
+    fn gemm_dual_f32_with_f16_weights(
+        &self,
+        x_f32: &[f32],
+        w0_kn_f16: &[u16],
+        w1_kn_f16: &[u16],
+        batch: usize,
+        cols: usize,
+        rows: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let y0 = self.gemm_f32_with_f16_weights(x_f32, w0_kn_f16, batch, cols, rows)?;
+        let y1 = self.gemm_f32_with_f16_weights(x_f32, w1_kn_f16, batch, cols, rows)?;
+        Ok((y0, y1))
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn gemm_q8_0_soa(
@@ -62,9 +111,87 @@ pub trait DraftTokenSource: Send {
 
     fn on_accepted(&mut self, _accepted: &[u32]) {}
 
+    fn prefetch(&mut self, _predicted_history: &[u32], _max_k: usize) {}
+
     fn reset(&mut self);
 
     fn weights_bytes(&self) -> u64;
+}
+
+/// Bounded host-RAM LRU cache of transposed `[K, N]` FP16 weight buffers for NPU prefill
+/// and WDDM-overflow execution. Freed automatically when the owning `NpuSession` drops.
+pub struct HostFp16WeightCache {
+    max_bytes: u64,
+    used_bytes: u64,
+    entries: HashMap<u64, Arc<Vec<u16>>>,
+    order: VecDeque<u64>,
+}
+
+impl HostFp16WeightCache {
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    pub fn has_room_for(&self, bytes: u64) -> bool {
+        self.max_bytes > 0 && self.used_bytes.saturating_add(bytes) <= self.max_bytes
+    }
+
+    pub fn get(&mut self, key: u64) -> Option<Arc<Vec<u16>>> {
+        let val = self.entries.get(&key).map(Arc::clone)?;
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key);
+        }
+        Some(val)
+    }
+
+    /// Pin `weights` for `key` without evicting previously pinned weights if the budget is full.
+    pub fn insert_no_evict(&mut self, key: u64, weights: Arc<Vec<u16>>) -> bool {
+        if self.entries.contains_key(&key) {
+            return true;
+        }
+        let bytes = (weights.len() * 2) as u64;
+        if !self.has_room_for(bytes) {
+            return false;
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.entries.insert(key, weights);
+        self.order.push_back(key);
+        true
+    }
+
+    pub fn insert(&mut self, key: u64, weights: Arc<Vec<u16>>) {
+        let bytes = (weights.len() * 2) as u64;
+        if self.max_bytes == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub((prev.len() * 2) as u64);
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.used_bytes + bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub((removed.len() * 2) as u64);
+            }
+        }
+        self.used_bytes += bytes;
+        self.entries.insert(key, weights);
+        self.order.push_back(key);
+    }
 }
 
 /// High-level NPU offload session coordinating capability probing, calibrated routing,
@@ -75,6 +202,7 @@ pub struct NpuSession {
     pub calibration: NpuCalibration,
     pub cache: NpuArtifactCache,
     gemm_executor: Option<Arc<dyn NpuGemmExecutor>>,
+    weight_cache: Mutex<HostFp16WeightCache>,
     prefill_chunks_offloaded: AtomicU64,
     prefill_us: AtomicU64,
     gemm_ops_offloaded: AtomicU64,
@@ -89,6 +217,10 @@ pub struct NpuSession {
     circuit_open: AtomicBool,
     active_jobs: AtomicUsize,
     fallback_reason: Mutex<Option<String>>,
+    concurrent_branch_ops: AtomicU64,
+    shared_expert_ops: AtomicU64,
+    overflow_layer_ops: AtomicU64,
+    measured_gflops_bits: AtomicU64,
 }
 
 struct ActiveJobGuard<'a> {
@@ -177,12 +309,14 @@ impl NpuSession {
         cache: NpuArtifactCache,
         gemm_executor: Option<Arc<dyn NpuGemmExecutor>>,
     ) -> Self {
+        let max_ram = config.max_npu_ram_bytes.unwrap_or(2 * 1024 * 1024 * 1024);
         Self {
             capability,
             config,
             calibration,
             cache,
             gemm_executor,
+            weight_cache: Mutex::new(HostFp16WeightCache::new(max_ram)),
             prefill_chunks_offloaded: AtomicU64::new(0),
             prefill_us: AtomicU64::new(0),
             gemm_ops_offloaded: AtomicU64::new(0),
@@ -197,6 +331,10 @@ impl NpuSession {
             circuit_open: AtomicBool::new(false),
             active_jobs: AtomicUsize::new(0),
             fallback_reason: Mutex::new(None),
+            concurrent_branch_ops: AtomicU64::new(0),
+            shared_expert_ops: AtomicU64::new(0),
+            overflow_layer_ops: AtomicU64::new(0),
+            measured_gflops_bits: AtomicU64::new(0.0f64.to_bits()),
         }
     }
 
@@ -217,6 +355,16 @@ impl NpuSession {
 
     pub fn has_gemm_executor(&self) -> bool {
         self.gemm_executor.is_some()
+    }
+
+    pub fn supports_f16_gemm(&self) -> bool {
+        self.gemm_executor
+            .as_ref()
+            .is_some_and(|e| e.supports_f16_gemm())
+    }
+
+    pub fn gemm_executor(&self) -> Option<&Arc<dyn NpuGemmExecutor>> {
+        self.gemm_executor.as_ref()
     }
 
     pub fn is_circuit_open(&self) -> bool {
@@ -280,12 +428,71 @@ impl NpuSession {
         }
         match self.config.mode {
             NpuMode::Eco | NpuMode::Prefill => true,
-            NpuMode::Auto | NpuMode::Hybrid => self.calibration.should_offload_prefill_with_margin(
-                batch,
-                rows,
-                cols,
-                self.config.effective_min_speedup_ratio(),
-            ),
+            NpuMode::Auto | NpuMode::Hybrid => {
+                if matches!(self.capability.backend, NpuBackendKind::QualcommQnnHtp)
+                    && (rows as u64).saturating_mul(cols as u64) > 4096 * 4096
+                    && batch < 128
+                {
+                    return false;
+                }
+                self.calibration.should_offload_prefill_with_margin(
+                    batch,
+                    rows,
+                    cols,
+                    self.config.effective_min_speedup_ratio(),
+                )
+            }
+            NpuMode::Off | NpuMode::Draft => false,
+        }
+    }
+
+    /// Returns `true` when concurrent GPU||NPU split execution should offload a parallel branch
+    /// (`Gate||Up`, `K||V`, or `Shared Expert || Routed MoE`) onto the NPU even when sequential
+    /// NPU-only speed is below `min_speedup_ratio` (`>= 45%` of GPU speed suffices for overlap gains).
+    pub fn should_parallel_split_gemm(
+        &self,
+        dtype: DType,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> bool {
+        if !self.capability.available
+            || !self.config.mode.allows_prefill()
+            || !self.config.parallel_split
+            || self.is_circuit_open()
+        {
+            return false;
+        }
+        if matches!(self.capability.backend, NpuBackendKind::QualcommQnnHtp)
+            && (rows as u64).saturating_mul(cols as u64) > 4096 * 4096
+            && batch < 128
+        {
+            return false;
+        }
+        if self.active_jobs.load(Ordering::Acquire) >= self.config.effective_max_concurrent_jobs() {
+            return false;
+        }
+        let Some(exec) = &self.gemm_executor else {
+            return false;
+        };
+        if !exec.supports_dtype(dtype) {
+            return false;
+        }
+        if batch < self.config.effective_prefill_min_batch() {
+            return false;
+        }
+        match self.config.mode {
+            NpuMode::Eco | NpuMode::Prefill => true,
+            NpuMode::Auto | NpuMode::Hybrid => {
+                let mac_work = (batch as u64)
+                    .saturating_mul(rows as u64)
+                    .saturating_mul(cols as u64);
+                batch >= self.calibration.recommended_prefill_min_batch.max(1)
+                    && mac_work >= 128 * 2048 * 2048
+                    && self.calibration.npu_prefill_gflops > 0.0
+                    && self.calibration.npu_prefill_gflops
+                        >= 0.45 * self.calibration.gpu_prefill_gflops
+            }
             NpuMode::Off | NpuMode::Draft => false,
         }
     }
@@ -372,6 +579,225 @@ impl NpuSession {
         }
     }
 
+    fn run_f16_gemm_internal(
+        &self,
+        split: bool,
+        x_f32: &[f32],
+        w_kn_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<Vec<f32>> {
+        if !self.supports_f16_gemm() {
+            return None;
+        }
+        let allowed = if split {
+            self.should_parallel_split_gemm(DType::F16, batch, rows, cols)
+        } else {
+            self.should_offload_prefill_gemm(DType::F16, batch, rows, cols)
+        };
+        if !allowed {
+            return None;
+        }
+        let _guard = self.try_acquire_job()?;
+        let exec = self.gemm_executor.as_ref()?;
+        let t0 = Instant::now();
+        match exec.gemm_f32_with_f16_weights(x_f32, w_kn_f16, batch, cols, rows) {
+            Ok(out) => {
+                let us = t0.elapsed().as_micros() as u64;
+                self.consecutive_fallbacks.store(0, Ordering::Release);
+                self.prefill_us.fetch_add(us, Ordering::Relaxed);
+                self.gemm_ops_offloaded.fetch_add(1, Ordering::Relaxed);
+                if us > 0 {
+                    let gf = (2.0 * (batch as f64) * (rows as f64) * (cols as f64))
+                        / ((us as f64) * 1.0e3);
+                    self.measured_gflops_bits
+                        .store(gf.to_bits(), Ordering::Relaxed);
+                }
+                Some(out)
+            }
+            Err(e) => {
+                self.record_fallback(format!("f16 gemm fallback: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Execute an `f32 x f16` GEMM (`out[batch, rows] = x[batch, cols] * W_kn[cols, rows]`)
+    /// on the active NPU executor when prefill offload policy permits.
+    pub fn try_gemm_f32_with_f16_weights(
+        &self,
+        dtype: DType,
+        x_f32: &[f32],
+        w_kn_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<Vec<f32>> {
+        let _ = dtype;
+        self.run_f16_gemm_internal(false, x_f32, w_kn_f16, batch, rows, cols)
+    }
+
+    /// Execute an `f32 x f16` GEMM on the NPU for a concurrent GPU||NPU split branch.
+    pub fn try_gemm_f32_with_f16_weights_split(
+        &self,
+        dtype: DType,
+        x_f32: &[f32],
+        w_kn_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<Vec<f32>> {
+        let _ = dtype;
+        self.run_f16_gemm_internal(true, x_f32, w_kn_f16, batch, rows, cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_dual_f16_gemm_internal(
+        &self,
+        split: bool,
+        x_f32: &[f32],
+        w0_kn_f16: &[u16],
+        w1_kn_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        if !self.supports_f16_gemm() {
+            return None;
+        }
+        let allowed = if split {
+            self.should_parallel_split_gemm(DType::F16, batch, rows * 2, cols)
+        } else {
+            self.should_offload_prefill_gemm(DType::F16, batch, rows * 2, cols)
+        };
+        if !allowed {
+            return None;
+        }
+        let _guard = self.try_acquire_job()?;
+        let exec = self.gemm_executor.as_ref()?;
+        let t0 = Instant::now();
+        match exec.gemm_dual_f32_with_f16_weights(x_f32, w0_kn_f16, w1_kn_f16, batch, cols, rows) {
+            Ok((y0, y1)) => {
+                let us = t0.elapsed().as_micros() as u64;
+                self.consecutive_fallbacks.store(0, Ordering::Release);
+                self.prefill_us.fetch_add(us, Ordering::Relaxed);
+                self.gemm_ops_offloaded.fetch_add(2, Ordering::Relaxed);
+                Some((y0, y1))
+            }
+            Err(e) => {
+                self.record_fallback(format!("dual f16 gemm fallback: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Execute two projections sharing input `x_f32[batch, cols]` on the NPU (e.g. `Gate` + `Up`).
+    pub fn try_gemm_dual_f32_with_f16_weights(
+        &self,
+        x_f32: &[f32],
+        w0_kn_f16: &[u16],
+        w1_kn_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.run_dual_f16_gemm_internal(false, x_f32, w0_kn_f16, w1_kn_f16, batch, rows, cols)
+    }
+
+    /// Execute two shared-input projections on the NPU for a concurrent MoE/shared-expert split.
+    pub fn try_gemm_dual_f32_with_f16_weights_split(
+        &self,
+        x_f32: &[f32],
+        w0_kn_f16: &[u16],
+        w1_kn_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.run_dual_f16_gemm_internal(true, x_f32, w0_kn_f16, w1_kn_f16, batch, rows, cols)
+    }
+
+    pub fn record_concurrent_branch_op(&self) {
+        self.concurrent_branch_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_shared_expert_op(&self) {
+        self.shared_expert_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_overflow_layer_op(&self) {
+        self.overflow_layer_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_measured_gflops(&self, gflops: f64) {
+        if gflops.is_finite() && gflops > 0.0 {
+            self.measured_gflops_bits
+                .store(gflops.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Look up cached transposed `[K, N]` FP16 weights for `key`, or compute via `build` and
+    /// insert into the bounded LRU cache (`max_npu_ram_bytes`).
+    pub fn get_or_build_f16_weights<F>(
+        &self,
+        key: u64,
+        build: F,
+    ) -> std::result::Result<Arc<Vec<u16>>, String>
+    where
+        F: FnOnce() -> std::result::Result<Vec<u16>, String>,
+    {
+        if let Ok(mut guard) = self.weight_cache.lock()
+            && let Some(hit) = guard.get(key)
+        {
+            return Ok(hit);
+        }
+        let built = Arc::new(build()?);
+        if let Ok(mut guard) = self.weight_cache.lock() {
+            guard.insert(key, Arc::clone(&built));
+        }
+        Ok(built)
+    }
+
+    /// Look up cached transposed `[K, N]` FP16 weights for `key`, or compute via `build` and
+    /// pin without evicting existing entries once `max_npu_ram_bytes` is full. Returns `Ok(None)`
+    /// without invoking `build` when remaining budget cannot fit `expected_bytes`.
+    pub fn get_or_pin_f16_weights<F>(
+        &self,
+        key: u64,
+        expected_bytes: u64,
+        build: F,
+    ) -> std::result::Result<Option<Arc<Vec<u16>>>, String>
+    where
+        F: FnOnce() -> std::result::Result<Vec<u16>, String>,
+    {
+        if let Ok(mut guard) = self.weight_cache.lock() {
+            if let Some(hit) = guard.get(key) {
+                return Ok(Some(hit));
+            }
+            if !guard.has_room_for(expected_bytes) {
+                return Ok(None);
+            }
+        }
+        let built = Arc::new(build()?);
+        if let Ok(mut guard) = self.weight_cache.lock() {
+            if let Some(hit) = guard.get(key) {
+                return Ok(Some(hit));
+            }
+            if guard.insert_no_evict(key, Arc::clone(&built)) {
+                return Ok(Some(built));
+            }
+            return Ok(None);
+        }
+        Ok(Some(built))
+    }
+
+    pub fn weight_cache_used_bytes(&self) -> u64 {
+        self.weight_cache
+            .lock()
+            .map_or(0, |guard| guard.used_bytes())
+    }
+
     pub fn record_prefill_chunk(&self, elapsed_us: u64) {
         self.prefill_chunks_offloaded
             .fetch_add(1, Ordering::Relaxed);
@@ -422,6 +848,9 @@ impl NpuSession {
         self.draft_tokens_accepted.store(0, Ordering::Relaxed);
         self.draft_us.store(0, Ordering::Relaxed);
         self.fallback_count.store(0, Ordering::Relaxed);
+        self.concurrent_branch_ops.store(0, Ordering::Relaxed);
+        self.shared_expert_ops.store(0, Ordering::Relaxed);
+        self.overflow_layer_ops.store(0, Ordering::Relaxed);
         self.reset_circuit();
         if let Ok(mut slot) = self.fallback_reason.lock() {
             *slot = None;
@@ -458,6 +887,10 @@ impl NpuSession {
             fallback_reason: self.fallback_reason.lock().ok().and_then(|g| g.clone()),
             circuit_open: self.is_circuit_open(),
             active_jobs: self.active_jobs.load(Ordering::Acquire),
+            concurrent_branch_ops: self.concurrent_branch_ops.load(Ordering::Relaxed),
+            shared_expert_ops: self.shared_expert_ops.load(Ordering::Relaxed),
+            overflow_layer_ops: self.overflow_layer_ops.load(Ordering::Relaxed),
+            npu_measured_gflops: f64::from_bits(self.measured_gflops_bits.load(Ordering::Relaxed)),
         }
     }
 }

@@ -2243,7 +2243,8 @@ impl WeightMatrix {
     }
 
     /// Dispatch linear projection `out = x * W^T`, optionally offloading compute-bound prefill
-    /// projections (`Q8_0SoA` / `Q4_0SoA`) through an active [`dubu_npu::NpuSession`].
+    /// projections (all `WeightMatrix` formats via `npu_bridge` + bounded FP16 cache) through
+    /// an active [`dubu_npu::NpuSession`].
     /// Falls back transparently to CubeCL GPU kernels on any mismatch or runtime error.
     pub fn linear_maybe_npu(
         &self,
@@ -2254,62 +2255,31 @@ impl WeightMatrix {
         partial_scratch: &GpuBuffer,
         batch: usize,
     ) {
-        if let Some(session) = npu {
-            match self {
-                Self::Q8_0SoA {
-                    qs,
-                    scales,
-                    rows,
-                    cols,
-                    qs_row_stride_u32,
-                    scales_per_row_u32,
-                } if session.should_offload_prefill_gemm(DType::Q8_0, batch, *rows, *cols) => {
-                    if let (Ok(qs_h), Ok(sc_h), Ok(x_h)) =
-                        (dev.read_u32(qs), dev.read_u32(scales), dev.read_f32(x))
-                        && let Some(res) = session.try_gemm_q8_0_soa(
-                            &qs_h,
-                            &sc_h,
-                            &x_h,
-                            batch,
-                            *rows,
-                            *cols,
-                            *qs_row_stride_u32,
-                            *scales_per_row_u32,
-                        )
-                    {
-                        let tmp = dev.create_f32(&res);
-                        crate::arch::copy_slice(dev, &tmp, out, 0, 0, res.len());
-                        return;
-                    }
-                }
-                Self::Q4_0SoA {
-                    qs,
-                    scales,
-                    rows,
-                    cols,
-                    scales_per_row_u32,
-                } if session.should_offload_prefill_gemm(DType::Q4_0, batch, *rows, *cols) => {
-                    if let (Ok(qs_h), Ok(sc_h), Ok(x_h)) =
-                        (dev.read_u32(qs), dev.read_u32(scales), dev.read_f32(x))
-                        && let Some(res) = session.try_gemm_q4_0_soa(
-                            &qs_h,
-                            &sc_h,
-                            &x_h,
-                            batch,
-                            *rows,
-                            *cols,
-                            *scales_per_row_u32,
-                        )
-                    {
-                        let tmp = dev.create_f32(&res);
-                        crate::arch::copy_slice(dev, &tmp, out, 0, 0, res.len());
-                        return;
-                    }
-                }
-                _ => {}
-            }
+        if let Some(session) = npu
+            && crate::npu_bridge::try_linear_npu(dev, session, self, x, out, batch, false)
+        {
+            return;
         }
         self.linear(dev, x, out, partial_scratch, batch);
+    }
+
+    /// Dispatch pre-FWHT linear projection `out = x_rot * W^T`, optionally offloading compute-bound
+    /// prefill projections through an active [`dubu_npu::NpuSession`].
+    pub fn linear_pre_fwht_maybe_npu(
+        &self,
+        dev: &UmaDevice,
+        npu: Option<&dubu_npu::NpuSession>,
+        x_rot: &GpuBuffer,
+        out: &GpuBuffer,
+        partial_scratch: &GpuBuffer,
+        batch: usize,
+    ) {
+        if let Some(session) = npu
+            && crate::npu_bridge::try_linear_npu(dev, session, self, x_rot, out, batch, true)
+        {
+            return;
+        }
+        self.linear_pre_fwht(dev, x_rot, out, partial_scratch, batch);
     }
 
     /// Dispatch linear projection `out = x * W^T` selecting GEMV (`<= dense_gemv_max_batch`)

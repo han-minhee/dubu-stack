@@ -1626,8 +1626,10 @@ fn gpu_inkling2_visit(
     batch: usize,
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<GpuBuffer> {
     let h = cfg.hidden_size;
+    let npu_prefill = npu.filter(|n| batch > 1 && batch >= n.config.effective_prefill_min_batch());
     let is_tp = dist.is_some_and(|d| d.is_tp());
     let tp_ws = if is_tp { dist.unwrap().world_size() } else { 1 };
     let nh = cfg.n_heads / tp_ws;
@@ -1720,8 +1722,9 @@ fn gpu_inkling2_visit(
     }
 
     // Q, K+ShortConv, V+ShortConv, Rel, Sinks
-    layer.wq.linear(
+    layer.wq.linear_maybe_npu(
         dev,
+        npu_prefill,
         &normed_inputs[0],
         &scratch.q,
         &scratch.partial_scratch,
@@ -1729,15 +1732,17 @@ fn gpu_inkling2_visit(
     );
     let k_raw = dev.empty_f32(batch * kv_dim);
     let v_raw = dev.empty_f32(batch * kv_dim);
-    layer.wk.linear(
+    layer.wk.linear_maybe_npu(
         dev,
+        npu_prefill,
         &normed_inputs[1],
         &k_raw,
         &scratch.partial_scratch,
         batch,
     );
-    layer.wv.linear(
+    layer.wv.linear_maybe_npu(
         dev,
+        npu_prefill,
         &normed_inputs[2],
         &v_raw,
         &scratch.partial_scratch,
@@ -1910,8 +1915,9 @@ fn gpu_inkling2_visit(
     );
 
     let attn_gate = dev.empty_f32(batch * nh * hd);
-    layer.wqkv_gate.linear(
+    layer.wqkv_gate.linear_maybe_npu(
         dev,
+        npu_prefill,
         &normed_inputs[0],
         &attn_gate,
         &scratch.partial_scratch,
@@ -1924,8 +1930,9 @@ fn gpu_inkling2_visit(
         &scratch.attn_out,
         batch * nh * hd,
     );
-    layer.wo.linear(
+    layer.wo.linear_maybe_npu(
         dev,
+        npu_prefill,
         &scratch.attn_out,
         &scratch.x,
         &scratch.partial_scratch,
@@ -2102,6 +2109,39 @@ pub(crate) fn gpu_forward_inkling2_into_scratch_dist(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
 ) -> Result<()> {
+    gpu_forward_inkling2_into_scratch_dist_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gpu_forward_inkling2_into_scratch_dist_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Inkling2Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_inkling2_core(
         dev,
         cfg,
@@ -2117,6 +2157,7 @@ pub(crate) fn gpu_forward_inkling2_into_scratch_dist(
         dist,
         None,
         0,
+        npu,
     )
 }
 
@@ -2136,6 +2177,41 @@ pub(crate) fn gpu_forward_inkling2_verify_last_k_into_scratch(
     dist: Option<&DistContext>,
     verify_k: usize,
 ) -> Result<()> {
+    gpu_forward_inkling2_verify_last_k_into_scratch_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        verify_k,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gpu_forward_inkling2_verify_last_k_into_scratch_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Inkling2Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_inkling2_core(
         dev,
         cfg,
@@ -2151,11 +2227,12 @@ pub(crate) fn gpu_forward_inkling2_verify_last_k_into_scratch(
         dist,
         None,
         verify_k,
+        npu,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gpu_forward_inkling2_scoped(
+pub(crate) fn gpu_forward_inkling2_scoped_npu(
     dev: &UmaDevice,
     cfg: &ModelConfig,
     weights: &Inkling2Weights,
@@ -2169,6 +2246,7 @@ pub(crate) fn gpu_forward_inkling2_scoped(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
     scoped: &mut ScopedRunControl<'_>,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
     gpu_forward_inkling2_core(
         dev,
@@ -2185,6 +2263,7 @@ pub(crate) fn gpu_forward_inkling2_scoped(
         dist,
         Some(scoped),
         0,
+        npu,
     )
 }
 
@@ -2204,6 +2283,7 @@ fn gpu_forward_inkling2_core(
     dist: Option<&DistContext>,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
     verify_k: usize,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
     if kv.config.dtype == KvDType::Q4H {
         return Err(ModelError::Unsupported(
@@ -2337,6 +2417,7 @@ fn gpu_forward_inkling2_core(
                 batch,
                 scratch,
                 dist,
+                npu,
             )?;
             let active_bytes = layer_w.wq.gpu_bytes()
                 + layer_w.wk.gpu_bytes()
@@ -2393,6 +2474,7 @@ fn gpu_forward_inkling2_core(
                 batch,
                 scratch,
                 dist,
+                npu,
             )?;
             visit += 1;
             if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {
@@ -2440,6 +2522,7 @@ fn gpu_forward_inkling2_core(
                     batch,
                     scratch,
                     dist,
+                    npu,
                 )?;
                 visit += 1;
                 if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {
@@ -2471,6 +2554,7 @@ fn gpu_forward_inkling2_core(
                 batch,
                 scratch,
                 dist,
+                npu,
             )?;
             visit += 1;
             if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {

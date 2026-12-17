@@ -4,6 +4,7 @@ pub mod cpu_ref;
 pub mod dist;
 pub mod lora;
 pub mod model;
+pub mod npu_bridge;
 pub mod scope;
 pub mod scratch;
 pub mod weights;

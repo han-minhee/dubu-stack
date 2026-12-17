@@ -2203,49 +2203,74 @@ fn gpu_forward_hy4_ffn(
     scratch: &mut ExecutionScratch,
     tp_dist: Option<&DistContext>,
     mut prof: Option<&mut Hy4FlashDecodeProfile>,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
     let t_ffn_start = Instant::now();
+    let npu_prefill = npu.filter(|n| batch > 1 && batch >= n.config.effective_prefill_min_batch());
 
     match ffn {
         Hy4FlashFfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
-            let dense_q8_ready = linear_can_q8_1(gate);
-            if dense_q8_ready {
-                gate.linear_with_q8_1(
+            if npu_prefill.is_some_and(|n| {
+                n.should_parallel_split_gemm(dubu_core::DType::F16, batch, gate.rows(), gate.cols())
+                    || n.should_offload_prefill_gemm(
+                        dubu_core::DType::F16,
+                        batch,
+                        gate.rows(),
+                        gate.cols(),
+                    )
+            }) {
+                crate::npu_bridge::linear_pair_gpu_npu(
                     dev,
+                    npu_prefill,
+                    gate,
+                    up,
                     &scratch.normed,
                     &scratch.gate,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    batch,
-                );
-                up.linear_with_q8_1_reuse_x(
-                    dev,
-                    &scratch.normed,
                     &scratch.up,
                     &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
                     batch,
+                    false,
                 );
             } else {
-                gate.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.gate,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-                up.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.up,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                let dense_q8_ready = linear_can_q8_1(gate);
+                if dense_q8_ready {
+                    gate.linear_with_q8_1(
+                        dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        batch,
+                    );
+                    up.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.normed,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        batch,
+                    );
+                } else {
+                    gate.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                    up.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
             }
             activation::fused_swiglu(
                 dev,
@@ -2254,8 +2279,9 @@ fn gpu_forward_hy4_ffn(
                 &scratch.gate,
                 batch * inter,
             );
-            down.linear(
+            down.linear_maybe_npu(
                 dev,
+                npu_prefill,
                 &scratch.gate,
                 &scratch.hy4_block_out,
                 &scratch.partial_scratch,
@@ -2950,69 +2976,114 @@ fn gpu_forward_hy4_ffn(
 
             let t_sh = Instant::now();
             let sh_inter = shexp_gate.rows();
-            if ffn_q8_ready {
-                shexp_gate.linear_with_q8_1_reuse_x(
+            if npu_prefill.is_some_and(|n| {
+                n.should_parallel_split_gemm(
+                    dubu_core::DType::F16,
+                    batch,
+                    shexp_gate.rows(),
+                    shexp_gate.cols(),
+                ) || n.should_offload_prefill_gemm(
+                    dubu_core::DType::F16,
+                    batch,
+                    shexp_gate.rows(),
+                    shexp_gate.cols(),
+                )
+            }) {
+                if let Some(n) = npu_prefill {
+                    n.record_shared_expert_op();
+                }
+                crate::npu_bridge::linear_pair_gpu_npu(
                     dev,
+                    npu_prefill,
+                    shexp_gate,
+                    shexp_up,
                     &scratch.normed,
                     &scratch.gate,
+                    &scratch.up,
                     &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
                     batch,
+                    false,
                 );
-            } else if linear_can_q8_1(shexp_gate) {
-                shexp_gate.linear_with_q8_1(
+                activation::fused_swiglu(
                     dev,
-                    &scratch.normed,
                     &scratch.gate,
+                    &scratch.up,
+                    &scratch.gate,
+                    batch * sh_inter,
+                );
+                shexp_down.linear_maybe_npu(
+                    dev,
+                    npu_prefill,
+                    &scratch.gate,
+                    &scratch.hy4_shexp_out,
                     &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
                     batch,
                 );
-                ffn_q8_ready = true;
             } else {
-                shexp_gate.linear(
+                if ffn_q8_ready {
+                    shexp_gate.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        batch,
+                    );
+                } else if linear_can_q8_1(shexp_gate) {
+                    shexp_gate.linear_with_q8_1(
+                        dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        batch,
+                    );
+                    ffn_q8_ready = true;
+                } else {
+                    shexp_gate.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
+                if ffn_q8_ready {
+                    shexp_up.linear_with_q8_1_reuse_x(
+                        dev,
+                        &scratch.normed,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs_alt,
+                        &scratch.x_q8_scales_alt,
+                        batch,
+                    );
+                } else {
+                    shexp_up.linear(
+                        dev,
+                        &scratch.normed,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
+                activation::fused_swiglu(
                     dev,
-                    &scratch.normed,
                     &scratch.gate,
+                    &scratch.up,
+                    &scratch.gate,
+                    batch * sh_inter,
+                );
+                shexp_down.linear(
+                    dev,
+                    &scratch.gate,
+                    &scratch.hy4_shexp_out,
                     &scratch.partial_scratch,
                     batch,
                 );
             }
-            if ffn_q8_ready {
-                shexp_up.linear_with_q8_1_reuse_x(
-                    dev,
-                    &scratch.normed,
-                    &scratch.up,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs_alt,
-                    &scratch.x_q8_scales_alt,
-                    batch,
-                );
-            } else {
-                shexp_up.linear(
-                    dev,
-                    &scratch.normed,
-                    &scratch.up,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-            }
-            activation::fused_swiglu(
-                dev,
-                &scratch.gate,
-                &scratch.up,
-                &scratch.gate,
-                batch * sh_inter,
-            );
-            shexp_down.linear(
-                dev,
-                &scratch.gate,
-                &scratch.hy4_shexp_out,
-                &scratch.partial_scratch,
-                batch,
-            );
             add_inplace(
                 dev,
                 &scratch.hy4_block_out,
@@ -3111,6 +3182,39 @@ pub fn gpu_forward_hy4_flash_into_scratch(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
 ) -> Result<()> {
+    gpu_forward_hy4_flash_into_scratch_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_hy4_flash_into_scratch_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Hy4FlashWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_hy4_flash_core(
         dev,
         cfg,
@@ -3127,6 +3231,7 @@ pub fn gpu_forward_hy4_flash_into_scratch(
         None,
         None,
         dist,
+        npu,
     )
 }
 
@@ -3162,6 +3267,7 @@ pub fn gpu_forward_hy4_flash_into_scratch_with_prof(
         None,
         profile,
         dist,
+        None,
     )
 }
 
@@ -3181,6 +3287,41 @@ pub fn gpu_forward_hy4_flash_verify_last_k(
     dist: Option<&DistContext>,
     verify_k: usize,
 ) -> Result<()> {
+    gpu_forward_hy4_flash_verify_last_k_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        verify_k,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_hy4_flash_verify_last_k_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Hy4FlashWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    verify_k: usize,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_hy4_flash_core(
         dev,
         cfg,
@@ -3197,6 +3338,7 @@ pub fn gpu_forward_hy4_flash_verify_last_k(
         None,
         None,
         dist,
+        npu,
     )
 }
 
@@ -3216,6 +3358,41 @@ pub fn gpu_forward_hy4_flash_scoped(
     dist: Option<&DistContext>,
     scoped: &mut ScopedRunControl<'_>,
 ) -> Result<()> {
+    gpu_forward_hy4_flash_scoped_npu(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        scoped,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_hy4_flash_scoped_npu(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &Hy4FlashWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+    npu: Option<&dubu_npu::NpuSession>,
+) -> Result<()> {
     gpu_forward_hy4_flash_core(
         dev,
         cfg,
@@ -3232,6 +3409,7 @@ pub fn gpu_forward_hy4_flash_scoped(
         Some(scoped),
         None,
         dist,
+        npu,
     )
 }
 
@@ -3252,6 +3430,7 @@ fn gpu_forward_hy4_flash_core(
     mut scoped: Option<&mut ScopedRunControl<'_>>,
     mut prof: Option<&mut Hy4FlashDecodeProfile>,
     dist: Option<&DistContext>,
+    npu: Option<&dubu_npu::NpuSession>,
 ) -> Result<()> {
     let tp_dist = dist.filter(|d| d.is_tp());
     let local_vocab = tp_dist
@@ -3484,6 +3663,7 @@ fn gpu_forward_hy4_flash_core(
             scratch,
             tp_dist,
             prof.as_deref_mut(),
+            npu,
         )?;
 
         let t_hc4 = Instant::now();
@@ -3710,6 +3890,7 @@ pub fn gpu_forward_hy4_flash_mtp_token_gpu(
         1,
         scratch,
         tp_dist,
+        None,
         None,
     )?;
     add_into(
