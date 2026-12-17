@@ -1921,6 +1921,23 @@ fn inkling2_single_node_q8_gguf_loads_packed_moe_and_matches_cpu() {
     let gpu_dec = gpu.read_logits(&scratch).unwrap()[..vocab_unpadded].to_vec();
     let cpu_dec = cpu.forward(&[1, 4, 2, 5]);
     assert_logits_close("inkling2 q8 PackedMoe decode", &gpu_dec, &cpu_dec, 2e-2);
+
+    let n_layers = iw.layers.len();
+    let k_used = cfg.n_experts_used;
+    let tok_bytes = iw.tok_norm.as_ref().map_or(0, |b| b.byte_len()) as u64;
+    let base_bytes = iw.gpu_bytes(k_used, 1, 0, n_layers);
+    let one_exp_bytes = iw.gpu_bytes(1, 1, 0, n_layers);
+    assert!(
+        one_exp_bytes < base_bytes,
+        "expected active gpu_bytes with 1 expert ({one_exp_bytes}) < {k_used} experts ({base_bytes})"
+    );
+    let two_pass_bytes = iw.gpu_bytes(k_used, 2, 0, n_layers);
+    let ctrl_bytes: u64 = iw.loop_ctrls.iter().map(|c| c.gpu_bytes()).sum();
+    assert_eq!(
+        two_pass_bytes,
+        base_bytes * 2 + ctrl_bytes - tok_bytes,
+        "expected 2-pass gpu_bytes to count loop_ctrls once and core layers twice without duplicating tok_norm"
+    );
 }
 
 #[test]

@@ -546,7 +546,13 @@ impl TransformerModel {
             }
             ModelWeightsVariant::Inkling2(w) => {
                 let n = self.config.n_layers.max(1);
-                let per = w.gpu_bytes(self.config.n_experts_used) / n as u64;
+                let ink = &self.config.frontier.inkling2;
+                let per = w.gpu_bytes(
+                    self.config.n_experts_used,
+                    ink.n_passes,
+                    ink.core_start,
+                    ink.core_end,
+                ) / n as u64;
                 (0..self.config.n_layers)
                     .map(|idx| LayerSpec {
                         layer_idx: idx,
@@ -650,7 +656,15 @@ impl TransformerModel {
             ModelWeightsVariant::Qwen4(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::Gemma4(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::DeepSeekV41(w) => w.gpu_bytes(self.config.n_experts_used),
-            ModelWeightsVariant::Inkling2(w) => w.gpu_bytes(self.config.n_experts_used),
+            ModelWeightsVariant::Inkling2(w) => {
+                let ink = &self.config.frontier.inkling2;
+                w.gpu_bytes(
+                    self.config.n_experts_used,
+                    ink.n_passes,
+                    ink.core_start,
+                    ink.core_end,
+                )
+            }
             ModelWeightsVariant::MiniMaxM3(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::Hy4Flash(w) => w.gpu_bytes(),
             ModelWeightsVariant::Ernie55(w) => w.gpu_bytes(self.config.n_experts_used),
@@ -1221,7 +1235,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::DeepSeekV41(w) => {
-                let logits = crate::arch::deepseek41::gpu_forward_deepseek41_dist(
+                crate::arch::deepseek41::gpu_forward_deepseek41_into_scratch_dist(
                     &self.dev,
                     &self.config,
                     w,
@@ -1235,8 +1249,6 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                 )?;
-                let up = self.dev.create_f32(&logits);
-                crate::arch::copy_slice(&self.dev, &up, &scratch.logits, 0, 0, logits.len());
                 return Ok(());
             }
             ModelWeightsVariant::Inkling2(w) => {

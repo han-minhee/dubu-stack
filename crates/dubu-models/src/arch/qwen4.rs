@@ -3254,7 +3254,8 @@ fn gpu_run_qsa_layer_into_scratch(
                 let s_pos = s.seq_len;
                 let s_tot = s_pos + 1;
                 let needed_raw = s_tot * idx_dim;
-                let alloc_raw = s_tot.next_power_of_two().max(512) * idx_dim;
+                let init_cap = s_tot.max(4096).min(cfg.max_context_len.max(s_tot));
+                let alloc_raw = init_cap.next_power_of_two() * idx_dim;
                 if let Some(existing) = s.indexer_k_raw.get(&layer_idx) {
                     if existing.len < needed_raw {
                         let grown = dev.empty_f32(alloc_raw);
@@ -3278,7 +3279,8 @@ fn gpu_run_qsa_layer_into_scratch(
 
                 let n_pools = s_tot / ratio;
                 let needed_pools = (n_pools + 1) * idx_dim;
-                let alloc_pools = (s_tot.next_power_of_two().max(512) / ratio + 1) * idx_dim;
+                let init_pool_cap = s_tot.max(4096).min(cfg.max_context_len.max(s_tot));
+                let alloc_pools = (init_pool_cap.next_power_of_two() / ratio + 1) * idx_dim;
                 let done = *s.indexer_k_pooled_blocks.get(&layer_idx).unwrap_or(&0);
                 if let Some(existing) = s.indexer_k_pool.get(&layer_idx) {
                     if existing.len < needed_pools {
@@ -3486,7 +3488,8 @@ fn gpu_run_qsa_layer_into_scratch(
             }
 
             let needed_raw = total_len * idx_dim;
-            let alloc_raw = total_len.next_power_of_two().max(512) * idx_dim;
+            let init_cap = total_len.max(4096).min(cfg.max_context_len.max(total_len));
+            let alloc_raw = init_cap.next_power_of_two() * idx_dim;
             if let Some(existing) = seq.indexer_k_raw.get(&layer_idx) {
                 if existing.len < needed_raw {
                     let grown = dev.empty_f32(alloc_raw);
@@ -3511,7 +3514,8 @@ fn gpu_run_qsa_layer_into_scratch(
 
             let n_pools = total_len / ratio;
             let needed_pools = (n_pools + 1) * idx_dim;
-            let alloc_pools = (total_len.next_power_of_two().max(512) / ratio + 1) * idx_dim;
+            let init_pool_cap = total_len.max(4096).min(cfg.max_context_len.max(total_len));
+            let alloc_pools = (init_pool_cap.next_power_of_two() / ratio + 1) * idx_dim;
             let done = *seq.indexer_k_pooled_blocks.get(&layer_idx).unwrap_or(&0);
             if let Some(existing) = seq.indexer_k_pool.get(&layer_idx) {
                 if existing.len < needed_pools {
@@ -5442,7 +5446,10 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                             dtype: d_dt,
                             ..
                         } => {
-                            moe::moe_stage2_ggml_raw(
+                            let use_split = batch <= 4
+                                && k_used >= 8
+                                && scratch.mm_moe_slot_out.len >= batch * k_used * h;
+                            moe::moe_stage2_ggml_raw_with_scratch(
                                 dev,
                                 d_raw,
                                 *d_dt,
@@ -5450,6 +5457,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 s2_top_idx,
                                 &scratch.q4_moe_top_w,
                                 &scratch.q4_block_out,
+                                use_split.then_some(&scratch.mm_moe_slot_out),
                                 batch,
                                 h,
                                 d_ff,

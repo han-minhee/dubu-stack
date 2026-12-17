@@ -7,6 +7,42 @@ pub const SAMPLE_MAX_CANDIDATES: usize = 4096;
 pub const SAMPLE_MAX_FILTER_CUBES: usize = 64;
 pub const MAX_SPEC_VERIFY: usize = 16;
 
+/// Pre-allocated GPU scratch buffers for a single Inkling 2 / Inkling 2 Loop visit (zero allocs per token).
+pub struct Inkling2VisitScratch {
+    pub cap_batch: usize,
+    pub cap_ctrl_rank: usize,
+    pub depth_mix_out: GpuBuffer,
+    pub ctrl_out: GpuBuffer,
+    pub lc_msgs: GpuBuffer,
+    pub normed: [GpuBuffer; 3],
+    pub k_raw: GpuBuffer,
+    pub v_raw: GpuBuffer,
+    pub k_dyn: GpuBuffer,
+    pub v_dyn: GpuBuffer,
+    pub k_conv_out: GpuBuffer,
+    pub v_conv_out: GpuBuffer,
+    pub q_clipped: GpuBuffer,
+    pub k_clipped: GpuBuffer,
+    pub v_normed: GpuBuffer,
+    pub r_raw: GpuBuffer,
+    pub r_clipped: GpuBuffer,
+    pub sink_logits: GpuBuffer,
+    pub attn_gate: GpuBuffer,
+    pub attn_post_out: GpuBuffer,
+    pub ffn_mixed: GpuBuffer,
+    pub moe_raw: GpuBuffer,
+    pub visit_out_a: GpuBuffer,
+    pub visit_out_b: GpuBuffer,
+    pub prelude_cur: GpuBuffer,
+    pub lc_gcat: GpuBuffer,
+    pub lc_gate: GpuBuffer,
+    pub lc_gain: GpuBuffer,
+    pub lc_forget: GpuBuffer,
+    pub final_cur: GpuBuffer,
+    pub last_h: GpuBuffer,
+    pub bank_slots: Vec<GpuBuffer>,
+}
+
 /// Pre-allocated GPU activation scratch buffers: zero heap/VRAM allocations per generated token!
 pub const MAX_SPEC_VERIFY_K: usize = 16;
 
@@ -170,6 +206,7 @@ pub struct ExecutionScratch {
     pub hy4_engram_gate: GpuBuffer,
     pub hy4_mtp_h: GpuBuffer,
     pub moe_spec_expert_budget: Option<usize>,
+    pub inkling2_visit: Option<Inkling2VisitScratch>,
 }
 
 impl ExecutionScratch {
@@ -213,7 +250,14 @@ impl ExecutionScratch {
             .max(f.shared_intermediate_size)
             .max(f.gemma4.ple_dim * cfg.n_layers)
             .max(max_q_dim + 2 * max_kv_dim);
-        let max_batch_proj = max_inter.max(max_q_dim).max(stream_hidden);
+        let max_batch_proj =
+            max_inter
+                .max(max_q_dim)
+                .max(if cfg.arch == crate::config::ModelArch::Inkling2Loop {
+                    stream_hidden * 2
+                } else {
+                    stream_hidden
+                });
         let q8_words = (max_batch * max_batch_proj)
             .div_ceil(4)
             .next_multiple_of(4)
@@ -466,7 +510,11 @@ impl ExecutionScratch {
             } else {
                 Vec::new()
             },
-            mm_moe_slot_out: dev.empty_f32(1),
+            mm_moe_slot_out: dev.empty_f32(if is_qwen4 {
+                (4 * q4_k_used * cfg.hidden_size).max(1)
+            } else {
+                1
+            }),
             mm_moe_tile_meta: dev.empty_u32(
                 if is_mm || is_qwen4 || is_inkling || is_ernie55 || is_dsv41 || is_hy4 {
                     896 * 34
@@ -522,6 +570,7 @@ impl ExecutionScratch {
             hy4_engram_gate: dev.empty_f32(hy4_len(max_batch * hc_mult)),
             hy4_mtp_h: dev.empty_f32(hy4_len(max_batch * cfg.hidden_size)),
             moe_spec_expert_budget: None,
+            inkling2_visit: None,
         }
     }
 
@@ -622,6 +671,112 @@ impl ExecutionScratch {
         if self.q4_moe_grouped_out.len < out_len {
             self.q4_moe_grouped_out = dev.empty_f32(out_len.next_power_of_two().max(out_len));
         }
+    }
+
+    pub fn ensure_q8_moe_grouped(
+        &mut self,
+        dev: &UmaDevice,
+        batch: usize,
+        n_experts: usize,
+        k_used: usize,
+        d_ff: usize,
+        h: usize,
+    ) {
+        let off_len = n_experts + 1;
+        if self.q4_moe_expert_offsets.len < off_len {
+            self.q4_moe_expert_offsets = dev.empty_u32(off_len.next_power_of_two().max(off_len));
+        }
+        let slots = (batch * k_used).max(1);
+        if self.q4_moe_sorted_tok.len < slots {
+            self.q4_moe_sorted_tok = dev.empty_u32(slots.next_power_of_two().max(slots));
+        }
+        if self.q4_moe_sorted_w.len < slots {
+            self.q4_moe_sorted_w = dev.empty_f32(slots.next_power_of_two().max(slots));
+        }
+        if self.q4_moe_slot_to_sorted.len < slots {
+            self.q4_moe_slot_to_sorted = dev.empty_u32(slots.next_power_of_two().max(slots));
+        }
+        let x_sc_len = (slots * h.div_ceil(32)).max(1);
+        if self.q4_moe_grouped_x_sc.len < x_sc_len {
+            self.q4_moe_grouped_x_sc = dev.empty_f32(x_sc_len.next_power_of_two().max(x_sc_len));
+        }
+        let x_qs_len = (x_sc_len * 8).next_multiple_of(4).max(4);
+        if self.q4_moe_grouped_x_qs.len < x_qs_len {
+            self.q4_moe_grouped_x_qs = dev.empty_u32(x_qs_len.next_power_of_two().max(x_qs_len));
+        }
+        let act_sc_len = (slots * d_ff.div_ceil(32)).max(1);
+        if self.q4_moe_act_sc.len < act_sc_len {
+            self.q4_moe_act_sc = dev.empty_f32(act_sc_len.next_power_of_two().max(act_sc_len));
+        }
+        let act_qs_len = (act_sc_len * 8).next_multiple_of(4).max(4);
+        if self.q4_moe_act_qs.len < act_qs_len {
+            self.q4_moe_act_qs = dev.empty_u32(act_qs_len.next_power_of_two().max(act_qs_len));
+        }
+        let out_len = (slots * h).max(1);
+        if self.q4_moe_grouped_out.len < out_len {
+            self.q4_moe_grouped_out = dev.empty_f32(out_len.next_power_of_two().max(out_len));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_inkling2_visit(
+        &mut self,
+        dev: &UmaDevice,
+        batch: usize,
+        h: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        n_rel: usize,
+        k_conv: usize,
+        ctrl_rank: usize,
+    ) -> &mut Inkling2VisitScratch {
+        let need_new = match &self.inkling2_visit {
+            Some(v) => v.cap_batch < batch || v.cap_ctrl_rank < ctrl_rank,
+            None => true,
+        };
+        if need_new {
+            let cap_batch = batch.max(self.inkling2_visit.as_ref().map_or(0, |v| v.cap_batch));
+            let cap_ctrl_rank = ctrl_rank
+                .max(self.inkling2_visit.as_ref().map_or(0, |v| v.cap_ctrl_rank))
+                .max(1);
+            let kv_dim = nkv * hd;
+            self.inkling2_visit = Some(Inkling2VisitScratch {
+                cap_batch,
+                cap_ctrl_rank,
+                depth_mix_out: dev.empty_f32((3 * cap_batch * h).max(1)),
+                ctrl_out: dev.empty_f32((4 * cap_batch * h).max(1)),
+                lc_msgs: dev.empty_f32((4 * cap_batch * h).max(1)),
+                normed: std::array::from_fn(|_| dev.empty_f32((cap_batch * h).max(1))),
+                k_raw: dev.empty_f32((cap_batch * kv_dim).max(1)),
+                v_raw: dev.empty_f32((cap_batch * kv_dim).max(1)),
+                k_dyn: dev.empty_f32((cap_batch * nkv * k_conv).max(1)),
+                v_dyn: dev.empty_f32((cap_batch * nkv * k_conv).max(1)),
+                k_conv_out: dev.empty_f32((cap_batch * kv_dim).max(1)),
+                v_conv_out: dev.empty_f32((cap_batch * kv_dim).max(1)),
+                q_clipped: dev.empty_f32((cap_batch * nh * hd).max(1)),
+                k_clipped: dev.empty_f32((cap_batch * kv_dim).max(1)),
+                v_normed: dev.empty_f32((cap_batch * kv_dim).max(1)),
+                r_raw: dev.empty_f32((cap_batch * nh * n_rel).max(1)),
+                r_clipped: dev.empty_f32((cap_batch * nh * n_rel).max(1)),
+                sink_logits: dev.empty_f32((cap_batch * nh).max(1)),
+                attn_gate: dev.empty_f32((cap_batch * nh * hd).max(1)),
+                attn_post_out: dev.empty_f32((cap_batch * h).max(1)),
+                ffn_mixed: dev.empty_f32((cap_batch * h).max(1)),
+                moe_raw: dev.empty_f32((cap_batch * h).max(1)),
+                visit_out_a: dev.empty_f32((cap_batch * h).max(1)),
+                visit_out_b: dev.empty_f32((cap_batch * h).max(1)),
+                prelude_cur: dev.empty_f32((cap_batch * h).max(1)),
+                lc_gcat: dev.empty_f32((cap_batch * 2 * h).max(1)),
+                lc_gate: dev.empty_f32((cap_batch * cap_ctrl_rank).max(1)),
+                lc_gain: dev.empty_f32((cap_batch * h).max(1)),
+                lc_forget: dev.empty_f32((cap_batch * h).max(1)),
+                final_cur: dev.empty_f32((cap_batch * h).max(1)),
+                last_h: dev.empty_f32((cap_batch * h).max(1)),
+                bank_slots: Vec::new(),
+            });
+        }
+        self.inkling2_visit.as_mut().unwrap()
     }
 
     pub fn ensure_mm_msa_scores(&mut self, dev: &UmaDevice, needed: usize, needed_sel: usize) {
@@ -1635,7 +1790,19 @@ impl WeightMatrix {
         )
     }
 
-    /// Execute `batch == 1` `Q8_0 x Q8_1` dp4a GEMV consuming pre-quantized `(x_q8_qs, x_q8_scales)`.
+    /// Return whether this matrix is eligible for `b=1` `Q4_K x Q8_1` dp4a GEMV (`rows >= 64`).
+    pub fn can_gemv_q4k_q8_1_b1(&self) -> bool {
+        matches!(
+            self,
+            Self::Q4KSoA { qs, rows, cols, .. }
+                if *rows >= 64
+                    && *cols >= 256
+                    && cols.is_multiple_of(256)
+                    && qs.len.is_multiple_of(4)
+        )
+    }
+
+    /// Execute `batch == 1` `Q8_0 x Q8_1` or `Q4_K x Q8_1` dp4a GEMV consuming pre-quantized `(x_q8_qs, x_q8_scales)`.
     pub fn linear_prequantized_q8_1(
         &self,
         dev: &UmaDevice,
@@ -1690,6 +1857,32 @@ impl WeightMatrix {
                 Self::copy_chunk_rows_out(dev, &tmp, out, 1, c_rows, *rows, row_off);
                 row_off += c_rows;
             }
+            return true;
+        }
+        if let Self::Q4KSoA {
+            qs,
+            scales_mins,
+            rows,
+            cols,
+        } = self
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && *rows >= 64
+            && *cols >= 256
+            && cols.is_multiple_of(256)
+            && qs.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q4k_soa_q8_1_b1(
+                dev,
+                qs,
+                scales_mins,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                *rows,
+                *cols,
+            );
             return true;
         }
         false
@@ -1770,6 +1963,33 @@ impl WeightMatrix {
                     batch,
                 );
             }
+            return true;
+        }
+        if batch == 1
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && let Self::Q4KSoA {
+                qs,
+                scales_mins,
+                rows,
+                cols,
+            } = self
+            && *rows >= 64
+            && *cols >= 256
+            && cols.is_multiple_of(256)
+            && qs.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q4k_soa_q8_1_b1(
+                dev,
+                qs,
+                scales_mins,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                *rows,
+                *cols,
+            );
             return true;
         }
         false
@@ -2252,6 +2472,36 @@ impl WeightMatrix {
             }
             return;
         }
+        if batch == 1
+            && use_dp4a_unfused_gemv(dev)
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && let Self::Q4KSoA {
+                qs,
+                scales_mins,
+                rows,
+                cols,
+            } = self
+            && *rows >= 64
+            && *cols >= 256
+            && cols.is_multiple_of(256)
+            && x.len.is_multiple_of(4)
+            && qs.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::quantize_f32_to_q8_1(dev, x, x_q8_qs, x_q8_scales, 1, *cols);
+            gemv::gemv_q4k_soa_q8_1_b1(
+                dev,
+                qs,
+                scales_mins,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                *rows,
+                *cols,
+            );
+            return;
+        }
         if let Self::Q8_0SoA {
             qs,
             scales,
@@ -2497,6 +2747,34 @@ impl WeightMatrix {
                 Self::copy_chunk_rows_out(dev, &tmp, out, batch, c_rows, *rows, row_off);
                 row_off += c_rows;
             }
+            return;
+        }
+        if batch == 1
+            && use_dp4a_unfused_gemv(dev)
+            && dev.supports_native_dp4a
+            && dev.supports_f16
+            && let Self::Q4KSoA {
+                qs,
+                scales_mins,
+                rows,
+                cols,
+            } = self
+            && *rows >= 64
+            && *cols >= 256
+            && cols.is_multiple_of(256)
+            && qs.len.is_multiple_of(4)
+            && x_q8_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q4k_soa_q8_1_b1(
+                dev,
+                qs,
+                scales_mins,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                *rows,
+                *cols,
+            );
             return;
         }
         if let Self::Q8_0SoA {

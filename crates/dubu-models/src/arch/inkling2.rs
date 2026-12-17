@@ -1,7 +1,7 @@
 use dubu_core::{DType, DubuShardFile, dequantize_row};
 use dubu_gguf::GgufFile;
 use dubu_kernels::{
-    GpuBuffer, UmaDevice, activation, attention, hyperconn, moe, norm, rope, shortconv,
+    GpuBuffer, UmaDevice, activation, attention, gemv, hyperconn, moe, norm, rope, shortconv,
     uma_quant_kernels,
 };
 use dubu_kv::{PagedKvCache, SequenceKv};
@@ -11,9 +11,8 @@ use crate::arch::{
     CpuFrontierFfn, FrontierFfnWeights, PackedMoeProj, add_inplace, copy_slice, cpu_forward_ffn,
     cpu_l2_clip, cpu_load_frontier_ffn, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
     cpu_rms_norm, cpu_rms_norm_no_weight, cpu_sigmoid, dist_pp_recv_residual,
-    dist_pp_send_residual, dist_tp_allreduce_gpu_inplace, interleave_pair,
-    load_frontier_ffn_weights, load_matrix, load_opt_host_vec, load_opt_vec, load_vec,
-    scale_rows_by_vec, upload_q8_0_soa_moe,
+    dist_pp_send_residual, dist_tp_allreduce_gpu_inplace, load_frontier_ffn_weights, load_matrix,
+    load_opt_host_vec, load_opt_vec, load_vec, upload_q8_0_soa_moe,
 };
 use crate::config::{ModelArch, ModelConfig, ModelError, Result};
 use crate::dist::DistContext;
@@ -51,9 +50,9 @@ impl Inkling2FfnWeights {
             } => {
                 router.gpu_bytes()
                     + bias.as_ref().map_or(0, GpuBuffer::byte_len) as u64
-                    + gate.byte_size()
-                    + up.byte_size()
-                    + down.byte_size()
+                    + gate.active_gpu_bytes(n_experts_used)
+                    + up.active_gpu_bytes(n_experts_used)
+                    + down.active_gpu_bytes(n_experts_used)
             }
         }
     }
@@ -64,6 +63,18 @@ pub struct Inkling2LoopCtrl {
     pub ctrl_down: [WeightMatrix; 4],
     pub ctrl_gain: [WeightMatrix; 4],
     pub ctrl_forget: [WeightMatrix; 4],
+}
+
+impl Inkling2LoopCtrl {
+    pub fn gpu_bytes(&self) -> u64 {
+        let mut total = self.msg_query.byte_len() as u64;
+        for k in 0..4 {
+            total += self.ctrl_down[k].gpu_bytes()
+                + self.ctrl_gain[k].gpu_bytes()
+                + self.ctrl_forget[k].gpu_bytes();
+        }
+        total
+    }
 }
 
 pub struct Inkling2LayerWeights {
@@ -95,6 +106,26 @@ pub struct Inkling2LayerWeights {
     pub ffn: Inkling2FfnWeights,
 }
 
+impl Inkling2LayerWeights {
+    pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
+        let mut total = self.wq.gpu_bytes()
+            + self.wk.gpu_bytes()
+            + self.wv.gpu_bytes()
+            + self.wo.gpu_bytes()
+            + self.wqkv_gate.gpu_bytes()
+            + self.attn_sink_proj.gpu_bytes()
+            + self.attn_rel.gpu_bytes()
+            + self.ffn.gpu_bytes(n_experts_used);
+        if let Some(m) = &self.attn_k_conv_proj {
+            total += m.gpu_bytes();
+        }
+        if let Some(m) = &self.attn_v_conv_proj {
+            total += m.gpu_bytes();
+        }
+        total
+    }
+}
+
 pub struct Inkling2Weights {
     pub tok_norm: Option<GpuBuffer>,
     pub layers: Vec<Inkling2LayerWeights>,
@@ -103,29 +134,27 @@ pub struct Inkling2Weights {
 }
 
 impl Inkling2Weights {
-    pub fn gpu_bytes(&self, n_experts_used: usize) -> u64 {
+    pub fn gpu_bytes(
+        &self,
+        n_experts_used: usize,
+        n_passes: usize,
+        core_start: usize,
+        core_end: usize,
+    ) -> u64 {
+        let is_loop = n_passes > 1 && core_end > core_start && core_end <= self.layers.len();
         let mut total = self.tok_norm.as_ref().map_or(0, GpuBuffer::byte_len) as u64;
-        for l in &self.layers {
-            total += l.wq.gpu_bytes()
-                + l.wk.gpu_bytes()
-                + l.wv.gpu_bytes()
-                + l.wo.gpu_bytes()
-                + l.wqkv_gate.gpu_bytes()
-                + l.attn_sink_proj.gpu_bytes()
-                + l.attn_rel.gpu_bytes()
-                + l.ffn.gpu_bytes(n_experts_used);
-            if let Some(m) = &l.attn_k_conv_proj {
-                total += m.gpu_bytes();
-            }
-            if let Some(m) = &l.attn_v_conv_proj {
-                total += m.gpu_bytes();
-            }
+        for (l_idx, l) in self.layers.iter().enumerate() {
+            let passes = if is_loop && l_idx >= core_start && l_idx < core_end {
+                n_passes as u64
+            } else {
+                1
+            };
+            total += l.gpu_bytes(n_experts_used) * passes;
         }
-        for c in &self.loop_ctrls {
-            for k in 0..4 {
-                total += c.ctrl_down[k].gpu_bytes()
-                    + c.ctrl_gain[k].gpu_bytes()
-                    + c.ctrl_forget[k].gpu_bytes();
+        if is_loop {
+            let ctrl_passes = (n_passes - 1) as u64;
+            for c in &self.loop_ctrls {
+                total += c.gpu_bytes() * ctrl_passes;
             }
         }
         total
@@ -1022,30 +1051,86 @@ pub fn load_inkling2_weights_shard(
 struct DepthBank {
     blocks: Vec<GpuBuffer>,
     flat: Option<GpuBuffer>,
+    flat_len: usize,
+    flat_stride: usize,
 }
 
 impl DepthBank {
-    fn push(&mut self, block: GpuBuffer) {
-        self.flat = None;
+    fn from_blocks(blocks: Vec<GpuBuffer>) -> Self {
+        Self {
+            blocks,
+            flat: None,
+            flat_len: 0,
+            flat_stride: 0,
+        }
+    }
+
+    fn push(&mut self, dev: &UmaDevice, block: GpuBuffer, stride: usize) {
+        if let Some(flat) = &self.flat
+            && self.flat_stride == stride
+            && self.flat_len == self.blocks.len()
+            && (self.flat_len + 1) * stride <= flat.len
+        {
+            copy_slice(dev, &block, flat, 0, self.flat_len * stride, stride);
+            self.flat_len += 1;
+        }
         self.blocks.push(block);
+    }
+
+    fn push_into_slot(
+        &mut self,
+        dev: &UmaDevice,
+        block: &GpuBuffer,
+        stride: usize,
+        pool: &mut Vec<GpuBuffer>,
+    ) {
+        let idx = self.blocks.len();
+        while pool.len() <= idx {
+            pool.push(dev.empty_f32(stride));
+        }
+        if pool[idx].len < stride {
+            pool[idx] = dev.empty_f32(stride);
+        }
+        copy_slice(dev, block, &pool[idx], 0, 0, stride);
+        self.push(dev, pool[idx].clone(), stride);
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        self.blocks.truncate(new_len);
+        self.flat_len = self.flat_len.min(new_len);
     }
 
     fn prepare(&mut self, dev: &UmaDevice, cur: &GpuBuffer, stride: usize) -> GpuBuffer {
         if self.blocks.is_empty() {
             return cur.clone();
         }
-        let flat = self.flat.get_or_insert_with(|| {
-            let buf = dev.empty_f32((self.blocks.len() + 1) * stride);
-            for (idx, block) in self.blocks.iter().rev().enumerate() {
+        let need_realloc = match &self.flat {
+            Some(buf) => self.flat_stride != stride || (self.blocks.len() + 1) * stride > buf.len,
+            None => true,
+        };
+        if need_realloc {
+            let cap_blocks = (self.blocks.len() + 1).max(32);
+            let buf = dev.empty_f32(cap_blocks * stride);
+            for (idx, block) in self.blocks.iter().enumerate() {
                 copy_slice(dev, block, &buf, 0, idx * stride, stride);
             }
-            buf
-        });
+            self.flat = Some(buf);
+            self.flat_len = self.blocks.len();
+            self.flat_stride = stride;
+        } else if let Some(flat) = &self.flat
+            && self.flat_len < self.blocks.len()
+        {
+            for (idx, block) in self.blocks.iter().enumerate().skip(self.flat_len) {
+                copy_slice(dev, block, flat, 0, idx * stride, stride);
+            }
+            self.flat_len = self.blocks.len();
+        }
+        let flat = self.flat.as_ref().expect("allocated above");
         copy_slice(dev, cur, flat, 0, self.blocks.len() * stride, stride);
         flat.clone()
     }
 
-    fn mix(
+    fn mix_into(
         &mut self,
         dev: &UmaDevice,
         cur: &GpuBuffer,
@@ -1054,69 +1139,194 @@ impl DepthBank {
         batch: usize,
         h: usize,
         eps: f32,
-    ) -> GpuBuffer {
+        out: &GpuBuffer,
+    ) {
         let flat = self.prepare(dev, cur, batch * h);
-        let out = dev.empty_f32(n_queries * batch * h);
         hyperconn::depth_mix(
             dev,
             &flat,
             query,
-            &out,
+            out,
             self.blocks.len() + 1,
             n_queries,
             batch,
             h,
             eps,
         );
-        out
     }
 }
 
-fn gpu_loop_control(
+#[allow(clippy::too_many_arguments)]
+fn gpu_loop_control_into(
     dev: &UmaDevice,
     cur: &GpuBuffer,
+    cur_off: usize,
     msg: &GpuBuffer,
+    msg_off: usize,
     ctrl_down: &WeightMatrix,
     ctrl_gain: &WeightMatrix,
     ctrl_forget: &WeightMatrix,
+    out: &GpuBuffer,
+    out_off: usize,
     batch: usize,
     h: usize,
     eps: f32,
-    partial: &GpuBuffer,
-) -> GpuBuffer {
-    let cur_n = dev.empty_f32(batch * h);
-    let msg_n = dev.empty_f32(batch * h);
-    norm::rms_norm_no_weight(dev, cur, &cur_n, batch, h, eps);
-    norm::rms_norm_no_weight(dev, msg, &msg_n, batch, h, eps);
-    let gcat = dev.empty_f32(batch * 2 * h);
-    interleave_pair(dev, &cur_n, &msg_n, &gcat, batch, h);
-    let gate = dev.empty_f32(batch * ctrl_down.rows());
-    ctrl_down.linear(dev, &gcat, &gate, partial, batch);
-    let gain = dev.empty_f32(batch * h);
-    let forget = dev.empty_f32(batch * h);
+    lc_gcat: &GpuBuffer,
+    lc_gate: &GpuBuffer,
+    lc_gain: &GpuBuffer,
+    lc_forget: &GpuBuffer,
+    scratch: &ExecutionScratch,
+) {
+    let cols_rank = ctrl_down.rows();
+    let has_q8_buf = scratch.x_q8_qs.len.is_multiple_of(4);
+    let dp4a_b1 = batch == 1
+        && crate::scratch::use_dp4a_unfused_gemv(dev)
+        && dev.supports_native_dp4a
+        && dev.supports_f16
+        && dev.profile.plane_dim == 32
+        && has_q8_buf
+        && (2 * h).is_multiple_of(32)
+        && (2 * h) / 32 <= scratch.x_q8_scales.len
+        && ctrl_down.can_gemv_q8_0_b1();
+
+    if dp4a_b1 {
+        hyperconn::fused_dual_rms_norm_interleave_q8_1_offset(
+            dev,
+            cur,
+            cur_off,
+            msg,
+            msg_off,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            1,
+            h,
+            eps,
+        );
+        if !ctrl_down.linear_prequantized_q8_1(dev, &scratch.x_q8_qs, &scratch.x_q8_scales, lc_gate)
+        {
+            hyperconn::fused_dual_rms_norm_interleave_offset(
+                dev, cur, cur_off, msg, msg_off, lc_gcat, 1, h, eps,
+            );
+            ctrl_down.linear(dev, lc_gcat, lc_gate, &scratch.partial_scratch, 1);
+        }
+        if let (
+            WeightMatrix::Q8_0SoA {
+                qs: g_qs,
+                scales: g_sc,
+                rows: g_rows,
+                cols: g_cols,
+                qs_row_stride_u32: g_qrs,
+                scales_per_row_u32: g_spr,
+            },
+            WeightMatrix::Q8_0SoA {
+                qs: f_qs,
+                scales: f_sc,
+                rows: f_rows,
+                cols: f_cols,
+                qs_row_stride_u32: f_qrs,
+                scales_per_row_u32: f_spr,
+            },
+        ) = (ctrl_gain, ctrl_forget)
+            && *g_rows == h
+            && *f_rows == h
+            && *g_cols == cols_rank
+            && *f_cols == cols_rank
+            && cols_rank <= 1024
+            && cols_rank.is_multiple_of(32)
+            && *g_qrs == *f_qrs
+            && *g_spr == *f_spr
+            && g_qs.len.is_multiple_of(4)
+            && f_qs.len.is_multiple_of(4)
+        {
+            gemv::gemv_q8_0_loop_blend_b1(
+                dev, g_qs, g_sc, f_qs, f_sc, lc_gate, cur, cur_off, msg, msg_off, out, out_off, h,
+                cols_rank, *g_qrs, *g_spr,
+            );
+            return;
+        }
+    } else {
+        hyperconn::fused_dual_rms_norm_interleave_offset(
+            dev, cur, cur_off, msg, msg_off, lc_gcat, batch, h, eps,
+        );
+        if has_q8_buf && (batch * 2 * h).div_ceil(32) <= scratch.x_q8_scales.len {
+            ctrl_down.linear_with_q8_1(
+                dev,
+                lc_gcat,
+                lc_gate,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                batch,
+            );
+        } else {
+            ctrl_down.linear(dev, lc_gcat, lc_gate, &scratch.partial_scratch, batch);
+        }
+    }
+
     if ctrl_gain.expects_fwht_input() && ctrl_forget.expects_fwht_input() {
-        let g_rows = ctrl_down.rows();
-        let needed = batch * g_rows;
-        let rot = if partial.len >= needed {
-            uma_quant_kernels::fwht_rows_block32(dev, &gate, partial, needed);
+        let needed = batch * cols_rank;
+        let rot = if scratch.partial_scratch.len >= needed {
+            uma_quant_kernels::fwht_rows_block32(dev, lc_gate, &scratch.partial_scratch, needed);
             None
         } else {
             let b = dev.empty_f32(needed);
-            uma_quant_kernels::fwht_rows_block32(dev, &gate, &b, needed);
+            uma_quant_kernels::fwht_rows_block32(dev, lc_gate, &b, needed);
             Some(b)
         };
-        let rot_ref = rot.as_ref().unwrap_or(partial);
-        ctrl_gain.linear_pre_fwht(dev, rot_ref, &gain, partial, batch);
-        ctrl_forget.linear_pre_fwht(dev, rot_ref, &forget, partial, batch);
+        let rot_ref = rot.as_ref().unwrap_or(&scratch.partial_scratch);
+        ctrl_gain.linear_pre_fwht(dev, rot_ref, lc_gain, &scratch.partial_scratch, batch);
+        ctrl_forget.linear_pre_fwht(dev, rot_ref, lc_forget, &scratch.partial_scratch, batch);
+    } else if has_q8_buf && (batch * cols_rank).div_ceil(32) <= scratch.x_q8_scales.len {
+        ctrl_gain.linear_with_q8_1(
+            dev,
+            lc_gate,
+            lc_gain,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            batch,
+        );
+        if batch == 1 && crate::scratch::use_dp4a_unfused_gemv(dev) && ctrl_gain.can_gemv_q8_0_b1()
+        {
+            ctrl_forget.linear_with_q8_1_reuse_x(
+                dev,
+                lc_gate,
+                lc_forget,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                batch,
+            );
+        } else {
+            ctrl_forget.linear_with_q8_1(
+                dev,
+                lc_gate,
+                lc_forget,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                batch,
+            );
+        }
     } else {
-        ctrl_gain.linear(dev, &gate, &gain, partial, batch);
-        ctrl_forget.linear(dev, &gate, &forget, partial, batch);
+        ctrl_gain.linear(dev, lc_gate, lc_gain, &scratch.partial_scratch, batch);
+        ctrl_forget.linear(dev, lc_gate, lc_forget, &scratch.partial_scratch, batch);
     }
-    let out = dev.empty_f32(batch * h);
-    hyperconn::loop_gate_blend(dev, cur, msg, &forget, &gain, &out, batch * h);
-    out
+    hyperconn::loop_gate_blend_offset(
+        dev,
+        cur,
+        cur_off,
+        msg,
+        msg_off,
+        lc_forget,
+        lc_gain,
+        out,
+        out_off,
+        batch * h,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gpu_forward_inkling2_packed_moe(
     dev: &UmaDevice,
     cfg: &ModelConfig,
@@ -1129,6 +1339,7 @@ fn gpu_forward_inkling2_packed_moe(
     ffn_in: &GpuBuffer,
     out_buf: &GpuBuffer,
     batch: usize,
+    prequantized_q8: bool,
     scratch: &mut ExecutionScratch,
 ) -> Result<()> {
     let h = cfg.hidden_size;
@@ -1414,9 +1625,118 @@ fn gpu_forward_inkling2_packed_moe(
             PackedMoeProj::Q8_0SoA {
                 qs: u_qs,
                 scales: u_sc,
+                qs_row_stride_u32: u_qrs,
+                scales_per_row_u32: u_spr,
                 ..
             },
         ) => {
+            if let PackedMoeProj::Q8_0SoA {
+                qs: d_qs,
+                scales: d_sc,
+                qs_row_stride_u32: d_qrs,
+                scales_per_row_u32: d_spr,
+                ..
+            } = down
+                && dev.supports_f16
+                && h.is_multiple_of(32)
+                && d_ff_local.is_multiple_of(32)
+                && *g_qrs == *u_qrs
+                && *g_spr == *u_spr
+                && g_qs.len.is_multiple_of(4)
+                && u_qs.len.is_multiple_of(4)
+                && d_qs.len.is_multiple_of(4)
+                && g_qrs.is_multiple_of(4)
+                && d_qrs.is_multiple_of(4)
+                && (batch * h).div_ceil(32) <= scratch.x_q8_scales.len
+                && scratch.x_q8_qs.len.is_multiple_of(4)
+            {
+                if !prequantized_q8 {
+                    gemv::quantize_f32_to_q8_1(
+                        dev,
+                        ffn_in,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        batch,
+                        h,
+                    );
+                }
+                if batch <= 16 {
+                    let act_sc_len = batch * k * (d_ff_local / 32);
+                    let act_qs_len = (act_sc_len * 8).next_multiple_of(4);
+                    if scratch.q4_moe_act_sc.len >= act_sc_len
+                        && scratch.q4_moe_act_qs.len >= act_qs_len
+                    {
+                        moe::moe_forward_q8_0_direct_act(
+                            dev,
+                            g_qs,
+                            g_sc,
+                            u_qs,
+                            u_sc,
+                            d_qs,
+                            d_sc,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            &scratch.q4_moe_top_idx,
+                            &scratch.q4_moe_top_w,
+                            &scratch.q4_moe_act_qs,
+                            &scratch.q4_moe_act_sc,
+                            None,
+                            out_buf,
+                            batch,
+                            h,
+                            d_ff_local,
+                            k,
+                            *g_qrs,
+                            *g_spr,
+                            *d_qrs,
+                            *d_spr,
+                            2,
+                            ink.situ_beta,
+                            ink.situ_linear_beta,
+                        );
+                        return Ok(());
+                    }
+                } else {
+                    scratch.ensure_q8_moe_grouped(dev, batch, cfg.n_experts, k, d_ff_local, h);
+                    moe::moe_forward_q8_0_grouped_act(
+                        dev,
+                        g_qs,
+                        g_sc,
+                        u_qs,
+                        u_sc,
+                        d_qs,
+                        d_sc,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.q4_moe_top_idx,
+                        &scratch.q4_moe_top_w,
+                        &scratch.q4_moe_expert_offsets,
+                        &scratch.q4_moe_sorted_tok,
+                        &scratch.q4_moe_sorted_w,
+                        &scratch.q4_moe_slot_to_sorted,
+                        &scratch.q4_moe_grouped_x_qs,
+                        &scratch.q4_moe_grouped_x_sc,
+                        &scratch.q4_moe_act_qs,
+                        &scratch.q4_moe_act_sc,
+                        &scratch.q4_moe_grouped_out,
+                        None,
+                        out_buf,
+                        batch,
+                        cfg.n_experts,
+                        h,
+                        d_ff_local,
+                        k,
+                        *g_qrs,
+                        *g_spr,
+                        *d_qrs,
+                        *d_spr,
+                        2,
+                        ink.situ_beta,
+                        ink.situ_linear_beta,
+                    );
+                    return Ok(());
+                }
+            }
             moe::moe_stage1_q8_0_soa_f32_situ(
                 dev,
                 g_qs,
@@ -1692,6 +2012,7 @@ fn gpu_inkling2_visit(
     phys_idx: usize,
     cur_gpu: GpuBuffer,
     blocks: &mut DepthBank,
+    bank_slots: &mut Vec<GpuBuffer>,
     messages_opt: Option<&GpuBuffer>,
     loop_ctrl_opt: Option<&Inkling2LoopCtrl>,
     tau_gpu: &GpuBuffer,
@@ -1716,167 +2037,521 @@ fn gpu_inkling2_visit(
     let hist = k_conv - 1;
     let kv_dim = nkv * hd;
     let conv_slot_base = visit_idx * 4;
+    let ctrl_rank = loop_ctrl_opt.map_or(1, |lc| lc.ctrl_down[0].rows());
 
-    let mut inputs = [cur_gpu.clone(), cur_gpu.clone(), cur_gpu.clone()];
-    if let Some(res_q) = &layer.attn_res_query {
-        let n_q = if layer.is_swa { 1 } else { 3 };
-        let mixed = blocks.mix(dev, &cur_gpu, res_q, n_q, batch, h, eps);
-        if layer.is_swa {
-            inputs = [mixed.clone(), mixed.clone(), mixed];
+    let (
+        depth_mix_out,
+        ctrl_out,
+        normed_inputs,
+        k_raw,
+        v_raw,
+        k_dyn_buf,
+        v_dyn_buf,
+        k_conv_out,
+        v_conv_out,
+        q_clipped,
+        k_clipped,
+        v_normed,
+        r_raw,
+        r_clipped,
+        sink_logits,
+        attn_gate,
+        attn_post_out,
+        ffn_mixed,
+        moe_raw,
+        ffn_conv_out,
+        lc_gcat,
+        lc_gate,
+        lc_gain,
+        lc_forget,
+    ) = {
+        let s =
+            scratch.ensure_inkling2_visit(dev, batch, h, nh, nkv, hd, ink.n_rel, k_conv, ctrl_rank);
+        let ffn_out_slot = if visit_idx.is_multiple_of(2) {
+            s.visit_out_a.clone()
         } else {
-            for (j, slot) in inputs.iter_mut().enumerate() {
-                let buf = dev.empty_f32(batch * h);
-                copy_slice(dev, &mixed, &buf, j * batch * h, 0, batch * h);
-                *slot = buf;
-            }
-        }
-    }
+            s.visit_out_b.clone()
+        };
+        (
+            s.depth_mix_out.clone(),
+            s.ctrl_out.clone(),
+            [
+                s.normed[0].clone(),
+                s.normed[1].clone(),
+                s.normed[2].clone(),
+            ],
+            s.k_raw.clone(),
+            s.v_raw.clone(),
+            s.k_dyn.clone(),
+            s.v_dyn.clone(),
+            s.k_conv_out.clone(),
+            s.v_conv_out.clone(),
+            s.q_clipped.clone(),
+            s.k_clipped.clone(),
+            s.v_normed.clone(),
+            s.r_raw.clone(),
+            s.r_clipped.clone(),
+            s.sink_logits.clone(),
+            s.attn_gate.clone(),
+            s.attn_post_out.clone(),
+            s.ffn_mixed.clone(),
+            s.moe_raw.clone(),
+            ffn_out_slot,
+            s.lc_gcat.clone(),
+            s.lc_gate.clone(),
+            s.lc_gain.clone(),
+            s.lc_forget.clone(),
+        )
+    };
+
+    let mut inp_bufs: [GpuBuffer; 3] = if let Some(res_q) = &layer.attn_res_query {
+        let n_q = if layer.is_swa { 1 } else { 3 };
+        blocks.mix_into(dev, &cur_gpu, res_q, n_q, batch, h, eps, &depth_mix_out);
+        [
+            depth_mix_out.clone(),
+            depth_mix_out.clone(),
+            depth_mix_out.clone(),
+        ]
+    } else {
+        [cur_gpu.clone(), cur_gpu.clone(), cur_gpu.clone()]
+    };
+    let mut inp_offs: [usize; 3] = if layer.attn_res_query.is_some() && !layer.is_swa {
+        [0, batch * h, 2 * batch * h]
+    } else {
+        [0, 0, 0]
+    };
 
     if let (Some(msgs), Some(lc)) = (messages_opt, loop_ctrl_opt) {
         for j in 0..3 {
-            let m_buf = dev.empty_f32(batch * h);
-            copy_slice(dev, msgs, &m_buf, j * batch * h, 0, batch * h);
-            inputs[j] = gpu_loop_control(
+            let out_off = j * batch * h;
+            gpu_loop_control_into(
                 dev,
-                &inputs[j],
-                &m_buf,
+                &inp_bufs[j],
+                inp_offs[j],
+                msgs,
+                out_off,
                 &lc.ctrl_down[j],
                 &lc.ctrl_gain[j],
                 &lc.ctrl_forget[j],
+                &ctrl_out,
+                out_off,
                 batch,
                 h,
                 eps,
-                &scratch.partial_scratch,
+                &lc_gcat,
+                &lc_gate,
+                &lc_gain,
+                &lc_forget,
+                scratch,
             );
+            inp_bufs[j] = ctrl_out.clone();
+            inp_offs[j] = out_off;
         }
     }
 
+    // Fused RMSNorm (+ Q8_1 quantization on decode b=1 / eligible dp4a GEMV) and Q/K/V/QKV-Gate
     let shared_swa_norm = layer.is_swa && messages_opt.is_none();
-    let normed_inputs = if shared_swa_norm {
-        let shared = dev.empty_f32(batch * h);
-        [shared.clone(), shared.clone(), shared]
+    let same_qkv_in = shared_swa_norm;
+    let (k_in_idx, v_in_idx) = if same_qkv_in {
+        (0usize, 0usize)
     } else {
-        std::array::from_fn(|_| dev.empty_f32(batch * h))
+        (1usize, 2usize)
     };
-    if layer.is_swa {
-        let an = layer.attn_norm.as_ref().unwrap();
-        if messages_opt.is_some() {
-            for j in 0..3 {
-                norm::rms_norm(dev, &inputs[j], an, &normed_inputs[j], batch, h, eps);
-            }
-        } else {
-            norm::rms_norm(dev, &inputs[0], an, &normed_inputs[0], batch, h, eps);
-        }
-    } else {
-        norm::rms_norm(
-            dev,
-            &inputs[0],
-            layer.attn_q_inp_norm.as_ref().unwrap(),
-            &normed_inputs[0],
-            batch,
-            h,
-            eps,
-        );
-        norm::rms_norm(
-            dev,
-            &inputs[1],
-            layer.attn_k_inp_norm.as_ref().unwrap(),
-            &normed_inputs[1],
-            batch,
-            h,
-            eps,
-        );
-        norm::rms_norm(
-            dev,
-            &inputs[2],
-            layer.attn_v_inp_norm.as_ref().unwrap(),
-            &normed_inputs[2],
-            batch,
-            h,
-            eps,
-        );
-    }
+    let can_rms_q8 = h.is_multiple_of(32)
+        && scratch.x_q8_qs.len.is_multiple_of(4)
+        && (batch * h) / 32 <= scratch.x_q8_scales.len;
+    let can_dp4a_b1 = batch == 1
+        && can_rms_q8
+        && crate::scratch::use_dp4a_unfused_gemv(dev)
+        && dev.supports_f16
+        && !layer.wq.expects_fwht_input()
+        && !layer.wk.expects_fwht_input()
+        && !layer.wv.expects_fwht_input()
+        && !layer.wqkv_gate.expects_fwht_input();
 
-    let n0_fwht_q8_ready = if batch == 1
-        && h.is_multiple_of(32)
-        && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
-        && scratch.x_q8_scales.len >= h / 32
-        && scratch.x_q8_sums.len >= h / 32
-        && (layer.wq.supports_fwht_q8_1_dp4a(dev)
-            || layer.attn_rel.supports_fwht_q8_1_dp4a(dev)
-            || layer.attn_sink_proj.supports_fwht_q8_1_dp4a(dev)
-            || layer.wqkv_gate.supports_fwht_q8_1_dp4a(dev)
-            || (shared_swa_norm
-                && (layer.wk.supports_fwht_q8_1_dp4a(dev)
-                    || layer.wv.supports_fwht_q8_1_dp4a(dev))))
-    {
-        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
-            dev,
-            &normed_inputs[0],
-            &scratch.x_q8_qs,
-            &scratch.x_q8_scales,
-            &scratch.x_q8_sums,
-            h,
-        );
-        true
+    let q_norm_w = if layer.is_swa {
+        layer.attn_norm.as_ref().unwrap()
     } else {
-        false
-    };
-    let share_n0_fwht = [
-        &layer.wq,
-        &layer.attn_rel,
-        &layer.attn_sink_proj,
-        &layer.wqkv_gate,
-    ]
-    .into_iter()
-    .any(|m| m.expects_fwht_input() && !(n0_fwht_q8_ready && m.supports_fwht_q8_1_dp4a(dev)))
-        || (shared_swa_norm
-            && [&layer.wk, &layer.wv].into_iter().any(|m| {
-                m.expects_fwht_input() && !(n0_fwht_q8_ready && m.supports_fwht_q8_1_dp4a(dev))
-            }));
-    let n0_rot_buf = if share_n0_fwht {
-        let needed = batch * h;
-        let b = dev.empty_f32(needed);
-        uma_quant_kernels::fwht_rows_block32(dev, &normed_inputs[0], &b, needed);
-        Some(b)
-    } else {
-        None
+        layer.attn_q_inp_norm.as_ref().unwrap()
     };
 
-    // Q, K+ShortConv, V+ShortConv, Rel, Sinks
-    if n0_fwht_q8_ready
-        && layer.wq.linear_prequantized_fwht_q8_1_blocksum(
+    let mut gate_done = false;
+    let (has_k_dyn, has_v_dyn, n0_fwht_q8_ready, n0_rot_buf) = if can_dp4a_b1
+        && layer.wq.can_gemv_q8_0_b1()
+    {
+        norm::rms_norm_to_q8_1_offset(
             dev,
+            &inp_bufs[0],
+            inp_offs[0],
+            q_norm_w,
+            Some(&normed_inputs[0]),
             &scratch.x_q8_qs,
             &scratch.x_q8_scales,
-            &scratch.x_q8_sums,
-            &scratch.q,
-        )
-    {
-    } else if let Some(n0) = &n0_rot_buf
-        && layer.wq.expects_fwht_input()
-    {
+            1,
+            h,
+            eps,
+        );
         layer
             .wq
-            .linear_pre_fwht(dev, n0, &scratch.q, &scratch.partial_scratch, batch);
+            .linear_prequantized_q8_1(dev, &scratch.x_q8_qs, &scratch.x_q8_scales, &scratch.q);
+        if layer.wqkv_gate.can_gemv_q8_0_b1() {
+            layer.wqkv_gate.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &attn_gate,
+            );
+            gate_done = true;
+        }
+        if same_qkv_in {
+            if !layer.wk.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &k_raw,
+            ) {
+                layer.wk.linear_with_q8_1_reuse_x(
+                    dev,
+                    &normed_inputs[0],
+                    &k_raw,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                );
+            }
+            if !layer.wv.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &v_raw,
+            ) {
+                layer.wv.linear_with_q8_1_reuse_x(
+                    dev,
+                    &normed_inputs[0],
+                    &v_raw,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                );
+            }
+        } else {
+            let k_nw = if layer.is_swa {
+                layer.attn_norm.as_ref().unwrap()
+            } else {
+                layer.attn_k_inp_norm.as_ref().unwrap()
+            };
+            let k_need_f32 = layer.attn_k_conv_proj.is_some() || !layer.wk.can_gemv_q8_0_b1();
+            if layer.wk.can_gemv_q8_0_b1() {
+                norm::rms_norm_to_q8_1_offset(
+                    dev,
+                    &inp_bufs[1],
+                    inp_offs[1],
+                    k_nw,
+                    if k_need_f32 {
+                        Some(&normed_inputs[1])
+                    } else {
+                        None
+                    },
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                    h,
+                    eps,
+                );
+                layer.wk.linear_prequantized_q8_1(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &k_raw,
+                );
+            } else {
+                norm::rms_norm_to_q8_1_offset(
+                    dev,
+                    &inp_bufs[1],
+                    inp_offs[1],
+                    k_nw,
+                    Some(&normed_inputs[1]),
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                    h,
+                    eps,
+                );
+                layer
+                    .wk
+                    .linear(dev, &normed_inputs[1], &k_raw, &scratch.partial_scratch, 1);
+            }
+
+            let v_nw = if layer.is_swa {
+                layer.attn_norm.as_ref().unwrap()
+            } else {
+                layer.attn_v_inp_norm.as_ref().unwrap()
+            };
+            let v_need_f32 = layer.attn_v_conv_proj.is_some() || !layer.wv.can_gemv_q8_0_b1();
+            if layer.wv.can_gemv_q8_0_b1() {
+                norm::rms_norm_to_q8_1_offset(
+                    dev,
+                    &inp_bufs[2],
+                    inp_offs[2],
+                    v_nw,
+                    if v_need_f32 {
+                        Some(&normed_inputs[2])
+                    } else {
+                        None
+                    },
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                    h,
+                    eps,
+                );
+                layer.wv.linear_prequantized_q8_1(
+                    dev,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &v_raw,
+                );
+            } else {
+                norm::rms_norm_to_q8_1_offset(
+                    dev,
+                    &inp_bufs[2],
+                    inp_offs[2],
+                    v_nw,
+                    Some(&normed_inputs[2]),
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    1,
+                    h,
+                    eps,
+                );
+                layer
+                    .wv
+                    .linear(dev, &normed_inputs[2], &v_raw, &scratch.partial_scratch, 1);
+            }
+        }
+        let kd = if let Some(kp) = &layer.attn_k_conv_proj {
+            kp.linear(
+                dev,
+                &normed_inputs[k_in_idx],
+                &k_dyn_buf,
+                &scratch.partial_scratch,
+                1,
+            );
+            true
+        } else {
+            false
+        };
+        let vd = if let Some(vp) = &layer.attn_v_conv_proj {
+            vp.linear(
+                dev,
+                &normed_inputs[v_in_idx],
+                &v_dyn_buf,
+                &scratch.partial_scratch,
+                1,
+            );
+            true
+        } else {
+            false
+        };
+        (kd, vd, false, None)
     } else {
-        layer.wq.linear_maybe_npu(
-            dev,
-            npu_prefill,
-            &normed_inputs[0],
-            &scratch.q,
-            &scratch.partial_scratch,
-            batch,
-        );
-    }
-    let k_raw = dev.empty_f32(batch * kv_dim);
-    let v_raw = dev.empty_f32(batch * kv_dim);
-    let k_dyn = if let Some(kp) = &layer.attn_k_conv_proj {
-        let b = dev.empty_f32(batch * nkv * k_conv);
-        if batch == 1 && layer.wk.supports_fwht_q8_1_dp4a(dev) && kp.supports_fwht_q8_1_dp4a(dev) {
+        let src0 = if inp_offs[0] == 0 {
+            &inp_bufs[0]
+        } else {
+            copy_slice(dev, &inp_bufs[0], &moe_raw, inp_offs[0], 0, batch * h);
+            &moe_raw
+        };
+        norm::rms_norm(dev, src0, q_norm_w, &normed_inputs[0], batch, h, eps);
+        if !same_qkv_in {
+            let k_nw = if layer.is_swa {
+                layer.attn_norm.as_ref().unwrap()
+            } else {
+                layer.attn_k_inp_norm.as_ref().unwrap()
+            };
+            let v_nw = if layer.is_swa {
+                layer.attn_norm.as_ref().unwrap()
+            } else {
+                layer.attn_v_inp_norm.as_ref().unwrap()
+            };
+            let src1 = if inp_offs[1] == 0 {
+                &inp_bufs[1]
+            } else {
+                copy_slice(dev, &inp_bufs[1], &moe_raw, inp_offs[1], 0, batch * h);
+                &moe_raw
+            };
+            norm::rms_norm(dev, src1, k_nw, &normed_inputs[1], batch, h, eps);
+            let src2 = if inp_offs[2] == 0 {
+                &inp_bufs[2]
+            } else {
+                copy_slice(dev, &inp_bufs[2], &moe_raw, inp_offs[2], 0, batch * h);
+                &moe_raw
+            };
+            norm::rms_norm(dev, src2, v_nw, &normed_inputs[2], batch, h, eps);
+        }
+
+        let n0_fwht_q8_ready = if batch == 1
+            && h.is_multiple_of(32)
+            && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
+            && scratch.x_q8_scales.len >= h / 32
+            && scratch.x_q8_sums.len >= h / 32
+            && (layer.wq.supports_fwht_q8_1_dp4a(dev)
+                || layer.attn_rel.supports_fwht_q8_1_dp4a(dev)
+                || layer.attn_sink_proj.supports_fwht_q8_1_dp4a(dev)
+                || layer.wqkv_gate.supports_fwht_q8_1_dp4a(dev)
+                || (shared_swa_norm
+                    && (layer.wk.supports_fwht_q8_1_dp4a(dev)
+                        || layer.wv.supports_fwht_q8_1_dp4a(dev))))
+        {
+            uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+                dev,
+                &normed_inputs[0],
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                h,
+            );
+            true
+        } else {
+            false
+        };
+        let share_n0_fwht = [
+            &layer.wq,
+            &layer.attn_rel,
+            &layer.attn_sink_proj,
+            &layer.wqkv_gate,
+        ]
+        .into_iter()
+        .any(|m| m.expects_fwht_input() && !(n0_fwht_q8_ready && m.supports_fwht_q8_1_dp4a(dev)))
+            || (shared_swa_norm
+                && [&layer.wk, &layer.wv].into_iter().any(|m| {
+                    m.expects_fwht_input() && !(n0_fwht_q8_ready && m.supports_fwht_q8_1_dp4a(dev))
+                }));
+        let n0_rot_buf = if share_n0_fwht {
+            let needed = batch * h;
+            let b = dev.empty_f32(needed);
+            uma_quant_kernels::fwht_rows_block32(dev, &normed_inputs[0], &b, needed);
+            Some(b)
+        } else {
+            None
+        };
+
+        // Q, K+ShortConv, V+ShortConv
+        if n0_fwht_q8_ready
+            && layer.wq.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.q,
+            )
+        {
+        } else if let Some(n0) = &n0_rot_buf
+            && layer.wq.expects_fwht_input()
+        {
+            layer
+                .wq
+                .linear_pre_fwht(dev, n0, &scratch.q, &scratch.partial_scratch, batch);
+        } else {
+            layer.wq.linear_maybe_npu(
+                dev,
+                npu_prefill,
+                &normed_inputs[0],
+                &scratch.q,
+                &scratch.partial_scratch,
+                batch,
+            );
+        }
+        let kd = if let Some(kp) = &layer.attn_k_conv_proj {
+            if batch == 1 && layer.wk.supports_fwht_q8_1_dp4a(dev) && kp.supports_fwht_q8_1_dp4a(dev)
+            {
+                layer.wk.linear_with_q8_1_blocksum(
+                    dev,
+                    &normed_inputs[k_in_idx],
+                    &k_raw,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
+                    1,
+                );
+                kp.linear_with_q8_1_reuse_x_blocksum(
+                    dev,
+                    &normed_inputs[k_in_idx],
+                    &k_dyn_buf,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
+                    1,
+                );
+            } else if layer.wk.expects_fwht_input() && kp.expects_fwht_input() {
+                let needed = batch * h;
+                let n1 = if scratch.partial_scratch.len >= needed {
+                    uma_quant_kernels::fwht_rows_block32(
+                        dev,
+                        &normed_inputs[k_in_idx],
+                        &scratch.partial_scratch,
+                        needed,
+                    );
+                    None
+                } else {
+                    let b1 = dev.empty_f32(needed);
+                    uma_quant_kernels::fwht_rows_block32(
+                        dev,
+                        &normed_inputs[k_in_idx],
+                        &b1,
+                        needed,
+                    );
+                    Some(b1)
+                };
+                let n1_ref = n1.as_ref().unwrap_or(&scratch.partial_scratch);
+                layer
+                    .wk
+                    .linear_pre_fwht(dev, n1_ref, &k_raw, &scratch.partial_scratch, batch);
+                kp.linear_pre_fwht(dev, n1_ref, &k_dyn_buf, &scratch.partial_scratch, batch);
+            } else {
+                layer.wk.linear_maybe_npu(
+                    dev,
+                    npu_prefill,
+                    &normed_inputs[k_in_idx],
+                    &k_raw,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                kp.linear(
+                    dev,
+                    &normed_inputs[k_in_idx],
+                    &k_dyn_buf,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
+            true
+        } else if shared_swa_norm
+            && n0_fwht_q8_ready
+            && layer.wk.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &k_raw,
+            )
+        {
+            false
+        } else if shared_swa_norm
+            && let Some(n0) = &n0_rot_buf
+            && layer.wk.expects_fwht_input()
+        {
+            layer
+                .wk
+                .linear_pre_fwht(dev, n0, &k_raw, &scratch.partial_scratch, batch);
+            false
+        } else if batch == 1 && layer.wk.supports_fwht_q8_1_dp4a(dev) {
             layer.wk.linear_with_q8_1_blocksum(
                 dev,
-                &normed_inputs[1],
+                &normed_inputs[k_in_idx],
                 &k_raw,
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
@@ -1884,96 +2559,107 @@ fn gpu_inkling2_visit(
                 &scratch.x_q8_sums_alt,
                 1,
             );
-            kp.linear_with_q8_1_reuse_x_blocksum(
-                dev,
-                &normed_inputs[1],
-                &b,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                &scratch.x_q8_sums_alt,
-                1,
-            );
-        } else if layer.wk.expects_fwht_input() && kp.expects_fwht_input() {
-            let needed = batch * h;
-            let n1 = if scratch.partial_scratch.len >= needed {
-                uma_quant_kernels::fwht_rows_block32(
-                    dev,
-                    &normed_inputs[1],
-                    &scratch.partial_scratch,
-                    needed,
-                );
-                None
-            } else {
-                let b1 = dev.empty_f32(needed);
-                uma_quant_kernels::fwht_rows_block32(dev, &normed_inputs[1], &b1, needed);
-                Some(b1)
-            };
-            let n1_ref = n1.as_ref().unwrap_or(&scratch.partial_scratch);
-            layer
-                .wk
-                .linear_pre_fwht(dev, n1_ref, &k_raw, &scratch.partial_scratch, batch);
-            kp.linear_pre_fwht(dev, n1_ref, &b, &scratch.partial_scratch, batch);
+            false
         } else {
             layer.wk.linear_maybe_npu(
                 dev,
                 npu_prefill,
-                &normed_inputs[1],
+                &normed_inputs[k_in_idx],
                 &k_raw,
                 &scratch.partial_scratch,
                 batch,
             );
-            kp.linear(dev, &normed_inputs[1], &b, &scratch.partial_scratch, batch);
-        }
-        Some(b)
-    } else if shared_swa_norm
-        && n0_fwht_q8_ready
-        && layer.wk.linear_prequantized_fwht_q8_1_blocksum(
-            dev,
-            &scratch.x_q8_qs,
-            &scratch.x_q8_scales,
-            &scratch.x_q8_sums,
-            &k_raw,
-        )
-    {
-        None
-    } else if shared_swa_norm
-        && let Some(n0) = &n0_rot_buf
-        && layer.wk.expects_fwht_input()
-    {
-        layer
-            .wk
-            .linear_pre_fwht(dev, n0, &k_raw, &scratch.partial_scratch, batch);
-        None
-    } else if batch == 1 && layer.wk.supports_fwht_q8_1_dp4a(dev) {
-        layer.wk.linear_with_q8_1_blocksum(
-            dev,
-            &normed_inputs[1],
-            &k_raw,
-            &scratch.partial_scratch,
-            &scratch.x_q8_qs_alt,
-            &scratch.x_q8_scales_alt,
-            &scratch.x_q8_sums_alt,
-            1,
-        );
-        None
-    } else {
-        layer.wk.linear_maybe_npu(
-            dev,
-            npu_prefill,
-            &normed_inputs[1],
-            &k_raw,
-            &scratch.partial_scratch,
-            batch,
-        );
-        None
-    };
-    let v_dyn = if let Some(vp) = &layer.attn_v_conv_proj {
-        let b = dev.empty_f32(batch * nkv * k_conv);
-        if batch == 1 && layer.wv.supports_fwht_q8_1_dp4a(dev) && vp.supports_fwht_q8_1_dp4a(dev) {
+            false
+        };
+        let vd = if let Some(vp) = &layer.attn_v_conv_proj {
+            if batch == 1 && layer.wv.supports_fwht_q8_1_dp4a(dev) && vp.supports_fwht_q8_1_dp4a(dev)
+            {
+                layer.wv.linear_with_q8_1_blocksum(
+                    dev,
+                    &normed_inputs[v_in_idx],
+                    &v_raw,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
+                    1,
+                );
+                vp.linear_with_q8_1_reuse_x_blocksum(
+                    dev,
+                    &normed_inputs[v_in_idx],
+                    &v_dyn_buf,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs_alt,
+                    &scratch.x_q8_scales_alt,
+                    &scratch.x_q8_sums_alt,
+                    1,
+                );
+            } else if layer.wv.expects_fwht_input() && vp.expects_fwht_input() {
+                let needed = batch * h;
+                let n2 = if scratch.partial_scratch.len >= needed {
+                    uma_quant_kernels::fwht_rows_block32(
+                        dev,
+                        &normed_inputs[v_in_idx],
+                        &scratch.partial_scratch,
+                        needed,
+                    );
+                    None
+                } else {
+                    let b2 = dev.empty_f32(needed);
+                    uma_quant_kernels::fwht_rows_block32(
+                        dev,
+                        &normed_inputs[v_in_idx],
+                        &b2,
+                        needed,
+                    );
+                    Some(b2)
+                };
+                let n2_ref = n2.as_ref().unwrap_or(&scratch.partial_scratch);
+                layer
+                    .wv
+                    .linear_pre_fwht(dev, n2_ref, &v_raw, &scratch.partial_scratch, batch);
+                vp.linear_pre_fwht(dev, n2_ref, &v_dyn_buf, &scratch.partial_scratch, batch);
+            } else {
+                layer.wv.linear_maybe_npu(
+                    dev,
+                    npu_prefill,
+                    &normed_inputs[v_in_idx],
+                    &v_raw,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+                vp.linear(
+                    dev,
+                    &normed_inputs[v_in_idx],
+                    &v_dyn_buf,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
+            true
+        } else if shared_swa_norm
+            && n0_fwht_q8_ready
+            && layer.wv.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &v_raw,
+            )
+        {
+            false
+        } else if shared_swa_norm
+            && let Some(n0) = &n0_rot_buf
+            && layer.wv.expects_fwht_input()
+        {
+            layer
+                .wv
+                .linear_pre_fwht(dev, n0, &v_raw, &scratch.partial_scratch, batch);
+            false
+        } else if batch == 1 && layer.wv.supports_fwht_q8_1_dp4a(dev) {
             layer.wv.linear_with_q8_1_blocksum(
                 dev,
-                &normed_inputs[2],
+                &normed_inputs[v_in_idx],
                 &v_raw,
                 &scratch.partial_scratch,
                 &scratch.x_q8_qs_alt,
@@ -1981,90 +2667,22 @@ fn gpu_inkling2_visit(
                 &scratch.x_q8_sums_alt,
                 1,
             );
-            vp.linear_with_q8_1_reuse_x_blocksum(
-                dev,
-                &normed_inputs[2],
-                &b,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs_alt,
-                &scratch.x_q8_scales_alt,
-                &scratch.x_q8_sums_alt,
-                1,
-            );
-        } else if layer.wv.expects_fwht_input() && vp.expects_fwht_input() {
-            let needed = batch * h;
-            let n2 = if scratch.partial_scratch.len >= needed {
-                uma_quant_kernels::fwht_rows_block32(
-                    dev,
-                    &normed_inputs[2],
-                    &scratch.partial_scratch,
-                    needed,
-                );
-                None
-            } else {
-                let b2 = dev.empty_f32(needed);
-                uma_quant_kernels::fwht_rows_block32(dev, &normed_inputs[2], &b2, needed);
-                Some(b2)
-            };
-            let n2_ref = n2.as_ref().unwrap_or(&scratch.partial_scratch);
-            layer
-                .wv
-                .linear_pre_fwht(dev, n2_ref, &v_raw, &scratch.partial_scratch, batch);
-            vp.linear_pre_fwht(dev, n2_ref, &b, &scratch.partial_scratch, batch);
+            false
         } else {
             layer.wv.linear_maybe_npu(
                 dev,
                 npu_prefill,
-                &normed_inputs[2],
+                &normed_inputs[v_in_idx],
                 &v_raw,
                 &scratch.partial_scratch,
                 batch,
             );
-            vp.linear(dev, &normed_inputs[2], &b, &scratch.partial_scratch, batch);
-        }
-        Some(b)
-    } else if shared_swa_norm
-        && n0_fwht_q8_ready
-        && layer.wv.linear_prequantized_fwht_q8_1_blocksum(
-            dev,
-            &scratch.x_q8_qs,
-            &scratch.x_q8_scales,
-            &scratch.x_q8_sums,
-            &v_raw,
-        )
-    {
-        None
-    } else if shared_swa_norm
-        && let Some(n0) = &n0_rot_buf
-        && layer.wv.expects_fwht_input()
-    {
-        layer
-            .wv
-            .linear_pre_fwht(dev, n0, &v_raw, &scratch.partial_scratch, batch);
-        None
-    } else if batch == 1 && layer.wv.supports_fwht_q8_1_dp4a(dev) {
-        layer.wv.linear_with_q8_1_blocksum(
-            dev,
-            &normed_inputs[2],
-            &v_raw,
-            &scratch.partial_scratch,
-            &scratch.x_q8_qs_alt,
-            &scratch.x_q8_scales_alt,
-            &scratch.x_q8_sums_alt,
-            1,
-        );
-        None
-    } else {
-        layer.wv.linear_maybe_npu(
-            dev,
-            npu_prefill,
-            &normed_inputs[2],
-            &v_raw,
-            &scratch.partial_scratch,
-            batch,
-        );
-        None
+            false
+        };
+        (kd, vd, n0_fwht_q8_ready, n0_rot_buf)
     };
+    let k_dyn = has_k_dyn.then_some(&k_dyn_buf);
+    let v_dyn = has_v_dyn.then_some(&v_dyn_buf);
 
     let k_state = seq
         .conv_states
@@ -2076,8 +2694,6 @@ fn gpu_inkling2_visit(
         .entry(conv_slot_base + 1)
         .or_insert_with(|| dev.zeros_f32(hist * kv_dim))
         .clone();
-    let k_conv_out = dev.empty_f32(batch * kv_dim);
-    let v_conv_out = dev.empty_f32(batch * kv_dim);
     let k_res_scale = 1.0 / (((if k_dyn.is_some() { 2 } else { 1 }) * k_conv + 1) as f32).sqrt();
     let v_res_scale = 1.0 / (((if v_dyn.is_some() { 2 } else { 1 }) * k_conv + 1) as f32).sqrt();
     shortconv::causal_shortconv(
@@ -2085,7 +2701,7 @@ fn gpu_inkling2_visit(
         &k_raw,
         &k_state,
         &layer.attn_k_conv,
-        k_dyn.as_ref(),
+        k_dyn,
         &k_conv_out,
         batch,
         nkv,
@@ -2099,7 +2715,7 @@ fn gpu_inkling2_visit(
         &v_raw,
         &v_state,
         &layer.attn_v_conv,
-        v_dyn.as_ref(),
+        v_dyn,
         &v_conv_out,
         batch,
         nkv,
@@ -2109,17 +2725,17 @@ fn gpu_inkling2_visit(
         v_res_scale,
     );
 
-    // L2-clip Q, K, R; weightless V-RMSNorm
-    let q_clipped = dev.empty_f32(batch * nh * hd);
-    let k_clipped = dev.empty_f32(batch * kv_dim);
-    let v_normed = dev.empty_f32(batch * kv_dim);
-    norm::l2_clip_rows(
+    // L2-clip Q, K, R (with fused tau scale for full-attention layers); weightless V-RMSNorm
+    let tau_opt = if !layer.is_swa { Some(tau_gpu) } else { None };
+    norm::l2_clip_rows_tau(
         dev,
         &scratch.q,
         layer.attn_q_clip.as_ref(),
+        tau_opt,
         &q_clipped,
         batch * nh,
         hd,
+        nh,
         ink.q_clip,
         eps,
     );
@@ -2135,7 +2751,6 @@ fn gpu_inkling2_visit(
     );
     norm::rms_norm_no_weight(dev, &v_conv_out, &v_normed, batch * nkv, hd, eps);
 
-    let r_raw = dev.empty_f32(batch * nh * ink.n_rel);
     if n0_fwht_q8_ready
         && layer.attn_rel.linear_prequantized_fwht_q8_1_blocksum(
             dev,
@@ -2160,23 +2775,18 @@ fn gpu_inkling2_visit(
             batch,
         );
     }
-    let r_clipped = dev.empty_f32(batch * nh * ink.n_rel);
-    norm::l2_clip_rows(
+    norm::l2_clip_rows_tau(
         dev,
         &r_raw,
         layer.attn_rel_clip.as_ref(),
+        tau_opt,
         &r_clipped,
         batch * nh,
         ink.n_rel,
+        nh,
         ink.rel_clip,
         eps,
     );
-
-    if !layer.is_swa {
-        // Multiply Q and R by log-position scale tau 100% on GPU
-        scale_rows_by_vec(dev, &q_clipped, tau_gpu, batch, nh * hd);
-        scale_rows_by_vec(dev, &r_clipped, tau_gpu, batch, nh * ink.n_rel);
-    }
 
     rope::kv_write_only(
         dev,
@@ -2194,7 +2804,6 @@ fn gpu_inkling2_visit(
         kv.config.dtype.is_q8(),
     );
 
-    let sink_logits = dev.empty_f32(batch * nh);
     if n0_fwht_q8_ready
         && layer.attn_sink_proj.linear_prequantized_fwht_q8_1_blocksum(
             dev,
@@ -2230,7 +2839,7 @@ fn gpu_inkling2_visit(
         0
     };
     let attn_scale = cfg.frontier.attn_scale.unwrap_or(1.0 / (hd as f32).sqrt());
-    attention::relpos_flash_attention(
+    attention::relpos_flash_attention_with_split(
         dev,
         &q_clipped,
         &r_clipped,
@@ -2240,6 +2849,7 @@ fn gpu_inkling2_visit(
         &kv.k_layers[visit_idx],
         &kv.v_layers[visit_idx],
         &scratch.attn_out,
+        Some(&scratch.attn_split_out),
         start_pos,
         batch,
         nh,
@@ -2254,59 +2864,103 @@ fn gpu_inkling2_visit(
         kv.config.dtype.is_q8(),
     );
 
-    let attn_gate = dev.empty_f32(batch * nh * hd);
-    if n0_fwht_q8_ready
-        && layer.wqkv_gate.linear_prequantized_fwht_q8_1_blocksum(
+    if !gate_done {
+        if n0_fwht_q8_ready
+            && layer.wqkv_gate.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &attn_gate,
+            )
+        {
+        } else if let Some(n0) = &n0_rot_buf
+            && layer.wqkv_gate.expects_fwht_input()
+        {
+            layer
+                .wqkv_gate
+                .linear_pre_fwht(dev, n0, &attn_gate, &scratch.partial_scratch, batch);
+        } else {
+            layer.wqkv_gate.linear_maybe_npu(
+                dev,
+                npu_prefill,
+                &normed_inputs[0],
+                &attn_gate,
+                &scratch.partial_scratch,
+                batch,
+            );
+        }
+    }
+    if batch == 1
+        && layer.wo.can_gemv_q8_0_b1()
+        && crate::scratch::use_dp4a_unfused_gemv(dev)
+        && dev.supports_f16
+        && (nh * hd).is_multiple_of(32)
+        && (nh * hd) / 32 <= scratch.x_q8_scales.len
+        && scratch.x_q8_qs.len.is_multiple_of(4)
+    {
+        activation::sigmoid_mul_q8_1(
+            dev,
+            &scratch.attn_out,
+            &attn_gate,
+            None,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            1,
+            nh * hd,
+        );
+        if !layer.wo.linear_prequantized_q8_1(
             dev,
             &scratch.x_q8_qs,
             &scratch.x_q8_scales,
-            &scratch.x_q8_sums,
-            &attn_gate,
-        )
-    {
-    } else if let Some(n0) = &n0_rot_buf
-        && layer.wqkv_gate.expects_fwht_input()
-    {
-        layer
-            .wqkv_gate
-            .linear_pre_fwht(dev, n0, &attn_gate, &scratch.partial_scratch, batch);
+            &scratch.x,
+        ) {
+            activation::sigmoid_mul(
+                dev,
+                &scratch.attn_out,
+                &attn_gate,
+                &scratch.attn_out,
+                nh * hd,
+            );
+            layer.wo.linear_with_q8_1(
+                dev,
+                &scratch.attn_out,
+                &scratch.x,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                1,
+            );
+        }
     } else {
-        layer.wqkv_gate.linear_maybe_npu(
-            dev,
-            npu_prefill,
-            &normed_inputs[0],
-            &attn_gate,
-            &scratch.partial_scratch,
-            batch,
-        );
-    }
-    activation::sigmoid_mul(
-        dev,
-        &scratch.attn_out,
-        &attn_gate,
-        &scratch.attn_out,
-        batch * nh * hd,
-    );
-    if batch == 1 && layer.wo.supports_fwht_q8_1_dp4a(dev) {
-        layer.wo.linear_with_q8_1_blocksum(
+        activation::sigmoid_mul(
             dev,
             &scratch.attn_out,
-            &scratch.x,
-            &scratch.partial_scratch,
-            &scratch.x_q8_qs_alt,
-            &scratch.x_q8_scales_alt,
-            &scratch.x_q8_sums_alt,
-            1,
-        );
-    } else {
-        layer.wo.linear_maybe_npu(
-            dev,
-            npu_prefill,
+            &attn_gate,
             &scratch.attn_out,
-            &scratch.x,
-            &scratch.partial_scratch,
-            batch,
+            batch * nh * hd,
         );
+        if batch == 1 && layer.wo.supports_fwht_q8_1_dp4a(dev) {
+            layer.wo.linear_with_q8_1_blocksum(
+                dev,
+                &scratch.attn_out,
+                &scratch.x,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs_alt,
+                &scratch.x_q8_scales_alt,
+                &scratch.x_q8_sums_alt,
+                1,
+            );
+        } else {
+            layer.wo.linear_maybe_npu(
+                dev,
+                npu_prefill,
+                &scratch.attn_out,
+                &scratch.x,
+                &scratch.partial_scratch,
+                batch,
+            );
+        }
     }
     if let Some(d) = dist
         && d.is_tp()
@@ -2320,7 +2974,6 @@ fn gpu_inkling2_visit(
         .entry(conv_slot_base + 2)
         .or_insert_with(|| dev.zeros_f32(hist * h))
         .clone();
-    let attn_post_out = dev.empty_f32(batch * h);
     let post_scale = 1.0 / ((k_conv + 1) as f32).sqrt();
     shortconv::causal_shortconv(
         dev,
@@ -2338,42 +2991,74 @@ fn gpu_inkling2_visit(
     );
 
     if phys_idx.is_multiple_of(ink.attn_res_block_size.max(1)) {
-        blocks.push(cur_gpu);
+        blocks.push_into_slot(dev, &cur_gpu, batch * h, bank_slots);
     } else {
         add_inplace(dev, &attn_post_out, &cur_gpu, batch * h);
     }
 
     // FFN Block Attention Residual + Optional Loop Control + SiTU MoE + Post ShortConv (100% GPU)
     let ffn_inp = attn_post_out;
-    let ffn_mixed = blocks.mix(dev, &ffn_inp, &layer.ffn_res_query, 1, batch, h, eps);
-    let ffn_ctrl = if let (Some(msgs), Some(lc)) = (messages_opt, loop_ctrl_opt) {
-        let m_buf = dev.empty_f32(batch * h);
-        copy_slice(dev, msgs, &m_buf, 3 * batch * h, 0, batch * h);
-        gpu_loop_control(
-            dev,
-            &ffn_mixed,
-            &m_buf,
-            &lc.ctrl_down[3],
-            &lc.ctrl_gain[3],
-            &lc.ctrl_forget[3],
-            batch,
-            h,
-            eps,
-            &scratch.partial_scratch,
-        )
-    } else {
-        ffn_mixed
-    };
-    norm::rms_norm(
+    blocks.mix_into(
         dev,
-        &ffn_ctrl,
-        &layer.ffn_norm,
-        &scratch.normed,
+        &ffn_inp,
+        &layer.ffn_res_query,
+        1,
         batch,
         h,
         eps,
+        &ffn_mixed,
     );
-    let moe_raw = dev.empty_f32(batch * h);
+    let (ffn_ctrl_buf, ffn_ctrl_off) = if let (Some(msgs), Some(lc)) = (messages_opt, loop_ctrl_opt)
+    {
+        let off3 = 3 * batch * h;
+        gpu_loop_control_into(
+            dev,
+            &ffn_mixed,
+            0,
+            msgs,
+            off3,
+            &lc.ctrl_down[3],
+            &lc.ctrl_gain[3],
+            &lc.ctrl_forget[3],
+            &ctrl_out,
+            off3,
+            batch,
+            h,
+            eps,
+            &lc_gcat,
+            &lc_gate,
+            &lc_gain,
+            &lc_forget,
+            scratch,
+        );
+        (&ctrl_out, off3)
+    } else {
+        (&ffn_mixed, 0)
+    };
+    let prequantized_moe_q8 = if can_rms_q8 {
+        norm::rms_norm_to_q8_1_offset(
+            dev,
+            ffn_ctrl_buf,
+            ffn_ctrl_off,
+            &layer.ffn_norm,
+            Some(&scratch.normed),
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            batch,
+            h,
+            eps,
+        );
+        true
+    } else {
+        let src_f = if ffn_ctrl_off == 0 {
+            ffn_ctrl_buf
+        } else {
+            copy_slice(dev, ffn_ctrl_buf, &moe_raw, ffn_ctrl_off, 0, batch * h);
+            &moe_raw
+        };
+        norm::rms_norm(dev, src_f, &layer.ffn_norm, &scratch.normed, batch, h, eps);
+        false
+    };
     let ffn_in = scratch.normed.clone();
     match &layer.ffn {
         Inkling2FfnWeights::Frontier(f) => {
@@ -2399,6 +3084,7 @@ fn gpu_inkling2_visit(
                 &ffn_in,
                 &moe_raw,
                 batch,
+                prequantized_moe_q8,
                 scratch,
             )?;
         }
@@ -2414,7 +3100,6 @@ fn gpu_inkling2_visit(
         .entry(conv_slot_base + 3)
         .or_insert_with(|| dev.zeros_f32(hist * h))
         .clone();
-    let ffn_conv_out = dev.empty_f32(batch * h);
     shortconv::causal_shortconv(
         dev,
         &moe_raw,
@@ -2685,6 +3370,33 @@ fn gpu_forward_inkling2_core(
     let run_lm_head = scoped.as_ref().is_none_or(|s| s.opts.run_lm_head);
     let capture_hidden = scoped.as_ref().is_some_and(|s| s.opts.capture_layer_hidden);
     let attn_res_block_size = ink.attn_res_block_size.max(1);
+    let ctrl_rank = weights
+        .loop_ctrls
+        .first()
+        .map_or(1, |lc| lc.ctrl_down[0].rows());
+    let k_conv = ink.shortconv_kernel.max(2);
+    let tp_ws_s = if is_tp { dist.unwrap().world_size() } else { 1 };
+    let (init_embed_out, lc_msgs_buf, prelude_cur_buf, final_cur_buf, last_h_buf, mut bank_slots) = {
+        let s = scratch.ensure_inkling2_visit(
+            dev,
+            batch,
+            h,
+            cfg.n_heads / tp_ws_s,
+            cfg.n_kv_heads / tp_ws_s,
+            cfg.head_dim,
+            ink.n_rel,
+            k_conv,
+            ctrl_rank,
+        );
+        (
+            s.visit_out_b.clone(),
+            s.lc_msgs.clone(),
+            s.prelude_cur.clone(),
+            s.final_cur.clone(),
+            s.last_h.clone(),
+            std::mem::take(&mut s.bank_slots),
+        )
+    };
 
     let mut blocks = DepthBank::default();
     let mut cur = if !run_embed {
@@ -2706,9 +3418,9 @@ fn gpu_forward_inkling2_core(
                 scratch,
                 batch * h,
             )?;
-            blocks.push(blk_buf);
+            blocks.push(dev, blk_buf, batch * h);
         }
-        let cur_buf = dev.empty_f32(batch * h);
+        let cur_buf = init_embed_out.clone();
         dist_pp_recv_residual(
             dev,
             &*d.comm,
@@ -2722,7 +3434,7 @@ fn gpu_forward_inkling2_core(
     } else {
         let t_emb = Instant::now();
         let tok_buf = scratch.upload_tokens_in_place(dev, tokens);
-        let raw_emb = dev.empty_f32(batch * h);
+        let raw_emb = last_h_buf.clone();
         if let Some(d) = dist
             && d.vocab_sharded
         {
@@ -2741,8 +3453,7 @@ fn gpu_forward_inkling2_core(
         let tok_norm = weights.tok_norm.as_ref().ok_or_else(|| {
             ModelError::Unsupported("missing tok_norm on initial Inkling2 stage".to_owned())
         })?;
-        let normed = dev.empty_f32(batch * h);
-        norm::rms_norm(dev, &raw_emb, tok_norm, &normed, batch, h, eps);
+        norm::rms_norm(dev, &raw_emb, tok_norm, &init_embed_out, batch, h, eps);
         if let Some(sc) = scoped.as_mut() {
             if sc.opts.sync_profile {
                 let _ = dev.sync();
@@ -2750,7 +3461,7 @@ fn gpu_forward_inkling2_core(
             }
             sc.profile.active_bytes += token_embd.gpu_bytes();
         }
-        normed
+        init_embed_out
     };
 
     let tau_host: Vec<f32> = (0..batch)
@@ -2779,6 +3490,7 @@ fn gpu_forward_inkling2_core(
                 gl,
                 cur,
                 &mut blocks,
+                &mut bank_slots,
                 None,
                 None,
                 &tau_gpu,
@@ -2790,14 +3502,7 @@ fn gpu_forward_inkling2_core(
                 dist,
                 npu,
             )?;
-            let active_bytes = layer_w.wq.gpu_bytes()
-                + layer_w.wk.gpu_bytes()
-                + layer_w.wv.gpu_bytes()
-                + layer_w.wo.gpu_bytes()
-                + layer_w.wqkv_gate.gpu_bytes()
-                + layer_w.attn_sink_proj.gpu_bytes()
-                + layer_w.attn_rel.gpu_bytes()
-                + layer_w.ffn.gpu_bytes(cfg.n_experts_used);
+            let active_bytes = layer_w.gpu_bytes(cfg.n_experts_used);
             if let Some(sc) = scoped.as_mut() {
                 sc.profile.active_bytes += active_bytes;
                 if sc.opts.sync_profile {
@@ -2836,6 +3541,7 @@ fn gpu_forward_inkling2_core(
                 l,
                 cur,
                 &mut blocks,
+                &mut bank_slots,
                 None,
                 None,
                 &tau_gpu,
@@ -2852,19 +3558,17 @@ fn gpu_forward_inkling2_core(
                 let _ = dev.sync();
             }
         }
-        let prelude_cur = cur.clone();
+        copy_slice(dev, &cur, &prelude_cur_buf, 0, 0, batch * h);
         let prelude_len = blocks.blocks.len();
         for pass in 0..ink.n_passes {
             // All message queries in a pass use the same prior-pass states.
             let previous = if pass > 0 {
-                let mut bank = DepthBank {
-                    blocks: blocks.blocks.get(prelude_len + 1..).unwrap_or(&[]).to_vec(),
-                    flat: None,
-                };
+                let mut bank = DepthBank::from_blocks(
+                    blocks.blocks.get(prelude_len + 1..).unwrap_or(&[]).to_vec(),
+                );
                 let flat = bank.prepare(dev, &cur, batch * h);
-                cur = prelude_cur.clone();
-                blocks.blocks.truncate(prelude_len);
-                blocks.flat = None;
+                cur = prelude_cur_buf.clone();
+                blocks.truncate(prelude_len);
                 Some((flat, bank.blocks.len() + 1))
             } else {
                 None
@@ -2872,9 +3576,18 @@ fn gpu_forward_inkling2_core(
             for ip in ink.core_start..ink.core_end {
                 let lc = &weights.loop_ctrls[ip - ink.core_start];
                 let msgs = previous.as_ref().map(|(flat, count)| {
-                    let out = dev.empty_f32(4 * batch * h);
-                    hyperconn::depth_mix(dev, flat, &lc.msg_query, &out, *count, 4, batch, h, eps);
-                    out
+                    hyperconn::depth_mix(
+                        dev,
+                        flat,
+                        &lc.msg_query,
+                        &lc_msgs_buf,
+                        *count,
+                        4,
+                        batch,
+                        h,
+                        eps,
+                    );
+                    &lc_msgs_buf
                 });
                 cur = gpu_inkling2_visit(
                     dev,
@@ -2884,7 +3597,8 @@ fn gpu_forward_inkling2_core(
                     ip,
                     cur,
                     &mut blocks,
-                    msgs.as_ref(),
+                    &mut bank_slots,
+                    msgs,
                     if pass > 0 { Some(lc) } else { None },
                     &tau_gpu,
                     kv,
@@ -2916,6 +3630,7 @@ fn gpu_forward_inkling2_core(
                 l,
                 cur,
                 &mut blocks,
+                &mut bank_slots,
                 None,
                 None,
                 &tau_gpu,
@@ -2932,6 +3647,10 @@ fn gpu_forward_inkling2_core(
                 let _ = dev.sync();
             }
         }
+    }
+
+    if let Some(s) = scratch.inkling2_visit.as_mut() {
+        s.bank_slots = bank_slots;
     }
 
     if is_pp && rank + 1 < world_size {
@@ -2967,7 +3686,8 @@ fn gpu_forward_inkling2_core(
     }
 
     let final_cur = if let Some(orq) = &weights.output_res_query {
-        blocks.mix(dev, &cur, orq, 1, batch, h, eps)
+        blocks.mix_into(dev, &cur, orq, 1, batch, h, eps, &final_cur_buf);
+        final_cur_buf
     } else {
         cur
     };
@@ -2975,15 +3695,6 @@ fn gpu_forward_inkling2_core(
     if run_lm_head {
         let t_lm = Instant::now();
         let lm_batch = if verify_k > 0 { verify_k.min(batch) } else { 1 };
-        let last_h = dev.empty_f32(lm_batch * h);
-        copy_slice(
-            dev,
-            &final_cur,
-            &last_h,
-            (batch - lm_batch) * h,
-            0,
-            lm_batch * h,
-        );
         let local_vocab = output_head.rows();
         let logits_dst = if lm_batch > 1 {
             scratch.ensure_verify_logits(dev, lm_batch, local_vocab);
@@ -2998,9 +3709,10 @@ fn gpu_forward_inkling2_core(
             && scratch.x_q8_scales.len >= h / 32
             && scratch.x_q8_sums.len >= h / 32
         {
+            copy_slice(dev, &final_cur, &last_h_buf, (batch - 1) * h, 0, h);
             norm::rms_norm_fwht_q8_1_blocksum(
                 dev,
-                &last_h,
+                &last_h_buf,
                 output_norm,
                 &scratch.normed,
                 &scratch.x_q8_qs,
@@ -3017,8 +3729,63 @@ fn gpu_forward_inkling2_core(
                 &scratch.x_q8_sums,
                 logits_dst,
             );
+        } else if lm_batch == 1
+            && h.is_multiple_of(32)
+            && scratch.x_q8_qs.len.is_multiple_of(4)
+            && h / 32 <= scratch.x_q8_scales.len
+            && output_head.can_gemv_q8_0_b1()
+            && crate::scratch::use_dp4a_unfused_gemv(dev)
+            && dev.supports_f16
+        {
+            norm::rms_norm_to_q8_1_offset(
+                dev,
+                &final_cur,
+                (batch - 1) * h,
+                output_norm,
+                None,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                1,
+                h,
+                eps,
+            );
+            if !output_head.linear_prequantized_q8_1(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                logits_dst,
+            ) {
+                copy_slice(dev, &final_cur, &last_h_buf, (batch - 1) * h, 0, h);
+                norm::rms_norm(dev, &last_h_buf, output_norm, &scratch.normed, 1, h, eps);
+                output_head.linear_with_q8_1_blocksum(
+                    dev,
+                    &scratch.normed,
+                    logits_dst,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    1,
+                );
+            }
         } else {
-            norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, lm_batch, h, eps);
+            copy_slice(
+                dev,
+                &final_cur,
+                &last_h_buf,
+                (batch - lm_batch) * h,
+                0,
+                lm_batch * h,
+            );
+            norm::rms_norm(
+                dev,
+                &last_h_buf,
+                output_norm,
+                &scratch.normed,
+                lm_batch,
+                h,
+                eps,
+            );
             output_head.linear_with_q8_1_blocksum(
                 dev,
                 &scratch.normed,

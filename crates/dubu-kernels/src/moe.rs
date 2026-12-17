@@ -643,6 +643,9 @@ fn moe_gate_up_swiglu_q8_0_q8_1_kernel(
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
     k_used: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    #[comptime] act_kind: u32,
 ) {
     let blk = CUBE_POS_X as usize;
     let slot = CUBE_POS_Y as usize;
@@ -722,10 +725,8 @@ fn moe_gate_up_swiglu_q8_0_q8_1_kernel(
         let fg1 = plane_sum(sg1);
         let fu1 = plane_sum(su1);
         if UNIT_POS_PLANE == 0u32 {
-            let a0 = fg0 / (1.0f32 + f32::exp(-fg0));
-            let a1 = fg1 / (1.0f32 + f32::exp(-fg1));
-            sh_act[off] = a0 * fu0;
-            sh_act[off + 1usize] = a1 * fu1;
+            sh_act[off] = moe_act_val(fg0, fu0, situ_beta, situ_linear_beta, act_kind);
+            sh_act[off + 1usize] = moe_act_val(fg1, fu1, situ_beta, situ_linear_beta, act_kind);
         }
         off += n_planes * 2usize;
     }
@@ -1101,6 +1102,9 @@ fn moe_reduce_store_gu_group4(
     m_off: usize,
     cnt: usize,
     off: usize,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    #[comptime] act_kind: u32,
 ) {
     #[unroll]
     for m in 0usize..4usize {
@@ -1109,8 +1113,8 @@ fn moe_reduce_store_gu_group4(
             let fg = plane_sum(acc_g.extract(m));
             let fu = plane_sum(acc_u.extract(m));
             if UNIT_POS_PLANE == 0u32 {
-                let a = fg / (1.0f32 + f32::exp(-fg));
-                sh_act[gm * 32usize + off] = a * fu;
+                sh_act[gm * 32usize + off] =
+                    moe_act_val(fg, fu, situ_beta, situ_linear_beta, act_kind);
             }
         }
     }
@@ -1194,6 +1198,9 @@ fn moe_grouped_gate_up_swiglu_q8_0_q8_1_kernel(
     h: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    #[comptime] act_kind: u32,
 ) {
     let blk = CUBE_POS_X as usize;
     let ex = CUBE_POS_Y as usize;
@@ -1318,15 +1325,55 @@ fn moe_grouped_gate_up_swiglu_q8_0_q8_1_kernel(
                 b += stride;
             }
 
-            moe_reduce_store_gu_group4(ag0, au0, &mut sh_act, 0usize, cnt, off);
+            moe_reduce_store_gu_group4(
+                ag0,
+                au0,
+                &mut sh_act,
+                0usize,
+                cnt,
+                off,
+                situ_beta,
+                situ_linear_beta,
+                act_kind,
+            );
             if cnt > 4usize {
-                moe_reduce_store_gu_group4(ag1, au1, &mut sh_act, 4usize, cnt, off);
+                moe_reduce_store_gu_group4(
+                    ag1,
+                    au1,
+                    &mut sh_act,
+                    4usize,
+                    cnt,
+                    off,
+                    situ_beta,
+                    situ_linear_beta,
+                    act_kind,
+                );
             }
             if cnt > 8usize {
-                moe_reduce_store_gu_group4(ag2, au2, &mut sh_act, 8usize, cnt, off);
+                moe_reduce_store_gu_group4(
+                    ag2,
+                    au2,
+                    &mut sh_act,
+                    8usize,
+                    cnt,
+                    off,
+                    situ_beta,
+                    situ_linear_beta,
+                    act_kind,
+                );
             }
             if cnt > 12usize {
-                moe_reduce_store_gu_group4(ag3, au3, &mut sh_act, 12usize, cnt, off);
+                moe_reduce_store_gu_group4(
+                    ag3,
+                    au3,
+                    &mut sh_act,
+                    12usize,
+                    cnt,
+                    off,
+                    situ_beta,
+                    situ_linear_beta,
+                    act_kind,
+                );
             }
             off += n_planes;
         }
@@ -1558,6 +1605,9 @@ fn moe_grouped_gate_up_swiglu_h2048_w64_kernel(
     h: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    #[comptime] act_kind: u32,
 ) {
     let blk = CUBE_POS_X as usize;
     let ex = CUBE_POS_Y as usize;
@@ -1646,10 +1696,10 @@ fn moe_grouped_gate_up_swiglu_h2048_w64_kernel(
                 let tu1 = plane_sum(du1 * xd * f32::cast_from(d_u1));
 
                 if lane == 0usize {
-                    let s0 = tg0 / (1.0f32 + f32::exp(-tg0));
-                    let s1 = tg1 / (1.0f32 + f32::exp(-tg1));
-                    sh_act[m * 32usize + off0] = s0 * tu0;
-                    sh_act[m * 32usize + off1] = s1 * tu1;
+                    sh_act[m * 32usize + off0] =
+                        moe_act_val(tg0, tu0, situ_beta, situ_linear_beta, act_kind);
+                    sh_act[m * 32usize + off1] =
+                        moe_act_val(tg1, tu1, situ_beta, situ_linear_beta, act_kind);
                 }
             }
         }
@@ -1716,6 +1766,9 @@ fn moe_grouped_gate_up_swiglu_h2048_w32_kernel(
     h: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    #[comptime] act_kind: u32,
 ) {
     let blk = CUBE_POS_X as usize;
     let ex = CUBE_POS_Y as usize;
@@ -1861,10 +1914,10 @@ fn moe_grouped_gate_up_swiglu_h2048_w32_kernel(
                 ));
 
                 if lane == 0usize {
-                    let s0 = tg0 / (1.0f32 + f32::exp(-tg0));
-                    let s1 = tg1 / (1.0f32 + f32::exp(-tg1));
-                    sh_act[m * 32usize + off0] = s0 * tu0;
-                    sh_act[m * 32usize + off1] = s1 * tu1;
+                    sh_act[m * 32usize + off0] =
+                        moe_act_val(tg0, tu0, situ_beta, situ_linear_beta, act_kind);
+                    sh_act[m * 32usize + off1] =
+                        moe_act_val(tg1, tu1, situ_beta, situ_linear_beta, act_kind);
                 }
             }
         }
@@ -2056,6 +2109,9 @@ fn moe_grouped_gate_up_swiglu_wmma_bk64_f16_w32_kernel(
     h: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    #[comptime] act_kind: u32,
 ) {
     let blk = CUBE_POS_X as usize;
     let ex = CUBE_POS_Y as usize;
@@ -2225,7 +2281,7 @@ fn moe_grouped_gate_up_swiglu_wmma_bk64_f16_w32_kernel(
             let cit = col % 16usize;
             let gv = sh_out[tile * 256usize + m * 16usize + cit];
             let uv = sh_out[(2usize + tile) * 256usize + m * 16usize + cit];
-            sh_act[idx] = (gv / (1.0f32 + f32::exp(-gv))) * uv;
+            sh_act[idx] = moe_act_val(gv, uv, situ_beta, situ_linear_beta, act_kind);
         }
         sync_cube();
 
@@ -2445,6 +2501,9 @@ fn moe_grouped_gate_up_swiglu_wmma_f16_w32_kernel(
     h: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    #[comptime] act_kind: u32,
 ) {
     let blk = CUBE_POS_X as usize;
     let ex = CUBE_POS_Y as usize;
@@ -2608,7 +2667,7 @@ fn moe_grouped_gate_up_swiglu_wmma_f16_w32_kernel(
             let cit = col % 16usize;
             let gv = sh_out[tile * 256usize + m * 16usize + cit];
             let uv = sh_out[(2usize + tile) * 256usize + m * 16usize + cit];
-            sh_act[idx] = (gv / (1.0f32 + f32::exp(-gv))) * uv;
+            sh_act[idx] = moe_act_val(gv, uv, situ_beta, situ_linear_beta, act_kind);
         }
         sync_cube();
 
@@ -3135,6 +3194,66 @@ pub fn moe_forward_q8_0_direct(
     down_qs_row_stride_u32: usize,
     down_scales_per_row_u32: usize,
 ) {
+    moe_forward_q8_0_direct_act(
+        dev,
+        gate_qs,
+        gate_scales,
+        up_qs,
+        up_scales,
+        down_qs,
+        down_scales,
+        x_qs,
+        x_scales,
+        top_idx,
+        top_w,
+        act_qs,
+        act_scales,
+        shared_out,
+        out,
+        batch,
+        h,
+        d_ff,
+        k_used,
+        gu_qs_row_stride_u32,
+        gu_scales_per_row_u32,
+        down_qs_row_stride_u32,
+        down_scales_per_row_u32,
+        0,
+        0.0,
+        0.0,
+    );
+}
+
+/// Direct batched (`1 <= batch <= 16`) GPU Q8_0 x Q8_1 MoE forward with configurable activation (`0`=SwiGLU, `2`=SiTU).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_q8_0_direct_act(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_scales: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_scales: &GpuBuffer,
+    down_qs: &GpuBuffer,
+    down_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    act_qs: &GpuBuffer,
+    act_scales: &GpuBuffer,
+    shared_out: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    gu_qs_row_stride_u32: usize,
+    gu_scales_per_row_u32: usize,
+    down_qs_row_stride_u32: usize,
+    down_scales_per_row_u32: usize,
+    act_kind: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+) {
     assert!(
         d_ff.is_multiple_of(32) && h.is_multiple_of(32),
         "moe_forward_q8_0_direct requires h % 32 == 0 and d_ff % 32 == 0"
@@ -3159,6 +3278,9 @@ pub fn moe_forward_q8_0_direct(
             gu_qs_row_stride_u32 as u32,
             gu_scales_per_row_u32 as u32,
             k_used as u32,
+            situ_beta,
+            situ_linear_beta,
+            act_kind,
         );
     }
     dev.record_launch();
@@ -3289,6 +3411,86 @@ pub fn moe_forward_q8_0_grouped(
         down_qs_row_stride_u32,
         down_scales_per_row_u32,
         should_use_wmma_grouped_moe(dev, batch, n_experts, k_used),
+        0,
+        0.0,
+        0.0,
+    );
+}
+
+/// Bucket-sorted grouped prefill (`batch > 16`) GPU Q8_0 x Q8_1 MoE forward with configurable activation (`0`=SwiGLU, `2`=SiTU).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_forward_q8_0_grouped_act(
+    dev: &UmaDevice,
+    gate_qs: &GpuBuffer,
+    gate_scales: &GpuBuffer,
+    up_qs: &GpuBuffer,
+    up_scales: &GpuBuffer,
+    down_qs: &GpuBuffer,
+    down_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    expert_offsets: &GpuBuffer,
+    sorted_tok: &GpuBuffer,
+    sorted_w: &GpuBuffer,
+    slot_to_sorted: &GpuBuffer,
+    grouped_x_qs: &GpuBuffer,
+    grouped_x_scales: &GpuBuffer,
+    grouped_act_qs: &GpuBuffer,
+    grouped_act_scales: &GpuBuffer,
+    grouped_out: &GpuBuffer,
+    shared_out: Option<(&GpuBuffer, &GpuBuffer)>,
+    out: &GpuBuffer,
+    batch: usize,
+    n_experts: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    gu_qs_row_stride_u32: usize,
+    gu_scales_per_row_u32: usize,
+    down_qs_row_stride_u32: usize,
+    down_scales_per_row_u32: usize,
+    act_kind: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+) {
+    moe_forward_q8_0_grouped_impl(
+        dev,
+        gate_qs,
+        gate_scales,
+        up_qs,
+        up_scales,
+        down_qs,
+        down_scales,
+        x_qs,
+        x_scales,
+        top_idx,
+        top_w,
+        expert_offsets,
+        sorted_tok,
+        sorted_w,
+        slot_to_sorted,
+        grouped_x_qs,
+        grouped_x_scales,
+        grouped_act_qs,
+        grouped_act_scales,
+        grouped_out,
+        shared_out,
+        out,
+        batch,
+        n_experts,
+        h,
+        d_ff,
+        k_used,
+        gu_qs_row_stride_u32,
+        gu_scales_per_row_u32,
+        down_qs_row_stride_u32,
+        down_scales_per_row_u32,
+        should_use_wmma_grouped_moe(dev, batch, n_experts, k_used),
+        act_kind,
+        situ_beta,
+        situ_linear_beta,
     );
 }
 
@@ -3359,6 +3561,9 @@ pub fn moe_forward_q8_0_grouped_no_wmma(
         down_qs_row_stride_u32,
         down_scales_per_row_u32,
         false,
+        0,
+        0.0,
+        0.0,
     );
 }
 
@@ -3429,6 +3634,9 @@ pub fn moe_forward_q8_0_grouped_force_wmma(
         down_qs_row_stride_u32,
         down_scales_per_row_u32,
         true,
+        0,
+        0.0,
+        0.0,
     );
 }
 
@@ -3466,6 +3674,9 @@ fn moe_forward_q8_0_grouped_impl(
     down_qs_row_stride_u32: usize,
     down_scales_per_row_u32: usize,
     enable_wmma: bool,
+    act_kind: u32,
+    situ_beta: f32,
+    situ_linear_beta: f32,
 ) {
     let total_slots = batch * k_used;
     unsafe {
@@ -3554,6 +3765,9 @@ fn moe_forward_q8_0_grouped_impl(
                 h as u32,
                 gu_qs_row_stride_u32 as u32,
                 gu_scales_per_row_u32 as u32,
+                situ_beta,
+                situ_linear_beta,
+                act_kind,
             );
         }
     } else if use_wmma_w32 {
@@ -3576,6 +3790,9 @@ fn moe_forward_q8_0_grouped_impl(
                 h as u32,
                 gu_qs_row_stride_u32 as u32,
                 gu_scales_per_row_u32 as u32,
+                situ_beta,
+                situ_linear_beta,
+                act_kind,
             );
         }
     } else if use_h2048_fast {
@@ -3599,6 +3816,9 @@ fn moe_forward_q8_0_grouped_impl(
                     h as u32,
                     gu_qs_row_stride_u32 as u32,
                     gu_scales_per_row_u32 as u32,
+                    situ_beta,
+                    situ_linear_beta,
+                    act_kind,
                 );
             }
         } else {
@@ -3621,6 +3841,9 @@ fn moe_forward_q8_0_grouped_impl(
                     h as u32,
                     gu_qs_row_stride_u32 as u32,
                     gu_scales_per_row_u32 as u32,
+                    situ_beta,
+                    situ_linear_beta,
+                    act_kind,
                 );
             }
         }
@@ -3643,6 +3866,9 @@ fn moe_forward_q8_0_grouped_impl(
                 h as u32,
                 gu_qs_row_stride_u32 as u32,
                 gu_scales_per_row_u32 as u32,
+                situ_beta,
+                situ_linear_beta,
+                act_kind,
             );
         }
     }
@@ -17677,7 +17903,7 @@ fn moe_q4k_row_dot(
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn moe_octet_row_dot_tile8(
-    tables: &[u32],
+    tables: &Shared<[u32]>,
     raw: &[u32],
     x: &[f32],
     exp_row: usize,
@@ -17753,6 +17979,76 @@ fn moe_octet_row_dot_tile8(
 }
 
 #[cube]
+fn moe_tile8_accum_pair(
+    x: &[f32],
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    xb4: usize,
+    xb5: usize,
+    xb6: usize,
+    xb7: usize,
+    cnt: usize,
+    k0: usize,
+    k1: usize,
+    w0: f32,
+    w1: f32,
+    lo: Vector<f32, Const<4>>,
+    hi: Vector<f32, Const<4>>,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
+    let mut r_lo = lo;
+    let mut r_hi = hi;
+    r_lo.insert(
+        0usize,
+        fma(w0, x[xb0 + k0], fma(w1, x[xb0 + k1], r_lo.extract(0usize))),
+    );
+    if cnt > 1usize {
+        r_lo.insert(
+            1usize,
+            fma(w0, x[xb1 + k0], fma(w1, x[xb1 + k1], r_lo.extract(1usize))),
+        );
+    }
+    if cnt > 2usize {
+        r_lo.insert(
+            2usize,
+            fma(w0, x[xb2 + k0], fma(w1, x[xb2 + k1], r_lo.extract(2usize))),
+        );
+    }
+    if cnt > 3usize {
+        r_lo.insert(
+            3usize,
+            fma(w0, x[xb3 + k0], fma(w1, x[xb3 + k1], r_lo.extract(3usize))),
+        );
+    }
+    if cnt > 4usize {
+        r_hi.insert(
+            0usize,
+            fma(w0, x[xb4 + k0], fma(w1, x[xb4 + k1], r_hi.extract(0usize))),
+        );
+    }
+    if cnt > 5usize {
+        r_hi.insert(
+            1usize,
+            fma(w0, x[xb5 + k0], fma(w1, x[xb5 + k1], r_hi.extract(1usize))),
+        );
+    }
+    if cnt > 6usize {
+        r_hi.insert(
+            2usize,
+            fma(w0, x[xb6 + k0], fma(w1, x[xb6 + k1], r_hi.extract(2usize))),
+        );
+    }
+    if cnt > 7usize {
+        r_hi.insert(
+            3usize,
+            fma(w0, x[xb7 + k0], fma(w1, x[xb7 + k1], r_hi.extract(3usize))),
+        );
+    }
+    (r_lo, r_hi)
+}
+
+#[cube]
 fn moe_q5k_row_dot(
     raw: &[u32],
     x: &[f32],
@@ -17796,6 +18092,81 @@ fn moe_q5k_row_dot(
         idx += stride;
     }
     partial
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn moe_q5k_row_dot_tile8(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    xb4: usize,
+    xb5: usize,
+    xb6: usize,
+    xb7: usize,
+    cnt: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
+    let mut lo = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
+    let blocks = cols_u / 256usize;
+    let row_bytes = blocks * 176usize;
+    let row_off = exp_row * row_bytes;
+    let total_items = blocks * 128usize;
+    let mut idx = lane;
+    while idx < total_items {
+        let b_idx = idx / 128usize;
+        let lq = idx % 128usize;
+        let sb_off = row_off + b_idx * 176usize;
+        let d = unpack_f16_lo(moe_read_u16(raw, sb_off));
+        let dmin = unpack_f16_lo(moe_read_u16(raw, sb_off + 2usize));
+        let chunk = lq / 32usize;
+        let l = lq % 32usize;
+        let j0 = chunk * 2usize;
+        let (sc0, mn0) = moe_read_k4_sc_min(raw, sb_off + 4usize, j0);
+        let (sc1, mn1) = moe_read_k4_sc_min(raw, sb_off + 4usize, j0 + 1usize);
+        let qhb = moe_read_u8(raw, sb_off + 16usize + l);
+        let qbyte = moe_read_u8(raw, sb_off + 48usize + lq);
+        let hi0 = select(((qhb >> (j0 as u32)) & 1u32) != 0u32, 16u32, 0u32);
+        let hi1 = select(
+            ((qhb >> ((j0 + 1usize) as u32)) & 1u32) != 0u32,
+            16u32,
+            0u32,
+        );
+        let w0 = d * f32::cast_from(sc0) * f32::cast_from((qbyte & 0x0Fu32) + hi0)
+            - dmin * f32::cast_from(mn0);
+        let w1 = d * f32::cast_from(sc1) * f32::cast_from((qbyte >> 4u32) + hi1)
+            - dmin * f32::cast_from(mn1);
+        let k0 = b_idx * 256usize + chunk * 64usize + l;
+        let (nl, nh) = moe_tile8_accum_pair(
+            x,
+            xb0,
+            xb1,
+            xb2,
+            xb3,
+            xb4,
+            xb5,
+            xb6,
+            xb7,
+            cnt,
+            k0,
+            k0 + 32usize,
+            w0,
+            w1,
+            lo,
+            hi,
+        );
+        lo = nl;
+        hi = nh;
+        idx += stride;
+    }
+    (lo, hi)
 }
 
 #[cube]
@@ -18032,11 +18403,69 @@ fn moe_q5_0_row_dot(
     partial
 }
 
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn moe_q5_0_row_dot_tile8(
+    raw: &[u32],
+    x: &[f32],
+    exp_row: usize,
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    xb4: usize,
+    xb5: usize,
+    xb6: usize,
+    xb7: usize,
+    cnt: usize,
+    cols_u: usize,
+    lane: usize,
+    stride: usize,
+) -> (Vector<f32, Const<4>>, Vector<f32, Const<4>>) {
+    let mut lo = Vector::<f32, Const<4>>::new(0.0f32);
+    let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
+    let blocks = cols_u / 32usize;
+    let row_bytes = blocks * 22usize;
+    let row_off = exp_row * row_bytes;
+    let total_items = blocks * 32usize;
+    let mut idx = lane;
+    while idx < total_items {
+        let b_idx = idx / 32usize;
+        let el = idx % 32usize;
+        let j = el & 15usize;
+        let sb_off = row_off + b_idx * 22usize;
+        let d = unpack_f16_lo(moe_read_u16(raw, sb_off));
+        let qh_byte = moe_read_u8(raw, sb_off + 2usize + (el / 8usize));
+        let xh = ((qh_byte >> ((el & 7usize) as u32)) & 1u32) << 4u32;
+        let qbyte = moe_read_u8(raw, sb_off + 6usize + j);
+        let q_nib = select(el < 16usize, qbyte & 0x0Fu32, qbyte >> 4u32);
+        let w = d * (f32::cast_from(q_nib | xh) - 16.0f32);
+        let k0 = b_idx * 32usize + el;
+        let (nl, nh) = moe_tile8_accum_pair(
+            x, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, k0, k0, w, 0.0f32, lo, hi,
+        );
+        lo = nl;
+        hi = nh;
+        idx += stride;
+    }
+    (lo, hi)
+}
+
+#[cube]
+fn moe_load_iq_tables(tables: &[u32], sh_tables: &mut Shared<[u32]>) {
+    let tid = UNIT_POS_X as usize;
+    sh_tables[tid] = tables[tid];
+    if tid < 16usize {
+        sh_tables[256usize + tid] = tables[256usize + tid];
+    }
+    sync_cube();
+}
+
 // Four adjacent values in each vector. IQ3 and Q8 store the two halves
 // contiguously. The nibble formats place their high half 16 columns later.
 #[cube]
 fn moe_octet_weights(
-    tables: &[u32],
+    tables: &Shared<[u32]>,
     raw: &[u32],
     row: usize,
     cols: usize,
@@ -18131,7 +18560,7 @@ fn moe_octet_weights(
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn moe_ggml_row_dot(
-    tables: &[u32],
+    tables: &Shared<[u32]>,
     raw: &[u32],
     x: &[f32],
     exp_row: usize,
@@ -18164,7 +18593,7 @@ fn moe_ggml_row_dot(
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn moe_ggml_row_dot_tile8(
-    tables: &[u32],
+    tables: &Shared<[u32]>,
     raw: &[u32],
     x: &[f32],
     exp_row: usize,
@@ -18191,56 +18620,14 @@ fn moe_ggml_row_dot_tile8(
         moe_q6k_row_dot_tile8(
             raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, cols_u, lane, stride,
         )
+    } else if fmt == GGML_FMT_Q5_K {
+        moe_q5k_row_dot_tile8(
+            raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, cols_u, lane, stride,
+        )
     } else {
-        let mut lo = Vector::<f32, Const<4>>::new(0.0f32);
-        let mut hi = Vector::<f32, Const<4>>::new(0.0f32);
-        lo.insert(
-            0usize,
-            moe_ggml_row_dot(tables, raw, x, exp_row, xb0, cols_u, lane, stride, fmt),
-        );
-        if cnt > 1usize {
-            lo.insert(
-                1usize,
-                moe_ggml_row_dot(tables, raw, x, exp_row, xb1, cols_u, lane, stride, fmt),
-            );
-        }
-        if cnt > 2usize {
-            lo.insert(
-                2usize,
-                moe_ggml_row_dot(tables, raw, x, exp_row, xb2, cols_u, lane, stride, fmt),
-            );
-        }
-        if cnt > 3usize {
-            lo.insert(
-                3usize,
-                moe_ggml_row_dot(tables, raw, x, exp_row, xb3, cols_u, lane, stride, fmt),
-            );
-        }
-        if cnt > 4usize {
-            hi.insert(
-                0usize,
-                moe_ggml_row_dot(tables, raw, x, exp_row, xb4, cols_u, lane, stride, fmt),
-            );
-        }
-        if cnt > 5usize {
-            hi.insert(
-                1usize,
-                moe_ggml_row_dot(tables, raw, x, exp_row, xb5, cols_u, lane, stride, fmt),
-            );
-        }
-        if cnt > 6usize {
-            hi.insert(
-                2usize,
-                moe_ggml_row_dot(tables, raw, x, exp_row, xb6, cols_u, lane, stride, fmt),
-            );
-        }
-        if cnt > 7usize {
-            hi.insert(
-                3usize,
-                moe_ggml_row_dot(tables, raw, x, exp_row, xb7, cols_u, lane, stride, fmt),
-            );
-        }
-        (lo, hi)
+        moe_q5_0_row_dot_tile8(
+            raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, cols_u, lane, stride,
+        )
     }
 }
 
@@ -18354,15 +18741,25 @@ fn moe_stage1_ggml_raw_kernel(
     let h_u = h as usize;
     let ku = k_used as usize;
 
+    let mut sh_tables = Shared::<[u32]>::new_slice(272usize);
+    if comptime!(
+        gate_fmt == GGML_FMT_IQ3_XXS
+            || gate_fmt == GGML_FMT_IQ4_NL
+            || up_fmt == GGML_FMT_IQ3_XXS
+            || up_fmt == GGML_FMT_IQ4_NL
+    ) {
+        moe_load_iq_tables(tables, &mut sh_tables);
+    }
+
     if row < dff_u {
         let exp_id = top_idx[t * ku + slot] as usize;
         let exp_row = exp_id * dff_u + row;
         let x_base = t * h_u;
         let g_p = moe_ggml_row_dot(
-            tables, gate_raw, x, exp_row, x_base, h_u, lane, stride, gate_fmt,
+            &sh_tables, gate_raw, x, exp_row, x_base, h_u, lane, stride, gate_fmt,
         );
         let u_p = moe_ggml_row_dot(
-            tables, up_raw, x, exp_row, x_base, h_u, lane, stride, up_fmt,
+            &sh_tables, up_raw, x, exp_row, x_base, h_u, lane, stride, up_fmt,
         );
         let g_raw = plane_sum(g_p);
         let u_raw = plane_sum(u_p);
@@ -18402,6 +18799,11 @@ fn moe_stage2_ggml_raw_kernel(
     let dff_u = d_ff as usize;
     let ku = k_used as usize;
 
+    let mut sh_tables = Shared::<[u32]>::new_slice(272usize);
+    if comptime!(down_fmt == GGML_FMT_IQ3_XXS || down_fmt == GGML_FMT_IQ4_NL) {
+        moe_load_iq_tables(tables, &mut sh_tables);
+    }
+
     if row < h_u {
         let mut acc = 0.0f32;
         for slot in 0..ku {
@@ -18411,7 +18813,7 @@ fn moe_stage2_ggml_raw_kernel(
                 let exp_row = exp_id * h_u + row;
                 let a_base = (t * ku + slot) * dff_u;
                 let p = moe_ggml_row_dot(
-                    tables, down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
+                    &sh_tables, down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
                 );
                 acc = fma(w_ex, plane_sum(p), acc);
             }
@@ -18446,6 +18848,11 @@ fn moe_stage2_ggml_raw_split_kernel(
     let dff_u = d_ff as usize;
     let ku = k_used as usize;
 
+    let mut sh_tables = Shared::<[u32]>::new_slice(272usize);
+    if comptime!(down_fmt == GGML_FMT_IQ3_XXS || down_fmt == GGML_FMT_IQ4_NL) {
+        moe_load_iq_tables(tables, &mut sh_tables);
+    }
+
     if row < h_u {
         let idx = t * ku + slot;
         let w_ex = top_w[idx];
@@ -18455,7 +18862,7 @@ fn moe_stage2_ggml_raw_split_kernel(
             let exp_row = exp_id * h_u + row;
             let a_base = idx * dff_u;
             p = moe_ggml_row_dot(
-                tables, down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
+                &sh_tables, down_raw, act_f32, exp_row, a_base, dff_u, lane, stride, down_fmt,
             );
         }
         let s = plane_sum(p);
@@ -18498,6 +18905,15 @@ fn moe_stage1_ggml_raw_grouped_kernel(
     #[comptime] gate_fmt: u32,
     #[comptime] up_fmt: u32,
 ) {
+    let mut sh_tables = Shared::<[u32]>::new_slice(272usize);
+    if comptime!(
+        gate_fmt == GGML_FMT_IQ3_XXS
+            || gate_fmt == GGML_FMT_IQ4_NL
+            || up_fmt == GGML_FMT_IQ3_XXS
+            || up_fmt == GGML_FMT_IQ4_NL
+    ) {
+        moe_load_iq_tables(tables, &mut sh_tables);
+    }
     let ex = CUBE_POS_Y as usize;
     let start = expert_offsets[ex] as usize;
     let end = expert_offsets[ex + 1usize] as usize;
@@ -18557,11 +18973,11 @@ fn moe_stage1_ggml_raw_grouped_kernel(
         };
 
         let (gp_lo, gp_hi) = moe_ggml_row_dot_tile8(
-            tables, gate_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane,
-            stride, gate_fmt,
+            &sh_tables, gate_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u,
+            lane, stride, gate_fmt,
         );
         let (up_lo, up_hi) = moe_ggml_row_dot_tile8(
-            tables, up_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane,
+            &sh_tables, up_raw, x, exp_row, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, cnt, h_u, lane,
             stride, up_fmt,
         );
 
@@ -18638,6 +19054,10 @@ fn moe_stage2_ggml_raw_grouped_kernel(
     d_ff: u32,
     #[comptime] down_fmt: u32,
 ) {
+    let mut sh_tables = Shared::<[u32]>::new_slice(272usize);
+    if comptime!(down_fmt == GGML_FMT_IQ3_XXS || down_fmt == GGML_FMT_IQ4_NL) {
+        moe_load_iq_tables(tables, &mut sh_tables);
+    }
     let ex = CUBE_POS_Y as usize;
     let start = expert_offsets[ex] as usize;
     let end = expert_offsets[ex + 1usize] as usize;
@@ -18669,7 +19089,7 @@ fn moe_stage2_ggml_raw_grouped_kernel(
         let ab7 = (m_base + 7usize) * dff_u;
 
         let (p_lo, p_hi) = moe_ggml_row_dot_tile8(
-            tables,
+            &sh_tables,
             down_raw,
             grouped_act,
             exp_row,
