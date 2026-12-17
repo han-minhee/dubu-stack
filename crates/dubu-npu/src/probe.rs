@@ -483,11 +483,19 @@ fn probe_windows_internal() -> WindowsProbeResult {
     for cand in &qnn_candidates {
         match try_load_dll_symbol(cand, c"QnnInterface_getProviders") {
             Ok(()) => {
-                let device_name = if qnn_arch == "hexagon-v81" {
+                let qnn_ver = crate::backend::qnn_htp::query_qnn_provider_info(cand).ok();
+                let has_ort_qnn =
+                    crate::backend::qnn_htp::windows_ort_qnn::discover_ort_qnn_dll(Some(cand))
+                        .is_some();
+                let mut device_name = if qnn_arch == "hexagon-v81" {
                     "Qualcomm Hexagon NPU (V81 / Snapdragon X2)".to_owned()
                 } else {
                     format!("Qualcomm Hexagon NPU ({qnn_arch})")
                 };
+                if let Some(info) = qnn_ver {
+                    let (cmaj, cmin, cpat) = info.core_api_version;
+                    device_name = format!("{device_name} [QNN {cmaj}.{cmin}.{cpat}]");
+                }
                 let fp =
                     short_fingerprint(&["qualcomm-qnn-htp", qnn_arch, &cand.to_string_lossy()]);
                 found.push(NpuCapability {
@@ -497,8 +505,8 @@ fn probe_windows_internal() -> WindowsProbeResult {
                     device_name,
                     arch_id: qnn_arch.to_owned(),
                     estimated_tops: qnn_tops,
-                    supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::F16],
-                    supports_raw_gemm: false,
+                    supported_dtypes: vec![DType::F16, DType::Q8_0, DType::Q4_0],
+                    supports_raw_gemm: has_ort_qnn,
                     supports_stateful_kv: true,
                     zero_copy: NpuZeroCopyKind::FastRpcSharedMem,
                     runtime_path: Some(cand.clone()),
@@ -693,13 +701,29 @@ fn probe_linux_internal() -> LinuxProbeResult {
 
             if let Some((dev_name, arch_id, tops)) = classify_amd_xdna_pci_id(&vendor, &device) {
                 matched_devices += 1;
-                if fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&dev_path)
-                    .is_ok()
+                if let Ok(xdna_dev) =
+                    crate::backend::amd_xdna::linux_xdna::AmdXdnaDevice::open(&dev_path)
                 {
+                    let summary = xdna_dev.query_summary().ok();
+                    let real_tops = summary
+                        .as_ref()
+                        .filter(|s| s.npu_tops_max > 0)
+                        .map_or(tops, |s| s.npu_tops_max as f64);
+                    let real_name = match &summary {
+                        Some(s) => format!(
+                            "{dev_name} ({}x{} AIE{}.{}, FW {}.{}.{}.{}, {} MHz)",
+                            s.aie_cols,
+                            s.aie_core_rows,
+                            s.aie_version.0,
+                            s.aie_version.1,
+                            s.firmware_version.0,
+                            s.firmware_version.1,
+                            s.firmware_version.2,
+                            s.firmware_version.3,
+                            s.npu_clk_max_mhz
+                        ),
+                        None => dev_name.to_owned(),
+                    };
                     let xrt_path = linux_dlopen_any(&[
                         "/opt/xilinx/xrt/lib/libxrt_coreutil.so.2",
                         "/opt/xilinx/xrt/lib/libxrt_coreutil.so",
@@ -713,16 +737,17 @@ fn probe_linux_internal() -> LinuxProbeResult {
                     } else {
                         NpuBackendKind::AmdXdnaIoctl
                     };
+                    let has_xclbin = crate::backend::amd_xdna::find_xdna_xclbin_dir().is_some();
                     let fp = short_fingerprint(&["amd-xdna", arch_id, &dev_path.to_string_lossy()]);
                     found.push(NpuCapability {
                         available: true,
                         vendor: NpuVendor::AmdXdna,
                         backend,
-                        device_name: dev_name.to_owned(),
+                        device_name: real_name,
                         arch_id: arch_id.to_owned(),
-                        estimated_tops: tops,
+                        estimated_tops: real_tops,
                         supported_dtypes: vec![DType::Q8_0, DType::Q4_0, DType::BF16, DType::F16],
-                        supports_raw_gemm: true,
+                        supports_raw_gemm: has_xclbin,
                         supports_stateful_kv: false,
                         zero_copy: NpuZeroCopyKind::DmaBufSva,
                         runtime_path: xrt_path.or(Some(dev_path)),

@@ -1142,7 +1142,7 @@ impl TransformerModel {
                     .output
                     .as_ref()
                     .unwrap_or(&self.weights.token_embd);
-                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora_dist(
+                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1156,6 +1156,7 @@ impl TransformerModel {
                     None,
                     lora,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
@@ -1183,7 +1184,7 @@ impl TransformerModel {
                 }
             }
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora_dist(
+                crate::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1197,11 +1198,12 @@ impl TransformerModel {
                     None,
                     lora,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
             ModelWeightsVariant::Gemma4(w) => {
-                crate::arch::gemma4::gpu_forward_gemma4_into_scratch_dist(
+                crate::arch::gemma4::gpu_forward_gemma4_into_scratch_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1214,6 +1216,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
@@ -1237,7 +1240,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::Inkling2(w) => {
-                crate::arch::inkling2::gpu_forward_inkling2_into_scratch_dist(
+                crate::arch::inkling2::gpu_forward_inkling2_into_scratch_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1250,11 +1253,12 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
             ModelWeightsVariant::MiniMaxM3(w) => {
-                crate::arch::minimax_m3::gpu_forward_minimax_m3_into_scratch(
+                crate::arch::minimax_m3::gpu_forward_minimax_m3_into_scratch_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1268,11 +1272,12 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     None,
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
             ModelWeightsVariant::Hy4Flash(w) => {
-                crate::arch::hy4_flash::gpu_forward_hy4_flash_into_scratch(
+                crate::arch::hy4_flash::gpu_forward_hy4_flash_into_scratch_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1285,11 +1290,12 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
             ModelWeightsVariant::Ernie55(w) => {
-                crate::arch::ernie55::gpu_forward_ernie55_into_scratch_dist(
+                crate::arch::ernie55::gpu_forward_ernie55_into_scratch_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1302,6 +1308,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
@@ -1568,7 +1575,7 @@ impl TransformerModel {
                 );
             }
             ModelWeightsVariant::Gemma4(w) => {
-                crate::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch(
+                crate::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1581,10 +1588,12 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     verify_k,
+                    self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_verify_last_k_into_scratch_dist(
+                crate::arch::qwen4::gpu_forward_qwen4_verify_last_k_into_scratch_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1597,10 +1606,11 @@ impl TransformerModel {
                     scratch,
                     verify_k,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::MiniMaxM3(w) => {
-                crate::arch::minimax_m3::gpu_forward_minimax_m3_verify_last_k_into_scratch(
+                crate::arch::minimax_m3::gpu_forward_minimax_m3_verify_last_k_into_scratch_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1614,10 +1624,11 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     verify_k,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Hy4Flash(w) => {
-                crate::arch::hy4_flash::gpu_forward_hy4_flash_verify_last_k(
+                crate::arch::hy4_flash::gpu_forward_hy4_flash_verify_last_k_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1631,10 +1642,11 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     verify_k,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Inkling2(w) => {
-                crate::arch::inkling2::gpu_forward_inkling2_verify_last_k_into_scratch(
+                crate::arch::inkling2::gpu_forward_inkling2_verify_last_k_into_scratch_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1648,6 +1660,7 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     verify_k,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Ernie55(_) => {
@@ -1696,7 +1709,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::MiniMaxM3(w) => {
-                crate::arch::minimax_m3::gpu_forward_minimax_m3_scoped(
+                crate::arch::minimax_m3::gpu_forward_minimax_m3_scoped_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1710,10 +1723,11 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Hy4Flash(w) => {
-                crate::arch::hy4_flash::gpu_forward_hy4_flash_scoped(
+                crate::arch::hy4_flash::gpu_forward_hy4_flash_scoped_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1727,10 +1741,11 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Qwen4(w) => {
-                crate::arch::qwen4::gpu_forward_qwen4_scoped_dist(
+                crate::arch::qwen4::gpu_forward_qwen4_scoped_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1743,10 +1758,11 @@ impl TransformerModel {
                     scratch,
                     &mut ctrl,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Gemma4(w) => {
-                crate::arch::gemma4::gpu_forward_gemma4_scoped_dist(
+                crate::arch::gemma4::gpu_forward_gemma4_scoped_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1760,10 +1776,11 @@ impl TransformerModel {
                     scratch,
                     &mut ctrl,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Inkling2(w) => {
-                crate::arch::inkling2::gpu_forward_inkling2_scoped(
+                crate::arch::inkling2::gpu_forward_inkling2_scoped_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1777,10 +1794,11 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Ernie55(w) => {
-                crate::arch::ernie55::gpu_forward_ernie55_scoped(
+                crate::arch::ernie55::gpu_forward_ernie55_scoped_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1794,6 +1812,7 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::DeepSeekV41(_) => {
