@@ -10,8 +10,9 @@ use dubu_kernels::{GpuBuffer, UmaDevice};
 use half::{bf16, f16};
 use rayon::prelude::*;
 
+use crate::arch::HostMoeLayout;
 use crate::config::{ModelArch, ModelConfig, ModelError, Result};
-use crate::scratch::WeightMatrix;
+use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
@@ -21,6 +22,9 @@ pub struct LoadOptions {
     pub use_cache: bool,
     /// Tiered SSD offloading and bounded DRAM hot-cache configuration for Engram / PLE tables.
     pub ssd_offload: SsdOffloadConfig,
+    /// Optional GPU weight heap budget (bytes) before excess matrices/MoE banks spill into Host RAM.
+    /// Overridden by `DUBU_HOST_SPILL_AFTER_GB` when set.
+    pub gpu_weight_budget_bytes: Option<u64>,
 }
 
 impl Default for LoadOptions {
@@ -29,6 +33,315 @@ impl Default for LoadOptions {
             repack_soa: true,
             use_cache: true,
             ssd_offload: SsdOffloadConfig::default(),
+            gpu_weight_budget_bytes: None,
+        }
+    }
+}
+
+/// Resolve the active GPU weight budget from `DUBU_HOST_SPILL_AFTER_GB` or `opts`.
+pub(crate) fn resolve_effective_gpu_weight_budget(opts: &LoadOptions) -> Option<u64> {
+    if let Ok(raw) = std::env::var("DUBU_HOST_SPILL_AFTER_GB") {
+        let s = raw.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "0" | "off" | "none" | "false" | "unlimited") {
+            return None;
+        }
+        if let Ok(gb) = s.parse::<f64>()
+            && gb.is_finite()
+            && gb > 0.0
+        {
+            return Some((gb * (1024.0 * 1024.0 * 1024.0)) as u64);
+        }
+    }
+    opts.gpu_weight_budget_bytes
+}
+
+fn make_dense_matrix_budgeted<'a>(
+    dev: &UmaDevice,
+    layout: HostMatrixLayout,
+    rows: usize,
+    cols: usize,
+    padded_rows: usize,
+    planes: Vec<std::borrow::Cow<'a, [u8]>>,
+) -> WeightMatrix {
+    let est_bytes: u64 = planes.iter().map(|p| p.len() as u64).sum();
+    if !dev.try_reserve_gpu_weight_bytes(est_bytes) {
+        dev.record_host_spilled_bytes(est_bytes);
+        return WeightMatrix::HostSpilled(Box::new(HostSpilledMatrix {
+            layout,
+            rows,
+            cols,
+            padded_rows,
+            planes: planes
+                .into_iter()
+                .map(std::borrow::Cow::into_owned)
+                .collect(),
+        }));
+    }
+    let mut bufs: Vec<GpuBuffer> = planes
+        .into_iter()
+        .map(|p| match p {
+            std::borrow::Cow::Owned(v) => dev.create_u32_from_vec_u8(v),
+            std::borrow::Cow::Borrowed(s) => dev.create_u32_from_bytes(s),
+        })
+        .collect();
+    let mut next = || bufs.remove(0);
+    match layout {
+        HostMatrixLayout::F32 => WeightMatrix::F32 {
+            buf: next(),
+            rows,
+            cols,
+        },
+        HostMatrixLayout::F16Packed => WeightMatrix::F16Packed {
+            buf: next(),
+            rows,
+            cols,
+        },
+        HostMatrixLayout::Bf16Packed => WeightMatrix::Bf16Packed {
+            buf: next(),
+            rows,
+            cols,
+        },
+        HostMatrixLayout::Q4_0SoA { scales_per_row_u32 } => WeightMatrix::Q4_0SoA {
+            qs: next(),
+            scales: next(),
+            rows,
+            cols,
+            scales_per_row_u32,
+        },
+        HostMatrixLayout::Q8_0SoA {
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        } => WeightMatrix::Q8_0SoA {
+            qs: next(),
+            scales: next(),
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        },
+        HostMatrixLayout::Q4KSoA => WeightMatrix::Q4KSoA {
+            qs: next(),
+            scales_mins: next(),
+            rows,
+            cols,
+        },
+        HostMatrixLayout::Q5KSoA => WeightMatrix::Q5KSoA {
+            qs: next(),
+            qh: next(),
+            scales_mins: next(),
+            rows,
+            cols,
+        },
+        HostMatrixLayout::Q6KSoA => WeightMatrix::Q6KSoA {
+            ql: next(),
+            qh: next(),
+            scales: next(),
+            rows,
+            cols,
+        },
+        HostMatrixLayout::Q4KDirect => WeightMatrix::Q4KDirect {
+            raw_u32: next(),
+            rows,
+            cols,
+        },
+        HostMatrixLayout::Uq4Bf => WeightMatrix::Uq4Bf {
+            qs: next(),
+            scales_mins: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::UProg24 => WeightMatrix::UProg24 {
+            plane_hi: next(),
+            plane_lo: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::U3Tmac => WeightMatrix::U3Tmac {
+            bitplanes: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::U3Tmac64 => WeightMatrix::U3Tmac64 {
+            bitplanes: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::U2Tmac => WeightMatrix::U2Tmac {
+            bitplanes: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::U2I8 => WeightMatrix::U2I8 {
+            plane_b2: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::U2I8_64 => WeightMatrix::U2I8_64 {
+            plane_b2: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::U3Sliced => WeightMatrix::U3Sliced {
+            plane_b2: next(),
+            plane_b1: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::USpq3Ldlq => WeightMatrix::USpq3Ldlq {
+            plane_b2: next(),
+            plane_b1: next(),
+            scales: next(),
+            outliers: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::URes24 => WeightMatrix::URes24 {
+            plane_base: next(),
+            scales_base: next(),
+            plane_res: next(),
+            scales_res: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::UProg45 => WeightMatrix::UProg45 {
+            plane_b4: next(),
+            plane_b1: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::UProg46 => WeightMatrix::UProg46 {
+            plane_b4: next(),
+            plane_b2: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::U8H => WeightMatrix::U8H {
+            qs: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+        HostMatrixLayout::UXshTcq => WeightMatrix::UXshTcq {
+            trellis_words: next(),
+            scales: next(),
+            rows,
+            cols,
+            padded_rows,
+        },
+    }
+}
+
+fn make_q8_0_matrix_or_spilled(
+    dev: &UmaDevice,
+    qs_bytes: &[u8],
+    scales_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) -> WeightMatrix {
+    let est_bytes = (qs_bytes.len() + scales_bytes.len()) as u64;
+    let spilled = !dev.try_reserve_gpu_weight_bytes(est_bytes);
+    if spilled {
+        dev.record_host_spilled_bytes(est_bytes);
+    }
+    let row_qs_bytes = qs_row_stride_u32 * 4;
+    let row_sc_bytes = scales_per_row_u32 * 4;
+    let limit = dev.max_alloc_bytes;
+    if limit > 0
+        && (qs_bytes.len() as u64 > limit || scales_bytes.len() as u64 > limit)
+        && rows > 1
+        && row_qs_bytes > 0
+        && row_sc_bytes > 0
+        && qs_bytes.len() == rows * row_qs_bytes
+        && scales_bytes.len() == rows * row_sc_bytes
+    {
+        let safe_bytes = (limit as usize * 3 / 4).max(row_qs_bytes.max(row_sc_bytes));
+        let max_by_qs = (safe_bytes / row_qs_bytes).max(1);
+        let max_by_sc = (safe_bytes / row_sc_bytes).max(1);
+        let raw_chunk = max_by_qs.min(max_by_sc).min(rows);
+        let chunk_rows = if raw_chunk >= 64 {
+            (raw_chunk & !63).max(64)
+        } else {
+            raw_chunk
+        };
+        let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let r1 = (r0 + chunk_rows).min(rows);
+            let q_slice = &qs_bytes[r0 * row_qs_bytes..r1 * row_qs_bytes];
+            let s_slice = &scales_bytes[r0 * row_sc_bytes..r1 * row_sc_bytes];
+            let chunk = if spilled {
+                WeightMatrix::HostSpilled(Box::new(HostSpilledMatrix {
+                    layout: HostMatrixLayout::Q8_0SoA {
+                        qs_row_stride_u32,
+                        scales_per_row_u32,
+                    },
+                    rows: r1 - r0,
+                    cols,
+                    padded_rows: r1 - r0,
+                    planes: vec![q_slice.to_vec(), s_slice.to_vec()],
+                }))
+            } else {
+                WeightMatrix::Q8_0SoA {
+                    qs: dev.create_u32_from_bytes(q_slice),
+                    scales: dev.create_u32_from_bytes(s_slice),
+                    rows: r1 - r0,
+                    cols,
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                }
+            };
+            chunks.push(chunk);
+            r0 = r1;
+        }
+        WeightMatrix::RowChunked {
+            chunks,
+            rows,
+            cols,
+            dtype: DType::Q8_0,
+        }
+    } else if spilled {
+        WeightMatrix::HostSpilled(Box::new(HostSpilledMatrix {
+            layout: HostMatrixLayout::Q8_0SoA {
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            },
+            rows,
+            cols,
+            padded_rows: rows,
+            planes: vec![qs_bytes.to_vec(), scales_bytes.to_vec()],
+        }))
+    } else {
+        WeightMatrix::Q8_0SoA {
+            qs: dev.create_u32_from_bytes(qs_bytes),
+            scales: dev.create_u32_from_bytes(scales_bytes),
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
         }
     }
 }
@@ -84,15 +397,18 @@ pub struct TransformerWeights {
     pub output_norm: GpuBuffer,
     pub output: Option<WeightMatrix>,
     pub total_gpu_bytes: u64,
+    /// Bytes of weight matrices / MoE expert banks spilled to Host RAM outside WDDM's GPU heap.
+    pub host_spilled_bytes: u64,
     pub variant: ModelWeightsVariant,
     /// Global layer index offset (`> 0` for non-first Pipeline Parallel stages).
     pub layer_offset: usize,
 }
 
 impl TransformerWeights {
-    /// Bytes held in host-resident mmap/RAM tables (or bounded DRAM hot cache when SSD-offloaded).
+    /// Bytes held in host-resident mmap/RAM tables (or bounded DRAM hot cache when SSD-offloaded),
+    /// plus weight matrices / MoE banks spilled to Host RAM outside the GPU heap cap.
     pub fn host_resident_bytes(&self) -> u64 {
-        match &self.variant {
+        let variant_ram = match &self.variant {
             ModelWeightsVariant::Gemma4(g) => g
                 .per_layer_tok_embd
                 .as_ref()
@@ -104,6 +420,40 @@ impl TransformerWeights {
             ModelWeightsVariant::DeepSeekV41(d) => d.resident_ram_bytes(),
             ModelWeightsVariant::Hy4Flash(h) => h.host_resident_bytes(),
             _ => 0,
+        };
+        variant_ram + self.host_spilled_bytes
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_load(
+        token_embd: WeightMatrix,
+        layers: Vec<LayerWeights>,
+        output_norm: GpuBuffer,
+        output: Option<WeightMatrix>,
+        total_gpu_bytes: u64,
+        variant: ModelWeightsVariant,
+        layer_offset: usize,
+        budget_guard: &dubu_kernels::GpuWeightBudgetGuard,
+    ) -> Self {
+        let (gpu_reserved, host_spilled_bytes, spilled_count) = budget_guard.stats();
+        if host_spilled_bytes > 0 {
+            tracing::info!(
+                gpu_weight_mib = total_gpu_bytes as f64 / (1024.0 * 1024.0),
+                gpu_reserved_mib = gpu_reserved as f64 / (1024.0 * 1024.0),
+                host_spilled_mib = host_spilled_bytes as f64 / (1024.0 * 1024.0),
+                spilled_tensors = spilled_count,
+                "spilled overflow weights to Host RAM to stay within GPU heap budget"
+            );
+        }
+        Self {
+            token_embd,
+            layers,
+            output_norm,
+            output,
+            total_gpu_bytes,
+            host_spilled_bytes,
+            variant,
+            layer_offset,
         }
     }
 
@@ -316,257 +666,154 @@ pub(crate) fn load_shard_matrix(
     let rows = entry.shape[0];
     let cols = entry.shape[1];
     let padded_rows = entry.padded_rows;
-    let wm = match entry.dtype {
-        DType::F32 => {
-            let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
-            WeightMatrix::F32 { buf, rows, cols }
-        }
-        DType::F16 => {
-            let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
-            WeightMatrix::F16Packed { buf, rows, cols }
-        }
-        DType::BF16 => {
-            let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
-            WeightMatrix::Bf16Packed { buf, rows, cols }
-        }
-        DType::Q8_0 => {
-            let qs_bytes = shard.plane_bytes(entry, "qs")?;
-            let scales_bytes = shard.plane_bytes(entry, "scales")?;
-            let (qs_row_stride_u32, scales_per_row_u32) =
-                dubu_core::repack::q8_0_row_strides(cols, false);
-            let row_qs_bytes = qs_row_stride_u32 * 4;
-            let row_sc_bytes = scales_per_row_u32 * 4;
-            let limit = dev.max_alloc_bytes;
-            if limit > 0
-                && (qs_bytes.len() as u64 > limit || scales_bytes.len() as u64 > limit)
-                && rows > 1
-                && row_qs_bytes > 0
-                && row_sc_bytes > 0
-                && qs_bytes.len() == rows * row_qs_bytes
-                && scales_bytes.len() == rows * row_sc_bytes
-            {
-                let safe_bytes = (limit as usize * 3 / 4).max(row_qs_bytes.max(row_sc_bytes));
-                let max_by_qs = (safe_bytes / row_qs_bytes).max(1);
-                let max_by_sc = (safe_bytes / row_sc_bytes).max(1);
-                let raw_chunk = max_by_qs.min(max_by_sc).min(rows);
-                let chunk_rows = if raw_chunk >= 64 {
-                    (raw_chunk & !63).max(64)
-                } else {
-                    raw_chunk
-                };
-                let mut chunks = Vec::with_capacity(rows.div_ceil(chunk_rows));
-                let mut r0 = 0usize;
-                while r0 < rows {
-                    let r1 = (r0 + chunk_rows).min(rows);
-                    let qs =
-                        dev.create_u32_from_bytes(&qs_bytes[r0 * row_qs_bytes..r1 * row_qs_bytes]);
-                    let scales = dev
-                        .create_u32_from_bytes(&scales_bytes[r0 * row_sc_bytes..r1 * row_sc_bytes]);
-                    chunks.push(WeightMatrix::Q8_0SoA {
-                        qs,
-                        scales,
-                        rows: r1 - r0,
-                        cols,
-                        qs_row_stride_u32,
-                        scales_per_row_u32,
-                    });
-                    r0 = r1;
+    let wm = if entry.dtype == DType::Q8_0 {
+        let qs_bytes = shard.plane_bytes(entry, "qs")?;
+        let scales_bytes = shard.plane_bytes(entry, "scales")?;
+        let (qs_row_stride_u32, scales_per_row_u32) =
+            dubu_core::repack::q8_0_row_strides(cols, false);
+        make_q8_0_matrix_or_spilled(
+            dev,
+            qs_bytes,
+            scales_bytes,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        )
+    } else {
+        let (layout, planes): (HostMatrixLayout, Vec<std::borrow::Cow<'_, [u8]>>) =
+            match entry.dtype {
+                DType::F32 => (
+                    HostMatrixLayout::F32,
+                    vec![std::borrow::Cow::Borrowed(
+                        shard.plane_bytes(entry, "data")?,
+                    )],
+                ),
+                DType::F16 => (
+                    HostMatrixLayout::F16Packed,
+                    vec![std::borrow::Cow::Borrowed(
+                        shard.plane_bytes(entry, "data")?,
+                    )],
+                ),
+                DType::BF16 => (
+                    HostMatrixLayout::Bf16Packed,
+                    vec![std::borrow::Cow::Borrowed(
+                        shard.plane_bytes(entry, "data")?,
+                    )],
+                ),
+                DType::UQ4_BF => (
+                    HostMatrixLayout::Uq4Bf,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "qs")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales_mins")?),
+                    ],
+                ),
+                DType::U_PROG24 => (
+                    HostMatrixLayout::UProg24,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_hi")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_lo")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U3_TMAC => (
+                    HostMatrixLayout::U3Tmac,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U3_TMAC_64 => (
+                    HostMatrixLayout::U3Tmac64,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U2_TMAC => (
+                    HostMatrixLayout::U2Tmac,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U2_I8 => (
+                    HostMatrixLayout::U2I8,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U2_I8_64 => (
+                    HostMatrixLayout::U2I8_64,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U3_SLICED => (
+                    HostMatrixLayout::U3Sliced,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b1")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U_SPQ3_LDLQ => (
+                    HostMatrixLayout::USpq3Ldlq,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b1")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "outliers")?),
+                    ],
+                ),
+                DType::U_RES24 => (
+                    HostMatrixLayout::URes24,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_base")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales_base")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_res")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales_res")?),
+                    ],
+                ),
+                DType::U_PROG45 => (
+                    HostMatrixLayout::UProg45,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b4")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b1")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U_PROG46 => (
+                    HostMatrixLayout::UProg46,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b4")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U8_H => (
+                    HostMatrixLayout::U8H,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "qs")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                DType::U_XSH_TCQ => (
+                    HostMatrixLayout::UXshTcq,
+                    vec![
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "trellis_words")?),
+                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                    ],
+                ),
+                other => {
+                    return Err(ModelError::Unsupported(format!(
+                        "unsupported 2D dubu-shard dtype {other:?} for {name}"
+                    )));
                 }
-                WeightMatrix::RowChunked {
-                    chunks,
-                    rows,
-                    cols,
-                    dtype: DType::Q8_0,
-                }
-            } else {
-                let qs = dev.create_u32_from_bytes(qs_bytes);
-                let scales = dev.create_u32_from_bytes(scales_bytes);
-                WeightMatrix::Q8_0SoA {
-                    qs,
-                    scales,
-                    rows,
-                    cols,
-                    qs_row_stride_u32,
-                    scales_per_row_u32,
-                }
-            }
-        }
-        DType::UQ4_BF => {
-            let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
-            let scales_mins = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales_mins")?);
-            WeightMatrix::Uq4Bf {
-                qs,
-                scales_mins,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U_PROG24 => {
-            let plane_hi = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_hi")?);
-            let plane_lo = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_lo")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::UProg24 {
-                plane_hi,
-                plane_lo,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U3_TMAC => {
-            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::U3Tmac {
-                bitplanes,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U3_TMAC_64 => {
-            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::U3Tmac64 {
-                bitplanes,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U2_TMAC => {
-            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::U2Tmac {
-                bitplanes,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U2_I8 => {
-            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::U2I8 {
-                plane_b2,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U2_I8_64 => {
-            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::U2I8_64 {
-                plane_b2,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U3_SLICED => {
-            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
-            let plane_b1 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b1")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::U3Sliced {
-                plane_b2,
-                plane_b1,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U_SPQ3_LDLQ => {
-            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
-            let plane_b1 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b1")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            let outliers = dev.create_u32_from_bytes(shard.plane_bytes(entry, "outliers")?);
-            WeightMatrix::USpq3Ldlq {
-                plane_b2,
-                plane_b1,
-                scales,
-                outliers,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U_RES24 => {
-            let plane_base = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_base")?);
-            let scales_base = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales_base")?);
-            let plane_res = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_res")?);
-            let scales_res = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales_res")?);
-            WeightMatrix::URes24 {
-                plane_base,
-                scales_base,
-                plane_res,
-                scales_res,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U_PROG45 => {
-            let plane_b4 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b4")?);
-            let plane_b1 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b1")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::UProg45 {
-                plane_b4,
-                plane_b1,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U_PROG46 => {
-            let plane_b4 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b4")?);
-            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::UProg46 {
-                plane_b4,
-                plane_b2,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U8_H => {
-            let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::U8H {
-                qs,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U_XSH_TCQ => {
-            let trellis_words =
-                dev.create_u32_from_bytes(shard.plane_bytes(entry, "trellis_words")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            WeightMatrix::UXshTcq {
-                trellis_words,
-                scales,
-                rows,
-                cols,
-                padded_rows,
-            }
-        }
-        other => {
-            return Err(ModelError::Unsupported(format!(
-                "unsupported 2D dubu-shard dtype {other:?} for {name}"
-            )));
-        }
+            };
+        make_dense_matrix_budgeted(dev, layout, rows, cols, padded_rows, planes)
     };
     *bytes_out += wm.gpu_bytes();
     Ok(wm)
@@ -602,103 +849,80 @@ pub(crate) fn load_shard_packed_moe(
     let rows_per_expert = entry.shape[1];
     let cols = entry.shape[2];
     let padded_rows = entry.padded_rows;
-    let proj = match entry.dtype {
-        DType::U_PROG24 => {
-            let plane_hi = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_hi")?);
-            let plane_lo = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_lo")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            crate::arch::PackedMoeProj::UProg24 {
-                plane_hi,
-                plane_lo,
-                scales,
-                n_experts,
-                rows_per_expert,
-                cols,
-                padded_rows,
-            }
-        }
+    let (layout, planes): (HostMoeLayout, Vec<std::borrow::Cow<'_, [u8]>>) = match entry.dtype {
+        DType::U_PROG24 => (
+            HostMoeLayout::UProg24,
+            vec![
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_hi")?),
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_lo")?),
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+            ],
+        ),
         DType::Q8_0 => {
-            let qs = dev.create_u32_from_bytes(shard.plane_bytes(entry, "qs")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
             let (qs_row_stride_u32, scales_per_row_u32) =
                 dubu_core::repack::q8_0_row_strides(cols, false);
-            crate::arch::PackedMoeProj::Q8_0SoA {
-                qs,
-                scales,
-                n_experts,
-                rows_per_expert,
-                cols,
-                qs_row_stride_u32,
-                scales_per_row_u32,
-            }
+            (
+                HostMoeLayout::Q8_0SoA {
+                    qs_row_stride_u32,
+                    scales_per_row_u32,
+                },
+                vec![
+                    std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "qs")?),
+                    std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+                ],
+            )
         }
-        DType::U3_TMAC_64 => {
-            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            crate::arch::PackedMoeProj::U3Tmac64 {
-                bitplanes,
-                scales,
-                n_experts,
-                rows_per_expert,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U2_TMAC => {
-            let bitplanes = dev.create_u32_from_bytes(shard.plane_bytes(entry, "bitplanes")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            crate::arch::PackedMoeProj::U2Tmac {
-                bitplanes,
-                scales,
-                n_experts,
-                rows_per_expert,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U3_SLICED => {
-            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
-            let plane_b1 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b1")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            crate::arch::PackedMoeProj::U3Sliced {
-                plane_b2,
-                plane_b1,
-                scales,
-                n_experts,
-                rows_per_expert,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::U2_I8 => {
-            let plane_b2 = dev.create_u32_from_bytes(shard.plane_bytes(entry, "plane_b2")?);
-            let scales = dev.create_u32_from_bytes(shard.plane_bytes(entry, "scales")?);
-            crate::arch::PackedMoeProj::U2I8 {
-                plane_b2,
-                scales,
-                n_experts,
-                rows_per_expert,
-                cols,
-                padded_rows,
-            }
-        }
-        DType::F32 => {
-            let buf = dev.create_u32_from_bytes(shard.plane_bytes(entry, "data")?);
-            crate::arch::PackedMoeProj::F32 {
-                buf,
-                n_experts,
-                rows_per_expert,
-                cols,
-            }
-        }
+        DType::U3_TMAC_64 => (
+            HostMoeLayout::U3Tmac64,
+            vec![
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+            ],
+        ),
+        DType::U2_TMAC => (
+            HostMoeLayout::U2Tmac,
+            vec![
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+            ],
+        ),
+        DType::U3_SLICED => (
+            HostMoeLayout::U3Sliced,
+            vec![
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b1")?),
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+            ],
+        ),
+        DType::U2_I8 => (
+            HostMoeLayout::U2I8,
+            vec![
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
+                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
+            ],
+        ),
+        DType::F32 => (
+            HostMoeLayout::F32,
+            vec![std::borrow::Cow::Borrowed(
+                shard.plane_bytes(entry, "data")?,
+            )],
+        ),
         other => {
             return Err(ModelError::Unsupported(format!(
                 "unsupported 3D MoE dubu-shard dtype {other:?} for {name}"
             )));
         }
     };
-    *bytes_out += proj.byte_size();
-    Ok(proj)
+    Ok(crate::arch::make_moe_proj_budgeted(
+        dev,
+        layout,
+        n_experts,
+        rows_per_expert,
+        cols,
+        padded_rows,
+        planes,
+        bytes_out,
+    ))
 }
 
 impl TransformerWeights {
@@ -710,6 +934,7 @@ impl TransformerWeights {
         dist: Option<&crate::dist::DistContext>,
     ) -> Result<Self> {
         let _alloc_guard = linux_alloc::LinuxLoadAllocGuard::enter();
+        let budget_guard = dev.begin_weight_budget(resolve_effective_gpu_weight_budget(opts));
         if let Some(d) = dist {
             if shard.header.rank != d.rank() || shard.header.world_size != d.world_size() {
                 return Err(ModelError::Unsupported(format!(
@@ -767,15 +992,16 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             ));
-            return Ok(Self {
+            return Ok(Self::finish_load(
                 token_embd,
-                layers: Vec::new(),
+                Vec::new(),
                 output_norm,
                 output,
                 total_gpu_bytes,
                 variant,
-                layer_offset: 0,
-            });
+                0,
+                &budget_guard,
+            ));
         }
 
         if matches!(cfg.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop) {
@@ -791,15 +1017,16 @@ impl TransformerWeights {
             let layer_offset = dist
                 .filter(|d| d.is_pp())
                 .map_or(0, |d| d.layer_range.start);
-            return Ok(Self {
+            return Ok(Self::finish_load(
                 token_embd,
-                layers: Vec::new(),
+                Vec::new(),
                 output_norm,
                 output,
                 total_gpu_bytes,
                 variant,
                 layer_offset,
-            });
+                &budget_guard,
+            ));
         }
 
         if cfg.arch == ModelArch::Ernie55 {
@@ -815,15 +1042,16 @@ impl TransformerWeights {
             let layer_offset = dist
                 .filter(|d| d.is_pp())
                 .map_or(0, |d| d.layer_range.start);
-            return Ok(Self {
+            return Ok(Self::finish_load(
                 token_embd,
-                layers: Vec::new(),
+                Vec::new(),
                 output_norm,
                 output,
                 total_gpu_bytes,
                 variant,
                 layer_offset,
-            });
+                &budget_guard,
+            ));
         }
 
         if cfg.arch == ModelArch::Qwen4 {
@@ -839,15 +1067,16 @@ impl TransformerWeights {
             let layer_offset = dist
                 .filter(|d| d.is_pp())
                 .map_or(0, |d| d.layer_range.start);
-            return Ok(Self {
+            return Ok(Self::finish_load(
                 token_embd,
-                layers: Vec::new(),
+                Vec::new(),
                 output_norm,
                 output,
                 total_gpu_bytes,
                 variant,
                 layer_offset,
-            });
+                &budget_guard,
+            ));
         }
 
         if cfg.arch == ModelArch::DeepSeekV41 {
@@ -861,15 +1090,16 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             ));
-            return Ok(Self {
+            return Ok(Self::finish_load(
                 token_embd,
-                layers: Vec::new(),
+                Vec::new(),
                 output_norm,
                 output,
                 total_gpu_bytes,
                 variant,
-                layer_offset: 0,
-            });
+                0,
+                &budget_guard,
+            ));
         }
 
         if cfg.arch == ModelArch::Gemma4 {
@@ -886,15 +1116,16 @@ impl TransformerWeights {
             let layer_offset = dist
                 .filter(|d| d.is_pp())
                 .map_or(0, |d| d.layer_range.start);
-            return Ok(Self {
+            return Ok(Self::finish_load(
                 token_embd,
-                layers: Vec::new(),
+                Vec::new(),
                 output_norm,
                 output,
                 total_gpu_bytes,
                 variant,
                 layer_offset,
-            });
+                &budget_guard,
+            ));
         }
 
         if cfg.arch == ModelArch::Hy4Flash {
@@ -908,15 +1139,16 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             ));
-            return Ok(Self {
+            return Ok(Self::finish_load(
                 token_embd,
-                layers: Vec::new(),
+                Vec::new(),
                 output_norm,
                 output,
                 total_gpu_bytes,
                 variant,
-                layer_offset: 0,
-            });
+                0,
+                &budget_guard,
+            ));
         }
 
         if cfg.arch.is_frontier() {
@@ -1066,15 +1298,16 @@ impl TransformerWeights {
             Ok(())
         })?;
 
-        Ok(Self {
+        Ok(Self::finish_load(
             token_embd,
             layers,
             output_norm,
             output,
             total_gpu_bytes,
-            variant: ModelWeightsVariant::Standard,
-            layer_offset: 0,
-        })
+            ModelWeightsVariant::Standard,
+            0,
+            &budget_guard,
+        ))
     }
 
     pub fn load(
@@ -1097,6 +1330,7 @@ impl TransformerWeights {
         if cfg.arch.is_frontier() {
             return Self::load_frontier_dist(dev, gguf, cfg, opts, dist);
         }
+        let budget_guard = dev.begin_weight_budget(resolve_effective_gpu_weight_budget(opts));
         let is_pp = dist.is_some_and(|d| d.is_pp());
         let is_tp = dist.is_some_and(|d| d.is_tp());
         let tp_rank = if is_tp {
@@ -1232,19 +1466,30 @@ impl TransformerWeights {
                     if let Some(&entry) = map.get(name.as_str()) {
                         let (qa, sb) = cfile.tensor_slices(entry)?;
                         let wm = match entry.dtype {
-                            DType::Q4_0 => WeightMatrix::Q4_0SoA {
-                                qs: dev.create_u32_from_bytes(qa),
-                                scales: dev.create_u32_from_bytes(sb),
-                                rows: entry.rows,
-                                cols: entry.cols,
-                                scales_per_row_u32: (entry.cols / 32).div_ceil(2),
-                            },
-                            DType::Q4_K => WeightMatrix::Q4KSoA {
-                                qs: dev.create_u32_from_bytes(qa),
-                                scales_mins: dev.create_u32_from_bytes(sb),
-                                rows: entry.rows,
-                                cols: entry.cols,
-                            },
+                            DType::Q4_0 => make_dense_matrix_budgeted(
+                                dev,
+                                HostMatrixLayout::Q4_0SoA {
+                                    scales_per_row_u32: (entry.cols / 32).div_ceil(2),
+                                },
+                                entry.rows,
+                                entry.cols,
+                                entry.rows,
+                                vec![
+                                    std::borrow::Cow::Borrowed(qa),
+                                    std::borrow::Cow::Borrowed(sb),
+                                ],
+                            ),
+                            DType::Q4_K => make_dense_matrix_budgeted(
+                                dev,
+                                HostMatrixLayout::Q4KSoA,
+                                entry.rows,
+                                entry.cols,
+                                entry.rows,
+                                vec![
+                                    std::borrow::Cow::Borrowed(qa),
+                                    std::borrow::Cow::Borrowed(sb),
+                                ],
+                            ),
                             _ => {
                                 misses.push(name.clone());
                                 continue;
@@ -1475,15 +1720,16 @@ impl TransformerWeights {
             });
         }
 
-        Ok(Self {
+        Ok(Self::finish_load(
             token_embd,
             layers,
             output_norm,
             output,
             total_gpu_bytes,
-            variant: ModelWeightsVariant::Standard,
-            layer_offset: layer_range.start,
-        })
+            ModelWeightsVariant::Standard,
+            layer_range.start,
+            &budget_guard,
+        ))
     }
 
     fn load_frontier_dist(
@@ -1494,6 +1740,7 @@ impl TransformerWeights {
         dist: Option<&crate::dist::DistContext>,
     ) -> Result<Self> {
         let _alloc_guard = linux_alloc::LinuxLoadAllocGuard::enter();
+        let budget_guard = dev.begin_weight_budget(resolve_effective_gpu_weight_budget(opts));
         let is_pp = dist.is_some_and(|d| d.is_pp());
         let pp_rank = dist.map_or(0, |d| d.rank());
         let pp_ws = dist.map_or(1, |d| d.world_size());
@@ -1684,15 +1931,16 @@ impl TransformerWeights {
             _ => unreachable!(),
         };
 
-        Ok(Self {
+        Ok(Self::finish_load(
             token_embd,
-            layers: Vec::new(),
+            Vec::new(),
             output_norm,
             output,
             total_gpu_bytes,
             variant,
             layer_offset,
-        })
+            &budget_guard,
+        ))
     }
 }
 
@@ -2194,76 +2442,115 @@ fn prepare_raw_slice_into(
 }
 
 pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix {
+    let words_to_bytes = |w: Vec<u32>| -> Vec<u8> { bytemuck::cast_slice(&w).to_vec() };
     match p.dtype {
-        DType::F32 => WeightMatrix::F32 {
-            buf: dev.create_u32(&p.words_a),
-            rows: p.rows,
-            cols: p.cols,
-        },
-        DType::F16 => WeightMatrix::F16Packed {
-            buf: dev.create_u32(&p.words_a),
-            rows: p.rows,
-            cols: p.cols,
-        },
-        DType::Q4_0 => WeightMatrix::Q4_0SoA {
-            qs: dev.create_u32(&p.words_a),
-            scales: dev.create_u32(&p.words_b),
-            rows: p.rows,
-            cols: p.cols,
-            scales_per_row_u32: p.scales_per_row_u32,
-        },
+        DType::F32 => make_dense_matrix_budgeted(
+            dev,
+            HostMatrixLayout::F32,
+            p.rows,
+            p.cols,
+            p.rows,
+            vec![std::borrow::Cow::Owned(words_to_bytes(p.words_a))],
+        ),
+        DType::F16 => make_dense_matrix_budgeted(
+            dev,
+            HostMatrixLayout::F16Packed,
+            p.rows,
+            p.cols,
+            p.rows,
+            vec![std::borrow::Cow::Owned(words_to_bytes(p.words_a))],
+        ),
+        DType::Q4_0 => make_dense_matrix_budgeted(
+            dev,
+            HostMatrixLayout::Q4_0SoA {
+                scales_per_row_u32: p.scales_per_row_u32,
+            },
+            p.rows,
+            p.cols,
+            p.rows,
+            vec![
+                std::borrow::Cow::Owned(words_to_bytes(p.words_a)),
+                std::borrow::Cow::Owned(words_to_bytes(p.words_b)),
+            ],
+        ),
         DType::Q8_0 => {
-            let (qs, scales) = if !p.bytes_a.is_empty() {
-                (
-                    dev.create_u32_from_vec_u8(p.bytes_a),
-                    dev.create_u32_from_vec_u8(p.bytes_b),
+            let qs_row_stride_u32 = if p.qs_row_stride_u32 > 0 {
+                p.qs_row_stride_u32
+            } else {
+                p.cols / 4
+            };
+            if !p.bytes_a.is_empty() {
+                make_q8_0_matrix_or_spilled(
+                    dev,
+                    &p.bytes_a,
+                    &p.bytes_b,
+                    p.rows,
+                    p.cols,
+                    qs_row_stride_u32,
+                    p.scales_per_row_u32,
                 )
             } else {
-                (dev.create_u32(&p.words_a), dev.create_u32(&p.words_b))
-            };
-            WeightMatrix::Q8_0SoA {
-                qs,
-                scales,
-                rows: p.rows,
-                cols: p.cols,
-                qs_row_stride_u32: if p.qs_row_stride_u32 > 0 {
-                    p.qs_row_stride_u32
-                } else {
-                    p.cols / 4
-                },
-                scales_per_row_u32: p.scales_per_row_u32,
+                let qb = words_to_bytes(p.words_a);
+                let sb = words_to_bytes(p.words_b);
+                make_q8_0_matrix_or_spilled(
+                    dev,
+                    &qb,
+                    &sb,
+                    p.rows,
+                    p.cols,
+                    qs_row_stride_u32,
+                    p.scales_per_row_u32,
+                )
             }
         }
         DType::Q4_K => {
             if p.is_direct_q4k {
-                WeightMatrix::Q4KDirect {
-                    raw_u32: dev.create_u32(&p.words_a),
-                    rows: p.rows,
-                    cols: p.cols,
-                }
+                make_dense_matrix_budgeted(
+                    dev,
+                    HostMatrixLayout::Q4KDirect,
+                    p.rows,
+                    p.cols,
+                    p.rows,
+                    vec![std::borrow::Cow::Owned(words_to_bytes(p.words_a))],
+                )
             } else {
-                WeightMatrix::Q4KSoA {
-                    qs: dev.create_u32(&p.words_a),
-                    scales_mins: dev.create_u32(&p.words_b),
-                    rows: p.rows,
-                    cols: p.cols,
-                }
+                make_dense_matrix_budgeted(
+                    dev,
+                    HostMatrixLayout::Q4KSoA,
+                    p.rows,
+                    p.cols,
+                    p.rows,
+                    vec![
+                        std::borrow::Cow::Owned(words_to_bytes(p.words_a)),
+                        std::borrow::Cow::Owned(words_to_bytes(p.words_b)),
+                    ],
+                )
             }
         }
-        DType::Q5_K => WeightMatrix::Q5KSoA {
-            qs: dev.create_u32(&p.words_a),
-            qh: dev.create_u32(&p.words_b),
-            scales_mins: dev.create_u32(&p.words_c),
-            rows: p.rows,
-            cols: p.cols,
-        },
-        DType::Q6_K => WeightMatrix::Q6KSoA {
-            ql: dev.create_u32(&p.words_a),
-            qh: dev.create_u32(&p.words_b),
-            scales: dev.create_u32(&p.words_c),
-            rows: p.rows,
-            cols: p.cols,
-        },
+        DType::Q5_K => make_dense_matrix_budgeted(
+            dev,
+            HostMatrixLayout::Q5KSoA,
+            p.rows,
+            p.cols,
+            p.rows,
+            vec![
+                std::borrow::Cow::Owned(words_to_bytes(p.words_a)),
+                std::borrow::Cow::Owned(words_to_bytes(p.words_b)),
+                std::borrow::Cow::Owned(words_to_bytes(p.words_c)),
+            ],
+        ),
+        DType::Q6_K => make_dense_matrix_budgeted(
+            dev,
+            HostMatrixLayout::Q6KSoA,
+            p.rows,
+            p.cols,
+            p.rows,
+            vec![
+                std::borrow::Cow::Owned(words_to_bytes(p.words_a)),
+                std::borrow::Cow::Owned(words_to_bytes(p.words_b)),
+                std::borrow::Cow::Owned(words_to_bytes(p.words_c)),
+            ],
+        ),
         DType::BF16
         | DType::Q3_K
         | DType::Q5_0
