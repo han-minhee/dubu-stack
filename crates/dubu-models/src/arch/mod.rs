@@ -1685,6 +1685,282 @@ pub(crate) fn tp_allreduce_f32_inplace(
     Ok(())
 }
 
+pub(crate) fn packed_moe_supports_b1_blocksum(
+    dev: &UmaDevice,
+    gate: &PackedMoeProj,
+    up: &PackedMoeProj,
+    down: &PackedMoeProj,
+) -> bool {
+    dev.supports_native_dp4a
+        && dev.supports_f16
+        && dev.plane_size_min >= 16
+        && (matches!(
+            (gate, up, down),
+            (
+                PackedMoeProj::UProg24 {
+                    plane_hi: g_hi,
+                    plane_lo: g_lo,
+                    ..
+                },
+                PackedMoeProj::UProg24 {
+                    plane_hi: u_hi,
+                    plane_lo: u_lo,
+                    ..
+                },
+                PackedMoeProj::UProg24 {
+                    plane_hi: d_hi,
+                    plane_lo: d_lo,
+                    ..
+                },
+            ) if g_hi.len.is_multiple_of(2)
+                && g_lo.len.is_multiple_of(2)
+                && u_hi.len.is_multiple_of(2)
+                && u_lo.len.is_multiple_of(2)
+                && d_hi.len.is_multiple_of(2)
+                && d_lo.len.is_multiple_of(2)
+        ) || matches!(
+            (gate, up, down),
+            (
+                PackedMoeProj::U3Sliced {
+                    plane_b2: g_b2,
+                    plane_b1: g_b1,
+                    ..
+                },
+                PackedMoeProj::U3Sliced {
+                    plane_b2: u_b2,
+                    plane_b1: u_b1,
+                    ..
+                },
+                PackedMoeProj::U3Sliced {
+                    plane_b2: d_b2,
+                    plane_b1: d_b1,
+                    ..
+                },
+            ) if g_b2.len.is_multiple_of(2)
+                && g_b1.len.is_multiple_of(2)
+                && u_b2.len.is_multiple_of(2)
+                && u_b1.len.is_multiple_of(2)
+                && d_b2.len.is_multiple_of(2)
+                && d_b1.len.is_multiple_of(2)
+        ) || matches!(
+            (gate, up, down),
+            (
+                PackedMoeProj::U2I8 { plane_b2: g_b2, .. },
+                PackedMoeProj::U2I8 { plane_b2: u_b2, .. },
+                PackedMoeProj::U2I8 { plane_b2: d_b2, .. },
+            ) if g_b2.len.is_multiple_of(2)
+                && u_b2.len.is_multiple_of(2)
+                && d_b2.len.is_multiple_of(2)
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_moe_forward_v3_b1_blocksum(
+    dev: &UmaDevice,
+    gate: &PackedMoeProj,
+    up: &PackedMoeProj,
+    down: &PackedMoeProj,
+    x_q8_qs: &GpuBuffer,
+    x_q8_scales: &GpuBuffer,
+    x_q8_sums: &GpuBuffer,
+    top_idx: &GpuBuffer,
+    top_w: &GpuBuffer,
+    shared_out: Option<&GpuBuffer>,
+    shared_gate: Option<&GpuBuffer>,
+    out_buf: &GpuBuffer,
+    scratch: &ExecutionScratch,
+    in_dim: usize,
+    d_ff_local: usize,
+    k_used: usize,
+    alpha: f32,
+    limit: f32,
+    act_type: u32,
+) -> bool {
+    if !dev.supports_native_dp4a
+        || !dev.supports_f16
+        || dev.plane_size_min < 16
+        || k_used == 0
+        || !in_dim.is_multiple_of(32)
+        || !d_ff_local.is_multiple_of(32)
+        || x_q8_qs.len < (in_dim / 4).next_multiple_of(4)
+        || x_q8_scales.len < in_dim / 32
+        || x_q8_sums.len < in_dim / 32
+        || scratch.q4_moe_act_qs.len < (k_used * d_ff_local / 4).next_multiple_of(4)
+        || scratch.q4_moe_act_sc.len < k_used * d_ff_local / 32
+        || scratch.moe_act_q8_sums.len < k_used * d_ff_local / 32
+    {
+        return false;
+    }
+    match (gate, up, down) {
+        (
+            PackedMoeProj::UProg24 {
+                plane_hi: g_hi,
+                plane_lo: g_lo,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::UProg24 {
+                plane_hi: u_hi,
+                plane_lo: u_lo,
+                scales: u_sc,
+                ..
+            },
+            PackedMoeProj::UProg24 {
+                plane_hi: d_hi,
+                plane_lo: d_lo,
+                scales: d_sc,
+                ..
+            },
+        ) if g_hi.len.is_multiple_of(2)
+            && g_lo.len.is_multiple_of(2)
+            && u_hi.len.is_multiple_of(2)
+            && u_lo.len.is_multiple_of(2)
+            && d_hi.len.is_multiple_of(2)
+            && d_lo.len.is_multiple_of(2) =>
+        {
+            moe::moe_forward_uprog24_q8_1_blocksum(
+                dev,
+                g_hi,
+                g_lo,
+                g_sc,
+                u_hi,
+                u_lo,
+                u_sc,
+                d_hi,
+                d_lo,
+                d_sc,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                top_idx,
+                top_w,
+                &scratch.q4_moe_act_qs,
+                &scratch.q4_moe_act_sc,
+                &scratch.moe_act_q8_sums,
+                shared_out,
+                shared_gate,
+                out_buf,
+                1,
+                in_dim,
+                d_ff_local,
+                k_used,
+                alpha,
+                limit,
+                act_type,
+            );
+            true
+        }
+        (
+            PackedMoeProj::U3Sliced {
+                plane_b2: g_b2,
+                plane_b1: g_b1,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U3Sliced {
+                plane_b2: u_b2,
+                plane_b1: u_b1,
+                scales: u_sc,
+                ..
+            },
+            PackedMoeProj::U3Sliced {
+                plane_b2: d_b2,
+                plane_b1: d_b1,
+                scales: d_sc,
+                ..
+            },
+        ) if g_b2.len.is_multiple_of(2)
+            && g_b1.len.is_multiple_of(2)
+            && u_b2.len.is_multiple_of(2)
+            && u_b1.len.is_multiple_of(2)
+            && d_b2.len.is_multiple_of(2)
+            && d_b1.len.is_multiple_of(2) =>
+        {
+            moe::moe_forward_u3_sliced_q8_1_blocksum(
+                dev,
+                g_b2,
+                g_b1,
+                g_sc,
+                u_b2,
+                u_b1,
+                u_sc,
+                d_b2,
+                d_b1,
+                d_sc,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                top_idx,
+                top_w,
+                &scratch.q4_moe_act_qs,
+                &scratch.q4_moe_act_sc,
+                &scratch.moe_act_q8_sums,
+                shared_out,
+                shared_gate,
+                out_buf,
+                1,
+                in_dim,
+                d_ff_local,
+                k_used,
+                alpha,
+                limit,
+                act_type,
+            );
+            true
+        }
+        (
+            PackedMoeProj::U2I8 {
+                plane_b2: g_b2,
+                scales: g_sc,
+                ..
+            },
+            PackedMoeProj::U2I8 {
+                plane_b2: u_b2,
+                scales: u_sc,
+                ..
+            },
+            PackedMoeProj::U2I8 {
+                plane_b2: d_b2,
+                scales: d_sc,
+                ..
+            },
+        ) if g_b2.len.is_multiple_of(2)
+            && u_b2.len.is_multiple_of(2)
+            && d_b2.len.is_multiple_of(2) =>
+        {
+            moe::moe_forward_u2_i8_q8_1_blocksum(
+                dev,
+                g_b2,
+                g_sc,
+                u_b2,
+                u_sc,
+                d_b2,
+                d_sc,
+                x_q8_qs,
+                x_q8_scales,
+                x_q8_sums,
+                top_idx,
+                top_w,
+                &scratch.q4_moe_act_qs,
+                &scratch.q4_moe_act_sc,
+                &scratch.moe_act_q8_sums,
+                shared_out,
+                shared_gate,
+                out_buf,
+                1,
+                in_dim,
+                d_ff_local,
+                k_used,
+                alpha,
+                limit,
+                act_type,
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn gpu_forward_packed_moe_exec(
     dev: &UmaDevice,
     gate: &PackedMoeProj,
@@ -1701,6 +1977,47 @@ pub(crate) fn gpu_forward_packed_moe_exec(
     p1: f32,
     scratch: &mut ExecutionScratch,
 ) -> Result<()> {
+    if batch == 1
+        && packed_moe_supports_b1_blocksum(dev, gate, up, down)
+        && in_dim.is_multiple_of(32)
+        && d_ff_local.is_multiple_of(32)
+        && ffn_in.len.is_multiple_of(4)
+        && scratch.x_q8_qs.len >= (in_dim / 4).next_multiple_of(4)
+        && scratch.x_q8_scales.len >= in_dim / 32
+        && scratch.x_q8_sums.len >= in_dim / 32
+    {
+        uma_quant_kernels::fwht_rows_block32_q8_1_blocksum(
+            dev,
+            ffn_in,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            in_dim,
+        );
+        if try_moe_forward_v3_b1_blocksum(
+            dev,
+            gate,
+            up,
+            down,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &scratch.q4_moe_top_idx,
+            &scratch.q4_moe_top_w,
+            None,
+            None,
+            out_buf,
+            scratch,
+            in_dim,
+            d_ff_local,
+            k,
+            p0,
+            p1,
+            act_kind,
+        ) {
+            return Ok(());
+        }
+    }
     if batch >= 2 {
         scratch.ensure_mm_moe_slot_out(dev, batch * k * in_dim);
     }

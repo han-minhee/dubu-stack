@@ -183,6 +183,10 @@ pub struct SsdOffloadStats {
     pub direct_io_active: bool,
     pub dram_cache_bytes: u64,
     pub ssd_table_bytes: u64,
+    #[serde(default)]
+    pub ssd_stall_us: u64,
+    #[serde(default)]
+    pub ssd_backend: Option<AsyncBlockStoreBackend>,
 }
 
 impl SsdOffloadStats {
@@ -228,6 +232,8 @@ impl SsdOffloadCounters {
             direct_io_active,
             dram_cache_bytes,
             ssd_table_bytes,
+            ssd_stall_us: 0,
+            ssd_backend: None,
         }
     }
 }
@@ -554,8 +560,51 @@ impl DirectBlockFile {
         })
     }
 
+    pub fn open_read_only(path: &Path, use_direct_io: bool) -> io::Result<Self> {
+        let buffered = Arc::new(OpenOptions::new().read(true).open(path)?);
+        #[cfg(target_os = "linux")]
+        let (direct, direct_active) = if use_direct_io && linux_o_direct_flag() != 0 {
+            use std::os::unix::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(linux_o_direct_flag())
+                .open(path)
+            {
+                Ok(f) => (Some(Arc::new(f)), true),
+                Err(_) => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let direct_active = {
+            let _ = use_direct_io;
+            false
+        };
+
+        Ok(Self {
+            buffered,
+            #[cfg(target_os = "linux")]
+            direct,
+            direct_active: AtomicBool::new(direct_active),
+            advise_dontneed: true,
+        })
+    }
+
     pub fn is_direct_io(&self) -> bool {
         self.direct_active.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn raw_fds(&self) -> (i32, Option<i32>) {
+        use std::os::fd::AsRawFd;
+        let bfd = self.buffered.as_raw_fd();
+        let dfd = if self.direct_active.load(Ordering::Relaxed) {
+            self.direct.as_ref().map(|f| f.as_raw_fd())
+        } else {
+            None
+        };
+        (bfd, dfd)
     }
 
     pub fn write_block_at(&self, offset: u64, src: &[u8]) -> io::Result<()> {
@@ -1338,10 +1387,84 @@ mod tests {
         assert_eq!(st.tier0_hits, 1);
         assert!(st.tier1_hits >= 1);
         assert!(st.hit_rate() > 0.5);
+        assert!(st.ssd_reads >= 1);
+        assert!(st.ssd_bytes_read >= 4096);
+        assert!(store.reads_completed() >= 1);
+        assert!(store.bytes_read() >= 4096);
+        #[cfg(target_os = "linux")]
+        {
+            eprintln!(
+                "linux ssd roundtrip backend={:?} io_uring={} fixed_buffers_registered={} reads={}",
+                store.backend(),
+                store.backend().is_io_uring(),
+                store.fixed_buffers_registered(),
+                store.reads_completed()
+            );
+            if store.backend().is_io_uring() {
+                assert!(store.fixed_buffers_registered());
+            }
+        }
 
         drop(tier);
         drop(store);
         drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ssd_open_read_only_and_fixed_buffer_batch_roundtrip() {
+        let path =
+            std::env::temp_dir().join(format!("dubu_core_ro_ssd_test_{}.bin", std::process::id()));
+        let seed_file = DirectBlockFile::create_new(&path, false).unwrap();
+        let blk0 = vec![0xA5u8; 4096];
+        let blk1 = vec![0x5Cu8; 4096];
+        seed_file.write_block_at(0, &blk0).unwrap();
+        seed_file.write_block_at(4096, &blk1).unwrap();
+        drop(seed_file);
+
+        let ro = Arc::new(DirectBlockFile::open_read_only(&path, true).unwrap());
+        let store = AsyncBlockStore::new(ro.clone(), 4, 4096, 2);
+        #[cfg(target_os = "linux")]
+        eprintln!(
+            "linux ssd read_only backend={:?} io_uring={} fixed_buffers_registered={}",
+            store.backend(),
+            store.backend().is_io_uring(),
+            store.fixed_buffers_registered()
+        );
+        let leases = store
+            .submit_reads_into_leases(&[
+                BlockReadOp {
+                    offset: 0,
+                    byte_len: 4096,
+                },
+                BlockReadOp {
+                    offset: 4096,
+                    byte_len: 4096,
+                },
+            ])
+            .wait();
+        let mut out0 = vec![0u8; 4096];
+        let mut out1 = vec![0u8; 4096];
+        let l0 = leases[0].as_ref().unwrap().clone();
+        let l1 = leases[1].as_ref().unwrap().clone();
+        store.pool().read_lease(&l0, &mut out0).unwrap();
+        store.pool().read_lease(&l1, &mut out1).unwrap();
+        store.pool().release(l0).unwrap();
+        store.pool().release(l1).unwrap();
+        assert_eq!(out0, blk0);
+        assert_eq!(out1, blk1);
+        assert_eq!(store.reads_completed(), 2);
+        assert_eq!(store.bytes_read(), 8192);
+        #[cfg(target_os = "linux")]
+        eprintln!(
+            "linux ssd read_only_post backend={:?} io_uring={} fixed_buffers_registered={}",
+            store.backend(),
+            store.backend().is_io_uring(),
+            store.fixed_buffers_registered()
+        );
+
+        drop(store);
+        drop(ro);
         let _ = std::fs::remove_file(&path);
     }
 }
@@ -1573,12 +1696,680 @@ impl FixedBufferPool {
         slot.generation = slot.generation.wrapping_add(1);
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn registered_iovecs(&self) -> Vec<(usize, usize)> {
+        let guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .map(|s| {
+                (
+                    s.pages.as_ptr() as usize,
+                    s.pages.len() * KV_BLOCK_ALIGN_BYTES,
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn slot_ptr_for_lease(&self, lease: &BufferLease) -> Result<*mut u8> {
+        if lease.len > self.slot_bytes {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease len exceeds slot_bytes".into(),
+            ));
+        }
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard
+            .get_mut(lease.slot)
+            .ok_or_else(|| CoreError::ShapeMismatch("BufferLease invalid slot".into()))?;
+        if !slot.in_use || slot.generation != lease.generation {
+            return Err(CoreError::ShapeMismatch(
+                "BufferLease stale generation or released slot".into(),
+            ));
+        }
+        Ok(slot.pages.as_mut_ptr() as *mut u8)
+    }
 }
+
+#[cfg(target_os = "linux")]
+mod linux_uring {
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr::null_mut;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use super::{AsyncBlockStoreBackend, KV_BLOCK_ALIGN_BYTES};
+
+    const SYS_IO_URING_SETUP: isize = 425;
+    const SYS_IO_URING_ENTER: isize = 426;
+    const SYS_IO_URING_REGISTER: isize = 427;
+
+    const IORING_SETUP_IOPOLL: u32 = 1 << 0;
+    const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+
+    const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+    const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+    const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
+
+    const IORING_REGISTER_BUFFERS: u32 = 0;
+    const IORING_UNREGISTER_BUFFERS: u32 = 1;
+
+    const IORING_OP_READ_FIXED: u8 = 4;
+    const IORING_OP_READ: u8 = 22;
+
+    const IORING_OFF_SQ_RING: i64 = 0;
+    const IORING_OFF_CQ_RING: i64 = 0x8000_000;
+    const IORING_OFF_SQES: i64 = 0x1000_0000;
+
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_SHARED: i32 = 0x01;
+    const MAP_FAILED: *mut c_void = (-1isize) as *mut c_void;
+
+    unsafe extern "C" {
+        fn syscall(number: isize, ...) -> isize;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoVec {
+        iov_base: *mut c_void,
+        iov_len: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoSqringOffsets {
+        head: u32,
+        tail: u32,
+        ring_mask: u32,
+        ring_entries: u32,
+        flags: u32,
+        dropped: u32,
+        array: u32,
+        resv1: u32,
+        user_addr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoCqringOffsets {
+        head: u32,
+        tail: u32,
+        ring_mask: u32,
+        ring_entries: u32,
+        overflow: u32,
+        cqes: u32,
+        flags: u32,
+        resv1: u32,
+        user_addr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoUringParams {
+        sq_entries: u32,
+        cq_entries: u32,
+        flags: u32,
+        sq_thread_cpu: u32,
+        sq_thread_idle: u32,
+        features: u32,
+        wq_fd: u32,
+        resv: [u32; 3],
+        sq_off: IoSqringOffsets,
+        cq_off: IoCqringOffsets,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoUringSqe {
+        opcode: u8,
+        flags: u8,
+        ioprio: u16,
+        fd: i32,
+        off: u64,
+        addr: u64,
+        len: u32,
+        rw_flags: u32,
+        user_data: u64,
+        buf_index: u16,
+        personality: u16,
+        splice_fd_in: i32,
+        pad2: [u64; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoUringCqe {
+        user_data: u64,
+        res: i32,
+        flags: u32,
+    }
+
+    struct RingState {
+        ring_fd: i32,
+        setup_flags: u32,
+        sq_ptr: *mut u8,
+        sq_len: usize,
+        cq_ptr: *mut u8,
+        cq_len: usize,
+        sqes_ptr: *mut IoUringSqe,
+        sqes_len: usize,
+        sq_off: IoSqringOffsets,
+        cq_off: IoCqringOffsets,
+        sq_mask: u32,
+        cq_mask: u32,
+        sq_entries: usize,
+        buffers_registered: bool,
+        n_registered: usize,
+    }
+
+    // SAFETY: Protected by `Mutex<RingState>`; kernel io_uring fds & mmaps are process-wide.
+    unsafe impl Send for RingState {}
+
+    impl Drop for RingState {
+        fn drop(&mut self) {
+            unsafe {
+                if self.buffers_registered {
+                    let _ = syscall(
+                        SYS_IO_URING_REGISTER,
+                        self.ring_fd,
+                        IORING_UNREGISTER_BUFFERS,
+                        null_mut::<c_void>(),
+                        0u32,
+                    );
+                }
+                if !self.sqes_ptr.is_null() {
+                    let _ = munmap(self.sqes_ptr as *mut c_void, self.sqes_len);
+                }
+                if !self.cq_ptr.is_null() {
+                    let _ = munmap(self.cq_ptr as *mut c_void, self.cq_len);
+                }
+                if !self.sq_ptr.is_null() {
+                    let _ = munmap(self.sq_ptr as *mut c_void, self.sq_len);
+                }
+                if self.ring_fd >= 0 {
+                    let _ = close(self.ring_fd);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn encode_backend(b: AsyncBlockStoreBackend) -> u8 {
+        match b {
+            AsyncBlockStoreBackend::LinuxIoUringSqpollIopoll => 0,
+            AsyncBlockStoreBackend::LinuxIoUringSqpoll => 1,
+            AsyncBlockStoreBackend::LinuxIoUring => 2,
+            AsyncBlockStoreBackend::MacOsMtlIo => 3,
+            AsyncBlockStoreBackend::WindowsDirectStorage => 4,
+            AsyncBlockStoreBackend::DirectBlockPool => 5,
+        }
+    }
+
+    #[inline]
+    fn decode_backend(code: u8) -> AsyncBlockStoreBackend {
+        match code {
+            0 => AsyncBlockStoreBackend::LinuxIoUringSqpollIopoll,
+            1 => AsyncBlockStoreBackend::LinuxIoUringSqpoll,
+            2 => AsyncBlockStoreBackend::LinuxIoUring,
+            3 => AsyncBlockStoreBackend::MacOsMtlIo,
+            4 => AsyncBlockStoreBackend::WindowsDirectStorage,
+            _ => AsyncBlockStoreBackend::DirectBlockPool,
+        }
+    }
+
+    pub(crate) struct IoUringContext {
+        ring: Mutex<RingState>,
+        entries: u32,
+        iovec_specs: Vec<(usize, usize)>,
+        backend_code: std::sync::atomic::AtomicU8,
+        broken: AtomicBool,
+    }
+
+    impl IoUringContext {
+        pub(crate) fn new(
+            entries: u32,
+            iovec_specs: &[(usize, usize)],
+            allow_iopoll: bool,
+        ) -> Option<Self> {
+            let mut candidates = Vec::new();
+            if allow_iopoll {
+                candidates.push((
+                    IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL,
+                    AsyncBlockStoreBackend::LinuxIoUringSqpollIopoll,
+                ));
+            }
+            candidates.push((
+                IORING_SETUP_SQPOLL,
+                AsyncBlockStoreBackend::LinuxIoUringSqpoll,
+            ));
+            candidates.push((0u32, AsyncBlockStoreBackend::LinuxIoUring));
+
+            for (flags, backend) in candidates {
+                if let Some(state) = Self::try_init(entries, flags, iovec_specs) {
+                    return Some(Self {
+                        ring: Mutex::new(state),
+                        entries,
+                        iovec_specs: iovec_specs.to_vec(),
+                        backend_code: std::sync::atomic::AtomicU8::new(encode_backend(backend)),
+                        broken: AtomicBool::new(false),
+                    });
+                }
+            }
+            None
+        }
+
+        fn try_init(entries: u32, flags: u32, iovec_specs: &[(usize, usize)]) -> Option<RingState> {
+            let mut params = IoUringParams {
+                flags,
+                sq_thread_idle: if (flags & IORING_SETUP_SQPOLL) != 0 {
+                    200
+                } else {
+                    0
+                },
+                ..Default::default()
+            };
+            let fd = unsafe {
+                syscall(
+                    SYS_IO_URING_SETUP,
+                    entries.max(8) as usize,
+                    &mut params as *mut IoUringParams,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            let ring_fd = fd as i32;
+
+            let sq_len = params.sq_off.array as usize
+                + (params.sq_entries as usize) * std::mem::size_of::<u32>();
+            let cq_len = params.cq_off.cqes as usize
+                + (params.cq_entries as usize) * std::mem::size_of::<IoUringCqe>();
+            let sqes_len = (params.sq_entries as usize) * std::mem::size_of::<IoUringSqe>();
+
+            let sq_ptr = unsafe {
+                mmap(
+                    null_mut(),
+                    sq_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    ring_fd,
+                    IORING_OFF_SQ_RING,
+                )
+            };
+            if sq_ptr == MAP_FAILED {
+                unsafe {
+                    let _ = close(ring_fd);
+                }
+                return None;
+            }
+            let cq_ptr = unsafe {
+                mmap(
+                    null_mut(),
+                    cq_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    ring_fd,
+                    IORING_OFF_CQ_RING,
+                )
+            };
+            if cq_ptr == MAP_FAILED {
+                unsafe {
+                    let _ = munmap(sq_ptr, sq_len);
+                    let _ = close(ring_fd);
+                }
+                return None;
+            }
+            let sqes_ptr = unsafe {
+                mmap(
+                    null_mut(),
+                    sqes_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    ring_fd,
+                    IORING_OFF_SQES,
+                )
+            };
+            if sqes_ptr == MAP_FAILED {
+                unsafe {
+                    let _ = munmap(cq_ptr, cq_len);
+                    let _ = munmap(sq_ptr, sq_len);
+                    let _ = close(ring_fd);
+                }
+                return None;
+            }
+
+            let sq_mask = unsafe {
+                *(sq_ptr as *const u8)
+                    .add(params.sq_off.ring_mask as usize)
+                    .cast::<u32>()
+            };
+            let cq_mask = unsafe {
+                *(cq_ptr as *const u8)
+                    .add(params.cq_off.ring_mask as usize)
+                    .cast::<u32>()
+            };
+
+            let mut buffers_registered = false;
+            let mut n_registered = 0usize;
+            if !iovec_specs.is_empty() {
+                let iovecs: Vec<IoVec> = iovec_specs
+                    .iter()
+                    .map(|&(addr, len)| IoVec {
+                        iov_base: addr as *mut c_void,
+                        iov_len: len,
+                    })
+                    .collect();
+                let reg_rc = unsafe {
+                    syscall(
+                        SYS_IO_URING_REGISTER,
+                        ring_fd,
+                        IORING_REGISTER_BUFFERS,
+                        iovecs.as_ptr(),
+                        iovecs.len() as u32,
+                    )
+                };
+                if reg_rc == 0 {
+                    buffers_registered = true;
+                    n_registered = iovecs.len();
+                }
+            }
+
+            Some(RingState {
+                ring_fd,
+                setup_flags: flags,
+                sq_ptr: sq_ptr as *mut u8,
+                sq_len,
+                cq_ptr: cq_ptr as *mut u8,
+                cq_len,
+                sqes_ptr: sqes_ptr as *mut IoUringSqe,
+                sqes_len,
+                sq_off: params.sq_off,
+                cq_off: params.cq_off,
+                sq_mask,
+                cq_mask,
+                sq_entries: params.sq_entries as usize,
+                buffers_registered,
+                n_registered,
+            })
+        }
+
+        pub(crate) fn backend(&self) -> AsyncBlockStoreBackend {
+            decode_backend(self.backend_code.load(Ordering::Relaxed))
+        }
+
+        pub(crate) fn buffers_registered(&self) -> bool {
+            let guard = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.buffers_registered
+        }
+
+        pub(crate) fn is_broken(&self) -> bool {
+            self.broken.load(Ordering::Relaxed)
+        }
+
+        /// Execute a batch of reads using `IORING_OP_READ_FIXED` into pre-registered
+        /// [`super::FixedBufferPool`] slots. Tuple: `(slot_idx, offset, byte_len, slot_ptr, slot_cap)`.
+        pub(crate) fn submit_reads_fixed(
+            &self,
+            buffered_fd: i32,
+            direct_fd: Option<i32>,
+            reqs: &[(usize, u64, usize, *mut u8, usize)],
+        ) -> io::Result<()> {
+            if reqs.is_empty() {
+                return Ok(());
+            }
+            if self.broken.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "io_uring disabled after filesystem rejection",
+                ));
+            }
+
+            let mut guard = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            match Self::submit_with_state(&guard, buffered_fd, direct_fd, reqs) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    let is_unsup = err.kind() == io::ErrorKind::Unsupported
+                        || matches!(err.raw_os_error(), Some(22) | Some(95));
+                    // Real NVMe/Linux filesystems without hardware poll queues often reject IOPOLL
+                    // at submit time (`EINVAL`/`EOPNOTSUPP`); downgrade once to non-IOPOLL io_uring.
+                    if is_unsup && (guard.setup_flags & IORING_SETUP_IOPOLL) != 0 {
+                        for (flags, backend) in [
+                            (
+                                IORING_SETUP_SQPOLL,
+                                AsyncBlockStoreBackend::LinuxIoUringSqpoll,
+                            ),
+                            (0u32, AsyncBlockStoreBackend::LinuxIoUring),
+                        ] {
+                            if let Some(new_state) =
+                                Self::try_init(self.entries, flags, &self.iovec_specs)
+                            {
+                                *guard = new_state;
+                                self.backend_code
+                                    .store(encode_backend(backend), Ordering::Relaxed);
+                                match Self::submit_with_state(&guard, buffered_fd, direct_fd, reqs)
+                                {
+                                    Ok(()) => return Ok(()),
+                                    Err(err2) => {
+                                        let is_unsup2 = err2.kind() == io::ErrorKind::Unsupported
+                                            || matches!(err2.raw_os_error(), Some(22) | Some(95));
+                                        if is_unsup2 {
+                                            self.broken.store(true, Ordering::Relaxed);
+                                        }
+                                        return Err(err2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if is_unsup {
+                        self.broken.store(true, Ordering::Relaxed);
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        fn submit_with_state(
+            guard: &RingState,
+            buffered_fd: i32,
+            direct_fd: Option<i32>,
+            reqs: &[(usize, u64, usize, *mut u8, usize)],
+        ) -> io::Result<()> {
+            let is_iopoll = (guard.setup_flags & IORING_SETUP_IOPOLL) != 0;
+            let sq_head_ptr =
+                unsafe { guard.sq_ptr.add(guard.sq_off.head as usize) as *const AtomicU32 };
+            let sq_tail_ptr =
+                unsafe { guard.sq_ptr.add(guard.sq_off.tail as usize) as *const AtomicU32 };
+            let sq_flags_ptr =
+                unsafe { guard.sq_ptr.add(guard.sq_off.flags as usize) as *const AtomicU32 };
+            let sq_array_ptr = unsafe { guard.sq_ptr.add(guard.sq_off.array as usize) as *mut u32 };
+
+            let cq_head_ptr =
+                unsafe { guard.cq_ptr.add(guard.cq_off.head as usize) as *const AtomicU32 };
+            let cq_tail_ptr =
+                unsafe { guard.cq_ptr.add(guard.cq_off.tail as usize) as *const AtomicU32 };
+            let cqes_ptr =
+                unsafe { guard.cq_ptr.add(guard.cq_off.cqes as usize) as *const IoUringCqe };
+
+            let max_batch = guard.sq_entries.max(1);
+            for chunk in reqs.chunks(max_batch) {
+                let mut tail = unsafe { (*sq_tail_ptr).load(Ordering::Relaxed) };
+                for (i, &(slot_idx, offset, byte_len, slot_ptr, slot_cap)) in
+                    chunk.iter().enumerate()
+                {
+                    if byte_len == 0 {
+                        continue;
+                    }
+                    // Wait for SQ slot if SQPOLL kernel thread is still draining earlier entries.
+                    while tail.wrapping_sub(unsafe { (*sq_head_ptr).load(Ordering::Acquire) })
+                        >= guard.sq_entries as u32
+                    {
+                        std::hint::spin_loop();
+                    }
+                    let idx = (tail & guard.sq_mask) as usize;
+                    let use_direct = direct_fd.is_some()
+                        && offset.is_multiple_of(KV_BLOCK_ALIGN_BYTES as u64)
+                        && (byte_len.is_multiple_of(KV_BLOCK_ALIGN_BYTES) || is_iopoll);
+                    let fd = if use_direct {
+                        direct_fd.unwrap_or(buffered_fd)
+                    } else if is_iopoll {
+                        // IOPOLL strictly requires an O_DIRECT fd; allow downgrade/fallback.
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "IORING_SETUP_IOPOLL requires 4KiB-aligned O_DIRECT file",
+                        ));
+                    } else {
+                        buffered_fd
+                    };
+                    let read_len = if use_direct {
+                        crate::dtype::align_up(byte_len, KV_BLOCK_ALIGN_BYTES).min(slot_cap)
+                    } else {
+                        byte_len
+                    };
+                    let use_fixed = guard.buffers_registered && slot_idx < guard.n_registered;
+                    let sqe = IoUringSqe {
+                        opcode: if use_fixed {
+                            IORING_OP_READ_FIXED
+                        } else {
+                            IORING_OP_READ
+                        },
+                        flags: 0,
+                        ioprio: 0,
+                        fd,
+                        off: offset,
+                        addr: slot_ptr as u64,
+                        len: read_len as u32,
+                        rw_flags: 0,
+                        user_data: i as u64 + 1,
+                        buf_index: if use_fixed { slot_idx as u16 } else { 0 },
+                        personality: 0,
+                        splice_fd_in: 0,
+                        pad2: [0, 0],
+                    };
+                    unsafe {
+                        *guard.sqes_ptr.add(idx) = sqe;
+                        *sq_array_ptr.add(idx) = idx as u32;
+                    }
+                    tail = tail.wrapping_add(1);
+                }
+
+                let submitted_count = chunk.iter().filter(|r| r.2 > 0).count() as u32;
+                if submitted_count == 0 {
+                    continue;
+                }
+                unsafe {
+                    (*sq_tail_ptr).store(tail, Ordering::Release);
+                }
+
+                let mut to_submit = submitted_count;
+                let mut completed = 0u32;
+                let mut first_err: Option<io::Error> = None;
+                while completed < submitted_count {
+                    let sq_flags = unsafe { (*sq_flags_ptr).load(Ordering::Acquire) };
+                    let need_wakeup = (guard.setup_flags & IORING_SETUP_SQPOLL) != 0
+                        && (sq_flags & IORING_SQ_NEED_WAKEUP) != 0;
+                    let enter_flags = IORING_ENTER_GETEVENTS
+                        | if need_wakeup {
+                            IORING_ENTER_SQ_WAKEUP
+                        } else {
+                            0
+                        };
+                    let rem = submitted_count - completed;
+                    let rc = unsafe {
+                        syscall(
+                            SYS_IO_URING_ENTER,
+                            guard.ring_fd,
+                            to_submit,
+                            rem,
+                            enter_flags,
+                            null_mut::<c_void>(),
+                            0usize,
+                        )
+                    };
+                    if rc < 0 {
+                        let os_err = io::Error::last_os_error();
+                        if os_err.raw_os_error() == Some(4) {
+                            // EINTR: retry
+                            continue;
+                        }
+                        return Err(os_err);
+                    }
+                    to_submit = 0;
+
+                    let mut cq_head = unsafe { (*cq_head_ptr).load(Ordering::Relaxed) };
+                    let cq_tail = unsafe { (*cq_tail_ptr).load(Ordering::Acquire) };
+                    while cq_head != cq_tail {
+                        let cqe = unsafe { *cqes_ptr.add((cq_head & guard.cq_mask) as usize) };
+                        cq_head = cq_head.wrapping_add(1);
+                        completed += 1;
+                        if cqe.res < 0 && first_err.is_none() {
+                            let errno = -cqe.res;
+                            first_err = Some(io::Error::from_raw_os_error(errno));
+                        } else if cqe.res >= 0 {
+                            let req_idx = (cqe.user_data as usize).saturating_sub(1);
+                            if let Some(&(_, _, need_len, _, _)) = chunk.get(req_idx)
+                                && (cqe.res as usize) < need_len
+                                && first_err.is_none()
+                            {
+                                first_err = Some(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "io_uring short read: got {} bytes, expected {need_len}",
+                                        cqe.res
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    unsafe {
+                        (*cq_head_ptr).store(cq_head, Ordering::Release);
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn _assert_linux_uring_uapi_ready() {}
 
 /// Platform storage backend classification for UMA zero-copy SSD streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AsyncBlockStoreBackend {
+    LinuxIoUringSqpollIopoll,
     LinuxIoUringSqpoll,
+    LinuxIoUring,
     MacOsMtlIo,
     WindowsDirectStorage,
     DirectBlockPool,
@@ -1603,15 +2394,28 @@ impl AsyncBlockStoreBackend {
             Self::DirectBlockPool
         }
     }
+
+    pub fn is_io_uring(self) -> bool {
+        matches!(
+            self,
+            Self::LinuxIoUringSqpollIopoll | Self::LinuxIoUringSqpoll | Self::LinuxIoUring
+        )
+    }
 }
 
 /// Cross-platform 4 KiB-aligned asynchronous SSD block store backed by [`FixedBufferPool`] and
-/// [`DirectBlockFile`] / [`SsdIoPool`].
+/// kernel `io_uring` fixed-buffer I/O on Linux (probing `SQPOLL|IOPOLL -> SQPOLL -> plain io_uring`)
+/// with automatic [`DirectBlockFile`] / [`SsdIoPool`] fallback.
 pub struct AsyncBlockStore {
     file: Arc<DirectBlockFile>,
+    #[cfg(target_os = "linux")]
+    uring: Option<Arc<linux_uring::IoUringContext>>,
     pool: Arc<FixedBufferPool>,
     io: Arc<SsdIoPool>,
     backend: AsyncBlockStoreBackend,
+    reads_completed: Arc<AtomicU64>,
+    bytes_read: Arc<AtomicU64>,
+    stall_ns: Arc<AtomicU64>,
 }
 
 impl AsyncBlockStore {
@@ -1621,20 +2425,66 @@ impl AsyncBlockStore {
         slot_bytes: usize,
         io_threads: usize,
     ) -> Self {
+        let pool = Arc::new(FixedBufferPool::new(num_slots, slot_bytes));
+        #[cfg(target_os = "linux")]
+        let (uring, backend) = {
+            let iovecs = pool.registered_iovecs();
+            let qd = (num_slots.max(8) * 2).min(256) as u32;
+            if let Some(ctx) = linux_uring::IoUringContext::new(qd, &iovecs, file.is_direct_io()) {
+                let b = ctx.backend();
+                (Some(Arc::new(ctx)), b)
+            } else {
+                (None, AsyncBlockStoreBackend::DirectBlockPool)
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let backend = AsyncBlockStoreBackend::detect_for_host();
+
         Self {
             file,
-            pool: Arc::new(FixedBufferPool::new(num_slots, slot_bytes)),
+            #[cfg(target_os = "linux")]
+            uring,
+            pool,
             io: Arc::new(SsdIoPool::new(io_threads.max(1))),
-            backend: AsyncBlockStoreBackend::detect_for_host(),
+            backend,
+            reads_completed: Arc::new(AtomicU64::new(0)),
+            bytes_read: Arc::new(AtomicU64::new(0)),
+            stall_ns: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn backend(&self) -> AsyncBlockStoreBackend {
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &self.uring
+            && u.is_broken()
+        {
+            return AsyncBlockStoreBackend::DirectBlockPool;
+        }
         self.backend
+    }
+
+    pub fn fixed_buffers_registered(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &self.uring {
+            return !u.is_broken() && u.buffers_registered();
+        }
+        false
     }
 
     pub fn pool(&self) -> &Arc<FixedBufferPool> {
         &self.pool
+    }
+
+    pub fn reads_completed(&self) -> u64 {
+        self.reads_completed.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    pub fn stall_ns(&self) -> u64 {
+        self.stall_ns.load(Ordering::Relaxed)
     }
 
     pub fn write_aligned(&self, offset: u64, src: &[u8]) -> io::Result<()> {
@@ -1642,13 +2492,40 @@ impl AsyncBlockStore {
     }
 
     pub fn read_into_lease(&self, offset: u64, byte_len: usize) -> Result<BufferLease> {
+        let t0 = std::time::Instant::now();
         let lease = self.pool.acquire(byte_len)?;
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &self.uring
+            && !u.is_broken()
+        {
+            let (bfd, dfd) = self.file.raw_fds();
+            if let Ok(ptr) = self.pool.slot_ptr_for_lease(&lease)
+                && u.submit_reads_fixed(
+                    bfd,
+                    dfd,
+                    &[(lease.slot, offset, byte_len, ptr, self.pool.slot_bytes())],
+                )
+                .is_ok()
+            {
+                self.reads_completed.fetch_add(1, Ordering::Relaxed);
+                self.bytes_read
+                    .fetch_add(byte_len as u64, Ordering::Relaxed);
+                self.stall_ns
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return Ok(lease);
+            }
+        }
         let mut scratch = vec![0u8; byte_len];
         if let Err(err) = self.file.read_block_at(offset, &mut scratch) {
             let _ = self.pool.release(lease);
             return Err(CoreError::CacheError(err.to_string()));
         }
         self.pool.write_lease(&lease, &scratch)?;
+        self.reads_completed.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read
+            .fetch_add(byte_len as u64, Ordering::Relaxed);
+        self.stall_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(lease)
     }
 
@@ -1658,8 +2535,59 @@ impl AsyncBlockStore {
     ) -> PrefetchHandle<Vec<Result<BufferLease>>> {
         let file = Arc::clone(&self.file);
         let pool = Arc::clone(&self.pool);
+        #[cfg(target_os = "linux")]
+        let uring = self.uring.clone();
+        let reads_completed = Arc::clone(&self.reads_completed);
+        let bytes_read = Arc::clone(&self.bytes_read);
         let owned_ops = ops.to_vec();
         self.io.spawn_job(move || {
+            #[cfg(target_os = "linux")]
+            if let Some(u) = uring.as_ref()
+                && !u.is_broken()
+                && !owned_ops.is_empty()
+            {
+                let mut leases = Vec::with_capacity(owned_ops.len());
+                let mut reqs = Vec::with_capacity(owned_ops.len());
+                let mut all_acquired = true;
+                for op in &owned_ops {
+                    match pool.acquire(op.byte_len) {
+                        Ok(lease) => match pool.slot_ptr_for_lease(&lease) {
+                            Ok(ptr) => {
+                                reqs.push((
+                                    lease.slot,
+                                    op.offset,
+                                    op.byte_len,
+                                    ptr,
+                                    pool.slot_bytes(),
+                                ));
+                                leases.push(lease);
+                            }
+                            Err(_) => {
+                                let _ = pool.release(lease);
+                                all_acquired = false;
+                                break;
+                            }
+                        },
+                        Err(_) => {
+                            all_acquired = false;
+                            break;
+                        }
+                    }
+                }
+                if all_acquired {
+                    let (bfd, dfd) = file.raw_fds();
+                    if u.submit_reads_fixed(bfd, dfd, &reqs).is_ok() {
+                        let total_bytes: u64 = owned_ops.iter().map(|o| o.byte_len as u64).sum();
+                        reads_completed.fetch_add(owned_ops.len() as u64, Ordering::Relaxed);
+                        bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
+                        return leases.into_iter().map(Ok).collect();
+                    }
+                }
+                for lease in leases {
+                    let _ = pool.release(lease);
+                }
+            }
+
             owned_ops
                 .into_iter()
                 .map(|op| {
@@ -1670,6 +2598,8 @@ impl AsyncBlockStore {
                         return Err(CoreError::CacheError(err.to_string()));
                     }
                     pool.write_lease(&lease, &scratch)?;
+                    reads_completed.fetch_add(1, Ordering::Relaxed);
+                    bytes_read.fetch_add(op.byte_len as u64, Ordering::Relaxed);
                     Ok(lease)
                 })
                 .collect()
@@ -1736,6 +2666,9 @@ pub struct TierStats {
     pub tier1_hits: u64,
     pub tier2_misses: u64,
     pub prefetch_hits: u64,
+    pub ssd_reads: u64,
+    pub ssd_bytes_read: u64,
+    pub ssd_stall_ns: u64,
 }
 
 impl TierStats {
@@ -1746,6 +2679,14 @@ impl TierStats {
             0.0
         } else {
             hits as f64 / total as f64
+        }
+    }
+
+    pub fn stall_pct(&self, total_step_ns: u64) -> f64 {
+        if total_step_ns == 0 {
+            0.0
+        } else {
+            (self.ssd_stall_ns as f64 / total_step_ns as f64) * 100.0
         }
     }
 }
@@ -1864,23 +2805,30 @@ impl ColdExpertSsdTier {
             return Ok(Arc::clone(&self.tier1_slots[slot].data));
         }
         if let Some(handle) = self.inflight_prefetch.remove(&exp_id) {
+            let t0 = std::time::Instant::now();
             let mut leases = handle.wait();
+            let wait_ns = t0.elapsed().as_nanos() as u64;
             if let Some(res) = leases.pop() {
                 let lease = res?;
                 let mut buf = vec![0u8; lease.len];
                 self.store.pool().read_lease(&lease, &mut buf)?;
-                self.store.pool().release(lease)?;
+                let _ = self.store.pool().release(lease);
                 let arc = Arc::new(buf);
                 self.insert_tier1(exp_id, Arc::clone(&arc));
                 self.stats.prefetch_hits += 1;
                 self.stats.tier2_misses += 1;
+                self.stats.ssd_stall_ns += wait_ns;
+                self.stats.ssd_reads += 1;
+                self.stats.ssd_bytes_read += arc.len() as u64;
                 return Ok(arc);
             }
         }
         let &(offset, byte_len) = self.tier2_spans.get(&exp_id).ok_or_else(|| {
             CoreError::ShapeMismatch(format!("ColdExpertSsdTier missing expert {exp_id}"))
         })?;
+        let t0 = std::time::Instant::now();
         let lease = self.store.read_into_lease(offset, byte_len)?;
+        let wait_ns = t0.elapsed().as_nanos() as u64;
         let mut buf = vec![0u8; lease.len];
         let read_res = self.store.pool().read_lease(&lease, &mut buf);
         let _ = self.store.pool().release(lease);
@@ -1888,7 +2836,14 @@ impl ColdExpertSsdTier {
         let arc = Arc::new(buf);
         self.insert_tier1(exp_id, Arc::clone(&arc));
         self.stats.tier2_misses += 1;
+        self.stats.ssd_stall_ns += wait_ns;
+        self.stats.ssd_reads += 1;
+        self.stats.ssd_bytes_read += arc.len() as u64;
         Ok(arc)
+    }
+
+    pub fn backend(&self) -> AsyncBlockStoreBackend {
+        self.store.backend()
     }
 
     pub fn stats(&self) -> TierStats {

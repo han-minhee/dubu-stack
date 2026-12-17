@@ -727,3 +727,54 @@ pub fn copy_u32_range(
     }
     dev.record_launch();
 }
+
+#[cube(launch_unchecked)]
+fn copy_rows_strided_2d_kernel(
+    src: &[f32],
+    dst: &mut [f32],
+    batch: u32,
+    c_rows: u32,
+    total_rows: u32,
+    row_off: u32,
+) {
+    let tid = (CUBE_POS_X as usize) * (CUBE_DIM_X as usize) + (UNIT_POS_X as usize);
+    let c_u = c_rows as usize;
+    let total_elems = (batch as usize) * c_u;
+    if tid < total_elems {
+        let b = tid / c_u;
+        let r = tid % c_u;
+        dst[b * (total_rows as usize) + (row_off as usize) + r] = src[tid];
+    }
+}
+
+/// Scatter `[batch, c_rows]` row-major chunks into `[batch, total_rows]` starting at column `row_off`.
+pub fn copy_rows_strided_2d(
+    dev: &UmaDevice,
+    src: &GpuBuffer,
+    dst: &GpuBuffer,
+    batch: usize,
+    c_rows: usize,
+    total_rows: usize,
+    row_off: usize,
+) {
+    let total_elems = batch * c_rows;
+    if total_elems == 0 {
+        return;
+    }
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        copy_rows_strided_2d_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            src.as_arg(),
+            dst.as_arg(),
+            batch as u32,
+            c_rows as u32,
+            total_rows as u32,
+            row_off as u32,
+        );
+    }
+    dev.record_launch();
+}

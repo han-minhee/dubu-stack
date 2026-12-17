@@ -4315,11 +4315,14 @@ fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1_kernel(
     x_scales: &[f32],
     out_qs: &mut [u32],
     out_scales: &mut [f32],
+    out_sums: &mut [u32],
     rows: u32,
     cols: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
     cubes_x: u32,
+    #[comptime] apply_fwht: bool,
+    #[comptime] write_sums: bool,
 ) {
     let blk = (CUBE_POS_Y * cubes_x + CUBE_POS_X) as usize;
     let base_row = blk * 32usize;
@@ -4399,7 +4402,35 @@ fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1_kernel(
     }
     sync_cube();
 
-    if plane_pos == 0usize {
+    if comptime!(apply_fwht) {
+        if plane_pos == 0usize {
+            let active = lane < 32usize;
+            let mut fw = select(active, sh_act[select(active, lane, 0usize)], 0.0f32);
+            let p1 = plane_shuffle_xor(fw, 1u32);
+            fw = select((lane & 1usize) != 0usize, p1 - fw, fw + p1);
+            let p2 = plane_shuffle_xor(fw, 2u32);
+            fw = select((lane & 2usize) != 0usize, p2 - fw, fw + p2);
+            let p4 = plane_shuffle_xor(fw, 4u32);
+            fw = select((lane & 4usize) != 0usize, p4 - fw, fw + p4);
+            let p8 = plane_shuffle_xor(fw, 8u32);
+            fw = select((lane & 8usize) != 0usize, p8 - fw, fw + p8);
+            let p16 = plane_shuffle_xor(fw, 16u32);
+            fw = select((lane & 16usize) != 0usize, p16 - fw, fw + p16);
+            fw *= 0.176_776_7_f32;
+            crate::hyperconn::quantize_subblock32_q8_1_inner(
+                fw,
+                base_row < rows_u && active,
+                lane,
+                blk,
+                0usize,
+                1usize,
+                out_qs,
+                out_scales,
+                out_sums,
+                write_sums,
+            );
+        }
+    } else if plane_pos == 0usize {
         let idx = select(lane < 8usize, lane, 0usize);
         let base4 = idx * 4usize;
         let v0 = sh_act[base4];
@@ -4631,6 +4662,7 @@ fn gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel(
     out_q8_scales: &mut [f32],
     out_fwht_qs: &mut [u32],
     out_fwht_scales: &mut [f32],
+    out_fwht_sums: &mut [u32],
     hc: u32,
     h: u32,
     qs_row_stride_u32: u32,
@@ -4638,6 +4670,7 @@ fn gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel(
     #[comptime] write_f32: bool,
     #[comptime] write_q8_1: bool,
     #[comptime] write_fwht_q8_1: bool,
+    #[comptime] write_fwht_sums: bool,
 ) {
     let blk = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -4765,6 +4798,17 @@ fn gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel(
             let d = amax / 127.0f32;
             let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
             let q = i32::cast_from(f32::clamp(f32::round(v16 * inv_d), -127.0f32, 127.0f32));
+            if comptime!(write_fwht_sums) {
+                let mut q_sum = q;
+                q_sum += plane_shuffle_xor(q_sum, 1u32);
+                q_sum += plane_shuffle_xor(q_sum, 2u32);
+                q_sum += plane_shuffle_xor(q_sum, 4u32);
+                q_sum += plane_shuffle_xor(q_sum, 8u32);
+                q_sum += plane_shuffle_xor(q_sum, 16u32);
+                if tid == 0usize {
+                    out_fwht_sums[blk] = u32::reinterpret(q_sum);
+                }
+            }
             let b0 = u32::reinterpret(q) & 0xFFu32;
             let b1 = plane_shuffle_xor(b0, 1u32);
             let pair = b0 | (b1 << 8u32);
@@ -4795,6 +4839,7 @@ fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1_kernel(
     out_q8_scales: &mut [f32],
     out_fwht_qs: &mut [u32],
     out_fwht_scales: &mut [f32],
+    out_fwht_sums: &mut [u32],
     hc: u32,
     h: u32,
     cols: u32,
@@ -4803,6 +4848,7 @@ fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1_kernel(
     #[comptime] write_f32: bool,
     #[comptime] write_q8_1: bool,
     #[comptime] write_fwht_q8_1: bool,
+    #[comptime] write_fwht_sums: bool,
 ) {
     let blk = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -4944,6 +4990,17 @@ fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1_kernel(
             let d = amax / 127.0f32;
             let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
             let q = i32::cast_from(f32::clamp(f32::round(v16 * inv_d), -127.0f32, 127.0f32));
+            if comptime!(write_fwht_sums) {
+                let mut q_sum = q;
+                q_sum += plane_shuffle_xor(q_sum, 1u32);
+                q_sum += plane_shuffle_xor(q_sum, 2u32);
+                q_sum += plane_shuffle_xor(q_sum, 4u32);
+                q_sum += plane_shuffle_xor(q_sum, 8u32);
+                q_sum += plane_shuffle_xor(q_sum, 16u32);
+                if tid == 0usize {
+                    out_fwht_sums[blk] = u32::reinterpret(q_sum);
+                }
+            }
             let b0 = u32::reinterpret(q) & 0xFFu32;
             let b1 = plane_shuffle_xor(b0, 1u32);
             let pair = b0 | (b1 << 8u32);
@@ -4971,11 +5028,14 @@ fn gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1_kernel(
     x_scales: &[f32],
     out_qs: &mut [u32],
     out_scales: &mut [f32],
+    out_sums: &mut [u32],
     rows: u32,
     cols: u32,
     qs_row_stride_u32: u32,
     scales_per_row_u32: u32,
     cubes_x: u32,
+    #[comptime] apply_fwht: bool,
+    #[comptime] write_sums: bool,
 ) {
     let blk = (CUBE_POS_Y * cubes_x + CUBE_POS_X) as usize;
     let base_row = blk * 32usize;
@@ -5057,7 +5117,35 @@ fn gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1_kernel(
     }
     sync_cube();
 
-    if plane_pos == 0usize {
+    if comptime!(apply_fwht) {
+        if plane_pos == 0usize {
+            let active = lane < 32usize;
+            let mut fw = select(active, sh_act[select(active, lane, 0usize)], 0.0f32);
+            let p1 = plane_shuffle_xor(fw, 1u32);
+            fw = select((lane & 1usize) != 0usize, p1 - fw, fw + p1);
+            let p2 = plane_shuffle_xor(fw, 2u32);
+            fw = select((lane & 2usize) != 0usize, p2 - fw, fw + p2);
+            let p4 = plane_shuffle_xor(fw, 4u32);
+            fw = select((lane & 4usize) != 0usize, p4 - fw, fw + p4);
+            let p8 = plane_shuffle_xor(fw, 8u32);
+            fw = select((lane & 8usize) != 0usize, p8 - fw, fw + p8);
+            let p16 = plane_shuffle_xor(fw, 16u32);
+            fw = select((lane & 16usize) != 0usize, p16 - fw, fw + p16);
+            fw *= 0.176_776_7_f32;
+            crate::hyperconn::quantize_subblock32_q8_1_inner(
+                fw,
+                base_row < rows_u && active,
+                lane,
+                blk,
+                0usize,
+                1usize,
+                out_qs,
+                out_scales,
+                out_sums,
+                write_sums,
+            );
+        }
+    } else if plane_pos == 0usize {
         let idx = select(lane < 8usize, lane, 0usize);
         let base4 = idx * 4usize;
         let v0 = sh_act[base4];
@@ -7405,6 +7493,44 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) {
+    gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_blocksum_b1(
+        dev,
+        up_qs,
+        up_scales,
+        x_qs,
+        x_scales,
+        xn,
+        out_opt,
+        out_q8_qs,
+        out_q8_scales,
+        out_fwht_q8.map(|(q, s)| (q, s, None)),
+        hc,
+        h,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+    );
+}
+
+/// Fused `B=1` `hc_up_collapse` emitting optional `f32`, `Q8_1`, and FWHT + `Q8_1_BlockSum`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_blocksum_b1(
+    dev: &UmaDevice,
+    up_qs: &GpuBuffer,
+    up_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    xn: &GpuBuffer,
+    out_opt: Option<&GpuBuffer>,
+    out_q8_qs: Option<&GpuBuffer>,
+    out_q8_scales: Option<&GpuBuffer>,
+    out_fwht_q8: Option<(&GpuBuffer, &GpuBuffer, Option<&GpuBuffer>)>,
+    hc: usize,
+    h: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
     assert!(
         h.is_multiple_of(32) && cols.is_multiple_of(32) && dev.profile.plane_dim >= 32,
         "gemv_q8_0_q8_1_hc_up_collapse_q8_1_b1 requires h%32==0, cols%32==0, plane_dim>=32"
@@ -7419,7 +7545,9 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
     let out = out_opt.unwrap_or(xn);
     let q8_qs = out_q8_qs.unwrap_or(x_qs);
     let q8_sc = out_q8_scales.unwrap_or(x_scales);
-    let (fw_qs, fw_sc) = out_fwht_q8.unwrap_or((q8_qs, q8_sc));
+    let (fw_qs, fw_sc, fw_sm_opt) = out_fwht_q8.unwrap_or((q8_qs, q8_sc, None));
+    let write_fwht_sums = fw_sm_opt.is_some();
+    let fw_sm = fw_sm_opt.unwrap_or(fw_qs);
     if cols == 256 {
         unsafe {
             gemv_q8_0_q8_1_hc_up_collapse_256_q8_1_b1_kernel::launch_unchecked(
@@ -7436,6 +7564,7 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
                 q8_sc.as_arg(),
                 fw_qs.as_arg(),
                 fw_sc.as_arg(),
+                fw_sm.as_arg(),
                 hc as u32,
                 h as u32,
                 qs_row_stride_u32 as u32,
@@ -7443,6 +7572,7 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
                 write_f32,
                 write_q8_1,
                 write_fwht_q8_1,
+                write_fwht_sums,
             );
         }
         dev.record_launch();
@@ -7463,6 +7593,7 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
             q8_sc.as_arg(),
             fw_qs.as_arg(),
             fw_sc.as_arg(),
+            fw_sm.as_arg(),
             hc as u32,
             h as u32,
             cols as u32,
@@ -7471,6 +7602,7 @@ pub fn gemv_q8_0_q8_1_hc_up_collapse_q8_1_fwht_b1(
             write_f32,
             write_q8_1,
             write_fwht_q8_1,
+            write_fwht_sums,
         );
     }
     dev.record_launch();
@@ -7700,58 +7832,6 @@ pub fn gemv_q8_0_soa_gate_up_swiglu_oai_b1(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1(
-    dev: &UmaDevice,
-    g_qs: &GpuBuffer,
-    g_scales: &GpuBuffer,
-    u_qs: &GpuBuffer,
-    u_scales: &GpuBuffer,
-    x_qs: &GpuBuffer,
-    x_scales: &GpuBuffer,
-    out_qs: &GpuBuffer,
-    out_scales: &GpuBuffer,
-    rows: usize,
-    cols: usize,
-    qs_row_stride_u32: usize,
-    scales_per_row_u32: usize,
-) {
-    debug_assert!(
-        dev.supports_f16
-            && rows.is_multiple_of(32)
-            && g_qs.len.is_multiple_of(4)
-            && u_qs.len.is_multiple_of(4)
-            && x_qs.len.is_multiple_of(4)
-            && qs_row_stride_u32.is_multiple_of(4)
-    );
-    let desired_cdim = (dev.profile.plane_dim * 4).clamp(128, 256);
-    let cube_dim = dev.cube_dim_1d(desired_cdim);
-    let total_blocks = (rows / 32).max(1) as u32;
-    let cubes_y = total_blocks.div_ceil(65535).max(1);
-    let cubes_x = total_blocks.div_ceil(cubes_y).min(65535).max(1);
-    unsafe {
-        gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1_kernel::launch_unchecked(
-            &dev.client,
-            CubeCount::Static(cubes_x, cubes_y, 1),
-            CubeDim::new_1d(cube_dim),
-            g_qs.as_vec4_arg(),
-            g_scales.as_f16_arg(),
-            u_qs.as_vec4_arg(),
-            u_scales.as_f16_arg(),
-            x_qs.as_vec4_arg(),
-            x_scales.as_arg(),
-            out_qs.as_arg(),
-            out_scales.as_arg(),
-            rows as u32,
-            cols as u32,
-            qs_row_stride_u32 as u32,
-            scales_per_row_u32 as u32,
-            cubes_x,
-        );
-    }
-    dev.record_launch();
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
     dev: &UmaDevice,
     g_qs: &GpuBuffer,
@@ -7767,6 +7847,123 @@ pub fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
     qs_row_stride_u32: usize,
     scales_per_row_u32: usize,
 ) {
+    gemv_q8_0_q8_1_gate_up_geglu_q8_1_inner_b1(
+        dev,
+        g_qs,
+        g_scales,
+        u_qs,
+        u_scales,
+        x_qs,
+        x_scales,
+        out_qs,
+        out_scales,
+        None,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        false,
+    );
+}
+
+/// Fused Gate + Up + GeGLU + FWHT_32 + `Q8_1_BlockSum` for `Q8_0` Gate/Up feeding v3 `down_proj`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_0_q8_1_gate_up_geglu_fwht_q8_1_blocksum_b1(
+    dev: &UmaDevice,
+    g_qs: &GpuBuffer,
+    g_scales: &GpuBuffer,
+    u_qs: &GpuBuffer,
+    u_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    out_qs: &GpuBuffer,
+    out_scales: &GpuBuffer,
+    out_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    assert!(
+        dev.profile.plane_dim >= 32,
+        "fwht geglu blocksum requires plane_dim >= 32"
+    );
+    gemv_q8_0_q8_1_gate_up_geglu_q8_1_inner_b1(
+        dev,
+        g_qs,
+        g_scales,
+        u_qs,
+        u_scales,
+        x_qs,
+        x_scales,
+        out_qs,
+        out_scales,
+        Some(out_sums),
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_inner_b1(
+    dev: &UmaDevice,
+    g_qs: &GpuBuffer,
+    g_scales: &GpuBuffer,
+    u_qs: &GpuBuffer,
+    u_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    out_qs: &GpuBuffer,
+    out_scales: &GpuBuffer,
+    out_sums_opt: Option<&GpuBuffer>,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    apply_fwht: bool,
+) {
+    gemv_q8_0_q8_1_gate_up_act_q8_1_inner_b1(
+        dev,
+        g_qs,
+        g_scales,
+        u_qs,
+        u_scales,
+        x_qs,
+        x_scales,
+        out_qs,
+        out_scales,
+        out_sums_opt,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        apply_fwht,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemv_q8_0_q8_1_gate_up_act_q8_1_inner_b1(
+    dev: &UmaDevice,
+    g_qs: &GpuBuffer,
+    g_scales: &GpuBuffer,
+    u_qs: &GpuBuffer,
+    u_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    out_qs: &GpuBuffer,
+    out_scales: &GpuBuffer,
+    out_sums_opt: Option<&GpuBuffer>,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    apply_fwht: bool,
+    use_swiglu: bool,
+) {
     debug_assert!(
         dev.supports_f16
             && rows.is_multiple_of(32)
@@ -7780,27 +7977,135 @@ pub fn gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1(
     let total_blocks = (rows / 32).max(1) as u32;
     let cubes_y = total_blocks.div_ceil(65535).max(1);
     let cubes_x = total_blocks.div_ceil(cubes_y).min(65535).max(1);
+    let write_sums = out_sums_opt.is_some();
+    let out_sums = out_sums_opt.unwrap_or(out_qs);
     unsafe {
-        gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1_kernel::launch_unchecked(
-            &dev.client,
-            CubeCount::Static(cubes_x, cubes_y, 1),
-            CubeDim::new_1d(cube_dim),
-            g_qs.as_vec4_arg(),
-            g_scales.as_f16_arg(),
-            u_qs.as_vec4_arg(),
-            u_scales.as_f16_arg(),
-            x_qs.as_vec4_arg(),
-            x_scales.as_arg(),
-            out_qs.as_arg(),
-            out_scales.as_arg(),
-            rows as u32,
-            cols as u32,
-            qs_row_stride_u32 as u32,
-            scales_per_row_u32 as u32,
-            cubes_x,
-        );
+        if use_swiglu {
+            gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                g_qs.as_vec4_arg(),
+                g_scales.as_f16_arg(),
+                u_qs.as_vec4_arg(),
+                u_scales.as_f16_arg(),
+                x_qs.as_vec4_arg(),
+                x_scales.as_arg(),
+                out_qs.as_arg(),
+                out_scales.as_arg(),
+                out_sums.as_arg(),
+                rows as u32,
+                cols as u32,
+                qs_row_stride_u32 as u32,
+                scales_per_row_u32 as u32,
+                cubes_x,
+                apply_fwht,
+                write_sums,
+            );
+        } else {
+            gemv_q8_0_q8_1_gate_up_geglu_q8_1_b1_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(cubes_x, cubes_y, 1),
+                CubeDim::new_1d(cube_dim),
+                g_qs.as_vec4_arg(),
+                g_scales.as_f16_arg(),
+                u_qs.as_vec4_arg(),
+                u_scales.as_f16_arg(),
+                x_qs.as_vec4_arg(),
+                x_scales.as_arg(),
+                out_qs.as_arg(),
+                out_scales.as_arg(),
+                out_sums.as_arg(),
+                rows as u32,
+                cols as u32,
+                qs_row_stride_u32 as u32,
+                scales_per_row_u32 as u32,
+                cubes_x,
+                apply_fwht,
+                write_sums,
+            );
+        }
     }
     dev.record_launch();
+}
+
+/// Fused Gate + Up + SwiGLU `Q8_0 x Q8_1` `dp4a` GEMV for `batch == 1`, writing quantized `Q8_1`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_0_q8_1_gate_up_swiglu_q8_1_b1(
+    dev: &UmaDevice,
+    g_qs: &GpuBuffer,
+    g_scales: &GpuBuffer,
+    u_qs: &GpuBuffer,
+    u_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    out_qs: &GpuBuffer,
+    out_scales: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    gemv_q8_0_q8_1_gate_up_act_q8_1_inner_b1(
+        dev,
+        g_qs,
+        g_scales,
+        u_qs,
+        u_scales,
+        x_qs,
+        x_scales,
+        out_qs,
+        out_scales,
+        None,
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        false,
+        true,
+    );
+}
+
+/// Fused Gate + Up + SwiGLU + FWHT_32 + `Q8_1_BlockSum` for `Q8_0` Gate/Up feeding v3 `down_proj`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_0_q8_1_gate_up_swiglu_fwht_q8_1_blocksum_b1(
+    dev: &UmaDevice,
+    g_qs: &GpuBuffer,
+    g_scales: &GpuBuffer,
+    u_qs: &GpuBuffer,
+    u_scales: &GpuBuffer,
+    x_qs: &GpuBuffer,
+    x_scales: &GpuBuffer,
+    out_qs: &GpuBuffer,
+    out_scales: &GpuBuffer,
+    out_sums: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) {
+    assert!(
+        dev.profile.plane_dim >= 32,
+        "fwht swiglu blocksum requires plane_dim >= 32"
+    );
+    gemv_q8_0_q8_1_gate_up_act_q8_1_inner_b1(
+        dev,
+        g_qs,
+        g_scales,
+        u_qs,
+        u_scales,
+        x_qs,
+        x_scales,
+        out_qs,
+        out_scales,
+        Some(out_sums),
+        rows,
+        cols,
+        qs_row_stride_u32,
+        scales_per_row_u32,
+        true,
+        true,
+    );
 }
 
 /// Fused Gate + Up + GeGLU `Q8_0 x Q8_1` `dp4a` GEMV for `batch in 2..=8`,

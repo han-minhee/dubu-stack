@@ -42,6 +42,7 @@ pub enum QuantRecipe {
 }
 
 static BLOCK_LDLQ_ACTIVE: AtomicBool = AtomicBool::new(false);
+static E2E_QP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct BlockLdlqGuard(bool);
 impl BlockLdlqGuard {
@@ -54,6 +55,25 @@ impl Drop for BlockLdlqGuard {
     fn drop(&mut self) {
         BLOCK_LDLQ_ACTIVE.store(self.0, Ordering::SeqCst);
     }
+}
+
+struct E2eQpGuard(bool);
+impl E2eQpGuard {
+    fn enter(enabled: bool) -> Self {
+        let prev = E2E_QP_ACTIVE.swap(enabled, Ordering::SeqCst);
+        Self(prev)
+    }
+}
+impl Drop for E2eQpGuard {
+    fn drop(&mut self) {
+        E2E_QP_ACTIVE.store(self.0, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn use_block_ldlq_or_e2e_qp(cols: usize) -> bool {
+    (BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) || E2E_QP_ACTIVE.load(Ordering::Relaxed))
+        && cols.is_multiple_of(32)
 }
 
 impl QuantRecipe {
@@ -348,10 +368,12 @@ pub struct QuantizeArgs {
     pub batch: usize,
     pub d_over_n: Option<f64>,
     pub block_ldlq: bool,
+    pub e2e_qp: bool,
 }
 
 pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
     let _ldlq_guard = BlockLdlqGuard::enter(args.block_ldlq);
+    let _e2e_qp_guard = E2eQpGuard::enter(args.e2e_qp || args.block_ldlq);
     if args.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(args.threads)
@@ -1763,7 +1785,7 @@ pub fn build_model_budget_plan_ex(
         None
     };
 
-    Ok(solve_budget_quant_plan(&BudgetPlanInput {
+    let mut plan = solve_budget_quant_plan(&BudgetPlanInput {
         budget_bytes_per_node,
         reserve_bytes_per_node: Some(0),
         scratch_bytes_per_node: None,
@@ -1776,7 +1798,55 @@ pub fn build_model_budget_plan_ex(
         fast_interleaved_bytes,
         use_v3_ladder,
         tensors,
-    }))
+    });
+    if use_v3_ladder && config.n_experts > 0 && n_layers > n_dense_lead {
+        let ex_inter = (config.expert_intermediate_size / tp).max(1);
+        let n_exp = config.n_experts;
+        let router_probs: Vec<f64> = (0..n_exp)
+            .map(|e| {
+                let imp_boost = imatrix.map_or(1.0, |im| {
+                    im.tensor_sensitivity_boost(
+                        &format!("blk.{n_dense_lead}.ffn_gate_exps.weight"),
+                        h,
+                        n_exp,
+                    )
+                });
+                let prior = 1.0 / ((e + 1) as f64).powf(0.85);
+                prior * imp_boost
+            })
+            .collect();
+        let moe_uma_budget = plan.weights_bytes.min(budget_bytes_per_node) / 2;
+        let exp_plan = dubu_core::solve_expert_mixed_precision_plan(
+            ex_inter,
+            h,
+            &router_probs,
+            moe_uma_budget.max(1),
+            DType::U_PROG24,
+            DType::U3_SLICED,
+            DType::U2_I8,
+        );
+        let hot_cnt = exp_plan
+            .entries
+            .iter()
+            .filter(|e| e.dtype == DType::U_PROG24)
+            .count();
+        let mid_cnt = exp_plan
+            .entries
+            .iter()
+            .filter(|e| e.dtype == DType::U3_SLICED)
+            .count();
+        let cold_cnt = exp_plan
+            .entries
+            .iter()
+            .filter(|e| e.dtype == DType::U2_I8)
+            .count();
+        plan.advisories.push(format!(
+            "MoE mixed-precision plan (4.25/3.25/2.25 bpw across {n_exp} experts): hot(U_PROG24)={hot_cnt}, warm(U3_SLICED)={mid_cnt}, cold_ssd(U2_I8)={cold_cnt}, avg={:.2} bpw, uma_mass={:.1}%",
+            exp_plan.average_bpw,
+            exp_plan.router_mass_in_uma * 100.0,
+        ));
+    }
+    Ok(plan)
 }
 
 fn print_budget_analysis(plan: &BudgetQuantPlan, tp: usize) {
@@ -2363,7 +2433,7 @@ fn encode_plane_matrix(
             )
         }
         DType::U_PROG24 => {
-            let rep = if BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) && cols.is_multiple_of(32) {
+            let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uprog24_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
                 quantize_uprog24_with_imatrix(weights, rows, cols, imp)?
@@ -2378,7 +2448,7 @@ fn encode_plane_matrix(
             )
         }
         DType::U2_I8 => {
-            let rep = if BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) && cols.is_multiple_of(32) {
+            let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_u2_i8_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
                 quantize_u2_i8_with_imatrix(weights, rows, cols, imp)?
@@ -2402,7 +2472,7 @@ fn encode_plane_matrix(
             )
         }
         DType::U3_SLICED => {
-            let rep = if BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) && cols.is_multiple_of(32) {
+            let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_u3_sliced_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
                 quantize_u3_sliced_with_imatrix(weights, rows, cols, imp)?
@@ -2417,7 +2487,7 @@ fn encode_plane_matrix(
             )
         }
         DType::U_SPQ3_LDLQ => {
-            let rep = if BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) && cols.is_multiple_of(32) {
+            let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uspq3_ldlq_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
                 quantize_uspq3_ldlq_with_imatrix(weights, rows, cols, imp)?
@@ -2454,7 +2524,7 @@ fn encode_plane_matrix(
             )
         }
         DType::U_PROG45 => {
-            let rep = if BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) && cols.is_multiple_of(32) {
+            let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uprog45_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
                 quantize_uprog45_with_imatrix(weights, rows, cols, imp)?
@@ -2469,7 +2539,7 @@ fn encode_plane_matrix(
             )
         }
         DType::U_PROG46 => {
-            let rep = if BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) && cols.is_multiple_of(32) {
+            let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uprog46_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
                 quantize_uprog46_with_imatrix(weights, rows, cols, imp)?
@@ -2835,6 +2905,29 @@ fn write_2d_tensor_entry(
         w.add_tensor(name, eff_dt, shape, padded, shard_axis, refs)?;
     }
     Ok(())
+}
+
+/// Emit 4 KiB-aligned coalesced `(gate+up+down)` cold-tail MoE clusters for [`StorageTier::SsdColdTail`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn write_coalesced_cold_expert_clusters(
+    writer: &mut DubuShardWriter,
+    layer_idx: usize,
+    clusters: &[(usize, DType, usize, usize, Vec<u8>)],
+) -> Result<usize> {
+    let mut written = 0usize;
+    for (exp_id, dt, rows, cols, cluster_bytes) in clusters {
+        writer.add_coalesced_expert_cluster(
+            format!("blk.{layer_idx}.ffn_exps.{exp_id}"),
+            *dt,
+            vec![1, *rows, *cols],
+            *rows,
+            Some(0),
+            StorageTier::SsdColdTail,
+            cluster_bytes,
+        )?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4771,6 +4864,7 @@ mod tests {
             batch: 1,
             d_over_n: None,
             block_ldlq: false,
+            e2e_qp: false,
         })
         .unwrap();
 
@@ -5386,6 +5480,7 @@ mod tests {
             batch: 1,
             d_over_n: None,
             block_ldlq: false,
+            e2e_qp: false,
         })
         .unwrap();
 
@@ -5586,6 +5681,7 @@ mod tests {
             batch: 1,
             d_over_n: None,
             block_ldlq: false,
+            e2e_qp: false,
         })
         .unwrap();
 
@@ -6059,6 +6155,7 @@ mod tests {
                 batch: 1,
                 d_over_n: None,
                 block_ldlq: false,
+                e2e_qp: false,
             })
             .unwrap();
         }
@@ -6500,6 +6597,7 @@ mod tests {
             batch: 1,
             d_over_n: None,
             block_ldlq: true,
+            e2e_qp: true,
         })
         .unwrap();
 
@@ -6708,6 +6806,7 @@ mod tests {
             batch: 1,
             d_over_n: None,
             block_ldlq: true,
+            e2e_qp: true,
         })
         .unwrap();
 
@@ -7202,6 +7301,7 @@ mod tests {
             batch: 1,
             d_over_n: None,
             block_ldlq: true,
+            e2e_qp: true,
         })
         .unwrap();
 
@@ -7292,5 +7392,93 @@ mod tests {
             "HY4Flash v3-ladder TP=2 vs F32 GGUF cosine {cos:.5} too low"
         );
         let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
+        let _ldlq_guard = BlockLdlqGuard::enter(true);
+        let _e2e_guard = E2eQpGuard::enter(true);
+        // Synthetic MiniMax-M3.1-Flash expert mixed-precision (4.25 / 3.25 / 2.25 bpw) + E2E-QP
+        // + 4 KiB coalesced `(gate+up+down)` SSD cold-tail tier roundtrip.
+        let rows = 64usize;
+        let cols = 64usize;
+        let w: Vec<f32> = (0..(rows * cols))
+            .map(|i| (((i * 19 + 7) % 97) as f32 - 48.0) * 0.015)
+            .collect();
+        let imp: Vec<f32> = (0..cols).map(|c| 1.0 + (c as f32) * 0.05).collect();
+
+        let (p4, planes4) =
+            encode_plane_matrix(&w, rows, cols, DType::U_PROG24, Some(&imp)).unwrap();
+        let (p3, planes3) =
+            encode_plane_matrix(&w, rows, cols, DType::U3_SLICED, Some(&imp)).unwrap();
+        let (p2, planes2) = encode_plane_matrix(&w, rows, cols, DType::U2_I8, Some(&imp)).unwrap();
+        assert_eq!(p4, rows);
+        assert_eq!(p3, rows);
+        assert_eq!(p2, rows);
+
+        let probs = vec![0.40, 0.25, 0.15, 0.08, 0.05, 0.03, 0.025, 0.015];
+        let one_hot_bytes = exact_matrix_bytes(rows, cols, DType::U_PROG24) as u64;
+        let one_mid_bytes = exact_matrix_bytes(rows, cols, DType::U3_SLICED) as u64;
+        let budget = one_hot_bytes * 2 + one_mid_bytes * 2;
+        let plan = dubu_core::solve_expert_mixed_precision_plan(
+            rows,
+            cols,
+            &probs,
+            budget,
+            DType::U_PROG24,
+            DType::U3_SLICED,
+            DType::U2_I8,
+        );
+        assert!(plan.entries.iter().any(|e| e.dtype == DType::U_PROG24));
+        assert!(plan.entries.iter().any(|e| e.dtype == DType::U2_I8));
+
+        let mut coalesced = Vec::new();
+        for (_, bytes) in &planes2 {
+            coalesced.extend_from_slice(bytes);
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dubu_cli_minimax_ssd_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let shard_path = dir.join("rank0.dubu-shard");
+        let mut sw = DubuShardWriter::create(
+            &shard_path,
+            "minimax-m3",
+            0,
+            1,
+            "tp",
+            "v3-ladder",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        for (_, bytes) in &planes4 {
+            assert!(!bytes.is_empty());
+        }
+        for (_, bytes) in &planes3 {
+            assert!(!bytes.is_empty());
+        }
+        let written = write_coalesced_cold_expert_clusters(
+            &mut sw,
+            0,
+            &[(7usize, DType::U2_I8, rows, cols, coalesced.clone())],
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        sw.finish().unwrap();
+
+        let sf = dubu_core::DubuShardFile::open(&shard_path).unwrap();
+        let entry = sf.tensor("blk.0.ffn_exps.7").unwrap();
+        assert_eq!(entry.storage_tier, StorageTier::SsdColdTail);
+        assert_eq!(entry.planes[0].offset % SHARD_SSD_ALIGN as u64, 0);
+        let mut rt = dubu_models::ColdExpertSsdRuntime::open_from_shard(
+            &sf,
+            &dubu_core::SsdOffloadConfig::default(),
+        )
+        .unwrap();
+        let fetched = rt.fetch_cluster(0).unwrap();
+        assert_eq!(&*fetched, &coalesced);
+
+        drop(rt);
+        drop(sf);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

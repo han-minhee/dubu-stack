@@ -443,3 +443,60 @@ All frontier evaluations used `--ssd-offload ssd --ctx 4096 --decode-tokens 32 -
 - **`metal-native` `U_PROG24` MoE Dispatch Fix & `AppleCmma8x8` Prefill (`crates/dubu-kernels/src/{moe,uma_quant_v3_kernels}.rs`):** Excluded `can_tiled_vec2` from `can_vec4` / `will_fuse` in `moe_stage1_uprog24_act` and added `!fuse_fwht` guard in `moe_stage1_uprog24_with_tiles` so Metal `batch >= 32` MoE paths no longer skip `fwht_rows_block32` — resolving `mac01` `Inkling-2-Mini` `v3-20gb` drift (`13.10 -> 9.7075` PPL, `0.2701 -> 0.0506` KLD, `80.77% -> 3.85%` degen, `54/54` Metal kernel tests passing). Added `gemm_v3_cmma8_64x64_metal_kernel` for native Apple `cmma8` v3 prefill.
 - **Pure Size-Based Selection & Automatic `PlatformComputePlan` (`crates/dubu-core/src/profile.rs`, `crates/dubu-engine/src/lib.rs`):** Standardized model/recipe naming on size-only tiers (`20gb`..`480gb`, `dubu quantize --size <SIZE>`), while `PlatformComputePlan` automatically selects per-platform `DecodeKernelPath`, `PrefillGraphPath`, `SyncGraphPolicy` (`PeriodicLayerSync { every_n_layers: 4 }` on Apple/Adreno vs `EndOfForwardOnly` on ROCm), safe microbatch caps (`32` M4 / `64` Adreno / `1536` Strix Halo), WDDM `DEVICE_LOCAL` heap cap (`~0.53 × RAM`), and automatic KV step-down (`Q8_0 -> Q4H` verified without CLI flags on `win01-gemma4-31b-v3-28gb-auto`).
 - **Pending Follow-Up:** `DeepSeek-V4.1-Flash-1214` (`gpu01:~/work/deepseek41-220gb-20261216/`) remains ready for follow-up TP2 `--recipe v3-ladder --budget-gb 100 --block-ldlq` quantization and evaluation.
+
+---
+
+### Optimization Follow-Up: Kernel Saturation, `io_uring` Tiering, & Kill-Criterion Verdicts (Dec 17, 2026)
+
+#### A. Track A–C Cross-Host Quant Lab & Zero-Override End-to-End Gains
+
+1. **Strix Halo `gfx1151` (`gpu01` / `gpu02`, `rocm-hip`):**
+   - `[14336x6144 >LLC]` `B=1` DP4A (`v_dot4_i32_iu8`) Quant Lab GEMV vs `Q8_0 STREAM Ref (226.4 GB/s)`:
+     - `U2_I8_64` `235.8 GB/s` (`104.1%`), `U2_I8` `244.4 GB/s` (`107.9%`), `U3_SLICED` `206.3 GB/s` (`91.1%`), `U_SPQ3_LDLQ` `184.4 GB/s` (`81.4%`), `U_PROG24` `203.6 GB/s` (`89.9%`), `U_RES24` `204.8 GB/s` (`90.4%`), `U_PROG45` `206.6 GB/s` (`91.2%`), `U_PROG46` `210.5 GB/s` (`92.9%`), `U8_H` `218.1 GB/s` (`96.3%`).
+   - `[1024x1024]` `B=64` WMMA Prefill GEMM: `1452.0–1615.8 GFLOP/s` (`89.1–99.1%` of `Q8_0` `1630.5 GFLOP/s`).
+   - **End-to-End `Qwen4-35B-A3B v3-20gb` (`gpu01`):** `pp512` `562.1 -> 668.9 tok/s` (`+19.0%`), `tg32` `25.59 -> 38.03 tok/s` (`+48.6%`), `PPL 4.2228 -> 4.2014`, `KLD 0.106703 -> 0.098791`, `RULER 12/12 (100%)`, `degen 0.00%`.
+   - **End-to-End `Gemma-4-31B v3-28gb` (`gpu02`):** `pp512` `125.8 -> 128.4 tok/s`, `tg32` `5.61 -> 7.11 tok/s` (`+26.7%`, `89.6% BW`), `PPL 26.3111 -> 25.7990`, `KLD 0.116684 -> 0.102103`, Behavioral `87.5% (28/32)`, `RULER 12/12 (100%)`.
+
+2. **Adreno X2-90 (`win01`, `wgpu` Wave64):**
+   - `[14336x6144]` `B=1` GEMV: `U_PROG24 98.8 GB/s`, `U_PROG45 106.0 GB/s`, `U_PROG46 108.5 GB/s` (all above `85 GB/s`); `GEMM B=64` jumped from `132.3–136.0 GFLOP/s` (`17.5–18.0% Q8_0`) to **`560.0–904.6 GFLOP/s`** (`70.3–113.6% Q8_0`, with `U2_I8` `840.2` / `105.5%` and `U_PROG46` `904.6` / `113.6%`).
+   - **Zero-Override `Gemma-4-31B v3-28gb-auto` (`win01`, auto `Q4H` KV `935.00 MiB`):** `pp512` `3.3 -> 19.3 tok/s` (**`5.85x` prefill speedup**), `tg32` `3.58 tok/s` (`BW 75.6%`), `PPL 24.0550`, `KLD 0.338090`, Behavioral `88.5% (23/26)`, `RULER 6/6 (100%)`, `degen 0.00%`.
+
+3. **Apple M4 (`mac01`, `metal-native` Wave32):**
+   - Native `u32 -> f32` cast in `dot4_codes_f32` (`f32::cast_from`) + two-pass `gemv_ures24_rowquad_kernel` + SWA FWHT dedup (`inkling2.rs`): `[14336x6144]` `B=1` GEMV `U2_I8 61.8`, `U3_SLICED 61.8`, `U_RES24 62.4`, `U_PROG24 94.6`, `U_PROG45 97.1`, `U_PROG46 100.8`, `U8_H 99.2 GB/s` (`Q8_0 STREAM Ref = 104.4 GB/s`); `cmma8` `GEMM B=64` `1205.0–1332.7 GFLOP/s` (`94.0–104.0% Q8_0`).
+   - **Zero-Override `Inkling-2-Mini v3-20gb` (`mac01`):** `pp512` `25.8 -> 29.3 tok/s`, `tg32` `4.49 -> 5.08 tok/s` (`+13.1%`, **`90.4% BW`** of M4 DRAM ceiling for `17.60 GiB` resident weights), `PPL 9.7075 <= 9.71`, `KLD mean 0.050604 <= 0.051`, Behavioral `26.9% (7/26)`, `dubu-kernels` `56/56` and `dubu-models` `36/36` passing.
+
+#### B. Track D: `U_XSH_TCQ` Verdict, `MiniMax-M3.1` Mixed-Precision + E2E-QP, `MoE-Spec`, & `DeepSeek-V4.1`
+
+- **`U_XSH_TCQ` Verdict — KILLED:** At equal `3.250 bpw`, `U_XSH_TCQ` correlated-Hessian MSE (`0.119023`) is **`+2406.4%` (`mac01`) / `+2474.3%` (`win01`/`gpu01`) worse** than `U3_SLICED BlockLDLQ+E2E_QP` (`0.004623–0.004749`), and its `[14336x6144]` `B=1` GEMV reaches only `123.4 GB/s` (`54.5%` `Q8_0` STREAM) on `gpu01` and `60.9 GB/s` (`58.3%` `Q8_0` STREAM) on `mac01`. Kept in Quant Lab strictly as a rejected reference baseline.
+- **`MiniMax-M3.1` Mixed-Precision + `--e2e-qp` & `MoE-Spec` Kill-Criterion Sweep (`gpu01` `Qwen4-35B-A3B v3-20gb`, `DUBU_QWEN4_ALLOW_2BIT_SELF_DRAFT=1`):** Wired `solve_expert_mixed_precision_plan` (`4.25`/`3.25`/`2.25 bpw`) and `--e2e-qp` into `dubu quantize`, added 4 KiB coalesced `(gate+up+down)` cold-expert clusters (`write_coalesced_cold_expert_clusters`), and wired `--moe-spec-expert-budget <B_EXP>` + speculative flags through `ExecutionScratch`, `qwen4`/`minimax_m3`, `dubu-engine`, `NativeEngineTarget`, and `dubu eval run`. Sweep verdict — **KILLED for 2-bit self-drafting** (both kill criteria tripped: `< 1.25x` net speedup and `-25.0 pp` `json_schema` regression at `B_exp <= 5`; `--moe-spec-expert-budget` remains off by default and `DUBU_QWEN4_ALLOW_2BIT_SELF_DRAFT` remains opt-in):
+
+| Configuration (`Qwen4-35B-A3B v3-20gb`, `q8_0` KV) | `bench` `tg64` (tok/s) | Self-Draft Accept | `eval` Decode (tok/s) | Behavioral Overall | `ifeval` | `json_schema` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (no speculative decoding) | **37.68** | - | **34.50** | **45.0%** (9/20) | 0.0% | **25.0%** |
+| Self-draft `k=3`, unconstrained (`B_exp=none`) | 19.69 (`0.52x`) | 44/55 (`80.0%`) | - | - | - | - |
+| Self-draft `k=3`, `--moe-spec-expert-budget 3` | 24.10 (`0.64x`) | 44/55 (`80.0%`) | 14.72 (`0.43x`) | 25.0% (5/20) | 0.0% | 0.0% (`-25.0 pp`) |
+| Self-draft `k=3`, `--moe-spec-expert-budget 4` | 21.47 (`0.57x`) | 42/62 (`67.7%`) | 14.32 (`0.42x`) | 30.0% (6/20) | 0.0% | 0.0% (`-25.0 pp`) |
+| Self-draft `k=3`, `--moe-spec-expert-budget 5` | 22.62 (`0.60x`) | 44/55 (`80.0%`) | 11.92 (`0.35x`) | 40.0% (8/20) | 0.0% | 0.0% (`-25.0 pp`) |
+| Self-draft `k=3`, `--moe-spec-expert-budget 6` | 22.90 (`0.61x`) | 44/57 (`77.2%`) | 10.47 (`0.30x`) | **45.0%** (9/20) | 0.0% | **25.0%** (`0.0 pp`) |
+
+- **`DeepSeek-V4.1-Flash-1214` TP2 `v3-100gb` Quantization & USB4-RDMA Eval (`gpu01` + `gpu02`):**
+  - Quantized all `40/40` layers + both `94.42 GiB` Engram tables (`--tp 2 --recipe v3-ladder --size 100gb --block-ldlq`, without `--imatrix`) from `~/work/deepseek41-220gb-20261216/hf-model` (`476G`, `48/48` shards): `rank0.dubu-shard` (`96.42 GiB`, `1122` tensors: `451 F32`, `43 Q8_0`, `428 U_PROG24`, `80 U_SPQ3_LDLQ`, `83 U3_SLICED`, `37 U2_I8`), `rank1.dubu-shard` (`96.42 GiB`), `engram.dubu-shard` (`188.83 GiB`, `2 F8_E4M3` tables). Auto budget plan: `hot(U_PROG24)=76`, `warm(U3_SLICED)=77`, `cold_ssd(U2_I8)=231`.
+  - **Live TP2 `usb4-rdma` Eval (`ctx=16384`, `Q8_0` KV `400.00 MiB`, `98725.19 MiB` resident weights + `3271.81 MiB` scratch per rank, `188.83 GiB` SSD Engram):**
+    - `pp512`: `60.6 tok/s` (`TTFT 8449.6 ms`) / `tg32`: `4.39 tok/s` (`avg_comm_ms 415.9 ms`, `86,156` launches); `pp2048`: `53.7 tok/s` (`TTFT 38126.6 ms`) / `tg32`: `4.31 tok/s` (`avg_comm_ms 1535.7 ms`).
+    - **Tier 2 PPL (`1984` tokens):** `35.3465 ± 10.6936` (chat `29.11`, code `33.59`, multilingual `27.89`, prose `59.81`, reasoning `35.75`); **0.00% degeneracy (`0/28`)**.
+    - **RULER (`4K`/`8K` @ 50%/65%):** **`75.0%` (`6/8`)** — exact retrieval on `S-NIAH` (`HALO-73E6`, `HALO-EBCE`), `MK-NIAH 4K` (`KEY-7803`), `VT 8K` (`VT-916`), and `CWE` (`indium`, `nickel`). Behavioral `ifeval`/`json_schema`/`reasoning_code`/`tool_call` scored `0/20` (missing `chat_template_sha256: None` + ChatML fallback triggering untemplated `"Let me think."` preamble under short `max_tokens` + sub-3-bit `2.98 bpw` uncalibrated PTQ without `--imatrix`, identifying `--imatrix` + `chat_template` wiring as the next `DeepSeek-V4.1` quality lever).
+
+#### C. Track E: Bare-Metal Linux `io_uring` SSD Tiering & Long-Context `K4V3H`/`K4V2H`
+
+- **Bare-Metal Linux `io_uring` Verification (`gpu01`):** Implemented zero-dependency `linux_uring::IoUringContext` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` with automatic submit-time downgrade to `SQPOLL` / plain `io_uring` on `EINVAL`/`EOPNOTSUPP`, `IORING_REGISTER_BUFFERS`, and `IORING_OP_READ_FIXED`) + `ColdExpertSsdRuntime` in `crates/dubu-core/src/ssd.rs` and `crates/dubu-models/src/weights.rs`. Bare-metal `dubu-core-test ssd --nocapture` passed **`11/11`** on both `/tmp` (`tmpfs`) and `/home/minhee/work/quant-v3-opt/cache` (NVMe `xfs`), reporting `backend=LinuxIoUringSqpollIopoll io_uring=true fixed_buffers_registered=true`.
+- **FWHT KV Architecture Guard (`crates/dubu-engine/src/lib.rs`, `inkling2.rs`):** Only `Gemma4` and `MiniMaxM3` implement FWHT-quantized (`Q4H`/`K4V3H`/`K4V2H`) attention end-to-end (`uses_fwht()`); `Qwen4` / `Inkling2` / `Inkling2Loop` / `Ernie55` / `DeepSeek41` / `Hy4Flash` previously fell back to unquantized `F16` layouts when forced onto `Q4H`, corrupting `Qwen4` `32K` retrieval (`0%` RULER). Tightened `auto_kv_fallback` and `Engine::load` to a positive allowlist (`!matches!(model.config.arch, ModelArch::Gemma4 | ModelArch::MiniMaxM3)`), rejecting unsupported `--kv-dtype` FWHT overrides with an explicit `ModelError::Unsupported` message.
+- **128K Context KV Scaling & 32K RULER Retrieval (`gpu02` `Gemma-4-31B v3-28gb-fix`, `24.06 GiB` resident weights):** Verified `q8_0`, `q4h`, `k4v3h`, and `k4v2h` at `ctx=131072` (`bench pp512/tg32`) and `32768` RULER (`15%`/`50%` depths, `chunks=1, chunk-size=64`):
+
+| KV Dtype (`Gemma-4-31B v3-28gb-fix`) | `ctx=131072` KV Size | `128K` UMA Footprint | `128K` `pp512` / `tg32` (tok/s) | `32K` RULER (`15%`/`50%`) | `32K` Behavioral Overall | Degeneracy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `q8_0` | 83200.00 MiB | 108.46 / 112.69 GiB | **127.32** / **6.61** | **4/4 (100.0%)** | 83.3% (20/24) | 0.00% |
+| `q4h` | 29920.00 MiB (`-64.0%`) | 56.42 / 112.69 GiB | 86.54 / 6.53 | **4/4 (100.0%)** | **87.5%** (21/24) | 0.00% |
+| `k4v3h` | 26400.00 MiB (`-68.3%`) | 52.99 / 112.69 GiB | 82.49 / 6.48 | **4/4 (100.0%)** | **87.5%** (21/24) | 0.00% |
+| `k4v2h` | **22880.00 MiB** (`-72.5%`) | **49.55 / 112.69 GiB** | 84.95 / 6.53 | **4/4 (100.0%)** | 79.2% (19/24) | 0.00% |
+
+  `k4v3h` achieves **`-68.3%` KV memory vs `q8_0` (`-11.8%` vs `q4h`)** at `128K` while matching `q4h` behavioral accuracy (`87.5%`, `100.0%` `ifeval`, `100.0%` `32K` RULER, `0.00%` degeneracy).

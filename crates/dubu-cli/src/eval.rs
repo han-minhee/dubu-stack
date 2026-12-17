@@ -115,7 +115,7 @@ pub struct EvalRunArgs {
     /// Context length capacity for native engine (or declared max_context_len for HTTP)
     #[arg(long, default_value_t = 4096)]
     pub ctx: usize,
-    /// KV cache dtype (f16, q8_0, q4_h)
+    /// KV cache dtype (f16, q8_0, q4_h, k4v3h, k4v2h)
     #[arg(long, default_value = "q8_0")]
     pub kv_dtype: String,
     /// Disable UMA SoA repacking
@@ -205,6 +205,17 @@ pub struct EvalRunArgs {
     /// Optional max batch capacity override (defaults to resolved StackConfig)
     #[arg(long)]
     pub max_batch: Option<usize>,
+    #[arg(long, default_value_t = false)]
+    pub speculative_ngram: bool,
+    #[arg(long, default_value_t = false)]
+    pub speculative_mtp: bool,
+    #[arg(long, default_value_t = false)]
+    pub speculative_self_draft: bool,
+    #[arg(long, default_value_t = 0)]
+    pub speculative_k: usize,
+    /// Override active experts-per-token verification budget during speculative MoE drafting
+    #[arg(long)]
+    pub moe_spec_expert_budget: Option<usize>,
     #[command(flatten)]
     pub ssd: SsdOffloadArgs,
     #[command(flatten)]
@@ -264,7 +275,7 @@ pub struct EvalLayersArgs {
     /// Context length capacity for native engine
     #[arg(long, default_value_t = 4096)]
     pub ctx: usize,
-    /// KV cache dtype (f16, q8_0, q4_h)
+    /// KV cache dtype (f16, q8_0, q4_h, k4v3h, k4v2h)
     #[arg(long, default_value = "q8_0")]
     pub kv_dtype: String,
     /// Disable UMA SoA repacking
@@ -282,6 +293,9 @@ pub struct EvalLayersArgs {
     /// Optional max batch capacity override (defaults to resolved StackConfig)
     #[arg(long)]
     pub max_batch: Option<usize>,
+    /// Override active experts-per-token verification budget during speculative MoE drafting
+    #[arg(long)]
+    pub moe_spec_expert_budget: Option<usize>,
     #[command(flatten)]
     pub ssd: SsdOffloadArgs,
     #[command(flatten)]
@@ -318,6 +332,9 @@ pub struct SnapshotActsArgs {
     /// Optional max batch capacity override (defaults to resolved StackConfig)
     #[arg(long)]
     pub max_batch: Option<usize>,
+    /// Override active experts-per-token verification budget during speculative MoE drafting
+    #[arg(long)]
+    pub moe_spec_expert_budget: Option<usize>,
     #[command(flatten)]
     pub ssd: SsdOffloadArgs,
     #[command(flatten)]
@@ -355,6 +372,9 @@ pub struct SnapshotLogitsArgs {
     /// Optional max batch capacity override (defaults to resolved StackConfig)
     #[arg(long)]
     pub max_batch: Option<usize>,
+    /// Override active experts-per-token verification budget during speculative MoE drafting
+    #[arg(long)]
+    pub moe_spec_expert_budget: Option<usize>,
     #[command(flatten)]
     pub ssd: SsdOffloadArgs,
     #[command(flatten)]
@@ -581,10 +601,10 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
                 max_context_len: args.ctx,
                 kv_dtype,
                 max_batch: eff_max_batch,
+                moe_spec_expert_budget: args.moe_spec_expert_budget,
                 npu_offload: stack.npu,
                 reserve_ram_fraction: stack.engine.reserve_ram_fraction,
                 loras: Vec::new(),
-                ..EngineConfig::default()
             },
             &dist_cfg,
             load_layers,
@@ -601,7 +621,14 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
             dist_cfg.world_size,
             Some(dist_cfg.transport.as_str().to_owned()),
             !args.skip_model_hash,
-        )?;
+        )?
+        .with_speculative(
+            args.speculative_ngram,
+            args.speculative_mtp,
+            args.speculative_self_draft,
+            args.speculative_k,
+            args.moe_spec_expert_budget,
+        );
         let target = BenchTarget::Native(&nat);
         let res = tokio::task::block_in_place(|| rt.block_on(run_pipeline(&target, &cfg)))?;
         let _ = engine.shutdown_workers();

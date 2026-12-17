@@ -867,9 +867,16 @@ pub fn gpu_forward_deepseek41_dist(
         // Q low-rank + offset RoPE
         let qr = dev.empty_f32(batch * ds.q_lora_rank);
         let qr_norm = dev.empty_f32(batch * ds.q_lora_rank);
-        layer
-            .wq_a
-            .linear(dev, &scratch.normed, &qr, &scratch.partial_scratch, batch);
+        layer.wq_a.linear_with_q8_1_blocksum(
+            dev,
+            &scratch.normed,
+            &qr,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            batch,
+        );
         norm::rms_norm(
             dev,
             &qr,
@@ -1290,9 +1297,16 @@ pub fn gpu_forward_deepseek41_dist(
                 g_rank,
             );
         }
-        layer
-            .wo_b
-            .linear(dev, &oa_all, &block_out, &scratch.partial_scratch, batch);
+        layer.wo_b.linear_with_q8_1_blocksum(
+            dev,
+            &oa_all,
+            &block_out,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            batch,
+        );
         crate::arch::tp_allreduce_f32_inplace(
             dev,
             tp_dist,
@@ -1365,14 +1379,45 @@ pub fn gpu_forward_deepseek41_dist(
     }
     let last_h = dev.empty_f32(h);
     copy_slice(dev, &cur, &last_h, (batch - 1) * h, 0, h);
-    norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, 1, h, eps);
-    output_head.linear(
-        dev,
-        &scratch.normed,
-        &scratch.logits,
-        &scratch.partial_scratch,
-        1,
-    );
+    if batch == 1
+        && output_head.supports_fwht_q8_1_dp4a(dev)
+        && h.is_multiple_of(32)
+        && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
+        && scratch.x_q8_scales.len >= h / 32
+        && scratch.x_q8_sums.len >= h / 32
+    {
+        norm::rms_norm_fwht_q8_1_blocksum(
+            dev,
+            &last_h,
+            output_norm,
+            &scratch.normed,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            1,
+            h,
+            eps,
+        );
+        output_head.linear_prequantized_fwht_q8_1_blocksum(
+            dev,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            &scratch.logits,
+        );
+    } else {
+        norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, 1, h, eps);
+        output_head.linear_with_q8_1_blocksum(
+            dev,
+            &scratch.normed,
+            &scratch.logits,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            1,
+        );
+    }
 
     seq.seq_len = start_pos + batch;
     seq.token_history.extend_from_slice(tokens);
