@@ -2395,10 +2395,27 @@ fn gpu_forward_gemma4_core(
             if !fused_qk
                 && let Some(n) = npu_prefill
                 && let (Some(wq), Some(wk), Some(wv)) = (&layer.wq, &layer.wk, &layer.wv)
-                && (n.should_parallel_split_gemm(dubu_core::DType::F16, cur_batch, wv.rows(), wv.cols())
-                    || n.should_offload_prefill_gemm(dubu_core::DType::F16, cur_batch, wq.rows(), wq.cols())
-                    || n.should_offload_prefill_gemm(dubu_core::DType::F16, cur_batch, wk.rows(), wk.cols())
-                    || n.should_offload_prefill_gemm(dubu_core::DType::F16, cur_batch, wv.rows(), wv.cols()))
+                && (n.should_parallel_split_gemm(
+                    dubu_core::DType::F16,
+                    cur_batch,
+                    wv.rows(),
+                    wv.cols(),
+                ) || n.should_offload_prefill_gemm(
+                    dubu_core::DType::F16,
+                    cur_batch,
+                    wq.rows(),
+                    wq.cols(),
+                ) || n.should_offload_prefill_gemm(
+                    dubu_core::DType::F16,
+                    cur_batch,
+                    wk.rows(),
+                    wk.cols(),
+                ) || n.should_offload_prefill_gemm(
+                    dubu_core::DType::F16,
+                    cur_batch,
+                    wv.rows(),
+                    wv.cols(),
+                ))
             {
                 let q_ok = crate::npu_bridge::try_linear_npu(
                     dev,
