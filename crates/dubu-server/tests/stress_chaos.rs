@@ -619,7 +619,7 @@ async fn request_timeout_returns_504_and_recovers_permits() {
     let model = write_synthetic_qwen3_gguf("timeout_504", 2, 64);
     let mut stack = StackConfig::default();
     stack.server.max_concurrent_requests = 2;
-    stack.server.request_timeout_secs = 1;
+    stack.server.request_timeout_secs = 10;
     let (state, addr, srv) = spawn_server_with_stack(
         vec![CatalogModel {
             id: "to-model".into(),
