@@ -746,14 +746,14 @@ mod tests {
             serde_json::from_slice(include_bytes!("../../../catalog/profiles/28gb.json"))?;
         val["models"][0]["files"] = serde_json::json!([
             {
-                "path": "weights/model-28gb-v3.dubu-shard",
+                "path": "weights/model-28gb.dubu-shard",
                 "bytes": 24000000000u64,
                 "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             }
         ]);
         let parsed = Manifest::parse(&serde_json::to_vec(&val)?, 1, true)?;
         assert_eq!(parsed.profile.as_deref(), Some("28gb"));
-        assert_eq!(parsed.models[0].files[0].name(), "model-28gb-v3.dubu-shard");
+        assert_eq!(parsed.models[0].files[0].name(), "model-28gb.dubu-shard");
         Ok(())
     }
 }

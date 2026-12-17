@@ -32,7 +32,7 @@
   "dubu_recipes": {
     "20gb": {
       "tp": 1,
-      "recipe": "v3-ladder",
+      "recipe": "budget",
       "budget_gb": 20,
       "block_ldlq": true,
       "kv_dtype": "q8_0",
@@ -43,7 +43,7 @@
     },
     "28gb": {
       "tp": 1,
-      "recipe": "v3-ladder",
+      "recipe": "budget",
       "budget_gb": 28,
       "block_ldlq": true,
       "kv_dtype": "q8_0",

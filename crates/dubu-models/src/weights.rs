@@ -146,37 +146,9 @@ fn make_dense_matrix_budgeted<'a>(
             rows,
             cols,
         },
-        HostMatrixLayout::Uq4Bf => WeightMatrix::Uq4Bf {
-            qs: next(),
-            scales_mins: next(),
-            rows,
-            cols,
-            padded_rows,
-        },
         HostMatrixLayout::UProg24 => WeightMatrix::UProg24 {
             plane_hi: next(),
             plane_lo: next(),
-            scales: next(),
-            rows,
-            cols,
-            padded_rows,
-        },
-        HostMatrixLayout::U3Tmac => WeightMatrix::U3Tmac {
-            bitplanes: next(),
-            scales: next(),
-            rows,
-            cols,
-            padded_rows,
-        },
-        HostMatrixLayout::U3Tmac64 => WeightMatrix::U3Tmac64 {
-            bitplanes: next(),
-            scales: next(),
-            rows,
-            cols,
-            padded_rows,
-        },
-        HostMatrixLayout::U2Tmac => WeightMatrix::U2Tmac {
-            bitplanes: next(),
             scales: next(),
             rows,
             cols,
@@ -240,13 +212,6 @@ fn make_dense_matrix_budgeted<'a>(
         },
         HostMatrixLayout::U8H => WeightMatrix::U8H {
             qs: next(),
-            scales: next(),
-            rows,
-            cols,
-            padded_rows,
-        },
-        HostMatrixLayout::UXshTcq => WeightMatrix::UXshTcq {
-            trellis_words: next(),
             scales: next(),
             rows,
             cols,
@@ -404,7 +369,7 @@ pub struct TransformerWeights {
     pub variant: ModelWeightsVariant,
     /// Global layer index offset (`> 0` for non-first Pipeline Parallel stages).
     pub layer_offset: usize,
-    /// Runtime `.dubu-shard` v3 cold-expert & prefill-refinement SSD controller (active only when
+    /// Runtime `.dubu-shard` cold-expert & prefill-refinement SSD controller (active only when
     /// the shard carries `SsdColdTail` / `SsdRefinement` spans).
     pub cold_expert_ssd: Option<std::sync::Mutex<ColdExpertSsdRuntime>>,
 }
@@ -899,39 +864,11 @@ pub(crate) fn load_shard_matrix(
                         shard.plane_bytes(entry, "data")?,
                     )],
                 ),
-                DType::UQ4_BF => (
-                    HostMatrixLayout::Uq4Bf,
-                    vec![
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "qs")?),
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales_mins")?),
-                    ],
-                ),
                 DType::U_PROG24 => (
                     HostMatrixLayout::UProg24,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_hi")?),
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_lo")?),
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
-                    ],
-                ),
-                DType::U3_TMAC => (
-                    HostMatrixLayout::U3Tmac,
-                    vec![
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
-                    ],
-                ),
-                DType::U3_TMAC_64 => (
-                    HostMatrixLayout::U3Tmac64,
-                    vec![
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
-                    ],
-                ),
-                DType::U2_TMAC => (
-                    HostMatrixLayout::U2Tmac,
-                    vec![
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
                     ],
                 ),
@@ -995,13 +932,6 @@ pub(crate) fn load_shard_matrix(
                     HostMatrixLayout::U8H,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "qs")?),
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
-                    ],
-                ),
-                DType::U_XSH_TCQ => (
-                    HostMatrixLayout::UXshTcq,
-                    vec![
-                        std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "trellis_words")?),
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
                     ],
                 ),
@@ -1070,20 +1000,6 @@ pub(crate) fn load_shard_packed_moe(
                 ],
             )
         }
-        DType::U3_TMAC_64 => (
-            HostMoeLayout::U3Tmac64,
-            vec![
-                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
-                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
-            ],
-        ),
-        DType::U2_TMAC => (
-            HostMoeLayout::U2Tmac,
-            vec![
-                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "bitplanes")?),
-                std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
-            ],
-        ),
         DType::U3_SLICED => (
             HostMoeLayout::U3Sliced,
             vec![
@@ -1360,7 +1276,7 @@ impl TransformerWeights {
 
         if cfg.arch.is_frontier() {
             return Err(ModelError::Unsupported(format!(
-                ".dubu-shard v2 runtime loader does not yet support arch {:?}",
+                ".dubu-shard runtime loader does not yet support arch {:?}",
                 cfg.arch
             )));
         }
@@ -2631,12 +2547,7 @@ fn prepare_raw_slice_into(
                 ))
             }
         }
-        other @ (DType::UQ4_BF
-        | DType::U_PROG24
-        | DType::U_SPQ3
-        | DType::U3_TMAC
-        | DType::U3_TMAC_64
-        | DType::U2_TMAC
+        other @ (DType::U_PROG24
         | DType::U2_I8
         | DType::U2_I8_64
         | DType::U3_SLICED
@@ -2644,8 +2555,7 @@ fn prepare_raw_slice_into(
         | DType::U_RES24
         | DType::U_PROG45
         | DType::U_PROG46
-        | DType::U8_H
-        | DType::U_XSH_TCQ) => Err(ModelError::Unsupported(format!(
+        | DType::U8_H) => Err(ModelError::Unsupported(format!(
             "packed UMA dtype {other:?} in {name} must be loaded via .dubu-shard"
         ))),
     }
@@ -2772,12 +2682,7 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
         | DType::F8_E4M3 => {
             unreachable!("converted during prepare_matrix_from_gguf")
         }
-        other @ (DType::UQ4_BF
-        | DType::U_PROG24
-        | DType::U_SPQ3
-        | DType::U3_TMAC
-        | DType::U3_TMAC_64
-        | DType::U2_TMAC
+        other @ (DType::U_PROG24
         | DType::U2_I8
         | DType::U2_I8_64
         | DType::U3_SLICED
@@ -2785,8 +2690,7 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
         | DType::U_RES24
         | DType::U_PROG45
         | DType::U_PROG46
-        | DType::U8_H
-        | DType::U_XSH_TCQ) => unreachable!("packed UMA dtype {other:?} handled by shard loader"),
+        | DType::U8_H) => unreachable!("packed UMA dtype {other:?} handled by shard loader"),
     }
 }
 
@@ -2976,7 +2880,7 @@ mod ssd_tier_tests {
             0,
             1,
             "tp",
-            "v3-ladder",
+            "budget",
             serde_json::json!({}),
         )
         .unwrap();

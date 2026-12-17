@@ -1038,7 +1038,7 @@ impl ExecutionScratch {
 }
 
 /// Device-resident weight matrix supporting zero-copy F32/F16/BF16, Direct GGUF Q4_K,
-/// UMA SoA Q4_K/Q4_0/Q8_0, and UMA frontier quants (UQ4_BF, U_PROG24, U3_TMAC, U3_TMAC_64, U2_TMAC).
+/// UMA SoA Q4_K/Q4_0/Q8_0, and canonical UMA Row-Quad/Row-Pair quants.
 pub enum WeightMatrix {
     F32 {
         buf: GpuBuffer,
@@ -1095,37 +1095,9 @@ pub enum WeightMatrix {
         rows: usize,
         cols: usize,
     },
-    Uq4Bf {
-        qs: GpuBuffer,
-        scales_mins: GpuBuffer,
-        rows: usize,
-        cols: usize,
-        padded_rows: usize,
-    },
     UProg24 {
         plane_hi: GpuBuffer,
         plane_lo: GpuBuffer,
-        scales: GpuBuffer,
-        rows: usize,
-        cols: usize,
-        padded_rows: usize,
-    },
-    U3Tmac {
-        bitplanes: GpuBuffer,
-        scales: GpuBuffer,
-        rows: usize,
-        cols: usize,
-        padded_rows: usize,
-    },
-    U3Tmac64 {
-        bitplanes: GpuBuffer,
-        scales: GpuBuffer,
-        rows: usize,
-        cols: usize,
-        padded_rows: usize,
-    },
-    U2Tmac {
-        bitplanes: GpuBuffer,
         scales: GpuBuffer,
         rows: usize,
         cols: usize,
@@ -1194,13 +1166,6 @@ pub enum WeightMatrix {
         cols: usize,
         padded_rows: usize,
     },
-    UXshTcq {
-        trellis_words: GpuBuffer,
-        scales: GpuBuffer,
-        rows: usize,
-        cols: usize,
-        padded_rows: usize,
-    },
     RowChunked {
         chunks: Vec<WeightMatrix>,
         rows: usize,
@@ -1229,11 +1194,7 @@ pub enum HostMatrixLayout {
     Q5KSoA,
     Q6KSoA,
     Q4KDirect,
-    Uq4Bf,
     UProg24,
-    U3Tmac,
-    U3Tmac64,
-    U2Tmac,
     U2I8,
     U2I8_64,
     U3Sliced,
@@ -1242,7 +1203,6 @@ pub enum HostMatrixLayout {
     UProg45,
     UProg46,
     U8H,
-    UXshTcq,
 }
 
 impl HostMatrixLayout {
@@ -1256,11 +1216,7 @@ impl HostMatrixLayout {
             Self::Q4KSoA | Self::Q4KDirect => DType::Q4_K,
             Self::Q5KSoA => DType::Q5_K,
             Self::Q6KSoA => DType::Q6_K,
-            Self::Uq4Bf => DType::UQ4_BF,
             Self::UProg24 => DType::U_PROG24,
-            Self::U3Tmac => DType::U3_TMAC,
-            Self::U3Tmac64 => DType::U3_TMAC_64,
-            Self::U2Tmac => DType::U2_TMAC,
             Self::U2I8 => DType::U2_I8,
             Self::U2I8_64 => DType::U2_I8_64,
             Self::U3Sliced => DType::U3_SLICED,
@@ -1269,7 +1225,6 @@ impl HostMatrixLayout {
             Self::UProg45 => DType::U_PROG45,
             Self::UProg46 => DType::U_PROG46,
             Self::U8H => DType::U8_H,
-            Self::UXshTcq => DType::U_XSH_TCQ,
         }
     }
 
@@ -1277,9 +1232,6 @@ impl HostMatrixLayout {
         matches!(
             self,
             Self::UProg24
-                | Self::U3Tmac
-                | Self::U3Tmac64
-                | Self::U2Tmac
                 | Self::U2I8
                 | Self::U2I8_64
                 | Self::U3Sliced
@@ -1288,7 +1240,6 @@ impl HostMatrixLayout {
                 | Self::UProg45
                 | Self::UProg46
                 | Self::U8H
-                | Self::UXshTcq
         )
     }
 }
@@ -1379,37 +1330,9 @@ impl HostSpilledMatrix {
                 rows,
                 cols,
             },
-            HostMatrixLayout::Uq4Bf => WeightMatrix::Uq4Bf {
-                qs: next(),
-                scales_mins: next(),
-                rows,
-                cols,
-                padded_rows,
-            },
             HostMatrixLayout::UProg24 => WeightMatrix::UProg24 {
                 plane_hi: next(),
                 plane_lo: next(),
-                scales: next(),
-                rows,
-                cols,
-                padded_rows,
-            },
-            HostMatrixLayout::U3Tmac => WeightMatrix::U3Tmac {
-                bitplanes: next(),
-                scales: next(),
-                rows,
-                cols,
-                padded_rows,
-            },
-            HostMatrixLayout::U3Tmac64 => WeightMatrix::U3Tmac64 {
-                bitplanes: next(),
-                scales: next(),
-                rows,
-                cols,
-                padded_rows,
-            },
-            HostMatrixLayout::U2Tmac => WeightMatrix::U2Tmac {
-                bitplanes: next(),
                 scales: next(),
                 rows,
                 cols,
@@ -1478,13 +1401,6 @@ impl HostSpilledMatrix {
                 cols,
                 padded_rows,
             },
-            HostMatrixLayout::UXshTcq => WeightMatrix::UXshTcq {
-                trellis_words: next(),
-                scales: next(),
-                rows,
-                cols,
-                padded_rows,
-            },
         }
     }
 }
@@ -1535,11 +1451,7 @@ impl WeightMatrix {
             | Self::Q5KSoA { rows, .. }
             | Self::Q6KSoA { rows, .. }
             | Self::Q4KDirect { rows, .. }
-            | Self::Uq4Bf { rows, .. }
             | Self::UProg24 { rows, .. }
-            | Self::U3Tmac { rows, .. }
-            | Self::U3Tmac64 { rows, .. }
-            | Self::U2Tmac { rows, .. }
             | Self::U2I8 { rows, .. }
             | Self::U2I8_64 { rows, .. }
             | Self::U3Sliced { rows, .. }
@@ -1548,7 +1460,6 @@ impl WeightMatrix {
             | Self::UProg45 { rows, .. }
             | Self::UProg46 { rows, .. }
             | Self::U8H { rows, .. }
-            | Self::UXshTcq { rows, .. }
             | Self::RowChunked { rows, .. } => rows,
             Self::HostSpilled(ref h) => h.rows,
         }
@@ -1565,11 +1476,7 @@ impl WeightMatrix {
             | Self::Q5KSoA { cols, .. }
             | Self::Q6KSoA { cols, .. }
             | Self::Q4KDirect { cols, .. }
-            | Self::Uq4Bf { cols, .. }
             | Self::UProg24 { cols, .. }
-            | Self::U3Tmac { cols, .. }
-            | Self::U3Tmac64 { cols, .. }
-            | Self::U2Tmac { cols, .. }
             | Self::U2I8 { cols, .. }
             | Self::U2I8_64 { cols, .. }
             | Self::U3Sliced { cols, .. }
@@ -1578,7 +1485,6 @@ impl WeightMatrix {
             | Self::UProg45 { cols, .. }
             | Self::UProg46 { cols, .. }
             | Self::U8H { cols, .. }
-            | Self::UXshTcq { cols, .. }
             | Self::RowChunked { cols, .. } => cols,
             Self::HostSpilled(ref h) => h.cols,
         }
@@ -1594,11 +1500,7 @@ impl WeightMatrix {
             Self::Q4KSoA { .. } | Self::Q4KDirect { .. } => DType::Q4_K,
             Self::Q5KSoA { .. } => DType::Q5_K,
             Self::Q6KSoA { .. } => DType::Q6_K,
-            Self::Uq4Bf { .. } => DType::UQ4_BF,
             Self::UProg24 { .. } => DType::U_PROG24,
-            Self::U3Tmac { .. } => DType::U3_TMAC,
-            Self::U3Tmac64 { .. } => DType::U3_TMAC_64,
-            Self::U2Tmac { .. } => DType::U2_TMAC,
             Self::U2I8 { .. } => DType::U2_I8,
             Self::U2I8_64 { .. } => DType::U2_I8_64,
             Self::U3Sliced { .. } => DType::U3_SLICED,
@@ -1607,7 +1509,6 @@ impl WeightMatrix {
             Self::UProg45 { .. } => DType::U_PROG45,
             Self::UProg46 { .. } => DType::U_PROG46,
             Self::U8H { .. } => DType::U8_H,
-            Self::UXshTcq { .. } => DType::U_XSH_TCQ,
             Self::RowChunked { dtype, .. } => *dtype,
             Self::HostSpilled(h) => h.layout.dtype(),
         }
@@ -1620,9 +1521,6 @@ impl WeightMatrix {
             _ => matches!(
                 self,
                 Self::UProg24 { .. }
-                    | Self::U3Tmac { .. }
-                    | Self::U3Tmac64 { .. }
-                    | Self::U2Tmac { .. }
                     | Self::U2I8 { .. }
                     | Self::U2I8_64 { .. }
                     | Self::U3Sliced { .. }
@@ -1631,7 +1529,6 @@ impl WeightMatrix {
                     | Self::UProg45 { .. }
                     | Self::UProg46 { .. }
                     | Self::U8H { .. }
-                    | Self::UXshTcq { .. }
             ),
         }
     }
@@ -1644,21 +1541,6 @@ impl WeightMatrix {
             | Self::Q4KDirect { raw_u32: buf, .. } => buf.byte_len() as u64,
             Self::Q4_0SoA { qs, scales, .. }
             | Self::Q8_0SoA { qs, scales, .. }
-            | Self::U3Tmac {
-                bitplanes: qs,
-                scales,
-                ..
-            }
-            | Self::U3Tmac64 {
-                bitplanes: qs,
-                scales,
-                ..
-            }
-            | Self::U2Tmac {
-                bitplanes: qs,
-                scales,
-                ..
-            }
             | Self::U2I8 {
                 plane_b2: qs,
                 scales,
@@ -1669,16 +1551,8 @@ impl WeightMatrix {
                 scales,
                 ..
             }
-            | Self::U8H { qs, scales, .. }
-            | Self::UXshTcq {
-                trellis_words: qs,
-                scales,
-                ..
-            } => (qs.byte_len() + scales.byte_len()) as u64,
+            | Self::U8H { qs, scales, .. } => (qs.byte_len() + scales.byte_len()) as u64,
             Self::Q4KSoA {
-                qs, scales_mins, ..
-            }
-            | Self::Uq4Bf {
                 qs, scales_mins, ..
             } => (qs.byte_len() + scales_mins.byte_len()) as u64,
             Self::UProg24 {
@@ -2039,7 +1913,7 @@ impl WeightMatrix {
         false
     }
 
-    /// Return whether `batch == 1` native `dp4a + Q8_1_BlockSum` v3 GEMV is supported on `dev`.
+    /// Return whether `batch == 1` native `dp4a + Q8_1_BlockSum` GEMV is supported on `dev`.
     pub fn supports_fwht_q8_1_dp4a(&self, dev: &UmaDevice) -> bool {
         if !dev.supports_native_dp4a
             || !dev.supports_f16
@@ -2068,7 +1942,7 @@ impl WeightMatrix {
     }
 
     /// Execute `batch == 1` `dp4a + Q8_1_BlockSum` GEMV consuming pre-FWHT-quantized
-    /// `(x_q8_qs, x_q8_scales, x_q8_sums)` across all v3 formats (and `RowChunked`).
+    /// `(x_q8_qs, x_q8_scales, x_q8_sums)` across all UMA formats (and `RowChunked`).
     pub fn linear_prequantized_fwht_q8_1_blocksum(
         &self,
         dev: &UmaDevice,
@@ -2119,7 +1993,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_v3_kernels::gemv_u2_i8_q8_1_dp4a(
+                dubu_kernels::uma_quant_kernels::gemv_u2_i8_q8_1_dp4a(
                     dev,
                     plane_b2,
                     scales,
@@ -2139,7 +2013,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_v3_kernels::gemv_u2_i8_q8_1_dp4a(
+                dubu_kernels::uma_quant_kernels::gemv_u2_i8_q8_1_dp4a(
                     dev,
                     plane_b2,
                     scales,
@@ -2160,7 +2034,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_v3_kernels::gemv_u3_sliced_q8_1_dp4a(
+                dubu_kernels::uma_quant_kernels::gemv_u3_sliced_q8_1_dp4a(
                     dev,
                     plane_b2,
                     plane_b1,
@@ -2183,7 +2057,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_v3_kernels::gemv_uspq3_ldlq_q8_1_dp4a(
+                dubu_kernels::uma_quant_kernels::gemv_uspq3_ldlq_q8_1_dp4a(
                     dev,
                     plane_b2,
                     plane_b1,
@@ -2227,7 +2101,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_v3_kernels::gemv_ures24_q8_1_dp4a(
+                dubu_kernels::uma_quant_kernels::gemv_ures24_q8_1_dp4a(
                     dev,
                     plane_base,
                     scales_base,
@@ -2249,7 +2123,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_v3_kernels::gemv_uprog45_q8_1_dp4a(
+                dubu_kernels::uma_quant_kernels::gemv_uprog45_q8_1_dp4a(
                     dev,
                     plane_b4,
                     plane_b1,
@@ -2271,7 +2145,7 @@ impl WeightMatrix {
                 rows,
                 ..
             } => {
-                dubu_kernels::uma_quant_v3_kernels::gemv_uprog46_q8_1_dp4a(
+                dubu_kernels::uma_quant_kernels::gemv_uprog46_q8_1_dp4a(
                     dev,
                     plane_b4,
                     plane_b2,
@@ -2289,7 +2163,7 @@ impl WeightMatrix {
             Self::U8H {
                 qs, scales, rows, ..
             } => {
-                dubu_kernels::uma_quant_v3_kernels::gemv_u8_h_q8_1_dp4a(
+                dubu_kernels::uma_quant_kernels::gemv_u8_h_q8_1_dp4a(
                     dev,
                     qs,
                     scales,
@@ -2620,7 +2494,7 @@ impl WeightMatrix {
         self.linear(dev, x, out, partial_scratch, batch);
     }
 
-    /// Dispatch linear projection using online FWHT + `Q8_1_BlockSum` for all v3 formats when
+    /// Dispatch linear projection using online FWHT + `Q8_1_BlockSum` for UMA formats when
     /// `batch == 1` on `dp4a` targets, falling back cleanly to [`Self::linear_with_q8_1`].
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1_blocksum(
@@ -2663,7 +2537,7 @@ impl WeightMatrix {
         self.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
     }
 
-    /// Reuse precomputed `(x_q8_qs, x_q8_scales, x_q8_sums)` for paired v3 projections at `batch == 1`,
+    /// Reuse precomputed `(x_q8_qs, x_q8_scales, x_q8_sums)` for paired UMA projections at `batch == 1`,
     /// falling back to [`Self::linear_with_q8_1_reuse_x`] otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_with_q8_1_reuse_x_blocksum(
@@ -2879,64 +2753,6 @@ impl WeightMatrix {
                     );
                 }
             }
-            Self::U3Tmac64 {
-                bitplanes,
-                scales,
-                rows,
-                cols,
-                ..
-            } => {
-                if batch == 1 {
-                    uma_quant_kernels::gemv_u3_tmac_64_rowquad(
-                        dev, bitplanes, scales, x_rot, out, *rows, *cols,
-                    );
-                } else {
-                    uma_quant_kernels::gemm_u3_tmac_64(
-                        dev, bitplanes, scales, x_rot, out, batch, *rows, *cols,
-                    );
-                }
-            }
-            Self::U2Tmac {
-                bitplanes,
-                scales,
-                rows,
-                cols,
-                ..
-            } => {
-                if batch == 1 {
-                    uma_quant_kernels::gemv_u2_tmac_rowquad(
-                        dev, bitplanes, scales, x_rot, out, *rows, *cols,
-                    );
-                } else {
-                    uma_quant_kernels::gemm_u2_tmac(
-                        dev, bitplanes, scales, x_rot, out, batch, *rows, *cols,
-                    );
-                }
-            }
-            Self::U3Tmac {
-                bitplanes,
-                scales,
-                rows,
-                cols,
-                ..
-            } => {
-                if batch == 1 {
-                    uma_quant_kernels::gemv_u3_tmac_rowquad(
-                        dev, bitplanes, scales, x_rot, out, *rows, *cols,
-                    );
-                } else {
-                    let row_in = dev.empty_f32(*cols);
-                    let row_out = dev.empty_f32(*rows);
-                    // Fallback: copy per token through `gemv_u3_tmac_rowquad` if `U3_TMAC` is ever batched.
-                    for t in 0..batch {
-                        crate::arch::copy_slice(dev, x_rot, &row_in, t * *cols, 0, *cols);
-                        uma_quant_kernels::gemv_u3_tmac_rowquad(
-                            dev, bitplanes, scales, &row_in, &row_out, *rows, *cols,
-                        );
-                        crate::arch::copy_slice(dev, &row_out, out, 0, t * *rows, *rows);
-                    }
-                }
-            }
             Self::U2I8 {
                 plane_b2,
                 scales,
@@ -2945,11 +2761,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_u2_i8(
+                    dubu_kernels::uma_quant_kernels::gemv_u2_i8(
                         dev, plane_b2, scales, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_v3_kernels::gemm_u2_i8(
+                    dubu_kernels::uma_quant_kernels::gemm_u2_i8(
                         dev, plane_b2, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -2962,11 +2778,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_u2_i8_64(
+                    dubu_kernels::uma_quant_kernels::gemv_u2_i8_64(
                         dev, plane_b2, scales, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_v3_kernels::gemm_u2_i8_64(
+                    dubu_kernels::uma_quant_kernels::gemm_u2_i8_64(
                         dev, plane_b2, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -2980,11 +2796,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_u3_sliced(
+                    dubu_kernels::uma_quant_kernels::gemv_u3_sliced(
                         dev, plane_b2, plane_b1, scales, x_rot, out, *rows, *cols, false,
                     );
                 } else {
-                    dubu_kernels::uma_quant_v3_kernels::gemm_u3_sliced(
+                    dubu_kernels::uma_quant_kernels::gemm_u3_sliced(
                         dev, plane_b2, plane_b1, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -2999,11 +2815,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_uspq3_ldlq(
+                    dubu_kernels::uma_quant_kernels::gemv_uspq3_ldlq(
                         dev, plane_b2, plane_b1, scales, outliers, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_v3_kernels::gemm_uspq3_ldlq(
+                    dubu_kernels::uma_quant_kernels::gemm_uspq3_ldlq(
                         dev, plane_b2, plane_b1, scales, outliers, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -3018,7 +2834,7 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_ures24(
+                    dubu_kernels::uma_quant_kernels::gemv_ures24(
                         dev,
                         plane_base,
                         scales_base,
@@ -3030,7 +2846,7 @@ impl WeightMatrix {
                         *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_v3_kernels::gemm_ures24(
+                    dubu_kernels::uma_quant_kernels::gemm_ures24(
                         dev,
                         plane_base,
                         scales_base,
@@ -3053,11 +2869,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_uprog45(
+                    dubu_kernels::uma_quant_kernels::gemv_uprog45(
                         dev, plane_b4, plane_b1, scales, x_rot, out, *rows, *cols, false,
                     );
                 } else {
-                    dubu_kernels::uma_quant_v3_kernels::gemm_uprog45(
+                    dubu_kernels::uma_quant_kernels::gemm_uprog45(
                         dev, plane_b4, plane_b1, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -3071,11 +2887,11 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_uprog46(
+                    dubu_kernels::uma_quant_kernels::gemv_uprog46(
                         dev, plane_b4, plane_b2, scales, x_rot, out, *rows, *cols, 6,
                     );
                 } else {
-                    dubu_kernels::uma_quant_v3_kernels::gemm_uprog46(
+                    dubu_kernels::uma_quant_kernels::gemm_uprog46(
                         dev, plane_b4, plane_b2, scales, x_rot, out, batch, *rows, *cols,
                     );
                 }
@@ -3088,48 +2904,13 @@ impl WeightMatrix {
                 ..
             } => {
                 if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_u8_h(
+                    dubu_kernels::uma_quant_kernels::gemv_u8_h(
                         dev, qs, scales, x_rot, out, *rows, *cols,
                     );
                 } else {
-                    dubu_kernels::uma_quant_v3_kernels::gemm_u8_h(
+                    dubu_kernels::uma_quant_kernels::gemm_u8_h(
                         dev, qs, scales, x_rot, out, batch, *rows, *cols,
                     );
-                }
-            }
-            Self::UXshTcq {
-                trellis_words,
-                scales,
-                rows,
-                cols,
-                ..
-            } => {
-                if batch == 1 {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_uxsh_tcq(
-                        dev,
-                        trellis_words,
-                        scales,
-                        x_rot,
-                        out,
-                        *rows,
-                        *cols,
-                    );
-                } else {
-                    let row_in = dev.empty_f32(*cols);
-                    let row_out = dev.empty_f32(*rows);
-                    for t in 0..batch {
-                        crate::arch::copy_slice(dev, x_rot, &row_in, t * *cols, 0, *cols);
-                        dubu_kernels::uma_quant_v3_kernels::gemv_uxsh_tcq(
-                            dev,
-                            trellis_words,
-                            scales,
-                            &row_in,
-                            &row_out,
-                            *rows,
-                            *cols,
-                        );
-                        crate::arch::copy_slice(dev, &row_out, out, 0, t * *rows, *rows);
-                    }
                 }
             }
             Self::RowChunked { chunks, rows, .. } => {
@@ -3183,7 +2964,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_u3_sliced(
+                    dubu_kernels::uma_quant_kernels::gemv_u3_sliced(
                         dev, plane_b2, plane_b1, scales, x_rot, out, *rows, *cols, true,
                     );
                     return;
@@ -3195,7 +2976,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_ures24_draft(
+                    dubu_kernels::uma_quant_kernels::gemv_ures24_draft(
                         dev,
                         plane_base,
                         scales_base,
@@ -3214,7 +2995,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_uprog45(
+                    dubu_kernels::uma_quant_kernels::gemv_uprog45(
                         dev, plane_b4, plane_b1, scales, x_rot, out, *rows, *cols, true,
                     );
                     return;
@@ -3227,7 +3008,7 @@ impl WeightMatrix {
                     cols,
                     ..
                 } => {
-                    dubu_kernels::uma_quant_v3_kernels::gemv_uprog46(
+                    dubu_kernels::uma_quant_kernels::gemv_uprog46(
                         dev, plane_b4, plane_b2, scales, x_rot, out, *rows, *cols, 4,
                     );
                     return;
@@ -3329,51 +3110,6 @@ impl WeightMatrix {
                 Self::Bf16Packed { buf, rows, cols } => {
                     gemv::gemv_bf16_packed(dev, buf, x, out, *rows, *cols, batch);
                 }
-                Self::Uq4Bf {
-                    qs,
-                    scales_mins,
-                    rows,
-                    cols,
-                    ..
-                } => {
-                    if batch == 1 {
-                        if rows.is_multiple_of(4)
-                            && cols.is_multiple_of(64)
-                            && qs.len.is_multiple_of(4)
-                        {
-                            uma_quant_kernels::gemv_uq4_bf_vec4(
-                                dev,
-                                qs,
-                                scales_mins,
-                                x,
-                                out,
-                                *rows,
-                                *cols,
-                            );
-                        } else {
-                            uma_quant_kernels::gemv_uq4_bf_rowquad(
-                                dev,
-                                qs,
-                                scales_mins,
-                                x,
-                                out,
-                                *rows,
-                                *cols,
-                            );
-                        }
-                    } else {
-                        uma_quant_kernels::gemm_uq4_bf(
-                            dev,
-                            qs,
-                            scales_mins,
-                            x,
-                            out,
-                            batch,
-                            *rows,
-                            *cols,
-                        );
-                    }
-                }
                 Self::Q4_0SoA {
                     qs,
                     scales,
@@ -3467,9 +3203,6 @@ impl WeightMatrix {
                     gemv::gemv_q6k_soa(dev, ql, qh, scales, x, out, *rows, *cols, batch);
                 }
                 Self::UProg24 { .. }
-                | Self::U3Tmac { .. }
-                | Self::U3Tmac64 { .. }
-                | Self::U2Tmac { .. }
                 | Self::U2I8 { .. }
                 | Self::U2I8_64 { .. }
                 | Self::U3Sliced { .. }
@@ -3478,7 +3211,6 @@ impl WeightMatrix {
                 | Self::UProg45 { .. }
                 | Self::UProg46 { .. }
                 | Self::U8H { .. }
-                | Self::UXshTcq { .. }
                 | Self::RowChunked { .. }
                 | Self::HostSpilled(_) => unreachable!(),
             }
@@ -3492,24 +3224,6 @@ impl WeightMatrix {
                 }
                 Self::Bf16Packed { buf, rows, cols } => {
                     gemm::gemm_bf16_packed(dev, buf, x, out, batch, *rows, *cols);
-                }
-                Self::Uq4Bf {
-                    qs,
-                    scales_mins,
-                    rows,
-                    cols,
-                    ..
-                } => {
-                    uma_quant_kernels::gemm_uq4_bf(
-                        dev,
-                        qs,
-                        scales_mins,
-                        x,
-                        out,
-                        batch,
-                        *rows,
-                        *cols,
-                    );
                 }
                 Self::Q4_0SoA {
                     qs,
@@ -3585,9 +3299,6 @@ impl WeightMatrix {
                     gemm::gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, *rows, *cols);
                 }
                 Self::UProg24 { .. }
-                | Self::U3Tmac { .. }
-                | Self::U3Tmac64 { .. }
-                | Self::U2Tmac { .. }
                 | Self::U2I8 { .. }
                 | Self::U2I8_64 { .. }
                 | Self::U3Sliced { .. }
@@ -3596,7 +3307,6 @@ impl WeightMatrix {
                 | Self::UProg45 { .. }
                 | Self::UProg46 { .. }
                 | Self::U8H { .. }
-                | Self::UXshTcq { .. }
                 | Self::RowChunked { .. }
                 | Self::HostSpilled(_) => unreachable!(),
             }
@@ -3875,11 +3585,7 @@ impl WeightMatrix {
             }
             Self::Q4_0SoA { .. }
             | Self::Q4KDirect { .. }
-            | Self::Uq4Bf { .. }
             | Self::UProg24 { .. }
-            | Self::U3Tmac { .. }
-            | Self::U3Tmac64 { .. }
-            | Self::U2Tmac { .. }
             | Self::U2I8 { .. }
             | Self::U2I8_64 { .. }
             | Self::U3Sliced { .. }
@@ -3887,8 +3593,7 @@ impl WeightMatrix {
             | Self::URes24 { .. }
             | Self::UProg45 { .. }
             | Self::UProg46 { .. }
-            | Self::U8H { .. }
-            | Self::UXshTcq { .. } => {
+            | Self::U8H { .. } => {
                 panic!("unsupported embedding dtype {:?}", self.dtype());
             }
         }

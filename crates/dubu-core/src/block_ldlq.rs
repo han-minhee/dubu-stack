@@ -3,12 +3,12 @@ use rayon::prelude::*;
 use crate::dtype::{CoreError, Result};
 use crate::uma_quant::RepackedUProg24;
 use crate::uma_quant::{
-    bf16_bits_to_f32, f32_to_bf16_bits, fwht_block32_inplace, pack_rowquad_ue5m3_scales,
-    search_best_ue5m3_byte, ue5m3_to_f32, validate_quant_shape,
-};
-use crate::uma_quant_v3::{
     RepackedU2I8, RepackedU3Sliced, RepackedUProg45, RepackedUProg46, RepackedUSpq3Ldlq,
     SPQ3_LDLQ_OUTLIERS_PER_ROW, pack_b1_rowquad, pack_b2_rowquad, pack_b4_rowquad,
+};
+use crate::uma_quant::{
+    bf16_bits_to_f32, f32_to_bf16_bits, fwht_block32_inplace, pack_rowquad_ue5m3_scales,
+    search_best_ue5m3_byte, ue5m3_to_f32, validate_quant_shape,
 };
 
 /// Dense symmetric input Hessian `H = X^T X` (or rotated `H_rot = H_32 X^T X H_32^T`)
@@ -634,14 +634,14 @@ pub fn quantize_uspq3_ldlq_block_ldlq(
                 let b = c / 32;
                 let scale = crate::uma_quant::unpack_rowquad_ue5m3(&dense.scales, bpr, row, b);
                 let idx_in_b = c % 32;
-                let w2 = crate::uma_quant_v3::unpack_b2_rowquad(
+                let w2 = crate::uma_quant::unpack_b2_rowquad(
                     &dense.plane_b2,
                     bpr,
                     row,
                     b,
                     idx_in_b / 16,
                 );
-                let w1 = crate::uma_quant_v3::unpack_b1_rowquad(&dense.plane_b1, bpr, row, b);
+                let w1 = crate::uma_quant::unpack_b1_rowquad(&dense.plane_b1, bpr, row, b);
                 let b2 = (w2 >> ((idx_in_b % 16) * 2)) & 3;
                 let b1 = (w1 >> idx_in_b) & 1;
                 let dense_val = (((b2 << 1) | b1) as f32 - 3.5) * scale;
@@ -1060,14 +1060,14 @@ pub fn quantize_uspq3_ldlq_block32_diag_ldlq(
                 let b = c / 32;
                 let scale = crate::uma_quant::unpack_rowquad_ue5m3(&dense.scales, bpr, row, b);
                 let idx_in_b = c % 32;
-                let w2 = crate::uma_quant_v3::unpack_b2_rowquad(
+                let w2 = crate::uma_quant::unpack_b2_rowquad(
                     &dense.plane_b2,
                     bpr,
                     row,
                     b,
                     idx_in_b / 16,
                 );
-                let w1 = crate::uma_quant_v3::unpack_b1_rowquad(&dense.plane_b1, bpr, row, b);
+                let w1 = crate::uma_quant::unpack_b1_rowquad(&dense.plane_b1, bpr, row, b);
                 let b2 = (w2 >> ((idx_in_b % 16) * 2)) & 3;
                 let b1 = (w1 >> idx_in_b) & 1;
                 let dense_val = (((b2 << 1) | b1) as f32 - 3.5) * scale;
@@ -1168,7 +1168,7 @@ pub fn quantize_uprog46_block32_diag_ldlq(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::uma_quant_v3::{
+    use crate::uma_quant::{
         dequantize_u2_i8_row, dequantize_u3_sliced_row, quantize_u2_i8_with_imatrix,
         quantize_u3_sliced_with_imatrix,
     };

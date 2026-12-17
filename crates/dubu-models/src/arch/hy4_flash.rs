@@ -2461,7 +2461,7 @@ fn gpu_forward_hy4_ffn(
             } else {
                 &scratch.hy4_block_out
             };
-            let mut handled_v3_b1 = false;
+            let mut handled_uma_b1 = false;
             if batch == 1
                 && same_idx
                 && super::packed_moe_supports_b1_blocksum(dev, gate_exps, up_exps, down_exps)
@@ -2480,7 +2480,7 @@ fn gpu_forward_hy4_ffn(
                     &scratch.x_q8_sums,
                     lat_dim,
                 );
-                handled_v3_b1 = super::try_moe_forward_v3_b1_blocksum(
+                handled_uma_b1 = super::try_moe_forward_uma_b1_blocksum(
                     dev,
                     gate_exps,
                     up_exps,
@@ -2502,7 +2502,7 @@ fn gpu_forward_hy4_ffn(
                     3,
                 );
             }
-            if !handled_v3_b1 && gate_needs_fwht {
+            if !handled_uma_b1 && gate_needs_fwht {
                 if scratch.mm_normed_fwht.len < batch * lat_dim {
                     scratch.mm_normed_fwht = dev.empty_f32((batch * lat_dim).next_power_of_two());
                 }
@@ -2519,7 +2519,7 @@ fn gpu_forward_hy4_ffn(
             }
 
             let t_e = Instant::now();
-            if handled_v3_b1 {
+            if handled_uma_b1 {
                 if let Some(p) = prof.as_deref_mut() {
                     let _ = dev.sync();
                     p.moe_experts_ms += t_e.elapsed().as_secs_f64() * 1e3;
@@ -2549,7 +2549,7 @@ fn gpu_forward_hy4_ffn(
                 } else {
                     None
                 };
-                let mut stage1_built_tiles = false;
+                let mut _stage1_built_tiles = false;
                 let slot_opt = if batch >= 2 {
                     Some(&scratch.mm_moe_slot_out)
                 } else {
@@ -2759,7 +2759,7 @@ fn gpu_forward_hy4_ffn(
                             3,
                             false,
                         );
-                        stage1_built_tiles = tiles_opt.is_some();
+                        _stage1_built_tiles = tiles_opt.is_some();
                     }
                     (
                         PackedMoeProj::U3Sliced {
@@ -2843,47 +2843,9 @@ fn gpu_forward_hy4_ffn(
                             );
                         }
                     }
-                    (
-                        PackedMoeProj::U3Tmac64 {
-                            bitplanes: g_bp,
-                            scales: g_sc,
-                            cols: g_cols,
-                            ..
-                        },
-                        PackedMoeProj::U3Tmac64 {
-                            bitplanes: u_bp,
-                            scales: u_sc,
-                            ..
-                        },
-                    ) => {
-                        moe::moe_stage1_u3_tmac_64_act(
-                            dev,
-                            g_bp,
-                            g_sc,
-                            u_bp,
-                            u_sc,
-                            &scratch.mm_normed_fwht,
-                            s1_top_idx,
-                            tiles_opt,
-                            &scratch.hy4_moe_act,
-                            if down_needs_fwht {
-                                Some(&scratch.q4_moe_act_rot)
-                            } else {
-                                None
-                            },
-                            batch,
-                            *g_cols,
-                            d_ff_local,
-                            k_used,
-                            0.0,
-                            clamp_limit,
-                            3,
-                        );
-                        stage1_built_tiles = tiles_opt.is_some();
-                    }
                     _ => {
                         return Err(ModelError::Unsupported(
-                        "HY4-Flash requires matching gate/up MoE weights (GgmlRaw, Q8_0SoA, UProg24, U3Sliced, U2I8, or U3Tmac64)".into(),
+                        "HY4-Flash requires matching gate/up MoE weights (GgmlRaw, Q8_0SoA, UProg24, U3Sliced, or U2I8)".into(),
                     ));
                     }
                 }
@@ -2971,31 +2933,6 @@ fn gpu_forward_hy4_ffn(
                                 s2_top_idx,
                                 &scratch.hy4_moe_top_w,
                                 None,
-                                expert_out,
-                                batch,
-                                *d_rows,
-                                *d_cols,
-                                k_used,
-                            );
-                        }
-                        PackedMoeProj::U3Tmac64 {
-                            bitplanes: d_bp,
-                            scales: d_sc,
-                            rows_per_expert: d_rows,
-                            cols: d_cols,
-                            ..
-                        } => {
-                            moe::moe_stage2_u3_tmac_64_ex(
-                                dev,
-                                d_bp,
-                                d_sc,
-                                s2_act,
-                                s2_top_idx,
-                                &scratch.hy4_moe_top_w,
-                                None,
-                                slot_opt,
-                                tiles_opt,
-                                stage1_built_tiles,
                                 expert_out,
                                 batch,
                                 *d_rows,

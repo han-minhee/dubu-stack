@@ -11,7 +11,6 @@ pub mod shard;
 pub mod ssd;
 pub mod stack;
 pub mod uma_quant;
-pub mod uma_quant_v3;
 
 pub use block_ldlq::{
     HessianMatrix, UpperLdlFactor, block_ldlq_quantize_fwht_codes,
@@ -63,8 +62,8 @@ pub use repack::{
 };
 pub use shard::{
     DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneRegion, DubuShardPlaneView,
-    DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter, SHARD_ALIGN,
-    SHARD_FORMAT_VERSION, SHARD_MAGIC, SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN, StorageTier,
+    DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter, SHARD_ALIGN, SHARD_MAGIC,
+    SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN, StorageTier,
 };
 pub use ssd::{
     AsyncBlockStore, AsyncBlockStoreBackend, BlockIoEngine, BlockReadBatch, BlockReadOp,
@@ -76,7 +75,6 @@ pub use ssd::{
 };
 pub use stack::{EngineStackConfig, ServerStackConfig, StackConfig};
 pub use uma_quant::*;
-pub use uma_quant_v3::*;
 
 #[cfg(test)]
 mod tests {
@@ -357,23 +355,24 @@ mod tests {
     }
 
     #[test]
-    fn dubu_shard_v2_roundtrip() {
+    fn dubu_shard_roundtrip() {
         let dir = std::env::temp_dir();
-        let path = dir.join("dubu_core_test_shard_v2.dubu-shard");
+        let path = dir.join("dubu_core_test_shard.dubu-shard");
         let meta = serde_json::json!({"max_position_embeddings": 1048576});
         let mut writer =
             DubuShardWriter::create(&path, "minimax-m3", 0, 2, "tp", "m31-maxctx", meta).unwrap();
         let w: Vec<f32> = (0..256).map(|i| (i as f32 * 0.03).sin()).collect();
-        let rep = quantize_u3_tmac_64(&w, 4, 64).unwrap();
+        let rep = quantize_u3_sliced(&w, 4, 64).unwrap();
         writer
             .add_tensor(
                 "blk.3.ffn_gate_exps.weight",
-                DType::U3_TMAC_64,
+                DType::U3_SLICED,
                 vec![4, 64],
                 rep.padded_rows,
                 Some(0),
                 &[
-                    ("bitplanes", bytemuck::cast_slice(&rep.bitplanes)),
+                    ("plane_b2", bytemuck::cast_slice(&rep.plane_b2)),
+                    ("plane_b1", bytemuck::cast_slice(&rep.plane_b1)),
                     ("scales", bytemuck::cast_slice(&rep.scales)),
                 ],
             )
@@ -386,11 +385,15 @@ mod tests {
         assert_eq!(reader.header.rank, 0);
         assert_eq!(reader.header.world_size, 2);
         let entry = reader.tensor("blk.3.ffn_gate_exps.weight").unwrap();
-        assert_eq!(entry.dtype, DType::U3_TMAC_64);
+        assert_eq!(entry.dtype, DType::U3_SLICED);
         assert_eq!(entry.shard_axis, Some(0));
         assert_eq!(
-            reader.plane_u32_vec(entry, "bitplanes").unwrap(),
-            rep.bitplanes
+            reader.plane_u32_vec(entry, "plane_b2").unwrap(),
+            rep.plane_b2
+        );
+        assert_eq!(
+            reader.plane_u32_vec(entry, "plane_b1").unwrap(),
+            rep.plane_b1
         );
         assert_eq!(reader.plane_u32_vec(entry, "scales").unwrap(), rep.scales);
         let _ = std::fs::remove_file(&path);

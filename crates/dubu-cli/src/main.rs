@@ -461,7 +461,7 @@ enum Commands {
         #[command(flatten)]
         dist: DistArgs,
     },
-    /// Quantize and shard a GGUF or HF safetensors model into .dubu-shard v3 files
+    /// Quantize and shard a GGUF or HF safetensors model into .dubu-shard files
     Quantize {
         #[arg(short = 'i', long)]
         input: PathBuf,
@@ -480,7 +480,7 @@ enum Commands {
         threads: usize,
         #[arg(long, default_value_t = false)]
         analyze: bool,
-        /// Hard LLM memory roof per node in GiB (weights + KV + scratch) for --recipe budget/v3-ladder (defaults to detected allocatable RAM)
+        /// Hard LLM memory roof per node in GiB (weights + KV + scratch) for --recipe budget (defaults to detected allocatable RAM)
         #[arg(long)]
         budget_gb: Option<f64>,
         /// Target workload for `--recipe budget`: reasoning, code, json-tools, general, knowledge
@@ -604,13 +604,7 @@ async fn async_main() -> Result<()> {
                 .or_else(|| parsed_size.and_then(|(_, nodes)| nodes))
                 .unwrap_or(2);
             let eff_budget_gb = budget_gb.or_else(|| parsed_size.map(|(gib, _)| gib));
-            let eff_recipe = recipe.unwrap_or_else(|| {
-                if size.is_some() {
-                    "v3-ladder".to_owned()
-                } else {
-                    "budget".to_owned()
-                }
-            });
+            let eff_recipe = recipe.unwrap_or_else(|| "budget".to_owned());
             return quantize::run_quantize(quantize::QuantizeArgs {
                 input,
                 imatrix,

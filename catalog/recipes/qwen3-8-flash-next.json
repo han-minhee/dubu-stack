@@ -38,7 +38,7 @@
   "dubu_recipes": {
     "100gb": {
       "tp": 1,
-      "recipe": "v3-ladder",
+      "recipe": "budget",
       "budget_gb": 100,
       "block_ldlq": true,
       "kv_dtype": "q8_0",

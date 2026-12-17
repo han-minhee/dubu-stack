@@ -10,7 +10,7 @@
   "reasoning": "off",
   "variants": {
     "200gb-2node": {
-      "quant": "v3-ladder",
+      "quant": "budget",
       "output_gib": 160,
       "lazy_table": true,
       "placement": "tp2",
@@ -21,7 +21,7 @@
   "dubu_recipes": {
     "84gb-2node": {
       "tp": 2,
-      "recipe": "v3-ladder",
+      "recipe": "budget",
       "budget_gb": 84,
       "block_ldlq": true,
       "kv_dtype": "f16",
