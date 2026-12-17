@@ -111,6 +111,36 @@ pub async fn run_perf_suite(target: &BenchTarget<'_>, cfg: &PerfConfig) -> Resul
     }
 
     for (len_idx, &prompt_len) in active_lengths.iter().enumerate() {
+        // Pre-warm kernels keyed by context span / split_kv / sparse-QSA before rep=0.
+        if cfg.warmup_tokens > 0 && prompt_len > cfg.warmup_tokens {
+            let warm_seed = len_idx * 100 + 9999;
+            match target {
+                BenchTarget::Native(nat) => {
+                    let warm_len = (prompt_len + decode_tokens.saturating_sub(2))
+                        .min(max_ctx.saturating_sub(2))
+                        .max(1);
+                    let ids = make_disjoint_token_ids(nat, warm_len, warm_seed);
+                    let warm_req = BenchGenRequest {
+                        token_ids: Some(ids),
+                        max_tokens: 2,
+                        temperature: 0.0,
+                        seed: warm_seed as u64,
+                        ..BenchGenRequest::default()
+                    };
+                    let _ = nat.generate(&warm_req, &cfg.slo)?;
+                }
+                BenchTarget::Http(http) => {
+                    let warm_req = BenchGenRequest {
+                        raw_prompt: Some(make_synthetic_prompt(prompt_len, warm_seed)),
+                        max_tokens: 2,
+                        temperature: 0.0,
+                        seed: warm_seed as u64,
+                        ..BenchGenRequest::default()
+                    };
+                    let _ = http.generate_stream_async(&warm_req, &cfg.slo).await?;
+                }
+            }
+        }
         for &conc in &conc_levels {
             let eff_conc = match target {
                 BenchTarget::Native(_) => 1,

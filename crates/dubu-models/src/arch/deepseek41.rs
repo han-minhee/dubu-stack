@@ -611,6 +611,33 @@ fn gpu_mhc_mixes(
     (pre, post, comb)
 }
 
+#[inline]
+fn linear_dp4a(
+    mat: &WeightMatrix,
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    scratch: &ExecutionScratch,
+    batch: usize,
+) {
+    let cols = mat.cols();
+    if (batch * cols).div_ceil(32) <= scratch.x_q8_scales.len
+        && (batch * cols).div_ceil(4) <= scratch.x_q8_qs.len
+    {
+        mat.linear_with_q8_1(
+            dev,
+            x,
+            out,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            batch,
+        );
+    } else {
+        mat.linear(dev, x, out, &scratch.partial_scratch, batch);
+    }
+}
+
 pub fn gpu_forward_deepseek41(
     dev: &UmaDevice,
     cfg: &ModelConfig,
@@ -655,6 +682,38 @@ pub fn gpu_forward_deepseek41_dist(
     scratch: &mut ExecutionScratch,
     dist: Option<&DistContext>,
 ) -> Result<Vec<f32>> {
+    gpu_forward_deepseek41_into_scratch_dist(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+    )?;
+    Ok(dev.read_f32(&scratch.logits)?[..cfg.vocab_size].to_vec())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_deepseek41_into_scratch_dist(
+    dev: &UmaDevice,
+    cfg: &ModelConfig,
+    weights: &DeepSeekV41Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+) -> Result<()> {
     let tp_dist = dist.filter(|d| d.is_tp());
     let tp_ws = tp_dist.map_or(1, DistContext::world_size);
     let batch = tokens.len();
@@ -822,8 +881,7 @@ pub fn gpu_forward_deepseek41_dist(
         // Optional Engram conditional memory
         if let (Some(eg_w), Some(eg_rows)) = (&layer.engram, &layer_eg_rows) {
             let eg_kv = dev.empty_f32(batch * (hc + 1) * h);
-            eg_w.engram_kv
-                .linear(dev, eg_rows, &eg_kv, &scratch.partial_scratch, batch);
+            linear_dp4a(&eg_w.engram_kv, dev, eg_rows, &eg_kv, scratch, batch);
             let keys = dev.empty_f32(batch * hc * h);
             let vals = dev.empty_f32(batch * h);
             extract_strided_cols(dev, &eg_kv, &keys, batch, (hc + 1) * h, 0, hc * h);
@@ -886,9 +944,7 @@ pub fn gpu_forward_deepseek41_dist(
             ds.q_lora_rank,
             eps,
         );
-        layer
-            .wq_b
-            .linear(dev, &qr_norm, &scratch.q, &scratch.partial_scratch, batch);
+        linear_dp4a(&layer.wq_b, dev, &qr_norm, &scratch.q, scratch, batch);
         let ratio = ds.csa2_compress_ratios.get(l_idx).copied().unwrap_or(0);
         let layer_rope_theta = if ratio > 0 && ds.compress_rope_theta > 0.0 {
             ds.compress_rope_theta
@@ -913,13 +969,7 @@ pub fn gpu_forward_deepseek41_dist(
         let writes_raw_kv = kv_src < 0 || kv_src as usize == l_idx;
         if writes_raw_kv {
             let kv_raw = dev.empty_f32(batch * hd);
-            layer.wkv.linear(
-                dev,
-                &scratch.normed,
-                &kv_raw,
-                &scratch.partial_scratch,
-                batch,
-            );
+            linear_dp4a(&layer.wkv, dev, &scratch.normed, &kv_raw, scratch, batch);
             let kv_norm = dev.empty_f32(batch * hd);
             norm::rms_norm(dev, &kv_raw, &layer.attn_kv_norm, &kv_norm, batch, hd, eps);
             rope::rope_apply_inplace(dev, &kv_norm, start_pos, batch, 1, hd, mla_rcfg);
@@ -979,18 +1029,12 @@ pub fn gpu_forward_deepseek41_dist(
                 .or_insert_with(|| dev.zeros_f32(if per_dim_gate { max_len * hd } else { max_len }))
                 .clone();
             let batch_ckv = dev.empty_f32(batch * hd);
-            comp_wkv.linear(
-                dev,
-                &scratch.normed,
-                &batch_ckv,
-                &scratch.partial_scratch,
-                batch,
-            );
+            linear_dp4a(comp_wkv, dev, &scratch.normed, &batch_ckv, scratch, batch);
             copy_slice(dev, &batch_ckv, &st_kv, 0, start_pos * hd, batch * hd);
 
             if let Some(wgate) = &layer.attn_comp_wgate {
                 let gw = dev.empty_f32(batch * wgate.rows());
-                wgate.linear(dev, &scratch.normed, &gw, &scratch.partial_scratch, batch);
+                linear_dp4a(wgate, dev, &scratch.normed, &gw, scratch, batch);
                 if per_dim_gate {
                     copy_slice(dev, &gw, &st_g, 0, start_pos * hd, batch * hd);
                 } else {
@@ -1046,7 +1090,7 @@ pub fn gpu_forward_deepseek41_dist(
 
                 // Project indexer K from RoPE-free normalized compressed latent, then RoPE both
                 let ik_raw = dev.empty_f32(new_cnt * ds.csa2_indexer_dim);
-                idx_k.linear(dev, &new_norm, &ik_raw, &scratch.partial_scratch, new_cnt);
+                linear_dp4a(idx_k, dev, &new_norm, &ik_raw, scratch, new_cnt);
                 let ik_norm = dev.empty_f32(new_cnt * ds.csa2_indexer_dim);
                 norm::rms_norm(
                     dev,
@@ -1111,106 +1155,75 @@ pub fn gpu_forward_deepseek41_dist(
         };
 
         if ratio > 0 && n_comp_avail > 0 && seq.comp_kv_cache.contains_key(&comp_slot) {
-            let (sel_comp_buf, sel_cnt_buf, max_sel_comp) = if let Some(cached) =
-                seq.shared_sparse_sel.get(&topk_key)
-            {
-                cached.clone()
-            } else {
-                let iq_b = layer.indexer_attn_q_b.as_ref().unwrap();
-                let i_proj = layer.indexer_proj.as_ref().unwrap();
-                let n_ih = ds.csa2_indexer_heads;
-                let idim = ds.csa2_indexer_dim;
-                let iq_buf = dev.empty_f32(batch * n_ih * idim);
-                iq_b.linear(dev, &qr_norm, &iq_buf, &scratch.partial_scratch, batch);
-                let iq_rcfg = rope::RopeConfig {
-                    rot_dim: rot_dim.min(idim),
-                    rope_offset: idim.saturating_sub(rot_dim),
-                    theta: layer_rope_theta,
-                    neox: cfg.rope_neox,
-                    inverse: false,
-                    custom_freqs: None,
-                    v_rms_norm: false,
-                    tie_k_v: true,
-                    write_kv: false,
-                };
-                rope::rope_apply_inplace(dev, &iq_buf, start_pos, batch, n_ih, idim, iq_rcfg);
-
-                let iw_buf = dev.empty_f32(batch * n_ih);
-                i_proj.linear(
-                    dev,
-                    &scratch.normed,
-                    &iw_buf,
-                    &scratch.partial_scratch,
-                    batch,
-                );
-                activation::scale_inplace(
-                    dev,
-                    &iw_buf,
-                    batch * n_ih,
-                    1.0 / ((idim * n_ih) as f32).sqrt(),
-                );
-
-                let sbuf = dev.empty_f32(batch * n_comp_avail);
-                let ik_comp = seq.comp_ik_cache.get(&comp_slot).unwrap();
-                indexer::csa2_lightning_score(
-                    dev,
-                    &iq_buf,
-                    ik_comp,
-                    &iw_buf,
-                    &sbuf,
-                    batch,
-                    start_pos,
-                    n_ih,
-                    idim,
-                    n_comp_avail,
-                    ratio,
-                    local_win,
-                );
-                let scores = dev.read_f32(&sbuf)?;
-                let k_sel = ds.csa2_top_k.min(n_comp_avail).max(1);
-                let mut sel_ids = vec![0u32; batch * k_sel];
-                let mut sel_cnts = vec![0u32; batch];
-                let cand_bs = ds.csa2_cand_block_size;
-                let cand_topk = ds.csa2_cand_topk_blocks;
-                let use_cand = cand_bs > 0 && cand_topk > 0 && n_comp_avail > cand_bs * cand_topk;
-                for t in 0..batch {
-                    let row = &scores[t * n_comp_avail..(t + 1) * n_comp_avail];
-                    let picked = if use_cand {
-                        let n_macro = n_comp_avail.div_ceil(cand_bs);
-                        let mut macro_scores = Vec::with_capacity(n_macro);
-                        for b in 0..n_macro {
-                            let lo = b * cand_bs;
-                            let hi = ((b + 1) * cand_bs).min(n_comp_avail);
-                            let mx = row[lo..hi]
-                                .iter()
-                                .copied()
-                                .fold(f32::NEG_INFINITY, f32::max);
-                            macro_scores.push(mx);
-                        }
-                        let top_macro =
-                            indexer::select_top_k_indices(&macro_scores, cand_topk.min(n_macro));
-                        let mut filtered = vec![f32::NEG_INFINITY; n_comp_avail];
-                        for b in top_macro {
-                            let lo = b * cand_bs;
-                            let hi = ((b + 1) * cand_bs).min(n_comp_avail);
-                            filtered[lo..hi].copy_from_slice(&row[lo..hi]);
-                        }
-                        indexer::select_top_k_indices(&filtered, k_sel)
-                    } else {
-                        indexer::select_top_k_indices(row, k_sel)
+            let (sel_comp_buf, sel_cnt_buf, max_sel_comp) =
+                if let Some(cached) = seq.shared_sparse_sel.get(&topk_key) {
+                    cached.clone()
+                } else {
+                    let iq_b = layer.indexer_attn_q_b.as_ref().unwrap();
+                    let i_proj = layer.indexer_proj.as_ref().unwrap();
+                    let n_ih = ds.csa2_indexer_heads;
+                    let idim = ds.csa2_indexer_dim;
+                    let iq_buf = dev.empty_f32(batch * n_ih * idim);
+                    linear_dp4a(iq_b, dev, &qr_norm, &iq_buf, scratch, batch);
+                    let iq_rcfg = rope::RopeConfig {
+                        rot_dim: rot_dim.min(idim),
+                        rope_offset: idim.saturating_sub(rot_dim),
+                        theta: layer_rope_theta,
+                        neox: cfg.rope_neox,
+                        inverse: false,
+                        custom_freqs: None,
+                        v_rms_norm: false,
+                        tie_k_v: true,
+                        write_kv: false,
                     };
-                    sel_cnts[t] = picked.len() as u32;
-                    for (j, c) in picked.into_iter().enumerate() {
-                        sel_ids[t * k_sel + j] = c as u32;
-                    }
-                }
-                let entry = (dev.create_u32(&sel_ids), dev.create_u32(&sel_cnts), k_sel);
-                seq.shared_sparse_sel.insert(topk_key, entry.clone());
-                entry
-            };
+                    rope::rope_apply_inplace(dev, &iq_buf, start_pos, batch, n_ih, idim, iq_rcfg);
+
+                    let iw_buf = dev.empty_f32(batch * n_ih);
+                    linear_dp4a(i_proj, dev, &scratch.normed, &iw_buf, scratch, batch);
+                    activation::scale_inplace(
+                        dev,
+                        &iw_buf,
+                        batch * n_ih,
+                        1.0 / ((idim * n_ih) as f32).sqrt(),
+                    );
+
+                    let sbuf = dev.empty_f32(batch * n_comp_avail);
+                    let ik_comp = seq.comp_ik_cache.get(&comp_slot).unwrap();
+                    indexer::csa2_lightning_score(
+                        dev,
+                        &iq_buf,
+                        ik_comp,
+                        &iw_buf,
+                        &sbuf,
+                        batch,
+                        start_pos,
+                        n_ih,
+                        idim,
+                        n_comp_avail,
+                        ratio,
+                        local_win,
+                    );
+                    let k_sel = ds.csa2_top_k.min(n_comp_avail).max(1);
+                    let sel_ids_buf = dev.empty_u32(batch * k_sel);
+                    let sel_cnts_buf = dev.empty_u32(batch);
+                    indexer::csa2_select_topk(
+                        dev,
+                        &sbuf,
+                        &sel_ids_buf,
+                        &sel_cnts_buf,
+                        batch,
+                        n_comp_avail,
+                        k_sel,
+                        ds.csa2_cand_block_size,
+                        ds.csa2_cand_topk_blocks,
+                    );
+                    let entry = (sel_ids_buf, sel_cnts_buf, k_sel);
+                    seq.shared_sparse_sel.insert(topk_key, entry.clone());
+                    entry
+                };
 
             let comp_kv = seq.comp_kv_cache.get(&comp_slot).unwrap();
-            attention::csa2_flash_attention(
+            attention::csa2_flash_attention_with_split(
                 dev,
                 &scratch.q,
                 &seq.gpu_table,
@@ -1219,6 +1232,7 @@ pub fn gpu_forward_deepseek41_dist(
                 &sel_comp_buf,
                 &sel_cnt_buf,
                 &scratch.attn_out,
+                Some(&scratch.attn_split_out),
                 start_pos,
                 batch,
                 local_nh,
@@ -1234,13 +1248,14 @@ pub fn gpu_forward_deepseek41_dist(
                 },
             );
         } else {
-            attention::flash_attention_ex(
+            attention::flash_attention_ex_with_split(
                 dev,
                 &scratch.q,
                 &seq.gpu_table,
                 &kv.k_layers[l_idx],
                 &kv.v_layers[l_idx],
                 &scratch.attn_out,
+                Some(&scratch.attn_split_out),
                 start_pos,
                 batch,
                 local_nh,
@@ -1286,7 +1301,7 @@ pub fn gpu_forward_deepseek41_dist(
                 g * g_in,
                 g_in,
             );
-            wo_g.linear(dev, &g_in_buf, &g_out_buf, &scratch.partial_scratch, batch);
+            linear_dp4a(wo_g, dev, &g_in_buf, &g_out_buf, scratch, batch);
             scatter_strided_cols(
                 dev,
                 &g_out_buf,
@@ -1421,7 +1436,7 @@ pub fn gpu_forward_deepseek41_dist(
 
     seq.seq_len = start_pos + batch;
     seq.token_history.extend_from_slice(tokens);
-    Ok(dev.read_f32(&scratch.logits)?[..cfg.vocab_size].to_vec())
+    Ok(())
 }
 
 // ---------- CPU Reference for DeepSeek V4.1 Flash ----------

@@ -4047,6 +4047,31 @@ pub fn gemm_f16_packed(
     rows: usize,
     cols: usize,
 ) {
+    if dev.supports_cmma_f16_f32
+        && dev.profile.plane_dim == 32
+        && dev.profile.max_shared_mem_bytes >= 32 * 1024
+        && batch >= 16
+        && cols.is_multiple_of(64)
+        && x.len.is_multiple_of(4)
+        && w_packed.len.is_multiple_of(2)
+    {
+        let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_f16_packed_wmma_64x128_bk64_w32_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                w_packed.as_f16_vec4_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+            );
+        }
+        dev.record_launch();
+        return;
+    }
     if !dev.supports_cmma_f16_f32
         && dev.supports_cmma8_f16_f32
         && dev.profile.plane_dim == 32
@@ -9299,6 +9324,111 @@ fn gemm_q4k_wmma_64x128_bk64_w32_kernel(
                 let nib_hi = b >> 4u32;
                 sh_w[sh_row + byte_i] = f16::cast_from(f32::cast_from(nib_lo) * d0 - m0);
                 sh_w[sh_row + 32usize + byte_i] = f16::cast_from(f32::cast_from(nib_hi) * d1 - m1);
+            }
+        }
+        sync_cube();
+        wmma_64x128_step_bk64_w32(&sh_x, &sh_w, &c00, &c01, &c10, &c11, wm, wn);
+        sync_cube();
+    }
+
+    store_wmma_64x128_tiles_half(
+        &mut sh_out,
+        out,
+        &c00,
+        &c01,
+        &c10,
+        &c11,
+        p,
+        lane,
+        b_base,
+        r_base,
+        wm,
+        wn,
+        batch_u,
+        rows_u,
+    );
+}
+
+/// Wave32 `64x128x64` WMMA `F16Packed` GEMM (`31.0 KiB` LDS -> 2 WGs/CU on `gfx1151`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_f16_packed_wmma_64x128_bk64_w32_kernel(
+    w_packed: &[Vector<f16, Const<4>>],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let p = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+
+    let n_tiles = CUBE_COUNT_X as usize;
+    let swz = swizzle_tile_packed();
+    let r_base = (swz % n_tiles) * 128usize;
+    let b_base = (swz / n_tiles) * 64usize;
+    let batch_u = batch as usize;
+    let rows_u = rows as usize;
+    let cols_u = cols as usize;
+    let vec4_cols = cols_u / 4usize;
+    let k_tiles = cols_u / 64usize;
+
+    let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
+    let mut sh_w = Shared::<[f16]>::new_slice(9216usize);
+    let mut sh_out = Shared::<[f32]>::new_slice(1024usize);
+
+    let wm = p / 4usize;
+    let wn = p % 4usize;
+    let c00 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let w_v4 = tid % 16usize;
+    let w_r0 = tid / 16usize;
+    for blk in 0..k_tiles {
+        wmma_64x128_load_x_bk64(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
+        #[unroll]
+        for pass in 0..8usize {
+            let lr = pass * 16usize + w_r0;
+            let gr = r_base + lr;
+            let wv = if gr < rows_u {
+                w_packed[gr * vec4_cols + blk * 16usize + w_v4]
+            } else {
+                Vector::new(f16::cast_from(0.0f32))
+            };
+            let sh_off = lr * 72usize + w_v4 * 4usize;
+            #[unroll]
+            for c in 0..4usize {
+                sh_w[sh_off + c] = wv.extract(c);
             }
         }
         sync_cube();

@@ -1983,17 +1983,21 @@ fn l2_norm_rows_kernel(x: &[f32], out: &mut [f32], cols: u32, eps: f32) {
     }
 }
 
-/// Per-row L2 norm clipping with optional per-element scale (Inkling 2 Q/K/R):
-/// `c = min(1.0, thresh / sqrt(sum(x^2) + eps))`, `out[r, j] = x[r, j] * scale_or_1 * c`.
+/// Per-row L2 norm clipping with optional per-element scale and optional token-level `tau` multiplier:
+/// `c = min(1.0, thresh / sqrt(sum(x^2) + eps))`, `out[r, j] = x[r, j] * scale_or_1 * clip_factor * tau_or_1`.
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn l2_clip_rows_kernel(
     x: &[f32],
     scale: &[f32],
+    tau_vec: &[f32],
     out: &mut [f32],
     cols: u32,
+    heads_per_token: u32,
     thresh: f32,
     eps: f32,
     #[comptime] has_scale: bool,
+    #[comptime] has_tau: bool,
 ) {
     let row = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -2022,7 +2026,12 @@ fn l2_clip_rows_kernel(
         total_ss += shared[p];
     }
     let norm = f32::sqrt(total_ss + eps);
-    let clip_factor = f32::min(1.0f32, thresh / norm);
+    let clip_factor = f32::min(1.0f32, thresh / norm)
+        * if has_tau {
+            tau_vec[row / (heads_per_token as usize)]
+        } else {
+            f32::new(1.0f32)
+        };
 
     let mut c2 = tid;
     while c2 < cols_usize {
@@ -2274,6 +2283,44 @@ pub fn l2_norm_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn l2_clip_rows_tau(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    scale: Option<&GpuBuffer>,
+    tau_vec: Option<&GpuBuffer>,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    heads_per_token: usize,
+    thresh: f32,
+    eps: f32,
+) {
+    let has_scale = scale.is_some();
+    let has_tau = tau_vec.is_some();
+    let sc = scale.unwrap_or(x);
+    let tau = tau_vec.unwrap_or(x);
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        l2_clip_rows_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            x.as_arg(),
+            sc.as_arg(),
+            tau.as_arg(),
+            out.as_arg(),
+            cols as u32,
+            heads_per_token.max(1) as u32,
+            thresh,
+            eps,
+            has_scale,
+            has_tau,
+        );
+    }
+    dev.record_launch();
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn l2_clip_rows(
     dev: &UmaDevice,
     x: &GpuBuffer,
@@ -2284,24 +2331,7 @@ pub fn l2_clip_rows(
     thresh: f32,
     eps: f32,
 ) {
-    let has_scale = scale.is_some();
-    let sc = scale.unwrap_or(x);
-    let cube_dim = dev.cube_dim_1d(256);
-    unsafe {
-        l2_clip_rows_kernel::launch_unchecked(
-            &dev.client,
-            CubeCount::Static(rows as u32, 1, 1),
-            CubeDim::new_1d(cube_dim),
-            x.as_arg(),
-            sc.as_arg(),
-            out.as_arg(),
-            cols as u32,
-            thresh,
-            eps,
-            has_scale,
-        );
-    }
-    dev.record_launch();
+    l2_clip_rows_tau(dev, x, scale, None, out, rows, cols, 1, thresh, eps);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2469,6 +2499,163 @@ pub fn layer_norm(
             cols as u32,
             eps,
             has_bias,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Fused RMSNorm (`weight`) with input offset + optional `f32` write + direct `Q8_1` quantization.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn rms_norm_to_q8_1_offset_kernel(
+    x: &[f32],
+    weight: &[f32],
+    out_f32: &mut [f32],
+    out_q8_qs: &mut [u32],
+    out_q8_scales: &mut [f32],
+    x_off: u32,
+    cols: u32,
+    eps: f32,
+    #[comptime] write_f32: bool,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cube_dim = CUBE_DIM_X as usize;
+    let cols_usize = cols as usize;
+    let in_off = (x_off as usize) + row * cols_usize;
+    let out_off = row * cols_usize;
+
+    let mut local_ss = 0.0f32;
+    let mut c = tid;
+    while c < cols_usize {
+        let v = x[in_off + c];
+        local_ss += v * v;
+        c += cube_dim;
+    }
+
+    let plane_ss = plane_sum(local_ss);
+    let mut shared = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+    if UNIT_POS_PLANE == 0u32 {
+        shared[PLANE_POS as usize] = plane_ss;
+    }
+    sync_cube();
+
+    let n_planes = cube_dim / (PLANE_DIM as usize);
+    let mut total_ss = 0.0f32;
+    for p in 0..n_planes {
+        total_ss += shared[p];
+    }
+    let inv_rms = 1.0f32 / f32::sqrt(total_ss / f32::cast_from(cols) + eps);
+
+    let blocks_per_row = cols_usize / 32usize;
+    let n_iters = blocks_per_row.div_ceil(8usize);
+    let blk_group = tid / 32usize;
+    let blk_lane = tid % 32usize;
+    let mut sh_vals = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_max = Shared::<[f32]>::new_slice(64usize);
+
+    for it in 0..n_iters {
+        let b = it * 8usize + blk_group;
+        let active = b < blocks_per_row;
+        let c_off = b * 32usize + blk_lane;
+        let nv = if active {
+            x[in_off + c_off] * inv_rms * weight[c_off]
+        } else {
+            0.0f32
+        };
+        sh_vals[tid] = nv;
+        if write_f32 && active {
+            out_f32[out_off + c_off] = nv;
+        }
+        sync_cube();
+
+        if blk_lane < 8usize {
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let m0 = f32::abs(sh_vals[base]);
+            let m1 = f32::abs(sh_vals[base + 1usize]);
+            let m2 = f32::abs(sh_vals[base + 2usize]);
+            let m3 = f32::abs(sh_vals[base + 3usize]);
+            sh_max[blk_group * 8usize + blk_lane] = f32::max(f32::max(m0, m1), f32::max(m2, m3));
+        }
+        sync_cube();
+
+        if active && blk_lane < 8usize {
+            let mbase = blk_group * 8usize;
+            let mut amax = sh_max[mbase];
+            #[unroll]
+            for j in 1usize..8usize {
+                amax = f32::max(amax, sh_max[mbase + j]);
+            }
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            if blk_lane == 0usize {
+                out_q8_scales[row * blocks_per_row + b] = d;
+            }
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let q0 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q1 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 1usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q2 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 2usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q3 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 3usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let packed = (u32::reinterpret(q0) & 0xFFu32)
+                | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+                | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+                | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+            out_q8_qs[(row * blocks_per_row + b) * 8usize + blk_lane] = packed;
+        }
+        sync_cube();
+    }
+}
+
+/// Fused RMSNorm (`weight`) with input offset + optional `f32` write + direct `Q8_1` quantization (`cols % 32 == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_to_q8_1_offset(
+    dev: &UmaDevice,
+    x: &GpuBuffer,
+    x_off: usize,
+    weight: &GpuBuffer,
+    out_f32_opt: Option<&GpuBuffer>,
+    out_q8_qs: &GpuBuffer,
+    out_q8_scales: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    assert!(
+        cols.is_multiple_of(32),
+        "rms_norm_to_q8_1_offset requires cols % 32 == 0"
+    );
+    let write_f32 = out_f32_opt.is_some();
+    let out_f32 = out_f32_opt.unwrap_or(x);
+    unsafe {
+        rms_norm_to_q8_1_offset_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rows as u32, 1, 1),
+            CubeDim::new_1d(256),
+            x.as_arg(),
+            weight.as_arg(),
+            out_f32.as_arg(),
+            out_q8_qs.as_arg(),
+            out_q8_scales.as_arg(),
+            x_off as u32,
+            cols as u32,
+            eps,
+            write_f32,
         );
     }
     dev.record_launch();

@@ -1243,8 +1243,8 @@ fn depth_mix_kernel(
     }
 }
 
-/// Inkling 2 Looped cross-pass gated control:
-/// `out[i] = (1 - tanh(forget[i])) * cur[i] + tanh(gain[i]) * msg[i]`.
+/// Inkling 2 Looped cross-pass gated control with offsets:
+/// `out[out_off + i] = (1 - tanh(forget[i])) * cur[cur_off + i] + tanh(gain[i]) * msg[msg_off + i]`.
 #[cube(launch_unchecked)]
 fn loop_gate_blend_kernel(
     cur: &[f32],
@@ -1252,13 +1252,17 @@ fn loop_gate_blend_kernel(
     forget: &[f32],
     gain: &[f32],
     out: &mut [f32],
+    cur_off: u32,
+    msg_off: u32,
+    out_off: u32,
     total: u32,
 ) {
     let idx = ABSOLUTE_POS as usize;
     if idx < (total as usize) {
         let f_w = tanh_safe(forget[idx]);
         let g_w = tanh_safe(gain[idx]);
-        out[idx] = (1.0f32 - f_w) * cur[idx] + g_w * msg[idx];
+        out[(out_off as usize) + idx] =
+            (1.0f32 - f_w) * cur[(cur_off as usize) + idx] + g_w * msg[(msg_off as usize) + idx];
     }
 }
 
@@ -1470,13 +1474,17 @@ pub fn depth_mix(
     dev.record_launch();
 }
 
-pub fn loop_gate_blend(
+#[allow(clippy::too_many_arguments)]
+pub fn loop_gate_blend_offset(
     dev: &UmaDevice,
     cur: &GpuBuffer,
+    cur_off: usize,
     msg: &GpuBuffer,
+    msg_off: usize,
     forget: &GpuBuffer,
     gain: &GpuBuffer,
     out: &GpuBuffer,
+    out_off: usize,
     total_elems: usize,
 ) {
     let cubes = (total_elems as u32).div_ceil(256);
@@ -1490,10 +1498,25 @@ pub fn loop_gate_blend(
             forget.as_arg(),
             gain.as_arg(),
             out.as_arg(),
+            cur_off as u32,
+            msg_off as u32,
+            out_off as u32,
             total_elems as u32,
         );
     }
     dev.record_launch();
+}
+
+pub fn loop_gate_blend(
+    dev: &UmaDevice,
+    cur: &GpuBuffer,
+    msg: &GpuBuffer,
+    forget: &GpuBuffer,
+    gain: &GpuBuffer,
+    out: &GpuBuffer,
+    total_elems: usize,
+) {
+    loop_gate_blend_offset(dev, cur, 0, msg, 0, forget, gain, out, 0, total_elems);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2442,6 +2465,271 @@ pub fn hy4_engram_gate_delta_add(
             hc as u32,
             h as u32,
             n_cols as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Fused dual no-weight RMSNorm + horizontal pair interleave for `gpu_loop_control`:
+/// writes `norm(cur[cur_off + t*h])` into `out_gcat[t*(2*h) .. +h]` and `norm(msg[msg_off + t*h])` into `+h..+2*h`.
+#[cube(launch_unchecked)]
+fn fused_dual_rms_norm_interleave_kernel(
+    cur: &[f32],
+    msg: &[f32],
+    out_gcat: &mut [f32],
+    cur_off: u32,
+    msg_off: u32,
+    hidden: u32,
+    eps: f32,
+) {
+    let t = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let h_u = hidden as usize;
+    let in_cur = (cur_off as usize) + t * h_u;
+    let in_msg = (msg_off as usize) + t * h_u;
+    let out_base = t * 2usize * h_u;
+
+    let mut sh_cur = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_msg = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let n_planes = cdim / (PLANE_DIM as usize);
+
+    let mut ss_cur = 0.0f32;
+    let mut ss_msg = 0.0f32;
+    let mut c = tid;
+    while c < h_u {
+        let vc = cur[in_cur + c];
+        let vm = msg[in_msg + c];
+        ss_cur += vc * vc;
+        ss_msg += vm * vm;
+        c += cdim;
+    }
+    let pc = plane_sum(ss_cur);
+    let pm = plane_sum(ss_msg);
+    if UNIT_POS_PLANE == 0u32 {
+        sh_cur[PLANE_POS as usize] = pc;
+        sh_msg[PLANE_POS as usize] = pm;
+    }
+    sync_cube();
+
+    let mut tot_cur = 0.0f32;
+    let mut tot_msg = 0.0f32;
+    for p in 0..n_planes {
+        tot_cur += sh_cur[p];
+        tot_msg += sh_msg[p];
+    }
+    let inv_cur = 1.0f32 / f32::sqrt(tot_cur / f32::cast_from(hidden) + eps);
+    let inv_msg = 1.0f32 / f32::sqrt(tot_msg / f32::cast_from(hidden) + eps);
+
+    let mut c2 = tid;
+    while c2 < h_u {
+        out_gcat[out_base + c2] = cur[in_cur + c2] * inv_cur;
+        out_gcat[out_base + h_u + c2] = msg[in_msg + c2] * inv_msg;
+        c2 += cdim;
+    }
+}
+
+/// Fused dual no-weight RMSNorm + horizontal pair concatenation (`[norm(cur), norm(msg)]`) with buffer offsets.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_dual_rms_norm_interleave_offset(
+    dev: &UmaDevice,
+    cur: &GpuBuffer,
+    cur_off: usize,
+    msg: &GpuBuffer,
+    msg_off: usize,
+    out_gcat: &GpuBuffer,
+    batch: usize,
+    hidden: usize,
+    eps: f32,
+) {
+    let cube_dim = dev.cube_dim_1d(256);
+    unsafe {
+        fused_dual_rms_norm_interleave_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            cur.as_arg(),
+            msg.as_arg(),
+            out_gcat.as_arg(),
+            cur_off as u32,
+            msg_off as u32,
+            hidden as u32,
+            eps,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Fused dual no-weight RMSNorm + horizontal pair concatenation (`[norm(cur), norm(msg)]`).
+pub fn fused_dual_rms_norm_interleave(
+    dev: &UmaDevice,
+    cur: &GpuBuffer,
+    msg: &GpuBuffer,
+    out_gcat: &GpuBuffer,
+    batch: usize,
+    hidden: usize,
+    eps: f32,
+) {
+    fused_dual_rms_norm_interleave_offset(dev, cur, 0, msg, 0, out_gcat, batch, hidden, eps);
+}
+
+/// Fused dual no-weight RMSNorm + horizontal pair concatenation directly quantized to `Q8_1`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn fused_dual_rms_norm_interleave_q8_1_offset_kernel(
+    cur: &[f32],
+    msg: &[f32],
+    out_q8_qs: &mut [u32],
+    out_q8_scales: &mut [f32],
+    cur_off: u32,
+    msg_off: u32,
+    hidden: u32,
+    eps: f32,
+) {
+    let t = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let cdim = CUBE_DIM_X as usize;
+    let h_u = hidden as usize;
+    let in_cur = (cur_off as usize) + t * h_u;
+    let in_msg = (msg_off as usize) + t * h_u;
+
+    let mut sh_cur = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut sh_msg = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let n_planes = cdim / (PLANE_DIM as usize);
+
+    let mut ss_cur = 0.0f32;
+    let mut ss_msg = 0.0f32;
+    let mut c = tid;
+    while c < h_u {
+        let vc = cur[in_cur + c];
+        let vm = msg[in_msg + c];
+        ss_cur += vc * vc;
+        ss_msg += vm * vm;
+        c += cdim;
+    }
+    let pc = plane_sum(ss_cur);
+    let pm = plane_sum(ss_msg);
+    if UNIT_POS_PLANE == 0u32 {
+        sh_cur[PLANE_POS as usize] = pc;
+        sh_msg[PLANE_POS as usize] = pm;
+    }
+    sync_cube();
+
+    let mut tot_cur = 0.0f32;
+    let mut tot_msg = 0.0f32;
+    for p in 0..n_planes {
+        tot_cur += sh_cur[p];
+        tot_msg += sh_msg[p];
+    }
+    let inv_cur = 1.0f32 / f32::sqrt(tot_cur / f32::cast_from(hidden) + eps);
+    let inv_msg = 1.0f32 / f32::sqrt(tot_msg / f32::cast_from(hidden) + eps);
+
+    let blocks_per_row = (2usize * h_u) / 32usize;
+    let n_iters = blocks_per_row.div_ceil(8usize);
+    let blk_group = tid / 32usize;
+    let blk_lane = tid % 32usize;
+    let mut sh_vals = Shared::<[f32]>::new_slice(256usize);
+    let mut sh_max = Shared::<[f32]>::new_slice(64usize);
+
+    for it in 0..n_iters {
+        let b = it * 8usize + blk_group;
+        let active = b < blocks_per_row;
+        let c_off = b * 32usize + blk_lane;
+        sh_vals[tid] = if active {
+            if c_off < h_u {
+                cur[in_cur + c_off] * inv_cur
+            } else {
+                msg[in_msg + (c_off - h_u)] * inv_msg
+            }
+        } else {
+            0.0f32
+        };
+        sync_cube();
+
+        if blk_lane < 8usize {
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let m0 = f32::abs(sh_vals[base]);
+            let m1 = f32::abs(sh_vals[base + 1usize]);
+            let m2 = f32::abs(sh_vals[base + 2usize]);
+            let m3 = f32::abs(sh_vals[base + 3usize]);
+            sh_max[blk_group * 8usize + blk_lane] = f32::max(f32::max(m0, m1), f32::max(m2, m3));
+        }
+        sync_cube();
+
+        if active && blk_lane < 8usize {
+            let mbase = blk_group * 8usize;
+            let mut amax = sh_max[mbase];
+            #[unroll]
+            for j in 1usize..8usize {
+                amax = f32::max(amax, sh_max[mbase + j]);
+            }
+            let d = amax / 127.0f32;
+            let inv_d = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+            if blk_lane == 0usize {
+                out_q8_scales[t * blocks_per_row + b] = d;
+            }
+            let base = blk_group * 32usize + blk_lane * 4usize;
+            let q0 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q1 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 1usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q2 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 2usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let q3 = i32::cast_from(f32::clamp(
+                f32::round(sh_vals[base + 3usize] * inv_d),
+                -127.0f32,
+                127.0f32,
+            ));
+            let packed = (u32::reinterpret(q0) & 0xFFu32)
+                | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
+                | ((u32::reinterpret(q2) & 0xFFu32) << 16u32)
+                | ((u32::reinterpret(q3) & 0xFFu32) << 24u32);
+            out_q8_qs[(t * blocks_per_row + b) * 8usize + blk_lane] = packed;
+        }
+        sync_cube();
+    }
+}
+
+/// Fused dual no-weight RMSNorm + horizontal pair concatenation + `Q8_1` quantization with offsets.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_dual_rms_norm_interleave_q8_1_offset(
+    dev: &UmaDevice,
+    cur: &GpuBuffer,
+    cur_off: usize,
+    msg: &GpuBuffer,
+    msg_off: usize,
+    out_q8_qs: &GpuBuffer,
+    out_q8_scales: &GpuBuffer,
+    batch: usize,
+    hidden: usize,
+    eps: f32,
+) {
+    assert!(
+        (2 * hidden).is_multiple_of(32),
+        "fused_dual_rms_norm_interleave_q8_1_offset requires (2*hidden) % 32 == 0"
+    );
+    unsafe {
+        fused_dual_rms_norm_interleave_q8_1_offset_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(batch as u32, 1, 1),
+            CubeDim::new_1d(256),
+            cur.as_arg(),
+            msg.as_arg(),
+            out_q8_qs.as_arg(),
+            out_q8_scales.as_arg(),
+            cur_off as u32,
+            msg_off as u32,
+            hidden as u32,
+            eps,
         );
     }
     dev.record_launch();
