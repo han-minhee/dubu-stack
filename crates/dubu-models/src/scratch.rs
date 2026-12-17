@@ -1037,6 +1037,286 @@ pub enum WeightMatrix {
         cols: usize,
         dtype: DType,
     },
+    /// 2D matrix spilled to OS process Host RAM outside WDDM's GPU commit cap,
+    /// streamed on demand into `UmaDevice`'s reusable staging slots (`0..4`).
+    HostSpilled(Box<HostSpilledMatrix>),
+}
+
+/// Layout tag describing how plane byte buffers in [`HostSpilledMatrix`] map back to a GPU [`WeightMatrix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMatrixLayout {
+    F32,
+    F16Packed,
+    Bf16Packed,
+    Q4_0SoA {
+        scales_per_row_u32: usize,
+    },
+    Q8_0SoA {
+        qs_row_stride_u32: usize,
+        scales_per_row_u32: usize,
+    },
+    Q4KSoA,
+    Q5KSoA,
+    Q6KSoA,
+    Q4KDirect,
+    Uq4Bf,
+    UProg24,
+    U3Tmac,
+    U3Tmac64,
+    U2Tmac,
+    U2I8,
+    U2I8_64,
+    U3Sliced,
+    USpq3Ldlq,
+    URes24,
+    UProg45,
+    UProg46,
+    U8H,
+    UXshTcq,
+}
+
+impl HostMatrixLayout {
+    pub fn dtype(self) -> DType {
+        match self {
+            Self::F32 => DType::F32,
+            Self::F16Packed => DType::F16,
+            Self::Bf16Packed => DType::BF16,
+            Self::Q4_0SoA { .. } => DType::Q4_0,
+            Self::Q8_0SoA { .. } => DType::Q8_0,
+            Self::Q4KSoA | Self::Q4KDirect => DType::Q4_K,
+            Self::Q5KSoA => DType::Q5_K,
+            Self::Q6KSoA => DType::Q6_K,
+            Self::Uq4Bf => DType::UQ4_BF,
+            Self::UProg24 => DType::U_PROG24,
+            Self::U3Tmac => DType::U3_TMAC,
+            Self::U3Tmac64 => DType::U3_TMAC_64,
+            Self::U2Tmac => DType::U2_TMAC,
+            Self::U2I8 => DType::U2_I8,
+            Self::U2I8_64 => DType::U2_I8_64,
+            Self::U3Sliced => DType::U3_SLICED,
+            Self::USpq3Ldlq => DType::U_SPQ3_LDLQ,
+            Self::URes24 => DType::U_RES24,
+            Self::UProg45 => DType::U_PROG45,
+            Self::UProg46 => DType::U_PROG46,
+            Self::U8H => DType::U8_H,
+            Self::UXshTcq => DType::U_XSH_TCQ,
+        }
+    }
+
+    pub fn expects_fwht_input(self) -> bool {
+        matches!(
+            self,
+            Self::UProg24
+                | Self::U3Tmac
+                | Self::U3Tmac64
+                | Self::U2Tmac
+                | Self::U2I8
+                | Self::U2I8_64
+                | Self::U3Sliced
+                | Self::USpq3Ldlq
+                | Self::URes24
+                | Self::UProg45
+                | Self::UProg46
+                | Self::U8H
+                | Self::UXshTcq
+        )
+    }
+}
+
+/// Host-RAM-backed 2D matrix planes streamed into reusable GPU staging slots during forward execution.
+#[derive(Debug, Clone)]
+pub struct HostSpilledMatrix {
+    pub layout: HostMatrixLayout,
+    pub rows: usize,
+    pub cols: usize,
+    pub padded_rows: usize,
+    pub planes: Vec<Vec<u8>>,
+}
+
+impl HostSpilledMatrix {
+    pub fn host_bytes(&self) -> u64 {
+        self.planes.iter().map(|p| p.len() as u64).sum()
+    }
+
+    /// Stage this host matrix's plane bytes into `dev` reusable staging slots (`0..planes.len()`).
+    pub fn materialize_staged(&self, dev: &UmaDevice) -> WeightMatrix {
+        let mut bufs: Vec<GpuBuffer> = self
+            .planes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| dev.stage_u32_bytes(i, p))
+            .collect();
+        let mut next = || bufs.remove(0);
+        let rows = self.rows;
+        let cols = self.cols;
+        let padded_rows = self.padded_rows;
+        match self.layout {
+            HostMatrixLayout::F32 => WeightMatrix::F32 {
+                buf: next(),
+                rows,
+                cols,
+            },
+            HostMatrixLayout::F16Packed => WeightMatrix::F16Packed {
+                buf: next(),
+                rows,
+                cols,
+            },
+            HostMatrixLayout::Bf16Packed => WeightMatrix::Bf16Packed {
+                buf: next(),
+                rows,
+                cols,
+            },
+            HostMatrixLayout::Q4_0SoA { scales_per_row_u32 } => WeightMatrix::Q4_0SoA {
+                qs: next(),
+                scales: next(),
+                rows,
+                cols,
+                scales_per_row_u32,
+            },
+            HostMatrixLayout::Q8_0SoA {
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            } => WeightMatrix::Q8_0SoA {
+                qs: next(),
+                scales: next(),
+                rows,
+                cols,
+                qs_row_stride_u32,
+                scales_per_row_u32,
+            },
+            HostMatrixLayout::Q4KSoA => WeightMatrix::Q4KSoA {
+                qs: next(),
+                scales_mins: next(),
+                rows,
+                cols,
+            },
+            HostMatrixLayout::Q5KSoA => WeightMatrix::Q5KSoA {
+                qs: next(),
+                qh: next(),
+                scales_mins: next(),
+                rows,
+                cols,
+            },
+            HostMatrixLayout::Q6KSoA => WeightMatrix::Q6KSoA {
+                ql: next(),
+                qh: next(),
+                scales: next(),
+                rows,
+                cols,
+            },
+            HostMatrixLayout::Q4KDirect => WeightMatrix::Q4KDirect {
+                raw_u32: next(),
+                rows,
+                cols,
+            },
+            HostMatrixLayout::Uq4Bf => WeightMatrix::Uq4Bf {
+                qs: next(),
+                scales_mins: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::UProg24 => WeightMatrix::UProg24 {
+                plane_hi: next(),
+                plane_lo: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::U3Tmac => WeightMatrix::U3Tmac {
+                bitplanes: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::U3Tmac64 => WeightMatrix::U3Tmac64 {
+                bitplanes: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::U2Tmac => WeightMatrix::U2Tmac {
+                bitplanes: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::U2I8 => WeightMatrix::U2I8 {
+                plane_b2: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::U2I8_64 => WeightMatrix::U2I8_64 {
+                plane_b2: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::U3Sliced => WeightMatrix::U3Sliced {
+                plane_b2: next(),
+                plane_b1: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::USpq3Ldlq => WeightMatrix::USpq3Ldlq {
+                plane_b2: next(),
+                plane_b1: next(),
+                scales: next(),
+                outliers: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::URes24 => WeightMatrix::URes24 {
+                plane_base: next(),
+                scales_base: next(),
+                plane_res: next(),
+                scales_res: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::UProg45 => WeightMatrix::UProg45 {
+                plane_b4: next(),
+                plane_b1: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::UProg46 => WeightMatrix::UProg46 {
+                plane_b4: next(),
+                plane_b2: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::U8H => WeightMatrix::U8H {
+                qs: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+            HostMatrixLayout::UXshTcq => WeightMatrix::UXshTcq {
+                trellis_words: next(),
+                scales: next(),
+                rows,
+                cols,
+                padded_rows,
+            },
+        }
+    }
 }
 
 pub fn use_dp4a_gemv(dev: &UmaDevice) -> bool {
@@ -1100,6 +1380,7 @@ impl WeightMatrix {
             | Self::U8H { rows, .. }
             | Self::UXshTcq { rows, .. }
             | Self::RowChunked { rows, .. } => rows,
+            Self::HostSpilled(ref h) => h.rows,
         }
     }
 
@@ -1129,6 +1410,7 @@ impl WeightMatrix {
             | Self::U8H { cols, .. }
             | Self::UXshTcq { cols, .. }
             | Self::RowChunked { cols, .. } => cols,
+            Self::HostSpilled(ref h) => h.cols,
         }
     }
 
@@ -1157,12 +1439,14 @@ impl WeightMatrix {
             Self::U8H { .. } => DType::U8_H,
             Self::UXshTcq { .. } => DType::U_XSH_TCQ,
             Self::RowChunked { dtype, .. } => *dtype,
+            Self::HostSpilled(h) => h.layout.dtype(),
         }
     }
 
     pub fn expects_fwht_input(&self) -> bool {
         match self {
             Self::RowChunked { chunks, .. } => chunks.first().is_some_and(Self::expects_fwht_input),
+            Self::HostSpilled(h) => h.layout.expects_fwht_input(),
             _ => matches!(
                 self,
                 Self::UProg24 { .. }
@@ -1288,6 +1572,16 @@ impl WeightMatrix {
                     + scales_res.byte_len()) as u64
             }
             Self::RowChunked { chunks, .. } => chunks.iter().map(Self::gpu_bytes).sum(),
+            Self::HostSpilled(_) => 0,
+        }
+    }
+
+    /// Bytes held in Host RAM outside WDDM's GPU memory heap.
+    pub fn host_bytes(&self) -> u64 {
+        match self {
+            Self::HostSpilled(h) => h.host_bytes(),
+            Self::RowChunked { chunks, .. } => chunks.iter().map(Self::host_bytes).sum(),
+            _ => 0,
         }
     }
 
@@ -1341,6 +1635,10 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         out: &GpuBuffer,
     ) -> bool {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            return staged.linear_prequantized_q8_1(dev, x_q8_qs, x_q8_scales, out);
+        }
         if let Self::Q8_0SoA {
             qs,
             scales,
@@ -1397,6 +1695,10 @@ impl WeightMatrix {
         out: &GpuBuffer,
         batch: usize,
     ) -> bool {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            return staged.linear_prequantized_q8_1_batch(dev, x_q8_qs, x_q8_scales, out, batch);
+        }
         let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
         if (1..=gemv_max).contains(&batch)
             && let Self::RowChunked { chunks, rows, .. } = self
@@ -1471,6 +1773,10 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         out: &GpuBuffer,
     ) -> bool {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            return staged.linear_prequantized_fwht_q8_1(dev, x_q8_qs, x_q8_scales, out);
+        }
         if let Self::UProg24 {
             plane_hi,
             plane_lo,
@@ -1513,6 +1819,16 @@ impl WeightMatrix {
         out: &GpuBuffer,
         batch: usize,
     ) -> bool {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            return staged.linear_prequantized_fwht_q8_1_batch(
+                dev,
+                x_q8_qs,
+                x_q8_scales,
+                out,
+                batch,
+            );
+        }
         if let Self::UProg24 {
             plane_hi,
             plane_lo,
@@ -1590,6 +1906,10 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         out: &GpuBuffer,
     ) -> bool {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            return staged.linear_prequantized_fwht_q8_1_draft(dev, x_q8_qs, x_q8_scales, out);
+        }
         if let Self::UProg24 {
             plane_hi,
             scales,
@@ -1632,6 +1952,11 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         batch: usize,
     ) {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            staged.linear_with_q8_1(dev, x, out, partial_scratch, x_q8_qs, x_q8_scales, batch);
+            return;
+        }
         let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
         if let Self::RowChunked { chunks, rows, .. } = self {
             let mut row_off = 0usize;
@@ -1775,6 +2100,19 @@ impl WeightMatrix {
         x_q8_scales: &GpuBuffer,
         batch: usize,
     ) {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            staged.linear_with_q8_1_reuse_x(
+                dev,
+                x,
+                out,
+                partial_scratch,
+                x_q8_qs,
+                x_q8_scales,
+                batch,
+            );
+            return;
+        }
         let gemv_max = dev.profile.dense_gemv_max_batch.min(8);
         if let Self::RowChunked { chunks, rows, .. } = self {
             let mut row_off = 0usize;
@@ -1875,6 +2213,10 @@ impl WeightMatrix {
         batch: usize,
     ) {
         match self {
+            Self::HostSpilled(h) => {
+                let staged = h.materialize_staged(dev);
+                staged.linear_pre_fwht(dev, x_rot, out, partial_scratch, batch);
+            }
             Self::UProg24 {
                 plane_hi,
                 plane_lo,
@@ -2167,6 +2509,11 @@ impl WeightMatrix {
     ) {
         if batch == 1 {
             match self {
+                Self::HostSpilled(h) => {
+                    let staged = h.materialize_staged(dev);
+                    staged.linear_draft_pre_fwht(dev, x_rot, out, partial_scratch, batch);
+                    return;
+                }
                 Self::UProg24 {
                     plane_hi,
                     scales,
@@ -2306,6 +2653,60 @@ impl WeightMatrix {
                         return;
                     }
                 }
+                Self::HostSpilled(h) => match h.layout {
+                    HostMatrixLayout::Q8_0SoA {
+                        qs_row_stride_u32,
+                        scales_per_row_u32,
+                    } if session.should_offload_prefill_gemm(
+                        DType::Q8_0,
+                        batch,
+                        h.rows,
+                        h.cols,
+                    ) =>
+                    {
+                        if let Ok(x_h) = dev.read_f32(x)
+                            && let Some(res) = session.try_gemm_q8_0_soa(
+                                &bytemuck::pod_collect_to_vec::<u8, u32>(&h.planes[0]),
+                                &bytemuck::pod_collect_to_vec::<u8, u32>(&h.planes[1]),
+                                &x_h,
+                                batch,
+                                h.rows,
+                                h.cols,
+                                qs_row_stride_u32,
+                                scales_per_row_u32,
+                            )
+                        {
+                            let tmp = dev.create_f32(&res);
+                            crate::arch::copy_slice(dev, &tmp, out, 0, 0, res.len());
+                            return;
+                        }
+                    }
+                    HostMatrixLayout::Q4_0SoA { scales_per_row_u32 }
+                        if session.should_offload_prefill_gemm(
+                            DType::Q4_0,
+                            batch,
+                            h.rows,
+                            h.cols,
+                        ) =>
+                    {
+                        if let Ok(x_h) = dev.read_f32(x)
+                            && let Some(res) = session.try_gemm_q4_0_soa(
+                                &bytemuck::pod_collect_to_vec::<u8, u32>(&h.planes[0]),
+                                &bytemuck::pod_collect_to_vec::<u8, u32>(&h.planes[1]),
+                                &x_h,
+                                batch,
+                                h.rows,
+                                h.cols,
+                                scales_per_row_u32,
+                            )
+                        {
+                            let tmp = dev.create_f32(&res);
+                            crate::arch::copy_slice(dev, &tmp, out, 0, 0, res.len());
+                            return;
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -2322,6 +2723,11 @@ impl WeightMatrix {
         partial_scratch: &GpuBuffer,
         batch: usize,
     ) {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            staged.linear(dev, x, out, partial_scratch, batch);
+            return;
+        }
         if self.expects_fwht_input() {
             let needed = batch * self.cols();
             if partial_scratch.len >= needed {
@@ -2507,7 +2913,8 @@ impl WeightMatrix {
                 | Self::UProg46 { .. }
                 | Self::U8H { .. }
                 | Self::UXshTcq { .. }
-                | Self::RowChunked { .. } => unreachable!(),
+                | Self::RowChunked { .. }
+                | Self::HostSpilled(_) => unreachable!(),
             }
         } else {
             match self {
@@ -2624,7 +3031,8 @@ impl WeightMatrix {
                 | Self::UProg46 { .. }
                 | Self::U8H { .. }
                 | Self::UXshTcq { .. }
-                | Self::RowChunked { .. } => unreachable!(),
+                | Self::RowChunked { .. }
+                | Self::HostSpilled(_) => unreachable!(),
             }
         }
     }
@@ -2640,6 +3048,10 @@ impl WeightMatrix {
         local_vocab: usize,
     ) {
         match self {
+            Self::HostSpilled(h) => {
+                let staged = h.materialize_staged(dev);
+                staged.embed_gather_sharded(dev, token_ids, out, batch, vocab_offset, local_vocab);
+            }
             Self::RowChunked { chunks, cols, .. } => {
                 let len = batch * *cols;
                 let mut wrote = false;
@@ -2711,6 +3123,11 @@ impl WeightMatrix {
     /// Gather token embeddings for `tokens` into `out` (`[tokens.len(), cols]`).
     /// Uses scalar kernel-arg dispatch for `tokens.len() == 1` to avoid per-step GPU buffer allocation.
     pub fn embed_gather_tokens(&self, dev: &UmaDevice, tokens: &[u32], out: &GpuBuffer) {
+        if let Self::HostSpilled(h) = self {
+            let staged = h.materialize_staged(dev);
+            staged.embed_gather_tokens(dev, tokens, out);
+            return;
+        }
         if tokens.len() == 1 {
             let tok = tokens[0];
             match self {
@@ -2808,6 +3225,10 @@ impl WeightMatrix {
         batch: usize,
     ) {
         match self {
+            Self::HostSpilled(h) => {
+                let staged = h.materialize_staged(dev);
+                staged.embed_gather(dev, token_ids, out, batch);
+            }
             Self::F32 { buf, cols, .. } => {
                 embedding::embedding_f32(dev, buf, token_ids, out, batch, *cols);
             }
@@ -3041,5 +3462,173 @@ mod tests {
             + scratch.hy4_engram_gate.byte_len()
             + scratch.hy4_mtp_h.byte_len()) as u64;
         assert!(scratch.byte_len() >= min_expected);
+    }
+
+    #[test]
+    fn host_spilled_dense_matrices_match_gpu_across_slot_reuse() {
+        let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+        let rows = 64usize;
+        let cols = 256usize;
+        let batch = 2usize;
+
+        let f32_w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 13 + 7) % 97) as f32 - 48.0) * 0.015)
+            .collect();
+        let x_data: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 19 + 3) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let x = dev.create_f32(&x_data);
+        let partial = dev.empty_f32(batch * rows * 16);
+
+        // 1. F32
+        let f32_bytes: Vec<u8> = bytemuck::cast_slice(&f32_w).to_vec();
+        let gpu_f32 = WeightMatrix::F32 {
+            buf: dev.create_u32_from_bytes(&f32_bytes),
+            rows,
+            cols,
+        };
+        let host_f32 = WeightMatrix::HostSpilled(Box::new(HostSpilledMatrix {
+            layout: HostMatrixLayout::F32,
+            rows,
+            cols,
+            padded_rows: rows,
+            planes: vec![f32_bytes],
+        }));
+
+        // 2. Q8_0SoA
+        let mut raw_q8 = Vec::with_capacity(rows * (cols / 32) * 34);
+        for r in 0..rows {
+            let row_q8 = dubu_core::quantize_q8_0_row(&f32_w[r * cols..(r + 1) * cols]).unwrap();
+            raw_q8.extend_from_slice(&row_q8);
+        }
+        let rep_q8 = dubu_core::repack_q8_0_multi_bytes(&[(&raw_q8, rows)], cols, false).unwrap();
+        let gpu_q8 = WeightMatrix::Q8_0SoA {
+            qs: dev.create_u32_from_bytes(&rep_q8.qs),
+            scales: dev.create_u32_from_bytes(&rep_q8.scales),
+            rows,
+            cols,
+            qs_row_stride_u32: rep_q8.qs_row_stride_u32,
+            scales_per_row_u32: rep_q8.scales_per_row_u32,
+        };
+        let host_q8 = WeightMatrix::HostSpilled(Box::new(HostSpilledMatrix {
+            layout: HostMatrixLayout::Q8_0SoA {
+                qs_row_stride_u32: rep_q8.qs_row_stride_u32,
+                scales_per_row_u32: rep_q8.scales_per_row_u32,
+            },
+            rows,
+            cols,
+            padded_rows: rows,
+            planes: vec![rep_q8.qs, rep_q8.scales],
+        }));
+
+        // 3. Q4KSoA (valid synthetic BlockQ4K bytes: 144 bytes per 256-weight super-block)
+        let mut raw_q4k = vec![0u8; rows * (cols / 256) * 144];
+        for (i, b) in raw_q4k.as_chunks_mut::<144>().0.iter_mut().enumerate() {
+            let d = dubu_core::f32_to_f16_bits(0.05 + ((i % 7) as f32) * 0.01).to_le_bytes();
+            let dmin = dubu_core::f32_to_f16_bits(0.02).to_le_bytes();
+            b[0..2].copy_from_slice(&d);
+            b[2..4].copy_from_slice(&dmin);
+            for (j, slot) in b.iter_mut().enumerate().take(16).skip(4) {
+                *slot = ((i * 5 + j) % 63) as u8;
+            }
+            for (j, slot) in b.iter_mut().enumerate().skip(16) {
+                *slot = ((i * 11 + j * 3) & 0xff) as u8;
+            }
+        }
+        let rep_q4k = dubu_core::repack_q4_k(&raw_q4k, rows, cols).unwrap();
+        let q4k_qs: Vec<u8> = bytemuck::cast_slice(&rep_q4k.qs).to_vec();
+        let q4k_sm: Vec<u8> = bytemuck::cast_slice(&rep_q4k.scales_mins).to_vec();
+        let gpu_q4k = WeightMatrix::Q4KSoA {
+            qs: dev.create_u32_from_bytes(&q4k_qs),
+            scales_mins: dev.create_u32_from_bytes(&q4k_sm),
+            rows,
+            cols,
+        };
+        let host_q4k = WeightMatrix::HostSpilled(Box::new(HostSpilledMatrix {
+            layout: HostMatrixLayout::Q4KSoA,
+            rows,
+            cols,
+            padded_rows: rows,
+            planes: vec![q4k_qs, q4k_sm],
+        }));
+
+        // 4. UProg24
+        let rep_up = dubu_core::quantize_uprog24(&f32_w, rows, cols).unwrap();
+        let up_hi: Vec<u8> = bytemuck::cast_slice(&rep_up.plane_hi).to_vec();
+        let up_lo: Vec<u8> = bytemuck::cast_slice(&rep_up.plane_lo).to_vec();
+        let up_sc: Vec<u8> = bytemuck::cast_slice(&rep_up.scales).to_vec();
+        let gpu_up = WeightMatrix::UProg24 {
+            plane_hi: dev.create_u32_from_bytes(&up_hi),
+            plane_lo: dev.create_u32_from_bytes(&up_lo),
+            scales: dev.create_u32_from_bytes(&up_sc),
+            rows,
+            cols,
+            padded_rows: rep_up.padded_rows,
+        };
+        let host_up = WeightMatrix::HostSpilled(Box::new(HostSpilledMatrix {
+            layout: HostMatrixLayout::UProg24,
+            rows,
+            cols,
+            padded_rows: rep_up.padded_rows,
+            planes: vec![up_hi, up_lo, up_sc],
+        }));
+
+        // 5. U3Sliced
+        let rep_u3 = dubu_core::quantize_u3_sliced(&f32_w, rows, cols).unwrap();
+        let u3_b2: Vec<u8> = bytemuck::cast_slice(&rep_u3.plane_b2).to_vec();
+        let u3_b1: Vec<u8> = bytemuck::cast_slice(&rep_u3.plane_b1).to_vec();
+        let u3_sc: Vec<u8> = bytemuck::cast_slice(&rep_u3.scales).to_vec();
+        let gpu_u3 = WeightMatrix::U3Sliced {
+            plane_b2: dev.create_u32_from_bytes(&u3_b2),
+            plane_b1: dev.create_u32_from_bytes(&u3_b1),
+            scales: dev.create_u32_from_bytes(&u3_sc),
+            rows,
+            cols,
+            padded_rows: rep_u3.padded_rows,
+        };
+        let host_u3 = WeightMatrix::HostSpilled(Box::new(HostSpilledMatrix {
+            layout: HostMatrixLayout::U3Sliced,
+            rows,
+            cols,
+            padded_rows: rep_u3.padded_rows,
+            planes: vec![u3_b2, u3_b1, u3_sc],
+        }));
+
+        let cases = [
+            ("F32", &gpu_f32, &host_f32),
+            ("Q8_0SoA", &gpu_q8, &host_q8),
+            ("Q4KSoA", &gpu_q4k, &host_q4k),
+            ("UProg24", &gpu_up, &host_up),
+            ("U3Sliced", &gpu_u3, &host_u3),
+        ];
+
+        // Cycle 8 consecutive linear dispatches across formats so staging slots are rewritten
+        // repeatedly without corruption and match GPU-resident execution bit-for-bit/within 1e-4.
+        let mut refs = Vec::with_capacity(cases.len());
+        for (name, gpu, host) in &cases {
+            assert_eq!(host.gpu_bytes(), 0, "{name} host_spilled gpu_bytes != 0");
+            assert!(host.host_bytes() > 0, "{name} host_spilled host_bytes == 0");
+            let out_gpu = dev.empty_f32(batch * rows);
+            gpu.linear(&dev, &x, &out_gpu, &partial, batch);
+            refs.push(dev.read_f32(&out_gpu).unwrap());
+        }
+
+        for iter in 0..8usize {
+            let ci = iter % cases.len();
+            let (name, _gpu, host) = &cases[ci];
+            let out_host = dev.empty_f32(batch * rows);
+            host.linear(&dev, &x, &out_host, &partial, batch);
+            let got = dev.read_f32(&out_host).unwrap();
+            let expected = &refs[ci];
+            let max_err = got
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "{name} iter={iter} host-spilled linear drifted: max_err={max_err}"
+            );
+        }
     }
 }

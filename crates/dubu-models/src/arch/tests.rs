@@ -7658,3 +7658,292 @@ fn ernie55_gguf_config_and_kv_sizing() {
     cfg.truncate_layers(2);
     assert_eq!(cfg.frontier.ernie55.compress_ratios.len(), 2);
 }
+
+#[test]
+fn host_spilled_moe_active_expert_gather_matches_gpu_resident() {
+    use super::PackedMoeProj;
+    use dubu_core::{
+        quantize_q8_0_row, quantize_u3_sliced, quantize_uprog24, repack_q8_0_multi_bytes,
+    };
+
+    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let n_exp = 8usize;
+    let in_dim = 256usize;
+    let d_ff = 256usize;
+    let k_used = 2usize;
+
+    let cfg = ModelConfig {
+        arch: ModelArch::Qwen4,
+        n_layers: 1,
+        hidden_size: in_dim,
+        intermediate_size: d_ff,
+        expert_intermediate_size: d_ff,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 64,
+        vocab_size: 256,
+        max_context_len: 128,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10000.0,
+        rope_neox: true,
+        tie_word_embeddings: false,
+        has_qkv_bias: false,
+        has_qk_norm: false,
+        n_experts: n_exp,
+        n_experts_used: k_used,
+        frontier: Default::default(),
+    };
+
+    let mut rng = Rng::new(777);
+    let gate_f32 = rng.vec(n_exp * d_ff * in_dim, 0.12);
+    let up_f32 = rng.vec(n_exp * d_ff * in_dim, 0.12);
+    let down_f32 = rng.vec(n_exp * in_dim * d_ff, 0.12);
+
+    let make_uprog = |src: &[f32], rpe: usize, c: usize, spill: bool| -> PackedMoeProj {
+        let mut phi = Vec::new();
+        let mut plo = Vec::new();
+        let mut psc = Vec::new();
+        let mut padded = 0usize;
+        for e in 0..n_exp {
+            let rep = quantize_uprog24(&src[e * rpe * c..(e + 1) * rpe * c], rpe, c).unwrap();
+            padded = rep.padded_rows;
+            phi.extend_from_slice(&rep.plane_hi);
+            plo.extend_from_slice(&rep.plane_lo);
+            psc.extend_from_slice(&rep.scales);
+        }
+        let b_hi: Vec<u8> = bytemuck::cast_slice(&phi).to_vec();
+        let b_lo: Vec<u8> = bytemuck::cast_slice(&plo).to_vec();
+        let b_sc: Vec<u8> = bytemuck::cast_slice(&psc).to_vec();
+        if spill {
+            PackedMoeProj::HostSpilled(Box::new(super::HostSpilledMoeProj {
+                layout: super::HostMoeLayout::UProg24,
+                n_experts: n_exp,
+                rows_per_expert: rpe,
+                cols: c,
+                padded_rows: padded,
+                planes: vec![b_hi, b_lo, b_sc],
+            }))
+        } else {
+            PackedMoeProj::UProg24 {
+                plane_hi: dev.create_u32_from_bytes(&b_hi),
+                plane_lo: dev.create_u32_from_bytes(&b_lo),
+                scales: dev.create_u32_from_bytes(&b_sc),
+                n_experts: n_exp,
+                rows_per_expert: rpe,
+                cols: c,
+                padded_rows: padded,
+            }
+        }
+    };
+
+    let make_u3_sliced = |src: &[f32], rpe: usize, c: usize, spill: bool| -> PackedMoeProj {
+        let mut pb2 = Vec::new();
+        let mut pb1 = Vec::new();
+        let mut psc = Vec::new();
+        let mut padded = 0usize;
+        for e in 0..n_exp {
+            let rep = quantize_u3_sliced(&src[e * rpe * c..(e + 1) * rpe * c], rpe, c).unwrap();
+            padded = rep.padded_rows;
+            pb2.extend_from_slice(&rep.plane_b2);
+            pb1.extend_from_slice(&rep.plane_b1);
+            psc.extend_from_slice(&rep.scales);
+        }
+        let b2: Vec<u8> = bytemuck::cast_slice(&pb2).to_vec();
+        let b1: Vec<u8> = bytemuck::cast_slice(&pb1).to_vec();
+        let sc: Vec<u8> = bytemuck::cast_slice(&psc).to_vec();
+        if spill {
+            PackedMoeProj::HostSpilled(Box::new(super::HostSpilledMoeProj {
+                layout: super::HostMoeLayout::U3Sliced,
+                n_experts: n_exp,
+                rows_per_expert: rpe,
+                cols: c,
+                padded_rows: padded,
+                planes: vec![b2, b1, sc],
+            }))
+        } else {
+            PackedMoeProj::U3Sliced {
+                plane_b2: dev.create_u32_from_bytes(&b2),
+                plane_b1: dev.create_u32_from_bytes(&b1),
+                scales: dev.create_u32_from_bytes(&sc),
+                n_experts: n_exp,
+                rows_per_expert: rpe,
+                cols: c,
+                padded_rows: padded,
+            }
+        }
+    };
+
+    let make_q8 = |src: &[f32], rpe: usize, c: usize, spill: bool| -> PackedMoeProj {
+        let total_rows = n_exp * rpe;
+        let mut raw_q8 = Vec::new();
+        for r in 0..total_rows {
+            raw_q8.extend_from_slice(&quantize_q8_0_row(&src[r * c..(r + 1) * c]).unwrap());
+        }
+        let rep = repack_q8_0_multi_bytes(&[(&raw_q8, total_rows)], c, false).unwrap();
+        if spill {
+            PackedMoeProj::HostSpilled(Box::new(super::HostSpilledMoeProj {
+                layout: super::HostMoeLayout::Q8_0SoA {
+                    qs_row_stride_u32: rep.qs_row_stride_u32,
+                    scales_per_row_u32: rep.scales_per_row_u32,
+                },
+                n_experts: n_exp,
+                rows_per_expert: rpe,
+                cols: c,
+                padded_rows: rpe,
+                planes: vec![rep.qs, rep.scales],
+            }))
+        } else {
+            PackedMoeProj::Q8_0SoA {
+                qs: dev.create_u32_from_bytes(&rep.qs),
+                scales: dev.create_u32_from_bytes(&rep.scales),
+                n_experts: n_exp,
+                rows_per_expert: rpe,
+                cols: c,
+                qs_row_stride_u32: rep.qs_row_stride_u32,
+                scales_per_row_u32: rep.scales_per_row_u32,
+            }
+        }
+    };
+
+    let make_f32 = |src: &[f32], rpe: usize, c: usize, spill: bool| -> PackedMoeProj {
+        let bytes: Vec<u8> = bytemuck::cast_slice(src).to_vec();
+        if spill {
+            PackedMoeProj::HostSpilled(Box::new(super::HostSpilledMoeProj {
+                layout: super::HostMoeLayout::F32,
+                n_experts: n_exp,
+                rows_per_expert: rpe,
+                cols: c,
+                padded_rows: rpe,
+                planes: vec![bytes],
+            }))
+        } else {
+            PackedMoeProj::F32 {
+                buf: dev.create_u32_from_bytes(&bytes),
+                n_experts: n_exp,
+                rows_per_expert: rpe,
+                cols: c,
+            }
+        }
+    };
+
+    for batch in [1usize, 2usize] {
+        let x_host = rng.vec(batch * in_dim, 0.2);
+        let x_gpu = dev.create_f32(&x_host);
+        let mut scratch = ExecutionScratch::new(&dev, &cfg, batch);
+        let mut top_idx = Vec::with_capacity(batch * k_used);
+        let mut top_w = Vec::with_capacity(batch * k_used);
+        for t in 0..batch {
+            top_idx.push(((t * 3 + 1) % n_exp) as u32);
+            top_idx.push(((t * 3 + 5) % n_exp) as u32);
+            top_w.push(0.65);
+            top_w.push(0.35);
+        }
+        scratch.q4_moe_top_idx = dev.create_u32(&top_idx);
+        scratch.q4_moe_top_w = dev.create_f32(&top_w);
+
+        let run_case = |g: &PackedMoeProj,
+                        u: &PackedMoeProj,
+                        d: &PackedMoeProj,
+                        sc: &mut ExecutionScratch|
+         -> Vec<f32> {
+            let out = dev.empty_f32(batch * in_dim);
+            super::gpu_forward_packed_moe_exec(
+                &dev, g, u, d, &x_gpu, &out, batch, in_dim, d_ff, k_used, 0, // SwiGLU
+                0.0, 0.0, sc,
+            )
+            .unwrap();
+            dev.read_f32(&out).unwrap()
+        };
+
+        // 1. All-3 spilled for UProg24, Q8_0SoA, U3Sliced, F32
+        let all_spilled_trios = [
+            (
+                "UProg24",
+                (
+                    make_uprog(&gate_f32, d_ff, in_dim, false),
+                    make_uprog(&up_f32, d_ff, in_dim, false),
+                    make_uprog(&down_f32, in_dim, d_ff, false),
+                ),
+                (
+                    make_uprog(&gate_f32, d_ff, in_dim, true),
+                    make_uprog(&up_f32, d_ff, in_dim, true),
+                    make_uprog(&down_f32, in_dim, d_ff, true),
+                ),
+            ),
+            (
+                "Q8_0SoA",
+                (
+                    make_q8(&gate_f32, d_ff, in_dim, false),
+                    make_q8(&up_f32, d_ff, in_dim, false),
+                    make_q8(&down_f32, in_dim, d_ff, false),
+                ),
+                (
+                    make_q8(&gate_f32, d_ff, in_dim, true),
+                    make_q8(&up_f32, d_ff, in_dim, true),
+                    make_q8(&down_f32, in_dim, d_ff, true),
+                ),
+            ),
+            (
+                "U3Sliced",
+                (
+                    make_u3_sliced(&gate_f32, d_ff, in_dim, false),
+                    make_u3_sliced(&up_f32, d_ff, in_dim, false),
+                    make_u3_sliced(&down_f32, in_dim, d_ff, false),
+                ),
+                (
+                    make_u3_sliced(&gate_f32, d_ff, in_dim, true),
+                    make_u3_sliced(&up_f32, d_ff, in_dim, true),
+                    make_u3_sliced(&down_f32, in_dim, d_ff, true),
+                ),
+            ),
+            (
+                "F32",
+                (
+                    make_f32(&gate_f32, d_ff, in_dim, false),
+                    make_f32(&up_f32, d_ff, in_dim, false),
+                    make_f32(&down_f32, in_dim, d_ff, false),
+                ),
+                (
+                    make_f32(&gate_f32, d_ff, in_dim, true),
+                    make_f32(&up_f32, d_ff, in_dim, true),
+                    make_f32(&down_f32, in_dim, d_ff, true),
+                ),
+            ),
+        ];
+
+        for (label, (gg, gu, gd), (hg, hu, hd)) in &all_spilled_trios {
+            assert_eq!(hg.byte_size(), 0);
+            assert!(hg.logical_bytes() > 0);
+            let y_gpu = run_case(gg, gu, gd, &mut scratch);
+            let y_host = run_case(hg, hu, hd, &mut scratch);
+            let max_err = y_gpu
+                .iter()
+                .zip(y_host.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "{label} batch={batch} MoE HostSpilled parity error: {max_err}"
+            );
+        }
+
+        // 2. Partial boundary spill: gate GPU-resident, up & down HostSpilled
+        let (partial_g, partial_u, partial_d) = (
+            make_uprog(&gate_f32, d_ff, in_dim, false),
+            make_uprog(&up_f32, d_ff, in_dim, true),
+            make_uprog(&down_f32, in_dim, d_ff, true),
+        );
+        let y_gpu = &all_spilled_trios[0].1;
+        let ref_uprog = run_case(&y_gpu.0, &y_gpu.1, &y_gpu.2, &mut scratch);
+        let got_partial = run_case(&partial_g, &partial_u, &partial_d, &mut scratch);
+        let max_err = ref_uprog
+            .iter()
+            .zip(got_partial.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "partial boundary spill UProg24 batch={batch} parity error: {max_err}"
+        );
+    }
+}

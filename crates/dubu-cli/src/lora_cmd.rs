@@ -242,6 +242,7 @@ pub(crate) fn run_lora_command(action: LoraAction, backend: &str) -> Result<()> 
                         repack_soa: true,
                         use_cache: true,
                         ssd_offload: ssd_cfg,
+                        ..LoadOptions::default()
                     },
                     max_context_len: ctx,
                     kv_dtype: kv_dt,

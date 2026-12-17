@@ -576,6 +576,7 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
                     repack_soa: !args.no_repack,
                     use_cache: true,
                     ssd_offload: stack.ssd,
+                    ..LoadOptions::default()
                 },
                 max_context_len: args.ctx,
                 kv_dtype,
@@ -668,6 +669,7 @@ fn cmd_layers(args: EvalLayersArgs, backend_arg: &str, config_path: Option<&Path
                 repack_soa: !args.no_repack,
                 use_cache: true,
                 ssd_offload: stack.ssd,
+                ..LoadOptions::default()
             },
             max_context_len: args.ctx,
             kv_dtype,
@@ -775,6 +777,7 @@ fn cmd_snapshot_acts(
                 repack_soa: !args.no_repack,
                 use_cache: true,
                 ssd_offload: stack.ssd,
+                ..LoadOptions::default()
             },
             max_context_len: args.ctx,
             kv_dtype,
@@ -860,6 +863,7 @@ fn cmd_snapshot_logits(
                 repack_soa: !args.no_repack,
                 use_cache: true,
                 ssd_offload: stack.ssd,
+                ..LoadOptions::default()
             },
             max_context_len: args.ctx,
             kv_dtype,

@@ -3997,7 +3997,23 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
 
     // 3. Routed MoE experts (100% GPU: Q8_0xQ8_1 direct for batch<=16, bucket-sorted grouped for batch>16)
     let t_ex = profile.as_ref().map(|_| Instant::now());
-    match (&ffn.gate_exps, &ffn.up_exps, &ffn.down_exps) {
+    let (gate_staged, up_staged, down_staged, s1_top_idx, s2_top_idx, same_idx) =
+        crate::arch::materialize_active_moe_trio(
+            dev,
+            &ffn.gate_exps,
+            &ffn.up_exps,
+            &ffn.down_exps,
+            &scratch.q4_moe_top_idx,
+            batch * k_used,
+        )
+        .expect("materialize active MoE trio");
+    let gate_exps = &*gate_staged;
+    let up_exps = &*up_staged;
+    let down_exps = &*down_staged;
+    let s1_top_idx = &*s1_top_idx;
+    let s2_top_idx = &*s2_top_idx;
+    let eff_n_exp = gate_exps.n_experts();
+    match (gate_exps, up_exps, down_exps) {
         (
             PackedMoeProj::Q8_0SoA {
                 qs: g_qs,
@@ -4026,7 +4042,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
             let moe_u_lora = lora_pair_single(lora, &moe_u_name);
             let moe_d_lora = lora_pair_single(lora, &moe_d_name);
 
-            if moe_g_lora.is_some() || moe_u_lora.is_some() {
+            if !same_idx || moe_g_lora.is_some() || moe_u_lora.is_some() {
                 moe::moe_stage1_split_q8_0_soa_f32(
                     dev,
                     g_qs,
@@ -4034,7 +4050,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                     u_qs,
                     u_sc,
                     &scratch.q4_cur,
-                    &scratch.q4_moe_top_idx,
+                    s1_top_idx,
                     &scratch.q4_moe_act,
                     &scratch.q4_moe_act_rot,
                     batch,
@@ -4084,7 +4100,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                     d_qs,
                     d_sc,
                     &scratch.q4_moe_act,
-                    &scratch.q4_moe_top_idx,
+                    s2_top_idx,
                     &scratch.q4_moe_top_w,
                     &scratch.q4_block_out,
                     batch,
@@ -4131,7 +4147,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         h,
                     );
                 }
-                if batch == 1 || (batch <= 16 && (n_exp > 512 || moe_d_lora.is_some())) {
+                if batch == 1 || (batch <= 16 && (eff_n_exp > 512 || moe_d_lora.is_some())) {
                     moe::moe_forward_q8_0_direct(
                         dev,
                         g_qs,
@@ -4142,7 +4158,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         d_sc,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
-                        &scratch.q4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.q4_moe_top_w,
                         &scratch.q4_moe_act_qs,
                         &scratch.q4_moe_act_sc,
@@ -4191,7 +4207,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         d_sc,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
-                        &scratch.q4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.q4_moe_top_w,
                         &scratch.q4_moe_expert_offsets,
                         &scratch.q4_moe_sorted_tok,
@@ -4205,7 +4221,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         shared_opt,
                         &scratch.q4_block_out,
                         batch,
-                        n_exp,
+                        eff_n_exp,
                         h,
                         d_ff,
                         k_used,
@@ -4225,7 +4241,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         d_sc,
                         &scratch.x_q8_qs,
                         &scratch.x_q8_scales,
-                        &scratch.q4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.q4_moe_top_w,
                         &scratch.q4_moe_expert_offsets,
                         &scratch.q4_moe_sorted_tok,
@@ -4239,7 +4255,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         shared_opt,
                         &scratch.q4_block_out,
                         batch,
-                        n_exp,
+                        eff_n_exp,
                         h,
                         d_ff,
                         k_used,
@@ -4285,7 +4301,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                 u_buf,
                 d_buf,
                 &scratch.q4_cur,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_top_w,
                 &scratch.gate,
                 shared_opt,
@@ -4298,26 +4314,27 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
         }
         _ => {
             let mut fused_shared_add = false;
-            if let (
-                PackedMoeProj::UProg24 {
-                    plane_hi: g_hi,
-                    plane_lo: g_lo,
-                    scales: g_sc,
-                    ..
-                },
-                PackedMoeProj::UProg24 {
-                    plane_hi: u_hi,
-                    plane_lo: u_lo,
-                    scales: u_sc,
-                    ..
-                },
-                PackedMoeProj::UProg24 {
-                    plane_hi: d_hi,
-                    plane_lo: d_lo,
-                    scales: d_sc,
-                    ..
-                },
-            ) = (&ffn.gate_exps, &ffn.up_exps, &ffn.down_exps)
+            if same_idx
+                && let (
+                    PackedMoeProj::UProg24 {
+                        plane_hi: g_hi,
+                        plane_lo: g_lo,
+                        scales: g_sc,
+                        ..
+                    },
+                    PackedMoeProj::UProg24 {
+                        plane_hi: u_hi,
+                        plane_lo: u_lo,
+                        scales: u_sc,
+                        ..
+                    },
+                    PackedMoeProj::UProg24 {
+                        plane_hi: d_hi,
+                        plane_lo: d_lo,
+                        scales: d_sc,
+                        ..
+                    },
+                ) = (gate_exps, up_exps, down_exps)
                 && batch == 1
                 && dev.supports_native_dp4a
                 && dev.supports_f16
@@ -4356,7 +4373,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         d_sc,
                         &scratch.mm_moe_tile_meta,
                         &scratch.q4_moe_grouped_out,
-                        &scratch.q4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.q4_moe_top_w,
                         &scratch.q4_moe_act,
                         &scratch.q4_moe_act_rot,
@@ -4384,7 +4401,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         d_sc,
                         &scratch.mm_moe_tile_meta,
                         &scratch.q4_moe_grouped_out,
-                        &scratch.q4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.q4_moe_top_w,
                         &scratch.q4_moe_act,
                         &scratch.q4_moe_act_rot,
@@ -4401,8 +4418,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                 }
                 fused_shared_add = true;
             } else {
-                let needs_x_rot =
-                    ffn.gate_exps.expects_fwht_input() || ffn.up_exps.expects_fwht_input();
+                let needs_x_rot = gate_exps.expects_fwht_input() || up_exps.expects_fwht_input();
                 let x_rot_tmp;
                 let x_rot = if needs_x_rot {
                     let buf = if scratch.partial_scratch.len >= batch * h {
@@ -4416,26 +4432,27 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                 } else {
                     None
                 };
-                if let (
-                    PackedMoeProj::UProg24 {
-                        plane_hi: g_hi,
-                        plane_lo: g_lo,
-                        scales: g_sc,
-                        ..
-                    },
-                    PackedMoeProj::UProg24 {
-                        plane_hi: u_hi,
-                        plane_lo: u_lo,
-                        scales: u_sc,
-                        ..
-                    },
-                    PackedMoeProj::UProg24 {
-                        plane_hi: d_hi,
-                        plane_lo: d_lo,
-                        scales: d_sc,
-                        ..
-                    },
-                ) = (&ffn.gate_exps, &ffn.up_exps, &ffn.down_exps)
+                if same_idx
+                    && let (
+                        PackedMoeProj::UProg24 {
+                            plane_hi: g_hi,
+                            plane_lo: g_lo,
+                            scales: g_sc,
+                            ..
+                        },
+                        PackedMoeProj::UProg24 {
+                            plane_hi: u_hi,
+                            plane_lo: u_lo,
+                            scales: u_sc,
+                            ..
+                        },
+                        PackedMoeProj::UProg24 {
+                            plane_hi: d_hi,
+                            plane_lo: d_lo,
+                            scales: d_sc,
+                            ..
+                        },
+                    ) = (gate_exps, up_exps, down_exps)
                 {
                     moe::moe_forward_uprog24_ex(
                         dev,
@@ -4449,7 +4466,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         d_lo,
                         d_sc,
                         x_rot.expect("uprog24 requires FWHT input"),
-                        &scratch.q4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.q4_moe_top_w,
                         &scratch.q4_moe_act,
                         &scratch.q4_moe_act_rot,
@@ -4466,8 +4483,9 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         0.0,
                         false,
                     );
-                } else if batch >= 8
-                    && n_exp <= 512
+                } else if same_idx
+                    && batch >= 8
+                    && eff_n_exp <= 512
                     && let (
                         PackedMoeProj::GgmlRaw {
                             raw_u32: g_raw,
@@ -4484,11 +4502,11 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                             dtype: d_dt,
                             ..
                         },
-                    ) = (&ffn.gate_exps, &ffn.up_exps, &ffn.down_exps)
+                    ) = (gate_exps, up_exps, down_exps)
                     && h.is_multiple_of(g_dt.block_size())
                     && h.is_multiple_of(u_dt.block_size())
                     && d_ff.is_multiple_of(d_dt.block_size())
-                    && scratch.q4_moe_expert_offsets.len > n_exp
+                    && scratch.q4_moe_expert_offsets.len > eff_n_exp
                     && scratch.q4_moe_sorted_tok.len >= batch * k_used
                     && scratch.q4_moe_sorted_w.len >= batch * k_used
                     && scratch.q4_moe_slot_to_sorted.len >= batch * k_used
@@ -4504,7 +4522,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         d_raw,
                         *d_dt,
                         &scratch.q4_cur,
-                        &scratch.q4_moe_top_idx,
+                        s1_top_idx,
                         &scratch.q4_moe_top_w,
                         &scratch.q4_moe_expert_offsets,
                         &scratch.q4_moe_sorted_tok,
@@ -4515,14 +4533,14 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         shared_opt,
                         &scratch.q4_block_out,
                         batch,
-                        n_exp,
+                        eff_n_exp,
                         h,
                         d_ff,
                         k_used,
                     );
                     fused_shared_add = shared_opt.is_some();
                 } else {
-                    match (&ffn.gate_exps, &ffn.up_exps) {
+                    match (gate_exps, up_exps) {
                         (
                             PackedMoeProj::UProg24 {
                                 plane_hi: g_hi,
@@ -4546,7 +4564,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 u_lo,
                                 u_sc,
                                 x_rot.expect("uprog24 requires FWHT input"),
-                                &scratch.q4_moe_top_idx,
+                                s1_top_idx,
                                 &scratch.q4_moe_act,
                                 batch,
                                 h,
@@ -4576,7 +4594,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 u_bp,
                                 u_sc,
                                 x_rot.expect("u3_tmac_64 requires FWHT input"),
-                                &scratch.q4_moe_top_idx,
+                                s1_top_idx,
                                 &scratch.q4_moe_act,
                                 batch,
                                 h,
@@ -4610,7 +4628,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 u_b1,
                                 u_sc,
                                 x_rot.expect("u3_sliced requires FWHT input"),
-                                &scratch.q4_moe_top_idx,
+                                s1_top_idx,
                                 &scratch.q4_moe_act,
                                 batch,
                                 h,
@@ -4640,7 +4658,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 u_b2,
                                 u_sc,
                                 x_rot.expect("u2_i8 requires FWHT input"),
-                                &scratch.q4_moe_top_idx,
+                                s1_top_idx,
                                 &scratch.q4_moe_act,
                                 batch,
                                 h,
@@ -4672,7 +4690,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 u_qs,
                                 u_sc,
                                 &scratch.q4_cur,
-                                &scratch.q4_moe_top_idx,
+                                s1_top_idx,
                                 &scratch.q4_moe_act,
                                 batch,
                                 h,
@@ -4701,7 +4719,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 u_raw,
                                 *u_dt,
                                 &scratch.q4_cur,
-                                &scratch.q4_moe_top_idx,
+                                s1_top_idx,
                                 &scratch.q4_moe_act,
                                 batch,
                                 h,
@@ -4712,7 +4730,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                         _ => panic!("mismatched or unsupported gate/up PackedMoeProj in Qwen4"),
                     }
 
-                    let down_needs_fwht = ffn.down_exps.expects_fwht_input();
+                    let down_needs_fwht = down_exps.expects_fwht_input();
                     if down_needs_fwht {
                         uma_quant_kernels::fwht_rows_block32(
                             dev,
@@ -4726,7 +4744,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                     } else {
                         &scratch.q4_moe_act
                     };
-                    match &ffn.down_exps {
+                    match down_exps {
                         PackedMoeProj::UProg24 {
                             plane_hi: d_hi,
                             plane_lo: d_lo,
@@ -4739,7 +4757,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 d_lo,
                                 d_sc,
                                 s2_act,
-                                &scratch.q4_moe_top_idx,
+                                s2_top_idx,
                                 &scratch.q4_moe_top_w,
                                 None,
                                 &scratch.q4_block_out,
@@ -4759,7 +4777,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 d_bp,
                                 d_sc,
                                 s2_act,
-                                &scratch.q4_moe_top_idx,
+                                s2_top_idx,
                                 &scratch.q4_moe_top_w,
                                 None,
                                 &scratch.q4_block_out,
@@ -4781,7 +4799,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 d_b1,
                                 d_sc,
                                 s2_act,
-                                &scratch.q4_moe_top_idx,
+                                s2_top_idx,
                                 &scratch.q4_moe_top_w,
                                 None,
                                 &scratch.q4_block_out,
@@ -4801,7 +4819,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 d_b2,
                                 d_sc,
                                 s2_act,
-                                &scratch.q4_moe_top_idx,
+                                s2_top_idx,
                                 &scratch.q4_moe_top_w,
                                 None,
                                 &scratch.q4_block_out,
@@ -4823,7 +4841,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 d_qs,
                                 d_sc,
                                 &scratch.q4_moe_act,
-                                &scratch.q4_moe_top_idx,
+                                s2_top_idx,
                                 &scratch.q4_moe_top_w,
                                 &scratch.q4_block_out,
                                 batch,
@@ -4844,7 +4862,7 @@ fn gpu_run_qwen4_ffn_into_scratch_ex(
                                 d_raw,
                                 *d_dt,
                                 &scratch.q4_moe_act,
-                                &scratch.q4_moe_top_idx,
+                                s2_top_idx,
                                 &scratch.q4_moe_top_w,
                                 &scratch.q4_block_out,
                                 batch,

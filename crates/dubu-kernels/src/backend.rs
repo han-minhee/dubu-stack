@@ -1,10 +1,58 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use dubu_core::{DType, DeviceProfile, HardwareCalibration};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+const NUM_STAGING_SLOTS: usize = 16;
+
+#[derive(Default)]
+struct StagingPool {
+    slots: Vec<Option<(Handle, usize)>>,
+}
+
+struct GpuWeightBudgetState {
+    cap_bytes: AtomicU64,
+    allocated_gpu_bytes: AtomicU64,
+    host_spilled_bytes: AtomicU64,
+    spilled_tensor_count: AtomicU64,
+}
+
+impl Default for GpuWeightBudgetState {
+    fn default() -> Self {
+        Self {
+            cap_bytes: AtomicU64::new(u64::MAX),
+            allocated_gpu_bytes: AtomicU64::new(0),
+            host_spilled_bytes: AtomicU64::new(0),
+            spilled_tensor_count: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Scoped guard tracking persistent GPU weight reservations and Host-RAM overflow spills.
+pub struct GpuWeightBudgetGuard {
+    state: Arc<GpuWeightBudgetState>,
+}
+
+impl GpuWeightBudgetGuard {
+    /// Returns `(gpu_reserved_bytes, host_spilled_bytes, spilled_tensor_count)`.
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.state.allocated_gpu_bytes.load(Ordering::Relaxed),
+            self.state.host_spilled_bytes.load(Ordering::Relaxed),
+            self.state.spilled_tensor_count.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl Drop for GpuWeightBudgetGuard {
+    fn drop(&mut self) {
+        self.state.cap_bytes.store(u64::MAX, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum KernelError {
@@ -67,9 +115,11 @@ pub struct UmaDevice {
     pub supports_metal4_tensor_ops: bool,
     pub supports_native_dp4a: bool,
     pub fingerprint: String,
-    pub launch_count: Arc<std::sync::atomic::AtomicU64>,
+    pub launch_count: Arc<AtomicU64>,
     sync_handle: Handle,
     iq_tables: Arc<std::sync::OnceLock<GpuBuffer>>,
+    staging_pool: Arc<Mutex<StagingPool>>,
+    weight_budget: Arc<GpuWeightBudgetState>,
 }
 
 impl UmaDevice {
@@ -210,9 +260,13 @@ impl UmaDevice {
             supports_metal4_tensor_ops,
             supports_native_dp4a,
             fingerprint: props.identity.fingerprint,
-            launch_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            launch_count: Arc::new(AtomicU64::new(0)),
             sync_handle,
             iq_tables: Arc::default(),
+            staging_pool: Arc::new(Mutex::new(StagingPool {
+                slots: vec![None; NUM_STAGING_SLOTS],
+            })),
+            weight_budget: Arc::new(GpuWeightBudgetState::default()),
         })
     }
 
@@ -462,6 +516,123 @@ impl UmaDevice {
         Ok(())
     }
 
+    /// Stage `bytes` into a reusable, monotonically-grown GPU staging slot (0..15).
+    /// Avoids per-layer/per-token WDDM buffer allocations when streaming weights from Host RAM.
+    pub fn stage_u32_bytes(&self, slot: usize, bytes: &[u8]) -> GpuBuffer {
+        let padded_len = bytes.len().next_multiple_of(4).max(4);
+        let mut pool = self
+            .staging_pool
+            .lock()
+            .expect("staging pool mutex poisoned");
+        if slot >= pool.slots.len() {
+            pool.slots.resize(slot + 1, None);
+        }
+        let need_alloc = match &pool.slots[slot] {
+            Some((_, cap)) => *cap < padded_len,
+            None => true,
+        };
+        if need_alloc {
+            let mut new_cap = padded_len.next_multiple_of(1024 * 1024).max(padded_len);
+            if self.max_alloc_bytes > 0 && (padded_len as u64) <= self.max_alloc_bytes {
+                new_cap = new_cap.min(self.max_alloc_bytes as usize);
+            }
+            let handle = self.client.empty(new_cap);
+            pool.slots[slot] = Some((handle, new_cap));
+        }
+        let (base, cap) = pool.slots[slot]
+            .as_ref()
+            .expect("staging slot just populated");
+        let handle = if *cap > padded_len {
+            base.clone().offset_end((*cap - padded_len) as u64)
+        } else {
+            base.clone()
+        };
+        drop(pool);
+
+        let mut buf = Vec::with_capacity(padded_len);
+        buf.extend_from_slice(bytes);
+        if buf.len() < padded_len {
+            buf.resize(padded_len, 0);
+        }
+        self.client
+            .write(&handle, cubecl::bytes::Bytes::from_bytes_vec(buf));
+        GpuBuffer {
+            handle,
+            len: padded_len / 4,
+            dtype: DType::F32,
+        }
+    }
+
+    /// Total GPU capacity currently held in the reusable staging pool.
+    pub fn staging_pool_bytes(&self) -> u64 {
+        let pool = self
+            .staging_pool
+            .lock()
+            .expect("staging pool mutex poisoned");
+        pool.slots
+            .iter()
+            .filter_map(|s| s.as_ref().map(|(_, cap)| *cap as u64))
+            .sum()
+    }
+
+    /// Begin a scoped GPU weight reservation budget (`None` = unlimited).
+    pub fn begin_weight_budget(&self, cap_bytes: Option<u64>) -> GpuWeightBudgetGuard {
+        self.weight_budget
+            .allocated_gpu_bytes
+            .store(0, Ordering::SeqCst);
+        self.weight_budget
+            .host_spilled_bytes
+            .store(0, Ordering::SeqCst);
+        self.weight_budget
+            .spilled_tensor_count
+            .store(0, Ordering::SeqCst);
+        self.weight_budget
+            .cap_bytes
+            .store(cap_bytes.unwrap_or(u64::MAX), Ordering::SeqCst);
+        GpuWeightBudgetGuard {
+            state: Arc::clone(&self.weight_budget),
+        }
+    }
+
+    /// Atomically reserve `bytes` against the active GPU weight budget; returns `false` if over cap.
+    pub fn try_reserve_gpu_weight_bytes(&self, bytes: u64) -> bool {
+        let cap = self.weight_budget.cap_bytes.load(Ordering::Relaxed);
+        if cap == u64::MAX {
+            self.weight_budget
+                .allocated_gpu_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+            return true;
+        }
+        let mut cur = self
+            .weight_budget
+            .allocated_gpu_bytes
+            .load(Ordering::Relaxed);
+        loop {
+            let next = match cur.checked_add(bytes) {
+                Some(n) if n <= cap => n,
+                _ => return false,
+            };
+            match self
+                .weight_budget
+                .allocated_gpu_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Record bytes spilled to Host RAM outside the GPU weight budget.
+    pub fn record_host_spilled_bytes(&self, bytes: u64) {
+        self.weight_budget
+            .host_spilled_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.weight_budget
+            .spilled_tensor_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Optimal 1D cube size bounded by hardware `max_units_per_cube`.
     pub fn cube_dim_1d(&self, desired: u32) -> u32 {
         desired
@@ -520,5 +691,71 @@ impl GpuBuffer {
             self.len
         );
         unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len / 2) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_weight_budget_guard_reserves_and_resets_on_drop() {
+        let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device");
+        assert!(dev.try_reserve_gpu_weight_bytes(1024));
+        {
+            let guard = dev.begin_weight_budget(Some(1000));
+            assert!(dev.try_reserve_gpu_weight_bytes(600));
+            assert!(!dev.try_reserve_gpu_weight_bytes(500));
+            assert!(dev.try_reserve_gpu_weight_bytes(400));
+            dev.record_host_spilled_bytes(500);
+            assert_eq!(guard.stats(), (1000, 500, 1));
+        }
+        // Unlimited again after drop.
+        assert!(dev.try_reserve_gpu_weight_bytes(10_000_000_000));
+    }
+
+    #[test]
+    fn staging_pool_reuses_slots_across_dispatches_without_sync_corruption() {
+        let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device");
+        let rows = 4usize;
+        let cols = 256usize;
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let gx = dev.create_f32(&x);
+        let mut outs = Vec::new();
+        let mut expected = Vec::new();
+
+        // Dispatch 8 matvecs back-to-back using the SAME staging slot 0, with both smaller and larger sizes.
+        for step in 0..8usize {
+            let r_step = if step % 2 == 0 { rows } else { rows * 2 };
+            let w: Vec<f32> = (0..r_step * cols)
+                .map(|i| (((i + step * 37) as f32) * 0.017).cos())
+                .collect();
+            let staged_w = dev.stage_u32_bytes(0, f32::as_bytes(&w));
+            let gout = dev.empty_f32(r_step);
+            crate::gemv::gemv_f32(&dev, &staged_w, &gx, &gout, r_step, cols, 1);
+            outs.push((gout, r_step));
+            let mut exp = vec![0.0f32; r_step];
+            for r in 0..r_step {
+                exp[r] = w[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(a, b)| a * b)
+                    .sum();
+            }
+            expected.push(exp);
+        }
+
+        let pool_cap_after = dev.staging_pool_bytes();
+        assert!(pool_cap_after >= 1024 * 1024);
+        for ((gout, r_step), exp) in outs.into_iter().zip(expected) {
+            let got = dev.read_f32(&gout).unwrap();
+            assert_eq!(got.len(), r_step);
+            let max_err = got
+                .iter()
+                .zip(exp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-3, "staging reuse mismatch: max_err={max_err}");
+        }
     }
 }

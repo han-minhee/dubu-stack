@@ -700,6 +700,7 @@ impl ServerState {
                             repack_soa: spec.repack_soa,
                             use_cache: true,
                             ssd_offload: spec.ssd_offload,
+                            ..LoadOptions::default()
                         },
                         max_context_len: spec.max_context_len,
                         kv_dtype: spec.kv_dtype,

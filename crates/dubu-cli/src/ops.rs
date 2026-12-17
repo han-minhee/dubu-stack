@@ -32,6 +32,18 @@ pub enum OpsAction {
         #[arg(long)]
         usb4_addr: Option<String>,
     },
+    /// Inspect or configure the Windows WDDM GPU shared-memory commit limit (`dxgmms2`)
+    WddmMemory {
+        /// Target WDDM shared-memory commit percentage of physical RAM (50..=95)
+        #[arg(long)]
+        percent: Option<u32>,
+        /// Write `SystemPartitionCommitLimitPercentage` to HKLM registry (Administrator + reboot)
+        #[arg(long)]
+        apply: bool,
+        /// Remove the WDDM `dxgmms2` commit-limit registry override (Administrator + reboot)
+        #[arg(long)]
+        reset: bool,
+    },
 }
 
 pub fn run_ops_command(action: OpsAction) -> Result<()> {
@@ -97,5 +109,91 @@ pub fn run_ops_command(action: OpsAction) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        OpsAction::WddmMemory {
+            percent,
+            apply,
+            reset,
+        } => run_wddm_memory_cmd(percent, apply, reset),
     }
+}
+
+fn run_wddm_memory_cmd(percent: Option<u32>, apply: bool, reset: bool) -> Result<()> {
+    if apply && reset {
+        bail!("--apply and --reset are mutually exclusive");
+    }
+    if reset {
+        dubu_core::reset_wddm_commit_limit().map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!(
+            "Cleared HKLM WDDM dxgmms2 commit-limit override. Reboot Windows to restore driver defaults."
+        );
+        return Ok(());
+    }
+    let Some(info) = dubu_core::WindowsWddmMemoryInfo::detect() else {
+        if apply {
+            bail!("WDDM dxgmms2 registry configuration is only supported on Windows hosts");
+        }
+        println!("Windows WDDM memory probe is only active on Windows hosts.");
+        return Ok(());
+    };
+
+    const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
+    let rec_pct = info.recommended_commit_limit_pct();
+    let vk_cap = info.effective_gpu_heap_cap_bytes("wgpu");
+    let overflow = info.overflow_host_ram_budget_bytes("wgpu");
+
+    if apply {
+        let target = percent.unwrap_or(rec_pct);
+        dubu_core::apply_wddm_commit_limit_pct(target).map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!(
+            "Applied HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager SystemPartitionCommitLimitPercentage={target}%."
+        );
+        println!(
+            "Reboot Windows for dxgmms2.sys to expand the GPU shared commit limit (~{:.2} GiB target on {:.2} GiB RAM).",
+            (info.total_phys_bytes as f64 * (target as f64 / 100.0)) / GIB_F,
+            info.total_phys_bytes as f64 / GIB_F,
+        );
+        return Ok(());
+    }
+
+    println!("Windows WDDM GPU Memory Status");
+    println!(
+        "  Adapter               : {}",
+        info.dxgi_adapter_name.as_deref().unwrap_or("<unknown>")
+    );
+    println!(
+        "  Physical RAM          : {:.2} GiB total, {:.2} GiB free",
+        info.total_phys_bytes as f64 / GIB_F,
+        info.avail_phys_bytes as f64 / GIB_F,
+    );
+    println!(
+        "  DXGI Shared / Local   : {:.2} GiB shared, {:.2} GiB dedicated video, {:.2} GiB local budget ({:.2} GiB used)",
+        info.dxgi_shared_system_bytes as f64 / GIB_F,
+        info.dxgi_dedicated_video_bytes as f64 / GIB_F,
+        info.dxgi_local_budget_bytes as f64 / GIB_F,
+        info.dxgi_local_usage_bytes as f64 / GIB_F,
+    );
+    println!(
+        "  Vulkan DEVICE_LOCAL   : {} (safe GPU heap cap {:.2} GiB)",
+        info.vulkan_device_local_heap_bytes.map_or_else(
+            || "<unavailable>".to_owned(),
+            |b| format!("{:.2} GiB", b as f64 / GIB_F)
+        ),
+        vk_cap as f64 / GIB_F,
+    );
+    println!(
+        "  Host-RAM overflow cap : +{:.2} GiB usable outside WDDM heap without reboot",
+        overflow as f64 / GIB_F,
+    );
+    println!(
+        "  dxgmms2 registry      : LimitPct={}, LimitMaxPct={} (recommended {}%)",
+        info.registry_commit_limit_pct
+            .map_or_else(|| "<unset>".to_owned(), |v| format!("{v}%")),
+        info.registry_commit_limit_max_pct
+            .map_or_else(|| "<unset>".to_owned(), |v| format!("{v}%")),
+        rec_pct,
+    );
+    println!(
+        "  To expand OS WDDM cap : run elevated `dubu ops wddm-memory --apply --percent {rec_pct}` (or .\\scripts\\windows\\configure-wddm-memory.ps1 -Apply) then reboot."
+    );
+    Ok(())
 }

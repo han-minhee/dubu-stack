@@ -32,8 +32,9 @@ pub use budget::{
 pub use dtype::{CoreError, DType, Result, align_up};
 pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::{
-    MemoryChannelInfo, MemoryDimmInfo, MemoryTopology, UmaMemoryBudget,
-    parse_memory_channels_override, parse_smbios_type17,
+    MemoryChannelInfo, MemoryDimmInfo, MemoryTopology, UmaMemoryBudget, WindowsWddmMemoryInfo,
+    apply_wddm_commit_limit_pct, parse_memory_channels_override, parse_smbios_type17,
+    reset_wddm_commit_limit,
 };
 pub use npu::{
     NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig, NpuRuntimeStats,

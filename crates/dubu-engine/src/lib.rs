@@ -492,6 +492,21 @@ impl Engine {
         hetero_policy: HeteroPolicy,
     ) -> Result<Self> {
         let rank = comm.as_ref().map_or(0, |c| c.rank());
+        let sys_ram = UmaMemoryBudget::detect_system_ram().max(8 << 30);
+        let mut budget = if let Some(frac) = cfg.reserve_ram_fraction {
+            UmaMemoryBudget::new(sys_ram, frac)
+        } else {
+            UmaMemoryBudget::for_system_uma(sys_ram)
+        };
+        let plan = dev.compute_plan(sys_ram);
+        let mut load_opts = cfg.load_options.clone();
+        if load_opts.gpu_weight_budget_bytes.is_none()
+            && let Some(gpu_cap) = plan.device_local_heap_cap_bytes
+        {
+            let kv_scratch_reserve = (gpu_cap / 8).clamp(1536 << 20, 4 << 30);
+            load_opts.gpu_weight_budget_bytes = Some(gpu_cap.saturating_sub(kv_scratch_reserve));
+        }
+
         let resolved_path = resolve_model_path(model_path.as_ref(), rank);
         let is_dist_run = comm.as_ref().is_some_and(|c| c.world_size() > 1);
         let (tokenizer, mut model) = if dubu_core::DubuShardFile::is_dubu_shard(&resolved_path) {
@@ -512,7 +527,7 @@ impl Engine {
             let model = TransformerModel::from_uma_shard_scoped_with_policy(
                 dev.clone(),
                 &shard,
-                &cfg.load_options,
+                &load_opts,
                 dist_arg,
                 max_layers,
                 hetero_policy,
@@ -526,7 +541,7 @@ impl Engine {
             let model = TransformerModel::from_gguf_scoped_with_policy(
                 dev.clone(),
                 &gguf,
-                &cfg.load_options,
+                &load_opts,
                 dist_arg,
                 max_layers,
                 hetero_policy,
@@ -548,17 +563,10 @@ impl Engine {
             cfg.npu_offload.clone(),
         ));
         model.set_npu_session(Some(Arc::clone(&npu)));
-        let sys_ram = UmaMemoryBudget::detect_system_ram().max(8 << 30);
-        let mut budget = if let Some(frac) = cfg.reserve_ram_fraction {
-            UmaMemoryBudget::new(sys_ram, frac)
-        } else {
-            UmaMemoryBudget::for_system_uma(sys_ram)
-        };
         let host_weights = model.weights.host_resident_bytes();
         let ssd_offload = model.weights.ssd_offload_bytes();
         let gpu_weights = model.weights.total_gpu_bytes;
 
-        let plan = dev.compute_plan(sys_ram);
         let allow_unsafe_batch = std::env::var_os("DUBU_UNSAFE_MAX_BATCH").is_some();
         let mut eff_batch = if allow_unsafe_batch {
             cfg.max_batch.max(1)
@@ -593,7 +601,7 @@ impl Engine {
             .map_or(allocatable_cap, |cap| allocatable_cap.min(cap));
 
         let fits_caps = |kv_bytes: u64, scratch_bytes: u64| {
-            gpu_weights + host_weights + kv_bytes + scratch_bytes <= effective_gpu_cap
+            gpu_weights + kv_bytes + scratch_bytes <= effective_gpu_cap
                 && gpu_weights + host_weights + kv_bytes + scratch_bytes <= allocatable_cap
         };
 
@@ -798,6 +806,7 @@ impl Engine {
                     repack_soa: cfg.load_options.repack_soa,
                     use_cache: cfg.load_options.use_cache,
                     ssd_offload: cfg.load_options.ssd_offload.clone(),
+                    ..LoadOptions::default()
                 },
                 max_context_len: ctx_len,
                 kv_dtype: cfg.kv_dtype,

@@ -539,13 +539,18 @@ fn load_gguf_sharded_moe(
             }
         }
     }
-    *bytes += (f32_sub.len() * 4) as u64;
-    Ok(PackedMoeProj::F32 {
-        buf: dev.create_f32(&f32_sub),
-        n_experts: slices,
-        rows_per_expert: sr,
-        cols: sc,
-    })
+    Ok(super::make_moe_proj_budgeted(
+        dev,
+        super::HostMoeLayout::F32,
+        slices,
+        sr,
+        sc,
+        sr,
+        vec![std::borrow::Cow::Owned(
+            bytemuck::cast_slice(&f32_sub).to_vec(),
+        )],
+        bytes,
+    ))
 }
 
 fn load_ernie55_mhc(
@@ -1363,11 +1368,26 @@ fn ernie55_packed_moe_situ(
     }
     let ffn_in = &scratch.hy4_latent_in;
     let out_buf = &scratch.hy4_latent_out;
-    if let (
-        PackedMoeProj::F32 { buf: g_f32, .. },
-        PackedMoeProj::F32 { buf: u_f32, .. },
-        PackedMoeProj::F32 { buf: d_f32, .. },
-    ) = (gate, up, down)
+    let (gate_staged, up_staged, down_staged, s1_top_idx, s2_top_idx, same_idx) =
+        crate::arch::materialize_active_moe_trio(
+            dev,
+            gate,
+            up,
+            down,
+            &scratch.q4_moe_top_idx,
+            batch * k,
+        )?;
+    let gate = &*gate_staged;
+    let up = &*up_staged;
+    let down = &*down_staged;
+    let s1_top_idx = &*s1_top_idx;
+    let s2_top_idx = &*s2_top_idx;
+    if same_idx
+        && let (
+            PackedMoeProj::F32 { buf: g_f32, .. },
+            PackedMoeProj::F32 { buf: u_f32, .. },
+            PackedMoeProj::F32 { buf: d_f32, .. },
+        ) = (gate, up, down)
     {
         moe::moe_forward_f32_packed_act(
             dev,
@@ -1375,7 +1395,7 @@ fn ernie55_packed_moe_situ(
             u_f32,
             d_f32,
             ffn_in,
-            &scratch.q4_moe_top_idx,
+            s1_top_idx,
             &scratch.q4_moe_top_w,
             &scratch.q4_moe_act,
             None,
@@ -1429,7 +1449,7 @@ fn ernie55_packed_moe_situ(
                 u_lo,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1467,7 +1487,7 @@ fn ernie55_packed_moe_situ(
                 u_bp,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1504,7 +1524,7 @@ fn ernie55_packed_moe_situ(
                 u_bp,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 tiles_opt,
                 &scratch.q4_moe_act,
                 if down_needs_fwht {
@@ -1551,7 +1571,7 @@ fn ernie55_packed_moe_situ(
                 u_qs,
                 u_sc,
                 ffn_in,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_act,
                 batch,
                 in_dim,
@@ -1594,7 +1614,7 @@ fn ernie55_packed_moe_situ(
                 u_b1,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_act,
                 batch,
                 in_dim,
@@ -1632,7 +1652,7 @@ fn ernie55_packed_moe_situ(
                 u_b2,
                 u_sc,
                 &scratch.mm_normed_fwht,
-                &scratch.q4_moe_top_idx,
+                s1_top_idx,
                 &scratch.q4_moe_act,
                 batch,
                 in_dim,
@@ -1681,7 +1701,7 @@ fn ernie55_packed_moe_situ(
                 d_lo,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -1704,7 +1724,7 @@ fn ernie55_packed_moe_situ(
                 d_bp,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -1727,7 +1747,7 @@ fn ernie55_packed_moe_situ(
                 d_bp,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 slot_opt,
@@ -1752,7 +1772,7 @@ fn ernie55_packed_moe_situ(
                 d_qs,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 out_buf,
                 batch,
@@ -1775,7 +1795,7 @@ fn ernie55_packed_moe_situ(
                 d_b1,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 out_buf,
@@ -1795,7 +1815,7 @@ fn ernie55_packed_moe_situ(
                 d_b2,
                 d_sc,
                 s2_act,
-                &scratch.q4_moe_top_idx,
+                s2_top_idx,
                 &scratch.q4_moe_top_w,
                 None,
                 out_buf,
