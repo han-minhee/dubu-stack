@@ -2464,7 +2464,9 @@ fn gpu_inkling2_visit(
             );
         }
         let kd = if let Some(kp) = &layer.attn_k_conv_proj {
-            if batch == 1 && layer.wk.supports_fwht_q8_1_dp4a(dev) && kp.supports_fwht_q8_1_dp4a(dev)
+            if batch == 1
+                && layer.wk.supports_fwht_q8_1_dp4a(dev)
+                && kp.supports_fwht_q8_1_dp4a(dev)
             {
                 layer.wk.linear_with_q8_1_blocksum(
                     dev,
@@ -2572,7 +2574,9 @@ fn gpu_inkling2_visit(
             false
         };
         let vd = if let Some(vp) = &layer.attn_v_conv_proj {
-            if batch == 1 && layer.wv.supports_fwht_q8_1_dp4a(dev) && vp.supports_fwht_q8_1_dp4a(dev)
+            if batch == 1
+                && layer.wv.supports_fwht_q8_1_dp4a(dev)
+                && vp.supports_fwht_q8_1_dp4a(dev)
             {
                 layer.wv.linear_with_q8_1_blocksum(
                     dev,
