@@ -2,6 +2,7 @@
 
 DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media serving optimized for integrated GPUs. Dubu (두부) means tofu in Korean.
 
+- [Language model selection](catalog/generation.json) governs local listings and both Hub indexes.
 - [Catalog compilation and pipeline locks](docs/setup.md#build-and-resolve-a-private-catalog) covers `dubu ops catalog-build` and `dubu ops catalog-resolve`.
 - [Setup & Hugging Face](docs/setup.md) covers `dubu init`, `dubu pull`, `dubu up`, install scripts, and the default Hugging Face catalog `dubu-stack/catalog`.
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
