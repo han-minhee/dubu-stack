@@ -2360,10 +2360,6 @@ mod linux_uring {
     }
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-fn _assert_linux_uring_uapi_ready() {}
-
 /// Platform storage backend classification for UMA zero-copy SSD streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AsyncBlockStoreBackend {

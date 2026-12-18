@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use dubu_media::is_hex64;
 use dubu_media::models::load_lock;
 use serde::Serialize;
 use serde_json::Value;
@@ -14,13 +15,6 @@ pub struct CatalogReport {
     pub media_lock_models: usize,
     pub heretic_config_present: bool,
     pub errors: Vec<String>,
-}
-
-fn is_hex64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
