@@ -356,6 +356,7 @@ pub enum ModelWeightsVariant {
     MiniMaxM3(Box<crate::arch::minimax_m3::MiniMaxM3Weights>),
     Hy4Flash(Box<crate::arch::hy4_flash::Hy4FlashWeights>),
     Ernie55(Box<crate::arch::ernie55::Ernie55Weights>),
+    NemoChonk(Box<crate::arch::nemochonk::NemoChonkWeights>),
 }
 
 pub struct TransformerWeights {
@@ -1173,6 +1174,31 @@ impl TransformerWeights {
             ));
         }
 
+        if cfg.arch == ModelArch::NemoChonk {
+            let variant = ModelWeightsVariant::NemoChonk(Box::new(
+                crate::arch::nemochonk::load_nemochonk_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
+            let layer_offset = dist
+                .filter(|d| d.is_pp())
+                .map_or(0, |d| d.layer_range.start);
+            return Ok(Self::finish_load(
+                token_embd,
+                Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset,
+                &budget_guard,
+                cold_expert_ssd,
+            ));
+        }
+
         if cfg.arch == ModelArch::Qwen4 {
             let variant =
                 ModelWeightsVariant::Qwen4(Box::new(crate::arch::qwen4::load_qwen4_weights_shard(
@@ -1893,6 +1919,7 @@ impl TransformerWeights {
                         | ModelArch::Inkling2
                         | ModelArch::Inkling2Loop
                         | ModelArch::Ernie55
+                        | ModelArch::NemoChonk
                 )
             {
                 let info = gguf.tensor_info("token_embd.weight")?;
@@ -2051,6 +2078,16 @@ impl TransformerWeights {
                     opts,
                     dist,
                     &mut total_gpu_bytes,
+                )?,
+            )),
+            ModelArch::NemoChonk => ModelWeightsVariant::NemoChonk(Box::new(
+                crate::arch::nemochonk::load_nemochonk_weights_dist(
+                    dev,
+                    gguf,
+                    cfg,
+                    opts,
+                    &mut total_gpu_bytes,
+                    dist,
                 )?,
             )),
             _ => unreachable!(),

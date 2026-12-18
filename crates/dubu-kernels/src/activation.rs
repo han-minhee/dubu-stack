@@ -14,6 +14,28 @@ pub(crate) fn tanh_safe(x: f32) -> f32 {
 }
 
 #[cube]
+pub(crate) fn relu_sqr_tanh_clamp_scalar(x: f32, limit: f32) -> f32 {
+    if x <= 0.0f32 {
+        0.0f32
+    } else {
+        let c = if limit > 0.0f32 {
+            limit * tanh_safe(x / limit)
+        } else {
+            x
+        };
+        c * c
+    }
+}
+
+#[cube(launch_unchecked)]
+fn relu_sqr_tanh_clamp_inplace_kernel(buf: &mut [f32], total: u32, limit: f32) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < (total as usize) {
+        buf[idx] = relu_sqr_tanh_clamp_scalar(buf[idx], limit);
+    }
+}
+
+#[cube]
 pub(crate) fn gelu_tanh_scalar(g: f32) -> f32 {
     let k = 0.797_884_6_f32; // sqrt(2 / pi)
     let inner = k * (g + 0.044715f32 * g * g * g);
@@ -842,6 +864,31 @@ pub fn logit_multimax_inplace(
             ts[1],
             ts[2],
             ts[3],
+        );
+    }
+    dev.record_launch();
+}
+
+/// Apply tanh-clamped squared ReLU in-place: `x <= 0 ? 0 : (limit * tanh(x / limit))^2`.
+pub fn relu_sqr_tanh_clamp_inplace(
+    dev: &UmaDevice,
+    buf: &GpuBuffer,
+    total_elems: usize,
+    limit: f32,
+) {
+    if total_elems == 0 {
+        return;
+    }
+    let cube_dim = 256u32;
+    let cubes = (total_elems as u32).div_ceil(cube_dim);
+    unsafe {
+        relu_sqr_tanh_clamp_inplace_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(cube_dim),
+            buf.as_arg(),
+            total_elems as u32,
+            limit,
         );
     }
     dev.record_launch();

@@ -709,6 +709,30 @@ impl Geometry<'_> {
             .context("KV row overflow")?;
         self.repeated(per_layer, self.context, self.slots * trunk as u128)
     }
+
+    fn nemochonk(&self) -> Result<u128> {
+        let nextn = self.as_usize("nextn_predict_layers", 0)?;
+        ensure!(nextn < self.layers, "invalid NemoChonk draft layer count");
+        let trunk = self.layers - nextn;
+        let kv_heads = heads(self.get("attention.head_count_kv"), self.layers)?;
+        let mut mqa_layers = 0usize;
+        for head in &kv_heads[..trunk] {
+            match head.as_u64() {
+                Some(0) => {}
+                Some(1) => mqa_layers += 1,
+                _ => bail!("invalid NemoChonk head_count_kv entry"),
+            }
+        }
+        ensure!(mqa_layers > 0, "NemoChonk requires at least one MQA layer");
+        let k = self.pos("attention.key_length")?;
+        let v = self.pos("attention.value_length")?;
+        let idx_k = self.pos("attention.indexer.key_length")?;
+        let per_layer = self
+            .cache_row(k, v, 1)?
+            .checked_add(row(u128::from(idx_k), self.kind)?)
+            .context("KV row overflow")?;
+        self.repeated(per_layer, self.context, self.slots * mqa_layers as u128)
+    }
 }
 
 fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
@@ -801,6 +825,7 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
                 geometry.slots,
             )?,
             "deepseek41" => geometry.deepseek41()?,
+            "nemochonk" => geometry.nemochonk()?,
             "llama" | "qwen2" | "qwen3" | "qwen3moe" => {
                 geometry.standard_cache()?;
                 let heads = geometry.pos("attention.head_count")?;
@@ -876,6 +901,39 @@ mod tests {
         let bytes = kv_bytes(&model, &fields)?;
         // 40 layers * 32768 cells * ((576/32 * 34) + (128/32 * 34)) = 980,418,560 B
         assert_eq!(bytes, 980_418_560);
+        Ok(())
+    }
+
+    #[test]
+    fn nemochonk_kv_bytes_accounts_for_mqa_and_indexer() -> Result<()> {
+        let model: Model = serde_json::from_value(json!({
+            "id": "mistral-5-nano",
+            "kind": "generation",
+            "context": 32768,
+            "slots": 1,
+            "cache": "q8_0",
+            "microbatch": 256,
+            "files": []
+        }))?;
+        let mut head_count_kv = vec![0u32; 41];
+        for idx in [3usize, 7, 12, 17, 22, 27, 32, 36, 40] {
+            head_count_kv[idx] = 1;
+        }
+        let mut fields = Fields::new();
+        fields.insert("general.architecture".into(), json!("nemochonk"));
+        fields.insert("nemochonk.block_count".into(), json!(41));
+        fields.insert("nemochonk.nextn_predict_layers".into(), json!(1));
+        fields.insert("nemochonk.context_length".into(), json!(1_048_576));
+        fields.insert(
+            "nemochonk.attention.head_count_kv".into(),
+            json!(head_count_kv),
+        );
+        fields.insert("nemochonk.attention.key_length".into(), json!(256));
+        fields.insert("nemochonk.attention.value_length".into(), json!(256));
+        fields.insert("nemochonk.attention.indexer.key_length".into(), json!(128));
+        let bytes = kv_bytes(&model, &fields)?;
+        // 8 trunk MQA+DSA layers * 32768 cells * (272 + 272 + 136) B = 178,257,920 B
+        assert_eq!(bytes, 178_257_920);
         Ok(())
     }
 }

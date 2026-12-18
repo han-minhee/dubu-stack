@@ -74,6 +74,10 @@ impl Tokenizer {
 
         let token_types = meta
             .get_u32_array("tokenizer.ggml.token_type")
+            .or_else(|| {
+                meta.get_i32_array("tokenizer.ggml.token_type")
+                    .map(|v| v.into_iter().map(|x| x.max(0) as u32).collect())
+            })
             .unwrap_or_default();
         let scores = meta
             .get_f32_array("tokenizer.ggml.scores")
@@ -86,7 +90,11 @@ impl Tokenizer {
             token_to_id.insert(tok.clone(), id);
             let ttype = token_types.get(idx).copied().unwrap_or(1);
             // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
-            if ttype == 3 || ttype == 4 || (tok.starts_with("<|") && tok.ends_with("|>")) {
+            if ttype == 3
+                || ttype == 4
+                || (tok.starts_with("<|") && tok.ends_with("|>"))
+                || is_mistral_control_token(tok)
+            {
                 special_tokens.push((tok.clone(), id));
             }
         }
@@ -118,7 +126,8 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
-            .or_else(|| token_to_id.get("<|eot_id|>").copied());
+            .or_else(|| token_to_id.get("<|eot_id|>").copied())
+            .or_else(|| token_to_id.get("</s>").copied());
         let add_bos_token = meta
             .get_bool("tokenizer.ggml.add_bos_token")
             .unwrap_or(false);
@@ -349,7 +358,8 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
-            .or_else(|| token_to_id.get("<|eot_id|>").copied());
+            .or_else(|| token_to_id.get("<|eot_id|>").copied())
+            .or_else(|| token_to_id.get("</s>").copied());
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let scores = vec![0.0; tokens.len()];
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
@@ -383,7 +393,13 @@ impl Tokenizer {
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut ids = Vec::new();
         if add_bos && let Some(bos) = self.bos_token_id {
-            ids.push(bos);
+            let already_starts_with_bos = self
+                .tokens
+                .get(bos as usize)
+                .is_some_and(|s| !s.is_empty() && text.starts_with(s.as_str()));
+            if !already_starts_with_bos {
+                ids.push(bos);
+            }
         }
 
         let mut cursor = 0usize;
@@ -543,7 +559,7 @@ impl Tokenizer {
         text_out
     }
 
-    /// Format OpenAI chat messages using MiniMax M3, Gemma 4, Gemma 2/3, Llama-3, Inkling 2, ERNIE 5.5, or ChatML templates.
+    /// Format OpenAI chat messages using MiniMax M3, Gemma 4, Gemma 2/3, Llama-3, Inkling 2, ERNIE 5.5, Mistral v15 (NemoChonk), or ChatML templates.
     pub fn apply_chat_template(
         &self,
         messages: &[ChatMessage],
@@ -594,6 +610,17 @@ impl Tokenizer {
                     .chat_template
                     .as_deref()
                     .is_some_and(|t| t.contains("<|ernie:im_start|>")));
+        let is_nemochonk = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
+            && !is_llama3
+            && !is_inkling2
+            && !is_ernie55
+            && (self.token_to_id.contains_key("[MODEL_SETTINGS]")
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("[MODEL_SETTINGS]")));
 
         let mut out = String::new();
         if is_minimax_m3 {
@@ -736,6 +763,70 @@ impl Tokenizer {
             if add_generation_prompt {
                 out.push_str("\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>");
             }
+        } else if is_nemochonk {
+            let has_think = self.token_to_id.contains_key("[THINK]")
+                && self.token_to_id.contains_key("[/THINK]");
+            if self.token_to_id.contains_key("<s>") {
+                out.push_str("<s>");
+            }
+            let mut first_user = true;
+            let mut idx = 0usize;
+            while idx < messages.len() {
+                let role = messages[idx].role.as_str();
+                match role {
+                    "system" => {
+                        out.push_str("[SYSTEM_PROMPT]");
+                        out.push_str(&messages[idx].content);
+                        out.push_str("[/SYSTEM_PROMPT]");
+                        idx += 1;
+                    }
+                    "user" => {
+                        if first_user {
+                            first_user = false;
+                            out.push_str(
+                                "[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]",
+                            );
+                        }
+                        out.push_str("[INST]");
+                        while idx < messages.len() && messages[idx].role == "user" {
+                            if idx > 0 && messages[idx - 1].role == "user" {
+                                out.push_str("\n\n");
+                            }
+                            out.push_str(&messages[idx].content);
+                            idx += 1;
+                        }
+                        out.push_str("[/INST]");
+                    }
+                    "assistant" => {
+                        if has_think {
+                            out.push_str("[THINK][/THINK]");
+                        }
+                        while idx < messages.len() && messages[idx].role == "assistant" {
+                            if idx > 0 && messages[idx - 1].role == "assistant" {
+                                out.push_str("\n\n");
+                            }
+                            out.push_str(&messages[idx].content);
+                            idx += 1;
+                        }
+                        out.push_str("</s>");
+                    }
+                    "tool" => {
+                        while idx < messages.len() && messages[idx].role == "tool" {
+                            out.push_str("[TOOL_RESULTS]");
+                            out.push_str(&messages[idx].content);
+                            out.push_str("[/TOOL_RESULTS]");
+                            idx += 1;
+                        }
+                    }
+                    _ => {
+                        out.push_str(&messages[idx].content);
+                        idx += 1;
+                    }
+                }
+            }
+            if add_generation_prompt && has_think {
+                out.push_str("[THINK][/THINK]");
+            }
         } else {
             // ChatML (Qwen2 / Qwen2.5 / Qwen3 / Yi / Hermes)
             for msg in messages {
@@ -751,6 +842,26 @@ impl Tokenizer {
         }
         out
     }
+}
+
+fn is_mistral_control_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<s>"
+            | "</s>"
+            | "[INST]"
+            | "[/INST]"
+            | "[SYSTEM_PROMPT]"
+            | "[/SYSTEM_PROMPT]"
+            | "[MODEL_SETTINGS]"
+            | "[/MODEL_SETTINGS]"
+            | "[THINK]"
+            | "[/THINK]"
+            | "[TOOL_CALLS]"
+            | "[ARGS]"
+            | "[TOOL_RESULTS]"
+            | "[/TOOL_RESULTS]"
+    )
 }
 
 fn split_pre_tokens(text: &str) -> Vec<&str> {
@@ -1290,5 +1401,140 @@ mod tests {
             prompt,
             "<|ernie:im_start|>system\n<ernie:system_setting>\nBe brief.\n</ernie:system_setting>\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nHi<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>Hello!<|ernie:im_end|>\n<|ernie:im_start|>user\nBye<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>"
         );
+    }
+
+    #[test]
+    fn nemochonk_chat_template_formats_turns_and_sets_eot() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<unk>".into()),
+                GgufValue::String("<s>".into()),
+                GgufValue::String("</s>".into()),
+                GgufValue::String("[INST]".into()),
+                GgufValue::String("[/INST]".into()),
+                GgufValue::String("[SYSTEM_PROMPT]".into()),
+                GgufValue::String("[/SYSTEM_PROMPT]".into()),
+                GgufValue::String("[MODEL_SETTINGS]".into()),
+                GgufValue::String("[/MODEL_SETTINGS]".into()),
+                GgufValue::String("H".into()),
+                GgufValue::String("i".into()),
+                GgufValue::String("Hi".into()),
+            ]),
+        );
+        kv.insert(
+            "tokenizer.ggml.merges".into(),
+            GgufValue::Array(vec![GgufValue::String("H i".into())]),
+        );
+        kv.insert("tokenizer.ggml.bos_token_id".into(), GgufValue::U32(1));
+        kv.insert("tokenizer.ggml.add_bos_token".into(), GgufValue::Bool(true));
+        let meta = GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        };
+        let tok = Tokenizer::from_gguf(&meta).unwrap();
+        assert_eq!(tok.eos_token_id, 2);
+        assert_eq!(tok.eot_token_id, Some(2));
+        assert!(tok.is_stop_token(2));
+        let prompt = tok.apply_chat_template(
+            &[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "Be brief.".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Hi".into(),
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "Hello!".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Bye".into(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            prompt,
+            "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]Hello!</s>[INST]Bye[/INST]"
+        );
+        let ids = tok.encode("<s>[INST]Hi[/INST]", tok.add_bos_token);
+        assert_eq!(ids, vec![1, 3, 11, 4]);
+    }
+
+    #[test]
+    fn nemochonk_i32_token_types_and_think_tags_apply_cleanly() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<unk>".into()),
+                GgufValue::String("<s>".into()),
+                GgufValue::String("</s>".into()),
+                GgufValue::String("[INST]".into()),
+                GgufValue::String("[/INST]".into()),
+                GgufValue::String("[THINK]".into()),
+                GgufValue::String("[/THINK]".into()),
+                GgufValue::String("[MODEL_SETTINGS]".into()),
+                GgufValue::String("[/MODEL_SETTINGS]".into()),
+                GgufValue::String("H".into()),
+                GgufValue::String("i".into()),
+                GgufValue::String("Hi".into()),
+            ]),
+        );
+        kv.insert(
+            "tokenizer.ggml.token_type".into(),
+            GgufValue::Array(
+                (0..12)
+                    .map(|i| GgufValue::I32(if (1..=8).contains(&i) { 3 } else { 1 }))
+                    .collect(),
+            ),
+        );
+        kv.insert(
+            "tokenizer.ggml.merges".into(),
+            GgufValue::Array(vec![GgufValue::String("H i".into())]),
+        );
+        kv.insert("tokenizer.ggml.bos_token_id".into(), GgufValue::U32(1));
+        let meta = GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        };
+        let tok = Tokenizer::from_gguf(&meta).unwrap();
+        let prompt = tok.apply_chat_template(
+            &[
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Hi".into(),
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "Hello!".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Bye".into(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            prompt,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK]Hello!</s>[INST]Bye[/INST][THINK][/THINK]"
+        );
+        assert_eq!(tok.encode("[THINK][/THINK]", false), vec![5, 6]);
     }
 }

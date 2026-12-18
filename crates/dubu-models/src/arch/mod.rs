@@ -10,6 +10,7 @@ pub mod gemma4;
 pub mod hy4_flash;
 pub mod inkling2;
 pub mod minimax_m3;
+pub mod nemochonk;
 pub mod offload_table;
 pub mod qwen4;
 #[cfg(test)]
@@ -1218,6 +1219,17 @@ pub fn apply_ffn_activation_gpu(
             len,
             cfg.frontier.swiglu_clamp_limit,
         ),
+        FfnActivation::ReluSqrClamped => {
+            if !std::ptr::eq(up, out) {
+                copy_slice(dev, up, out, 0, 0, len);
+            }
+            activation::relu_sqr_tanh_clamp_inplace(
+                dev,
+                out,
+                len,
+                cfg.frontier.nemochonk.relu_sqr_limit,
+            );
+        }
     }
 }
 
@@ -1567,6 +1579,9 @@ pub fn gpu_forward_ffn(
                     cfg.frontier.inkling2.situ_linear_beta,
                 ),
                 FfnActivation::SwiGluClamped => (3u32, 0.0f32, cfg.frontier.swiglu_clamp_limit),
+                FfnActivation::ReluSqrClamped => {
+                    (4u32, 0.0f32, cfg.frontier.nemochonk.relu_sqr_limit)
+                }
                 FfnActivation::GeGlu => {
                     return Err(ModelError::Unsupported(
                         "PackedMoe does not support GeGlu activation".to_owned(),
@@ -2753,6 +2768,15 @@ pub fn cpu_apply_ffn_act(cfg: &ModelConfig, gate: &[f32], up: &[f32]) -> Vec<f32
                 let uc = u.clamp(-lim, lim);
                 (gc * cpu_sigmoid(gc)) * uc
             }
+            FfnActivation::ReluSqrClamped => {
+                let lim = cfg.frontier.nemochonk.relu_sqr_limit;
+                if u <= 0.0 {
+                    0.0
+                } else {
+                    let c = lim * (u / lim).tanh();
+                    c * c
+                }
+            }
         })
         .collect()
 }
@@ -3585,7 +3609,13 @@ pub fn load_packed_moe_proj(
         }
         if matches!(
             dtype,
-            DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0 | DType::IQ3_XXS | DType::IQ4_NL
+            DType::Q4_K
+                | DType::Q5_K
+                | DType::Q6_K
+                | DType::Q5_0
+                | DType::IQ3_XXS
+                | DType::IQ4_NL
+                | DType::MXFP4
         ) && cols.is_multiple_of(dtype.block_size())
         {
             return Ok(make_moe_proj_budgeted(
@@ -3679,7 +3709,13 @@ pub fn load_packed_moe_proj(
     if let Some(dt) = first_dtype
         && matches!(
             dt,
-            DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q5_0 | DType::IQ3_XXS | DType::IQ4_NL
+            DType::Q4_K
+                | DType::Q5_K
+                | DType::Q6_K
+                | DType::Q5_0
+                | DType::IQ3_XXS
+                | DType::IQ4_NL
+                | DType::MXFP4
         )
         && cols.is_multiple_of(dt.block_size())
         && views.iter().all(|(_, d)| *d == dt)

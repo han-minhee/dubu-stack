@@ -153,5 +153,36 @@
       "ernie5_5.rope.dimension_count": 64
     },
     "bytes": 47710208
+  },
+  {
+    "model": {
+      "id": "mistral-5-nano",
+      "kind": "generation",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256
+    },
+    "fields": {
+      "general.architecture": "nemochonk",
+      "nemochonk.block_count": 41,
+      "nemochonk.nextn_predict_layers": 1,
+      "nemochonk.context_length": 1048576,
+      "nemochonk.attention.head_count_kv": [
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 1
+      ],
+      "nemochonk.attention.key_length": 256,
+      "nemochonk.attention.value_length": 256,
+      "nemochonk.attention.indexer.key_length": 128
+    },
+    "bytes": 178257920
   }
 ]

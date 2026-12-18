@@ -32,6 +32,18 @@ fn tp_heads_supported(cfg: &ModelConfig, ws: usize) -> bool {
             && e55.o_groups.is_multiple_of(ws)
             && (cfg.n_experts == 0 || cfg.expert_intermediate_size.is_multiple_of(ws))
             && (cfg.frontier.n_layer_dense_lead == 0 || cfg.intermediate_size.is_multiple_of(ws))
+    } else if cfg.arch == crate::config::ModelArch::NemoChonk {
+        let nc = &cfg.frontier.nemochonk;
+        cfg.n_heads.is_multiple_of(ws)
+            && nc.ssm_n_heads.is_multiple_of(ws)
+            && nc
+                .layer_ffn_len
+                .iter()
+                .all(|&n| n == 0 || n.is_multiple_of(ws))
+            && nc
+                .layer_expert_ffn_len
+                .iter()
+                .all(|&n| n == 0 || n.is_multiple_of(ws))
     } else if !cfg.n_heads.is_multiple_of(ws) || !cfg.n_kv_heads.is_multiple_of(ws) {
         false
     } else if cfg.arch == crate::config::ModelArch::Gemma4 {
@@ -141,6 +153,24 @@ impl DistContext {
                             e55.o_groups,
                             cfg.intermediate_size,
                             cfg.expert_intermediate_size
+                        )));
+                    }
+                } else if cfg.arch == crate::config::ModelArch::NemoChonk {
+                    let nc = &cfg.frontier.nemochonk;
+                    if !cfg.n_heads.is_multiple_of(ws)
+                        || !nc.ssm_n_heads.is_multiple_of(ws)
+                        || !nc
+                            .layer_ffn_len
+                            .iter()
+                            .all(|&n| n == 0 || n.is_multiple_of(ws))
+                        || !nc
+                            .layer_expert_ffn_len
+                            .iter()
+                            .all(|&n| n == 0 || n.is_multiple_of(ws))
+                    {
+                        return Err(ModelError::Unsupported(format!(
+                            "TP={ws} NemoChonk requires n_heads ({}), ssm_n_heads ({}), and layer FFN widths divisible by {ws}",
+                            cfg.n_heads, nc.ssm_n_heads
                         )));
                     }
                 } else if cfg.arch == crate::config::ModelArch::DeepSeekV41 {

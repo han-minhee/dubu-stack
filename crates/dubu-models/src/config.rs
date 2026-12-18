@@ -35,6 +35,7 @@ pub enum ModelArch {
     MiniMaxM3,
     Hy4Flash,
     Ernie55,
+    NemoChonk,
 }
 
 impl ModelArch {
@@ -62,6 +63,7 @@ impl ModelArch {
             "minimax-m3" | "minimax_m3" | "minimaxm3" => Ok(Self::MiniMaxM3),
             "hy_v4_flash" | "hy-v4-flash" | "hy4_flash" => Ok(Self::Hy4Flash),
             "ernie5_5" | "ernie55" | "ernie-5.5" | "ernie5_5_moe" => Ok(Self::Ernie55),
+            "nemochonk" | "mistral5" | "mistral-5" => Ok(Self::NemoChonk),
             other => Err(ModelError::Unsupported(format!(
                 "architecture {other} is not supported yet"
             ))),
@@ -82,6 +84,7 @@ impl ModelArch {
             Self::MiniMaxM3 => "minimax-m3",
             Self::Hy4Flash => "hy_v4_flash",
             Self::Ernie55 => "ernie5_5",
+            Self::NemoChonk => "nemochonk",
         }
     }
 
@@ -109,6 +112,7 @@ impl ModelArch {
                 | Self::MiniMaxM3
                 | Self::Hy4Flash
                 | Self::Ernie55
+                | Self::NemoChonk
         )
     }
 }
@@ -121,6 +125,7 @@ pub enum FfnActivation {
     SwiGluOai,
     SiTu,
     SwiGluClamped,
+    ReluSqrClamped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -346,6 +351,58 @@ pub struct Ernie55Config {
     pub has_mtp: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NemoChonkConfig {
+    pub hc_mult: usize,
+    pub is_gdp: Vec<bool>,
+    pub layer_ffn_len: Vec<usize>,
+    pub layer_expert_ffn_len: Vec<usize>,
+    pub ssm_conv_kernel: usize,
+    pub ssm_d_k: usize,
+    pub ssm_n_heads: usize,
+    pub ssm_d_v: usize,
+    pub ssm_r_steps: usize,
+    pub ssm_decay_min: f32,
+    pub moe_latent_size: usize,
+    pub router_scale: f32,
+    pub router_norm: bool,
+    pub router_bias_on_logits: bool,
+    pub relu_sqr_limit: f32,
+    pub indexer_n_heads: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_top_k: usize,
+    pub layer_norm_eps: f32,
+    pub mtp_layers: usize,
+}
+
+impl Default for NemoChonkConfig {
+    fn default() -> Self {
+        Self {
+            hc_mult: 3,
+            is_gdp: Vec::new(),
+            layer_ffn_len: Vec::new(),
+            layer_expert_ffn_len: Vec::new(),
+            ssm_conv_kernel: 4,
+            ssm_d_k: 128,
+            ssm_n_heads: 24,
+            ssm_d_v: 64,
+            ssm_r_steps: 3,
+            ssm_decay_min: 0.0,
+            moe_latent_size: 768,
+            router_scale: 3.16,
+            router_norm: true,
+            router_bias_on_logits: false,
+            relu_sqr_limit: 16.0,
+            indexer_n_heads: 4,
+            indexer_head_dim: 128,
+            indexer_top_k: 2048,
+            layer_norm_eps: 1e-6,
+            mtp_layers: 0,
+        }
+    }
+}
+
 impl Default for Ernie55Config {
     fn default() -> Self {
         Self {
@@ -406,6 +463,7 @@ pub struct FrontierConfig {
     pub minimax_m3: MiniMaxM3Config,
     pub hy4: Hy4FlashConfig,
     pub ernie55: Ernie55Config,
+    pub nemochonk: NemoChonkConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,10 +533,25 @@ impl ModelConfig {
                 || gguf
                     .tensors
                     .contains_key(&format!("blk.{}.nextn_eh_proj.weight", raw_block_count - 1)));
+        let nemochonk_nextn_layers = if matches!(arch, ModelArch::NemoChonk) {
+            meta.get_u32(&format!("{p}.nextn_predict_layers"))
+                .unwrap_or(0) as usize
+        } else {
+            0
+        };
+        let nemochonk_has_mtp = matches!(arch, ModelArch::NemoChonk)
+            && nemochonk_nextn_layers > 0
+            && raw_block_count > nemochonk_nextn_layers
+            && gguf.tensors.contains_key(&format!(
+                "blk.{}.nextn.eh_proj.weight",
+                raw_block_count - nemochonk_nextn_layers
+            ));
         let n_layers = if qwen4_mtp_inside {
             raw_block_count - qwen4_nextn_layers
         } else if hy4_has_mtp {
             raw_block_count - 1
+        } else if nemochonk_has_mtp {
+            raw_block_count - nemochonk_nextn_layers
         } else {
             raw_block_count
         };
@@ -486,34 +559,30 @@ impl ModelConfig {
             .get_u32(&format!("{p}.embedding_length"))
             .ok_or_else(|| ModelError::Unsupported(format!("missing {p}.embedding_length")))?
             as usize;
+        let max_array_u32 = |key: &str| -> Option<u32> {
+            meta.get_u32_array(key)
+                .and_then(|v| v.into_iter().max())
+                .or_else(|| {
+                    meta.get_i32_array(key)
+                        .and_then(|v| v.into_iter().filter(|&x| x >= 0).map(|x| x as u32).max())
+                })
+        };
         let intermediate_size = meta
             .get_u32(&format!("{p}.feed_forward_length"))
-            .or_else(|| {
-                meta.get_u32_array(&format!("{p}.feed_forward_length"))
-                    .and_then(|v| v.into_iter().max())
-            })
+            .or_else(|| max_array_u32(&format!("{p}.feed_forward_length")))
             .unwrap_or((hidden_size * 4) as u32) as usize;
         let expert_intermediate_size = meta
             .get_u32(&format!("{p}.expert_feed_forward_length"))
-            .or_else(|| {
-                meta.get_u32_array(&format!("{p}.expert_feed_forward_length"))
-                    .and_then(|v| v.into_iter().max())
-            })
+            .or_else(|| max_array_u32(&format!("{p}.expert_feed_forward_length")))
             .unwrap_or(intermediate_size as u32) as usize;
         let n_heads = meta
             .get_u32(&format!("{p}.attention.head_count"))
-            .or_else(|| {
-                meta.get_u32_array(&format!("{p}.attention.head_count"))
-                    .and_then(|v| v.into_iter().max())
-            })
+            .or_else(|| max_array_u32(&format!("{p}.attention.head_count")))
             .ok_or_else(|| ModelError::Unsupported(format!("missing {p}.attention.head_count")))?
             as usize;
         let n_kv_heads = meta
             .get_u32(&format!("{p}.attention.head_count_kv"))
-            .or_else(|| {
-                meta.get_u32_array(&format!("{p}.attention.head_count_kv"))
-                    .and_then(|v| v.into_iter().max())
-            })
+            .or_else(|| max_array_u32(&format!("{p}.attention.head_count_kv")))
             .unwrap_or(n_heads as u32) as usize;
         let head_dim = meta
             .get_u32(&format!("{p}.attention.key_length"))
@@ -604,6 +673,7 @@ impl ModelConfig {
                 ModelArch::Inkling2 | ModelArch::Inkling2Loop | ModelArch::Ernie55 => {
                     FfnActivation::SiTu
                 }
+                ModelArch::NemoChonk => FfnActivation::ReluSqrClamped,
                 _ => FfnActivation::SwiGlu,
             },
             swiglu_oai_alpha: 1.702,
@@ -1219,6 +1289,118 @@ impl ModelConfig {
                         && gguf
                             .tensors
                             .contains_key(&format!("blk.{n_layers}.attn_norm.weight")),
+                };
+            }
+            ModelArch::NemoChonk => {
+                let mut is_gdp: Vec<bool> = meta
+                    .get_u32_array(&format!("{p}.attention.head_count_kv"))
+                    .map(|arr| arr.into_iter().map(|v| v == 0).collect())
+                    .or_else(|| {
+                        meta.get_i32_array(&format!("{p}.attention.head_count_kv"))
+                            .map(|arr| arr.into_iter().map(|v| v == 0).collect())
+                    })
+                    .unwrap_or_else(|| vec![false; n_layers]);
+                is_gdp.truncate(n_layers);
+                if is_gdp.len() < n_layers {
+                    is_gdp.resize(n_layers, false);
+                }
+                let mut layer_ffn_len: Vec<usize> = meta
+                    .get_u32_array(&format!("{p}.feed_forward_length"))
+                    .map(|arr| arr.into_iter().map(|v| v as usize).collect())
+                    .or_else(|| {
+                        meta.get_i32_array(&format!("{p}.feed_forward_length"))
+                            .map(|arr| arr.into_iter().map(|v| v.max(0) as usize).collect())
+                    })
+                    .unwrap_or_else(|| vec![intermediate_size; n_layers]);
+                layer_ffn_len.truncate(n_layers);
+                if layer_ffn_len.len() < n_layers {
+                    layer_ffn_len.resize(n_layers, 0);
+                }
+                let total_exp_slots = n_layers + usize::from(nemochonk_has_mtp);
+                let mut layer_expert_ffn_len: Vec<usize> = meta
+                    .get_u32_array(&format!("{p}.expert_feed_forward_length"))
+                    .map(|arr| arr.into_iter().map(|v| v as usize).collect())
+                    .or_else(|| {
+                        meta.get_i32_array(&format!("{p}.expert_feed_forward_length"))
+                            .map(|arr| arr.into_iter().map(|v| v.max(0) as usize).collect())
+                    })
+                    .unwrap_or_else(|| vec![expert_intermediate_size; total_exp_slots]);
+                layer_expert_ffn_len.truncate(total_exp_slots);
+                if layer_expert_ffn_len.len() < total_exp_slots {
+                    layer_expert_ffn_len.resize(total_exp_slots, 0);
+                }
+
+                let ssm_conv_kernel =
+                    meta.get_u32(&format!("{p}.ssm.conv_kernel")).unwrap_or(4) as usize;
+                let ssm_d_k = meta.get_u32(&format!("{p}.ssm.state_size")).unwrap_or(128) as usize;
+                let ssm_n_heads =
+                    meta.get_u32(&format!("{p}.ssm.group_count")).unwrap_or(24) as usize;
+                let ssm_inner_size =
+                    meta.get_u32(&format!("{p}.ssm.inner_size"))
+                        .unwrap_or((ssm_n_heads * 64) as u32) as usize;
+                let ssm_time_step_rank =
+                    meta.get_u32(&format!("{p}.ssm.time_step_rank"))
+                        .unwrap_or(ssm_n_heads as u32) as usize;
+                let ssm_d_v = (ssm_inner_size / ssm_time_step_rank.max(1)).max(1);
+
+                let ssm_r_steps = is_gdp
+                    .iter()
+                    .enumerate()
+                    .find_map(|(il, &g)| {
+                        if !g {
+                            return None;
+                        }
+                        gguf.tensors
+                            .get(&format!("blk.{il}.ssm_conv1d.weight"))
+                            .and_then(|ti| ti.matrix_shape().ok())
+                            .map(|(conv_ch, _k)| {
+                                let per_head = conv_ch / ssm_n_heads.max(1);
+                                per_head.saturating_sub(ssm_d_k) / (ssm_d_k + ssm_d_v).max(1)
+                            })
+                            .filter(|&r| r > 0)
+                    })
+                    .unwrap_or(3);
+
+                let router_bias_on_logits = meta
+                    .get_str(&format!("{p}.router_bias_space"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("logit"));
+
+                frontier.nemochonk = NemoChonkConfig {
+                    hc_mult: meta
+                        .get_u32(&format!("{p}.hyper_connection.count"))
+                        .unwrap_or(3) as usize,
+                    is_gdp,
+                    layer_ffn_len,
+                    layer_expert_ffn_len,
+                    ssm_conv_kernel,
+                    ssm_d_k,
+                    ssm_n_heads,
+                    ssm_d_v,
+                    ssm_r_steps,
+                    ssm_decay_min: meta.get_f32(&format!("{p}.ssm.decay_min")).unwrap_or(0.0),
+                    moe_latent_size: meta.get_u32(&format!("{p}.moe_latent_size")).unwrap_or(768)
+                        as usize,
+                    router_scale: frontier.expert_weights_scale,
+                    router_norm: frontier.expert_weights_norm,
+                    router_bias_on_logits,
+                    relu_sqr_limit: 16.0,
+                    indexer_n_heads: meta
+                        .get_u32(&format!("{p}.attention.indexer.head_count"))
+                        .unwrap_or(4) as usize,
+                    indexer_head_dim: meta
+                        .get_u32(&format!("{p}.attention.indexer.key_length"))
+                        .unwrap_or(128) as usize,
+                    indexer_top_k: meta
+                        .get_u32(&format!("{p}.attention.indexer.top_k"))
+                        .unwrap_or(2048) as usize,
+                    layer_norm_eps: meta
+                        .get_f32(&format!("{p}.attention.layer_norm_epsilon"))
+                        .unwrap_or(1e-6),
+                    mtp_layers: if nemochonk_has_mtp {
+                        nemochonk_nextn_layers
+                    } else {
+                        0
+                    },
                 };
             }
             _ => {}
@@ -2146,6 +2328,39 @@ impl ModelConfig {
                     });
                 }
             }
+            ModelArch::NemoChonk => {
+                let nc = &self.frontier.nemochonk;
+                for il in 0..self.n_layers {
+                    let owned_layer = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.layer_range.contains(&il));
+                    let is_gdp = nc.is_gdp.get(il).copied().unwrap_or(false);
+                    let is_recr = is_gdp || !owned_layer;
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: 1,
+                        head_dim: self.head_dim,
+                        shared_source: None,
+                        kv_tied_k_v: false,
+                        is_recurrent: is_recr,
+                        window_size: 0,
+                        indexer_k_dim: if is_recr { 0 } else { nc.indexer_head_dim },
+                    });
+                }
+                for _ in 0..nc.mtp_layers {
+                    let owns_last = dist
+                        .filter(|d| d.is_pp())
+                        .is_none_or(|d| d.rank() + 1 == d.world_size());
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: 1,
+                        head_dim: self.head_dim,
+                        shared_source: None,
+                        kv_tied_k_v: false,
+                        is_recurrent: !owns_last,
+                        window_size: 0,
+                        indexer_k_dim: if owns_last { nc.indexer_head_dim } else { 0 },
+                    });
+                }
+            }
             _ => {
                 for il in 0..self.n_layers {
                     let is_swa = self
@@ -2201,6 +2416,13 @@ impl ModelConfig {
         self.frontier.hy4.has_mtp = false;
         self.frontier.ernie55.compress_ratios.truncate(max_layers);
         self.frontier.ernie55.has_mtp = false;
+        self.frontier.nemochonk.is_gdp.truncate(max_layers);
+        self.frontier.nemochonk.layer_ffn_len.truncate(max_layers);
+        self.frontier
+            .nemochonk
+            .layer_expert_ffn_len
+            .truncate(max_layers);
+        self.frontier.nemochonk.mtp_layers = 0;
         self.frontier.sliding_window_pattern.truncate(max_layers);
         original
     }
@@ -2344,5 +2566,36 @@ mod tests {
             total_gib < 60.0,
             "Qwen4-35B PP estimate should be <60 GiB, got {total_gib:.2} GiB"
         );
+    }
+
+    #[test]
+    fn nemochonk_i32_per_layer_metadata_arrays_parse_cleanly() {
+        use dubu_gguf::{GgmlType, GgufFile, GgufWriter};
+
+        let mut gw = GgufWriter::new();
+        gw.add_str("general.architecture", "nemochonk");
+        gw.add_u32("nemochonk.block_count", 4);
+        gw.add_u32("nemochonk.embedding_length", 3072);
+        gw.add_i32_array("nemochonk.feed_forward_length", &[12288, 12288, 0, 0]);
+        gw.add_i32_array("nemochonk.expert_feed_forward_length", &[0, 0, 0, 4096]);
+        gw.add_i32_array("nemochonk.attention.head_count", &[16, 16, 16, 16]);
+        gw.add_i32_array("nemochonk.attention.head_count_kv", &[0, 0, 0, 1]);
+        gw.add_u32("nemochonk.attention.key_length", 256);
+        gw.add_u32("nemochonk.expert_count", 512);
+        gw.add_u32("nemochonk.expert_used_count", 16);
+        gw.add_u32("nemochonk.moe_latent_size", 768);
+
+        let emb_bytes = vec![0u8; 32 * 4 * 4];
+        gw.add_tensor("token_embd.weight", vec![4, 32], GgmlType::F32, &emb_bytes);
+        let path =
+            std::env::temp_dir().join(format!("nemochonk_i32_meta_{}.gguf", std::process::id()));
+        gw.write_to(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.intermediate_size, 12288);
+        assert_eq!(cfg.expert_intermediate_size, 4096);
+        assert_eq!(cfg.n_heads, 16);
+        assert_eq!(cfg.n_kv_heads, 1);
     }
 }

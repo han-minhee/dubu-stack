@@ -2734,3 +2734,142 @@ pub fn fused_dual_rms_norm_interleave_q8_1_offset(
     }
     dev.record_launch();
 }
+
+#[cube(launch_unchecked)]
+fn wide_res_read_kernel(
+    streams: &[f32],
+    weights: &[f32],
+    out: &mut [f32],
+    batch: u32,
+    h: u32,
+    n_stream: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    let h_u = h as usize;
+    let ns = n_stream as usize;
+    let total = (batch as usize) * h_u;
+    if idx < total {
+        let t = idx / h_u;
+        let i = idx % h_u;
+        let base = t * ns * h_u + i;
+        let mut acc = 0.0f32;
+        for s in 0..ns {
+            acc = fma(weights[s], streams[base + s * h_u], acc);
+        }
+        out[idx] = acc;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn wide_res_write_inplace_kernel(
+    streams: &mut [f32],
+    mix: &[f32],
+    write_w: &[f32],
+    update: &[f32],
+    batch: u32,
+    h: u32,
+    n_stream: u32,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    let h_u = h as usize;
+    let ns = n_stream as usize;
+    let total = (batch as usize) * h_u;
+    if idx < total {
+        let t = idx / h_u;
+        let i = idx % h_u;
+        let base = t * ns * h_u + i;
+        let u = update[idx];
+        let mut cur = Array::<f32>::new(4usize);
+        for s in 0..ns {
+            cur[s] = streams[base + s * h_u];
+        }
+        for s in 0..ns {
+            let mut acc = write_w[s] * u;
+            let m_row = s * ns;
+            for k in 0..ns {
+                acc = fma(mix[m_row + k], cur[k], acc);
+            }
+            streams[base + s * h_u] = acc;
+        }
+    }
+}
+
+/// Wide-residual stream read: `out[t, i] = sum_s weights[s] * streams[t, s, i]`.
+pub fn wide_res_read(
+    dev: &UmaDevice,
+    streams: &GpuBuffer,
+    weights: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    n_stream: usize,
+) {
+    if batch == 0 || h == 0 {
+        return;
+    }
+    assert!(
+        n_stream <= 4
+            && streams.len >= batch * n_stream * h
+            && weights.len >= n_stream
+            && out.len >= batch * h,
+        "wide_res_read buffer/stream mismatch"
+    );
+    let total = batch * h;
+    let cubes = (total as u32).div_ceil(256);
+    unsafe {
+        wide_res_read_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            streams.as_arg(),
+            weights.as_arg(),
+            out.as_arg(),
+            batch as u32,
+            h as u32,
+            n_stream as u32,
+        );
+    }
+    dev.record_launch();
+}
+
+/// Wide-residual stream write: `streams[t, s, i] = sum_k mix[s, k] * streams[t, k, i] + write_w[s] * update[t, i]`.
+#[allow(clippy::too_many_arguments)]
+pub fn wide_res_write_inplace(
+    dev: &UmaDevice,
+    streams: &GpuBuffer,
+    mix: &GpuBuffer,
+    write_w: &GpuBuffer,
+    update: &GpuBuffer,
+    batch: usize,
+    h: usize,
+    n_stream: usize,
+) {
+    if batch == 0 || h == 0 {
+        return;
+    }
+    assert!(
+        n_stream <= 4
+            && streams.len >= batch * n_stream * h
+            && mix.len >= n_stream * n_stream
+            && write_w.len >= n_stream
+            && update.len >= batch * h,
+        "wide_res_write_inplace buffer/stream mismatch"
+    );
+    let total = batch * h;
+    let cubes = (total as u32).div_ceil(256);
+    unsafe {
+        wide_res_write_inplace_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes, 1, 1),
+            CubeDim::new_1d(256),
+            streams.as_arg(),
+            mix.as_arg(),
+            write_w.as_arg(),
+            update.as_arg(),
+            batch as u32,
+            h as u32,
+            n_stream as u32,
+        );
+    }
+    dev.record_launch();
+}
