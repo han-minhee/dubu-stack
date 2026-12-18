@@ -322,8 +322,8 @@ pub fn dot_offset_binary(u: &[u8], qx: &[i8], half_offset: f32, sum_qx: i32) -> 
 ```\n";
 
 const BUILTIN_TOOLS_IFEVAL_CALIB: &str = "\
-USER: Call `deploy_shard` with host `gpu01`, profile `100gb`, and return strict JSON only.\n\
-ASSISTANT: {\"tool_call\":{\"name\":\"deploy_shard\",\"arguments\":{\"host\":\"gpu01\",\"profile\":\"100gb\"}}}\n\
+USER: Call `deploy_shard` with host `node-1`, profile `100gb`, and return strict JSON only.\n\
+ASSISTANT: {\"tool_call\":{\"name\":\"deploy_shard\",\"arguments\":{\"host\":\"node-1\",\"profile\":\"100gb\"}}}\n\
 ---\n\
 USER: List exactly three bullet points explaining why 4 KiB alignment matters for NVMe O_DIRECT. Do not include an intro.\n\
 ASSISTANT: - Matches physical NVMe logical block boundaries to prevent read-modify-write amplification.\n- Satisfies Linux STATX_DIOALIGN offset and length requirements for zero-copy io_uring DMA.\n- Keeps cold MoE expert clusters self-contained within a single coalesced I/O request.\n";

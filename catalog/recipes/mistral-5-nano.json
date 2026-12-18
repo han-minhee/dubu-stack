@@ -24,7 +24,7 @@
       "lazy_table": false,
       "placement": "head",
       "request_timeout_seconds": 900,
-      "note": "Native upstream MXFP4 GGUF (55.78 GiB, 57104.23 MiB weights + 2352.48 MiB scratch). Verified live on gpu01 (Radeon 8060S, Q8_0 KV): 113.9 / 116.7 tok/s prefill (@512/@2048), 11.86 / 8.15 tok/s decode, PPL 7.1245, 87.5% behavioral (28/32, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
+      "note": "Native upstream MXFP4 GGUF (55.78 GiB, 57104.23 MiB weights + 2352.48 MiB scratch). Verified live on Strix Halo (Radeon 8060S, Q8_0 KV): 113.9 / 116.7 tok/s prefill (@512/@2048), 11.86 / 8.15 tok/s decode, PPL 7.1245, 87.5% behavioral (28/32, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
     }
   },
   "dubu_recipes": {
@@ -37,7 +37,7 @@
       "context": 32768,
       "lazy_table": false,
       "output_gib": 53.35,
-      "note": "budget --block-ldlq (53.35 GiB disk / 54620.07 MiB weights: f32=0.1%, q8_0=11.0%, u_prog24=84.6%, u_prog45=0.7%, u_prog46=3.6%). Verified live on gpu01 (Q8_0 KV): 170.6 / 126.6 tok/s prefill (@512/@2048), 22.99 / 12.39 tok/s decode (1.94x @512 vs MXFP4), PPL 7.1129, KLD mean 0.020359 (P95 0.07270, P99 0.22236, 4.38% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
+      "note": "budget --block-ldlq (53.35 GiB disk / 54620.07 MiB weights: f32=0.1%, q8_0=11.0%, u_prog24=84.6%, u_prog45=0.7%, u_prog46=3.6%). Verified live on Strix Halo (Q8_0 KV): 170.6 / 126.6 tok/s prefill (@512/@2048), 22.99 / 12.39 tok/s decode (1.94x @512 vs MXFP4), PPL 7.1129, KLD mean 0.020359 (P95 0.07270, P99 0.22236, 4.38% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
     },
     "42gb": {
       "tp": 1,
@@ -48,7 +48,7 @@
       "context": 32768,
       "lazy_table": false,
       "output_gib": 39.76,
-      "note": "budget --block-ldlq (39.76 GiB disk / 40702.79 MiB weights: f32=0.1%, q8_0=0.8%, u3_sliced=71.1%, u_prog24=27.5%, u_spq3_ldlq=0.6%). Verified live on gpu01 (Q8_0 KV): 192.1 / 178.2 tok/s prefill (@512/@2048), 25.62 / 5.08 tok/s decode (2.16x @512 vs MXFP4), PPL 7.4777, KLD mean 0.085996 (P95 0.34988, P99 0.94998, 9.47% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
+      "note": "budget --block-ldlq (39.76 GiB disk / 40702.79 MiB weights: f32=0.1%, q8_0=0.8%, u3_sliced=71.1%, u_prog24=27.5%, u_spq3_ldlq=0.6%). Verified live on Strix Halo (Q8_0 KV): 192.1 / 178.2 tok/s prefill (@512/@2048), 25.62 / 5.08 tok/s decode (2.16x @512 vs MXFP4), PPL 7.4777, KLD mean 0.085996 (P95 0.34988, P99 0.94998, 9.47% flip) vs MXFP4, 87.5% behavioral (28/32, json_schema 4/4, tool_call 4/4, RULER 512/2048 12/12, 0.00% degen)."
     }
   }
 }

@@ -57,9 +57,9 @@ Add `--with-media` for ComfyUI directories (`DUBU_COMFY_URL=http://comfy:8188`),
 
 ## Hugging Face hosting
 
-The default catalog is private until launch. Set `HF_TOKEN` to a token with read access before pulling from it. Existing installations can override a saved `HF_REPO` with `DUBU_HF_REPO=dubu-stack/catalog`.
+Built-in starter aliases (such as `qwen3-0.6b`) download directly from pinned public Hugging Face repositories. The default catalog (`dubu-stack/catalog`) is private until launch—set `HF_TOKEN` with read access before pulling from it, or override a saved `HF_REPO` with `DUBU_HF_REPO=dubu-stack/catalog`.
 
-Dubu reads `dubu-stack/catalog` on `https://huggingface.co` by default (matching [compose.yaml](../deploy/compose/compose.yaml)), and pulls from any Hugging Face `owner/repo`:
+When `--from-hub` or custom catalog lookups are used, Dubu reads `DUBU_HF_REPO` (default `dubu-stack/catalog` on `https://huggingface.co`, matching [compose.yaml](../deploy/compose/compose.yaml)), and `dubu pull` also pulls from any public or private Hugging Face `owner/repo`:
 
 ```sh
 # Pull one file

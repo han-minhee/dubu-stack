@@ -3167,7 +3167,7 @@ mod launch_tests {
             "--usb4-addr",
             "169.254.85.128",
             "--bootstrap",
-            "192.168.1.42:42100",
+            "192.0.2.42:42100",
         ])?;
         let Commands::RdmaBench { dist, .. } = usb4_ip_cli.command else {
             anyhow::bail!("expected RdmaBench command");

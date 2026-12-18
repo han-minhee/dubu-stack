@@ -2,7 +2,6 @@
 import BaseLayout from '../layouts/BaseLayout.astro';
 import AmbientBackdrop from './AmbientBackdrop.astro';
 import InstallBar from './InstallBar.astro';
-import StylePreviewBar from './StylePreviewBar.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/style-moon.css';
 
@@ -13,7 +12,6 @@ interface Props {
   description: string;
   canonicalPath: string;
   tint?: DaylightTint;
-  showStyleBar?: boolean;
 }
 
 const {
@@ -21,7 +19,6 @@ const {
   description,
   canonicalPath,
   tint = 'porcelain',
-  showStyleBar = false,
 } = Astro.props;
 
 const columns = [
@@ -122,6 +119,4 @@ const columns = [
       <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
     </span>
   </footer>
-
-  {showStyleBar && <StylePreviewBar current={tint} />}
 </BaseLayout>

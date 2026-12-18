@@ -20,13 +20,7 @@ const requiredFiles = [
   'docs/setup/index.html',
   'docs/quickstart/index.html',
   'docs/engine/device-matrix/index.html',
-  'styles/index.html',
-  'styles/moon-daylight/index.html',
-  'styles/tint-celadon/index.html',
-  'styles/tint-apricot/index.html',
-  'styles/tint-iris/index.html',
-  'styles/tint-glacier/index.html',
-  'styles/tint-blossom/index.html',
+  'docs/engine/peak-targets/index.html',
 ];
 
 for (const rel of requiredFiles) {

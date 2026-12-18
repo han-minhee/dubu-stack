@@ -7,7 +7,7 @@ Copyright and trademark owner: **Han, Minhee**. All rights reserved.
 The trademarks, service marks, trade names, and brand assets covered by this policy include:
 
 - `DUBU`, `Dubu`, `Dubu Stack`, `Dubu Kimchi`, `Dubu Elastic`, and related Dubu product or package names.
-- Official Dubu logos and icon artwork, including `dubu-icon.svg` (such as `docs/assets/dubu-icon.svg` and `site/dubu-icon.svg`).
+- Official Dubu logos and icon artwork, including `dubu-icon.svg` (such as `docs/assets/dubu-icon.svg` and `site/public/dubu-icon.svg`).
 
 `Unsown` and related umbrella marks are separate trademarks owned by **Han, Minhee**.
 
