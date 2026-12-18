@@ -23,7 +23,7 @@ pub use models::{
     verify_model_root,
 };
 pub use router::{build_router, handle_with_state};
-pub use service::{AdmissionHook, MediaConfig, MediaService, YieldHook};
+pub use service::{AdmissionHook, MediaConfig, MediaService, YieldHook, is_hex64};
 pub use video::{TranscodeReport, VCN_CODEC_ORDER, build_ffmpeg_args, transcode_to_mp4_atomic};
 pub use workflows::{
     DEFAULT_WORKFLOWS_DIR, allowed_dit_image_size, allowed_ltx25_size,

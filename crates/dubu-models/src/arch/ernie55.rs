@@ -3287,16 +3287,6 @@ fn cpu_rms_norm_no_weight_add_eps(x: &[f32], eps: f32) -> Vec<f32> {
     x.iter().map(|v| v / denom).collect()
 }
 
-fn cpu_layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
-    let n = x.len() as f32;
-    let mean = x.iter().sum::<f32>() / n;
-    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
-    let inv_std = 1.0 / (var + eps).sqrt();
-    (0..x.len())
-        .map(|i| (x[i] - mean) * inv_std * w[i] + b[i])
-        .collect()
-}
-
 fn cpu_mhc_split_ernie(
     mhc: &Ernie55CpuMhc,
     streams: &[f32],
@@ -3606,7 +3596,7 @@ pub fn cpu_forward_ernie55(
                     kv_entry.extend_from_slice(&k_pe);
                     cache.raw_k.get_mut(&l).unwrap().push(kv_entry);
 
-                    let mut ik = cpu_layer_norm(
+                    let mut ik = super::cpu_layer_norm(
                         &cpu_mm(indexer_attn_k, &normed),
                         indexer_k_norm,
                         indexer_k_norm_b,

@@ -3768,3 +3768,20 @@ pub fn load_packed_moe_proj(
         bytes_out,
     ))
 }
+
+/// CPU reference LayerNorm over `[batch, w.len()]` flattened input with bias.
+pub(super) fn cpu_layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+    let n = w.len();
+    let batch = x.len() / n;
+    let mut out = vec![0.0f32; x.len()];
+    for t in 0..batch {
+        let row = &x[t * n..(t + 1) * n];
+        let mean: f32 = row.iter().sum::<f32>() / (n as f32);
+        let var: f32 = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / (n as f32);
+        let inv = 1.0 / (var + eps).sqrt();
+        for d in 0..n {
+            out[t * n + d] = (row[d] - mean) * inv * w[d] + b[d];
+        }
+    }
+    out
+}

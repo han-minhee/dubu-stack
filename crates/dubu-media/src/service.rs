@@ -90,7 +90,8 @@ pub struct MediaService {
     stop_flag: Arc<AtomicBool>,
 }
 
-fn is_hex64(s: &str) -> bool {
+/// Return whether `s` is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_hex64(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

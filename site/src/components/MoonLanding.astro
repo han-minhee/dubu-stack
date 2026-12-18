@@ -5,20 +5,16 @@ import InstallBar from './InstallBar.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/style-moon.css';
 
-export type DaylightTint = 'porcelain' | 'celadon' | 'apricot' | 'iris' | 'glacier' | 'blossom';
-
 interface Props {
   title: string;
   description: string;
   canonicalPath: string;
-  tint?: DaylightTint;
 }
 
 const {
   title,
   description,
   canonicalPath,
-  tint = 'porcelain',
 } = Astro.props;
 
 const columns = [
@@ -42,7 +38,7 @@ const columns = [
   description={description}
   canonicalPath={canonicalPath}
   hideChrome={true}
-  bodyClass={`theme-moon tint--${tint}`}
+  bodyClass="theme-moon"
 >
   <div class="moon-stage">
     <AmbientBackdrop />
