@@ -1,5 +1,10 @@
 target/
 *.gguf
+*.dubu
+*.dubu-soa
+*.dubu-npu
+*.dubu-log
+*.dubu-act
 *.dubu-cache
 *.dubu-shard
 *.dubu-logits

@@ -243,7 +243,7 @@ pub struct LayerComparison {
 }
 
 /// Run scoped timing/operator profiling (`layer`, `partial`, or `full`) and optional
-/// per-layer `.dubu-acts` capture or drift comparison on a native engine target.
+/// per-layer `.dubu-act` capture or drift comparison on a native engine target.
 pub fn run_layer_bench_suite(
     native: &NativeEngineTarget,
     cfg: &LayerBenchConfig,
@@ -435,7 +435,7 @@ pub fn run_layer_bench_suite(
     })
 }
 
-/// Capture per-layer hidden states from a native model into a `.dubu-acts` snapshot file.
+/// Capture per-layer hidden states from a native model into a `.dubu-act` snapshot file.
 pub fn snapshot_layer_activations(
     native: &NativeEngineTarget,
     prompt_tokens: &[u32],
@@ -487,7 +487,7 @@ pub fn snapshot_layer_activations(
     writer.finish()
 }
 
-/// Compare candidate model layer activations against a reference `.dubu-acts` snapshot.
+/// Compare candidate model layer activations against a reference `.dubu-act` snapshot.
 pub fn compare_against_ref_acts(
     native: &NativeEngineTarget,
     ref_path: &Path,

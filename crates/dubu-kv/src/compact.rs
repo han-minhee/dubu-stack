@@ -207,7 +207,7 @@ impl PagedKvCache {
             };
 
             let (k_blocks, v_blocks) = match self.config.dtype {
-                KvDType::F16 | KvDType::Q8_0 => {
+                KvDType::F16 | KvDType::Q8 => {
                     let hd = spec.head_dim;
                     let n_kv = spec.n_kv_heads;
                     let dim = n_kv * hd;
@@ -297,7 +297,7 @@ impl PagedKvCache {
                     });
                     (k_tail, v_tail)
                 }
-                KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H => {
+                KvDType::Q4 | KvDType::K4V3 | KvDType::K4V2 => {
                     let k_tail = copy_tail_raw_u32(
                         &raw_k,
                         &keep_indices[start_compact_tok..],
@@ -536,11 +536,11 @@ impl PagedKvCache {
                 !spec.is_recurrent
                     && spec.shared_source.is_none()
                     && !spec.kv_tied_k_v
-                    && matches!(self.config.dtype, KvDType::F16 | KvDType::Q8_0)
+                    && matches!(self.config.dtype, KvDType::F16 | KvDType::Q8)
             });
 
         let Some((l_idx, spec)) = probe_layer else {
-            // Uniform / recency-biased fallback for Q4H or tied/recurrent-only caches.
+            // Uniform / recency-biased fallback for Q4 or tied/recurrent-only caches.
             let span = (mid_end - mid_start).max(1) as f32;
             return Ok((mid_start..mid_end)
                 .map(|pos| (pos, ((pos - mid_start) as f32 + 1.0) / span))
@@ -874,7 +874,7 @@ fn decode_seq_kv_f32(
                         dst[d * 2 + 1] = f16::from_bits((w >> 16) as u16).to_f32();
                     }
                 }
-                KvDType::Q8_0 => {
+                KvDType::Q8 => {
                     let n_sub = head_dim / 32;
                     for sub in 0..n_sub {
                         let sub_off = row_base + sub * 9;
@@ -888,7 +888,7 @@ fn decode_seq_kv_f32(
                         }
                     }
                 }
-                KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H => {}
+                KvDType::Q4 | KvDType::K4V3 | KvDType::K4V2 => {}
             }
         }
     }
@@ -924,7 +924,7 @@ fn encode_tail_kv_u32(
                         out[row_base + d] = lo | (hi << 16);
                     }
                 }
-                KvDType::Q8_0 => {
+                KvDType::Q8 => {
                     let n_sub = head_dim / 32;
                     for sub in 0..n_sub {
                         let sub_base = sub * 32;
@@ -949,7 +949,7 @@ fn encode_tail_kv_u32(
                         }
                     }
                 }
-                KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H => {}
+                KvDType::Q4 | KvDType::K4V3 | KvDType::K4V2 => {}
             }
         }
     }

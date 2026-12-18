@@ -8,7 +8,7 @@
   "lazy_table": true,
   "context": 32768,
   "slots": 1,
-  "cache": "q8_0",
+  "cache": "q8",
   "reasoning": "off",
   "requires_kv_layout": true,
   "variants": {
@@ -41,7 +41,7 @@
       "recipe": "budget",
       "budget_gb": 100,
       "block_ldlq": true,
-      "kv_dtype": "q8_0",
+      "kv_dtype": "q8",
       "context": 32768,
       "lazy_table": true,
       "weights_gib": 97.51,

@@ -30,7 +30,7 @@ pub struct ActSnapshotHeader {
 }
 
 /// Per-layer hidden-state drift metrics comparing a quantized/modified candidate
-/// against a saved `.dubu-acts` reference snapshot.
+/// against a saved `.dubu-act` reference snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerDriftMetrics {
     pub layer_idx: usize,
@@ -45,7 +45,7 @@ pub struct LayerDriftMetrics {
     pub rms_ratio: f64,
 }
 
-/// Streaming writer for `.dubu-acts` v1 binary layer-activation snapshot files (`DUBUACT1`).
+/// Streaming writer for `.dubu-act` v1 binary layer-activation snapshot files (`DUBUACT1`).
 pub struct ActSnapshotWriter {
     writer: BufWriter<File>,
     header: ActSnapshotHeader,
@@ -98,7 +98,7 @@ impl ActSnapshotWriter {
     }
 }
 
-/// Streaming reader for `.dubu-acts` v1 binary layer-activation snapshot files (`DUBUACT1`).
+/// Streaming reader for `.dubu-act` v1 binary layer-activation snapshot files (`DUBUACT1`).
 pub struct ActSnapshotReader {
     reader: BufReader<File>,
     pub header: ActSnapshotHeader,
@@ -146,7 +146,7 @@ impl ActSnapshotReader {
     }
 }
 
-/// Compare candidate layer output activations against reference `.dubu-acts` activations.
+/// Compare candidate layer output activations against reference `.dubu-act` activations.
 pub fn compute_vector_drift(
     layer_idx: usize,
     layer_kind: impl Into<String>,

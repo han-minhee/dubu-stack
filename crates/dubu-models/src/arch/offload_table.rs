@@ -1094,7 +1094,7 @@ mod tests {
         let rep = repack_q8_0_multi_bytes(&[(&raw, rows)], cols, false).unwrap();
 
         let path = std::env::temp_dir().join(format!(
-            "dubu_models_offload_shard_test_{}.dubu-shard",
+            "dubu_models_offload_shard_test_{}.dubu",
             std::process::id()
         ));
         let mut w = DubuShardWriter::create(
@@ -1175,7 +1175,7 @@ mod tests {
             scales.push((126 + (r % 4)) as u8);
         }
         let path = std::env::temp_dir().join(format!(
-            "dubu_engram_f8_e8m0_{}_{:?}.dubu-shard",
+            "dubu_engram_f8_e8m0_{}_{:?}.dubu",
             std::process::id(),
             std::thread::current().id()
         ));

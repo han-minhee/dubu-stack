@@ -1,6 +1,6 @@
 [
   {
-    "model": {"id": "hy4-flash", "kind": "generation", "context": 4096, "slots": 2, "cache": "q8_0", "microbatch": 128},
+    "model": {"id": "hy4-flash", "kind": "generation", "context": 4096, "slots": 2, "cache": "q8", "microbatch": 128},
     "fields": {
       "general.architecture": "hy_v4_flash",
       "hy_v4_flash.block_count": 4,
@@ -21,7 +21,7 @@
       "id": "test-llama",
       "context": 4096,
       "slots": 4,
-      "cache": "q8_0",
+      "cache": "q8",
       "kind": "generation"
     },
     "fields": {
@@ -59,7 +59,7 @@
       "id": "test-gemma",
       "context": 1024,
       "slots": 2,
-      "cache": "q8_0",
+      "cache": "q8",
       "kind": "generation"
     },
     "fields": {
@@ -113,7 +113,7 @@
       "id": "test-hybrid",
       "context": 4096,
       "slots": 4,
-      "cache": "q8_0",
+      "cache": "q8",
       "kind": "generation",
       "kv_layout": [
         {
@@ -160,7 +160,7 @@
       "kind": "generation",
       "context": 32768,
       "slots": 1,
-      "cache": "q8_0",
+      "cache": "q8",
       "microbatch": 256
     },
     "fields": {

@@ -33,20 +33,29 @@ pub enum DType {
     Q5_K = 8,
     NVFP4 = 9,
     MXFP4 = 10,
-    U_PROG24 = 12,
     Q5_0 = 17,
     Q5_1 = 18,
     F8_E4M3 = 19,
     IQ3_XXS = 20,
     IQ4_NL = 21,
-    U2_I8 = 22,
-    U3_SLICED = 23,
-    U_SPQ3_LDLQ = 24,
-    U_RES24 = 25,
-    U_PROG45 = 26,
-    U_PROG46 = 27,
-    U8_H = 28,
-    U2_I8_64 = 29,
+    #[serde(alias = "U_PROG24")]
+    DQ4 = 12,
+    #[serde(alias = "U2_I8")]
+    DQ2 = 22,
+    #[serde(alias = "U3_SLICED")]
+    DQ3 = 23,
+    #[serde(alias = "U_SPQ3_LDLQ")]
+    DQ3X = 24,
+    #[serde(alias = "U_RES24")]
+    DQ4R = 25,
+    #[serde(alias = "U_PROG45")]
+    DQ5 = 26,
+    #[serde(alias = "U_PROG46")]
+    DQ6 = 27,
+    #[serde(alias = "U8_H")]
+    DQ8 = 28,
+    #[serde(alias = "U2_I8_64")]
+    DQ2_64 = 29,
 }
 
 impl DType {
@@ -60,15 +69,15 @@ impl DType {
             | Self::Q5_1
             | Self::Q8_0
             | Self::MXFP4
-            | Self::U_PROG24
-            | Self::U2_I8
-            | Self::U3_SLICED
-            | Self::U_SPQ3_LDLQ
-            | Self::U_RES24
-            | Self::U_PROG45
-            | Self::U_PROG46
-            | Self::U8_H => 32,
-            Self::NVFP4 | Self::U2_I8_64 => 64,
+            | Self::DQ4
+            | Self::DQ2
+            | Self::DQ3
+            | Self::DQ3X
+            | Self::DQ4R
+            | Self::DQ5
+            | Self::DQ6
+            | Self::DQ8 => 32,
+            Self::NVFP4 | Self::DQ2_64 => 64,
             Self::Q3_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::IQ3_XXS => 256,
         }
     }
@@ -90,15 +99,15 @@ impl DType {
             Self::Q6_K => 210,               // 128B ql + 64B qh + 16B scales + 2B d
             Self::NVFP4 => 36,               // 4B ue4m3[4] + 32B nibbles
             Self::MXFP4 => 17,               // 1B e8m0 + 16B nibbles
-            Self::U_PROG24 => 17,            // 8B plane_hi + 8B plane_lo + 1B Row-Quad UE5M3 scale
-            Self::U2_I8 => 9,                // 8B plane_b2 + 1B Row-Quad UE5M3 scale
-            Self::U3_SLICED => 13,           // 8B plane_b2 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
-            Self::U_SPQ3_LDLQ => 13,         // 12B U3_SLICED + 1B UE5M3 (+ 16/row rotated outliers)
-            Self::U_RES24 => 18,             // 8B base + 1B s_base + 8B res + 1B s_res
-            Self::U_PROG45 => 21,            // 16B plane_b4 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
-            Self::U_PROG46 => 25,            // 16B plane_b4 + 8B plane_b2 + 1B Row-Quad UE5M3 scale
-            Self::U8_H => 33,                // 32B i8 + 1B Row-Quad UE5M3 scale
-            Self::U2_I8_64 => 17,            // 16B plane_b2 + 1B Row-Quad UE5M3 scale (G=64)
+            Self::DQ4 => 17,                 // 8B plane_hi + 8B plane_lo + 1B Row-Quad UE5M3 scale
+            Self::DQ2 => 9,                  // 8B plane_b2 + 1B Row-Quad UE5M3 scale
+            Self::DQ3 => 13,                 // 8B plane_b2 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
+            Self::DQ3X => 13,                // 12B DQ3 + 1B UE5M3 (+ 16/row rotated outliers)
+            Self::DQ4R => 18,                // 8B base + 1B s_base + 8B res + 1B s_res
+            Self::DQ5 => 21,                 // 16B plane_b4 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
+            Self::DQ6 => 25,                 // 16B plane_b4 + 8B plane_b2 + 1B Row-Quad UE5M3 scale
+            Self::DQ8 => 33,                 // 32B i8 + 1B Row-Quad UE5M3 scale
+            Self::DQ2_64 => 17,              // 16B plane_b2 + 1B Row-Quad UE5M3 scale (G=64)
         }
     }
 
@@ -150,15 +159,15 @@ impl DType {
             Self::Q6_K => n_blocks * self.block_bytes(),
             Self::NVFP4 => n_blocks * 36,
             Self::MXFP4 => n_blocks * 17,
-            Self::U_PROG24 => n_blocks * 17,
-            Self::U2_I8 => n_blocks * 9,
-            Self::U3_SLICED => n_blocks * 13,
-            Self::U_SPQ3_LDLQ => n_blocks * 13 + crate::uma_quant::SPQ3_LDLQ_OUTLIERS_PER_ROW * 4,
-            Self::U_RES24 => n_blocks * 18,
-            Self::U_PROG45 => n_blocks * 21,
-            Self::U_PROG46 => n_blocks * 25,
-            Self::U8_H => n_blocks * 33,
-            Self::U2_I8_64 => n_blocks * 17,
+            Self::DQ4 => n_blocks * 17,
+            Self::DQ2 => n_blocks * 9,
+            Self::DQ3 => n_blocks * 13,
+            Self::DQ3X => n_blocks * 13 + crate::uma_quant::SPQ3_LDLQ_OUTLIERS_PER_ROW * 4,
+            Self::DQ4R => n_blocks * 18,
+            Self::DQ5 => n_blocks * 21,
+            Self::DQ6 => n_blocks * 25,
+            Self::DQ8 => n_blocks * 33,
+            Self::DQ2_64 => n_blocks * 17,
         })
     }
 
@@ -184,15 +193,15 @@ impl DType {
             Self::Q6_K => "q6_k",
             Self::NVFP4 => "nvfp4",
             Self::MXFP4 => "mxfp4",
-            Self::U_PROG24 => "u_prog24",
-            Self::U2_I8 => "u2_i8",
-            Self::U3_SLICED => "u3_sliced",
-            Self::U_SPQ3_LDLQ => "u_spq3_ldlq",
-            Self::U_RES24 => "u_res24",
-            Self::U_PROG45 => "u_prog45",
-            Self::U_PROG46 => "u_prog46",
-            Self::U8_H => "u8_h",
-            Self::U2_I8_64 => "u2_i8_64",
+            Self::DQ4 => "dq4",
+            Self::DQ2 => "dq2",
+            Self::DQ3 => "dq3",
+            Self::DQ3X => "dq3x",
+            Self::DQ4R => "dq4r",
+            Self::DQ5 => "dq5",
+            Self::DQ6 => "dq6",
+            Self::DQ8 => "dq8",
+            Self::DQ2_64 => "dq2_64",
         }
     }
 
@@ -209,20 +218,20 @@ impl DType {
             8 => Ok(Self::Q5_K),
             9 => Ok(Self::NVFP4),
             10 => Ok(Self::MXFP4),
-            12 => Ok(Self::U_PROG24),
+            12 => Ok(Self::DQ4),
             17 => Ok(Self::Q5_0),
             18 => Ok(Self::Q5_1),
             19 => Ok(Self::F8_E4M3),
             20 => Ok(Self::IQ3_XXS),
             21 => Ok(Self::IQ4_NL),
-            22 => Ok(Self::U2_I8),
-            23 => Ok(Self::U3_SLICED),
-            24 => Ok(Self::U_SPQ3_LDLQ),
-            25 => Ok(Self::U_RES24),
-            26 => Ok(Self::U_PROG45),
-            27 => Ok(Self::U_PROG46),
-            28 => Ok(Self::U8_H),
-            29 => Ok(Self::U2_I8_64),
+            22 => Ok(Self::DQ2),
+            23 => Ok(Self::DQ3),
+            24 => Ok(Self::DQ3X),
+            25 => Ok(Self::DQ4R),
+            26 => Ok(Self::DQ5),
+            27 => Ok(Self::DQ6),
+            28 => Ok(Self::DQ8),
+            29 => Ok(Self::DQ2_64),
             other => Err(CoreError::UnsupportedDType(format!("dtype id {other}"))),
         }
     }
@@ -243,5 +252,37 @@ pub const fn align_up(val: usize, align: usize) -> usize {
         val
     } else {
         val.saturating_add(align - rem)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dtype_names_ids_and_legacy_serde_aliases_roundtrip() {
+        let cases = [
+            (DType::DQ2_64, 29, "dq2_64", "U2_I8_64", "DQ2_64"),
+            (DType::DQ2, 22, "dq2", "U2_I8", "DQ2"),
+            (DType::DQ3, 23, "dq3", "U3_SLICED", "DQ3"),
+            (DType::DQ3X, 24, "dq3x", "U_SPQ3_LDLQ", "DQ3X"),
+            (DType::DQ4, 12, "dq4", "U_PROG24", "DQ4"),
+            (DType::DQ4R, 25, "dq4r", "U_RES24", "DQ4R"),
+            (DType::DQ5, 26, "dq5", "U_PROG45", "DQ5"),
+            (DType::DQ6, 27, "dq6", "U_PROG46", "DQ6"),
+            (DType::DQ8, 28, "dq8", "U8_H", "DQ8"),
+        ];
+        for (dt, id, name, legacy_json, canonical_json) in cases {
+            assert_eq!(dt as u32, id);
+            assert_eq!(DType::from_u32(id).unwrap(), dt);
+            assert_eq!(dt.name(), name);
+            let encoded = serde_json::to_string(&dt).unwrap();
+            assert_eq!(encoded, format!("\"{canonical_json}\""));
+            let decoded_canonical: DType = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded_canonical, dt);
+            let decoded_legacy: DType =
+                serde_json::from_str(&format!("\"{legacy_json}\"")).unwrap();
+            assert_eq!(decoded_legacy, dt);
+        }
     }
 }

@@ -352,7 +352,7 @@ pub fn render_run_markdown(run: &BenchmarkRun) -> String {
         }
 
         if !ls.layer_drift.is_empty() {
-            let _ = writeln!(md, "\n### Per-Layer Activation Drift (`.dubu-acts`)\n");
+            let _ = writeln!(md, "\n### Per-Layer Activation Drift (`.dubu-act`)\n");
             let _ = writeln!(
                 md,
                 "| Layer | Kind | Cosine Sim | Rel L2 | SQNR (dB) | Max Abs Err | RMS Ratio |"

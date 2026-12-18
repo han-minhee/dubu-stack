@@ -561,7 +561,7 @@ mod tests {
             },
             LayerKvSpec::standard(1, 32),
         ];
-        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8_0).unwrap();
+        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8).unwrap();
         let mut kv = PagedKvCache::new(&dev, cfg).unwrap();
 
         let dir = std::env::temp_dir().join(format!("dubu_kv_sparse_test_{}", std::process::id()));

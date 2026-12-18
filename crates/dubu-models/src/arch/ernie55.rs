@@ -1910,7 +1910,7 @@ fn gpu_forward_ernie55_core(
     let local_heads = cfg.n_heads / ws;
     let local_o_groups = e55.o_groups / ws;
     let block_size = kv.config.block_size;
-    let kv_q8 = kv.config.effective_layer_kv_dtype(0) == dubu_kv::KvDType::Q8_0;
+    let kv_q8 = kv.config.effective_layer_kv_dtype(0) == dubu_kv::KvDType::Q8;
     let row_stride_u32 = kv.config.row_stride_u32();
     let max_len = (kv.config.block_size * kv.config.max_blocks).max(start_pos + batch + 1);
     let launches_start = dev.launch_count();

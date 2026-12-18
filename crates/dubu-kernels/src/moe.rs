@@ -14382,7 +14382,7 @@ pub fn moe_forward_ggml_raw_ungated_relu_sqr_grouped(
 }
 
 // ============================================================================
-// MoE-Spec Expert Budget Pruning & Canonical `.dubu-shard` MoE Kernels
+// MoE-Spec Expert Budget Pruning & Canonical `.dubu` MoE Kernels
 // ============================================================================
 
 /// Configuration for MoE-Spec expert-budgeted speculative verification (arXiv:2602.16052).

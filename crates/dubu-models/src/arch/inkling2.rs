@@ -788,7 +788,7 @@ pub fn load_inkling2_weights_shard(
             .or(load_shard_opt_vec(dev, shard, "tok_norm.weight", bytes)?);
         if tn.is_none() {
             return Err(ModelError::Unsupported(
-                "dubu-shard missing token_embd_norm.weight / tok_norm.weight".to_owned(),
+                "dubu file missing token_embd_norm.weight / tok_norm.weight".to_owned(),
             ));
         }
         tn
@@ -3210,7 +3210,7 @@ fn gpu_forward_inkling2_core(
 ) -> Result<()> {
     if kv.config.dtype.uses_fwht() {
         return Err(ModelError::Unsupported(format!(
-            "KvDType::{:?} is not supported for Inkling2/Inkling2Loop; use Q8_0 or F16 to preserve relative-position and gate accuracy",
+            "KvDType::{:?} is not supported for Inkling2/Inkling2Loop; use Q8 or F16 to preserve relative-position and gate accuracy",
             kv.config.dtype
         )));
     }

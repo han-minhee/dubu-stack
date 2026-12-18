@@ -6,7 +6,7 @@
   "reference_gib": 58,
   "context": 32768,
   "slots": 1,
-  "cache": "q8_0",
+  "cache": "q8",
   "reasoning": "off",
   "variants": {
     "28gb": {
@@ -35,7 +35,7 @@
       "recipe": "budget",
       "budget_gb": 20,
       "block_ldlq": true,
-      "kv_dtype": "q8_0",
+      "kv_dtype": "q8",
       "context": 32768,
       "weights_gib": 16.07,
       "bpw": 3.50,
@@ -46,11 +46,11 @@
       "recipe": "budget",
       "budget_gb": 28,
       "block_ldlq": true,
-      "kv_dtype": "q8_0",
+      "kv_dtype": "q8",
       "context": 32768,
       "weights_gib": 24.06,
       "bpw": 5.24,
-      "note": "Verified on Strix Halo (125.8/5.61 tok/s @512, PPL 26.3111, KLD 0.1167, 87.5% beh, 12/12 RULER, 0% degen) and on Adreno X2-90 (Windows) WDDM without flags (PlatformComputePlan auto-clamps max_batch=64 and steps KV Q8_0->Q4H: 88.5% beh, 100% ifeval/ruler/tool_call, 0% degen)."
+      "note": "Verified on Strix Halo (125.8/5.61 tok/s @512, PPL 26.3111, KLD 0.1167, 87.5% beh, 12/12 RULER, 0% degen) and on Adreno X2-90 (Windows) WDDM without flags (PlatformComputePlan auto-clamps max_batch=64 and steps KV Q8->Q4: 88.5% beh, 100% ifeval/ruler/tool_call, 0% degen)."
     }
   }
 }

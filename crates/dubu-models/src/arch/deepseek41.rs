@@ -392,11 +392,7 @@ pub fn load_deepseek41_weights_shard(
     let local_o_groups = ds.o_groups.max(1) / ws.max(1);
     let d_ff_local = cfg.expert_intermediate_size / ws.max(1);
 
-    let engram_shard = shard
-        .path()
-        .parent()
-        .map(|p| p.join("engram.dubu-shard"))
-        .filter(|p| p.exists())
+    let engram_shard = dubu_core::find_dubu_engram_path(shard.path())
         .map(DubuShardFile::open)
         .transpose()?;
     let eg_src = engram_shard.as_ref().unwrap_or(shard);

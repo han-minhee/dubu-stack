@@ -169,7 +169,7 @@ pub fn build_eval_chunks(
     chunks
 }
 
-/// Generate a portable `.dubu-logits` reference snapshot from a baseline native model.
+/// Generate a portable `.dubu-log` reference snapshot from a baseline native model.
 pub fn snapshot_reference_logits(
     nat: &NativeEngineTarget,
     corpora: &[EvalCorpus],

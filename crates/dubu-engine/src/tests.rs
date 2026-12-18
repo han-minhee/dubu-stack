@@ -912,7 +912,7 @@ fn engine_inproc_tp2_speculative_and_prefix_parity() {
             ..LoadOptions::default()
         },
         max_context_len: 128,
-        kv_dtype: KvDType::Q4H,
+        kv_dtype: KvDType::Q4,
         max_batch: 16,
         ..EngineConfig::default()
     };
@@ -1398,7 +1398,7 @@ fn engine_inproc_tp2_hy4_flash_mtp_parity() {
             ..LoadOptions::default()
         },
         max_context_len: 64,
-        kv_dtype: KvDType::Q8_0,
+        kv_dtype: KvDType::Q8,
         max_batch: 16,
         ..EngineConfig::default()
     };
@@ -1983,4 +1983,29 @@ fn engine_inproc_standard_tp2_and_pp2_batch_parity() {
         worker_handle.join().unwrap();
     }
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn kv_dtype_serde_accepts_canonical_and_legacy_aliases() {
+    for (json, expected) in [
+        ("\"F16\"", KvDType::F16),
+        ("\"f16\"", KvDType::F16),
+        ("\"Q8\"", KvDType::Q8),
+        ("\"q8\"", KvDType::Q8),
+        ("\"Q8_0\"", KvDType::Q8),
+        ("\"q8_0\"", KvDType::Q8),
+        ("\"Q4\"", KvDType::Q4),
+        ("\"q4\"", KvDType::Q4),
+        ("\"Q4H\"", KvDType::Q4),
+        ("\"q4_h\"", KvDType::Q4),
+        ("\"K4V3\"", KvDType::K4V3),
+        ("\"k4v3\"", KvDType::K4V3),
+        ("\"K4V3H\"", KvDType::K4V3),
+        ("\"K4V2\"", KvDType::K4V2),
+        ("\"k4v2\"", KvDType::K4V2),
+        ("\"K4V2H\"", KvDType::K4V2),
+    ] {
+        let parsed: KvDType = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed, expected, "json={json}");
+    }
 }

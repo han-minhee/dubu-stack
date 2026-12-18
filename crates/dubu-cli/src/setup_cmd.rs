@@ -149,7 +149,7 @@ pub struct UpArgs {
     /// Max decode batch override
     #[arg(long)]
     pub max_batch: Option<usize>,
-    /// KV cache dtype override (f16, q8_0, q4_h)
+    /// KV cache dtype override (f16, q8, q4, k4v3, k4v2)
     #[arg(long)]
     pub kv_dtype: Option<String>,
     /// Disable weight SoA repacking on load

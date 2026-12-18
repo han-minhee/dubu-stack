@@ -1371,7 +1371,7 @@ fn read_shard_f32_vec(shard: &DubuShardFile, name: &str) -> Result<Vec<f32>> {
             .map(|c| half::f16::from_le_bytes(*c).to_f32())
             .collect()),
         other => Err(ModelError::Unsupported(format!(
-            "unsupported 1D dubu-shard dtype {other:?} for {name}"
+            "unsupported 1D dubu dtype {other:?} for {name}"
         ))),
     }
 }
@@ -1412,7 +1412,7 @@ fn load_shard_matrix_any(
         }
     }
     Err(ModelError::Unsupported(format!(
-        "missing required dubu-shard matrix: {}",
+        "missing required dubu matrix: {}",
         names.join(" | ")
     )))
 }
@@ -1443,7 +1443,7 @@ fn load_shard_vec_any(
         }
     }
     Err(ModelError::Unsupported(format!(
-        "missing required dubu-shard vector: {}",
+        "missing required dubu vector: {}",
         names.join(" | ")
     )))
 }
@@ -1477,7 +1477,7 @@ fn load_shard_hc_norm_any(
         }
     }
     Err(ModelError::Unsupported(format!(
-        "missing required dubu-shard HC norm: {}",
+        "missing required dubu HC norm: {}",
         names.join(" | ")
     )))
 }

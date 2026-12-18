@@ -207,7 +207,7 @@ pub fn classify_tensor_role(
     TensorRole::BulkFfnOrExpert
 }
 
-/// Exact packed `.dubu-shard` byte footprint for a 2D matrix of shape `[rows, cols]`.
+/// Exact packed `.dubu` byte footprint for a 2D matrix of shape `[rows, cols]`.
 pub fn exact_matrix_bytes(rows: usize, cols: usize, dt: DType) -> u64 {
     let bytes = match dt {
         DType::F32 => rows * cols * 4,
@@ -216,48 +216,48 @@ pub fn exact_matrix_bytes(rows: usize, cols: usize, dt: DType) -> u64 {
             let (qs_u32, sc_u32) = q8_0_row_strides(cols, false);
             rows * (qs_u32 + sc_u32) * 4
         }
-        DType::U_PROG24 => {
+        DType::DQ4 => {
             let pr = rows.div_ceil(4) * 4;
             let bpr = cols / 32;
             (pr * bpr * 4 + rows.div_ceil(4) * bpr) * 4
         }
-        DType::U2_I8 => {
+        DType::DQ2 => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
             (rq * bpr * 8 + rq * bpr) * 4
         }
-        DType::U2_I8_64 => {
+        DType::DQ2_64 => {
             let rq = rows.div_ceil(4);
             let bpr32 = cols / 32;
             let bpr64 = cols / 64;
             (rq * bpr32 * 8 + rq * bpr64) * 4
         }
-        DType::U3_SLICED => {
+        DType::DQ3 => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
             (rq * bpr * 12 + rq * bpr) * 4
         }
-        DType::U_SPQ3_LDLQ => {
+        DType::DQ3X => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
             (rq * bpr * 13 + rq * 4 * crate::uma_quant::SPQ3_LDLQ_OUTLIERS_PER_ROW) * 4
         }
-        DType::U_RES24 => {
+        DType::DQ4R => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
             (rq * bpr * 18) * 4
         }
-        DType::U_PROG45 => {
+        DType::DQ5 => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
             (rq * bpr * 20 + rq * bpr) * 4
         }
-        DType::U_PROG46 => {
+        DType::DQ6 => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
             (rq * bpr * 24 + rq * bpr) * 4
         }
-        DType::U8_H => {
+        DType::DQ8 => {
             let rq = rows.div_ceil(4);
             let bpr = cols / 32;
             (rq * bpr * 32 + rq * bpr) * 4
@@ -385,14 +385,14 @@ fn dtype_distortion(dt: DType) -> f64 {
     match dt {
         DType::F32 | DType::F16 | DType::BF16 => 0.0,
         DType::Q8_0 => 0.004,
-        DType::U8_H => 0.005,
-        DType::U_PROG46 => 0.010,
-        DType::U_PROG45 => 0.022,
-        DType::U_PROG24 | DType::U_RES24 => 0.055,
-        DType::U_SPQ3_LDLQ => 0.160,
-        DType::U3_SLICED => 0.240,
-        DType::U2_I8 => 1.200,
-        DType::U2_I8_64 => 1.350,
+        DType::DQ8 => 0.005,
+        DType::DQ6 => 0.010,
+        DType::DQ5 => 0.022,
+        DType::DQ4 | DType::DQ4R => 0.055,
+        DType::DQ3X => 0.160,
+        DType::DQ3 => 0.240,
+        DType::DQ2 => 1.200,
+        DType::DQ2_64 => 1.350,
         _ => 0.500,
     }
 }
@@ -563,15 +563,15 @@ fn is_dtype_valid_for_shape(dt: DType, rows: usize, cols: usize) -> bool {
     match dt {
         DType::F32 | DType::BF16 | DType::F16 => true,
         DType::Q8_0 => cols.is_multiple_of(32),
-        DType::U_PROG24
-        | DType::U2_I8
-        | DType::U3_SLICED
-        | DType::U_SPQ3_LDLQ
-        | DType::U_RES24
-        | DType::U_PROG45
-        | DType::U_PROG46
-        | DType::U8_H => rows >= 4 && cols.is_multiple_of(32),
-        DType::U2_I8_64 => rows >= 4 && cols.is_multiple_of(64),
+        DType::DQ4
+        | DType::DQ2
+        | DType::DQ3
+        | DType::DQ3X
+        | DType::DQ4R
+        | DType::DQ5
+        | DType::DQ6
+        | DType::DQ8 => rows >= 4 && cols.is_multiple_of(32),
+        DType::DQ2_64 => rows >= 4 && cols.is_multiple_of(64),
         _ => false,
     }
 }
@@ -583,65 +583,49 @@ fn allowed_ladder(spec: &TensorPlanSpec, workload: WorkloadClass) -> Vec<DType> 
             TensorRole::LockedF32 => &[DType::F32],
             TensorRole::SharedExpertOrDenseLead
             | TensorRole::SuperWeightDownProj
-            | TensorRole::EdgeLayerFfn => &[DType::Q8_0, DType::U_PROG24, DType::U3_SLICED],
-            TensorRole::BulkFfnOrExpert => {
-                &[DType::Q8_0, DType::U_PROG24, DType::U3_SLICED, DType::U2_I8]
-            }
-            _ => &[DType::Q8_0, DType::U_PROG24],
+            | TensorRole::EdgeLayerFfn => &[DType::Q8_0, DType::DQ4, DType::DQ3],
+            TensorRole::BulkFfnOrExpert => &[DType::Q8_0, DType::DQ4, DType::DQ3, DType::DQ2],
+            _ => &[DType::Q8_0, DType::DQ4],
         }
     } else {
         match spec.role {
             TensorRole::LockedF32 => &[DType::F32],
-            TensorRole::LmHead => &[
-                DType::Q8_0,
-                DType::U_PROG46,
-                DType::U_PROG45,
-                DType::U_PROG24,
-            ],
+            TensorRole::LmHead => &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4],
             TensorRole::TokenEmbedding => &[DType::Q8_0],
-            TensorRole::Indexer | TensorRole::AttnValueOrOutput => &[
-                DType::Q8_0,
-                DType::U8_H,
-                DType::U_PROG46,
-                DType::U_PROG45,
-                DType::U_PROG24,
-            ],
+            TensorRole::Indexer | TensorRole::AttnValueOrOutput => {
+                &[DType::Q8_0, DType::DQ8, DType::DQ6, DType::DQ5, DType::DQ4]
+            }
             TensorRole::SharedExpertOrDenseLead => {
                 if workload.is_precision_sensitive() {
-                    &[
-                        DType::Q8_0,
-                        DType::U_PROG46,
-                        DType::U_PROG45,
-                        DType::U_PROG24,
-                    ]
+                    &[DType::Q8_0, DType::DQ6, DType::DQ5, DType::DQ4]
                 } else {
                     &[
                         DType::Q8_0,
-                        DType::U_PROG46,
-                        DType::U_PROG45,
-                        DType::U_PROG24,
-                        DType::U_SPQ3_LDLQ,
-                        DType::U3_SLICED,
+                        DType::DQ6,
+                        DType::DQ5,
+                        DType::DQ4,
+                        DType::DQ3X,
+                        DType::DQ3,
                     ]
                 }
             }
             TensorRole::SuperWeightDownProj | TensorRole::AttnQuery | TensorRole::EdgeLayerFfn => {
                 &[
                     DType::Q8_0,
-                    DType::U_PROG46,
-                    DType::U_PROG45,
-                    DType::U_PROG24,
-                    DType::U_SPQ3_LDLQ,
-                    DType::U3_SLICED,
+                    DType::DQ6,
+                    DType::DQ5,
+                    DType::DQ4,
+                    DType::DQ3X,
+                    DType::DQ3,
                 ]
             }
             TensorRole::BulkFfnOrExpert => &[
                 DType::Q8_0,
-                DType::U_PROG46,
-                DType::U_PROG45,
-                DType::U_PROG24,
-                DType::U_SPQ3_LDLQ,
-                DType::U3_SLICED,
+                DType::DQ6,
+                DType::DQ5,
+                DType::DQ4,
+                DType::DQ3X,
+                DType::DQ3,
             ],
         }
     };
@@ -823,21 +807,21 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
             (
                 q8_pack,
                 KvRecommendation {
-                    dtype_name: "q8_0".to_owned(),
+                    dtype_name: "q8".to_owned(),
                     bytes_per_node: input.kv_bytes_q8_per_node,
                     eviction_preferred: true,
-                    rationale: "Static weights are below the ~4.2 GiB threshold; keep Q8_0 KV and prefer token eviction (StreamingLLM/R-KV) over aggressive KV quantization.".to_owned(),
+                    rationale: "Static weights are below the ~4.2 GiB threshold; keep Q8 KV and prefer token eviction (StreamingLLM/R-KV) over aggressive KV quantization.".to_owned(),
                 },
             )
         } else if q4h_fits && (!q8_fits || q4h_bpw > q8_bpw + 0.15) {
             (
                 q4h_pack,
                 KvRecommendation {
-                    dtype_name: "q4_h".to_owned(),
+                    dtype_name: "q4".to_owned(),
                     bytes_per_node: input.kv_bytes_q4h_per_node,
                     eviction_preferred: false,
                     rationale: format!(
-                        "Hadamard Q4_H KV frees {:.2} GiB at ctx={} (conc={}) to keep weights at {:.2} bpw.",
+                        "Hadamard Q4 KV frees {:.2} GiB at ctx={} (conc={}) to keep weights at {:.2} bpw.",
                         (input.kv_bytes_q8_per_node - input.kv_bytes_q4h_per_node) as f64
                             / (GIB as f64),
                         input.context_len,
@@ -850,10 +834,10 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
             (
                 q4h_pack,
                 KvRecommendation {
-                    dtype_name: "q4_h".to_owned(),
+                    dtype_name: "q4".to_owned(),
                     bytes_per_node: input.kv_bytes_q4h_per_node,
                     eviction_preferred: false,
-                    rationale: "Using minimum-footprint Q4_H KV cache to maximize budget headroom."
+                    rationale: "Using minimum-footprint Q4 KV cache to maximize budget headroom."
                         .to_owned(),
                 },
             )
@@ -861,17 +845,17 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
     } else {
         let eviction_preferred = q8_pack.weights_bytes < WEIGHT_EVICTION_THRESHOLD_BYTES;
         let rationale = if eviction_preferred {
-            "Weights < ~4.2 GiB threshold: keep Q8_0 KV and apply token eviction before lower-bit KV quant.".to_owned()
+            "Weights < ~4.2 GiB threshold: keep Q8 KV and apply token eviction before lower-bit KV quant.".to_owned()
         } else {
             format!(
-                "Q8_0 KV fits cleanly within budget at ctx={} (conc={}) for near-lossless attention.",
+                "Q8 KV fits cleanly within budget at ctx={} (conc={}) for near-lossless attention.",
                 input.context_len, input.concurrency
             )
         };
         (
             q8_pack,
             KvRecommendation {
-                dtype_name: "q8_0".to_owned(),
+                dtype_name: "q8".to_owned(),
                 bytes_per_node: input.kv_bytes_q8_per_node,
                 eviction_preferred,
                 rationale,
@@ -903,11 +887,11 @@ pub fn solve_budget_quant_plan(input: &BudgetPlanInput) -> BudgetQuantPlan {
                 | DType::F16
                 | DType::BF16
                 | DType::Q8_0
-                | DType::U8_H
-                | DType::U_PROG46
-                | DType::U_PROG45
-                | DType::U_RES24
-                | DType::U_PROG24
+                | DType::DQ8
+                | DType::DQ6
+                | DType::DQ5
+                | DType::DQ4R
+                | DType::DQ4
         );
         if is_protected_role && is_high_prec {
             protected_params += p;
@@ -1123,16 +1107,16 @@ mod tests {
             fast_interleaved_bytes: None,
             tensors: specs.clone(),
         });
-        assert!(plan_8.fits, "8 GiB plan should fit 8B model with Q4_H KV");
-        assert_eq!(plan_8.kv.dtype_name, "q4_h");
+        assert!(plan_8.fits, "8 GiB plan should fit 8B model with Q4 KV");
+        assert_eq!(plan_8.kv.dtype_name, "q4");
         assert!(plan_8.effective_bpw < 5.0);
         assert!(matches!(
             plan_8.tensor_dtypes["output.weight"],
-            DType::Q8_0 | DType::U_PROG46 | DType::U_PROG45 | DType::U_PROG24
+            DType::Q8_0 | DType::DQ6 | DType::DQ5 | DType::DQ4
         ));
         assert!(matches!(
             plan_8.tensor_dtypes["blk.5.attn_v.weight"],
-            DType::Q8_0 | DType::U8_H | DType::U_PROG46 | DType::U_PROG45 | DType::U_PROG24
+            DType::Q8_0 | DType::DQ8 | DType::DQ6 | DType::DQ5 | DType::DQ4
         ));
     }
 
@@ -1155,7 +1139,7 @@ mod tests {
         assert!(plan.fits);
         assert!(plan.below_4_2_gib_threshold);
         assert!(plan.kv.eviction_preferred);
-        assert_eq!(plan.kv.dtype_name, "q8_0");
+        assert_eq!(plan.kv.dtype_name, "q8");
     }
 
     #[test]
@@ -1263,7 +1247,7 @@ mod tests {
             assert!(
                 matches!(
                     plan.tensor_dtypes[name],
-                    DType::Q8_0 | DType::U_PROG24 | DType::U3_SLICED | DType::U2_I8
+                    DType::Q8_0 | DType::DQ4 | DType::DQ3 | DType::DQ2
                 ),
                 "3D MoE tensor {name} assigned unsupported dtype: {:?}",
                 plan.tensor_dtypes[name]
@@ -1294,8 +1278,8 @@ mod tests {
         assert!(
             plan.tensor_dtypes
                 .values()
-                .all(|&dt| !matches!(dt, DType::U2_I8 | DType::U2_I8_64)),
-            "budget planner must never assign 2-bit U2_I8* to dense tensors"
+                .all(|&dt| !matches!(dt, DType::DQ2 | DType::DQ2_64)),
+            "budget planner must never assign 2-bit DQ2* to dense tensors"
         );
     }
 
@@ -1322,23 +1306,23 @@ mod tests {
         let probs: Vec<f64> = (1..=64).map(|k| 1.0 / (k as f64).powf(0.9)).collect();
         let rows = 1536usize;
         let cols = 4096usize;
-        let uma_budget = 28 * exact_matrix_bytes(rows, cols, DType::U_PROG24);
+        let uma_budget = 28 * exact_matrix_bytes(rows, cols, DType::DQ4);
         let plan = solve_expert_mixed_precision_plan(
             rows,
             cols,
             &probs,
             uma_budget,
-            DType::U_PROG24,
-            DType::U3_SLICED,
-            DType::U2_I8,
+            DType::DQ4,
+            DType::DQ3,
+            DType::DQ2,
         );
         assert_eq!(plan.entries.len(), 64);
-        assert_eq!(plan.entries[0].dtype, DType::U_PROG24);
+        assert_eq!(plan.entries[0].dtype, DType::DQ4);
         assert_eq!(
             plan.entries[0].storage_tier,
             crate::shard::StorageTier::UmaPinned
         );
-        assert_eq!(plan.entries[63].dtype, DType::U2_I8);
+        assert_eq!(plan.entries[63].dtype, DType::DQ2);
         assert_eq!(
             plan.entries[63].storage_tier,
             crate::shard::StorageTier::SsdColdTail
@@ -1419,7 +1403,7 @@ mod tests {
         );
         assert!(matches!(
             plan_moe.tensor_dtypes["blk.10.ffn_down_exps.weight"],
-            DType::Q8_0 | DType::U_PROG24 | DType::U3_SLICED
+            DType::Q8_0 | DType::DQ4 | DType::DQ3
         ));
     }
 }

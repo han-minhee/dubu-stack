@@ -212,7 +212,7 @@ impl Default for EngineConfig {
         Self {
             load_options: LoadOptions::default(),
             max_context_len: 4096,
-            kv_dtype: KvDType::Q8_0,
+            kv_dtype: KvDType::Q8,
             max_batch: 128,
             loras: Vec::new(),
             npu_offload: NpuOffloadConfig::default(),
@@ -222,26 +222,8 @@ impl Default for EngineConfig {
     }
 }
 
-fn resolve_model_path(path: &Path, rank: usize) -> std::path::PathBuf {
-    if path.is_dir() {
-        let cand = path.join(format!("rank{rank}.dubu-shard"));
-        if cand.is_file() {
-            return cand;
-        }
-        let rank0 = path.join("rank0.dubu-shard");
-        if rank0.is_file() {
-            return rank0;
-        }
-    } else if rank > 0
-        && let Some(fname) = path.file_name().and_then(|s| s.to_str())
-        && fname == "rank0.dubu-shard"
-    {
-        let sibling = path.with_file_name(format!("rank{rank}.dubu-shard"));
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    path.to_path_buf()
+fn resolve_model_path(path: &Path, rank: usize, world_size: usize) -> std::path::PathBuf {
+    dubu_core::resolve_dubu_model_path(path, rank, world_size)
 }
 
 struct Qwen4PrefixSnapshot {
@@ -508,19 +490,20 @@ impl Engine {
             load_opts.gpu_weight_budget_bytes = Some(gpu_cap.saturating_sub(kv_scratch_reserve));
         }
 
-        let resolved_path = resolve_model_path(model_path.as_ref(), rank);
-        let is_dist_run = comm.as_ref().is_some_and(|c| c.world_size() > 1);
+        let world_size = comm.as_ref().map_or(1, |c| c.world_size());
+        let resolved_path = resolve_model_path(model_path.as_ref(), rank, world_size);
+        let is_dist_run = world_size > 1;
         let (tokenizer, mut model) = if dubu_core::DubuShardFile::is_dubu_shard(&resolved_path) {
             let shard = dubu_core::DubuShardFile::open(&resolved_path)?;
             let tok_val = shard.header.metadata_json.get("tokenizer").ok_or_else(|| {
                 EngineError::Model(dubu_models::ModelError::Unsupported(
-                    "dubu-shard missing embedded tokenizer metadata".into(),
+                    "dubu file missing embedded tokenizer metadata".into(),
                 ))
             })?;
             let snap: dubu_tokenizer::SerializableTokenizer =
                 serde_json::from_value(tok_val.clone()).map_err(|e| {
                     EngineError::Model(dubu_models::ModelError::Unsupported(format!(
-                        "invalid dubu-shard tokenizer json: {e}"
+                        "invalid dubu tokenizer json: {e}"
                     )))
                 })?;
             let tokenizer = Tokenizer::from_serializable(snap);
@@ -620,22 +603,22 @@ impl Engine {
         {
             let kv_ladder: &[KvDType] =
                 if !matches!(model.config.arch, ModelArch::Gemma4 | ModelArch::MiniMaxM3) {
-                    &[KvDType::F16, KvDType::Q8_0]
+                    &[KvDType::F16, KvDType::Q8]
                 } else {
                     &[
                         KvDType::F16,
-                        KvDType::Q8_0,
-                        KvDType::Q4H,
-                        KvDType::K4V3H,
-                        KvDType::K4V2H,
+                        KvDType::Q8,
+                        KvDType::Q4,
+                        KvDType::K4V3,
+                        KvDType::K4V2,
                     ]
                 };
             let kv_rank = |dt: KvDType| match dt {
                 KvDType::F16 => 0u8,
-                KvDType::Q8_0 => 1,
-                KvDType::Q4H => 2,
-                KvDType::K4V3H => 3,
-                KvDType::K4V2H => 4,
+                KvDType::Q8 => 1,
+                KvDType::Q4 => 2,
+                KvDType::K4V3 => 3,
+                KvDType::K4V2 => 4,
             };
             let cur_rank = kv_rank(active_kv_dtype);
             for &cand_dt in kv_ladder {
@@ -668,7 +651,7 @@ impl Engine {
         {
             return Err(EngineError::Model(dubu_models::ModelError::Unsupported(
                 format!(
-                    "KvDType::{:?} is not implemented for {:?}; use --kv-dtype q8_0 or f16",
+                    "KvDType::{:?} is not implemented for {:?}; use --kv-dtype q8 or f16",
                     active_kv_dtype, model.config.arch
                 ),
             )));

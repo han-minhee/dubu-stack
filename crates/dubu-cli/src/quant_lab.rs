@@ -152,12 +152,12 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
             ("Q8_0 (GGML)", 8.50, |w, r, c| {
                 roundtrip_ggml_rows(w, r, c, quantize_q8_0_row, dequantize_q8_0_row)
             }),
-            ("U_PROG24_D", 2.25, |w, r, c| {
+            ("DQ4_D", 2.25, |w, r, c| {
                 roundtrip_rows(w, r, c, dubu_core::quantize_uprog24, |q, row, dst| {
                     dubu_core::dequantize_uprog24_row(q, row, dst, true)
                 })
             }),
-            ("U_PROG24_F", 4.25, |w, r, c| {
+            ("DQ4_F", 4.25, |w, r, c| {
                 roundtrip_rows(w, r, c, dubu_core::quantize_uprog24, |q, row, dst| {
                     dubu_core::dequantize_uprog24_row(q, row, dst, false)
                 })
@@ -266,7 +266,7 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
             let g_xb = dev.empty_f32(4 * cols);
             let g_ob = dev.empty_f32(4 * rows);
             let d_ms = time_kernel(
-                "U_PROG24 Draft B=1",
+                "DQ4 Draft B=1",
                 q.draft_byte_len(),
                 q.draft_bits_per_weight(),
                 &mut || {
@@ -276,7 +276,7 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
                 },
             )?;
             time_kernel(
-                "U_PROG24 Full B=1",
+                "DQ4 Full B=1",
                 q.full_byte_len(),
                 q.full_bits_per_weight(),
                 &mut || {
@@ -293,7 +293,7 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
                     dev, &gx, &g_xq8_qs, &g_xq8_sc, &g_xq8_sm, cols,
                 );
                 time_kernel(
-                    "U_PROG24 Full DP4A B=1",
+                    "DQ4 Full DP4A B=1",
                     q.full_byte_len(),
                     q.full_bits_per_weight(),
                     &mut || {
@@ -315,7 +315,7 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
             let v_gws = ((4 * rows * cols) as f64 / (v_ms / 1000.0)) / 1e9;
             println!(
                 "  {:<20} | {:4.2} bpw | {:6.3} ms | {:6.1} GB/s ({:5.1}%) | {:6.2} GW/s | {:5.2}x eff/tok",
-                "U_PROG24 Verify B=4",
+                "DQ4 Verify B=4",
                 q.full_bits_per_weight(),
                 v_ms,
                 v_gbs,
@@ -333,8 +333,8 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
         println!("  [Note] Online FWHT_32(x) overhead: {fwht_shuf_ms:.4} ms");
     }
 
-    // Part C: Self-Speculative U_PROG24 Speedup Simulation on 27B Shape
-    println!("\n--- Part C: Self-Speculative U_PROG24 (K=3 drafts) on [14336x6144] ---");
+    // Part C: Self-Speculative DQ4 Speedup Simulation on 27B Shape
+    println!("\n--- Part C: Self-Speculative DQ4 (K=3 drafts) on [14336x6144] ---");
     let cycle_ms = 3.0 * prog_draft_ms_27b + prog_verify_b4_ms_27b;
     println!(
         "  Measured primitives: Q4_K SoA = {q4k_soa_ms_27b:.3} ms | Draft(2.25b) = {prog_draft_ms_27b:.3} ms | Verify_B4(4.25b) = {prog_verify_b4_ms_27b:.3} ms"
@@ -348,7 +348,7 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
         );
     }
 
-    // Part D: Barrier-Free KV_Q4_H FlashAttention vs F16 & Q8_0 (ctx = 2048, 8192)
+    // Part D: Barrier-Free KV Q4 FlashAttention vs F16 & Q8 (ctx = 2048, 8192)
     println!(
         "\n--- Part D: KV Cache FlashAttention Decode (n_heads=32, n_kv_heads=8, head_dim=128) ---"
     );
@@ -398,7 +398,7 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
             let gbs = (kv_bytes / (ms / 1000.0)) / 1e9;
             println!(
                 "  ctx={ctx_len:<4} {} (baseline) | {ms:6.3} ms | {:6.2} MiB KV | {gbs:6.1} GB/s",
-                if kv_q8 { "Q8_0" } else { "F16 " },
+                if kv_q8 { "Q8  " } else { "F16 " },
                 kv_bytes / (1024.0 * 1024.0)
             );
         }
@@ -430,7 +430,7 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
         let kv_bytes = (2 * ctx_len * n_kv_heads * stride_u32 * 4) as f64;
         let gbs = (kv_bytes / (ms / 1000.0)) / 1e9;
         println!(
-            "  ctx={ctx_len:<4} KV_Q4_H (1-plane)| {ms:6.3} ms | {:6.2} MiB KV | {gbs:6.1} GB/s ({:.2}x vs F16)",
+            "  ctx={ctx_len:<4} KV Q4 (1-plane)| {ms:6.3} ms | {:6.2} MiB KV | {gbs:6.1} GB/s ({:.2}x vs F16)",
             kv_bytes / (1024.0 * 1024.0),
             f16_ms / ms
         );
@@ -461,13 +461,13 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
         })?;
         let gbs_sp = (kv_bytes / (ms_sp / 1000.0)) / 1e9;
         println!(
-            "  ctx={ctx_len:<4} KV_Q4_H (16-spl) | {ms_sp:6.3} ms | {:6.2} MiB KV | {gbs_sp:6.1} GB/s ({:.2}x vs F16)",
+            "  ctx={ctx_len:<4} KV Q4 (16-spl) | {ms_sp:6.3} ms | {:6.2} MiB KV | {gbs_sp:6.1} GB/s ({:.2}x vs F16)",
             kv_bytes / (1024.0 * 1024.0),
             f16_ms / ms_sp
         );
     }
 
-    // Part E: U_PROG24 Prefill Roofline [12288x6144] B=128
+    // Part E: DQ4 Prefill Roofline [12288x6144] B=128
     {
         let pr = 12288usize;
         let pc = 6144usize;
@@ -501,7 +501,7 @@ pub(crate) fn run_quant_lab(dev: &UmaDevice, iters: usize) -> Result<()> {
         })?;
         let tp_bytes = ((p_u32 * 2 + p_sc_u32) * 4) as f64;
         println!(
-            "  uprog24_full [12288x6144] B=128 | {tp_ms:6.3} ms | eff_bw={:6.1} GB/s ({:5.1} tok/s eq)",
+            "  dq4_full [12288x6144] B=128 | {tp_ms:6.3} ms | eff_bw={:6.1} GB/s ({:5.1} tok/s eq)",
             (tp_bytes / (tp_ms / 1000.0)) / 1e9,
             128.0 / (tp_ms / 1000.0)
         );
@@ -528,7 +528,7 @@ fn calc_sqnr_db(orig: &[f32], rec: &[f32]) -> f64 {
 }
 
 fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Result<()> {
-    println!("\n=== .dubu-shard Unified Offset-Binary Ladder & Co-Design ===");
+    println!("\n=== .dubu Unified Offset-Binary Ladder & Co-Design ===");
 
     // Part G1: Canonical UMA Ladder Synthetic SQNR (256 x 1024 Gaussian & Heavy-Tail Outlier)
     println!("\n--- Part G1: Canonical UMA Ladder Synthetic SQNR ([256 x 1024]) ---");
@@ -543,7 +543,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
 
     type UmaSqnrFn = fn(&[f32], usize, usize) -> Result<Vec<f32>>;
     let uma_formats: &[(&str, f64, UmaSqnrFn)] = &[
-        ("U2_I8_64", 2.125, |w, r, c| {
+        ("DQ2_64", 2.125, |w, r, c| {
             roundtrip_rows(
                 w,
                 r,
@@ -552,7 +552,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                 dubu_core::dequantize_u2_i8_64_row,
             )
         }),
-        ("U2_I8", 2.250, |w, r, c| {
+        ("DQ2", 2.250, |w, r, c| {
             roundtrip_rows(
                 w,
                 r,
@@ -561,17 +561,17 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                 dubu_core::dequantize_u2_i8_row,
             )
         }),
-        ("U3_SLICED (2b pre)", 2.250, |w, r, c| {
+        ("DQ3 (2b pre)", 2.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_u3_sliced, |q, row, dst| {
                 dubu_core::dequantize_u3_sliced_row(q, row, dst, true)
             })
         }),
-        ("U3_SLICED (full)", 3.250, |w, r, c| {
+        ("DQ3 (full)", 3.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_u3_sliced, |q, row, dst| {
                 dubu_core::dequantize_u3_sliced_row(q, row, dst, false)
             })
         }),
-        ("U_SPQ3_LDLQ", 3.375, |w, r, c| {
+        ("DQ3X", 3.375, |w, r, c| {
             roundtrip_rows(
                 w,
                 r,
@@ -580,52 +580,52 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                 dubu_core::dequantize_uspq3_ldlq_row,
             )
         }),
-        ("U_PROG24 (2b dr)", 2.250, |w, r, c| {
+        ("DQ4 (2b dr)", 2.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_uprog24, |q, row, dst| {
                 dubu_core::dequantize_uprog24_row(q, row, dst, true)
             })
         }),
-        ("U_PROG24 (full)", 4.250, |w, r, c| {
+        ("DQ4 (full)", 4.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_uprog24, |q, row, dst| {
                 dubu_core::dequantize_uprog24_row(q, row, dst, false)
             })
         }),
-        ("U_RES24 (2b dr)", 2.250, |w, r, c| {
+        ("DQ4R (2b dr)", 2.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_ures24, |q, row, dst| {
                 dubu_core::dequantize_ures24_row(q, row, dst, true)
             })
         }),
-        ("U_RES24 (full)", 4.500, |w, r, c| {
+        ("DQ4R (full)", 4.500, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_ures24, |q, row, dst| {
                 dubu_core::dequantize_ures24_row(q, row, dst, false)
             })
         }),
-        ("U_PROG45 (4b pre)", 4.250, |w, r, c| {
+        ("DQ5 (4b pre)", 4.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_uprog45, |q, row, dst| {
                 dubu_core::dequantize_uprog45_row(q, row, dst, true)
             })
         }),
-        ("U_PROG45 (full)", 5.250, |w, r, c| {
+        ("DQ5 (full)", 5.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_uprog45, |q, row, dst| {
                 dubu_core::dequantize_uprog45_row(q, row, dst, false)
             })
         }),
-        ("U_PROG46 (4b pre)", 4.250, |w, r, c| {
+        ("DQ6 (4b pre)", 4.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_uprog46, |q, row, dst| {
                 dubu_core::dequantize_uprog46_row(q, row, dst, 4)
             })
         }),
-        ("U_PROG46 (5b pre)", 5.250, |w, r, c| {
+        ("DQ6 (5b pre)", 5.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_uprog46, |q, row, dst| {
                 dubu_core::dequantize_uprog46_row(q, row, dst, 5)
             })
         }),
-        ("U_PROG46 (full)", 6.250, |w, r, c| {
+        ("DQ6 (full)", 6.250, |w, r, c| {
             roundtrip_rows(w, r, c, dubu_core::quantize_uprog46, |q, row, dst| {
                 dubu_core::dequantize_uprog46_row(q, row, dst, 6)
             })
         }),
-        ("U8_H", 8.250, |w, r, c| {
+        ("DQ8", 8.250, |w, r, c| {
             roundtrip_rows(
                 w,
                 r,
@@ -769,19 +769,19 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
             let ms_u2_64 = bench_gpu_ms(dev, iters, || {
                 uma_quant_kernels::gemv_u2_i8_64(dev, &g_b2, &g_sc64, &g_x, &g_y, rows, cols);
             })?;
-            print_uma_gemv("U2_I8_64", ms_u2_64, (b_b2 + b_sc64) * 4, x_in_bytes);
+            print_uma_gemv("DQ2_64", ms_u2_64, (b_b2 + b_sc64) * 4, x_in_bytes);
 
             let ms_u2 = bench_gpu_ms(dev, iters, || {
                 uma_quant_kernels::gemv_u2_i8(dev, &g_b2, &g_sc32, &g_x, &g_y, rows, cols);
             })?;
-            print_uma_gemv("U2_I8", ms_u2, (b_b2 + b_sc32) * 4, x_in_bytes);
+            print_uma_gemv("DQ2", ms_u2, (b_b2 + b_sc32) * 4, x_in_bytes);
 
             let ms_u3 = bench_gpu_ms(dev, iters, || {
                 uma_quant_kernels::gemv_u3_sliced(
                     dev, &g_b2, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false,
                 );
             })?;
-            print_uma_gemv("U3_SLICED", ms_u3, (b_b2 + b_b1 + b_sc32) * 4, x_in_bytes);
+            print_uma_gemv("DQ3", ms_u3, (b_b2 + b_b1 + b_sc32) * 4, x_in_bytes);
 
             let ms_spq = bench_gpu_ms(dev, iters, || {
                 uma_quant_kernels::gemv_uspq3_ldlq(
@@ -789,7 +789,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                 );
             })?;
             print_uma_gemv(
-                "U_SPQ3_LDLQ",
+                "DQ3X",
                 ms_spq,
                 (b_b2 + b_b1 + b_sc32 + b_outl) * 4,
                 x_in_bytes,
@@ -800,12 +800,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                     dev, &g_b2, &g_b2_lo, &g_sc32, &g_x, &g_y, rows, cols,
                 );
             })?;
-            print_uma_gemv(
-                "U_PROG24 (0-mul)",
-                ms_p24,
-                (b_b2 * 2 + b_sc32) * 4,
-                x_in_bytes,
-            );
+            print_uma_gemv("DQ4 (0-mul)", ms_p24, (b_b2 * 2 + b_sc32) * 4, x_in_bytes);
 
             let ms_r24 = bench_gpu_ms(dev, iters, || {
                 uma_quant_kernels::gemv_ures24(
@@ -820,26 +815,26 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                     cols,
                 );
             })?;
-            print_uma_gemv("U_RES24", ms_r24, (b_b2 * 2 + b_sc32 * 2) * 4, x_in_bytes);
+            print_uma_gemv("DQ4R", ms_r24, (b_b2 * 2 + b_sc32 * 2) * 4, x_in_bytes);
 
             let ms_p45 = bench_gpu_ms(dev, iters, || {
                 uma_quant_kernels::gemv_uprog45(
                     dev, &g_b4, &g_b1, &g_sc32, &g_x, &g_y, rows, cols, false,
                 );
             })?;
-            print_uma_gemv("U_PROG45", ms_p45, (b_b4 + b_b1 + b_sc32) * 4, x_in_bytes);
+            print_uma_gemv("DQ5", ms_p45, (b_b4 + b_b1 + b_sc32) * 4, x_in_bytes);
 
             let ms_p46 = bench_gpu_ms(dev, iters, || {
                 uma_quant_kernels::gemv_uprog46(
                     dev, &g_b4, &g_b2, &g_sc32, &g_x, &g_y, rows, cols, 6,
                 );
             })?;
-            print_uma_gemv("U_PROG46", ms_p46, (b_b4 + b_b2 + b_sc32) * 4, x_in_bytes);
+            print_uma_gemv("DQ6", ms_p46, (b_b4 + b_b2 + b_sc32) * 4, x_in_bytes);
 
             let ms_u8 = bench_gpu_ms(dev, iters, || {
                 uma_quant_kernels::gemv_u8_h(dev, &g_qs8, &g_sc32, &g_x, &g_y, rows, cols);
             })?;
-            print_uma_gemv("U8_H", ms_u8, (b_qs8 + b_sc32) * 4, x_in_bytes);
+            print_uma_gemv("DQ8", ms_u8, (b_qs8 + b_sc32) * 4, x_in_bytes);
 
             if has_dp4a {
                 let ms_u2_64_d = bench_gpu_ms(dev, iters, || {
@@ -856,12 +851,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                         true,
                     );
                 })?;
-                print_uma_gemv(
-                    "U2_I8_64 (DP4A)",
-                    ms_u2_64_d,
-                    (b_b2 + b_sc64) * 4,
-                    x_q8_bytes,
-                );
+                print_uma_gemv("DQ2_64 (DP4A)", ms_u2_64_d, (b_b2 + b_sc64) * 4, x_q8_bytes);
 
                 let ms_u2_d = bench_gpu_ms(dev, iters, || {
                     uma_quant_kernels::gemv_u2_i8_q8_1_dp4a(
@@ -877,7 +867,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                         false,
                     );
                 })?;
-                print_uma_gemv("U2_I8 (DP4A)", ms_u2_d, (b_b2 + b_sc32) * 4, x_q8_bytes);
+                print_uma_gemv("DQ2 (DP4A)", ms_u2_d, (b_b2 + b_sc32) * 4, x_q8_bytes);
 
                 let ms_u3_d = bench_gpu_ms(dev, iters, || {
                     uma_quant_kernels::gemv_u3_sliced_q8_1_dp4a(
@@ -895,7 +885,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                     );
                 })?;
                 print_uma_gemv(
-                    "U3_SLICED (DP4A)",
+                    "DQ3 (DP4A)",
                     ms_u3_d,
                     (b_b2 + b_b1 + b_sc32) * 4,
                     x_q8_bytes,
@@ -917,7 +907,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                     );
                 })?;
                 print_uma_gemv(
-                    "U_SPQ3_LDLQ (DP4A)",
+                    "DQ3X (DP4A)",
                     ms_spq_d,
                     (b_b2 + b_b1 + b_sc32 + b_outl) * 4,
                     x_q8_bytes,
@@ -937,12 +927,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                         cols,
                     );
                 })?;
-                print_uma_gemv(
-                    "U_PROG24 (DP4A)",
-                    ms_p24_d,
-                    (b_b2 * 2 + b_sc32) * 4,
-                    x_q8_bytes,
-                );
+                print_uma_gemv("DQ4 (DP4A)", ms_p24_d, (b_b2 * 2 + b_sc32) * 4, x_q8_bytes);
 
                 let ms_r24_d = bench_gpu_ms(dev, iters, || {
                     uma_quant_kernels::gemv_ures24_q8_1_dp4a(
@@ -960,7 +945,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                     );
                 })?;
                 print_uma_gemv(
-                    "U_RES24 (DP4A)",
+                    "DQ4R (DP4A)",
                     ms_r24_d,
                     (b_b2 * 2 + b_sc32 * 2) * 4,
                     x_q8_bytes,
@@ -982,7 +967,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                     );
                 })?;
                 print_uma_gemv(
-                    "U_PROG45 (DP4A)",
+                    "DQ5 (DP4A)",
                     ms_p45_d,
                     (b_b4 + b_b1 + b_sc32) * 4,
                     x_q8_bytes,
@@ -1004,7 +989,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                     );
                 })?;
                 print_uma_gemv(
-                    "U_PROG46 (DP4A)",
+                    "DQ6 (DP4A)",
                     ms_p46_d,
                     (b_b4 + b_b2 + b_sc32) * 4,
                     x_q8_bytes,
@@ -1015,7 +1000,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
                         dev, &g_qs8, &g_sc32, &g_xq8_qs, &g_xq8_sc, &g_y, rows, cols,
                     );
                 })?;
-                print_uma_gemv("U8_H (DP4A)", ms_u8_d, (b_qs8 + b_sc32) * 4, x_q8_bytes);
+                print_uma_gemv("DQ8 (DP4A)", ms_u8_d, (b_qs8 + b_sc32) * 4, x_q8_bytes);
             }
         }
 
@@ -1044,12 +1029,12 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
             "Q8_0 (Ref)"
         );
         for (label, dispatch) in [
-            ("U2_I8", 0u8),
-            ("U3_SLICED", 1u8),
-            ("U_RES24", 2u8),
-            ("U_PROG45", 3u8),
-            ("U_PROG46", 4u8),
-            ("U8_H", 5u8),
+            ("DQ2", 0u8),
+            ("DQ3", 1u8),
+            ("DQ4R", 2u8),
+            ("DQ5", 3u8),
+            ("DQ6", 4u8),
+            ("DQ8", 5u8),
         ] {
             let ms = bench_gpu_ms(dev, iters, || match dispatch {
                 0 => uma_quant_kernels::gemm_u2_i8(dev, &g_b2, &g_sc32, &p_gx, &p_gy, pb, pr, pc),
@@ -1128,7 +1113,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
         let err_diag = h.normalized_trace_distortion(&w, &w_diag, rows);
         let err_ldlq = h.normalized_trace_distortion(&w, &w_ldlq, rows);
         println!(
-            "  U3_SLICED corr-H MSE: diag_imatrix={err_diag:.6} vs BlockLDLQ+E2E_QP={err_ldlq:.6} (delta={:+.1}%)",
+            "  DQ3 corr-H MSE: diag_imatrix={err_diag:.6} vs BlockLDLQ+E2E_QP={err_ldlq:.6} (delta={:+.1}%)",
             ((err_ldlq - err_diag) / err_diag.max(1e-12)) * 100.0
         );
 
@@ -1141,12 +1126,12 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
         let err2_diag = h.normalized_trace_distortion(&w, &w_diag, rows);
         let err2_ldlq = h.normalized_trace_distortion(&w, &w_ldlq, rows);
         println!(
-            "  U2_I8     corr-H MSE: diag_imatrix={err2_diag:.6} vs BlockLDLQ+E2E_QP={err2_ldlq:.6} (delta={:+.1}%)",
+            "  DQ2     corr-H MSE: diag_imatrix={err2_diag:.6} vs BlockLDLQ+E2E_QP={err2_ldlq:.6} (delta={:+.1}%)",
             ((err2_ldlq - err2_diag) / err2_diag.max(1e-12)) * 100.0
         );
     }
 
-    // Part G4: Asymmetric KV (K4V3H / K4V2H), MoE-Spec B_exp Sweep, & B*(Δbpw) SSD Crossover
+    // Part G4: Asymmetric KV (K4V3 / K4V2), MoE-Spec B_exp Sweep, & B*(Δbpw) SSD Crossover
     println!("\n--- Part G4: Asymmetric KV, MoE-Spec Budget Sweep, & B*(Δbpw) SSD Crossover ---");
     {
         let hd = 128usize;
@@ -1168,7 +1153,7 @@ fn run_uma_ladder_quant_lab(dev: &UmaDevice, iters: usize, peak_bw: f64) -> Resu
             sqnr_2 += calc_sqnr_db(src, &rec);
         }
         println!(
-            "  KV Values (128d): KV_Q4_H={:.2} dB (17u32/128) | KV_Q3_H={:.2} dB (13u32, -11.8% KV) | KV_Q2_H={:.2} dB (9u32, -23.5% KV)",
+            "  KV Values (128d): KV Q4={:.2} dB (17u32/128) | KV Q3={:.2} dB (13u32, -11.8% KV) | KV Q2={:.2} dB (9u32, -23.5% KV)",
             sqnr_4 / 256.0,
             sqnr_3 / 256.0,
             sqnr_2 / 256.0,

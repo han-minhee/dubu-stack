@@ -22,7 +22,7 @@
       "placement": "head",
       "context": 65536,
       "slots": 1,
-      "cache": "q8_0",
+      "cache": "q8",
       "microbatch": 256,
       "kv_bytes": 3409182720,
       "files": [
@@ -44,7 +44,7 @@
       "placement": "head",
       "context": 65536,
       "slots": 1,
-      "cache": "q8_0",
+      "cache": "q8",
       "microbatch": 256,
       "kv_bytes": 1252261888,
       "files": [
@@ -66,7 +66,7 @@
       "placement": "head",
       "context": 65536,
       "slots": 1,
-      "cache": "q8_0",
+      "cache": "q8",
       "microbatch": 256,
       "lazy_table": true,
       "lazy_table_bytes": 21760487424,

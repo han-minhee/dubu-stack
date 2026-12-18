@@ -90,38 +90,84 @@ pub type Result<T> = std::result::Result<T, KvError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KvDType {
     /// Packed IEEE-754 F16 (2 elements per `u32`).
+    #[serde(alias = "f16", alias = "fp16")]
     F16,
-    /// Per-32-element Q8_0 blocks (9 `u32` words per 32 elements: 1 scale + 8 i8x4).
-    Q8_0,
+    /// Per-32-element Q8 blocks (9 `u32` words per 32 elements: 1 scale + 8 i8x4).
+    #[serde(alias = "Q8_0", alias = "q8", alias = "q8_0")]
+    Q8,
     /// Block-32 Hadamard 4-bit + UE5M3 scales (`17 u32` = `68 B` per 128 elements).
-    Q4H,
-    /// Asymmetric KV: Keys in `KV_Q4_H` (`17 u32` / 128 elems), Values in fixed Lloyd-Max `KV_Q3_H` (`13 u32` = `52 B` / 128 elems).
-    K4V3H,
-    /// Asymmetric KV: Keys in `KV_Q4_H` (`17 u32` / 128 elems), Values in fixed Lloyd-Max `KV_Q2_H` (`9 u32` = `36 B` / 128 elems).
-    K4V2H,
+    #[serde(
+        alias = "Q4H",
+        alias = "Q4_H",
+        alias = "q4",
+        alias = "q4h",
+        alias = "q4_h"
+    )]
+    Q4,
+    /// Asymmetric KV: Keys in `Q4` (`17 u32` / 128 elems), Values in fixed Lloyd-Max 3-bit (`13 u32` = `52 B` / 128 elems).
+    #[serde(
+        alias = "K4V3H",
+        alias = "K4_V3_H",
+        alias = "k4v3",
+        alias = "k4v3h",
+        alias = "k4_v3_h"
+    )]
+    K4V3,
+    /// Asymmetric KV: Keys in `Q4` (`17 u32` / 128 elems), Values in fixed Lloyd-Max 2-bit (`9 u32` = `36 B` / 128 elems).
+    #[serde(
+        alias = "K4V2H",
+        alias = "K4_V2_H",
+        alias = "k4v2",
+        alias = "k4v2h",
+        alias = "k4_v2_h"
+    )]
+    K4V2,
 }
 
 impl KvDType {
-    pub const fn is_q8(self) -> bool {
-        matches!(self, Self::Q8_0)
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8 => "q8",
+            Self::Q4 => "q4",
+            Self::K4V3 => "k4v3",
+            Self::K4V2 => "k4v2",
+        }
     }
 
-    pub const fn is_q4h(self) -> bool {
-        matches!(self, Self::Q4H)
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" => Ok(Self::F16),
+            "q8" | "q8_0" => Ok(Self::Q8),
+            "q4" | "q4h" | "q4_h" => Ok(Self::Q4),
+            "k4v3" | "k4v3h" | "k4_v3_h" => Ok(Self::K4V3),
+            "k4v2" | "k4v2h" | "k4_v2_h" => Ok(Self::K4V2),
+            other => Err(KvError::InvalidConfig(format!(
+                "unsupported kv-dtype '{other}' (expected f16, q8, q4, k4v3, or k4v2)"
+            ))),
+        }
+    }
+
+    pub const fn is_q8(self) -> bool {
+        matches!(self, Self::Q8)
+    }
+
+    pub const fn is_q4(self) -> bool {
+        matches!(self, Self::Q4)
     }
 
     pub const fn is_asymmetric_v3(self) -> bool {
-        matches!(self, Self::K4V3H | Self::K4V2H)
+        matches!(self, Self::K4V3 | Self::K4V2)
     }
 
     pub const fn uses_fwht(self) -> bool {
-        matches!(self, Self::Q4H | Self::K4V3H | Self::K4V2H)
+        matches!(self, Self::Q4 | Self::K4V3 | Self::K4V2)
     }
 
     pub const fn v_q_bits(self) -> u32 {
         match self {
-            Self::K4V3H => 3,
-            Self::K4V2H => 2,
+            Self::K4V3 => 3,
+            Self::K4V2 => 2,
             _ => 4,
         }
     }
@@ -129,8 +175,8 @@ impl KvDType {
     pub const fn min_words_per_head(self, head_dim: usize) -> usize {
         match self {
             Self::F16 => head_dim / 2,
-            Self::Q8_0 => (head_dim / 32) * 9,
-            Self::Q4H | Self::K4V3H | Self::K4V2H => {
+            Self::Q8 => (head_dim / 32) * 9,
+            Self::Q4 | Self::K4V3 | Self::K4V2 => {
                 let nb = head_dim.div_ceil(32);
                 nb.div_ceil(4) + nb * 4
             }
@@ -140,11 +186,11 @@ impl KvDType {
     pub const fn v_min_words_per_head(self, head_dim: usize) -> usize {
         let nb = head_dim.div_ceil(32);
         match self {
-            Self::F16 | Self::Q8_0 | Self::Q4H => self.min_words_per_head(head_dim),
+            Self::F16 | Self::Q8 | Self::Q4 => self.min_words_per_head(head_dim),
             // 3b = 96 bits = 3 u32/blk + packed UE5M3 scales (`13 u32` / 128 elems).
-            Self::K4V3H => nb.div_ceil(4) + nb * 3,
+            Self::K4V3 => nb.div_ceil(4) + nb * 3,
             // 2b = 64 bits = 2 u32/blk + packed UE5M3 scales (`9 u32` / 128 elems).
-            Self::K4V2H => nb.div_ceil(4) + nb * 2,
+            Self::K4V2 => nb.div_ceil(4) + nb * 2,
         }
     }
 }
@@ -260,13 +306,13 @@ impl KvCacheConfig {
             let hd = spec.head_dim;
             let valid_hd = match dtype {
                 KvDType::F16 => (8..=1024).contains(&hd) && hd.is_multiple_of(8),
-                KvDType::Q8_0 | KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H => {
+                KvDType::Q8 | KvDType::Q4 | KvDType::K4V3 | KvDType::K4V2 => {
                     (32..=1024).contains(&hd) && hd.is_multiple_of(32)
                 }
             };
             if spec.kv_tied_k_v && dtype.is_asymmetric_v3() {
                 return Err(KvError::InvalidConfig(format!(
-                    "layer {idx} has tied K==V (MLA latent) which cannot use asymmetric {dtype:?}; use Q8_0 or F16"
+                    "layer {idx} has tied K==V (MLA latent) which cannot use asymmetric {dtype:?}; use Q8 or F16"
                 )));
             }
             if !valid_hd {
@@ -302,8 +348,8 @@ impl KvCacheConfig {
 
     pub fn row_stride_u32_for(&self, head_dim: usize) -> usize {
         let raw = self.dtype.min_words_per_head(head_dim).max(1);
-        // Q4H and asymmetric K4V3H/K4V2H stay tightly packed without padding bloat.
-        if matches!(self.dtype, KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H) {
+        // Q4 and asymmetric K4V3/K4V2 stay tightly packed without padding bloat.
+        if matches!(self.dtype, KvDType::Q4 | KvDType::K4V3 | KvDType::K4V2) {
             return raw;
         }
         let pad_words = (self.row_pad_bytes / 4).max(1);
@@ -316,7 +362,7 @@ impl KvCacheConfig {
 
     pub fn v_row_stride_u32_for(&self, head_dim: usize) -> usize {
         let raw = self.dtype.v_min_words_per_head(head_dim).max(1);
-        if matches!(self.dtype, KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H) {
+        if matches!(self.dtype, KvDType::Q4 | KvDType::K4V3 | KvDType::K4V2) {
             return raw;
         }
         let pad_words = (self.row_pad_bytes / 4).max(1);
@@ -348,9 +394,9 @@ impl KvCacheConfig {
         let spec = &self.layer_specs[layer_idx];
         if spec.kv_tied_k_v
             && spec.n_kv_heads == 1
-            && !matches!(self.dtype, KvDType::F16 | KvDType::Q8_0)
+            && !matches!(self.dtype, KvDType::F16 | KvDType::Q8)
         {
-            KvDType::Q8_0
+            KvDType::Q8
         } else {
             self.dtype
         }
@@ -361,7 +407,7 @@ impl KvCacheConfig {
         if dim == 0 {
             0
         } else {
-            KvDType::Q4H.min_words_per_head(dim)
+            KvDType::Q4.min_words_per_head(dim)
         }
     }
 
@@ -1714,7 +1760,7 @@ mod tests {
     #[test]
     fn paged_kv_prefix_reuse_and_rollback() {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-        let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 64, 128, KvDType::Q8_0).unwrap();
+        let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 64, 128, KvDType::Q8).unwrap();
         let total_blocks = cfg.max_blocks;
         let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
 
@@ -1788,7 +1834,7 @@ mod tests {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
         let specs = vec![LayerKvSpec::standard(2, 128).with_indexer_k(128); 60];
         let cfg =
-            KvCacheConfig::heterogeneous(&dev.profile, specs, 1_048_576, KvDType::Q4H).unwrap();
+            KvCacheConfig::heterogeneous(&dev.profile, specs, 1_048_576, KvDType::Q4).unwrap();
         assert_eq!(cfg.row_stride_u32(), 17);
         assert_eq!(cfg.indexer_row_stride_u32(0), 17);
         let expected = 60u64 * 1_048_576 * (2 * 2 * 68 + 68);
@@ -1800,10 +1846,10 @@ mod tests {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
         let specs = vec![LayerKvSpec::standard(4, 128); 4];
         let q4h =
-            KvCacheConfig::heterogeneous(&dev.profile, specs.clone(), 128, KvDType::Q4H).unwrap();
+            KvCacheConfig::heterogeneous(&dev.profile, specs.clone(), 128, KvDType::Q4).unwrap();
         let k4v3h =
-            KvCacheConfig::heterogeneous(&dev.profile, specs.clone(), 128, KvDType::K4V3H).unwrap();
-        let k4v2h = KvCacheConfig::heterogeneous(&dev.profile, specs, 128, KvDType::K4V2H).unwrap();
+            KvCacheConfig::heterogeneous(&dev.profile, specs.clone(), 128, KvDType::K4V3).unwrap();
+        let k4v2h = KvCacheConfig::heterogeneous(&dev.profile, specs, 128, KvDType::K4V2).unwrap();
         assert_eq!(q4h.row_stride_u32(), 17);
         assert_eq!(k4v3h.layer_v_row_stride_u32(0), 13);
         assert_eq!(k4v2h.layer_v_row_stride_u32(0), 9);
@@ -1816,17 +1862,17 @@ mod tests {
 
         let mla_specs = vec![LayerKvSpec::mla_latent(576)];
         assert!(
-            KvCacheConfig::heterogeneous(&dev.profile, mla_specs.clone(), 64, KvDType::K4V2H)
+            KvCacheConfig::heterogeneous(&dev.profile, mla_specs.clone(), 64, KvDType::K4V2)
                 .is_err()
         );
-        let q8 = KvCacheConfig::heterogeneous(&dev.profile, mla_specs, 64, KvDType::Q8_0).unwrap();
-        assert_eq!(q8.effective_layer_kv_dtype(0), KvDType::Q8_0);
+        let q8 = KvCacheConfig::heterogeneous(&dev.profile, mla_specs, 64, KvDType::Q8).unwrap();
+        assert_eq!(q8.effective_layer_kv_dtype(0), KvDType::Q8);
     }
 
     #[test]
     fn paged_kv_prefix_lru_eviction_prevents_oom() {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-        let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8_0).unwrap();
+        let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8).unwrap();
         assert_eq!(cfg.max_blocks, 4);
         let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
 
@@ -1855,7 +1901,7 @@ mod tests {
     fn paged_kv_ssd_spill_and_bit_exact_restore() {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
         let specs = vec![LayerKvSpec::standard(1, 32).with_indexer_k(32)];
-        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8_0).unwrap();
+        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8).unwrap();
         assert_eq!(cfg.max_blocks, 4);
 
         let spill_dir =
@@ -1987,7 +2033,7 @@ mod tests {
     #[test]
     fn rollback_and_error_cleanup_do_not_leak_blocks_when_seq_len_zero() {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-        let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8_0).unwrap();
+        let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8).unwrap();
         assert_eq!(cfg.max_blocks, 4);
         let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
 
@@ -2028,7 +2074,7 @@ mod tests {
     fn paged_kv_hybrid_recurrent_checkpoint_and_o1_lru() {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
         let specs = vec![LayerKvSpec::recurrent(), LayerKvSpec::standard(1, 32)];
-        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8_0).unwrap();
+        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8).unwrap();
         let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
 
         let p1: Vec<u32> = (1..=20).collect();
@@ -2067,7 +2113,7 @@ mod tests {
     #[test]
     fn prefix_reuse_and_prefix_hashes_sync_gpu_table() {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-        let mut cfg = KvCacheConfig::for_model(&dev.profile, 1, 2, 128, 64, KvDType::Q4H).unwrap();
+        let mut cfg = KvCacheConfig::for_model(&dev.profile, 1, 2, 128, 64, KvDType::Q4).unwrap();
         cfg.block_size = 16;
         let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
 
@@ -2193,7 +2239,7 @@ mod tests {
     #[test]
     fn kv_compaction_attention_matching_merges_values_and_shifts_rope_f16_and_q8() {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-        for dtype in [KvDType::F16, KvDType::Q8_0] {
+        for dtype in [KvDType::F16, KvDType::Q8] {
             let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, dtype).unwrap();
             let stride = cfg.layer_row_stride_u32(0);
             let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
@@ -2234,7 +2280,7 @@ mod tests {
                         };
                         (enc(&k_f32), enc(&v_f32))
                     }
-                    KvDType::Q8_0 => {
+                    KvDType::Q8 => {
                         let enc = |xs: &[f32]| -> Vec<u32> {
                             let max_abs = xs.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
                             let d = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
@@ -2254,7 +2300,7 @@ mod tests {
                         };
                         (enc(&k_f32), enc(&v_f32))
                     }
-                    KvDType::Q4H | KvDType::K4V3H | KvDType::K4V2H => unreachable!(),
+                    KvDType::Q4 | KvDType::K4V3 | KvDType::K4V2 => unreachable!(),
                 };
                 let gk = dev.create_u32(&k_words);
                 let gv = dev.create_u32(&v_words);
@@ -2370,7 +2416,7 @@ mod tests {
     fn paged_kv_ssd_batched_parallel_restore_and_async_writeback() {
         let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
         let specs = vec![LayerKvSpec::standard(1, 32).with_indexer_k(32)];
-        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8_0).unwrap();
+        let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8).unwrap();
         assert_eq!(cfg.max_blocks, 4);
 
         let spill_dir = std::env::temp_dir().join(format!(
@@ -2503,5 +2549,33 @@ mod tests {
 
         drop(cache);
         let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn kv_dtype_parse_and_names() {
+        assert_eq!(KvDType::F16.name(), "f16");
+        assert_eq!(KvDType::Q8.name(), "q8");
+        assert_eq!(KvDType::Q4.name(), "q4");
+        assert_eq!(KvDType::K4V3.name(), "k4v3");
+        assert_eq!(KvDType::K4V2.name(), "k4v2");
+
+        for (raw, expected) in [
+            ("f16", KvDType::F16),
+            ("fp16", KvDType::F16),
+            ("q8", KvDType::Q8),
+            ("q8_0", KvDType::Q8),
+            ("q4", KvDType::Q4),
+            ("q4h", KvDType::Q4),
+            ("q4_h", KvDType::Q4),
+            ("k4v3", KvDType::K4V3),
+            ("k4v3h", KvDType::K4V3),
+            ("k4_v3_h", KvDType::K4V3),
+            ("k4v2", KvDType::K4V2),
+            ("k4v2h", KvDType::K4V2),
+            ("k4_v2_h", KvDType::K4V2),
+        ] {
+            assert_eq!(KvDType::parse(raw).unwrap(), expected, "raw={raw}");
+        }
+        assert!(KvDType::parse("unknown_kv").is_err());
     }
 }

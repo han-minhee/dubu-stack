@@ -7,7 +7,7 @@
   "split_max_size": "40G",
   "context": 131072,
   "slots": 1,
-  "cache": "q8_0",
+  "cache": "q8",
   "reasoning": "on",
   "requires_kv_layout": true,
   "variants": {
@@ -27,7 +27,7 @@
   "dubu_recipes": {
     "inkling2-small-4node-hq": {
       "tp": 4,
-      "kv_dtype": "q8_0",
+      "kv_dtype": "q8",
       "context": 131072
     }
   }

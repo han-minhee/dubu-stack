@@ -38,9 +38,9 @@ pub enum EvalAction {
     Run(Box<EvalRunArgs>),
     /// Benchmark isolated layers, sub-model slices, or operator breakdowns for dev optimization
     Layers(Box<EvalLayersArgs>),
-    /// Capture a portable .dubu-acts per-layer hidden-state reference snapshot
+    /// Capture a portable .dubu-act per-layer hidden-state reference snapshot
     SnapshotActs(Box<SnapshotActsArgs>),
-    /// Capture a portable .dubu-logits reference snapshot from a baseline model
+    /// Capture a portable .dubu-log reference snapshot from a baseline model
     SnapshotLogits(Box<SnapshotLogitsArgs>),
     /// Compare baseline and candidate benchmark runs against a promotion gate
     Compare(CompareArgs),
@@ -52,7 +52,7 @@ pub enum EvalAction {
 
 #[derive(Args)]
 pub struct EvalRunArgs {
-    /// Local GGUF or .dubu-shard model path (native dubu-engine target)
+    /// Local GGUF or .dubu model path (native dubu-engine target)
     #[arg(short = 'm', long)]
     pub model: Option<PathBuf>,
     /// HTTP OpenAI/llama.cpp server base URL (e.g. http://127.0.0.1:8080)
@@ -79,7 +79,7 @@ pub struct EvalRunArgs {
     /// Layer selection when scoping/profiling: all, 5, 0,1,15, or 0..4 / 0..=3
     #[arg(long, default_value = "all")]
     pub layers: String,
-    /// Fast partial weight loading: only load first K layers from GGUF/.dubu-shard
+    /// Fast partial weight loading: only load first K layers from GGUF/.dubu
     #[arg(long)]
     pub load_layers: Option<usize>,
     /// Collect per-operator GPU timing breakdown on selected layers (sync_profile)
@@ -106,17 +106,17 @@ pub struct EvalRunArgs {
     /// Exclude final RMSNorm + LM head in scoped layer/partial pass
     #[arg(long, default_value_t = false)]
     pub no_head: bool,
-    /// Save per-layer hidden activations (.dubu-acts) while running
+    /// Save per-layer hidden activations (.dubu-act) while running
     #[arg(long)]
     pub save_acts: Option<PathBuf>,
-    /// Reference .dubu-acts snapshot for per-layer cosine/Rel-L2/SQNR drift scoring
+    /// Reference .dubu-act snapshot for per-layer cosine/Rel-L2/SQNR drift scoring
     #[arg(long)]
     pub ref_acts: Option<PathBuf>,
     /// Context length capacity for native engine (or declared max_context_len for HTTP)
     #[arg(long, default_value_t = 4096)]
     pub ctx: usize,
-    /// KV cache dtype (f16, q8_0, q4_h, k4v3h, k4v2h)
-    #[arg(long, default_value = "q8_0")]
+    /// KV cache dtype (f16, q8, q4, k4v3, k4v2)
+    #[arg(long, default_value = "q8")]
     pub kv_dtype: String,
     /// Disable UMA SoA repacking
     #[arg(long, default_value_t = false)]
@@ -154,10 +154,10 @@ pub struct EvalRunArgs {
     /// Stride between consecutive chunks
     #[arg(long, default_value_t = 256)]
     pub stride: usize,
-    /// Reference .dubu-logits snapshot for exact KLD / JSD / Top-1 flip scoring
+    /// Reference .dubu-log snapshot for exact KLD / JSD / Top-1 flip scoring
     #[arg(long)]
     pub ref_logits: Option<PathBuf>,
-    /// Optionally save this run's .dubu-logits snapshot while evaluating
+    /// Optionally save this run's .dubu-log snapshot while evaluating
     #[arg(long)]
     pub save_logits: Option<PathBuf>,
     /// Storage mode for --save-logits: topk or full-f16
@@ -224,7 +224,7 @@ pub struct EvalRunArgs {
 
 #[derive(Args)]
 pub struct EvalLayersArgs {
-    /// Local GGUF or .dubu-shard model path (native dubu-engine target)
+    /// Local GGUF or .dubu model path (native dubu-engine target)
     #[arg(short = 'm', long)]
     pub model: PathBuf,
     /// Human-readable label for this run
@@ -236,7 +236,7 @@ pub struct EvalLayersArgs {
     /// Layer selection: all, 5, 0,1,15, or 0..4 / 0..=3
     #[arg(long, default_value = "all")]
     pub layers: String,
-    /// Fast partial weight loading: only load first K layers from GGUF/.dubu-shard
+    /// Fast partial weight loading: only load first K layers from GGUF/.dubu
     #[arg(long)]
     pub load_layers: Option<usize>,
     /// Comma-separated KV positions to sweep
@@ -266,17 +266,17 @@ pub struct EvalLayersArgs {
     /// Exclude final RMSNorm + LM head in forward pass
     #[arg(long, default_value_t = false)]
     pub no_head: bool,
-    /// Save per-layer hidden activations (.dubu-acts)
+    /// Save per-layer hidden activations (.dubu-act)
     #[arg(long)]
     pub save_acts: Option<PathBuf>,
-    /// Compare against a reference .dubu-acts activation snapshot
+    /// Compare against a reference .dubu-act activation snapshot
     #[arg(long)]
     pub ref_acts: Option<PathBuf>,
     /// Context length capacity for native engine
     #[arg(long, default_value_t = 4096)]
     pub ctx: usize,
-    /// KV cache dtype (f16, q8_0, q4_h, k4v3h, k4v2h)
-    #[arg(long, default_value = "q8_0")]
+    /// KV cache dtype (f16, q8, q4, k4v3, k4v2)
+    #[arg(long, default_value = "q8")]
     pub kv_dtype: String,
     /// Disable UMA SoA repacking
     #[arg(long, default_value_t = false)]
@@ -304,7 +304,7 @@ pub struct EvalLayersArgs {
 
 #[derive(Args)]
 pub struct SnapshotActsArgs {
-    /// Local GGUF or .dubu-shard reference model path
+    /// Local GGUF or .dubu reference model path
     #[arg(short = 'm', long)]
     pub model: PathBuf,
     /// Human-readable label for snapshot header
@@ -321,7 +321,7 @@ pub struct SnapshotActsArgs {
     pub prompt: Option<String>,
     #[arg(long, default_value_t = 4096)]
     pub ctx: usize,
-    #[arg(long, default_value = "q8_0")]
+    #[arg(long, default_value = "q8")]
     pub kv_dtype: String,
     #[arg(long, default_value_t = false)]
     pub no_repack: bool,
@@ -349,7 +349,7 @@ pub struct SnapshotLogitsArgs {
     pub label: Option<String>,
     #[arg(long, default_value_t = 4096)]
     pub ctx: usize,
-    #[arg(long, default_value = "q8_0")]
+    #[arg(long, default_value = "q8")]
     pub kv_dtype: String,
     #[arg(long, default_value_t = false)]
     pub no_repack: bool,

@@ -167,7 +167,7 @@ async fn server_appliance_and_openai_endpoints_work() {
             id: "test-qwen3".into(),
             path: gguf_path.clone(),
             max_context_len: 256,
-            kv_dtype: KvDType::Q8_0,
+            kv_dtype: KvDType::Q8,
             repack_soa: true,
             max_batch: None,
             ssd_offload: SsdOffloadConfig::default(),
@@ -336,8 +336,7 @@ async fn server_appliance_and_openai_endpoints_work() {
 
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);
-    let _ =
-        std::fs::remove_file(gguf_path.with_file_name("dubu_server_test_model.gguf.dubu-cache"));
+    let _ = std::fs::remove_file(gguf_path.with_file_name("dubu_server_test_model.gguf.dubu-soa"));
 }
 
 #[tokio::test]
@@ -443,7 +442,7 @@ async fn server_compact_endpoints_and_request_kv_compaction_work() {
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);
     let _ = std::fs::remove_file(
-        gguf_path.with_file_name("dubu_server_compact_test_model.gguf.dubu-cache"),
+        gguf_path.with_file_name("dubu_server_compact_test_model.gguf.dubu-soa"),
     );
 }
 
@@ -463,7 +462,7 @@ async fn server_enforces_backpressure_and_lru_model_eviction() {
                 id: "m1".into(),
                 path: gguf_path.clone(),
                 max_context_len: 128,
-                kv_dtype: KvDType::Q8_0,
+                kv_dtype: KvDType::Q8,
                 repack_soa: true,
                 max_batch: Some(16),
                 ssd_offload: SsdOffloadConfig::default(),
@@ -474,7 +473,7 @@ async fn server_enforces_backpressure_and_lru_model_eviction() {
                 id: "m2".into(),
                 path: gguf_path.clone(),
                 max_context_len: 128,
-                kv_dtype: KvDType::Q8_0,
+                kv_dtype: KvDType::Q8,
                 repack_soa: true,
                 max_batch: Some(16),
                 ssd_offload: SsdOffloadConfig::default(),
@@ -518,9 +517,8 @@ async fn server_enforces_backpressure_and_lru_model_eviction() {
 
     srv.abort();
     let _ = std::fs::remove_file(&gguf_path);
-    let _ = std::fs::remove_file(
-        gguf_path.with_file_name("dubu_server_lru_test_model.gguf.dubu-cache"),
-    );
+    let _ =
+        std::fs::remove_file(gguf_path.with_file_name("dubu_server_lru_test_model.gguf.dubu-soa"));
 }
 
 #[test]
@@ -724,7 +722,7 @@ async fn responses_and_realtime_websocket_work_end_to_end() {
                 id: "live-qwen4".into(),
                 path: gguf_path,
                 max_context_len: 256,
-                kv_dtype: KvDType::Q8_0,
+                kv_dtype: KvDType::Q8,
                 repack_soa: true,
                 max_batch: None,
                 ssd_offload: SsdOffloadConfig::default(),

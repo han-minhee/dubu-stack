@@ -4,7 +4,7 @@ Stage both stock GGUF parts on each HIP worker. Verify the [shard digests](../de
 
 ```sh
 dubu --backend hip serve -m "$MODEL_DIR/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf" \
-  --model-id qwen4-35b-a3b --ctx 1048576 --kv-dtype q8_0 \
+  --model-id qwen4-35b-a3b --ctx 1048576 --kv-dtype q8 \
   --host 127.0.0.1 --port 18971 --max-concurrent 8 --ssd-offload auto
 ```
 

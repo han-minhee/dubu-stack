@@ -46,7 +46,7 @@ fn budget_recipe_parses_and_plans_dense_model() {
     assert!(
         matches!(
             plan.tensor_dtypes["output.weight"],
-            DType::Q8_0 | DType::U_PROG24
+            DType::Q8_0 | DType::DQ4
         ),
         "expected high-precision output.weight in budget plan, got {:?}",
         plan.tensor_dtypes["output.weight"]
@@ -141,20 +141,20 @@ fn inkling2_small_4node_hq_budget_fits_strix_halo() {
         "budget plan should fit on 110 GiB per node (TP=4)"
     );
     assert!(
-        plan.kv.dtype_name.eq_ignore_ascii_case("q8_0"),
-        "expected Q8_0 KV recommendation, got {}",
+        plan.kv.dtype_name.eq_ignore_ascii_case("q8"),
+        "expected Q8 KV recommendation, got {}",
         plan.kv.dtype_name
     );
     assert!(
         matches!(
             plan.tensor_dtypes["output.weight"],
-            DType::Q8_0 | DType::U_PROG24
+            DType::Q8_0 | DType::DQ4
         ),
         "expected high-precision output.weight in budget plan, got {:?}",
         plan.tensor_dtypes["output.weight"]
     );
     assert!(
-        plan.tensor_dtypes.values().all(|&dt| dt != DType::U2_I8),
+        plan.tensor_dtypes.values().all(|&dt| dt != DType::DQ2),
         "dense budget plan must not use 2-bit U2_I8"
     );
     assert_eq!(
@@ -163,7 +163,7 @@ fn inkling2_small_4node_hq_budget_fits_strix_halo() {
     );
     assert_eq!(
         QuantRecipe::Inkling2Small4NodeHq.tensor_dtype("blk.20.ffn_gate_exps.weight", Some(20)),
-        DType::U_PROG24
+        DType::DQ4
     );
     assert_eq!(plan.tensor_dtypes["blk.0.attn_k_conv.weight"], DType::F32);
     assert_eq!(
@@ -569,7 +569,7 @@ fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let ref_kv_cfg = ref_model
         .config
-        .kv_cache_config(&dev.profile, 32, KvDType::Q8_0)
+        .kv_cache_config(&dev.profile, 32, KvDType::Q8)
         .unwrap();
     let mut ref_kv = PagedKvCache::new(&dev, ref_kv_cfg).unwrap();
     let mut ref_seq = ref_kv.new_sequence(&dev);
@@ -582,8 +582,8 @@ fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
         .unwrap();
     let ref_logits = ref_model.read_logits(&ref_scr).unwrap()[..vocab_unpadded].to_vec();
 
-    let r0_path = out_dir.join("rank0.dubu-shard");
-    let r1_path = out_dir.join("rank1.dubu-shard");
+    let r0_path = out_dir.join("rank0-of-2.dubu");
+    let r1_path = out_dir.join("rank1-of-2.dubu");
     let comms = create_inproc_world(2, WireDType::F32);
     let paths = [&r0_path, &r1_path];
     let results: Vec<(Vec<f32>, u32)> = std::thread::scope(|s| {
@@ -603,12 +603,7 @@ fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
                     .unwrap();
                     let kv_cfg = model
                         .config
-                        .kv_cache_config_dist(
-                            &dev_r.profile,
-                            32,
-                            KvDType::Q8_0,
-                            model.dist.as_ref(),
-                        )
+                        .kv_cache_config_dist(&dev_r.profile, 32, KvDType::Q8, model.dist.as_ref())
                         .unwrap();
                     let mut kv = PagedKvCache::new(&dev_r, kv_cfg).unwrap();
                     let mut seq = kv.new_sequence(&dev_r);
@@ -716,7 +711,7 @@ fn ernie55_flash_2node_hq_budget_fits_strix_halo() {
     );
     assert_eq!(
         hq.tensor_dtype("blk.1.ffn_gate_exps.weight", Some(1)),
-        DType::U_PROG24
+        DType::DQ4
     );
     assert_eq!(
         hq.tensor_dtype("blk.1.ffn_down_exps.weight", Some(1)),
@@ -724,7 +719,7 @@ fn ernie55_flash_2node_hq_budget_fits_strix_halo() {
     );
     assert_eq!(
         hq.tensor_dtype("blk.10.ffn_down_exps.weight", Some(10)),
-        DType::U_PROG24
+        DType::DQ4
     );
     assert_eq!(
         hq.tensor_dtype("blk.42.ffn_down_exps.weight", Some(42)),
@@ -1206,8 +1201,8 @@ fn ernie55_quantize_and_tp2_gpu_parity() {
     assert_eq!(ref_seq.seq_len, 9);
     let ref_logits = ref_model.read_logits(&ref_scr).unwrap()[..vocab].to_vec();
 
-    let r0_path = out_dir.join("rank0.dubu-shard");
-    let r1_path = out_dir.join("rank1.dubu-shard");
+    let r0_path = out_dir.join("rank0-of-2.dubu");
+    let r1_path = out_dir.join("rank1-of-2.dubu");
     let comms = create_inproc_world(2, WireDType::F32);
     let paths = [&r0_path, &r1_path];
     let results: Vec<(Vec<f32>, u32)> = std::thread::scope(|s| {
@@ -1375,7 +1370,7 @@ fn ernie55_2d_attn_output_a_slices_into_o_groups() {
     .unwrap();
 
     for rank in 0..2 {
-        let shard = DubuShardFile::open(out_dir.join(format!("rank{rank}.dubu-shard"))).unwrap();
+        let shard = DubuShardFile::open(out_dir.join(format!("rank{rank}-of-2.dubu"))).unwrap();
         assert!(!shard.has_tensor("blk.0.attn_output_a.weight"));
         assert!(shard.has_tensor("blk.0.attn_output_a.0.weight"));
         assert!(shard.has_tensor("blk.0.attn_output_a.1.weight"));
@@ -1847,11 +1842,11 @@ fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
         .unwrap();
     }
 
-    let r0_tp1 = DubuShardFile::open(tp1_dir.join("rank0.dubu-shard")).unwrap();
+    let r0_tp1 = DubuShardFile::open(tp1_dir.join("model.dubu")).unwrap();
     assert!(!r0_tp1.has_tensor("vision.blocks.0.attn.wo.weight"));
     assert!(!r0_tp1.has_tensor("mtp.0.norm.weight"));
-    assert!(tp1_dir.join("engram.dubu-shard").is_file());
-    assert!(tp2_dir.join("engram.dubu-shard").is_file());
+    assert!(tp1_dir.join("engram.dubu").is_file());
+    assert!(tp2_dir.join("engram.dubu").is_file());
 
     let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
     let load_opts_ssd = LoadOptions {
@@ -1896,8 +1891,8 @@ fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
         "TP1 logits contain NaN/Inf"
     );
 
-    let p0 = tp2_dir.join("rank0.dubu-shard");
-    let p1 = tp2_dir.join("rank1.dubu-shard");
+    let p0 = tp2_dir.join("rank0-of-2.dubu");
+    let p1 = tp2_dir.join("rank1-of-2.dubu");
     let comms = create_inproc_world(2, WireDType::F32);
     let paths = [&p0, &p1];
     let results: Vec<Vec<f32>> = std::thread::scope(|s| {
@@ -2019,10 +2014,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
     gw.write_to(&gguf_path).unwrap();
 
     let gguf = GgufFile::open(&gguf_path).unwrap();
-    let shard_paths = [
-        work_dir.join("r0.dubu-shard"),
-        work_dir.join("r1.dubu-shard"),
-    ];
+    let shard_paths = [work_dir.join("r0.dubu"), work_dir.join("r1.dubu")];
     let mut writers: Vec<DubuShardWriter> = shard_paths
         .iter()
         .enumerate()
@@ -2295,7 +2287,7 @@ fn gemma4_budget_block_ldlq_shard_parity() {
         .unwrap();
     let ref_logits = ref_model.read_logits(&ref_scr).unwrap()[..vocab].to_vec();
 
-    let sh = DubuShardFile::open(out_dir.join("rank0.dubu-shard")).unwrap();
+    let sh = DubuShardFile::open(out_dir.join("model.dubu")).unwrap();
     let sh_model =
         TransformerModel::from_uma_shard_dist(dev.clone(), &sh, &LoadOptions::default(), None)
             .unwrap();
@@ -2488,14 +2480,14 @@ fn moe_u3_sliced_shard_forward_parity() {
     })
     .unwrap();
 
-    let sh = DubuShardFile::open(out_dir.join("rank0.dubu-shard")).unwrap();
+    let sh = DubuShardFile::open(out_dir.join("model.dubu")).unwrap();
     assert_eq!(
         sh.tensor("blk.0.ffn_gate_exps.weight").unwrap().dtype,
-        DType::U3_SLICED
+        DType::DQ3
     );
     assert_eq!(
         sh.tensor("blk.0.ffn_down_exps.weight").unwrap().dtype,
-        DType::U_PROG24
+        DType::DQ4
     );
 
     let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
@@ -2983,15 +2975,15 @@ fn hy4_flash_quantize_and_tp2_gpu_parity() {
     })
     .unwrap();
 
-    let sh0 = DubuShardFile::open(out_dir.join("rank0.dubu-shard")).unwrap();
-    let sh1 = DubuShardFile::open(out_dir.join("rank1.dubu-shard")).unwrap();
+    let sh0 = DubuShardFile::open(out_dir.join("rank0-of-2.dubu")).unwrap();
+    let sh1 = DubuShardFile::open(out_dir.join("rank1-of-2.dubu")).unwrap();
     assert_eq!(
         sh0.tensor("blk.0.attn_k_b.weight").unwrap().dtype,
         DType::Q8_0
     );
     assert!(matches!(
         sh0.tensor("blk.1.ffn_gate_exps.weight").unwrap().dtype,
-        DType::U3_SLICED | DType::U2_I8 | DType::U_PROG24 | DType::Q8_0
+        DType::DQ3 | DType::DQ2 | DType::DQ4 | DType::Q8_0
     ));
 
     let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
@@ -3085,28 +3077,28 @@ fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
         .collect();
     let imp: Vec<f32> = (0..cols).map(|c| 1.0 + (c as f32) * 0.05).collect();
 
-    let (p4, planes4) = encode_plane_matrix(&w, rows, cols, DType::U_PROG24, Some(&imp)).unwrap();
-    let (p3, planes3) = encode_plane_matrix(&w, rows, cols, DType::U3_SLICED, Some(&imp)).unwrap();
-    let (p2, planes2) = encode_plane_matrix(&w, rows, cols, DType::U2_I8, Some(&imp)).unwrap();
+    let (p4, planes4) = encode_plane_matrix(&w, rows, cols, DType::DQ4, Some(&imp)).unwrap();
+    let (p3, planes3) = encode_plane_matrix(&w, rows, cols, DType::DQ3, Some(&imp)).unwrap();
+    let (p2, planes2) = encode_plane_matrix(&w, rows, cols, DType::DQ2, Some(&imp)).unwrap();
     assert_eq!(p4, rows);
     assert_eq!(p3, rows);
     assert_eq!(p2, rows);
 
     let probs = vec![0.40, 0.25, 0.15, 0.08, 0.05, 0.03, 0.025, 0.015];
-    let one_hot_bytes = exact_matrix_bytes(rows, cols, DType::U_PROG24) as u64;
-    let one_mid_bytes = exact_matrix_bytes(rows, cols, DType::U3_SLICED) as u64;
+    let one_hot_bytes = exact_matrix_bytes(rows, cols, DType::DQ4) as u64;
+    let one_mid_bytes = exact_matrix_bytes(rows, cols, DType::DQ3) as u64;
     let budget = one_hot_bytes * 2 + one_mid_bytes * 2;
     let plan = dubu_core::solve_expert_mixed_precision_plan(
         rows,
         cols,
         &probs,
         budget,
-        DType::U_PROG24,
-        DType::U3_SLICED,
-        DType::U2_I8,
+        DType::DQ4,
+        DType::DQ3,
+        DType::DQ2,
     );
-    assert!(plan.entries.iter().any(|e| e.dtype == DType::U_PROG24));
-    assert!(plan.entries.iter().any(|e| e.dtype == DType::U2_I8));
+    assert!(plan.entries.iter().any(|e| e.dtype == DType::DQ4));
+    assert!(plan.entries.iter().any(|e| e.dtype == DType::DQ2));
 
     let mut coalesced = Vec::new();
     for (_, bytes) in &planes2 {
@@ -3115,7 +3107,7 @@ fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
     let dir =
         std::env::temp_dir().join(format!("dubu_cli_minimax_ssd_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    let shard_path = dir.join("rank0.dubu-shard");
+    let shard_path = dir.join("model.dubu");
     let mut sw = DubuShardWriter::create(
         &shard_path,
         "minimax-m3",
@@ -3135,7 +3127,7 @@ fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
     let written = write_coalesced_cold_expert_clusters(
         &mut sw,
         0,
-        &[(7usize, DType::U2_I8, rows, cols, coalesced.clone())],
+        &[(7usize, DType::DQ2, rows, cols, coalesced.clone())],
     )
     .unwrap();
     assert_eq!(written, 1);
@@ -3564,10 +3556,10 @@ fn nemochonk_budget_quantize_parity() {
     })
     .unwrap();
 
-    let sh0 = DubuShardFile::open(out_dir.join("rank0.dubu-shard")).unwrap();
+    let sh0 = DubuShardFile::open(out_dir.join("model.dubu")).unwrap();
     assert!(matches!(
         sh0.tensor("blk.2.ffn_up_exps.weight").unwrap().dtype,
-        DType::U3_SLICED | DType::U2_I8 | DType::U_PROG24 | DType::Q8_0
+        DType::DQ3 | DType::DQ2 | DType::DQ4 | DType::Q8_0
     ));
 
     let dev = UmaDevice::init(BackendPreference::Auto).expect("GPU device required");
@@ -3576,7 +3568,7 @@ fn nemochonk_budget_quantize_parity() {
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
     let ref_kv_cfg = ref_model
         .config
-        .kv_cache_config(&dev.profile, 32, KvDType::Q8_0)
+        .kv_cache_config(&dev.profile, 32, KvDType::Q8)
         .unwrap();
     let mut ref_kv = PagedKvCache::new(&dev, ref_kv_cfg).unwrap();
     let mut ref_seq = ref_kv.new_sequence(&dev);
@@ -3593,7 +3585,7 @@ fn nemochonk_budget_quantize_parity() {
             .unwrap();
     let sh_kv_cfg = sh_model
         .config
-        .kv_cache_config(&dev.profile, 32, KvDType::Q8_0)
+        .kv_cache_config(&dev.profile, 32, KvDType::Q8)
         .unwrap();
     let mut sh_kv = PagedKvCache::new(&dev, sh_kv_cfg).unwrap();
     let mut sh_seq = sh_kv.new_sequence(&dev);

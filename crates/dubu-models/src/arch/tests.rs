@@ -2239,7 +2239,7 @@ fn synthetic_minimax_m3_q4h_indexer_dense_and_sparse_parity() {
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
 
-    for kv_dt in [KvDType::F16, KvDType::Q4H] {
+    for kv_dt in [KvDType::F16, KvDType::Q4] {
         let kv_cfg = cfg.kv_cache_config(&dev.profile, 32, kv_dt).unwrap();
         let mut kv = PagedKvCache::new(&dev, kv_cfg.clone()).unwrap();
         let mut seq = kv.new_sequence(&dev);
@@ -2292,9 +2292,7 @@ fn synthetic_minimax_m3_q4h_indexer_dense_and_sparse_parity() {
     // Regression test: Q4H MSA prefix-cache reuse + multi-token batch prefill tail
     // (ensures `seq.gpu_table` prefix slots are synced before `msa_score_blocks_q4h_kernel`).
     {
-        let kv_cfg = cfg
-            .kv_cache_config(&dev.profile, 128, KvDType::Q4H)
-            .unwrap();
+        let kv_cfg = cfg.kv_cache_config(&dev.profile, 128, KvDType::Q4).unwrap();
         let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
         let mut scratch = ExecutionScratch::new(&dev, &cfg, 32);
         let cold: Vec<u32> = (0..20)
@@ -2411,7 +2409,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                        dt: DType,
                        axis: Option<u8>| {
         match dt {
-            DType::U_PROG24 => {
+            DType::DQ4 => {
                 let rep = quantize_uprog24(w, rows, cols).unwrap();
                 writer
                     .add_tensor(
@@ -2506,9 +2504,9 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
     let output_norm = rng.norm_vec(h);
 
     let pid = std::process::id();
-    let p_tp1 = std::env::temp_dir().join(format!("uma_m3_tp1_{pid}.dubu-shard"));
-    let p_r0 = std::env::temp_dir().join(format!("uma_m3_r0_{pid}.dubu-shard"));
-    let p_r1 = std::env::temp_dir().join(format!("uma_m3_r1_{pid}.dubu-shard"));
+    let p_tp1 = std::env::temp_dir().join(format!("uma_m3_tp1_{pid}.dubu"));
+    let p_r0 = std::env::temp_dir().join(format!("uma_m3_r0_{pid}.dubu"));
+    let p_r1 = std::env::temp_dir().join(format!("uma_m3_r1_{pid}.dubu"));
 
     let mut tp1_w = vec![
         DubuShardWriter::create(
@@ -2561,7 +2559,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
             vocab,
             h,
             &output_w,
-            DType::U_PROG24,
+            DType::DQ4,
             Some(0),
         );
         write_1d(writers, "output_norm.weight", &output_norm);
@@ -2587,7 +2585,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                 nh * hd,
                 h,
                 &wq,
-                DType::U_PROG24,
+                DType::DQ4,
                 Some(0),
             );
             write_2d(
@@ -2596,7 +2594,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                 nkv * hd,
                 h,
                 &wk,
-                DType::U_PROG24,
+                DType::DQ4,
                 Some(0),
             );
             write_2d(
@@ -2605,7 +2603,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                 nkv * hd,
                 h,
                 &wv,
-                DType::U_PROG24,
+                DType::DQ4,
                 Some(0),
             );
             write_2d(
@@ -2614,7 +2612,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                 h,
                 nh * hd,
                 &wo,
-                DType::U_PROG24,
+                DType::DQ4,
                 Some(1),
             );
         }
@@ -2657,7 +2655,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                     dense_inter,
                     h,
                     &fg,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(0),
                 );
                 write_2d(
@@ -2666,7 +2664,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                     dense_inter,
                     h,
                     &fu,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(0),
                 );
                 write_2d(
@@ -2675,7 +2673,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                     h,
                     dense_inter,
                     &fd,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(1),
                 );
             }
@@ -2705,7 +2703,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                     s_inter,
                     h,
                     &sg,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(0),
                 );
                 write_2d(
@@ -2714,7 +2712,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                     s_inter,
                     h,
                     &su,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(0),
                 );
                 write_2d(
@@ -2723,7 +2721,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                     h,
                     s_inter,
                     &sd,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(1),
                 );
 
@@ -2760,7 +2758,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                         }
                         wr.add_tensor(
                             tname,
-                            DType::U3_SLICED,
+                            DType::DQ3,
                             vec![n_experts, sr, sc],
                             padded,
                             Some(axis),
@@ -2787,7 +2785,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
         .unwrap();
     let kv_cfg1 = m1
         .config
-        .kv_cache_config_dist(&dev.profile, 32, KvDType::Q4H, None)
+        .kv_cache_config_dist(&dev.profile, 32, KvDType::Q4, None)
         .unwrap();
     let mut kv1 = PagedKvCache::new(&dev, kv_cfg1).unwrap();
     let mut seq1 = kv1.new_sequence(&dev);
@@ -2822,7 +2820,7 @@ fn synthetic_minimax_m3_uma_shard_tp2_inproc_parity() {
                             .kv_cache_config_dist(
                                 &dev_r.profile,
                                 32,
-                                KvDType::Q4H,
+                                KvDType::Q4,
                                 model.dist.as_ref(),
                             )
                             .unwrap();
@@ -2942,7 +2940,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                        w: &[f32],
                        dt: DType,
                        axis: Option<u8>| match dt {
-        DType::U_PROG24 => {
+        DType::DQ4 => {
             let rep = quantize_uprog24(w, rows, cols).unwrap();
             writer
                 .add_tensor(
@@ -3038,9 +3036,9 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
     };
 
     let pid = std::process::id();
-    let p_tp1 = std::env::temp_dir().join(format!("uma_m3_het_tp1_{pid}.dubu-shard"));
-    let p_r0 = std::env::temp_dir().join(format!("uma_m3_het_r0_{pid}.dubu-shard"));
-    let p_r1 = std::env::temp_dir().join(format!("uma_m3_het_r1_{pid}.dubu-shard"));
+    let p_tp1 = std::env::temp_dir().join(format!("uma_m3_het_tp1_{pid}.dubu"));
+    let p_r0 = std::env::temp_dir().join(format!("uma_m3_het_r0_{pid}.dubu"));
+    let p_r1 = std::env::temp_dir().join(format!("uma_m3_het_r1_{pid}.dubu"));
     let mut tp1_w = vec![
         DubuShardWriter::create(
             &p_tp1,
@@ -3095,7 +3093,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
             vocab,
             h,
             &output_w,
-            DType::U_PROG24,
+            DType::DQ4,
             Some(0),
         );
         write_1d(writers, "output_norm.weight", &output_norm);
@@ -3120,7 +3118,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                 nh * hd,
                 h,
                 &wq,
-                DType::U_PROG24,
+                DType::DQ4,
                 Some(0),
             );
             write_2d(
@@ -3129,7 +3127,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                 nkv * hd,
                 h,
                 &wk,
-                DType::U_PROG24,
+                DType::DQ4,
                 Some(0),
             );
             write_2d(
@@ -3138,7 +3136,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                 nkv * hd,
                 h,
                 &wv,
-                DType::U_PROG24,
+                DType::DQ4,
                 Some(0),
             );
             write_2d(
@@ -3147,7 +3145,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                 h,
                 nh * hd,
                 &wo,
-                DType::U_PROG24,
+                DType::DQ4,
                 Some(1),
             );
         }
@@ -3190,7 +3188,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                     dense_inter,
                     h,
                     &fg,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(0),
                 );
                 write_2d(
@@ -3199,7 +3197,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                     dense_inter,
                     h,
                     &fu,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(0),
                 );
                 write_2d(
@@ -3208,7 +3206,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                     h,
                     dense_inter,
                     &fd,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(1),
                 );
             }
@@ -3238,7 +3236,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                     s_inter,
                     h,
                     &sg,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(0),
                 );
                 write_2d(
@@ -3247,7 +3245,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                     s_inter,
                     h,
                     &su,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(0),
                 );
                 write_2d(
@@ -3256,7 +3254,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                     h,
                     s_inter,
                     &sd,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     Some(1),
                 );
 
@@ -3304,7 +3302,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                         if is_down {
                             wr.add_tensor(
                                 tname,
-                                DType::U_PROG24,
+                                DType::DQ4,
                                 vec![n_experts, sr, sc],
                                 padded,
                                 Some(axis),
@@ -3314,7 +3312,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                         } else {
                             wr.add_tensor(
                                 tname,
-                                DType::U3_SLICED,
+                                DType::DQ3,
                                 vec![n_experts, sr, sc],
                                 padded,
                                 Some(axis),
@@ -3337,7 +3335,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
         .unwrap();
     let kv_cfg1 = m1
         .config
-        .kv_cache_config_dist(&dev.profile, 32, KvDType::Q4H, None)
+        .kv_cache_config_dist(&dev.profile, 32, KvDType::Q4, None)
         .unwrap();
     let mut kv1 = PagedKvCache::new(&dev, kv_cfg1).unwrap();
     let mut seq1 = kv1.new_sequence(&dev);
@@ -3367,7 +3365,7 @@ fn synthetic_minimax_m3_uma_shard_heterogeneous_moe_parity() {
                     .unwrap();
                     let kv_cfg = model
                         .config
-                        .kv_cache_config_dist(&dev_r.profile, 32, KvDType::Q4H, model.dist.as_ref())
+                        .kv_cache_config_dist(&dev_r.profile, 32, KvDType::Q4, model.dist.as_ref())
                         .unwrap();
                     let mut kv = PagedKvCache::new(&dev_r, kv_cfg).unwrap();
                     let mut seq = kv.new_sequence(&dev_r);
@@ -3656,10 +3654,8 @@ fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
     let cfg = ModelConfig::from_gguf(&gguf).unwrap();
     let cpu = CpuQwen4Model::from_gguf(&gguf, cfg.clone()).unwrap();
 
-    let shard_path = std::env::temp_dir().join(format!(
-        "uma_qwen4_uprog24_{}.dubu-shard",
-        std::process::id()
-    ));
+    let shard_path =
+        std::env::temp_dir().join(format!("uma_qwen4_uprog24_{}.dubu", std::process::id()));
     {
         let meta_json = serde_json::json!({ "config": cfg });
         let mut sw = DubuShardWriter::create(
@@ -3734,7 +3730,7 @@ fn synthetic_qwen4_uma_shard_uprog24_q8_ple_parity() {
                 }
                 sw.add_tensor(
                     name,
-                    DType::U_PROG24,
+                    DType::DQ4,
                     vec![n_e, sr, sc],
                     padded,
                     None,
@@ -5366,9 +5362,7 @@ fn synthetic_hy4_flash_tp2_parity() {
     // TP=1 baseline
     let ref_model =
         TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
-    let ref_kv_cfg = cfg
-        .kv_cache_config(&dev.profile, 64, KvDType::Q8_0)
-        .unwrap();
+    let ref_kv_cfg = cfg.kv_cache_config(&dev.profile, 64, KvDType::Q8).unwrap();
     let mut ref_kv = PagedKvCache::new(&dev, ref_kv_cfg).unwrap();
     let mut ref_seq = ref_kv.new_sequence(&dev);
     let mut ref_scratch = ExecutionScratch::new(&dev, &cfg, 16);
@@ -5432,7 +5426,7 @@ fn synthetic_hy4_flash_tp2_parity() {
                                 .kv_cache_config_dist(
                                     &d.profile,
                                     64,
-                                    KvDType::Q8_0,
+                                    KvDType::Q8,
                                     model.dist.as_ref(),
                                 )
                                 .unwrap(),
@@ -6146,7 +6140,7 @@ fn inkling2_flat_config_gguf_and_hf_and_q4h_reject() {
 
     // Check Q4H KV cache rejection on Inkling2 runtime.
     let kv_cfg_q4h = cfg
-        .kv_cache_config(&gpu_device().profile, 32, KvDType::Q4H)
+        .kv_cache_config(&gpu_device().profile, 32, KvDType::Q4)
         .unwrap();
     let dev = gpu_device();
     let gpu = TransformerModel::from_gguf(dev.clone(), &gguf, &LoadOptions::default()).unwrap();
@@ -6158,8 +6152,8 @@ fn inkling2_flat_config_gguf_and_hf_and_q4h_reject() {
         .unwrap_err();
     let msg = format!("{err}");
     assert!(
-        msg.contains("Q4H") && msg.contains("Q8_0"),
-        "expected Q4H rejection mentioning Q8_0, got: {msg}"
+        msg.contains("Q4") && msg.contains("Q8"),
+        "expected Q4 rejection mentioning Q8, got: {msg}"
     );
 }
 
@@ -6711,9 +6705,9 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
     };
 
     let pid = std::process::id();
-    let p_tp1 = std::env::temp_dir().join(format!("uma_ik2_tp1_{pid}.dubu-shard"));
-    let p_r0 = std::env::temp_dir().join(format!("uma_ik2_r0_{pid}.dubu-shard"));
-    let p_r1 = std::env::temp_dir().join(format!("uma_ik2_r1_{pid}.dubu-shard"));
+    let p_tp1 = std::env::temp_dir().join(format!("uma_ik2_tp1_{pid}.dubu"));
+    let p_r0 = std::env::temp_dir().join(format!("uma_ik2_r0_{pid}.dubu"));
+    let p_r1 = std::env::temp_dir().join(format!("uma_ik2_r1_{pid}.dubu"));
 
     let mut tp1_w = vec![
         DubuShardWriter::create(
@@ -6822,9 +6816,9 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
         let de = rng.vec(n_experts * h * e_inter, 0.15);
 
         let (gu_dt, dn_dt) = if l == 0 {
-            (DType::U3_SLICED, DType::U_PROG24)
+            (DType::DQ3, DType::DQ4)
         } else {
-            (DType::U2_I8, DType::U3_SLICED)
+            (DType::DQ2, DType::DQ3)
         };
 
         for writers in [&mut tp1_w[..], &mut tp2_w[..]] {
@@ -6995,14 +6989,14 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                             slice_cols(eslice, sr, ecols, c0, sc)
                         };
                         match dt {
-                            DType::U_PROG24 => {
+                            DType::DQ4 => {
                                 let rep = quantize_uprog24(&sub, sr, sc).unwrap();
                                 padded = rep.padded_rows;
                                 p0.extend_from_slice(bytemuck::cast_slice(&rep.plane_hi));
                                 p1.extend_from_slice(bytemuck::cast_slice(&rep.plane_lo));
                                 p2.extend_from_slice(bytemuck::cast_slice(&rep.scales));
                             }
-                            DType::U3_SLICED => {
+                            DType::DQ3 => {
                                 let rep =
                                     quantize_u3_sliced_with_imatrix(&sub, sr, sc, None).unwrap();
                                 padded = rep.padded_rows;
@@ -7010,7 +7004,7 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                                 p1.extend_from_slice(bytemuck::cast_slice(&rep.plane_b1));
                                 p2.extend_from_slice(bytemuck::cast_slice(&rep.scales));
                             }
-                            DType::U2_I8 => {
+                            DType::DQ2 => {
                                 let rep = quantize_u2_i8_with_imatrix(&sub, sr, sc, None).unwrap();
                                 padded = rep.padded_rows;
                                 p0.extend_from_slice(bytemuck::cast_slice(&rep.plane_b2));
@@ -7021,7 +7015,7 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                     }
                     let ax = if tp > 1 { Some(axis) } else { None };
                     match dt {
-                        DType::U_PROG24 => {
+                        DType::DQ4 => {
                             wr.add_tensor(
                                 &tname,
                                 dt,
@@ -7032,7 +7026,7 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                             )
                             .unwrap();
                         }
-                        DType::U3_SLICED => {
+                        DType::DQ3 => {
                             wr.add_tensor(
                                 &tname,
                                 dt,
@@ -7043,7 +7037,7 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                             )
                             .unwrap();
                         }
-                        DType::U2_I8 => {
+                        DType::DQ2 => {
                             wr.add_tensor(
                                 &tname,
                                 dt,
@@ -7071,7 +7065,7 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
         .unwrap();
     let kv_cfg1 = m1
         .config
-        .kv_cache_config_dist(&dev.profile, 32, KvDType::Q8_0, None)
+        .kv_cache_config_dist(&dev.profile, 32, KvDType::Q8, None)
         .unwrap();
     let mut kv1 = PagedKvCache::new(&dev, kv_cfg1).unwrap();
     let mut seq1 = kv1.new_sequence(&dev);
@@ -7106,7 +7100,7 @@ fn synthetic_inkling2_uma_shard_tp2_mixed_precision_parity() {
                             .kv_cache_config_dist(
                                 &dev_r.profile,
                                 32,
-                                KvDType::Q8_0,
+                                KvDType::Q8,
                                 model.dist.as_ref(),
                             )
                             .unwrap();
@@ -8214,7 +8208,7 @@ fn nemochonk_synthetic_cpu_gpu_parity() {
 
     let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
     let kv_cfg = cfg
-        .kv_cache_config_dist(&dev.profile, 64, KvDType::Q8_0, None)
+        .kv_cache_config_dist(&dev.profile, 64, KvDType::Q8, None)
         .unwrap();
     assert_eq!(kv_cfg.layer_specs.len(), 3);
     assert!(kv_cfg.layer_specs[0].is_recurrent);

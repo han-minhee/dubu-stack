@@ -246,7 +246,7 @@ pub fn cmd_bench(
                         pct(p.attn_norm_qkv_ms)
                     );
                     println!(
-                        "  RoPE + KV_Q4_H   : {:7.2} ms ({:5.1}%)",
+                        "  RoPE + KV Q4     : {:7.2} ms ({:5.1}%)",
                         p.rope_kv_write_ms,
                         pct(p.rope_kv_write_ms)
                     );
@@ -875,7 +875,7 @@ pub fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<(f64, f64)> 
             let gbs = (kv_bytes / (ms / 1000.0)) / 1e9;
             println!(
                 "FlashAttn Decode ctx={ctx_len} {} | {ms:6.3} ms ({gbs:6.1} GB/s)",
-                if kv_q8 { "Q8_0" } else { "F16 " }
+                if kv_q8 { "Q8  " } else { "F16 " }
             );
         }
     }
@@ -1114,7 +1114,7 @@ pub fn run_synthetic_bench(dev: &UmaDevice, iters: usize) -> Result<(f64, f64)> 
         let tp_ms = tp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
         let tp_bytes = ((p_u32 * 2 + p_sc_u32) * 4) as f64;
         println!(
-            "  uprog24_full [12288x6144] B=128 | {tp_ms:6.3} ms | eff_bw={:6.1} GB/s ({:5.1} tok/s eq)",
+            "  dq4_full [12288x6144] B=128 | {tp_ms:6.3} ms | eff_bw={:6.1} GB/s ({:5.1} tok/s eq)",
             (tp_bytes / (tp_ms / 1000.0)) / 1e9,
             128.0 / (tp_ms / 1000.0)
         );

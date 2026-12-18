@@ -28,7 +28,7 @@ pub struct ChatMessage {
     pub content: String,
 }
 
-/// JSON-serializable snapshot of [`Tokenizer`] embedded inside `.dubu-shard` headers.
+/// JSON-serializable snapshot of [`Tokenizer`] embedded inside `.dubu` headers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableTokenizer {
     pub kind: TokenizerKind,
@@ -180,7 +180,7 @@ impl Tokenizer {
         }
     }
 
-    /// Reconstruct a `Tokenizer` from a serialized `.dubu-shard` snapshot.
+    /// Reconstruct a `Tokenizer` from a serialized `.dubu` snapshot.
     pub fn from_serializable(snap: SerializableTokenizer) -> Self {
         let mut token_to_id = HashMap::with_capacity(snap.tokens.len());
         for (idx, tok) in snap.tokens.iter().enumerate() {

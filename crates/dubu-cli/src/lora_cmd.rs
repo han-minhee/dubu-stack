@@ -98,7 +98,7 @@ pub(crate) enum LoraAction {
         modes: String,
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
-        #[arg(long, default_value = "q8_0")]
+        #[arg(long, default_value = "q8")]
         kv_dtype: String,
         #[arg(long)]
         lora_dtype: Option<String>,
@@ -112,14 +112,7 @@ pub(crate) enum LoraAction {
 }
 
 fn parse_kv_dtype_str(s: &str) -> Result<KvDType> {
-    match s.to_ascii_lowercase().as_str() {
-        "f16" | "fp16" => Ok(KvDType::F16),
-        "q8" | "q8_0" => Ok(KvDType::Q8_0),
-        "q4h" | "q4_h" => Ok(KvDType::Q4H),
-        "k4v3h" | "k4_v3_h" => Ok(KvDType::K4V3H),
-        "k4v2h" | "k4_v2_h" => Ok(KvDType::K4V2H),
-        other => anyhow::bail!("unsupported kv-dtype '{other}'"),
-    }
+    Ok(KvDType::parse(s)?)
 }
 
 fn default_max_batch_for(dev: &UmaDevice) -> usize {

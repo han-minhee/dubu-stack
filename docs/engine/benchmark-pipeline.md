@@ -1,6 +1,6 @@
 # Performance, Quality & Quantization Benchmark Pipeline (`dubu-bench`)
 
-`dubu-bench` (`dubu eval`) is `dubu-engine`'s unified 4-tier evaluation, quantization-fidelity, behavioral, and promotion-gate pipeline. It compares both **quantization recipes** (`.dubu-shard`, `GGUF`, `KV_Q4_H` / `Q8_0` / `F16`) and **inference engines** (`dubu-engine` native vs `dubu-server` vs `llama-server` / `dubu-llm`) under a single reproducible schema (`schema_version = 1`).
+`dubu-bench` (`dubu eval`) is `dubu-engine`'s unified 4-tier evaluation, quantization-fidelity, behavioral, and promotion-gate pipeline. It compares both **quantization recipes** (`.dubu`, `GGUF`, `q4` / `q8` / `f16` KV) and **inference engines** (`dubu-engine` native vs `dubu-server` vs `llama-server` / `dubu-llm`) under a single reproducible schema (`schema_version = 1`).
 
 ---
 
@@ -17,16 +17,16 @@
 
 ## Standard Workflows
 
-### 1. Quantization Recipe Evaluation (`F16/BF16` Baseline vs `U_PROG24` / `U_SPQ3_LDLQ` / `Q4_K`)
+### 1. Quantization Recipe Evaluation (`F16/BF16` Baseline vs `DQ4` / `DQ3X` / `Q4_K`)
 
-Step 1 — Capture a portable `.dubu-logits` v1 (`DUBULGT1`) reference snapshot from the baseline model:
+Step 1 — Capture a portable `.dubu-log` v1 (`DUBULGT1`) reference snapshot from the baseline model:
 
 ```sh
 cargo run --release -p dubu-cli -- eval snapshot-logits \
   -m /models/model-bf16.gguf \
   --ctx 8192 --kv-dtype f16 \
   --mode topk --topk 64 \
-  -o runs/ref-bf16.dubu-logits
+  -o runs/ref-bf16.dubu-log
 ```
 
 Step 2 — Run the baseline and candidate models through the full 4-tier pipeline using the same snapshot and corpora:
@@ -36,15 +36,15 @@ cargo run --release -p dubu-cli -- eval run \
   -m /models/model-bf16.gguf \
   --label bf16-baseline \
   --ctx 8192 --kv-dtype f16 \
-  --ref-logits runs/ref-bf16.dubu-logits \
+  --ref-logits runs/ref-bf16.dubu-log \
   -o runs/bf16.json --markdown runs/bf16.md
 
 cargo run --release -p dubu-cli -- eval run \
-  -m /models/model-uprog24/rank0.dubu-shard \
-  --label uprog24-maxctx \
+  -m /models/model-dq4/model.dubu \
+  --label dq4-maxctx \
   --ctx 8192 --kv-dtype f16 \
-  --ref-logits runs/ref-bf16.dubu-logits \
-  -o runs/uprog24.json --markdown runs/uprog24.md
+  --ref-logits runs/ref-bf16.dubu-log \
+  -o runs/dq4.json --markdown runs/dq4.md
 ```
 
 Step 3 — Compare against a promotion gate (`strict-quant`, `sub4bit-quant`, `kv-quant`, `engine-parity`, or custom `--gate-policy policy.json`):
@@ -52,7 +52,7 @@ Step 3 — Compare against a promotion gate (`strict-quant`, `sub4bit-quant`, `k
 ```sh
 cargo run --release -p dubu-cli -- eval compare \
   --baseline runs/bf16.json \
-  --candidate runs/uprog24.json \
+  --candidate runs/dq4.json \
   --preset strict-quant \
   -o runs/compare.json --markdown runs/compare.md
 ```
@@ -63,7 +63,7 @@ Step 4 — Rank multiple candidates on the 3-objective Pareto frontier:
 
 ```sh
 cargo run --release -p dubu-cli -- eval frontier \
-  runs/bf16.json runs/q4k.json runs/uprog24.json runs/uspq3-ldlq.json \
+  runs/bf16.json runs/q4k.json runs/dq4.json runs/dq3x.json \
   -o runs/frontier.json --markdown runs/frontier.md
 ```
 
@@ -106,7 +106,7 @@ Attach external harness artifacts during `eval run` (`--ingest-lm-eval`, `--inge
 
 ```sh
 cargo run --release -p dubu-cli -- eval ingest \
-  --run runs/uprog24.json \
+  --run runs/dq4.json \
   --evalplus results/humaneval_eval_results.json \
   --lm-eval results/lm_eval.json \
   --dubu-llm results/qualification_dir/
@@ -118,7 +118,7 @@ When per-task outcomes are available (`EvalPlus`, `LiveCodeBench`, `dubu-llm` `h
 
 ### 4. Development Optimization Mode (Per-Layer & Partial-Model Scope)
 
-Use `eval layers` (or `eval run --scope layer|partial|full`) during kernel and quantization development to isolate single layers, sub-model slices (`--layers 0..4`), fast partial weight loads (`--load-layers 4`), per-operator GPU timing breakdowns (`LayerOpBreakdown`), projected full-model extrapolation, and per-layer hidden-state drift (`.dubu-acts`):
+Use `eval layers` (or `eval run --scope layer|partial|full`) during kernel and quantization development to isolate single layers, sub-model slices (`--layers 0..4`), fast partial weight loads (`--load-layers 4`), per-operator GPU timing breakdowns (`LayerOpBreakdown`), projected full-model extrapolation, and per-layer hidden-state drift (`.dubu-act`):
 
 ```sh
 # 1. Benchmark isolated layers with synced per-operator breakdown (P50/P95, eff GB/s, launches)
@@ -129,11 +129,11 @@ cargo run --release -p dubu-cli -- eval layers \
 cargo run --release -p dubu-cli -- eval layers \
   -m model.gguf --scope partial --load-layers 4 --layers 0..4 -o runs/partial-4l.json
 
-# 3. Capture reference per-layer hidden activations (.dubu-acts) and compare a quantized model
+# 3. Capture reference per-layer hidden activations (.dubu-act) and compare a quantized model
 cargo run --release -p dubu-cli -- eval snapshot-acts \
-  -m bf16.gguf --layers 0..4 --load-layers 4 -o ref.dubu-acts
+  -m bf16.gguf --layers 0..4 --load-layers 4 -o ref.dubu-act
 cargo run --release -p dubu-cli -- eval layers \
-  -m q4.gguf --scope layer --load-layers 4 --layers 0..4 --ref-acts ref.dubu-acts -o runs/q4-layers.json
+  -m q4.gguf --scope layer --load-layers 4 --layers 0..4 --ref-acts ref.dubu-act -o runs/q4-layers.json
 
 # 4. Compare baseline vs candidate layer & operator speedups + drift gates
 cargo run --release -p dubu-cli -- eval compare \
@@ -144,14 +144,14 @@ cargo run --release -p dubu-cli -- eval compare \
 
 ## Binary Snapshot Formats
 
-### `.dubu-logits` v1 (`DUBULGT1`)
+### `.dubu-log` v1 (`DUBULGT1`)
 
 - Bytes `0..8`: Magic `DUBULGT1`
 - Bytes `8..16`: Little-endian `u64` `header_offset`
 - Bytes `16..header_offset`: Packed step records (`TopKTail { k }` storing top-`k` log-probabilities + tail probability mass + target log-prob, or `FullF16` storing `max_logit`, `lse`, `top1_token`, and shifted IEEE `f16` logits over the full vocabulary)
 - Bytes `header_offset..EOF`: JSON `LogitSnapshotHeader` containing model/tokenizer/KV/corpus provenance and exact tokenized chunk metadata.
 
-### `.dubu-acts` v1 (`DUBUACT1`)
+### `.dubu-act` v1 (`DUBUACT1`)
 
 - Bytes `0..8`: Magic `DUBUACT1`
 - Bytes `8..16`: Little-endian `u64` `header_offset`

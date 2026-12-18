@@ -83,14 +83,8 @@ mod appliance {
                 .parse()
                 .context("set DUBU_CLUSTER_CONTEXT to the catalog context length")?;
             ensure!(context >= 64, "cluster context must be at least 64 tokens");
-            let kv = match setting("DUBU_CLUSTER_KV", "").as_str() {
-                "f16" => KvDType::F16,
-                "q4_h" => KvDType::Q4H,
-                "q8_0" => KvDType::Q8_0,
-                "k4v3h" | "k4_v3_h" => KvDType::K4V3H,
-                "k4v2h" | "k4_v2_h" => KvDType::K4V2H,
-                _ => bail!("DUBU_CLUSTER_KV must be f16, q4_h, q8_0, k4_v3_h, or k4_v2_h"),
-            };
+            let kv = KvDType::parse(&setting("DUBU_CLUSTER_KV", ""))
+                .context("DUBU_CLUSTER_KV must be f16, q8, q4, k4v3, or k4v2")?;
             let sha256 = setting("DUBU_CLUSTER_SHA256", "");
             ensure!(
                 sha256.len() == 64 && sha256.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -106,13 +100,7 @@ mod appliance {
         }
 
         fn kv_name(&self) -> &'static str {
-            match self.kv {
-                KvDType::F16 => "f16",
-                KvDType::Q4H => "q4_h",
-                KvDType::Q8_0 => "q8_0",
-                KvDType::K4V3H => "k4_v3_h",
-                KvDType::K4V2H => "k4_v2_h",
-            }
+            self.kv.name()
         }
 
         fn args(&self, transport: Transport, rank: &str) -> Vec<String> {
