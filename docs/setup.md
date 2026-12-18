@@ -74,7 +74,29 @@ dubu pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
 dubu pull Qwen/Qwen3-0.6B-GGUF@23749fefcc72300e3a2ad315e1317431b06b590a:Qwen3-0.6B-Q8_0.gguf
 ```
 
-To host your own catalog on Hugging Face, upload:
+### Build and resolve a private catalog
+
+Run from the workspace root. Choose a new output directory outside the checkout.
+
+```sh
+dubu ops catalog-build ../dubu-preview
+dubu ops catalog-resolve krea-2-turbo-bf16/krea2 --adapter retro-anime --registry ../dubu-preview/registry.json
+dubu ops catalog-resolve deepseek-4-1-flash/480gb
+```
+
+Publish the five generated files in one commit to the private model repository. Pin `DUBU_HF_REVISION` to that commit for reproducibility. The default resolver fetches `catalog.json` and checks the digest of `registry.json`. Use `--registry` with both files side by side for offline resolution. The legacy index preserves the existing smallest pinned GGUF selection and starter. Media clients can use `media-lock.json` and the graphs keyed by filename stem in `workflows.json`.
+
+Browse `registry.json` by task, model or profile. Each pipeline ID selects a complete set of named slots. Recipes without pinned files are build instructions only. A pin identifies bytes and does not certify performance, redistribution rights or workflow execution. Select at most one listed LoRA with `--adapter`.
+
+Resolution prints a lock without pulling weights. Add `--install <private-cache-dir>` to download every selected file, including all shards. Use a separate directory per account on a filesystem supporting hard links. Treat installed files as immutable. The command prints the installation directory containing `models/` and `lock.json`. It does not launch services or install custom nodes.
+
+#### Extend the catalog
+
+- Edit [profiles](../catalog/profiles/) and [recipes](../catalog/recipes/) in Git. Register each media graph in [pipelines.json](../catalog/media/pipelines.json) as an array containing its lockfile model ID followed by supported tasks. The graph may wrap nodes in `prompt` or contain the node map directly.
+- For an additional native configuration, add `catalog/configurations/<name>.json` with a profile model entry plus `release`, `profile` and `variant`. Its ID is `<model-id>/<name>`. Give each file a unique `slot`, a `role` such as `weights` or `engram`, a local `path`, optional upstream `source_path`, `repo`, 40-digit `revision`, `bytes` and `sha256`. List each compatible combination explicitly. Identical content shares one blob.
+- Keep distinct upstream releases separate. The current DeepSeek GGUF profiles reference 1017. Its 1214 native recipe does not provide downloadable shards.
+
+For a legacy-only catalog, upload:
 
 - `catalog.json` or `configs/1-node.json` (`2-node.json`, `4-node.json` for clusters) matching [catalog/profiles](../catalog/profiles/).
 - `weights/<model-id>/<file>.gguf` (or explicit `repo` and 40-char `revision` pins per file).

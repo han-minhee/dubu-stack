@@ -620,7 +620,8 @@ async fn async_main() -> Result<()> {
             return media::run_media_command(*action).await;
         }
         Commands::Ops { action } => {
-            return ops::run_ops_command(*action);
+            // Hub resolution and installation use the blocking HTTP client.
+            return tokio::task::spawn_blocking(move || ops::run_ops_command(*action)).await?;
         }
         Commands::Lora { action } => {
             return lora_cmd::run_lora_command(*action, &cli.backend);

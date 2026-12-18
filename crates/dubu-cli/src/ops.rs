@@ -6,6 +6,24 @@ use dubu_ops::{check_release_readiness, prepare_heretic_study, verify_catalog};
 
 #[derive(Subcommand, Debug)]
 pub enum OpsAction {
+    /// Compile the checkout into a new Hugging Face catalog directory
+    CatalogBuild {
+        output: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Resolve a pinned pipeline lock and optionally install its files
+    CatalogResolve {
+        /// Read a local registry alongside catalog.json instead of fetching from the Hub
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        pipeline: String,
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Private per-account cache directory. Omit for a download-free preview.
+        #[arg(long)]
+        install: Option<PathBuf>,
+    },
     /// Prepare a deterministic Heretic study directory from OR-Bench Hard
     HereticPrep {
         output: PathBuf,
@@ -48,6 +66,28 @@ pub enum OpsAction {
 
 pub fn run_ops_command(action: OpsAction) -> Result<()> {
     match action {
+        OpsAction::CatalogBuild { root, output } => {
+            dubu_ops::hub::bundle::publish_files(&root, &output)
+        }
+        OpsAction::CatalogResolve {
+            registry,
+            pipeline,
+            adapter,
+            install,
+        } => {
+            use dubu_ops::hub::bundle::Registry;
+            let bundle = match registry {
+                Some(path) => Registry::open(&path)?,
+                None => Registry::fetch(&dubu_ops::HubConfig::from_env(None, None, None, None)?)?,
+            };
+            let lock = bundle.resolve(&pipeline, adapter.as_slice())?;
+            if let Some(home) = install {
+                println!("{}", lock.install(&home)?.display());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&lock)?);
+            }
+            Ok(())
+        }
         OpsAction::HereticPrep {
             output,
             seed,
