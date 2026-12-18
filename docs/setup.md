@@ -1,5 +1,7 @@
 # Setup
 
+DUBU (Distributed Unified Backend for UMA) is a Rust AI engine optimized for integrated GPUs. Dubu (두부) means tofu in Korean.
+
 - `dubu init` (alias `dubu setup`) detects GPU, NPU, and RAM defaults, writes `config.json` and `dubu.json`, and pulls `qwen3-0.6b` unless `--no-pull` is passed. Add `--mode appliance` for Docker Compose.
 - `dubu pull` downloads GGUF files from `dubu-stack/catalog` or any Hugging Face `owner/repo` and verifies SHA-256 checksums.
 - `dubu models` lists installed models, catalog aliases, and file paths, or deletes cached weights.

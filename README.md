@@ -1,12 +1,12 @@
 # DUBU
 
-Dubu (두부) means tofu in Korean.
+**D**istributed **U**nified **B**ackend for **U**MA. Dubu (두부) also means tofu in Korean.
 
 <img src="docs/assets/dubu-icon.svg" alt="" width="84" height="84">
 
-Dubu is a Rust inference engine for computers with shared CPU and GPU memory. Run a GGUF model locally, serve text through an OpenAI-compatible API, or send image and video jobs to ComfyUI.
+Dubu is a Rust AI inference engine optimized for integrated GPUs. Run GGUF models locally, serve an OpenAI-compatible API, or route image and video jobs to ComfyUI.
 
-Dubu budgets model weights and the KV cache against available RAM and repacks supported quantized weights for GPU reads. On two Linux hosts, the native engine splits a model by layer over USB4. [Docs](https://han-minhee.github.io/dubu-stack/) · [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
+It works out of the box on shared-memory laptops and desktops, and can split larger models across machines over USB4. [Docs](https://han-minhee.github.io/dubu-stack/) · [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
 
 ## Get started
 

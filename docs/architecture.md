@@ -1,8 +1,6 @@
 # Architecture
 
-Dubu is one Rust workspace. The CLI, the HTTP server, and benchmarks use the
-same text engine. The appliance runs that server and routes authenticated
-requests to text or media services.
+DUBU (Distributed Unified Backend for UMA) is a single Rust workspace optimized for integrated GPUs. The CLI, HTTP server, and benchmarks all share the same inference engine.
 
 - **Text engine.** `dubu-engine` runs generation with model code from
   `dubu-models` and CubeCL kernels from `dubu-kernels`. GGUF, tokenization,
@@ -26,6 +24,6 @@ requests to text or media services.
   external `llama.cpp` comparisons.
 
 Model, tuning, and media definitions live in [catalog](../catalog/).
-[Deploy](../deploy/) holds the container and Compose files. For the
-shared-memory design, read [Inference on shared memory](engine/architecture.md),
+[Deploy](../deploy/) holds the container and Compose files. For how
+Dubu schedules work on integrated GPUs, read [How it works](engine/architecture.md),
 [NPU Offloading on UMA](engine/npu.md), and [Stack Configuration](engine/configuration.md).
