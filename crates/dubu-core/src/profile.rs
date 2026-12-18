@@ -882,7 +882,7 @@ impl DeviceProfile {
     }
 
     /// Hardware-agnostic compute/graph/residency plan automatically derived for the running platform.
-    /// Keeps `.dubu-shard` artifacts purely size-based (`20gb`, `28gb`, ...) while letting each
+    /// Keeps `.dubu` artifacts purely size-based (`20gb`, `28gb`, ...) while letting each
     /// runtime host pick optimal kernels, batch caps, sync cadences, and heap-safe KV fallbacks.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_plan(

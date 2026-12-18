@@ -772,8 +772,8 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
         kind: match model.cache {
             Cache::F16 => 1,
             Cache::Q4_0 => 2,
-            Cache::Q4H => 39,
-            Cache::Q8_0 => 8,
+            Cache::Q4 | Cache::K4V3 | Cache::K4V2 => 39,
+            Cache::Q8 => 8,
         },
     };
     let ernie_ratios = if arch == "ernie5_5" {
@@ -857,7 +857,7 @@ mod tests {
             "kind": "generation",
             "context": 32768,
             "slots": 1,
-            "cache": "q8_0",
+            "cache": "q8",
             "microbatch": 256,
             "files": []
         }))?;
@@ -887,7 +887,7 @@ mod tests {
             "kind": "generation",
             "context": 32768,
             "slots": 1,
-            "cache": "q8_0",
+            "cache": "q8",
             "microbatch": 256,
             "files": []
         }))?;
@@ -911,7 +911,7 @@ mod tests {
             "kind": "generation",
             "context": 32768,
             "slots": 1,
-            "cache": "q8_0",
+            "cache": "q8",
             "microbatch": 256,
             "files": []
         }))?;

@@ -1740,7 +1740,7 @@ fn gpu_forward_hy4_mla(
     let abs_dim = kv_lora + rope_dim; // 576
     let block_size = kv.config.block_size;
     let row_stride_u32 = kv.layer_row_strides[kv_layer];
-    let kv_q8 = kv.config.dtype == KvDType::Q8_0;
+    let kv_q8 = kv.config.dtype == KvDType::Q8;
 
     let t0 = Instant::now();
     // Quantize normalized input once and reuse across wq_a, wkv_a_mqa, wqkv_gate (and idx_k).

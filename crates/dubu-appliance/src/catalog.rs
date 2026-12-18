@@ -25,9 +25,14 @@ pub enum Kind {
 pub enum Cache {
     F16,
     Q4_0,
-    #[serde(rename = "q4_h")]
-    Q4H,
-    Q8_0,
+    #[serde(rename = "q4", alias = "q4_h", alias = "q4h")]
+    Q4,
+    #[serde(rename = "q8", alias = "q8_0")]
+    Q8,
+    #[serde(rename = "k4v3", alias = "k4v3h", alias = "k4_v3_h")]
+    K4V3,
+    #[serde(rename = "k4v2", alias = "k4v2h", alias = "k4_v2_h")]
+    K4V2,
 }
 
 impl Cache {
@@ -35,8 +40,10 @@ impl Cache {
         match self {
             Self::F16 => "f16",
             Self::Q4_0 => "q4_0",
-            Self::Q4H => "q4_h",
-            Self::Q8_0 => "q8_0",
+            Self::Q4 => "q4",
+            Self::Q8 => "q8",
+            Self::K4V3 => "k4v3",
+            Self::K4V2 => "k4v2",
         }
     }
 }
@@ -180,7 +187,7 @@ impl Model {
             && self
                 .files
                 .iter()
-                .all(|item| item.name().ends_with(".dubu-shard"));
+                .all(|item| dubu_core::is_dubu_extension(item.name()));
         if !all_dubu_shards && (self.files.len() > 1 || SHARD.is_match(self.files[0].name())) {
             let parts = SHARD
                 .captures(self.files[0].name())
@@ -257,7 +264,7 @@ fn valid_path(value: &str, source: bool) -> bool {
             .split('/')
             .all(|part| !matches!(part, "" | "." | ".."))
         && (value.ends_with(".gguf")
-            || value.ends_with(".dubu-shard")
+            || dubu_core::is_dubu_extension(value)
             || (source && value.ends_with(".gguf_file")))
 }
 
@@ -599,13 +606,12 @@ pub fn inspect_model(model: &Model, directory: &Path) -> Result<u64> {
         && model
             .files
             .iter()
-            .all(|f| f.name().ends_with(".dubu-shard"))
+            .all(|f| dubu_core::is_dubu_extension(f.name()))
     {
         for artifact in &model.files {
             let path = directory.join(artifact.name());
-            dubu_core::DubuShardFile::open(&path).with_context(|| {
-                format!("{}: invalid .dubu-shard ({})", model.id, path.display())
-            })?;
+            dubu_core::DubuShardFile::open(&path)
+                .with_context(|| format!("{}: invalid .dubu ({})", model.id, path.display()))?;
         }
         return Ok(model.kv_bytes.unwrap_or_default());
     }
@@ -741,19 +747,43 @@ mod tests {
     }
 
     #[test]
-    fn accepts_dubu_shard_artifacts_in_size_profiles() -> Result<()> {
+    fn accepts_dubu_artifacts_in_size_profiles() -> Result<()> {
         let mut val: serde_json::Value =
             serde_json::from_slice(include_bytes!("../../../catalog/profiles/28gb.json"))?;
         val["models"][0]["files"] = serde_json::json!([
             {
-                "path": "weights/model-28gb.dubu-shard",
+                "path": "weights/model-28gb.dubu",
                 "bytes": 24000000000u64,
                 "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             }
         ]);
         let parsed = Manifest::parse(&serde_json::to_vec(&val)?, 1, true)?;
         assert_eq!(parsed.profile.as_deref(), Some("28gb"));
-        assert_eq!(parsed.models[0].files[0].name(), "model-28gb.dubu-shard");
+        assert_eq!(parsed.models[0].files[0].name(), "model-28gb.dubu");
+        Ok(())
+    }
+
+    #[test]
+    fn cache_serde_accepts_canonical_and_legacy_aliases() -> Result<()> {
+        for (raw, expected, canonical) in [
+            ("\"f16\"", Cache::F16, "\"f16\""),
+            ("\"q4_0\"", Cache::Q4_0, "\"q4_0\""),
+            ("\"q8\"", Cache::Q8, "\"q8\""),
+            ("\"q8_0\"", Cache::Q8, "\"q8\""),
+            ("\"q4\"", Cache::Q4, "\"q4\""),
+            ("\"q4_h\"", Cache::Q4, "\"q4\""),
+            ("\"q4h\"", Cache::Q4, "\"q4\""),
+            ("\"k4v3\"", Cache::K4V3, "\"k4v3\""),
+            ("\"k4v3h\"", Cache::K4V3, "\"k4v3\""),
+            ("\"k4_v3_h\"", Cache::K4V3, "\"k4v3\""),
+            ("\"k4v2\"", Cache::K4V2, "\"k4v2\""),
+            ("\"k4v2h\"", Cache::K4V2, "\"k4v2\""),
+            ("\"k4_v2_h\"", Cache::K4V2, "\"k4v2\""),
+        ] {
+            let parsed: Cache = serde_json::from_str(raw)?;
+            assert_eq!(parsed, expected, "raw={raw}");
+            assert_eq!(serde_json::to_string(&parsed)?, canonical);
+        }
         Ok(())
     }
 }

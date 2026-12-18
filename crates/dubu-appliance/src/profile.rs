@@ -37,8 +37,10 @@ fn native_model_with_options(
 ) -> Result<CatalogModel> {
     let kv_dtype = match model.cache {
         Cache::F16 => KvDType::F16,
-        Cache::Q4H => KvDType::Q4H,
-        Cache::Q8_0 => KvDType::Q8_0,
+        Cache::Q4 => KvDType::Q4,
+        Cache::Q8 => KvDType::Q8,
+        Cache::K4V3 => KvDType::K4V3,
+        Cache::K4V2 => KvDType::K4V2,
         Cache::Q4_0 => bail!(
             "{} uses q4_0, which the native engine does not support",
             model.id
@@ -85,17 +87,17 @@ mod tests {
             true,
         )?;
         let mut model = manifest.models[0].clone();
-        model.cache = Cache::Q8_0;
+        model.cache = Cache::Q8;
         let path = PathBuf::from("/weights/model with spaces.gguf");
         let entry = native_model(&model, path.clone())?;
         assert_eq!(entry.id, model.id);
         assert_eq!(entry.path, path);
         assert_eq!(entry.max_context_len as u64, model.context);
-        assert_eq!(entry.kv_dtype, KvDType::Q8_0);
+        assert_eq!(entry.kv_dtype, KvDType::Q8);
 
-        model.cache = Cache::Q4H;
+        model.cache = Cache::Q4;
         let q4h_entry = native_model(&model, path.clone())?;
-        assert_eq!(q4h_entry.kv_dtype, KvDType::Q4H);
+        assert_eq!(q4h_entry.kv_dtype, KvDType::Q4);
 
         model.cache = Cache::Q4_0;
         assert!(native_model(&model, path).is_err());
@@ -110,7 +112,7 @@ mod tests {
             true,
         )?;
         let model = &mut manifest.models[0];
-        model.cache = Cache::Q8_0;
+        model.cache = Cache::Q8;
         let path = PathBuf::from("/weights/hy4.gguf");
         model.lazy_table = true;
         let forced = native_model(model, path.clone())?;
@@ -170,7 +172,7 @@ mod tests {
         );
         let m4_entry = native_model_for_platform(
             model,
-            PathBuf::from("/weights/model-20gb.dubu-shard"),
+            PathBuf::from("/weights/model-20gb.dubu"),
             ModelRole::default(),
             &m4_plan,
         )?;
@@ -197,7 +199,7 @@ mod tests {
         );
         let halo_entry = native_model_for_platform(
             model,
-            PathBuf::from("/weights/model-20gb.dubu-shard"),
+            PathBuf::from("/weights/model-20gb.dubu"),
             ModelRole::default(),
             &halo_plan,
         )?;

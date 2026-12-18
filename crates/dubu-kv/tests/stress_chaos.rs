@@ -31,7 +31,7 @@ impl Drop for TempDir {
 #[test]
 fn partial_block_rollback_unpins_and_cows_without_corrupting_prefix_cache() {
     let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8_0).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8).unwrap();
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
 
     // Commit 2 full blocks (32 tokens).
@@ -115,7 +115,7 @@ fn partial_prefix_restore_with_recurrent_layer_does_not_restore_mismatched_check
         },
         LayerKvSpec::standard(1, 32),
     ];
-    let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8_0).unwrap();
+    let cfg = KvCacheConfig::heterogeneous(&dev.profile, specs, 64, KvDType::Q8).unwrap();
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
 
     // Save a recurrent checkpoint at 48 tokens (3 blocks).
@@ -151,7 +151,7 @@ fn partial_prefix_restore_with_recurrent_layer_does_not_restore_mismatched_check
 #[test]
 fn randomized_kv_alloc_commit_rollback_evict_preserves_block_accounting() {
     let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 128, KvDType::Q8_0).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 128, KvDType::Q8).unwrap();
     let max_blocks = cfg.max_blocks;
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -212,7 +212,7 @@ fn randomized_kv_alloc_commit_rollback_evict_preserves_block_accounting() {
 #[test]
 fn spill_io_error_does_not_leak_physical_blocks_or_mask_error() {
     let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8_0).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 1, 1, 32, 64, KvDType::Q8).unwrap();
     let dir = TempDir::new("spill_err");
     let mut cache = PagedKvCache::with_ssd_spill(&dev, cfg, &dir.0, 64 * 1024).unwrap();
     assert_eq!(cache.free_block_count(), 4);
@@ -237,7 +237,7 @@ fn spill_io_error_does_not_leak_physical_blocks_or_mask_error() {
 #[test]
 fn compaction_and_prefix_sharing_cow_stress() {
     let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-    let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 32, 256, KvDType::Q8_0).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 32, 256, KvDType::Q8).unwrap();
     let max_blocks = cfg.max_blocks;
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
     assert_eq!(cache.max_blocks(), max_blocks);
@@ -331,7 +331,7 @@ fn compaction_and_prefix_sharing_cow_stress() {
 #[test]
 fn sparse_ssd_burst_evict_and_two_phase_wave_read_stress() {
     let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
-    let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 32, 128, KvDType::Q8_0).unwrap();
+    let cfg = KvCacheConfig::for_model(&dev.profile, 2, 2, 32, 128, KvDType::Q8).unwrap();
     let mut cache = PagedKvCache::new(&dev, cfg).unwrap();
     let dir = TempDir::new("sparse_ssd_stress");
 

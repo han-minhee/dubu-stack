@@ -13842,11 +13842,7 @@ fn bench_inkling2_small_stages() {
                 dubu_core::DType::Q8_0,
                 dubu_core::DType::Q8_0,
             ),
-            (
-                "U_PROG24 -> U_PROG24",
-                dubu_core::DType::U_PROG24,
-                dubu_core::DType::U_PROG24,
-            ),
+            ("DQ4 -> DQ4", dubu_core::DType::DQ4, dubu_core::DType::DQ4),
         ];
 
         for (label, s1_dt, s2_dt) in configs {
@@ -13886,7 +13882,7 @@ fn bench_inkling2_small_stages() {
                         rep_d.scales_per_row_u32,
                     );
                 }
-                (dubu_core::DType::U_PROG24, dubu_core::DType::U_PROG24) => {
+                (dubu_core::DType::DQ4, dubu_core::DType::DQ4) => {
                     uma_quant_kernels::fwht_rows_block32(&dev, &gx, &gx_rot, batch * h);
                     moe::moe_stage1_uprog24_act(
                         &dev,

@@ -357,10 +357,10 @@ impl TransformerModel {
         kv_context_len: usize,
     ) -> Result<Self> {
         let cfg_val = shard.header.metadata_json.get("config").ok_or_else(|| {
-            crate::config::ModelError::Unsupported("dubu-shard missing metadata config".into())
+            crate::config::ModelError::Unsupported("dubu file missing metadata config".into())
         })?;
         let mut config: ModelConfig = serde_json::from_value(cfg_val.clone()).map_err(|e| {
-            crate::config::ModelError::Unsupported(format!("invalid dubu-shard config json: {e}"))
+            crate::config::ModelError::Unsupported(format!("invalid dubu config json: {e}"))
         })?;
         let original_n_layers = max_layers.map_or(config.n_layers, |k| config.truncate_layers(k));
         let dist = match dist_cfg {

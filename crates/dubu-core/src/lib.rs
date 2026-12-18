@@ -61,9 +61,11 @@ pub use repack::{
     repack_q8_0_multi_into, write_dubu_cache,
 };
 pub use shard::{
-    DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneRegion, DubuShardPlaneView,
-    DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter, SHARD_ALIGN, SHARD_MAGIC,
-    SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN, StorageTier,
+    DUBU_MAGIC, DubuFileRole, DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneRegion,
+    DubuShardPlaneView, DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter,
+    LEGACY_SHARD_MAGIC, SHARD_ALIGN, SHARD_MAGIC, SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN,
+    StorageTier, classify_dubu_filename, dubu_engram_filename, dubu_weight_filename,
+    find_dubu_engram_path, is_dubu_extension, resolve_dubu_model_path,
 };
 pub use ssd::{
     AsyncBlockStore, AsyncBlockStoreBackend, BlockIoEngine, BlockReadBatch, BlockReadOp,
@@ -249,7 +251,7 @@ mod tests {
         let rep = repack_q4_k(&raw, 2, 256).unwrap();
 
         let dir = std::env::temp_dir();
-        let path = dir.join("dubu_core_test_cache.dubu-cache");
+        let path = dir.join("dubu_core_test_cache.dubu-soa");
         write_dubu_cache(
             &path,
             0x1234_5678,
@@ -357,7 +359,7 @@ mod tests {
     #[test]
     fn dubu_shard_roundtrip() {
         let dir = std::env::temp_dir();
-        let path = dir.join("dubu_core_test_shard.dubu-shard");
+        let path = dir.join("dubu_core_test_shard.dubu");
         let meta = serde_json::json!({"max_position_embeddings": 1048576});
         let mut writer =
             DubuShardWriter::create(&path, "minimax-m3", 0, 2, "tp", "m31-maxctx", meta).unwrap();
@@ -366,7 +368,7 @@ mod tests {
         writer
             .add_tensor(
                 "blk.3.ffn_gate_exps.weight",
-                DType::U3_SLICED,
+                DType::DQ3,
                 vec![4, 64],
                 rep.padded_rows,
                 Some(0),
@@ -385,7 +387,7 @@ mod tests {
         assert_eq!(reader.header.rank, 0);
         assert_eq!(reader.header.world_size, 2);
         let entry = reader.tensor("blk.3.ffn_gate_exps.weight").unwrap();
-        assert_eq!(entry.dtype, DType::U3_SLICED);
+        assert_eq!(entry.dtype, DType::DQ3);
         assert_eq!(entry.shard_axis, Some(0));
         assert_eq!(
             reader.plane_u32_vec(entry, "plane_b2").unwrap(),

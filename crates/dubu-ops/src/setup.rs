@@ -93,7 +93,7 @@ pub fn recommend_model(allocatable_gib: f64, catalog: &[CatalogModelEntry]) -> M
         (
             "gemma-4-31b".to_owned(),
             format!(
-                "{allocatable_gib:.1} GiB allocatable fits 18+ GiB weights and 32K Q8_0 KV cache"
+                "{allocatable_gib:.1} GiB allocatable fits 18+ GiB weights and 32K Q8 KV cache"
             ),
         )
     } else if allocatable_gib >= 48.0 && has("qwen4-35b-a3b") {

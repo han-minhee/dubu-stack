@@ -615,7 +615,7 @@ pub fn load_minimax_m3_weights(
             }
         } else if is_tp {
             return Err(ModelError::Unsupported(
-                "distributed TP MoE on GGUF requires pre-sharded .dubu-shard files (`uma quantize`)"
+                "distributed TP MoE on GGUF requires pre-sharded .dubu files (`dubu quantize`)"
                     .into(),
             ));
         } else {
@@ -1637,7 +1637,7 @@ fn gpu_forward_minimax_m3_core(
             if msa_ready {
                 if v_q_bits != 4 {
                     return Err(ModelError::Unsupported(format!(
-                        "MSA sparse attention requires 4-bit V KV cache (Q4H), got {:?}",
+                        "MSA sparse attention requires 4-bit V KV cache (Q4), got {:?}",
                         kv.config.dtype
                     )));
                 }

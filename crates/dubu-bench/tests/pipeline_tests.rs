@@ -98,8 +98,8 @@ fn logits_roundtrip_and_distribution_divergence() {
     let logits_b = vec![3.6f32, 1.8, 0.4, -0.8, -2.9, 2.1, 0.1, -2.2];
 
     for (fname, mode) in [
-        ("full.dubu-logits", LogitStorageMode::FullF16),
-        ("topk.dubu-logits", LogitStorageMode::TopKTail { k: 6 }),
+        ("full.dubu-log", LogitStorageMode::FullF16),
+        ("topk.dubu-log", LogitStorageMode::TopKTail { k: 6 }),
     ] {
         let path = dir.join(fname);
         let hdr = LogitSnapshotHeader {
@@ -410,10 +410,10 @@ fn synthetic_run(
 
 #[test]
 fn pareto_frontier_and_gates_work_accurately() {
-    let r_base = synthetic_run("base-f16", "Q8_0", 10_000, 20.0, 5.00, Some(0.0), 10);
-    let r_good_q4 = synthetic_run("good-q4", "Q8_0", 5_000, 40.0, 5.02, Some(0.004), 10);
-    let r_dom = synthetic_run("dominated-q4", "Q8_0", 6_000, 30.0, 5.20, Some(0.025), 9);
-    let r_fast_q2 = synthetic_run("fast-q2", "Q8_0", 2_500, 70.0, 5.40, Some(0.080), 8);
+    let r_base = synthetic_run("base-f16", "Q8", 10_000, 20.0, 5.00, Some(0.0), 10);
+    let r_good_q4 = synthetic_run("good-q4", "Q8", 5_000, 40.0, 5.02, Some(0.004), 10);
+    let r_dom = synthetic_run("dominated-q4", "Q8", 6_000, 30.0, 5.20, Some(0.025), 9);
+    let r_fast_q2 = synthetic_run("fast-q2", "Q8", 2_500, 70.0, 5.40, Some(0.080), 8);
 
     let frontier = compute_pareto_frontier(&[
         r_base.clone(),
@@ -467,8 +467,19 @@ fn pareto_frontier_and_gates_work_accurately() {
     );
     assert!(!fail_cmp.passed);
 
+    // Legacy KV dtype aliases match canonical names during provenance checks.
+    let legacy_base = synthetic_run("legacy-base", "Q8_0", 10_000, 20.0, 5.00, Some(0.0), 10);
+    let alias_cmp = compare_runs(
+        &legacy_base,
+        &r_good_q4,
+        &strict,
+        &ProvenanceCheckOptions::default(),
+    );
+    assert!(alias_cmp.provenance_ok);
+    assert!(alias_cmp.passed);
+
     // KV dtype mismatch fails unless allow_kv_change is set.
-    let r_q4h_kv = synthetic_run("kv-q4h", "Q4H", 10_000, 25.0, 5.01, Some(0.003), 10);
+    let r_q4h_kv = synthetic_run("kv-q4h", "Q4", 10_000, 25.0, 5.01, Some(0.003), 10);
     let blocked = compare_runs(
         &r_base,
         &r_q4h_kv,
@@ -562,7 +573,7 @@ async fn http_openai_target_streaming_concurrency_and_auth() {
         Some("secret-key".to_owned()),
         HttpEndpointKind::OpenAi,
         512,
-        Some("Q8_0".to_owned()),
+        Some("Q8".to_owned()),
     )
     .unwrap();
 
@@ -610,7 +621,7 @@ async fn native_engine_end_to_end_pipeline() {
     let dir = unique_temp_dir("native_e2e");
     let base_gguf = dir.join("base.gguf");
     let cand_gguf = dir.join("cand.gguf");
-    let ref_logits = dir.join("base.dubu-logits");
+    let ref_logits = dir.join("base.dubu-log");
     write_synthetic_minimax_gguf(&base_gguf, 0.0);
     write_synthetic_minimax_gguf(&cand_gguf, 0.002);
 
@@ -889,7 +900,7 @@ fn layer_selection_parsing_and_validation() {
 #[test]
 fn act_snapshot_roundtrip_and_drift() {
     let dir = unique_temp_dir("act_snapshot");
-    let path = dir.join("ref.dubu-acts");
+    let path = dir.join("ref.dubu-act");
     let header = ActSnapshotHeader {
         version: ACT_FORMAT_VERSION,
         model_id: "synth-llama".to_owned(),
@@ -934,7 +945,7 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
     let dir = unique_temp_dir("scoped_layer_e2e");
     let base_gguf = dir.join("base4.gguf");
     let cand_gguf = dir.join("cand4.gguf");
-    let ref_acts = dir.join("base4.dubu-acts");
+    let ref_acts = dir.join("base4.dubu-act");
     write_synthetic_llama4_gguf(&base_gguf, 0.0);
     write_synthetic_llama4_gguf(&cand_gguf, 0.03);
 
@@ -1143,8 +1154,8 @@ async fn native_scoped_layer_partial_and_acts_pipeline() {
 
 #[test]
 fn prod_4bit_gate_remediation_triage_and_memory_matched_pareto() {
-    let mut base = synthetic_run("base-bf16", "Q8_0", 16_000, 30.0, 5.00, Some(0.0), 10);
-    let mut cand = synthetic_run("cand-4bit", "Q8_0", 8_000, 60.0, 5.05, Some(0.012), 10);
+    let mut base = synthetic_run("base-bf16", "Q8", 16_000, 30.0, 5.00, Some(0.0), 10);
+    let mut cand = synthetic_run("cand-4bit", "Q8", 8_000, 60.0, 5.05, Some(0.012), 10);
 
     // Populate per-domain PPL so `code` spikes +3.5% while overall PPL stays +1.0% (<= 1.5%).
     let mk_dom = |dom: &str, ppl: f64| DomainQuantMetrics {
@@ -1212,7 +1223,7 @@ fn prod_4bit_gate_remediation_triage_and_memory_matched_pareto() {
         latency_ms: 10.0,
     });
     cand.behavioral = Some(aggregate_behavioral_results(cand_tasks, true, Vec::new()));
-    cand.provenance.kv_dtype = Some("Q4H".to_owned());
+    cand.provenance.kv_dtype = Some("Q4".to_owned());
 
     let prod_policy = GatePolicy::from_preset(GatePreset::parse("prod-4bit").unwrap());
     let cmp = compare_runs(
@@ -1259,7 +1270,7 @@ fn prod_4bit_gate_remediation_triage_and_memory_matched_pareto() {
     // Memory-matched Pareto: 8B-Q8 (9 GB weights + 2 GB KV = 11 GB) vs 14B-Q4 (8.5 GB weights + 8 GB FP16 KV = 16.5 GB).
     // Weight-only Pareto keeps both (14B-Q4 has smaller weight bytes than 8B-Q8 here);
     // memory-matched Pareto (include_kv=true) shows 8B-Q8 strictly dominates 14B-Q4!
-    let mut r_8b_q8 = synthetic_run("8b-q8-q8kv", "Q8_0", 9_000, 48.0, 4.80, Some(0.002), 10);
+    let mut r_8b_q8 = synthetic_run("8b-q8-q8kv", "Q8", 9_000, 48.0, 4.80, Some(0.002), 10);
     r_8b_q8.memory.as_mut().unwrap().kv_cache_bytes = 2_000;
     r_8b_q8.memory.as_mut().unwrap().total_resident_bytes = 11_000;
 

@@ -272,7 +272,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Generate text from a GGUF model
+    /// Generate text from a GGUF or .dubu model
     Run {
         #[arg(short = 'm', long)]
         model: PathBuf,
@@ -310,7 +310,7 @@ enum Commands {
         #[command(flatten)]
         npu: NpuOffloadArgs,
     },
-    /// Run UMA roofline microbenchmarks (--synthetic) or end-to-end GGUF benchmarks (-m)
+    /// Run UMA roofline microbenchmarks (--synthetic) or end-to-end GGUF/.dubu benchmarks (-m)
     Bench {
         #[arg(short = 'm', long)]
         model: Option<PathBuf>,
@@ -360,7 +360,7 @@ enum Commands {
         #[command(flatten)]
         npu: NpuOffloadArgs,
     },
-    /// Ahead-of-time repack GGUF weights into a zero-copy .dubu-cache file
+    /// Ahead-of-time repack GGUF weights into a zero-copy .dubu-soa file
     Repack {
         #[arg(short = 'm', long)]
         model: PathBuf,
@@ -458,7 +458,7 @@ enum Commands {
         #[command(flatten)]
         dist: DistArgs,
     },
-    /// Quantize and shard a GGUF or HF safetensors model into .dubu-shard files
+    /// Quantize and shard a GGUF or HF safetensors model into .dubu files
     Quantize {
         #[arg(short = 'i', long)]
         input: PathBuf,
@@ -525,7 +525,7 @@ enum Commands {
     /// Initialize Dubu local config/cache or a Linux appliance workspace
     #[command(visible_alias = "setup")]
     Init(setup_cmd::InitArgs),
-    /// Download and verify a GGUF model from Hugging Face or the Dubu catalog
+    /// Download and verify a GGUF or .dubu model from Hugging Face or the Dubu catalog
     Pull(setup_cmd::PullArgs),
     /// Manage locally downloaded models and inspect catalog entries
     Models {
@@ -538,16 +538,7 @@ enum Commands {
 }
 
 fn parse_kv_dtype(s: &str) -> Result<KvDType> {
-    match s.to_ascii_lowercase().as_str() {
-        "f16" | "fp16" => Ok(KvDType::F16),
-        "q8" | "q8_0" => Ok(KvDType::Q8_0),
-        "q4h" | "q4_h" => Ok(KvDType::Q4H),
-        "k4v3h" | "k4_v3_h" => Ok(KvDType::K4V3H),
-        "k4v2h" | "k4_v2_h" => Ok(KvDType::K4V2H),
-        other => anyhow::bail!(
-            "unsupported kv-dtype '{other}' (expected f16, q8_0, q4_h, k4_v3_h, or k4_v2_h)"
-        ),
-    }
+    Ok(KvDType::parse(s)?)
 }
 
 fn main() -> Result<()> {
@@ -1139,7 +1130,7 @@ fn resolve_kv_dtype(explicit: Option<&str>, prefer_q8_kv: bool) -> Result<KvDTyp
     match explicit {
         Some(s) => parse_kv_dtype(s),
         None => Ok(if prefer_q8_kv {
-            KvDType::Q8_0
+            KvDType::Q8
         } else {
             KvDType::F16
         }),
@@ -1476,11 +1467,7 @@ pub(crate) fn cmd_info(
             "  Engine           : max_batch={}, ctx={}, kv={}, reserve_ram={}",
             cfg.engine.default_max_batch,
             cfg.engine.default_context_len,
-            if cfg.engine.prefer_q8_kv {
-                "q8_0"
-            } else {
-                "f16"
-            },
+            if cfg.engine.prefer_q8_kv { "q8" } else { "f16" },
             cfg.engine
                 .reserve_ram_fraction
                 .map_or_else(|| "auto".to_owned(), |f| format!("{:.0}%", f * 100.0))

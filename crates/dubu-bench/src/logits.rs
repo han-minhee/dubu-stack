@@ -58,7 +58,7 @@ pub enum RefStepRecord {
     },
 }
 
-/// Streaming writer for `.dubu-logits` v1 binary snapshot files (`DUBULGT1`).
+/// Streaming writer for `.dubu-log` v1 binary snapshot files (`DUBULGT1`).
 pub struct LogitSnapshotWriter {
     writer: BufWriter<File>,
     header: LogitSnapshotHeader,
@@ -154,7 +154,7 @@ impl LogitSnapshotWriter {
     }
 }
 
-/// Streaming reader for `.dubu-logits` v1 binary snapshot files (`DUBULGT1`).
+/// Streaming reader for `.dubu-log` v1 binary snapshot files (`DUBULGT1`).
 pub struct LogitSnapshotReader {
     reader: BufReader<File>,
     pub header: LogitSnapshotHeader,

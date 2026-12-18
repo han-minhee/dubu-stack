@@ -39,7 +39,7 @@ Run `dubu init --pull` to write hardware defaults and download the starter model
 | `dubu-engine` | Inference engine orchestration, KV scheduling, speculative decoding, and distributed dispatch |
 | `dubu-models` | Native transformer and MoE model architectures, weight loaders, and NPU bridge |
 | `dubu-kernels` | CubeCL GPU/CPU kernels for attention, GEMM/GEMV, MoE, RoPE, and UMA quantization |
-| `dubu-kv` | Paged KV cache management and quantized KV storage (`Q8_0`, `Q4_H`, `K4V3H`, `K4V2H`) |
+| `dubu-kv` | Paged KV cache management and quantized KV storage (`Q8`, `Q4`, `K4V3`, `K4V2`) |
 | `dubu-gguf` | GGUF parser, writer, and tensor layout metadata |
 | `dubu-tokenizer` | Native BPE/Unigram tokenizers and chat template rendering |
 | `dubu-core` | UMA memory budgeting, hardware profiles, `PlatformComputePlan`, and SSD `io_uring` tiering |

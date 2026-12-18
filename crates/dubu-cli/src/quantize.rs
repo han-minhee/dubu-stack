@@ -80,7 +80,9 @@ impl QuantRecipe {
             "auto" | "m31-maxqual" | "m31-maxqual-256k" => Ok(Self::M31MaxQual),
             "m31-1m-hq" => Ok(Self::M31_1mHq),
             "qwen4-24gb" | "qwen4-flex16" => Ok(Self::Qwen4_24Gb),
-            "qwen4-uprog24" | "qwen4-flex-fast" | "qwen4-32gb" => Ok(Self::Qwen4UProg24),
+            "qwen4-dq4" | "qwen4-uprog24" | "qwen4-flex-fast" | "qwen4-32gb" => {
+                Ok(Self::Qwen4UProg24)
+            }
             "inkling2-small-4node-hq" | "inkling2-small-hq" => Ok(Self::Inkling2Small4NodeHq),
             "ernie55-flash-2node-hq" | "ernie55-hq" => Ok(Self::Ernie55Flash2NodeHq),
             "deepseek41-2node-hq" | "deepseek-v4.1-2node-hq" | "dsv41-2node-hq" => {
@@ -89,7 +91,7 @@ impl QuantRecipe {
             "budget" | "auto-budget" | "ladder" => Ok(Self::Budget),
             other => {
                 bail!(
-                    "unknown recipe '{other}' (expected budget, ladder, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-uprog24, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
+                    "unknown recipe '{other}' (expected budget, ladder, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-dq4, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
                 )
             }
         }
@@ -100,7 +102,7 @@ impl QuantRecipe {
             Self::M31MaxQual => "m31-maxqual",
             Self::M31_1mHq => "m31-1m-hq",
             Self::Qwen4_24Gb => "qwen4-24gb",
-            Self::Qwen4UProg24 => "qwen4-uprog24",
+            Self::Qwen4UProg24 => "qwen4-dq4",
             Self::Inkling2Small4NodeHq => "inkling2-small-4node-hq",
             Self::Ernie55Flash2NodeHq => "ernie55-flash-2node-hq",
             Self::DeepSeek41_2NodeHq => "deepseek41-2node-hq",
@@ -169,51 +171,51 @@ impl QuantRecipe {
             return match self {
                 Self::M31_1mHq => {
                     if name.contains("ffn_down_exps") {
-                        DType::U_PROG24
+                        DType::DQ4
                     } else {
-                        DType::U3_SLICED
+                        DType::DQ3
                     }
                 }
                 Self::M31MaxQual => {
                     if name.contains("ffn_down_exps")
                         || layer_idx.is_some_and(|l| !(16..40).contains(&l))
                     {
-                        DType::U_PROG24
+                        DType::DQ4
                     } else {
-                        DType::U3_SLICED
+                        DType::DQ3
                     }
                 }
                 Self::Qwen4_24Gb => {
                     if layer_idx.is_some_and(|l| !(2..38).contains(&l))
                         || (name.contains("ffn_down_exps") && layer_idx.is_some_and(|l| l % 3 == 0))
                     {
-                        DType::U_PROG24
+                        DType::DQ4
                     } else {
-                        DType::U3_SLICED
+                        DType::DQ3
                     }
                 }
-                Self::Qwen4UProg24 | Self::Inkling2Small4NodeHq => DType::U_PROG24,
+                Self::Qwen4UProg24 | Self::Inkling2Small4NodeHq => DType::DQ4,
                 Self::Ernie55Flash2NodeHq => {
                     if name.contains("ffn_down_exps")
                         && layer_idx.is_some_and(|l| !(5..38).contains(&l))
                     {
                         DType::Q8_0
                     } else {
-                        DType::U_PROG24
+                        DType::DQ4
                     }
                 }
                 Self::DeepSeek41_2NodeHq => {
                     if name.contains("ffn_down_exps") {
-                        DType::U3_SLICED
+                        DType::DQ3
                     } else {
-                        DType::U2_I8
+                        DType::DQ2
                     }
                 }
                 Self::Budget => {
                     if name.contains("ffn_down_exps") {
-                        DType::U_PROG24
+                        DType::DQ4
                     } else {
-                        DType::U3_SLICED
+                        DType::DQ3
                     }
                 }
             };
@@ -237,7 +239,7 @@ impl QuantRecipe {
                     {
                         DType::Q8_0
                     } else {
-                        DType::U_PROG24
+                        DType::DQ4
                     }
                 }
                 Self::Qwen4_24Gb => {
@@ -250,7 +252,7 @@ impl QuantRecipe {
                     {
                         DType::Q8_0
                     } else {
-                        DType::U_PROG24
+                        DType::DQ4
                     }
                 }
                 Self::Qwen4UProg24
@@ -265,14 +267,14 @@ impl QuantRecipe {
                         || name.contains(".ffn_up_shexp.")
                         || name.contains(".ffn_down_shexp.")
                     {
-                        DType::U8_H
+                        DType::DQ8
                     } else if name.contains(".attn_q")
                         || name.contains(".attn_k")
                         || name.contains(".ffn_")
                     {
-                        DType::U_PROG45
+                        DType::DQ5
                     } else {
-                        DType::U_PROG46
+                        DType::DQ6
                     }
                 }
             };
@@ -345,7 +347,7 @@ impl ResolvedRecipe {
                     | dubu_core::TensorRole::Indexer
                     | dubu_core::TensorRole::AttnValueOrOutput
                     | dubu_core::TensorRole::SharedExpertOrDenseLead => DType::Q8_0,
-                    _ => DType::U_PROG24,
+                    _ => DType::DQ4,
                 }
             }
         }
@@ -453,7 +455,9 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
 
     let mut writers = Vec::with_capacity(args.tp);
     for rank in 0..args.tp {
-        let out_path = args.output_dir.join(format!("rank{rank}.dubu-shard"));
+        let out_path = args
+            .output_dir
+            .join(dubu_core::dubu_weight_filename(rank, args.tp));
         let w = DubuShardWriter::create(
             &out_path,
             config.arch.prefix(),
@@ -490,7 +494,9 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
     for (rank, w) in writers.into_iter().enumerate() {
         let header = w.finish()?;
         let payload_bytes: u64 = header.tensors.iter().map(|t| t.total_bytes()).sum();
-        let out_path = args.output_dir.join(format!("rank{rank}.dubu-shard"));
+        let out_path = args
+            .output_dir
+            .join(dubu_core::dubu_weight_filename(rank, args.tp));
         let disk_bytes = std::fs::metadata(&out_path)?.len();
         println!(
             "wrote {} ({} tensors, {:.2} GiB payload, {:.2} GiB on disk)",
@@ -511,19 +517,19 @@ fn est_matrix_bytes(rows: usize, cols: usize, dt: DType) -> usize {
             let (qs_u32, sc_u32) = dubu_core::repack::q8_0_row_strides(cols, false);
             rows * (qs_u32 + sc_u32) * 4
         }
-        DType::U_PROG24 => {
+        DType::DQ4 => {
             let pr = rows.div_ceil(4) * 4;
             let bpr = cols / 32;
             (pr * bpr * 4 + rows.div_ceil(4) * bpr) * 4
         }
-        DType::U2_I8
-        | DType::U2_I8_64
-        | DType::U3_SLICED
-        | DType::U_SPQ3_LDLQ
-        | DType::U_RES24
-        | DType::U_PROG45
-        | DType::U_PROG46
-        | DType::U8_H => exact_matrix_bytes(rows, cols, dt) as usize,
+        DType::DQ2
+        | DType::DQ2_64
+        | DType::DQ3
+        | DType::DQ3X
+        | DType::DQ4R
+        | DType::DQ5
+        | DType::DQ6
+        | DType::DQ8 => exact_matrix_bytes(rows, cols, dt) as usize,
         _ => dt.matrix_bytes(rows, cols).unwrap_or(rows * cols),
     }
 }
@@ -913,7 +919,7 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
         let profile = DeviceProfile::detect("generic", "cpu", 64, 32768, true, true);
         let ctx = config.max_context_len.min(32_768);
         let kv_q8 = config
-            .kv_cache_config_dist(&profile, ctx, KvDType::Q8_0, None)
+            .kv_cache_config_dist(&profile, ctx, KvDType::Q8, None)
             .map_or(0, |c| c.total_bytes() as usize);
         println!(
             "=== UMA DeepSeek-V4.1 Quantization Analysis (tp={tp}, recipe={}, ctx={ctx}) ===",
@@ -929,7 +935,7 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
             moe_b as f64 / gib,
         );
         println!(
-            "  SSD Engram (F8_E8M0)   : {:.2} GiB (engram.dubu-shard, offloaded)",
+            "  SSD Engram (F8_E8M0)   : {:.2} GiB (engram.dubu, offloaded)",
             ssd_engram_b as f64 / gib
         );
         println!(
@@ -1098,13 +1104,13 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
         "  weights total / node   : {:.2} GiB",
         weights_total as f64 / gib
     );
-    let kv_label = if is_inkling { "KV_Q8_0" } else { "KV_Q4_H" };
+    let kv_label = if is_inkling { "KV_Q8" } else { "KV_Q4" };
     println!(
         "  {kv_label} @ ctx={ctx:<7}: {:.2} GiB / node",
         kv_bytes_ctx as f64 / gib
     );
     println!(
-        "  IK_Q4_H @ ctx={ctx:<7}: {:.2} GiB / node",
+        "  IK_Q4 @ ctx={ctx:<7}  : {:.2} GiB / node",
         ik_bytes_ctx as f64 / gib
     );
     println!(
@@ -1134,7 +1140,7 @@ fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
 }
 
 /// Build a budget-constrained mixed-precision weight & KV cache plan for `config`
-/// targeting the canonical `.dubu-shard` offset-binary Row-Quad ladder.
+/// targeting the canonical `.dubu` offset-binary Row-Quad ladder.
 #[allow(clippy::too_many_arguments)]
 pub fn build_model_budget_plan(
     config: &ModelConfig,
@@ -1939,7 +1945,7 @@ pub fn build_model_budget_plan(
         base_kv + comp_b
     } else {
         tp_cfg
-            .kv_cache_config(&profile, eff_ctx, KvDType::Q8_0)
+            .kv_cache_config(&profile, eff_ctx, KvDType::Q8)
             .map_or(0, |c| c.total_bytes())
     };
     let kv_q4h_single = if matches!(
@@ -1949,7 +1955,7 @@ pub fn build_model_budget_plan(
         kv_q8_single
     } else {
         tp_cfg
-            .kv_cache_config(&profile, eff_ctx, KvDType::Q4H)
+            .kv_cache_config(&profile, eff_ctx, KvDType::Q4)
             .map_or(kv_q8_single, |c| c.total_bytes())
     };
 
@@ -1997,27 +2003,27 @@ pub fn build_model_budget_plan(
             h,
             &router_probs,
             moe_uma_budget.max(1),
-            DType::U_PROG24,
-            DType::U3_SLICED,
-            DType::U2_I8,
+            DType::DQ4,
+            DType::DQ3,
+            DType::DQ2,
         );
         let hot_cnt = exp_plan
             .entries
             .iter()
-            .filter(|e| e.dtype == DType::U_PROG24)
+            .filter(|e| e.dtype == DType::DQ4)
             .count();
         let mid_cnt = exp_plan
             .entries
             .iter()
-            .filter(|e| e.dtype == DType::U3_SLICED)
+            .filter(|e| e.dtype == DType::DQ3)
             .count();
         let cold_cnt = exp_plan
             .entries
             .iter()
-            .filter(|e| e.dtype == DType::U2_I8)
+            .filter(|e| e.dtype == DType::DQ2)
             .count();
         plan.advisories.push(format!(
-            "MoE mixed-precision plan (4.25/3.25/2.25 bpw across {n_exp} experts): hot(U_PROG24)={hot_cnt}, warm(U3_SLICED)={mid_cnt}, cold_ssd(U2_I8)={cold_cnt}, avg={:.2} bpw, uma_mass={:.1}%",
+            "MoE mixed-precision plan (4.25/3.25/2.25 bpw across {n_exp} experts): hot(DQ4)={hot_cnt}, warm(DQ3)={mid_cnt}, cold_ssd(DQ2)={cold_cnt}, avg={:.2} bpw, uma_mass={:.1}%",
             exp_plan.average_bpw,
             exp_plan.router_mass_in_uma * 100.0,
         ));
@@ -2578,7 +2584,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U_PROG24 => {
+        DType::DQ4 => {
             let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uprog24_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
@@ -2593,7 +2599,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U2_I8 => {
+        DType::DQ2 => {
             let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_u2_i8_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
@@ -2607,7 +2613,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U2_I8_64 => {
+        DType::DQ2_64 => {
             let rep = quantize_u2_i8_64_with_imatrix(weights, rows, cols, imp)?;
             (
                 rep.padded_rows,
@@ -2617,7 +2623,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U3_SLICED => {
+        DType::DQ3 => {
             let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_u3_sliced_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
@@ -2632,7 +2638,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U_SPQ3_LDLQ => {
+        DType::DQ3X => {
             let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uspq3_ldlq_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
@@ -2654,7 +2660,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U_RES24 => {
+        DType::DQ4R => {
             let rep = quantize_ures24_with_imatrix(weights, rows, cols, imp)?;
             (
                 rep.padded_rows,
@@ -2669,7 +2675,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U_PROG45 => {
+        DType::DQ5 => {
             let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uprog45_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
@@ -2684,7 +2690,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U_PROG46 => {
+        DType::DQ6 => {
             let rep = if use_block_ldlq_or_e2e_qp(cols) {
                 quantize_uprog46_block32_diag_ldlq(weights, rows, cols, imp, true)?
             } else {
@@ -2699,7 +2705,7 @@ fn encode_plane_matrix(
                 ],
             )
         }
-        DType::U8_H => {
+        DType::DQ8 => {
             let rep = quantize_u8_h_with_imatrix(weights, rows, cols, imp)?;
             (
                 rep.padded_rows,
@@ -2745,25 +2751,25 @@ fn slice_cols(
 
 fn safe_2d_dtype(dt: DType, rows: usize, cols: usize) -> DType {
     match dt {
-        DType::U_PROG24
-        | DType::U2_I8
-        | DType::U3_SLICED
-        | DType::U_SPQ3_LDLQ
-        | DType::U_RES24
-        | DType::U_PROG45
-        | DType::U_PROG46
-        | DType::U8_H => {
+        DType::DQ4
+        | DType::DQ2
+        | DType::DQ3
+        | DType::DQ3X
+        | DType::DQ4R
+        | DType::DQ5
+        | DType::DQ6
+        | DType::DQ8 => {
             if rows >= 4 && cols.is_multiple_of(32) {
                 dt
             } else {
                 DType::BF16
             }
         }
-        DType::U2_I8_64 => {
+        DType::DQ2_64 => {
             if rows >= 4 && cols.is_multiple_of(64) {
                 dt
             } else if rows >= 4 && cols.is_multiple_of(32) {
-                DType::U2_I8
+                DType::DQ2
             } else {
                 DType::BF16
             }
@@ -2996,7 +3002,7 @@ fn write_2d_tensor_entry(
     let ssd_tierable =
         matches!(
             eff_dt,
-            DType::U2_I8 | DType::U2_I8_64 | DType::U3_SLICED | DType::U_SPQ3_LDLQ | DType::U_RES24
+            DType::DQ2 | DType::DQ2_64 | DType::DQ3 | DType::DQ3X | DType::DQ4R
         ) && (name.contains("ffn_") || name.contains("engram") || name.contains("per_layer_"));
     if ssd_tierable {
         w.add_tensor_aligned(
@@ -3640,7 +3646,7 @@ fn quantize_hf_deepseek41(
             write_replicated_1d(writers, &format!("{bp}.{pfx}_scale.weight"), &scale_v)?;
         }
 
-        // Optional Engram conditional memory: stream gigantic table directly to engram.dubu-shard
+        // Optional Engram conditional memory: stream gigantic table directly to engram.dubu
         let eg_emb_w = format!("{lp}.engram.embed.weight");
         let eg_emb_s = format!("{lp}.engram.embed.scale");
         if st.weight_map.contains_key(&eg_emb_w) {
@@ -3654,7 +3660,7 @@ fn quantize_hf_deepseek41(
                 );
             }
             if engram_writer.is_none() {
-                let eg_path = output_dir.join("engram.dubu-shard");
+                let eg_path = output_dir.join(dubu_core::dubu_engram_filename());
                 engram_writer = Some(DubuShardWriter::create(
                     &eg_path,
                     config.arch.prefix(),
@@ -3669,7 +3675,7 @@ fn quantize_hf_deepseek41(
                 )?);
             }
             println!(
-                "streaming {eg_emb_w} ({:?}, {:.2} GiB) -> engram.dubu-shard",
+                "streaming {eg_emb_w} ({:?}, {:.2} GiB) -> engram.dubu",
                 w_meta.shape,
                 (w_len + s_len) as f64 / (1024.0 * 1024.0 * 1024.0)
             );
@@ -3834,7 +3840,7 @@ fn quantize_hf_deepseek41(
 
     if let Some(ew) = engram_writer {
         let header = ew.finish()?;
-        let eg_path = output_dir.join("engram.dubu-shard");
+        let eg_path = output_dir.join(dubu_core::dubu_engram_filename());
         let disk_bytes = std::fs::metadata(&eg_path)?.len();
         println!(
             "wrote {} ({} tensors, {:.2} GiB on disk)",

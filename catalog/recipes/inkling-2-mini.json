@@ -6,7 +6,7 @@
   "reference_gib": 49,
   "context": 32768,
   "slots": 1,
-  "cache": "q8_0",
+  "cache": "q8",
   "reasoning": "on",
   "requires_kv_layout": true,
   "variants": {
@@ -15,7 +15,7 @@
       "output_gib": 16,
       "placement": "head",
       "request_timeout_seconds": 900,
-      "note": "dubu_recipes.20gb (.dubu-shard, 17.19 GiB) runs natively on 20gb UMA including 24 GiB M4."
+      "note": "dubu_recipes.20gb (.dubu, 17.19 GiB) runs natively on 20gb UMA including 24 GiB M4."
     },
     "28gb": {
       "quant": "UD-Q4_K_M",
@@ -38,7 +38,7 @@
       "recipe": "budget",
       "budget_gb": 20,
       "block_ldlq": true,
-      "kv_dtype": "q8_0",
+      "kv_dtype": "q8",
       "context": 32768,
       "workload": "general",
       "weights_gib": 17.19,
@@ -50,7 +50,7 @@
       "recipe": "budget",
       "budget_gb": 28,
       "block_ldlq": true,
-      "kv_dtype": "q8_0",
+      "kv_dtype": "q8",
       "context": 32768,
       "workload": "general",
       "weights_gib": 25.13,

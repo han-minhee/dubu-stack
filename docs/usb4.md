@@ -58,7 +58,7 @@ Use a private network for bootstrap. Restrict it to the two hosts. Use an isolat
 ### Run the two-rank Linux RDMA smoke
 
 1. Follow [the deployment guide](deployment.md) on rank 0 using [the two-node Qwen catalog](../deploy/examples/qwen3-2-node.json). Set `NODE_GIB_LIST` to the measured head and worker capacities in GiB, in that order.
-2. On both hosts set `DUBU_RPC_TRANSPORT=usb4`, `DUBU_CLUSTER_BOOTSTRAP` to the head's private IPv4 socket address, `DUBU_CLUSTER_LAYER_SPLIT=14,14`, `DUBU_CLUSTER_CONTEXT=2048`, and `DUBU_CLUSTER_KV=q8_0`. Set `DUBU_CLUSTER_SHA256` to the checksum from [the quickstart](quickstart.md). Set `USB4_SOCKET_DIR` to the local directory containing `node.sock`.
+2. On both hosts set `DUBU_RPC_TRANSPORT=usb4`, `DUBU_CLUSTER_BOOTSTRAP` to the head's private IPv4 socket address, `DUBU_CLUSTER_LAYER_SPLIT=14,14`, `DUBU_CLUSTER_CONTEXT=2048`, and `DUBU_CLUSTER_KV=q8`. Set `DUBU_CLUSTER_SHA256` to the checksum from [the quickstart](quickstart.md). Set `USB4_SOCKET_DIR` to the local directory containing `node.sock`.
 3. On rank 1, set `DUBU_WORKER_MODELS_DIR` to the directory with the pinned Qwen GGUF and `DUBU_WORKER_MODEL_PATH=/models/Qwen3-0.6B-Q8_0.gguf`. Set the same image on both hosts. Start `dubu-deploy compose --root deploy/compose --profile worker up -d worker` on rank 1 and promptly start `dubu-deploy compose --root deploy/compose --profile head up -d head` on rank 0.
 4. Send an authenticated chat request with model ID `qwen3-600m`. Compare link counters before and after the request. Check that both ranks report the intended transport. Use the same model and settings with `DUBU_RPC_TRANSPORT=tcp` for a control run.
 

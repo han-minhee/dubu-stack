@@ -625,7 +625,7 @@ fn diagnose_remediations(
                         "Coarse block scaling clipped weight outliers in attention/MLP layers."
                             .to_owned(),
                     targeted_fix:
-                        "Tighten group granularity (g=32/g=64) or promote attn_v, attn_output, and ffn_down to Q8_0 / U_PROG24."
+                        "Tighten group granularity (g=32/g=64) or promote attn_v, attn_output, and ffn_down to Q8_0 / DQ4."
                             .to_owned(),
                 });
             }
@@ -633,11 +633,20 @@ fn diagnose_remediations(
         if let Some(ruler_m) = bd.per_category.get("ruler")
             && (-ruler_m.net_delta_pp) > 2.0
         {
-            let kv_changed = baseline.provenance.kv_dtype != candidate.provenance.kv_dtype;
+            let kv_changed = match (
+                &baseline.provenance.kv_dtype,
+                &candidate.provenance.kv_dtype,
+            ) {
+                (Some(bk), Some(ck)) => !kv_dtype_eq(bk, ck),
+                (None, None) => false,
+                _ => true,
+            };
             let cand_kv = candidate.provenance.kv_dtype.as_deref().unwrap_or("");
             if kv_changed
-                || cand_kv.eq_ignore_ascii_case("q4h")
-                || cand_kv.eq_ignore_ascii_case("q4_h")
+                || matches!(
+                    dubu_kv::KvDType::parse(cand_kv),
+                    Ok(dubu_kv::KvDType::Q4 | dubu_kv::KvDType::K4V3 | dubu_kv::KvDType::K4V2)
+                )
             {
                 out.push(RemediationAdvice {
                     symptom: format!(
@@ -648,13 +657,20 @@ fn diagnose_remediations(
                         "Low-bit KV cache quantization or un-rotated K/V outliers degraded long-range retrieval."
                             .to_owned(),
                     targeted_fix:
-                        "Promote KV cache to Q8_0 (or use KV token eviction if static weights < ~4.2 GiB)."
+                        "Promote KV cache to Q8 (or use KV token eviction if static weights < ~4.2 GiB)."
                             .to_owned(),
                 });
             }
         }
     }
     out
+}
+
+fn kv_dtype_eq(a: &str, b: &str) -> bool {
+    match (dubu_kv::KvDType::parse(a), dubu_kv::KvDType::parse(b)) {
+        (Ok(ka), Ok(kb)) => ka == kb,
+        _ => a.eq_ignore_ascii_case(b),
+    }
 }
 
 fn check_provenance(
@@ -691,7 +707,7 @@ fn check_provenance(
     }
     if !allow_kv
         && let (Some(bk), Some(ck)) = (&bp.kv_dtype, &cp.kv_dtype)
-        && bk != ck
+        && !kv_dtype_eq(bk, ck)
     {
         issues.push(format!(
             "kv_dtype differs ({bk} vs {ck}); pass --allow-kv-change if intentional"

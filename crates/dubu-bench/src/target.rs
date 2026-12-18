@@ -773,13 +773,7 @@ fn process_sse_line(
 }
 
 pub fn resolve_model_artifact_path(path: &Path) -> PathBuf {
-    if path.is_dir() {
-        let rank0 = path.join("rank0.dubu-shard");
-        if rank0.is_file() {
-            return rank0;
-        }
-    }
-    path.to_path_buf()
+    dubu_core::resolve_dubu_model_path(path, 0, 1)
 }
 
 fn estimate_model_params(cfg: &dubu_models::ModelConfig) -> u64 {

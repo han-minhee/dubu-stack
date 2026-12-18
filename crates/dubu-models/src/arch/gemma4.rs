@@ -636,7 +636,7 @@ fn read_shard_vec_any(
         Ok(v)
     } else {
         Err(ModelError::Unsupported(format!(
-            "missing vector tensor in .dubu-shard (tried: {})",
+            "missing vector tensor in .dubu (tried: {})",
             names.join(", ")
         )))
     }
@@ -691,7 +691,7 @@ pub fn load_gemma4_weights_shard(
     let tp_ws = dist.filter(|d| d.is_tp()).map_or(1, |d| d.world_size());
     if tp_ws > 1 && g4.ple_dim > 0 {
         return Err(ModelError::Unsupported(
-            "TP Gemma4 .dubu-shard does not yet support PLE layers".into(),
+            "TP Gemma4 .dubu does not yet support PLE layers".into(),
         ));
     }
     if is_pp && g4.n_kv_shared_layers > 0 {
@@ -826,7 +826,7 @@ pub fn load_gemma4_weights_shard(
             {
                 if tp_ws > 1 {
                     return Err(ModelError::Unsupported(
-                        "TP Gemma4 MoE .dubu-shard is not supported yet".into(),
+                        "TP Gemma4 MoE .dubu is not supported yet".into(),
                     ));
                 }
                 let router =
@@ -1798,7 +1798,7 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
     }
     if kv.config.dtype.uses_fwht() {
         return Err(ModelError::Unsupported(
-            "gemma4 batched decode currently requires F16 or Q8_0 KV cache".into(),
+            "gemma4 batched decode currently requires F16 or Q8 KV cache".into(),
         ));
     }
     let mut positions = Vec::with_capacity(batch);

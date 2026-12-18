@@ -20,7 +20,7 @@ use crate::scratch::{HostMatrixLayout, HostSpilledMatrix, WeightMatrix};
 pub struct LoadOptions {
     /// Repack quantized matrices into UMA-aligned SoA layout (`qs` + pre-multiplied `scales_mins`).
     pub repack_soa: bool,
-    /// Save/load `.dubu-cache` file next to the GGUF so subsequent loads are zero-repack mmap.
+    /// Save/load `.dubu-soa` file next to the GGUF so subsequent loads are zero-repack mmap.
     pub use_cache: bool,
     /// Tiered SSD offloading and bounded DRAM hot-cache configuration for Engram / PLE tables.
     pub ssd_offload: SsdOffloadConfig,
@@ -370,7 +370,7 @@ pub struct TransformerWeights {
     pub variant: ModelWeightsVariant,
     /// Global layer index offset (`> 0` for non-first Pipeline Parallel stages).
     pub layer_offset: usize,
-    /// Runtime `.dubu-shard` cold-expert & prefill-refinement SSD controller (active only when
+    /// Runtime `.dubu` cold-expert & prefill-refinement SSD controller (active only when
     /// the shard carries `SsdColdTail` / `SsdRefinement` spans).
     pub cold_expert_ssd: Option<std::sync::Mutex<ColdExpertSsdRuntime>>,
 }
@@ -793,7 +793,7 @@ pub(crate) fn load_shard_vec(
         }
         other => {
             return Err(ModelError::Unsupported(format!(
-                "unsupported 1D dubu-shard dtype {other:?} for {name}"
+                "unsupported 1D .dubu dtype {other:?} for {name}"
             )));
         }
     };
@@ -823,7 +823,7 @@ pub(crate) fn load_shard_matrix(
     let entry = shard.tensor(name)?;
     if entry.shape.len() != 2 {
         return Err(ModelError::Unsupported(format!(
-            "expected 2D shape for dubu-shard matrix {name}, got {:?}",
+            "expected 2D shape for .dubu matrix {name}, got {:?}",
             entry.shape
         )));
     }
@@ -865,7 +865,7 @@ pub(crate) fn load_shard_matrix(
                         shard.plane_bytes(entry, "data")?,
                     )],
                 ),
-                DType::U_PROG24 => (
+                DType::DQ4 => (
                     HostMatrixLayout::UProg24,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_hi")?),
@@ -873,21 +873,21 @@ pub(crate) fn load_shard_matrix(
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
                     ],
                 ),
-                DType::U2_I8 => (
+                DType::DQ2 => (
                     HostMatrixLayout::U2I8,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
                     ],
                 ),
-                DType::U2_I8_64 => (
+                DType::DQ2_64 => (
                     HostMatrixLayout::U2I8_64,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
                     ],
                 ),
-                DType::U3_SLICED => (
+                DType::DQ3 => (
                     HostMatrixLayout::U3Sliced,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
@@ -895,7 +895,7 @@ pub(crate) fn load_shard_matrix(
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
                     ],
                 ),
-                DType::U_SPQ3_LDLQ => (
+                DType::DQ3X => (
                     HostMatrixLayout::USpq3Ldlq,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
@@ -904,7 +904,7 @@ pub(crate) fn load_shard_matrix(
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "outliers")?),
                     ],
                 ),
-                DType::U_RES24 => (
+                DType::DQ4R => (
                     HostMatrixLayout::URes24,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_base")?),
@@ -913,7 +913,7 @@ pub(crate) fn load_shard_matrix(
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales_res")?),
                     ],
                 ),
-                DType::U_PROG45 => (
+                DType::DQ5 => (
                     HostMatrixLayout::UProg45,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b4")?),
@@ -921,7 +921,7 @@ pub(crate) fn load_shard_matrix(
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
                     ],
                 ),
-                DType::U_PROG46 => (
+                DType::DQ6 => (
                     HostMatrixLayout::UProg46,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b4")?),
@@ -929,7 +929,7 @@ pub(crate) fn load_shard_matrix(
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
                     ],
                 ),
-                DType::U8_H => (
+                DType::DQ8 => (
                     HostMatrixLayout::U8H,
                     vec![
                         std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "qs")?),
@@ -938,7 +938,7 @@ pub(crate) fn load_shard_matrix(
                 ),
                 other => {
                     return Err(ModelError::Unsupported(format!(
-                        "unsupported 2D dubu-shard dtype {other:?} for {name}"
+                        "unsupported 2D .dubu dtype {other:?} for {name}"
                     )));
                 }
             };
@@ -970,7 +970,7 @@ pub(crate) fn load_shard_packed_moe(
     let entry = shard.tensor(name)?;
     if entry.shape.len() != 3 {
         return Err(ModelError::Unsupported(format!(
-            "expected 3D shape [n_experts, rows, cols] for dubu-shard MoE {name}, got {:?}",
+            "expected 3D shape [n_experts, rows, cols] for .dubu MoE {name}, got {:?}",
             entry.shape
         )));
     }
@@ -979,7 +979,7 @@ pub(crate) fn load_shard_packed_moe(
     let cols = entry.shape[2];
     let padded_rows = entry.padded_rows;
     let (layout, planes): (HostMoeLayout, Vec<std::borrow::Cow<'_, [u8]>>) = match entry.dtype {
-        DType::U_PROG24 => (
+        DType::DQ4 => (
             HostMoeLayout::UProg24,
             vec![
                 std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_hi")?),
@@ -1001,7 +1001,7 @@ pub(crate) fn load_shard_packed_moe(
                 ],
             )
         }
-        DType::U3_SLICED => (
+        DType::DQ3 => (
             HostMoeLayout::U3Sliced,
             vec![
                 std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
@@ -1009,7 +1009,7 @@ pub(crate) fn load_shard_packed_moe(
                 std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "scales")?),
             ],
         ),
-        DType::U2_I8 => (
+        DType::DQ2 => (
             HostMoeLayout::U2I8,
             vec![
                 std::borrow::Cow::Borrowed(shard.plane_bytes(entry, "plane_b2")?),
@@ -1024,7 +1024,7 @@ pub(crate) fn load_shard_packed_moe(
         ),
         other => {
             return Err(ModelError::Unsupported(format!(
-                "unsupported 3D MoE dubu-shard dtype {other:?} for {name}"
+                "unsupported 3D MoE .dubu dtype {other:?} for {name}"
             )));
         }
     };
@@ -1053,7 +1053,7 @@ impl TransformerWeights {
         if let Some(d) = dist {
             if shard.header.rank != d.rank() || shard.header.world_size != d.world_size() {
                 return Err(ModelError::Unsupported(format!(
-                    "dubu-shard rank/world ({}/{}) mismatches distributed topology ({}/{})",
+                    ".dubu shard rank/world ({}/{}) mismatches distributed topology ({}/{})",
                     shard.header.rank,
                     shard.header.world_size,
                     d.rank(),
@@ -1062,7 +1062,7 @@ impl TransformerWeights {
             }
         } else if shard.header.world_size != 1 {
             return Err(ModelError::Unsupported(format!(
-                "dubu-shard has world_size={} but engine was loaded without distributed comm",
+                ".dubu shard has world_size={} but engine was loaded without distributed comm",
                 shard.header.world_size
             )));
         }
@@ -1302,7 +1302,7 @@ impl TransformerWeights {
 
         if cfg.arch.is_frontier() {
             return Err(ModelError::Unsupported(format!(
-                ".dubu-shard runtime loader does not yet support arch {:?}",
+                ".dubu runtime loader does not yet support arch {:?}",
                 cfg.arch
             )));
         }
@@ -2113,7 +2113,7 @@ pub(crate) fn cache_path_for(gguf: &GgufFile) -> PathBuf {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("model.gguf");
-    p.set_file_name(format!("{name}.dubu-cache"));
+    p.set_file_name(format!("{name}.dubu-soa"));
     p
 }
 
@@ -2584,16 +2584,16 @@ fn prepare_raw_slice_into(
                 ))
             }
         }
-        other @ (DType::U_PROG24
-        | DType::U2_I8
-        | DType::U2_I8_64
-        | DType::U3_SLICED
-        | DType::U_SPQ3_LDLQ
-        | DType::U_RES24
-        | DType::U_PROG45
-        | DType::U_PROG46
-        | DType::U8_H) => Err(ModelError::Unsupported(format!(
-            "packed UMA dtype {other:?} in {name} must be loaded via .dubu-shard"
+        other @ (DType::DQ4
+        | DType::DQ2
+        | DType::DQ2_64
+        | DType::DQ3
+        | DType::DQ3X
+        | DType::DQ4R
+        | DType::DQ5
+        | DType::DQ6
+        | DType::DQ8) => Err(ModelError::Unsupported(format!(
+            "packed UMA dtype {other:?} in {name} must be loaded via .dubu"
         ))),
     }
 }
@@ -2719,15 +2719,15 @@ pub(crate) fn upload_matrix(dev: &UmaDevice, p: PreparedTensor) -> WeightMatrix 
         | DType::F8_E4M3 => {
             unreachable!("converted during prepare_matrix_from_gguf")
         }
-        other @ (DType::U_PROG24
-        | DType::U2_I8
-        | DType::U2_I8_64
-        | DType::U3_SLICED
-        | DType::U_SPQ3_LDLQ
-        | DType::U_RES24
-        | DType::U_PROG45
-        | DType::U_PROG46
-        | DType::U8_H) => unreachable!("packed UMA dtype {other:?} handled by shard loader"),
+        other @ (DType::DQ4
+        | DType::DQ2
+        | DType::DQ2_64
+        | DType::DQ3
+        | DType::DQ3X
+        | DType::DQ4R
+        | DType::DQ5
+        | DType::DQ6
+        | DType::DQ8) => unreachable!("packed UMA dtype {other:?} handled by shard loader"),
     }
 }
 
@@ -2909,7 +2909,7 @@ mod ssd_tier_tests {
         let dir =
             std::env::temp_dir().join(format!("dubu_models_ssd_tier_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let shard_path = dir.join("rank0.dubu-shard");
+        let shard_path = dir.join("model.dubu");
 
         let mut sw = dubu_core::DubuShardWriter::create(
             &shard_path,
@@ -2926,7 +2926,7 @@ mod ssd_tier_tests {
         let ref_slice = vec![0x3Eu8; 4096];
         sw.add_coalesced_expert_cluster(
             "blk.0.ffn_exps.2",
-            DType::U2_I8,
+            DType::DQ2,
             vec![1, 64, 64],
             64,
             Some(0),
@@ -2936,7 +2936,7 @@ mod ssd_tier_tests {
         .unwrap();
         sw.add_coalesced_expert_cluster(
             "blk.0.ffn_exps.3",
-            DType::U2_I8,
+            DType::DQ2,
             vec![1, 64, 64],
             64,
             Some(0),
@@ -2946,7 +2946,7 @@ mod ssd_tier_tests {
         .unwrap();
         sw.add_coalesced_expert_cluster(
             "blk.0.ffn_exps.0.refine",
-            DType::U_PROG45,
+            DType::DQ5,
             vec![1, 64, 64],
             64,
             Some(0),

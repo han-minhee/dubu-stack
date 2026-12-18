@@ -9494,7 +9494,7 @@ fn load_uma_block32_row(
 }
 
 /// Register-to-tile `16x16x16` WMMA (`+8` padded `64x40` LDS tiles, zero SMEM LUTs) prefill GEMM
-/// for all canonical `.dubu-shard` UMA Row-Quad formats.
+/// for all canonical `.dubu` UMA Row-Quad formats.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_uma_wmma_tile16_kernel(
@@ -9964,7 +9964,7 @@ fn load_uma_tile_vec4_64t(
 }
 
 /// Split-Wave64 `64x64x32` `vec4` register-tiled (`16 KiB` SMEM, `4x8` tile)
-/// portable prefill GEMM for all `.dubu-shard` UMA Row-Quad formats (`CubeDim = 128`).
+/// portable prefill GEMM for all `.dubu` UMA Row-Quad formats (`CubeDim = 128`).
 /// Wave 0 (`tid 0..64`) dequantizes weights while Wave 1 (`tid 64..128`) loads activations.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -10311,7 +10311,7 @@ fn load_uma_tile_64x32_f16(
     }
 }
 
-/// Wave32 `64x64x32` Apple `8x8x8` CMMA kernel for all canonical `.dubu-shard` UMA Row-Quad formats.
+/// Wave32 `64x64x32` Apple `8x8x8` CMMA kernel for all canonical `.dubu` UMA Row-Quad formats.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_uma_cmma8_64x64_metal_kernel(

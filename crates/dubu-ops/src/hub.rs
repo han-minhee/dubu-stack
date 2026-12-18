@@ -260,13 +260,19 @@ impl ModelSpec {
             if valid_repo_slug(&repo) {
                 return Ok(Self::HfRepo { repo, revision });
             }
-            if trimmed.ends_with(".gguf") || trimmed.ends_with(".dubu-shard") {
+            if trimmed.ends_with(".gguf")
+                || trimmed.ends_with(".dubu")
+                || trimmed.ends_with(".dubu-shard")
+            {
                 return Ok(Self::LocalPath(PathBuf::from(trimmed)));
             }
             bail!("invalid Hugging Face repository '{trimmed}' (expected owner/repo)");
         }
 
-        if trimmed.ends_with(".gguf") || trimmed.ends_with(".dubu-shard") {
+        if trimmed.ends_with(".gguf")
+            || trimmed.ends_with(".dubu")
+            || trimmed.ends_with(".dubu-shard")
+        {
             return Ok(Self::LocalPath(PathBuf::from(trimmed)));
         }
 

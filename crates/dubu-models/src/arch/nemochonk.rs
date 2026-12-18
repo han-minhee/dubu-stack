@@ -2103,10 +2103,10 @@ fn gpu_forward_nemochonk_attn(
             let kv_q8 = kv.config.dtype.is_q8();
             if !matches!(
                 kv.config.dtype,
-                dubu_kv::KvDType::F16 | dubu_kv::KvDType::Q8_0
+                dubu_kv::KvDType::F16 | dubu_kv::KvDType::Q8
             ) {
                 return Err(ModelError::Unsupported(format!(
-                    "NemoChonk MQA supports F16/Q8_0 KV cache, got {:?}",
+                    "NemoChonk MQA supports F16/Q8 KV cache, got {:?}",
                     kv.config.dtype
                 )));
             }

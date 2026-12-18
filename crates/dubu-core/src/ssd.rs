@@ -1470,7 +1470,7 @@ mod tests {
 }
 
 // ============================================================================
-// `.dubu-shard` SSD-Offload Co-Design Primitives
+// `.dubu` SSD-Offload Co-Design Primitives
 // ============================================================================
 
 /// Compute the batch-size crossover `B*(Δbpw)` where NVMe progressive bit-plane read time

@@ -691,7 +691,7 @@ pub fn repack_q8_0_bytes(
     repack_q8_0_multi_bytes(&[(raw, rows)], cols, pad_pow2)
 }
 
-/// Entry describing a pre-repacked UMA SoA tensor stored inside a `.dubu-cache` file.
+/// Entry describing a pre-repacked UMA SoA tensor stored inside a `.dubu-soa` file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DubuCacheTensorEntry {
     pub name: String,
@@ -710,7 +710,7 @@ pub struct DubuCacheHeader {
     pub tensors: Vec<DubuCacheTensorEntry>,
 }
 
-/// In-memory payload to write into `.dubu-cache`.
+/// In-memory payload to write into `.dubu-soa`.
 pub struct DubuCacheTensorData<'a> {
     pub name: String,
     pub dtype: DType,
@@ -730,7 +730,7 @@ pub struct DubuCacheTensorSpec {
     pub scales_len_bytes: usize,
 }
 
-/// Streaming `.dubu-cache` writer that writes the header upfront and appends each tensor
+/// Streaming `.dubu-soa` writer that writes the header upfront and appends each tensor
 /// sequentially so callers do not have to hold all repacked tensors in RAM simultaneously.
 pub struct DubuCacheStreamWriter {
     writer: BufWriter<File>,
@@ -868,7 +868,7 @@ impl DubuCacheStreamWriter {
     }
 }
 
-/// Write a `.dubu-cache` file with 64-byte aligned SoA tensor streams for zero-copy mmap reload.
+/// Write a `.dubu-soa` file with 64-byte aligned SoA tensor streams for zero-copy mmap reload.
 pub fn write_dubu_cache(
     path: &Path,
     source_fingerprint: u64,
@@ -950,7 +950,7 @@ pub fn write_dubu_cache(
     Ok(())
 }
 
-/// Memory-mapped `.dubu-cache` reader providing zero-copy slices to pre-repacked SoA tensors.
+/// Memory-mapped `.dubu-soa` reader providing zero-copy slices to pre-repacked SoA tensors.
 pub struct DubuCacheFile {
     mmap: Mmap,
     pub header: DubuCacheHeader,
@@ -1012,7 +1012,7 @@ mod tests {
     fn stream_writer_matches_mmap_reader() {
         let dir = std::env::temp_dir().join("dubu_core_repack_stream_test");
         let _ = std::fs::create_dir_all(&dir);
-        let cache_path = dir.join("stream_test.dubu-cache");
+        let cache_path = dir.join("stream_test.dubu-soa");
         let _ = std::fs::remove_file(&cache_path);
 
         let qs0 = vec![0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
