@@ -28,10 +28,10 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "stream"] }
+reqwest = { workspace = true, features = ["blocking", "json", "native-tls", "stream"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
+reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls", "stream"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hex.workspace = true

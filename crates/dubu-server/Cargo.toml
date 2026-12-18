@@ -33,10 +33,10 @@ dubu-npu.workspace = true
 dubu-tokenizer.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "native-tls"] }
+reqwest = { workspace = true, features = ["json", "multipart", "native-tls"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+reqwest = { workspace = true, features = ["json", "multipart", "rustls-tls"] }
 
 [dev-dependencies]
 bytemuck.workspace = true
