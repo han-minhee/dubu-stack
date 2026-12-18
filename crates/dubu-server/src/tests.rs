@@ -1,0 +1,911 @@
+use super::*;
+use dubu_core::quantize_q4_k_row;
+use dubu_gguf::{GgmlType, GgufValue, GgufWriter};
+use dubu_kernels::BackendPreference;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn write_tiny_qwen3_gguf(path: &std::path::Path) {
+    let hidden = 256usize;
+    let inter = 512usize;
+    let n_heads = 4usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 64usize;
+    let vocab = 32usize;
+
+    let mk = |seed: f32, r: usize, c: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        for row in 0..r {
+            let vals: Vec<f32> = (0..c)
+                .map(|col| ((row * c + col) as f32 * seed).sin() * 0.1)
+                .collect();
+            out.extend_from_slice(&quantize_q4_k_row(&vals).unwrap());
+        }
+        out
+    };
+    let mv = |len: usize| -> Vec<u8> { bytemuck::cast_slice(&vec![1.0f32; len]).to_vec() };
+
+    let emb = mk(0.02, vocab, hidden);
+    let out_w = mk(0.03, vocab, hidden);
+    let out_n = mv(hidden);
+    let an = mv(hidden);
+    let q = mk(0.011, n_heads * head_dim, hidden);
+    let k = mk(0.012, n_kv_heads * head_dim, hidden);
+    let v = mk(0.013, n_kv_heads * head_dim, hidden);
+    let qn = mv(head_dim);
+    let kn = mv(head_dim);
+    let o = mk(0.014, hidden, n_heads * head_dim);
+    let fnm = mv(hidden);
+    let fg = mk(0.015, inter, hidden);
+    let fu = mk(0.016, inter, hidden);
+    let fd = mk(0.017, hidden, inter);
+
+    let tokens: Vec<GgufValue> = (0..vocab)
+        .map(|i| {
+            if i == 0 {
+                GgufValue::String("<|im_start|>".into())
+            } else if i == 1 {
+                GgufValue::String("<|im_end|>".into())
+            } else {
+                GgufValue::String(format!("t{i}"))
+            }
+        })
+        .collect();
+
+    let mut w = GgufWriter::new();
+    w.add_kv("general.architecture", GgufValue::String("qwen3".into()));
+    w.add_kv("qwen3.block_count", GgufValue::U32(1));
+    w.add_kv("qwen3.embedding_length", GgufValue::U32(hidden as u32));
+    w.add_kv("qwen3.feed_forward_length", GgufValue::U32(inter as u32));
+    w.add_kv("qwen3.attention.head_count", GgufValue::U32(n_heads as u32));
+    w.add_kv(
+        "qwen3.attention.head_count_kv",
+        GgufValue::U32(n_kv_heads as u32),
+    );
+    w.add_kv(
+        "qwen3.attention.key_length",
+        GgufValue::U32(head_dim as u32),
+    );
+    w.add_kv("tokenizer.ggml.model", GgufValue::String("gpt2".into()));
+    w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(tokens));
+    w.add_kv("tokenizer.ggml.eos_token_id", GgufValue::U32(1));
+
+    w.add_tensor(
+        "token_embd.weight",
+        vec![hidden, vocab],
+        GgmlType::Q4_K,
+        &emb,
+    );
+    w.add_tensor("output.weight", vec![hidden, vocab], GgmlType::Q4_K, &out_w);
+    w.add_tensor("output_norm.weight", vec![hidden], GgmlType::F32, &out_n);
+    w.add_tensor("blk.0.attn_norm.weight", vec![hidden], GgmlType::F32, &an);
+    w.add_tensor(
+        "blk.0.attn_q.weight",
+        vec![hidden, n_heads * head_dim],
+        GgmlType::Q4_K,
+        &q,
+    );
+    w.add_tensor(
+        "blk.0.attn_k.weight",
+        vec![hidden, n_kv_heads * head_dim],
+        GgmlType::Q4_K,
+        &k,
+    );
+    w.add_tensor(
+        "blk.0.attn_v.weight",
+        vec![hidden, n_kv_heads * head_dim],
+        GgmlType::Q4_K,
+        &v,
+    );
+    w.add_tensor(
+        "blk.0.attn_q_norm.weight",
+        vec![head_dim],
+        GgmlType::F32,
+        &qn,
+    );
+    w.add_tensor(
+        "blk.0.attn_k_norm.weight",
+        vec![head_dim],
+        GgmlType::F32,
+        &kn,
+    );
+    w.add_tensor(
+        "blk.0.attn_output.weight",
+        vec![n_heads * head_dim, hidden],
+        GgmlType::Q4_K,
+        &o,
+    );
+    w.add_tensor("blk.0.ffn_norm.weight", vec![hidden], GgmlType::F32, &fnm);
+    w.add_tensor(
+        "blk.0.ffn_gate.weight",
+        vec![hidden, inter],
+        GgmlType::Q4_K,
+        &fg,
+    );
+    w.add_tensor(
+        "blk.0.ffn_up.weight",
+        vec![hidden, inter],
+        GgmlType::Q4_K,
+        &fu,
+    );
+    w.add_tensor(
+        "blk.0.ffn_down.weight",
+        vec![inter, hidden],
+        GgmlType::Q4_K,
+        &fd,
+    );
+    w.write_to(path).unwrap();
+}
+
+async fn http_req(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    resp
+}
+
+#[tokio::test]
+async fn server_appliance_and_openai_endpoints_work() {
+    let gguf_path = std::env::temp_dir().join("dubu_server_test_model.gguf");
+    write_tiny_qwen3_gguf(&gguf_path);
+
+    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let state = Arc::new(ServerState::new(
+        dev,
+        vec![CatalogModel {
+            id: "test-qwen3".into(),
+            path: gguf_path.clone(),
+            max_context_len: 256,
+            kv_dtype: KvDType::Q8_0,
+            repack_soa: true,
+            max_batch: None,
+            ssd_offload: SsdOffloadConfig::default(),
+            role: ModelRole::default(),
+            npu_offload: NpuOffloadConfig::default(),
+        }],
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let health_resp = http_req(addr, "GET", "/health", None).await;
+    assert!(
+        health_resp.contains("200 OK")
+            && health_resp.contains("\"ok\"")
+            && health_resp.contains("\"stack\"")
+    );
+
+    let models_before = http_req(addr, "GET", "/models", None).await;
+    assert!(models_before.contains("unloaded"));
+
+    let load_resp = http_req(
+        addr,
+        "POST",
+        "/models/load",
+        Some(r#"{"model":"test-qwen3"}"#),
+    )
+    .await;
+    assert!(load_resp.contains("\"success\":true"));
+
+    let models_after = http_req(addr, "GET", "/models", None).await;
+    assert!(
+        models_after.contains("loaded")
+            && models_after.contains("\"max_model_len\":256")
+            && models_after.contains("\"context_length\":256"),
+        "models_after={models_after}"
+    );
+
+    for stream in [false, true] {
+        let oversized = json!({"model":"test-qwen3", "messages":[{"role":"user","content":"t2"}],
+            "max_tokens":256, "stream":stream});
+        let response = http_req(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&oversized.to_string()),
+        )
+        .await;
+        assert!(
+            response.contains("400 Bad Request") && response.contains("context_length_exceeded"),
+            "{response}"
+        );
+    }
+
+    let chat_resp = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(r#"{"model":"test-qwen3","messages":[{"role":"user","content":"t2"}],"max_tokens":4,"temperature":0.0}"#),
+    )
+    .await;
+    assert!(
+        chat_resp.contains("chat.completion") && chat_resp.contains("\"cached_tokens\":"),
+        "chat_resp={chat_resp}"
+    );
+
+    let sse_resp = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(r#"{"model":"test-qwen3","messages":[{"role":"user","content":"t2"}],"max_tokens":3,"stream":true}"#),
+    )
+    .await;
+    assert!(
+        sse_resp.contains("data: [DONE]") && sse_resp.contains("\"cached_tokens\":"),
+        "sse_resp={sse_resp}"
+    );
+
+    let comp_resp = http_req(
+        addr,
+        "POST",
+        "/completion",
+        Some(r#"{"prompt":"t2","n_predict":3,"temperature":0.0,"return_tokens":true}"#),
+    )
+    .await;
+    assert!(comp_resp.contains("\"tokens\":"), "comp_resp={comp_resp}");
+
+    let emb_resp = http_req(
+        addr,
+        "POST",
+        "/v1/embeddings",
+        Some(r#"{"model":"test-qwen3","input":"t2"}"#),
+    )
+    .await;
+    assert!(emb_resp.contains("\"embedding\":"), "emb_resp={emb_resp}");
+
+    let lora_path = std::env::temp_dir().join("dubu_server_test_lora.gguf");
+    dubu_models::generate_synthetic_lora_gguf(
+        Some(&gguf_path),
+        None,
+        &lora_path,
+        4,
+        8.0,
+        LoraDtype::F16,
+        dubu_models::LoraTargetPreset::Attn,
+        0.05,
+        7,
+        None,
+    )
+    .unwrap();
+    let load_lora_body = json!({
+        "model": "test-qwen3",
+        "path": lora_path.display().to_string(),
+        "name": "syn",
+        "scale": 1.0,
+        "mode": "fused",
+    })
+    .to_string();
+    let lora_load_resp = http_req(addr, "POST", "/v1/lora/load", Some(&load_lora_body)).await;
+    assert!(
+        lora_load_resp.contains("\"success\":true") && lora_load_resp.contains("\"name\":\"syn\""),
+        "lora_load_resp={lora_load_resp}"
+    );
+    let lora_list_resp = http_req(addr, "GET", "/v1/lora?model=test-qwen3", None).await;
+    assert!(
+        lora_list_resp.contains("\"name\":\"syn\""),
+        "lora_list_resp={lora_list_resp}"
+    );
+    let lora_chat_resp = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(r#"{"model":"test-qwen3:syn","messages":[{"role":"user","content":"t2"}],"max_tokens":4,"temperature":0.0}"#),
+    )
+    .await;
+    assert!(
+        lora_chat_resp.contains("chat.completion"),
+        "lora_chat_resp={lora_chat_resp}"
+    );
+    let lora_unload_resp = http_req(
+        addr,
+        "POST",
+        "/v1/lora/unload",
+        Some(r#"{"model":"test-qwen3","name":"syn"}"#),
+    )
+    .await;
+    assert!(
+        lora_unload_resp.contains("\"success\":true")
+            && lora_unload_resp.contains("\"removed\":true"),
+        "lora_unload_resp={lora_unload_resp}"
+    );
+    let _ = std::fs::remove_file(&lora_path);
+
+    let unload_resp = http_req(
+        addr,
+        "POST",
+        "/models/unload",
+        Some(r#"{"model":"test-qwen3"}"#),
+    )
+    .await;
+    assert!(unload_resp.contains("\"success\":true"));
+
+    srv.abort();
+    let _ = std::fs::remove_file(&gguf_path);
+    let _ =
+        std::fs::remove_file(gguf_path.with_file_name("dubu_server_test_model.gguf.dubu-cache"));
+}
+
+#[tokio::test]
+async fn server_compact_endpoints_and_request_kv_compaction_work() {
+    let gguf_path = std::env::temp_dir().join("dubu_server_compact_test_model.gguf");
+    write_tiny_qwen3_gguf(&gguf_path);
+
+    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let state = Arc::new(ServerState::new(
+        dev,
+        vec![CatalogModel {
+            id: "test-qwen3".into(),
+            path: gguf_path.clone(),
+            max_context_len: 64,
+            kv_dtype: KvDType::F16,
+            repack_soa: true,
+            max_batch: None,
+            ssd_offload: SsdOffloadConfig::default(),
+            role: ModelRole::default(),
+            npu_offload: NpuOffloadConfig::default(),
+        }],
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let load_resp = http_req(
+        addr,
+        "POST",
+        "/models/load",
+        Some(r#"{"model":"test-qwen3"}"#),
+    )
+    .await;
+    assert!(
+        load_resp.contains("\"success\":true"),
+        "load_resp={load_resp}"
+    );
+
+    let models_resp = http_req(addr, "GET", "/v1/models", None).await;
+    assert!(
+        models_resp.contains("\"supports_compaction\":true"),
+        "models_resp={models_resp}"
+    );
+
+    let long_obs = "<|im_start|>".repeat(180);
+    let compact_body = json!({
+        "model": "test-qwen3",
+        "strategy": "summarize",
+        "preserve_recent": 1,
+        "max_summary_tokens": 8,
+        "messages": [
+            {"role": "system", "content": "FROZEN_SYSTEM_PROMPT"},
+            {"role": "user", "content": "Inspect codebase"},
+            {"role": "assistant", "content": "<think>long reasoning</think>Calling tool"},
+            {"role": "tool", "name": "fs_read", "tool_call_id": "call_1", "content": long_obs},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "fs_read", "arguments": "{}"}}]},
+            {"role": "tool", "name": "fs_read", "tool_call_id": "call_2", "content": "t3"}
+        ]
+    })
+    .to_string();
+
+    for path in ["/v1/compact", "/v1/responses/compact"] {
+        let resp = http_req(addr, "POST", path, Some(&compact_body)).await;
+        assert!(resp.contains("200 OK"), "{path} resp={resp}");
+        let body_json = resp.split("\r\n\r\n").nth(1).unwrap();
+        let v: Value = serde_json::from_str(body_json).unwrap();
+        assert_eq!(v["object"], "context.compaction");
+        assert_eq!(v["messages"][0]["content"], "FROZEN_SYSTEM_PROMPT");
+        assert_eq!(v["preserved_recent_messages"], 2);
+        assert!(v["tokens_after"].as_u64().unwrap() < v["tokens_before"].as_u64().unwrap());
+        assert!(v["checkpoint_summary"].as_str().is_some());
+    }
+
+    // Oversized prompt (> 64 tokens) succeeds on /v1/chat/completions with kv_compaction enabled.
+    let oversized_content = "<|im_start|>".repeat(90);
+    let chat_body = json!({
+        "model": "test-qwen3",
+        "messages": [{"role": "user", "content": oversized_content}],
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "kv_compaction": {
+            "mode": "attention_matching",
+            "sink_tokens": 8,
+            "recent_tokens": 16,
+            "target_tokens": 40,
+            "trigger_tokens": 56
+        }
+    })
+    .to_string();
+    let chat_resp = http_req(addr, "POST", "/v1/chat/completions", Some(&chat_body)).await;
+    assert!(chat_resp.contains("200 OK"), "chat_resp={chat_resp}");
+    let chat_json = chat_resp.split("\r\n\r\n").nth(1).unwrap();
+    let cv: Value = serde_json::from_str(chat_json).unwrap();
+    assert!(
+        cv["dubu_stats"]["kv_compactions"].as_u64().unwrap() >= 1,
+        "expected kv_compactions >= 1: {cv}"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_file(&gguf_path);
+    let _ = std::fs::remove_file(
+        gguf_path.with_file_name("dubu_server_compact_test_model.gguf.dubu-cache"),
+    );
+}
+
+#[tokio::test]
+async fn server_enforces_backpressure_and_lru_model_eviction() {
+    let gguf_path = std::env::temp_dir().join("dubu_server_lru_test_model.gguf");
+    write_tiny_qwen3_gguf(&gguf_path);
+
+    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let mut stack = StackConfig::default();
+    stack.server.max_concurrent_requests = 1;
+    stack.server.max_loaded_models = 1;
+    let state = Arc::new(ServerState::with_config(
+        dev,
+        vec![
+            CatalogModel {
+                id: "m1".into(),
+                path: gguf_path.clone(),
+                max_context_len: 128,
+                kv_dtype: KvDType::Q8_0,
+                repack_soa: true,
+                max_batch: Some(16),
+                ssd_offload: SsdOffloadConfig::default(),
+                role: ModelRole::default(),
+                npu_offload: NpuOffloadConfig::default(),
+            },
+            CatalogModel {
+                id: "m2".into(),
+                path: gguf_path.clone(),
+                max_context_len: 128,
+                kv_dtype: KvDType::Q8_0,
+                repack_soa: true,
+                max_batch: Some(16),
+                ssd_offload: SsdOffloadConfig::default(),
+                role: ModelRole::default(),
+                npu_offload: NpuOffloadConfig::default(),
+            },
+        ],
+        stack,
+    ));
+
+    state.load_model("m1").await.unwrap();
+    state.load_model("m2").await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let models_json = http_req(addr, "GET", "/models", None).await;
+    assert!(
+        models_json.contains(r#""id":"m1""#) && models_json.contains(r#""value":"unloaded""#),
+        "m1 should have been LRU-evicted when m2 loaded: {models_json}"
+    );
+
+    // Hold the sole concurrency permit to verify HTTP 503 backpressure.
+    let held = state.acquire_request_slot().unwrap();
+    let busy_resp = http_req(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some(r#"{"prompt":"t2","max_tokens":2}"#),
+    )
+    .await;
+    assert!(
+        busy_resp.contains("503 Service Unavailable") && busy_resp.contains("server_busy"),
+        "expected 503 backpressure when saturated, got: {busy_resp}"
+    );
+    drop(held);
+
+    srv.abort();
+    let _ = std::fs::remove_file(&gguf_path);
+    let _ = std::fs::remove_file(
+        gguf_path.with_file_name("dubu_server_lru_test_model.gguf.dubu-cache"),
+    );
+}
+
+#[test]
+fn parse_minimax_think_tool_calls_and_sse_streaming() {
+    let raw = "<mm:think>Step 1: check config</mm:think>\n\nHello!\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Seoul</parameter>\n<parameter name=\"days\">2</parameter>\n</invoke>\n</minimax:tool_call>DONE_STOP trailing";
+    let (trimmed, hit) = apply_stop_strings(raw, &["DONE_STOP".into()]);
+    assert!(hit);
+    assert!(!trimmed.contains("trailing"));
+    let parsed = parse_minimax_output(&trimmed);
+    assert_eq!(
+        parsed.reasoning_content.as_deref(),
+        Some("Step 1: check config")
+    );
+    assert_eq!(parsed.content, "Hello!");
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0]["function"]["name"], "get_weather");
+    let args: Value = serde_json::from_str(
+        parsed.tool_calls[0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(args["city"], "Seoul");
+    assert_eq!(args["days"], 2);
+
+    let mut sse = SseStreamParser::new(vec!["STOP".into()]);
+    let mut r_all = String::new();
+    let mut c_all = String::new();
+    let mut stopped = false;
+    for chunk in [
+        "<mm:th",
+        "ink>re",
+        "ason</mm:t",
+        "hink>ans",
+        "wer ST",
+        "OPxx",
+    ] {
+        let (r, c, hit_s) = sse.push(chunk, false);
+        r_all.push_str(&r);
+        c_all.push_str(&c);
+        if hit_s {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped);
+    assert_eq!(r_all, "reason");
+    assert_eq!(c_all, "answer ");
+}
+
+#[test]
+fn parse_minimax_output_extracts_ernie_think() {
+    let raw = "<ernie:think>Let's compute 180 / 2.5 = 72.</ernie:think>The speed is 72 km/h.";
+    let parsed = parse_minimax_output(raw);
+    assert_eq!(
+        parsed.reasoning_content.as_deref(),
+        Some("Let's compute 180 / 2.5 = 72.")
+    );
+    assert_eq!(parsed.content, "The speed is 72 km/h.");
+    assert!(parsed.tool_calls.is_empty());
+}
+
+#[test]
+fn fatal_error_classification_and_sampling_validation() {
+    assert!(is_fatal_device_error(
+        "distributed error: distributed protocol error: usb4 send failed with status ConnectionClosed"
+    ));
+    assert!(is_fatal_device_error(
+        "distributed timeout: usb4 recv timed out"
+    ));
+    assert!(is_fatal_device_error(
+        "HSA_STATUS_ERROR_MEMORY_FAULT on device 0"
+    ));
+    assert!(is_fatal_device_error(
+        "model error: unsupported or invalid model: distributed protocol error: rdma_write_imm send failed with status TransportErr"
+    ));
+    assert!(is_fatal_device_error(
+        "distributed error: distributed protocol error: usb4-rdma error: peer or link failed"
+    ));
+    assert!(!is_fatal_device_error("KV error: out of blocks"));
+
+    assert!(validate_sampling_params(0.0, 0.95).is_ok());
+    assert!(validate_sampling_params(-0.1, 0.95).is_err());
+    assert!(validate_sampling_params(f32::NAN, 0.95).is_err());
+    assert!(validate_sampling_params(0.7, 1.5).is_err());
+}
+
+#[tokio::test]
+async fn device_lost_state_rejects_inference_and_reports_unhealthy() {
+    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let state = Arc::new(ServerState::new(dev, Vec::new()));
+    state.device_lost.store(true, Ordering::SeqCst);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let health_resp = http_req(addr, "GET", "/health", None).await;
+    assert!(
+        health_resp.contains("503") && health_resp.contains("gpu_device_lost"),
+        "health_resp={health_resp}"
+    );
+
+    let chat_resp = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(r#"{"messages":[{"role":"user","content":"hi"}]}"#),
+    )
+    .await;
+    assert!(
+        chat_resp.contains("503") && chat_resp.contains("unhealthy"),
+        "chat_resp={chat_resp}"
+    );
+    srv.abort();
+}
+
+#[test]
+fn sse_parser_handles_mixed_think_tag_ordering_and_partial_flush() {
+    for input in [
+        "<think>first</think> mid <mm:think>second</mm:think> answer",
+        "<mm:think>first</mm:think> mid <think>second</think> answer",
+    ] {
+        let mut sse = SseStreamParser::new(vec![]);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for chunk in input.as_bytes().chunks(3) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            let (r, c, hit) = sse.push(s, false);
+            assert!(!hit);
+            reasoning.push_str(&r);
+            content.push_str(&c);
+        }
+        let (r, c, hit) = sse.push("", true);
+        assert!(!hit);
+        reasoning.push_str(&r);
+        content.push_str(&c);
+        assert_eq!(reasoning, "firstsecond", "input={input}");
+        assert_eq!(content, " mid  answer", "input={input}");
+    }
+
+    let mut sse = SseStreamParser::new(vec![]);
+    let (r1, c1, _) = sse.push("hello world, partial <", false);
+    assert!(r1.is_empty());
+    let (r2, c2, _) = sse.push("", true);
+    assert!(r2.is_empty());
+    assert_eq!(format!("{c1}{c2}"), "hello world, partial <");
+}
+
+#[test]
+fn fatal_error_classification_excludes_benign_strings() {
+    assert!(!is_fatal_device_error(
+        "client closed connection: broken pipe"
+    ));
+    assert!(!is_fatal_device_error("worker channel poisoned"));
+    assert!(is_fatal_device_error(
+        "VK_ERROR_DEVICE_LOST on queue submit"
+    ));
+    assert!(is_fatal_device_error("device_poison detected on queue"));
+}
+
+#[tokio::test]
+async fn responses_and_realtime_websocket_work_end_to_end() {
+    use axum::routing::post as axum_post;
+    use base64::Engine as _;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    // Mock audio HTTP upstream for /v1/realtime STT + TTS bridge tests
+    let audio_app = axum::Router::new()
+        .route(
+            "/v1/audio/speech",
+            axum_post(|| async {
+                let mut wav = vec![0u8; 48];
+                wav[0..4].copy_from_slice(b"RIFF");
+                wav[8..12].copy_from_slice(b"WAVE");
+                (axum::http::StatusCode::OK, wav)
+            }),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            axum_post(|| async { axum::Json(serde_json::json!({ "text": "hello live model" })) }),
+        );
+    let audio_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let audio_addr = audio_listener.local_addr().unwrap();
+    let audio_srv = tokio::spawn(async move {
+        axum::serve(audio_listener, audio_app).await.unwrap();
+    });
+
+    let gguf_path = std::env::temp_dir().join("dubu_server_live_test_model.gguf");
+    write_tiny_qwen3_gguf(&gguf_path);
+
+    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let state = Arc::new(
+        ServerState::new(
+            dev,
+            vec![CatalogModel {
+                id: "live-qwen4".into(),
+                path: gguf_path,
+                max_context_len: 256,
+                kv_dtype: KvDType::Q8_0,
+                repack_soa: true,
+                max_batch: None,
+                ssd_offload: SsdOffloadConfig::default(),
+                role: ModelRole::Live,
+                npu_offload: NpuOffloadConfig::default(),
+            }],
+        )
+        .with_defaults(ServerDefaults {
+            live_model: Some("live-qwen4".into()),
+            tts_url: Some(format!("http://{audio_addr}")),
+            stt_url: Some(format!("http://{audio_addr}")),
+            ..ServerDefaults::default()
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let load_resp = http_req(
+        addr,
+        "POST",
+        "/models/load",
+        Some(r#"{"model":"live-qwen4"}"#),
+    )
+    .await;
+    assert!(
+        load_resp.contains("\"success\":true"),
+        "load_resp={load_resp}"
+    );
+
+    // 1) POST /v1/responses sync + previous_response_id
+    let resp_raw = http_req(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(r#"{"input":"t2","max_output_tokens":4,"temperature":0.0}"#),
+    )
+    .await;
+    assert!(resp_raw.contains("200 OK"), "resp_raw={resp_raw}");
+    let resp_body = resp_raw.split("\r\n\r\n").nth(1).unwrap();
+    let resp_json: serde_json::Value = serde_json::from_str(resp_body).unwrap();
+    assert_eq!(resp_json["object"], "response");
+    assert!(
+        matches!(
+            resp_json["status"].as_str(),
+            Some("completed" | "incomplete")
+        ),
+        "resp_json={resp_json}"
+    );
+    let resp_id = resp_json["id"].as_str().unwrap().to_owned();
+
+    let followup_raw = http_req(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&format!(
+            r#"{{"previous_response_id":"{resp_id}","input":"follow up","max_output_tokens":3,"stream":true}}"#
+        )),
+    )
+    .await;
+    assert!(
+        followup_raw.contains("response.created")
+            && followup_raw.contains("response.output_text.delta")
+            && followup_raw.contains("response.completed"),
+        "followup_raw={followup_raw}"
+    );
+
+    // 2) GET /v1/realtime WebSocket bidirectional session + audio bridge + barge-in
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/realtime"))
+        .await
+        .expect("realtime ws connect");
+
+    let first_msg = ws.next().await.unwrap().unwrap();
+    let created: serde_json::Value = serde_json::from_str(first_msg.to_text().unwrap()).unwrap();
+    assert_eq!(created["type"], "session.created");
+
+    ws.send(WsMsg::Text(
+        serde_json::json!({
+            "type": "session.update",
+            "session": {
+                "modalities": ["text", "audio"],
+                "instructions": "Be concise."
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let upd_msg = ws.next().await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(upd_msg.to_text().unwrap()).unwrap()["type"],
+        "session.updated"
+    );
+
+    // Append audio + commit -> transcribed item
+    let pcm_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+    ws.send(WsMsg::Text(
+        serde_json::json!({
+            "type": "input_audio_buffer.append",
+            "audio": pcm_b64,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMsg::Text(
+        serde_json::json!({ "type": "input_audio_buffer.commit" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_item_created = false;
+    for _ in 0..5 {
+        let msg = ws.next().await.unwrap().unwrap();
+        let ev: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        if ev["type"] == "conversation.item.created" {
+            saw_item_created = true;
+            break;
+        }
+    }
+    assert!(
+        saw_item_created,
+        "expected conversation.item.created after audio commit"
+    );
+
+    ws.send(WsMsg::Text(
+        serde_json::json!({
+            "type": "response.create",
+            "response": { "max_output_tokens": 4, "temperature": 0.0 }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_done = false;
+    for _ in 0..32 {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Ok(txt) = msg.to_text()
+            && let Ok(ev) = serde_json::from_str::<serde_json::Value>(txt)
+            && ev["type"] == "response.done"
+        {
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_done, "expected response.done on realtime websocket");
+
+    // Trigger another response and immediately barge-in cancel it
+    ws.send(WsMsg::Text(
+        serde_json::json!({
+            "type": "response.create",
+            "response": { "modalities": ["text"], "max_output_tokens": 32 }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMsg::Text(
+        serde_json::json!({ "type": "response.cancel" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws.close(None).await;
+
+    srv.abort();
+    audio_srv.abort();
+}
