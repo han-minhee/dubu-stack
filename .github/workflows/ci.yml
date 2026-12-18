@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust workspace checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.100.0
+      - name: Run workspace checks
+        run: bash scripts/check.sh
+
+  site:
+    name: Docs site check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci
+      - name: Build and verify site
+        working-directory: site
+        run: npm run check
+
+  compose:
+    name: Docker Compose validation
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Validate Compose configurations
+        run: |
+          DUBU_IMAGE=dubu:check KFD_GID=109 docker compose -f deploy/compose/compose.yaml --profile head --profile worker config --quiet
+          DUBU_IMAGE=dubu:check KFD_GID=109 RENDER_GID=110 USB4_SOCKET_DIR=/tmp/dubu-check \
+            DUBU_USB4_SELINUX_LEVEL=s0:c100,c200 \
+            docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.usb4.yaml \
+            -f deploy/compose/compose.gpu-groups.yaml -f deploy/compose/compose.usb4.selinux.yaml \
+            --profile head --profile worker config --format json |
+            jq -e '[.services.head, .services.worker] | all(.security_opt | sort == ["label=level:s0:c100,c200", "no-new-privileges:true"])'
