@@ -1,0 +1,15 @@
+{
+  "cohere_transcribe_2": ["cohere-transcribe-2.0", "speech-to-text"],
+  "cohere_transcribe_2_nano": ["cohere-transcribe-2.0-nano", "speech-to-text"],
+  "flux3_klein": ["flux-3-image-klein", "text-to-image", "image-to-image"],
+  "krea2": ["krea-2-turbo-bf16", "text-to-image"],
+  "libra_tts": ["libra-tts", "text-to-speech"],
+  "ltx25_distilled": ["ltx-2.5-distilled", "text-to-video", "image-to-video"],
+  "minimax_h3_cover": ["minimax-h3-image", "text-to-image"],
+  "minimax_h3_portrait": ["minimax-h3-image", "image-to-image"],
+  "minimax_h3_video": ["minimax-h3-video", "text-to-video", "image-to-video"],
+  "moss_image_sft": ["moss-image-sft", "text-to-image", "image-to-image"],
+  "qwen_image_2_1_turbo": ["qwen-image-2.1-turbo", "text-to-image", "image-to-image"],
+  "wan22_ti2v_5b": ["wan2.2-ti2v-5b", "text-to-video", "image-to-video"],
+  "zonos3_mini_tts": ["zonos3-mini", "text-to-speech"]
+}
