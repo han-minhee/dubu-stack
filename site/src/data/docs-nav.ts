@@ -41,12 +41,12 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'engine/targets',
         label: 'Build targets',
-        summary: 'Cargo feature flags and measured memory bandwidth.',
+        summary: 'Build flags and supported GPU backends.',
       },
       {
         slug: 'engine/architecture',
-        label: 'Shared-memory engine',
-        summary: 'Weight repacking, paged KV cache, and MoE kernels.',
+        label: 'How it works',
+        summary: 'How Dubu runs models on integrated GPUs and shared memory.',
       },
       {
         slug: 'engine/configuration',
@@ -56,22 +56,22 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'engine/npu',
         label: 'NPU offload',
-        summary: 'Drafting and prefill on Hexagon, XDNA, Intel NPU, and ANE.',
+        summary: 'Optional NPU acceleration on supported laptops and desktops.',
       },
       {
         slug: 'engine/quantization-research',
         label: 'Quantization',
-        summary: 'Quantization formats and bit-packing tradeoffs.',
+        summary: 'Smaller model formats to fit more in RAM.',
       },
       {
         slug: 'engine/benchmark-pipeline',
         label: 'Benchmarks',
-        summary: 'Latency, KLD drift, and retrieval checks.',
+        summary: 'Speed and output quality checks.',
       },
       {
         slug: 'engine/peak-targets',
         label: 'Peak targets',
-        summary: 'Theoretical roofline ceilings and optimization targets.',
+        summary: 'Hardware speed ceilings and tuning notes.',
       },
     ],
   },
@@ -81,12 +81,12 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'deployment',
         label: 'Linux appliance',
-        summary: 'Docker Compose setup with Pingap TLS and staged models.',
+        summary: 'Docker Compose setup for a self-hosted Linux server.',
       },
       {
         slug: 'usb4',
         label: 'Two hosts over USB4',
-        summary: 'Split layers across machines over USB4-IP or usb4-rdma.',
+        summary: 'Connect two machines over USB4 to run larger models.',
       },
       {
         slug: 'qwen4-replicas',

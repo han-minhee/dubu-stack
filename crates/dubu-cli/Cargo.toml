@@ -1,6 +1,6 @@
 [package]
 name = "dubu-cli"
-description = "CLI for Dubu unified-memory AI inference, model pulling, quantization, evaluation, and serving"
+description = "CLI for DUBU (Distributed Unified Backend for UMA) — AI inference optimized for integrated GPUs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

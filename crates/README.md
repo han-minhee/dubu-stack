@@ -1,6 +1,6 @@
 # Dubu Workspace Crates
 
-Dubu is a pure-Rust AI inference and media serving stack built for Unified Memory Architecture (UMA) systems.
+DUBU (Distributed Unified Backend for UMA) is a pure-Rust AI inference and media serving stack optimized for integrated GPUs. Dubu (두부) means tofu in Korean.
 
 ## Install the CLI
 

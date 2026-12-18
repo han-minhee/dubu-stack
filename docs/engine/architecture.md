@@ -1,14 +1,13 @@
-# Inference on shared memory
+# How it works
 
-The CPU and GPU draw from the same RAM on a UMA machine. A model's weights, working buffers, and KV cache have to fit alongside the operating system and any other jobs. Dubu's appliance checks available memory before it admits work. The engine's [memory budget](../../crates/dubu-core/src/memory.rs) tracks those allocations separately.
+On systems with an integrated GPU, the CPU and GPU share the same system RAM. Dubu is built for that layout so models, runtime state, and the operating system fit comfortably in shared memory without unnecessary copies.
 
-Text decode reads model weights repeatedly. For supported formats such as `Q4_K`, Dubu [repacks the weights](../../crates/dubu-core/src/repack.rs) into separate streams of packed values and scales. Its [GPU kernels](../../crates/dubu-kernels/src/lib.rs) can read contiguous groups of values. A paged [KV cache](../../crates/dubu-kv/src/lib.rs) stores attention state as the context grows.
+- **Memory-aware loading.** Dubu tracks model weights and context memory against available RAM so jobs stay within budget.
+- **Integrated GPU execution.** Quantized GGUF weights are read directly by GPU kernels tailored for unified memory bandwidth.
+- **Media coordination.** On a Linux server setup, text generation and ComfyUI image/video jobs can share the same machine while prioritizing active text requests.
+- **Multi-machine scaling.** Connecting a second host over USB4 lets Dubu split larger models across both machines' memory.
 
-Text and media jobs can compete for the same RAM and GPU. The Linux appliance runs the text engine and forwards image and video jobs to ComfyUI. Its [admission and media configuration](../../crates/dubu-appliance/src/bin/dubu-appliance.rs) can make media jobs yield while text generation is active.
-
-A second machine adds a separate memory budget. Dubu can assign part of the model to each host and pass activations between them. With USB4, each rank connects to the local `usb4-rdma` daemon and the daemons move the data over the cable. [Two hosts over USB4](../usb4.md)
-
-These choices target shared-memory machines. See [NPU Offloading on UMA](npu.md) for heterogeneous speculative drafting and prefill offload, and use the [benchmark guide](../../benchmarks/README.md) to compare their effect on a specific model and GPU.
+See [NPU offload](npu.md) for optional NPU acceleration and the [benchmark guide](../../benchmarks/README.md) to test speed on your hardware.
 
 ## Packed experts
 

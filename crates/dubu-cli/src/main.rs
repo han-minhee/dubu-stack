@@ -29,7 +29,7 @@ use dubu_server::{CatalogModel, ServerDefaults, ServerState};
 #[derive(Parser)]
 #[command(
     name = "dubu",
-    about = "Dubu: Pure Rust Unified Memory Architecture AI inference & media stack"
+    about = "DUBU (Distributed Unified Backend for UMA): Rust AI inference optimized for integrated GPUs"
 )]
 struct Cli {
     /// Compute backend: auto, wgpu, vulkan, dx12, metal, metal-native, hip, cuda, cpu

@@ -19,16 +19,16 @@ const {
 
 const columns = [
   {
-    title: 'Shared RAM',
-    body: 'Weights and KV cache share system memory without copies.',
+    title: 'Integrated GPUs',
+    body: 'Built in Rust and optimized for shared CPU and GPU memory.',
   },
   {
     title: 'Hugging Face',
-    body: 'Pull GGUF files from any repo and verify SHA-256.',
+    body: 'Pull GGUF models from any repo with checksum verification.',
   },
   {
     title: 'USB4 link',
-    body: 'Split a model across two machines over USB4.',
+    body: 'Connect machines over USB4 to run larger models together.',
   },
 ];
 ---
@@ -82,8 +82,8 @@ const columns = [
         <img src={withBase('/dubu-icon.svg')} alt="Dubu" width="84" height="84" />
       </div>
 
-      <h1>Local AI on shared memory.</h1>
-      <p class="moon-sub">Rust inference for GGUF models on unified memory.</p>
+      <h1>Local AI for integrated GPUs.</h1>
+      <p class="moon-sub">DUBU stands for Distributed Unified Backend for UMA. Dubu (<span lang="ko">두부</span>) means tofu in Korean.</p>
 
       <div class="moon-hero-install">
         <InstallBar />
@@ -109,7 +109,7 @@ const columns = [
   </section>
 
   <footer class="moon-wrap moon-footer">
-    <span>Dubu (<span lang="ko">두부</span>) &middot; MIT / Apache-2.0</span>
+    <span>Dubu (<span lang="ko">두부</span>) &middot; {SITE_META.acronym} &middot; MIT / Apache-2.0</span>
     <span class="moon-footer-links">
       <a href={withBase('/docs/')}>Docs</a>
       <a href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>

@@ -22,7 +22,7 @@ const {
   hideChrome = false,
   bodyClass,
 } = Astro.props;
-const fullTitle = title === SITE_META.name ? `${SITE_META.name} — Local AI on shared memory` : `${title} · ${SITE_META.name}`;
+const fullTitle = title === SITE_META.name ? `${SITE_META.name} — Local AI for integrated GPUs` : `${title} · ${SITE_META.name}`;
 const siteOrigin = Astro.site?.toString() ?? 'https://han-minhee.github.io';
 const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).toString();
 ---
