@@ -1,4 +1,5 @@
 //! Compile checked-in inputs into a portable index and resolve exact installations.
+
 use super::{
     HubConfig, build_http_client, download_single_artifact, load_catalog_entries,
     valid_relative_file, valid_repo_slug,
@@ -266,11 +267,14 @@ impl Registry {
         let report = crate::verify_catalog(root)?;
         ensure!(report.ok, "{:?}", report.errors);
         let dir = root.join("catalog");
+        let generation: BTreeSet<String> =
+            serde_json::from_value(read(&dir.join("generation.json"))?)?;
         let mut reg = Self {
             schema: 2,
             recipes: documents(&dir.join("recipes"))?,
             ..Self::default()
         };
+        reg.recipes.retain(|id, _| generation.contains(id));
         for (id, r) in &reg.recipes {
             ensure!(r["model"] == *id, "recipe ID mismatch {id}");
             let model = reg.models.entry(id.clone()).or_default();
@@ -279,15 +283,22 @@ impl Registry {
                 model.build_recipes.extend(recipes.keys().cloned());
             }
         }
-        reg.native(
-            "starter",
-            serde_json::to_value(super::built_in_starter_entry())?,
-        )?;
         for (profile, mut doc) in documents(&dir.join("profiles"))? {
             ensure!(doc["profile"] == profile, "profile ID mismatch {profile}");
+            for key in ["default_generation", "live_generation"] {
+                if doc[key].as_str().is_some_and(|id| !generation.contains(id)) {
+                    doc.as_object_mut().context("invalid profile")?.remove(key);
+                }
+            }
+            if let Some(nodes) = doc.get_mut("minimum_nodes").and_then(Value::as_object_mut) {
+                nodes.retain(|id, _| generation.contains(id));
+            }
             let entries = doc["models"].take();
             let mut ids = Vec::new();
             for m in entries.as_array().context("missing profile entries")? {
+                if m["kind"] == "generation" && !generation.contains(field(m, "id")?) {
+                    continue;
+                }
                 ids.push(format!("{}/{}", field(m, "id")?, profile));
                 reg.native(&profile, m.clone())?;
             }
@@ -299,11 +310,22 @@ impl Registry {
         let configs = dir.join("configurations");
         if configs.is_dir() {
             for (name, entry) in documents(&configs)? {
+                if entry["kind"] == "generation" && !generation.contains(field(&entry, "id")?) {
+                    continue;
+                }
                 field(&entry, "release")?;
                 field(&entry, "variant")?;
                 field(&entry, "profile")?;
                 reg.native(&name, entry)?;
             }
+        }
+        for id in generation {
+            ensure!(
+                reg.models
+                    .get(&id)
+                    .is_some_and(|model| model.tasks.contains("text-generation")),
+                "unknown generation selection {id}"
+            );
         }
         for (id, pipeline) in &reg.pipelines {
             for style in pipeline.adapters.keys() {
@@ -536,12 +558,32 @@ mod tests {
         }
         let path = first.join("registry.json");
         let reg = Registry::open(&path)?;
-        assert!(reg.models.len() >= 26);
-        assert!(
-            reg.models["ernie-5-5-flash"]
-                .build_recipes
-                .contains("84gb-2node")
-        );
+        let expected: BTreeSet<_> = [
+            "deepseek-4-1-flash",
+            "gemma-4-31b",
+            "mistral-5-nano",
+            "qwen4-35b-a3b",
+        ]
+        .into_iter()
+        .collect();
+        let actual: BTreeSet<_> = reg
+            .models
+            .iter()
+            .filter(|(_, m)| m.tasks.contains("text-generation"))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(actual, expected);
+        let legacy = read(&first.join("catalog.json"))?;
+        let aliases: BTreeSet<_> = legacy["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["kind"] == "generation")
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(aliases, expected);
+        assert!(reg.profiles["20gb"].get("default_generation").is_none());
+        assert!(reg.resolve("qwen3-embedding-0.6b/20gb", &[]).is_ok());
         assert_eq!(
             reg.workflows.len(),
             documents(&root().join("catalog/media/workflows"))?.len()

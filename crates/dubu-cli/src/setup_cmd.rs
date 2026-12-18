@@ -255,7 +255,8 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
             let (adapter_name, backend_name, stack) = probe_stack_best_effort(backend_arg, &topo);
             let npu_deps = dubu_npu::check_npu_dependencies();
             let stack_json = serde_json::to_value(&stack)?;
-            let catalog = load_catalog_entries(None);
+            let mut catalog = load_catalog_entries(None);
+            catalog.push(dubu_ops::hub::built_in_starter_entry());
             let rec = recommend_model(alloc_gib, &catalog);
 
             let selected_spec_str = args.model.clone().unwrap_or_else(|| rec.starter.clone());

@@ -410,13 +410,15 @@ pub fn find_checkout_catalog_dir() -> Option<PathBuf> {
 
 pub fn load_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry> {
     let mut by_id: BTreeMap<String, CatalogModelEntry> = BTreeMap::new();
-    let starter = built_in_starter_entry();
-    by_id.insert(starter.id.clone(), starter);
 
     let resolved = catalog_dir
         .map(Path::to_path_buf)
         .or_else(find_checkout_catalog_dir);
     if let Some(dir) = resolved {
+        // Custom catalogs without a selection file keep their own model set.
+        let selection = fs::read(dir.join("generation.json"))
+            .ok()
+            .map(|raw| serde_json::from_slice::<HashSet<String>>(&raw).unwrap_or_default());
         let profiles_dir = dir.join("profiles");
         if let Ok(read_dir) = fs::read_dir(&profiles_dir) {
             let mut files: Vec<PathBuf> = read_dir
@@ -432,7 +434,11 @@ pub fn load_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry
                         .unwrap_or("profile")
                         .to_owned();
                     for entry in parse_catalog_manifest_bytes(&raw, &label) {
-                        merge_catalog_entry(&mut by_id, entry);
+                        if entry.kind != "generation"
+                            || selection.as_ref().is_none_or(|ids| ids.contains(&entry.id))
+                        {
+                            merge_catalog_entry(&mut by_id, entry);
+                        }
                     }
                 }
             }
@@ -793,6 +799,9 @@ fn resolve_alias_entry(
     hub: &HubConfig,
     opts: &PullOptions,
 ) -> Result<CatalogModelEntry> {
+    if alias == DEFAULT_STARTER_MODEL && !opts.from_hub {
+        return Ok(built_in_starter_entry());
+    }
     let local_entries = load_catalog_entries(opts.catalog_dir.as_deref());
     if !opts.from_hub
         && let Some(found) = local_entries.into_iter().find(|e| e.id == alias)
@@ -806,6 +815,9 @@ fn resolve_alias_entry(
         return Ok(found);
     }
 
+    if alias == DEFAULT_STARTER_MODEL {
+        return Ok(built_in_starter_entry());
+    }
     if let Some(found) = load_catalog_entries(opts.catalog_dir.as_deref())
         .into_iter()
         .find(|e| e.id == alias)

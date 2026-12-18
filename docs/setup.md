@@ -84,7 +84,7 @@ dubu ops catalog-resolve krea-2-turbo-bf16/krea2 --adapter retro-anime --registr
 dubu ops catalog-resolve deepseek-4-1-flash/480gb
 ```
 
-Publish the five generated files in one commit to the private model repository. Pin `DUBU_HF_REVISION` to that commit for reproducibility. The default resolver fetches `catalog.json` and checks the digest of `registry.json`. Use `--registry` with both files side by side for offline resolution. The legacy index preserves the existing smallest pinned GGUF selection and starter. Media clients can use `media-lock.json` and the graphs keyed by filename stem in `workflows.json`.
+Publish the five generated files in one commit to the private model repository. Pin `DUBU_HF_REVISION` to that commit for reproducibility. The default resolver fetches `catalog.json` and checks the digest of `registry.json`. Use `--registry` with both files side by side for offline resolution. Both indexes use [generation.json](../catalog/generation.json) for language models. The legacy index selects the smallest pinned GGUF for each. The built-in Qwen3 starter remains available to setup and explicit pulls outside the catalog. Embedding and media models are independent. The 20gb profile has only an embedding download. Media clients can use `media-lock.json` and the graphs keyed by filename stem in `workflows.json`.
 
 Browse `registry.json` by task, model or profile. Each pipeline ID selects a complete set of named slots. Recipes without pinned files are build instructions only. A pin identifies bytes and does not certify performance, redistribution rights or workflow execution. Select at most one listed LoRA with `--adapter`.
 
