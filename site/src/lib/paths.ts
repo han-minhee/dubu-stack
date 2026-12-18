@@ -3,8 +3,8 @@ export const SITE_META = {
   korean: '두부',
   tagline: 'Run AI models on shared memory.',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
-  hfCatalogRepo: 'han-minhee/dubu-catalog',
-  hfCatalogUrl: 'https://huggingface.co/han-minhee/dubu-catalog',
+  hfCatalogRepo: 'dubu-stack/catalog',
+  hfCatalogUrl: 'https://huggingface.co/dubu-stack/catalog',
 };
 
 export function withBase(path: string): string {

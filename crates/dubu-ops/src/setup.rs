@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(manifest["schema"], 1);
 
         let env_text = fs::read_to_string(&report.env_file)?;
-        assert!(env_text.contains("HF_REPO=han-minhee/dubu-catalog"));
+        assert!(env_text.contains("HF_REPO=dubu-stack/catalog"));
         assert!(env_text.contains("DUBU_TLS=0"));
         assert!(env_text.contains("DUBU_COMFY_URL=http://comfy:8188"));
 

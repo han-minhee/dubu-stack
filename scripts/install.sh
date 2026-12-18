@@ -27,7 +27,7 @@ Options:
   --from-source PATH    Build from an existing local checkout instead of cloning
   --backend NAME        Backend feature: auto, hip, metal-native, wgpu, vulkan, cuda, cpu
   --model SPEC          Model alias or Hugging Face repo to set/pull during init
-  --hf-repo OWNER/REPO  Hugging Face catalog repository (default: han-minhee/dubu-catalog)
+  --hf-repo OWNER/REPO  Hugging Face catalog repository (default: dubu-stack/catalog)
   --appliance           Initialize Linux Docker appliance workspace instead of local CLI
   --no-pull             Skip downloading the starter model during init
   --no-init             Install binary only; skip running `dubu init`
