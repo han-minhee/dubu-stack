@@ -1649,7 +1649,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
 name = "dubu-appliance"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-bench"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1702,7 +1702,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-cli"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bytemuck",
  "half",
@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-dist"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "half",
  "libc",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-engine"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cubecl",
  "dubu-core",
@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-gguf"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bytemuck",
  "dubu-core",
@@ -1793,7 +1793,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-kernels"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-kv"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cubecl",
  "dubu-core",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-media"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-models"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-npu"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bytemuck",
  "dubu-core",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-ops"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "dubu-media",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-server"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "dubu-tokenizer"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "dubu-gguf",
  "serde",

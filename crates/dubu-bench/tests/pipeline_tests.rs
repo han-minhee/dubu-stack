@@ -291,7 +291,7 @@ fn synthetic_run(
     corp.insert("prose".to_owned(), "hash1".to_owned());
     let prov = RunProvenance {
         engine_kind: "dubu-engine-native".to_owned(),
-        engine_version: "0.1.0".to_owned(),
+        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
         model_id: label.to_owned(),
         model_path: None,
         model_sha256: None,

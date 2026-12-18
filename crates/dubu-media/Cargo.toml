@@ -27,10 +27,10 @@ tracing.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "native-tls", "stream"] }
+reqwest = { workspace = true, features = ["json", "multipart", "native-tls", "stream"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+reqwest = { workspace = true, features = ["json", "multipart", "rustls-tls", "stream"] }
 
 [dev-dependencies]
 tempfile.workspace = true

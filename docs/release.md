@@ -12,12 +12,13 @@ bash scripts/check_crates.sh
 
 `dubu ops release-check --root .` confirms that every crate in `crates/` aligns with `[workspace.package].version`, [`keys/cosign.pub`](../keys/cosign.pub) is present, and all checked-in `catalog/` recipes, profiles, media locks, and Heretic config pass validation. `scripts/check_crates.sh` dry-runs crates.io publishing and verifies every `.crate` archive in `target/package/`.
 
-## 2. Pre-Release Archive and Clean History (Initial Public Release)
+## 2. Initial Public Release Cutover (`dubu-stack-internal` -> `dubu-stack`)
 
-Before flipping repository visibility from private to public for the first time, archive the full pre-release history privately and replace the public `main` branch with one clean orphan commit matching the verified source tree:
+Keep the existing private repository's full development history private, and initialize the public repository at `0.0.1` from the verified release tree:
 
-1. Create a private archive repository (for example, `han-minhee/dubu-stack-pre-release-YYYYMMDD`), push a full mirror of the pre-release branches and tags, and mark the archive repository as archived on GitHub.
-2. Create an orphan commit on a temporary branch from the verified release tree with sole author `Han, Minhee <han-minhee@outlook.com>` and subject `chore: initial public release`, verify `git diff <old-main> HEAD` is empty, and fast-forward or `--force-with-lease` update `main`.
+1. **Rename the current private repository** `han-minhee/dubu-stack` to `han-minhee/dubu-stack-internal` (keeping all pre-release branches, tags, and history intact privately).
+2. **Create the new public repository** `han-minhee/dubu-stack` (starting empty, visibility `PUBLIC`).
+3. **Push a single clean initial commit** from the verified release tree with sole author `Han, Minhee <han-minhee@outlook.com>` and subject `chore: initial public release` (`git checkout --orphan public-main`, commit, verify empty `git diff <verified-tree> HEAD`, push to `han-minhee/dubu-stack` `main`).
 
 ## 3. Build and Verify Container Images
 
@@ -30,15 +31,15 @@ bash scripts/check_release.sh "$RUNTIME_REF@sha256:$DIGEST"
 ## 4. Qualify Models, Tag Release, and Publish Crates
 
 1. Quantize/repack and evaluate candidate models using `dubu quantize`, `dubu repack`, and `dubu eval` (with `benchmarks/llama-cpp/run-compare.sh` when comparing against an upstream `llama-server` baseline).
-2. Sign and push the release tag (`git tag -s "v$VERSION" -m "Dubu v$VERSION"`) and publish the signed GHCR digests and release artifacts.
+2. Sign and push the initial release tag (`git tag -s "v0.0.1" -m "Dubu v0.0.1"`) and publish the signed GHCR digests and release artifacts.
 3. Publish workspace crates in dependency order (or via `cargo publish --workspace --locked --registry crates-io`) and smoke-test installation in a clean temporary directory:
 
 ```sh
-cargo install dubu-cli --registry crates-io --version "=$VERSION" --locked --root "$tmp_dir"
+cargo install dubu-cli --registry crates-io --version "=0.0.1" --locked --root "$tmp_dir"
 "$tmp_dir/bin/dubu" --help
 ```
 
-## 5. Visibility Cutover and Project Site
+## 5. Public Repo Cutover and Project Site
 
 Run the [quickstart](quickstart.md) from a fresh checkout. Record separate
 results for the text appliance, a ComfyUI job through artifact download, and
@@ -46,4 +47,4 @@ a two-host run over physical USB4 and TCP. Record the source commit, model
 hash, image digests, hardware, and backend. Use the [benchmark guide](../benchmarks/README.md)
 for any comparison published with the release.
 
-Review the published branch history, Actions logs, docs, and links before changing repository visibility. Confirm whether the default Hugging Face catalog (`han-minhee/dubu-catalog`) should be made public or remain optional. After approval and integration, flip repository visibility to public, select **GitHub Actions** as the Pages source, and run **GitHub Pages** on `main`. Open the repository, the site, and the linked guides as a signed-out visitor.
+Review the public `han-minhee/dubu-stack` branch history, Actions logs, docs, and links after cutover. Confirm whether the default Hugging Face catalog (`han-minhee/dubu-catalog`) should be made public or remain optional. Select **GitHub Actions** as the Pages source on `han-minhee/dubu-stack`, run **GitHub Pages** on `main`, and open the repository, the site, and the linked guides as a signed-out visitor.
