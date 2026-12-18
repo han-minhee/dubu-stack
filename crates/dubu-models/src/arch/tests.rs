@@ -81,6 +81,10 @@ impl GgufBuilder {
         self.kvs.push((k.to_owned(), GgufValue::F32(v)));
     }
 
+    fn add_bool(&mut self, k: &str, v: bool) {
+        self.kvs.push((k.to_owned(), GgufValue::Bool(v)));
+    }
+
     fn add_u32_array(&mut self, k: &str, v: &[u32]) {
         self.kvs.push((
             k.to_owned(),
@@ -177,6 +181,25 @@ impl GgufBuilder {
             name.to_owned(),
             vec![cols, rows, slices],
             GgmlType::Q8_0,
+            raw,
+        ));
+    }
+
+    fn add_3d_mxfp4(&mut self, name: &str, cols: usize, rows: usize, slices: usize, rng: &mut Rng) {
+        assert!(cols.is_multiple_of(32));
+        let blocks_per_row = cols / 32;
+        let mut raw = Vec::with_capacity(slices * rows * blocks_per_row * 17);
+        for _ in 0..slices * rows * blocks_per_row {
+            let e = 123u8 + ((rng.next_u32() % 5) as u8);
+            raw.push(e);
+            for _ in 0..16 {
+                raw.push((rng.next_u32() & 0xFF) as u8);
+            }
+        }
+        self.tensors.push((
+            name.to_owned(),
+            vec![cols, rows, slices],
+            GgmlType::MXFP4,
             raw,
         ));
     }
@@ -7942,4 +7965,375 @@ fn host_spilled_moe_active_expert_gather_matches_gpu_resident() {
             "partial boundary spill UProg24 batch={batch} parity error: {max_err}"
         );
     }
+}
+
+fn build_synthetic_nemochonk_gguf(tag: &str, seed: u64) -> (TempGguf, GgufFile) {
+    let mut rng = Rng::new(seed);
+    let n_layers = 3usize; // L0: GDP+Dense, L1: GDP+None, L2: MQA+DSA+LatentMoE(MXFP4)
+    let h = 64usize;
+    let dense_inter = 64usize;
+    let n_heads = 4usize;
+    let head_dim = 64usize;
+    let ssm_nh = 4usize;
+    let ssm_dk = 128usize;
+    let ssm_dv = 64usize;
+    let ssm_r = 3usize;
+    let conv_k = 4usize;
+    let hc = 3usize;
+    let idx_nh = 2usize;
+    let idx_dim = 32usize;
+    let idx_topk = 4usize;
+    let n_exp = 8usize;
+    let k_used = 2usize;
+    let moe_lat = 64usize;
+    let moe_inter = 64usize;
+    let vocab = 32usize;
+
+    let mut b = GgufBuilder::new();
+    b.add_str("general.architecture", "nemochonk");
+    b.add_str("general.name", "nemochonk-synthetic");
+    b.add_u32("nemochonk.block_count", n_layers as u32);
+    b.add_u32("nemochonk.embedding_length", h as u32);
+    b.add_u32_array("nemochonk.feed_forward_length", &[dense_inter as u32, 0, 0]);
+    b.add_u32_array(
+        "nemochonk.expert_feed_forward_length",
+        &[0, 0, moe_inter as u32],
+    );
+    b.add_u32("nemochonk.moe_latent_size", moe_lat as u32);
+    b.add_u32("nemochonk.expert_shared_count", 1);
+    b.add_u32("nemochonk.expert_count", n_exp as u32);
+    b.add_u32("nemochonk.expert_used_count", k_used as u32);
+    b.add_u32("nemochonk.expert_gating_func", 2);
+    b.add_f32("nemochonk.expert_weights_scale", 3.16);
+    b.add_bool("nemochonk.expert_weights_norm", true);
+    b.add_str("nemochonk.router_bias_space", "score");
+    b.add_u32("nemochonk.attention.head_count", n_heads as u32);
+    b.add_u32_array("nemochonk.attention.head_count_kv", &[0, 0, 1]);
+    b.add_u32("nemochonk.attention.key_length", head_dim as u32);
+    b.add_u32("nemochonk.attention.value_length", head_dim as u32);
+    b.add_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5);
+    b.add_f32("nemochonk.attention.layer_norm_epsilon", 1e-6);
+    b.add_u32("nemochonk.attention.indexer.head_count", idx_nh as u32);
+    b.add_u32("nemochonk.attention.indexer.key_length", idx_dim as u32);
+    b.add_u32("nemochonk.attention.indexer.top_k", idx_topk as u32);
+    b.add_u32("nemochonk.ssm.conv_kernel", conv_k as u32);
+    b.add_u32("nemochonk.ssm.state_size", ssm_dk as u32);
+    b.add_u32("nemochonk.ssm.group_count", ssm_nh as u32);
+    b.add_u32("nemochonk.ssm.time_step_rank", ssm_nh as u32);
+    b.add_u32("nemochonk.ssm.inner_size", (ssm_nh * ssm_dv) as u32);
+    b.add_f32("nemochonk.ssm.decay_min", -2.0);
+    b.add_u32("nemochonk.hyper_connection.count", hc as u32);
+    b.add_u32("nemochonk.context_length", 64);
+
+    b.add_mat("token_embd.weight", h, vocab, &mut rng, 0.2);
+    b.add_vec("output_norm.weight", &rng.norm_vec(h));
+    b.add_mat("output.weight", h, vocab, &mut rng, 0.2);
+    b.add_vec("hc_head_read.weight", &[0.4, 0.35, 0.25]);
+
+    for l in 0..n_layers {
+        let p = format!("blk.{l}");
+        b.add_vec(&format!("{p}.attn_norm.weight"), &rng.norm_vec(h));
+        b.add_vec(&format!("{p}.hc_attn_read.weight"), &[0.5, 0.3, 0.2]);
+        b.add_vec(&format!("{p}.hc_attn_write.weight"), &[0.6, 0.2, 0.2]);
+        b.add_mat(&format!("{p}.hc_attn_mix.weight"), hc, hc, &mut rng, 0.25);
+
+        if l < 2 {
+            let d_tot = ssm_nh * ssm_dk;
+            let v_tot = ssm_nh * ssm_dv;
+            let channels = ssm_nh * (ssm_dk + ssm_r * (ssm_dk + ssm_dv));
+            b.add_mat(&format!("{p}.attn_q.weight"), h, d_tot, &mut rng, 0.12);
+            b.add_mat(
+                &format!("{p}.attn_k.weight"),
+                h,
+                ssm_r * d_tot,
+                &mut rng,
+                0.12,
+            );
+            b.add_mat(
+                &format!("{p}.attn_v.weight"),
+                h,
+                ssm_r * v_tot,
+                &mut rng,
+                0.12,
+            );
+            b.add_mat(&format!("{p}.attn_gate.weight"), h, v_tot, &mut rng, 0.12);
+            b.add_mat(&format!("{p}.attn_output.weight"), v_tot, h, &mut rng, 0.12);
+            b.add_mat(
+                &format!("{p}.ssm_conv1d.weight"),
+                conv_k,
+                channels,
+                &mut rng,
+                0.15,
+            );
+            b.add_mat(&format!("{p}.ssm_alpha.weight"), h, ssm_nh, &mut rng, 0.15);
+            b.add_mat(
+                &format!("{p}.ssm_beta.weight"),
+                h,
+                ssm_r * ssm_nh,
+                &mut rng,
+                0.15,
+            );
+            let ssm_a_vals: Vec<f32> = (0..ssm_nh).map(|i| -0.4 - i as f32 * 0.1).collect();
+            b.add_vec(&format!("{p}.ssm_a.weight"), &ssm_a_vals);
+            b.add_vec(&format!("{p}.ssm_dt.bias"), &rng.vec(ssm_nh, 0.2));
+            b.add_vec(&format!("{p}.ssm_norm.weight"), &rng.norm_vec(v_tot));
+        } else {
+            b.add_mat(
+                &format!("{p}.attn_q.weight"),
+                h,
+                n_heads * head_dim,
+                &mut rng,
+                0.15,
+            );
+            b.add_mat(&format!("{p}.attn_k.weight"), h, head_dim, &mut rng, 0.15);
+            b.add_mat(&format!("{p}.attn_v.weight"), h, head_dim, &mut rng, 0.15);
+            b.add_mat(
+                &format!("{p}.attn_output.weight"),
+                n_heads * head_dim,
+                h,
+                &mut rng,
+                0.15,
+            );
+            b.add_vec(&format!("{p}.indexer.q_norm.weight"), &rng.norm_vec(h));
+            b.add_vec(&format!("{p}.indexer.q_norm.bias"), &rng.vec(h, 0.05));
+            b.add_vec(
+                &format!("{p}.indexer.k_norm.weight"),
+                &rng.norm_vec(idx_dim),
+            );
+            b.add_vec(&format!("{p}.indexer.k_norm.bias"), &rng.vec(idx_dim, 0.05));
+            b.add_mat(
+                &format!("{p}.indexer.attn_q_b.weight"),
+                h,
+                idx_nh * idx_dim,
+                &mut rng,
+                0.15,
+            );
+            b.add_mat(
+                &format!("{p}.indexer.attn_k.weight"),
+                h,
+                idx_dim,
+                &mut rng,
+                0.15,
+            );
+            b.add_mat(
+                &format!("{p}.indexer.proj.weight"),
+                h,
+                idx_nh,
+                &mut rng,
+                0.15,
+            );
+        }
+
+        if l == 0 {
+            b.add_vec(&format!("{p}.ffn_norm.weight"), &rng.norm_vec(h));
+            b.add_vec(&format!("{p}.hc_ffn_read.weight"), &[0.3, 0.4, 0.3]);
+            b.add_vec(&format!("{p}.hc_ffn_write.weight"), &[0.2, 0.5, 0.3]);
+            b.add_mat(&format!("{p}.hc_ffn_mix.weight"), hc, hc, &mut rng, 0.25);
+            b.add_mat(
+                &format!("{p}.ffn_up.weight"),
+                h,
+                dense_inter,
+                &mut rng,
+                0.15,
+            );
+            b.add_mat(
+                &format!("{p}.ffn_down.weight"),
+                dense_inter,
+                h,
+                &mut rng,
+                0.15,
+            );
+        } else if l == 2 {
+            b.add_vec(&format!("{p}.ffn_norm.weight"), &rng.norm_vec(h));
+            b.add_vec(&format!("{p}.hc_ffn_read.weight"), &[0.3, 0.4, 0.3]);
+            b.add_vec(&format!("{p}.hc_ffn_write.weight"), &[0.2, 0.5, 0.3]);
+            b.add_mat(&format!("{p}.hc_ffn_mix.weight"), hc, hc, &mut rng, 0.25);
+            b.add_vec(&format!("{p}.hc_moe_read.weight"), &[0.45, 0.35, 0.2]);
+            b.add_vec(&format!("{p}.ffn_pre_exp_norm.weight"), &rng.norm_vec(h));
+            b.add_mat(&format!("{p}.ffn_gate_inp.weight"), h, n_exp, &mut rng, 0.2);
+            b.add_vec(&format!("{p}.exp_probs_b.bias"), &rng.vec(n_exp, 0.1));
+            b.add_mat(
+                &format!("{p}.ffn_latent_down.weight"),
+                h,
+                moe_lat,
+                &mut rng,
+                0.15,
+            );
+            b.add_mat(
+                &format!("{p}.ffn_latent_up.weight"),
+                moe_lat,
+                h,
+                &mut rng,
+                0.15,
+            );
+            b.add_vec(
+                &format!("{p}.ffn_routed_norm.weight"),
+                &rng.norm_vec(moe_lat),
+            );
+            b.add_3d_mxfp4(
+                &format!("{p}.ffn_up_exps.weight"),
+                moe_lat,
+                moe_inter,
+                n_exp,
+                &mut rng,
+            );
+            b.add_3d_mxfp4(
+                &format!("{p}.ffn_down_exps.weight"),
+                moe_inter,
+                moe_lat,
+                n_exp,
+                &mut rng,
+            );
+            b.add_mat(
+                &format!("{p}.ffn_up_shexp.weight"),
+                h,
+                moe_inter,
+                &mut rng,
+                0.15,
+            );
+            b.add_mat(
+                &format!("{p}.ffn_down_shexp.weight"),
+                moe_inter,
+                h,
+                &mut rng,
+                0.15,
+            );
+        }
+    }
+
+    b.open(tag)
+}
+
+#[test]
+fn nemochonk_synthetic_cpu_gpu_parity() {
+    let (_tmp, gguf) = build_synthetic_nemochonk_gguf("nemochonk_parity", 20261218);
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    assert_eq!(cfg.arch, ModelArch::NemoChonk);
+    assert_eq!(cfg.frontier.nemochonk.is_gdp, vec![true, true, false]);
+    assert_eq!(cfg.frontier.nemochonk.ssm_r_steps, 3);
+
+    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let kv_cfg = cfg
+        .kv_cache_config_dist(&dev.profile, 64, KvDType::Q8_0, None)
+        .unwrap();
+    assert_eq!(kv_cfg.layer_specs.len(), 3);
+    assert!(kv_cfg.layer_specs[0].is_recurrent);
+    assert!(kv_cfg.layer_specs[1].is_recurrent);
+    assert!(!kv_cfg.layer_specs[2].is_recurrent);
+    assert_eq!(kv_cfg.layer_specs[2].n_kv_heads, 1);
+    assert_eq!(kv_cfg.layer_specs[2].indexer_k_dim, 32);
+
+    let model = TransformerModel::from_gguf(
+        dev,
+        &gguf,
+        &LoadOptions {
+            repack_soa: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut kv = PagedKvCache::new(&model.dev, kv_cfg).unwrap();
+    let mut seq = kv.new_sequence(&model.dev);
+    let mut scratch = ExecutionScratch::new(&model.dev, &cfg, 16);
+
+    let cpu_w = crate::arch::nemochonk::cpu_load_nemochonk_weights(&gguf, &cfg).unwrap();
+    let mut cpu_st = crate::arch::nemochonk::CpuNemoChonkState::default();
+
+    // Prefill 6 tokens (> indexer_top_k = 4) to exercise both sparse DSA top-k and chunked/step GDP.
+    let prompt = [1u32, 3, 5, 7, 11, 13];
+    model
+        .forward_logits_gpu(&prompt, &mut kv, &mut seq, 0, &mut scratch)
+        .unwrap();
+    let gpu_prefill = model.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+    let cpu_prefill =
+        crate::arch::nemochonk::cpu_forward_nemochonk(&cfg, &cpu_w, &prompt, &mut cpu_st);
+    let cpu_last = &cpu_prefill[(prompt.len() - 1) * cfg.vocab_size..];
+    assert_logits_close("nemochonk prefill", &gpu_prefill, cpu_last, 1e-2);
+
+    // Two sequential decode steps.
+    for (step, &tok) in [4u32, 9u32].iter().enumerate() {
+        let pos = prompt.len() + step;
+        model
+            .forward_logits_gpu(&[tok], &mut kv, &mut seq, pos, &mut scratch)
+            .unwrap();
+        let gpu_d = model.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+        let cpu_d =
+            crate::arch::nemochonk::cpu_forward_nemochonk(&cfg, &cpu_w, &[tok], &mut cpu_st);
+        assert_logits_close(
+            &format!("nemochonk decode step {step}"),
+            &gpu_d,
+            &cpu_d,
+            1e-2,
+        );
+    }
+}
+
+#[test]
+fn nemochonk_forward_allocates_multiple_kv_blocks_without_pre_ensure_capacity() {
+    let (_tmp, gguf) = build_synthetic_nemochonk_gguf("nemochonk_multiblk", 20261219);
+    let mut cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    // Exercise dense flash attention (total_kv <= indexer_top_k) across >1 KV block (block_size=16).
+    cfg.frontier.nemochonk.indexer_top_k = 32;
+
+    let dev = UmaDevice::init(BackendPreference::Auto).unwrap();
+    let kv_cfg = cfg
+        .kv_cache_config_dist(&dev.profile, 64, KvDType::F16, None)
+        .unwrap();
+    assert_eq!(kv_cfg.block_size, 16);
+
+    let model = TransformerModel::from_gguf(
+        dev,
+        &gguf,
+        &LoadOptions {
+            repack_soa: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut kv = PagedKvCache::new(&model.dev, kv_cfg).unwrap();
+    let mut seq = kv.new_sequence(&model.dev);
+    assert_eq!(seq.block_table.len(), 0);
+    assert_eq!(seq.seq_len, 0);
+    let mut scratch = ExecutionScratch::new(&model.dev, &cfg, 32);
+
+    let cpu_w = crate::arch::nemochonk::cpu_load_nemochonk_weights(&gguf, &cfg).unwrap();
+    let mut cpu_st = crate::arch::nemochonk::CpuNemoChonkState::default();
+
+    let prompt: Vec<u32> = (0..24u32).map(|i| (i * 5 + 1) % 31 + 1).collect();
+    // Explicitly skip pre-calling `kv.ensure_capacity` — `gpu_forward_nemochonk_core` must allocate.
+    crate::arch::nemochonk::gpu_forward_nemochonk_into_scratch_dist(
+        &model.dev,
+        &cfg,
+        match &model.weights.variant {
+            crate::weights::ModelWeightsVariant::NemoChonk(w) => w,
+            _ => unreachable!(),
+        },
+        &model.weights.token_embd,
+        &model.weights.output_norm,
+        model
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&model.weights.token_embd),
+        &prompt,
+        &mut kv,
+        &mut seq,
+        0,
+        &mut scratch,
+        None,
+    )
+    .unwrap();
+    assert_eq!(seq.seq_len, prompt.len());
+    assert_eq!(seq.block_table.len(), 2);
+
+    let gpu_prefill = model.read_logits(&scratch).unwrap()[..cfg.vocab_size].to_vec();
+    let cpu_prefill =
+        crate::arch::nemochonk::cpu_forward_nemochonk(&cfg, &cpu_w, &prompt, &mut cpu_st);
+    let cpu_last = &cpu_prefill[(prompt.len() - 1) * cfg.vocab_size..];
+    assert_logits_close(
+        "nemochonk multi-block prefill",
+        &gpu_prefill,
+        cpu_last,
+        1e-2,
+    );
 }

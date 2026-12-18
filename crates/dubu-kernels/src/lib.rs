@@ -16305,4 +16305,393 @@ mod tests {
             max_abs_diff(&gpu_moe, &cpu_moe)
         );
     }
+
+    #[test]
+    fn nemochonk_kernels_parity() {
+        let dev = test_device();
+
+        // 1. relu_sqr_tanh_clamp_inplace
+        let limit = 16.0f32;
+        let r_in = [-3.5f32, 0.0, 0.5, 4.2, 16.0, 64.0, -0.01, 12.75];
+        let g_r = dev.create_f32(&r_in);
+        activation::relu_sqr_tanh_clamp_inplace(&dev, &g_r, r_in.len(), limit);
+        let got_r = dev.read_f32(&g_r).unwrap();
+        let cpu_r: Vec<f32> = r_in
+            .iter()
+            .map(|&v| {
+                if v <= 0.0 {
+                    0.0
+                } else {
+                    let c = limit * (v / limit).tanh();
+                    c * c
+                }
+            })
+            .collect();
+        assert!(
+            max_abs_diff(&got_r, &cpu_r) < 1e-4,
+            "relu_sqr_tanh_clamp diff={}",
+            max_abs_diff(&got_r, &cpu_r)
+        );
+
+        // 2. wide_res_read + wide_res_write_inplace
+        let (wb, wh, ws) = (3usize, 64usize, 3usize);
+        let streams: Vec<f32> = (0..wb * ws * wh)
+            .map(|i| (((i * 19 + 7) % 53) as f32 - 26.0) * 0.05)
+            .collect();
+        let read_w: Vec<f32> = (0..ws).map(|i| 0.2 + i as f32 * 0.15).collect();
+        let write_w: Vec<f32> = (0..ws).map(|i| 0.1 + i as f32 * 0.2).collect();
+        let mix_w: Vec<f32> = (0..ws * ws)
+            .map(|i| (((i * 23 + 1) % 31) as f32 - 15.0) * 0.03)
+            .collect();
+        let update: Vec<f32> = (0..wb * wh)
+            .map(|i| (((i * 29 + 9) % 43) as f32 - 21.0) * 0.04)
+            .collect();
+
+        let g_st = dev.create_f32(&streams);
+        let g_rw = dev.create_f32(&read_w);
+        let g_out = dev.empty_f32(wb * wh);
+        hyperconn::wide_res_read(&dev, &g_st, &g_rw, &g_out, wb, wh, ws);
+        let got_wread = dev.read_f32(&g_out).unwrap();
+        let mut cpu_wread = vec![0.0f32; wb * wh];
+        for t in 0..wb {
+            for d in 0..wh {
+                let mut acc = 0.0f32;
+                for s in 0..ws {
+                    acc += read_w[s] * streams[(t * ws + s) * wh + d];
+                }
+                cpu_wread[t * wh + d] = acc;
+            }
+        }
+        assert!(max_abs_diff(&got_wread, &cpu_wread) < 1e-5);
+
+        let g_mw = dev.create_f32(&mix_w);
+        let g_ww = dev.create_f32(&write_w);
+        let g_up = dev.create_f32(&update);
+        hyperconn::wide_res_write_inplace(&dev, &g_st, &g_mw, &g_ww, &g_up, wb, wh, ws);
+        let got_wwrite = dev.read_f32(&g_st).unwrap();
+        let mut cpu_wwrite = vec![0.0f32; wb * ws * wh];
+        for t in 0..wb {
+            for d in 0..wh {
+                let u = update[t * wh + d];
+                for s in 0..ws {
+                    let mut acc = write_w[s] * u;
+                    for k in 0..ws {
+                        acc += mix_w[s * ws + k] * streams[(t * ws + k) * wh + d];
+                    }
+                    cpu_wwrite[(t * ws + s) * wh + d] = acc;
+                }
+            }
+        }
+        assert!(max_abs_diff(&got_wwrite, &cpu_wwrite) < 1e-5);
+
+        // 3. GDP split_l2norm_expand + gdp_extract_gate_rmsnorm (dk=128, dv=64, r=2)
+        let (gb, nh, dk, dv, r_steps) = (2usize, 2usize, 128usize, 64usize, 2usize);
+        let mixed_ch = nh * (dk + r_steps * (dk + dv));
+        let mixed: Vec<f32> = (0..gb * mixed_ch)
+            .map(|i| (((i * 31 + 7) % 71) as f32 - 35.0) * 0.03)
+            .collect();
+        let alpha: Vec<f32> = (0..gb * nh)
+            .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.1)
+            .collect();
+        let beta_raw: Vec<f32> = (0..gb * r_steps * nh)
+            .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.08)
+            .collect();
+        let dt_bias: Vec<f32> = (0..nh).map(|i| 0.25 + i as f32 * 0.15).collect();
+        let ssm_a: Vec<f32> = (0..nh).map(|i| -0.6 - i as f32 * 0.2).collect();
+        let decay_min = -1.5f32;
+        let g_mix = dev.create_f32(&mixed);
+        let g_alpha = dev.create_f32(&alpha);
+        let g_braw = dev.create_f32(&beta_raw);
+        let g_dtb = dev.create_f32(&dt_bias);
+        let g_ssma = dev.create_f32(&ssm_a);
+        let g_q = dev.empty_f32(gb * r_steps * nh * dk);
+        let g_k = dev.empty_f32(gb * r_steps * nh * dk);
+        let g_v = dev.empty_f32(gb * r_steps * nh * dv);
+        let g_gexp = dev.empty_f32(gb * r_steps * nh);
+        let g_bexp = dev.empty_f32(gb * r_steps * nh);
+        deltanet::gdp_split_l2norm_expand(
+            &dev, &g_mix, &g_alpha, &g_braw, &g_dtb, &g_ssma, &g_q, &g_k, &g_v, &g_gexp, &g_bexp,
+            gb, nh, dk, dv, r_steps, 1e-6, decay_min,
+        );
+        let got_q = dev.read_f32(&g_q).unwrap();
+        let got_k = dev.read_f32(&g_k).unwrap();
+        let got_v = dev.read_f32(&g_v).unwrap();
+        let got_ge = dev.read_f32(&g_gexp).unwrap();
+        let got_be = dev.read_f32(&g_bexp).unwrap();
+
+        let mut cpu_q = vec![0.0f32; gb * r_steps * nh * dk];
+        let mut cpu_k = vec![0.0f32; gb * r_steps * nh * dk];
+        let mut cpu_v = vec![0.0f32; gb * r_steps * nh * dv];
+        let mut cpu_ge = vec![0.0f32; gb * r_steps * nh];
+        let mut cpu_be = vec![0.0f32; gb * r_steps * nh];
+        for t in 0..gb {
+            let mb = t * mixed_ch;
+            for h_idx in 0..nh {
+                let qs = &mixed[mb + h_idx * dk..mb + (h_idx + 1) * dk];
+                let qn = (qs.iter().map(|&v| v * v).sum::<f32>() + 1e-6).sqrt();
+                let qinv = 1.0 / qn;
+                for d in 0..dk {
+                    cpu_q[((t * r_steps + (r_steps - 1)) * nh + h_idx) * dk + d] = qs[d] * qinv;
+                }
+                for u in 0..r_steps {
+                    let k_off = mb + nh * dk + (u * nh + h_idx) * dk;
+                    let ks = &mixed[k_off..k_off + dk];
+                    let kn = (ks.iter().map(|&v| v * v).sum::<f32>() + 1e-6).sqrt();
+                    let kinv = 1.0 / kn;
+                    for d in 0..dk {
+                        cpu_k[((t * r_steps + u) * nh + h_idx) * dk + d] = ks[d] * kinv;
+                    }
+                    let v_off = mb + nh * dk * (1 + r_steps) + (u * nh + h_idx) * dv;
+                    cpu_v[((t * r_steps + u) * nh + h_idx) * dv
+                        ..((t * r_steps + u) * nh + h_idx + 1) * dv]
+                        .copy_from_slice(&mixed[v_off..v_off + dv]);
+                    let eidx = (t * r_steps + u) * nh + h_idx;
+                    cpu_be[eidx] = 1.0 / (1.0 + (-beta_raw[eidx]).exp());
+                    if u == 0 {
+                        let a_in = alpha[t * nh + h_idx] + dt_bias[h_idx];
+                        let sp = a_in.max(0.0) + (1.0 + (-a_in.abs()).exp()).ln();
+                        cpu_ge[eidx] = (sp * ssm_a[h_idx]).clamp(decay_min, 0.0);
+                    }
+                }
+            }
+        }
+        assert!(max_abs_diff(&got_q, &cpu_q) < 1e-5);
+        assert!(max_abs_diff(&got_k, &cpu_k) < 1e-5);
+        assert!(max_abs_diff(&got_v, &cpu_v) < 1e-5);
+        assert!(max_abs_diff(&got_ge, &cpu_ge) < 1e-5);
+        assert!(max_abs_diff(&got_be, &cpu_be) < 1e-5);
+
+        let v_tot = nh * dv;
+        let y_in: Vec<f32> = (0..gb * r_steps * v_tot)
+            .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let gate_in: Vec<f32> = (0..gb * v_tot)
+            .map(|i| (((i * 23 + 11) % 37) as f32 - 18.0) * 0.07)
+            .collect();
+        let norm_w: Vec<f32> = (0..v_tot).map(|i| 0.7 + (i % 11) as f32 * 0.06).collect();
+        let g_y = dev.create_f32(&y_in);
+        let g_gate = dev.create_f32(&gate_in);
+        let g_nw = dev.create_f32(&norm_w);
+        let g_yout = dev.empty_f32(gb * v_tot);
+        deltanet::gdp_extract_gate_rmsnorm(
+            &dev, &g_y, &g_gate, &g_nw, &g_yout, gb, nh, dv, r_steps, 1e-5,
+        );
+        let got_yout = dev.read_f32(&g_yout).unwrap();
+        let mut cpu_yout = vec![0.0f32; gb * v_tot];
+        for b in 0..gb {
+            for h_idx in 0..nh {
+                let mut gated = vec![0.0f32; dv];
+                let mut ss = 0.0f32;
+                let src_base = ((b * r_steps + (r_steps - 1)) * nh + h_idx) * dv;
+                for d in 0..dv {
+                    let gidx = b * v_tot + h_idx * dv + d;
+                    let gv = gate_in[gidx];
+                    let silu = gv / (1.0 + (-gv).exp());
+                    let v = y_in[src_base + d] * silu;
+                    gated[d] = v;
+                    ss += v * v;
+                }
+                let scale = 1.0 / (ss / (dv as f32) + 1e-5).sqrt();
+                for (d, &gv) in gated.iter().enumerate() {
+                    let flat = h_idx * dv + d;
+                    cpu_yout[b * v_tot + flat] = gv * scale * norm_w[flat];
+                }
+            }
+        }
+        assert!(max_abs_diff(&got_yout, &cpu_yout) < 1e-5);
+
+        // 4. moe_topk_sigmoid_bias_space (bias_on_logits = false & true)
+        let (mb, me, mk) = (2usize, 32usize, 4usize);
+        let logits: Vec<f32> = (0..mb * me)
+            .map(|i| (((i * 37 + 5) % 97) as f32 - 48.0) * 0.08)
+            .collect();
+        let bias: Vec<f32> = (0..me).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
+        let g_log = dev.create_f32(&logits);
+        let g_bias = dev.create_f32(&bias);
+        let g_idx = dev.empty_u32(mb * mk);
+        let g_w = dev.empty_f32(mb * mk);
+        for bias_on_logits in [false, true] {
+            moe::moe_topk_sigmoid_bias_space(
+                &dev,
+                &g_log,
+                Some(&g_bias),
+                &g_idx,
+                &g_w,
+                mb,
+                me,
+                mk,
+                true,
+                3.16,
+                bias_on_logits,
+            );
+            let got_idx = dev.read_u32(&g_idx).unwrap();
+            let got_w = dev.read_f32(&g_w).unwrap();
+            for t in 0..mb {
+                let row = &logits[t * me..(t + 1) * me];
+                let mut pairs: Vec<(usize, f32, f32)> = (0..me)
+                    .map(|e| {
+                        let sig = 1.0 / (1.0 + (-row[e]).exp());
+                        if bias_on_logits {
+                            let score = 1.0 / (1.0 + (-(row[e] + bias[e])).exp());
+                            (e, score, sig)
+                        } else {
+                            (e, sig + bias[e], sig)
+                        }
+                    })
+                    .collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let sel_sum: f32 = pairs.iter().take(mk).map(|x| x.2).sum();
+                for s in 0..mk {
+                    assert_eq!(got_idx[t * mk + s], pairs[s].0 as u32);
+                    let exp_w = 3.16 * pairs[s].2 / sel_sum;
+                    assert!((got_w[t * mk + s] - exp_w).abs() < 1e-4);
+                }
+            }
+        }
+
+        // 5. MXFP4 ungated relu_sqr_tanh_clamp MoE Stage 1 + Stage 2 (direct and grouped)
+        let (batch, n_exp, h, d_ff, k_used) = (2usize, 4usize, 64usize, 32usize, 2usize);
+        let row_bytes_u = dubu_core::DType::MXFP4.row_bytes(h).unwrap();
+        let row_bytes_d = dubu_core::DType::MXFP4.row_bytes(d_ff).unwrap();
+        let mut up_bytes = vec![0u8; n_exp * d_ff * row_bytes_u];
+        for (i, b) in up_bytes.iter_mut().enumerate() {
+            let b_in_row = i % row_bytes_u;
+            *b = if b_in_row % 17 == 0 {
+                (125 + (i % 6)) as u8 // E8M0 exponents near 1.0
+            } else {
+                ((i * 73 + 19) % 256) as u8
+            };
+        }
+        let mut down_bytes = vec![0u8; n_exp * h * row_bytes_d];
+        for (i, b) in down_bytes.iter_mut().enumerate() {
+            let b_in_row = i % row_bytes_d;
+            *b = if b_in_row % 17 == 0 {
+                (125 + (i % 6)) as u8
+            } else {
+                ((i * 59 + 41) % 256) as u8
+            };
+        }
+        let mx: Vec<f32> = (0..batch * h)
+            .map(|i| (((i * 43 + 13) % 61) as f32 - 30.0) * 0.05)
+            .collect();
+        let top_idx = [1u32, 3u32, 0u32, 3u32];
+        let top_w = [0.65f32, 0.35f32, 0.4f32, 0.6f32];
+
+        let mut cpu_moe = vec![0.0f32; batch * h];
+        let mut up_row_f32 = vec![0.0f32; h];
+        let mut down_row_f32 = vec![0.0f32; d_ff];
+        for t in 0..batch {
+            let xv = &mx[t * h..(t + 1) * h];
+            for s in 0..k_used {
+                let ex = top_idx[t * k_used + s] as usize;
+                let ew = top_w[t * k_used + s];
+                let mut act = vec![0.0f32; d_ff];
+                for (r, slot) in act.iter_mut().enumerate() {
+                    let off = (ex * d_ff + r) * row_bytes_u;
+                    dubu_core::quant::dequantize_mxfp4_row(
+                        &up_bytes[off..off + row_bytes_u],
+                        &mut up_row_f32,
+                    )
+                    .unwrap();
+                    let u: f32 = up_row_f32.iter().zip(xv).map(|(a, b)| a * b).sum();
+                    *slot = if u <= 0.0 {
+                        0.0
+                    } else {
+                        let c = limit * (u / limit).tanh();
+                        c * c
+                    };
+                }
+                for r in 0..h {
+                    let off = (ex * h + r) * row_bytes_d;
+                    dubu_core::quant::dequantize_mxfp4_row(
+                        &down_bytes[off..off + row_bytes_d],
+                        &mut down_row_f32,
+                    )
+                    .unwrap();
+                    let d: f32 = down_row_f32.iter().zip(&act).map(|(a, b)| a * b).sum();
+                    cpu_moe[t * h + r] += ew * d;
+                }
+            }
+        }
+
+        let g_up = dev.create_u32_from_bytes(&up_bytes);
+        let g_dn = dev.create_u32_from_bytes(&down_bytes);
+        let g_mx = dev.create_f32(&mx);
+        let g_ti = dev.create_u32(&top_idx);
+        let g_tw = dev.create_f32(&top_w);
+        let g_act = dev.empty_f32(batch * k_used * d_ff);
+        let g_ss = dev.empty_f32(batch * k_used * h);
+        let g_mout = dev.empty_f32(batch * h);
+
+        moe::moe_stage1_ggml_raw_ungated_relu_sqr(
+            &dev,
+            &g_up,
+            dubu_core::DType::MXFP4,
+            &g_mx,
+            &g_ti,
+            &g_act,
+            batch,
+            h,
+            d_ff,
+            k_used,
+            limit,
+        );
+        moe::moe_stage2_ggml_raw_with_scratch(
+            &dev,
+            &g_dn,
+            dubu_core::DType::MXFP4,
+            &g_act,
+            &g_ti,
+            &g_tw,
+            &g_mout,
+            Some(&g_ss),
+            batch,
+            h,
+            d_ff,
+            k_used,
+        );
+        let got_direct = dev.read_f32(&g_mout).unwrap();
+        assert!(
+            max_abs_diff(&got_direct, &cpu_moe) < 1e-2,
+            "mxfp4 direct moe diff={}",
+            max_abs_diff(&got_direct, &cpu_moe)
+        );
+
+        let g_offsets = dev.empty_u32(n_exp + 1);
+        let g_st = dev.empty_u32(batch * k_used);
+        let g_sw = dev.empty_f32(batch * k_used);
+        let g_s2s = dev.empty_u32(batch * k_used);
+        let g_gact = dev.empty_f32(batch * k_used * d_ff);
+        let g_gout = dev.empty_f32(batch * k_used * h);
+        let g_gmout = dev.empty_f32(batch * h);
+        moe::moe_forward_ggml_raw_ungated_relu_sqr_grouped(
+            &dev,
+            &g_up,
+            dubu_core::DType::MXFP4,
+            &g_dn,
+            dubu_core::DType::MXFP4,
+            &g_mx,
+            &g_ti,
+            &g_tw,
+            &g_offsets,
+            &g_st,
+            &g_sw,
+            &g_s2s,
+            &g_gact,
+            &g_gout,
+            &g_gmout,
+            batch,
+            n_exp,
+            h,
+            d_ff,
+            k_used,
+            limit,
+        );
+        let got_grouped = dev.read_f32(&g_gmout).unwrap();
+        assert!(
+            max_abs_diff(&got_grouped, &cpu_moe) < 1e-2,
+            "mxfp4 grouped moe diff={}",
+            max_abs_diff(&got_grouped, &cpu_moe)
+        );
+    }
 }

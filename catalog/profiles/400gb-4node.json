@@ -508,6 +508,28 @@
       "request_timeout_seconds": 1800
     },
     {
+      "id": "mistral-5-nano",
+      "kind": "generation",
+      "placement": "head",
+      "context": 32768,
+      "slots": 1,
+      "cache": "q8_0",
+      "microbatch": 256,
+      "kv_bytes": 178257920,
+      "files": [
+        {
+          "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+          "revision": "5b23cecc099385045e5a93341377e3996b42a536",
+          "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+          "bytes": 59897383776,
+          "sha256": "52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115"
+        }
+      ],
+      "reasoning": "on",
+      "prompt_cache_ram_mib": 0,
+      "request_timeout_seconds": 900
+    },
+    {
       "id": "qwen3-embedding-0.6b",
       "kind": "embedding",
       "dimensions": 1024,

@@ -580,6 +580,27 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            ModelWeightsVariant::NemoChonk(w) => w
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let wb = l.gpu_bytes();
+                    let ab = l.active_decode_bytes(self.config.n_experts_used);
+                    let kind = match &l.attn {
+                        crate::arch::nemochonk::NemoChonkAttnWeights::Gdp { .. } => "nemochonk-gdp",
+                        crate::arch::nemochonk::NemoChonkAttnWeights::Mqa { .. } => {
+                            "nemochonk-mqa-dsa"
+                        }
+                    };
+                    LayerSpec {
+                        layer_idx: idx,
+                        layer_kind: kind.to_owned(),
+                        weight_bytes: wb,
+                        active_decode_bytes: ab,
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -594,6 +615,20 @@ impl TransformerModel {
         match &self.weights.variant {
             ModelWeightsVariant::Qwen4(_) => {
                 let hc = self.config.frontier.qwen4.hc_mult.max(1);
+                self.weights
+                    .token_embd
+                    .embed_gather_tokens(&self.dev, tokens, &scratch.x);
+                dubu_kernels::hyperconn::hc_expand_init(
+                    &self.dev,
+                    &scratch.x,
+                    &scratch.residual,
+                    batch,
+                    hc,
+                    h,
+                );
+            }
+            ModelWeightsVariant::NemoChonk(_) => {
+                let hc = self.config.frontier.nemochonk.hc_mult.max(1);
                 self.weights
                     .token_embd
                     .embed_gather_tokens(&self.dev, tokens, &scratch.x);
@@ -668,6 +703,7 @@ impl TransformerModel {
             ModelWeightsVariant::MiniMaxM3(w) => w.gpu_bytes(self.config.n_experts_used),
             ModelWeightsVariant::Hy4Flash(w) => w.gpu_bytes(),
             ModelWeightsVariant::Ernie55(w) => w.gpu_bytes(self.config.n_experts_used),
+            ModelWeightsVariant::NemoChonk(w) => w.active_decode_bytes(self.config.n_experts_used),
         };
         total += self
             .weights
@@ -1146,6 +1182,7 @@ impl TransformerModel {
                     | ModelWeightsVariant::MiniMaxM3(_)
                     | ModelWeightsVariant::Hy4Flash(_)
                     | ModelWeightsVariant::Ernie55(_)
+                    | ModelWeightsVariant::NemoChonk(_)
             )
         {
             if let ModelWeightsVariant::Qwen4(w) = &self.weights.variant
@@ -1321,6 +1358,23 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     self.npu.as_deref(),
+                )?;
+                return Ok(());
+            }
+            ModelWeightsVariant::NemoChonk(w) => {
+                crate::arch::nemochonk::gpu_forward_nemochonk_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
                 )?;
                 return Ok(());
             }
@@ -1675,7 +1729,9 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
-            ModelWeightsVariant::DeepSeekV41(_) | ModelWeightsVariant::Ernie55(_) => {
+            ModelWeightsVariant::DeepSeekV41(_)
+            | ModelWeightsVariant::Ernie55(_)
+            | ModelWeightsVariant::NemoChonk(_) => {
                 return Err(crate::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"
                         .into(),
@@ -1825,6 +1881,23 @@ impl TransformerModel {
                     self.dist.as_ref(),
                     &mut ctrl,
                     self.npu.as_deref(),
+                )?;
+            }
+            ModelWeightsVariant::NemoChonk(w) => {
+                crate::arch::nemochonk::gpu_forward_nemochonk_scoped(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    &mut ctrl,
                 )?;
             }
             ModelWeightsVariant::DeepSeekV41(_) => {

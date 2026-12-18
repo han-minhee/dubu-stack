@@ -1623,8 +1623,12 @@ impl Engine {
         self.ensure_coordinator_rank()?;
         let resolved_lora = self.resolve_lora(params.lora_adapter.as_deref())?;
         let lora_ctx = resolved_lora.context();
-        let use_prefix_cache =
-            use_prefix_cache && lora_ctx.is_none() && self.model.config.arch != ModelArch::Ernie55;
+        let use_prefix_cache = use_prefix_cache
+            && lora_ctx.is_none()
+            && !matches!(
+                self.model.config.arch,
+                ModelArch::Ernie55 | ModelArch::NemoChonk
+            );
 
         let vocab_size = self.model.config.vocab_size;
         if vocab_size > 0

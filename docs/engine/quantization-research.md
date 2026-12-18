@@ -399,6 +399,16 @@ All frontier evaluations used `--ssd-offload ssd --ctx 4096 --decode-tokens 32 -
 | **`HY4-Flash` `gpu01+gpu02` `dubu-200gb-2node`** | `79393 + 126 + 4007 MiB/node` (`141.46G/node`, `TP2`) | **`54.3 / 52.9 tok/s`** | **`10.89 / 10.82 tok/s`** | `12.9321` | `0.1309 / 0.4955` (`85.83%` Top-5) | `15.4%` (`4/26`, `33.3%` RULER, `0%`) |
 | **`HY4-Flash` `gpu02` `dubu-100gb`** | `98607 + 126 + 4007 MiB` (`160.23G` disk, `1-node`) | `34.5 / 32.8 tok/s` | `9.48 / 9.56 tok/s` | `11.1711` | `0.2676 / 1.1877` (`79.89%` Top-5) | `15.4%` (`4/26`, `33.3%` RULER, `0%`) |
 
+4. **`Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B-Preview`, `gpu01` single-node, Dec 18, 2026):**
+
+   Evaluated with `dubu eval run --backend hip --ctx 4096 --kv-dtype q8_0 --ctx-sweep 512,2048 --decode-tokens 32 --ruler-lengths 512,2048` against the upstream native `MXFP4` GGUF (`55.78 GiB`):
+
+| Host / Variant | Weights + KV + Scratch (Disk) | Prefill (`@512` / `@2048`) | Decode (`@512` / `@2048`) | PPL | KLD Mean / P95 (vs MXFP4) | Behavioral / RULER (Degen) |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `gpu01` `MXFP4.gguf` (Ref) | `57104.23 + 29.39 + 2352.48 MiB` (`55.78 GiB`) | `113.9 / 116.7 tok/s` | `11.86 / 8.15 tok/s` | `7.1245` | `ref` | `87.5%` (`28/32`), `tool_call 4/4`, `RULER 12/12` (`0.00%`) |
+| **`gpu01` `dubu-56gb`** (`84.6% U_PROG24`, `11.0% Q8_0`, `4.3% U_PROG45/46`) | `54620.07 + 29.39 + 2352.48 MiB` (`53.35 GiB`) | **`170.6 / 126.6 tok/s`** | **`22.99 / 12.39 tok/s`** (`1.94x`) | **`7.1129`** | **`0.0204 / 0.0727`** (`4.38%` flip, `88.76%` Top-5) | **`87.5%` (`28/32`), `json_schema 4/4`, `tool_call 4/4`, `RULER 12/12` (`0.00%`)** |
+| **`gpu01` `dubu-42gb`** (`71.1% U3_SLICED`, `27.5% U_PROG24`, `0.6% U_SPQ3_LDLQ`) | `40702.79 + 29.39 + 2352.48 MiB` (`39.76 GiB`) | **`192.1 / 178.2 tok/s`** | **`25.62` / `5.08 tok/s`** (`2.16x @512`) | `7.4777` | `0.0860 / 0.3499` (`9.47%` flip, `78.40%` Top-5) | **`87.5%` (`28/32`), `json_schema 4/4`, `tool_call 4/4`, `RULER 12/12` (`0.00%`)** |
+
 #### 7. Size-Only Selection, Automatic `PlatformComputePlan`, & Runtime Fixes Landed
 
 - **Gemma-4 & Budget Distortion Calibration (`crates/dubu-cli/src/quantize.rs`, `crates/dubu-core/src/budget.rs`):** Added explicit `ModelArch::Gemma4` SWA `head_dim_swa` + `k_eq_v` weight accounting in `build_model_budget_plan`, updated `dtype_distortion` to convex `4^{-b}` scaling, and removed 2-bit `U2_I8` from dense (`!is_moe`) `BulkFfnOrExpert` ladders — recovering Gemma-4 `dubu-20gb` KLD from `0.9599 -> 0.3530` and eliminating Qwen4-35B `20gb` collapse (`13.83 -> 4.22` PPL, `1.3569 -> 0.1067` KLD).
