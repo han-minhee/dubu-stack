@@ -1919,14 +1919,14 @@ mod tests {
             endpoint_handle: [7u8; 20],
             mr_rkey: 0x1234,
             mr_len: 4096,
-            tcp_addr: "192.168.1.20:42101".into(),
+            tcp_addr: "192.0.2.20:42101".into(),
             capability: Some(cap.clone()),
         };
         let enc = peer.encode();
         let (dec, used) = bootstrap::BootstrapPeer::decode(&enc).unwrap();
         assert_eq!(used, enc.len());
         assert_eq!(dec.rank, 2);
-        assert_eq!(dec.tcp_addr, "192.168.1.20:42101");
+        assert_eq!(dec.tcp_addr, "192.0.2.20:42101");
         assert_eq!(dec.capability.as_ref(), Some(&cap));
 
         // Legacy frame without trailing cap_len u32
@@ -1970,7 +1970,7 @@ mod tests {
                 ..NodeCapability::default()
             },
             NodeCapability {
-                node_name: "win01-x2-48g".into(),
+                node_name: "win-x2-48g".into(),
                 device_name: "Adreno X2-90".into(),
                 backend: "wgpu".into(),
                 family: "QualcommAdreno".into(),
@@ -1981,7 +1981,7 @@ mod tests {
                 ..NodeCapability::default()
             },
             NodeCapability {
-                node_name: "mac01-m4-24g".into(),
+                node_name: "mac-m4-24g".into(),
                 device_name: "Apple M4".into(),
                 backend: "metal-native".into(),
                 family: "AppleSilicon".into(),
@@ -2014,7 +2014,7 @@ mod tests {
                 nodes[r].allocatable_bytes
             );
         }
-        // Smallest/slowest mac01 gets significantly fewer layers than gorgon-192g.
+        // Smallest/slowest mac-m4-24g gets significantly fewer layers than gorgon-192g.
         assert!(plan.counts[0] > plan.counts[3]);
     }
 
@@ -2077,7 +2077,7 @@ mod tests {
     fn recommend_parallel_mode_homogeneous_vs_heterogeneous() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let strix_a = NodeCapability {
-            node_name: "gpu01".into(),
+            node_name: "halo-node-1".into(),
             device_name: "Strix Halo".into(),
             backend: "rocm-hip".into(),
             family: "AmdRdnaUma".into(),
@@ -2094,7 +2094,7 @@ mod tests {
         );
 
         let mac = NodeCapability {
-            node_name: "mac01".into(),
+            node_name: "mac-node-1".into(),
             device_name: "Apple M4".into(),
             backend: "metal-native".into(),
             family: "AppleSilicon".into(),
@@ -2112,7 +2112,7 @@ mod tests {
         );
 
         let win = NodeCapability {
-            node_name: "win01".into(),
+            node_name: "win-node-1".into(),
             device_name: "Adreno X2-90".into(),
             backend: "wgpu".into(),
             family: "QualcommAdreno".into(),

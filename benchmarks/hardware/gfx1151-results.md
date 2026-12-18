@@ -1035,7 +1035,7 @@ The 14.35 GB UD-IQ4_XS contains 8.06 GB of IQ4_XS. Its measured decode
 lead was 18–19% at both depths. The host recorded 2–9 swap-ins per
 configuration, zero swap-outs and zero OOM kills. The highest temperature
 was 89.125 °C. The results provide a speed screen for these specific
-artifacts. [Pinned weight locks](../src/dubu_llm/_assets/searches/qwen3-8-27b.json)
+artifacts. (Pinned weight locks are omitted from the public archive.)
 The later legacy UD-Q4_K_M control reached the 90 °C guard during the
 depth sweep. It has no complete row in this comparison.
 
@@ -1151,7 +1151,7 @@ microbenchmarks with two operations counted per multiply-add.
 Rows use full HIP layer offload, Q8_0 KV, a 256-token microbatch, and
 three short or two deep repeats. The Qwen Q5_K_M rebuild produced
 19,635,966,336 bytes and matched the SHA-256 of the earlier
-[diagnostic quality screen](../docs/strix-quant-frontier.md#qwen-physical-screen).
+diagnostic quality screen.
 The sealed quality and interactive serving gates still need separate runs.
 
 The indexed MMQ path replaces a shared-memory setup pass and barrier with
@@ -1448,7 +1448,7 @@ Speculation amortizes target weight reads across accepted tokens. It can
 exceed the plain-decode weights-only ceiling while using the same LPDDR5X
 interface. In the profiled context prompt and generation window, copy events
 accounted for 11.38 ms across 4.44 seconds, with zero `hipMemcpyWithStream`
-calls. [Opt-in serving command](../docs/gfx1151.md#qwen38-27b-single-stream-mtp)
+calls (opt-in serving command).
 
 ## Three-model screen at 80 W and 90 °C
 
@@ -1742,7 +1742,7 @@ prose request.
 | Inkling 2 Mini | 31.15 | 41.69 | +34% | 47/68 |
 
 Rates are in tokens/s. The speedups above are for repetitive output on
-the same GGUF and apply to the [opt-in server profile](../docs/gfx1151.md#repetitive-structured-output-on-strix-halo).
+the same GGUF and apply to the opt-in server profile.
 Median server time spent on prefill plus decode fell from 6.95 s to
 3.43 s on Gemma and from 2.70 s to 2.13 s on Inkling.
 On the 48-token Flash Next screen, n-gram speculation moved the code

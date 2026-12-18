@@ -97,7 +97,7 @@ pub struct LayerSplitPlan {
 /// based on discovered node memory, realized bandwidth, and interconnect transport.
 ///
 /// Kernel-bypass `usb4-rdma` benefits from automatic `TensorParallel`, whereas TCP/IP
-/// `usb4-ip` (`win01 <-> mac01`) incurs GPU readback + TCP RTT across `2 * n_layers`
+/// `usb4-ip` (`Windows <-> macOS`) incurs GPU readback + TCP RTT across `2 * n_layers`
 /// AllReduces per token, making `PipelineParallel` (and 2-micro-batch overlapped `PP`)
 /// 1.6x-4.0x faster as the `--dist-mode auto` default (`--dist-mode tp` remains available).
 pub fn recommend_parallel_mode(nodes: &[NodeCapability], total_model_bytes: u64) -> ParallelMode {

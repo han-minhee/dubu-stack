@@ -17,6 +17,6 @@ Set QWEN_BIND to 127.0.0.1:18000 for acceptance. Verify both workers through TLS
 For reproducible mixed traffic, run the replay from an ingress client. Its JSON output includes actual prompt and output tokens, the retrieval answer, short completions during prefill, and throughput measured across the full run.
 
 ```sh
-python3 benchmarks/qwen4-replica-replay.py --url https://nas02:8000 \
+python3 benchmarks/qwen4-replica-replay.py --url https://ingress.example:8000 \
   --ca "$TLS_CERT" --token-file "$TOKEN_FILE" --clients 8
 ```

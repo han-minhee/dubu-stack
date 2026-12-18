@@ -47,7 +47,7 @@
       "weights_gib": 97.51,
       "disk_gib": 149.0,
       "bpw": 6.77,
-      "note": "Verified on gpu02 with --ssd-offload ssd: 180.5/17.34 tok/s (@512), 146.1/12.83 tok/s (@2048), PPL 3.8700, KLD 0.0455 (vs PP2 Q8_0 ref PPL 3.7441), 0% degen — 2.96x faster @512 prefill and 3.75x faster @2048 decode than UD-Q4_K_XL (61.0/3.64 @512)."
+      "note": "Verified on Strix Halo with --ssd-offload ssd: 180.5/17.34 tok/s (@512), 146.1/12.83 tok/s (@2048), PPL 3.8700, KLD 0.0455 (vs PP2 Q8_0 ref PPL 3.7441), 0% degen — 2.96x faster @512 prefill and 3.75x faster @2048 decode than UD-Q4_K_XL (61.0/3.64 @512)."
     }
   }
 }

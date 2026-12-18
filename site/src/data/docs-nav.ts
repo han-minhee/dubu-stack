@@ -68,6 +68,11 @@ export const DOCS_NAV: DocNavSection[] = [
         label: 'Benchmarks',
         summary: 'Latency, KLD drift, and retrieval checks.',
       },
+      {
+        slug: 'engine/peak-targets',
+        label: 'Peak targets',
+        summary: 'Theoretical roofline ceilings and optimization targets.',
+      },
     ],
   },
   {

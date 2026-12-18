@@ -625,7 +625,7 @@ pub fn try_linear_npu(
 /// Dispatch a pair of linear projections (`w_a`, `w_b`) sharing input `x`:
 /// - When `npu` is active, `parallel_split` is enabled, and GPU is competitive (`gpu_gflops >= 0.30 * npu_gflops`),
 ///   execute `w_a` on GPU concurrently with `w_b` on NPU inside `std::thread::scope`.
-/// - When NPU strongly dominates GPU (e.g. `win01` Hexagon V81 vs `Adreno wgpu`), fuse both through
+/// - When NPU strongly dominates GPU (e.g. Snapdragon X2 Hexagon V81 vs `Adreno wgpu`), fuse both through
 ///   `try_gemm_dual_f32_with_f16_weights` (sharing `X` in NPU SRAM/VTCM) when shapes match, or offload
 ///   each independently to NPU.
 /// - Otherwise execute both on GPU cleanly.

@@ -7,7 +7,7 @@
 [`catalog/media/lock.json`](../../catalog/media/lock.json) pins verified artifacts by exact size and SHA-256:
 
 - **Image**:
-  - **`krea-2-turbo-bf16`** (`Comfy-Org/Krea-2`, `krea-2-community-license`) with 6 Glancey style LoRAs.
+  - **`krea-2-turbo-bf16`** (`Comfy-Org/Krea-2`, `krea-2-community-license`) with 6 style LoRAs.
   - **`flux-3-image-klein`** (`unsloth/flux-3-image-klein-GGUF`, `flux-3-non-commercial-license` / commercial terms per Black Forest Labs).
   - **`qwen-image-2.1-turbo`** (`Comfy-Org/Qwen-Image-2.1`, Apache 2.0) + turbo LoRAs.
   - **`moss-image-sft`** (`Comfy-Org/MOSS-Image`, Apache 2.0) + edit LoRA.

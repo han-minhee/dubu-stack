@@ -43,7 +43,7 @@
       "workload": "general",
       "weights_gib": 17.19,
       "bpw": 5.71,
-      "note": "budget + BlockLDLQ verified across gpu01 (PPL 9.7639, KLD 0.0506, 100.1/8.27 tok/s), win01 (PPL 9.7319, KLD 0.0498, 54.9/9.08 tok/s, 34.6% beh), and mac01 (PPL 9.7075, KLD 0.0506, 25.8/4.49 tok/s, 3.85% degen) with PlatformComputePlan auto-tuning."
+      "note": "budget + BlockLDLQ verified across Strix Halo (PPL 9.7639, KLD 0.0506, 100.1/8.27 tok/s), Adreno X2-90 (Windows) (PPL 9.7319, KLD 0.0498, 54.9/9.08 tok/s, 34.6% beh), and Apple M4 (macOS) (PPL 9.7075, KLD 0.0506, 25.8/4.49 tok/s, 3.85% degen) with PlatformComputePlan auto-tuning."
     },
     "28gb": {
       "tp": 1,
@@ -55,7 +55,7 @@
       "workload": "general",
       "weights_gib": 25.13,
       "bpw": 8.36,
-      "note": "budget + BlockLDLQ verified on gpu01 (PPL 9.5345, KLD 0.0347, 43.6/8.01 tok/s, 31.2% beh) and win01 (PPL 9.5841, KLD 0.0321, 49.3/8.09 tok/s, 38.5% beh, 0% degen)."
+      "note": "budget + BlockLDLQ verified on Strix Halo (PPL 9.5345, KLD 0.0347, 43.6/8.01 tok/s, 31.2% beh) and Adreno X2-90 (Windows) (PPL 9.5841, KLD 0.0321, 49.3/8.09 tok/s, 38.5% beh, 0% degen)."
     }
   }
 }

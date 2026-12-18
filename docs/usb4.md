@@ -29,10 +29,10 @@ Use paired model runs to measure the effect on inference. [Transport benchmark](
 
    ```sh
    # Rank 0 (e.g. macOS)
-   dubu rdma-bench --world-size 2 --rank 0 --transport auto --bootstrap 192.168.1.42:42100
+   dubu rdma-bench --world-size 2 --rank 0 --transport auto --bootstrap 192.0.2.10:42100
 
    # Rank 1 (e.g. Windows)
-   dubu rdma-bench --world-size 2 --rank 1 --transport auto --bootstrap 192.168.1.42:42100
+   dubu rdma-bench --world-size 2 --rank 1 --transport auto --bootstrap 192.0.2.10:42100
    ```
 
    Use `--transport tcp` on the same LAN bootstrap address for a control baseline. Tune bulk stream count with `DUBU_TCP_STREAMS=1..8` (default `4` on `usb4-ip`) or override interface detection with `--usb4-addr <IP>` / `DUBU_USB4_IP=<IP>` (`DUBU_USB4_IP=off` disables USB4-IP auto-upgrade).

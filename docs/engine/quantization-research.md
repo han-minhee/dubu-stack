@@ -204,59 +204,59 @@ Building on 2025–2026 scaling laws and anti-collapse guidelines, `dubu-core`, 
 | `400gb-4node` | 4 (`[100,100,100,100]`) | Adds `minimax-m3-1-flash` (`UD-Q8_K_XL`), `deepseek-4-1-flash` (`UD-Q8_K_XL`), `qwen3-8-flash-next` (`BF16`), `inkling-2-small` (`Q8_0`) | Strix Halo 4-node cluster |
 | `480gb` | 1 (`[480]`) | `BF16` for sub-180B dense/MoE + `minimax-m3-1-flash` (`UD-Q8_K_XL`), `deepseek-4-1-flash` (`UD-Q8_K_XL`), `inkling-2-small` (`UD-Q8_K_XL`) | Single-node 512 GB class |
 
-### Empirical Cross-Host Benchmarks (2026-12-14: `win01`, `mac01`, `gpu01`, `gpu02`)
+### Empirical Cross-Host Benchmarks (2026-12-14: Adreno X2-90, Apple M4, Strix Halo)
 
-Eval settings: `dubu-engine-native` (`wgpu` on Qualcomm Adreno X2-90 `win01`, `metal-native` on 24 GiB Apple M4 `mac01`, `rocm-hip` on AMD Radeon 8060S `gpu01`/`gpu02`), `--ctx 4096 --kv-dtype q8_0 --decode-tokens 32`, `PPL`/`KLD` vs `Q8_0` reference logits on `gpu01`.
+Eval settings: `dubu-engine-native` (`wgpu` on Qualcomm Adreno X2-90 (Windows), `metal-native` on 24 GiB Apple M4 (macOS), `rocm-hip` on AMD Radeon 8060S (Strix Halo)), `--ctx 4096 --kv-dtype q8_0 --decode-tokens 32`, `PPL`/`KLD` vs `Q8_0` reference logits on Strix Halo.
 
 #### 1. `Inkling-2-Mini` (`dubu-shard` vs Unsloth GGUF)
 
 | Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | KLD Mean (vs Q8_0) | Behavioral |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `mac01` `UD-Q4_K_M.gguf` | Requests `25.41 GiB` (`24.95 GiB` weights) | - | - | - | - | Rejected by M4 UMA admission (`> 20.40 GiB`) |
-| `mac01` `dubu-20gb` (`.dubu-shard`) | `14718 + 432 + 58 MiB` (`14.85 GiB`, `4.78 bpw`) | `22.8 tok/s` | `7.50 tok/s` | `10.0777` | - | Zero swap on 24 GiB M4 |
-| `win01` `Q8_0.gguf` | `26520 + 576 + 109 MiB` (`26.57 GiB`, `8.61 bpw`) | `43.4 tok/s` | `7.81 tok/s` | `9.3363` | - | Baseline |
-| `win01` `UD-Q4_K_M.gguf` | `25550 + 576 + 109 MiB` (`25.62 GiB`, `8.29 bpw`) | `42.9 tok/s` | `7.94 tok/s` | `9.6580` | - | Larger & slower prefill than `dubu-28gb` |
-| `win01` `dubu-28gb` (`Q8_0+U_PROG24`) | `22984 + 576 + 109 MiB` (`23.11 GiB`, `7.46 bpw`) | `50.4 tok/s` | `7.68 tok/s` | `9.4433` | - | Beats `UD-Q4_K_M` on size, prefill & PPL |
-| `win01` `dubu-20gb` (`.dubu-shard`) | `14718 + 576 + 109 MiB` (`15.04 GiB`, `4.78 bpw`) | `22.8 tok/s` | `7.41 tok/s` | `10.3166` | - | Fits `20gb` hard roof |
-| `gpu01` `Q8_0.gguf` | `26520 + 768 + 1220 MiB` (`27.84 GiB`, `8.61 bpw`) | `44.1 tok/s` | `7.91 tok/s` | `9.6780` | `ref` | `34.4%` (`11/32`, `6.25%` degen) |
-| `gpu01` `UD-Q4_K_M.gguf` | `25550 + 768 + 1220 MiB` (`26.89 GiB`, `8.29 bpw`) | `40.0 tok/s` | `7.88 tok/s` | `9.5423` | `0.020526` | `34.6%` (`9/26`, `0%` degen) |
-| `gpu01` `dubu-28gb` (`Q8_0+U_PROG24`) | `22984 + 768 + 1220 MiB` (`24.39 GiB`, `7.46 bpw`) | `56.7 tok/s` | `8.06 tok/s` | `9.5205` | `0.034157` | `38.5%` (`10/26`, `0%` degen, beats `Q8_0` & `UD-Q4_K_M`) |
-| `gpu01` `dubu-20gb` (`.dubu-shard`) | `14718 + 768 + 1220 MiB` (`16.31 GiB`, `4.78 bpw`) | `110.2 tok/s` | `8.30 tok/s` | `10.5275` | `0.079966` | `34.6%` (`9/26`, 2.75x prefill vs `UD-Q4_K_M`, beats Dec 13 `Q5_K_M` PPL `10.9304`) |
+| Apple M4 `UD-Q4_K_M.gguf` | Requests `25.41 GiB` (`24.95 GiB` weights) | - | - | - | - | Rejected by M4 UMA admission (`> 20.40 GiB`) |
+| Apple M4 `dubu-20gb` (`.dubu-shard`) | `14718 + 432 + 58 MiB` (`14.85 GiB`, `4.78 bpw`) | `22.8 tok/s` | `7.50 tok/s` | `10.0777` | - | Zero swap on 24 GiB M4 |
+| Adreno X2-90 `Q8_0.gguf` | `26520 + 576 + 109 MiB` (`26.57 GiB`, `8.61 bpw`) | `43.4 tok/s` | `7.81 tok/s` | `9.3363` | - | Baseline |
+| Adreno X2-90 `UD-Q4_K_M.gguf` | `25550 + 576 + 109 MiB` (`25.62 GiB`, `8.29 bpw`) | `42.9 tok/s` | `7.94 tok/s` | `9.6580` | - | Larger & slower prefill than `dubu-28gb` |
+| Adreno X2-90 `dubu-28gb` (`Q8_0+U_PROG24`) | `22984 + 576 + 109 MiB` (`23.11 GiB`, `7.46 bpw`) | `50.4 tok/s` | `7.68 tok/s` | `9.4433` | - | Beats `UD-Q4_K_M` on size, prefill & PPL |
+| Adreno X2-90 `dubu-20gb` (`.dubu-shard`) | `14718 + 576 + 109 MiB` (`15.04 GiB`, `4.78 bpw`) | `22.8 tok/s` | `7.41 tok/s` | `10.3166` | - | Fits `20gb` hard roof |
+| Strix Halo `Q8_0.gguf` | `26520 + 768 + 1220 MiB` (`27.84 GiB`, `8.61 bpw`) | `44.1 tok/s` | `7.91 tok/s` | `9.6780` | `ref` | `34.4%` (`11/32`, `6.25%` degen) |
+| Strix Halo `UD-Q4_K_M.gguf` | `25550 + 768 + 1220 MiB` (`26.89 GiB`, `8.29 bpw`) | `40.0 tok/s` | `7.88 tok/s` | `9.5423` | `0.020526` | `34.6%` (`9/26`, `0%` degen) |
+| Strix Halo `dubu-28gb` (`Q8_0+U_PROG24`) | `22984 + 768 + 1220 MiB` (`24.39 GiB`, `7.46 bpw`) | `56.7 tok/s` | `8.06 tok/s` | `9.5205` | `0.034157` | `38.5%` (`10/26`, `0%` degen, beats `Q8_0` & `UD-Q4_K_M`) |
+| Strix Halo `dubu-20gb` (`.dubu-shard`) | `14718 + 768 + 1220 MiB` (`16.31 GiB`, `4.78 bpw`) | `110.2 tok/s` | `8.30 tok/s` | `10.5275` | `0.079966` | `34.6%` (`9/26`, 2.75x prefill vs `UD-Q4_K_M`, beats Dec 13 `Q5_K_M` PPL `10.9304`) |
 
 #### 2. `Gemma-4-31B-it` (`Q4_K_M` vs `UD-Q4_K_XL` vs `Q5_K_M` vs `Q8_0`)
 
 | Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | KLD Mean (vs Q8_0) | Behavioral / RULER |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `mac01` `Q4_K_M` | `19.26 GiB` weights | - | - | - | - | Swapped `9.18 GiB` on 24 GiB M4 (stopped; `> 20gb`) |
-| `win01` `Q4_K_M` | `19259 + 2180 + 274 MiB` (`21.20 GiB`, `4.09 bpw`) | `27.6 tok/s` | `5.22 tok/s` | `27.4848` | - | `90.6%` (`29/32`), `RULER 100%` |
-| `win01` `UD-Q4_K_XL` | `19736 + 2180 + 274 MiB` (`21.67 GiB`, `4.19 bpw`) | `10.6 tok/s` | `5.07 tok/s` | `32.3119` | - | 2.6x slower prefill & higher PPL than `Q4_K_M` |
-| `win01` `Q5_K_M` | `22440 MiB` weights | - | - | - | - | Failed (`cubecl_wgpu` device lost even at `--max-batch 128`) |
-| `gpu01` `Q8_0` | `31207 + 2600 + 3181 MiB` (`36.12 GiB`, `6.63 bpw`) | `141.4 tok/s` | `6.13 tok/s` | `24.9340` | `ref` | `90.6%` (`29/32`), `RULER 100%` |
-| `gpu01` `Q5_K_M` | `22440 + 2600 + 3181 MiB` (`27.56 GiB`, `4.77 bpw`) | `11.2 tok/s` | `6.18 tok/s` | `25.3593` | `0.131645` | `88.5%` (`23/26`), `RULER 100%` (slow untiled prefill) |
-| `gpu01` `UD-Q4_K_XL` | `19736 + 2600 + 3181 MiB` (`24.92 GiB`, `4.19 bpw`) | `54.5 tok/s` | `6.86 tok/s` | `27.2838` | `0.241168` | `88.5%` (`23/26`), `RULER 100%` (1.9x slower prefill vs `Q4_K_M`) |
-| `gpu01` `Q4_K_M` | `19259 + 2600 + 3181 MiB` (`24.45 GiB`, `4.09 bpw`) | `105.1 tok/s` | `7.78 tok/s` | `27.5186` | `0.309671` | `90.6%` (`29/32`), `RULER 100%` (recommended `28gb` winner) |
+| Apple M4 `Q4_K_M` | `19.26 GiB` weights | - | - | - | - | Swapped `9.18 GiB` on 24 GiB M4 (stopped; `> 20gb`) |
+| Adreno X2-90 `Q4_K_M` | `19259 + 2180 + 274 MiB` (`21.20 GiB`, `4.09 bpw`) | `27.6 tok/s` | `5.22 tok/s` | `27.4848` | - | `90.6%` (`29/32`), `RULER 100%` |
+| Adreno X2-90 `UD-Q4_K_XL` | `19736 + 2180 + 274 MiB` (`21.67 GiB`, `4.19 bpw`) | `10.6 tok/s` | `5.07 tok/s` | `32.3119` | - | 2.6x slower prefill & higher PPL than `Q4_K_M` |
+| Adreno X2-90 `Q5_K_M` | `22440 MiB` weights | - | - | - | - | Failed (`cubecl_wgpu` device lost even at `--max-batch 128`) |
+| Strix Halo `Q8_0` | `31207 + 2600 + 3181 MiB` (`36.12 GiB`, `6.63 bpw`) | `141.4 tok/s` | `6.13 tok/s` | `24.9340` | `ref` | `90.6%` (`29/32`), `RULER 100%` |
+| Strix Halo `Q5_K_M` | `22440 + 2600 + 3181 MiB` (`27.56 GiB`, `4.77 bpw`) | `11.2 tok/s` | `6.18 tok/s` | `25.3593` | `0.131645` | `88.5%` (`23/26`), `RULER 100%` (slow untiled prefill) |
+| Strix Halo `UD-Q4_K_XL` | `19736 + 2600 + 3181 MiB` (`24.92 GiB`, `4.19 bpw`) | `54.5 tok/s` | `6.86 tok/s` | `27.2838` | `0.241168` | `88.5%` (`23/26`), `RULER 100%` (1.9x slower prefill vs `Q4_K_M`) |
+| Strix Halo `Q4_K_M` | `19259 + 2600 + 3181 MiB` (`24.45 GiB`, `4.09 bpw`) | `105.1 tok/s` | `7.78 tok/s` | `27.5186` | `0.309671` | `90.6%` (`29/32`), `RULER 100%` (recommended `28gb` winner) |
 
-#### 3. `Qwen4-35B-A3B` (`gpu01` + `win01`, SSD Engram vs Resident)
+#### 3. `Qwen4-35B-A3B` (Strix Halo + Adreno X2-90, SSD Engram vs Resident)
 
 | Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | Behavioral / RULER |
 | --- | --- | ---: | ---: | ---: | --- |
-| `gpu01` `Q8_0` (`--ssd-offload ssd`) | `36484 + 66 + 3163 MiB` (`38.78 GiB`, `9.01 bpw`) | `642.5 tok/s` | `37.62 tok/s` | `4.2833` | `57.7%`, `RULER 100%` |
-| `gpu01` `dubu-28gb` (`--ssd-offload ssd`) | `25895 + 66 + 3163 MiB` (`28.44 GiB`, `6.39 bpw`) | `439.4 tok/s` | `29.55 tok/s` | `4.2491` | `53.8%`, `RULER 100%` (beats `UD-Q4_K_XL` prefill 4.1x & decode +21%) |
-| `gpu01` `UD-Q4_K_XL` (`ssd` vs resident) | `24322 + 66 + 3163 MiB` (`26.90 GiB`, `6.00 bpw`) | `106.9` (`106.8`) | `24.34` (`24.39`) | `4.2189` (`4.2221`) | `50.0%`, `RULER 100%`; zero decode penalty from SSD offload |
-| `win01` `dubu-20gb` (`--ssd-offload ssd`) | `18178 + 55 + 270 MiB` (`18.07 GiB`, `4.49 bpw`) | `115.7 tok/s` | `29.61 tok/s` | `4.1903` | Fast on Adreno WGPU, but swaps/times out on 24 GiB M4 (dropped from `20gb`) |
+| Strix Halo `Q8_0` (`--ssd-offload ssd`) | `36484 + 66 + 3163 MiB` (`38.78 GiB`, `9.01 bpw`) | `642.5 tok/s` | `37.62 tok/s` | `4.2833` | `57.7%`, `RULER 100%` |
+| Strix Halo `dubu-28gb` (`--ssd-offload ssd`) | `25895 + 66 + 3163 MiB` (`28.44 GiB`, `6.39 bpw`) | `439.4 tok/s` | `29.55 tok/s` | `4.2491` | `53.8%`, `RULER 100%` (beats `UD-Q4_K_XL` prefill 4.1x & decode +21%) |
+| Strix Halo `UD-Q4_K_XL` (`ssd` vs resident) | `24322 + 66 + 3163 MiB` (`26.90 GiB`, `6.00 bpw`) | `106.9` (`106.8`) | `24.34` (`24.39`) | `4.2189` (`4.2221`) | `50.0%`, `RULER 100%`; zero decode penalty from SSD offload |
+| Adreno X2-90 `dubu-20gb` (`--ssd-offload ssd`) | `18178 + 55 + 270 MiB` (`18.07 GiB`, `4.49 bpw`) | `115.7 tok/s` | `29.61 tok/s` | `4.1903` | Fast on Adreno WGPU, but swaps/times out on 24 GiB M4 (dropped from `20gb`) |
 
-#### 4. Verified Two-Node GPU Runs (`gpu01` + `gpu02` over USB4-RDMA, 2026-12-15..16)
+#### 4. Verified Two-Node GPU Runs (2x Strix Halo over USB4-RDMA, 2026-12-15..16)
 
 | Model / Variant / Mode | Memory (Weights / Resident) | Prefill (`@512` / `@2048`) | Decode (`@512` / `@2048`) | PPL | Behavioral / RULER / Degen |
 | --- | --- | ---: | ---: | ---: | --- |
 | `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`PP2`, `--ssd-offload ssd`) | `43.79 + 43.57 GiB` weights (`46.40 GiB` head resident) | `57.7 / 74.1 tok/s` | `1.99 / 10.17 tok/s` | `3.8014` | `19.2%` overall, `33.3%` RULER (`2/6`), `0.00%` degen |
-| `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`1-node` on `gpu02`) | `87.35 GiB` weights (`90.00 GiB` resident; fits `100gb`) | `61.0 / 63.7 tok/s` | `3.64 / 12.15 tok/s` | `3.7929` | `19.2%` overall, `33.3%` RULER (`2/6`), `0.00%` degen |
+| `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`1-node` on Strix Halo) | `87.35 GiB` weights (`90.00 GiB` resident; fits `100gb`) | `61.0 / 63.7 tok/s` | `3.64 / 12.15 tok/s` | `3.7929` | `19.2%` overall, `33.3%` RULER (`2/6`), `0.00%` degen |
 | `MiniMax-M3.1-Flash` (`m31-1m-hq` + imatrix, `TP2`, `KV_Q4_H`) | `89.40 GiB` weights/node (`93.83 GiB` resident/node) | `151.6 / 155.1 tok/s` | `11.37 / 10.10 tok/s` | `53.8418` | `84.6%` overall (`22/26`), `83.3%` RULER (`5/6`), `0.00%` degen |
 | `DeepSeek-V4.1-Flash-1214` (`deepseek41-2node-hq`, `TP2` + SSD Engram, `KV_Q8_0`) | `85.83 GiB` weights/node (`89.07 GiB` resident/node) + `188.83 GiB` SSD `engram.dubu-shard` | `123.5 / 57.9 tok/s` | `4.11 / 4.06 tok/s` | `4.5947` | `23.1%` overall (`chat_template` null fallback), `66.7%` RULER (`4/6`), `3.85%` degen |
 
-#### 5. Large-Model Single/Multi-Node Reference (`gpu01` + `gpu02`, Dec 13)
+#### 5. Large-Model Single/Multi-Node Reference (2x Strix Halo, Dec 13)
 
-- **`hy4-flash` (`Q4_K_M` TP2 with SSD Engram offload, `gpu01+gpu02`, Dec 13)**: `52.881 GiB`, `11.05 tok/s`, `PPL 14.3374`, `HumanEval+ 90%`.
+- **`hy4-flash` (`Q4_K_M` TP2 with SSD Engram offload, 2x Strix Halo, Dec 13)**: `52.881 GiB`, `11.05 tok/s`, `PPL 14.3374`, `HumanEval+ 90%`.
 - **`ernie-5-5-flash`**: Removed after `MXFP4-BF16` OOMed (`exit 137`) and `ernie55-2node-hq` hit ROCm page fault (`exit 139`).
 
 ---
@@ -288,7 +288,7 @@ Every canonical integer format eliminates `v_mul_lo_u32` via offset-binary SWAR 
 - **Asymmetric KV & MLA safety**: Added `KvDType::K4V3H` (`13 u32/128` V stride) and `KvDType::K4V2H` (`9 u32/128` V stride) using fixed Gaussian Lloyd-Max centroids without QJL. Single-latent MLA layers (`kv_tied_k_v && n_kv_heads == 1`) automatically promote to `Q8_0` via `effective_layer_kv_dtype()`.
 - **SSD tiering primitives (`dubu_core::ssd`)**: Exact `B*(Δbpw)` prefill refinement crossover (`compute_ssd_refinement_crossover_batch` / `should_stream_ssd_refinement`), generation-tagged 4 KiB-aligned `FixedBufferPool`, `AsyncBlockStore`, `CrossLayerRouterPredictor`, and 3-tier Clock-LFU `ColdExpertSsdTier`.
 
-#### 3. Verbatim WIN01 Quant Lab Measurements (`Adreno X2-90`, `wgpu`, `--iters 10`, Dec 16)
+#### 3. Verbatim Adreno X2-90 Quant Lab Measurements (`Adreno X2-90`, `wgpu`, `--iters 10`, Dec 16)
 
 Host: Windows / `aarch64`, `Qualcomm(R) Adreno(TM) X2-90 GPU` (`wgpu`, Wave64, `FP16 shader ALU: false`, `Native DP4A: false`, `Peak est. BW: 228.0 GB/s`, `48.0 GiB` single-channel SMBIOS topology).
 
@@ -317,11 +317,11 @@ Host: Windows / `aarch64`, `Qualcomm(R) Adreno(TM) X2-90 GPU` (`wgpu`, Wave64, `
     - `Apple M4 (3.6 TF)`: `32/64` | `16/32` | `9/17`
     - `Adreno X2 (7.58 TF)`: `68/135` | `34/68` | `18/36`
 
-#### 4. Cross-Host Quant Lab Comparison (`win01` Adreno X2-90 vs `mac01` Apple M4 vs `gpu01` Strix Halo, Dec 16)
+#### 4. Cross-Host Quant Lab Comparison (Adreno X2-90 vs Apple M4 vs Strix Halo, Dec 16)
 
 All three platforms ran `dubu bench --quant-lab --iters 10` on the `.dubu-shard` ladder (`[4096 × 4096]` `B=1` decode GEMV, `[1024 × 1024]` `B=64` prefill GEMM, `[64 × 256]` correlated-Hessian `BlockLDLQ`):
 
-| Primitive / Kernel | `win01` Adreno X2-90 (`wgpu`, `228 GB/s` est) | `mac01` Apple M4 (`metal-native`, `120 GB/s` est) | `gpu01` Strix Halo (`rocm-hip`, `256 GB/s` est) |
+| Primitive / Kernel | Adreno X2-90 (Windows) (`wgpu`, `228 GB/s` est) | Apple M4 (macOS) (`metal-native`, `120 GB/s` est) | Strix Halo (`rocm-hip`, `256 GB/s` est) |
 | --- | ---: | ---: | ---: |
 | `GEMV B=1 U2_I8_64` (`2.125 bpw`) | `0.053 ms` (`85.2 GB/s`, `37.4%`) | `0.407 ms` (`11.0 GB/s`, `9.2%`) | `0.091 ms` (`49.3 GB/s`, `19.3%`) |
 | `GEMV B=1 U2_I8` (`2.250 bpw`) | **`0.052 ms` (`91.3 GB/s`, `40.0%`)** | `0.395 ms` (`12.0 GB/s`, `10.0%`) | `0.124 ms` (`38.2 GB/s`, `14.9%`) |
@@ -345,45 +345,45 @@ All shards were quantized with `--recipe budget --block-ldlq` (calibrated `4^{-b
 
 | Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | KLD Mean / P95 (vs Q8_0) | Behavioral (Degen) |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| `gpu01` `Q8_0.gguf` (Dec 14 Ref) | `27.82 GiB` total (`8.61 bpw`) | `44.1 tok/s` | `7.91 tok/s` | `9.6780` | `ref` | `34.4%` (`11/32`, `6.25%`) |
-| `gpu01` `UD-Q4_K_M.gguf` | `16.61 GiB` total (`8.29 bpw`) | `40.0 tok/s` | `7.88 tok/s` | `9.5423` | `0.0205 / 0.0752` | `34.6%` (`9/26`, `0%`) |
-| **`gpu01` `dubu-20gb`** (`U_PROG24+U_PROG46+Q8_0`) | `17602 + 768 + 1232 MiB` (`18.47G`, `5.71 bpw`) | **`100.1 tok/s`** | `8.27 tok/s` | **`9.7639`** | **`0.0506 / 0.1936`** | `25.0%` (`8/32`, `12.50%`) |
-| **`gpu01` `dubu-28gb`** | `25738 + 768 + 1232 MiB` (`27.00G`, `8.36 bpw`) | `43.6 tok/s` | `8.01 tok/s` | **`9.5345`** | **`0.0347 / 0.1236`** | `31.2%` (`10/32`, `9.38%`) |
-| `win01` `Q8_0.gguf` (Dec 14) | `27.82G` (`8.61 bpw`) | `43.4 tok/s` | `7.81 tok/s` | `9.3363` | - | - |
-| `win01` `UD-Q4_K_M.gguf` (Dec 14) | `16.61G` (`8.29 bpw`) | `42.9 tok/s` | `7.94 tok/s` | `9.6580` | - | - |
-| **`win01` `dubu-20gb`** | `17602 + 576 + 110 MiB` (`18.47G`, `5.71 bpw`) | **`54.9 tok/s`** | **`9.08 tok/s`** (`133.3%`) | **`9.7319`** | **`0.0498 / 0.2046`** | `34.6%` (`9/26`, `3.85%`) |
-| **`win01` `dubu-28gb`** | `25738 + 576 + 110 MiB` (`27.00G`, `8.36 bpw`) | `49.3 tok/s` | `8.09 tok/s` (`175.1%`) | `9.5841` | `0.0321 / 0.1207` | `38.5%` (`10/26`, `0%`) |
-| **`mac01` `dubu-20gb` (Post-Fix + Auto-Plan)** | `17602 + 432 + 33 MiB` (`18.47G`, `5.71 bpw`) | `25.8 tok/s` | `4.49 tok/s` (`79.9%`) | **`9.7075`** | **`0.0506 / 0.2008`** | **`26.9%` (`7/26`, `3.85%` degen — drift fixed!)** |
+| Strix Halo `Q8_0.gguf` (Dec 14 Ref) | `27.82 GiB` total (`8.61 bpw`) | `44.1 tok/s` | `7.91 tok/s` | `9.6780` | `ref` | `34.4%` (`11/32`, `6.25%`) |
+| Strix Halo `UD-Q4_K_M.gguf` | `16.61 GiB` total (`8.29 bpw`) | `40.0 tok/s` | `7.88 tok/s` | `9.5423` | `0.0205 / 0.0752` | `34.6%` (`9/26`, `0%`) |
+| **Strix Halo `dubu-20gb`** (`U_PROG24+U_PROG46+Q8_0`) | `17602 + 768 + 1232 MiB` (`18.47G`, `5.71 bpw`) | **`100.1 tok/s`** | `8.27 tok/s` | **`9.7639`** | **`0.0506 / 0.1936`** | `25.0%` (`8/32`, `12.50%`) |
+| **Strix Halo `dubu-28gb`** | `25738 + 768 + 1232 MiB` (`27.00G`, `8.36 bpw`) | `43.6 tok/s` | `8.01 tok/s` | **`9.5345`** | **`0.0347 / 0.1236`** | `31.2%` (`10/32`, `9.38%`) |
+| Adreno X2-90 `Q8_0.gguf` (Dec 14) | `27.82G` (`8.61 bpw`) | `43.4 tok/s` | `7.81 tok/s` | `9.3363` | - | - |
+| Adreno X2-90 `UD-Q4_K_M.gguf` (Dec 14) | `16.61G` (`8.29 bpw`) | `42.9 tok/s` | `7.94 tok/s` | `9.6580` | - | - |
+| **Adreno X2-90 `dubu-20gb`** | `17602 + 576 + 110 MiB` (`18.47G`, `5.71 bpw`) | **`54.9 tok/s`** | **`9.08 tok/s`** (`133.3%`) | **`9.7319`** | **`0.0498 / 0.2046`** | `34.6%` (`9/26`, `3.85%`) |
+| **Adreno X2-90 `dubu-28gb`** | `25738 + 576 + 110 MiB` (`27.00G`, `8.36 bpw`) | `49.3 tok/s` | `8.09 tok/s` (`175.1%`) | `9.5841` | `0.0321 / 0.1207` | `38.5%` (`10/26`, `0%`) |
+| **Apple M4 `dubu-20gb` (Post-Fix + Auto-Plan)** | `17602 + 432 + 33 MiB` (`18.47G`, `5.71 bpw`) | `25.8 tok/s` | `4.49 tok/s` (`79.9%`) | **`9.7075`** | **`0.0506 / 0.2008`** | **`26.9%` (`7/26`, `3.85%` degen — drift fixed!)** |
 
-2. **`Gemma-4-31B-it` (Pre-Fix vs Post-Fix Ablation, `gpu02` + `win01` vs Unsloth `Q4_K_M` / `UD-Q4_K_XL` / `Q5_K_M` / `Q8_0`):**
+2. **`Gemma-4-31B-it` (Pre-Fix vs Post-Fix Ablation, Strix Halo + Adreno X2-90 vs Unsloth `Q4_K_M` / `UD-Q4_K_XL` / `Q5_K_M` / `Q8_0`):**
 
 | Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | KLD Mean / P95 | Behavioral / RULER (Degen) |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| `gpu01` `Q8_0.gguf` (Ref) | `32.64G` (`6.63 bpw`) | `141.4 tok/s` | `6.13 tok/s` | `24.9340` | `ref` | `90.6%` (`29/32`), `RULER 100%` |
-| `gpu01` `Q5_K_M.gguf` | `21.66G` (`4.77 bpw`) | `11.2 tok/s` | `6.18 tok/s` | `25.3593` | `0.1316 / 0.3125` | `88.5%` (`23/26`), `RULER 100%` |
-| `gpu01` `UD-Q4_K_XL.gguf` | `18.82G` (`4.19 bpw`) | `54.5 tok/s` | `6.86 tok/s` | `27.2838` | `0.2412 / 0.9251` | `88.5%` (`23/26`), `RULER 100%` |
-| `gpu01` `Q4_K_M.gguf` | `18.32G` (`4.09 bpw`) | `105.1 tok/s` | `7.78 tok/s` | `27.5186` | `0.3097 / 1.2310` | `90.6%` (`29/32`), `RULER 100%` |
-| `gpu02` `dubu-20gb` **pre-fix** *(Ablation: `18.2% u2_i8`)* | `13372 + 2600 + 3217 MiB` (`14.03G`, `2.84 bpw`) | `103.0 tok/s` | `5.53 tok/s` | `19.8735` | `0.9599 / 5.3307` | `93.8%` (`30/32`), `19.47%` flip (sub-3b KLD drift) |
-| **`gpu02` `dubu-20gb` post-fix** (`0% u2_i8`) | `16452 + 2600 + 3217 MiB` (`17.26G`, `3.50 bpw`) | **`123.5 tok/s`** | `5.62 tok/s` | **`26.9262`** | **`0.3530 / 1.4752`** | **`90.6%` (`29/32`), `RULER 12/12`, `ifeval 6/6`, `tool_call 4/4` (`0%`)** |
-| `gpu02` `dubu-28gb` **pre-fix** *(Ablation: missing SWA/k_eq_v)* | `18168 + 2600 + 3217 MiB` (`19.06G`, `3.86 bpw`) | `103.1 tok/s` | `5.04 tok/s` | `26.3615` | `0.3931 / 1.8753` | `93.8%` (`30/32`, `12.11%` flip) |
-| **`gpu02` `dubu-28gb` post-fix** (`6.73 bpw` disk) | `24642 + 2600 + 3217 MiB` (`25.85G`, `5.24 bpw`) | **`125.8 tok/s`** | `5.61 tok/s` (`70.8%`) | **`26.3111`** | **`0.1167 / 0.2789`** | **`87.5%` (`28/32`), `RULER 12/12`, `tool_call 4/4` (`0%`), `5.23%` flip** |
-| `win01` `Q4_K_M.gguf` (ref-logged) | `19259 + 2180 + 277 MiB` (`18.32G`, `4.09 bpw`) | `27.6 tok/s` | `4.98 tok/s` (`82.2%`) | `27.4848` | `0.3240 / 1.2901` | `88.5%` (`23/26`), `RULER 6/6` (`0%`) |
-| **`win01` `dubu-20gb` post-fix** (`RowChunked`) | `16452 + 2180 + 277 MiB` (`17.26G`, `3.50 bpw`) | `3.8 tok/s` | **`5.69 tok/s`** (`80.2%`) | **`27.3197`** | `0.3543 / 1.5923` | **`88.5%` (`23/26`), `RULER 6/6`, `ifeval 6/6`, `tool_call 4/4` (`0%`)** |
-| **`win01` `dubu-28gb-auto`** (no KV/batch flags) | `24642 + 935 + 144 MiB` (`25.12G`, `5.24 bpw`) | `3.3 tok/s` | `4.18 tok/s` (`88.2%`) | **`24.0550`** | `0.3381 / 1.5985` | **`88.5%` (`23/26`), `RULER 6/6`, `ifeval 6/6`, `tool_call 4/4` (`0%`)** |
-| `win01` `Q5_K_M.gguf` | `21.66G` | - | - | - | - | Failed at 51s: `cubecl_wgpu device_poison: wgpu device was lost` (TDR) |
-| `mac01` `Q4_K_M.gguf` / `dubu-20gb` (`q8_0` & `q4_h`) | `18.32G` / `17.26G` + KV | - | - | - | - | Exceeded `20.40 GiB` M4 allocatable RAM (`7.59 GiB` / `4.82 GiB` / `4.11 GiB` swap, `kIOGPU` timeout on `q8_0`) |
+| Strix Halo `Q8_0.gguf` (Ref) | `32.64G` (`6.63 bpw`) | `141.4 tok/s` | `6.13 tok/s` | `24.9340` | `ref` | `90.6%` (`29/32`), `RULER 100%` |
+| Strix Halo `Q5_K_M.gguf` | `21.66G` (`4.77 bpw`) | `11.2 tok/s` | `6.18 tok/s` | `25.3593` | `0.1316 / 0.3125` | `88.5%` (`23/26`), `RULER 100%` |
+| Strix Halo `UD-Q4_K_XL.gguf` | `18.82G` (`4.19 bpw`) | `54.5 tok/s` | `6.86 tok/s` | `27.2838` | `0.2412 / 0.9251` | `88.5%` (`23/26`), `RULER 100%` |
+| Strix Halo `Q4_K_M.gguf` | `18.32G` (`4.09 bpw`) | `105.1 tok/s` | `7.78 tok/s` | `27.5186` | `0.3097 / 1.2310` | `90.6%` (`29/32`), `RULER 100%` |
+| Strix Halo `dubu-20gb` **pre-fix** *(Ablation: `18.2% u2_i8`)* | `13372 + 2600 + 3217 MiB` (`14.03G`, `2.84 bpw`) | `103.0 tok/s` | `5.53 tok/s` | `19.8735` | `0.9599 / 5.3307` | `93.8%` (`30/32`), `19.47%` flip (sub-3b KLD drift) |
+| **Strix Halo `dubu-20gb` post-fix** (`0% u2_i8`) | `16452 + 2600 + 3217 MiB` (`17.26G`, `3.50 bpw`) | **`123.5 tok/s`** | `5.62 tok/s` | **`26.9262`** | **`0.3530 / 1.4752`** | **`90.6%` (`29/32`), `RULER 12/12`, `ifeval 6/6`, `tool_call 4/4` (`0%`)** |
+| Strix Halo `dubu-28gb` **pre-fix** *(Ablation: missing SWA/k_eq_v)* | `18168 + 2600 + 3217 MiB` (`19.06G`, `3.86 bpw`) | `103.1 tok/s` | `5.04 tok/s` | `26.3615` | `0.3931 / 1.8753` | `93.8%` (`30/32`, `12.11%` flip) |
+| **Strix Halo `dubu-28gb` post-fix** (`6.73 bpw` disk) | `24642 + 2600 + 3217 MiB` (`25.85G`, `5.24 bpw`) | **`125.8 tok/s`** | `5.61 tok/s` (`70.8%`) | **`26.3111`** | **`0.1167 / 0.2789`** | **`87.5%` (`28/32`), `RULER 12/12`, `tool_call 4/4` (`0%`), `5.23%` flip** |
+| Adreno X2-90 `Q4_K_M.gguf` (ref-logged) | `19259 + 2180 + 277 MiB` (`18.32G`, `4.09 bpw`) | `27.6 tok/s` | `4.98 tok/s` (`82.2%`) | `27.4848` | `0.3240 / 1.2901` | `88.5%` (`23/26`), `RULER 6/6` (`0%`) |
+| **Adreno X2-90 `dubu-20gb` post-fix** (`RowChunked`) | `16452 + 2180 + 277 MiB` (`17.26G`, `3.50 bpw`) | `3.8 tok/s` | **`5.69 tok/s`** (`80.2%`) | **`27.3197`** | `0.3543 / 1.5923` | **`88.5%` (`23/26`), `RULER 6/6`, `ifeval 6/6`, `tool_call 4/4` (`0%`)** |
+| **Adreno X2-90 `dubu-28gb-auto`** (no KV/batch flags) | `24642 + 935 + 144 MiB` (`25.12G`, `5.24 bpw`) | `3.3 tok/s` | `4.18 tok/s` (`88.2%`) | **`24.0550`** | `0.3381 / 1.5985` | **`88.5%` (`23/26`), `RULER 6/6`, `ifeval 6/6`, `tool_call 4/4` (`0%`)** |
+| Adreno X2-90 `Q5_K_M.gguf` | `21.66G` | - | - | - | - | Failed at 51s: `cubecl_wgpu device_poison: wgpu device was lost` (TDR) |
+| Apple M4 `Q4_K_M.gguf` / `dubu-20gb` (`q8_0` & `q4_h`) | `18.32G` / `17.26G` + KV | - | - | - | - | Exceeded `20.40 GiB` M4 allocatable RAM (`7.59 GiB` / `4.82 GiB` / `4.11 GiB` swap, `kIOGPU` timeout on `q8_0`) |
 
 3. **`Qwen4-35B-A3B` (Dubu Budget vs Unsloth `UD-Q4_K_XL` / `UD-Q4_K_M` / `Q8_0`, `--ssd-offload ssd`):**
 
 | Host / Variant | Weights + KV + Scratch (bpw) | Prefill 512 | Decode 512 | PPL | KLD Mean / P95 | Behavioral / RULER (Degen) |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| `gpu01` `Q8_0.gguf` (`ssd`, Ref) | `38.23G` (`9.01 bpw`) | `642.5 tok/s` | `37.62 tok/s` | `4.2833` | `ref` | `57.7%` (`15/26`), `RULER 100%` |
-| `gpu01` `UD-Q4_K_XL.gguf` (`ssd`) | `24.72G` (`6.00 bpw`) | `106.9 tok/s` | `24.34 tok/s` | `4.2189` | `0.0393 / 0.1113` | `50.0%` (`13/26`), `RULER 100%` |
-| **`gpu01` `dubu-20gb-ssd`** (`92.2% U_PROG24`) | `18464 + 66 + 3170 MiB` (`41.13G`, `4.56 bpw`) | **`562.1 tok/s`** | `25.59 tok/s` | **`4.2228`** | **`0.1067 / 0.3366`** | **`68.8%` (`22/32`), `RULER 12/12`, `tool_call 4/4` (`0%`)** |
-| **`gpu01` `dubu-28gb-ssd`** | `26316 + 66 + 3170 MiB` (`49.36G`, `6.50 bpw`) | **`441.1 tok/s`** | **`27.94 tok/s`** | `4.2437` | **`0.0947 / 0.3191`** | `59.4%` (`19/32`), `RULER 12/12`, `tool_call 2/4` (`0%`) |
-| **`win01` `dubu-20gb-ssd`** | `18464 + 55 + 271 MiB` (`41.13G`, `4.56 bpw`) | `99.4 tok/s` | **`28.22 tok/s`** (`48.6%`) | **`4.2023`** | **`0.0951 / 0.3405`** | **`61.5%` (`16/26`), `RULER 6/6`, `tool_call 4/4` (`0%`)** |
-| `win01` `UD-Q4_K_M.gguf` / `dubu-28gb-ssd` | `IQ4_XS` / `26316 MiB` | - | - | - | - | `UD-Q4_K_M` fails (`IQ4_XS` unmapped); `dubu-28gb-ssd` hits WDDM ~26 GiB `vkAllocateMemory: ERROR_INITIALIZATION_FAILED` |
-| `mac01` `dubu-20gb-ssd` | `18.46 GiB` + PLE mmap | - | - | - | - | `6.04–6.56 GiB` swap thrash (`STAT U`) on 24 GiB M4 (stopped) |
+| Strix Halo `Q8_0.gguf` (`ssd`, Ref) | `38.23G` (`9.01 bpw`) | `642.5 tok/s` | `37.62 tok/s` | `4.2833` | `ref` | `57.7%` (`15/26`), `RULER 100%` |
+| Strix Halo `UD-Q4_K_XL.gguf` (`ssd`) | `24.72G` (`6.00 bpw`) | `106.9 tok/s` | `24.34 tok/s` | `4.2189` | `0.0393 / 0.1113` | `50.0%` (`13/26`), `RULER 100%` |
+| **Strix Halo `dubu-20gb-ssd`** (`92.2% U_PROG24`) | `18464 + 66 + 3170 MiB` (`41.13G`, `4.56 bpw`) | **`562.1 tok/s`** | `25.59 tok/s` | **`4.2228`** | **`0.1067 / 0.3366`** | **`68.8%` (`22/32`), `RULER 12/12`, `tool_call 4/4` (`0%`)** |
+| **Strix Halo `dubu-28gb-ssd`** | `26316 + 66 + 3170 MiB` (`49.36G`, `6.50 bpw`) | **`441.1 tok/s`** | **`27.94 tok/s`** | `4.2437` | **`0.0947 / 0.3191`** | `59.4%` (`19/32`), `RULER 12/12`, `tool_call 2/4` (`0%`) |
+| **Adreno X2-90 `dubu-20gb-ssd`** | `18464 + 55 + 271 MiB` (`41.13G`, `4.56 bpw`) | `99.4 tok/s` | **`28.22 tok/s`** (`48.6%`) | **`4.2023`** | **`0.0951 / 0.3405`** | **`61.5%` (`16/26`), `RULER 6/6`, `tool_call 4/4` (`0%`)** |
+| Adreno X2-90 `UD-Q4_K_M.gguf` / `dubu-28gb-ssd` | `IQ4_XS` / `26316 MiB` | - | - | - | - | `UD-Q4_K_M` fails (`IQ4_XS` unmapped); `dubu-28gb-ssd` hits WDDM ~26 GiB `vkAllocateMemory: ERROR_INITIALIZATION_FAILED` |
+| Apple M4 `dubu-20gb-ssd` | `18.46 GiB` + PLE mmap | - | - | - | - | `6.04–6.56 GiB` swap thrash (`STAT U`) on 24 GiB M4 (stopped) |
 
 #### 6. Frontier Targets: `ERNIE-5.5-Flash`, `Qwen3.8-Flash-Next`, & `HY4-Flash` (Dec 16–17)
 
@@ -391,31 +391,31 @@ All frontier evaluations used `--ssd-offload ssd --ctx 4096 --decode-tokens 32 -
 
 | Model / Host / Variant | Weights + KV + Scratch (Disk / Mode) | Prefill (`@512` / `@2048`) | Decode (`@512` / `@2048`) | PPL | KLD Mean / P95 (vs Q8_0 Ref) | Behavioral / RULER (Degen) |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| **`ERNIE-5.5-Flash` `gpu01+gpu02` `dubu-84gb-2node`** | `81909 + 194 + 4089 MiB/node` (`80.00G/node`, `TP2`) | `75.0 / 52.4 tok/s` | `3.52 / 1.72 tok/s` | `13.7606` | `—` | **`92.3%` (`24/26`), `100%` ifeval/json/tools/RULER (`0%`)** |
-| `Qwen3.8-Flash-Next` `gpu01+gpu02` `Q8_0.gguf` (Ref) | `63821 + 36 + 2646 MiB` (`PP2`) | `218.1 / 301.9 tok/s` | `17.37 / 3.42 tok/s` | `3.7441` | `ref` | `23.1%` (`6/26`, `33.3%` RULER, `0%`) |
-| `Qwen3.8-Flash-Next` `gpu02` `UD-Q4_K_XL.gguf` | `87.35 GiB` weights (`1-node`) | `61.0 / 63.7 tok/s` | `3.64 / 12.15 tok/s` | `3.7929` | `—` | `19.2%` (`5/26`, `33.3%` RULER, `0%`) |
-| **`Qwen3.8-Flash-Next` `gpu02` `dubu-100gb`** | `99852 + 72 + 2646 MiB` (`149G` disk, `1-node`) | **`180.5 / 146.1 tok/s`** | **`17.34 / 12.83 tok/s`** | `3.8700` | `0.0455 / 0.1690` (`87.24%` Top-5) | `15.4%` (`4/26`, `33.3%` RULER, `0%`) |
-| `HY4-Flash` `gpu01+gpu02` `Q8_0.gguf` (Ref) | `80488 + 126 + 4007 MiB/node` (`TP2`) | `51.0 / 51.1 tok/s` | `11.32 / 9.85 tok/s` | `11.9703` | `ref` | `19.2%` (`5/26`, `50%` RULER, `0%`) |
-| **`HY4-Flash` `gpu01+gpu02` `dubu-200gb-2node`** | `79393 + 126 + 4007 MiB/node` (`141.46G/node`, `TP2`) | **`54.3 / 52.9 tok/s`** | **`10.89 / 10.82 tok/s`** | `12.9321` | `0.1309 / 0.4955` (`85.83%` Top-5) | `15.4%` (`4/26`, `33.3%` RULER, `0%`) |
-| **`HY4-Flash` `gpu02` `dubu-100gb`** | `98607 + 126 + 4007 MiB` (`160.23G` disk, `1-node`) | `34.5 / 32.8 tok/s` | `9.48 / 9.56 tok/s` | `11.1711` | `0.2676 / 1.1877` (`79.89%` Top-5) | `15.4%` (`4/26`, `33.3%` RULER, `0%`) |
+| **`ERNIE-5.5-Flash` 2x Strix Halo `dubu-84gb-2node`** | `81909 + 194 + 4089 MiB/node` (`80.00G/node`, `TP2`) | `75.0 / 52.4 tok/s` | `3.52 / 1.72 tok/s` | `13.7606` | `—` | **`92.3%` (`24/26`), `100%` ifeval/json/tools/RULER (`0%`)** |
+| `Qwen3.8-Flash-Next` 2x Strix Halo `Q8_0.gguf` (Ref) | `63821 + 36 + 2646 MiB` (`PP2`) | `218.1 / 301.9 tok/s` | `17.37 / 3.42 tok/s` | `3.7441` | `ref` | `23.1%` (`6/26`, `33.3%` RULER, `0%`) |
+| `Qwen3.8-Flash-Next` Strix Halo `UD-Q4_K_XL.gguf` | `87.35 GiB` weights (`1-node`) | `61.0 / 63.7 tok/s` | `3.64 / 12.15 tok/s` | `3.7929` | `—` | `19.2%` (`5/26`, `33.3%` RULER, `0%`) |
+| **`Qwen3.8-Flash-Next` Strix Halo `dubu-100gb`** | `99852 + 72 + 2646 MiB` (`149G` disk, `1-node`) | **`180.5 / 146.1 tok/s`** | **`17.34 / 12.83 tok/s`** | `3.8700` | `0.0455 / 0.1690` (`87.24%` Top-5) | `15.4%` (`4/26`, `33.3%` RULER, `0%`) |
+| `HY4-Flash` 2x Strix Halo `Q8_0.gguf` (Ref) | `80488 + 126 + 4007 MiB/node` (`TP2`) | `51.0 / 51.1 tok/s` | `11.32 / 9.85 tok/s` | `11.9703` | `ref` | `19.2%` (`5/26`, `50%` RULER, `0%`) |
+| **`HY4-Flash` 2x Strix Halo `dubu-200gb-2node`** | `79393 + 126 + 4007 MiB/node` (`141.46G/node`, `TP2`) | **`54.3 / 52.9 tok/s`** | **`10.89 / 10.82 tok/s`** | `12.9321` | `0.1309 / 0.4955` (`85.83%` Top-5) | `15.4%` (`4/26`, `33.3%` RULER, `0%`) |
+| **`HY4-Flash` Strix Halo `dubu-100gb`** | `98607 + 126 + 4007 MiB` (`160.23G` disk, `1-node`) | `34.5 / 32.8 tok/s` | `9.48 / 9.56 tok/s` | `11.1711` | `0.2676 / 1.1877` (`79.89%` Top-5) | `15.4%` (`4/26`, `33.3%` RULER, `0%`) |
 
-4. **`Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B-Preview`, `gpu01` single-node, Dec 18, 2026):**
+4. **`Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B-Preview`, Strix Halo single-node, Dec 18, 2026):**
 
    Evaluated with `dubu eval run --backend hip --ctx 4096 --kv-dtype q8_0 --ctx-sweep 512,2048 --decode-tokens 32 --ruler-lengths 512,2048` against the upstream native `MXFP4` GGUF (`55.78 GiB`):
 
 | Host / Variant | Weights + KV + Scratch (Disk) | Prefill (`@512` / `@2048`) | Decode (`@512` / `@2048`) | PPL | KLD Mean / P95 (vs MXFP4) | Behavioral / RULER (Degen) |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| `gpu01` `MXFP4.gguf` (Ref) | `57104.23 + 29.39 + 2352.48 MiB` (`55.78 GiB`) | `113.9 / 116.7 tok/s` | `11.86 / 8.15 tok/s` | `7.1245` | `ref` | `87.5%` (`28/32`), `tool_call 4/4`, `RULER 12/12` (`0.00%`) |
-| **`gpu01` `dubu-56gb`** (`84.6% U_PROG24`, `11.0% Q8_0`, `4.3% U_PROG45/46`) | `54620.07 + 29.39 + 2352.48 MiB` (`53.35 GiB`) | **`170.6 / 126.6 tok/s`** | **`22.99 / 12.39 tok/s`** (`1.94x`) | **`7.1129`** | **`0.0204 / 0.0727`** (`4.38%` flip, `88.76%` Top-5) | **`87.5%` (`28/32`), `json_schema 4/4`, `tool_call 4/4`, `RULER 12/12` (`0.00%`)** |
-| **`gpu01` `dubu-42gb`** (`71.1% U3_SLICED`, `27.5% U_PROG24`, `0.6% U_SPQ3_LDLQ`) | `40702.79 + 29.39 + 2352.48 MiB` (`39.76 GiB`) | **`192.1 / 178.2 tok/s`** | **`25.62` / `5.08 tok/s`** (`2.16x @512`) | `7.4777` | `0.0860 / 0.3499` (`9.47%` flip, `78.40%` Top-5) | **`87.5%` (`28/32`), `json_schema 4/4`, `tool_call 4/4`, `RULER 12/12` (`0.00%`)** |
+| Strix Halo `MXFP4.gguf` (Ref) | `57104.23 + 29.39 + 2352.48 MiB` (`55.78 GiB`) | `113.9 / 116.7 tok/s` | `11.86 / 8.15 tok/s` | `7.1245` | `ref` | `87.5%` (`28/32`), `tool_call 4/4`, `RULER 12/12` (`0.00%`) |
+| **Strix Halo `dubu-56gb`** (`84.6% U_PROG24`, `11.0% Q8_0`, `4.3% U_PROG45/46`) | `54620.07 + 29.39 + 2352.48 MiB` (`53.35 GiB`) | **`170.6 / 126.6 tok/s`** | **`22.99 / 12.39 tok/s`** (`1.94x`) | **`7.1129`** | **`0.0204 / 0.0727`** (`4.38%` flip, `88.76%` Top-5) | **`87.5%` (`28/32`), `json_schema 4/4`, `tool_call 4/4`, `RULER 12/12` (`0.00%`)** |
+| **Strix Halo `dubu-42gb`** (`71.1% U3_SLICED`, `27.5% U_PROG24`, `0.6% U_SPQ3_LDLQ`) | `40702.79 + 29.39 + 2352.48 MiB` (`39.76 GiB`) | **`192.1 / 178.2 tok/s`** | **`25.62` / `5.08 tok/s`** (`2.16x @512`) | `7.4777` | `0.0860 / 0.3499` (`9.47%` flip, `78.40%` Top-5) | **`87.5%` (`28/32`), `json_schema 4/4`, `tool_call 4/4`, `RULER 12/12` (`0.00%`)** |
 
 #### 7. Size-Only Selection, Automatic `PlatformComputePlan`, & Runtime Fixes Landed
 
 - **Gemma-4 & Budget Distortion Calibration (`crates/dubu-cli/src/quantize.rs`, `crates/dubu-core/src/budget.rs`):** Added explicit `ModelArch::Gemma4` SWA `head_dim_swa` + `k_eq_v` weight accounting in `build_model_budget_plan`, updated `dtype_distortion` to convex `4^{-b}` scaling, and removed 2-bit `U2_I8` from dense (`!is_moe`) `BulkFfnOrExpert` ladders — recovering Gemma-4 `dubu-20gb` KLD from `0.9599 -> 0.3530` and eliminating Qwen4-35B `20gb` collapse (`13.83 -> 4.22` PPL, `1.3569 -> 0.1067` KLD).
-- **Sub-1 GiB `wgpu` Allocation Chunking (`crates/dubu-models/src/{weights,scratch}.rs`):** Added `WeightMatrix::RowChunked` to slice `Q8_0` matrices exceeding `dev.max_alloc_bytes` (`1.00 GiB` on Adreno X2-90 `wgpu`, e.g., Gemma-4 `262144 × 5376` `token_embd.weight` = `1.41 GB`) into 64-aligned horizontal `Q8_0SoA` chunks, unblocking both `win01-gemma4-31b-20gb` and `win01-gemma4-31b-28gb-auto`.
-- **`metal-native` `U_PROG24` MoE Dispatch Fix & `AppleCmma8x8` Prefill (`crates/dubu-kernels/src/{moe,uma_quant_kernels}.rs`):** Excluded `can_tiled_vec2` from `can_vec4` / `will_fuse` in `moe_stage1_uprog24_act` and added `!fuse_fwht` guard in `moe_stage1_uprog24_with_tiles` so Metal `batch >= 32` MoE paths no longer skip `fwht_rows_block32` — resolving `mac01` `Inkling-2-Mini` `dubu-20gb` drift (`13.10 -> 9.7075` PPL, `0.2701 -> 0.0506` KLD, `80.77% -> 3.85%` degen, `54/54` Metal kernel tests passing). Added `gemm_uma_cmma8_64x64_metal_kernel` for native Apple `cmma8` Row-Quad prefill.
-- **Pure Size-Based Selection & Automatic `PlatformComputePlan` (`crates/dubu-core/src/profile.rs`, `crates/dubu-engine/src/lib.rs`):** Standardized model/recipe naming on size-only tiers (`20gb`..`480gb`, `dubu quantize --size <SIZE>`), while `PlatformComputePlan` automatically selects per-platform `DecodeKernelPath`, `PrefillGraphPath`, `SyncGraphPolicy` (`PeriodicLayerSync { every_n_layers: 4 }` on Apple/Adreno vs `EndOfForwardOnly` on ROCm), safe microbatch caps (`32` M4 / `64` Adreno / `1536` Strix Halo), WDDM `DEVICE_LOCAL` heap cap (`~0.53 × RAM`), and automatic KV step-down (`Q8_0 -> Q4H` verified without CLI flags on `win01-gemma4-31b-28gb-auto`).
-- **Pending Follow-Up:** `DeepSeek-V4.1-Flash-1214` (`gpu01:~/work/deepseek41-220gb-20261216/`) remains ready for follow-up TP2 `--recipe budget --budget-gb 100 --block-ldlq` quantization and evaluation.
+- **Sub-1 GiB `wgpu` Allocation Chunking (`crates/dubu-models/src/{weights,scratch}.rs`):** Added `WeightMatrix::RowChunked` to slice `Q8_0` matrices exceeding `dev.max_alloc_bytes` (`1.00 GiB` on Adreno X2-90 `wgpu`, e.g., Gemma-4 `262144 × 5376` `token_embd.weight` = `1.41 GB`) into 64-aligned horizontal `Q8_0SoA` chunks, unblocking both `adreno-x2-gemma4-31b-20gb` and `adreno-x2-gemma4-31b-28gb-auto`.
+- **`metal-native` `U_PROG24` MoE Dispatch Fix & `AppleCmma8x8` Prefill (`crates/dubu-kernels/src/{moe,uma_quant_kernels}.rs`):** Excluded `can_tiled_vec2` from `can_vec4` / `will_fuse` in `moe_stage1_uprog24_act` and added `!fuse_fwht` guard in `moe_stage1_uprog24_with_tiles` so Metal `batch >= 32` MoE paths no longer skip `fwht_rows_block32` — resolving Apple M4 `Inkling-2-Mini` `dubu-20gb` drift (`13.10 -> 9.7075` PPL, `0.2701 -> 0.0506` KLD, `80.77% -> 3.85%` degen, `54/54` Metal kernel tests passing). Added `gemm_uma_cmma8_64x64_metal_kernel` for native Apple `cmma8` Row-Quad prefill.
+- **Pure Size-Based Selection & Automatic `PlatformComputePlan` (`crates/dubu-core/src/profile.rs`, `crates/dubu-engine/src/lib.rs`):** Standardized model/recipe naming on size-only tiers (`20gb`..`480gb`, `dubu quantize --size <SIZE>`), while `PlatformComputePlan` automatically selects per-platform `DecodeKernelPath`, `PrefillGraphPath`, `SyncGraphPolicy` (`PeriodicLayerSync { every_n_layers: 4 }` on Apple/Adreno vs `EndOfForwardOnly` on ROCm), safe microbatch caps (`32` M4 / `64` Adreno / `1536` Strix Halo), WDDM `DEVICE_LOCAL` heap cap (`~0.53 × RAM`), and automatic KV step-down (`Q8_0 -> Q4H` verified without CLI flags on `adreno-x2-gemma4-31b-28gb-auto`).
+- **Pending Follow-Up:** `DeepSeek-V4.1-Flash-1214` (a 220 GiB DeepSeek-V4.1-Flash-1214 TP2 staging directory) remains ready for follow-up TP2 `--recipe budget --budget-gb 100 --block-ldlq` quantization and evaluation.
 
 ---
 
@@ -423,24 +423,24 @@ All frontier evaluations used `--ssd-offload ssd --ctx 4096 --decode-tokens 32 -
 
 #### A. Track A–C Cross-Host Quant Lab & Zero-Override End-to-End Gains
 
-1. **Strix Halo `gfx1151` (`gpu01` / `gpu02`, `rocm-hip`):**
+1. **Strix Halo `gfx1151` (Strix Halo, `rocm-hip`):**
    - `[14336x6144 >LLC]` `B=1` DP4A (`v_dot4_i32_iu8`) Quant Lab GEMV vs `Q8_0 STREAM Ref (226.4 GB/s)`:
      - `U2_I8_64` `235.8 GB/s` (`104.1%`), `U2_I8` `244.4 GB/s` (`107.9%`), `U3_SLICED` `206.3 GB/s` (`91.1%`), `U_SPQ3_LDLQ` `184.4 GB/s` (`81.4%`), `U_PROG24` `203.6 GB/s` (`89.9%`), `U_RES24` `204.8 GB/s` (`90.4%`), `U_PROG45` `206.6 GB/s` (`91.2%`), `U_PROG46` `210.5 GB/s` (`92.9%`), `U8_H` `218.1 GB/s` (`96.3%`).
    - `[1024x1024]` `B=64` WMMA Prefill GEMM: `1452.0–1615.8 GFLOP/s` (`89.1–99.1%` of `Q8_0` `1630.5 GFLOP/s`).
-   - **End-to-End `Qwen4-35B-A3B dubu-20gb` (`gpu01`):** `pp512` `562.1 -> 668.9 tok/s` (`+19.0%`), `tg32` `25.59 -> 38.03 tok/s` (`+48.6%`), `PPL 4.2228 -> 4.2014`, `KLD 0.106703 -> 0.098791`, `RULER 12/12 (100%)`, `degen 0.00%`.
-   - **End-to-End `Gemma-4-31B dubu-28gb` (`gpu02`):** `pp512` `125.8 -> 128.4 tok/s`, `tg32` `5.61 -> 7.11 tok/s` (`+26.7%`, `89.6% BW`), `PPL 26.3111 -> 25.7990`, `KLD 0.116684 -> 0.102103`, Behavioral `87.5% (28/32)`, `RULER 12/12 (100%)`.
+   - **End-to-End `Qwen4-35B-A3B dubu-20gb` (Strix Halo):** `pp512` `562.1 -> 668.9 tok/s` (`+19.0%`), `tg32` `25.59 -> 38.03 tok/s` (`+48.6%`), `PPL 4.2228 -> 4.2014`, `KLD 0.106703 -> 0.098791`, `RULER 12/12 (100%)`, `degen 0.00%`.
+   - **End-to-End `Gemma-4-31B dubu-28gb` (Strix Halo):** `pp512` `125.8 -> 128.4 tok/s`, `tg32` `5.61 -> 7.11 tok/s` (`+26.7%`, `89.6% BW`), `PPL 26.3111 -> 25.7990`, `KLD 0.116684 -> 0.102103`, Behavioral `87.5% (28/32)`, `RULER 12/12 (100%)`.
 
-2. **Adreno X2-90 (`win01`, `wgpu` Wave64):**
+2. **Adreno X2-90 (Adreno X2-90, `wgpu` Wave64):**
    - `[14336x6144]` `B=1` GEMV: `U_PROG24 98.8 GB/s`, `U_PROG45 106.0 GB/s`, `U_PROG46 108.5 GB/s` (all above `85 GB/s`); `GEMM B=64` jumped from `132.3–136.0 GFLOP/s` (`17.5–18.0% Q8_0`) to **`560.0–904.6 GFLOP/s`** (`70.3–113.6% Q8_0`, with `U2_I8` `840.2` / `105.5%` and `U_PROG46` `904.6` / `113.6%`).
-   - **Zero-Override `Gemma-4-31B dubu-28gb-auto` (`win01`, auto `Q4H` KV `935.00 MiB`):** `pp512` `3.3 -> 19.3 tok/s` (**`5.85x` prefill speedup**), `tg32` `3.58 tok/s` (`BW 75.6%`), `PPL 24.0550`, `KLD 0.338090`, Behavioral `88.5% (23/26)`, `RULER 6/6 (100%)`, `degen 0.00%`.
+   - **Zero-Override `Gemma-4-31B dubu-28gb-auto` (Adreno X2-90, auto `Q4H` KV `935.00 MiB`):** `pp512` `3.3 -> 19.3 tok/s` (**`5.85x` prefill speedup**), `tg32` `3.58 tok/s` (`BW 75.6%`), `PPL 24.0550`, `KLD 0.338090`, Behavioral `88.5% (23/26)`, `RULER 6/6 (100%)`, `degen 0.00%`.
 
-3. **Apple M4 (`mac01`, `metal-native` Wave32):**
+3. **Apple M4 (Apple M4, `metal-native` Wave32):**
    - Native `u32 -> f32` cast in `dot4_codes_f32` (`f32::cast_from`) + two-pass `gemv_ures24_rowquad_kernel` + SWA FWHT dedup (`inkling2.rs`): `[14336x6144]` `B=1` GEMV `U2_I8 61.8`, `U3_SLICED 61.8`, `U_RES24 62.4`, `U_PROG24 94.6`, `U_PROG45 97.1`, `U_PROG46 100.8`, `U8_H 99.2 GB/s` (`Q8_0 STREAM Ref = 104.4 GB/s`); `cmma8` `GEMM B=64` `1205.0–1332.7 GFLOP/s` (`94.0–104.0% Q8_0`).
-   - **Zero-Override `Inkling-2-Mini dubu-20gb` (`mac01`):** `pp512` `25.8 -> 29.3 tok/s`, `tg32` `4.49 -> 5.08 tok/s` (`+13.1%`, **`90.4% BW`** of M4 DRAM ceiling for `17.60 GiB` resident weights), `PPL 9.7075 <= 9.71`, `KLD mean 0.050604 <= 0.051`, Behavioral `26.9% (7/26)`, `dubu-kernels` `56/56` and `dubu-models` `36/36` passing.
+   - **Zero-Override `Inkling-2-Mini dubu-20gb` (Apple M4):** `pp512` `25.8 -> 29.3 tok/s`, `tg32` `4.49 -> 5.08 tok/s` (`+13.1%`, **`90.4% BW`** of M4 DRAM ceiling for `17.60 GiB` resident weights), `PPL 9.7075 <= 9.71`, `KLD mean 0.050604 <= 0.051`, Behavioral `26.9% (7/26)`, `dubu-kernels` `56/56` and `dubu-models` `36/36` passing.
 
 #### B. Track D: `MiniMax-M3.1` Mixed-Precision + E2E-QP, `MoE-Spec`, & `DeepSeek-V4.1`
 
-- **`MiniMax-M3.1` Mixed-Precision + `--e2e-qp` & `MoE-Spec` Kill-Criterion Sweep (`gpu01` `Qwen4-35B-A3B dubu-20gb`, `DUBU_QWEN4_ALLOW_2BIT_SELF_DRAFT=1`):** Wired `solve_expert_mixed_precision_plan` (`4.25`/`3.25`/`2.25 bpw`) and `--e2e-qp` into `dubu quantize`, added 4 KiB coalesced `(gate+up+down)` cold-expert clusters (`write_coalesced_cold_expert_clusters`), and wired `--moe-spec-expert-budget <B_EXP>` + speculative flags through `ExecutionScratch`, `qwen4`/`minimax_m3`, `dubu-engine`, `NativeEngineTarget`, and `dubu eval run`. Sweep verdict — **KILLED for 2-bit self-drafting** (both kill criteria tripped: `< 1.25x` net speedup and `-25.0 pp` `json_schema` regression at `B_exp <= 5`; `--moe-spec-expert-budget` remains off by default and `DUBU_QWEN4_ALLOW_2BIT_SELF_DRAFT` remains opt-in):
+- **`MiniMax-M3.1` Mixed-Precision + `--e2e-qp` & `MoE-Spec` Kill-Criterion Sweep (Strix Halo `Qwen4-35B-A3B dubu-20gb`, `DUBU_QWEN4_ALLOW_2BIT_SELF_DRAFT=1`):** Wired `solve_expert_mixed_precision_plan` (`4.25`/`3.25`/`2.25 bpw`) and `--e2e-qp` into `dubu quantize`, added 4 KiB coalesced `(gate+up+down)` cold-expert clusters (`write_coalesced_cold_expert_clusters`), and wired `--moe-spec-expert-budget <B_EXP>` + speculative flags through `ExecutionScratch`, `qwen4`/`minimax_m3`, `dubu-engine`, `NativeEngineTarget`, and `dubu eval run`. Sweep verdict — **KILLED for 2-bit self-drafting** (both kill criteria tripped: `< 1.25x` net speedup and `-25.0 pp` `json_schema` regression at `B_exp <= 5`; `--moe-spec-expert-budget` remains off by default and `DUBU_QWEN4_ALLOW_2BIT_SELF_DRAFT` remains opt-in):
 
 | Configuration (`Qwen4-35B-A3B dubu-20gb`, `q8_0` KV) | `bench` `tg64` (tok/s) | Self-Draft Accept | `eval` Decode (tok/s) | Behavioral Overall | `ifeval` | `json_schema` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -451,7 +451,7 @@ All frontier evaluations used `--ssd-offload ssd --ctx 4096 --decode-tokens 32 -
 | Self-draft `k=3`, `--moe-spec-expert-budget 5` | 22.62 (`0.60x`) | 44/55 (`80.0%`) | 11.92 (`0.35x`) | 40.0% (8/20) | 0.0% | 0.0% (`-25.0 pp`) |
 | Self-draft `k=3`, `--moe-spec-expert-budget 6` | 22.90 (`0.61x`) | 44/57 (`77.2%`) | 10.47 (`0.30x`) | **45.0%** (9/20) | 0.0% | **25.0%** (`0.0 pp`) |
 
-- **`DeepSeek-V4.1-Flash-1214` TP2 `dubu-100gb` Quantization & USB4-RDMA Eval (`gpu01` + `gpu02`):**
+- **`DeepSeek-V4.1-Flash-1214` TP2 `dubu-100gb` Quantization & USB4-RDMA Eval (2x Strix Halo):**
   - Quantized all `40/40` layers + both `94.42 GiB` Engram tables (`--tp 2 --recipe budget --size 100gb --block-ldlq`, without `--imatrix`) from `~/work/deepseek41-220gb-20261216/hf-model` (`476G`, `48/48` shards): `rank0.dubu-shard` (`96.42 GiB`, `1122` tensors: `451 F32`, `43 Q8_0`, `428 U_PROG24`, `80 U_SPQ3_LDLQ`, `83 U3_SLICED`, `37 U2_I8`), `rank1.dubu-shard` (`96.42 GiB`), `engram.dubu-shard` (`188.83 GiB`, `2 F8_E4M3` tables). Auto budget plan: `hot(U_PROG24)=76`, `warm(U3_SLICED)=77`, `cold_ssd(U2_I8)=231`.
   - **Live TP2 `usb4-rdma` Eval (`ctx=16384`, `Q8_0` KV `400.00 MiB`, `98725.19 MiB` resident weights + `3271.81 MiB` scratch per rank, `188.83 GiB` SSD Engram):**
     - `pp512`: `60.6 tok/s` (`TTFT 8449.6 ms`) / `tg32`: `4.39 tok/s` (`avg_comm_ms 415.9 ms`, `86,156` launches); `pp2048`: `53.7 tok/s` (`TTFT 38126.6 ms`) / `tg32`: `4.31 tok/s` (`avg_comm_ms 1535.7 ms`).
@@ -460,9 +460,9 @@ All frontier evaluations used `--ssd-offload ssd --ctx 4096 --decode-tokens 32 -
 
 #### C. Track E: Bare-Metal Linux `io_uring` SSD Tiering & Long-Context `K4V3H`/`K4V2H`
 
-- **Bare-Metal Linux `io_uring` Verification (`gpu01`):** Implemented zero-dependency `linux_uring::IoUringContext` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` with automatic submit-time downgrade to `SQPOLL` / plain `io_uring` on `EINVAL`/`EOPNOTSUPP`, `IORING_REGISTER_BUFFERS`, and `IORING_OP_READ_FIXED`) + `ColdExpertSsdRuntime` in `crates/dubu-core/src/ssd.rs` and `crates/dubu-models/src/weights.rs`. Bare-metal `dubu-core-test ssd --nocapture` passed **`11/11`** on both `/tmp` (`tmpfs`) and `/home/minhee/work/quant-v3-opt/cache` (NVMe `xfs`), reporting `backend=LinuxIoUringSqpollIopoll io_uring=true fixed_buffers_registered=true`.
+- **Bare-Metal Linux `io_uring` Verification (Strix Halo):** Implemented zero-dependency `linux_uring::IoUringContext` (`IORING_SETUP_SQPOLL | IORING_SETUP_IOPOLL` with automatic submit-time downgrade to `SQPOLL` / plain `io_uring` on `EINVAL`/`EOPNOTSUPP`, `IORING_REGISTER_BUFFERS`, and `IORING_OP_READ_FIXED`) + `ColdExpertSsdRuntime` in `crates/dubu-core/src/ssd.rs` and `crates/dubu-models/src/weights.rs`. Bare-metal `dubu-core-test ssd --nocapture` passed **`11/11`** on both `/tmp` (`tmpfs`) and `<nvme-work-dir>/cache` (NVMe `xfs`), reporting `backend=LinuxIoUringSqpollIopoll io_uring=true fixed_buffers_registered=true`.
 - **FWHT KV Architecture Guard (`crates/dubu-engine/src/lib.rs`, `inkling2.rs`):** Only `Gemma4` and `MiniMaxM3` implement FWHT-quantized (`Q4H`/`K4V3H`/`K4V2H`) attention end-to-end (`uses_fwht()`); `Qwen4` / `Inkling2` / `Inkling2Loop` / `Ernie55` / `DeepSeek41` / `Hy4Flash` previously fell back to unquantized `F16` layouts when forced onto `Q4H`, corrupting `Qwen4` `32K` retrieval (`0%` RULER). Tightened `auto_kv_fallback` and `Engine::load` to a positive allowlist (`!matches!(model.config.arch, ModelArch::Gemma4 | ModelArch::MiniMaxM3)`), rejecting unsupported `--kv-dtype` FWHT overrides with an explicit `ModelError::Unsupported` message.
-- **128K Context KV Scaling & 32K RULER Retrieval (`gpu02` `Gemma-4-31B dubu-28gb-fix`, `24.06 GiB` resident weights):** Verified `q8_0`, `q4h`, `k4v3h`, and `k4v2h` at `ctx=131072` (`bench pp512/tg32`) and `32768` RULER (`15%`/`50%` depths, `chunks=1, chunk-size=64`):
+- **128K Context KV Scaling & 32K RULER Retrieval (Strix Halo `Gemma-4-31B dubu-28gb-fix`, `24.06 GiB` resident weights):** Verified `q8_0`, `q4h`, `k4v3h`, and `k4v2h` at `ctx=131072` (`bench pp512/tg32`) and `32768` RULER (`15%`/`50%` depths, `chunks=1, chunk-size=64`):
 
 | KV Dtype (`Gemma-4-31B dubu-28gb-fix`) | `ctx=131072` KV Size | `128K` UMA Footprint | `128K` `pp512` / `tg32` (tok/s) | `32K` RULER (`15%`/`50%`) | `32K` Behavioral Overall | Degeneracy |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

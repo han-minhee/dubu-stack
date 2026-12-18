@@ -26,13 +26,13 @@ Because the CPU, GPU, and NPU share one physical memory bus, single-token decode
 
 ## Observed Silicon Measurements
 
-- **`win01` (Snapdragon X2 Elite Extreme, Adreno X2-90 `wgpu` + Hexagon V81 QNN 2.32.0):**
+- **Snapdragon X2 Elite Extreme (Adreno X2-90 `wgpu` + Hexagon V81 QNN 2.32.0):**
   - `dubu bench --npu` FP16 GEMM parity `[64,1024]x[1024,1024]`: `max_abs_err=0.00022` (`PASS`).
   - `128x4096x4096`: GPU `1.177 TF/s`, NPU `1.124 TF/s`, Concurrent `GPU || NPU` `1.952 TF/s` (+65.8%, `0.85x` scaling).
   - `256x4096x4096`: GPU `1.595 TF/s`, NPU `2.016 TF/s`, Concurrent `GPU || NPU` `2.871 TF/s` (+80.0%, `0.79x` scaling).
   - `256x5376x5376`: GPU `1.652 TF/s`, NPU `2.162 TF/s`, Concurrent `GPU || NPU` `3.278 TF/s` (+98.4%, `0.86x` scaling).
   - End-to-end `Qwen4-35B-A3B` (`--ctx 2048 --prompt-len 128 --gen-len 16`, `--npu-mode hybrid` vs `off`): `pp128: 70.48 tok/s` / `tg16: 30.62 tok/s` vs `68.38` / `30.15 tok/s` (zero decode or prefill regression); forced `--npu-mode prefill` exercises live QNN Shared Expert + QSA overlap (`gemm_ops=86 concurrent=21 shared_exp=40 fallbacks=0`).
-- **`gpu01` (AMD Strix Halo, Radeon 8060S `rocm-hip` `gfx1151` + AMD XDNA 2 `/dev/accel/accel0`):**
+- **AMD Strix Halo (Radeon 8060S `rocm-hip` `gfx1151` + AMD XDNA 2 `/dev/accel/accel0`):**
   - Live `amdxdna` ioctl probe: `AIE v1.1 | 8 cols x 4 core rows | FW 1.1.2.65 | 1800 MHz max (1267 MP-NPU MHz) | 58 TOPS | max_tasks=16`; `create_bo(4KiB, SHMEM)` -> `dma-buf export OK`.
   - `Qwen4-35B-A3B` (`--backend hip`, `--prompt-len 32 --gen-len 8 --npu-mode off`): `pp32: 220.54 tok/s | tg8: 26.68 tok/s`.
 

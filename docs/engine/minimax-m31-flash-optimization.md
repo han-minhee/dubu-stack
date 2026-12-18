@@ -1,6 +1,6 @@
 # MiniMax-M3.1-Flash Serving & Optimization on Dual Strix Halo (`usb4-rdma`)
 
-> **Target Cluster:** `gpu01` + `gpu02` (`AMD Radeon 8060S Graphics`, `hip-kernel_gfx1151`, 256 GB/s LPDDR5x UMA per host / 512 GB/s aggregate, 32 MiB MALL, Wave32)  
+> **Target Cluster:** Dual AMD Strix Halo (`AMD Radeon 8060S Graphics`, `hip-kernel_gfx1151`, 256 GB/s LPDDR5x UMA per host / 512 GB/s aggregate, 32 MiB MALL, Wave32)  
 > **Binary / Artifact:** `rank0.dubu-shard` / `rank1.dubu-shard` (`m31-1m-hq`, 1.73 bpw est., 60 layers, TP=2)
 
 ## 1. Architecture & Memory Layout
@@ -23,7 +23,7 @@
 4. **Speculative Decoding Options** (`--speculative-ngram`, `--speculative-self-draft`):
    - Benchmarked independently and combined (`both_spec`) at `pp2048` / `tg64`.
 
-## 3. Verbatim End-to-End Benchmarks (`gpu01` + `gpu02`, `TP=2`, `KV=Q4H`)
+## 3. Verbatim End-to-End Benchmarks (2× Strix Halo, `TP=2`, `KV=Q4H`)
 
 | Run Mode / Artifact | Transport | `pp2048` (tok/s) | TTFT (ms) | `tg64` (tok/s) | Eff. BW | AllReduce Time / Calls | Speculative Accept |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -71,15 +71,15 @@
 
 ## 6. Q3–Q4 Quantization Bake-Off & 512K Serving
 
-Evaluated across `gpu01` (`114.93 GiB` allocatable UMA) + `gpu02` (`112.69 GiB` allocatable UMA) using `dubu eval run` (`ctx=8192`, `ctx-sweep 512,2048`, `decode-tokens 64`, `repeats 2`, `ruler-lengths 512,2048`) plus empirical max-context admission checks:
+Evaluated across a 2-node Strix Halo cluster (`114.93 GiB` head / `112.69 GiB` worker allocatable UMA) using `dubu eval run` (`ctx=8192`, `ctx-sweep 512,2048`, `decode-tokens 64`, `repeats 2`, `ruler-lengths 512,2048`) plus empirical max-context admission checks:
 
 | Candidate / Recipe | Runtime | Weights / Node | Max Verified Ctx | `pp512` / `tg64@512` | `pp2048` / `tg64@2048` | Overall / `code` / `reasoning` PPL | Tier 3 Raw / Degen |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `m31-maxqual-256k` (`heretic/cand-b`) | `dubu` (`usb4`) | `99.75 GiB` (`102139.62 MiB`) | **`512K`** (`524288`; `114 GiB` `gpu01`, `113 GiB` `gpu02`) | — / `10.89` *(512K smoke)* | — | **`53.64`** / **`21.67`** / **`27.32`** | — |
+| `m31-maxqual-256k` (`heretic/cand-b`) | `dubu` (`usb4`) | `99.75 GiB` (`102139.62 MiB`) | **`512K`** (`524288`; `114 GiB` node 1, `113 GiB` node 2) | — / `10.89` *(512K smoke)* | — | **`53.64`** / **`21.67`** / **`27.32`** | — |
 | `m31-maxqual-tight` (`heretic/cand-b`) | `dubu` (`usb4`) | `104.18 GiB` (`106675.62 MiB`) | **`256K`** (`262144`; `110.49 GiB` UMA) | `84.5` / `11.60` | `80.8` / `5.20` (`96.2ms` P50) | `55.07` / `21.91` / `29.98` | `19/32 (59.4%)` / `9.38%` |
 | `m31-uprog24-all` (`heretic/cand-b`) | `dubu` (`usb4`) | `107.34 GiB` (`109915.62 MiB`) | `128K` (`131072`; `111.16 GiB` UMA) | `83.4` / `10.70` | `78.6` / `8.30` | `62.93` / `25.66` / `32.23` | `20/32 (62.5%)` / `6.25%` |
 | `exl3-3.06` (`stock`) | `strix-minimax-serve` (`tcp`) | `89.2 GiB` dev @ 8K | **`256K`** (`107.5 GiB` dev) | `~158.3` / **`19.49`** | `~162.7` / **`23.19`** | — | `18/32 (56.2%)` / **`0.00%`** |
 | `llama-ad-iq3_s` (`stock`) | `llama.cpp` RPC | `194.59 GiB` total | `64K` (`65536`; `128K` OOM) | `119.5` / `8.06` | `107.6` / `7.34` | — | `20/32 (62.5%)` / `34.38%` |
 | `exl3-3.55` (`Mia-AiLab EAQ-v1`) | `strix-minimax-serve` (`tcp`) | `101.1 GiB` dev | **FAILED @ 8K** | — | — | — | Crashed (`gate_up4_kernel` layer-17 mixed 3/4-bit GPU page fault; `STRIX_MM_MOE=off` OOMs at `>110.8 GiB`) |
 
-- **`m31-maxqual` (`m31-maxqual-256k`) @ `512K` (`dubu serve --ctx 524288 --kv-dtype q4_h`)**: Best quality choice within `gpu02`'s `112.69 GiB` allocatable UMA (`512K` KV+IK `9.96 GiB/node` + scratch `~1.33 GiB`), delivering `21.67` `code` PPL and `53.64` Overall PPL (`10.89 tok/s` greedy decode over `usb4-rdma`). Alongside `m31-1m-hq` (for `1M` context), these are the retained dual-Halo MiniMax recipes.
+- **`m31-maxqual` (`m31-maxqual-256k`) @ `512K` (`dubu serve --ctx 524288 --kv-dtype q4_h`)**: Best quality choice within node 2's `112.69 GiB` allocatable UMA (`512K` KV+IK `9.96 GiB/node` + scratch `~1.33 GiB`), delivering `21.67` `code` PPL and `53.64` Overall PPL (`10.89 tok/s` greedy decode over `usb4-rdma`). Alongside `m31-1m-hq` (for `1M` context), these are the retained dual-Halo MiniMax recipes.
