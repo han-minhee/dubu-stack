@@ -344,76 +344,76 @@
       "kv_bytes": 980418560,
       "files": [
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf",
-          "bytes": 5780589,
-          "sha256": "cc15d470afcb030558bbc4d8e2ccd840182e2e95de1a95198138efe63a5fd99f",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf"
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00001-of-00009.gguf",
+          "bytes": 5782086,
+          "sha256": "e2fde950acb6b31e84794cb4430c167704cd87d0205842b1820b52ac3e6026db",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00001-of-00009.gguf"
         },
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00002-of-00009.gguf",
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00002-of-00009.gguf",
           "bytes": 50536121984,
-          "sha256": "9cb2047676bd20e448be2377b480080c97fb38fae117f4846e07de2c65bb8522",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00002-of-00009.gguf"
+          "sha256": "db76c0559ffb64e00f85c29dac0000fca0e62283665d94b6b4eeff35b8b63c46",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00002-of-00009.gguf"
         },
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00003-of-00009.gguf",
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00003-of-00009.gguf",
           "bytes": 50536121984,
-          "sha256": "17d398dd327e7ff1991b382677814db75d970b074661757564b6f2ac3d0c8d95",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00003-of-00009.gguf"
+          "sha256": "6a301995df871af7fe5bac94fe2f1aa6047c6c5f50fa6f5c223d52754bc71117",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00003-of-00009.gguf"
         },
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00004-of-00009.gguf",
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00004-of-00009.gguf",
           "bytes": 50536122016,
-          "sha256": "7ea8da1143b9a6bf1424a361eb1b0d6f66c7ce79eac9711162f212cc4f39c319",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00004-of-00009.gguf"
+          "sha256": "5e07fbb216cc15bebc37b79e059e7a2bac42160004a37da14aca3aff6db65b70",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00004-of-00009.gguf"
         },
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00005-of-00009.gguf",
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00005-of-00009.gguf",
           "bytes": 50536122016,
-          "sha256": "1952da19a841176b46f9681c99ea57c674f8a8861e16d76fb35cec4befe039b2",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00005-of-00009.gguf"
+          "sha256": "9017154a203919d46126dbd0b645eff906fd0dedb4d304871fce27bfe50a8ec2",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00005-of-00009.gguf"
         },
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00006-of-00009.gguf",
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00006-of-00009.gguf",
           "bytes": 50536122016,
-          "sha256": "d6711781d8effab79b410af9c40920bffcc0c28976e509bc1227ff0c6669c33a",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00006-of-00009.gguf"
+          "sha256": "70ae99f7b08c78f4623546198225db72f7e61e4ae1d60b03f87c029c1887a7a6",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00006-of-00009.gguf"
         },
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00007-of-00009.gguf",
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00007-of-00009.gguf",
           "bytes": 36097230048,
-          "sha256": "2ebc8d198d03a14865e8a85df637285ceb5dd79b1ffc78424bd3c3e06df57823",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00007-of-00009.gguf"
+          "sha256": "86e6a11e6e2c291e80328b0a44df098c1c50288a969a92073d5e30bf06c31d78",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00007-of-00009.gguf"
         },
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00008-of-00009.gguf",
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00008-of-00009.gguf",
           "bytes": 202758032592,
-          "sha256": "12df293355efbd104b088a77e13ee22410fb1ec3f7ab3863947f09896e64bec7",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00008-of-00009.gguf"
+          "sha256": "bf9480107e99f7ed867aa116468d6339433b62d9f39d222b05f18d73d6321d97",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00008-of-00009.gguf"
         },
         {
-          "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
-          "path": "DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00009-of-00009.gguf",
+          "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+          "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+          "path": "DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00009-of-00009.gguf",
           "bytes": 16835109952,
-          "sha256": "df33722d1dcf5ffe0347ed8406f7acb3b18061f4ded2c13c2b0a184b8d41c9ea",
-          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00009-of-00009.gguf"
+          "sha256": "7c7febad3bab6b3dd16f4e6d50c9811c76ef2524b04040aa827d47af666faa02",
+          "source_path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00009-of-00009.gguf"
         }
       ],
       "reasoning": "on",
