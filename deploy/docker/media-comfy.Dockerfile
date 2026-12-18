@@ -41,4 +41,6 @@ RUN EXPECTED_ROCM="${ROCM_VERSION}" python -c 'import os; from importlib.metadat
     && mkdir -p /opt/comfy \
     && ln -s /app/ComfyUI/custom_nodes /opt/comfy/custom_nodes
 
+COPY LICENSE-MIT LICENSE-APACHE NOTICE /opt/dubu/share/doc/dubu/
+
 ENTRYPOINT ["python", "main.py"]

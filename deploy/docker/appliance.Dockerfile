@@ -61,5 +61,7 @@ RUN apt-update.sh && apt-get install -y --no-install-recommends \
 COPY --from=build-dubu /out/ /
 COPY --from=build-usb4 /out/ /
 COPY catalog /opt/dubu/catalog
+COPY keys/cosign.pub /opt/dubu/keys/cosign.pub
+COPY LICENSE-MIT LICENSE-APACHE NOTICE /opt/dubu/share/doc/dubu/
 USER 10001:10001
 ENTRYPOINT ["/opt/dubu/bin/dubu-appliance"]

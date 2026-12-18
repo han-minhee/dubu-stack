@@ -27,7 +27,8 @@ cd "$root"
 
     docker pull "$runtime"
     docker run --rm --network none --entrypoint /opt/dubu/bin/dubu "$runtime" --help
-    docker run --rm --network none --entrypoint /opt/dubu/bin/dubu "$runtime" ops release-check --root /opt/dubu
+    docker run --rm --network none --entrypoint /opt/dubu/bin/dubu "$runtime" ops catalog-verify --root /opt/dubu
+    docker run --rm --network none --entrypoint /bin/sh "$runtime" -c 'test -s /opt/dubu/keys/cosign.pub && test -s /opt/dubu/share/doc/dubu/NOTICE'
 } >&2
 
 jq -n --arg revision "$(git rev-parse HEAD)" --arg runtime "${runtime##*@}" \
