@@ -94,7 +94,7 @@ Resolution prints a lock without pulling weights. Add `--install <private-cache-
 
 - Edit [profiles](../catalog/profiles/) and [recipes](../catalog/recipes/) in Git. Register each media graph in [pipelines.json](../catalog/media/pipelines.json) as an array containing its lockfile model ID followed by supported tasks. The graph may wrap nodes in `prompt` or contain the node map directly.
 - For an additional native configuration, add `catalog/configurations/<name>.json` with a profile model entry plus `release`, `profile` and `variant`. Its ID is `<model-id>/<name>`. Give each file a unique `slot`, a `role` such as `weights` or `engram`, a local `path`, optional upstream `source_path`, `repo`, 40-digit `revision`, `bytes` and `sha256`. List each compatible combination explicitly. Identical content shares one blob.
-- Keep distinct upstream releases separate. The current DeepSeek GGUF profiles reference 1017. Its 1214 native recipe does not provide downloadable shards.
+- Keep distinct upstream releases separate. DeepSeek V4.1 Flash uses release 1214 for both GGUF profiles (`400gb-4node` and `480gb`). Its `200gb-2node` native recipe does not provide downloadable shards.
 
 For a legacy-only catalog, upload:
 

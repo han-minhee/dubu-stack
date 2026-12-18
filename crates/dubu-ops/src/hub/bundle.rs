@@ -588,13 +588,18 @@ mod tests {
             reg.workflows.len(),
             documents(&root().join("catalog/media/workflows"))?.len()
         );
-        let gguf = reg.resolve("deepseek-4-1-flash/480gb", &[])?;
-        assert!(
-            gguf.pipeline
-                .slots
-                .values()
-                .all(|c| c.repo.contains("1017"))
-        );
+        for profile in ["400gb-4node", "480gb"] {
+            let gguf = reg.resolve(&format!("deepseek-4-1-flash/{profile}"), &[])?;
+            assert_eq!(gguf.pipeline.slots.len(), 9);
+            assert!(
+                gguf.pipeline
+                    .slots
+                    .values()
+                    .all(|c| c.repo == "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
+                        && c.path.contains("Flash-1214-UD-Q8_K_XL")
+                        && c.revision == "d84dcdef7b153330554f89c54070152486b12b8f")
+            );
+        }
         assert!(field(&reg.recipes["deepseek-4-1-flash"], "source_repo")?.contains("1214"));
         fs::write(&path, b"{}")?;
         assert!(Registry::open(&path).is_err());
