@@ -1,9 +1,16 @@
 [package]
 name = "dubu-media"
+description = "ComfyUI job ledger and media/audio pipeline client for Dubu"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 anyhow.workspace = true

@@ -69,3 +69,20 @@ fn checked_in_catalog_verifies_cleanly() {
     assert!(report.media_lock_models > 0);
     assert!(report.heretic_config_present);
 }
+
+#[test]
+fn bundled_assets_match_workspace_sources() {
+    let root = workspace_root();
+    let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let norm = |p: PathBuf| std::fs::read_to_string(p).unwrap().replace("\r\n", "\n");
+    assert_eq!(
+        norm(crate_root.join("assets/heretic-config.toml")),
+        norm(root.join("catalog/heretic/config.toml")),
+        "bundled heretic-config.toml drifted from catalog/heretic/config.toml"
+    );
+    assert_eq!(
+        norm(crate_root.join("assets/qwen3-1-node.json")),
+        norm(root.join("deploy/examples/qwen3-1-node.json")),
+        "bundled qwen3-1-node.json drifted from deploy/examples/qwen3-1-node.json"
+    );
+}

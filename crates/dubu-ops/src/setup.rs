@@ -12,7 +12,7 @@ use crate::hub::{
     CatalogModelEntry, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, DEFAULT_STARTER_MODEL, DubuPaths,
 };
 
-const DEFAULT_APPLIANCE_MANIFEST: &str = include_str!("../../../deploy/examples/qwen3-1-node.json");
+const DEFAULT_APPLIANCE_MANIFEST: &str = include_str!("../assets/qwen3-1-node.json");
 const DEFAULT_APPLIANCE_IMAGE: &str = "dubu:local";
 const DEFAULT_COMFY_IMAGE: &str = "dubu-image-comfy:gfx1151";
 

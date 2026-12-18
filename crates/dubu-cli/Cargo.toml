@@ -1,9 +1,16 @@
 [package]
 name = "dubu-cli"
+description = "CLI for Dubu unified-memory AI inference, model pulling, quantization, evaluation, and serving"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = ["wgpu"]

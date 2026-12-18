@@ -1,9 +1,16 @@
 [package]
 name = "dubu-kv"
+description = "Paged and quantized KV cache management for Dubu inference"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 cubecl.workspace = true

@@ -3775,7 +3775,7 @@ dependencies = [
  "combine",
  "downcast-rs",
  "dyn-clone",
- "hashbrown 0.17.2",
+ "hashbrown 0.15.5",
  "hi_sparse_bitset 0.10.1",
  "indexmap",
  "inventory",
@@ -5699,7 +5699,8 @@ dependencies = [
 [[package]]
 name = "usb4-proto"
 version = "0.1.1"
-source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=1029ef97a1a200fd2287224f37bb48847301ea29#1029ef97a1a200fd2287224f37bb48847301ea29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eba1a0b800e3a87667bdab3f84193fff83ac7be0675ea5b8551bc8c24b197403"
 dependencies = [
  "crc32fast",
  "thiserror 2.0.21",
@@ -5709,7 +5710,8 @@ dependencies = [
 [[package]]
 name = "usb4-rdma-core"
 version = "0.1.1"
-source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=1029ef97a1a200fd2287224f37bb48847301ea29#1029ef97a1a200fd2287224f37bb48847301ea29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32c80dc6df7689d1d91af49bc4ee26537d1845c996cb50c60cd438760c867229"
 dependencies = [
  "libc",
  "serde",
@@ -5722,7 +5724,8 @@ dependencies = [
 [[package]]
 name = "usb4-stream-hal"
 version = "0.1.1"
-source = "git+https://github.com/han-minhee/usb4-rdma.git?rev=1029ef97a1a200fd2287224f37bb48847301ea29#1029ef97a1a200fd2287224f37bb48847301ea29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edb49d7e097d3e4c9871094c7f3cfab0c2e2742444680aafd08cd1096b7e0df3"
 dependencies = [
  "libc",
  "serde",
