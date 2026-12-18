@@ -1,7 +1,7 @@
 # Setup
 
 - `dubu init` (alias `dubu setup`) detects GPU, NPU, and RAM defaults, writes `config.json` and `dubu.json`, and pulls `qwen3-0.6b` unless `--no-pull` is passed. Add `--mode appliance` for Docker Compose.
-- `dubu pull` downloads GGUF files from `han-minhee/dubu-catalog` or any Hugging Face `owner/repo` and verifies SHA-256 checksums.
+- `dubu pull` downloads GGUF files from `dubu-stack/catalog` or any Hugging Face `owner/repo` and verifies SHA-256 checksums.
 - `dubu models` lists installed models, catalog aliases, and file paths, or deletes cached weights.
 - `dubu doctor` (alias `dubu check-deps`) checks GPU, `dubu-npu` drivers and runtimes, USB4 interfaces, and workspace config files.
 - `dubu up` (alias `dubu start`) starts the OpenAI-compatible HTTP server at `http://127.0.0.1:8080/v1`.
@@ -57,7 +57,9 @@ Add `--with-media` for ComfyUI directories (`DUBU_COMFY_URL=http://comfy:8188`),
 
 ## Hugging Face hosting
 
-Dubu reads `han-minhee/dubu-catalog` on `https://huggingface.co` by default (matching [compose.yaml](../deploy/compose/compose.yaml)), and pulls from any Hugging Face `owner/repo`:
+The default catalog is private until launch. Set `HF_TOKEN` to a token with read access before pulling from it. Existing installations can override a saved `HF_REPO` with `DUBU_HF_REPO=dubu-stack/catalog`.
+
+Dubu reads `dubu-stack/catalog` on `https://huggingface.co` by default (matching [compose.yaml](../deploy/compose/compose.yaml)), and pulls from any Hugging Face `owner/repo`:
 
 ```sh
 # Pull one file
@@ -78,7 +80,7 @@ To host your own catalog on Hugging Face, upload:
 Point Dubu at that repository via environment variables:
 
 ```sh
-export DUBU_HF_REPO=han-minhee/dubu-catalog
+export DUBU_HF_REPO=dubu-stack/catalog
 export DUBU_HF_REVISION=main
 export HF_TOKEN=hf_... # for private or gated repos
 
@@ -92,7 +94,7 @@ dubu pull my-model --from-hub
 | `DUBU_HOME` | Base directory for `config.json`, `dubu.json`, and `models/` | `%LOCALAPPDATA%\dubu` (Windows) / `~/.local/share/dubu` (Unix) |
 | `DUBU_MODEL_DIR` | Model downloads and `registry.json` | `<DUBU_HOME>/models` |
 | `DUBU_CONFIG_PATH` | Hardware-tuned `StackConfig` JSON | `<DUBU_HOME>/config.json` |
-| `DUBU_HF_REPO` / `HF_REPO` | Default Hugging Face catalog repository | `han-minhee/dubu-catalog` |
+| `DUBU_HF_REPO` / `HF_REPO` | Default Hugging Face catalog repository | `dubu-stack/catalog` |
 | `DUBU_HF_REVISION` / `HF_REVISION` | Default Hugging Face branch or commit SHA | `main` |
 | `DUBU_HF_ENDPOINT` | Custom Hugging Face Hub endpoint | `https://huggingface.co` |
 | `DUBU_HF_TOKEN` / `HF_TOKEN` | Bearer token for private repos (stripped on CDN redirects) | unset |

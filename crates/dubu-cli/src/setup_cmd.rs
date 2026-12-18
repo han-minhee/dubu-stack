@@ -30,7 +30,7 @@ pub struct InitArgs {
     /// Pull the default/selected model immediately during `dubu init`
     #[arg(long, default_value_t = false)]
     pub pull: bool,
-    /// Hugging Face catalog repository (default: han-minhee/dubu-catalog, or DUBU_HF_REPO)
+    /// Hugging Face catalog repository (default: dubu-stack/catalog, or DUBU_HF_REPO)
     #[arg(long)]
     pub hf_repo: Option<String>,
     /// Hugging Face revision (default: main, or DUBU_HF_REVISION)

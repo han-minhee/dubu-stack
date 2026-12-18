@@ -11,7 +11,7 @@ use reqwest::{StatusCode, Url, header, redirect};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const DEFAULT_HF_REPO: &str = "han-minhee/dubu-catalog";
+pub const DEFAULT_HF_REPO: &str = "dubu-stack/catalog";
 pub const DEFAULT_HF_REVISION: &str = "main";
 pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 pub const DEFAULT_STARTER_MODEL: &str = "qwen3-0.6b";
@@ -1468,7 +1468,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let paths = DubuPaths::from_home(tmp.path().to_path_buf());
         let hub = HubConfig::from_env(
-            Some("han-minhee/dubu-catalog"),
+            Some("dubu-stack/catalog"),
             Some("main"),
             Some(&endpoint),
             Some("secret-token"),

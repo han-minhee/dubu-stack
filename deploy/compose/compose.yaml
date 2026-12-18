@@ -39,7 +39,7 @@ services:
       NODE_ROLE: head
       DUBU_RPC_TRANSPORT: ${DUBU_RPC_TRANSPORT:-local}
       NODE_GIB_LIST: ${NODE_GIB_LIST:-}
-      HF_REPO: ${HF_REPO:-han-minhee/dubu-catalog}
+      HF_REPO: ${HF_REPO:-dubu-stack/catalog}
       HF_REVISION: ${HF_REVISION:-}
       HF_TOKEN_FILE: ${HF_TOKEN_FILE_IN_CONTAINER:-}
       DUBU_MANIFEST_FILE: ${DUBU_MANIFEST_FILE:-}
