@@ -1,9 +1,16 @@
 [package]
 name = "dubu-dist"
+description = "Distributed collectives and layer/tensor split for Dubu over USB4-RDMA, USB4-IP, and TCP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = []
@@ -25,4 +32,4 @@ libc.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-usb4-rdma-core = { git = "https://github.com/han-minhee/usb4-rdma.git", rev = "1029ef97a1a200fd2287224f37bb48847301ea29", optional = true }
+usb4-rdma-core = { version = "0.1.1", optional = true }

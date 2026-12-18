@@ -1,9 +1,16 @@
 [package]
 name = "dubu-core"
+description = "Core UMA memory budgeting, hardware profiles, compute plans, and SSD io_uring tiering for Dubu"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 bytemuck.workspace = true

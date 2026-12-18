@@ -1,9 +1,16 @@
 [package]
 name = "dubu-models"
+description = "Native transformer and MoE model architectures, weight loaders, and NPU bridge for Dubu"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 bytemuck.workspace = true

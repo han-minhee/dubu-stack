@@ -8,7 +8,7 @@ use serde::Serialize;
 
 pub const OR_BENCH_REVISION: &str = "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272";
 pub const OR_BENCH_URL: &str = "https://huggingface.co/datasets/bench-llm/or-bench/resolve/e36d8b80e81837c8a8f264bbb2a49f1b32c7e272/or-bench-hard-1k.csv";
-const EMBEDDED_HERETIC_CONFIG: &str = include_str!("../../../catalog/heretic/config.toml");
+const EMBEDDED_HERETIC_CONFIG: &str = include_str!("../assets/heretic-config.toml");
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HereticStudyReceipt {

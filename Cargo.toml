@@ -23,6 +23,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/han-minhee/dubu-stack"
+homepage = "https://han-minhee.github.io/dubu-stack/"
+documentation = "https://han-minhee.github.io/dubu-stack/docs/"
+readme = "crates/README.md"
+keywords = ["llm", "inference", "gguf", "uma", "cubecl"]
+categories = ["science", "command-line-utilities"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -55,19 +61,19 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 
-dubu-bench = { path = "crates/dubu-bench" }
-dubu-core = { path = "crates/dubu-core" }
-dubu-dist = { path = "crates/dubu-dist" }
-dubu-engine = { path = "crates/dubu-engine" }
-dubu-gguf = { path = "crates/dubu-gguf" }
-dubu-kernels = { path = "crates/dubu-kernels" }
-dubu-kv = { path = "crates/dubu-kv" }
-dubu-media = { path = "crates/dubu-media" }
-dubu-models = { path = "crates/dubu-models" }
-dubu-npu = { path = "crates/dubu-npu" }
-dubu-ops = { path = "crates/dubu-ops" }
-dubu-server = { path = "crates/dubu-server" }
-dubu-tokenizer = { path = "crates/dubu-tokenizer" }
+dubu-bench = { path = "crates/dubu-bench", version = "0.1.0" }
+dubu-core = { path = "crates/dubu-core", version = "0.1.0" }
+dubu-dist = { path = "crates/dubu-dist", version = "0.1.0" }
+dubu-engine = { path = "crates/dubu-engine", version = "0.1.0" }
+dubu-gguf = { path = "crates/dubu-gguf", version = "0.1.0" }
+dubu-kernels = { path = "crates/dubu-kernels", version = "0.1.0" }
+dubu-kv = { path = "crates/dubu-kv", version = "0.1.0" }
+dubu-media = { path = "crates/dubu-media", version = "0.1.0" }
+dubu-models = { path = "crates/dubu-models", version = "0.1.0" }
+dubu-npu = { path = "crates/dubu-npu", version = "0.1.0" }
+dubu-ops = { path = "crates/dubu-ops", version = "0.1.0" }
+dubu-server = { path = "crates/dubu-server", version = "0.1.0" }
+dubu-tokenizer = { path = "crates/dubu-tokenizer", version = "0.1.0" }
 
 [profile.release]
 opt-level = 3

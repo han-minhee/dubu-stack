@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "nodes": 1,
+  "status": "candidate",
+  "default_generation": "qwen3-600m",
+  "limit_gib": [
+    4
+  ],
+  "models": [
+    {
+      "id": "qwen3-600m",
+      "kind": "generation",
+      "context": 2048,
+      "slots": 1,
+      "cache": "q8_0",
+      "placement": "head",
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-0.6B-GGUF",
+          "revision": "23749fefcc72300e3a2ad315e1317431b06b590a",
+          "path": "Qwen3-0.6B-Q8_0.gguf",
+          "bytes": 639446688,
+          "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
+        }
+      ]
+    }
+  ]
+}
