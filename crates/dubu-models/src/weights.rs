@@ -357,6 +357,7 @@ pub enum ModelWeightsVariant {
     Hy4Flash(Box<crate::arch::hy4_flash::Hy4FlashWeights>),
     Ernie55(Box<crate::arch::ernie55::Ernie55Weights>),
     NemoChonk(Box<crate::arch::nemochonk::NemoChonkWeights>),
+    MuseGlimmer(Box<crate::arch::muse_glimmer::MuseGlimmerWeights>),
 }
 
 pub struct TransformerWeights {
@@ -1151,6 +1152,32 @@ impl TransformerWeights {
         if cfg.arch == ModelArch::Ernie55 {
             let variant = ModelWeightsVariant::Ernie55(Box::new(
                 crate::arch::ernie55::load_ernie55_weights_shard(
+                    dev,
+                    shard,
+                    cfg,
+                    dist,
+                    &mut total_gpu_bytes,
+                )?,
+            ));
+            let layer_offset = dist
+                .filter(|d| d.is_pp())
+                .map_or(0, |d| d.layer_range.start);
+            return Ok(Self::finish_load(
+                token_embd,
+                Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset,
+                &budget_guard,
+                cold_expert_ssd,
+            ));
+        }
+
+        if cfg.arch == ModelArch::MuseGlimmer {
+            let variant = ModelWeightsVariant::MuseGlimmer(Box::new(
+                crate::arch::muse_glimmer::load_muse_glimmer_weights_shard(
                     dev,
                     shard,
                     cfg,
@@ -2088,6 +2115,16 @@ impl TransformerWeights {
                     opts,
                     &mut total_gpu_bytes,
                     dist,
+                )?,
+            )),
+            ModelArch::MuseGlimmer => ModelWeightsVariant::MuseGlimmer(Box::new(
+                crate::arch::muse_glimmer::load_muse_glimmer_weights_dist(
+                    dev,
+                    gguf,
+                    cfg,
+                    opts,
+                    dist,
+                    &mut total_gpu_bytes,
                 )?,
             )),
             _ => unreachable!(),

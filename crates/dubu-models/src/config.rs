@@ -36,6 +36,7 @@ pub enum ModelArch {
     Hy4Flash,
     Ernie55,
     NemoChonk,
+    MuseGlimmer,
 }
 
 impl ModelArch {
@@ -64,6 +65,7 @@ impl ModelArch {
             "hy_v4_flash" | "hy-v4-flash" | "hy4_flash" => Ok(Self::Hy4Flash),
             "ernie5_5" | "ernie55" | "ernie-5.5" | "ernie5_5_moe" => Ok(Self::Ernie55),
             "nemochonk" | "mistral5" | "mistral-5" => Ok(Self::NemoChonk),
+            "muse-glimmer" | "muse_glimmer" | "museglimmer" => Ok(Self::MuseGlimmer),
             other => Err(ModelError::Unsupported(format!(
                 "architecture {other} is not supported yet"
             ))),
@@ -85,6 +87,7 @@ impl ModelArch {
             Self::Hy4Flash => "hy_v4_flash",
             Self::Ernie55 => "ernie5_5",
             Self::NemoChonk => "nemochonk",
+            Self::MuseGlimmer => "muse-glimmer",
         }
     }
 
@@ -113,6 +116,7 @@ impl ModelArch {
                 | Self::Hy4Flash
                 | Self::Ernie55
                 | Self::NemoChonk
+                | Self::MuseGlimmer
         )
     }
 }
@@ -436,12 +440,20 @@ impl Default for Ernie55Config {
     }
 }
 
+fn default_logit_scale() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct FrontierConfig {
     pub rope_dim: usize,
     pub rope_offset: usize,
     pub final_logit_softcap: f32,
+    #[serde(default = "default_logit_scale")]
+    pub logit_scale: f32,
+    pub post_norm_eps: f32,
+    pub embd_rms_norm: bool,
     pub attn_scale: Option<f32>,
     pub sliding_window: usize,
     pub sliding_window_pattern: Vec<bool>,
@@ -632,6 +644,9 @@ impl ModelConfig {
             rope_dim,
             rope_offset: 0,
             final_logit_softcap,
+            logit_scale: meta.get_f32(&format!("{p}.logit_scale")).unwrap_or(1.0),
+            post_norm_eps: 0.0,
+            embd_rms_norm: false,
             attn_scale: meta.get_f32(&format!("{p}.attention.scale")),
             sliding_window,
             sliding_window_pattern: sw_pattern,
@@ -1402,6 +1417,16 @@ impl ModelConfig {
                         0
                     },
                 };
+            }
+            ModelArch::MuseGlimmer => {
+                frontier.embd_rms_norm = true;
+                frontier.post_norm_eps = 1e-8;
+                if frontier.sliding_window == 0 {
+                    frontier.sliding_window = 2048;
+                }
+                if frontier.sliding_window_pattern.is_empty() {
+                    frontier.sliding_window_pattern = (0..n_layers).map(|l| l % 4 != 3).collect();
+                }
             }
             _ => {}
         }
