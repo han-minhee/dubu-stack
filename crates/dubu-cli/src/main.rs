@@ -1,19 +1,26 @@
 mod args;
 mod bench_cmd;
+mod chat_cmd;
 mod eval;
+mod fit;
 mod info_cmd;
 mod lora_cmd;
 mod media;
 mod npu_bench;
 mod ops;
+mod output;
 mod quant_lab;
 mod quantize;
 mod run_cmd;
 mod serve_cmd;
+mod server_client;
 mod setup_cmd;
+mod tui;
+
+use std::io::IsTerminal;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use dubu_dist::DistConfig;
 use dubu_kernels::{BackendPreference, UmaDevice};
 use dubu_kv::KvDType;
@@ -47,36 +54,95 @@ fn init_device(backend: &str) -> Result<UmaDevice> {
     UmaDevice::init(pref).context("failed to initialize CubeCL UMA device")
 }
 
-fn main() -> Result<()> {
+fn command_wants_json(cmd: &Option<Commands>) -> bool {
+    match cmd {
+        Some(Commands::Status { json, .. })
+        | Some(Commands::Info { json })
+        | Some(Commands::Config { json }) => *json,
+        Some(Commands::Doctor(args)) => args.json,
+        Some(Commands::Init(args)) => args.json,
+        Some(Commands::Pull(args)) => args.json,
+        Some(Commands::Models { action }) => match action {
+            Some(setup_cmd::ModelsAction::List { json, .. })
+            | Some(setup_cmd::ModelsAction::Recommend { json, .. })
+            | Some(setup_cmd::ModelsAction::Show { json, .. })
+            | Some(setup_cmd::ModelsAction::Catalog { json, .. }) => *json,
+            Some(setup_cmd::ModelsAction::Pull(args)) => args.json,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn main() {
     // Windows defaults the main thread to a 1 MiB stack, which clap's unoptimized
     // debug Command builder can overflow; run on an 8 MiB stack matching Linux.
     let handle = std::thread::Builder::new()
         .name("dubu-main".to_owned())
         .stack_size(8 * 1024 * 1024)
         .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
+            let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(8 * 1024 * 1024)
-                .build()?
-                .block_on(async_main())
-        })
-        .context("failed to spawn dubu main thread")?;
-    handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("dubu main thread panicked"))?
+                .build()
+                .map_err(|e| (e.into(), false))?;
+            rt.block_on(async_main())
+        });
+    let outcome = match handle {
+        Ok(h) => h
+            .join()
+            .unwrap_or_else(|_| Err((anyhow::anyhow!("dubu main thread panicked"), false))),
+        Err(err) => Err((err.into(), false)),
+    };
+    if let Err((err, wants_json)) = outcome {
+        if wants_json {
+            eprintln!("{}", output::render_json_error(&err, "command_failed"));
+        } else {
+            eprintln!("Error: {err:#}");
+        }
+        std::process::exit(1);
+    }
 }
 
-async fn async_main() -> Result<()> {
+async fn async_main() -> std::result::Result<(), (anyhow::Error, bool)> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
     let cli = Cli::parse();
-    match cli.command {
-        Commands::Info => {
+    let wants_json = command_wants_json(&cli.command);
+    dispatch(cli).await.map_err(|err| (err, wants_json))
+}
+
+async fn dispatch(cli: Cli) -> Result<()> {
+    let Some(command) = cli.command else {
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            return tui::run_tui(None, &cli.backend, cli.config.as_deref()).await;
+        }
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    };
+
+    match command {
+        Commands::Tui { url } => tui::run_tui(url, &cli.backend, cli.config.as_deref()).await,
+        Commands::Status { url, json } => {
+            setup_cmd::run_status(url.as_deref(), json, &cli.backend).await
+        }
+        Commands::Chat(args) => chat_cmd::run_chat(args).await,
+        Commands::Completion { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "dubu", &mut std::io::stdout());
+            Ok(())
+        }
+        Commands::Info { json } => {
             let dev = init_device(&cli.backend)?;
             let (stack, npu) = resolve_stack_config(&dev, cli.config.as_deref())?;
-            cmd_info(&dev, Some(&stack), Some(&npu))
+            if json {
+                info_cmd::cmd_info_json(&dev, &stack, &npu)
+            } else {
+                cmd_info(&dev, Some(&stack), Some(&npu))
+            }
         }
         Commands::Config { json } => {
             let dev = init_device(&cli.backend)?;
@@ -84,6 +150,7 @@ async fn async_main() -> Result<()> {
             info_cmd::cmd_config(&dev, &stack, json)
         }
         Commands::Run {
+            args,
             model,
             prompt,
             max_tokens,
@@ -102,8 +169,8 @@ async fn async_main() -> Result<()> {
             lora,
             npu,
         } => {
+            let (model, prompt) = setup_cmd::resolve_run_target(model, prompt, args)?;
             let dev = init_device(&cli.backend)?;
-            let model = setup_cmd::resolve_model_input(&model);
             let (mut stack, _) = resolve_stack_config(&dev, cli.config.as_deref())?;
             ssd.apply_to(&mut stack.ssd)?;
             npu.apply_to(&mut stack.npu)?;
@@ -463,7 +530,7 @@ async fn async_main() -> Result<()> {
         Commands::Pull(args) => {
             tokio::task::spawn_blocking(move || setup_cmd::run_pull(args)).await?
         }
-        Commands::Models { action } => setup_cmd::run_models(action),
+        Commands::Models { action } => setup_cmd::run_models(action, &cli.backend).await,
         Commands::Up(args) => {
             let up_args = args.clone();
             let prepared =
@@ -479,13 +546,19 @@ async fn async_main() -> Result<()> {
             stack.validate()?;
             let kv_dt =
                 info_cmd::resolve_kv_dtype(args.kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
-            println!("Starting Dubu server:");
-            println!("  Model : {}", prepared.model_id);
-            println!("  File  : {}", prepared.model_path.display());
-            println!("  API   : http://{}:{}/v1", prepared.host, prepared.port);
-            println!(
-                "  Try   : curl http://{}:{}/v1/chat/completions -H \"Content-Type: application/json\" -d '{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello!\"}}]}}'",
-                prepared.host, prepared.port, prepared.model_id
+            println!("{}", output::cyan(&output::bold("Starting Dubu server")));
+            print!(
+                "{}",
+                output::render_fields(&[
+                    ("Model", prepared.model_id.clone()),
+                    ("File", prepared.model_path.display().to_string()),
+                    (
+                        "API",
+                        format!("http://{}:{}/v1", prepared.host, prepared.port)
+                    ),
+                    ("Chat", "dubu chat".to_owned()),
+                    ("Status", "dubu status".to_owned()),
+                ])
             );
             let Some(state) = serve_cmd::build_local_server_state(
                 dev,

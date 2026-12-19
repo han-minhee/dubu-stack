@@ -13,13 +13,13 @@ use dubu_models::{LoadOptions, generate_synthetic_lora_gguf, generate_synthetic_
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct LoraCliArgs {
     /// LoRA adapter specs (`path`, `name=path`, or `name=path@scale`)
-    #[arg(long = "lora")]
+    #[arg(long = "lora", help_heading = "LoRA Adapters")]
     pub lora: Vec<String>,
     /// LoRA execution mode: auto, naive, scale-folded, fused, packed, bgmv, moe-fused, merged-q8, merged-bf16
-    #[arg(long, default_value = "auto")]
+    #[arg(long, default_value = "auto", help_heading = "LoRA Adapters")]
     pub lora_mode: String,
     /// Optional LoRA runtime storage override dtype: f16, bf16, f32
-    #[arg(long)]
+    #[arg(long, help_heading = "LoRA Adapters")]
     pub lora_dtype: Option<String>,
 }
 

@@ -29,12 +29,20 @@ cargo build --locked --release -p dubu-cli                                      
 ## Quick commands
 
 ```sh
+dubu                                            # interactive TUI (in a terminal)
+dubu status                                     # live server, active models, and hardware fit
 dubu init
+dubu models recommend                           # rank models by UMA/SSD fit and est. speed
 dubu pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
+dubu models show gemma-4-31b                    # placement and memory breakdown
 dubu doctor
-dubu models
 dubu up
+dubu chat                                       # streaming chat against a running server
+dubu run "Hello!"                               # one-shot generation with your default model
+dubu completion powershell                      # bash, zsh, fish, or powershell
 ```
+
+Status, model, info, config, and doctor commands accept `--json` for machine-readable output (errors use `{"error": {"message", "code"}}` on stderr).
 
 ## Private catalog
 

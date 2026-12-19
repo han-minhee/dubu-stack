@@ -5,13 +5,26 @@ use clap::{Args, Parser, Subcommand};
 use dubu_core::{NpuMode, NpuOffloadConfig, NpuVendor, SsdOffloadConfig, SsdOffloadMode};
 use dubu_dist::{DistConfig, HeteroPolicy, ParallelMode, TransportKind, WireDType};
 
-use crate::{eval, lora_cmd, media, ops, setup_cmd};
+use crate::{chat_cmd, eval, lora_cmd, media, ops, output, setup_cmd};
+
+const AFTER_HELP: &str = "\
+Quick start:
+  dubu                        Open the interactive TUI (in a terminal)
+  dubu status                 Show live server, active models, and hardware
+  dubu models recommend       Rank models for this machine's memory & bandwidth
+  dubu pull qwen3-0.6b        Download the fast verified starter model
+  dubu up                     Serve your default model on http://127.0.0.1:8080/v1
+  dubu chat                   Stream a conversation with a running server
+  dubu run \"Hello!\"           Generate text once using your default model
+";
 
 #[derive(Parser)]
 #[command(
     name = "dubu",
     version,
-    about = "DUBU (Distributed Unified Backend for UMA): Rust AI inference optimized for integrated GPUs"
+    about = "DUBU (Distributed Unified Backend for UMA): Rust AI inference optimized for integrated GPUs",
+    styles = output::clap_styles(),
+    after_help = AFTER_HELP,
 )]
 pub(crate) struct Cli {
     /// Compute backend: auto, wgpu, vulkan, dx12, metal, metal-native, hip, cuda, cpu
@@ -22,40 +35,44 @@ pub(crate) struct Cli {
     pub config: Option<PathBuf>,
 
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 #[derive(Args, Clone, Debug)]
 pub(crate) struct DistArgs {
     /// Distributed mode: none, tp, pp, auto
-    #[arg(long, default_value = "none")]
+    #[arg(long, default_value = "none", help_heading = "Distributed Cluster")]
     pub dist_mode: String,
     /// Total distributed ranks
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, help_heading = "Distributed Cluster")]
     pub world_size: usize,
     /// This node's rank (0..world_size)
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, help_heading = "Distributed Cluster")]
     pub rank: usize,
     /// Transport: auto, usb4, usb4-ip, usb4-rdma, tcp
-    #[arg(long, default_value = "auto")]
+    #[arg(long, default_value = "auto", help_heading = "Distributed Cluster")]
     pub transport: String,
     /// Path to usb4-rdma daemon Unix socket (Linux)
-    #[arg(long)]
+    #[arg(long, help_heading = "Distributed Cluster")]
     pub usb4_socket: Option<String>,
     /// Explicit local USB4/Thunderbolt IPv4 address override (or `DUBU_USB4_IP`)
-    #[arg(long)]
+    #[arg(long, help_heading = "Distributed Cluster")]
     pub usb4_addr: Option<String>,
     /// TCP bootstrap coordinator address (e.g. <host>:<port>)
-    #[arg(long, default_value = "127.0.0.1:42100")]
+    #[arg(
+        long,
+        default_value = "127.0.0.1:42100",
+        help_heading = "Distributed Cluster"
+    )]
     pub bootstrap: String,
     /// Collective wire dtype: bf16 or f32
-    #[arg(long, default_value = "bf16")]
+    #[arg(long, default_value = "bf16", help_heading = "Distributed Cluster")]
     pub wire_dtype: String,
     /// Comma-separated pipeline layer counts per rank (e.g. 30,30) or `auto`
-    #[arg(long)]
+    #[arg(long, help_heading = "Distributed Cluster")]
     pub layer_split: Option<String>,
     /// Heterogeneous placement policy: balanced, memory, bandwidth
-    #[arg(long, default_value = "balanced")]
+    #[arg(long, default_value = "balanced", help_heading = "Distributed Cluster")]
     pub hetero_policy: String,
 }
 
@@ -88,22 +105,22 @@ impl DistArgs {
 #[derive(Args, Clone, Debug)]
 pub(crate) struct SsdOffloadArgs {
     /// Engram/PLE SSD offload mode: auto, ssd, mmap, resident
-    #[arg(long)]
+    #[arg(long, help_heading = "SSD & KV Offload")]
     pub ssd_offload: Option<String>,
     /// DRAM hot-row cache budget in MiB for each SSD-offloaded table
-    #[arg(long)]
+    #[arg(long, help_heading = "SSD & KV Offload")]
     pub ssd_cache_mb: Option<u64>,
     /// Parallel worker threads for positional SSD reads and prefetching
-    #[arg(long)]
+    #[arg(long, help_heading = "SSD & KV Offload")]
     pub ssd_io_threads: Option<usize>,
     /// Disable Linux O_DIRECT and use buffered pread + POSIX_FADV_DONTNEED
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, help_heading = "SSD & KV Offload")]
     pub no_direct_io: bool,
     /// Optional directory for spilling cold paged KV prefix blocks to SSD
-    #[arg(long)]
+    #[arg(long, help_heading = "SSD & KV Offload")]
     pub kv_spill_dir: Option<PathBuf>,
     /// Maximum SSD spill capacity in MiB for cold paged KV prefix blocks
-    #[arg(long)]
+    #[arg(long, help_heading = "SSD & KV Offload")]
     pub kv_spill_max_mb: Option<u64>,
 }
 
@@ -141,52 +158,64 @@ impl SsdOffloadArgs {
 #[derive(Args, Clone, Debug)]
 pub(crate) struct NpuOffloadArgs {
     /// NPU offload mode: auto, off, draft, prefill, hybrid, eco
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_mode: Option<String>,
     /// Preferred NPU vendor: auto, qualcomm, apple, intel, amd
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_vendor: Option<String>,
     /// Optional small GGUF / shard draft model for heterogeneous speculative decoding
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_draft_model: Option<PathBuf>,
     /// Optional external NPU draft server URL (e.g. http://127.0.0.1:52625)
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_draft_url: Option<String>,
     /// Enable/disable asynchronous background lookahead for external NPU drafting
-    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        help_heading = "NPU Offload"
+    )]
     pub npu_async_draft: Option<bool>,
     /// Enable/disable concurrent GPU||NPU split execution on parallel branches / shared experts
-    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        help_heading = "NPU Offload"
+    )]
     pub npu_parallel_split: Option<bool>,
     /// Maximum host RAM (MiB) reserved for cached NPU FP16 prefill weights
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_max_ram_mb: Option<u64>,
     /// Number of tail WDDM-overflow layers allowed on NPU
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_overflow_layers: Option<usize>,
     /// Number of speculative draft tokens proposed per step (1..=16)
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_draft_tokens: Option<usize>,
     /// Minimum batch size before NPU prefill offload is considered
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_prefill_min_batch: Option<usize>,
     /// Minimum estimated NPU/GPU speedup ratio required to offload prefill GEMMs (1.0..=5.0)
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_min_speedup: Option<f64>,
     /// Maximum consecutive NPU fallbacks before opening the circuit breaker (0 = disabled)
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_max_fallbacks: Option<u32>,
     /// Optional cache directory for compiled NPU artifacts and calibration
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_cache_dir: Option<PathBuf>,
     /// Maximum persistent NPU cache size in MiB before oldest-entry eviction
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_max_cache_mb: Option<u64>,
     /// Maximum concurrent background NPU compilation/dispatch jobs (1..=8)
-    #[arg(long)]
+    #[arg(long, help_heading = "NPU Offload")]
     pub npu_max_jobs: Option<usize>,
     /// Wait synchronously for NPU compilation instead of serving GPU-first in the background
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, help_heading = "NPU Offload")]
     pub npu_wait_compile: bool,
 }
 
@@ -269,16 +298,16 @@ pub(crate) enum BenchAction {
         prompt_len: Option<usize>,
         #[arg(long)]
         gen_len: Option<usize>,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_ngram: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_mtp: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_self_draft: bool,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Speculative Decoding")]
         speculative_k: usize,
         /// Override active experts-per-token verification budget during speculative MoE drafting
-        #[arg(long)]
+        #[arg(long, help_heading = "Speculative Decoding")]
         moe_spec_expert_budget: Option<usize>,
         #[command(flatten)]
         dist: DistArgs,
@@ -321,20 +350,44 @@ pub(crate) enum BenchAction {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
+    /// Launch the interactive Dubu TUI dashboard and chat
+    Tui {
+        /// Optional running Dubu server URL (defaults to DUBU_URL, dubu.json, or http://127.0.0.1:8080)
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Show live server status, active models, hardware fit, and workspace state
+    Status {
+        /// Optional running Dubu server URL override
+        #[arg(long)]
+        url: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Interactive streaming chat against a running Dubu server
+    Chat(chat_cmd::ChatArgs),
     /// Print detected UMA device, CubeCL properties, and hardware tuning profile
-    Info,
+    Info {
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Print effective layered StackConfig (hardware defaults -> --config -> DUBU_* env)
     Config {
         /// Emit machine-readable JSON
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Generate text from a GGUF or .dubu model
+    /// Generate text from a GGUF, .dubu, or installed model
     Run {
+        /// Optional positional `[PROMPT]` or `[MODEL] [PROMPT]` shorthand
+        #[arg(value_name = "ARG")]
+        args: Vec<String>,
         #[arg(short = 'm', long)]
-        model: PathBuf,
+        model: Option<PathBuf>,
         #[arg(short = 'p', long)]
-        prompt: String,
+        prompt: Option<String>,
         #[arg(short = 'n', long, default_value_t = 128)]
         max_tokens: usize,
         #[arg(short = 't', long, default_value_t = 0.0)]
@@ -347,16 +400,16 @@ pub(crate) enum Commands {
         kv_dtype: Option<String>,
         #[arg(long, default_value_t = false)]
         no_repack: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_ngram: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_mtp: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_self_draft: bool,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Speculative Decoding")]
         speculative_k: usize,
         /// Override active experts-per-token verification budget during speculative MoE drafting
-        #[arg(long)]
+        #[arg(long, help_heading = "Speculative Decoding")]
         moe_spec_expert_budget: Option<usize>,
         #[command(flatten)]
         dist: DistArgs,
@@ -406,34 +459,34 @@ pub(crate) enum Commands {
         /// Start with model unloaded until /v1/models/load is called
         #[arg(long, default_value_t = false)]
         lazy: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_ngram: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_mtp: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help_heading = "Speculative Decoding")]
         speculative_self_draft: bool,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Speculative Decoding")]
         speculative_k: usize,
         /// Override active experts-per-token verification budget during speculative MoE drafting
-        #[arg(long)]
+        #[arg(long, help_heading = "Speculative Decoding")]
         moe_spec_expert_budget: Option<usize>,
         /// Preferred live-role generation model ID for /v1/responses and /v1/realtime
-        #[arg(long)]
+        #[arg(long, help_heading = "Server & Realtime")]
         live_model: Option<String>,
         /// Optional OpenAI-compatible TTS upstream URL for /v1/realtime audio synthesis
-        #[arg(long)]
+        #[arg(long, help_heading = "Server & Realtime")]
         tts_url: Option<String>,
         /// Optional OpenAI-compatible STT upstream URL for /v1/realtime audio transcription
-        #[arg(long)]
+        #[arg(long, help_heading = "Server & Realtime")]
         stt_url: Option<String>,
         /// Maximum concurrent inference requests before returning HTTP 503 backpressure
-        #[arg(long)]
+        #[arg(long, help_heading = "Server & Realtime")]
         max_concurrent: Option<usize>,
         /// Maximum resident catalog models held simultaneously before LRU eviction
-        #[arg(long)]
+        #[arg(long, help_heading = "Server & Realtime")]
         max_loaded_models: Option<usize>,
         /// Per-request HTTP inference timeout in seconds
-        #[arg(long)]
+        #[arg(long, help_heading = "Server & Realtime")]
         request_timeout: Option<u64>,
         #[command(flatten)]
         dist: DistArgs,
@@ -530,11 +583,16 @@ pub(crate) enum Commands {
     Init(setup_cmd::InitArgs),
     /// Download and verify a GGUF or .dubu model from Hugging Face or the Dubu catalog
     Pull(setup_cmd::PullArgs),
-    /// Manage locally downloaded models and inspect catalog entries
+    /// Manage locally downloaded models, recommendations, and catalog entries
     Models {
         #[command(subcommand)]
         action: Option<setup_cmd::ModelsAction>,
     },
     /// Start serving a pulled or catalog model on the OpenAI-compatible HTTP API
     Up(setup_cmd::UpArgs),
+    /// Generate shell completion scripts (bash, zsh, fish, powershell)
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }

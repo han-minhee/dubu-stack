@@ -4,7 +4,7 @@ DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media servi
 
 - [Language model selection](catalog/generation.json) governs local listings and both Hub indexes.
 - [Catalog compilation and pipeline locks](docs/setup.md#build-and-resolve-a-private-catalog) covers `dubu ops catalog-build` and `dubu ops catalog-resolve`.
-- [Setup & Hugging Face](docs/setup.md) covers `dubu init`, `dubu pull`, `dubu up`, install scripts, and the default Hugging Face catalog `dubu-stack/catalog`.
+- [Setup & Hugging Face](docs/setup.md) covers the interactive TUI (`dubu`), `dubu status`, `dubu models recommend|show`, `dubu init`, `dubu pull`, `dubu up`, `dubu chat`, `dubu completion`, install scripts, and the default Hugging Face catalog `dubu-stack/catalog`.
 - [Serve models](docs/serving.md) covers serving Qwen4-35B-A3B, Gemma 4 31B, Mistral 5 Nano, and DeepSeek V4.1 Flash locally, over USB4, and via Docker Compose.
 - [Formats & .dubu files](docs/formats.md) lists supported GGUF/native quantizations, KV formats, and `.dubu` file roles (`model.dubu`, `rank<r>-of-<w>.dubu`, `engram.dubu`).
 - [Tested systems](docs/systems.md) lists verified hardware (AMD Strix Halo, Radeon 890M, Apple M4, Snapdragon X2) and measured results.

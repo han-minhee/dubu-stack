@@ -28,14 +28,20 @@ anyhow.workspace = true
 axum.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
+crossterm.workspace = true
 cubecl.workspace = true
+futures-util.workspace = true
 half.workspace = true
 memmap2.workspace = true
+ratatui.workspace = true
 rayon.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-width.workspace = true
 dubu-bench.workspace = true
 dubu-core.workspace = true
 dubu-dist.workspace = true
@@ -49,6 +55,12 @@ dubu-npu.workspace = true
 dubu-ops.workspace = true
 dubu-server.workspace = true
 dubu-tokenizer.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+reqwest = { workspace = true, features = ["json", "stream", "native-tls"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+reqwest = { workspace = true, features = ["json", "stream", "rustls-tls"] }
 
 [[bin]]
 name = "dubu"
