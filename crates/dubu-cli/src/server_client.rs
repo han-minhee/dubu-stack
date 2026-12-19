@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use dubu_ops::{DubuPaths, SetupState};
+use dubu_ops::{DEFAULT_SERVER_PORT, DubuPaths, SetupState};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ pub(crate) fn resolve_server_url(explicit: Option<&str>) -> String {
         };
         return format!("http://{host}:{}", state.port);
     }
-    "http://127.0.0.1:8080".to_owned()
+    format!("http://127.0.0.1:{DEFAULT_SERVER_PORT}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -419,6 +419,14 @@ impl ServerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_explicit_server_url_without_trailing_slash() {
+        assert_eq!(
+            resolve_server_url(Some("http://127.0.0.1:13828/")),
+            "http://127.0.0.1:13828"
+        );
+    }
 
     #[test]
     fn parses_openai_sse_lines() {

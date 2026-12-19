@@ -84,7 +84,7 @@ cargo run --release -p dubu-cli -- eval run \
   -o runs/llama.json
 
 cargo run --release -p dubu-cli -- eval run \
-  --endpoint http://127.0.0.1:8081 \
+  --endpoint http://127.0.0.1:13828 \
   --endpoint-kind llama-cpp \
   --model-id qwen4-35b \
   --label dubu-server-hip \

@@ -494,8 +494,8 @@ fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
         [
             Constraint::Min(22),
             Constraint::Length(10),
-            Constraint::Length(9),
-            Constraint::Length(11),
+            Constraint::Length(8),
+            Constraint::Length(12),
             Constraint::Length(8),
         ],
     )

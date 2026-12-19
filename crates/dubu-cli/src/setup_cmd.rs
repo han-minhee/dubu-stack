@@ -5,9 +5,10 @@ use clap::{Args, Subcommand, ValueEnum};
 use dubu_core::{MemoryTopology, StackConfig, UmaMemoryBudget};
 use dubu_kernels::{BackendPreference, UmaDevice};
 use dubu_ops::{
-    ApplianceInitOptions, DEFAULT_STARTER_MODEL, DubuPaths, HubConfig, LocalInitOptions,
-    ModelRegistry, ModelSpec, PullOptions, SetupMode, SetupState, format_bytes, init_appliance,
-    init_local, load_catalog_entries, pull_model, recommend_model,
+    ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
+    DubuPaths, HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, PullOptions, SetupMode,
+    SetupState, format_bytes, init_appliance, init_local, load_catalog_entries, pull_model,
+    recommend_model,
 };
 
 use crate::fit::{self, FitVerdict};
@@ -46,10 +47,10 @@ pub struct InitArgs {
     /// Custom catalog manifest JSON for `--mode appliance`
     #[arg(long)]
     pub manifest: Option<PathBuf>,
-    /// Default HTTP server bind host
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
-    /// Default HTTP server port (8080 for local, 8000 for appliance)
+    /// Default HTTP server bind host (0.0.0.0 for local, 127.0.0.1 for appliance)
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Default HTTP server port (13828 for local, 8000 for appliance)
     #[arg(long)]
     pub port: Option<u16>,
     /// Include ComfyUI media service directories and env vars (`--mode appliance`)
@@ -166,10 +167,10 @@ pub struct UpArgs {
     /// Pull the model automatically if it is not yet installed locally
     #[arg(long, default_value_t = false)]
     pub pull: bool,
-    /// Bind host override (defaults to dubu.json or 127.0.0.1)
+    /// Bind host override (defaults to dubu.json or 0.0.0.0)
     #[arg(long)]
     pub host: Option<String>,
-    /// Bind port override (defaults to dubu.json or 8080)
+    /// Bind port override (defaults to dubu.json or 13828)
     #[arg(long)]
     pub port: Option<u16>,
     /// Context length override
@@ -414,6 +415,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
     match args.mode {
         InitModeArg::Appliance => {
             let paths = DubuPaths::resolve();
+            let host = args.host.unwrap_or_else(|| "127.0.0.1".to_owned());
             let port = args.port.unwrap_or(8000);
             let report = init_appliance(&ApplianceInitOptions {
                 dir: args.dir,
@@ -421,7 +423,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                 hf_revision: hub.revision.clone(),
                 manifest: args.manifest,
                 image: std::env::var("DUBU_IMAGE").unwrap_or_else(|_| "dubu:local".to_owned()),
-                bind_ip: args.host.clone(),
+                bind_ip: host.clone(),
                 port,
                 with_media: args.with_media,
                 tls: !args.no_tls,
@@ -439,7 +441,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                 default_model: args
                     .model
                     .unwrap_or_else(|| DEFAULT_STARTER_MODEL.to_owned()),
-                host: args.host,
+                host,
                 port,
                 appliance_dir: Some(report.dir.clone()),
             };
@@ -511,8 +513,8 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
                     hf_repo: hub.repo.clone(),
                     hf_revision: hub.revision.clone(),
                     default_model: default_model.clone(),
-                    host: args.host,
-                    port: args.port.unwrap_or(8080),
+                    host: args.host.unwrap_or_else(|| DEFAULT_SERVER_HOST.to_owned()),
+                    port: args.port.unwrap_or(DEFAULT_SERVER_PORT),
                     force: args.force,
                 },
                 &stack_json,
@@ -1133,11 +1135,11 @@ pub fn prepare_up(args: &UpArgs) -> Result<PreparedUp> {
         .host
         .clone()
         .or_else(|| state.as_ref().map(|s| s.host.clone()))
-        .unwrap_or_else(|| "127.0.0.1".to_owned());
+        .unwrap_or_else(|| DEFAULT_SERVER_HOST.to_owned());
     let port = args
         .port
         .or_else(|| state.as_ref().map(|s| s.port))
-        .unwrap_or(8080);
+        .unwrap_or(DEFAULT_SERVER_PORT);
 
     let reg = ModelRegistry::load(&paths.registry_path)?;
     let requested = args

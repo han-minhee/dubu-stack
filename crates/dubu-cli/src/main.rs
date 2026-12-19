@@ -552,16 +552,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
             stack.validate()?;
             let kv_dt =
                 info_cmd::resolve_kv_dtype(args.kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
+            let client_host = if prepared.host == "0.0.0.0" || prepared.host == "::" {
+                "127.0.0.1"
+            } else {
+                prepared.host.as_str()
+            };
             println!("{}", output::cyan(&output::bold("Starting Dubu server")));
             print!(
                 "{}",
                 output::render_fields(&[
                     ("Model", prepared.model_id.clone()),
                     ("File", prepared.model_path.display().to_string()),
-                    (
-                        "API",
-                        format!("http://{}:{}/v1", prepared.host, prepared.port)
-                    ),
+                    ("Listen", format!("{}:{}", prepared.host, prepared.port)),
+                    ("API", format!("http://{client_host}:{}/v1", prepared.port)),
                     ("Chat", "dubu chat".to_owned()),
                     ("Status", "dubu status".to_owned()),
                 ])

@@ -385,8 +385,13 @@ pub(crate) async fn run_tui(
                                         cmd.arg("--config").arg(cfg);
                                     }
                                     cmd.args(["up", &model]);
-                                    if let Some((host, port)) = parse_loopback_host_port(&url) {
-                                        cmd.args(["--host", &host, "--port", &port.to_string()]);
+                                    if let Some((_host, port)) = parse_loopback_host_port(&url) {
+                                        cmd.args([
+                                            "--host",
+                                            dubu_ops::DEFAULT_SERVER_HOST,
+                                            "--port",
+                                            &port.to_string(),
+                                        ]);
                                     }
                                     cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
                                 });
@@ -497,7 +502,7 @@ mod tests {
             ..HardwareSnapshot::default()
         };
         let server = LiveServerStatus {
-            url: "http://127.0.0.1:8080".to_owned(),
+            url: "http://127.0.0.1:13828".to_owned(),
             reachable: true,
             healthy: true,
             error: None,
@@ -558,7 +563,7 @@ mod tests {
         let system_sections = build_system_sections(
             &hw,
             &dubu_core::StackConfig::default(),
-            "http://127.0.0.1:8080",
+            "http://127.0.0.1:13828",
         );
         AppState::new(hw, server, models, system_sections)
     }
@@ -793,9 +798,9 @@ mod tests {
             Some(("127.0.0.1".to_owned(), 9090))
         );
         assert_eq!(
-            parse_loopback_host_port("http://localhost:8080/v1"),
-            Some(("localhost".to_owned(), 8080))
+            parse_loopback_host_port("http://localhost:13828/v1"),
+            Some(("localhost".to_owned(), 13828))
         );
-        assert_eq!(parse_loopback_host_port("http://10.0.0.5:8080"), None);
+        assert_eq!(parse_loopback_host_port("http://10.0.0.5:13828"), None);
     }
 }

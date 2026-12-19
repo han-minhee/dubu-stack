@@ -12,7 +12,7 @@ use crate::server_client::{ChatStreamEvent, ChatTurn, ServerClient, resolve_serv
 pub struct ChatArgs {
     /// Model ID on the running server (defaults to the first loaded model)
     pub model: Option<String>,
-    /// Dubu server URL (defaults to DUBU_URL, dubu.json, or http://127.0.0.1:8080)
+    /// Dubu server URL (defaults to DUBU_URL, dubu.json, or http://127.0.0.1:13828)
     #[arg(long)]
     pub url: Option<String>,
     /// Optional system prompt prepended to the conversation

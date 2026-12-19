@@ -261,3 +261,21 @@ fn quantize_size_resolves_single_and_multi_node_tp() -> Result<()> {
     assert_eq!(resolve_quantize_tp(None, None), 2);
     Ok(())
 }
+
+#[test]
+fn serve_and_init_use_expected_bind_defaults() -> Result<()> {
+    let serve = Cli::try_parse_from(["dubu", "serve", "--model", "fixture.gguf"])?;
+    let Some(Commands::Serve { host, port, .. }) = serve.command else {
+        anyhow::bail!("expected Serve command");
+    };
+    assert_eq!(host, "0.0.0.0");
+    assert_eq!(port, 13828);
+
+    let init = Cli::try_parse_from(["dubu", "init"])?;
+    let Some(Commands::Init(args)) = init.command else {
+        anyhow::bail!("expected Init command");
+    };
+    assert_eq!(args.host, None);
+    assert_eq!(args.port, None);
+    Ok(())
+}

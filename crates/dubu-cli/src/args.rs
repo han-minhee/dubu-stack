@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dubu_core::{NpuMode, NpuOffloadConfig, NpuVendor, SsdOffloadConfig, SsdOffloadMode};
 use dubu_dist::{DistConfig, HeteroPolicy, ParallelMode, TransportKind, WireDType};
+use dubu_ops::{DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT};
 
 use crate::{chat_cmd, eval, lora_cmd, media, ops, output, setup_cmd};
 
@@ -13,7 +14,7 @@ Quick start:
   dubu status                 Show live server, active models, and hardware
   dubu models recommend       Rank models for this machine's memory & bandwidth
   dubu pull qwen3-0.6b        Download the fast verified starter model
-  dubu up                     Serve your default model on http://127.0.0.1:8080/v1
+  dubu up                     Serve your default model on http://0.0.0.0:13828/v1
   dubu chat                   Stream a conversation with a running server
   dubu run \"Hello!\"           Generate text once using your default model
 ";
@@ -352,7 +353,7 @@ pub(crate) enum BenchAction {
 pub(crate) enum Commands {
     /// Launch the interactive Dubu TUI dashboard and chat
     Tui {
-        /// Optional running Dubu server URL (defaults to DUBU_URL, dubu.json, or http://127.0.0.1:8080)
+        /// Optional running Dubu server URL (defaults to DUBU_URL, dubu.json, or http://127.0.0.1:13828)
         #[arg(long)]
         url: Option<String>,
     },
@@ -444,9 +445,9 @@ pub(crate) enum Commands {
         catalog: Option<PathBuf>,
         #[arg(long, requires = "model")]
         model_id: Option<String>,
-        #[arg(long, default_value = "127.0.0.1")]
+        #[arg(long, default_value = DEFAULT_SERVER_HOST)]
         host: String,
-        #[arg(long, default_value_t = 8080)]
+        #[arg(long, default_value_t = DEFAULT_SERVER_PORT)]
         port: u16,
         #[arg(long)]
         ctx: Option<usize>,

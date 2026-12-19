@@ -15,6 +15,7 @@ pub use hub::{
 };
 pub use release::{ReleaseCheckReport, check_release_readiness};
 pub use setup::{
-    ApplianceInitOptions, ApplianceInitReport, HardwareSummary, LocalInitOptions, LocalInitReport,
-    ModelRecommendation, SetupMode, SetupState, init_appliance, init_local, recommend_model,
+    ApplianceInitOptions, ApplianceInitReport, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT,
+    HardwareSummary, LocalInitOptions, LocalInitReport, ModelRecommendation, SetupMode, SetupState,
+    init_appliance, init_local, recommend_model,
 };
