@@ -33,14 +33,6 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <script is:inline>
-      try {
-        var saved = localStorage.getItem('dubu-color-scheme');
-        if (saved === 'light' || saved === 'dark') {
-          document.querySelector('meta[name="color-scheme"]').content = saved;
-        }
-      } catch (e) {}
-    </script>
     <title>{fullTitle}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalUrl} />
@@ -73,45 +65,6 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
 
     <script is:inline>
       (function () {
-        var btn = document.getElementById('theme-toggle');
-        var meta = document.querySelector('meta[name="color-scheme"]');
-        if (btn && meta) {
-          var mql = window.matchMedia('(prefers-color-scheme: dark)');
-          function currentRenderedScheme() {
-            if (meta.content === 'dark' || meta.content === 'light') return meta.content;
-            return mql.matches ? 'dark' : 'light';
-          }
-          function syncLabel() {
-            var rendered = currentRenderedScheme();
-            btn.setAttribute(
-              'aria-label',
-              rendered === 'dark'
-                ? btn.dataset.labelToLight || 'Switch to light theme'
-                : btn.dataset.labelToDark || 'Switch to dark theme'
-            );
-          }
-          syncLabel();
-          btn.addEventListener('click', function () {
-            var systemScheme = mql.matches ? 'dark' : 'light';
-            var target = currentRenderedScheme() === 'dark' ? 'light' : 'dark';
-            if (target === systemScheme) {
-              try { localStorage.removeItem('dubu-color-scheme'); } catch (e) {}
-              meta.content = 'light dark';
-            } else {
-              try { localStorage.setItem('dubu-color-scheme', target); } catch (e) {}
-              meta.content = target;
-            }
-            syncLabel();
-          });
-          mql.addEventListener('change', syncLabel);
-          window.addEventListener('storage', function (e) {
-            if (e.key === 'dubu-color-scheme') {
-              meta.content = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'light dark';
-              syncLabel();
-            }
-          });
-        }
-
         var announcer = document.getElementById('copy-announcer');
         document.querySelectorAll('pre').forEach(function (pre) {
           if (pre.hasAttribute('data-no-auto-copy') || pre.closest('[data-custom-copy]')) return;

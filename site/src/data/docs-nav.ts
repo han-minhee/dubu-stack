@@ -28,6 +28,11 @@ export const DOCS_NAV: DocNavSection[] = [
         label: 'Architecture',
         summary: 'Crates, HTTP routes, media queues, and transports.',
       },
+      {
+        slug: 'why-dubu',
+        label: 'Why Dubu',
+        summary: 'How Dubu outperforms discrete-GPU stacks with UMA quantizations and kernels.',
+      },
     ],
   },
   {

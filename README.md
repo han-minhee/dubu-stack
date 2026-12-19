@@ -6,7 +6,7 @@
 
 Dubu is a Rust AI inference engine optimized for integrated GPUs. Run GGUF models locally, serve an OpenAI-compatible API, or route image and video jobs to ComfyUI.
 
-It works out of the box on shared-memory laptops and desktops, and can split larger models across machines over USB4. [Docs](https://han-minhee.github.io/dubu-stack/) · [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
+It works out of the box on shared-memory laptops and desktops, and can split larger models across machines over USB4. [Docs](https://han-minhee.github.io/dubu-stack/) · [Why Dubu](docs/why-dubu.md) · [How it works](docs/engine/architecture.md) · [Benchmarks](benchmarks/README.md)
 
 ## Get started
 

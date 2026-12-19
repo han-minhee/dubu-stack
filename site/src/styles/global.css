@@ -39,14 +39,6 @@
   -webkit-text-size-adjust: 100%;
 }
 
-:root:has(> head > meta[name="color-scheme"][content="dark"]) {
-  color-scheme: dark;
-}
-
-:root:has(> head > meta[name="color-scheme"][content="light"]) {
-  color-scheme: light;
-}
-
 /* Shiki dual-theme switching */
 .astro-code,
 .astro-code span {
@@ -55,15 +47,10 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .astro-code,
-  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .astro-code span {
+  .astro-code,
+  .astro-code span {
     color: var(--shiki-dark);
   }
-}
-
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .astro-code,
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .astro-code span {
-  color: var(--shiki-dark);
 }
 
 html,
@@ -416,27 +403,6 @@ input:focus-visible,
   .search-kbd {
     display: inline-block;
   }
-}
-
-.theme-icon-dark {
-  display: none;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-icon-light {
-    display: none;
-  }
-  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-icon-dark {
-    display: inline-flex;
-  }
-}
-
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-icon-light {
-  display: none;
-}
-
-:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-icon-dark {
-  display: inline-flex;
 }
 
 /* Astro Moon Landing Splash Hero (always deep cosmic backdrop) */

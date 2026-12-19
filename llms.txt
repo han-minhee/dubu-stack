@@ -5,6 +5,7 @@ DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media servi
 - [Language model selection](catalog/generation.json) governs local listings and both Hub indexes.
 - [Catalog compilation and pipeline locks](docs/setup.md#build-and-resolve-a-private-catalog) covers `dubu ops catalog-build` and `dubu ops catalog-resolve`.
 - [Setup & Hugging Face](docs/setup.md) covers `dubu init`, `dubu pull`, `dubu up`, install scripts, and the default Hugging Face catalog `dubu-stack/catalog`.
+- [Why Dubu](docs/why-dubu.md) compares Dubu's UMA quantizations, rotated KV cache, and `PlatformComputePlan` against discrete-GPU stacks.
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
 - [Packed experts](docs/engine/architecture.md#packed-experts) covers Gemma 4 31B, Inkling 2 Mini/Small, Qwen4-35B-A3B, Qwen3.8 Flash Next, HY4-Flash, ERNIE 5.5 Flash, MiniMax-M3.1-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano GGUF layouts, distributed sharding, and GPU parity checks.
 - [Single-host serving](docs/deployment.md) covers the appliance and its size-only model catalog (`20gb`..`480gb`), plus automatic per-host `PlatformComputePlan` kernel/graph/KV adaptation ([configuration](docs/engine/configuration.md)).

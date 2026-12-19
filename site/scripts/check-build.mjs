@@ -19,6 +19,7 @@ const requiredFiles = [
   'docs/index.html',
   'docs/setup/index.html',
   'docs/quickstart/index.html',
+  'docs/why-dubu/index.html',
   'docs/engine/device-matrix/index.html',
   'docs/engine/peak-targets/index.html',
 ];
