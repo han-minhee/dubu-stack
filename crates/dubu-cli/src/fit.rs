@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use dubu_core::{MemoryTopology, UmaMemoryBudget};
 use dubu_kernels::{BackendPreference, UmaDevice};
 use dubu_ops::{
-    DEFAULT_STARTER_MODEL, DubuPaths, ModelRegistry, hub::built_in_starter_entry,
-    load_catalog_entries, recommend_model,
+    CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION, DubuPaths,
+    HubConfig, ModelRegistry, hub::built_in_starter_entry, load_selected_catalog_local,
+    recommend_model, resolve_selected_hub,
 };
 use serde::{Deserialize, Serialize};
 
@@ -243,15 +244,22 @@ pub(crate) fn assess_model(
     }
 }
 
-pub(crate) fn collect_model_assessments(
+pub(crate) fn assess_catalog_entries(
     hw: &HardwareSnapshot,
-    catalog_dir: Option<&Path>,
+    catalog_entries: &[CatalogModelEntry],
     live_models: &[LiveModelInfo],
+    generation_only_catalog: bool,
 ) -> Vec<ModelAssessment> {
     let paths = DubuPaths::resolve();
     let registry = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
-    let mut catalog = load_catalog_entries(catalog_dir);
-    if !catalog.iter().any(|e| e.id == DEFAULT_STARTER_MODEL) {
+    let mut catalog: Vec<CatalogModelEntry> = catalog_entries
+        .iter()
+        .filter(|e| !generation_only_catalog || e.kind == "generation")
+        .cloned()
+        .collect();
+    if catalog.is_empty()
+        && (!generation_only_catalog || (registry.models.is_empty() && live_models.is_empty()))
+    {
         catalog.push(built_in_starter_entry());
     }
     let rec = recommend_model(hw.allocatable_gib, &catalog);
@@ -352,6 +360,35 @@ pub(crate) fn collect_model_assessments(
     out
 }
 
+fn selected_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry> {
+    let paths = DubuPaths::resolve();
+    let hub = resolve_selected_hub(&paths, None, None).unwrap_or_else(|_| HubConfig {
+        repo: DEFAULT_HF_REPO.to_owned(),
+        revision: DEFAULT_HF_REVISION.to_owned(),
+        endpoint: DEFAULT_HF_ENDPOINT.to_owned(),
+        token: None,
+    });
+    load_selected_catalog_local(&paths, catalog_dir, &hub).entries
+}
+
+pub(crate) fn collect_model_assessments(
+    hw: &HardwareSnapshot,
+    catalog_dir: Option<&Path>,
+    live_models: &[LiveModelInfo],
+) -> Vec<ModelAssessment> {
+    let entries = selected_catalog_entries(catalog_dir);
+    assess_catalog_entries(hw, &entries, live_models, false)
+}
+
+pub(crate) fn collect_generation_assessments(
+    hw: &HardwareSnapshot,
+    catalog_dir: Option<&Path>,
+    live_models: &[LiveModelInfo],
+) -> Vec<ModelAssessment> {
+    let entries = selected_catalog_entries(catalog_dir);
+    assess_catalog_entries(hw, &entries, live_models, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +451,50 @@ mod tests {
         );
         assert!(matches!(huge.verdict, FitVerdict::DoesNotFit { .. }));
         assert!(huge.est_decode_tok_s.is_none());
+    }
+
+    #[test]
+    fn assess_catalog_entries_filters_generation_only_and_keeps_live_models() {
+        let hw = sample_hw(48.0, 200.0);
+        let entries = vec![
+            CatalogModelEntry {
+                id: "qwen4-35b-a3b".to_owned(),
+                kind: "generation".to_owned(),
+                context: Some(32768),
+                approx_gib: Some(24.0),
+                source: "hf:test".to_owned(),
+                files: vec![],
+            },
+            CatalogModelEntry {
+                id: "muse-glimmer".to_owned(),
+                kind: "generation".to_owned(),
+                context: Some(32768),
+                approx_gib: Some(12.0),
+                source: "hf:test".to_owned(),
+                files: vec![],
+            },
+            CatalogModelEntry {
+                id: "qwen3-embedding-0.6b".to_owned(),
+                kind: "embedding".to_owned(),
+                context: Some(4096),
+                approx_gib: Some(0.6),
+                source: "hf:test".to_owned(),
+                files: vec![],
+            },
+        ];
+        let live = vec![LiveModelInfo {
+            id: "server-only".to_owned(),
+            state: "loaded".to_owned(),
+            context_length: 4096,
+            kv_used_blocks: None,
+            kv_max_blocks: None,
+            failed: false,
+        }];
+        let out = assess_catalog_entries(&hw, &entries, &live, true);
+        let ids: Vec<&str> = out.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"qwen4-35b-a3b"));
+        assert!(ids.contains(&"muse-glimmer"));
+        assert!(ids.contains(&"server-only"));
+        assert!(!ids.contains(&"qwen3-embedding-0.6b"));
     }
 }

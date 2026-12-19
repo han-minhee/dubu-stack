@@ -9,9 +9,11 @@ pub use heretic::{
     HereticStudyReceipt, OR_BENCH_REVISION, parse_or_bench_csv, prepare_heretic_study,
 };
 pub use hub::{
-    CatalogFileSpec, CatalogModelEntry, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO, DEFAULT_HF_REVISION,
-    DEFAULT_STARTER_MODEL, DubuPaths, HubConfig, InstalledFile, InstalledModel, ModelRegistry,
-    ModelSpec, PullOptions, PullOutcome, format_bytes, load_catalog_entries, pull_model,
+    CatalogFileSpec, CatalogModelEntry, CatalogSnapshot, DEFAULT_HF_ENDPOINT, DEFAULT_HF_REPO,
+    DEFAULT_HF_REVISION, DEFAULT_STARTER_MODEL, DubuPaths, HubConfig, InstalledFile,
+    InstalledModel, ModelRegistry, ModelSpec, PullOptions, PullOutcome, format_bytes,
+    load_catalog_entries, load_embedded_catalog_entries, load_selected_catalog_local, pull_model,
+    refresh_remote_catalog, resolve_selected_hub,
 };
 pub use release::{ReleaseCheckReport, check_release_readiness};
 pub use setup::{

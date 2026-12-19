@@ -143,6 +143,7 @@ pub(crate) struct AppState {
     pub input_mode: InputMode,
     pub hardware: HardwareSnapshot,
     pub server: LiveServerStatus,
+    pub catalog_label: String,
     pub models: Vec<ModelAssessment>,
     pub selected_model: usize,
     pub model_filter: ModelFilter,
@@ -172,6 +173,7 @@ impl AppState {
     pub(crate) fn new(
         hardware: HardwareSnapshot,
         server: LiveServerStatus,
+        catalog_label: String,
         models: Vec<ModelAssessment>,
         system_sections: Vec<(String, Vec<(String, String)>)>,
     ) -> Self {
@@ -188,6 +190,7 @@ impl AppState {
             input_mode: InputMode::Normal,
             hardware,
             server,
+            catalog_label,
             models,
             selected_model: 0,
             model_filter: ModelFilter::All,

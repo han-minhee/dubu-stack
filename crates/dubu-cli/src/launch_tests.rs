@@ -279,3 +279,26 @@ fn serve_and_init_use_expected_bind_defaults() -> Result<()> {
     assert_eq!(args.port, None);
     Ok(())
 }
+
+#[test]
+fn tui_accepts_catalog_dir_and_hf_repo_flags() -> Result<()> {
+    let tui = Cli::try_parse_from([
+        "dubu",
+        "tui",
+        "--catalog-dir",
+        "./catalog",
+        "--hf-repo",
+        "dubu-stack/catalog",
+    ])?;
+    let Some(Commands::Tui {
+        catalog_dir,
+        hf_repo,
+        ..
+    }) = tui.command
+    else {
+        anyhow::bail!("expected Tui command");
+    };
+    assert_eq!(catalog_dir, Some(PathBuf::from("./catalog")));
+    assert_eq!(hf_repo.as_deref(), Some("dubu-stack/catalog"));
+    Ok(())
+}

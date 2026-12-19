@@ -123,7 +123,7 @@ async fn async_main() -> std::result::Result<(), (anyhow::Error, bool)> {
 async fn dispatch(cli: Cli) -> Result<()> {
     let Some(command) = cli.command else {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            return tui::run_tui(None, &cli.backend, cli.config.as_deref()).await;
+            return tui::run_tui(None, None, None, &cli.backend, cli.config.as_deref()).await;
         }
         Cli::command().print_help()?;
         println!();
@@ -131,7 +131,20 @@ async fn dispatch(cli: Cli) -> Result<()> {
     };
 
     match command {
-        Commands::Tui { url } => tui::run_tui(url, &cli.backend, cli.config.as_deref()).await,
+        Commands::Tui {
+            url,
+            catalog_dir,
+            hf_repo,
+        } => {
+            tui::run_tui(
+                url,
+                catalog_dir,
+                hf_repo,
+                &cli.backend,
+                cli.config.as_deref(),
+            )
+            .await
+        }
         Commands::Status { url, json } => {
             setup_cmd::run_status(url.as_deref(), json, &cli.backend).await
         }

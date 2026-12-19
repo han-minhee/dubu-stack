@@ -7,8 +7,8 @@ use dubu_kernels::{BackendPreference, UmaDevice};
 use dubu_ops::{
     ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
     DubuPaths, HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, PullOptions, SetupMode,
-    SetupState, format_bytes, init_appliance, init_local, load_catalog_entries, pull_model,
-    recommend_model,
+    SetupState, format_bytes, init_appliance, init_local, load_catalog_entries,
+    load_selected_catalog_local, pull_model, recommend_model, resolve_selected_hub,
 };
 
 use crate::fit::{self, FitVerdict};
@@ -878,7 +878,7 @@ pub async fn run_models(action: Option<ModelsAction>, backend_arg: &str) -> Resu
             json,
         } => {
             let hw = fit::probe_hardware_snapshot(backend_arg);
-            let mut rows = fit::collect_model_assessments(&hw, catalog_dir.as_deref(), &[]);
+            let mut rows = fit::collect_generation_assessments(&hw, catalog_dir.as_deref(), &[]);
             rows.truncate(limit.max(1));
             if json {
                 println!(
@@ -1045,9 +1045,11 @@ pub async fn run_models(action: Option<ModelsAction>, backend_arg: &str) -> Resu
             Ok(())
         }
         ModelsAction::Catalog { catalog_dir, json } => {
-            let mut entries = load_catalog_entries(catalog_dir.as_deref());
-            let has_local_catalog = !entries.is_empty();
-            if !entries.iter().any(|e| e.id == DEFAULT_STARTER_MODEL) {
+            let hub = resolve_selected_hub(&paths, None, None)?;
+            let snapshot = load_selected_catalog_local(&paths, catalog_dir.as_deref(), &hub);
+            let has_local_catalog = !snapshot.entries.is_empty();
+            let mut entries = snapshot.entries;
+            if entries.is_empty() {
                 entries.push(dubu_ops::hub::built_in_starter_entry());
             }
             if json {

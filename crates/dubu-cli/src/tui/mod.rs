@@ -3,7 +3,7 @@ mod theme;
 mod ui;
 
 use std::io::{self, BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use dubu_ops::{DubuPaths, HubConfig, ModelRegistry, ModelSpec, PullOptions, pull_model};
+use dubu_ops::{
+    CatalogSnapshot, DubuPaths, HubConfig, ModelRegistry, ModelSpec, PullOptions,
+    load_selected_catalog_local, pull_model, refresh_remote_catalog, resolve_selected_hub,
+};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
@@ -34,6 +37,7 @@ enum BgEvent {
     Mouse(MouseEvent),
     Resize,
     Status(LiveServerStatus),
+    CatalogLoaded(CatalogSnapshot),
     PullDone(String, std::result::Result<String, String>),
     RemoveDone(String, std::result::Result<(), String>),
     ModelOpDone(String, std::result::Result<(), String>),
@@ -90,10 +94,19 @@ fn refresh_status_async(client: ServerClient, tx: mpsc::UnboundedSender<BgEvent>
     });
 }
 
+fn refresh_catalog_async(paths: DubuPaths, hub: HubConfig, tx: mpsc::UnboundedSender<BgEvent>) {
+    tokio::task::spawn_blocking(move || {
+        if let Ok(snapshot) = refresh_remote_catalog(&paths, &hub) {
+            let _ = tx.send(BgEvent::CatalogLoaded(snapshot));
+        }
+    });
+}
+
 fn build_system_sections(
     hw: &HardwareSnapshot,
     stack: &dubu_core::StackConfig,
     url: &str,
+    catalog_label: &str,
 ) -> Vec<(String, Vec<(String, String)>)> {
     let paths = DubuPaths::resolve();
     let gpu_label = format!("{} ({})", ui::clean_adapter_name(&hw.adapter), hw.backend);
@@ -140,6 +153,7 @@ fn build_system_sections(
     ];
 
     let workspace = vec![
+        ("Catalog".to_owned(), catalog_label.to_owned()),
         ("Models".to_owned(), paths.model_dir.display().to_string()),
         ("Config".to_owned(), paths.config_path.display().to_string()),
     ];
@@ -153,18 +167,23 @@ fn build_system_sections(
 
 pub(crate) async fn run_tui(
     url_override: Option<String>,
+    catalog_dir: Option<PathBuf>,
+    hf_repo: Option<String>,
     backend_arg: &str,
     config_path: Option<&Path>,
 ) -> Result<()> {
     let url = resolve_server_url(url_override.as_deref());
     let client = ServerClient::new(url.clone());
+    let paths = DubuPaths::resolve();
+    let hub = resolve_selected_hub(&paths, hf_repo.as_deref(), None)?;
 
     let dev = dubu_kernels::BackendPreference::parse(backend_arg)
         .and_then(dubu_kernels::UmaDevice::init)
         .ok();
     let hw = fit::probe_hardware_snapshot_with_device(dev.as_ref());
     let initial_status = client.fetch_status().await;
-    let models = fit::collect_model_assessments(&hw, None, &initial_status.models);
+    let mut catalog = load_selected_catalog_local(&paths, catalog_dir.as_deref(), &hub);
+    let models = fit::assess_catalog_entries(&hw, &catalog.entries, &initial_status.models, true);
 
     let stack = match dev.as_ref() {
         Some(dev) => info_cmd::resolve_stack_config(dev, config_path)
@@ -172,9 +191,15 @@ pub(crate) async fn run_tui(
             .unwrap_or_default(),
         None => dubu_core::StackConfig::default(),
     };
-    let system_sections = build_system_sections(&hw, &stack, &url);
+    let system_sections = build_system_sections(&hw, &stack, &url, &catalog.label);
 
-    let mut app = AppState::new(hw, initial_status, models, system_sections);
+    let mut app = AppState::new(
+        hw,
+        initial_status,
+        catalog.label.clone(),
+        models,
+        system_sections,
+    );
 
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -224,6 +249,10 @@ pub(crate) async fn run_tui(
         }
     });
 
+    if catalog_dir.is_none() {
+        refresh_catalog_async(paths.clone(), hub.clone(), tx.clone());
+    }
+
     let mut managed_child: Option<Child> = None;
     let managed_stderr: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let mut chat_cancel: Option<Arc<AtomicBool>> = None;
@@ -261,13 +290,30 @@ pub(crate) async fn run_tui(
             BgEvent::Status(st) => {
                 app.apply_server_status(st);
             }
+            BgEvent::CatalogLoaded(snapshot) => {
+                catalog = snapshot;
+                app.catalog_label = catalog.label.clone();
+                app.models = fit::assess_catalog_entries(
+                    &app.hardware,
+                    &catalog.entries,
+                    &app.server.models,
+                    true,
+                );
+                app.system_sections =
+                    build_system_sections(&app.hardware, &stack, &url, &catalog.label);
+                app.clamp_selection();
+            }
             BgEvent::PullDone(id, res) => {
                 app.pulling_model = None;
                 match res {
                     Ok(msg) => {
                         app.set_toast(msg, false);
-                        app.models =
-                            fit::collect_model_assessments(&app.hardware, None, &app.server.models);
+                        app.models = fit::assess_catalog_entries(
+                            &app.hardware,
+                            &catalog.entries,
+                            &app.server.models,
+                            true,
+                        );
                         app.clamp_selection();
                     }
                     Err(err) => app.set_toast(format!("Pull '{id}' failed: {err}"), true),
@@ -276,8 +322,12 @@ pub(crate) async fn run_tui(
             BgEvent::RemoveDone(id, res) => match res {
                 Ok(()) => {
                     app.set_toast(format!("Removed '{id}'"), false);
-                    app.models =
-                        fit::collect_model_assessments(&app.hardware, None, &app.server.models);
+                    app.models = fit::assess_catalog_entries(
+                        &app.hardware,
+                        &catalog.entries,
+                        &app.server.models,
+                        true,
+                    );
                     app.clamp_selection();
                 }
                 Err(err) => app.set_toast(format!("Remove '{id}' failed: {err}"), true),
@@ -301,11 +351,21 @@ pub(crate) async fn run_tui(
                         Action::Quit => break,
                         Action::Refresh => {
                             refresh_status_async(client.clone(), tx.clone());
-                            app.models = fit::collect_model_assessments(
+                            catalog =
+                                load_selected_catalog_local(&paths, catalog_dir.as_deref(), &hub);
+                            app.catalog_label = catalog.label.clone();
+                            app.models = fit::assess_catalog_entries(
                                 &app.hardware,
-                                None,
+                                &catalog.entries,
                                 &app.server.models,
+                                true,
                             );
+                            app.system_sections =
+                                build_system_sections(&app.hardware, &stack, &url, &catalog.label);
+                            app.clamp_selection();
+                            if catalog_dir.is_none() {
+                                refresh_catalog_async(paths.clone(), hub.clone(), tx.clone());
+                            }
                             app.set_toast("Refreshing…", false);
                         }
                         Action::PullModel(id) => {
@@ -315,16 +375,18 @@ pub(crate) async fn run_tui(
                                 app.pulling_model = Some(id.clone());
                                 app.set_toast(format!("Pulling '{id}'…"), false);
                                 let t = tx.clone();
+                                let pull_paths = paths.clone();
+                                let pull_hub = hub.clone();
+                                let pull_catalog_dir = catalog_dir.clone();
                                 tokio::task::spawn_blocking(move || {
                                     let res = (|| -> Result<String> {
-                                        let paths = DubuPaths::resolve();
-                                        let hub = HubConfig::from_env(None, None, None, None)?;
                                         let spec = ModelSpec::parse(&id)?;
                                         let out = pull_model(
                                             &spec,
-                                            &hub,
-                                            &paths,
+                                            &pull_hub,
+                                            &pull_paths,
                                             &PullOptions {
+                                                catalog_dir: pull_catalog_dir,
                                                 quiet: true,
                                                 ..PullOptions::default()
                                             },
@@ -564,8 +626,15 @@ mod tests {
             &hw,
             &dubu_core::StackConfig::default(),
             "http://127.0.0.1:13828",
+            "dubu-stack/catalog",
         );
-        AppState::new(hw, server, models, system_sections)
+        AppState::new(
+            hw,
+            server,
+            "dubu-stack/catalog".to_owned(),
+            models,
+            system_sections,
+        )
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -606,12 +675,29 @@ mod tests {
                 text.contains("qwen3-0.6b"),
                 "expected active model visible at {w}x{h}:\n{text}"
             );
+            assert!(
+                text.contains("Catalog · dubu-stack/catalog"),
+                "expected catalog panel on Home at {w}x{h}:\n{text}"
+            );
+            if (w, h) == (120, 36) || (w, h) == (104, 26) {
+                assert!(
+                    text.contains("gemma-4-31b") && text.contains("mistral-5-nano"),
+                    "expected catalog models listed on Home at {w}x{h}:\n{text}"
+                );
+            }
 
             for tab in Tab::ALL {
                 app.tab = tab;
                 app.show_help = false;
                 app.input_mode = InputMode::Normal;
                 terminal.draw(|f| ui::render(f, &app)).unwrap();
+                if tab == Tab::Models && w >= 80 {
+                    let models_text = buffer_text(&terminal);
+                    assert!(
+                        models_text.contains("Catalog: dubu-stack/catalog"),
+                        "expected catalog header on Models at {w}x{h}:\n{models_text}"
+                    );
+                }
             }
 
             app.tab = Tab::Models;

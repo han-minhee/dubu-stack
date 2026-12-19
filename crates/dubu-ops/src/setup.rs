@@ -87,7 +87,9 @@ pub fn recommend_model(allocatable_gib: f64, catalog: &[CatalogModelEntry]) -> M
         DEFAULT_STARTER_MODEL.to_owned()
     } else {
         catalog
-            .first()
+            .iter()
+            .find(|e| e.kind == "generation")
+            .or_else(|| catalog.first())
             .map(|e| e.id.clone())
             .unwrap_or_else(|| DEFAULT_STARTER_MODEL.to_owned())
     };
