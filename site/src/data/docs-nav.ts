@@ -24,6 +24,11 @@ export const DOCS_NAV: DocNavSection[] = [
         summary: 'Run Qwen4, Gemma 4, Mistral 5 Nano, and DeepSeek V4.1 Flash.',
       },
       {
+        slug: 'formats',
+        label: 'Formats',
+        summary: 'GGUF, quantizations, KV cache, and .dubu layout.',
+      },
+      {
         slug: 'why-dubu',
         label: 'Why Dubu',
         summary: 'UMA quantizations, rotated KV, and kernel tuning.',
