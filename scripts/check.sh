@@ -6,7 +6,7 @@ cd "$root"
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
-cargo test --locked -p dubu-core -p dubu-npu -p dubu-gguf -p dubu-tokenizer -p dubu-dist -p dubu-bench -p dubu-media -p dubu-appliance -p dubu-ops -p dubu-cli
+cargo test --locked -p dubu-core -p dubu-npu -p dubu-gguf -p dubu-tokenizer -p dubu-dist -p dubu-bench -p dubu-media -p dubu-appliance -p dubu-ops -p dubu-kv -p dubu-server -p dubu-cli
 cargo run --locked -p dubu-cli -- ops release-check --root .
 
 if command -v shellcheck >/dev/null 2>&1; then

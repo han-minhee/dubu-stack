@@ -34,6 +34,7 @@ export function rewriteDocHtmlLinks(
 ): string {
   const basePrefix = normalizeBase(base);
   const githubBlobBase = 'https://github.com/han-minhee/dubu-stack/blob/main';
+  const githubTreeBase = 'https://github.com/han-minhee/dubu-stack/tree/main';
   const docDirInRepo = path.posix.join('docs', path.posix.dirname(relInDocs.replaceAll('\\', '/')));
 
   const withHref = html.replace(/href="([^"]+)"/g, (full, rawUrl: string) => {
@@ -65,7 +66,8 @@ export function rewriteDocHtmlLinks(
 
     const cleanRepoPath = normalized.replace(/^\.\//, '');
     if (!cleanRepoPath.startsWith('..')) {
-      return `href="${githubBlobBase}/${cleanRepoPath}${hash}"`;
+      const ghBase = urlPath.endsWith('/') ? githubTreeBase : githubBlobBase;
+      return `href="${ghBase}/${cleanRepoPath}${hash}"`;
     }
     return full;
   });

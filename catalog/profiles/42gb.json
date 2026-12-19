@@ -6,11 +6,7 @@
   "default_generation": "gemma-4-31b",
   "live_generation": "qwen4-35b-a3b",
   "minimum_nodes": {
-    "qwen3-8-flash-next": 2,
-    "hy4-flash": 2,
-    "minimax-m3-1-flash": 2,
-    "deepseek-4-1-flash": 4,
-    "inkling-2-small": 4
+    "deepseek-4-1-flash": 4
   },
   "limit_gib": [
     42
@@ -35,28 +31,6 @@
         }
       ],
       "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
-      "request_timeout_seconds": 900
-    },
-    {
-      "id": "inkling-2-mini",
-      "kind": "generation",
-      "placement": "head",
-      "context": 32768,
-      "slots": 1,
-      "cache": "q8",
-      "microbatch": 256,
-      "kv_bytes": 681836544,
-      "files": [
-        {
-          "repo": "ggml-org/Inkling-2-Mini-GGUF",
-          "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
-          "path": "Inkling-2-Mini-Q8_0.gguf",
-          "bytes": 27820099264,
-          "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"
-        }
-      ],
-      "reasoning": "on",
       "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
     },

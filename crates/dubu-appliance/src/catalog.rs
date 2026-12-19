@@ -626,11 +626,6 @@ mod tests {
     fn checked_in_profiles_validate_and_fit_within_declared_budget() -> Result<()> {
         for (expected_profile, nodes, raw) in [
             (
-                "20gb",
-                1,
-                include_bytes!("../../../catalog/profiles/20gb.json").as_slice(),
-            ),
-            (
                 "28gb",
                 1,
                 include_bytes!("../../../catalog/profiles/28gb.json").as_slice(),
@@ -716,6 +711,13 @@ mod tests {
             assert_eq!(selected.models.len(), 2);
             assert_eq!(selected.models[1].id, DEFAULT_EMBEDDING);
         }
+
+        let embed_only = include_bytes!("../../../catalog/profiles/20gb.json").as_slice();
+        let err = Manifest::parse(embed_only, 1, true).unwrap_err();
+        assert!(
+            err.to_string().contains("missing generation model"),
+            "unexpected 20gb error: {err}"
+        );
         Ok(())
     }
 

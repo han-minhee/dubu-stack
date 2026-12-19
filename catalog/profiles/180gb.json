@@ -6,9 +6,7 @@
   "default_generation": "gemma-4-31b",
   "live_generation": "qwen4-35b-a3b",
   "minimum_nodes": {
-    "minimax-m3-1-flash": 2,
-    "deepseek-4-1-flash": 4,
-    "inkling-2-small": 4
+    "deepseek-4-1-flash": 4
   },
   "limit_gib": [
     180
@@ -42,28 +40,6 @@
         }
       ],
       "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
-      "request_timeout_seconds": 900
-    },
-    {
-      "id": "inkling-2-mini",
-      "kind": "generation",
-      "placement": "head",
-      "context": 65536,
-      "slots": 1,
-      "cache": "q8",
-      "microbatch": 256,
-      "kv_bytes": 1252261888,
-      "files": [
-        {
-          "repo": "ggml-org/Inkling-2-Mini-GGUF",
-          "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
-          "path": "Inkling-2-Mini-Q8_0.gguf",
-          "bytes": 27820099264,
-          "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"
-        }
-      ],
-      "reasoning": "on",
       "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
     },
@@ -107,144 +83,6 @@
       "reasoning": "off",
       "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
-    },
-    {
-      "id": "qwen3-8-flash-next",
-      "kind": "generation",
-      "placement": "head",
-      "context": 32768,
-      "slots": 1,
-      "cache": "q8",
-      "microbatch": 256,
-      "lazy_table": true,
-      "lazy_table_bytes": 54400261120,
-      "kv_bytes": 534773760,
-      "files": [
-        {
-          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
-          "path": "Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
-          "bytes": 10946624,
-          "sha256": "2dabcbb53ca537a7947bc7d20414fd464eeaf4d66d43021b5b2556cc87544ad2",
-          "source_path": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf"
-        },
-        {
-          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
-          "path": "Qwen3.8-Flash-Next-Q8_0-00002-of-00006.gguf",
-          "bytes": 682434912,
-          "sha256": "494ca4ed3dbf97bc28da88af3890b8877b9032f909812d00c0526a9ca5e91d2e",
-          "source_path": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00002-of-00006.gguf"
-        },
-        {
-          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
-          "path": "Qwen3.8-Flash-Next-Q8_0-00003-of-00006.gguf",
-          "bytes": 54400261312,
-          "sha256": "34efd79a80a1ce540a517a5d56171924b66ce1c38b04c904f17ad6d8ef17cf20",
-          "source_path": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00003-of-00006.gguf"
-        },
-        {
-          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
-          "path": "Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf",
-          "bytes": 49446841216,
-          "sha256": "bfa634025fabbd2658bf7694bc80b90e571699c768723f844c934c7ef06c691a",
-          "source_path": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00004-of-00006.gguf"
-        },
-        {
-          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
-          "path": "Qwen3.8-Flash-Next-Q8_0-00005-of-00006.gguf",
-          "bytes": 49668930400,
-          "sha256": "232a8f14cc0fa4262e7efe8593774b136fe40909e39c7a020342ddaa27259a97",
-          "source_path": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00005-of-00006.gguf"
-        },
-        {
-          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-          "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
-          "path": "Qwen3.8-Flash-Next-Q8_0-00006-of-00006.gguf",
-          "bytes": 34015618784,
-          "sha256": "538a93bca918064983409a41187ad4c68640f9aced6f29564da8f551bf86d7a5",
-          "source_path": "Q8_0/Qwen3.8-Flash-Next-Q8_0-00006-of-00006.gguf"
-        }
-      ],
-      "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
-      "request_timeout_seconds": 900
-    },
-    {
-      "id": "hy4-flash",
-      "kind": "generation",
-      "placement": "head",
-      "context": 32768,
-      "slots": 1,
-      "cache": "q8",
-      "microbatch": 256,
-      "lazy_table": true,
-      "lazy_table_bytes": 67320654432,
-      "kv_bytes": 381287424,
-      "files": [
-        {
-          "repo": "bartowski/Hy4-flash-GGUF",
-          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
-          "path": "Hy4-flash-Q8_0-00001-of-00007.gguf",
-          "bytes": 400007968,
-          "sha256": "f5f236ea977d5f4307a101879cfc41d27b8d8b78a3570e559555461258c1b7c4",
-          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00001-of-00007.gguf"
-        },
-        {
-          "repo": "bartowski/Hy4-flash-GGUF",
-          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
-          "path": "Hy4-flash-Q8_0-00002-of-00007.gguf",
-          "bytes": 67320654624,
-          "sha256": "4055b0e47f604e11babdcadb19739acbb456f62e97e2023c5fd522f3190ba22b",
-          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00002-of-00007.gguf"
-        },
-        {
-          "repo": "bartowski/Hy4-flash-GGUF",
-          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
-          "path": "Hy4-flash-Q8_0-00003-of-00007.gguf",
-          "bytes": 39418348896,
-          "sha256": "9a71a83d395843664879fe60b3bf3ed5f3d17b4e7d7ef0d3de3d8414e141c0ce",
-          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00003-of-00007.gguf"
-        },
-        {
-          "repo": "bartowski/Hy4-flash-GGUF",
-          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
-          "path": "Hy4-flash-Q8_0-00004-of-00007.gguf",
-          "bytes": 38861530464,
-          "sha256": "093c41f814dd4b796014444c50b79588f35a4042337cce1f9224205e6e27f430",
-          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00004-of-00007.gguf"
-        },
-        {
-          "repo": "bartowski/Hy4-flash-GGUF",
-          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
-          "path": "Hy4-flash-Q8_0-00005-of-00007.gguf",
-          "bytes": 38810408992,
-          "sha256": "20fbe81494390e144abdd9c888d1f374dd805e002eede6989bf0f846748d6f3b",
-          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00005-of-00007.gguf"
-        },
-        {
-          "repo": "bartowski/Hy4-flash-GGUF",
-          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
-          "path": "Hy4-flash-Q8_0-00006-of-00007.gguf",
-          "bytes": 38732005408,
-          "sha256": "c5b89ac7985ebbd24c0ca46e508c5587c906a52f00ab05ee7c15bb084b92bcd4",
-          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00006-of-00007.gguf"
-        },
-        {
-          "repo": "bartowski/Hy4-flash-GGUF",
-          "revision": "3a28d75e940837c2f9b9bb8d50e0da77fad87455",
-          "path": "Hy4-flash-Q8_0-00007-of-00007.gguf",
-          "bytes": 9276450560,
-          "sha256": "a26425ff2fdf9efec92d999fd6b479995d062dd2afed8dc23c811e18a6a8f6c7",
-          "source_path": "Hy4-flash-Q8_0/Hy4-flash-Q8_0-00007-of-00007.gguf"
-        }
-      ],
-      "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
-      "request_timeout_seconds": 1200
     },
     {
       "id": "mistral-5-nano",

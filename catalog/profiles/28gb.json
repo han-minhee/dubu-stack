@@ -6,11 +6,7 @@
   "default_generation": "gemma-4-31b",
   "live_generation": "qwen4-35b-a3b",
   "minimum_nodes": {
-    "qwen3-8-flash-next": 2,
-    "hy4-flash": 2,
-    "minimax-m3-1-flash": 2,
-    "deepseek-4-1-flash": 4,
-    "inkling-2-small": 4
+    "deepseek-4-1-flash": 4
   },
   "limit_gib": [
     28
@@ -35,28 +31,6 @@
         }
       ],
       "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
-      "request_timeout_seconds": 900
-    },
-    {
-      "id": "inkling-2-mini",
-      "kind": "generation",
-      "placement": "head",
-      "context": 32768,
-      "slots": 1,
-      "cache": "q8",
-      "microbatch": 256,
-      "kv_bytes": 681836544,
-      "files": [
-        {
-          "repo": "unsloth/Inkling-2-Mini-GGUF",
-          "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
-          "path": "Inkling-2-Mini-UD-Q4_K_M.gguf",
-          "bytes": 16610544608,
-          "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
-        }
-      ],
-      "reasoning": "on",
       "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
     },

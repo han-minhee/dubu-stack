@@ -284,7 +284,7 @@ pub struct EvalLayersArgs {
     /// Skip SHA-256 hashing of large local model files
     #[arg(long, default_value_t = false)]
     pub skip_model_hash: bool,
-    /// Output path for BenchmarkRun JSON artifact (compatible with `uma eval compare`)
+    /// Output path for BenchmarkRun JSON artifact (compatible with `dubu eval compare`)
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
     /// Optional Markdown report path

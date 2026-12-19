@@ -221,3 +221,16 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
     assert_eq!(usb4_cfg.usb4_addr.as_deref(), Some("169.254.85.128"));
     Ok(())
 }
+
+#[test]
+fn quantize_size_resolves_single_and_multi_node_tp() -> Result<()> {
+    let single = dubu_core::parse_size_spec_gib("28gb")?;
+    let two_node = dubu_core::parse_size_spec_gib("200gb-2node")?;
+    let four_node = dubu_core::parse_size_spec_gib("400gb-4node")?;
+    assert_eq!(resolve_quantize_tp(None, Some(single)), 1);
+    assert_eq!(resolve_quantize_tp(None, Some(two_node)), 2);
+    assert_eq!(resolve_quantize_tp(None, Some(four_node)), 4);
+    assert_eq!(resolve_quantize_tp(Some(3), Some(single)), 3);
+    assert_eq!(resolve_quantize_tp(None, None), 2);
+    Ok(())
+}

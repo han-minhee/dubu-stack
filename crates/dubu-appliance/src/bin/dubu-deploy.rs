@@ -267,13 +267,71 @@ mod host {
         Ok(())
     }
 
+    fn split_compose_root(args: &[OsString]) -> Result<(PathBuf, Vec<OsString>)> {
+        let mut root: Option<PathBuf> = None;
+        let mut rest = Vec::with_capacity(args.len());
+        let mut i = 0;
+        let mut in_project_opts = true;
+        while i < args.len() {
+            let arg = &args[i];
+            if in_project_opts {
+                if arg == "--root" {
+                    let value = args.get(i + 1).context("missing directory after --root")?;
+                    if root.is_some() {
+                        bail!("--root specified more than once");
+                    }
+                    root = Some(PathBuf::from(value));
+                    i += 2;
+                    continue;
+                }
+                if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("--root=")) {
+                    if value.is_empty() {
+                        bail!("missing directory after --root=");
+                    }
+                    if root.is_some() {
+                        bail!("--root specified more than once");
+                    }
+                    root = Some(PathBuf::from(value));
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    arg.to_str(),
+                    Some(
+                        "-f" | "--file"
+                            | "-p"
+                            | "--project-name"
+                            | "--env-file"
+                            | "--profile"
+                            | "--project-directory"
+                    )
+                ) {
+                    rest.push(arg.clone());
+                    if let Some(next) = args.get(i + 1) {
+                        rest.push(next.clone());
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !arg.to_str().is_some_and(|s| s.starts_with('-')) {
+                    in_project_opts = false;
+                }
+            }
+            rest.push(arg.clone());
+            i += 1;
+        }
+        Ok((root.unwrap_or_else(|| PathBuf::from(".")), rest))
+    }
+
     pub fn run() -> Result<()> {
         let args = env::args_os().skip(1).collect::<Vec<_>>();
         match args.first().and_then(|value| value.to_str()) {
-            Some("compose") if args.get(1).is_some_and(|v| v == "--root") && args.len() >= 3 => {
-                compose(&PathBuf::from(&args[2]), &args[3..])
+            Some("compose") => {
+                let (root, rest) = split_compose_root(&args[1..])?;
+                compose(&root, &rest)
             }
-            Some("compose") => compose(Path::new("."), &args[1..]),
             Some("host-setup") => preflight(&args[1..]),
             _ => bail!(
                 "usage: dubu-deploy compose [--root DIR] [COMPOSE_ARGS...] | host-setup [--write-ttm]"
@@ -284,6 +342,55 @@ mod host {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn split_compose_root_accepts_before_and_after_env_file() -> Result<()> {
+            let before = [
+                "--root",
+                "deploy/compose",
+                "--env-file",
+                "app/.env",
+                "--profile",
+                "head",
+                "up",
+                "-d",
+            ]
+            .map(OsString::from);
+            let (root, rest) = split_compose_root(&before)?;
+            assert_eq!(root, PathBuf::from("deploy/compose"));
+            assert_eq!(
+                rest,
+                ["--env-file", "app/.env", "--profile", "head", "up", "-d"]
+                    .map(OsString::from)
+                    .to_vec()
+            );
+
+            let after = [
+                "--env-file",
+                "app/.env",
+                "--root=deploy/compose",
+                "--profile",
+                "head",
+                "up",
+                "-d",
+            ]
+            .map(OsString::from);
+            let (root2, rest2) = split_compose_root(&after)?;
+            assert_eq!(root2, PathBuf::from("deploy/compose"));
+            assert_eq!(rest2, rest);
+
+            let omitted = ["--profile", "head", "ps"].map(OsString::from);
+            let (root3, rest3) = split_compose_root(&omitted)?;
+            assert_eq!(root3, PathBuf::from("."));
+            assert_eq!(rest3, omitted.to_vec());
+
+            assert!(split_compose_root(&["--root".into()]).is_err());
+            assert!(split_compose_root(&["--root=".into()]).is_err());
+            assert!(
+                split_compose_root(&["--root", "a", "--root", "b"].map(OsString::from)).is_err()
+            );
+            Ok(())
+        }
 
         #[test]
         fn compose_probes_project_args_only() -> Result<()> {

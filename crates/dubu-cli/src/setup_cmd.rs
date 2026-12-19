@@ -21,7 +21,7 @@ pub struct InitArgs {
     /// Setup target: local CLI/server or Linux Docker Compose appliance
     #[arg(long, value_enum, default_value_t = InitModeArg::Local)]
     pub mode: InitModeArg,
-    /// Model alias, Hugging Face repo (owner/repo), or local path to set as default (and pull unless --no-pull)
+    /// Model alias, Hugging Face repo (owner/repo), or local path to set as default (pass --pull to download)
     #[arg(short = 'm', long)]
     pub model: Option<String>,
     /// Skip downloading the starter model during `dubu init`
@@ -57,9 +57,9 @@ pub struct InitArgs {
     /// Disable TLS in generated appliance `.env` (`DUBU_TLS=0`)
     #[arg(long, default_value_t = false)]
     pub no_tls: bool,
-    /// Generate a self-signed loopback TLS certificate with `openssl` (`--mode appliance`)
-    #[arg(long, default_value_t = true)]
-    pub self_signed_tls: bool,
+    /// Skip generating a self-signed loopback TLS certificate with `openssl` (`--mode appliance`)
+    #[arg(long, default_value_t = false)]
+    pub no_self_signed_tls: bool,
     /// Print the generated appliance API key once (`--mode appliance`)
     #[arg(long, default_value_t = false)]
     pub print_key: bool,
@@ -198,20 +198,39 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
 
     match args.mode {
         InitModeArg::Appliance => {
+            let paths = DubuPaths::resolve();
+            let port = args.port.unwrap_or(8000);
             let report = init_appliance(&ApplianceInitOptions {
                 dir: args.dir,
-                hf_repo: hub.repo,
-                hf_revision: hub.revision,
+                hf_repo: hub.repo.clone(),
+                hf_revision: hub.revision.clone(),
                 manifest: args.manifest,
                 image: std::env::var("DUBU_IMAGE").unwrap_or_else(|_| "dubu:local".to_owned()),
-                bind_ip: args.host,
-                port: args.port.unwrap_or(8000),
+                bind_ip: args.host.clone(),
+                port,
                 with_media: args.with_media,
                 tls: !args.no_tls,
-                self_signed_tls: args.self_signed_tls,
+                self_signed_tls: !args.no_self_signed_tls,
                 print_key: args.print_key,
                 force: args.force,
             })?;
+            let state = SetupState {
+                schema: 1,
+                mode: SetupMode::Appliance,
+                hf_repo: hub.repo,
+                hf_revision: hub.revision,
+                model_dir: paths.model_dir,
+                config_path: paths.config_path,
+                default_model: args
+                    .model
+                    .unwrap_or_else(|| DEFAULT_STARTER_MODEL.to_owned()),
+                host: args.host,
+                port,
+                appliance_dir: Some(report.dir.clone()),
+            };
+            if !paths.state_path.exists() || args.force {
+                state.save(&paths.state_path)?;
+            }
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
@@ -583,7 +602,11 @@ pub fn run_models(action: Option<ModelsAction>) -> Result<()> {
             Ok(())
         }
         ModelsAction::Catalog { catalog_dir, json } => {
-            let entries = load_catalog_entries(catalog_dir.as_deref());
+            let mut entries = load_catalog_entries(catalog_dir.as_deref());
+            let has_local_catalog = !entries.is_empty();
+            if !entries.iter().any(|e| e.id == DEFAULT_STARTER_MODEL) {
+                entries.push(dubu_ops::hub::built_in_starter_entry());
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
                 return Ok(());
@@ -600,6 +623,11 @@ pub fn run_models(action: Option<ModelsAction>) -> Result<()> {
                     .and_then(|f| f.repo.as_deref())
                     .unwrap_or(dubu_ops::DEFAULT_HF_REPO);
                 println!("{:<22} {:<12} {:<10} {}", e.id, e.kind, size, repo);
+            }
+            if !has_local_catalog {
+                eprintln!(
+                    "Note: no local catalog/profiles/ found; showing built-in starter model. Set DUBU_HF_REPO or pass --catalog-dir / --from-hub to inspect catalog models."
+                );
             }
             Ok(())
         }
@@ -647,7 +675,7 @@ pub fn prepare_up(args: &UpArgs) -> Result<PreparedUp> {
         && let Some(ref app_dir) = st.appliance_dir
     {
         bail!(
-            "dubu is configured in appliance mode at {}. Start it with `dubu-deploy compose --env-file {}/.env --root deploy/compose --profile head up -d head`, or pass a model to `dubu up <model>` to serve locally.",
+            "dubu is configured in appliance mode at {}. Start it with `dubu-deploy compose --root deploy/compose --env-file {}/.env --profile head up -d head`, or pass a model to `dubu up <model>` to serve locally.",
             app_dir.display(),
             app_dir.display()
         );
@@ -745,12 +773,20 @@ mod tests {
 
     #[test]
     fn cli_aliases_and_args_parse() -> Result<()> {
-        let a = TestCli::try_parse_from(["dubu", "setup", "--mode", "appliance", "--no-tls"])?;
+        let a = TestCli::try_parse_from([
+            "dubu",
+            "setup",
+            "--mode",
+            "appliance",
+            "--no-tls",
+            "--no-self-signed-tls",
+        ])?;
         assert!(matches!(
             a.cmd,
             TestCmd::Init(InitArgs {
                 mode: InitModeArg::Appliance,
                 no_tls: true,
+                no_self_signed_tls: true,
                 ..
             })
         ));
@@ -779,5 +815,44 @@ mod tests {
         let e = TestCli::try_parse_from(["dubu", "check-deps", "--json"])?;
         assert!(matches!(e.cmd, TestCmd::Doctor(DoctorArgs { json: true })));
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_setup_paths_do_not_panic_inside_tokio_runtime() {
+        let missing = std::env::temp_dir().join("dubu-nonexistent-model-fixture.gguf");
+        let pull_args = PullArgs {
+            model: missing.to_string_lossy().into_owned(),
+            id: None,
+            quant: None,
+            hf_repo: Some("dubu-stack/catalog".to_owned()),
+            hf_revision: Some("main".to_owned()),
+            hf_token: None,
+            catalog_dir: None,
+            from_hub: false,
+            quiet: true,
+            json: false,
+        };
+        let res = tokio::task::spawn_blocking(move || run_pull(pull_args))
+            .await
+            .unwrap();
+        assert!(res.is_err());
+
+        let up_args = UpArgs {
+            model: Some(missing.to_string_lossy().into_owned()),
+            pull: false,
+            host: None,
+            port: None,
+            ctx: None,
+            max_batch: None,
+            kv_dtype: None,
+            no_repack: false,
+            lazy: false,
+            hf_repo: None,
+            hf_revision: None,
+        };
+        let res_up = tokio::task::spawn_blocking(move || prepare_up(&up_args))
+            .await
+            .unwrap();
+        assert!(res_up.is_err());
     }
 }

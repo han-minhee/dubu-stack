@@ -89,7 +89,19 @@ pub fn recommend_model(allocatable_gib: f64, catalog: &[CatalogModelEntry]) -> M
             .unwrap_or_else(|| DEFAULT_STARTER_MODEL.to_owned())
     };
 
-    let (recommended, reason) = if allocatable_gib >= 48.0 && has("gemma-4-31b") {
+    let (recommended, reason) = if allocatable_gib >= 96.0 && has("deepseek-4-1-flash") {
+        (
+            "deepseek-4-1-flash".to_owned(),
+            format!(
+                "{allocatable_gib:.1} GiB allocatable fits flagship MoE weights and extended context"
+            ),
+        )
+    } else if allocatable_gib >= 64.0 && has("mistral-5-nano") {
+        (
+            "mistral-5-nano".to_owned(),
+            format!("{allocatable_gib:.1} GiB allocatable fits MXFP4 MoE weights with headroom"),
+        )
+    } else if allocatable_gib >= 48.0 && has("gemma-4-31b") {
         (
             "gemma-4-31b".to_owned(),
             format!(
@@ -101,17 +113,25 @@ pub fn recommend_model(allocatable_gib: f64, catalog: &[CatalogModelEntry]) -> M
             "qwen4-35b-a3b".to_owned(),
             format!("{allocatable_gib:.1} GiB allocatable fits 35B MoE weights comfortably"),
         )
-    } else if allocatable_gib >= 12.0 && has("gemma-4-e4b-it") {
+    } else if allocatable_gib >= 24.0 && has("gemma-4-31b") {
         (
-            "gemma-4-e4b-it".to_owned(),
-            format!(
-                "{allocatable_gib:.1} GiB allocatable fits ~4.5 GiB IQ4_NL weights with generous KV headroom"
-            ),
+            "gemma-4-31b".to_owned(),
+            format!("{allocatable_gib:.1} GiB allocatable fits Q4_K_M weights (~18 GiB)"),
+        )
+    } else if allocatable_gib >= 24.0 && has("qwen4-35b-a3b") {
+        (
+            "qwen4-35b-a3b".to_owned(),
+            format!("{allocatable_gib:.1} GiB allocatable fits 35B MoE with lazy table offload"),
         )
     } else {
+        let label = if starter == DEFAULT_STARTER_MODEL {
+            "fast verified starter model (0.6 GiB)".to_owned()
+        } else {
+            format!("catalog starter fallback ({starter})")
+        };
         (
             starter.clone(),
-            format!("{allocatable_gib:.1} GiB allocatable: fast verified starter model (0.6 GiB)"),
+            format!("{allocatable_gib:.1} GiB allocatable: {label}"),
         )
     };
 
@@ -357,7 +377,7 @@ pub fn init_appliance(opts: &ApplianceInitOptions) -> Result<ApplianceInitReport
             opts.image
         ),
         format!(
-            "dubu-deploy compose --env-file {} --root deploy/compose --profile {profile} up -d {target_service}",
+            "dubu-deploy compose --root deploy/compose --env-file {} --profile {profile} up -d {target_service}",
             env_file.display()
         ),
     ];
@@ -550,14 +570,6 @@ mod tests {
     fn recommend_model_scales_with_memory() {
         let mut catalog = vec![built_in_starter_entry()];
         catalog.push(CatalogModelEntry {
-            id: "gemma-4-e4b-it".to_owned(),
-            kind: "generation".to_owned(),
-            context: Some(32768),
-            approx_gib: Some(4.5),
-            source: "test".to_owned(),
-            files: vec![],
-        });
-        catalog.push(CatalogModelEntry {
             id: "gemma-4-31b".to_owned(),
             kind: "generation".to_owned(),
             context: Some(32768),
@@ -565,12 +577,23 @@ mod tests {
             source: "test".to_owned(),
             files: vec![],
         });
+        catalog.push(CatalogModelEntry {
+            id: "mistral-5-nano".to_owned(),
+            kind: "generation".to_owned(),
+            context: Some(32768),
+            approx_gib: Some(55.8),
+            source: "test".to_owned(),
+            files: vec![],
+        });
 
         assert_eq!(recommend_model(8.0, &catalog).recommended, "qwen3-0.6b");
+        assert_eq!(recommend_model(28.0, &catalog).recommended, "gemma-4-31b");
         assert_eq!(
-            recommend_model(24.0, &catalog).recommended,
-            "gemma-4-e4b-it"
+            recommend_model(110.0, &catalog).recommended,
+            "mistral-5-nano"
         );
-        assert_eq!(recommend_model(110.0, &catalog).recommended, "gemma-4-31b");
+        let fallback = recommend_model(8.0, &catalog[1..]);
+        assert_eq!(fallback.recommended, "gemma-4-31b");
+        assert!(!fallback.reason.contains("0.6 GiB"));
     }
 }
