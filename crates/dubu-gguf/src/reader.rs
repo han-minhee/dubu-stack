@@ -386,7 +386,7 @@ impl GgufFile {
             .fold(0usize, |acc, t| acc.saturating_add(t.byte_len))
     }
 
-    /// Compute a lightweight fingerprint for `.dubu-soa` invalidation without hashing gigabytes.
+    /// Compute a lightweight fingerprint for `.dubu-cache` invalidation without hashing gigabytes.
     pub fn fingerprint(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mut mix = |bytes: &[u8]| {

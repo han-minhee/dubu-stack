@@ -251,7 +251,7 @@ mod tests {
         let rep = repack_q4_k(&raw, 2, 256).unwrap();
 
         let dir = std::env::temp_dir();
-        let path = dir.join("dubu_core_test_cache.dubu-soa");
+        let path = dir.join("dubu_core_test_cache.dubu-cache");
         write_dubu_cache(
             &path,
             0x1234_5678,
