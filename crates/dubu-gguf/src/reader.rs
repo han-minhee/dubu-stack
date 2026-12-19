@@ -499,6 +499,10 @@ fn parse_shard(buf: &[u8], shard_idx: usize) -> Result<(GgufMetadata, Vec<GgufTe
             })?;
             dims.push(d);
         }
+        // GGML writers may pad 1D/2D tensors with trailing singleton dimensions (e.g. [K, M, 1, 1]).
+        while dims.len() > 1 && dims.last() == Some(&1) {
+            dims.pop();
+        }
         let ggml_type = GgmlType::from_u32(c.read_u32()?)?;
         let offset_u64 = c.read_u64()?;
         let offset = usize::try_from(offset_u64).map_err(|_| {
