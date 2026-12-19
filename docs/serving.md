@@ -13,7 +13,7 @@ OpenAI-compatible server for four core models (`20gb`–`480gb` tiers).
 
 ```sh
 dubu up                                                                # default model
-dubu serve -m /path/to/model.dubu --host 127.0.0.1 --port 8080         # direct file
+dubu serve -m /path/to/model.dubu --host 0.0.0.0 --port 13828         # direct file
 dubu serve -m /path/to/qwen4-20gb.dubu --ssd-offload ssd               # SSD PLE tables
 dubu quantize -i /path/to/model.gguf -o ./model-28gb --size 28gb --recipe budget --block-ldlq
 ```
@@ -21,7 +21,7 @@ dubu quantize -i /path/to/model.gguf -o ./model-28gb --size 28gb --recipe budget
 `PlatformComputePlan` sets batch caps, chunking, and KV fallback (`q8 -> q4`) automatically.
 
 ```sh
-curl http://127.0.0.1:8080/v1/chat/completions \
+curl http://127.0.0.1:13828/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
 ```

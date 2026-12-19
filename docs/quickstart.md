@@ -10,7 +10,7 @@ cargo build --locked --release -p dubu-cli
 ./target/release/dubu up
 ```
 
-`dubu init --pull` writes hardware defaults and downloads `qwen3-0.6b` (`Qwen3-0.6B-Q8_0.gguf`). `dubu up` serves the OpenAI-compatible API at `http://127.0.0.1:8080/v1`.
+`dubu init --pull` writes hardware defaults and downloads `qwen3-0.6b` (`Qwen3-0.6B-Q8_0.gguf`). `dubu up` binds to `0.0.0.0:13828` by default and serves the OpenAI-compatible API at `http://127.0.0.1:13828/v1`.
 
 Pull any other GGUF from Hugging Face directly:
 
@@ -35,4 +35,4 @@ cargo build --locked --release -p dubu-cli
 ./target/release/dubu run -m /path/to/Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 8
 ```
 
-On PowerShell, run `.\target\release\dubu.exe`. Run `dubu serve -m /path/to/Qwen3-0.6B-Q8_0.gguf` for `http://127.0.0.1:8080/v1/models`, or see [the Linux appliance guide](deployment.md) for TLS, auth, and ComfyUI.
+On PowerShell, run `.\target\release\dubu.exe`. Run `dubu serve -m /path/to/Qwen3-0.6B-Q8_0.gguf` (binds `0.0.0.0:13828`, reachable locally at `http://127.0.0.1:13828/v1/models`), or see [the Linux appliance guide](deployment.md) for TLS, auth, and ComfyUI.

@@ -53,7 +53,7 @@ pub struct EvalRunArgs {
     /// Local GGUF or .dubu model path (native dubu-engine target)
     #[arg(short = 'm', long)]
     pub model: Option<PathBuf>,
-    /// HTTP OpenAI/llama.cpp server base URL (e.g. http://127.0.0.1:8080)
+    /// HTTP OpenAI/llama.cpp server base URL (e.g. http://127.0.0.1:13828)
     #[arg(long)]
     pub endpoint: Option<String>,
     /// Model ID sent to HTTP endpoint

@@ -16,6 +16,9 @@ const DEFAULT_APPLIANCE_MANIFEST: &str = include_str!("../assets/qwen3-1-node.js
 const DEFAULT_APPLIANCE_IMAGE: &str = "dubu:local";
 const DEFAULT_COMFY_IMAGE: &str = "dubu-image-comfy:gfx1151";
 
+pub const DEFAULT_SERVER_HOST: &str = "0.0.0.0";
+pub const DEFAULT_SERVER_PORT: u16 = 13828;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SetupMode {
@@ -158,8 +161,8 @@ impl Default for LocalInitOptions {
             hf_repo: DEFAULT_HF_REPO.to_owned(),
             hf_revision: DEFAULT_HF_REVISION.to_owned(),
             default_model: DEFAULT_STARTER_MODEL.to_owned(),
-            host: "127.0.0.1".to_owned(),
-            port: 8080,
+            host: DEFAULT_SERVER_HOST.to_owned(),
+            port: DEFAULT_SERVER_PORT,
             force: false,
         }
     }
@@ -595,5 +598,16 @@ mod tests {
         let fallback = recommend_model(8.0, &catalog[1..]);
         assert_eq!(fallback.recommended, "gemma-4-31b");
         assert!(!fallback.reason.contains("0.6 GiB"));
+    }
+
+    #[test]
+    fn default_bind_options_match_local_and_appliance_contracts() {
+        let local = LocalInitOptions::default();
+        assert_eq!(local.host, "0.0.0.0");
+        assert_eq!(local.port, 13828);
+
+        let appliance = ApplianceInitOptions::default();
+        assert_eq!(appliance.bind_ip, "127.0.0.1");
+        assert_eq!(appliance.port, 8000);
     }
 }
