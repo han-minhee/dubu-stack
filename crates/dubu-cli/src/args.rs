@@ -356,6 +356,12 @@ pub(crate) enum Commands {
         /// Optional running Dubu server URL (defaults to DUBU_URL, dubu.json, or http://127.0.0.1:13828)
         #[arg(long)]
         url: Option<String>,
+        /// Optional local catalog directory override
+        #[arg(long)]
+        catalog_dir: Option<PathBuf>,
+        /// Optional Hugging Face catalog repository override (defaults to DUBU_HF_REPO, dubu.json, or dubu-stack/catalog)
+        #[arg(long)]
+        hf_repo: Option<String>,
     },
     /// Show live server status, active models, hardware fit, and workspace state
     Status {

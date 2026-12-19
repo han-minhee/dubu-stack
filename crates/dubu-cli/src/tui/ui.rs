@@ -193,9 +193,18 @@ fn render_header(frame: &mut Frame, app: &AppState, area: Rect) {
 }
 
 fn render_home(frame: &mut Frame, app: &AppState, area: Rect) {
+    let show_catalog = area.height >= 16;
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .constraints(if show_catalog {
+            vec![
+                Constraint::Length(3),
+                Constraint::Length(7),
+                Constraint::Min(6),
+            ]
+        } else {
+            vec![Constraint::Length(3), Constraint::Min(6)]
+        })
         .split(area);
 
     // Single sleek memory gauge
@@ -399,6 +408,66 @@ fn render_home(frame: &mut Frame, app: &AppState, area: Rect) {
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(right_card, cards[1]);
+
+    if show_catalog {
+        let header = Row::new(vec!["MODEL", "SIZE", "FIT", "SPEED", "STATUS"])
+            .style(theme::label().add_modifier(Modifier::BOLD));
+        let catalog_rows: Vec<Row> = app
+            .models
+            .iter()
+            .map(|m| {
+                let id = if m.recommended {
+                    format!("{} *", m.id)
+                } else {
+                    m.id.clone()
+                };
+                let size = m
+                    .size_gib
+                    .map(|g| format!("{g:.1} GiB"))
+                    .unwrap_or_else(|| "—".to_owned());
+                let fit_label = match &m.verdict {
+                    FitVerdict::FitsInUma => "Fits",
+                    FitVerdict::StreamsFromSsd { .. } => "SSD",
+                    FitVerdict::DoesNotFit { .. } => "Too big",
+                };
+                let state = if m.loaded {
+                    "Loaded"
+                } else if m.installed {
+                    "Ready"
+                } else {
+                    "—"
+                };
+                Row::new(vec![
+                    id,
+                    size,
+                    fit_label.to_owned(),
+                    output::format_speed(m.est_decode_tok_s),
+                    state.to_owned(),
+                ])
+            })
+            .collect();
+        let table = Table::new(
+            catalog_rows,
+            [
+                Constraint::Min(22),
+                Constraint::Length(10),
+                Constraint::Length(8),
+                Constraint::Length(12),
+                Constraint::Length(8),
+            ],
+        )
+        .header(header)
+        .block(
+            Block::default()
+                .title(Span::styled(
+                    format!(" Catalog · {} ({}) ", app.catalog_label, app.models.len()),
+                    theme::title(),
+                ))
+                .borders(Borders::ALL)
+                .border_style(theme::border()),
+        );
+        frame.render_widget(table, rows[2]);
+    }
 }
 
 fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
@@ -421,20 +490,27 @@ fn render_models(frame: &mut Frame, app: &AppState, area: Rect) {
             Span::styled("▏", theme::title()),
             Span::styled("   (Enter keep · Esc clear)", theme::label()),
         ]),
-        _ => Line::from(vec![
-            Span::styled(" Filter: ", theme::label()),
-            Span::styled(app.model_filter.label(), theme::key_hint()),
-            Span::raw("   "),
-            Span::styled("Search: ", theme::label()),
-            Span::styled(
+        _ => {
+            let mut spans = Vec::new();
+            if outer[0].width >= 80 {
+                spans.push(Span::styled(" Catalog: ", theme::label()));
+                spans.push(Span::styled(&app.catalog_label, theme::value()));
+                spans.push(Span::raw("   "));
+            }
+            spans.push(Span::styled(" Filter: ", theme::label()));
+            spans.push(Span::styled(app.model_filter.label(), theme::key_hint()));
+            spans.push(Span::raw("   "));
+            spans.push(Span::styled("Search: ", theme::label()));
+            spans.push(Span::styled(
                 if app.search_query.is_empty() {
                     "(press /)"
                 } else {
                     app.search_query.as_str()
                 },
                 theme::value(),
-            ),
-        ]),
+            ));
+            Line::from(spans)
+        }
     };
     frame.render_widget(Paragraph::new(filter_line), outer[0]);
 

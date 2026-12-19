@@ -401,7 +401,149 @@ pub fn find_checkout_catalog_dir() -> Option<PathBuf> {
     None
 }
 
+mod embedded_catalog {
+    include!(concat!(env!("OUT_DIR"), "/embedded_catalog.rs"));
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CatalogSnapshot {
+    pub label: String,
+    pub entries: Vec<CatalogModelEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedRemoteCatalog {
+    schema: u32,
+    repo: String,
+    revision: String,
+    entries: Vec<CatalogModelEntry>,
+}
+
+fn catalog_cache_path(paths: &DubuPaths) -> PathBuf {
+    paths.home_dir.join("catalog-cache.json")
+}
+
+fn load_cached_remote_catalog(
+    paths: &DubuPaths,
+    hub: &HubConfig,
+) -> Option<Vec<CatalogModelEntry>> {
+    let raw = fs::read(catalog_cache_path(paths)).ok()?;
+    let cached: CachedRemoteCatalog = serde_json::from_slice(&raw).ok()?;
+    if cached.schema == 1
+        && cached.repo == hub.repo
+        && cached.revision == hub.revision
+        && !cached.entries.is_empty()
+    {
+        Some(cached.entries)
+    } else {
+        None
+    }
+}
+
+fn save_cached_remote_catalog(
+    paths: &DubuPaths,
+    hub: &HubConfig,
+    entries: &[CatalogModelEntry],
+) -> Result<()> {
+    fs::create_dir_all(&paths.home_dir)?;
+    let path = catalog_cache_path(paths);
+    let cached = CachedRemoteCatalog {
+        schema: 1,
+        repo: hub.repo.clone(),
+        revision: hub.revision.clone(),
+        entries: entries.to_vec(),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(&paths.home_dir)?;
+    serde_json::to_writer_pretty(&mut tmp, &cached)?;
+    tmp.write_all(b"\n")?;
+    tmp.flush()?;
+    atomic_replace_file(tmp.path(), &path)
+}
+
+pub fn load_embedded_catalog_entries() -> Vec<CatalogModelEntry> {
+    let mut by_id: BTreeMap<String, CatalogModelEntry> = BTreeMap::new();
+    let selection = embedded_catalog::EMBEDDED_GENERATION_JSON
+        .map(|raw| serde_json::from_str::<HashSet<String>>(raw).unwrap_or_default());
+    for (label, raw) in embedded_catalog::EMBEDDED_PROFILE_MANIFESTS {
+        for entry in parse_catalog_manifest_bytes(raw.as_bytes(), label) {
+            if entry.kind != "generation"
+                || selection.as_ref().is_none_or(|ids| ids.contains(&entry.id))
+            {
+                merge_catalog_entry(&mut by_id, entry);
+            }
+        }
+    }
+    by_id.into_values().collect()
+}
+
+pub fn resolve_selected_hub(
+    paths: &DubuPaths,
+    repo_override: Option<&str>,
+    revision_override: Option<&str>,
+) -> Result<HubConfig> {
+    let saved = crate::setup::SetupState::load(&paths.state_path)
+        .ok()
+        .flatten();
+    let repo = first_non_empty(&[
+        repo_override.map(str::to_owned),
+        env::var("DUBU_HF_REPO").ok(),
+        env::var("HF_REPO").ok(),
+        saved.as_ref().map(|s| s.hf_repo.clone()),
+    ]);
+    let revision = first_non_empty(&[
+        revision_override.map(str::to_owned),
+        env::var("DUBU_HF_REVISION").ok(),
+        env::var("HF_REVISION").ok(),
+        saved.as_ref().map(|s| s.hf_revision.clone()),
+    ]);
+    HubConfig::from_env(repo.as_deref(), revision.as_deref(), None, None)
+}
+
+pub fn load_selected_catalog_local(
+    paths: &DubuPaths,
+    catalog_dir: Option<&Path>,
+    hub: &HubConfig,
+) -> CatalogSnapshot {
+    if let Some(dir) = catalog_dir {
+        return CatalogSnapshot {
+            label: dir.display().to_string(),
+            entries: load_catalog_entries(Some(dir)),
+        };
+    }
+    if let Some(entries) = load_cached_remote_catalog(paths, hub) {
+        return CatalogSnapshot {
+            label: hub.repo.clone(),
+            entries,
+        };
+    }
+    if let Some(dir) = find_checkout_catalog_dir() {
+        let entries = load_catalog_entries(Some(&dir));
+        if !entries.is_empty() {
+            return CatalogSnapshot {
+                label: format!("{} (local)", hub.repo),
+                entries,
+            };
+        }
+    }
+    CatalogSnapshot {
+        label: format!("{} (built-in)", hub.repo),
+        entries: load_embedded_catalog_entries(),
+    }
+}
+
+pub fn refresh_remote_catalog(paths: &DubuPaths, hub: &HubConfig) -> Result<CatalogSnapshot> {
+    let entries = fetch_remote_catalog(hub)?;
+    let _ = save_cached_remote_catalog(paths, hub, &entries);
+    Ok(CatalogSnapshot {
+        label: hub.repo.clone(),
+        entries,
+    })
+}
+
 pub fn load_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry> {
+    if catalog_dir.is_none() && find_checkout_catalog_dir().is_none() {
+        return load_embedded_catalog_entries();
+    }
     let mut by_id: BTreeMap<String, CatalogModelEntry> = BTreeMap::new();
 
     let resolved = catalog_dir
@@ -1621,6 +1763,50 @@ mod tests {
                 .join("model-q8-0/model-Q8_0.gguf.part")
                 .exists()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_catalog_contains_selected_generation_models() {
+        let entries = load_embedded_catalog_entries();
+        let gen_ids: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| e.kind == "generation")
+            .map(|e| e.id.as_str())
+            .collect();
+        let expected: std::collections::BTreeSet<&str> = [
+            "deepseek-4-1-flash",
+            "gemma-4-31b",
+            "mistral-5-nano",
+            "qwen4-35b-a3b",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(gen_ids, expected);
+    }
+
+    #[test]
+    fn selected_catalog_cache_matches_repo_and_revision() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = DubuPaths::from_home(tmp.path().to_path_buf());
+        let hub = HubConfig::from_env(Some("org/custom-catalog"), Some("main"), None, None)?;
+        let cached_entries = vec![CatalogModelEntry {
+            id: "muse-glimmer".to_owned(),
+            kind: "generation".to_owned(),
+            context: Some(32768),
+            approx_gib: Some(12.0),
+            source: "hf:org/custom-catalog".to_owned(),
+            files: vec![],
+        }];
+        save_cached_remote_catalog(&paths, &hub, &cached_entries)?;
+
+        let loaded = load_selected_catalog_local(&paths, None, &hub);
+        assert_eq!(loaded.label, "org/custom-catalog");
+        assert_eq!(loaded.entries, cached_entries);
+
+        let other_hub = HubConfig::from_env(Some("org/other-catalog"), Some("main"), None, None)?;
+        let other_loaded = load_selected_catalog_local(&paths, None, &other_hub);
+        assert_ne!(other_loaded.entries, cached_entries);
         Ok(())
     }
 }
