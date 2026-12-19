@@ -15,18 +15,18 @@ export const DOCS_NAV: DocNavSection[] = [
     items: [
       {
         slug: 'setup',
-        label: 'Install & setup',
-        summary: 'Install dubu, verify GPU drivers, and pull models.',
+        label: 'Install',
+        summary: 'Install dubu and pull a model.',
       },
       {
         slug: 'serving',
         label: 'Serve models',
-        summary: 'Serve Qwen4, Gemma 4, Mistral 5 Nano, and DeepSeek V4.1 Flash locally, over USB4, or with Docker.',
+        summary: 'Run Qwen4, Gemma 4, Mistral 5 Nano, and DeepSeek V4.1 Flash.',
       },
       {
         slug: 'why-dubu',
         label: 'Why Dubu',
-        summary: 'UMA quantizations, rotated KV cache, and kernel optimizations for integrated GPUs.',
+        summary: 'UMA quantizations, rotated KV, and kernel tuning.',
       },
     ],
   },
@@ -36,12 +36,12 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'systems',
         label: 'Tested systems',
-        summary: 'Verified builds and throughput on Strix Halo, Radeon 890M, Apple M4, and Snapdragon X2.',
+        summary: 'Verified builds and throughput on four UMA systems.',
       },
       {
         slug: 'usb4',
         label: 'Multi-node USB4',
-        summary: 'Split large models across two hosts over USB4-RDMA or cross-OS USB4-IP.',
+        summary: 'Run one model across two hosts over USB4.',
       },
     ],
   },
