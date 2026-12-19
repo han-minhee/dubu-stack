@@ -4,34 +4,68 @@ Dubu runs standard GGUF models directly and uses `.dubu` as its native unified-m
 
 ## Model formats
 
-| Format | Usage |
-| --- | --- |
-| **`.gguf`** | Run directly with `dubu serve` / `dubu run`, or convert with `dubu quantize`. |
-| **`.dubu`** | Native UMA-aligned container (`DUBU` magic). |
-| **Safetensors dir** | Input directory with `model.safetensors.index.json` for `dubu quantize`. |
+| Format | Input | Serve directly | Quantize input |
+| --- | --- | :---: | :---: |
+| **GGUF** | `.gguf` | Yes | Yes |
+| **Dubu native** | `.dubu` | Yes | No |
+| **Safetensors** | Dir with `model.safetensors.index.json` | No | Yes |
 
 ## Supported quantizations
 
-| Scope | Formats |
-| --- | --- |
-| **GGUF weights** | `F32`, `F16`, `BF16`, `F8_E4M3`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ4_NL`, `MXFP4`, `NVFP4` |
-| **Dubu native (`.dubu`)** | `DQ2_64`, `DQ2`, `DQ3`, `DQ3X`, `DQ4`, `DQ4R`, `DQ5`, `DQ6`, `DQ8` (mixed per tensor via `dubu quantize --size <SIZE> --recipe budget`) |
-| **KV cache (`--kv-dtype`)** | `f16`, `q8` (default), plus rotated `q4`, `k4v3`, `k4v2` on supported models |
+### GGUF weights
+
+| Family | Formats | Notes |
+| --- | --- | --- |
+| **Float & FP8** | `F32`, `F16`, `BF16`, `F8_E4M3` | Full, half, and 8-bit floating point |
+| **Legacy GGML** | `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0` | Fixed-block integer quantization |
+| **K-quants** | `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` | Super-block mixed quantization |
+| **I-quants** | `IQ3_XXS`, `IQ4_NL` | Low-bit importance quantization |
+| **FP4** | `MXFP4`, `NVFP4` | Microscaled 4-bit floating point |
+
+### Dubu native (`.dubu`)
+
+| Format | Precision | Role |
+| --- | --- | --- |
+| `DQ2_64` | 2-bit (64-block) | Compact cold experts |
+| `DQ2` | 2-bit | Low-bit experts |
+| `DQ3` | 3-bit | Mid-tier weights and experts |
+| `DQ3X` | 3-bit + outliers | Heavy-tailed 3-bit layers |
+| `DQ4` | 4-bit (progressive) | Default UMA 4-bit weights |
+| `DQ4R` | 4-bit (residual) | Two-stage residual 4-bit |
+| `DQ5` | 5-bit | Sensitive layers |
+| `DQ6` | 6-bit | Near-lossless layers |
+| `DQ8` | 8-bit | High-precision layers |
+
+### KV cache (`--kv-dtype`)
+
+| Flag | Precision | Notes |
+| --- | --- | --- |
+| `f16` | 16-bit float | Uncompressed baseline |
+| `q8` | 8-bit | Default on all models |
+| `q4` | 4-bit (rotated) | Compact long-context cache on supported models |
+| `k4v3` | 4-bit K / 3-bit V (rotated) | Lower memory with balanced quality |
+| `k4v2` | 4-bit K / 2-bit V (rotated) | Maximum context compression |
 
 ## `.dubu` file structure
 
-Pass a `.dubu` directory to `dubu serve -m <dir>` and Dubu resolves files by role from their filename:
+Pass a `.dubu` directory to `dubu serve -m <dir>` and Dubu resolves files automatically by filename:
+
+| Filename pattern | Role | When used |
+| --- | --- | --- |
+| `model.dubu` or `<name>.dubu` | Model weights | Single-node serving |
+| `rank<r>-of-<w>.dubu` | Rank shard | Multi-node serving (rank `r` of `w`) |
+| `engram.dubu` | Engram table | Optional offloaded table (auto-detected) |
 
 ```text
 # Single-node
 model-dir/
-  model.dubu             # or <name>.dubu
+  model.dubu
 
 # Multi-node with offloaded Engram table
 model-dir/
-  rank0-of-2.dubu        # rank 0 weights (or <stem>.rank0-of-2.dubu)
-  rank1-of-2.dubu        # rank 1 weights (or <stem>.rank1-of-2.dubu)
-  engram.dubu            # optional Engram table, auto-detected beside weights
+  rank0-of-2.dubu
+  rank1-of-2.dubu
+  engram.dubu
 ```
 
 Inside each `.dubu` file:
@@ -42,10 +76,11 @@ Inside each `.dubu` file:
 
 ## Sidecar files
 
-| Extension | Purpose |
-| --- | --- |
-| `.dubu-soa` | Cached GPU-repacked sidecar to speed up repeated `.gguf` loads. |
-| `.dubu-npu` | Compiled NPU context cache. |
-| `.dubu-log` / `.dubu-act` | Reference logits and activation snapshots for `dubu eval`. |
+| Extension | Created by | Purpose |
+| --- | --- | --- |
+| `.dubu-soa` | `dubu repack` / GGUF load | Cached GPU-repacked weights for faster `.gguf` loads |
+| `.dubu-npu` | NPU runtime | Compiled NPU context cache |
+| `.dubu-log` | `dubu eval` | Reference logits snapshot |
+| `.dubu-act` | `dubu eval` | Reference layer-activation snapshot |
 
 [Serve models](serving.md) · [Why Dubu](why-dubu.md) · [Multi-node USB4](usb4.md)
