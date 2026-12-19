@@ -16,9 +16,7 @@ use dubu_bench::behavioral::{
     analyze_degeneracy, compare_behavioral,
 };
 use dubu_bench::corpora::{EvalCorpus, default_greedy_prompts};
-use dubu_bench::external::{
-    ingest_dubu_llm, ingest_evalplus, ingest_livecodebench, ingest_lm_eval,
-};
+use dubu_bench::external::{ingest_evalplus, ingest_livecodebench, ingest_lm_eval};
 use dubu_bench::gate::{GatePolicy, GatePreset, ProvenanceCheckOptions, compare_runs};
 use dubu_bench::layer_bench::{EvalScope, LayerBenchConfig, LayerSelection};
 use dubu_bench::logits::{
@@ -240,41 +238,6 @@ fn external_harness_ingestion_all_formats() {
     assert!((lcb.headline_metrics["pass_at_1"] - 0.5).abs() < 1e-9);
     assert_eq!(lcb.task_outcomes.len(), 2);
 
-    let uma_dir = dir.join("dubu_llm_art");
-    std::fs::create_dir_all(uma_dir.join("ppl")).unwrap();
-    std::fs::write(
-        uma_dir.join("humaneval.json"),
-        serde_json::to_vec(&json!({
-            "rows": [
-                {"task_id": "HE/0", "passed": true},
-                {"task_id": "HE/1", "passed": true}
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        uma_dir.join("canaries.json"),
-        serde_json::to_vec(&json!({
-            "status": "ok",
-            "rows": [{
-                "workload": {"prompt": "json"},
-                "requests": [{"correct": true}, {"correct": false}]
-            }]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        uma_dir.join("ppl").join("en.log"),
-        "perplexity: calculating perplexity over 10 chunks, n_ctx=4096\nFinal estimate: PPL = 6.1234 +/- 0.1\n",
-    )
-    .unwrap();
-    let ul = ingest_dubu_llm(&uma_dir).unwrap();
-    assert!((ul.headline_metrics["humaneval_pass_at_1"] - 1.0).abs() < 1e-9);
-    assert!((ul.headline_metrics["canary_pass_rate"] - 0.5).abs() < 1e-9);
-    assert!((ul.headline_metrics["ppl_en"] - 6.1234).abs() < 1e-6);
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -467,7 +430,7 @@ fn pareto_frontier_and_gates_work_accurately() {
     );
     assert!(!fail_cmp.passed);
 
-    // Legacy KV dtype aliases match canonical names during provenance checks.
+    // Legacy KV dtype aliases are rejected during strict provenance checks.
     let legacy_base = synthetic_run("legacy-base", "Q8_0", 10_000, 20.0, 5.00, Some(0.0), 10);
     let alias_cmp = compare_runs(
         &legacy_base,
@@ -475,8 +438,8 @@ fn pareto_frontier_and_gates_work_accurately() {
         &strict,
         &ProvenanceCheckOptions::default(),
     );
-    assert!(alias_cmp.provenance_ok);
-    assert!(alias_cmp.passed);
+    assert!(!alias_cmp.provenance_ok);
+    assert!(!alias_cmp.passed);
 
     // KV dtype mismatch fails unless allow_kv_change is set.
     let r_q4h_kv = synthetic_run("kv-q4h", "Q4", 10_000, 25.0, 5.01, Some(0.003), 10);

@@ -771,7 +771,6 @@ fn kv_bytes(model: &Model, fields: &Fields) -> Result<u64> {
         microbatch: model.microbatch.unwrap_or(256).into(),
         kind: match model.cache {
             Cache::F16 => 1,
-            Cache::Q4_0 => 2,
             Cache::Q4 | Cache::K4V3 | Cache::K4V2 => 39,
             Cache::Q8 => 8,
         },

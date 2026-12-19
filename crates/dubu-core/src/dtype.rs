@@ -38,23 +38,14 @@ pub enum DType {
     F8_E4M3 = 19,
     IQ3_XXS = 20,
     IQ4_NL = 21,
-    #[serde(alias = "U_PROG24")]
     DQ4 = 12,
-    #[serde(alias = "U2_I8")]
     DQ2 = 22,
-    #[serde(alias = "U3_SLICED")]
     DQ3 = 23,
-    #[serde(alias = "U_SPQ3_LDLQ")]
     DQ3X = 24,
-    #[serde(alias = "U_RES24")]
     DQ4R = 25,
-    #[serde(alias = "U_PROG45")]
     DQ5 = 26,
-    #[serde(alias = "U_PROG46")]
     DQ6 = 27,
-    #[serde(alias = "U8_H")]
     DQ8 = 28,
-    #[serde(alias = "U2_I8_64")]
     DQ2_64 = 29,
 }
 
@@ -260,7 +251,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dtype_names_ids_and_legacy_serde_aliases_roundtrip() {
+    fn dtype_names_ids_and_canonical_serde_roundtrip() {
         let cases = [
             (DType::DQ2_64, 29, "dq2_64", "U2_I8_64", "DQ2_64"),
             (DType::DQ2, 22, "dq2", "U2_I8", "DQ2"),
@@ -280,9 +271,10 @@ mod tests {
             assert_eq!(encoded, format!("\"{canonical_json}\""));
             let decoded_canonical: DType = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded_canonical, dt);
-            let decoded_legacy: DType =
-                serde_json::from_str(&format!("\"{legacy_json}\"")).unwrap();
-            assert_eq!(decoded_legacy, dt);
+            assert!(
+                serde_json::from_str::<DType>(&format!("\"{legacy_json}\"")).is_err(),
+                "legacy alias {legacy_json} must be rejected"
+            );
         }
     }
 }

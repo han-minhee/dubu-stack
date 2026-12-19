@@ -192,9 +192,9 @@ async fn router_rejects_invalid_job_ids_bad_params_and_slowloris_body() {
 
     // Raw TCP tests path-traversal segments verbatim (HTTP client libraries normalize `..`).
     for raw_req in [
-        "GET /media/jobs/.. HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        "GET /media/jobs/../artifact HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        "DELETE /media/jobs/.. HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /v1/media/jobs/.. HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /v1/media/jobs/../artifact HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "DELETE /v1/media/jobs/.. HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     ] {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -210,7 +210,7 @@ async fn router_rejects_invalid_job_ids_bad_params_and_slowloris_body() {
 
     let client = Client::new();
     let bad_resp = client
-        .get(format!("http://{addr}/media/jobs/bad.id"))
+        .get(format!("http://{addr}/v1/media/jobs/bad.id"))
         .send()
         .await
         .unwrap();
@@ -227,7 +227,7 @@ async fn router_rejects_invalid_job_ids_bad_params_and_slowloris_body() {
         json!({"model": "minimax-h3-image", "kind": "cover", "prompt": "cat", "reference_b64": "AQID"}),
     ] {
         let resp = client
-            .post(format!("http://{addr}/media/jobs"))
+            .post(format!("http://{addr}/v1/media/jobs"))
             .json(&bad)
             .send()
             .await
@@ -240,7 +240,7 @@ async fn router_rejects_invalid_job_ids_bad_params_and_slowloris_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut raw = tokio::net::TcpStream::connect(addr).await.unwrap();
         raw.write_all(
-            b"POST /media/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"partial\":",
+            b"POST /v1/media/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"partial\":",
         )
         .await
         .unwrap();

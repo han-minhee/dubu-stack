@@ -32,11 +32,12 @@ pub enum QuantRecipe {
     M31MaxQual,
     M31_1mHq,
     Qwen4_24Gb,
-    Qwen4UProg24,
+    Qwen4Dq4,
     Inkling2Small4NodeHq,
     Ernie55Flash2NodeHq,
     DeepSeek41_2NodeHq,
     Budget,
+    Ladder,
 }
 
 static BLOCK_LDLQ_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -77,18 +78,15 @@ fn use_block_ldlq_or_e2e_qp(cols: usize) -> bool {
 impl QuantRecipe {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "auto" | "m31-maxqual" | "m31-maxqual-256k" => Ok(Self::M31MaxQual),
+            "m31-maxqual" => Ok(Self::M31MaxQual),
             "m31-1m-hq" => Ok(Self::M31_1mHq),
-            "qwen4-24gb" | "qwen4-flex16" => Ok(Self::Qwen4_24Gb),
-            "qwen4-dq4" | "qwen4-uprog24" | "qwen4-flex-fast" | "qwen4-32gb" => {
-                Ok(Self::Qwen4UProg24)
-            }
-            "inkling2-small-4node-hq" | "inkling2-small-hq" => Ok(Self::Inkling2Small4NodeHq),
-            "ernie55-flash-2node-hq" | "ernie55-hq" => Ok(Self::Ernie55Flash2NodeHq),
-            "deepseek41-2node-hq" | "deepseek-v4.1-2node-hq" | "dsv41-2node-hq" => {
-                Ok(Self::DeepSeek41_2NodeHq)
-            }
-            "budget" | "auto-budget" | "ladder" => Ok(Self::Budget),
+            "qwen4-24gb" => Ok(Self::Qwen4_24Gb),
+            "qwen4-dq4" => Ok(Self::Qwen4Dq4),
+            "inkling2-small-4node-hq" => Ok(Self::Inkling2Small4NodeHq),
+            "ernie55-flash-2node-hq" => Ok(Self::Ernie55Flash2NodeHq),
+            "deepseek41-2node-hq" => Ok(Self::DeepSeek41_2NodeHq),
+            "budget" => Ok(Self::Budget),
+            "ladder" => Ok(Self::Ladder),
             other => {
                 bail!(
                     "unknown recipe '{other}' (expected budget, ladder, m31-maxqual, m31-1m-hq, qwen4-24gb, qwen4-dq4, inkling2-small-4node-hq, ernie55-flash-2node-hq, deepseek41-2node-hq)"
@@ -102,11 +100,12 @@ impl QuantRecipe {
             Self::M31MaxQual => "m31-maxqual",
             Self::M31_1mHq => "m31-1m-hq",
             Self::Qwen4_24Gb => "qwen4-24gb",
-            Self::Qwen4UProg24 => "qwen4-dq4",
+            Self::Qwen4Dq4 => "qwen4-dq4",
             Self::Inkling2Small4NodeHq => "inkling2-small-4node-hq",
             Self::Ernie55Flash2NodeHq => "ernie55-flash-2node-hq",
             Self::DeepSeek41_2NodeHq => "deepseek41-2node-hq",
             Self::Budget => "budget",
+            Self::Ladder => "ladder",
         }
     }
 
@@ -194,7 +193,7 @@ impl QuantRecipe {
                         DType::DQ3
                     }
                 }
-                Self::Qwen4UProg24 | Self::Inkling2Small4NodeHq => DType::DQ4,
+                Self::Qwen4Dq4 | Self::Inkling2Small4NodeHq => DType::DQ4,
                 Self::Ernie55Flash2NodeHq => {
                     if name.contains("ffn_down_exps")
                         && layer_idx.is_some_and(|l| !(5..38).contains(&l))
@@ -211,7 +210,7 @@ impl QuantRecipe {
                         DType::DQ2
                     }
                 }
-                Self::Budget => {
+                Self::Budget | Self::Ladder => {
                     if name.contains("ffn_down_exps") {
                         DType::DQ4
                     } else {
@@ -255,11 +254,11 @@ impl QuantRecipe {
                         DType::DQ4
                     }
                 }
-                Self::Qwen4UProg24
+                Self::Qwen4Dq4
                 | Self::Inkling2Small4NodeHq
                 | Self::Ernie55Flash2NodeHq
                 | Self::DeepSeek41_2NodeHq => DType::Q8_0,
-                Self::Budget => {
+                Self::Budget | Self::Ladder => {
                     if name.contains(".attn_v.")
                         || name.contains(".attn_output.")
                         || name.contains(".ssm_out.")
@@ -407,7 +406,7 @@ pub fn run_quantize(args: QuantizeArgs) -> Result<()> {
     };
 
     let use_budget_planner = recipe == QuantRecipe::Budget
-        && !(args.recipe.eq_ignore_ascii_case("ladder") && args.budget_gb.is_none());
+        || (recipe == QuantRecipe::Ladder && args.budget_gb.is_some());
     let resolved = if use_budget_planner {
         let workload = WorkloadClass::parse(&args.workload)?;
         let budget_gb = args.budget_gb.unwrap_or_else(|| {

@@ -59,10 +59,6 @@ fn authorized(headers: &HeaderMap, expected_bearer: Option<&[u8]>) -> bool {
         && auth.next().is_none()
 }
 
-fn norm_path(path: &str) -> &str {
-    path.strip_prefix("/v1").unwrap_or(path)
-}
-
 async fn handle(State(state): State<Arc<MediaRouterState>>, request: Request<Body>) -> Response {
     handle_with_state(&state.service, state.expected_bearer.as_deref(), request).await
 }
@@ -267,7 +263,7 @@ pub async fn handle_with_state(
     request: Request<Body>,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let path = norm_path(parts.uri.path());
+    let path = parts.uri.path();
 
     if parts.method == Method::GET && path == "/health" {
         let health = service.health().await;
@@ -292,16 +288,18 @@ pub async fn handle_with_state(
     }
 
     match (parts.method.clone(), path) {
-        (Method::GET, "/models") => (
+        (Method::GET, "/v1/models") => (
             StatusCode::OK,
             Json(json!({ "object": "list", "data": service.models_status() })),
         )
             .into_response(),
-        (Method::GET, "/loras") => (StatusCode::OK, Json(service.loras_status())).into_response(),
-        (Method::GET, "/audio/voices") => {
+        (Method::GET, "/v1/loras") => {
+            (StatusCode::OK, Json(service.loras_status())).into_response()
+        }
+        (Method::GET, "/v1/audio/voices") => {
             (StatusCode::OK, Json(service.voices_status())).into_response()
         }
-        (Method::GET, "/media/jobs") => match service.list_media_jobs() {
+        (Method::GET, "/v1/media/jobs") => match service.list_media_jobs() {
             Ok(jobs) => (
                 StatusCode::OK,
                 Json(json!({ "object": "list", "data": jobs })),
@@ -309,8 +307,8 @@ pub async fn handle_with_state(
                 .into_response(),
             Err(err) => err.into_response(),
         },
-        (Method::GET, p) if p.starts_with("/media/jobs/") => {
-            let rest = &p["/media/jobs/".len()..];
+        (Method::GET, p) if p.starts_with("/v1/media/jobs/") => {
+            let rest = &p["/v1/media/jobs/".len()..];
             if let Some(job_id) = rest.strip_suffix("/artifact") {
                 if job_id.is_empty() || job_id.contains('/') {
                     return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
@@ -356,8 +354,8 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::DELETE, p) if p.starts_with("/media/jobs/") => {
-            let job_id = &p["/media/jobs/".len()..];
+        (Method::DELETE, p) if p.starts_with("/v1/media/jobs/") => {
+            let job_id = &p["/v1/media/jobs/".len()..];
             if job_id.is_empty() || job_id.contains('/') {
                 return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
                     .into_response();
@@ -374,7 +372,7 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::POST, "/images/generations") => {
+        (Method::POST, "/v1/images/generations") => {
             let payload = match read_json_payload(body).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
@@ -384,7 +382,7 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::POST, "/images/edits") => {
+        (Method::POST, "/v1/images/edits") => {
             let payload = match parse_image_edit_payload(parts, body).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
@@ -394,7 +392,7 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::POST, "/videos/generations") => {
+        (Method::POST, "/v1/videos/generations") => {
             let mut payload = match read_json_payload(body).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
@@ -430,7 +428,7 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::POST, "/media/jobs") => {
+        (Method::POST, "/v1/media/jobs") => {
             let payload = match read_json_payload(body).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
@@ -447,7 +445,7 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::POST, "/audio/speech") => {
+        (Method::POST, "/v1/audio/speech") => {
             let payload = match read_json_payload(body).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
@@ -470,7 +468,7 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::POST, "/audio/transcriptions") => {
+        (Method::POST, "/v1/audio/transcriptions") => {
             let req = match parse_stt_request(parts, body, "transcribe").await {
                 Ok(r) => r,
                 Err(resp) => return resp,
@@ -485,7 +483,7 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
-        (Method::POST, "/audio/translations") => {
+        (Method::POST, "/v1/audio/translations") => {
             let req = match parse_stt_request(parts, body, "translate").await {
                 Ok(r) => r,
                 Err(resp) => return resp,

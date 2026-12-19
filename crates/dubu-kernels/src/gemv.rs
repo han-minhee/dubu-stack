@@ -7553,13 +7553,13 @@ fn gemv_q8_b1_tuning(dev: &UmaDevice, _rows: usize, _cols: usize) -> (u32, u32) 
     static RPP_OV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     static WPG_OV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let rpp_ov = *RPP_OV.get_or_init(|| {
-        std::env::var("UMA_GEMV_RPP")
+        std::env::var("DUBU_GEMV_RPP")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .filter(|&v| matches!(v, 1 | 2 | 4))
     });
     let wpg_ov = *WPG_OV.get_or_init(|| {
-        std::env::var("UMA_GEMV_WPG")
+        std::env::var("DUBU_GEMV_WPG")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .filter(|&v| matches!(v, 1 | 2 | 4))

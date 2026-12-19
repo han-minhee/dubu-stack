@@ -1,35 +1,14 @@
 use std::path::PathBuf;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use dubu_kv::KvDType;
 use dubu_server::{CatalogModel, ModelRole, NpuOffloadConfig, SsdOffloadConfig, SsdOffloadMode};
 
 use crate::catalog::{Cache, Model};
 
-pub fn native_model(model: &Model, path: PathBuf) -> Result<CatalogModel> {
-    native_model_with_role(model, path, ModelRole::default())
-}
-
-pub fn native_model_with_role(
-    model: &Model,
-    path: PathBuf,
-    role: ModelRole,
-) -> Result<CatalogModel> {
-    native_model_with_options(model, path, role, None)
-}
-
-/// Adapt a size-based catalog [`Model`] to the active host's [`dubu_core::PlatformComputePlan`],
-/// clamping `max_batch` to platform-safe watchdog bounds and selecting SSD table residency policy.
-pub fn native_model_for_platform(
-    model: &Model,
-    path: PathBuf,
-    role: ModelRole,
-    plan: &dubu_core::PlatformComputePlan,
-) -> Result<CatalogModel> {
-    native_model_with_options(model, path, role, Some(plan))
-}
-
-fn native_model_with_options(
+/// Adapt a size-based catalog [`Model`] to a [`CatalogModel`], optionally clamping `max_batch`
+/// and selecting SSD table residency policy for the active host's [`dubu_core::PlatformComputePlan`].
+pub fn native_model(
     model: &Model,
     path: PathBuf,
     role: ModelRole,
@@ -41,10 +20,6 @@ fn native_model_with_options(
         Cache::Q8 => KvDType::Q8,
         Cache::K4V3 => KvDType::K4V3,
         Cache::K4V2 => KvDType::K4V2,
-        Cache::Q4_0 => bail!(
-            "{} uses q4_0, which the native engine does not support",
-            model.id
-        ),
     };
     ensure!(
         model.context >= 64,
@@ -89,18 +64,15 @@ mod tests {
         let mut model = manifest.models[0].clone();
         model.cache = Cache::Q8;
         let path = PathBuf::from("/weights/model with spaces.gguf");
-        let entry = native_model(&model, path.clone())?;
+        let entry = native_model(&model, path.clone(), ModelRole::default(), None)?;
         assert_eq!(entry.id, model.id);
         assert_eq!(entry.path, path);
         assert_eq!(entry.max_context_len as u64, model.context);
         assert_eq!(entry.kv_dtype, KvDType::Q8);
 
         model.cache = Cache::Q4;
-        let q4h_entry = native_model(&model, path.clone())?;
+        let q4h_entry = native_model(&model, path, ModelRole::default(), None)?;
         assert_eq!(q4h_entry.kv_dtype, KvDType::Q4);
-
-        model.cache = Cache::Q4_0;
-        assert!(native_model(&model, path).is_err());
         Ok(())
     }
 
@@ -115,10 +87,10 @@ mod tests {
         model.cache = Cache::Q8;
         let path = PathBuf::from("/weights/hy4.gguf");
         model.lazy_table = true;
-        let forced = native_model(model, path.clone())?;
+        let forced = native_model(model, path.clone(), ModelRole::default(), None)?;
         assert_eq!(forced.ssd_offload.mode, SsdOffloadMode::ForceSsd);
         model.lazy_table = false;
-        let auto = native_model(model, path)?;
+        let auto = native_model(model, path, ModelRole::default(), None)?;
         assert_eq!(auto.ssd_offload.mode, SsdOffloadMode::Auto);
         Ok(())
     }
@@ -170,11 +142,11 @@ mod tests {
             16 * (1u64 << 30),
             None,
         );
-        let m4_entry = native_model_for_platform(
+        let m4_entry = native_model(
             model,
             PathBuf::from("/weights/model-28gb.dubu"),
             ModelRole::default(),
-            &m4_plan,
+            Some(&m4_plan),
         )?;
         assert_eq!(m4_entry.max_batch, Some(32));
         assert_eq!(m4_entry.ssd_offload.mode, SsdOffloadMode::ForceSsd);
@@ -197,11 +169,11 @@ mod tests {
             100 * (1u64 << 30),
             None,
         );
-        let halo_entry = native_model_for_platform(
+        let halo_entry = native_model(
             model,
             PathBuf::from("/weights/model-28gb.dubu"),
             ModelRole::default(),
-            &halo_plan,
+            Some(&halo_plan),
         )?;
         assert_eq!(halo_entry.max_batch, Some(256));
         Ok(())

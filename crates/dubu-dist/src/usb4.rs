@@ -82,7 +82,7 @@ impl Usb4Comm {
         wire: WireDType,
         local_cap: Option<NodeCapability>,
     ) -> Result<Self> {
-        let mr_bytes = std::env::var("UMA_RDMA_MR_BYTES")
+        let mr_bytes = std::env::var("DUBU_RDMA_MR_BYTES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&v| v >= 64 * 1024)

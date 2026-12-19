@@ -18,16 +18,16 @@ Because the CPU, GPU, and NPU share one physical memory bus, single-token decode
    - **Concurrent Branch & Shared-Expert Overlap (`--npu-parallel-split`).** Run `Gate || Up`, `K || V`, and MoE `Shared Expert || Routed MoE` simultaneously inside `std::thread::scope` (`linear_pair_gpu_npu`, `prepare_shared_expert_weights`, `run_shared_expert_host`), or fuse dual projections (`DualMatMul`) when NPU throughput dominates.
    - **Non-Thrashing Cache & Cost Gating.** `HostFp16WeightCache` pins transposed `[K, N]` FP16 weights up to `--npu-max-ram-mb` (`get_or_pin_f16_weights`) without evicting pinned layers, skipping unpinned layers cleanly without spurious fallbacks. Under `Auto` and `Hybrid`, `NpuSession::should_parallel_split_gemm` enforces calibrated `recommended_prefill_min_batch`, a minimum MAC work floor (`>= 128 * 2048 * 2048` so small per-layer shared experts do not break Adreno `PeriodicLayerSync`), and a Hexagon HTP VTCM spill guard (`rows * cols > 4096 * 4096 && batch < 128`).
 3. **Eco Mode (`--npu-mode eco`) & Overflow Layers.** Prefer NPU execution on compact/battery devices or offload tail WDDM-overflow layers via `--npu-overflow-layers`.
-4. **Live Silicon Backends & Calibration (`dubu bench --npu`).**
+4. **Live Silicon Backends & Calibration (`dubu bench npu`).**
    - **Windows Arm64 (`QualcommQnnHtp`):** In-process `OrtQnnHtpExecutor` loads `OnnxRuntime` + `QnnHtp.dll` (`vtcm_mb=8`, `rpc_control_latency=10`, shared memory allocator, cached `.onnx` context graphs) with pure-Rust IR v9 / opset 19 single/dual MatMul generators (`onnx_proto.rs`) and `K`/`N` 4096-tile decomposition for arbitrary FFN widths.
    - **Linux (`AmdXdnaIoctl`):** Pure-Rust `/dev/accel/accel*` DRM UAPI (`query_summary`, `create_bo`, `export_dmabuf`, `sync_bo`, `close_bo`) probing XDNA 2 AIE geometry, firmware clock/TOPS telemetry, and `dma-buf` shared buffer export.
-   - **Calibration:** `dubu bench --npu --save-calibration` validates FP16 parity (`max_abs_err`), benchmarks isolated vs. concurrent `GPU || NPU` GEMMs, and persists hardware-fingerprinted calibration (`npu-calibration.json`) measured at `m = 128`.
+   - **Calibration:** `dubu bench npu --save-calibration` validates FP16 parity (`max_abs_err`), benchmarks isolated vs. concurrent `GPU || NPU` GEMMs, and persists hardware-fingerprinted calibration (`npu-calibration.json`) measured at `m = 128`.
 5. **GPU-First Non-Blocking UX.** `NpuSession::init_for_device` selects the highest-TOPS or `--npu-vendor`-preferred backend via `NpuProviderRegistry` with zero mandatory SDK dependencies. On cache miss, `BackgroundCompiler` writes `.dubu-npu` artifacts inside a size-bounded LRU cache (`--npu-max-cache-mb`) while the GPU serves requests immediately (`--npu-wait-compile` blocks for deterministic benchmarking). Concurrency limits (`--npu-max-jobs`) and a fallback circuit breaker (`--npu-max-fallbacks`) keep inference smooth under contention.
 
 ## Observed Silicon Measurements
 
 - **Snapdragon X2 Elite Extreme (Adreno X2-90 `wgpu` + Hexagon V81 QNN 2.32.0):**
-  - `dubu bench --npu` FP16 GEMM parity `[64,1024]x[1024,1024]`: `max_abs_err=0.00022` (`PASS`).
+  - `dubu bench npu` FP16 GEMM parity `[64,1024]x[1024,1024]`: `max_abs_err=0.00022` (`PASS`).
   - `128x4096x4096`: GPU `1.177 TF/s`, NPU `1.124 TF/s`, Concurrent `GPU || NPU` `1.952 TF/s` (+65.8%, `0.85x` scaling).
   - `256x4096x4096`: GPU `1.595 TF/s`, NPU `2.016 TF/s`, Concurrent `GPU || NPU` `2.871 TF/s` (+80.0%, `0.79x` scaling).
   - `256x5376x5376`: GPU `1.652 TF/s`, NPU `2.162 TF/s`, Concurrent `GPU || NPU` `3.278 TF/s` (+98.4%, `0.86x` scaling).
@@ -45,7 +45,7 @@ dubu info
 dubu config --json
 
 # Benchmark FP16 parity, GPU vs NPU vs GPU||NPU throughput, and save calibration
-dubu bench --npu --save-calibration
+dubu bench npu --save-calibration
 
 # Run with automatic NPU offload (default: --npu-mode auto)
 dubu run -m model.gguf -p "Hello" --npu-mode auto

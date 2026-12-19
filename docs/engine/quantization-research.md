@@ -15,7 +15,7 @@ Discrete-VRAM inference engines (`llama.cpp` / `ggml`, vLLM/Marlin, TensorRT-LLM
 
 In this study, we survey the **2024–2026 LLM quantization landscape** through the UMA roofline lens, invent and implement **8 UMA-native weight & KV quantization formats + kernel hacks** in pure Rust + CubeCL `0.11.4`, verify **100% CPU-vs-GPU numerical parity** on live hardware, and benchmark them across synthetic LLM distributions and real matrix shapes up to `14336x6144` (exceeding LLC).
 
-### Headline Measured Wins on Adreno X2-90 (`dubu bench --quant-lab --iters 30`)
+### Headline Measured Wins on Adreno X2-90 (`dubu bench quant-lab --iters 30`)
 
 | Discovery / Format | Footprint | Quality Highlight (`[1024x4096]`) | Speed Highlight (`[14336x6144]` >LLC or `ctx=8192`) |
 | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ All quantizers/dequantizers live in [`uma_quant.rs`](../../crates/dubu-core/src/
 
 ## Part 3 — Real Empirical Results on Qualcomm Adreno X2-90 (228 GB/s UMA)
 
-All results below were measured on an Adreno X2-90 test system (`Qualcomm(R) Adreno(TM) X2-90 GPU`, `wgpu`, `plane_dim=64`) with `.\target\release\dubu.exe bench --quant-lab --iters 30` after explicit GPU clock warmup and 100% unit-test parity pass (`cargo test --workspace`: all 35 tests passing).
+All results below were measured on an Adreno X2-90 test system (`Qualcomm(R) Adreno(TM) X2-90 GPU`, `wgpu`, `plane_dim=64`) with `.\target\release\dubu.exe bench quant-lab --iters 30` after explicit GPU clock warmup and 100% unit-test parity pass (`cargo test --workspace`: all 35 tests passing).
 
 ### 3.1 Part A — Reconstruction & MatVec Quality (`[1024 x 4096]`)
 
@@ -155,7 +155,7 @@ Using actual measured primitives (`Q4_K SoA = 0.747 ms`, `Draft B=1 = 0.241 ms`,
 1. **Production Tiering (`.dubu` + `dubu-kv`):**  
    The canonical unversioned Row-Quad ladder (`DQ2_64`, `DQ2`, `DQ3`, `DQ3X`, `DQ4`, `DQ4R`, `DQ5`, `DQ6`, `DQ8`) and split-K `q4`/`k4v3`/`k4v2` KV kernels (`flash_attention_kv_q4h_split` in [`attention.rs`](../../crates/dubu-kernels/src/attention.rs)) are integrated across [`dubu-core`](../../crates/dubu-core/src/uma_quant.rs), [`dubu-kv`](../../crates/dubu-kv/src/lib.rs), and [`dubu-models`](../../crates/dubu-models/src/weights.rs).
 2. **Cross-Platform Validation Targets:**  
-   Re-run `dubu --backend hip bench --quant-lab --iters 30` on **AMD Strix Halo (`gfx1151`, 32 MiB MALL)** and `dubu --backend metal-native bench --quant-lab --iters 30` on **Apple M4/Max** to calibrate `DQ4`/`DQ3X` `ksplit` and `n_splits` per hardware profile.
+   Re-run `dubu --backend hip bench quant-lab --iters 30` on **AMD Strix Halo (`gfx1151`, 32 MiB MALL)** and `dubu --backend metal-native bench quant-lab --iters 30` on **Apple M4/Max** to calibrate `DQ4`/`DQ3X` `ksplit` and `n_splits` per hardware profile.
 
 ---
 
@@ -320,7 +320,7 @@ Host: Windows / `aarch64`, `Qualcomm(R) Adreno(TM) X2-90 GPU` (`wgpu`, Wave64, `
 
 #### 4. Cross-Host Quant Lab Comparison (Adreno X2-90 vs Apple M4 vs Strix Halo, Dec 16)
 
-All three platforms ran `dubu bench --quant-lab --iters 10` on the `.dubu` ladder (`[4096 × 4096]` `B=1` decode GEMV, `[1024 × 1024]` `B=64` prefill GEMM, `[64 × 256]` correlated-Hessian `BlockLDLQ`):
+All three platforms ran `dubu bench quant-lab --iters 10` on the `.dubu` ladder (`[4096 × 4096]` `B=1` decode GEMV, `[1024 × 1024]` `B=64` prefill GEMM, `[64 × 256]` correlated-Hessian `BlockLDLQ`):
 
 | Primitive / Kernel | Adreno X2-90 (Windows) (`wgpu`, `228 GB/s` est) | Apple M4 (macOS) (`metal-native`, `120 GB/s` est) | Strix Halo (`rocm-hip`, `256 GB/s` est) |
 | --- | ---: | ---: | ---: |

@@ -39,8 +39,6 @@
           "source_path": "BF16/gemma-4-31B-it-BF16-00002-of-00002.gguf"
         }
       ],
-      "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
     },
     {
@@ -80,8 +78,6 @@
           "source_path": "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf"
         }
       ],
-      "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
     },
     {
@@ -102,8 +98,6 @@
           "sha256": "52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115"
         }
       ],
-      "reasoning": "on",
-      "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
     },
     {

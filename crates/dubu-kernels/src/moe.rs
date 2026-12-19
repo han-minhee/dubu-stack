@@ -21,7 +21,11 @@ pub(crate) fn should_use_wmma_grouped_moe(
 ) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let env = *OVERRIDE.get_or_init(|| {
-        match std::env::var("UMA_MOE_WMMA").ok().as_deref().map(str::trim) {
+        match std::env::var("DUBU_MOE_WMMA")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
             Some("1") => Some(true),
             Some("0") => Some(false),
             _ => None,

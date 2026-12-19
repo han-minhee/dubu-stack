@@ -3813,7 +3813,7 @@ fn qwen4_moe_tail_skip_ratio() -> f32 {
 fn qwen4_self_draft_topk(k_used: usize) -> usize {
     static TOPK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let ov = *TOPK.get_or_init(|| {
-        std::env::var("DUBU_SELF_DRAFT_TOPK")
+        std::env::var("DUBU_SELF_DRAFT_TOP_K")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
     });

@@ -84,7 +84,7 @@ impl Backend {
             id: String,
             status: ModelStatus,
         }
-        let response = self.control("/models", None).await?;
+        let response = self.control("/v1/models", None).await?;
         let items: Vec<Item> = serde_json::from_value(response["data"].clone())
             .context("invalid dubu-server model inventory")?;
         let count = items.len();
@@ -138,7 +138,10 @@ impl Backend {
 
     pub async fn load(&self, models: &Models, model: &str) -> Result<()> {
         let response = self
-            .control("/models/load", Some(json!({"model": model, "async": true})))
+            .control(
+                "/v1/models/load",
+                Some(json!({"model": model, "async": true})),
+            )
             .await?;
         ensure!(
             response["success"] == true,
@@ -155,7 +158,7 @@ impl Backend {
             return Ok(());
         }
         let response = self
-            .control("/models/unload", Some(json!({"model": model})))
+            .control("/v1/models/unload", Some(json!({"model": model})))
             .await?;
         ensure!(
             response["success"] == true,

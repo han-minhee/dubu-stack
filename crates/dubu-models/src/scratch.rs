@@ -1435,7 +1435,7 @@ impl HostSpilledMatrix {
 pub fn use_dp4a_gemv(dev: &UmaDevice) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
-        match std::env::var("UMA_GEMV_DP4A")
+        match std::env::var("DUBU_GEMV_DP4A")
             .ok()
             .as_deref()
             .map(str::trim)
@@ -1449,11 +1449,11 @@ pub fn use_dp4a_gemv(dev: &UmaDevice) -> bool {
 }
 
 /// Returns whether unfused `batch == 1` `Q8_0` projections (`wo`, `ffn_down`) should run
-/// explicit `quantize_f32_to_q8_1` + `dp4a` GEMV (`UMA_GEMV_DP4A_UNFUSED=0` uses `f16s` directly).
+/// explicit `quantize_f32_to_q8_1` + `dp4a` GEMV (`DUBU_GEMV_DP4A_UNFUSED=0` uses `f16s` directly).
 pub fn use_dp4a_unfused_gemv(dev: &UmaDevice) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
-        match std::env::var("UMA_GEMV_DP4A_UNFUSED")
+        match std::env::var("DUBU_GEMV_DP4A_UNFUSED")
             .ok()
             .as_deref()
             .map(str::trim)

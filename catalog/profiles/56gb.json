@@ -30,8 +30,6 @@
           "sha256": "d5808e5874e660a85ab45b2da00c9e3b4a003621249a333772232d1a703e4d67"
         }
       ],
-      "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
     },
     {
@@ -63,8 +61,6 @@
           "source_path": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
         }
       ],
-      "reasoning": "off",
-      "prompt_cache_ram_mib": 0,
       "request_timeout_seconds": 900
     },
     {

@@ -14,7 +14,6 @@ use dubu_appliance::backend::Backend;
 use dubu_appliance::catalog::{GIB, Kind};
 use dubu_appliance::gateway::{
     GatewayOptions, MediaUpstream, pingap_config_with_timeout, router_with_options,
-    router_with_profile_timeouts,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -60,7 +59,7 @@ async fn upstream(State(state): State<Arc<FakeBackend>>, request: Request<Body>)
     );
     let (parts, body) = request.into_parts();
     match parts.uri.path() {
-        "/models" => {
+        "/v1/models" => {
             let loaded = state.loaded.lock().expect("fixture lock");
             let inventory = [NATIVE, ALTERNATE, BROKEN]
                 .into_iter()
@@ -85,11 +84,11 @@ async fn upstream(State(state): State<Arc<FakeBackend>>, request: Request<Body>)
     let body = serde_json::from_slice::<Value>(&body).expect("fixture JSON");
     let name = body["model"].as_str().unwrap_or_default();
     match parts.uri.path() {
-        "/models/load" if name == BROKEN => {
+        "/v1/models/load" if name == BROKEN => {
             return (StatusCode::BAD_GATEWAY, Json(json!({}))).into_response();
         }
-        "/models/load" => *state.loaded.lock().expect("fixture lock") = Some(name.to_owned()),
-        "/models/unload" => *state.loaded.lock().expect("fixture lock") = None,
+        "/v1/models/load" => *state.loaded.lock().expect("fixture lock") = Some(name.to_owned()),
+        "/v1/models/unload" => *state.loaded.lock().expect("fixture lock") = None,
         _ => {
             let model = body["model"].as_str().expect("forwarded model");
             assert_eq!(
@@ -153,7 +152,16 @@ async fn start_with_profile_timeout(
         .into_iter()
         .map(|timeout| (NATIVE.to_owned(), timeout))
         .collect();
-    let app = router_with_profile_timeouts(models, NATIVE.to_owned(), KEY, backend, timeouts)?;
+    let app = router_with_options(
+        models,
+        NATIVE.to_owned(),
+        KEY,
+        backend,
+        GatewayOptions {
+            generation_timeouts: timeouts,
+            ..GatewayOptions::default()
+        },
+    )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let router = listener.local_addr()?;
     let upstream = Router::new().fallback(upstream).with_state(fake.clone());
@@ -785,10 +793,11 @@ async fn packaged_pingap_contract() -> Result<()> {
             let config = scratch.path().join("pingap.toml");
             std::fs::write(
                 &config,
-                pingap_config(
+                pingap_config_with_timeout(
                     &public.to_string(),
                     &servers.router.to_string(),
                     tls.then_some((cert, key)),
+                    Duration::from_secs(115),
                 )?,
             )?;
             let mut process = tokio::process::Command::new(&bin)

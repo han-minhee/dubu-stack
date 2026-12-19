@@ -22,7 +22,6 @@ const DEFAULT_STARTER_GGUF_BYTES: u64 = 639_446_688;
 const DEFAULT_STARTER_GGUF_SHA256: &str =
     "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031";
 const GIB_F: f64 = 1024.0 * 1024.0 * 1024.0;
-const MAX_REMOTE_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DubuPaths {
@@ -260,19 +259,13 @@ impl ModelSpec {
             if valid_repo_slug(&repo) {
                 return Ok(Self::HfRepo { repo, revision });
             }
-            if trimmed.ends_with(".gguf")
-                || trimmed.ends_with(".dubu")
-                || trimmed.ends_with(".dubu-shard")
-            {
+            if trimmed.ends_with(".gguf") || trimmed.ends_with(".dubu") {
                 return Ok(Self::LocalPath(PathBuf::from(trimmed)));
             }
             bail!("invalid Hugging Face repository '{trimmed}' (expected owner/repo)");
         }
 
-        if trimmed.ends_with(".gguf")
-            || trimmed.ends_with(".dubu")
-            || trimmed.ends_with(".dubu-shard")
-        {
+        if trimmed.ends_with(".gguf") || trimmed.ends_with(".dubu") {
             return Ok(Self::LocalPath(PathBuf::from(trimmed)));
         }
 
@@ -520,27 +513,13 @@ pub fn parse_catalog_manifest_bytes(raw: &[u8], source_label: &str) -> Vec<Catal
 }
 
 pub fn fetch_remote_catalog(hub: &HubConfig) -> Result<Vec<CatalogModelEntry>> {
-    let client = build_http_client()?;
-    let mut last_err = None;
-    for path in ["catalog.json", "configs/1-node.json"] {
-        match fetch_hub_response(&client, hub, &hub.repo, &hub.revision, path, 0) {
-            Ok(resp) => {
-                let mut buf = Vec::new();
-                resp.take(MAX_REMOTE_CATALOG_BYTES + 1)
-                    .read_to_end(&mut buf)?;
-                ensure!(
-                    buf.len() as u64 <= MAX_REMOTE_CATALOG_BYTES,
-                    "remote catalog {path} exceeds size limit"
-                );
-                let entries = parse_catalog_manifest_bytes(&buf, &format!("hf:{}", hub.repo));
-                if !entries.is_empty() {
-                    return Ok(entries);
-                }
-            }
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no catalog manifest found in {}", hub.repo)))
+    let entries = bundle::Registry::fetch(hub)?.catalog_entries(&format!("hf:{}", hub.repo));
+    ensure!(
+        !entries.is_empty(),
+        "no native catalog models found in {}",
+        hub.repo
+    );
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

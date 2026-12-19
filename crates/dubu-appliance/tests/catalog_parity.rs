@@ -122,7 +122,7 @@ fn minimax_rejects_iq1_in_a_later_shard() -> Result<()> {
     std::fs::write(scratch.path().join(first_name), &first)?;
     std::fs::write(scratch.path().join(second_name), &second)?;
     let model: Model = serde_json::from_value(json!({
-        "id":"minimax-m3-1-flash","kind":"generation","context":32768,"slots":1,"cache":"q4_0",
+        "id":"minimax-m3-1-flash","kind":"generation","context":32768,"slots":1,"cache":"q4",
         "files":[
             {"path":first_name,"bytes":first.len(),"sha256":"unused"},
             {"path":second_name,"bytes":second.len(),"sha256":"unused"}

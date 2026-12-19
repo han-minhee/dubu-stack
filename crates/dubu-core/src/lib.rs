@@ -63,9 +63,9 @@ pub use repack::{
 pub use shard::{
     DUBU_MAGIC, DubuFileRole, DubuShardFile, DubuShardHeader, DubuShardPlane, DubuShardPlaneRegion,
     DubuShardPlaneView, DubuShardStreamingPlane, DubuShardTensorEntry, DubuShardWriter,
-    LEGACY_SHARD_MAGIC, SHARD_ALIGN, SHARD_MAGIC, SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN,
-    StorageTier, classify_dubu_filename, dubu_engram_filename, dubu_weight_filename,
-    find_dubu_engram_path, is_dubu_extension, resolve_dubu_model_path,
+    SHARD_ALIGN, SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN, StorageTier, classify_dubu_filename,
+    dubu_engram_filename, dubu_weight_filename, find_dubu_engram_path, is_dubu_extension,
+    resolve_dubu_model_path,
 };
 pub use ssd::{
     AsyncBlockStore, AsyncBlockStoreBackend, BlockIoEngine, BlockReadBatch, BlockReadOp,

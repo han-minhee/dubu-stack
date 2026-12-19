@@ -1986,26 +1986,30 @@ fn engine_inproc_standard_tp2_and_pp2_batch_parity() {
 }
 
 #[test]
-fn kv_dtype_serde_accepts_canonical_and_legacy_aliases() {
+fn kv_dtype_serde_accepts_canonical_names_only() {
     for (json, expected) in [
-        ("\"F16\"", KvDType::F16),
         ("\"f16\"", KvDType::F16),
-        ("\"Q8\"", KvDType::Q8),
         ("\"q8\"", KvDType::Q8),
-        ("\"Q8_0\"", KvDType::Q8),
-        ("\"q8_0\"", KvDType::Q8),
-        ("\"Q4\"", KvDType::Q4),
         ("\"q4\"", KvDType::Q4),
-        ("\"Q4H\"", KvDType::Q4),
-        ("\"q4_h\"", KvDType::Q4),
-        ("\"K4V3\"", KvDType::K4V3),
         ("\"k4v3\"", KvDType::K4V3),
-        ("\"K4V3H\"", KvDType::K4V3),
-        ("\"K4V2\"", KvDType::K4V2),
         ("\"k4v2\"", KvDType::K4V2),
-        ("\"K4V2H\"", KvDType::K4V2),
     ] {
         let parsed: KvDType = serde_json::from_str(json).unwrap();
         assert_eq!(parsed, expected, "json={json}");
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+    for legacy in [
+        "\"fp16\"",
+        "\"Q8_0\"",
+        "\"q8_0\"",
+        "\"Q4H\"",
+        "\"q4_h\"",
+        "\"K4V3H\"",
+        "\"K4V2H\"",
+    ] {
+        assert!(
+            serde_json::from_str::<KvDType>(legacy).is_err(),
+            "legacy alias {legacy} must be rejected"
+        );
     }
 }

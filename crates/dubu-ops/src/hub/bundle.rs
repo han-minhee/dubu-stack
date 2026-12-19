@@ -1,8 +1,8 @@
 //! Compile checked-in inputs into a portable index and resolve exact installations.
 
 use super::{
-    HubConfig, build_http_client, download_single_artifact, load_catalog_entries,
-    valid_relative_file, valid_repo_slug,
+    CatalogFileSpec, CatalogModelEntry, GIB_F, HubConfig, build_http_client,
+    download_single_artifact, merge_catalog_entry, valid_relative_file, valid_repo_slug,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -350,8 +350,9 @@ pub struct Installation {
 impl Registry {
     pub fn open(path: &Path) -> Result<Self> {
         let raw = fs::read(path)?;
-        let index = read(&path.with_file_name("catalog.json"))?;
-        Self::decode(index, &raw)
+        let expected_sha = fs::read_to_string(path.with_file_name("registry.json.sha256"))
+            .context("missing registry.json.sha256")?;
+        Self::decode(expected_sha.trim(), &raw)
     }
 
     pub fn fetch(hub: &HubConfig) -> Result<Self> {
@@ -365,18 +366,79 @@ impl Registry {
             ensure!(buf.len() as u64 <= limit, "{name} exceeds size limit");
             Ok(buf)
         };
-        let index =
-            serde_json::from_slice(&fetch("catalog.json", super::MAX_REMOTE_CATALOG_BYTES)?)?;
-        Self::decode(index, &fetch("registry.json", 64 * 1024 * 1024)?)
+        let expected_sha = String::from_utf8(fetch("registry.json.sha256", 256)?)
+            .context("invalid UTF-8 in registry.json.sha256")?;
+        Self::decode(
+            expected_sha.trim(),
+            &fetch("registry.json", 64 * 1024 * 1024)?,
+        )
     }
 
-    fn decode(index: Value, raw: &[u8]) -> Result<Self> {
-        ensure!(index["registry"]["schema"] == 2, "unsupported registry");
+    fn decode(expected_sha: &str, raw: &[u8]) -> Result<Self> {
+        let expected_hex = expected_sha.split_whitespace().next().unwrap_or_default();
         ensure!(
-            index["registry"]["sha256"] == digest(raw),
+            expected_hex.len() == 64 && expected_hex == digest(raw),
             "registry checksum mismatch"
         );
-        Ok(serde_json::from_slice(raw)?)
+        let reg: Self = serde_json::from_slice(raw)?;
+        ensure!(
+            reg.schema == 2,
+            "unsupported registry schema {}",
+            reg.schema
+        );
+        Ok(reg)
+    }
+
+    /// Project native generation/embedding pipelines in this v2 registry into catalog entries.
+    pub fn catalog_entries(&self, source_label: &str) -> Vec<CatalogModelEntry> {
+        let mut by_id = BTreeMap::new();
+        for pipeline in self.pipelines.values() {
+            if pipeline.runtime != "native" {
+                continue;
+            }
+            let kind = if self
+                .models
+                .get(&pipeline.model)
+                .is_some_and(|m| m.tasks.contains("embedding"))
+            {
+                "embedding"
+            } else {
+                "generation"
+            };
+            let context = pipeline
+                .settings
+                .get("context")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok());
+            let files: Vec<CatalogFileSpec> = pipeline
+                .slots
+                .values()
+                .map(|c| CatalogFileSpec {
+                    path: c.target.clone(),
+                    bytes: self.artifacts.get(&c.sha256).copied(),
+                    sha256: Some(c.sha256.clone()),
+                    repo: Some(c.repo.clone()),
+                    revision: Some(c.revision.clone()),
+                    source_path: Some(c.path.clone()),
+                })
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            let total_bytes: u64 = files.iter().filter_map(|f| f.bytes).sum();
+            merge_catalog_entry(
+                &mut by_id,
+                CatalogModelEntry {
+                    id: pipeline.model.clone(),
+                    kind: kind.to_owned(),
+                    context,
+                    approx_gib: (total_bytes > 0).then_some((total_bytes as f64) / GIB_F),
+                    source: source_label.to_owned(),
+                    files,
+                },
+            );
+        }
+        by_id.into_values().collect()
     }
     pub fn resolve(&self, id: &str, styles: &[String]) -> Result<Installation> {
         ensure!(self.schema == 2, "unsupported catalog version");
@@ -494,21 +556,14 @@ impl Installation {
     }
 }
 
-/// Keep the legacy entry point small. The registry contains all profile alternatives.
+/// Publish the schema-2 registry and companion metadata files.
 pub fn publish_files(root: &Path, out: &Path) -> Result<()> {
     let registry = Registry::compile(root)?;
     let bundle = serde_json::to_vec_pretty(&registry)?;
-    let entries = load_catalog_entries(Some(&root.join("catalog")));
-    let legacy = serde_json::to_vec_pretty(
-        &json!({"schema":1,"models":entries,"registry":{"path":"registry.json","schema":2,"sha256":digest(&bundle)}}),
-    )?;
-    ensure!(
-        super::parse_catalog_manifest_bytes(&legacy, "generated").len() == entries.len(),
-        "legacy parser mismatch"
-    );
+    let sha = digest(&bundle);
     fs::create_dir(out)?;
-    fs::write(out.join("registry.json"), bundle)?;
-    fs::write(out.join("catalog.json"), legacy)?;
+    fs::write(out.join("registry.json"), &bundle)?;
+    fs::write(out.join("registry.json.sha256"), format!("{sha}\n"))?;
     fs::write(
         out.join("media-lock.json"),
         serde_json::to_vec_pretty(&registry.media_lock)?,
@@ -543,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn reproducible_and_legacy_compatible() -> Result<()> {
+    fn reproducible_schema2_registry() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let first = temp.path().join("a");
         let second = temp.path().join("b");
@@ -556,6 +611,8 @@ mod tests {
                 fs::read(second.join(file.file_name()))?
             );
         }
+        assert!(!first.join("catalog.json").exists());
+        assert!(first.join("registry.json.sha256").is_file());
         let path = first.join("registry.json");
         let reg = Registry::open(&path)?;
         let expected: BTreeSet<_> = [
@@ -573,15 +630,16 @@ mod tests {
             .map(|(id, _)| id.as_str())
             .collect();
         assert_eq!(actual, expected);
-        let legacy = read(&first.join("catalog.json"))?;
-        let aliases: BTreeSet<_> = legacy["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["kind"] == "generation")
-            .map(|m| m["id"].as_str().unwrap())
+        let projected: BTreeSet<_> = reg
+            .catalog_entries("test")
+            .into_iter()
+            .filter(|m| m.kind == "generation")
+            .map(|m| m.id)
             .collect();
-        assert_eq!(aliases, expected);
+        assert_eq!(
+            projected,
+            expected.iter().map(|s| (*s).to_owned()).collect()
+        );
         assert!(reg.profiles["20gb"].get("default_generation").is_none());
         assert!(reg.resolve("qwen3-embedding-0.6b/20gb", &[]).is_ok());
         assert_eq!(

@@ -93,7 +93,7 @@ impl TransportKind {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => "hybrid",
+            Self::Auto => "auto",
             Self::Usb4 => "usb4",
             Self::Usb4Ip => "usb4-ip",
             Self::Usb4Rdma => "usb4-rdma",
@@ -1902,7 +1902,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_peer_capability_roundtrip_and_legacy_compat() {
+    fn bootstrap_peer_capability_roundtrip_rejects_truncated_frame() {
         let cap = NodeCapability {
             node_name: "gorgon-node".into(),
             device_name: "AMD Radeon 8060S (Gorgon Halo)".into(),
@@ -1929,7 +1929,7 @@ mod tests {
         assert_eq!(dec.tcp_addr, "192.0.2.20:42101");
         assert_eq!(dec.capability.as_ref(), Some(&cap));
 
-        // Legacy frame without trailing cap_len u32
+        // Legacy frame without trailing cap_len u32 is rejected
         let mut legacy = Vec::new();
         legacy.extend_from_slice(&1u32.to_le_bytes());
         legacy.extend_from_slice(&[3u8; 20]);
@@ -1938,9 +1938,7 @@ mod tests {
         let addr = b"10.0.0.2:42100";
         legacy.extend_from_slice(&(addr.len() as u32).to_le_bytes());
         legacy.extend_from_slice(addr);
-        let (leg_dec, leg_used) = bootstrap::BootstrapPeer::decode(&legacy).unwrap();
-        assert_eq!(leg_used, legacy.len());
-        assert_eq!(leg_dec.capability, None);
+        assert!(bootstrap::BootstrapPeer::decode(&legacy).is_err());
     }
 
     #[test]

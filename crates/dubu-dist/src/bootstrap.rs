@@ -64,22 +64,23 @@ impl BootstrapPeer {
         let tcp_addr = std::str::from_utf8(&bytes[44..base_end])
             .map_err(|e| DistError::Protocol(format!("invalid bootstrap utf8: {e}")))?
             .to_owned();
-        let (capability, consumed) = if bytes.len() >= base_end + 4 {
-            let cap_len =
-                u32::from_le_bytes(bytes[base_end..base_end + 4].try_into().unwrap()) as usize;
-            if cap_len == 0 {
-                (None, base_end + 4)
-            } else {
-                let cap_end = base_end + 4 + cap_len;
-                if bytes.len() < cap_end {
-                    return Err(DistError::Protocol("bootstrap capability truncated".into()));
-                }
-                let cap: NodeCapability = serde_json::from_slice(&bytes[base_end + 4..cap_end])
-                    .map_err(|e| DistError::Protocol(format!("invalid capability json: {e}")))?;
-                (Some(cap), cap_end)
-            }
+        if bytes.len() < base_end + 4 {
+            return Err(DistError::Protocol(
+                "bootstrap capability length truncated".into(),
+            ));
+        }
+        let cap_len =
+            u32::from_le_bytes(bytes[base_end..base_end + 4].try_into().unwrap()) as usize;
+        let (capability, consumed) = if cap_len == 0 {
+            (None, base_end + 4)
         } else {
-            (None, base_end)
+            let cap_end = base_end + 4 + cap_len;
+            if bytes.len() < cap_end {
+                return Err(DistError::Protocol("bootstrap capability truncated".into()));
+            }
+            let cap: NodeCapability = serde_json::from_slice(&bytes[base_end + 4..cap_end])
+                .map_err(|e| DistError::Protocol(format!("invalid capability json: {e}")))?;
+            (Some(cap), cap_end)
         };
         Ok((
             Self {

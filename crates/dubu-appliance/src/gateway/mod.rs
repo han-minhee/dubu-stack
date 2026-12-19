@@ -17,7 +17,7 @@ mod pingap;
 mod residency;
 mod routes;
 
-pub use pingap::{pingap_config, pingap_config_with_timeout};
+pub use pingap::pingap_config_with_timeout;
 use residency::Generation;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(115);
@@ -56,29 +56,6 @@ struct Gateway {
     admission: Option<AdmissionHook>,
     active: Arc<Semaphore>,
     generation: Arc<Generation>,
-}
-
-pub fn router(models: Models, default: String, key: &str, upstream: Backend) -> Result<Router> {
-    router_with_options(models, default, key, upstream, GatewayOptions::default())
-}
-
-pub fn router_with_profile_timeouts(
-    models: Models,
-    default: String,
-    key: &str,
-    upstream: Backend,
-    generation_timeouts: BTreeMap<String, Duration>,
-) -> Result<Router> {
-    router_with_options(
-        models,
-        default,
-        key,
-        upstream,
-        GatewayOptions {
-            generation_timeouts,
-            ..GatewayOptions::default()
-        },
-    )
 }
 
 pub fn router_with_options(

@@ -2,12 +2,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::schema::finite_or_zero;
-use crate::stats::{sha256_bytes, sha256_file};
+use crate::stats::sha256_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -15,7 +14,6 @@ pub enum ExternalHarnessKind {
     LmEval,
     EvalPlus,
     LiveCodeBench,
-    DubuLlm,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,118 +251,6 @@ pub fn ingest_livecodebench(path: &Path) -> Result<ExternalHarnessResult> {
         source_path: path.display().to_string(),
         source_sha256,
         suite_name: "livecodebench".to_owned(),
-        headline_metrics,
-        task_outcomes,
-    })
-}
-
-/// Ingest `dubu-llm` qualification artifacts directory (`humaneval.json`, `canaries.json`, `ppl/*.log`).
-pub fn ingest_dubu_llm(dir: &Path) -> Result<ExternalHarnessResult> {
-    if !dir.is_dir() {
-        bail!(
-            "dubu-llm artifact path {} is not a directory",
-            dir.display()
-        );
-    }
-    let mut headline_metrics = BTreeMap::new();
-    let mut task_outcomes = BTreeMap::new();
-    let mut digest_parts = Vec::new();
-
-    let humaneval_path = dir.join("humaneval.json");
-    if humaneval_path.is_file() {
-        digest_parts.push(sha256_file(&humaneval_path)?);
-        let val: Value = serde_json::from_slice(&std::fs::read(&humaneval_path)?)?;
-        if let Some(rows) = val.get("rows").and_then(|v| v.as_array()) {
-            let mut pass = 0usize;
-            for r in rows {
-                if let (Some(tid), Some(ok)) = (
-                    r.get("task_id").and_then(|v| v.as_str()),
-                    r.get("passed").and_then(|v| v.as_bool()),
-                ) {
-                    if ok {
-                        pass += 1;
-                    }
-                    task_outcomes.insert(format!("humaneval::{tid}"), ok);
-                }
-            }
-            if !rows.is_empty() {
-                headline_metrics.insert(
-                    "humaneval_pass_at_1".to_owned(),
-                    finite_or_zero(pass as f64 / rows.len() as f64),
-                );
-            }
-        }
-    }
-
-    let canaries_path = dir.join("canaries.json");
-    if canaries_path.is_file() {
-        digest_parts.push(sha256_file(&canaries_path)?);
-        let val: Value = serde_json::from_slice(&std::fs::read(&canaries_path)?)?;
-        if let Some(rows) = val.get("rows").and_then(|v| v.as_array()) {
-            let mut total = 0usize;
-            let mut pass = 0usize;
-            for (b_idx, batch) in rows.iter().enumerate() {
-                let kind = batch
-                    .get("workload")
-                    .and_then(|w| w.get("prompt"))
-                    .and_then(|p| p.as_str())
-                    .unwrap_or("canary");
-                if let Some(reqs) = batch.get("requests").and_then(|r| r.as_array()) {
-                    for (r_idx, req) in reqs.iter().enumerate() {
-                        if let Some(ok) = req.get("correct").and_then(|v| v.as_bool()) {
-                            total += 1;
-                            if ok {
-                                pass += 1;
-                            }
-                            task_outcomes.insert(format!("canary::{kind}-{b_idx}-{r_idx}"), ok);
-                        }
-                    }
-                }
-            }
-            if total > 0 {
-                headline_metrics.insert(
-                    "canary_pass_rate".to_owned(),
-                    finite_or_zero(pass as f64 / total as f64),
-                );
-            }
-        }
-    }
-
-    let ppl_dir = dir.join("ppl");
-    if ppl_dir.is_dir() {
-        let re = Regex::new(r"Final estimate:\s*PPL\s*=\s*([0-9]+(?:\.[0-9]+)?)")?;
-        for entry in std::fs::read_dir(&ppl_dir)? {
-            let path = entry?.path();
-            if path.is_file()
-                && let Some(fname) = path.file_name().and_then(|s| s.to_str())
-                && fname.ends_with(".log")
-            {
-                let text = std::fs::read_to_string(&path)?;
-                if let Some(caps) = re.captures(&text)
-                    && let Ok(ppl) = caps[1].parse::<f64>()
-                {
-                    let stem = fname.trim_end_matches(".log");
-                    headline_metrics.insert(format!("ppl_{stem}"), finite_or_zero(ppl));
-                    digest_parts.push(sha256_bytes(text.as_bytes()));
-                }
-            }
-        }
-    }
-
-    if headline_metrics.is_empty() {
-        bail!(
-            "no recognized dubu-llm artifacts found under {}",
-            dir.display()
-        );
-    }
-    digest_parts.sort();
-    let combined = sha256_bytes(digest_parts.join(":").as_bytes());
-
-    Ok(ExternalHarnessResult {
-        kind: ExternalHarnessKind::DubuLlm,
-        source_path: dir.display().to_string(),
-        source_sha256: combined,
-        suite_name: "dubu-llm".to_owned(),
         headline_metrics,
         task_outcomes,
     })

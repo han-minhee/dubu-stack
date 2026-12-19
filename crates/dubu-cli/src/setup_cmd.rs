@@ -24,9 +24,6 @@ pub struct InitArgs {
     /// Model alias, Hugging Face repo (owner/repo), or local path to set as default (pass --pull to download)
     #[arg(short = 'm', long)]
     pub model: Option<String>,
-    /// Skip downloading the starter model during `dubu init`
-    #[arg(long, default_value_t = false)]
-    pub no_pull: bool,
     /// Pull the default/selected model immediately during `dubu init`
     #[arg(long, default_value_t = false)]
     pub pull: bool,
@@ -279,7 +276,7 @@ pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
             let rec = recommend_model(alloc_gib, &catalog);
 
             let selected_spec_str = args.model.clone().unwrap_or_else(|| rec.starter.clone());
-            let should_pull = args.pull && !args.no_pull;
+            let should_pull = args.pull;
 
             let mut pulled = None;
             let mut default_model = selected_spec_str.clone();
@@ -748,72 +745,59 @@ pub fn prepare_up(args: &UpArgs) -> Result<PreparedUp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::{Cli, Commands};
     use clap::Parser;
 
-    #[derive(Parser)]
-    struct TestCli {
-        #[command(subcommand)]
-        cmd: TestCmd,
-    }
-
-    #[derive(Subcommand)]
-    enum TestCmd {
-        #[command(visible_alias = "setup")]
-        Init(InitArgs),
-        Pull(PullArgs),
-        Models {
-            #[command(subcommand)]
-            action: Option<ModelsAction>,
-        },
-        #[command(visible_alias = "start")]
-        Up(UpArgs),
-        #[command(visible_alias = "check-deps")]
-        Doctor(DoctorArgs),
-    }
-
     #[test]
-    fn cli_aliases_and_args_parse() -> Result<()> {
-        let a = TestCli::try_parse_from([
+    fn canonical_setup_commands_parse_without_aliases() -> Result<()> {
+        let a = Cli::try_parse_from([
             "dubu",
-            "setup",
+            "init",
             "--mode",
             "appliance",
             "--no-tls",
             "--no-self-signed-tls",
         ])?;
         assert!(matches!(
-            a.cmd,
-            TestCmd::Init(InitArgs {
+            a.command,
+            Commands::Init(InitArgs {
                 mode: InitModeArg::Appliance,
                 no_tls: true,
                 no_self_signed_tls: true,
                 ..
             })
         ));
-        let b =
-            TestCli::try_parse_from(["dubu", "pull", "Qwen/Qwen3-0.6B-GGUF", "--quant", "Q8_0"])?;
+        assert!(Cli::try_parse_from(["dubu", "setup"]).is_err());
+        assert!(Cli::try_parse_from(["dubu", "start"]).is_err());
+        assert!(Cli::try_parse_from(["dubu", "check-deps"]).is_err());
+        assert!(Cli::try_parse_from(["dubu", "init", "--no-pull"]).is_err());
+
+        let b = Cli::try_parse_from(["dubu", "pull", "Qwen/Qwen3-0.6B-GGUF", "--quant", "Q8_0"])?;
         assert!(matches!(
-            b.cmd,
-            TestCmd::Pull(PullArgs { quant: Some(_), .. })
+            b.command,
+            Commands::Pull(PullArgs { quant: Some(_), .. })
         ));
-        let c = TestCli::try_parse_from(["dubu", "models", "catalog"])?;
+        let c = Cli::try_parse_from(["dubu", "models", "catalog"])?;
         assert!(matches!(
-            c.cmd,
-            TestCmd::Models {
+            c.command,
+            Commands::Models {
                 action: Some(ModelsAction::Catalog { .. })
             }
         ));
-        let d = TestCli::try_parse_from(["dubu", "start", "--pull", "--port", "9090"])?;
+        let d = Cli::try_parse_from(["dubu", "up", "--pull", "--port", "9090"])?;
         assert!(matches!(
-            d.cmd,
-            TestCmd::Up(UpArgs {
+            d.command,
+            Commands::Up(UpArgs {
                 pull: true,
                 port: Some(9090),
                 ..
             })
         ));
-        let e = TestCli::try_parse_from(["dubu", "check-deps", "--json"])?;
-        assert!(matches!(e.cmd, TestCmd::Doctor(DoctorArgs { json: true })));
+        let e = Cli::try_parse_from(["dubu", "doctor", "--json"])?;
+        assert!(matches!(
+            e.command,
+            Commands::Doctor(DoctorArgs { json: true })
+        ));
         Ok(())
     }
 

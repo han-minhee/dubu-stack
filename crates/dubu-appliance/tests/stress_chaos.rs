@@ -77,7 +77,7 @@ async fn mock_upstream(State(st): State<Arc<MockUpstreamState>>, req: Request<Bo
     let json_body: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
 
     match (method.as_str(), path.as_str()) {
-        ("GET", "/models") => {
+        ("GET", "/v1/models") => {
             let rem = st.inventory_503_left.load(Ordering::SeqCst);
             if rem > 0 {
                 st.inventory_503_left.fetch_sub(1, Ordering::SeqCst);
@@ -98,7 +98,7 @@ async fn mock_upstream(State(st): State<Arc<MockUpstreamState>>, req: Request<Bo
                 .collect();
             Json(json!({ "data": data })).into_response()
         }
-        ("POST", "/models/load") => {
+        ("POST", "/v1/models/load") => {
             if json_body.get("async").and_then(Value::as_bool) == Some(true) {
                 st.saw_async_load.store(true, Ordering::SeqCst);
             }
@@ -108,7 +108,7 @@ async fn mock_upstream(State(st): State<Arc<MockUpstreamState>>, req: Request<Bo
             }
             (StatusCode::BAD_REQUEST, "missing model").into_response()
         }
-        ("POST", "/models/unload") => {
+        ("POST", "/v1/models/unload") => {
             *st.loaded.lock().unwrap() = None;
             Json(json!({ "success": true })).into_response()
         }

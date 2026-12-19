@@ -7,7 +7,7 @@ Dubu runs standard GGUF models directly and uses `.dubu` as its native unified-m
 | Format | Usage |
 | --- | --- |
 | **`.gguf`** | Run directly with `dubu serve` / `dubu run`, or convert with `dubu quantize`. |
-| **`.dubu`** | Native UMA-aligned container (`DUBU` magic; also reads legacy `.dubu-shard` / `DBUS`). |
+| **`.dubu`** | Native UMA-aligned container (`DUBU` magic). |
 | **Safetensors dir** | Input directory with `model.safetensors.index.json` for `dubu quantize`. |
 
 ## Supported quantizations

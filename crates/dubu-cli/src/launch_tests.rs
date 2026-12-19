@@ -1,3 +1,8 @@
+use std::path::PathBuf;
+
+use dubu_core::{NpuOffloadConfig, NpuVendor, SsdOffloadMode};
+use dubu_dist::{HeteroPolicy, ParallelMode, TransportKind};
+
 use super::*;
 
 #[test]
@@ -62,7 +67,7 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
             "--ctx",
             "2048",
             "--kv-dtype",
-            "q8_0",
+            "q8",
             "--rank",
             "1",
         ]
@@ -201,7 +206,8 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
 
     let usb4_ip_cli = Cli::try_parse_from([
         "dubu",
-        "rdma-bench",
+        "bench",
+        "rdma",
         "--world-size",
         "2",
         "--rank",
@@ -213,8 +219,11 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
         "--bootstrap",
         "192.0.2.42:42100",
     ])?;
-    let Commands::RdmaBench { dist, .. } = usb4_ip_cli.command else {
-        anyhow::bail!("expected RdmaBench command");
+    let Commands::Bench { action } = usb4_ip_cli.command else {
+        anyhow::bail!("expected Bench command");
+    };
+    let BenchAction::Rdma { dist, .. } = *action else {
+        anyhow::bail!("expected BenchAction::Rdma command");
     };
     let usb4_cfg = dist.to_config()?;
     assert_eq!(usb4_cfg.transport, TransportKind::Usb4Ip);

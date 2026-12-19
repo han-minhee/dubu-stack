@@ -6,9 +6,10 @@ cd "$root"
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
-cargo test --locked -p dubu-core -p dubu-npu -p dubu-gguf -p dubu-tokenizer -p dubu-dist -p dubu-bench -p dubu-media -p dubu-appliance -p dubu-ops -p dubu-kv -p dubu-server -p dubu-cli
+cargo test --workspace --locked --exclude dubu-kernels --exclude dubu-models --exclude dubu-engine
 cargo run --locked -p dubu-cli -- ops release-check --root .
 
 if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -x scripts/*.sh deploy/host-setup.sh deploy/docker/scripts/*.sh benchmarks/hardware/build_strix_instruments.sh benchmarks/llama-cpp/run-compare.sh
+    mapfile -t sh_files < <(git ls-files '*.sh')
+    shellcheck -x "${sh_files[@]}"
 fi

@@ -7801,7 +7801,7 @@ enum GemmModeOverride {
 fn uma_gemm_mode() -> GemmModeOverride {
     static MODE: std::sync::OnceLock<GemmModeOverride> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        match std::env::var("UMA_GEMM_MODE")
+        match std::env::var("DUBU_GEMM_MODE")
             .ok()
             .as_deref()
             .map(str::trim)
@@ -8016,7 +8016,10 @@ fn uma_cmma_128_enabled() -> bool {
     static OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
         matches!(
-            std::env::var("UMA_CMMA_128").ok().as_deref().map(str::trim),
+            std::env::var("DUBU_CMMA_128")
+                .ok()
+                .as_deref()
+                .map(str::trim),
             Some("1") | Some("true") | Some("yes")
         )
     })
