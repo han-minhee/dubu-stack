@@ -2957,7 +2957,10 @@ impl Engine {
 
     fn kv_rope_shift_spec(&self) -> Option<KvRopeShiftSpec> {
         match self.model.config.arch {
-            ModelArch::DeepSeekV41 | ModelArch::MiniMaxM3 | ModelArch::Gemma4 => None,
+            ModelArch::DeepSeekV41
+            | ModelArch::MiniMaxM3
+            | ModelArch::Gemma4
+            | ModelArch::MuseGlimmer => None,
             _ => {
                 let raw_rot = self.model.config.frontier.rope_dim;
                 let rot_dim = if raw_rot == 0 {

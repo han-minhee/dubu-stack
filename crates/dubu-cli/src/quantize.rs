@@ -1802,6 +1802,28 @@ pub fn build_model_budget_plan(
                 (q_dim / tp).max(1),
                 1,
             );
+            if config.arch == ModelArch::MuseGlimmer {
+                push_spec(
+                    format!("blk.{l}.attn_gate.weight"),
+                    (q_dim / tp).max(1),
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_q_norm.weight"),
+                    1,
+                    config.head_dim.max(1),
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.attn_k_norm.weight"),
+                    1,
+                    config.head_dim.max(1),
+                    1,
+                );
+                push_spec(format!("blk.{l}.attn_post_norm.weight"), 1, h, 1);
+                push_spec(format!("blk.{l}.ffn_post_norm.weight"), 1, h, 1);
+            }
             if matches!(config.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop) {
                 let ink = &config.frontier.inkling2;
                 let k_conv = ink.shortconv_kernel.max(2);

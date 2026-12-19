@@ -10,6 +10,7 @@ pub mod gemma4;
 pub mod hy4_flash;
 pub mod inkling2;
 pub mod minimax_m3;
+pub mod muse_glimmer;
 pub mod nemochonk;
 pub mod offload_table;
 pub mod qwen4;
