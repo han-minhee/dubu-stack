@@ -1,35 +1,29 @@
 # Why Dubu works better on UMA
 
-Most local AI stacks assume discrete GPUs with separate VRAM. On integrated GPUs where CPU and GPU share memory, performance depends on reading fewer bytes cleanly without stalling shaders or wasting RAM on copies.
+Most inference engines assume discrete GPUs with dedicated VRAM. On systems with integrated GPUs, the CPU and GPU share the same system memory, so memory bandwidth and data layout determine speed.
 
 | Area | Discrete-GPU stacks | Dubu |
 | --- | --- | --- |
-| Memory | Separate VRAM/RAM copies | Single shared-RAM budget |
-| Weights | Unaligned CPU blocks | Aligned `.dubu` formats |
-| KV cache | Large `F16` / `Q8` caches | Compact rotated `q4` / `k4v3` / `k4v2` |
-| Tuning | Manual flags per device | Automatic `PlatformComputePlan` |
-| Scaling | Generic OS paging | NVMe offload and USB4 links |
+| Memory | Separate VRAM and RAM copies | Single shared-memory budget |
+| Weights | CPU-oriented block layouts | GPU-aligned unified-memory formats |
+| KV cache | High-precision defaults | Compact rotated low-bit cache |
+| Tuning | Manual flags per device | Automatic per-device selection |
+| Scaling | Single-host limits | Storage tiering and multi-host USB4 |
 
-## UMA quantizations (`.dubu`)
+## Unified-memory quantizations
 
-- **Shared-memory alignment:** Packs weights and scales cleanly so integrated GPUs avoid unaligned loads and lookup-table stalls.
-- **Hadamard outlier smoothing:** Rotates weights before quantization to spread outliers and keep accuracy high at lower bit widths.
-- **Budget-aware precision:** Builds size-tiered `.dubu` files that fit a target RAM ceiling (`dubu quantize --recipe budget --block-ldlq`).
+- **GPU-aligned layouts:** Weights and scales are arranged for clean GPU memory reads without lookup-table stalls.
+- **Outlier smoothing:** Rotating weights before quantization spreads extreme values so lower-bit formats preserve output quality.
+- **Budget-aware precision:** Mixed-precision quantization allocates more bits to sensitive layers and fewer to bulk layers so large models fit comfortably in available RAM.
 
-Highlights on the core models:
+## Compact KV cache
 
-- **Mistral 5 Nano:** About 2× faster decode than upstream `MXFP4` in a smaller footprint on Strix Halo.
-- **Qwen4-35B-A3B:** Faster prefill and decode than `UD-Q4_K_XL` at a smaller size with full retrieval.
-- **Gemma 4 31B:** Faster decode than `Q8_0` on Strix Halo while keeping retrieval intact.
+- Rotating keys and values lets Dubu store long-context attention caches at lower precision, cutting memory use substantially without hurting long-context retrieval.
+- Parallelized decode attention keeps integrated GPU cores busy as context grows.
 
-## Rotated KV cache
+## Automatic tuning and scaling
 
-- Compresses attention cache with rotated `q4`, `k4v3`, and `k4v2` formats, cutting long-context memory by more than half (up to ~70% on Gemma 4 31B).
-- Uses split-K Flash-Decoding so integrated GPU cores stay busy at long contexts instead of stalling.
-
-## Hardware adaptation & scaling
-
-- **`PlatformComputePlan`:** Automatically picks kernels, batch caps, tensor chunking, and KV fallback for each platform.
-- **Beyond one machine:** Streams cold weights and tables from NVMe with Linux `io_uring`, and splits larger models across hosts over USB4 (`usb4-rdma` / `usb4-ip`).
+- **Hardware-aware runtime:** Dubu inspects the host GPU, memory budget, and OS limits at startup to pick kernels, batch sizes, and memory settings automatically.
+- **Beyond one host's RAM:** Cold weights can stream from fast local storage, and models that exceed one machine's memory can split across hosts over USB4.
 
 [Serve models](serving.md) · [Tested systems](systems.md) · [Multi-node USB4](usb4.md) · [Install](setup.md)
