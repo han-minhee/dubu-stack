@@ -94,6 +94,7 @@ impl Tokenizer {
                 || ttype == 4
                 || (tok.starts_with("<|") && tok.ends_with("|>"))
                 || is_mistral_control_token(tok)
+                || is_deepseek_v41_control_token(tok)
             {
                 special_tokens.push((tok.clone(), id));
             }
@@ -118,6 +119,7 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied())
             .or_else(|| token_to_id.get("</s>").copied())
+            .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .unwrap_or(0);
         let eot_token_id = meta
             .get_u32("tokenizer.ggml.eot_token_id")
@@ -127,6 +129,7 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied())
+            .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .or_else(|| token_to_id.get("</s>").copied());
         let add_bos_token = meta
             .get_bool("tokenizer.ggml.add_bos_token")
@@ -281,7 +284,7 @@ impl Tokenizer {
                         .get("special")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                    if is_spec {
+                    if is_spec || is_deepseek_v41_control_token(content) {
                         special_tokens.push((content.to_owned(), id as u32));
                     }
                 }
@@ -351,6 +354,7 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("[e~[").copied())
             .or_else(|| token_to_id.get("</s>").copied())
+            .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .unwrap_or(0);
         let eot_token_id = eot_token_id
             .or_else(|| token_to_id.get("<turn|>").copied())
@@ -359,6 +363,7 @@ impl Tokenizer {
             .or_else(|| token_to_id.get("<|ernie:im_end|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("<|eot_id|>").copied())
+            .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .or_else(|| token_to_id.get("</s>").copied());
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let scores = vec![0.0; tokens.len()];
@@ -621,6 +626,30 @@ impl Tokenizer {
                     .chat_template
                     .as_deref()
                     .is_some_and(|t| t.contains("[MODEL_SETTINGS]")));
+        let is_muse_glimmer = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
+            && !is_llama3
+            && !is_inkling2
+            && !is_ernie55
+            && !is_nemochonk
+            && ((self.token_to_id.contains_key("<|start|>")
+                && self.token_to_id.contains_key("<|message|>")
+                && self.token_to_id.contains_key("<|eot|>"))
+                || self
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<|start|>system<|message|>")));
+        let is_deepseek_v41 = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
+            && !is_llama3
+            && !is_inkling2
+            && !is_ernie55
+            && !is_nemochonk
+            && !is_muse_glimmer
+            && self.token_to_id.contains_key("<｜User｜>")
+            && self.token_to_id.contains_key("<｜Assistant｜>");
 
         let mut out = String::new();
         if is_minimax_m3 {
@@ -827,17 +856,135 @@ impl Tokenizer {
             if add_generation_prompt && has_think {
                 out.push_str("[THINK][/THINK]");
             }
+        } else if is_muse_glimmer {
+            let first_sys = messages
+                .first()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str());
+            let rest = if first_sys.is_some() {
+                &messages[1..]
+            } else {
+                messages
+            };
+            out.push_str("<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
+            if let Some(sys) = first_sys {
+                out.push_str("\n\n");
+                out.push_str(sys);
+            }
+            out.push_str("\n\nReasoning strength: 8.\n\nValid recipients: self, user<|eot|>");
+            for msg in rest {
+                match msg.role.as_str() {
+                    "assistant" => {
+                        out.push_str("<|start|>assistant to=user<|message|>");
+                        out.push_str(&msg.content);
+                        out.push_str("<|eot|>");
+                    }
+                    "tool" => {
+                        out.push_str("<|start|>tool<|message|><tool_output>\n");
+                        out.push_str(&msg.content);
+                        out.push_str("\n</tool_output><|eot|>");
+                    }
+                    role => {
+                        out.push_str("<|start|>");
+                        out.push_str(role);
+                        out.push_str("<|message|>");
+                        out.push_str(&msg.content);
+                        out.push_str("<|eot|>");
+                    }
+                }
+            }
+            if add_generation_prompt {
+                out.push_str("<|start|>assistant to=user<|message|>");
+            }
+        } else if is_deepseek_v41 {
+            if self.token_to_id.contains_key("<｜begin▁of▁sentence｜>") {
+                out.push_str("<｜begin▁of▁sentence｜>");
+            }
+            let has_close_think = self.token_to_id.contains_key("</think>");
+            let has_system = self.token_to_id.contains_key("<｜System｜>");
+            let has_eos = self.token_to_id.contains_key("<｜end▁of▁sentence｜>");
+            let mut assistant_open = false;
+            for (idx, msg) in messages.iter().enumerate() {
+                let next_wants_assistant =
+                    messages.get(idx + 1).is_some_and(|m| m.role == "assistant")
+                        || (idx + 1 == messages.len() && add_generation_prompt);
+                match msg.role.as_str() {
+                    "system" => {
+                        if has_system {
+                            out.push_str("<｜System｜>");
+                        }
+                        out.push_str(&msg.content);
+                        if idx > 0 && next_wants_assistant {
+                            out.push_str("<｜Assistant｜>");
+                            if has_close_think {
+                                out.push_str("</think>");
+                            }
+                            assistant_open = true;
+                        }
+                    }
+                    "assistant" => {
+                        if !assistant_open {
+                            out.push_str("<｜Assistant｜>");
+                            if has_close_think {
+                                out.push_str("</think>");
+                            }
+                        }
+                        out.push_str(&msg.content);
+                        if has_eos {
+                            out.push_str("<｜end▁of▁sentence｜>");
+                        }
+                        assistant_open = false;
+                    }
+                    "tool" => {
+                        out.push_str("<｜User｜><tool_result>");
+                        out.push_str(&msg.content);
+                        out.push_str("</tool_result>");
+                        if next_wants_assistant {
+                            out.push_str("<｜Assistant｜>");
+                            if has_close_think {
+                                out.push_str("</think>");
+                            }
+                            assistant_open = true;
+                        }
+                    }
+                    _ => {
+                        out.push_str("<｜User｜>");
+                        out.push_str(&msg.content);
+                        if next_wants_assistant {
+                            out.push_str("<｜Assistant｜>");
+                            if has_close_think {
+                                out.push_str("</think>");
+                            }
+                            assistant_open = true;
+                        }
+                    }
+                }
+            }
+            if add_generation_prompt && !assistant_open {
+                out.push_str("<｜Assistant｜>");
+                if has_close_think {
+                    out.push_str("</think>");
+                }
+            }
         } else {
-            // ChatML (Qwen2 / Qwen2.5 / Qwen3 / Yi / Hermes)
+            // ChatML (Qwen2 / Qwen2.5 / Qwen3 / Qwen4 / Yi / Hermes)
+            let has_think = self.token_to_id.contains_key("<think>")
+                && self.token_to_id.contains_key("</think>");
             for msg in messages {
                 out.push_str("<|im_start|>");
                 out.push_str(&msg.role);
                 out.push('\n');
+                if has_think && msg.role == "assistant" {
+                    out.push_str("<think></think>");
+                }
                 out.push_str(&msg.content);
                 out.push_str("<|im_end|>\n");
             }
             if add_generation_prompt {
                 out.push_str("<|im_start|>assistant\n");
+                if has_think {
+                    out.push_str("<think></think>");
+                }
             }
         }
         out
@@ -864,24 +1011,173 @@ fn is_mistral_control_token(tok: &str) -> bool {
     )
 }
 
+fn is_deepseek_v41_control_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<｜begin▁of▁sentence｜>"
+            | "<｜end▁of▁sentence｜>"
+            | "<｜System｜>"
+            | "<｜User｜>"
+            | "<｜Assistant｜>"
+            | "<｜latest_reminder｜>"
+            | "<think>"
+            | "</think>"
+            | "<|EOT|>"
+            | "｜DSML｜"
+    )
+}
+
 fn split_pre_tokens(text: &str) -> Vec<&str> {
     let mut chunks = Vec::new();
-    let mut start = 0usize;
-    let bytes = text.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if i > start
-            && ((bytes[i].is_ascii_whitespace() && !bytes[i - 1].is_ascii_whitespace())
-                || bytes[i - 1] == b'\n')
-        {
-            chunks.push(&text[start..i]);
-            start = i;
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+
+    while i < len {
+        let rest = &text[i..];
+        // 1. Contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if bytes[i] == b'\'' {
+            let b1 = bytes.get(i + 1).map(|b| b.to_ascii_lowercase());
+            let b2 = bytes.get(i + 2).map(|b| b.to_ascii_lowercase());
+            let match_len = match (b1, b2) {
+                (Some(b'r'), Some(b'e')) | (Some(b'v'), Some(b'e')) | (Some(b'l'), Some(b'l')) => 3,
+                (Some(b's'), _) | (Some(b't'), _) | (Some(b'm'), _) | (Some(b'd'), _) => 2,
+                _ => 0,
+            };
+            if match_len > 0 {
+                chunks.push(&text[i..i + match_len]);
+                i += match_len;
+                continue;
+            }
         }
-        i += 1;
+
+        let mut chars = rest.char_indices();
+        let (_, c0) = chars.next().unwrap();
+        let c0_len = c0.len_utf8();
+
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        if c0.is_alphabetic() {
+            let mut end = c0_len;
+            for (off, ch) in chars {
+                if ch.is_alphabetic() {
+                    end = off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[i..i + end]);
+            i += end;
+            continue;
+        }
+        if c0 != '\r'
+            && c0 != '\n'
+            && !c0.is_numeric()
+            && let Some((off1, c1)) = chars.next()
+            && c1.is_alphabetic()
+        {
+            let mut end = off1 + c1.len_utf8();
+            for (off, ch) in chars {
+                if ch.is_alphabetic() {
+                    end = off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[i..i + end]);
+            i += end;
+            continue;
+        }
+
+        // 3. \p{N}{1,3}
+        if c0.is_numeric() {
+            let mut end = c0_len;
+            let mut count = 1usize;
+            for (off, ch) in rest[c0_len..].char_indices() {
+                if ch.is_numeric() && count < 3 {
+                    end = c0_len + off + ch.len_utf8();
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[i..i + end]);
+            i += end;
+            continue;
+        }
+
+        // 4. ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+        let punct_start = if c0 == ' ' {
+            rest[c0_len..].chars().next().and_then(|next| {
+                (!next.is_whitespace() && !next.is_alphabetic() && !next.is_numeric())
+                    .then_some(c0_len)
+            })
+        } else if !c0.is_whitespace() && !c0.is_numeric() {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(ps) = punct_start {
+            let mut end = ps;
+            for (off, ch) in rest[ps..].char_indices() {
+                if !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric() {
+                    end = ps + off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            for (off, ch) in rest[end..].char_indices() {
+                if ch == '\r' || ch == '\n' {
+                    end = end + off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end > ps {
+                chunks.push(&text[i..i + end]);
+                i += end;
+                continue;
+            }
+        }
+
+        // 5-7. Whitespace rules: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if c0.is_whitespace() {
+            let mut ws_end = c0_len;
+            let mut last_nl_end = if c0 == '\r' || c0 == '\n' { c0_len } else { 0 };
+            for (off, ch) in rest[c0_len..].char_indices() {
+                if ch.is_whitespace() {
+                    let cur_end = c0_len + off + ch.len_utf8();
+                    ws_end = cur_end;
+                    if ch == '\r' || ch == '\n' {
+                        last_nl_end = cur_end;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if last_nl_end > 0 {
+                // Consume through the last newline in this whitespace run.
+                chunks.push(&text[i..i + last_nl_end]);
+                i += last_nl_end;
+                continue;
+            }
+            let hit_non_ws = ws_end < rest.len();
+            if hit_non_ws && rest[..ws_end].chars().count() >= 2 {
+                // Leave the final single whitespace char to attach to the next word/punct.
+                let last_ch_len = rest[..ws_end].chars().next_back().unwrap().len_utf8();
+                let emit_end = ws_end - last_ch_len;
+                chunks.push(&text[i..i + emit_end]);
+                i += emit_end;
+                continue;
+            }
+            chunks.push(&text[i..i + ws_end]);
+            i += ws_end;
+            continue;
+        }
+
+        chunks.push(&text[i..i + c0_len]);
+        i += c0_len;
     }
-    if start < text.len() {
-        chunks.push(&text[start..]);
-    }
+
     chunks
 }
 
@@ -1536,5 +1832,231 @@ mod tests {
             "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK]Hello!</s>[INST]Bye[/INST][THINK][/THINK]"
         );
         assert_eq!(tok.encode("[THINK][/THINK]", false), vec![5, 6]);
+    }
+
+    #[test]
+    fn deepseek_v41_chat_template_formats_turns_and_sets_eot() {
+        let dir = std::env::temp_dir().join(format!(
+            "dubu-tok-dsv41-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_json = serde_json::json!({
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<｜begin▁of▁sentence｜>": 0,
+                    "<｜end▁of▁sentence｜>": 1,
+                    "H": 2,
+                    "i": 3,
+                    "Hi": 4
+                },
+                "merges": ["H i"]
+            },
+            "added_tokens": [
+                {"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true},
+                {"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true},
+                {"id": 5, "content": "<｜System｜>", "special": false},
+                {"id": 6, "content": "<｜User｜>", "special": false},
+                {"id": 7, "content": "<｜Assistant｜>", "special": false},
+                {"id": 8, "content": "<think>", "special": false},
+                {"id": 9, "content": "</think>", "special": false}
+            ]
+        });
+        let tok_cfg = serde_json::json!({
+            "add_bos_token": false,
+            "bos_token": {"content": "<｜begin▁of▁sentence｜>"},
+            "eos_token": {"content": "<｜end▁of▁sentence｜>"}
+        });
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::to_vec(&tok_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_vec(&tok_cfg).unwrap(),
+        )
+        .unwrap();
+
+        let tok = Tokenizer::from_hf_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tok.bos_token_id, Some(0));
+        assert_eq!(tok.eos_token_id, 1);
+        assert_eq!(tok.eot_token_id, Some(1));
+        assert!(tok.is_stop_token(1));
+
+        let prompt = tok.apply_chat_template(
+            &[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "Be brief.".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Hi".into(),
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "Hello!".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Bye".into(),
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            prompt,
+            "<｜begin▁of▁sentence｜><｜System｜>Be brief.<｜User｜>Hi<｜Assistant｜></think>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜></think>"
+        );
+        assert_eq!(
+            tok.encode(
+                "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>",
+                false
+            ),
+            vec![0, 6, 4, 7, 9]
+        );
+    }
+
+    #[test]
+    fn qwen4_chat_template_disables_default_thinking() {
+        let mut kv_with_think = BTreeMap::new();
+        kv_with_think.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv_with_think.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<|im_start|>".into()),
+                GgufValue::String("<|im_end|>".into()),
+                GgufValue::String("<think>".into()),
+                GgufValue::String("</think>".into()),
+            ]),
+        );
+        let tok_think = Tokenizer::from_gguf(&GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv: kv_with_think,
+        })
+        .unwrap();
+
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "Hi".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Hello!".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "JSON?".into(),
+            },
+        ];
+        assert_eq!(
+            tok_think.apply_chat_template(&msgs, true),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nJSON?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+
+        let mut kv_plain = BTreeMap::new();
+        kv_plain.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv_plain.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<|im_start|>".into()),
+                GgufValue::String("<|im_end|>".into()),
+            ]),
+        );
+        let tok_plain = Tokenizer::from_gguf(&GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv: kv_plain,
+        })
+        .unwrap();
+        assert_eq!(
+            tok_plain.apply_chat_template(&msgs, true),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nJSON?<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_chat_template_formats_turns() {
+        let mut kv = BTreeMap::new();
+        kv.insert(
+            "tokenizer.ggml.model".into(),
+            GgufValue::String("gpt2".into()),
+        );
+        kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            GgufValue::Array(vec![
+                GgufValue::String("<|begin_of_text|>".into()),
+                GgufValue::String("<|end_of_text|>".into()),
+                GgufValue::String("<|start|>".into()),
+                GgufValue::String("<|message|>".into()),
+                GgufValue::String("<|eot|>".into()),
+                GgufValue::String("<|eom|>".into()),
+            ]),
+        );
+        let tok = Tokenizer::from_gguf(&GgufMetadata {
+            version: 3,
+            alignment: 32,
+            kv,
+        })
+        .unwrap();
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "Be concise.".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Hi".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Hello!".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Next?".into(),
+            },
+        ];
+        assert_eq!(
+            tok.apply_chat_template(&msgs, true),
+            "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nBe concise.\n\nReasoning strength: 8.\n\nValid recipients: self, user<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>Hello!<|eot|><|start|>user<|message|>Next?<|eot|><|start|>assistant to=user<|message|>"
+        );
+    }
+
+    #[test]
+    fn split_pre_tokens_matches_tiktoken_cl100k_rules() {
+        assert_eq!(
+            split_pre_tokens("    for i in x:\n        return i\n"),
+            vec![
+                "   ", " for", " i", " in", " x", ":\n", "       ", " return", " i", "\n"
+            ]
+        );
+        assert_eq!(
+            split_pre_tokens("{\"model\":\"gemma4\",\"bpw\":4.25}"),
+            vec![
+                "{\"", "model", "\":\"", "gemma", "4", "\",\"", "bpw", "\":", "4", ".", "25", "}"
+            ]
+        );
+        assert_eq!(
+            split_pre_tokens("Don't stop! 2026-12-19"),
+            vec![
+                "Don", "'t", " stop", "!", " ", "202", "6", "-", "12", "-", "19"
+            ]
+        );
     }
 }
