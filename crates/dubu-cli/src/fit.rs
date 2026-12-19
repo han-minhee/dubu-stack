@@ -52,38 +52,37 @@ impl Default for HardwareSnapshot {
     }
 }
 
-pub(crate) fn probe_hardware_snapshot(backend_arg: &str) -> HardwareSnapshot {
+pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&UmaDevice>) -> HardwareSnapshot {
     let topo = MemoryTopology::detect();
     let budget = UmaMemoryBudget::for_topology(&topo);
     let total_ram_gib = topo.total_reported_bytes as f64 / GIB_F;
     let allocatable_gib = budget.allocatable_bytes() as f64 / GIB_F;
     let reserve_gib = budget.reserve_bytes as f64 / GIB_F;
 
-    let (adapter, backend, unified_memory, peak_bandwidth_gbs, size_tier) =
-        match BackendPreference::parse(backend_arg).and_then(UmaDevice::init) {
-            Ok(dev) => {
-                let plan = dev.compute_plan(topo.total_reported_bytes);
-                let bw = if dev.profile.estimated_bandwidth_gbs > 0.0 {
-                    dev.profile.estimated_bandwidth_gbs
-                } else {
-                    topo.peak_interleaved_bandwidth_gbs
-                };
-                (
-                    dev.profile.name.clone(),
-                    dev.profile.backend_name.clone(),
-                    dev.profile.unified_memory,
-                    bw,
-                    plan.size_profile.to_owned(),
-                )
-            }
-            Err(_) => (
-                "CPU / fallback".to_owned(),
-                "cpu".to_owned(),
-                true,
-                topo.peak_interleaved_bandwidth_gbs,
-                infer_size_tier(allocatable_gib),
-            ),
-        };
+    let (adapter, backend, unified_memory, peak_bandwidth_gbs, size_tier) = match dev {
+        Some(dev) => {
+            let plan = dev.compute_plan(topo.total_reported_bytes);
+            let bw = if dev.profile.estimated_bandwidth_gbs > 0.0 {
+                dev.profile.estimated_bandwidth_gbs
+            } else {
+                topo.peak_interleaved_bandwidth_gbs
+            };
+            (
+                dev.profile.name.clone(),
+                dev.profile.backend_name.clone(),
+                dev.profile.unified_memory,
+                bw,
+                plan.size_profile.to_owned(),
+            )
+        }
+        None => (
+            "CPU / fallback".to_owned(),
+            "cpu".to_owned(),
+            true,
+            topo.peak_interleaved_bandwidth_gbs,
+            infer_size_tier(allocatable_gib),
+        ),
+    };
 
     let npu = dubu_npu::probe_npu();
     let npu_deps = dubu_npu::check_npu_dependencies();
@@ -113,6 +112,13 @@ pub(crate) fn probe_hardware_snapshot(backend_arg: &str) -> HardwareSnapshot {
         },
         usb4_links,
     }
+}
+
+pub(crate) fn probe_hardware_snapshot(backend_arg: &str) -> HardwareSnapshot {
+    let dev = BackendPreference::parse(backend_arg)
+        .and_then(UmaDevice::init)
+        .ok();
+    probe_hardware_snapshot_with_device(dev.as_ref())
 }
 
 fn infer_size_tier(allocatable_gib: f64) -> String {

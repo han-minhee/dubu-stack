@@ -105,11 +105,17 @@ fn main() {
 }
 
 async fn async_main() -> std::result::Result<(), (anyhow::Error, bool)> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
+    let is_tui = matches!(cli.command, Some(Commands::Tui { .. }))
+        || (cli.command.is_none()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal());
+    if !is_tui {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+    }
+
     let wants_json = command_wants_json(&cli.command);
     dispatch(cli).await.map_err(|err| (err, wants_json))
 }
