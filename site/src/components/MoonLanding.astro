@@ -35,19 +35,15 @@ const columns = [
 const targets = [
   {
     name: 'AMD Ryzen AI',
-    detail: 'Strix Halo, Gorgon Halo, Radeon 890M · Linux (ROCm HIP / WGPU)',
+    detail: 'Strix Halo, Radeon 890M · Linux (ROCm HIP)',
   },
   {
     name: 'Apple Silicon',
-    detail: 'M1–M5, Pro, Max, Ultra · macOS (Metal)',
+    detail: 'M4 · macOS (Metal)',
   },
   {
     name: 'Qualcomm Snapdragon',
-    detail: 'Snapdragon X, X2, X3 · Windows Arm64 (WGPU / DX12)',
-  },
-  {
-    name: 'Intel & NVIDIA',
-    detail: 'Core Ultra / Arc, DGX Spark, Jetson, RTX · Linux / Windows (CUDA / WGPU)',
+    detail: 'Snapdragon X2 (Adreno X2-90) · Windows Arm64 (WGPU)',
   },
 ];
 ---
@@ -107,7 +103,7 @@ const targets = [
     </div>
 
     <div class="moon-targets">
-      <p class="moon-targets-label">Target systems</p>
+      <p class="moon-targets-label">Tested systems</p>
       <ul class="moon-target-grid">
         {targets.map((target) => (
           <li class="moon-target-item">

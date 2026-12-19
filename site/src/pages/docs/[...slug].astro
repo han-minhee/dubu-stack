@@ -6,7 +6,7 @@ import { renderDocMarkdown } from '../../lib/render-doc';
 
 export async function getStaticPaths() {
   const entries = await getCollection('docs');
-  const { sections, docs } = resolveAllDocs(entries);
+  const { sections, docs, publishedSlugs } = resolveAllDocs(entries);
 
   const ordered = sections.flatMap((s) =>
     s.items.map((i) => ({ slug: i.doc.slug, label: i.label }))
@@ -18,13 +18,13 @@ export async function getStaticPaths() {
     const nextDoc = idx >= 0 && idx + 1 < ordered.length ? ordered[idx + 1] : null;
     return {
       params: { slug: doc.slug },
-      props: { doc, sections, prevDoc, nextDoc },
+      props: { doc, sections, prevDoc, nextDoc, publishedSlugs },
     };
   });
 }
 
-const { doc, sections, prevDoc, nextDoc } = Astro.props;
-const rendered = await renderDocMarkdown(doc.bodyWithoutH1, doc.relInDocs);
+const { doc, sections, prevDoc, nextDoc, publishedSlugs } = Astro.props;
+const rendered = await renderDocMarkdown(doc.bodyWithoutH1, doc.relInDocs, publishedSlugs);
 const headings = rendered.headings.filter((h) => h.depth >= 2);
 ---
 

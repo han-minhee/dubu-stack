@@ -18,10 +18,10 @@ const requiredFiles = [
   'search-index.json',
   'docs/index.html',
   'docs/setup/index.html',
-  'docs/quickstart/index.html',
+  'docs/serving/index.html',
   'docs/why-dubu/index.html',
-  'docs/engine/device-matrix/index.html',
-  'docs/engine/peak-targets/index.html',
+  'docs/systems/index.html',
+  'docs/usb4/index.html',
 ];
 
 for (const rel of requiredFiles) {

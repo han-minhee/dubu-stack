@@ -66,21 +66,27 @@ export function resolveAllDocs(entries: DocEntry[]): {
   docs: ResolvedDoc[];
   bySlug: Map<string, ResolvedDoc>;
   sections: Array<{ title: string; items: Array<{ doc: ResolvedDoc; label: string; summary: string }> }>;
+  publishedSlugs: ReadonlySet<string>;
 } {
-  const rawMap = new Map<string, DocEntry>();
-  for (const entry of entries) {
-    rawMap.set(normalizeDocSlug(entry.id), entry);
-  }
-
+  const allowedSlugs = new Set<string>();
   const sectionForSlug = new Map<string, string>();
   const labelForSlug = new Map<string, string>();
   const summaryForSlug = new Map<string, string>();
 
   for (const section of DOCS_NAV) {
     for (const item of section.items) {
+      allowedSlugs.add(item.slug);
       sectionForSlug.set(item.slug, section.title);
       labelForSlug.set(item.slug, item.label);
       if (item.summary) summaryForSlug.set(item.slug, item.summary);
+    }
+  }
+
+  const rawMap = new Map<string, DocEntry>();
+  for (const entry of entries) {
+    const slug = normalizeDocSlug(entry.id);
+    if (allowedSlugs.has(slug)) {
+      rawMap.set(slug, entry);
     }
   }
 
@@ -106,7 +112,6 @@ export function resolveAllDocs(entries: DocEntry[]): {
     docs.push(resolved);
   }
 
-  const used = new Set<string>();
   const sections: Array<{
     title: string;
     items: Array<{ doc: ResolvedDoc; label: string; summary: string }>;
@@ -117,7 +122,6 @@ export function resolveAllDocs(entries: DocEntry[]): {
     for (const navItem of navSection.items) {
       const doc = bySlug.get(navItem.slug);
       if (doc) {
-        used.add(navItem.slug);
         items.push({
           doc,
           label: navItem.label,
@@ -130,19 +134,5 @@ export function resolveAllDocs(entries: DocEntry[]): {
     }
   }
 
-  const extras = docs
-    .filter((d) => !used.has(d.slug))
-    .sort((a, b) => a.slug.localeCompare(b.slug));
-  if (extras.length > 0) {
-    sections.push({
-      title: 'More docs',
-      items: extras.map((doc) => ({
-        doc,
-        label: doc.title,
-        summary: doc.description,
-      })),
-    });
-  }
-
-  return { docs, bySlug, sections };
+  return { docs, bySlug, sections, publishedSlugs: allowedSlugs };
 }
