@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn native_model_for_platform_clamps_microbatch_to_running_host() -> Result<()> {
         let manifest = Manifest::parse(
-            include_bytes!("../../../catalog/profiles/20gb.json"),
+            include_bytes!("../../../catalog/profiles/28gb.json"),
             1,
             true,
         )?;
@@ -172,7 +172,7 @@ mod tests {
         );
         let m4_entry = native_model_for_platform(
             model,
-            PathBuf::from("/weights/model-20gb.dubu"),
+            PathBuf::from("/weights/model-28gb.dubu"),
             ModelRole::default(),
             &m4_plan,
         )?;
@@ -199,7 +199,7 @@ mod tests {
         );
         let halo_entry = native_model_for_platform(
             model,
-            PathBuf::from("/weights/model-20gb.dubu"),
+            PathBuf::from("/weights/model-28gb.dubu"),
             ModelRole::default(),
             &halo_plan,
         )?;

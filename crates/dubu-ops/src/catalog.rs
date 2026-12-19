@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -23,7 +24,25 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
     let mut recipes_checked = 0usize;
     let mut profiles_checked = 0usize;
 
+    let generation_path = catalog_dir.join("generation.json");
+    let generation: BTreeSet<String> = match fs::read_to_string(&generation_path)
+        .with_context(|| format!("read {}", generation_path.display()))
+        .and_then(|raw| serde_json::from_str::<BTreeSet<String>>(&raw).map_err(Into::into))
+    {
+        Ok(set) => {
+            if set.is_empty() {
+                errors.push(format!("{}: must not be empty", generation_path.display()));
+            }
+            set
+        }
+        Err(err) => {
+            errors.push(format!("{}: {err}", generation_path.display()));
+            BTreeSet::new()
+        }
+    };
+
     let recipes_dir = catalog_dir.join("recipes");
+    let mut recipe_ids = BTreeSet::new();
     if recipes_dir.is_dir() {
         for entry in fs::read_dir(&recipes_dir)? {
             let path = entry?.path();
@@ -34,9 +53,28 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
                 .with_context(|| format!("read {}", path.display()))
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(Into::into))
             {
-                Ok(val) if val.is_object() => recipes_checked += 1,
+                Ok(val) if val.is_object() => {
+                    recipes_checked += 1;
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        recipe_ids.insert(stem.to_owned());
+                        if !generation.is_empty() && !generation.contains(stem) {
+                            errors.push(format!(
+                                "{}: recipe '{stem}' is not listed in catalog/generation.json",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
                 Ok(_) => errors.push(format!("{}: expected JSON object", path.display())),
                 Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+        for id in &generation {
+            if !recipe_ids.contains(id) {
+                errors.push(format!(
+                    "{}: generation model '{id}' is missing catalog/recipes/{id}.json",
+                    generation_path.display()
+                ));
             }
         }
     } else {
@@ -71,6 +109,16 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
                                         .get("id")
                                         .and_then(Value::as_str)
                                         .unwrap_or("<unknown>");
+                                    if model.get("kind").and_then(Value::as_str)
+                                        == Some("generation")
+                                        && !generation.is_empty()
+                                        && !generation.contains(model_id)
+                                    {
+                                        errors.push(format!(
+                                            "{}: generation model '{model_id}' is not listed in catalog/generation.json",
+                                            path.display()
+                                        ));
+                                    }
                                     if let Some(files) =
                                         model.get("files").and_then(Value::as_array)
                                     {

@@ -9,10 +9,10 @@ DUBU (Distributed Unified Backend for UMA) — Rust AI inference and media servi
 - [Tested systems](docs/systems.md) lists verified hardware (AMD Strix Halo, Radeon 890M, Apple M4, Snapdragon X2) and measured results.
 - [Why Dubu](docs/why-dubu.md) compares Dubu's UMA quantizations, rotated KV cache, and `PlatformComputePlan` against discrete-GPU stacks.
 - [Architecture](docs/architecture.md) explains crate ownership and request flow.
-- [Packed experts](docs/engine/architecture.md#packed-experts) covers Gemma 4 31B, Inkling 2 Mini/Small, Qwen4-35B-A3B, Qwen3.8 Flash Next, HY4-Flash, ERNIE 5.5 Flash, MiniMax-M3.1-Flash, DeepSeek-V4.1-Flash, and Mistral 5 Nano GGUF layouts, distributed sharding, and GPU parity checks.
+- [Packed experts](docs/engine/architecture.md#packed-experts) covers the four catalog language models (DeepSeek-V4.1-Flash, Gemma 4 31B, Mistral 5 Nano, and Qwen4-35B-A3B) plus engine-supported GGUF layouts, distributed sharding, and GPU parity checks.
 - [Single-host serving](docs/deployment.md) covers the appliance and its size-only model catalog (`20gb`..`480gb`), plus automatic per-host `PlatformComputePlan` kernel/graph/KV adaptation ([configuration](docs/engine/configuration.md)).
 - [Qwen4 multi-request serving](docs/qwen4-replicas.md) covers Q8 replicas, context admission, and one authenticated ingress.
 - [Benchmark pipeline](docs/engine/benchmark-pipeline.md) defines performance and quality checks.
 - [Quantization research & .dubu](docs/engine/quantization-research.md) covers the Row-Quad offset-binary ladder (`DQ2..DQ8`, `--recipe budget`, `--block-ldlq`, `--e2e-qp`), `q4`/`k4v3`/`k4v2` KV dtypes, `--moe-spec-expert-budget`, and `io_uring` cold-expert SSD tiering.
-- [Peak roofline targets](docs/engine/peak-targets.md) defines theoretical reachable tok/s ceilings and bottleneck optimizations across all 8 kept models.
+- [Peak roofline targets](docs/engine/peak-targets.md) defines theoretical reachable tok/s ceilings and bottleneck optimizations across supported models.
 - [Hardware & heterogeneous cluster matrix](docs/engine/device-matrix.md) documents per-device kernel tuning, memory budgets, and heterogeneous multi-node clustering.

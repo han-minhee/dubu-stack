@@ -29,6 +29,7 @@ use dubu_server::{CatalogModel, ServerDefaults, ServerState};
 #[derive(Parser)]
 #[command(
     name = "dubu",
+    version,
     about = "DUBU (Distributed Unified Backend for UMA): Rust AI inference optimized for integrated GPUs"
 )]
 struct Cli {
@@ -148,7 +149,7 @@ impl SsdOffloadArgs {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn to_config(&self) -> Result<SsdOffloadConfig> {
         let mut cfg = SsdOffloadConfig::default();
         self.apply_to(&mut cfg)?;
@@ -365,7 +366,7 @@ enum Commands {
         #[arg(short = 'm', long)]
         model: PathBuf,
     },
-    /// Launch dubu-llm / OpenAI compatible HTTP server
+    /// Launch Dubu OpenAI-compatible HTTP server
     Serve {
         #[arg(
             short = 'm',
@@ -537,8 +538,111 @@ enum Commands {
     Up(setup_cmd::UpArgs),
 }
 
-fn parse_kv_dtype(s: &str) -> Result<KvDType> {
+pub(crate) fn parse_kv_dtype(s: &str) -> Result<KvDType> {
     Ok(KvDType::parse(s)?)
+}
+
+fn resolve_quantize_tp(tp: Option<usize>, parsed_size: Option<(f64, Option<usize>)>) -> usize {
+    if let Some(t) = tp {
+        return t;
+    }
+    match parsed_size {
+        Some((_, Some(nodes))) => nodes,
+        Some((_, None)) => 1,
+        None => 2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_local_server_state(
+    dev: UmaDevice,
+    id: String,
+    model: PathBuf,
+    stack: StackConfig,
+    npu_probe: NpuCapability,
+    kv_dt: KvDType,
+    repack_soa: bool,
+    lazy: bool,
+    loras: Vec<dubu_engine::LoraLoadSpec>,
+    moe_spec_expert_budget: Option<usize>,
+    server_defaults: ServerDefaults,
+    dist_cfg: &DistConfig,
+) -> Result<Option<Arc<ServerState>>> {
+    if lazy {
+        anyhow::ensure!(
+            dist_cfg.mode == ParallelMode::None && dist_cfg.world_size == 1,
+            "--lazy requires local serving"
+        );
+        let role = if server_defaults.live_model.as_deref() == Some(id.as_str()) {
+            dubu_server::ModelRole::Live
+        } else {
+            dubu_server::ModelRole::default()
+        };
+        return Ok(Some(Arc::new(
+            ServerState::with_config(
+                dev,
+                vec![CatalogModel {
+                    role,
+                    id,
+                    path: model,
+                    max_context_len: stack.engine.default_context_len,
+                    kv_dtype: kv_dt,
+                    max_batch: Some(stack.engine.default_max_batch),
+                    repack_soa,
+                    ssd_offload: stack.ssd.clone(),
+                    npu_offload: stack.npu.clone(),
+                }],
+                stack,
+            )
+            .with_defaults(server_defaults),
+        )));
+    }
+
+    let engine = Engine::load_dist(
+        dev.clone(),
+        &model,
+        EngineConfig {
+            load_options: LoadOptions {
+                repack_soa,
+                use_cache: true,
+                ssd_offload: stack.ssd.clone(),
+                ..LoadOptions::default()
+            },
+            max_context_len: stack.engine.default_context_len,
+            kv_dtype: kv_dt,
+            max_batch: stack.engine.default_max_batch,
+            loras,
+            npu_offload: stack.npu.clone(),
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            moe_spec_expert_budget,
+        },
+        dist_cfg,
+    )?;
+    if dist_cfg.mode != ParallelMode::None
+        && tokio::task::block_in_place(|| run_if_worker_rank(&engine, dist_cfg))?
+    {
+        return Ok(None);
+    }
+    if engine.model.config.arch == dubu_models::ModelArch::MiniMaxM3 {
+        let warmup_params = GenerateParams {
+            max_tokens: 2,
+            temperature: 0.0,
+            stop_tokens: vec![],
+            ..GenerateParams::default()
+        };
+        let _ = engine.generate_tokens_isolated(&vec![1u32; 128], &warmup_params, None);
+        let warmup_p304 = GenerateParams {
+            max_tokens: 1,
+            temperature: 0.0,
+            stop_tokens: vec![],
+            ..GenerateParams::default()
+        };
+        let _ = engine.generate_tokens_isolated(&vec![1u32; 304], &warmup_p304, None);
+    }
+    Ok(Some(Arc::new(
+        ServerState::with_loaded_engine_config(dev, id, model, Arc::new(engine), stack, npu_probe)
+            .with_defaults(server_defaults),
+    )))
 }
 
 fn main() -> Result<()> {
@@ -588,9 +692,7 @@ async fn async_main() -> Result<()> {
                 .as_deref()
                 .map(dubu_core::parse_size_spec_gib)
                 .transpose()?;
-            let eff_tp = tp
-                .or_else(|| parsed_size.and_then(|(_, nodes)| nodes))
-                .unwrap_or(2);
+            let eff_tp = resolve_quantize_tp(tp, parsed_size);
             let eff_budget_gb = budget_gb.or_else(|| parsed_size.map(|(gib, _)| gib));
             let eff_recipe = recipe.unwrap_or_else(|| "budget".to_owned());
             return quantize::run_quantize(quantize::QuantizeArgs {
@@ -627,13 +729,15 @@ async fn async_main() -> Result<()> {
             return lora_cmd::run_lora_command(*action, &cli.backend);
         }
         Commands::Init(args) => {
-            return setup_cmd::run_init(args, &cli.backend);
+            let backend = cli.backend.clone();
+            return tokio::task::spawn_blocking(move || setup_cmd::run_init(args, &backend))
+                .await?;
         }
         Commands::Doctor(args) => {
             return setup_cmd::run_doctor(args, &cli.backend);
         }
         Commands::Pull(args) => {
-            return setup_cmd::run_pull(args);
+            return tokio::task::spawn_blocking(move || setup_cmd::run_pull(args)).await?;
         }
         Commands::Models { action } => {
             return setup_cmd::run_models(action);
@@ -642,7 +746,10 @@ async fn async_main() -> Result<()> {
     }
 
     let prepared_up = match &cli.command {
-        Commands::Up(args) => Some(setup_cmd::prepare_up(args)?),
+        Commands::Up(args) => {
+            let up_args = args.clone();
+            Some(tokio::task::spawn_blocking(move || setup_cmd::prepare_up(&up_args)).await??)
+        }
         _ => None,
     };
 
@@ -918,7 +1025,6 @@ async fn async_main() -> Result<()> {
                 return dubu_server::serve(Arc::new(state), &format!("{host}:{port}")).await;
             }
             let model = model.context("provide --model or --catalog")?;
-            let model = setup_cmd::resolve_model_input(&model);
             let id = model_id.unwrap_or_else(|| {
                 model
                     .file_stem()
@@ -927,84 +1033,22 @@ async fn async_main() -> Result<()> {
                     .to_owned()
             });
             let kv_dt = resolve_kv_dtype(kv_dtype.as_deref(), stack.engine.prefer_q8_kv)?;
-            let state = if lazy {
-                anyhow::ensure!(
-                    dist_cfg.mode == ParallelMode::None && dist_cfg.world_size == 1,
-                    "--lazy requires local serving"
-                );
-                Arc::new(
-                    ServerState::with_config(
-                        dev,
-                        vec![CatalogModel {
-                            role: if live_model.as_deref() == Some(id.as_str()) {
-                                dubu_server::ModelRole::Live
-                            } else {
-                                dubu_server::ModelRole::default()
-                            },
-                            id,
-                            path: model,
-                            max_context_len: stack.engine.default_context_len,
-                            kv_dtype: kv_dt,
-                            max_batch: Some(stack.engine.default_max_batch),
-                            repack_soa: !no_repack,
-                            ssd_offload: stack.ssd.clone(),
-                            npu_offload: stack.npu.clone(),
-                        }],
-                        stack,
-                    )
-                    .with_defaults(server_defaults),
-                )
-            } else {
-                let engine = Engine::load_dist(
-                    dev.clone(),
-                    &model,
-                    EngineConfig {
-                        load_options: LoadOptions {
-                            repack_soa: !no_repack,
-                            use_cache: true,
-                            ssd_offload: stack.ssd.clone(),
-                            ..LoadOptions::default()
-                        },
-                        max_context_len: stack.engine.default_context_len,
-                        kv_dtype: kv_dt,
-                        max_batch: stack.engine.default_max_batch,
-                        loras: lora_specs,
-                        npu_offload: stack.npu.clone(),
-                        reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-                        moe_spec_expert_budget,
-                    },
-                    &dist_cfg,
-                )?;
-                if tokio::task::block_in_place(|| run_if_worker_rank(&engine, &dist_cfg))? {
-                    return Ok(());
-                }
-                if engine.model.config.arch == dubu_models::ModelArch::MiniMaxM3 {
-                    let warmup_params = GenerateParams {
-                        max_tokens: 2,
-                        temperature: 0.0,
-                        stop_tokens: vec![],
-                        ..GenerateParams::default()
-                    };
-                    let _ = engine.generate_tokens_isolated(&vec![1u32; 128], &warmup_params, None);
-                    let warmup_p304 = GenerateParams {
-                        max_tokens: 1,
-                        temperature: 0.0,
-                        stop_tokens: vec![],
-                        ..GenerateParams::default()
-                    };
-                    let _ = engine.generate_tokens_isolated(&vec![1u32; 304], &warmup_p304, None);
-                }
-                Arc::new(
-                    ServerState::with_loaded_engine_config(
-                        dev,
-                        id,
-                        model,
-                        Arc::new(engine),
-                        stack,
-                        npu_probe,
-                    )
-                    .with_defaults(server_defaults),
-                )
+            let Some(state) = build_local_server_state(
+                dev,
+                id,
+                model,
+                stack,
+                npu_probe,
+                kv_dt,
+                !no_repack,
+                lazy,
+                lora_specs,
+                moe_spec_expert_budget,
+                server_defaults,
+                &dist_cfg,
+            )?
+            else {
+                return Ok(());
             };
             dubu_server::serve(state, &format!("{host}:{port}")).await
         }
@@ -1027,57 +1071,22 @@ async fn async_main() -> Result<()> {
                 "  Try   : curl http://{}:{}/v1/chat/completions -H \"Content-Type: application/json\" -d '{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello!\"}}]}}'",
                 prepared.host, prepared.port, prepared.model_id
             );
-            let server_defaults = ServerDefaults::default();
-            let state = if args.lazy {
-                Arc::new(
-                    ServerState::with_config(
-                        dev,
-                        vec![CatalogModel {
-                            role: dubu_server::ModelRole::default(),
-                            id: prepared.model_id,
-                            path: prepared.model_path,
-                            max_context_len: stack.engine.default_context_len,
-                            kv_dtype: kv_dt,
-                            max_batch: Some(stack.engine.default_max_batch),
-                            repack_soa: !args.no_repack,
-                            ssd_offload: stack.ssd.clone(),
-                            npu_offload: stack.npu.clone(),
-                        }],
-                        stack,
-                    )
-                    .with_defaults(server_defaults),
-                )
-            } else {
-                let engine = Engine::load(
-                    dev.clone(),
-                    &prepared.model_path,
-                    EngineConfig {
-                        load_options: LoadOptions {
-                            repack_soa: !args.no_repack,
-                            use_cache: true,
-                            ssd_offload: stack.ssd.clone(),
-                            gpu_weight_budget_bytes: None,
-                        },
-                        max_context_len: stack.engine.default_context_len,
-                        kv_dtype: kv_dt,
-                        max_batch: stack.engine.default_max_batch,
-                        loras: Vec::new(),
-                        npu_offload: stack.npu.clone(),
-                        reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-                        moe_spec_expert_budget: None,
-                    },
-                )?;
-                Arc::new(
-                    ServerState::with_loaded_engine_config(
-                        dev,
-                        prepared.model_id,
-                        prepared.model_path,
-                        Arc::new(engine),
-                        stack,
-                        npu_probe,
-                    )
-                    .with_defaults(server_defaults),
-                )
+            let Some(state) = build_local_server_state(
+                dev,
+                prepared.model_id,
+                prepared.model_path,
+                stack,
+                npu_probe,
+                kv_dt,
+                !args.no_repack,
+                args.lazy,
+                Vec::new(),
+                None,
+                ServerDefaults::default(),
+                &DistConfig::default(),
+            )?
+            else {
+                return Ok(());
             };
             dubu_server::serve(state, &format!("{}:{}", prepared.host, prepared.port)).await
         }
@@ -1642,7 +1651,7 @@ fn cmd_run(
 pub(crate) fn run_if_worker_rank(engine: &Engine, dist_cfg: &DistConfig) -> Result<bool> {
     if dist_cfg.mode != ParallelMode::None && dist_cfg.world_size > 1 && dist_cfg.rank > 0 {
         eprintln!(
-            "uma worker rank {}/{} ready (GPU resident: {:.2} MiB)",
+            "dubu worker rank {}/{} ready (GPU resident: {:.2} MiB)",
             dist_cfg.rank,
             dist_cfg.world_size,
             engine.model.weights.total_gpu_bytes as f64 / (1024.0 * 1024.0),
@@ -1682,7 +1691,7 @@ fn cmd_worker(
         &dist_cfg,
     )?;
     eprintln!(
-        "uma worker rank {}/{} ready (GPU resident: {:.2} MiB)",
+        "dubu worker rank {}/{} ready (GPU resident: {:.2} MiB)",
         dist_cfg.rank,
         dist_cfg.world_size,
         engine.model.weights.total_gpu_bytes as f64 / (1024.0 * 1024.0),

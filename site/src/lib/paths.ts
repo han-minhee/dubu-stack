@@ -3,8 +3,6 @@ export const SITE_META = {
   acronym: 'Distributed Unified Backend for UMA',
   tagline: 'Local AI optimized for integrated GPUs.',
   repoUrl: 'https://github.com/han-minhee/dubu-stack',
-  hfCatalogRepo: 'dubu-stack/catalog',
-  hfCatalogUrl: 'https://huggingface.co/dubu-stack/catalog',
 };
 
 export function withBase(path: string): string {

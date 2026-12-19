@@ -8,7 +8,7 @@ DUBU (Distributed Unified Backend for UMA) is a single Rust workspace optimized 
 - **Serving.** `dubu-server` owns model residency, `/v1/chat/completions`,
   `/v1/embeddings`, `/v1/responses` (Responses API with SSE), and
   `GET /v1/realtime` (WebSocket bidirectional streaming for live text models such
-  as `qwen4-35b-a3b` and `gemma-4-e4b-it`, with optional TTS/STT bridges).
+  as `qwen4-35b-a3b`, with optional TTS/STT bridges).
   `dubu-appliance` stages the catalog, checks memory and thermal headroom,
   launches the native server, and uses Pingap for TLS.
 - **Media & Audio.** `dubu-media` keeps the prioritized job ledger (`P1_audio` >

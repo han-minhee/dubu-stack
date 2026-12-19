@@ -59,7 +59,7 @@ const canonicalUrl = new URL(canonicalPath ?? Astro.url.pathname, siteOrigin).to
     </main>
 
     {!hideChrome && <Footer />}
-    <SearchDialog />
+    {!hideChrome && <SearchDialog />}
 
     <span id="copy-announcer" class="visually-hidden" aria-live="polite"></span>
 

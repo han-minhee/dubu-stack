@@ -47,6 +47,8 @@ dubu ops catalog-build ../dubu-preview
 dubu ops catalog-resolve deepseek-4-1-flash/480gb --registry ../dubu-preview/registry.json --install <dir>
 ```
 
+Language indexes include the four models in [generation.json](../catalog/generation.json). DeepSeek V4.1 Flash uses release 1214 for `400gb-4node` and `480gb` GGUF profiles; its `200gb-2node` native recipe is built locally as `.dubu` shards.
+
 ```sh
 export DUBU_HF_REPO=dubu-stack/catalog
 export DUBU_HF_REVISION=main

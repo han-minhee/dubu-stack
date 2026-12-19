@@ -8,7 +8,6 @@ use dubu_engine::{
     Engine, EngineConfig, GenerateParams, LoraDtype, LoraExecMode, LoraLoadSpec, LoraTargetPreset,
 };
 use dubu_kernels::{BackendPreference, UmaDevice};
-use dubu_kv::KvDType;
 use dubu_models::{LoadOptions, generate_synthetic_lora_gguf, generate_synthetic_lora_peft};
 
 #[derive(Args, Clone, Debug, Default)]
@@ -111,9 +110,7 @@ pub(crate) enum LoraAction {
     },
 }
 
-fn parse_kv_dtype_str(s: &str) -> Result<KvDType> {
-    Ok(KvDType::parse(s)?)
-}
+use crate::parse_kv_dtype as parse_kv_dtype_str;
 
 fn default_max_batch_for(dev: &UmaDevice) -> usize {
     if dev.profile.is_high_throughput_gpu() {

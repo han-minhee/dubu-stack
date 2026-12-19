@@ -710,7 +710,7 @@ fn main() -> std::process::ExitCode {
     match appliance::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("dubu-llm startup failed: {error:#}");
+            eprintln!("dubu-appliance startup failed: {error:#}");
             std::process::ExitCode::FAILURE
         }
     }
