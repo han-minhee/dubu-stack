@@ -157,4 +157,36 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn gguf_trims_trailing_singleton_dims() {
+        let data_2d = vec![0u8; 64 * 128 * 4];
+        let data_1d = vec![0u8; 64 * 4];
+        let path = std::env::temp_dir().join("dubu_gguf_singleton_dims_test.gguf");
+        let mut w = GgufWriter::new();
+        w.add_str("general.architecture", "muse-glimmer");
+        w.add_tensor(
+            "token_embd.weight",
+            vec![64, 128, 1, 1],
+            GgmlType::F32,
+            &data_2d,
+        );
+        w.add_tensor(
+            "output_norm.weight",
+            vec![64, 1, 1, 1],
+            GgmlType::F32,
+            &data_1d,
+        );
+        w.write_to(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let t2 = gguf.tensor_info("token_embd.weight").unwrap();
+        assert_eq!(t2.dims, vec![64, 128]);
+        assert_eq!(t2.matrix_shape().unwrap(), (128, 64));
+
+        let t1 = gguf.tensor_info("output_norm.weight").unwrap();
+        assert_eq!(t1.dims, vec![64]);
+        assert_eq!(t1.matrix_shape().unwrap(), (1, 64));
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -1125,9 +1125,10 @@ fn split_pre_tokens(text: &str) -> Vec<&str> {
                     break;
                 }
             }
-            for (off, ch) in rest[end..].char_indices() {
+            let nl_base = end;
+            for (off, ch) in rest[nl_base..].char_indices() {
                 if ch == '\r' || ch == '\n' {
-                    end = end + off + ch.len_utf8();
+                    end = nl_base + off + ch.len_utf8();
                 } else {
                     break;
                 }
@@ -2058,5 +2059,17 @@ mod tests {
                 "Don", "'t", " stop", "!", " ", "202", "6", "-", "12", "-", "19"
             ]
         );
+    }
+
+    #[test]
+    fn split_pre_tokens_handles_consecutive_newlines_before_multibyte_utf8() {
+        for sample in [
+            ".\n\nしかしこれはテストです",
+            "?\r\n\r\n서울",
+            "!\n\n\n日本語",
+        ] {
+            let chunks = split_pre_tokens(sample);
+            assert_eq!(chunks.concat(), sample);
+        }
     }
 }

@@ -317,7 +317,11 @@ impl GgufTensorInfo {
 
     /// For 2D weight matrices in GGUF (`[cols, rows]` in GGML order), return `(rows, cols)`.
     pub fn matrix_shape(&self) -> Result<(usize, usize)> {
-        match self.dims.as_slice() {
+        let mut dims = self.dims.as_slice();
+        while dims.len() > 2 && dims.last() == Some(&1) {
+            dims = &dims[..dims.len() - 1];
+        }
+        match dims {
             [cols, rows] => Ok((*rows, *cols)),
             [len] => Ok((1, *len)),
             other => Err(GgufError::InvalidFormat(format!(
@@ -329,7 +333,11 @@ impl GgufTensorInfo {
 
     /// For 3D packed weight tensors in GGUF (`[cols, rows, slices]` in GGML order), return `(slices, rows, cols)`.
     pub fn shape_3d(&self) -> Result<(usize, usize, usize)> {
-        match self.dims.as_slice() {
+        let mut dims = self.dims.as_slice();
+        while dims.len() > 3 && dims.last() == Some(&1) {
+            dims = &dims[..dims.len() - 1];
+        }
+        match dims {
             [cols, rows, slices] => Ok((*slices, *rows, *cols)),
             [cols, rows] => Ok((1, *rows, *cols)),
             other => Err(GgufError::InvalidFormat(format!(
