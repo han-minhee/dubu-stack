@@ -22,11 +22,11 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
     let direct = Cli::try_parse_from(["dubu", "serve", "--model", "fixture.gguf", "--lazy"])?;
     assert!(matches!(
         direct.command,
-        Commands::Serve {
+        Some(Commands::Serve {
             model: Some(_),
             lazy: true,
             ..
-        }
+        })
     ));
     let head = Cli::try_parse_from(
         [
@@ -46,12 +46,12 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
         .into_iter()
         .chain(common),
     )?;
-    let Commands::Serve {
+    let Some(Commands::Serve {
         dist,
         catalog: Some(_),
         model: None,
         ..
-    } = head.command
+    }) = head.command
     else {
         anyhow::bail!("head did not select the native catalog");
     };
@@ -76,10 +76,10 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
     )?;
     assert!(matches!(
         worker.command,
-        Commands::Worker {
+        Some(Commands::Worker {
             dist: DistArgs { rank: 1, .. },
             ..
-        }
+        })
     ));
     assert!(Cli::try_parse_from(["dubu", "serve"]).is_err());
     assert!(
@@ -104,7 +104,7 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
         "--kv-spill-max-mb",
         "2048",
     ])?;
-    let Commands::Run { ssd, .. } = ssd_cli.command else {
+    let Some(Commands::Run { ssd, .. }) = ssd_cli.command else {
         anyhow::bail!("expected Run command");
     };
     let cfg = ssd.to_config()?;
@@ -142,14 +142,14 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
         "4",
     ])?;
     assert_eq!(stack_cli.config, Some(PathBuf::from("stack.json")));
-    let Commands::Serve {
+    let Some(Commands::Serve {
         max_concurrent,
         max_loaded_models,
         request_timeout,
         max_batch,
         npu,
         ..
-    } = stack_cli.command
+    }) = stack_cli.command
     else {
         anyhow::bail!("expected Serve command");
     };
@@ -172,7 +172,25 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
     assert_eq!(npu_cfg.max_concurrent_jobs, 4);
 
     let cfg_cmd = Cli::try_parse_from(["dubu", "config", "--json"])?;
-    assert!(matches!(cfg_cmd.command, Commands::Config { json: true }));
+    assert!(matches!(
+        cfg_cmd.command,
+        Some(Commands::Config { json: true })
+    ));
+
+    let info_cmd = Cli::try_parse_from(["dubu", "info", "--json"])?;
+    assert!(matches!(
+        info_cmd.command,
+        Some(Commands::Info { json: true })
+    ));
+
+    let run_short = Cli::try_parse_from(["dubu", "run", "Hello world"])?;
+    assert!(matches!(
+        run_short.command,
+        Some(Commands::Run { ref args, model: None, prompt: None, .. }) if args == &["Hello world"]
+    ));
+
+    let chat_cmd = Cli::try_parse_from(["dubu", "chat", "qwen3-0.6b"])?;
+    assert!(matches!(chat_cmd.command, Some(Commands::Chat(_))));
 
     let hetero_cli = Cli::try_parse_from([
         "dubu",
@@ -194,7 +212,7 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
         "--rank",
         "0",
     ])?;
-    let Commands::Serve { dist, .. } = hetero_cli.command else {
+    let Some(Commands::Serve { dist, .. }) = hetero_cli.command else {
         anyhow::bail!("expected Serve command");
     };
     let hetero_cfg = dist.to_config()?;
@@ -219,7 +237,7 @@ fn accepts_appliance_commands_and_existing_serve_form() -> Result<()> {
         "--bootstrap",
         "192.0.2.42:42100",
     ])?;
-    let Commands::Bench { action } = usb4_ip_cli.command else {
+    let Some(Commands::Bench { action }) = usb4_ip_cli.command else {
         anyhow::bail!("expected Bench command");
     };
     let BenchAction::Rdma { dist, .. } = *action else {

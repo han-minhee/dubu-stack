@@ -10,6 +10,10 @@ use dubu_ops::{
     init_local, load_catalog_entries, pull_model, recommend_model,
 };
 
+use crate::fit::{self, FitVerdict};
+use crate::output::{self, BadgeLevel, TableColumn};
+use crate::server_client::{ServerClient, resolve_server_url};
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub enum InitModeArg {
     Local,
@@ -104,8 +108,34 @@ pub struct PullArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ModelsAction {
-    /// List locally installed models in the Dubu registry
+    /// List locally installed models (pass --all to include catalog models)
     List {
+        /// Include known catalog models alongside installed ones
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Optional running Dubu server URL to mark loaded models
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Rank catalog models by memory fit and estimated speed on this machine
+    Recommend {
+        /// Maximum recommendations to show
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        catalog_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show fit, memory breakdown, placement, and path details for a model
+    Show {
+        id: String,
+        #[arg(long)]
+        catalog_dir: Option<PathBuf>,
+        #[arg(long)]
+        url: Option<String>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -116,6 +146,8 @@ pub enum ModelsAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Download and verify a model (same as `dubu pull`)
+    Pull(PullArgs),
     /// Print the local filesystem path for an installed model ID
     Path { id: String },
     /// Remove an installed model from the registry (and delete cached files unless --keep-files)
@@ -183,6 +215,192 @@ pub fn resolve_model_input(input: &Path) -> PathBuf {
         }
     }
     input.to_path_buf()
+}
+
+pub fn resolve_run_target(
+    explicit_model: Option<PathBuf>,
+    explicit_prompt: Option<String>,
+    positional: Vec<String>,
+) -> Result<(PathBuf, String)> {
+    let mut pos = positional.into_iter();
+    let (model_opt, prompt_opt) = match (explicit_model, explicit_prompt) {
+        (Some(m), Some(p)) => (Some(m), Some(p)),
+        (Some(m), None) => (Some(m), pos.next()),
+        (None, Some(p)) => (pos.next().map(PathBuf::from), Some(p)),
+        (None, None) => {
+            let first = pos.next();
+            let second = pos.next();
+            match (first, second) {
+                (Some(m), Some(p)) => (Some(PathBuf::from(m)), Some(p)),
+                (Some(p), None) | (None, Some(p)) => (None, Some(p)),
+                (None, None) => (None, None),
+            }
+        }
+    };
+
+    let prompt = match prompt_opt {
+        Some(p) => p,
+        None => {
+            use std::io::{IsTerminal, Read};
+            if !std::io::stdin().is_terminal() {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                let trimmed = buf.trim().to_owned();
+                if trimmed.is_empty() {
+                    bail!("missing prompt. Try:\n  dubu run \"Hello!\"\n  dubu chat");
+                }
+                trimmed
+            } else {
+                bail!(
+                    "missing prompt. Try:\n  dubu run \"Hello!\"\n  dubu run <model> \"Hello!\"\n  dubu chat"
+                );
+            }
+        }
+    };
+
+    let model = match model_opt {
+        Some(m) => resolve_model_input(&m),
+        None => {
+            let paths = DubuPaths::resolve();
+            let state = SetupState::load(&paths.state_path).ok().flatten();
+            let reg = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
+            let chosen = state
+                .and_then(|s| reg.resolve_path(&s.default_model))
+                .or_else(|| reg.models.values().next().map(|m| m.primary_path.clone()));
+            match chosen {
+                Some(path) => path,
+                None => bail!(
+                    "no model installed yet. Download the starter model with:\n  dubu pull {DEFAULT_STARTER_MODEL}\nOr pass `-m <path>`."
+                ),
+            }
+        }
+    };
+    Ok((model, prompt))
+}
+
+pub async fn run_status(url: Option<&str>, json: bool, backend_arg: &str) -> Result<()> {
+    let resolved_url = resolve_server_url(url);
+    let client = ServerClient::new(resolved_url.clone());
+    let server = client.fetch_status().await;
+    let hw = fit::probe_hardware_snapshot(backend_arg);
+    let paths = DubuPaths::resolve();
+    let reg = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
+    let state = SetupState::load(&paths.state_path).ok().flatten();
+
+    if json {
+        let doc = serde_json::json!({
+            "server": server,
+            "hardware": hw,
+            "workspace": {
+                "home_dir": paths.home_dir,
+                "config_exists": paths.config_path.is_file(),
+                "state_exists": paths.state_path.is_file(),
+                "default_model": state.as_ref().map(|s| s.default_model.clone()),
+                "installed_models": reg.models.len(),
+            }
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
+
+    let server_badge = if server.reachable && server.healthy {
+        output::status_badge(BadgeLevel::Ok, "● running")
+    } else if server.reachable {
+        output::status_badge(BadgeLevel::Warn, "● degraded")
+    } else {
+        output::status_badge(BadgeLevel::Muted, "○ offline")
+    };
+    let mut server_fields = vec![("Status", server_badge), ("URL", server.url.clone())];
+    if server.reachable {
+        server_fields.push((
+            "Requests",
+            format!(
+                "{} total  ({} in flight, {}/{} slots free)",
+                server.requests_total,
+                server.requests_in_flight,
+                server.available_request_slots,
+                server.max_concurrent_requests
+            ),
+        ));
+        server_fields.push(("Tokens", server.tokens_generated.to_string()));
+    } else {
+        server_fields.push((
+            "Start",
+            "dubu up   (or run `dubu` for the interactive TUI)".to_owned(),
+        ));
+    }
+    print!("{}", output::render_section("Server", &server_fields));
+
+    println!();
+    let hw_fields = vec![
+        ("Adapter", format!("{} ({})", hw.adapter, hw.backend)),
+        (
+            "Memory",
+            format!(
+                "{:.1} GiB RAM  ({:.1} GiB allocatable, tier {})",
+                hw.total_ram_gib, hw.allocatable_gib, hw.size_tier
+            ),
+        ),
+        (
+            "NPU",
+            if hw.npu_ready {
+                format!("{} ({:.0} TOPS)", hw.npu_device, hw.npu_tops)
+            } else {
+                output::dim("none active (GPU fallback)")
+            },
+        ),
+        (
+            "Models",
+            format!(
+                "{} installed  ({})",
+                reg.models.len(),
+                paths.model_dir.display()
+            ),
+        ),
+    ];
+    print!(
+        "{}",
+        output::render_section("Hardware & Workspace", &hw_fields)
+    );
+
+    if !server.models.is_empty() {
+        println!();
+        let cols = [
+            TableColumn::new("MODEL ID", |m: &crate::server_client::LiveModelInfo| {
+                m.id.clone()
+            }),
+            TableColumn::new("STATE", |m: &crate::server_client::LiveModelInfo| {
+                if m.failed {
+                    output::status_badge(BadgeLevel::Error, "failed")
+                } else if m.state == "loaded" {
+                    output::status_badge(BadgeLevel::Ok, "loaded")
+                } else {
+                    output::status_badge(BadgeLevel::Muted, &m.state)
+                }
+            }),
+            TableColumn::new("CONTEXT", |m: &crate::server_client::LiveModelInfo| {
+                if m.context_length > 0 {
+                    output::format_context(m.context_length)
+                } else {
+                    "—".to_owned()
+                }
+            }),
+            TableColumn::new(
+                "KV BLOCKS",
+                |m: &crate::server_client::LiveModelInfo| match (m.kv_used_blocks, m.kv_max_blocks)
+                {
+                    (Some(u), Some(max)) if max > 0 => format!("{u}/{max}"),
+                    _ => "—".to_owned(),
+                },
+            ),
+        ];
+        print!("{}", output::bold("Active Server Models\n"));
+        print!(
+            "{}",
+            output::render_table(&server.models, &cols, output::terminal_width())
+        );
+    }
+    Ok(())
 }
 
 pub fn run_init(args: InitArgs, backend_arg: &str) -> Result<()> {
@@ -569,31 +787,257 @@ pub fn run_pull(args: PullArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn run_models(action: Option<ModelsAction>) -> Result<()> {
+pub async fn run_models(action: Option<ModelsAction>, backend_arg: &str) -> Result<()> {
     let paths = DubuPaths::resolve();
-    match action.unwrap_or(ModelsAction::List { json: false }) {
-        ModelsAction::List { json } => {
+    match action.unwrap_or(ModelsAction::List {
+        all: false,
+        url: None,
+        json: false,
+    }) {
+        ModelsAction::Pull(pull_args) => {
+            tokio::task::spawn_blocking(move || run_pull(pull_args)).await?
+        }
+        ModelsAction::List { all, url, json } => {
             let reg = ModelRegistry::load(&paths.registry_path)?;
+            let hw = fit::probe_hardware_snapshot(backend_arg);
+            let live_status = ServerClient::new(resolve_server_url(url.as_deref()))
+                .fetch_status()
+                .await;
+            let assessments = fit::collect_model_assessments(&hw, None, &live_status.models);
+            let filtered: Vec<_> = if all {
+                assessments
+            } else {
+                assessments
+                    .into_iter()
+                    .filter(|m| m.installed || m.loaded)
+                    .collect()
+            };
             if json {
-                println!("{}", serde_json::to_string_pretty(&reg)?);
+                if all {
+                    println!("{}", serde_json::to_string_pretty(&filtered)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&reg)?);
+                }
                 return Ok(());
             }
-            if reg.models.is_empty() {
+            if filtered.is_empty() {
                 println!("No models installed in {}.", paths.model_dir.display());
-                println!("Pull the verified starter model with:");
+                println!("Try:");
+                println!("  dubu models recommend");
                 println!("  dubu pull {DEFAULT_STARTER_MODEL}");
-                println!("Or inspect catalog entries with:");
-                println!("  dubu models catalog");
+                println!("  dubu models list --all");
                 return Ok(());
             }
-            println!("{:<22} {:<10} {:<30} PATH", "ID", "SIZE", "SOURCE");
-            for m in reg.models.values() {
+            let cols = [
+                TableColumn::new("MODEL ID", |m: &fit::ModelAssessment| {
+                    if m.recommended {
+                        format!("{} *", m.id)
+                    } else {
+                        m.id.clone()
+                    }
+                }),
+                TableColumn::new("SIZE", |m: &fit::ModelAssessment| {
+                    m.size_gib
+                        .map(|g| format!("{g:.1} GiB"))
+                        .unwrap_or_else(|| "—".to_owned())
+                }),
+                TableColumn::new("FIT", |m: &fit::ModelAssessment| match &m.verdict {
+                    FitVerdict::FitsInUma => output::status_badge(BadgeLevel::Ok, "Fits in UMA"),
+                    FitVerdict::StreamsFromSsd { .. } => {
+                        output::status_badge(BadgeLevel::Warn, "SSD stream")
+                    }
+                    FitVerdict::DoesNotFit { .. } => {
+                        output::status_badge(BadgeLevel::Error, "Too large")
+                    }
+                }),
+                TableColumn::new("EST. SPEED", |m: &fit::ModelAssessment| {
+                    output::format_speed(m.est_decode_tok_s)
+                }),
+                TableColumn::new("STATE", |m: &fit::ModelAssessment| {
+                    if m.loaded {
+                        output::status_badge(BadgeLevel::Ok, "loaded")
+                    } else if m.installed {
+                        "installed".to_owned()
+                    } else {
+                        output::dim("catalog")
+                    }
+                }),
+                TableColumn::new("SOURCE", |m: &fit::ModelAssessment| m.source.clone()),
+            ];
+            print!(
+                "{}",
+                output::render_table(&filtered, &cols, output::terminal_width())
+            );
+            Ok(())
+        }
+        ModelsAction::Recommend {
+            limit,
+            catalog_dir,
+            json,
+        } => {
+            let hw = fit::probe_hardware_snapshot(backend_arg);
+            let mut rows = fit::collect_model_assessments(&hw, catalog_dir.as_deref(), &[]);
+            rows.truncate(limit.max(1));
+            if json {
                 println!(
-                    "{:<22} {:<10} {:<30} {}",
-                    m.id,
-                    format_bytes(m.total_bytes),
-                    m.repo,
-                    m.primary_path.display()
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "hardware": hw,
+                        "models": rows,
+                    }))?
+                );
+                return Ok(());
+            }
+            println!(
+                "{}",
+                output::dim(&format!(
+                    "Hardware: {} ({}) · {:.1} GiB allocatable · est. {:.0} GB/s",
+                    hw.adapter, hw.backend, hw.allocatable_gib, hw.peak_bandwidth_gbs
+                ))
+            );
+            println!();
+            let cols = [
+                TableColumn::new("MODEL ID", |m: &fit::ModelAssessment| {
+                    if m.recommended {
+                        format!("{} *", m.id)
+                    } else {
+                        m.id.clone()
+                    }
+                }),
+                TableColumn::new("SIZE", |m: &fit::ModelAssessment| {
+                    m.size_gib
+                        .map(|g| format!("{g:.1} GiB"))
+                        .unwrap_or_else(|| "—".to_owned())
+                }),
+                TableColumn::new("EST. SPEED", |m: &fit::ModelAssessment| {
+                    output::format_speed(m.est_decode_tok_s)
+                }),
+                TableColumn::new("CONTEXT", |m: &fit::ModelAssessment| {
+                    m.context
+                        .map(output::format_context)
+                        .unwrap_or_else(|| "—".to_owned())
+                }),
+                TableColumn::new("PLACEMENT", |m: &fit::ModelAssessment| match &m.verdict {
+                    FitVerdict::FitsInUma => {
+                        output::status_badge(BadgeLevel::Ok, &m.placement_label)
+                    }
+                    FitVerdict::StreamsFromSsd { .. } => {
+                        output::status_badge(BadgeLevel::Warn, &m.placement_label)
+                    }
+                    FitVerdict::DoesNotFit { .. } => {
+                        output::status_badge(BadgeLevel::Error, &m.placement_label)
+                    }
+                }),
+                TableColumn::new("STATE", |m: &fit::ModelAssessment| {
+                    if m.installed {
+                        output::status_badge(BadgeLevel::Ok, "installed")
+                    } else {
+                        output::dim("pullable")
+                    }
+                }),
+            ];
+            print!(
+                "{}",
+                output::render_table(&rows, &cols, output::terminal_width())
+            );
+            if let Some(rec) = rows.iter().find(|m| m.recommended) {
+                println!(
+                    "\n{}",
+                    output::dim(&format!(
+                        "* Recommended pick for this machine. Pull with: dubu pull {}",
+                        rec.id
+                    ))
+                );
+            }
+            Ok(())
+        }
+        ModelsAction::Show {
+            id,
+            catalog_dir,
+            url,
+            json,
+        } => {
+            let hw = fit::probe_hardware_snapshot(backend_arg);
+            let live_status = ServerClient::new(resolve_server_url(url.as_deref()))
+                .fetch_status()
+                .await;
+            let assessments =
+                fit::collect_model_assessments(&hw, catalog_dir.as_deref(), &live_status.models);
+            let item = assessments
+                .into_iter()
+                .find(|m| m.id.eq_ignore_ascii_case(&id))
+                .with_context(|| {
+                    format!("unknown model '{id}' (try `dubu models recommend` or `dubu models list --all`)")
+                })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&item)?);
+                return Ok(());
+            }
+            let fit_text = match &item.verdict {
+                FitVerdict::FitsInUma => {
+                    output::status_badge(BadgeLevel::Ok, &item.placement_label)
+                }
+                FitVerdict::StreamsFromSsd { .. } => {
+                    output::status_badge(BadgeLevel::Warn, &item.placement_label)
+                }
+                FitVerdict::DoesNotFit { .. } => {
+                    output::status_badge(BadgeLevel::Error, &item.placement_label)
+                }
+            };
+            let mut fields = vec![
+                ("Model ID", item.id.clone()),
+                ("Kind", item.kind.clone()),
+                (
+                    "Status",
+                    if item.loaded {
+                        output::status_badge(BadgeLevel::Ok, "loaded on server")
+                    } else if item.installed {
+                        output::status_badge(BadgeLevel::Ok, "installed locally")
+                    } else {
+                        output::dim("not downloaded")
+                    },
+                ),
+                (
+                    "Size",
+                    item.size_gib
+                        .map(|g| format!("{g:.2} GiB"))
+                        .unwrap_or_else(|| "unknown".to_owned()),
+                ),
+                (
+                    "Context",
+                    item.context
+                        .map(output::format_context)
+                        .unwrap_or_else(|| "default".to_owned()),
+                ),
+                ("Est. decode", output::format_speed(item.est_decode_tok_s)),
+                ("Source", item.source.clone()),
+            ];
+            if let Some(ref p) = item.primary_path {
+                fields.push(("Path", p.display().to_string()));
+            }
+            print!("{}", output::render_section(&item.id, &fields));
+            println!();
+            let placement = vec![
+                ("Verdict", fit_text),
+                ("Weights", format!("{:.2} GiB", item.weights_gib)),
+                ("KV est.", format!("{:.2} GiB", item.kv_est_gib)),
+                ("Overhead", format!("{:.2} GiB", item.overhead_gib)),
+                ("Allocatable", format!("{:.2} GiB", hw.allocatable_gib)),
+            ];
+            print!("{}", output::render_section("Placement", &placement));
+            println!();
+            if item.installed {
+                println!(
+                    "{}",
+                    output::dim(&format!(
+                        "Serve with: dubu up {}   Chat with: dubu chat {}",
+                        item.id, item.id
+                    ))
+                );
+            } else {
+                println!(
+                    "{}",
+                    output::dim(&format!("Download with: dubu pull {}", item.id))
                 );
             }
             Ok(())
@@ -608,19 +1052,26 @@ pub fn run_models(action: Option<ModelsAction>) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
                 return Ok(());
             }
-            println!("{:<22} {:<12} {:<10} SOURCE", "ID", "KIND", "EST. SIZE");
-            for e in &entries {
-                let size = e
-                    .approx_gib
-                    .map(|g| format!("{g:.1} GiB"))
-                    .unwrap_or_else(|| "-".to_owned());
-                let repo = e
-                    .files
-                    .first()
-                    .and_then(|f| f.repo.as_deref())
-                    .unwrap_or(dubu_ops::DEFAULT_HF_REPO);
-                println!("{:<22} {:<12} {:<10} {}", e.id, e.kind, size, repo);
-            }
+            let cols = [
+                TableColumn::new("MODEL ID", |e: &dubu_ops::CatalogModelEntry| e.id.clone()),
+                TableColumn::new("KIND", |e: &dubu_ops::CatalogModelEntry| e.kind.clone()),
+                TableColumn::new("EST. SIZE", |e: &dubu_ops::CatalogModelEntry| {
+                    e.approx_gib
+                        .map(|g| format!("{g:.1} GiB"))
+                        .unwrap_or_else(|| "—".to_owned())
+                }),
+                TableColumn::new("SOURCE", |e: &dubu_ops::CatalogModelEntry| {
+                    e.files
+                        .first()
+                        .and_then(|f| f.repo.as_deref())
+                        .unwrap_or(dubu_ops::DEFAULT_HF_REPO)
+                        .to_owned()
+                }),
+            ];
+            print!(
+                "{}",
+                output::render_table(&entries, &cols, output::terminal_width())
+            );
             if !has_local_catalog {
                 eprintln!(
                     "Note: no local catalog/profiles/ found; showing built-in starter model. Set DUBU_HF_REPO or pass --catalog-dir / --from-hub to inspect catalog models."
@@ -760,12 +1211,12 @@ mod tests {
         ])?;
         assert!(matches!(
             a.command,
-            Commands::Init(InitArgs {
+            Some(Commands::Init(InitArgs {
                 mode: InitModeArg::Appliance,
                 no_tls: true,
                 no_self_signed_tls: true,
                 ..
-            })
+            }))
         ));
         assert!(Cli::try_parse_from(["dubu", "setup"]).is_err());
         assert!(Cli::try_parse_from(["dubu", "start"]).is_err());
@@ -775,29 +1226,52 @@ mod tests {
         let b = Cli::try_parse_from(["dubu", "pull", "Qwen/Qwen3-0.6B-GGUF", "--quant", "Q8_0"])?;
         assert!(matches!(
             b.command,
-            Commands::Pull(PullArgs { quant: Some(_), .. })
+            Some(Commands::Pull(PullArgs { quant: Some(_), .. }))
         ));
         let c = Cli::try_parse_from(["dubu", "models", "catalog"])?;
         assert!(matches!(
             c.command,
-            Commands::Models {
+            Some(Commands::Models {
                 action: Some(ModelsAction::Catalog { .. })
-            }
+            })
         ));
         let d = Cli::try_parse_from(["dubu", "up", "--pull", "--port", "9090"])?;
         assert!(matches!(
             d.command,
-            Commands::Up(UpArgs {
+            Some(Commands::Up(UpArgs {
                 pull: true,
                 port: Some(9090),
                 ..
-            })
+            }))
         ));
         let e = Cli::try_parse_from(["dubu", "doctor", "--json"])?;
         assert!(matches!(
             e.command,
-            Commands::Doctor(DoctorArgs { json: true })
+            Some(Commands::Doctor(DoctorArgs { json: true }))
         ));
+        let bare = Cli::try_parse_from(["dubu"])?;
+        assert!(bare.command.is_none());
+        let st = Cli::try_parse_from(["dubu", "status", "--json"])?;
+        assert!(matches!(
+            st.command,
+            Some(Commands::Status { json: true, .. })
+        ));
+        let rec = Cli::try_parse_from(["dubu", "models", "recommend", "--limit", "5"])?;
+        assert!(matches!(
+            rec.command,
+            Some(Commands::Models {
+                action: Some(ModelsAction::Recommend { limit: 5, .. })
+            })
+        ));
+        let show = Cli::try_parse_from(["dubu", "models", "show", "qwen3-0.6b"])?;
+        assert!(matches!(
+            show.command,
+            Some(Commands::Models {
+                action: Some(ModelsAction::Show { .. })
+            })
+        ));
+        let comp = Cli::try_parse_from(["dubu", "completion", "powershell"])?;
+        assert!(matches!(comp.command, Some(Commands::Completion { .. })));
         Ok(())
     }
 
