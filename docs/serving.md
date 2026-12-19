@@ -2,12 +2,12 @@
 
 OpenAI-compatible server for four core models (`20gb`–`480gb` tiers).
 
-| Model | ID | Tiers | Notes |
-| --- | --- | --- | --- |
-| Qwen4-35B-A3B | `qwen4-35b-a3b` | `20gb`, `28gb` (`.dubu`), `42gb` (`Q8_0`) | `--ssd-offload ssd`; `/v1/responses`, `/v1/realtime` |
-| Gemma 4 31B | `gemma-4-31b` | `20gb`, `28gb` (`.dubu`/`Q4_K_M`), `42gb` (`Q8_0`) | KV: `q8`, `q4`, `k4v3`, `k4v2` |
-| Mistral 5 Nano | `mistral-5-nano` | `42gb`, `56gb` (`.dubu`), `84gb` (`MXFP4`) | `q8` KV, 1-node Strix Halo |
-| DeepSeek V4.1 Flash | `deepseek-4-1-flash` | `200gb-2node` (`.dubu`), `400gb-4node`/`480gb` | 2× Strix Halo TP=2, `--ssd-offload ssd` |
+| Model | ID | Tiers | Offload | KV cache | Endpoints |
+| --- | --- | --- | --- | --- | --- |
+| **Qwen4-35B-A3B** | `qwen4-35b-a3b` | `20gb`, `28gb`, `42gb` | `--ssd-offload ssd` | `q8` | Chat, Responses, Realtime |
+| **Gemma 4 31B** | `gemma-4-31b` | `20gb`, `28gb`, `42gb` | — | `q8`, `q4`, `k4v3`, `k4v2` | Chat |
+| **Mistral 5 Nano** | `mistral-5-nano` | `42gb`, `56gb`, `84gb` | — | `q8` | Chat |
+| **DeepSeek V4.1 Flash** | `deepseek-4-1-flash` | `200gb-2node`, `400gb-4node`, `480gb` | `--ssd-offload ssd` | `q8` | Chat |
 
 ## Local API
 

@@ -58,11 +58,11 @@ dubu pull my-model --from-hub
 
 ## Environment
 
-| Variable | Default |
-| --- | --- |
-| `DUBU_HOME` | `%LOCALAPPDATA%\dubu` / `~/.local/share/dubu` |
-| `DUBU_HF_REPO` | `dubu-stack/catalog` |
-| `DUBU_HF_REVISION` | `main` |
-| `HF_TOKEN` | unset |
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `DUBU_HOME` | Config and model cache directory | `%LOCALAPPDATA%\dubu` / `~/.local/share/dubu` |
+| `DUBU_HF_REPO` | Default Hugging Face catalog repo | `dubu-stack/catalog` |
+| `DUBU_HF_REVISION` | Catalog branch or commit SHA | `main` |
+| `HF_TOKEN` | Bearer token for private repos | unset |
 
 Next: [Serve models](serving.md) · [Tested systems](systems.md) · [Multi-node USB4](usb4.md)
