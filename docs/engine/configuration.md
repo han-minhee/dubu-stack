@@ -74,7 +74,7 @@ At load/runtime, `DeviceProfile::compute_plan` (and `UmaDevice::compute_plan`) a
 - `DUBU_NPU_MAX_FALLBACKS` -> `npu.max_consecutive_fallbacks` (`0` = disable circuit breaker)
 - `DUBU_NPU_MAX_CACHE_MB` -> `npu.max_cache_bytes` (MiB; evicts oldest `.dubu-npu` entries first)
 - `DUBU_NPU_MAX_JOBS` -> `npu.max_concurrent_jobs` (`1..=8`)
-- CLI controls for NPU execution (`dubu run` / `dubu bench` / `dubu serve`): `--npu-draft-url`, `--npu-async-draft`, `--npu-parallel-split`, `--npu-max-ram-mb`, `--npu-overflow-layers`, plus `dubu bench --npu [--save-calibration]`.
+- CLI controls for NPU execution (`dubu run` / `dubu bench` / `dubu serve`): `--npu-draft-url`, `--npu-async-draft`, `--npu-parallel-split`, `--npu-max-ram-mb`, `--npu-overflow-layers`, plus `dubu bench npu [--save-calibration]`.
 
 ### `[server]`
 - `DUBU_MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; exceeding requests immediately receive HTTP `503` with `Retry-After: 1`)

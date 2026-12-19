@@ -14,7 +14,7 @@ pub enum OpsAction {
     },
     /// Resolve a pinned pipeline lock and optionally install its files
     CatalogResolve {
-        /// Read a local registry alongside catalog.json instead of fetching from the Hub
+        /// Read a local registry alongside registry.json.sha256 instead of fetching from the Hub
         #[arg(long)]
         registry: Option<PathBuf>,
         pipeline: String,

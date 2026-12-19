@@ -24,14 +24,9 @@ pub enum Kind {
 #[serde(rename_all = "lowercase")]
 pub enum Cache {
     F16,
-    Q4_0,
-    #[serde(rename = "q4", alias = "q4_h", alias = "q4h")]
     Q4,
-    #[serde(rename = "q8", alias = "q8_0")]
     Q8,
-    #[serde(rename = "k4v3", alias = "k4v3h", alias = "k4_v3_h")]
     K4V3,
-    #[serde(rename = "k4v2", alias = "k4v2h", alias = "k4_v2_h")]
     K4V2,
 }
 
@@ -39,28 +34,10 @@ impl Cache {
     pub fn name(self) -> &'static str {
         match self {
             Self::F16 => "f16",
-            Self::Q4_0 => "q4_0",
             Self::Q4 => "q4",
             Self::Q8 => "q8",
             Self::K4V3 => "k4v3",
             Self::K4V2 => "k4v2",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum LoadMode {
-    #[default]
-    None,
-    Dio,
-}
-
-impl LoadMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Dio => "dio",
         }
     }
 }
@@ -112,22 +89,13 @@ pub struct Model {
     pub optional: bool,
     #[serde(default)]
     pub placement: Placement,
-    pub reasoning: Option<String>,
-    pub reasoning_budget_tokens: Option<u64>,
-    pub prompt_cache_ram_mib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_timeout_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub microbatch: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub load_mode: Option<LoadMode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tensor_split: Option<Vec<u64>>,
     #[serde(default)]
     pub lazy_table: bool,
     pub lazy_table_bytes: Option<u64>,
-    #[serde(default)]
-    pub kv_unified: bool,
 }
 
 impl Model {
@@ -158,26 +126,9 @@ impl Model {
             self.id
         );
         ensure!(
-            self.reasoning_budget_tokens
-                .is_none_or(|n| self.kind == Kind::Generation && n < self.context),
-            "{}: invalid reasoning budget",
-            self.id
-        );
-        ensure!(
-            self.prompt_cache_ram_mib
-                .is_none_or(|n| self.kind == Kind::Generation && n == 0),
-            "{}: invalid prompt cache setting",
-            self.id
-        );
-        ensure!(
             self.microbatch
                 .is_none_or(|n| self.kind == Kind::Generation && matches!(n, 128 | 256 | 512)),
             "{}: invalid generation microbatch",
-            self.id
-        );
-        ensure!(
-            self.load_mode.is_none() || self.kind == Kind::Generation,
-            "{}: load mode requires a generation profile",
             self.id
         );
         for item in &self.files {
@@ -367,31 +318,14 @@ impl Manifest {
                 anyhow::bail!("{}: null {key} in file lock", model.id);
             }
             for key in [
-                "reasoning",
-                "reasoning_budget_tokens",
-                "prompt_cache_ram_mib",
                 "request_timeout_seconds",
                 "microbatch",
-                "load_mode",
-                "tensor_split",
                 "lazy_table_bytes",
                 "kv_layout",
-                "kv_unified",
             ] {
                 ensure!(
                     !original.get(key).is_some_and(serde_json::Value::is_null),
                     "{}: null {key}",
-                    model.id
-                );
-            }
-            if let Some(split) = &model.tensor_split {
-                ensure!(
-                    model.kind == Kind::Generation
-                        && model.placement == Placement::Pooled
-                        && nodes == 2
-                        && split.len() == 2
-                        && split.iter().all(|n| (1..=256).contains(n)),
-                    "{}: tensor split requires two positive pooled shares",
                     model.id
                 );
             }
@@ -404,14 +338,6 @@ impl Manifest {
                         "{}: invalid generation ID",
                         model.id
                     );
-                    ensure!(
-                        model
-                            .reasoning
-                            .as_deref()
-                            .is_none_or(|mode| matches!(mode, "on" | "off" | "auto")),
-                        "{}: invalid reasoning mode",
-                        model.id
-                    );
                     generation.insert(model.id.as_str());
                 }
                 Kind::Embedding => ensure!(
@@ -419,16 +345,9 @@ impl Manifest {
                         && model.dimensions == embedding_dimensions(&model.id)
                         && model.slots == 1
                         && model.optional == (model.id != DEFAULT_EMBEDDING)
-                        && [
-                            "placement",
-                            "lazy_table",
-                            "lazy_table_bytes",
-                            "reasoning",
-                            "kv_layout",
-                            "kv_unified"
-                        ]
-                        .iter()
-                        .all(|key| original.get(key).is_none()),
+                        && ["placement", "lazy_table", "lazy_table_bytes", "kv_layout",]
+                            .iter()
+                            .all(|key| original.get(key).is_none()),
                     "{}: invalid embedding profile",
                     model.id
                 ),
@@ -766,25 +685,32 @@ mod tests {
     }
 
     #[test]
-    fn cache_serde_accepts_canonical_and_legacy_aliases() -> Result<()> {
-        for (raw, expected, canonical) in [
-            ("\"f16\"", Cache::F16, "\"f16\""),
-            ("\"q4_0\"", Cache::Q4_0, "\"q4_0\""),
-            ("\"q8\"", Cache::Q8, "\"q8\""),
-            ("\"q8_0\"", Cache::Q8, "\"q8\""),
-            ("\"q4\"", Cache::Q4, "\"q4\""),
-            ("\"q4_h\"", Cache::Q4, "\"q4\""),
-            ("\"q4h\"", Cache::Q4, "\"q4\""),
-            ("\"k4v3\"", Cache::K4V3, "\"k4v3\""),
-            ("\"k4v3h\"", Cache::K4V3, "\"k4v3\""),
-            ("\"k4_v3_h\"", Cache::K4V3, "\"k4v3\""),
-            ("\"k4v2\"", Cache::K4V2, "\"k4v2\""),
-            ("\"k4v2h\"", Cache::K4V2, "\"k4v2\""),
-            ("\"k4_v2_h\"", Cache::K4V2, "\"k4v2\""),
+    fn cache_serde_accepts_canonical_names_only() -> Result<()> {
+        for (raw, expected) in [
+            ("\"f16\"", Cache::F16),
+            ("\"q8\"", Cache::Q8),
+            ("\"q4\"", Cache::Q4),
+            ("\"k4v3\"", Cache::K4V3),
+            ("\"k4v2\"", Cache::K4V2),
         ] {
             let parsed: Cache = serde_json::from_str(raw)?;
             assert_eq!(parsed, expected, "raw={raw}");
-            assert_eq!(serde_json::to_string(&parsed)?, canonical);
+            assert_eq!(serde_json::to_string(&parsed)?, raw);
+        }
+        for legacy in [
+            "\"q4_0\"",
+            "\"q8_0\"",
+            "\"q4_h\"",
+            "\"q4h\"",
+            "\"k4v3h\"",
+            "\"k4_v3_h\"",
+            "\"k4v2h\"",
+            "\"k4_v2_h\"",
+        ] {
+            assert!(
+                serde_json::from_str::<Cache>(legacy).is_err(),
+                "legacy cache {legacy} must be rejected"
+            );
         }
         Ok(())
     }

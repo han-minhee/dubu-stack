@@ -29,7 +29,7 @@ cargo build --locked --release -p dubu-cli                                      
 ## Quick commands
 
 ```sh
-dubu init --no-pull
+dubu init
 dubu pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
 dubu doctor
 dubu models

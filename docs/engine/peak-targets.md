@@ -11,7 +11,7 @@ Every model in `dubu-stack` operates in two distinct hardware regimes:
 1. **Autoregressive Decode (`B = 1`) — Memory-Bandwidth + Launch + Comm + SSD Bound:**
    $$\text{tok/s}_{\text{ideal, 1-node}} = \frac{\text{BW}_{\text{STREAM}}}{B_{\text{weights, active}} + B_{\text{KV, active}}}$$
    $$\text{tok/s}_{\text{ideal, TP2}} = \frac{1}{\dfrac{B_{\text{node, active}}}{\text{BW}_{\text{STREAM}}} + N_{\text{AR}} \cdot t_{\text{RDMA, min}} + t_{\text{SSD}}}$$
-   * Measured sustained STREAM Read ceilings (`dubu bench --synthetic`):
+   * Measured sustained STREAM Read ceilings (`dubu bench synthetic`):
      * **Strix Halo `gfx1151`** (`256 GB/s` theoretical): **`238.1 GB/s`** (`93.0%` theoretical; cluster 2-node **`476.2 GB/s`**; dense `Q8_0` GEMV hits `235.7 GB/s` synthetic, practical dense model ceiling **`80–86%` STREAM** = `190–205 GB/s`; sparse MoE + routing/norm ceiling **`65–78%` STREAM** = `155–185 GB/s`).
      * **Adreno X2-90 `wgpu`** (`228 GB/s` theoretical): **`113.1 GB/s`** Read / **`152.1 GB/s`** Copy (practical `wgpu` ceiling **`105–125 GB/s`**).
      * **Apple M4 24 GiB `metal-native`** (`120 GB/s` theoretical): **`108.1 GB/s`** (`90.1%` theoretical).

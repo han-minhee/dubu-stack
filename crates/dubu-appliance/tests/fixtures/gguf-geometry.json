@@ -39,7 +39,7 @@
       "id": "minimax-m3-1-flash",
       "context": 32768,
       "slots": 1,
-      "cache": "q4_0",
+      "cache": "q4",
       "kind": "generation"
     },
     "fields": {
@@ -52,7 +52,7 @@
       "minimax-m3.attention.value_length": 128,
       "minimax-m3.attention.indexer.key_length": 128
     },
-    "bytes": 1401421824
+    "bytes": 1323565056
   },
   {
     "model": {

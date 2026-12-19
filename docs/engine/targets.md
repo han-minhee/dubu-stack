@@ -34,7 +34,7 @@ cargo build --locked --release -p dubu-cli
 
 ## Measured UMA Roofline & Model Throughput
 
-Verified synthetic hardware ceilings (`dubu bench --synthetic`) and real-model benchmarks across the three target systems:
+Verified synthetic hardware ceilings (`dubu bench synthetic`) and real-model benchmarks across the three target systems:
 
 | Host / Device | Backend | STREAM Read / Copy | Synthetic Peaks | End-to-End Real Model (Before -> After) |
 | --- | --- | --- | --- | --- |

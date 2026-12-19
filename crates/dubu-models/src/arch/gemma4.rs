@@ -1172,7 +1172,7 @@ fn use_fused_geglu_q8_1() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         matches!(
-            std::env::var("UMA_FUSED_GEGLU_Q8")
+            std::env::var("DUBU_FUSED_GEGLU_Q8")
                 .ok()
                 .as_deref()
                 .map(str::trim),

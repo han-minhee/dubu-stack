@@ -5,10 +5,6 @@ use anyhow::{Context, Result};
 
 use super::DEFAULT_REQUEST_TIMEOUT;
 
-pub fn pingap_config(listen: &str, upstream: &str, tls: Option<(&Path, &Path)>) -> Result<String> {
-    pingap_config_with_timeout(listen, upstream, tls, DEFAULT_REQUEST_TIMEOUT)
-}
-
 pub fn pingap_config_with_timeout(
     listen: &str,
     upstream: &str,

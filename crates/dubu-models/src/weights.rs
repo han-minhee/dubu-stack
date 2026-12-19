@@ -2151,7 +2151,7 @@ fn q8_0_pad_pow2() -> bool {
     static PAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PAD.get_or_init(|| {
         !matches!(
-            std::env::var("UMA_Q8_PAD_POW2")
+            std::env::var("DUBU_Q8_PAD_POW2")
                 .ok()
                 .as_deref()
                 .map(str::trim),

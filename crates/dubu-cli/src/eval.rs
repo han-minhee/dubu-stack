@@ -5,9 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use dubu_bench::behavioral::RulerConfig;
 use dubu_bench::corpora::{default_greedy_prompts, resolve_corpora};
-use dubu_bench::external::{
-    ingest_dubu_llm, ingest_evalplus, ingest_livecodebench, ingest_lm_eval,
-};
+use dubu_bench::external::{ingest_evalplus, ingest_livecodebench, ingest_lm_eval};
 use dubu_bench::gate::{GatePolicy, GatePreset, ProvenanceCheckOptions, compare_runs};
 use dubu_bench::layer_bench::{
     EvalScope, LayerBenchConfig, LayerSelection, resolve_act_prompt_tokens,
@@ -46,7 +44,7 @@ pub enum EvalAction {
     Compare(CompareArgs),
     /// Compute the multi-objective Pareto frontier across 2+ benchmark run artifacts
     Frontier(FrontierArgs),
-    /// Ingest external harness results (lm-eval, EvalPlus, LiveCodeBench, dubu-llm) into a run JSON
+    /// Ingest external harness results (lm-eval, EvalPlus, LiveCodeBench) into a run JSON
     Ingest(IngestArgs),
 }
 
@@ -193,9 +191,6 @@ pub struct EvalRunArgs {
     /// Optional LiveCodeBench JSON to attach
     #[arg(long)]
     pub ingest_livecodebench: Option<PathBuf>,
-    /// Optional dubu-llm qualification directory to attach
-    #[arg(long)]
-    pub ingest_dubu_llm: Option<PathBuf>,
     /// Output path for BenchmarkRun JSON artifact
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
@@ -429,8 +424,6 @@ pub struct IngestArgs {
     pub evalplus: Option<PathBuf>,
     #[arg(long)]
     pub livecodebench: Option<PathBuf>,
-    #[arg(long)]
-    pub dubu_llm: Option<PathBuf>,
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
 }
@@ -514,9 +507,6 @@ fn cmd_run_eval(args: EvalRunArgs, backend_arg: &str, config_path: Option<&Path>
     }
     if let Some(ref p) = args.ingest_livecodebench {
         external_results.push(ingest_livecodebench(p)?);
-    }
-    if let Some(ref p) = args.ingest_dubu_llm {
-        external_results.push(ingest_dubu_llm(p)?);
     }
 
     let load_layers = args.load_layers;
@@ -1000,14 +990,8 @@ fn cmd_ingest(args: IngestArgs) -> Result<()> {
         run.external.push(ingest_livecodebench(p)?);
         added += 1;
     }
-    if let Some(ref p) = args.dubu_llm {
-        run.external.push(ingest_dubu_llm(p)?);
-        added += 1;
-    }
     if added == 0 {
-        bail!(
-            "specify at least one external artifact (--lm-eval, --evalplus, --livecodebench, --dubu-llm)"
-        );
+        bail!("specify at least one external artifact (--lm-eval, --evalplus, --livecodebench)");
     }
     let out_path = args.output.unwrap_or(args.run);
     save_json(&out_path, &run)?;

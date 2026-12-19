@@ -88,39 +88,17 @@ impl KvSsdSpillOptions {
 pub type Result<T> = std::result::Result<T, KvError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum KvDType {
     /// Packed IEEE-754 F16 (2 elements per `u32`).
-    #[serde(alias = "f16", alias = "fp16")]
     F16,
     /// Per-32-element Q8 blocks (9 `u32` words per 32 elements: 1 scale + 8 i8x4).
-    #[serde(alias = "Q8_0", alias = "q8", alias = "q8_0")]
     Q8,
     /// Block-32 Hadamard 4-bit + UE5M3 scales (`17 u32` = `68 B` per 128 elements).
-    #[serde(
-        alias = "Q4H",
-        alias = "Q4_H",
-        alias = "q4",
-        alias = "q4h",
-        alias = "q4_h"
-    )]
     Q4,
     /// Asymmetric KV: Keys in `Q4` (`17 u32` / 128 elems), Values in fixed Lloyd-Max 3-bit (`13 u32` = `52 B` / 128 elems).
-    #[serde(
-        alias = "K4V3H",
-        alias = "K4_V3_H",
-        alias = "k4v3",
-        alias = "k4v3h",
-        alias = "k4_v3_h"
-    )]
     K4V3,
     /// Asymmetric KV: Keys in `Q4` (`17 u32` / 128 elems), Values in fixed Lloyd-Max 2-bit (`9 u32` = `36 B` / 128 elems).
-    #[serde(
-        alias = "K4V2H",
-        alias = "K4_V2_H",
-        alias = "k4v2",
-        alias = "k4v2h",
-        alias = "k4_v2_h"
-    )]
     K4V2,
 }
 
@@ -137,11 +115,11 @@ impl KvDType {
 
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "f16" | "fp16" => Ok(Self::F16),
-            "q8" | "q8_0" => Ok(Self::Q8),
-            "q4" | "q4h" | "q4_h" => Ok(Self::Q4),
-            "k4v3" | "k4v3h" | "k4_v3_h" => Ok(Self::K4V3),
-            "k4v2" | "k4v2h" | "k4_v2_h" => Ok(Self::K4V2),
+            "f16" => Ok(Self::F16),
+            "q8" => Ok(Self::Q8),
+            "q4" => Ok(Self::Q4),
+            "k4v3" => Ok(Self::K4V3),
+            "k4v2" => Ok(Self::K4V2),
             other => Err(KvError::InvalidConfig(format!(
                 "unsupported kv-dtype '{other}' (expected f16, q8, q4, k4v3, or k4v2)"
             ))),
@@ -2561,20 +2539,20 @@ mod tests {
 
         for (raw, expected) in [
             ("f16", KvDType::F16),
-            ("fp16", KvDType::F16),
             ("q8", KvDType::Q8),
-            ("q8_0", KvDType::Q8),
             ("q4", KvDType::Q4),
-            ("q4h", KvDType::Q4),
-            ("q4_h", KvDType::Q4),
             ("k4v3", KvDType::K4V3),
-            ("k4v3h", KvDType::K4V3),
-            ("k4_v3_h", KvDType::K4V3),
             ("k4v2", KvDType::K4V2),
-            ("k4v2h", KvDType::K4V2),
-            ("k4_v2_h", KvDType::K4V2),
         ] {
             assert_eq!(KvDType::parse(raw).unwrap(), expected, "raw={raw}");
+        }
+        for legacy in [
+            "fp16", "q8_0", "q4h", "q4_h", "k4v3h", "k4_v3_h", "k4v2h", "k4_v2_h",
+        ] {
+            assert!(
+                KvDType::parse(legacy).is_err(),
+                "legacy alias {legacy} must be rejected"
+            );
         }
         assert!(KvDType::parse("unknown_kv").is_err());
     }

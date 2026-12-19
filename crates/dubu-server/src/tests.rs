@@ -190,19 +190,19 @@ async fn server_appliance_and_openai_endpoints_work() {
             && health_resp.contains("\"stack\"")
     );
 
-    let models_before = http_req(addr, "GET", "/models", None).await;
+    let models_before = http_req(addr, "GET", "/v1/models", None).await;
     assert!(models_before.contains("unloaded"));
 
     let load_resp = http_req(
         addr,
         "POST",
-        "/models/load",
+        "/v1/models/load",
         Some(r#"{"model":"test-qwen3"}"#),
     )
     .await;
     assert!(load_resp.contains("\"success\":true"));
 
-    let models_after = http_req(addr, "GET", "/models", None).await;
+    let models_after = http_req(addr, "GET", "/v1/models", None).await;
     assert!(
         models_after.contains("loaded")
             && models_after.contains("\"max_model_len\":256")
@@ -250,15 +250,6 @@ async fn server_appliance_and_openai_endpoints_work() {
         "sse_resp={sse_resp}"
     );
 
-    let comp_resp = http_req(
-        addr,
-        "POST",
-        "/completion",
-        Some(r#"{"prompt":"t2","n_predict":3,"temperature":0.0,"return_tokens":true}"#),
-    )
-    .await;
-    assert!(comp_resp.contains("\"tokens\":"), "comp_resp={comp_resp}");
-
     let emb_resp = http_req(
         addr,
         "POST",
@@ -290,12 +281,12 @@ async fn server_appliance_and_openai_endpoints_work() {
         "mode": "fused",
     })
     .to_string();
-    let lora_load_resp = http_req(addr, "POST", "/v1/lora/load", Some(&load_lora_body)).await;
+    let lora_load_resp = http_req(addr, "POST", "/v1/loras/load", Some(&load_lora_body)).await;
     assert!(
         lora_load_resp.contains("\"success\":true") && lora_load_resp.contains("\"name\":\"syn\""),
         "lora_load_resp={lora_load_resp}"
     );
-    let lora_list_resp = http_req(addr, "GET", "/v1/lora?model=test-qwen3", None).await;
+    let lora_list_resp = http_req(addr, "GET", "/v1/loras?model=test-qwen3", None).await;
     assert!(
         lora_list_resp.contains("\"name\":\"syn\""),
         "lora_list_resp={lora_list_resp}"
@@ -314,7 +305,7 @@ async fn server_appliance_and_openai_endpoints_work() {
     let lora_unload_resp = http_req(
         addr,
         "POST",
-        "/v1/lora/unload",
+        "/v1/loras/unload",
         Some(r#"{"model":"test-qwen3","name":"syn"}"#),
     )
     .await;
@@ -328,7 +319,7 @@ async fn server_appliance_and_openai_endpoints_work() {
     let unload_resp = http_req(
         addr,
         "POST",
-        "/models/unload",
+        "/v1/models/unload",
         Some(r#"{"model":"test-qwen3"}"#),
     )
     .await;
@@ -370,7 +361,7 @@ async fn server_compact_endpoints_and_request_kv_compaction_work() {
     let load_resp = http_req(
         addr,
         "POST",
-        "/models/load",
+        "/v1/models/load",
         Some(r#"{"model":"test-qwen3"}"#),
     )
     .await;
@@ -402,7 +393,7 @@ async fn server_compact_endpoints_and_request_kv_compaction_work() {
     })
     .to_string();
 
-    for path in ["/v1/compact", "/v1/responses/compact"] {
+    for path in ["/v1/responses/compact"] {
         let resp = http_req(addr, "POST", path, Some(&compact_body)).await;
         assert!(resp.contains("200 OK"), "{path} resp={resp}");
         let body_json = resp.split("\r\n\r\n").nth(1).unwrap();
@@ -494,7 +485,7 @@ async fn server_enforces_backpressure_and_lru_model_eviction() {
         axum::serve(listener, router).await.unwrap();
     });
 
-    let models_json = http_req(addr, "GET", "/models", None).await;
+    let models_json = http_req(addr, "GET", "/v1/models", None).await;
     assert!(
         models_json.contains(r#""id":"m1""#) && models_json.contains(r#""value":"unloaded""#),
         "m1 should have been LRU-evicted when m2 loaded: {models_json}"
@@ -748,7 +739,7 @@ async fn responses_and_realtime_websocket_work_end_to_end() {
     let load_resp = http_req(
         addr,
         "POST",
-        "/models/load",
+        "/v1/models/load",
         Some(r#"{"model":"live-qwen4"}"#),
     )
     .await;

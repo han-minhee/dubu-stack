@@ -81,27 +81,6 @@ impl Hub<'_> {
         bail!("too many Hub redirects")
     }
 
-    pub fn manifest(
-        &self,
-        nodes: usize,
-        path: Option<&Path>,
-        candidate: bool,
-        offline: bool,
-    ) -> Result<Manifest> {
-        self.manifest_for_profile(nodes, None, path, candidate, offline)
-    }
-
-    pub fn manifest_for_profile(
-        &self,
-        nodes: usize,
-        profile: Option<&str>,
-        path: Option<&Path>,
-        candidate: bool,
-        offline: bool,
-    ) -> Result<Manifest> {
-        self.manifest_for_size_budget(nodes, 100, profile, path, candidate, offline)
-    }
-
     pub fn manifest_for_size_budget(
         &self,
         nodes: usize,
@@ -505,10 +484,18 @@ mod tests {
             revision: "",
             token: "",
         };
-        assert_eq!(hub.manifest(1, Some(configs.path()), true, true)?.nodes, 1);
-        assert_eq!(hub.manifest(2, Some(configs.path()), true, true)?.nodes, 2);
         assert_eq!(
-            hub.manifest_for_profile(1, Some("20gb"), Some(configs.path()), true, true)?
+            hub.manifest_for_size_budget(1, 100, None, Some(configs.path()), true, true)?
+                .nodes,
+            1
+        );
+        assert_eq!(
+            hub.manifest_for_size_budget(2, 100, None, Some(configs.path()), true, true)?
+                .nodes,
+            2
+        );
+        assert_eq!(
+            hub.manifest_for_size_budget(1, 100, Some("20gb"), Some(configs.path()), true, true)?
                 .profile
                 .as_deref(),
             Some("20gb")
@@ -519,9 +506,19 @@ mod tests {
                 .as_deref(),
             Some("20gb")
         );
-        assert_eq!(hub.manifest(1, Some(&one), true, true)?.nodes, 1);
-        assert!(hub.manifest(2, Some(&one), true, true).is_err());
-        assert!(hub.manifest(4, Some(configs.path()), true, true).is_err());
+        assert_eq!(
+            hub.manifest_for_size_budget(1, 100, None, Some(&one), true, true)?
+                .nodes,
+            1
+        );
+        assert!(
+            hub.manifest_for_size_budget(2, 100, None, Some(&one), true, true)
+                .is_err()
+        );
+        assert!(
+            hub.manifest_for_size_budget(4, 100, None, Some(configs.path()), true, true)
+                .is_err()
+        );
         Ok(())
     }
 

@@ -447,9 +447,7 @@ if ((APPLIANCE)); then
     INIT_ARGS+=(--mode appliance)
 else
     INIT_ARGS+=(--mode local)
-    if ((NO_PULL)); then
-        INIT_ARGS+=(--no-pull)
-    else
+    if ((!NO_PULL)); then
         INIT_ARGS+=(--pull)
     fi
 fi

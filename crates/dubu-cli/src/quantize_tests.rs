@@ -4,10 +4,9 @@ use dubu_models::FrontierConfig;
 #[test]
 fn budget_recipe_parses_and_plans_dense_model() {
     assert_eq!(QuantRecipe::parse("budget").unwrap(), QuantRecipe::Budget);
-    assert_eq!(
-        QuantRecipe::parse("auto-budget").unwrap(),
-        QuantRecipe::Budget
-    );
+    assert_eq!(QuantRecipe::parse("ladder").unwrap(), QuantRecipe::Ladder);
+    assert!(QuantRecipe::parse("auto-budget").is_err());
+    assert!(QuantRecipe::parse("qwen4-uprog24").is_err());
 
     let cfg = ModelConfig {
         arch: ModelArch::Llama,

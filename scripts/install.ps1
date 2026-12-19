@@ -305,9 +305,7 @@ if ($NoInit) {
 }
 
 $InitArgs = @("init", "--mode", "local")
-if ($NoPull) {
-    $InitArgs += "--no-pull"
-} else {
+if (-not $NoPull) {
     $InitArgs += "--pull"
 }
 if ($Model) {

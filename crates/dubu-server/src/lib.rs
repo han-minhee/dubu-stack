@@ -436,6 +436,34 @@ impl ServerState {
         self
     }
 
+    fn build(
+        dev: UmaDevice,
+        slots: BTreeMap<String, ModelSlot>,
+        stack: StackConfig,
+        npu: NpuCapability,
+        fixed_model: bool,
+        initial_lru_seq: u64,
+    ) -> Self {
+        let max_concurrent = stack.server.max_concurrent_requests.max(1);
+        Self {
+            dev,
+            server_cfg: stack.server,
+            cached_npu: npu,
+            default_max_batch: stack.engine.default_max_batch.max(1),
+            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
+            concurrency: Arc::new(Semaphore::new(max_concurrent)),
+            lru_seq: Arc::new(AtomicU64::new(initial_lru_seq)),
+            slots: Arc::new(Mutex::new(slots)),
+            load_lock: Arc::new(AsyncMutex::new(())),
+            fixed_model,
+            defaults: ServerDefaults::default(),
+            device_lost: AtomicBool::new(false),
+            responses_history: Mutex::new(VecDeque::new()),
+            metrics: Arc::new(ServerMetrics::default()),
+            request_timeout_ms_override: AtomicU64::new(0),
+        }
+    }
+
     pub fn new(dev: UmaDevice, catalog: Vec<CatalogModel>) -> Self {
         let (stack, npu) = hardware_default_stack(&dev);
         Self::with_stack_and_npu(dev, catalog, stack, npu)
@@ -452,49 +480,24 @@ impl ServerState {
         stack: StackConfig,
         npu: NpuCapability,
     ) -> Self {
-        let mut slots = BTreeMap::new();
-        for spec in catalog {
-            slots.insert(
-                spec.id.clone(),
-                ModelSlot {
-                    spec,
-                    state: ModelLoadState::Unloaded,
-                    failed: false,
-                    generation: 0,
-                    last_used_seq: 0,
-                    engine: None,
-                    batcher: None,
-                },
-            );
-        }
-        let max_concurrent = stack.server.max_concurrent_requests.max(1);
-        Self {
-            dev,
-            server_cfg: stack.server,
-            cached_npu: npu,
-            default_max_batch: stack.engine.default_max_batch.max(1),
-            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-            concurrency: Arc::new(Semaphore::new(max_concurrent)),
-            lru_seq: Arc::new(AtomicU64::new(1)),
-            slots: Arc::new(Mutex::new(slots)),
-            load_lock: Arc::new(AsyncMutex::new(())),
-            fixed_model: false,
-            defaults: ServerDefaults::default(),
-            device_lost: AtomicBool::new(false),
-            responses_history: Mutex::new(VecDeque::new()),
-            metrics: Arc::new(ServerMetrics::default()),
-            request_timeout_ms_override: AtomicU64::new(0),
-        }
-    }
-
-    pub fn with_loaded_engine(
-        dev: UmaDevice,
-        id: impl Into<String>,
-        path: PathBuf,
-        engine: Arc<Engine>,
-    ) -> Self {
-        let (stack, npu) = hardware_default_stack(&dev);
-        Self::with_loaded_engine_config(dev, id, path, engine, stack, npu)
+        let slots = catalog
+            .into_iter()
+            .map(|spec| {
+                (
+                    spec.id.clone(),
+                    ModelSlot {
+                        spec,
+                        state: ModelLoadState::Unloaded,
+                        failed: false,
+                        generation: 0,
+                        last_used_seq: 0,
+                        engine: None,
+                        batcher: None,
+                    },
+                )
+            })
+            .collect();
+        Self::build(dev, slots, stack, npu, false, 1)
     }
 
     pub fn with_loaded_engine_config(
@@ -505,57 +508,21 @@ impl ServerState {
         stack: StackConfig,
         npu: NpuCapability,
     ) -> Self {
-        let id = id.into();
-        let mut slots = BTreeMap::new();
-        let batcher = batcher_for_engine(&engine);
-        slots.insert(
-            id.clone(),
-            ModelSlot {
-                spec: CatalogModel {
-                    id,
-                    path,
-                    max_context_len: engine.model.config.max_context_len,
-                    kv_dtype: engine.kv_dtype(),
-                    repack_soa: true,
-                    max_batch: Some(engine.max_batch()),
-                    ssd_offload: stack.ssd,
-                    role: ModelRole::default(),
-                    npu_offload: engine.npu.config.clone(),
-                },
-                state: ModelLoadState::Loaded,
-                failed: false,
-                generation: 0,
-                last_used_seq: 1,
-                engine: Some(engine),
-                batcher,
-            },
-        );
-        let max_concurrent = stack.server.max_concurrent_requests.max(1);
-        Self {
-            dev,
-            server_cfg: stack.server,
-            cached_npu: npu,
-            default_max_batch: stack.engine.default_max_batch.max(1),
-            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-            concurrency: Arc::new(Semaphore::new(max_concurrent)),
-            lru_seq: Arc::new(AtomicU64::new(2)),
-            slots: Arc::new(Mutex::new(slots)),
-            load_lock: Arc::new(AsyncMutex::new(())),
-            fixed_model: false,
-            defaults: ServerDefaults::default(),
-            device_lost: AtomicBool::new(false),
-            responses_history: Mutex::new(VecDeque::new()),
-            metrics: Arc::new(ServerMetrics::default()),
-            request_timeout_ms_override: AtomicU64::new(0),
-        }
+        let spec = CatalogModel {
+            id: id.into(),
+            path,
+            max_context_len: engine.model.config.max_context_len,
+            kv_dtype: engine.kv_dtype(),
+            repack_soa: true,
+            max_batch: Some(engine.max_batch()),
+            ssd_offload: stack.ssd.clone(),
+            role: ModelRole::default(),
+            npu_offload: engine.npu.config.clone(),
+        };
+        Self::from_engine_slot(dev, spec, engine, stack, npu, false)
     }
 
     /// Keep the distributed engine resident for the lifetime of its workers.
-    pub fn with_fixed_engine(dev: UmaDevice, spec: CatalogModel, engine: Arc<Engine>) -> Self {
-        let (stack, npu) = hardware_default_stack(&dev);
-        Self::with_fixed_engine_config(dev, spec, engine, stack, npu)
-    }
-
     pub fn with_fixed_engine_config(
         dev: UmaDevice,
         spec: CatalogModel,
@@ -563,36 +530,31 @@ impl ServerState {
         stack: StackConfig,
         npu: NpuCapability,
     ) -> Self {
+        Self::from_engine_slot(dev, spec, engine, stack, npu, true)
+    }
+
+    fn from_engine_slot(
+        dev: UmaDevice,
+        spec: CatalogModel,
+        engine: Arc<Engine>,
+        stack: StackConfig,
+        npu: NpuCapability,
+        fixed_model: bool,
+    ) -> Self {
         let batcher = batcher_for_engine(&engine);
-        let max_concurrent = stack.server.max_concurrent_requests.max(1);
-        Self {
-            dev,
-            server_cfg: stack.server,
-            cached_npu: npu,
-            default_max_batch: stack.engine.default_max_batch.max(1),
-            reserve_ram_fraction: stack.engine.reserve_ram_fraction,
-            concurrency: Arc::new(Semaphore::new(max_concurrent)),
-            lru_seq: Arc::new(AtomicU64::new(2)),
-            slots: Arc::new(Mutex::new(BTreeMap::from([(
-                spec.id.clone(),
-                ModelSlot {
-                    spec,
-                    state: ModelLoadState::Loaded,
-                    failed: false,
-                    generation: 0,
-                    last_used_seq: 1,
-                    engine: Some(engine),
-                    batcher,
-                },
-            )]))),
-            load_lock: Arc::new(AsyncMutex::new(())),
-            fixed_model: true,
-            defaults: ServerDefaults::default(),
-            device_lost: AtomicBool::new(false),
-            responses_history: Mutex::new(VecDeque::new()),
-            metrics: Arc::new(ServerMetrics::default()),
-            request_timeout_ms_override: AtomicU64::new(0),
-        }
+        let slots = BTreeMap::from([(
+            spec.id.clone(),
+            ModelSlot {
+                spec,
+                state: ModelLoadState::Loaded,
+                failed: false,
+                generation: 0,
+                last_used_seq: 1,
+                engine: Some(engine),
+                batcher,
+            },
+        )]);
+        Self::build(dev, slots, stack, npu, fixed_model, 2)
     }
 
     pub async fn load_model(&self, id: &str) -> Result<()> {
@@ -1003,21 +965,18 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics_handler))
-        .route("/models", get(list_models))
         .route("/v1/models", get(list_models))
-        .route("/models/load", post(load_model_handler))
-        .route("/models/unload", post(unload_model_handler))
-        .route("/v1/lora", get(list_loras_handler))
-        .route("/v1/lora/load", post(load_lora_handler))
-        .route("/v1/lora/unload", post(unload_lora_handler))
+        .route("/v1/models/load", post(load_model_handler))
+        .route("/v1/models/unload", post(unload_model_handler))
+        .route("/v1/loras", get(list_loras_handler))
+        .route("/v1/loras/load", post(load_lora_handler))
+        .route("/v1/loras/unload", post(unload_lora_handler))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(responses::responses_handler))
+        .route("/v1/responses/compact", post(compact_context_handler))
         .route("/v1/realtime", get(realtime::realtime_ws_handler))
         .route("/v1/completions", post(openai_completions))
-        .route("/v1/compact", post(compact_context_handler))
-        .route("/v1/responses/compact", post(compact_context_handler))
         .route("/v1/embeddings", post(embeddings))
-        .route("/completion", post(llama_completion))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -2135,93 +2094,6 @@ async fn openai_completions(
         Err(GenerationCallError::Other(e)) => {
             let msg = e.to_string();
             let status = state.note_error("POST /v1/completions", &msg);
-            (status, Json(json!({"error": msg}))).into_response()
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct LlamaCompletionReq {
-    model: Option<String>,
-    prompt: String,
-    #[serde(default)]
-    n_predict: Option<usize>,
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    seed: Option<u64>,
-    #[serde(default)]
-    return_tokens: bool,
-    #[serde(default)]
-    lora_adapter: Option<String>,
-    #[serde(default)]
-    kv_compaction: Option<KvCompactionParams>,
-}
-
-/// llama.cpp `/completion` parity endpoint (supports `return_tokens: true` for greedy parity checks).
-async fn llama_completion(
-    State(state): State<Arc<ServerState>>,
-    Json(req): Json<LlamaCompletionReq>,
-) -> Response {
-    let permit = match state.acquire_request_slot() {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let temperature = req.temperature.unwrap_or(0.0);
-    if let Err(err_resp) = validate_sampling_params(temperature, 1.0) {
-        return err_resp.into_response();
-    }
-    let (_model_id, engine, batcher, lora_adapter) =
-        match state.resolve_engine_and_lora(req.model.as_deref(), req.lora_adapter.as_deref()) {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
-    let params = GenerateParams {
-        max_tokens: req.n_predict.unwrap_or(state.server_cfg.default_max_tokens),
-        temperature,
-        seed: req.seed.unwrap_or(42),
-        speculative_ngram: state.defaults.speculative_ngram,
-        speculative_mtp: state.defaults.speculative_mtp,
-        speculative_self_draft: state.defaults.speculative_self_draft,
-        speculative_draft_k: state.defaults.speculative_draft_k,
-        lora_adapter,
-        kv_compaction: req
-            .kv_compaction
-            .unwrap_or_else(|| state.defaults.kv_compaction.clone()),
-        ..GenerateParams::default()
-    };
-    let _permit = permit;
-    let _in_flight = state.enter_request();
-    let res = run_text_generation_with_timeout(&state, engine, batcher, req.prompt, params).await;
-    match res {
-        Ok((text, ids, stats)) => {
-            eprintln!(
-                "[dubu-server] POST /completion 200 prompt={} gen={} ttft={:.0}ms prefill={:.2}tok/s decode={:.2}tok/s",
-                stats.prompt_tokens,
-                stats.generated_tokens,
-                stats.ttft_ms,
-                stats.prefill_tok_s,
-                stats.decode_tok_s,
-            );
-            let mut body = json!({
-                "content": text,
-                "stop": true,
-                "tokens_predicted": stats.generated_tokens,
-                "tokens_evaluated": stats.prompt_tokens,
-                "timings": {
-                    "predicted_per_second": stats.decode_tok_s,
-                    "prompt_per_second": stats.prefill_tok_s,
-                }
-            });
-            if req.return_tokens {
-                body["tokens"] = json!(ids);
-            }
-            Json(body).into_response()
-        }
-        Err(GenerationCallError::Timeout) => timeout_error_response(),
-        Err(GenerationCallError::Other(e)) => {
-            let msg = e.to_string();
-            let status = state.note_error("POST /completion", &msg);
             (status, Json(json!({"error": msg}))).into_response()
         }
     }

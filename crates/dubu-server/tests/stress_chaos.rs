@@ -101,7 +101,7 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
     let (status, body) = http_req(
         addr,
         "POST",
-        "/models/load",
+        "/v1/models/load",
         Some(r#"{"model":"broken-model","async":true}"#),
     )
     .await;
@@ -112,7 +112,7 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
     // Wait for background load task to finish failing and reset state via LoadGuard / error path.
     let mut settled = false;
     for _ in 0..40 {
-        let (st, mbody) = http_req(addr, "GET", "/models", None).await;
+        let (st, mbody) = http_req(addr, "GET", "/v1/models", None).await;
         assert_eq!(st, 200);
         let mv: Value = serde_json::from_str(&mbody).unwrap();
         let entry = mv["data"]
@@ -137,7 +137,7 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
                 http_req(
                     addr,
                     "POST",
-                    "/models/load",
+                    "/v1/models/load",
                     Some(r#"{"model":"broken-model","async":true}"#),
                 )
                 .await
@@ -145,7 +145,7 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
                 http_req(
                     addr,
                     "POST",
-                    "/models/unload",
+                    "/v1/models/unload",
                     Some(r#"{"model":"broken-model"}"#),
                 )
                 .await
@@ -161,7 +161,7 @@ async fn async_load_failure_and_concurrent_unload_never_wedge_slot() {
     }
 
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let (st, mbody) = http_req(addr, "GET", "/models", None).await;
+    let (st, mbody) = http_req(addr, "GET", "/v1/models", None).await;
     assert_eq!(st, 200);
     let mv: Value = serde_json::from_str(&mbody).unwrap();
     assert_eq!(mv["data"][0]["status"]["value"], "unloaded");
@@ -194,15 +194,11 @@ async fn strict_model_resolution_rejects_unknown_and_unloaded_explicit_models() 
             json!({"model": "unknown-model", "prompt": "hi"}),
         ),
         (
-            "/completion",
-            json!({"model": "unknown-model", "prompt": "hi"}),
-        ),
-        (
             "/v1/embeddings",
             json!({"model": "unknown-model", "input": "hi"}),
         ),
         (
-            "/v1/lora/load",
+            "/v1/loras/load",
             json!({"model": "unknown-model", "path": "test.gguf"}),
         ),
     ] {
@@ -220,15 +216,11 @@ async fn strict_model_resolution_rejects_unknown_and_unloaded_explicit_models() 
             json!({"model": "cold-model", "prompt": "hi"}),
         ),
         (
-            "/completion",
-            json!({"model": "cold-model", "prompt": "hi"}),
-        ),
-        (
             "/v1/embeddings",
             json!({"model": "cold-model", "input": "hi"}),
         ),
         (
-            "/v1/lora/load",
+            "/v1/loras/load",
             json!({"model": "cold-model", "path": "test.gguf"}),
         ),
     ] {
@@ -283,7 +275,6 @@ async fn validation_guards_reject_bad_sampling_and_oversized_stop_lists() {
             "/v1/completions",
             json!({"prompt": "hi", "stop": too_many_stops}),
         ),
-        ("/completion", json!({"prompt": "hi", "temperature": -0.2})),
     ] {
         let (st, resp) = http_req(addr, "POST", path, Some(&body.to_string())).await;
         assert_eq!(
@@ -388,12 +379,11 @@ async fn http_concurrent_mixed_workload_chat_completions_responses_embeddings_ze
                     let body = json!({
                         "model": "stress-qwen3",
                         "prompt": "t2 t3",
-                        "n_predict": 4,
-                        "return_tokens": true
+                        "max_tokens": 4
                     })
                     .to_string();
-                    let (st, resp) = http_req(addr, "POST", "/completion", Some(&body)).await;
-                    assert_eq!(st, 200, "llama completion failed: {resp}");
+                    let (st, resp) = http_req(addr, "POST", "/v1/completions", Some(&body)).await;
+                    assert_eq!(st, 200, "completions failed: {resp}");
                 }
                 4 => {
                     let body = json!({
@@ -429,7 +419,8 @@ async fn http_concurrent_mixed_workload_chat_completions_responses_embeddings_ze
                             ]
                         })
                         .to_string();
-                        let (st, resp) = http_req(addr, "POST", "/v1/compact", Some(&body)).await;
+                        let (st, resp) =
+                            http_req(addr, "POST", "/v1/responses/compact", Some(&body)).await;
                         assert_eq!(st, 200, "compact failed: {resp}");
                     }
                 }
@@ -482,7 +473,6 @@ async fn backpressure_enforced_uniformly_across_all_endpoints() {
             "/v1/completions",
             json!({"model": "bp-model", "prompt": "t2"}),
         ),
-        ("/completion", json!({"model": "bp-model", "prompt": "t2"})),
         (
             "/v1/embeddings",
             json!({"model": "bp-model", "input": "t2"}),
@@ -496,7 +486,7 @@ async fn backpressure_enforced_uniformly_across_all_endpoints() {
             json!({"model": "bp-model", "input": "t2", "stream": true}),
         ),
         (
-            "/v1/compact",
+            "/v1/responses/compact",
             json!({"model": "bp-model", "messages": [{"role": "user", "content": "t2"}]}),
         ),
     ] {
@@ -719,7 +709,7 @@ async fn load_unload_race_never_resurrects_unloaded_model_under_traffic() {
         let (lst, lbody) = http_req(
             addr,
             "POST",
-            "/models/load",
+            "/v1/models/load",
             Some(r#"{"model":"race-model","async":true}"#),
         )
         .await;
@@ -727,7 +717,7 @@ async fn load_unload_race_never_resurrects_unloaded_model_under_traffic() {
         let (ust, ubody) = http_req(
             addr,
             "POST",
-            "/models/unload",
+            "/v1/models/unload",
             Some(r#"{"model":"race-model"}"#),
         )
         .await;
@@ -742,14 +732,14 @@ async fn load_unload_race_never_resurrects_unloaded_model_under_traffic() {
     let (ust, _) = http_req(
         addr,
         "POST",
-        "/models/unload",
+        "/v1/models/unload",
         Some(r#"{"model":"race-model"}"#),
     )
     .await;
     assert_eq!(ust, 200);
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    let (mst, mbody) = http_req(addr, "GET", "/models", None).await;
+    let (mst, mbody) = http_req(addr, "GET", "/v1/models", None).await;
     assert_eq!(mst, 200);
     let mv: Value = serde_json::from_str(&mbody).unwrap();
     assert_eq!(

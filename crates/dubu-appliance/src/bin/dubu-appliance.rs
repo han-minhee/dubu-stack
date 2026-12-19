@@ -26,7 +26,7 @@ mod appliance {
         Transport, private_address, render_path, require_device_access, sample_memory_snapshot,
         setting, uid, validate_device_capacity,
     };
-    use dubu_appliance::profile::native_model_with_role;
+    use dubu_appliance::profile::native_model;
     use dubu_appliance::staging::{Hub, VerifyMode, stage};
     use dubu_kv::KvDType;
     use dubu_server::ModelRole;
@@ -301,7 +301,7 @@ mod appliance {
             } else {
                 ModelRole::default()
             };
-            let spec = native_model_with_role(model, runtime_model, role)?;
+            let spec = native_model(model, runtime_model, role, None)?;
             if let Some(cluster) = &cluster {
                 ensure!(
                     spec.max_context_len == cluster.context && spec.kv_dtype == cluster.kv,
